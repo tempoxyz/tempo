@@ -3,7 +3,7 @@ use crate::{
     amm::AmmLiquidityCache,
     metrics::ValidationMetrics,
     state_cache::{StateCache, StateCacheDb},
-    transaction::{TempoPoolTransactionError, TempoPooledTransaction},
+    transaction::{MAX_AA_TX_ENCODED_BYTES, TempoPoolTransactionError, TempoPooledTransaction},
 };
 
 use alloy_consensus::{Transaction, transaction::Recovered};
@@ -544,7 +544,10 @@ where
 
         // Early reject oversized transactions before doing any expensive validation.
         let tx_size = transaction.encoded_length();
-        let max_size = self.inner.max_tx_input_bytes();
+        let mut max_size = self.inner.max_tx_input_bytes();
+        if transaction.inner().is_aa() {
+            max_size = max_size.min(MAX_AA_TX_ENCODED_BYTES);
+        }
         if tx_size > max_size {
             return TransactionValidationOutcome::Invalid(
                 transaction,
@@ -1204,6 +1207,15 @@ mod tests {
         transaction: &TempoPooledTransaction,
         tip_timestamp: u64,
     ) -> TempoTransactionValidator<MockEthProvider<TempoPrimitives, TempoChainSpec>> {
+        setup_validator_with_max_tx_input_bytes(transaction, tip_timestamp, None)
+    }
+
+    /// [`setup_validator`] with `--txpool.max-tx-input-bytes` set to `max_tx_input_bytes`, if any.
+    fn setup_validator_with_max_tx_input_bytes(
+        transaction: &TempoPooledTransaction,
+        tip_timestamp: u64,
+        max_tx_input_bytes: Option<usize>,
+    ) -> TempoTransactionValidator<MockEthProvider<TempoPrimitives, TempoChainSpec>> {
         let provider = MockEthProvider::<TempoPrimitives>::new()
             .with_chain_spec(Arc::unwrap_or_clone(MODERATO.clone()));
         provider.add_account(
@@ -1249,11 +1261,14 @@ mod tests {
             ]),
         );
 
-        let inner =
+        let mut inner =
             EthTransactionValidatorBuilder::new(provider.clone(), TempoEvmConfig::moderato())
                 .with_custom_tx_type(TempoTxType::AA as u8)
-                .disable_balance_check()
-                .build(InMemoryBlobStore::default());
+                .disable_balance_check();
+        if let Some(max_tx_input_bytes) = max_tx_input_bytes {
+            inner = inner.with_max_tx_input_bytes(max_tx_input_bytes);
+        }
+        let inner = inner.build(InMemoryBlobStore::default());
         let amm_cache =
             AmmLiquidityCache::new(provider).expect("failed to setup AmmLiquidityCache");
         let validator = TempoTransactionValidator::new(
@@ -3228,6 +3243,49 @@ mod tests {
                 );
             }
             _ => panic!("Expected Invalid outcome, got: {outcome:?}"),
+        }
+    }
+
+    /// A larger `--txpool.max-tx-input-bytes` admits larger transactions of other types, but not
+    /// Tempo transactions above [`MAX_AA_TX_ENCODED_BYTES`].
+    #[tokio::test]
+    async fn test_aa_size_capped_above_max_tx_input_bytes() {
+        let current_time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let transaction = TxBuilder::aa(Address::random())
+            .fee_token(Address::with_last_byte(2))
+            .gas_limit(TEMPO_T1_TX_GAS_LIMIT_CAP)
+            .calls(vec![Call::new(
+                Address::random(),
+                vec![0u8; MAX_AA_TX_ENCODED_BYTES],
+            )])
+            .build();
+        let size = transaction.encoded_length();
+        assert!(size > MAX_AA_TX_ENCODED_BYTES);
+        let validator = setup_validator_with_max_tx_input_bytes(
+            &transaction,
+            current_time,
+            Some(4 * MAX_AA_TX_ENCODED_BYTES),
+        );
+
+        let outcome = validator
+            .validate_transaction(TransactionOrigin::External, transaction)
+            .await;
+
+        match outcome {
+            TransactionValidationOutcome::Invalid(
+                _,
+                InvalidPoolTransactionError::OversizedData {
+                    size: rejected,
+                    limit,
+                },
+            ) => {
+                assert_eq!(rejected, size);
+                assert_eq!(limit, MAX_AA_TX_ENCODED_BYTES);
+            }
+            _ => panic!("Expected OversizedData, got: {outcome:?}"),
         }
     }
 

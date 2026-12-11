@@ -154,6 +154,18 @@ impl AASigned {
         outer.into_iter().chain(grant)
     }
 
+    /// Whether an SLH-DSA signature (TIP-1190) signs this transaction: a standalone SLH-DSA
+    /// sender, or an SLH-DSA owner approval in any configurable account signature.
+    ///
+    /// A structural check that verifies nothing, so callers can reject SLH-DSA transactions before
+    /// T15 without paying for SLH-DSA verification during sender recovery.
+    pub fn has_slh_dsa_signature(&self) -> bool {
+        self.signature.is_slh_dsa()
+            || self
+                .configurable_account_signatures()
+                .any(ConfigurableAccountSignature::has_slh_dsa_approval)
+    }
+
     /// Recovers the sender and verifies any configurable account owner quorum signing an inline key
     /// authorization, so execution only checks commitments against state.
     fn recover_sender(
