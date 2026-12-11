@@ -3233,10 +3233,12 @@ mod tests {
         expected_runtimes: [Bytes; 3],
     ) {
         let mut genesis = DEV.genesis().clone();
-        genesis
-            .config
-            .extra_fields
-            .insert("t15Time".into(), serde_json::Value::Null);
+        for fork in ["t15Time", "t16Time"] {
+            genesis
+                .config
+                .extra_fields
+                .insert(fork.into(), serde_json::Value::Null);
+        }
         for (key, activation) in [("t13Time", t13_activation), ("t14Time", t14_activation)] {
             genesis
                 .config
