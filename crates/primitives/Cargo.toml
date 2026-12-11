@@ -57,6 +57,8 @@ base64.workspace = true
 commonware-cryptography.workspace = true
 p256 = { workspace = true, features = ["ecdsa"] }
 sha2.workspace = true
+sha3.workspace = true
+slh-dsa.workspace = true
 
 [dev-dependencies]
 arbitrary.workspace = true

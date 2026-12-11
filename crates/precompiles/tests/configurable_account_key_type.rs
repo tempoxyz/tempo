@@ -155,6 +155,35 @@ fn key_type_reverts_like_an_unknown_type_before_t14() {
     }
 }
 
+/// Before T15, key type 4 (SlhDsa128) reverts exactly like an unknown key type (5) on every
+/// authorization entrypoint: same status, bytes and gas.
+#[test]
+fn slh_dsa_key_type_reverts_like_an_unknown_type_before_t15() {
+    let slh_type = SignatureType::SlhDsa128 as u8;
+    let unknown_type = slh_type + 1;
+    for spec in TempoHardfork::VARIANTS
+        .iter()
+        .copied()
+        .filter(|spec| !spec.is_t15())
+    {
+        for key_id in [Address::ZERO, PARENT, DELEGATE] {
+            let calls = authorization_calls(key_id, SignatureType::SlhDsa128, u64::MAX);
+            for (entrypoint, mut calldata) in calls {
+                let case = format!("{spec}, {entrypoint}, key {key_id}");
+                assert_eq!(calldata[67], slh_type, "{case}");
+                let mut run = |signature_type: u8| {
+                    calldata[67] = signature_type;
+                    call_as_parent_in_evm(spec, &calldata)
+                };
+                let slh = run(slh_type);
+                let unknown = run(unknown_type);
+                assert!(unknown.is_revert(), "{case}");
+                assert_eq!(slh, unknown, "{case}");
+            }
+        }
+    }
+}
+
 /// Between T11 and T14, authorization calldata that ends right after the key type word reverts
 /// with empty output, whether the type is 3 or an unknown 4: it fails the regular ABI decode.
 #[test]

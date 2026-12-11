@@ -18,14 +18,17 @@
 # Gateway mode is on in both; the gateway holds each portal's CallbackGateway role.
 #
 # Knobs: TXGEN_ZONE_TO_ZONE_SHARE (zone -> zone percent of workload gas, default 100; the rest
-# is plain withdrawals; mix weights are gas shares), TXGEN_ZONE_TO_ZONE_CALLBACK_GAS (callback gasLimit, default 1.5M)
-# and TXGEN_ZONE_TO_ZONE_GAS_LIMIT (transaction gas limit, default 2.5M). Portals form a ring
+# is plain withdrawals; mix weights are gas shares), TXGEN_ZONE_TO_ZONE_CALLBACK_GAS (callback gasLimit, default 2.5M)
+# and TXGEN_ZONE_TO_ZONE_GAS_LIMIT (transaction gas limit, default 3.5M). Portals form a ring
 # (portal i sends to i + 1); zone-to-zone-hot pins one source and one target portal.
 #
 # Limits: net gas per transfer is ~320K (open) and ~370K (closed) on an anvil T13 replay, but
 # Tempo charges new-slot state gas before refunds, and the messenger's and gateway's balance and
-# the gateway's allowance go 0 -> n -> 0 on every transfer, so a transfer needs ~2M (open) to
-# ~2.5M (closed) of gas limit and a closed callback ~1.2M of gasLimit; below that it bounces.
+# the gateway's allowance go 0 -> n -> 0 on every transfer, so before T15 a transfer needed ~2M
+# (open) to ~2.5M (closed) of gas limit and a closed callback ~1.2M of gasLimit. From T15 the
+# gateway's deposit into B is not the exempt callback deposit, so it burns up to the TIP-1171
+# deposit gas floor (DEPOSIT_GAS_FLOOR = 900K) and needs ~43K more forwarded through nested
+# calls; the defaults add 1M to each budget for it. Below them a transfer bounces or reverts.
 # Each portal's first transfer creates queue state (~5M), so setup warms every pair once. A's
 # withdrawal batch here is one item; processWithdrawals caps a batch at 230 minus A's
 # unprocessed deposits. B's public deposit cap (210 outstanding, TIP-1096) does not bind
@@ -103,7 +106,7 @@ templates:
   zone_to_zone:
     type: tempo
     from: {pool: users, select: {index: 0}}
-    gas_limit: 2500000
+    gas_limit: 3500000
     fee_token: "0x20c0000000000000000000000000000000000000"
     calls:
       - to: {var: setup.settlement.address}
@@ -111,7 +114,7 @@ templates:
         function: transfer
         # source portal, target portal, token, gateway, return amount, callback gasLimit
         args: [{var: setup.portal.address}, {var: setup.portal.address}, "0x20c0000000000000000000000000000000000000",
-          {var: setup.gateway.address}, 1, 1500000]
+          {var: setup.gateway.address}, 1, 2500000]
   zone_withdraw:
     type: tempo
     from: {pool: users, select: {index: 0}}
