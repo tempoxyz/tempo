@@ -266,7 +266,7 @@ fn exact_genesis(edits: StateInput, blocks: &[TempoBlock]) -> StateInput {
     }
     let blocks: Vec<_> = blocks
         .iter()
-        .map(|block| execute::recover_block(spec.as_ref(), block, None).unwrap())
+        .map(|block| execute::recover_block(spec.as_ref(), block, None, false).unwrap())
         .collect();
     let mut outcome = TempoExecutionOutcome::default();
     let (_, _, rejection) = execute::execute_blocks(

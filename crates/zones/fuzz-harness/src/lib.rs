@@ -11,6 +11,7 @@
 mod accounts;
 mod chain;
 mod engine;
+mod memo;
 mod protocol;
 mod types;
 
@@ -167,7 +168,8 @@ pub extern "C" fn tempo_fuzz_enable_mock_crypto_v1() -> u32 {
     ffi::enable_mock_crypto()
 }
 
-/// Writes why the last input this thread executed stopped short, as the Tempo harness does.
+/// Writes why the last input this thread executed stopped short, else why the sequencer dropped
+/// the first transaction it left out, as the Tempo harness does.
 ///
 /// # Safety
 ///

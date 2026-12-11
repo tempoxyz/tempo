@@ -4,6 +4,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
     io,
 };
 
@@ -78,7 +79,17 @@ use zone_precompiles::{
 };
 use zone_primitives::constants::{TEMPO_STATE_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS};
 
-use crate::engine::{GENESIS, L1, SEQUENCER_ENCRYPTION_KEY};
+use crate::{
+    engine::{GENESIS, L1, SEQUENCER_ENCRYPTION_KEY},
+    memo::Memo,
+};
+
+/// [`honest_decryption`]'s verdict by the deposit's ephemeral key and the decryption it carries.
+static HONEST: Memo<(B256, u8, B256, u8, B256, B256), bool> = Memo::new(1 << 16);
+
+/// The recipient an encrypted deposit's ciphertext opens to with [`SEQUENCER_ENCRYPTION_KEY`], by a
+/// hash of the deposit and the portal it was made to.
+static RECIPIENTS: Memo<B256, Option<Address>> = Memo::new(1 << 16);
 
 /// The addresses whose code the T15 boundary removes, adds or keeps: the zone genesis
 /// allocation's and the predeploys T15 deploys.
@@ -1238,19 +1249,25 @@ impl Reads<'_, '_> {
         if named != ecies::compressed_x_and_parity(secret.public_key().as_affine()) {
             return None;
         }
-        let payload = &deposit.encrypted;
-        let decrypted = ecies::decrypt_deposit(
-            &secret,
-            &payload.ephemeralPubkeyX,
-            payload.ephemeralPubkeyYParity,
-            &payload.ciphertext,
-            &payload.nonce.0,
-            &payload.tag.0,
-            self.state.evm_config().portal_address(),
-            deposit.keyIndex,
-            deposit.sender,
-        );
-        Some(decrypted.map(|decrypted| decrypted.to))
+        let portal_address = self.state.evm_config().portal_address();
+        let mut key = deposit.abi_encode();
+        key.extend_from_slice(portal_address.as_slice());
+        let Ok(recipient) = RECIPIENTS.get_or_try_insert(keccak256(key), || {
+            let payload = &deposit.encrypted;
+            let decrypted = ecies::decrypt_deposit(
+                &secret,
+                &payload.ephemeralPubkeyX,
+                payload.ephemeralPubkeyYParity,
+                &payload.ciphertext,
+                &payload.nonce.0,
+                &payload.tag.0,
+                portal_address,
+                deposit.keyIndex,
+                deposit.sender,
+            );
+            Ok::<_, Infallible>(decrypted.map(|decrypted| decrypted.to))
+        });
+        Some(recipient)
     }
 
     /// The zone account a virtual deposit to `destination` resolves to, read independently of the
@@ -1446,6 +1463,23 @@ fn scoped_accounts(
 /// with a Chaum-Pedersen proof the inbox accepts, as an honest sequencer proves it. Only then must
 /// the inbox decrypt the deposit as the key does.
 fn honest_decryption(deposit: &Deposit, decryption: &DecryptionData) -> bool {
+    let payload = &deposit.encrypted;
+    let key = (
+        payload.ephemeralPubkeyX,
+        payload.ephemeralPubkeyYParity,
+        decryption.sharedSecret,
+        decryption.sharedSecretYParity,
+        decryption.cpProof.s,
+        decryption.cpProof.c,
+    );
+    let Ok(honest) = HONEST.get_or_try_insert(key, || {
+        Ok::<_, Infallible>(proves_shared_secret(deposit, decryption))
+    });
+    honest
+}
+
+/// [`honest_decryption`], recomputed.
+fn proves_shared_secret(deposit: &Deposit, decryption: &DecryptionData) -> bool {
     let Ok(secret) = k256::SecretKey::from_slice(SEQUENCER_ENCRYPTION_KEY.as_slice()) else {
         return false;
     };
