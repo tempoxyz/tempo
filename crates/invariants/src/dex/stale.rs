@@ -308,8 +308,6 @@ pub const CHECKS: &[Check<Stale>] = &[
         id: STALE_CANCEL,
         doc: "Anyone can cancel a live order whose maker its escrow token's transfer policy blocks from sending, deleting it and refunding its escrow to the maker's internal balance.",
         covers: ["TEMPO-DEX18"],
-        // The registry answers by role only from T2.
-        since: TempoHardfork::T2,
         over: |s: &Stale| s.cancels.iter().filter(|c| c.sender_blocked),
         judge: |_, c| cancelled(c),
     },
@@ -317,7 +315,6 @@ pub const CHECKS: &[Check<Stale>] = &[
         id: STALE_CANCEL_PAYOUT,
         doc: "Anyone can cancel a live order whose maker its payout token's transfer policy blocks from receiving, deleting it and refunding its escrow to the maker's internal balance.",
         covers: ["TEMPO-DEX18"],
-        since: TempoHardfork::T4,
         over: |s: &Stale| s.cancels.iter().filter(|c| c.recipient_blocked && !c.sender_blocked),
         judge: |_, c| cancelled(c),
     },

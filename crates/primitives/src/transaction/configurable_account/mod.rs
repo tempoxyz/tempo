@@ -28,7 +28,7 @@ pub const MAX_CONFIGURABLE_ACCOUNT_OWNERS: usize = 48;
 /// Maximum number of owner approvals allowed in one configurable account signature.
 pub const MAX_CONFIGURABLE_ACCOUNT_SIGNATURES: usize = 8;
 
-/// Maximum encoded byte length for one primitive owner approval.
+/// Maximum encoded length of a classical owner approval (TIP-1107), bounded by WebAuthn decoding.
 pub const MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES: usize = 1 + MAX_WEBAUTHN_SIGNATURE_LENGTH;
 
 /// Domain prefix for configurable account address derivation.
@@ -340,11 +340,6 @@ impl ConfigurableAccountSignature {
         if self.signatures.len() > MAX_CONFIGURABLE_ACCOUNT_SIGNATURES {
             return Err(ConfigurableAccountSignatureError::TooManySignatures);
         }
-        for signature in &self.signatures {
-            if signature.encoded_length() > MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES {
-                return Err(ConfigurableAccountSignatureError::OwnerSignatureTooLarge);
-            }
-        }
         Ok(())
     }
 
@@ -456,6 +451,20 @@ impl ConfigurableAccountSignature {
             .try_fold(0u64, u64::checked_add)
     }
 
+    /// [`Self::verification_gas`] as charged by precompile helpers from T15, whose input cost
+    /// already covers the approval bytes: each approval costs only its
+    /// [`PrimitiveSignature::base_verification_gas`], as in `recover`, so neither WebAuthn data nor
+    /// SLH-DSA encodings pay calldata gas twice (TIP-1190). Returns `None` if the cost overflows
+    /// `u64`.
+    pub fn precompile_verification_gas(&self) -> Option<u64> {
+        let approval_calldata_gas = self
+            .signatures
+            .iter()
+            .map(|signature| signature.verification_gas() - signature.base_verification_gas())
+            .try_fold(0u64, u64::checked_add)?;
+        self.verification_gas()?.checked_sub(approval_calldata_gas)
+    }
+
     /// Verification gas this signature adds on top of the base 21k, which already covers one
     /// secp256k1 verification. Returns `None` if the cost overflows `u64`.
     pub fn intrinsic_verification_gas(&self) -> Option<u64> {
@@ -558,9 +567,6 @@ pub enum ConfigurableAccountSignatureError {
     EmptySignatures,
     /// The owner approval list exceeds [`MAX_CONFIGURABLE_ACCOUNT_SIGNATURES`].
     TooManySignatures,
-    /// An encoded primitive owner approval exceeds
-    /// [`MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES`].
-    OwnerSignatureTooLarge,
 }
 
 impl ConfigurableAccountSignatureError {
@@ -571,7 +577,6 @@ impl ConfigurableAccountSignatureError {
             Self::ZeroAccount => "configurable account cannot be zero",
             Self::EmptySignatures => "configurable account signatures cannot be empty",
             Self::TooManySignatures => "too many configurable account signatures",
-            Self::OwnerSignatureTooLarge => "configurable account owner signature too large",
         }
     }
 }

@@ -779,7 +779,7 @@ impl Context {
             tag: encrypted.tag.into(),
         };
         let receipt = portal
-            .deposit_0(
+            .deposit(
                 PATH_USD_ADDRESS,
                 amount,
                 key_index,

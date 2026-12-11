@@ -155,6 +155,35 @@ fn key_type_reverts_like_an_unknown_type_before_t14() {
     }
 }
 
+/// Before T15, each post-quantum key type reverts exactly like an unknown key type (6) on every
+/// authorization entrypoint: same status, bytes and gas.
+#[test_case(SignatureType::SlhDsa128; "slh-dsa")]
+#[test_case(SignatureType::MlDsa65; "ml-dsa")]
+fn post_quantum_key_type_reverts_like_an_unknown_type_before_t15(key_type: SignatureType) {
+    let unknown_type = SignatureType::MlDsa65 as u8 + 1;
+    for spec in TempoHardfork::VARIANTS
+        .iter()
+        .copied()
+        .filter(|spec| !spec.is_t15())
+    {
+        for key_id in [Address::ZERO, PARENT, DELEGATE] {
+            let calls = authorization_calls(key_id, key_type, u64::MAX);
+            for (entrypoint, mut calldata) in calls {
+                let case = format!("{spec}, {entrypoint}, key {key_id}");
+                assert_eq!(calldata[67], key_type as u8, "{case}");
+                let mut run = |signature_type: u8| {
+                    calldata[67] = signature_type;
+                    call_as_parent_in_evm(spec, &calldata)
+                };
+                let post_quantum = run(key_type as u8);
+                let unknown = run(unknown_type);
+                assert!(unknown.is_revert(), "{case}");
+                assert_eq!(post_quantum, unknown, "{case}");
+            }
+        }
+    }
+}
+
 /// Between T11 and T14, authorization calldata that ends right after the key type word reverts
 /// with empty output, whether the type is 3 or an unknown 4: it fails the regular ABI decode.
 #[test]

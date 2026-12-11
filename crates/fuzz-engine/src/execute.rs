@@ -32,7 +32,7 @@ use tempo_fuzz_types::{
     TempoExecutionOutcome, TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput,
     TransactionOutcome, TxIndex, TxOutcome, TxReceiptOutput,
 };
-use tempo_invariants::{Ran, Tx};
+use tempo_invariants::{MIN_INV_HARDFORK, Ran, Tx};
 use tempo_precompiles::storage::slot_keys;
 use tempo_primitives::{Block, BlockBody, TempoHeader, TempoReceipt, TempoTxEnvelope};
 
@@ -329,8 +329,9 @@ fn prepare<E: Engine>(
 /// finding: the outcome is `BrokenPreState`, with these failures at `Execution` scope. Only the
 /// accounts it lists can break one.
 ///
-/// The start is judged at every hardfork among `blocks` up to the last one a failure names, as
-/// a failure at a later hardfork may be one the start breaks only there.
+/// The start is judged at every hardfork from [`MIN_INV_HARDFORK`] on among `blocks` up to the
+/// last one a failure names, as a failure at a later hardfork may be one the start breaks only
+/// there.
 fn broken_start<E: Engine>(
     engine: &E,
     evm_config: &E::EvmConfig,
@@ -359,6 +360,9 @@ fn broken_start<E: Engine>(
         let Ok(env) = evm_config.evm_env(block.recovered.header()) else {
             continue;
         };
+        if env.spec < MIN_INV_HARDFORK {
+            continue;
+        }
         if !envs.iter().any(|seen: &TempoEvmEnv| seen.spec == env.spec) {
             envs.push(env);
         }
@@ -707,6 +711,7 @@ fn execute_block<E: Engine>(
     invariants::check_bundle(
         db,
         &output.state,
+        env.spec,
         &scope,
         &mut run.outputs.invariant_failures,
         &mut run.outputs.invariant_report,

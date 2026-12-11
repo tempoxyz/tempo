@@ -18,6 +18,7 @@ pub use invariants_core::{
 };
 use invariants_core::{Batch, optional, view_many};
 pub use tempo_hardfork::TempoHardfork;
+use tempo_hardfork::constants::{mainnet::MAINNET_CHAIN_ID, moderato::MODERATO_CHAIN_ID};
 
 use crate::storage::Diff;
 
@@ -39,6 +40,25 @@ pub mod validator_config;
 pub mod virtual_addresses;
 pub mod zone_account;
 pub mod zone_protocol;
+
+/// The oldest hardfork whose blocks invariants judge; older blocks run unchecked, as corpus replay
+/// covers their history. It is the hardfork before the latest one mainnet's or moderato's shipped
+/// schedule activates, whichever is older, so no shipped network still produces blocks below it.
+/// Zones launched on T13 and follow their L1's schedule.
+pub const MIN_INV_HARDFORK: TempoHardfork = {
+    /// The hardfork before the latest one `chain_id`'s shipped schedule activates.
+    const fn before_latest(chain_id: u64) -> TempoHardfork {
+        let latest = TempoHardfork::from_chain_and_timestamp(chain_id, u64::MAX).unwrap();
+        TempoHardfork::from_variant_index(latest.variant_index() - 1).unwrap()
+    }
+    let mainnet = before_latest(MAINNET_CHAIN_ID);
+    let moderato = before_latest(MODERATO_CHAIN_ID);
+    if mainnet.variant_index() < moderato.variant_index() {
+        mainnet
+    } else {
+        moderato
+    }
+};
 
 /// A Tempo check, applying from and until the hardforks its metadata names.
 pub type Check<C> = invariants_core::Check<C, TempoHardfork>;
@@ -291,6 +311,63 @@ mod tests {
         assert_eq!(ids.len(), count);
     }
 
+    /// Mainnet and moderato schedule T14 last.
+    #[test]
+    fn min_inv_hardfork_is_t13() {
+        assert_eq!(MIN_INV_HARDFORK, TempoHardfork::T13);
+    }
+
+    /// Raising [`MIN_INV_HARDFORK`] leaves checks whose fork range it cuts to clean up.
+    #[test]
+    fn no_check_is_gated_at_or_below_min_inv_hardfork() {
+        let stale: Vec<_> = all()
+            .filter(|check| {
+                let meta = check.meta();
+                [meta.since, meta.until]
+                    .into_iter()
+                    .flatten()
+                    .any(|fork| fork <= MIN_INV_HARDFORK)
+            })
+            .map(|check| check.id())
+            .collect();
+        assert_eq!(stale, [] as [&str; 0]);
+    }
+
+    /// Raising [`MIN_INV_HARDFORK`] leaves production fork gates it makes always true to clean up.
+    #[test]
+    fn no_code_is_gated_at_or_below_min_inv_hardfork() {
+        fn scan(dir: &std::path::Path, gates: &[String], stale: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    scan(&path, gates, stale);
+                } else if path.file_name().is_some_and(|name| name != "tests.rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    // Each file's unit tests follow its production code.
+                    let production = source.lines().take_while(|line| *line != "#[cfg(test)]");
+                    for (index, line) in production.enumerate() {
+                        if gates.iter().any(|gate| line.contains(gate)) {
+                            stale.push(format!("{}:{}", path.display(), index + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let gates: Vec<_> = TempoHardfork::VARIANTS[..=MIN_INV_HARDFORK as usize]
+            .iter()
+            .map(|fork| format!("is_{}()", fork.to_string().to_lowercase()))
+            .collect();
+        let mut stale = Vec::new();
+        for dir in ["src", "../fuzz-engine/src"] {
+            scan(
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir),
+                &gates,
+                &mut stale,
+            );
+        }
+        assert_eq!(stale, [] as [String; 0]);
+    }
+
     /// `INVARIANTS.md` is the catalog [`all`] renders, rewritten when `UPDATE_CATALOG` is set.
     #[test]
     fn the_catalog_lists_every_check() {
@@ -306,7 +383,7 @@ mod tests {
             format!(" No harness runs {} yet.", unrun.join(", "))
         };
         let catalog = format!(
-            "# Tempo invariants\n\nGenerated from each check's metadata by `the_catalog_lists_every_check`.{unrun}\n\n{}",
+            "# Tempo invariants\n\nGenerated from each check's metadata by `the_catalog_lists_every_check`.{unrun}\n\nInvariants judge only blocks from {MIN_INV_HARDFORK:?} (`MIN_INV_HARDFORK`) on; corpus replay covers older history.\n\n{}",
             invariants_core::markdown(all())
         );
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/INVARIANTS.md");

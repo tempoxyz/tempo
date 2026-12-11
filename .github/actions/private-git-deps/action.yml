@@ -1,0 +1,26 @@
+name: "Private git dependencies"
+description: >-
+  Lets cargo fetch tempoxyz/invariants-core, a private git dependency, with a short-lived
+  read-only token from GitHub STS. Run after checking out tempo and before the first cargo
+  command. The job needs the id-token: write permission.
+
+runs:
+  using: "composite"
+  steps:
+    - name: Fetch invariants-core token via STS
+      id: sts
+      uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      with:
+        scope: tempoxyz/invariants-core
+        policy: tempo-ci
+
+    - name: Authenticate cargo git fetches
+      shell: bash
+      env:
+        TOKEN: ${{ steps.sts.outputs.token }}
+      run: |
+        git config --global \
+          url."https://x-access-token:${TOKEN}@github.com/tempoxyz/invariants-core".insteadOf \
+          "https://github.com/tempoxyz/invariants-core"
+        # Fetch with the git CLI so cargo goes through the authenticated URL above.
+        echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"

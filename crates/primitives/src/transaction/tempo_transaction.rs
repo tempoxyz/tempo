@@ -11,6 +11,7 @@ use alloy_eips::{Typed2718, eip2930::AccessList, eip7702::SignedAuthorization};
 use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxKind, U256, keccak256};
 use alloy_rlp::{Buf, BufMut, Decodable, EMPTY_STRING_CODE, Encodable};
 use core::num::NonZeroU64;
+use tempo_hardfork::TempoHardfork;
 
 /// Tempo transaction type byte (0x76)
 pub const TEMPO_TX_TYPE_ID: u8 = 0x76;
@@ -42,6 +43,23 @@ pub enum SignatureType {
     WebAuthn = 2,
     /// A configurable delegate authenticated by its primitive owner quorum (T14).
     ConfigurableAccount = 3,
+    /// An SLH-DSA-SHAKE-128s key (TIP-1190): an owner approval or, from T15, an access key.
+    /// Also deserializes from TIP-1190's simulation name `slhDsa128`.
+    #[cfg_attr(feature = "serde", serde(alias = "slhDsa128"))]
+    SlhDsa128s = 4,
+    /// An ML-DSA-65 key (TIP-1193): an owner approval or an access key, from T15.
+    MlDsa65 = 5,
+}
+
+impl SignatureType {
+    /// Whether keys and signatures of this type are valid at `spec`.
+    pub const fn is_active_at(self, spec: TempoHardfork) -> bool {
+        match self {
+            Self::Secp256k1 | Self::P256 | Self::WebAuthn => true,
+            Self::ConfigurableAccount => spec.is_t14(),
+            Self::SlhDsa128s | Self::MlDsa65 => spec.is_t15(),
+        }
+    }
 }
 
 impl From<SignatureType> for u8 {
@@ -51,6 +69,8 @@ impl From<SignatureType> for u8 {
             SignatureType::P256 => 1,
             SignatureType::WebAuthn => 2,
             SignatureType::ConfigurableAccount => 3,
+            SignatureType::SlhDsa128s => 4,
+            SignatureType::MlDsa65 => 5,
         }
     }
 }
@@ -64,6 +84,8 @@ impl From<SignatureType> for AbiSignatureType {
             SignatureType::P256 => Self::P256,
             SignatureType::WebAuthn => Self::WebAuthn,
             SignatureType::ConfigurableAccount => Self::ConfigurableAccount,
+            SignatureType::SlhDsa128s => Self::SlhDsa128,
+            SignatureType::MlDsa65 => Self::MlDsa65,
         }
     }
 }
@@ -77,6 +99,8 @@ impl TryFrom<AbiSignatureType> for SignatureType {
             AbiSignatureType::P256 => Ok(Self::P256),
             AbiSignatureType::WebAuthn => Ok(Self::WebAuthn),
             AbiSignatureType::ConfigurableAccount => Ok(Self::ConfigurableAccount),
+            AbiSignatureType::SlhDsa128 => Ok(Self::SlhDsa128s),
+            AbiSignatureType::MlDsa65 => Ok(Self::MlDsa65),
             _ => Err(sig_type as u8),
         }
     }
@@ -100,6 +124,8 @@ impl alloy_rlp::Decodable for SignatureType {
             1 => Ok(Self::P256),
             2 => Ok(Self::WebAuthn),
             3 => Ok(Self::ConfigurableAccount),
+            4 => Ok(Self::SlhDsa128s),
+            5 => Ok(Self::MlDsa65),
             _ => Err(alloy_rlp::Error::Custom("Invalid signature type")),
         }
     }
@@ -1070,6 +1096,21 @@ mod tests {
         .encode(&mut out);
         out.extend_from_slice(&payload);
         out
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn slh_dsa_signature_type_accepts_tip_1190_simulation_name() {
+        for name in ["\"slhDsa128s\"", "\"slhDsa128\""] {
+            assert_eq!(
+                serde_json::from_str::<SignatureType>(name).unwrap(),
+                SignatureType::SlhDsa128s
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&SignatureType::SlhDsa128s).unwrap(),
+            "\"slhDsa128s\""
+        );
     }
 
     #[test]

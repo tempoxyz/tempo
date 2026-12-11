@@ -1995,24 +1995,31 @@ fn derive_deposit_addresses(
         ));
     }
 
-    // Keys initialize in order, so the initialized versions are 1 through the first gap.
     let inbox = zone_precompiles::inbox::ZoneInbox::new();
-    let mut keys = Vec::new();
-    for version in 1..=u8::MAX {
-        match inbox.virtual_address_key(version).map_err(internal)? {
-            Some(key) => keys.push(key),
-            None => break,
+    let selected = match request.version {
+        Some(0) => None,
+        Some(version) => inbox
+            .virtual_address_key(version)
+            .map_err(internal)?
+            .map(|key| (version, key)),
+        // Keys initialize in order, so the highest initialized version is the last before the
+        // first gap.
+        None => {
+            let mut highest = None;
+            for version in 1..=u8::MAX {
+                let Some(key) = inbox.virtual_address_key(version).map_err(internal)? else {
+                    break;
+                };
+                highest = Some((version, key));
+            }
+            highest
         }
-    }
-    let highest = keys.len() as u8;
-    let version = request.version.unwrap_or(highest);
-    if version == 0 || version > highest || version < minimum_version {
+    };
+    let Some((version, key)) = selected.filter(|&(version, _)| version >= minimum_version) else {
         return Err(JsonRpcError::invalid_params(
             "address version is not initialized or is retired",
         ));
-    }
-
-    let key = keys[usize::from(version - 1)];
+    };
     let addresses = request
         .user_tags
         .iter()
@@ -2935,6 +2942,44 @@ mod tests {
             let own = derive(recipient, plain).unwrap();
             assert_eq!(own.creator, Address::ZERO);
             assert_ne!(own.addresses, by_creator.addresses);
+        });
+    }
+
+    #[test]
+    fn derivation_uses_the_requested_or_highest_initialized_version() {
+        let recipient = Address::repeat_byte(0xb0);
+        crate::test_utils::with_address_key(B256::repeat_byte(0x01), || {
+            zone_precompiles::inbox::ZoneInbox::new()
+                .initialize_virtual_address_key_for_test(2, B256::repeat_byte(0x02))
+                .unwrap();
+            let master_id = zone_precompiles::address_registry::ZoneAddressRegistry::new()
+                .register_master(7, recipient, Address::ZERO, B256::ZERO)
+                .unwrap();
+            const UNAVAILABLE: &str = "address version is not initialized or is retired";
+            let derive = |minimum_version, version| {
+                derive_deposit_addresses(
+                    7,
+                    minimum_version,
+                    recipient,
+                    &DeriveDepositAddressesRequest {
+                        master_id,
+                        user_tags: vec![1],
+                        version,
+                    },
+                )
+            };
+
+            let highest = derive(1, None).unwrap();
+            assert_eq!(highest.version, 2);
+            assert_eq!(derive(1, Some(2)).unwrap(), highest);
+            let first = derive(1, Some(1)).unwrap();
+            assert_eq!(first.version, 1);
+            assert_ne!(first.addresses, highest.addresses);
+
+            assert_eq!(derive(1, Some(0)).unwrap_err().message, UNAVAILABLE);
+            assert_eq!(derive(1, Some(3)).unwrap_err().message, UNAVAILABLE);
+            assert_eq!(derive(2, Some(1)).unwrap_err().message, UNAVAILABLE);
+            assert_eq!(derive(3, None).unwrap_err().message, UNAVAILABLE);
         });
     }
 }
