@@ -8,6 +8,8 @@ use commonware_macros::test_traced;
 use commonware_runtime::{Runner as _, deterministic};
 use futures::future::Either;
 
+use crate::executor::ingress::Verified;
+
 use super::harness::{
     FakeExecution, GENESIS, Harness, HarnessOptions, built_payload, make_block, round,
 };
@@ -23,7 +25,7 @@ fn valid_block_resolves_with_a_duration() {
             .await
             .expect("verification should complete");
         assert!(
-            verdict.is_some_and(|valid| valid.validation_latency.is_some()),
+            verdict.is_some_and(|valid| matches!(valid.verified, Verified::Executed(_))),
             "a valid block resolves with its duration"
         );
         assert_eq!(h.execution.new_payloads(), vec![b1.digest()]);
@@ -56,14 +58,22 @@ fn a_verdict_reached_through_ancestors_reports_no_latency() {
             .await
             .unwrap()
             .expect("the candidate is valid once its parent is delivered");
-        assert_eq!(
-            valid.validation_latency, None,
-            "the parent's delivery may execute the buffered candidate, so the walk is not its latency"
+        assert!(
+            matches!(
+                valid.verified,
+                Verified::CaughtUp {
+                    ancestors: 1,
+                    probes: 2,
+                    ..
+                }
+            ),
+            "the parent's delivery may execute the buffered candidate, so the walk is not its latency: {valid:?}"
         );
+        assert_eq!(valid.validation_latency(), None);
         assert!(
             h.metrics()
                 .lines()
-                .any(|line| line == "executor_verifications_without_latency_total 1"),
+                .any(|line| line == "executor_verifications_caught_up_total 1"),
             "the skipped sample is counted"
         );
         assert_eq!(
@@ -109,16 +119,21 @@ fn a_target_another_walk_delivered_reports_no_latency() {
             .await
             .unwrap()
             .expect("the delivered parent is valid");
-        assert_eq!(
-            valid.validation_latency, None,
-            "a probe of a block another walk delivered does not time its execution"
-        );
         assert!(
-            h.metrics()
-                .lines()
-                .any(|line| line == "executor_verifications_without_latency_total 2"),
-            "both skipped samples are counted"
+            matches!(valid.verified, Verified::AlreadyDelivered(_)),
+            "a probe of a block another walk delivered does not time its execution: {valid:?}"
         );
+        assert_eq!(valid.validation_latency(), None);
+        let metrics = h.metrics();
+        for line in [
+            "executor_verifications_caught_up_total 1",
+            "executor_verifications_already_delivered_total 1",
+        ] {
+            assert!(
+                metrics.lines().any(|l| l == line),
+                "each skipped sample is counted by reason: {line}"
+            );
+        }
         assert_eq!(
             h.execution.new_payloads(),
             vec![
