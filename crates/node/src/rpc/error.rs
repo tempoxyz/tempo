@@ -23,6 +23,17 @@ pub enum TempoEthApiError {
     EthApiError(EthApiError),
 }
 
+impl TempoEthApiError {
+    /// Returns the error the transaction handler reports for a fee payer signature that does not
+    /// recover.
+    pub(crate) fn invalid_fee_payer_signature() -> Self {
+        BlockExecutionError::from(BlockValidationError::other(HandlerError::external(
+            TempoInvalidTransaction::InvalidFeePayerSignature,
+        )))
+        .into()
+    }
+}
+
 impl From<TempoEthApiError> for jsonrpsee::types::error::ErrorObject<'static> {
     fn from(error: TempoEthApiError) -> Self {
         if let TempoEthApiError::EthApiError(EthApiError::PoolError(
@@ -143,6 +154,15 @@ mod tests {
     fn rpc_error_data(error: &ErrorObject<'static>) -> serde_json::Value {
         serde_json::from_str(error.data().expect("rpc error has data").get())
             .expect("rpc error data is valid json")
+    }
+
+    #[test]
+    fn invalid_fee_payer_signature_matches_handler_error() {
+        let error: ErrorObject<'static> = TempoEthApiError::invalid_fee_payer_signature().into();
+        let handler_error = into_rpc_error(TempoInvalidTransaction::InvalidFeePayerSignature);
+        assert_eq!(error, handler_error);
+        assert_eq!(error.code(), EthRpcErrorCode::TransactionRejected.code());
+        assert_eq!(error.message(), "fee payer signature recovery failed");
     }
 
     #[test]

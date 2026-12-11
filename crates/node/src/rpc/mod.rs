@@ -392,9 +392,10 @@ where
         evm_env: &EvmEnvFor<Self::Evm>,
         tx_env: &TxEnvFor<Self::Evm>,
     ) -> Result<u64, Self::Error> {
+        // A fee payer signature that does not recover is the sponsor's error, not the sender's.
         let fee_payer = tx_env
             .fee_payer()
-            .map_err(|_| Self::Error::from_eth_err(EthApiError::InvalidTransactionSignature))?;
+            .map_err(|_| TempoEthApiError::invalid_fee_payer_signature())?;
 
         let actions = StorageActions::disabled();
         let fee_token_balance = match self.evm_config().resolve_fee_token(
