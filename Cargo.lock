@@ -14811,6 +14811,7 @@ dependencies = [
  "tempo-contracts",
  "tempo-fuzz-engine",
  "tempo-fuzz-types",
+ "tempo-invariants",
  "tempo-primitives",
 ]
 

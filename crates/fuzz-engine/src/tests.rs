@@ -664,7 +664,7 @@ fn an_epoch_boundary_block_updates_the_committee_after_its_transactions() {
     let spec = chain::chain_spec(&ChainSpecInput::default()).unwrap();
     let epoch_length = spec.info.epoch_length().expect("the dev chain has epochs");
     let boundary = |extra_data: Bytes| {
-        let mut context = context(TempoHardfork::T13, 0);
+        let mut context = context(MIN_INV_HARDFORK, 0);
         context.block_number = epoch_length.get() - 1;
         context.extra_data = extra_data;
         let block = block(BlockHeaderInput::Context(context), Vec::new());
@@ -777,7 +777,7 @@ fn a_system_step_runs_state_checks_but_no_step_checks() {
     code.extend([0x5a, 0xf1, 0x50, 0x00]);
     let context = BlockContextInput {
         block_number: 1,
-        ..context(TempoHardfork::T13, 0)
+        ..context(MIN_INV_HARDFORK, 0)
     };
     let blocks = vec![block(BlockHeaderInput::Context(context), Vec::new())];
     // A genesis pre-state keeps protocol code, so the edited genesis is given as an exact one.
@@ -893,7 +893,7 @@ fn bad_inputs_are_classified_rather_than_executed() {
     trailing_header.push(0);
     let wrong_root = rlp_header(&tx, |header| header.inner.transactions_root = B256::ZERO);
     let wrong_general_gas = rlp_header(&tx, |header| header.general_gas_limit += 1);
-    let mut millis = context(TempoHardfork::T4, 0);
+    let mut millis = context(MIN_INV_HARDFORK, 0);
     millis.timestamp_millis_part = 1000;
     let millis = block(BlockHeaderInput::Context(millis), Vec::new());
 
@@ -951,9 +951,9 @@ fn the_schedule_defaults_unlisted_hardforks() {
 
     // The default is Moderato's schedule.
     let spec = chain::chain_spec(&ChainSpecInput::default()).unwrap();
-    let t4 = TempoHardfork::T4.moderato_activation_timestamp().unwrap();
-    assert_eq!(spec.tempo_hardfork_at(t4 - 1), TempoHardfork::T3);
-    assert_eq!(spec.tempo_hardfork_at(t4), TempoHardfork::T4);
+    let floor = MIN_INV_HARDFORK.moderato_activation_timestamp().unwrap();
+    assert!(spec.tempo_hardfork_at(floor - 1) < MIN_INV_HARDFORK);
+    assert_eq!(spec.tempo_hardfork_at(floor), MIN_INV_HARDFORK);
 }
 
 #[test]
@@ -963,11 +963,13 @@ fn a_context_header_lands_where_its_hardfork_is_active() {
         let context = BlockHeaderInput::Context(context(hardfork, timestamp));
         chain::header(&spec, &context).unwrap().inner.timestamp
     };
-    let t3 = TempoHardfork::T3.moderato_activation_timestamp().unwrap();
-    let t4 = TempoHardfork::T4.moderato_activation_timestamp().unwrap();
-    assert_eq!(at(TempoHardfork::T3, 0), t3);
-    assert_eq!(at(TempoHardfork::T3, t3 + 5), t3 + 5);
-    assert_eq!(at(TempoHardfork::T3, u64::MAX), t4 - 1);
+    let start = MIN_INV_HARDFORK.moderato_activation_timestamp().unwrap();
+    let next = TempoHardfork::from_variant_index(MIN_INV_HARDFORK.variant_index() + 1)
+        .and_then(|next| next.moderato_activation_timestamp())
+        .unwrap();
+    assert_eq!(at(MIN_INV_HARDFORK, 0), start);
+    assert_eq!(at(MIN_INV_HARDFORK, start + 5), start + 5);
+    assert_eq!(at(MIN_INV_HARDFORK, u64::MAX), next - 1);
     // The latest hardfork has no end.
     assert_eq!(at(TempoHardfork::latest(), u64::MAX), u64::MAX);
 }

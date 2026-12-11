@@ -1150,7 +1150,7 @@ mod tests {
     use test_case::test_case;
 
     use crate::{
-        Ran,
+        MIN_INV_HARDFORK, Ran,
         tip20::tests::{MemReader, insert_string},
         tx,
     };
@@ -1203,12 +1203,12 @@ mod tests {
         reader.report
     }
 
-    #[test_case(TempoHardfork::T13, false, BOB, U256::from(5), U256::ZERO, true => 1 ; "overspend")]
-    #[test_case(TempoHardfork::T13, false, BOB, U256::MAX, U256::MAX - U256::from(10), true => 1 ; "infinite mutated on transferFrom")]
-    #[test_case(TempoHardfork::T13, false, STABLECOIN_DEX_ADDRESS, U256::from(100), U256::from(60), false => 1 ; "DEX does not spend allowance")]
-    #[test_case(TempoHardfork::T15, true, ZONE_OUTBOX_ADDRESS, U256::from(100), U256::from(60), false => 0 ; "zone outbox finite spend")]
-    #[test_case(TempoHardfork::T15, true, ZONE_OUTBOX_ADDRESS, U256::MAX, U256::MAX - U256::ONE, false => 1 ; "infinite mutated in-process")]
-    #[test_case(TempoHardfork::T15, true, ZONE_OUTBOX_ADDRESS, U256::from(100), U256::from(120), false => 1 ; "increased without approve")]
+    #[test_case(MIN_INV_HARDFORK, false, BOB, U256::from(5), U256::ZERO, true => 1 ; "overspend")]
+    #[test_case(MIN_INV_HARDFORK, false, BOB, U256::MAX, U256::MAX - U256::from(10), true => 1 ; "infinite mutated on transferFrom")]
+    #[test_case(MIN_INV_HARDFORK, false, STABLECOIN_DEX_ADDRESS, U256::from(100), U256::from(60), false => 1 ; "DEX does not spend allowance")]
+    #[test_case(MIN_INV_HARDFORK, true, ZONE_OUTBOX_ADDRESS, U256::from(100), U256::from(60), false => 0 ; "zone outbox finite spend")]
+    #[test_case(MIN_INV_HARDFORK, true, ZONE_OUTBOX_ADDRESS, U256::MAX, U256::MAX - U256::ONE, false => 1 ; "infinite mutated in-process")]
+    #[test_case(MIN_INV_HARDFORK, true, ZONE_OUTBOX_ADDRESS, U256::from(100), U256::from(120), false => 1 ; "increased without approve")]
     fn allowance_checks(
         spec: TempoHardfork,
         is_zone: bool,
@@ -1283,7 +1283,7 @@ mod tests {
         });
         let effects = effects.call(BOB, TOKEN, &permit, Outcome::Return(Bytes::new()));
         run_calls(
-            TempoHardfork::T13,
+            MIN_INV_HARDFORK,
             false,
             timestamp,
             storage,
@@ -1318,7 +1318,7 @@ mod tests {
                 Outcome::Return(Bytes::new()),
             );
         let report = run_calls(
-            TempoHardfork::T13,
+            MIN_INV_HARDFORK,
             false,
             0,
             storage,
@@ -1333,7 +1333,7 @@ mod tests {
     #[test_case(false => 1 ; "L1 requires MintRecipient")]
     #[test_case(true => 0 ; "Zone uses Recipient from T13")]
     fn mint_policy_uses_exact_role_per_evm_kind(is_zone: bool) -> u64 {
-        let mut provider = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T13);
+        let mut provider = HashMapStorageProvider::new_with_spec(1, MIN_INV_HARDFORK);
         let policy_id = StorageCtx::enter(&mut provider, || {
             let mut registry = TIP403Registry::new();
             registry.initialize()?;
@@ -1380,7 +1380,7 @@ mod tests {
             Outcome::Return(Bytes::new()),
         );
         let report = run_calls(
-            TempoHardfork::T13,
+            MIN_INV_HARDFORK,
             is_zone,
             0,
             storage,
@@ -1424,7 +1424,7 @@ mod tests {
             .encode_log_data(),
         });
         let report = run_calls(
-            TempoHardfork::T13,
+            MIN_INV_HARDFORK,
             false,
             0,
             storage,
@@ -1468,7 +1468,7 @@ mod tests {
         });
         effects.calls.as_mut().unwrap()[0].logs = 0..1;
         let report = run_calls(
-            TempoHardfork::T15,
+            MIN_INV_HARDFORK,
             false,
             0,
             storage,
@@ -1553,7 +1553,7 @@ mod tests {
         calls[1].logs = 2..4;
 
         let report = run_calls(
-            TempoHardfork::T15,
+            MIN_INV_HARDFORK,
             false,
             0,
             BTreeMap::new(),
