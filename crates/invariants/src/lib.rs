@@ -416,7 +416,6 @@ areas! {
     StorageCredits {
         diff: [storage_credits::DIFF_CHECKS],
         model: storage_credits::check => [
-            storage_credits::PRE_T7_CHECKS,
             storage_credits::CHECKS,
             storage_credits::MODEL_CHECKS,
         ],

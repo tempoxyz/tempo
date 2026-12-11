@@ -106,11 +106,9 @@ impl KeyAuthorizationTx {
         })
     }
 
-    /// Whether the rows are judged: not rewritten by the calls nor rolled back by T1/T1A's metered
-    /// registration running out of gas.
+    /// Whether the rows are judged: not rewritten by the calls.
     fn recorded(&self) -> bool {
-        let spec = self.tx.block.spec;
-        !self.rewritten && !(spec.is_t1() && !spec.is_t1b() && self.key.after == self.key.before)
+        !self.rewritten
     }
 }
 
@@ -133,7 +131,7 @@ impl fmt::Display for AuthorizedLimit {
 pub const CHECKS: &[Check<KeyAuthorizationTx>] = &[
     check! {
         id: KEY_AUTHORIZATION_SIGNER,
-        doc: "A committed transaction's key authorization names no account other than the sender and is signed by the sender or, from T6 until T14 and when it names the sender, by an active admin key of the sender that signs the transaction with the authorization's signature type.",
+        doc: "A committed transaction's key authorization names no account other than the sender and is signed by the sender or, before T14 and when it names the sender, by an active admin key of the sender that signs the transaction with the authorization's signature type.",
         covers: ["K1"],
         judge: |a: &KeyAuthorizationTx| {
             let account = a.tx.signer();
@@ -147,8 +145,7 @@ pub const CHECKS: &[Check<KeyAuthorizationTx>] = &[
                 return Some(Verdict::Holds);
             }
             let spec = a.tx.block.spec;
-            let by_admin = spec.is_t6()
-                && !spec.is_t14()
+            let by_admin = !spec.is_t14()
                 && a.authorization.account == Some(account)
                 && a.access_key.as_ref().is_some_and(|(id, row)| {
                     *id == signer
@@ -162,12 +159,12 @@ pub const CHECKS: &[Check<KeyAuthorizationTx>] = &[
     },
     check! {
         id: KEY_AUTHORIZATION_CHAIN,
-        doc: "A committed transaction's key authorization is bound to the block's chain ID. Before T1C an authorization for chain 0 is valid on every chain.",
+        doc: "A committed transaction's key authorization is bound to the block's chain ID.",
         covers: ["K3"],
         judge: |a: &KeyAuthorizationTx| {
             let chain_id = a.tx.block.chain_id;
             ensure!(
-                a.authorization.validate_chain_id(chain_id, a.tx.block.spec.is_t1c()).is_ok(),
+                a.authorization.validate_chain_id(chain_id, true).is_ok(),
                 "authorization for chain {} committed on chain {chain_id}",
                 a.authorization.chain_id
             )
@@ -175,7 +172,7 @@ pub const CHECKS: &[Check<KeyAuthorizationTx>] = &[
     },
     check! {
         id: KEY_AUTHORIZATION_RECORDED,
-        doc: "A committed transaction's key authorization registers exactly the key it describes: a live row with its signature type, admin flag, expiry (none meaning never) and whether it limits spending; from T0 that expiry is after the block's timestamp. Not judged when the transaction's calls revoke the key or set its limits, or when T1 and T1A's metered registration ran out of gas and rolled back.",
+        doc: "A committed transaction's key authorization registers exactly the key it describes: a live row with its signature type, admin flag, expiry (none meaning never) and whether it limits spending, with that expiry after the block's timestamp. Not judged when the transaction's calls revoke the key or set its limits.",
         judge: |a: &KeyAuthorizationTx| {
             if !a.recorded() {
                 return None;
@@ -195,7 +192,7 @@ pub const CHECKS: &[Check<KeyAuthorizationTx>] = &[
             }
             let timestamp = a.tx.block.timestamp;
             ensure!(
-                !a.tx.block.spec.is_t0() || timestamp < expected.expiry,
+                timestamp < expected.expiry,
                 "registered expiry {} is not after the block's timestamp {timestamp}",
                 expected.expiry
             )
@@ -203,17 +200,12 @@ pub const CHECKS: &[Check<KeyAuthorizationTx>] = &[
     },
     check! {
         id: KEY_AUTHORIZATION_LIMITS,
-        doc: "A committed transaction's key authorization sets, in each token it limits, the remainder to its last limit for the token and, from T3, the max to that limit, its period, and the period's end to one period past the block's timestamp (0 for none). The remainder is not judged once the key spends from it in the transaction, nor before T3 when the key signs the transaction, whose spends are unlogged. Not judged when the transaction's calls revoke the key or set its limits, or the registration rolled back.",
+        doc: "A committed transaction's key authorization sets, in each token it limits, the remainder to its last limit for the token and the max to that limit, its period, and the period's end to one period past the block's timestamp (0 for none). The remainder is not judged once the key spends from it in the transaction. Not judged when the transaction's calls revoke the key or set its limits.",
         over: |a: &KeyAuthorizationTx| a.limits.iter().filter(|_| a.recorded()),
         judge: |a, l| {
             let (after, limit) = (&l.state.after, &l.limit);
-            let is_t3 = a.tx.block.spec.is_t3();
-            let signs_itself = a.access_key.as_ref().is_some_and(|(id, _)| *id == a.authorization.key_id);
-            if !l.spent && (is_t3 || !signs_itself) && after.remaining != limit.limit {
+            if !l.spent && after.remaining != limit.limit {
                 return ensure!(false, "remaining {} after authorizing a limit of {}", after.remaining, limit.limit);
-            }
-            if !is_t3 {
-                return Some(Verdict::Holds);
             }
             let period_end = if limit.period == 0 { 0 } else { a.tx.block.timestamp.saturating_add(limit.period) };
             ensure!(
@@ -235,7 +227,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        TempoHardfork,
+        MIN_INV_HARDFORK, TempoHardfork,
         tests::fired,
         tx::tests::{SENDER, tx},
     };
@@ -313,7 +305,7 @@ mod tests {
     #[test]
     fn foreign_signers_fire() {
         let [admin_key] = actors();
-        let ok = registered(TempoHardfork::T7, limited(1, 0));
+        let ok = registered(MIN_INV_HARDFORK, limited(1, 0));
         assert_eq!(fired_on(&ok), [] as [&str; 0]);
 
         let mut forged = ok;
@@ -322,10 +314,10 @@ mod tests {
         forged.signer = None;
         assert_eq!(fired_on(&forged), [KEY_AUTHORIZATION_SIGNER]);
 
-        let other = registered(TempoHardfork::T7, limited(1, 0).with_account(admin_key));
+        let other = registered(MIN_INV_HARDFORK, limited(1, 0).with_account(admin_key));
         assert_eq!(fired_on(&other), [KEY_AUTHORIZATION_SIGNER]);
 
-        // From T6 until T14, an active admin key signing the transaction may sign it too.
+        // Before T14, an active admin key signing the transaction may sign it too.
         let admin = AuthorizedKey {
             expiry: u64::MAX,
             is_admin: true,
@@ -338,16 +330,13 @@ mod tests {
             a
         };
         assert_eq!(
-            fired_on(&delegated(TempoHardfork::T7, admin.clone())),
+            fired_on(&delegated(MIN_INV_HARDFORK, admin.clone())),
             [] as [&str; 0]
         );
-        for spec in [TempoHardfork::T5, TempoHardfork::T14] {
-            assert_eq!(
-                fired_on(&delegated(spec, admin.clone())),
-                [KEY_AUTHORIZATION_SIGNER],
-                "{spec:?}"
-            );
-        }
+        assert_eq!(
+            fired_on(&delegated(TempoHardfork::T14, admin.clone())),
+            [KEY_AUTHORIZATION_SIGNER]
+        );
         let edits: [fn(&mut AuthorizedKey); 4] = [
             |row| row.is_admin = false,
             |row| row.is_revoked = true,
@@ -358,12 +347,12 @@ mod tests {
             let mut row = admin.clone();
             edit(&mut row);
             assert_eq!(
-                fired_on(&delegated(TempoHardfork::T7, row)),
+                fired_on(&delegated(MIN_INV_HARDFORK, row)),
                 [KEY_AUTHORIZATION_SIGNER],
                 "edit {i}"
             );
         }
-        let mut unnamed = delegated(TempoHardfork::T7, admin);
+        let mut unnamed = delegated(MIN_INV_HARDFORK, admin);
         unnamed.authorization =
             limited(1, 0).into_signed(PrimitiveSignature::Secp256k1(Signature::test_signature()));
         assert_eq!(fired_on(&unnamed), [KEY_AUTHORIZATION_SIGNER]);
@@ -372,46 +361,38 @@ mod tests {
     #[test]
     fn foreign_chains_fire() {
         assert_eq!(
-            fired_on(&registered(TempoHardfork::T7, limited(2, 0))),
+            fired_on(&registered(MIN_INV_HARDFORK, limited(2, 0))),
             [KEY_AUTHORIZATION_CHAIN]
         );
-        // Chain 0 is a wildcard only before T1C.
+        // Chain 0 is no wildcard.
         assert_eq!(
-            fired_on(&registered(TempoHardfork::T1B, limited(0, 0))),
-            [] as [&str; 0]
-        );
-        assert_eq!(
-            fired_on(&registered(TempoHardfork::T1C, limited(0, 0))),
+            fired_on(&registered(MIN_INV_HARDFORK, limited(0, 0))),
             [KEY_AUTHORIZATION_CHAIN]
         );
     }
 
     #[test]
     fn rows_other_than_the_authorized_one_fire() {
-        let ok = registered(TempoHardfork::T7, limited(1, 0));
+        let ok = registered(MIN_INV_HARDFORK, limited(1, 0));
         let mut unrecorded = ok.clone();
         unrecorded.key.after = AuthorizedKey::default();
         assert_eq!(fired_on(&unrecorded), [KEY_AUTHORIZATION_RECORDED]);
 
-        // From T0 the registered expiry must be after the block's timestamp.
+        // The registered expiry must be after the block's timestamp.
         let expired = KeyAuthorization {
             expiry: NOW.try_into().ok(),
             ..limited(1, 0)
         };
         assert_eq!(
-            fired_on(&registered(TempoHardfork::T7, expired)),
+            fired_on(&registered(MIN_INV_HARDFORK, expired)),
             [KEY_AUTHORIZATION_RECORDED]
         );
 
-        // Rows the transaction's calls rewrite, or T1's rolled-back registration, are not judged.
+        // Rows the transaction's calls rewrite are not judged.
         let mut rewritten = ok;
         rewritten.key.after.is_revoked = true;
         rewritten.rewritten = true;
         assert_eq!(fired_on(&rewritten), [] as [&str; 0]);
-        let mut rolled_back = registered(TempoHardfork::T1, limited(1, 0));
-        rolled_back.key.after = AuthorizedKey::default();
-        rolled_back.limits[0].state.after = SpendingLimitState::default();
-        assert_eq!(fired_on(&rolled_back), [] as [&str; 0]);
     }
 
     #[test]
@@ -421,7 +402,7 @@ mod tests {
             edit(&mut a.limits[0]);
             fired_on(&a)
         };
-        assert_eq!(edited(TempoHardfork::T7, |_| ()), [] as [&str; 0]);
+        assert_eq!(edited(MIN_INV_HARDFORK, |_| ()), [] as [&str; 0]);
         let edits: [fn(&mut AuthorizedLimit); 3] = [
             |l| l.state.after.remaining = U256::from(90),
             |l| l.state.after.max = 90,
@@ -429,33 +410,18 @@ mod tests {
         ];
         for (i, edit) in edits.into_iter().enumerate() {
             assert_eq!(
-                edited(TempoHardfork::T7, edit),
+                edited(MIN_INV_HARDFORK, edit),
                 [KEY_AUTHORIZATION_LIMITS],
                 "edit {i}"
             );
         }
         // A spent remainder is judged by the spend checks instead.
         assert_eq!(
-            edited(TempoHardfork::T7, |l| {
+            edited(MIN_INV_HARDFORK, |l| {
                 l.state.after.remaining = U256::from(90);
                 l.spent = true;
             }),
             [] as [&str; 0]
         );
-
-        // Before T3 only the remainder is written, and unlogged spends by the key itself move it.
-        let pre_t3 = |signs_itself: bool| {
-            let mut a = registered(TempoHardfork::T2, limited(1, 0));
-            a.limits[0].state.after = SpendingLimitState {
-                remaining: U256::from(90),
-                ..Default::default()
-            };
-            if signs_itself {
-                a.access_key = Some((a.authorization.key_id, AuthorizedKey::default()));
-            }
-            fired_on(&a)
-        };
-        assert_eq!(pre_t3(false), [KEY_AUTHORIZATION_LIMITS]);
-        assert_eq!(pre_t3(true), [] as [&str; 0]);
     }
 }

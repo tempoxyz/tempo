@@ -5,7 +5,7 @@ use invariants_core::{check, ensure};
 use tempo_primitives::transaction::calc_gas_balance_spending;
 
 use super::{AccessKeyTx, remaining};
-use crate::{Check, TempoHardfork, Verdict};
+use crate::{Check, Verdict};
 
 pub const REVOKED: &str = "TEMPO-KEYCHAIN-REVOKED-KEY-SPENDS";
 pub const EXPIRED: &str = "TEMPO-KEYCHAIN-EXPIRED-KEY-SPENDS";
@@ -21,13 +21,9 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
     },
     check! {
         id: EXPIRED,
-        doc: "No committed transaction is signed by an access key that is unregistered or at or past its expiry at the block's timestamp. A key the transaction's own authorization registers is judged by the expiry it registered, and not at all if T1 and T1A's metered registration ran out of gas and rolled back.",
+        doc: "No committed transaction is signed by an access key that is unregistered or at or past its expiry at the block's timestamp. A key the transaction's own authorization registers is judged by the expiry it registered.",
         covers: ["K8"],
         judge: |k: &AccessKeyTx| {
-            let spec = k.tx.block.spec;
-            if k.authorizes_itself && spec.is_t1() && !spec.is_t1b() && k.key.after.expiry == 0 {
-                return None;
-            }
             let expiry = k.spending_key().expiry;
             ensure!(
                 k.tx.block.timestamp < expiry,
@@ -38,9 +34,8 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
     },
     check! {
         id: SPEND_LIMIT,
-        doc: "Each spend the keychain logs for an access key with enforced limits is within what its limit in the token has left and logs exactly that less its amount as the remainder. What is left starts at the limit the transaction's own authorization set, else the full limit once a periodic limit's period has ended, else the prior remainder (none without a limit). Limits the transaction also sets are not judged. Judged from T3, the first fork that logs spends.",
+        doc: "Each spend the keychain logs for an access key with enforced limits is within what its limit in the token has left and logs exactly that less its amount as the remainder. What is left starts at the limit the transaction's own authorization set, else the full limit once a periodic limit's period has ended, else the prior remainder (none without a limit). Limits the transaction also sets are not judged.",
         covers: ["K9", "K12"],
-        since: TempoHardfork::T3,
         over: |k: &AccessKeyTx| k.limited_tokens(),
         judge: |k, token| {
             let before = &token.limit.before;
@@ -49,7 +44,7 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
             } else if before.period != 0 && k.tx.block.timestamp >= before.period_end {
                 U256::from(before.max)
             } else {
-                remaining(before, k.tx.block.spec)
+                remaining(before)
             };
             for spend in &token.spends {
                 if left.checked_sub(spend.amount) != Some(spend.remainingLimit) {
@@ -62,9 +57,8 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
     },
     check! {
         id: FEE_REFUND,
-        doc: "An access key's limit in each token it spent ends at its last logged remainder plus, in the fee token, the unused fee: the fee for the gas limit less the fee for the gas used, capped at the limit's max unless that is 0. The refund applies only when the sender pays its own fee, charged as the transaction's first logged spend, and the key is still live and limited after the transaction. Limits the transaction also sets are not judged. Judged from T3, the first fork that logs spends.",
+        doc: "An access key's limit in each token it spent ends at its last logged remainder plus, in the fee token, the unused fee: the fee for the gas limit less the fee for the gas used, capped at the limit's max unless that is 0. The refund applies only when the sender pays its own fee, charged as the transaction's first logged spend, and the key is still live and limited after the transaction. Limits the transaction also sets are not judged.",
         covers: ["K-REFUND1", "K-REFUND2"],
-        since: TempoHardfork::T3,
         over: |k: &AccessKeyTx| k.limited_tokens(),
         judge: |k, token| {
             let tx = &k.tx;
@@ -81,7 +75,7 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
             } else {
                 logged
             };
-            let left = remaining(after, tx.block.spec);
+            let left = remaining(after);
             ensure!(left == expected, "limit left at {left} after spends down to {logged} and a refund of {refund}, expected {expected}")
         },
     },
@@ -127,10 +121,9 @@ mod tests {
         }
     }
 
-    /// A T7 tx at [`NOW`] by [`KEY`] spending `spends` from a limit of 100 with `before` left.
+    /// A tx at [`NOW`] by [`KEY`] spending `spends` from a limit of 100 with `before` left.
     fn access_key_tx(before: u64, spends: Vec<AccessKeySpend>) -> AccessKeyTx {
         let mut tx = (*tx(21_000, 21_000)).clone();
-        tx.block.spec = TempoHardfork::T7;
         tx.block.timestamp = NOW;
         let limit = |remaining: u64| SpendingLimitState {
             remaining: U256::from(remaining),
@@ -182,12 +175,6 @@ mod tests {
         assert_eq!(fired_on(&registered), [] as [&str; 0]);
         registered.key.after.expiry = NOW;
         assert_eq!(fired_on(&registered), [EXPIRED]);
-        // ...unless T1's metered registration ran out of gas and left no row.
-        registered.key.after = AuthorizedKey::default();
-        let mut t1 = (*registered.tx).clone();
-        t1.block.spec = TempoHardfork::T1;
-        registered.tx = Arc::new(t1);
-        assert_eq!(fired_on(&registered), [] as [&str; 0]);
     }
 
     #[test]
@@ -205,7 +192,7 @@ mod tests {
             );
         }
 
-        // An ended period refills the limit to its max; T7 stores a spent-down period as MAX.
+        // An ended period refills the limit to its max; a spent-down period is stored as MAX.
         let mut periodic = access_key_tx(0, vec![spend(100, 0)]);
         periodic.tokens[0].limit.before.period = 10;
         periodic.tokens[0].limit.before.period_end = NOW;

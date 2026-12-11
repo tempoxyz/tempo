@@ -15,7 +15,7 @@ use tempo_precompiles::{
 use tempo_primitives::TempoTxEnvelope;
 
 use crate::{
-    Change, TempoHardfork, Tx,
+    Change, Tx,
     configurable_account::Role,
     model::{Reader, Scope, around},
     storage::Diff,
@@ -83,10 +83,10 @@ impl fmt::Display for AccessKeyTx {
     }
 }
 
-/// What `limit` lets its key spend: from T7 a periodic limit stores a spent-down period as
-/// `U256::MAX`, so that its row stays distinguishable from an unset one.
-fn remaining(limit: &SpendingLimitState, spec: TempoHardfork) -> U256 {
-    if spec.is_t7() && limit.period != 0 && limit.remaining == U256::MAX {
+/// What `limit` lets its key spend: a periodic limit stores a spent-down period as `U256::MAX`, so
+/// that its row stays distinguishable from an unset one.
+fn remaining(limit: &SpendingLimitState) -> U256 {
+    if limit.period != 0 && limit.remaining == U256::MAX {
         U256::ZERO
     } else {
         limit.remaining
