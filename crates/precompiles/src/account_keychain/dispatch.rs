@@ -144,11 +144,17 @@ impl AccountKeychain {
         let Some(signature_type) = calldata.get(36..68) else {
             return false;
         };
-        u8::try_from(U256::from_be_slice(signature_type))
-            .ok()
-            .and_then(|signature_type| SignatureType::try_from(signature_type).ok())
-            .and_then(|signature_type| PrimitiveSignatureType::try_from(signature_type).ok())
-            .is_some_and(|signature_type| !signature_type.is_active_at(spec))
+        // Unknown or non-primitive types fall through to the strict decoder.
+        let Ok(signature_type) = u8::try_from(U256::from_be_slice(signature_type)) else {
+            return false;
+        };
+        let Ok(signature_type) = SignatureType::try_from(signature_type) else {
+            return false;
+        };
+        let Ok(signature_type) = PrimitiveSignatureType::try_from(signature_type) else {
+            return false;
+        };
+        !signature_type.is_active_at(spec)
     }
 }
 
