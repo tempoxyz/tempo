@@ -9,8 +9,9 @@ use super::ZoneVerifier;
 // selector + 17 static ABI words + one-byte config tail + maximum proof tail.
 const MAX_CALLDATA_LEN: usize =
     4 + 17 * 32 + 2 * 32 + 32 + tempo_nitro_attestation::MAX_DOCUMENT_SIZE;
-// From T15, the proof may be `abi.encode(bytes nitroDocument, bytes confidentialSpaceToken)`:
-// two offsets, two lengths and both padded tails.
+// Once the dual mode is scheduled, the proof may be
+// `abi.encode(bytes nitroDocument, bytes confidentialSpaceToken)`: two offsets, two lengths and
+// both padded tails.
 const MAX_DUAL_CALLDATA_LEN: usize = MAX_CALLDATA_LEN
     + 4 * 32
     + tempo_confidential_space_attestation::MAX_TOKEN_SIZE.next_multiple_of(32);
@@ -20,7 +21,10 @@ impl Precompile for ZoneVerifier {
         if let Some(error) = charge_input_cost(&mut self.storage, calldata) {
             return error;
         }
-        let max_calldata_len = if self.storage.spec() >= super::CONFIDENTIAL_SPACE_FORK {
+        let max_calldata_len = if super::confidential_space_active(
+            self.storage.spec(),
+            super::CONFIDENTIAL_SPACE_FORK,
+        ) {
             MAX_DUAL_CALLDATA_LEN
         } else {
             MAX_CALLDATA_LEN

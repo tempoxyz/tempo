@@ -24,8 +24,14 @@ use crate::{error::Result, zone_factory::portal_address};
 
 const MAX_FUTURE_SKEW_MILLIS: u64 = 300_000;
 
-/// First hardfork accepting [`MODE_NITRO_CONFIDENTIAL_SPACE_V1`].
-const CONFIDENTIAL_SPACE_FORK: TempoHardfork = TempoHardfork::T15;
+/// First hardfork accepting [`MODE_NITRO_CONFIDENTIAL_SPACE_V1`]. Unscheduled: no hardfork
+/// enables it yet.
+const CONFIDENTIAL_SPACE_FORK: Option<TempoHardfork> = None;
+
+/// Whether [`MODE_NITRO_CONFIDENTIAL_SPACE_V1`] is accepted at `spec` when it activates at `fork`.
+fn confidential_space_active(spec: TempoHardfork, fork: Option<TempoHardfork>) -> bool {
+    fork.is_some_and(|fork| spec >= fork)
+}
 
 /// Roots and measurements a proof is checked against.
 struct Policy<'a> {
@@ -33,6 +39,8 @@ struct Policy<'a> {
     pcrs: Option<Pcrs>,
     confidential_space_root: &'a [u8],
     confidential_space_image: Option<ImageDigest>,
+    /// First hardfork accepting [`MODE_NITRO_CONFIDENTIAL_SPACE_V1`].
+    confidential_space_fork: Option<TempoHardfork>,
 }
 
 #[contract(addr = ZONE_VERIFIER_ADDRESS)]
@@ -51,6 +59,7 @@ impl ZoneVerifier {
                 pcrs: policy.at(spec),
                 confidential_space_root: CONFIDENTIAL_SPACE_ROOT_DER,
                 confidential_space_image: policy.confidential_space_at(spec),
+                confidential_space_fork: CONFIDENTIAL_SPACE_FORK,
             },
         )
     }
@@ -69,7 +78,10 @@ impl ZoneVerifier {
         let (nitro_document, confidential_space) = match call.verifierConfig.as_ref() {
             MODE_NITRO_V1 if !call.proof.is_empty() => (call.proof.clone(), None),
             MODE_NITRO_CONFIDENTIAL_SPACE_V1
-                if self.storage.spec() >= CONFIDENTIAL_SPACE_FORK && !call.proof.is_empty() =>
+                if confidential_space_active(
+                    self.storage.spec(),
+                    policy.confidential_space_fork,
+                ) && !call.proof.is_empty() =>
             {
                 // Check policy before charging gas, so chains without an approved image keep
                 // the pre-fork cost of an unknown mode.
@@ -190,6 +202,8 @@ mod tests {
 
     const BLOCK_TIMESTAMP: u64 = attestation::tests::BLOCK_TIMESTAMP;
     const IMAGE: ImageDigest = [0xab; 32];
+    /// Activation fork the dual-mode tests assume; production leaves it unscheduled.
+    const TEST_FORK: TempoHardfork = TempoHardfork::T15;
 
     fn nitro_policy(root: &[u8], pcrs: Option<Pcrs>) -> Policy<'_> {
         Policy {
@@ -197,6 +211,7 @@ mod tests {
             pcrs,
             confidential_space_root: CONFIDENTIAL_SPACE_ROOT_DER,
             confidential_space_image: None,
+            confidential_space_fork: Some(TEST_FORK),
         }
     }
 
@@ -221,6 +236,7 @@ mod tests {
             pcrs: Some(pcrs),
             confidential_space_root: attestation::tests::CONFIDENTIAL_SPACE_TEST_ROOT,
             confidential_space_image: Some(IMAGE),
+            confidential_space_fork: Some(TEST_FORK),
         }
     }
 
@@ -245,63 +261,39 @@ mod tests {
     #[test]
     fn dual_mode_requires_both_attestations_of_the_same_batch() {
         let (call, root, pcrs, nitro) = dual_call(token);
-        assert!(verify_at(
-            CONFIDENTIAL_SPACE_FORK,
-            call.clone(),
-            dual_policy(&root, pcrs)
-        ));
+        assert!(verify_at(TEST_FORK, call.clone(), dual_policy(&root, pcrs)));
 
         // Not before its fork, and not without an approved image.
-        let before = TempoHardfork::VARIANTS[CONFIDENTIAL_SPACE_FORK.variant_index() as usize - 1];
+        let before = TempoHardfork::VARIANTS[TEST_FORK.variant_index() as usize - 1];
         assert!(!verify_at(before, call.clone(), dual_policy(&root, pcrs)));
         let mut no_image = dual_policy(&root, pcrs);
         no_image.confidential_space_image = None;
-        assert!(!verify_at(CONFIDENTIAL_SPACE_FORK, call.clone(), no_image));
+        assert!(!verify_at(TEST_FORK, call.clone(), no_image));
 
         // The Nitro document alone is not enough.
         let mut nitro_only = call.clone();
         nitro_only.proof = nitro.clone().into();
-        assert!(!verify_at(
-            CONFIDENTIAL_SPACE_FORK,
-            nitro_only,
-            dual_policy(&root, pcrs)
-        ));
+        assert!(!verify_at(TEST_FORK, nitro_only, dual_policy(&root, pcrs)));
         let mut empty_token = call.clone();
         empty_token.proof = (Bytes::from(nitro), Bytes::new())
             .abi_encode_params()
             .into();
-        assert!(!verify_at(
-            CONFIDENTIAL_SPACE_FORK,
-            empty_token,
-            dual_policy(&root, pcrs)
-        ));
+        assert!(!verify_at(TEST_FORK, empty_token, dual_policy(&root, pcrs)));
 
         // A trailing byte makes the proof non-canonical.
         let mut padded = call.clone();
         let mut proof = padded.proof.to_vec();
         proof.push(0);
         padded.proof = proof.into();
-        assert!(!verify_at(
-            CONFIDENTIAL_SPACE_FORK,
-            padded,
-            dual_policy(&root, pcrs)
-        ));
+        assert!(!verify_at(TEST_FORK, padded, dual_policy(&root, pcrs)));
 
         // Both attestations bind the batch and the verifier config.
         let mut altered = call.clone();
         altered.anchorBlockNumber += 1;
-        assert!(!verify_at(
-            CONFIDENTIAL_SPACE_FORK,
-            altered,
-            dual_policy(&root, pcrs)
-        ));
+        assert!(!verify_at(TEST_FORK, altered, dual_policy(&root, pcrs)));
         let mut nitro_mode = call;
         nitro_mode.verifierConfig = Bytes::from_static(MODE_NITRO_V1);
-        assert!(!verify_at(
-            CONFIDENTIAL_SPACE_FORK,
-            nitro_mode,
-            dual_policy(&root, pcrs)
-        ));
+        assert!(!verify_at(TEST_FORK, nitro_mode, dual_policy(&root, pcrs)));
     }
 
     #[test]
@@ -337,7 +329,7 @@ mod tests {
         for (case, token) in cases {
             let (call, root, pcrs, _) = dual_call(token);
             assert!(
-                !verify_at(CONFIDENTIAL_SPACE_FORK, call, dual_policy(&root, pcrs)),
+                !verify_at(TEST_FORK, call, dual_policy(&root, pcrs)),
                 "accepted {case}"
             );
         }
@@ -346,7 +338,17 @@ mod tests {
         let (call, root, pcrs, _) = dual_call(token);
         let mut production_root = dual_policy(&root, pcrs);
         production_root.confidential_space_root = CONFIDENTIAL_SPACE_ROOT_DER;
-        assert!(!verify_at(CONFIDENTIAL_SPACE_FORK, call, production_root));
+        assert!(!verify_at(TEST_FORK, call, production_root));
+    }
+
+    #[test]
+    fn dual_mode_is_unscheduled() {
+        assert_eq!(CONFIDENTIAL_SPACE_FORK, None);
+        let (call, root, pcrs, _) = dual_call(token);
+        let mut production_fork = dual_policy(&root, pcrs);
+        production_fork.confidential_space_fork = CONFIDENTIAL_SPACE_FORK;
+        let latest = *TempoHardfork::VARIANTS.last().unwrap();
+        assert!(!verify_at(latest, call, production_fork));
     }
 
     #[test]
@@ -354,11 +356,7 @@ mod tests {
         let mut call = call();
         let (proof, root, pcrs) = attestation::tests::fixture(batch_commitment(1, &call).as_ref());
         call.proof = proof.into();
-        assert!(verify_at(
-            CONFIDENTIAL_SPACE_FORK,
-            call,
-            nitro_policy(&root, Some(pcrs))
-        ));
+        assert!(verify_at(TEST_FORK, call, nitro_policy(&root, Some(pcrs))));
     }
 
     fn call() -> IZoneVerifier::verifyCall {
