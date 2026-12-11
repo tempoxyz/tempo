@@ -38,7 +38,9 @@ pub use token::{TempoToken, TempoTokenApiServer};
 
 use crate::rpc::error::TempoEthApiError;
 use alloy::primitives::{U256, uint};
+use evm2::registry::HandlerError;
 use reth_chainspec::{EthChainSpec, EthereumHardforks, Hardforks};
+use reth_errors::{BlockExecutionError, BlockValidationError};
 use reth_ethereum::tasks::{
     Runtime,
     pool::{BlockingTaskGuard, BlockingTaskPool},
@@ -71,7 +73,8 @@ use reth_rpc_eth_types::{
 };
 use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt};
 use tempo_evm::{
-    FeeTokenResolver, TempoEvmEnv, TempoEvmTypes, TempoStateAccess, account_access_gas,
+    FeeTokenResolver, TempoEvmEnv, TempoEvmTypes, TempoInvalidTransaction, TempoStateAccess,
+    account_access_gas,
 };
 use tempo_primitives::{
     TEMPO_GAS_PRICE_SCALING_FACTOR, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope,
@@ -393,9 +396,11 @@ where
         tx_env: &TxEnvFor<Self::Evm>,
     ) -> Result<u64, Self::Error> {
         // A fee payer signature that does not recover is the sponsor's error, not the sender's.
-        let fee_payer = tx_env
-            .fee_payer()
-            .map_err(|_| TempoEthApiError::invalid_fee_payer_signature())?;
+        let fee_payer = tx_env.fee_payer().map_err(|_| {
+            TempoEthApiError::from(BlockExecutionError::from(BlockValidationError::other(
+                HandlerError::external(TempoInvalidTransaction::InvalidFeePayerSignature),
+            )))
+        })?;
 
         let actions = StorageActions::disabled();
         let fee_token_balance = match self.evm_config().resolve_fee_token(
