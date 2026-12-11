@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
 
-use alloy_consensus::{SignableTransaction as _, TxLegacy};
+use alloy_consensus::{SignableTransaction as _, TxLegacy, crypto::secp256k1::sign_message};
 use alloy_eips::Encodable2718 as _;
 use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, bytes};
 use alloy_sol_types::SolCall as _;
 use bincode::Options as _;
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
-    precompiles::{ISignatureVerifier, ITIP20, PATH_USD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS},
+    precompiles::{
+        IAccountKeychain::{self, KeyRestrictions, SignatureType},
+        ISignatureVerifier, ITIP20, PATH_USD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS,
+    },
     zones::{IZoneOutbox, ZONE_IDENTITY_ADDRESS, ZONE_OUTBOX_ADDRESS},
 };
 use tempo_fuzz_engine::{Area, Engine, ffi::bincode_options};
@@ -18,7 +21,11 @@ use tempo_fuzz_types::{
     TxIndex, TxOutcome, TxReceiptOutput,
 };
 use tempo_precompiles::{
-    storage::{Handler as _, StorageCtx, StorageKey as _, hashmap::HashMapStorageProvider},
+    ACCOUNT_KEYCHAIN_ADDRESS,
+    account_keychain::{AccountKeychain, SpendingLimitState, slots},
+    storage::{
+        Handler as _, Mapping, StorageCtx, StorageKey as _, hashmap::HashMapStorageProvider,
+    },
     tip20::{
         TIP20Token,
         slots::{BALANCES, TOTAL_SUPPLY},
@@ -26,7 +33,14 @@ use tempo_precompiles::{
     tip403_registry::{ALLOW_ALL_POLICY_ID, TIP403Registry},
     zone_factory::{ZonePortalStorage, portal::PortalTokenConfig, portal_address},
 };
-use tempo_primitives::{TempoTxEnvelope, transaction::TEMPO_GAS_PRICE_SCALING_FACTOR};
+use tempo_primitives::{
+    TempoTxEnvelope,
+    test_utils::signers,
+    transaction::{
+        Call, KeychainSignature, TEMPO_GAS_PRICE_SCALING_FACTOR, TempoTransaction,
+        calc_gas_balance_spending, tt_signature::TempoSignature,
+    },
+};
 use test_case::test_case;
 use zone_precompiles::{
     tempo_state::TEMPO_BLOCK_NUMBER_SLOT,
@@ -324,6 +338,87 @@ fn a_reverted_zone_tx_keeps_only_its_fee_settlement() {
     );
     let rollback = &outcome.invariant_counts["TEMPO-TX-ROLLBACK"];
     assert_eq!((rollback.armed, rollback.fired), (1, 0));
+}
+
+#[test]
+fn an_access_key_pays_its_zone_fee_from_its_limit() {
+    let [key] = signers();
+    let limit = U256::from(FUNDS);
+    let authorize = IAccountKeychain::authorizeKey_1Call {
+        keyId: key.address(),
+        signatureType: SignatureType::Secp256k1,
+        config: KeyRestrictions::unrestricted().limit(PATH_USD_ADDRESS, limit, 0),
+    };
+    let amount = U256::from(100);
+    let spend = TempoTransaction {
+        chain_id: chain_id(),
+        nonce: 1,
+        gas_limit: 500_000,
+        max_fee_per_gas: TEMPO_GAS_PRICE_SCALING_FACTOR.to(),
+        max_priority_fee_per_gas: TEMPO_GAS_PRICE_SCALING_FACTOR.to(),
+        fee_token: Some(PATH_USD_ADDRESS),
+        calls: vec![Call::new(
+            PATH_USD_ADDRESS,
+            ITIP20::transferCall {
+                to: RECIPIENT,
+                amount,
+            }
+            .abi_encode(),
+        )],
+        ..Default::default()
+    };
+    let hash = KeychainSignature::signing_hash(spend.signature_hash(), SENDER);
+    let signature = sign_message(key.to_bytes(), hash).unwrap();
+    let spend = TempoTxEnvelope::AA(spend.into_signed(TempoSignature::Keychain(
+        KeychainSignature::new(SENDER, signature),
+    )))
+    .encoded_2718()
+    .into();
+    let mut input = blockchain(
+        TempoHardfork::T15,
+        vec![vec![
+            call(0, ACCOUNT_KEYCHAIN_ADDRESS, authorize.abi_encode()),
+            spend,
+        ]],
+    );
+    input.blocks.as_mut_slice()[0].header = BlockHeaderInput::Context(BlockContextInput {
+        beneficiary: RECIPIENT,
+        ..context(TempoHardfork::T15, 0)
+    });
+    let (outcome, rejection) = run(ZoneHarnessInput {
+        l1: l1(true),
+        input: TempoHarnessInput::Blockchain(input),
+    });
+    let TempoHarnessOutcome::Blockchain(outcome) = outcome else {
+        panic!("{rejection:?}")
+    };
+    assert_eq!(rejection, None, "{:?}", outcome.error);
+    assert_eq!(outcome.invariant_failures, []);
+    assert_eq!(
+        receipts(&outcome),
+        [
+            ADVANCED,
+            (TxIndex::Input(0), TxOutcome::Success),
+            (TxIndex::Input(1), TxOutcome::Success),
+        ]
+    );
+    let refund = &outcome.invariant_counts["TEMPO-KEYCHAIN-FEE-REFUND"];
+    assert_eq!((refund.armed, refund.fired), (1, 0));
+    let receipt = &outcome.receipts[2];
+    let fee = calc_gas_balance_spending(receipt.gas.tx_gas_used(), receipt.effective_gas_price);
+    let remaining = Mapping::<B256, Mapping<Address, SpendingLimitState>>::new(
+        slots::SPENDING_LIMITS,
+        ACCOUNT_KEYCHAIN_ADDRESS,
+    )[AccountKeychain::spending_limit_key(SENDER, key.address())][PATH_USD_ADDRESS]
+        .remaining
+        .slot();
+    let left = outcome
+        .state_diff
+        .total
+        .storage
+        .iter()
+        .find(|change| change.address == ACCOUNT_KEYCHAIN_ADDRESS && change.slot == remaining);
+    assert_eq!(left.map(|change| change.after), Some(limit - amount - fee));
 }
 
 #[test]

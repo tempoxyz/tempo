@@ -15,8 +15,9 @@ use tempo_precompiles::{
 use tempo_primitives::TempoTxEnvelope;
 
 use crate::{
-    Change, Tx,
+    Change, TempoEvmKind, Tx, TxWrite,
     configurable_account::Role,
+    fee_amm,
     model::{Reader, Scope, around},
     storage::Diff,
 };
@@ -35,11 +36,15 @@ pub struct AccessKeyTx {
     pub key: Change<AuthorizedKey>,
     /// Whether the transaction's own key authorization registered the key it is signed by.
     pub authorizes_itself: bool,
-    /// The key's spends per token, tokens in the order the keychain first logged a spend of them.
+    /// The token the fee was paid in, `Some(None)` when none was, `None` when calls were not
+    /// traced.
+    pub fee_token: Option<Option<Address>>,
+    /// The key's limits per token: the fee token's first, then the tokens in the order the keychain
+    /// first logged a spend of them.
     pub tokens: Vec<TokenSpends>,
 }
 
-/// The spends an access key's transaction logged in one token.
+/// An access key's limit in one token around its transaction, and the spends it logged in it.
 #[derive(Debug, Clone)]
 pub struct TokenSpends {
     pub token: Address,
@@ -49,6 +54,24 @@ pub struct TokenSpends {
     pub spends: Vec<AccessKeySpend>,
     /// Whether the transaction also set the key's limit in the token.
     pub limit_updated: bool,
+    /// The remainders the transaction wrote to the limit before settling its fee, in order; `None`
+    /// when it failed or its writes were not recorded.
+    pub written: Option<Vec<U256>>,
+}
+
+impl TokenSpends {
+    /// What the key could spend of the token as `k` started: the limit `k`'s own authorization set,
+    /// else the full limit once a periodic limit's period has ended, else the prior remainder.
+    fn start(&self, k: &AccessKeyTx) -> U256 {
+        let before = &self.limit.before;
+        if k.authorizes_itself {
+            U256::from(self.limit.after.max)
+        } else if before.period != 0 && k.tx.block.timestamp >= before.period_end {
+            U256::from(before.max)
+        } else {
+            remaining(before.remaining, before.period)
+        }
+    }
 }
 
 impl fmt::Display for TokenSpends {
@@ -83,13 +106,13 @@ impl fmt::Display for AccessKeyTx {
     }
 }
 
-/// What `limit` lets its key spend: a periodic limit stores a spent-down period as `U256::MAX`, so
-/// that its row stays distinguishable from an unset one.
-fn remaining(limit: &SpendingLimitState) -> U256 {
-    if limit.period != 0 && limit.remaining == U256::MAX {
+/// What a limit of `period` storing `stored` lets its key spend: a periodic limit stores a
+/// spent-down period as `U256::MAX`, so that its row stays distinguishable from an unset one.
+fn remaining(stored: U256, period: u64) -> U256 {
+    if period != 0 && stored == U256::MAX {
         U256::ZERO
     } else {
-        limit.remaining
+        stored
     }
 }
 
@@ -179,23 +202,63 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         .filter(|update| update.account == account && update.publicKey == key_id)
         .map(|update| update.token)
         .collect();
+    // Settlement's `Transfer` names the fee token, and is kept when the transaction fails. A zone
+    // escrows the fee without a log and logs only its payment to the beneficiary.
+    let settled_to = match tx.block.kind {
+        TempoEvmKind::L1 => fee_amm::TIP_FEE_MANAGER_ADDRESS,
+        TempoEvmKind::Zone => tx.block.beneficiary,
+    };
+    let fee_token = fee_amm::settlement(diff, settled_to).map(|mut transfers| {
+        transfers
+            .find(|(_, transfer)| transfer.from == tx.fee_payer)
+            .map(|(token, _)| token)
+    });
+    let spends: Vec<_> = diff
+        .events::<AccessKeySpend>(ACCOUNT_KEYCHAIN_ADDRESS)
+        .into_iter()
+        .filter(|spend| spend.account == account && spend.publicKey == key_id)
+        .collect();
     let mut tokens: Vec<TokenSpends> = Vec::new();
-    for spend in diff.events::<AccessKeySpend>(ACCOUNT_KEYCHAIN_ADDRESS) {
-        if spend.account != account || spend.publicKey != key_id {
+    for token in fee_token
+        .flatten()
+        .into_iter()
+        .chain(spends.iter().map(|spend| spend.token))
+    {
+        if tokens.iter().any(|t| t.token == token) {
             continue;
         }
-        if let Some(token) = tokens.iter_mut().find(|t| t.token == spend.token) {
-            token.spends.push(spend);
-            continue;
-        }
-        let Some(limit) = limit_around(reader, diff, account, key_id, spend.token) else {
+        let Some(limit) = limit_around(reader, diff, account, key_id, token) else {
             return;
         };
+        // `remaining` is the first slot of the limit's row.
+        let remaining_slot = token.mapping_slot(
+            AccountKeychain::spending_limit_key(account, key_id)
+                .mapping_slot(slots::SPENDING_LIMITS),
+        );
+        let written = tx.writes.as_ref().map(|writes| {
+            writes
+                .iter()
+                .filter_map(|write| match write {
+                    TxWrite::Persistent(change)
+                        if change.address == ACCOUNT_KEYCHAIN_ADDRESS
+                            && change.slot == remaining_slot =>
+                    {
+                        Some(change.after)
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
         tokens.push(TokenSpends {
-            token: spend.token,
+            token,
             limit,
-            limit_updated: updated.contains(&spend.token),
-            spends: vec![spend],
+            spends: spends
+                .iter()
+                .filter(|spend| spend.token == token)
+                .cloned()
+                .collect(),
+            limit_updated: updated.contains(&token),
+            written,
         });
     }
     let authorizes_itself =
@@ -207,6 +270,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             key_id,
             key,
             authorizes_itself,
+            fee_token,
             tokens,
         },
     );

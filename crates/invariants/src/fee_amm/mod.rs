@@ -463,7 +463,9 @@ impl Settled {
         validator_token: Address,
     ) -> Option<Self> {
         // Settlement's `Transfer` of what the transaction spent follows every call's logs.
-        let paid = settlement(diff)?.last().map(|(token, t)| (token, t.amount));
+        let paid = settlement(diff, TIP_FEE_MANAGER_ADDRESS)?
+            .last()
+            .map(|(token, t)| (token, t.amount));
         let swapped = pools
             .iter()
             .map(|p| Some(((p.user_token, p.validator_token), checks::fee_in(p)?)))
@@ -508,9 +510,12 @@ impl Settled {
     }
 }
 
-/// The TIP-20 `Transfer`s into the fee manager `diff` logged outside every call, with their
-/// tokens, `None` when calls were not traced.
-fn settlement(diff: &Diff) -> Option<impl Iterator<Item = (Address, tip20::Transfer)> + '_> {
+/// The TIP-20 `Transfer`s to `to` that `diff` logged outside every call, with their tokens,
+/// `None` when calls were not traced.
+pub(crate) fn settlement(
+    diff: &Diff,
+    to: Address,
+) -> Option<impl Iterator<Item = (Address, tip20::Transfer)> + '_> {
     let frames = diff.calls.as_ref()?;
     Some(
         diff.logs
@@ -520,7 +525,7 @@ fn settlement(diff: &Diff) -> Option<impl Iterator<Item = (Address, tip20::Trans
                 is_tip20_prefix(log.address) && !frames.iter().any(|frame| frame.logs.contains(i))
             })
             .filter_map(|(_, log)| Some((log.address, tip20::transfer(&log.data)?)))
-            .filter(|(_, t)| t.to == TIP_FEE_MANAGER_ADDRESS),
+            .filter(move |(_, t)| t.to == to),
     )
 }
 

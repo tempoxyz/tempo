@@ -6,7 +6,10 @@ use alloy_primitives::{Address, U256, U512};
 use invariants_core::{check, ensure, ensure_eq};
 use tempo_precompiles::tip_fee_manager::amm::{M, N, SCALE};
 
-use super::{Called, FeeCall, Flows, ITIPFeeAMMEvents, MIN_LIQUIDITY, PoolFlow, calls};
+use super::{
+    Called, FeeCall, Flows, ITIPFeeAMMEvents, MIN_LIQUIDITY, PoolFlow, TIP_FEE_MANAGER_ADDRESS,
+    calls,
+};
 use crate::{Check, Verdict, storage::Diff};
 
 /// The fee manager's views answer. Counted by runners that probe exits, not judged by a check here.
@@ -31,7 +34,7 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[check! {
     covers: ["TX10"],
     over: |diff: &Diff| diff.ran.tx(),
     judge: |diff, tx| {
-        let mut charged = super::settlement(diff)?.map(|(_, t)| (t.from, t.amount));
+        let mut charged = super::settlement(diff, TIP_FEE_MANAGER_ADDRESS)?.map(|(_, t)| (t.from, t.amount));
         // Neither collected nor settled when the fee limit is zero.
         let fee = (!tx.fee_limit().is_zero()).then(|| (tx.fee_payer, tx.fee()));
         ensure_eq!((charged.next(), charged.next()), (fee, None), "fee limit {}", tx.fee_limit())
