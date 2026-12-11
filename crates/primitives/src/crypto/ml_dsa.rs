@@ -209,6 +209,7 @@ mod tests {
 
     /// A valid key whose `rho` starts with an ML-DSA-44 SPKI header, as "pk signature" hex over
     /// `0x44..44`.
+    #[cfg(feature = "std")]
     #[test]
     fn raw_key_is_never_read_as_der() {
         let (pk, sig) = include_str!("fixtures/ml_dsa_65_der_prefixed_key.txt")

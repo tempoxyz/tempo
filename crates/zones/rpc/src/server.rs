@@ -818,7 +818,7 @@ mod tests {
         assert_eq!(auth.caller, root_account);
     }
 
-    /// Zone tokens accept post-quantum signatures (TIP-1190, TIP-1193): a post-quantum root
+    /// Zone tokens accept SLH-DSA and ML-DSA-65 (TIP-1190, TIP-1193): a post-quantum root
     /// authenticates as its derived address, and a post-quantum access key registered on the zone
     /// authenticates as its root account when it signs the Keychain V2 digest.
     #[tokio::test]
@@ -850,7 +850,7 @@ mod tests {
             let auth = authenticate_token(&token, &test_config(), &api)
                 .await
                 .expect("a post-quantum root token authenticates");
-            assert_eq!(auth.caller, key_id, "{signature_type:?}");
+            assert_eq!(auth.caller, key_id);
 
             let token = build_token_with_signature(
                 keychain(KeychainSignature::signing_hash(digest, root)),
@@ -859,7 +859,7 @@ mod tests {
             let auth = authenticate_token(&token, &test_config(), &api)
                 .await
                 .expect("a post-quantum access key token authenticates");
-            assert_eq!(auth.caller, root, "{signature_type:?}");
+            assert_eq!(auth.caller, root);
 
             // An access key that signs the raw digest instead of the V2 signing hash still fails.
             let token = build_token_with_signature(keychain(digest), &fields);
