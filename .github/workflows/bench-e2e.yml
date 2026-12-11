@@ -510,7 +510,7 @@ jobs:
           fetch-depth: 0
           ref: ${{ steps.checkout-ref.outputs.ref }}
       - name: Private git dependencies
-        uses: ./.github/actions/private-git-deps
+        uses: $/.github/actions/private-git-deps
 
       - name: Checkout ValScope report builder
         if: env.BENCH_VALSCOPE == 'true'

@@ -71,7 +71,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Private git dependencies
-        uses: ./.github/actions/private-git-deps
+        uses: $/.github/actions/private-git-deps
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           toolchain: nightly-2026-11-18
@@ -136,7 +136,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Private git dependencies
-        uses: ./.github/actions/private-git-deps
+        uses: $/.github/actions/private-git-deps
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
       - uses: tempoxyz/gh-actions/actions/setup-mold@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
@@ -167,7 +167,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Private git dependencies
-        uses: ./.github/actions/private-git-deps
+        uses: $/.github/actions/private-git-deps
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           toolchain: nightly-2026-11-18
@@ -295,7 +295,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Private git dependencies
-        uses: ./.github/actions/private-git-deps
+        uses: $/.github/actions/private-git-deps
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
       - uses: tempoxyz/gh-actions/actions/setup-mold@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
@@ -325,7 +325,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Private git dependencies
-        uses: ./.github/actions/private-git-deps
+        uses: $/.github/actions/private-git-deps
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           target: riscv32imac-unknown-none-elf

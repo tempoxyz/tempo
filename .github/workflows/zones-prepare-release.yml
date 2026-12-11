@@ -74,7 +74,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Private git dependencies
-        uses: ./.github/actions/private-git-deps
+        uses: $/.github/actions/private-git-deps
 
       - name: Resolve release branch
         id: branch
