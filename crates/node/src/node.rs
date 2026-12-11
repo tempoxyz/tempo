@@ -204,7 +204,7 @@ impl TempoNodeArgs {
     }
 }
 
-/// Builds the node's network and announces `tempo/1`.
+/// Builds the node's network and announces `tempo/1` and `tempo/2`.
 ///
 /// The protocol must be registered before the network starts. `RLPx`
 /// capabilities are negotiated when a session opens, so existing sessions do
@@ -221,7 +221,7 @@ pub struct TempoNetworkBuilder {
 }
 
 impl TempoNetworkBuilder {
-    /// Announces `tempo/1` on every session this node establishes.
+    /// Announces `tempo/1` and `tempo/2` on every session this node establishes.
     pub fn with_finalization_cert_gossip(gossip: GossipProtocol) -> Self {
         Self {
             gossip: Some(gossip),
@@ -248,8 +248,9 @@ where
         config.hello_message.set_eth_versions(ETH_VERSIONS);
         let mut network = NetworkManager::builder(config).await?;
         if let Some(gossip) = self.gossip {
-            let gossip = gossip.install();
-            network.network_mut().add_rlpx_sub_protocol(gossip);
+            for protocol in gossip.install() {
+                network.network_mut().add_rlpx_sub_protocol(protocol);
+            }
         }
 
         let handle = ctx.start_network(network, pool);
@@ -299,7 +300,8 @@ impl TempoNode {
         self.executed_state.clone()
     }
 
-    /// Announces `tempo/1` for finalization certificate gossip on every session.
+    /// Announces `tempo/1` and `tempo/2` for finalization certificate gossip on every
+    /// session.
     ///
     /// Call this before the node starts. `RLPx` capabilities are negotiated
     /// during the handshake, so existing sessions do not learn about protocols

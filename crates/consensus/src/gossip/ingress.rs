@@ -1,4 +1,4 @@
-//! Marshal reporter for durable certificate publication over `tempo/1`.
+//! Marshal reporter for durable certificate publication over gossip.
 
 use commonware_actor::Feedback;
 use commonware_consensus::{
@@ -18,7 +18,7 @@ pub(super) enum Message {
     FinalizedBlock { height: Height },
 }
 
-/// Reports durable marshal tips to the `tempo/1` actor.
+/// Reports durable marshal tips to the gossip actor.
 #[derive(Clone, Debug)]
 pub(crate) struct Mailbox {
     sender: mpsc::UnboundedSender<Message>,

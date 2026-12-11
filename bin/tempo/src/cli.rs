@@ -153,7 +153,7 @@ impl TempoArgs {
         !dev && !self.is_following_uncertified()
     }
 
-    /// Whether the node should register the `tempo/1` subprotocol.
+    /// Whether the node should register the `tempo` subprotocol.
     pub fn has_gossip(&self, dev: bool) -> bool {
         self.consensus.gossip_enabled && self.has_consensus_engine(dev)
     }

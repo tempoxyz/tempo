@@ -1,16 +1,19 @@
-//! Consensus-side half of the `tempo/1` subprotocol.
+//! Consensus-side half of the `tempo` subprotocol.
 //!
 //! The transport in `tempo-node` treats frame payloads as opaque and presents a
 //! logical peer lifecycle. Consensus decides what each frame means. This module
 //! defines the types shared by the transport-facing actor and follower driver.
 //! In follow mode, the actor delegates inbound certificate verification to the
-//! driver. Validator instances are publish-only.
+//! driver. Validator instances publish and answer requests, and ingest nothing.
 
 use std::{future::Future, num::NonZeroU32};
 
 pub(crate) mod actor;
 mod ingress;
+mod link;
 mod metrics;
+#[cfg(test)]
+mod simulation;
 #[cfg(test)]
 mod test;
 
@@ -23,13 +26,14 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
 use commonware_runtime::{Clock, Metrics as RuntimeMetrics, Spawner};
+use tempo_node::gossip::wire;
 use tokio::sync::oneshot;
 
 use crate::consensus::Digest;
 
 /// Transport and policy settings for certificate gossip.
 pub struct Config {
-    /// The consensus layer's end of the `tempo/1` transport.
+    /// The consensus layer's end of the gossip transport.
     pub transport: tempo_node::gossip::TransportHandle,
     /// Maximum inbound certificate judgements per second across all peers.
     pub verify_rate: NonZeroU32,
@@ -54,18 +58,31 @@ pub(crate) type NetworkPeerControl = reth_ethereum::network::NetworkHandle<
     >,
 >;
 
-/// A finalization certificate as it travels over `tempo/1`.
+/// A finalization certificate of the scheme this node verifies, which travels
+/// as [`wire::Scheme::Bls12381Threshold`].
 pub(crate) type Certificate = Finalization<Scheme<PublicKey, MinSig>, Digest>;
 
 /// Persisted certificate lookup used when marshal announces a finalized tip.
 pub(crate) trait Marshal: Clone + Send + Sync + 'static {
-    fn get_finalization(&self, height: Height) -> impl Future<Output = Option<Certificate>> + Send;
+    fn get_finalization(
+        &self,
+        height: Height,
+    ) -> impl Future<Output = Option<wire::Certificate>> + Send;
 }
 
 impl Marshal for crate::alias::marshal::Mailbox {
-    fn get_finalization(&self, height: Height) -> impl Future<Output = Option<Certificate>> + Send {
+    fn get_finalization(
+        &self,
+        height: Height,
+    ) -> impl Future<Output = Option<wire::Certificate>> + Send {
         let mailbox = self.clone();
-        async move { mailbox.get_finalization(height).await }
+        async move {
+            let finalization = mailbox.get_finalization(height).await?;
+            Some(wire::Certificate::new(
+                wire::Scheme::Bls12381Threshold,
+                &finalization,
+            ))
+        }
     }
 }
 
@@ -95,27 +112,32 @@ pub(crate) enum CertificateError {
 pub(crate) trait CertificateMailbox: Clone + Send + 'static {
     /// Submits a certificate for verification.
     ///
+    /// A certificate that does not decode in the layout of its scheme, or
+    /// whose scheme is not the one its epoch uses, is
+    /// [`CertificateError::Invalid`].
+    ///
     /// The receiver returns the mailbox's result. It can close without a value
     /// if the driver cannot judge the certificate, such as during shutdown or
     /// on a publish-only node.
     fn process_certificate(
         &self,
-        certificate: Certificate,
+        certificate: wire::Certificate,
     ) -> oneshot::Receiver<eyre::Result<(), CertificateError>>;
 }
 
 /// A certificate mailbox for nodes that publish but never ingest.
 ///
 /// Validators use this mailbox because they receive certificates over their
-/// authenticated consensus network. Their `tempo/1` transport discards inbound
-/// frames, so this mailbox is not called.
+/// authenticated consensus network. Their transport discards inbound
+/// `tempo/1` frames and their actor refuses `tempo/2` certificates, so this
+/// mailbox is not called.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PublishOnlySink;
 
 impl CertificateMailbox for PublishOnlySink {
     fn process_certificate(
         &self,
-        _certificate: Certificate,
+        _certificate: wire::Certificate,
     ) -> oneshot::Receiver<eyre::Result<(), CertificateError>> {
         let (_sender, receiver) = oneshot::channel();
         receiver

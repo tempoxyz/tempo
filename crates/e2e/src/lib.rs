@@ -154,7 +154,7 @@ pub struct Setup {
     /// The fee recipient written into the V2 contract for each validator.
     pub fee_recipient: Address,
 
-    /// Whether validators announce `tempo/1` and publish finalization
+    /// Whether validators announce the gossip subprotocol and publish finalization
     /// certificates over it.
     pub with_gossip: bool,
 }
@@ -247,7 +247,7 @@ impl Setup {
         }
     }
 
-    /// Announces `tempo/1` on every validator so they publish finalization
+    /// Announces the gossip subprotocol on every validator so they publish finalization
     /// certificates to their devp2p peers.
     pub fn gossip(self, with_gossip: bool) -> Self {
         Self {

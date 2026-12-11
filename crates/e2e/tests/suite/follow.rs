@@ -184,7 +184,7 @@ impl FollowerBuilder {
         }
     }
 
-    /// Announces `tempo/1` with ingest enabled, so gossiped certificates reach
+    /// Announces the gossip subprotocol with ingest enabled, so gossiped certificates reach
     /// the follower's driver.
     fn gossip(self) -> Self {
         Self {
@@ -416,7 +416,7 @@ fn follower_bootstraps_from_validator() {
 
 /// A follower with no upstream at all still follows the chain.
 ///
-/// Certificates arrive over `tempo/1` gossip and carry only a digest, so every
+/// Certificates arrive over gossip and carry only a digest, so every
 /// block body has to come down over devp2p. The upstream answers nothing, which
 /// leaves those two devp2p paths as the only source of progress.
 #[test_traced]
@@ -463,6 +463,74 @@ fn follower_progresses_over_devp2p_without_upstream() {
 
         let finalization = follower.feed.get_finalization(Query::Latest).await.unwrap();
         assert!(finalization.block.number() >= baseline + 10);
+    });
+}
+
+/// A follower relays the certificates it verified. A second follower that
+/// knows only the first, and has no upstream either, follows the chain through
+/// it.
+#[test_traced]
+fn follower_progresses_through_another_follower_without_upstream() {
+    let _ = tempo_eyre::install();
+
+    let warmup_height = 5;
+
+    let setup = Setup::new(crate::VERIFICATION_MODE)
+        .how_many_signers(1)
+        .epoch_length(EPOCH_LENGTH)
+        .gossip(true);
+
+    let cfg = deterministic::Config::default().with_seed(setup.seed);
+
+    let executor = Runner::from(cfg);
+    executor.start(|mut context| async move {
+        let (mut validators, execution_runtime) = setup_validators(&mut context, setup).await;
+        join_all(validators.iter_mut().map(|v| v.start(&context))).await;
+
+        // Both join at genesis, for the reason given in
+        // `follower_progresses_over_devp2p_without_upstream`.
+        let relay = Follower::builder()
+            .runtime(execution_runtime.handle())
+            .gossip()
+            .silent_upstream()
+            .follow(&mut context, &validators[0])
+            .await;
+        relay.connect_peers(&validators).await;
+
+        let leaf = Follower::builder()
+            .runtime(execution_runtime.handle())
+            .gossip()
+            .silent_upstream()
+            .follow(&mut context, &validators[0])
+            .await;
+        leaf.execution_node
+            .connect_peer(&relay.execution_node)
+            .await;
+
+        wait_for_height(&context, &leaf, warmup_height).await;
+
+        let baseline = context
+            .to_metrics()
+            .for_scope(&leaf)
+            .latest_consensus_height()
+            .expect("follower reports a processed height once it has caught up");
+
+        wait_for_height(&context, &leaf, baseline + 10).await;
+
+        let finalization = leaf.feed.get_finalization(Query::Latest).await.unwrap();
+        assert!(finalization.block.number() >= baseline + 10);
+
+        // Only `tempo/2` has grafts, so both nodes negotiated it over `tempo/1`,
+        // and the leaf found its one source without asking twice.
+        let metrics = context.to_metrics();
+        assert_eq!(
+            metrics.for_scope(&leaf).value::<u64>("gossip_grafts_total"),
+            Some(1)
+        );
+        assert_eq!(
+            metrics.for_scope(&relay).value::<u64>("gossip_pushing"),
+            Some(1)
+        );
     });
 }
 

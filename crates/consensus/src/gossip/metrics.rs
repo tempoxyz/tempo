@@ -23,12 +23,25 @@ pub(super) struct Metrics {
     pub(super) dropped_malformed: Counter,
     pub(super) dropped_stale: Counter,
     pub(super) dropped_locked_replacement: Counter,
+    pub(super) pushing: Gauge,
+    pub(super) grafts: Counter,
+    pub(super) grafts_refused: Counter,
+    pub(super) prunes: Counter,
+    pub(super) choked: Counter,
+    pub(super) rescues: Counter,
+    pub(super) parent_changes: Counter,
+    pub(super) requests_answered: Counter,
+    pub(super) requests_refused: Counter,
+    pub(super) requests_unanswered: Counter,
+    pub(super) muted: Counter,
+    pub(super) unsolicited: Counter,
+    pub(super) disconnects: Counter,
 }
 
 impl Metrics {
     pub(super) fn init(context: &impl RuntimeMetrics) -> Self {
         Self {
-            peers: context.gauge("peers", "peers offering tempo/1"),
+            peers: context.gauge("peers", "peers offering tempo/1 or tempo/2"),
             slots: context.gauge("slots", "peers with a candidate or quarantined certificate"),
             quarantined: context.gauge(
                 "quarantined",
@@ -62,7 +75,10 @@ impl Metrics {
                 "unanswered",
                 "certificates whose judgement channel closed without a result",
             ),
-            relayed: context.counter("relayed", "durable certificate frames offered to peers"),
+            relayed: context.counter(
+                "relayed",
+                "durable certificates and announcements offered to peers",
+            ),
             relay_dropped: context.counter(
                 "relay_dropped",
                 "durable publications rejected because a peer's queue was full or closed",
@@ -84,6 +100,51 @@ impl Metrics {
             dropped_locked_replacement: context.counter(
                 "dropped_locked_replacement",
                 "well-formed frames rejected while the peer's slot is being judged or quarantined",
+            ),
+            pushing: context.gauge(
+                "pushing",
+                "tempo/2 peers this node pushes every certificate to",
+            ),
+            grafts: context.counter("grafts", "peers this node asked to push certificates"),
+            grafts_refused: context.counter(
+                "grafts_refused",
+                "peers refused because this node already pushes to as many as it allows",
+            ),
+            prunes: context.counter("prunes", "peers this node asked to stop pushing"),
+            choked: context.counter(
+                "choked",
+                "times a peer refused to push to this node or stopped pushing",
+            ),
+            rescues: context.counter(
+                "rescues",
+                "certificates requested because they trailed their announcement; rising \
+                 without parent_changes may mean no peer delivers in time",
+            ),
+            parent_changes: context
+                .counter("parent_changes", "slow parents replaced by another peer"),
+            requests_answered: context.counter(
+                "requests_answered",
+                "peer requests answered with a certificate",
+            ),
+            requests_refused: context.counter(
+                "requests_refused",
+                "peer requests refused for want of a newer certificate or of budget",
+            ),
+            requests_unanswered: context.counter(
+                "requests_unanswered",
+                "requests of this node that a peer left unanswered",
+            ),
+            muted: context.counter(
+                "muted",
+                "peers whose announcements are ignored after unanswered requests",
+            ),
+            unsolicited: context.counter(
+                "unsolicited",
+                "tempo/2 certificates this node did not ask for",
+            ),
+            disconnects: context.counter(
+                "disconnects",
+                "connections this node closed over the rules of tempo/2",
             ),
         }
     }

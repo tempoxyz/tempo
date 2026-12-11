@@ -241,8 +241,8 @@ where
             self.feed_state,
         );
 
-        // Validator gossip is publish-only. Marshal sends durable tips to the
-        // actor, and the transport discards inbound frames.
+        // Validator gossip ingests nothing. Marshal sends durable tips to the
+        // actor, which publishes them and answers the requests of its peers.
         let (gossip_actor, gossip_mailbox) = self
             .gossip
             .map(|gossip_config| {
@@ -251,6 +251,7 @@ where
                     crate::gossip::actor::Config {
                         verify_rate: gossip_config.verify_rate,
                         transport: gossip_config.transport,
+                        ingest: false,
                         epoch_strategy: epoch_strategy.clone(),
                         finalized_floor,
                         peer_control: execution_node.network.clone(),

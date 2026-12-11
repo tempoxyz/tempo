@@ -1,4 +1,4 @@
-//! Peer-keyed transport for `tempo/1`.
+//! Peer-keyed transport for the `tempo` subprotocol.
 //!
 //! Consensus sees one logical connection per [`PeerId`]. It receives lifecycle
 //! events and inbound frames keyed only by the peer, and sends outbound frames
@@ -13,16 +13,17 @@
 //!
 //! Reth polls each physical [`Connection`] from its RLPx session task. The
 //! transport limits frame size and inbound rate per connection but otherwise
-//! treats frames as opaque bytes. It rejects byte-level protocol violations;
-//! consensus decodes certificates, removes replays, enforces fairness, verifies
-//! certificates, and reports invalid certificates.
+//! treats inbound frames as opaque bytes. It rejects byte-level protocol
+//! violations; consensus decodes frames, decides whether a certificate was
+//! asked for, removes replays, enforces fairness, verifies certificates, and
+//! reports invalid certificates.
 //!
-//! Outbound buffering keeps only the latest frame for a logical peer. This is
-//! safe while `tempo/1` carries only finalization certificates because a newer
-//! certificate supersedes an older one.
+//! Outbound buffering keeps the latest certificate and the latest announcement
+//! for a logical peer, because a newer one supersedes an older one. The
+//! requests of `tempo/2` are not superseded, so they wait in a short queue.
 
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, VecDeque, hash_map::Entry},
     fmt,
     future::Future,
     net::SocketAddr,
@@ -58,10 +59,10 @@ use reth_ethereum::{
 };
 use reth_metrics::{Metrics, metrics::Counter};
 use reth_tracing::tracing::{warn, warn_span};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_stream::wrappers::WatchStream;
 
-use super::wire;
+use super::wire::{self, Version};
 
 /// Allow two connections per peer.
 ///
@@ -74,11 +75,25 @@ const MAX_CONNECTIONS_PER_PEER: usize = 2;
 
 const INBOUND_DRAIN_BUDGET: usize = 16;
 
-/// Bound the `tempo/1` queue before frames reach our rate limiter.
+/// Bound the queue of small frames before they reach our rate limiter.
 ///
-/// Reth allows up to 64 frames and 64 KiB of frame buffer capacity per
-/// connection. These buffers also count toward the shared RLPx byte limit.
+/// For `tempo/1`, reth allows up to 64 frames and 64 KiB of frame buffer
+/// capacity per connection. These buffers also count toward the shared RLPx
+/// byte limit.
 const RLPX_INBOUND_FRAME_BUFFER: usize = 64;
+
+/// Largest `tempo/2` frames reth buffers for a connection that may carry
+/// certificates.
+///
+/// A peer sends a certificate only on request and a newer certificate
+/// supersedes an older one, so a deeper buffer would only hold stale work.
+const RLPX_INBOUND_CERTIFICATE_BUFFER: usize = 2;
+
+/// Requests kept for a peer that is slow to read them.
+const CONTROL_QUEUE: usize = 16;
+
+/// Bytes of inbound frames that may wait for the consensus layer.
+const FRAME_QUEUE_BYTES: usize = 8 * wire::MAX_FRAME_BYTES;
 
 /// Events for the consensus-facing logical peer.
 ///
@@ -91,8 +106,9 @@ const RLPX_INBOUND_FRAME_BUFFER: usize = 64;
 /// leave stale peer state.
 #[derive(Debug)]
 pub enum PeerEvent {
-    /// The logical peer became available for inbound and outbound traffic.
-    Up(PeerId),
+    /// The logical peer became available for inbound and outbound traffic,
+    /// speaking the given version.
+    Up(PeerId, Version),
     /// The logical peer no longer has an accepted physical connection.
     Down(PeerId),
 }
@@ -102,8 +118,21 @@ pub enum PeerEvent {
 pub struct Frame {
     /// Peer that sent it.
     pub peer: PeerId,
-    /// Original frame bytes, kept so the frame can be relayed without encoding it again.
+    /// Original frame bytes.
     pub frame: Bytes,
+    /// The frame's share of [`FRAME_QUEUE_BYTES`], returned when the frame is dropped.
+    _budget: Option<OwnedSemaphorePermit>,
+}
+
+impl Frame {
+    /// Creates a frame that does not count toward the transport's byte budget.
+    pub const fn new(peer: PeerId, frame: Bytes) -> Self {
+        Self {
+            peer,
+            frame,
+            _budget: None,
+        }
+    }
 }
 
 type SendResult = Result<(), mpsc::error::TrySendError<Bytes>>;
@@ -126,12 +155,12 @@ impl TransportSender {
         }
     }
 
-    /// Queues a frame for `peer`.
+    /// Queues a frame for `peer`, encoded for the version the peer speaks.
     ///
     /// Success means the coordinator queue accepted the frame. It does not
     /// acknowledge delivery because the peer may disconnect before the frame is
-    /// routed. Once routed, current and replacement connections can observe it
-    /// until a newer frame replaces it.
+    /// routed. Once routed, a certificate or announcement waits until a newer
+    /// one replaces it, and a `tempo/2` `Choke` withdraws a waiting certificate.
     pub fn try_send(&self, peer: PeerId, frame: Bytes) -> SendResult {
         (self.send)(peer, frame)
     }
@@ -146,11 +175,13 @@ impl fmt::Debug for TransportSender {
 /// Transport configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
-    /// Whether inbound frames are sent to consensus.
+    /// Whether inbound certificates are sent to consensus.
     ///
     /// Validators publish but do not ingest. They already receive certificates
     /// from an authenticated validator network. Accepting the same data from a
     /// permissionless network would add risk and unnecessary consensus work.
+    /// They still receive the requests of `tempo/2`, which fit
+    /// [`wire::MAX_CONTROL_FRAME_BYTES`].
     pub ingest: bool,
     /// Frames per second accepted from a single connection.
     pub peer_frame_rate: NonZeroU32,
@@ -190,6 +221,7 @@ fn build(config: Config) -> (GossipProtocol, TransportCoordinator, TransportHand
     let shared = Arc::new(Shared {
         commands: commands_tx,
         frames: frames_tx,
+        frame_budget: Arc::new(Semaphore::new(FRAME_QUEUE_BYTES)),
         config,
         next_connection: AtomicU64::new(0),
         metrics: Arc::clone(&metrics),
@@ -226,12 +258,13 @@ fn build(config: Config) -> (GossipProtocol, TransportCoordinator, TransportHand
 struct Shared {
     commands: mpsc::UnboundedSender<ConnectionCommand>,
     frames: mpsc::Sender<Frame>,
+    frame_budget: Arc<Semaphore>,
     config: Config,
     next_connection: AtomicU64,
     metrics: Arc<GossipMetrics>,
 }
 
-/// The `tempo/1` protocol before it is installed into Reth's network.
+/// The `tempo` protocol before it is installed into Reth's network.
 ///
 /// Reth clones node definitions while it assembles their components, so this
 /// value contains only shared transport state.
@@ -241,13 +274,17 @@ pub struct GossipProtocol {
 }
 
 impl GossipProtocol {
-    pub(crate) fn install(self) -> RlpxSubProtocol {
-        self.into_handler().into_rlpx_sub_protocol()
+    /// Returns one subprotocol per version. Reth keeps the highest version a
+    /// peer also announces and drops the handler of the other.
+    pub(crate) fn install(self) -> [RlpxSubProtocol; 2] {
+        [Version::V2, Version::V1]
+            .map(|version| self.clone().into_handler(version).into_rlpx_sub_protocol())
     }
 
-    fn into_handler(self) -> GossipProtocolHandler {
+    fn into_handler(self, version: Version) -> GossipProtocolHandler {
         GossipProtocolHandler {
             shared: self.shared,
+            version,
         }
     }
 }
@@ -258,17 +295,24 @@ impl Shared {
     /// `conn` is the reth side connection and is represented by a stream.
     ///
     /// This method registers the connection with the coordinator.
-    fn on_connection<S>(self: &Arc<Self>, peer: PeerId, conn: S) -> Connection<S> {
+    fn on_connection<S>(
+        self: &Arc<Self>,
+        peer: PeerId,
+        version: Version,
+        conn: S,
+    ) -> Connection<S> {
         let id = self.next_connection_id();
         let (registration_tx, registration_rx) = oneshot::channel();
         let _ = self.commands.send(ConnectionCommand::Register {
             peer,
+            version,
             id,
             registration: registration_tx,
         });
 
         Connection {
             peer,
+            version,
             id,
             state: ConnectionState::Registering(registration_rx),
             admission: DefaultDirectRateLimiter::direct(Quota::per_second(
@@ -277,6 +321,8 @@ impl Shared {
             shared: Arc::clone(self),
             conn,
             outbound: None,
+            pending: Outbound::default(),
+            sent: 0,
         }
     }
 
@@ -291,7 +337,7 @@ impl Shared {
 /// transient duplicate-reconciliation edge case. Both slots are equivalent:
 /// outbound frames are offered to both, [`PeerEvent::Up`] is emitted for the
 /// first, and [`PeerEvent::Down`] for the last. Any further connection is
-/// rejected.
+/// rejected, as is a connection that negotiated another version than the first.
 #[derive(Debug)]
 struct TransportCoordinator {
     commands: mpsc::UnboundedReceiver<ConnectionCommand>,
@@ -325,9 +371,10 @@ impl TransportCoordinator {
         match command {
             ConnectionCommand::Register {
                 peer,
+                version,
                 id,
                 registration,
-            } => self.register(peer, id, registration),
+            } => self.register(peer, version, id, registration),
             ConnectionCommand::Unregister { peer, id } => self.unregister(peer, id),
         }
     }
@@ -335,35 +382,49 @@ impl TransportCoordinator {
     fn register(
         &mut self,
         peer: PeerId,
+        version: Version,
         id: ConnectionId,
         registration: oneshot::Sender<Registration>,
     ) {
-        let outbound = match self.peers.entry(peer) {
+        let accepted = match self.peers.entry(peer) {
             Entry::Vacant(entry) => {
-                let connections = entry.insert(PeerConnections::new(id));
+                let connections = entry.insert(PeerConnections::new(id, version));
                 let outbound = connections.outbound.subscribe();
 
                 // The actor prioritizes lifecycle events over frames. Enqueueing `Up`
                 // before accepting registration ensures it creates peer state before
                 // this connection can forward inbound bytes.
-                let _ = self.peer_events.send(PeerEvent::Up(peer));
+                let _ = self.peer_events.send(PeerEvent::Up(peer, version));
 
-                outbound
+                Registration::Accepted { outbound, sent: 0 }
             }
             Entry::Occupied(mut entry) => {
                 let connections = entry.get_mut();
-                if connections.ids.len() >= MAX_CONNECTIONS_PER_PEER {
+                if connections.ids.len() >= MAX_CONNECTIONS_PER_PEER
+                    || connections.version != version
+                {
                     self.metrics.rejected_excess_connections.increment(1);
                     let _ = registration.send(Registration::Rejected);
                     return;
                 }
 
                 connections.ids.push(id);
-                connections.outbound.subscribe()
+                // A `tempo/1` certificate is always welcome, so a replacement
+                // connection sends the waiting one. Frames of `tempo/2` depend
+                // on what the peer asked for, which the first connection has
+                // already delivered or will deliver.
+                let sent = match version {
+                    Version::V1 => 0,
+                    Version::V2 => connections.outbound.borrow().queued,
+                };
+                Registration::Accepted {
+                    outbound: connections.outbound.subscribe(),
+                    sent,
+                }
             }
         };
 
-        if registration.send(Registration::Accepted(outbound)).is_err() {
+        if registration.send(accepted).is_err() {
             self.unregister(peer, id);
         }
     }
@@ -390,13 +451,16 @@ impl TransportCoordinator {
         let Some(peer) = self.peers.get(&peer) else {
             return;
         };
-        peer.outbound.send_replace(Some(frame));
+        let version = peer.version;
+        peer.outbound
+            .send_modify(|outbound| outbound.push(version, frame));
     }
 }
 
 enum ConnectionCommand {
     Register {
         peer: PeerId,
+        version: Version,
         id: ConnectionId,
         registration: oneshot::Sender<Registration>,
     },
@@ -409,16 +473,73 @@ enum ConnectionCommand {
 #[derive(Debug)]
 struct PeerConnections {
     ids: Vec<ConnectionId>,
-    outbound: watch::Sender<Option<Bytes>>,
+    version: Version,
+    outbound: watch::Sender<Outbound>,
 }
 
 impl PeerConnections {
-    fn new(id: ConnectionId) -> Self {
-        let (outbound, _) = watch::channel(None);
+    fn new(id: ConnectionId, version: Version) -> Self {
+        let (outbound, _) = watch::channel(Outbound::default());
         Self {
             ids: vec![id],
+            version,
             outbound,
         }
+    }
+}
+
+/// Frames waiting to be sent to a logical peer.
+///
+/// Every physical connection of the peer reads the same value and remembers
+/// the last frame it sent, so each sends every frame once and in order.
+#[derive(Clone, Debug, Default)]
+struct Outbound {
+    /// Number of frames queued so far. A frame is identified by this count
+    /// after it was queued.
+    queued: u64,
+    /// The latest `tempo/2` requests, oldest first.
+    control: VecDeque<(u64, Bytes)>,
+    /// The newest request dropped from `control` to keep it bounded.
+    evicted: u64,
+    /// The latest `tempo/2` announcement.
+    announce: Option<(u64, Bytes)>,
+    /// The latest certificate.
+    certificate: Option<(u64, Bytes)>,
+}
+
+impl Outbound {
+    fn push(&mut self, version: Version, frame: Bytes) {
+        self.queued += 1;
+        let id = frame.first().copied();
+        let frame = (self.queued, frame);
+        match (version, id) {
+            (Version::V1, _) | (Version::V2, Some(wire::FINALIZATION)) => {
+                self.certificate = Some(frame)
+            }
+            (Version::V2, Some(wire::ANNOUNCE)) => self.announce = Some(frame),
+            (Version::V2, _) => {
+                // A choke tells the peer that no certificate follows.
+                if id == Some(wire::CHOKE) {
+                    self.certificate = None;
+                }
+                if self.control.len() == CONTROL_QUEUE
+                    && let Some((evicted, _)) = self.control.pop_front()
+                {
+                    self.evicted = evicted;
+                }
+                self.control.push_back(frame);
+            }
+        }
+    }
+
+    /// Returns the oldest waiting frame queued after `sent`.
+    fn next_after(&self, sent: u64) -> Option<&(u64, Bytes)> {
+        self.control
+            .iter()
+            .chain(&self.announce)
+            .chain(&self.certificate)
+            .filter(|(queued, _)| *queued > sent)
+            .min_by_key(|(queued, _)| *queued)
     }
 }
 
@@ -434,7 +555,11 @@ enum ConnectionState {
 
 #[derive(Debug)]
 enum Registration {
-    Accepted(watch::Receiver<Option<Bytes>>),
+    Accepted {
+        outbound: watch::Receiver<Outbound>,
+        /// The last queued frame this connection does not send.
+        sent: u64,
+    },
     Rejected,
 }
 
@@ -443,10 +568,11 @@ enum InboundAction {
     Close,
 }
 
-/// Offers `tempo/1` on every connection.
+/// Offers one version of the protocol on every connection.
 #[derive(Clone, Debug)]
 struct GossipProtocolHandler {
     shared: Arc<Shared>,
+    version: Version,
 }
 
 impl ProtocolHandler for GossipProtocolHandler {
@@ -469,12 +595,17 @@ impl ConnectionHandler for GossipProtocolHandler {
     type Connection = Connection;
 
     fn protocol(&self) -> Protocol {
-        wire::protocol()
+        self.version.protocol()
     }
 
     fn inbound_limits(&self) -> ProtocolIngressLimits {
-        ProtocolIngressLimits::new(wire::MAX_FRAME_BYTES)
-            .with_max_buffered_bytes(wire::MAX_FRAME_BYTES * RLPX_INBOUND_FRAME_BUFFER)
+        let max_frame_bytes = self.version.max_frame_bytes(self.shared.config.ingest);
+        let buffered_frames = match (self.version, self.shared.config.ingest) {
+            (Version::V2, true) => RLPX_INBOUND_CERTIFICATE_BUFFER,
+            (Version::V2, false) | (Version::V1, _) => RLPX_INBOUND_FRAME_BUFFER,
+        };
+        ProtocolIngressLimits::new(max_frame_bytes)
+            .with_max_buffered_bytes(max_frame_bytes * buffered_frames)
             .with_max_buffered_messages(RLPX_INBOUND_FRAME_BUFFER)
     }
 
@@ -484,7 +615,7 @@ impl ConnectionHandler for GossipProtocolHandler {
         _direction: Direction,
         _peer_id: PeerId,
     ) -> OnNotSupported {
-        // Keep `eth` sessions with peers that do not support `tempo/1`.
+        // Keep `eth` sessions with peers that do not support this version.
         OnNotSupported::KeepAlive
     }
 
@@ -494,23 +625,28 @@ impl ConnectionHandler for GossipProtocolHandler {
         peer_id: PeerId,
         conn: ProtocolConnection,
     ) -> Self::Connection {
-        self.shared.on_connection(peer_id, conn)
+        self.shared.on_connection(peer_id, self.version, conn)
     }
 }
 
-/// A physical `tempo/1` connection polled by reth.
+/// A physical connection polled by reth.
 ///
 /// Its underlying stream remains unpolled until the coordinator accepts its
 /// registration. Registration rejection or an invalid frame ends this satellite
 /// stream and therefore the containing RLPx connection.
 pub struct Connection<S = ProtocolConnection> {
     peer: PeerId,
+    version: Version,
     id: ConnectionId,
     state: ConnectionState,
     shared: Arc<Shared>,
     conn: S,
     // Dropping the sender closes every physical connection for the logical peer.
-    outbound: Option<WatchStream<Option<Bytes>>>,
+    outbound: Option<WatchStream<Outbound>>,
+    /// The latest value read from `outbound`.
+    pending: Outbound,
+    /// The last frame of `pending` this connection sent or skipped.
+    sent: u64,
     admission: DefaultDirectRateLimiter,
 }
 
@@ -524,8 +660,9 @@ impl<S> Connection<S> {
         };
 
         match Pin::new(registration).poll(cx) {
-            Poll::Ready(Ok(Registration::Accepted(outbound))) => {
+            Poll::Ready(Ok(Registration::Accepted { outbound, sent })) => {
                 self.outbound = Some(WatchStream::new(outbound));
+                self.sent = sent;
                 self.state = ConnectionState::Active;
                 self.poll_active(cx)
             }
@@ -565,10 +702,10 @@ impl<S> Connection<S> {
     fn on_inbound(&mut self, frame: BytesMut) -> InboundAction {
         self.shared.metrics.frames_received.increment(1);
 
-        // Reth applies the local tempo/1 ingress limit before decompression
-        // allocation and satellite handoff. Keep this downstream check as
-        // defense in depth for a missing or broken transport limit.
-        if frame.len() > wire::MAX_FRAME_BYTES {
+        // Reth applies the local ingress limit before decompression allocation
+        // and satellite handoff. Keep this downstream check as defense in depth
+        // for a missing or broken transport limit.
+        if frame.len() > self.version.max_frame_bytes(self.shared.config.ingest) {
             self.shared.metrics.dropped_oversized.increment(1);
             self.state = ConnectionState::Rejected;
             return InboundAction::Close;
@@ -579,19 +716,30 @@ impl<S> Connection<S> {
             return InboundAction::Continue;
         }
 
-        if !self.shared.config.ingest {
+        // Every `tempo/1` frame is a certificate. A `tempo/2` frame that passed the
+        // size limit of a node that does not ingest is a request.
+        if !self.shared.config.ingest && self.version == Version::V1 {
             self.shared.metrics.dropped_not_ingesting.increment(1);
             return InboundAction::Continue;
         }
 
         // This queue is lossy. A newer certificate also proves finality for
-        // earlier blocks, so dropping one frame does not block progress.
+        // earlier blocks, so dropping one frame does not block progress. A peer
+        // whose request is dropped sees no answer and asks another peer.
+        // The size limit above keeps the length within `u32`.
+        let Ok(budget) =
+            Arc::clone(&self.shared.frame_budget).try_acquire_many_owned(frame.len() as u32)
+        else {
+            self.shared.metrics.dropped_channel_full.increment(1);
+            return InboundAction::Continue;
+        };
         if self
             .shared
             .frames
             .try_send(Frame {
                 peer: self.peer,
                 frame: frame.freeze().into(),
+                _budget: Some(budget),
             })
             .is_err()
         {
@@ -612,15 +760,26 @@ impl<S> Connection<S> {
         let mut drained = 0;
         while drained < INBOUND_DRAIN_BUDGET {
             if let Some(outbound) = self.outbound.as_mut() {
-                match outbound.poll_next_unpin(cx) {
-                    Poll::Ready(Some(Some(frame))) => {
-                        let mut out = BytesMut::with_capacity(frame.len());
-                        out.put_slice(&frame);
-                        return Poll::Ready(Some(out));
+                // Read up to the newest value, which also registers this task
+                // for the next change.
+                loop {
+                    match outbound.poll_next_unpin(cx) {
+                        Poll::Ready(Some(pending)) => self.pending = pending,
+                        Poll::Ready(None) => return Poll::Ready(None),
+                        Poll::Pending => break,
                     }
-                    Poll::Ready(Some(None)) => continue,
-                    Poll::Ready(None) => return Poll::Ready(None),
-                    Poll::Pending => {}
+                }
+                // The peer left requests unread for so long that some were
+                // dropped. Its view of this connection can no longer be trusted.
+                if self.sent < self.pending.evicted {
+                    self.shared.metrics.closed_slow_reader.increment(1);
+                    return Poll::Ready(None);
+                }
+                if let Some((queued, frame)) = self.pending.next_after(self.sent) {
+                    self.sent = *queued;
+                    let mut out = BytesMut::with_capacity(frame.len());
+                    out.put_slice(frame);
+                    return Poll::Ready(Some(out));
                 }
             }
 
@@ -648,7 +807,7 @@ where
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let me = self.get_mut();
 
-        // Reth treats this stream as the lifetime of the installed `tempo/1`
+        // Reth treats this stream as the lifetime of the installed `tempo`
         // satellite, not only as a source of outbound frames. Yielding a frame
         // forwards it to the peer, while remaining pending keeps the RLPx session
         // alive as we wait for more work. Once the stream ends, Reth considers the
@@ -675,20 +834,23 @@ impl<S> Drop for Connection<S> {
 #[derive(Metrics)]
 #[metrics(scope = "tempo_gossip")]
 struct GossipMetrics {
-    /// tempo/1 frames received from peers.
+    /// Frames received from peers.
     frames_received: Counter,
-    /// tempo/1 frames dropped while their physical connection is registering.
+    /// Frames dropped while their physical connection is registering.
     dropped_registering: Counter,
     /// tempo/1 frames dropped because this node does not ingest gossip.
     dropped_not_ingesting: Counter,
-    /// tempo/1 frames dropped for exceeding the maximum frame size.
+    /// Frames dropped for exceeding the maximum frame size.
     dropped_oversized: Counter,
-    /// tempo/1 frames dropped by the per-connection rate limit.
+    /// Frames dropped by the per-connection rate limit.
     dropped_admission: Counter,
-    /// tempo/1 frames dropped because the queue to the consensus layer was full.
+    /// Frames dropped because the queue to the consensus layer was full.
     dropped_channel_full: Counter,
-    /// RLPx connections rejected after a peer reached its tempo/1 connection cap.
+    /// RLPx connections rejected after a peer reached its connection cap or
+    /// negotiated two versions.
     rejected_excess_connections: Counter,
+    /// RLPx connections closed because the peer left tempo/2 requests unread.
+    closed_slow_reader: Counter,
 }
 
 #[cfg(test)]
@@ -699,8 +861,10 @@ mod tests {
         time::Duration,
     };
 
+    use commonware_consensus::types::{Epoch, Round, View};
     use futures::{future::poll_fn, stream};
     use governor::{RateLimiter, clock::FakeRelativeClock};
+    use test_case::test_case;
     use tokio_stream::wrappers::UnboundedReceiverStream;
 
     use super::*;
@@ -720,9 +884,10 @@ mod tests {
 
     fn build_protocol(
         config: Config,
+        version: Version,
     ) -> (GossipProtocolHandler, TransportCoordinator, TransportHandle) {
         let (protocol, coordinator, transport) = build(config);
-        (protocol.into_handler(), coordinator, transport)
+        (protocol.into_handler(version), coordinator, transport)
     }
 
     fn spawn_coordinator(coordinator: TransportCoordinator) -> tokio::task::JoinHandle<()> {
@@ -730,7 +895,7 @@ mod tests {
     }
 
     fn connection<S>(handler: &GossipProtocolHandler, peer: PeerId, conn: S) -> Connection<S> {
-        handler.shared.on_connection(peer, conn)
+        handler.shared.on_connection(peer, handler.version, conn)
     }
 
     async fn register<S>(connection: &mut Connection<S>) -> bool
@@ -749,19 +914,16 @@ mod tests {
         .await
     }
 
-    async fn next_outbound<S>(connection: &mut Connection<S>) -> Bytes {
-        loop {
-            if let Some(frame) = connection
-                .outbound
-                .as_mut()
-                .expect("registered connection")
-                .next()
-                .await
-                .expect("logical peer is registered")
-            {
-                return frame;
-            }
-        }
+    async fn next_outbound<S>(connection: &mut Connection<S>) -> Bytes
+    where
+        S: Stream<Item = BytesMut> + Unpin,
+    {
+        connection
+            .next()
+            .await
+            .expect("logical peer is registered")
+            .freeze()
+            .into()
     }
 
     struct CountingInbound {
@@ -792,7 +954,7 @@ mod tests {
 
     #[tokio::test]
     async fn connection_discards_frames_while_registration_is_pending() {
-        let (handler, mut coordinator, mut transport) = build_protocol(test_config());
+        let (handler, mut coordinator, mut transport) = build_protocol(test_config(), Version::V1);
         let peer = PeerId::with_last_byte(0);
         let before_registration = BytesMut::from(&b"before-registration"[..]);
         let after_registration = BytesMut::from(&b"after-registration"[..]);
@@ -810,7 +972,7 @@ mod tests {
         let command = coordinator.commands.recv().await.unwrap();
         coordinator.on_command(command);
         assert!(
-            matches!(transport.control.recv().await, Some(PeerEvent::Up(known)) if known == peer)
+            matches!(transport.control.recv().await, Some(PeerEvent::Up(known, Version::V1)) if known == peer)
         );
 
         inbound_tx.send(after_registration.clone()).unwrap();
@@ -827,7 +989,7 @@ mod tests {
 
     #[test]
     fn registering_drain_is_bounded_and_self_wakes() {
-        let (handler, _coordinator, _transport) = build_protocol(test_config());
+        let (handler, _coordinator, _transport) = build_protocol(test_config(), Version::V1);
         let polls = Arc::new(AtomicUsize::new(0));
         let inbound = CountingInbound {
             polls: Arc::clone(&polls),
@@ -847,13 +1009,13 @@ mod tests {
     fn active_drain_is_bounded_and_self_wakes() {
         let mut config = test_config();
         config.ingest = false;
-        let (handler, _coordinator, _transport) = build_protocol(config);
+        let (handler, _coordinator, _transport) = build_protocol(config, Version::V1);
         let polls = Arc::new(AtomicUsize::new(0));
         let inbound = CountingInbound {
             polls: Arc::clone(&polls),
         };
         let mut connection = connection(&handler, PeerId::with_last_byte(2), inbound);
-        let (_outbound_tx, outbound_rx) = watch::channel(None);
+        let (_outbound_tx, outbound_rx) = watch::channel(Outbound::default());
         connection.outbound = Some(WatchStream::new(outbound_rx));
         connection.state = ConnectionState::Active;
 
@@ -869,14 +1031,14 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_connections_share_one_peer_lifecycle() {
-        let (handler, coordinator, mut transport) = build_protocol(test_config());
+        let (handler, coordinator, mut transport) = build_protocol(test_config(), Version::V1);
         let _coordinator = spawn_coordinator(coordinator);
         let peer = PeerId::with_last_byte(1);
 
         let mut first = connection(&handler, peer, stream::pending::<BytesMut>());
         assert!(register(&mut first).await);
         assert!(
-            matches!(transport.control.recv().await, Some(PeerEvent::Up(known)) if known == peer)
+            matches!(transport.control.recv().await, Some(PeerEvent::Up(known, Version::V1)) if known == peer)
         );
 
         let mut second = connection(&handler, peer, stream::pending::<BytesMut>());
@@ -911,7 +1073,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_connections_are_equivalent_routes() {
-        let (handler, coordinator, mut transport) = build_protocol(test_config());
+        let (handler, coordinator, mut transport) = build_protocol(test_config(), Version::V1);
         let _coordinator = spawn_coordinator(coordinator);
         let peer = PeerId::with_last_byte(2);
         let mut first = connection(&handler, peer, stream::pending::<BytesMut>());
@@ -919,7 +1081,7 @@ mod tests {
         assert!(register(&mut first).await);
         assert!(register(&mut second).await);
         assert!(
-            matches!(transport.control.recv().await, Some(PeerEvent::Up(known)) if known == peer)
+            matches!(transport.control.recv().await, Some(PeerEvent::Up(known, Version::V1)) if known == peer)
         );
 
         let outbound = Bytes::from_static(b"outbound");
@@ -968,14 +1130,14 @@ mod tests {
 
     #[tokio::test]
     async fn slow_and_replacement_connections_receive_latest_frame() {
-        let (handler, mut coordinator, mut transport) = build_protocol(test_config());
+        let (handler, mut coordinator, mut transport) = build_protocol(test_config(), Version::V1);
         let peer = PeerId::with_last_byte(3);
         let mut first = connection(&handler, peer, stream::pending::<BytesMut>());
         let command = coordinator.commands.recv().await.unwrap();
         coordinator.on_command(command);
         assert!(register(&mut first).await);
         assert!(
-            matches!(transport.control.recv().await, Some(PeerEvent::Up(known)) if known == peer)
+            matches!(transport.control.recv().await, Some(PeerEvent::Up(known, Version::V1)) if known == peer)
         );
 
         transport
@@ -1016,14 +1178,14 @@ mod tests {
     async fn oversized_frame_closes_connection_immediately() {
         let mut config = test_config();
         config.ingest = false;
-        let (handler, coordinator, mut transport) = build_protocol(config);
+        let (handler, coordinator, mut transport) = build_protocol(config, Version::V1);
         let _coordinator = spawn_coordinator(coordinator);
         let peer = PeerId::with_last_byte(4);
-        let oversized = BytesMut::from(&vec![0; wire::MAX_FRAME_BYTES + 1][..]);
+        let oversized = BytesMut::from(&vec![0; Version::V1.max_frame_bytes(false) + 1][..]);
         let mut connection = connection(&handler, peer, stream::iter([oversized]));
 
         assert!(
-            matches!(transport.control.recv().await, Some(PeerEvent::Up(known)) if known == peer)
+            matches!(transport.control.recv().await, Some(PeerEvent::Up(known, Version::V1)) if known == peer)
         );
 
         assert!(connection.next().await.is_none());
@@ -1036,6 +1198,294 @@ mod tests {
             transport.frames.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    fn frame(message: &wire::Message) -> Bytes {
+        Version::V2
+            .encode(message)
+            .expect("tempo/2 encodes every message")
+    }
+
+    fn round(view: u64) -> Round {
+        Round::new(Epoch::zero(), View::new(view))
+    }
+
+    /// A `tempo/2` certificate frame of exactly `len` bytes.
+    fn certificate(view: u8, len: usize) -> Bytes {
+        let mut frame = vec![0u8; len];
+        frame[0] = wire::FINALIZATION;
+        frame[1] = wire::Scheme::MlDsa65 as u8;
+        frame[3] = view;
+        frame.into()
+    }
+
+    #[test_case(Version::V1, true => (1024, 64 * 1024, 64))]
+    #[test_case(Version::V1, false => (1024, 64 * 1024, 64))]
+    #[test_case(Version::V2, true => (256 * 1024, 2 * 256 * 1024, 64))]
+    #[test_case(Version::V2, false => (32, 64 * 32, 64))]
+    fn reth_buffers_are_sized_for_the_role(
+        version: Version,
+        ingest: bool,
+    ) -> (usize, usize, usize) {
+        let mut config = test_config();
+        config.ingest = ingest;
+        let (handler, _coordinator, _transport) = build_protocol(config, version);
+
+        let limits = handler.inbound_limits();
+        (
+            limits.max_frame_bytes().expect("frame size is limited"),
+            limits.max_buffered_bytes(),
+            limits.max_buffered_messages(),
+        )
+    }
+
+    #[tokio::test]
+    async fn both_versions_are_installed() {
+        let (protocol, _coordinator, _transport) = build(test_config());
+        let [first, second] = [Version::V2, Version::V1]
+            .map(|version| protocol.clone().into_handler(version).protocol());
+
+        assert_eq!(protocol.install().len(), 2);
+        assert_eq!(first, Version::V2.protocol());
+        assert_eq!(second, Version::V1.protocol());
+    }
+
+    #[tokio::test]
+    async fn requests_keep_their_order_and_newer_broadcasts_replace_older() {
+        let (handler, mut coordinator, mut transport) = build_protocol(test_config(), Version::V2);
+        let peer = PeerId::with_last_byte(5);
+        let mut connection = connection(&handler, peer, stream::pending::<BytesMut>());
+        let command = coordinator.commands.recv().await.unwrap();
+        coordinator.on_command(command);
+        assert!(register(&mut connection).await);
+        assert!(matches!(
+            transport.control.recv().await,
+            Some(PeerEvent::Up(known, Version::V2)) if known == peer
+        ));
+
+        let stale_announce = frame(&wire::Message::Announce(round(1)));
+        let stale_certificate = certificate(1, 64);
+        let sent = [
+            frame(&wire::Message::Graft),
+            certificate(2, 64),
+            frame(&wire::Message::Announce(round(3))),
+            frame(&wire::Message::Get { after: round(3) }),
+        ];
+        for queued in [
+            sent[0].clone(),
+            stale_announce,
+            stale_certificate,
+            sent[1].clone(),
+            sent[2].clone(),
+            sent[3].clone(),
+        ] {
+            transport.sender.try_send(peer, queued).unwrap();
+            let outbound = coordinator.outbound.recv().await.unwrap();
+            coordinator.on_outbound(outbound);
+        }
+
+        for expected in sent {
+            assert_eq!(next_outbound(&mut connection).await, expected);
+        }
+        assert!(futures::poll!(connection.next()).is_pending());
+    }
+
+    #[tokio::test]
+    async fn choke_withdraws_a_waiting_certificate() {
+        let (handler, mut coordinator, transport) = build_protocol(test_config(), Version::V2);
+        let peer = PeerId::with_last_byte(6);
+        let mut connection = connection(&handler, peer, stream::pending::<BytesMut>());
+        let command = coordinator.commands.recv().await.unwrap();
+        coordinator.on_command(command);
+        assert!(register(&mut connection).await);
+
+        let choke = frame(&wire::Message::Choke);
+        for queued in [certificate(1, 64), choke.clone()] {
+            transport.sender.try_send(peer, queued).unwrap();
+            let outbound = coordinator.outbound.recv().await.unwrap();
+            coordinator.on_outbound(outbound);
+        }
+
+        assert_eq!(next_outbound(&mut connection).await, choke);
+        assert!(futures::poll!(connection.next()).is_pending());
+    }
+
+    #[tokio::test]
+    async fn connection_that_leaves_requests_unread_is_closed() {
+        let mut config = test_config();
+        config.route_queue = CONTROL_QUEUE + 1;
+        let (handler, mut coordinator, transport) = build_protocol(config, Version::V2);
+        let peer = PeerId::with_last_byte(7);
+        let mut connection = connection(&handler, peer, stream::pending::<BytesMut>());
+        let command = coordinator.commands.recv().await.unwrap();
+        coordinator.on_command(command);
+        assert!(register(&mut connection).await);
+
+        for queued in 0..CONTROL_QUEUE {
+            transport
+                .sender
+                .try_send(
+                    peer,
+                    frame(&wire::Message::Get {
+                        after: round(queued as u64),
+                    }),
+                )
+                .unwrap();
+            let outbound = coordinator.outbound.recv().await.unwrap();
+            coordinator.on_outbound(outbound);
+        }
+        // Every request still waits, so the connection has lost nothing.
+        assert_eq!(
+            next_outbound(&mut connection).await,
+            frame(&wire::Message::Get { after: round(0) })
+        );
+
+        for queued in 0..2 {
+            transport
+                .sender
+                .try_send(
+                    peer,
+                    frame(&wire::Message::Get {
+                        after: round(queued),
+                    }),
+                )
+                .unwrap();
+            let outbound = coordinator.outbound.recv().await.unwrap();
+            coordinator.on_outbound(outbound);
+        }
+        // The second request was dropped before this connection sent it.
+        assert!(connection.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn tempo_2_duplicate_connection_sends_only_later_frames() {
+        let (handler, mut coordinator, transport) = build_protocol(test_config(), Version::V2);
+        let peer = PeerId::with_last_byte(8);
+        let mut first = connection(&handler, peer, stream::pending::<BytesMut>());
+        let command = coordinator.commands.recv().await.unwrap();
+        coordinator.on_command(command);
+        assert!(register(&mut first).await);
+
+        let before = frame(&wire::Message::Graft);
+        transport.sender.try_send(peer, before.clone()).unwrap();
+        let outbound = coordinator.outbound.recv().await.unwrap();
+        coordinator.on_outbound(outbound);
+
+        let mut second = connection(&handler, peer, stream::pending::<BytesMut>());
+        let command = coordinator.commands.recv().await.unwrap();
+        coordinator.on_command(command);
+        assert!(register(&mut second).await);
+        assert!(futures::poll!(second.next()).is_pending());
+
+        let after = frame(&wire::Message::Prune);
+        transport.sender.try_send(peer, after.clone()).unwrap();
+        let outbound = coordinator.outbound.recv().await.unwrap();
+        coordinator.on_outbound(outbound);
+
+        assert_eq!(next_outbound(&mut first).await, before);
+        assert_eq!(next_outbound(&mut first).await, after);
+        assert_eq!(next_outbound(&mut second).await, after);
+    }
+
+    #[tokio::test]
+    async fn duplicate_connection_of_another_version_is_rejected() {
+        let (protocol, coordinator, mut transport) = build(test_config());
+        let _coordinator = spawn_coordinator(coordinator);
+        let peer = PeerId::with_last_byte(9);
+        let v2 = protocol.clone().into_handler(Version::V2);
+        let v1 = protocol.into_handler(Version::V1);
+
+        let mut first = connection(&v2, peer, stream::pending::<BytesMut>());
+        assert!(register(&mut first).await);
+        assert!(matches!(
+            transport.control.recv().await,
+            Some(PeerEvent::Up(known, Version::V2)) if known == peer
+        ));
+
+        let mut second = connection(&v1, peer, stream::pending::<BytesMut>());
+        assert!(!register(&mut second).await);
+        assert!(second.next().await.is_none());
+        assert!(matches!(
+            transport.control.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test_case(Version::V1, vec![0; 64] => (true, false))]
+    #[test_case(Version::V2, frame(&wire::Message::Graft).to_vec() => (true, true))]
+    #[test_case(Version::V2, frame(&wire::Message::Get { after: round(u64::MAX) }).to_vec() => (true, true))]
+    #[test_case(Version::V2, certificate(1, wire::MAX_CONTROL_FRAME_BYTES + 1).to_vec() => (false, false))]
+    fn validator_accepts_only_tempo_2_requests(version: Version, inbound: Vec<u8>) -> (bool, bool) {
+        let mut config = test_config();
+        config.ingest = false;
+        let (handler, _coordinator, mut transport) = build_protocol(config, version);
+        let mut connection = connection(
+            &handler,
+            PeerId::with_last_byte(10),
+            stream::pending::<BytesMut>(),
+        );
+
+        let open = matches!(
+            connection.on_inbound(BytesMut::from(&inbound[..])),
+            InboundAction::Continue
+        );
+        let forwarded = transport
+            .frames
+            .try_recv()
+            .is_ok_and(|received| received.frame.as_ref() == inbound);
+        (open, forwarded)
+    }
+
+    #[test]
+    fn inbound_frames_are_bounded_by_bytes() {
+        let mut config = test_config();
+        config.frame_queue = 32;
+        let (handler, _coordinator, mut transport) = build_protocol(config, Version::V2);
+        let largest = BytesMut::from(&certificate(1, wire::MAX_FRAME_BYTES)[..]);
+        let fit = FRAME_QUEUE_BYTES / wire::MAX_FRAME_BYTES;
+
+        // The per-connection rate limit admits a burst of 8, so spread the
+        // frames over connections.
+        let mut connections = (0..fit as u8 + 1)
+            .map(|peer| {
+                connection(
+                    &handler,
+                    PeerId::with_last_byte(peer),
+                    stream::pending::<BytesMut>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        for connection in &mut connections {
+            assert!(matches!(
+                connection.on_inbound(largest.clone()),
+                InboundAction::Continue
+            ));
+        }
+
+        let mut held = Vec::new();
+        while let Ok(received) = transport.frames.try_recv() {
+            held.push(received);
+        }
+        assert_eq!(held.len(), fit);
+
+        // A request does not fit either while the certificates are held.
+        let graft = BytesMut::from(&frame(&wire::Message::Graft)[..]);
+        assert!(matches!(
+            connections[0].on_inbound(graft.clone()),
+            InboundAction::Continue
+        ));
+        assert!(transport.frames.try_recv().is_err());
+
+        // Dropping a frame returns its bytes.
+        held.pop();
+        assert!(matches!(
+            connections[0].on_inbound(graft.clone()),
+            InboundAction::Continue
+        ));
+        assert_eq!(
+            transport.frames.try_recv().unwrap().frame.as_ref(),
+            graft.as_ref()
+        );
     }
 
     #[test]
