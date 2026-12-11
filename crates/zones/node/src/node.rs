@@ -267,6 +267,8 @@ pub struct ZoneNode {
     allowlist_mirror: AllowlistMirror,
     /// Whether a consumer outside this builder drains the deposit queue.
     external_deposit_consumer: bool,
+    /// Whether pool admission requires the sender or fee payer to hold an enabled zone token.
+    require_enabled_token_balance: bool,
 }
 
 impl ZoneNode {
@@ -317,7 +319,14 @@ impl ZoneNode {
             deposit_allowlist_admin: None,
             allowlist_mirror: AllowlistMirror::default(),
             external_deposit_consumer: false,
+            require_enabled_token_balance: false,
         }
+    }
+
+    /// Reject pool transactions whose sender and fee payer hold no token enabled for the zone.
+    pub fn with_enabled_token_balance_admission(mut self) -> Self {
+        self.require_enabled_token_balance = true;
+        self
     }
 
     /// On an RPC-only node, serve the `zoneAdmin` allowlist methods and relay writes signed by
@@ -797,6 +806,7 @@ where
                         .datadir()
                         .data_dir()
                         .join(FORCED_RECOVERY_FILE_NAME),
+                    self.l1_block_tracker.clone(),
                 )
                 .await?,
             )
@@ -1218,6 +1228,7 @@ where
         task_executor: &TaskExecutor,
         sequencer_rpc_slot: &Arc<OnceLock<SequencerRpcContext>>,
         forced_recovery_path: PathBuf,
+        l1_block_tracker: L1BlockTracker,
     ) -> eyre::Result<P2PRuntime> {
         let network_id = P2pNetworkId::new(l1_chain_id, portal_address);
         let attestation_domain = AttestationDomain {
@@ -1303,6 +1314,7 @@ where
                 l1_provider.clone(),
                 forced_recovery::Store::new(forced_recovery_path),
                 encryption_keys,
+                l1_block_tracker,
             ))
             .expect("the sequencer RPC context is installed exactly once");
 
@@ -1711,6 +1723,9 @@ where
             executor_builder.enabled_tokens.clone(),
             self.l1_state_cache.clone(),
         );
+        if self.require_enabled_token_balance {
+            pool_builder = pool_builder.with_enabled_token_balance_check();
+        }
         if let Some(allowlist) = self
             .sequencer_config
             .as_ref()
@@ -1894,6 +1909,8 @@ pub struct ZonePoolBuilder {
     l1_state_cache: L1StateCache,
     /// Allowlist that transfer calls must satisfy. `None` admits every transfer.
     transfer_allowlist: Option<Arc<dyn TransferAllowlist>>,
+    /// Whether the sender or fee payer must hold a nonzero balance of an enabled zone token.
+    require_enabled_token_balance: bool,
 }
 
 impl ZonePoolBuilder {
@@ -1904,7 +1921,14 @@ impl ZonePoolBuilder {
             enabled_tokens,
             l1_state_cache,
             transfer_allowlist: None,
+            require_enabled_token_balance: false,
         }
+    }
+
+    /// Reject transactions whose sender and fee payer hold no token enabled for the zone.
+    pub(crate) fn with_enabled_token_balance_check(mut self) -> Self {
+        self.require_enabled_token_balance = true;
+        self
     }
 
     /// Reject transactions whose calls move funds to or from accounts `allowlist` does not
@@ -1915,11 +1939,20 @@ impl ZonePoolBuilder {
     }
 }
 
+/// Accepts the transaction when its sender or its fee payer holds a nonzero balance of an
+/// enabled zone token, so a funded sponsor can submit for an account that holds none yet.
 fn validate_has_enabled_token_balance(
     provider: &impl StateProviderFactory,
     enabled_tokens: &EnabledTokenRegistry,
-    sender: Address,
+    tx: &TempoPooledTransaction,
 ) -> Result<(), InvalidPoolTransactionError> {
+    let sender = *tx.sender_ref();
+    let fee_payer = tx.fee_payer().map_err(|_| {
+        InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(HandlerError::External(
+            "could not recover the transaction fee payer".into(),
+        )))
+    })?;
+
     let state = provider.latest().map_err(|err| {
         warn!(%err, "Failed to read latest state for zone token-balance admission check");
         InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(HandlerError::External(
@@ -1927,22 +1960,31 @@ fn validate_has_enabled_token_balance(
         )))
     })?;
 
+    let accounts: &[Address] = if fee_payer == sender {
+        &[sender]
+    } else {
+        &[sender, fee_payer]
+    };
     for token in enabled_tokens.read().iter().copied() {
-        let slot = TIP20Token::from_address_unchecked(token).balances[sender].slot();
-        let balance = state.storage(token, slot.into()).map_err(|err| {
-            warn!(%err, %sender, "Failed to read zone token balance during pool admission");
-            InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(
-                HandlerError::External("could not verify balance of an enabled zone token".into()),
-            ))
-        })?;
-        if balance.is_some_and(|balance| !balance.is_zero()) {
-            return Ok(());
+        for &account in accounts {
+            let slot = TIP20Token::from_address_unchecked(token).balances[account].slot();
+            let balance = state.storage(token, slot.into()).map_err(|err| {
+                warn!(%err, %account, "Failed to read zone token balance during pool admission");
+                InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(
+                    HandlerError::External(
+                        "could not verify balance of an enabled zone token".into(),
+                    ),
+                ))
+            })?;
+            if balance.is_some_and(|balance| !balance.is_zero()) {
+                return Ok(());
+            }
         }
     }
 
     Err(InvalidPoolTransactionError::other(
         TempoPoolTransactionError::Evm(HandlerError::External(
-            "sender must hold a nonzero balance of an enabled zone token".into(),
+            "sender or fee payer must hold a nonzero balance of an enabled zone token".into(),
         )),
     ))
 }
@@ -1980,12 +2022,16 @@ where
         let provider = ctx.provider().clone();
         let enabled_tokens = self.enabled_tokens;
         let transfer_allowlist = self.transfer_allowlist;
+        let require_enabled_token_balance = self.require_enabled_token_balance;
         validator.set_additional_stateful_validation(move |_origin, tx, _account_state| {
             // The in-memory allowlist check runs before the balance check, which reads state.
             if let Some(allowlist) = &transfer_allowlist {
                 validate_transfer_calls(allowlist.as_ref(), tx)?;
             }
-            validate_has_enabled_token_balance(&provider, &enabled_tokens, *tx.sender_ref())
+            if require_enabled_token_balance {
+                validate_has_enabled_token_balance(&provider, &enabled_tokens, tx)?;
+            }
+            Ok(())
         });
 
         let validator =
