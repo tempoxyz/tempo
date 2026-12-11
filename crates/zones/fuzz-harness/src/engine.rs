@@ -294,7 +294,7 @@ fn view<C: SolCall>(
 /// The `advanceTempo` system transaction importing `tempo` with no deposits, decryptions or newly
 /// enabled tokens, as the sequencer builds it.
 fn advance_tempo_tx(tempo: &TempoHeader, chain_id: u64) -> Recovered<TempoTxEnvelope> {
-    let call = IZoneInbox::advanceTempoCall {
+    let call = IZoneInbox::advanceTempo_0Call {
         header: alloy_rlp::encode(tempo).into(),
         deposits: Vec::new(),
         decryptions: Vec::new(),

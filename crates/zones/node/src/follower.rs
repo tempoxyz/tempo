@@ -1085,14 +1085,25 @@ fn decode_advance_tempo(block: &SealedBlock<Block>) -> eyre::Result<DecodedTempo
         }
         return Ok(DecodedTempoImport::CheckpointOnly { headers });
     }
-    let call = IZoneInbox::advanceTempoCall::abi_decode_with_config(
-        signed.tx().input.as_ref(),
-        abi_decoder_config_for_spec(TempoHardfork::latest()),
-    )
-    .map_err(|err| eyre::eyre!("first transaction does not decode as advanceTempo: {err}"))?;
+    let input = signed.tx().input.as_ref();
+    let config = abi_decoder_config_for_spec(TempoHardfork::latest());
+    // TIP-1196: from T15 the builder sends the overload carrying symmetric openings.
+    let (header_bytes, deposits, enabled_tokens) = if input
+        .starts_with(&IZoneInbox::advanceTempo_1Call::SELECTOR)
+    {
+        let call = IZoneInbox::advanceTempo_1Call::abi_decode_with_config(input, config).map_err(
+            |err| eyre::eyre!("first transaction does not decode as advanceTempo: {err}"),
+        )?;
+        (call.header, call.deposits, call.enabledTokens)
+    } else {
+        let call = IZoneInbox::advanceTempo_0Call::abi_decode_with_config(input, config).map_err(
+            |err| eyre::eyre!("first transaction does not decode as advanceTempo: {err}"),
+        )?;
+        (call.header, call.deposits, call.enabledTokens)
+    };
 
     // 3. the system tx is valid.
-    let mut header_rlp = call.header.as_ref();
+    let mut header_rlp = header_bytes.as_ref();
     let header = TempoHeader::decode(&mut header_rlp)
         .map_err(|err| eyre::eyre!("invalid RLP-encoded L1 header in advanceTempo: {err}"))?;
     eyre::ensure!(
@@ -1102,8 +1113,8 @@ fn decode_advance_tempo(block: &SealedBlock<Block>) -> eyre::Result<DecodedTempo
     );
     Ok(DecodedTempoImport::Full {
         header: Box::new(SealedHeader::seal_slow(header)),
-        deposits: call.deposits,
-        enabled_tokens: call.enabledTokens,
+        deposits,
+        enabled_tokens,
     })
 }
 
@@ -1147,6 +1158,7 @@ mod tests {
             queued_deposits: vec![],
             decryptions: vec![],
             recipients: vec![],
+            symmetric_openings: vec![],
             enabled_tokens: vec![],
             follows_checkpoint_blocks: false,
         };
@@ -1168,7 +1180,7 @@ mod tests {
 
     #[test]
     fn rejects_advance_tempo_sent_to_wrong_contract() {
-        let calldata = zone_payload::abi::IZoneInbox::advanceTempoCall {
+        let calldata = zone_payload::abi::IZoneInbox::advanceTempo_0Call {
             header: alloy_rlp::encode(TempoHeader::default()).into(),
             deposits: vec![],
             decryptions: vec![],
@@ -1221,6 +1233,7 @@ mod tests {
             queued_deposits: vec![],
             decryptions: vec![],
             recipients: vec![],
+            symmetric_openings: vec![],
             enabled_tokens: vec![],
             follows_checkpoint_blocks: false,
         };
@@ -1332,7 +1345,7 @@ mod tests {
     #[test]
     fn rejects_malformed_or_trailing_advance_tempo_header_rlp() {
         let make_block = |header: Vec<u8>| {
-            let calldata = zone_payload::abi::IZoneInbox::advanceTempoCall {
+            let calldata = zone_payload::abi::IZoneInbox::advanceTempo_0Call {
                 header: Bytes::from(header),
                 deposits: vec![],
                 decryptions: vec![],

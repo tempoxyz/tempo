@@ -1209,6 +1209,7 @@ impl ZoneTestNode {
             virtual_address_keys,
             require_enabled_token_balance,
             dev_org,
+            symmetric_deposit_keys,
         } = config;
         let tasks = Runtime::test();
         let is_local_dummy_l1 = matches!(l1, ZoneL1::Stub(_));
@@ -1332,6 +1333,7 @@ impl ZoneTestNode {
                     withdrawal_poll_interval: Duration::from_secs(5),
                     withdrawal_batch_limits: Default::default(),
                     deposit_allowlist: deposit_allowlist.clone(),
+                    symmetric_deposit_keys: symmetric_deposit_keys.clone(),
                 });
             }
         }
@@ -1428,6 +1430,7 @@ impl ZoneTestNode {
                 None,
             )
             .with_deposit_allowlist(deposit_allowlist)
+            .with_symmetric_deposit_keys(symmetric_deposit_keys)
             .with_zone_state(zone_node::engine::zone_state_reader(provider.clone()));
             node_handle
                 .node
@@ -1516,6 +1519,8 @@ pub(crate) struct ZoneLaunch {
     pub(crate) require_enabled_token_balance: bool,
     /// Installs the dev org in genesis; see [`install_dev_org`].
     pub(crate) dev_org: bool,
+    /// TIP-1196 key ring the sequencer opens symmetric deposits with.
+    pub(crate) symmetric_deposit_keys: Option<zone_l1::SharedSymmetricKeyService>,
 }
 
 impl ZoneLaunch {
@@ -1550,6 +1555,7 @@ impl Default for ZoneLaunch {
             virtual_address_keys: Vec::new(),
             require_enabled_token_balance: false,
             dev_org: true,
+            symmetric_deposit_keys: None,
         }
     }
 }
@@ -3766,6 +3772,7 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
                         virtual_address_keys: Vec::new(),
                         require_enabled_token_balance: false,
                         dev_org: true,
+                        symmetric_deposit_keys: None,
                     })
                 },
             )),
@@ -3795,6 +3802,7 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
                     virtual_address_keys: Vec::new(),
                     require_enabled_token_balance: false,
                     dev_org: true,
+                    symmetric_deposit_keys: None,
                 })
                 .await
                 .map(Some)
@@ -4974,7 +4982,7 @@ impl L1Fixture {
                         .expect("event recipient fixture seed must be admitted");
                 }
                 // The recipient is only known after zone-side decryption.
-                L1Deposit::ZoneVirtual(_) => {}
+                L1Deposit::ZoneVirtual(_) | L1Deposit::Symmetric(_) => {}
                 L1Deposit::Deposit(deposit) => {
                     if let Some(decrypted) = zone_precompiles::ecies::decrypt_deposit(
                         &Self::encryption_key(),

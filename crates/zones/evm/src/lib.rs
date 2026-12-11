@@ -791,7 +791,7 @@ mod tests {
         header: &TempoHeader,
         enabled_tokens: Vec<IZoneInbox::EnabledToken>,
     ) -> Recovered<TempoTxEnv> {
-        let calldata = IZoneInbox::advanceTempoCall {
+        let calldata = IZoneInbox::advanceTempo_0Call {
             header: alloy_rlp::encode(header).into(),
             deposits: Vec::new(),
             decryptions: Vec::new(),

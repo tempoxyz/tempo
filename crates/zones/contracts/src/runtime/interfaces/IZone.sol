@@ -107,7 +107,36 @@ struct DepositBucket {
 enum DepositType {
     WithdrawalBounceBack, // Internal withdrawal bounce-back entry
     Deposit, // User deposit with hidden recipient and memo
-    ZoneVirtual // TIP-1094 TIP-20 transfer to a zone deposit address (T15)
+    ZoneVirtual, // TIP-1094 TIP-20 transfer to a zone deposit address (T15)
+    SymmetricDeposit // TIP-1196 deposit with a symmetric encrypted payload (T15)
+}
+
+/// @notice TIP-1196 hidden payload: AES-256-CBC ciphertext of `salt || recipient || memo` and a
+///         blinded keccak256 commitment to the recipient and memo.
+struct SymmetricPayload {
+    bytes32 c0;
+    bytes32 c1;
+    bytes32 tag;
+}
+
+/// @notice TIP-1196 queue entry for a deposit with a symmetric encrypted payload
+/// @dev The zone credits only a recipient whose sequencer opening hashes to `payload.tag`.
+struct SymmetricDeposit {
+    address token; // TIP-20 token being deposited
+    address sender; // Depositor
+    uint128 amount; // Net of the deposit fee
+    address tempoRefundRecipient; // Tempo recipient for a failed-deposit refund
+    SymmetricPayload payload;
+}
+
+/// @notice TIP-1196 sequencer opening for one SymmetricDeposit, in deposit order
+/// @dev `opened == false` bounces the deposit and requires every other field to be zero.
+struct SymmetricOpening {
+    bool opened;
+    uint32 keyVersion; // Proof-covered; not checked by the inbox
+    bytes32 blind;
+    address recipient;
+    bytes32 memo;
 }
 
 /// @notice TIP-1094 queue entry for a TIP-20 transfer to a zone deposit address
@@ -566,6 +595,20 @@ interface IZonePortal {
         bytes32 memo
     );
 
+    /// @notice TIP-1196: a deposit with a symmetric encrypted payload was queued
+    event SymmetricDepositMade(
+        bytes32 indexed newCurrentDepositQueueHash,
+        address indexed sender,
+        address token,
+        uint128 netAmount,
+        uint128 fee,
+        bytes32 c0,
+        bytes32 c1,
+        bytes32 tag,
+        address tempoRefundRecipient,
+        uint64 depositNumber
+    );
+
     /// @notice TIP-1094: the admin raised the minimum accepted address key version
     event AddressVersionsRetired(uint8 minimumVersion);
 
@@ -790,6 +833,19 @@ interface IZonePortal {
         address destination,
         bool hasMemo,
         bytes32 memo
+    )
+        external
+        returns (bytes32 newCurrentDepositQueueHash);
+
+    /// @notice TIP-1196: deposit with a symmetric encrypted payload (T15+).
+    /// @dev Same access, fee, pause, enablement and refund-recipient checks as `deposit`. The
+    ///      payload is not checked. Reverts with FeeTooHigh if the total fee exceeds maxFee.
+    function depositSymmetric(
+        address token,
+        uint128 amount,
+        SymmetricPayload calldata payload,
+        address tempoRefundRecipient,
+        uint128 maxFee
     )
         external
         returns (bytes32 newCurrentDepositQueueHash);
@@ -1385,6 +1441,9 @@ interface IZoneInbox {
     error InvalidWithdrawalBounceBack();
     error MissingDecryptionData();
     error ExtraDecryptionData();
+    error MissingSymmetricOpening();
+    error ExtraSymmetricOpening();
+    error InvalidSymmetricOpening();
     error NoRefund();
     error InvalidSharedSecretProof();
     error Unauthorized();
@@ -1433,6 +1492,19 @@ interface IZoneInbox {
         bytes calldata header,
         QueuedDeposit[] calldata deposits,
         DecryptionData[] calldata decryptions,
+        EnabledToken[] calldata enabledTokens
+    )
+        external;
+
+    /// @notice TIP-1196 (T15+): `advanceTempo` with one SymmetricOpening per SymmetricDeposit
+    ///         entry, in deposit order.
+    /// @dev An opened entry whose commitment does not match reverts with InvalidSymmetricOpening;
+    ///      an unopened entry is bounced to its refund recipient.
+    function advanceTempo(
+        bytes calldata header,
+        QueuedDeposit[] calldata deposits,
+        DecryptionData[] calldata decryptions,
+        SymmetricOpening[] calldata symmetricOpenings,
         EnabledToken[] calldata enabledTokens
     )
         external;

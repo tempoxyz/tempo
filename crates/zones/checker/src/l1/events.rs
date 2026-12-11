@@ -134,6 +134,18 @@ fn decode_portal_event(log: &Log, block: u64) -> eyre::Result<Option<L1PortalEve
                 net_amount: e.netAmount,
             }
         }
+        // TIP-1196: a symmetric deposit escrows new external backing like an encrypted deposit.
+        ZonePortal::SymmetricDepositMade::SIGNATURE_HASH => {
+            let e = decode_event::<ZonePortal::SymmetricDepositMade>(
+                log,
+                "SymmetricDepositMade",
+                block,
+            )?;
+            L1PortalEvent::DepositMade {
+                token: e.token,
+                net_amount: e.netAmount,
+            }
+        }
         ZonePortal::AddressVersionsRetired::SIGNATURE_HASH => {
             ignored!(ZonePortal::AddressVersionsRetired, "AddressVersionsRetired")
         }

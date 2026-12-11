@@ -243,7 +243,7 @@ async fn assert_full_import(
         2,
         "full import must advance Tempo and finalize a batch"
     );
-    let call = IZoneInbox::advanceTempoCall::abi_decode(txs[0].input())?;
+    let call = IZoneInbox::advanceTempo_0Call::abi_decode(txs[0].input())?;
     assert_eq!(call.header, Bytes::from(alloy_rlp::encode(l1_header)));
     IZoneOutbox::finalizeWithdrawalBatchCall::abi_decode(txs[1].input())?;
     Ok(block.header.timestamp())

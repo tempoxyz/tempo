@@ -54,7 +54,7 @@ use std::{
 use tempo_chainspec::spec::TempoHardforks as _;
 use tempo_primitives::TempoHeader;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::deposit_allowlist::DepositAllowlist;
 
@@ -267,6 +267,8 @@ pub struct ZoneEngine {
     deposit_allowlist: Option<DepositAllowlist>,
     /// Committed zone state, read to resolve virtual deposit recipients for the allowlist.
     zone_state: Option<ZoneStateReader>,
+    /// TIP-1196 key service that opens symmetric deposits. `None` bounces every one.
+    symmetric_deposit_keys: Option<zone_l1::SharedSymmetricKeyService>,
 }
 
 impl ZoneEngine {
@@ -298,7 +300,17 @@ impl ZoneEngine {
             proof_collector,
             deposit_allowlist: None,
             zone_state: None,
+            symmetric_deposit_keys: None,
         }
+    }
+
+    /// Open TIP-1196 symmetric deposits with `keys`. `None` bounces every symmetric deposit.
+    pub fn with_symmetric_deposit_keys(
+        mut self,
+        keys: Option<zone_l1::SharedSymmetricKeyService>,
+    ) -> Self {
+        self.symmetric_deposit_keys = keys;
+        self
     }
 
     /// Bounce deposits whose L1 sender is not on `allowlist`. `None` credits every deposit.
@@ -474,8 +486,11 @@ impl ZoneEngine {
                     .flat_map(|block| &block.events.deposits)
                     .filter_map(|deposit| match deposit {
                         L1Deposit::Deposit(deposit) => Some(deposit.sender),
-                        // Virtual deposits are rejected through `QueuedDeposit.rejected` below.
-                        L1Deposit::WithdrawalBounceBack(_) | L1Deposit::ZoneVirtual(_) => None,
+                        // Virtual deposits are rejected through `QueuedDeposit.rejected` and
+                        // symmetric deposits by withholding their opening, both below.
+                        L1Deposit::WithdrawalBounceBack(_)
+                        | L1Deposit::ZoneVirtual(_)
+                        | L1Deposit::Symmetric(_) => None,
                     })
                     .collect::<Vec<_>>()
             });
@@ -485,13 +500,19 @@ impl ZoneEngine {
                 self.portal_address,
             )
             .await?;
+            let withheld = open_symmetric_deposits(
+                self.symmetric_deposit_keys.as_deref(),
+                self.deposit_allowlist.as_ref(),
+                &mut prepared,
+            )?;
             if let Some((allowlist, senders)) = self.deposit_allowlist.as_ref().zip(senders) {
                 let rejected = allowlist.reject_unlisted(
                     &senders,
                     &prepared.recipients,
                     &mut prepared.decryptions,
                 )?;
-                let rejected = rejected + self.reject_unlisted_virtual(allowlist, &mut prepared)?;
+                let rejected =
+                    rejected + withheld + self.reject_unlisted_virtual(allowlist, &mut prepared)?;
                 if rejected > 0 {
                     info!(target: "zone::engine", rejected, "Bouncing deposits whose sender or recipient is not on the allowlist");
                     metrics::counter!("zone_deposit_allowlist_rejected_total")
@@ -765,6 +786,39 @@ fn zone_timestamp_millis(
     l1_timestamp_millis
         .max(wall_clock_timestamp_millis)
         .max(parent_timestamp_millis)
+}
+
+/// Opens the TIP-1196 symmetric deposits in `prepared` with `keys`, newest key version first.
+/// An opening whose depositor or recipient `allowlist` does not admit is withheld, so the inbox
+/// bounces the deposit. Without `keys` every symmetric deposit stays unopened and bounces.
+/// Returns the number withheld by the allowlist.
+fn open_symmetric_deposits(
+    keys: Option<&dyn zone_l1::SymmetricKeyService>,
+    allowlist: Option<&DepositAllowlist>,
+    prepared: &mut zone_l1::PreparedL1Block,
+) -> eyre::Result<usize> {
+    if prepared.symmetric_openings.is_empty() {
+        return Ok(0);
+    }
+    let Some(keys) = keys else {
+        warn!(
+            target: "zone::engine",
+            count = prepared.symmetric_openings.len(),
+            "No symmetric deposit keys configured; bouncing symmetric deposits"
+        );
+        return Ok(0);
+    };
+    let counts = prepared.open_symmetric_deposits(keys, |sender, recipient| {
+        allowlist.is_none_or(|allowlist| allowlist.admits(sender, Some(recipient)))
+    })?;
+    info!(
+        target: "zone::engine",
+        opened = counts.opened,
+        unopened = counts.unopened,
+        withheld = counts.withheld,
+        "Opened symmetric deposits"
+    );
+    Ok(counts.withheld)
 }
 
 /// Sets `rejected` on every virtual deposit whose originator or resolved recipient the allowlist

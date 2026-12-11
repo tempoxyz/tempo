@@ -8,12 +8,19 @@
 use axum::{
     Router,
     body::Bytes,
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
     routing::{get, post},
 };
-use std::{io, sync::Arc, time::Instant};
+use parking_lot::Mutex;
+use std::{
+    collections::HashMap,
+    io,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tempo_contracts::precompiles::account_keychain::IAccountKeychain::{
     KeyInfo, SignatureType as KeyInfoSignatureType,
 };
@@ -26,12 +33,155 @@ use crate::{
     error::{AuthError, AuthenticateError},
     handlers::{self, ZoneRpcApi},
     metrics::{RedactedRpcAuthMetrics, RedactedRpcCallMetrics},
-    types::{JsonRpcError, JsonRpcRequest, JsonRpcResponse},
+    types::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, Method},
     ws::handle_ws_upgrade,
 };
 
 /// Maximum number of requests in a single JSON-RPC batch.
 pub(crate) const MAX_BATCH_SIZE: usize = 100;
+
+/// Methods served to requests without an `X-Authorization-Token`. Their handlers must not read
+/// the caller from the [`AuthContext`].
+pub(crate) const UNAUTHENTICATED_METHODS: &[Method] = &[Method::ZoneIssueDepositCodes];
+
+/// Most unauthenticated requests the server answers per second from one client.
+pub(crate) const UNAUTHENTICATED_REQUESTS_PER_CLIENT_SECOND: u32 = 20;
+
+/// Most unauthenticated requests the server answers per second from one IPv6 /48, so one
+/// allocation cannot fill the global budget by spreading requests over its /64s.
+pub(crate) const UNAUTHENTICATED_REQUESTS_PER_NETWORK_SECOND: u32 = 100;
+
+/// Most unauthenticated requests the server answers per second across all clients.
+pub(crate) const UNAUTHENTICATED_REQUESTS_PER_SECOND: u32 = 1_000;
+
+/// Most clients tracked in one window; a new client past it is refused until the window resets.
+const MAX_TRACKED_CLIENTS: usize = 65_536;
+
+/// The client an unauthenticated request is counted against: its IPv4 address, or the /64 of its
+/// IPv6 address, so one host cannot rotate through its own prefix for fresh budgets.
+fn client_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
+        },
+        v4 => v4,
+    }
+}
+
+/// The IPv6 /48 a client key belongs to, budgeted as a whole on top of its /64s. `None` for
+/// IPv4, whose addresses are budgeted individually.
+fn network_key(client: IpAddr) -> Option<Ipv6Addr> {
+    match client {
+        IpAddr::V6(v6) => Some(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 80))),
+        IpAddr::V4(_) => None,
+    }
+}
+
+/// Fixed one-second windows limiting unauthenticated requests per client, under a global cap.
+#[derive(Debug)]
+pub(crate) struct UnauthenticatedRateLimit {
+    per_client: u32,
+    per_network: u32,
+    total: u32,
+    window: Mutex<RateWindow>,
+}
+
+#[derive(Debug)]
+struct RateWindow {
+    started: Instant,
+    total: u32,
+    clients: HashMap<IpAddr, u32>,
+    networks: HashMap<Ipv6Addr, u32>,
+}
+
+impl UnauthenticatedRateLimit {
+    pub(crate) fn new(per_client: u32, per_network: u32, total: u32) -> Self {
+        Self {
+            per_client,
+            per_network,
+            total,
+            window: Mutex::new(RateWindow {
+                started: Instant::now(),
+                total: 0,
+                clients: HashMap::new(),
+                networks: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Takes `requests` from `client`'s budget, its IPv6 /48's budget and the global budget for
+    /// the current window, or none if they do not all fit in each.
+    pub(crate) fn try_acquire(&self, client: IpAddr, requests: usize) -> bool {
+        let mut window = self.window.lock();
+        let now = Instant::now();
+        if now.duration_since(window.started) >= Duration::from_secs(1) {
+            window.started = now;
+            window.total = 0;
+            window.clients.clear();
+            window.networks.clear();
+        }
+        let Ok(requests) = u32::try_from(requests) else {
+            return false;
+        };
+        let client = client_key(client);
+        let used = window.clients.get(&client).copied().unwrap_or_default();
+        if used == 0 && window.clients.len() >= MAX_TRACKED_CLIENTS {
+            return false;
+        }
+        let (Some(client_used), Some(total_used)) = (
+            used.checked_add(requests),
+            window.total.checked_add(requests),
+        ) else {
+            return false;
+        };
+        if client_used > self.per_client || total_used > self.total {
+            return false;
+        }
+        if let Some(network) = network_key(client) {
+            let used = window.networks.get(&network).copied().unwrap_or_default();
+            if used == 0 && window.networks.len() >= MAX_TRACKED_CLIENTS {
+                return false;
+            }
+            match used.checked_add(requests) {
+                Some(network_used) if network_used <= self.per_network => {
+                    window.networks.insert(network, network_used);
+                }
+                _ => return false,
+            }
+        }
+        window.clients.insert(client, client_used);
+        window.total = total_used;
+        true
+    }
+}
+
+/// The number of requests in `body` if it is a single request or a batch made only of
+/// [`UNAUTHENTICATED_METHODS`], or `None` otherwise.
+pub(crate) fn unauthenticated_request_count(body: &str) -> Option<usize> {
+    let allowed = |request: &JsonRpcRequest| {
+        Method::from_name(&request.method)
+            .is_some_and(|method| UNAUTHENTICATED_METHODS.contains(&method))
+    };
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('[') {
+        let requests = serde_json::from_str::<Vec<JsonRpcRequest>>(trimmed).ok()?;
+        (!requests.is_empty() && requests.len() <= MAX_BATCH_SIZE && requests.iter().all(allowed))
+            .then_some(requests.len())
+    } else {
+        let request = serde_json::from_str::<JsonRpcRequest>(trimmed).ok()?;
+        allowed(&request).then_some(1)
+    }
+}
+
+/// The context unauthenticated requests are dispatched with. It names no caller.
+fn unauthenticated_context() -> AuthContext {
+    AuthContext {
+        caller: alloy_primitives::Address::ZERO,
+        expires_at: 0,
+        signer: AuthSigner::Root,
+    }
+}
 
 /// Shared state for the redacted RPC server.
 #[derive(Clone)]
@@ -42,6 +192,8 @@ pub struct RpcState {
     pub api: Arc<dyn ZoneRpcApi>,
     /// Authentication failure metric for the redacted RPC.
     auth_metrics: RedactedRpcAuthMetrics,
+    /// Limit on requests served without authentication.
+    unauthenticated_limit: Arc<UnauthenticatedRateLimit>,
 }
 
 /// Start the redacted zone RPC server.
@@ -57,6 +209,11 @@ pub async fn start_redacted_rpc(
         config,
         api,
         auth_metrics: RedactedRpcAuthMetrics::default(),
+        unauthenticated_limit: Arc::new(UnauthenticatedRateLimit::new(
+            UNAUTHENTICATED_REQUESTS_PER_CLIENT_SECOND,
+            UNAUTHENTICATED_REQUESTS_PER_NETWORK_SECOND,
+            UNAUTHENTICATED_REQUESTS_PER_SECOND,
+        )),
     });
 
     let app = Router::new()
@@ -70,7 +227,12 @@ pub async fn start_redacted_rpc(
     info!(target: "zone::rpc", %local_addr, "Starting redacted zone RPC server");
 
     tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, app).await {
+        if let Err(err) = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        {
             tracing::error!(target: "zone::rpc", %err, "Redacted RPC server failed");
         }
     });
@@ -262,24 +424,34 @@ pub(crate) async fn dispatch_request(
 /// Main HTTP RPC handler — authenticates, dispatches, returns response.
 async fn handle_rpc(
     State(state): State<Arc<RpcState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
+    let body_str = match std::str::from_utf8(&body) {
+        Ok(s) => s,
+        Err(_) => {
+            return (StatusCode::BAD_REQUEST, "invalid UTF-8").into_response();
+        }
+    };
+
     let auth = match authenticate(&headers, &state.config, state.api.as_ref()).await {
         Ok(auth) => auth,
+        // TIP-1196: a few methods are served to callers without a token, under a rate limit.
+        Err(AuthenticateError::Invalid(AuthError::Missing))
+            if let Some(requests) = unauthenticated_request_count(body_str) =>
+        {
+            if !state.unauthenticated_limit.try_acquire(peer.ip(), requests) {
+                return (StatusCode::TOO_MANY_REQUESTS, "").into_response();
+            }
+            unauthenticated_context()
+        }
         Err(e) => {
             if e.is_invalid() {
                 state.auth_metrics.auth_failures_total.increment(1);
             }
             e.log("http");
             return (e.status_code(), "").into_response();
-        }
-    };
-
-    let body_str = match std::str::from_utf8(&body) {
-        Ok(s) => s,
-        Err(_) => {
-            return (StatusCode::BAD_REQUEST, "invalid UTF-8").into_response();
         }
     };
 
@@ -463,6 +635,84 @@ mod tests {
         build_token_with_signature, now_secs, sign_configurable_account_signature,
         sign_keychain_signature, sign_p256_signature,
     };
+
+    #[test]
+    fn only_unauthenticated_methods_skip_authentication() {
+        use super::unauthenticated_request_count as count;
+        let issue = r#"{"jsonrpc":"2.0","id":1,"method":"zone_issueDepositCodes","params":[]}"#;
+        let balance = r#"{"jsonrpc":"2.0","id":2,"method":"eth_getBalance","params":[]}"#;
+        assert_eq!(count(issue), Some(1));
+        assert_eq!(count(&format!("[{issue},{issue}]")), Some(2));
+        assert_eq!(count(balance), None);
+        assert_eq!(count(&format!("[{issue},{balance}]")), None);
+        assert_eq!(count("[]"), None);
+        assert_eq!(count("not json"), None);
+        let oversized = vec![issue; super::MAX_BATCH_SIZE + 1].join(",");
+        assert_eq!(count(&format!("[{oversized}]")), None);
+    }
+
+    #[test]
+    fn unauthenticated_rate_limit_is_per_client_and_resets_each_second() {
+        use std::net::IpAddr;
+        let a: IpAddr = "10.0.0.1".parse().unwrap();
+        let b: IpAddr = "10.0.0.2".parse().unwrap();
+        let c: IpAddr = "10.0.0.3".parse().unwrap();
+        let limit = super::UnauthenticatedRateLimit::new(3, 5, 5);
+        assert!(limit.try_acquire(a, 2));
+        assert!(
+            !limit.try_acquire(a, 2),
+            "a batch that does not fit is refused whole"
+        );
+        assert!(limit.try_acquire(a, 1));
+        assert!(!limit.try_acquire(a, 1));
+        assert!(
+            limit.try_acquire(b, 2),
+            "one client exhausting its budget leaves others theirs"
+        );
+        assert!(
+            !limit.try_acquire(c, 1),
+            "the global cap still bounds the total"
+        );
+        limit.window.lock().started -= std::time::Duration::from_secs(1);
+        assert!(limit.try_acquire(a, 3));
+    }
+
+    #[test]
+    fn unauthenticated_clients_are_keyed_by_ipv4_or_ipv6_prefix() {
+        use std::net::IpAddr;
+        let limit = super::UnauthenticatedRateLimit::new(1, 100, 100);
+        let first: IpAddr = "2001:db8::1".parse().unwrap();
+        let same_prefix: IpAddr = "2001:db8::ffff:2".parse().unwrap();
+        let other_prefix: IpAddr = "2001:db8:0:1::1".parse().unwrap();
+        assert!(limit.try_acquire(first, 1));
+        assert!(!limit.try_acquire(same_prefix, 1));
+        assert!(limit.try_acquire(other_prefix, 1));
+
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+        assert!(limit.try_acquire(v4, 1));
+        assert!(!limit.try_acquire(mapped, 1));
+    }
+
+    #[test]
+    fn one_ipv6_allocation_cannot_fill_the_global_budget() {
+        use std::net::{IpAddr, Ipv6Addr};
+        let limit = super::UnauthenticatedRateLimit::new(2, 6, 100);
+        let subnet =
+            |net: u16, sub: u16| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, net, sub, 0, 0, 0, 1));
+        for sub in 0..3 {
+            assert!(limit.try_acquire(subnet(0, sub), 2));
+        }
+        assert!(
+            !limit.try_acquire(subnet(0, 3), 1),
+            "a fresh /64 in a spent /48 is refused"
+        );
+        assert!(
+            limit.try_acquire(subnet(1, 0), 2),
+            "another /48 keeps its budget"
+        );
+        assert!(limit.try_acquire("192.0.2.1".parse().unwrap(), 2));
+    }
 
     const ZONE_ID: u32 = 7;
     const CHAIN_ID: u64 = 99;

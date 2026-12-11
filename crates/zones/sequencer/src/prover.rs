@@ -815,12 +815,23 @@ fn extract_zone_block(block: &RecoveredBlock<Block>) -> Result<ZoneBlock> {
                         format!("decode ZoneInbox call in Zone block {}", header.number())
                     })?;
                 match call {
-                    ZoneInbox::IZoneInboxCalls::advanceTempo(call) => {
+                    ZoneInbox::IZoneInboxCalls::advanceTempo_0(call) => {
                         decode_tempo_header(&call.header)?;
                         tempo_import = Some(TempoImport::Full {
                             header_rlp: call.header,
                             deposits: call.deposits,
                             decryptions: call.decryptions,
+                            symmetric_openings: None,
+                            enabled_tokens: call.enabledTokens,
+                        });
+                    }
+                    ZoneInbox::IZoneInboxCalls::advanceTempo_1(call) => {
+                        decode_tempo_header(&call.header)?;
+                        tempo_import = Some(TempoImport::Full {
+                            header_rlp: call.header,
+                            deposits: call.deposits,
+                            decryptions: call.decryptions,
+                            symmetric_openings: Some(call.symmetricOpenings),
                             enabled_tokens: call.enabledTokens,
                         });
                     }
@@ -1337,6 +1348,7 @@ mod tests {
                 header_rlp: Bytes::new(),
                 deposits: Vec::new(),
                 decryptions: Vec::new(),
+                symmetric_openings: None,
                 enabled_tokens: Vec::new(),
             },
             finalize_withdrawal_batch_count: None,

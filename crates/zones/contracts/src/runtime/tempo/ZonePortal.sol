@@ -19,6 +19,8 @@ import {
     QueuedWithdrawal,
     QueuedWithdrawals,
     Role,
+    SymmetricDeposit,
+    SymmetricPayload,
     TokenConfig,
     TokenEnablementTransition,
     VirtualDeposit,
@@ -1406,17 +1408,48 @@ contract ZonePortal is IZonePortal {
         );
     }
 
-    function _deposit(
+    /// @inheritdoc IZonePortal
+    function depositSymmetric(
         address _token,
         uint128 amount,
-        uint256 keyIndex,
-        DepositPayload calldata encrypted,
+        SymmetricPayload calldata payload,
         address tempoRefundRecipient,
         uint128 maxFee
     )
-        internal
+        external
+        whenNotPaused
         returns (bytes32 newCurrentDepositQueueHash)
     {
+        _validateDeposit(_token, tempoRefundRecipient);
+        (uint128 fee, uint128 netAmount) = _collectDepositFunds(_token, amount, maxFee);
+
+        SymmetricDeposit memory depositData = SymmetricDeposit({
+            token: _token,
+            sender: msg.sender,
+            amount: netAmount,
+            tempoRefundRecipient: tempoRefundRecipient,
+            payload: payload
+        });
+        newCurrentDepositQueueHash =
+            DepositQueueLib.enqueueSymmetric(currentDepositQueueHash, depositData);
+        uint64 thisDeposit = _recordDeposit(newCurrentDepositQueueHash);
+
+        emit SymmetricDepositMade(
+            newCurrentDepositQueueHash,
+            msg.sender,
+            _token,
+            netAmount,
+            fee,
+            payload.c0,
+            payload.c1,
+            payload.tag,
+            tempoRefundRecipient,
+            thisDeposit
+        );
+    }
+
+    /// @dev Checks shared by `deposit` and `depositSymmetric`, in their original order.
+    function _validateDeposit(address _token, address tempoRefundRecipient) internal view {
         if (tempoRefundRecipient == address(0)) revert InvalidBouncebackRecipient();
         // Refunds are claimed by msg.sender, which can never be a TIP-1022 virtual address or a
         // TIP-1094 zone deposit address.
@@ -1436,6 +1469,20 @@ contract ZonePortal is IZonePortal {
         if (!TIP403_REGISTRY.isAuthorizedRecipient(policyId, tempoRefundRecipient)) {
             revert ITIP20.PolicyForbids();
         }
+    }
+
+    function _deposit(
+        address _token,
+        uint128 amount,
+        uint256 keyIndex,
+        DepositPayload calldata encrypted,
+        address tempoRefundRecipient,
+        uint128 maxFee
+    )
+        internal
+        returns (bytes32 newCurrentDepositQueueHash)
+    {
+        _validateDeposit(_token, tempoRefundRecipient);
 
         // Validate ephemeral public key is a valid secp256k1 point
         // Prevents griefing: invalid points make Chaum-Pedersen proofs impossible,

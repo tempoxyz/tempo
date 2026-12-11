@@ -4,6 +4,7 @@ pragma solidity ^0.8.13;
 import {
     Deposit,
     DepositType,
+    SymmetricDeposit,
     VirtualDeposit,
     WithdrawalBounceBackDeposit
 } from "../interfaces/IZone.sol";
@@ -63,6 +64,19 @@ library DepositQueueLib {
         returns (bytes32 newHash)
     {
         newHash = keccak256(abi.encode(DepositType.ZoneVirtual, depositData, currentHash));
+    }
+
+    /// @notice Enqueue a TIP-1196 symmetric deposit
+    /// @dev Hash chain: newHash = keccak256(abi.encode(DepositType.SymmetricDeposit, deposit, prevHash))
+    function enqueueSymmetric(
+        bytes32 currentHash,
+        SymmetricDeposit memory depositData
+    )
+        internal
+        pure
+        returns (bytes32 newHash)
+    {
+        newHash = keccak256(abi.encode(DepositType.SymmetricDeposit, depositData, currentHash));
     }
 
 }
