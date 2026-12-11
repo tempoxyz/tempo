@@ -277,6 +277,57 @@ mod tests {
         assert_eq!(MIN_INV_HARDFORK, TempoHardfork::T13);
     }
 
+    /// Raising [`MIN_INV_HARDFORK`] leaves checks whose fork range it cuts to clean up.
+    #[test]
+    fn no_check_is_gated_at_or_below_min_inv_hardfork() {
+        let stale: Vec<_> = all()
+            .filter(|check| {
+                let meta = check.meta();
+                [meta.since, meta.until]
+                    .into_iter()
+                    .flatten()
+                    .any(|fork| fork <= MIN_INV_HARDFORK)
+            })
+            .map(|check| check.id())
+            .collect();
+        assert_eq!(stale, [] as [&str; 0]);
+    }
+
+    /// Raising [`MIN_INV_HARDFORK`] leaves production fork gates it makes always true to clean up.
+    #[test]
+    fn no_code_is_gated_at_or_below_min_inv_hardfork() {
+        fn scan(dir: &std::path::Path, gates: &[String], stale: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    scan(&path, gates, stale);
+                } else if path.file_name().is_some_and(|name| name != "tests.rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    // Each file's unit tests follow its production code.
+                    let production = source.lines().take_while(|line| *line != "#[cfg(test)]");
+                    for (index, line) in production.enumerate() {
+                        if gates.iter().any(|gate| line.contains(gate)) {
+                            stale.push(format!("{}:{}", path.display(), index + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let gates: Vec<_> = TempoHardfork::VARIANTS[..=MIN_INV_HARDFORK as usize]
+            .iter()
+            .map(|fork| format!("is_{}()", fork.to_string().to_lowercase()))
+            .collect();
+        let mut stale = Vec::new();
+        for dir in ["src", "../fuzz-engine/src"] {
+            scan(
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir),
+                &gates,
+                &mut stale,
+            );
+        }
+        assert_eq!(stale, [] as [String; 0]);
+    }
+
     /// `INVARIANTS.md` is the catalog [`all`] renders, rewritten when `UPDATE_CATALOG` is set.
     #[test]
     fn the_catalog_lists_every_check() {
