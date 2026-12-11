@@ -65,7 +65,7 @@ tempfile.workspace = true
 tempo-chainspec = { workspace = true, features = ["reth"] }
 tempo-evm = { workspace = true, features = ["genesis"] }
 tempo-dkg-onchain-artifacts.workspace = true
-tempo-consensus.workspace = true
+tempo-consensus = { workspace = true, features = ["follow"] }
 tempo-node.workspace = true
 tempo-node-launcher.workspace = true
 tempo-precompiles = { workspace = true, features = ["rpc"] }
