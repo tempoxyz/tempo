@@ -43,7 +43,7 @@ use parking_lot::Mutex;
 use rand::Rng as _;
 use tempo_node::gossip::{
     Frame, PeerControl, PeerEvent, TransportHandle, TransportSender,
-    wire::{self, Version},
+    wire::{self, Version, v2},
 };
 use test_case::test_case;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -103,19 +103,12 @@ fn certificate(
     if !valid {
         *frame.last_mut().expect("frame is not empty") = !VALID;
     }
-    let wire::Message::Finalization(certificate) = Version::V2
-        .decode(&frame.into())
-        .expect("stand-in certificate is well formed")
+    let v2::Message::Finalization(certificate) =
+        v2::decode(&frame.into()).expect("stand-in certificate is well formed")
     else {
         panic!("frame is a finalization");
     };
     certificate
-}
-
-fn encode(message: &wire::Message) -> Bytes {
-    Version::V2
-        .encode(message)
-        .expect("tempo/2 encodes every message")
 }
 
 /// What the scenario saw, for its assertions.
@@ -271,7 +264,7 @@ impl Simulation {
         let (network, oracle) = Network::new_with_peers(
             context.child("network"),
             simulated::Config {
-                max_size: wire::MAX_FRAME_BYTES as u32,
+                max_size: v2::MAX_FRAME_BYTES as u32,
                 max_peers_per_set: NZUsize!(capacity),
                 disconnect_on_block: false,
                 tracked_peer_sets: NZUsize!(1),
@@ -313,10 +306,7 @@ impl Simulation {
         self.context.child("inbound").spawn(move |_| async move {
             while let Ok((from, message)) = receiver.recv().await {
                 let frame = Bytes::from(alloy_primitives::bytes::Bytes::from(message));
-                if matches!(
-                    Version::V2.decode(&frame),
-                    Ok(wire::Message::Finalization(_))
-                ) {
+                if matches!(v2::decode(&frame), Ok(v2::Message::Finalization(_))) {
                     let mut observations = observations.lock();
                     let (count, bytes) = observations.received.entry(node).or_default();
                     *count += 1;
@@ -337,14 +327,14 @@ impl Simulation {
         let sender = TransportSender::new(move |peer, frame: Bytes| {
             {
                 let mut observations = observations.lock();
-                match Version::V2.decode(&frame) {
-                    Ok(wire::Message::Finalization(_)) => {
+                match v2::decode(&frame) {
+                    Ok(v2::Message::Finalization(_)) => {
                         *observations.sent.entry(node).or_default() += 1
                     }
-                    Ok(wire::Message::Get { .. }) => {
+                    Ok(v2::Message::Get { .. }) => {
                         *observations.requested.entry(node).or_default() += 1
                     }
-                    Ok(wire::Message::Graft) => *observations.grafted.entry(node).or_default() += 1,
+                    Ok(v2::Message::Graft) => *observations.grafted.entry(node).or_default() += 1,
                     _ => {}
                 }
             }
@@ -487,11 +477,11 @@ impl Simulation {
             move |_| async move {
                 while let Ok((from, message)) = receiver.recv().await {
                     let frame = Bytes::from(alloy_primitives::bytes::Bytes::from(message));
-                    let answer = match (behavior, Version::V2.decode(&frame)) {
-                        (Adversary::Silent | Adversary::Forger, Ok(wire::Message::Graft)) => {
+                    let answer = match (behavior, v2::decode(&frame)) {
+                        (Adversary::Silent | Adversary::Forger, Ok(v2::Message::Graft)) => {
                             grafted.lock().insert(from.clone());
                             (behavior == Adversary::Forger).then(|| {
-                                wire::Message::Finalization(certificate(
+                                v2::Message::Finalization(certificate(
                                     size,
                                     *views.borrow(),
                                     node,
@@ -499,8 +489,8 @@ impl Simulation {
                                 ))
                             })
                         }
-                        (Adversary::Forger, Ok(wire::Message::Get { .. })) => {
-                            Some(wire::Message::Finalization(certificate(
+                        (Adversary::Forger, Ok(v2::Message::Get { .. })) => {
+                            Some(v2::Message::Finalization(certificate(
                                 size,
                                 *views.borrow(),
                                 node,
@@ -512,7 +502,7 @@ impl Simulation {
                     if let Some(answer) = answer {
                         sender
                             .lock()
-                            .send(Recipients::One(from), encode(&answer).0, false);
+                            .send(Recipients::One(from), v2::encode(&answer).0, false);
                     }
                 }
             }
@@ -534,24 +524,24 @@ impl Simulation {
                     for neighbor in neighbors {
                         let pushed = grafted.lock().contains(&identity(neighbor));
                         let message = match behavior {
-                            Adversary::Flooder => wire::Message::Finalization(certificate(
-                                (wire::Scheme::MlDsa65, wire::MAX_FRAME_BYTES),
+                            Adversary::Flooder => v2::Message::Finalization(certificate(
+                                (wire::Scheme::MlDsa65, v2::MAX_FRAME_BYTES),
                                 view + 1,
                                 node,
                                 true,
                             )),
-                            Adversary::Liar => wire::Message::Announce(round(view + 5)),
+                            Adversary::Liar => v2::Message::Announce(round(view + 5)),
                             Adversary::Silent if pushed => continue,
                             Adversary::Forger if pushed => {
-                                wire::Message::Finalization(certificate(size, view, node, false))
+                                v2::Message::Finalization(certificate(size, view, node, false))
                             }
                             Adversary::Silent | Adversary::Forger => {
-                                wire::Message::Announce(round(view))
+                                v2::Message::Announce(round(view))
                             }
                         };
                         sender.lock().send(
                             Recipients::One(identity(neighbor)),
-                            encode(&message).0,
+                            v2::encode(&message).0,
                             false,
                         );
                     }
@@ -776,7 +766,7 @@ fn same_seed_gives_the_same_run() {
 /// largest frame, over links that take longer for more bytes.
 #[test_case(BLS)]
 #[test_case(ML_DSA_20)]
-#[test_case((wire::Scheme::MlDsa65, wire::MAX_FRAME_BYTES))]
+#[test_case((wire::Scheme::MlDsa65, v2::MAX_FRAME_BYTES))]
 fn tree_carries_every_scheme_and_size(size: (wire::Scheme, usize)) {
     const ROUNDS: u64 = 10;
     let observations = deterministic::Runner::seeded(3).start(|context| async move {
@@ -930,7 +920,7 @@ fn flooder_is_disconnected_after_one_certificate() {
         // still arrives.
         let (count, bytes) = observations.received[&follower];
         let honest = ML_DSA_20.1 as u64;
-        let from_flooder = (bytes - count * honest) / (wire::MAX_FRAME_BYTES as u64 - honest);
+        let from_flooder = (bytes - count * honest) / (v2::MAX_FRAME_BYTES as u64 - honest);
         assert!(
             (1..=2).contains(&from_flooder),
             "follower {follower} received {from_flooder} certificates from the flooder",

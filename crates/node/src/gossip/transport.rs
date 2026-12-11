@@ -62,7 +62,7 @@ use reth_tracing::tracing::{warn, warn_span};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_stream::wrappers::WatchStream;
 
-use super::wire::{self, Version};
+use super::wire::{Version, v2};
 
 /// Allow two connections per peer.
 ///
@@ -93,7 +93,7 @@ const RLPX_INBOUND_CERTIFICATE_BUFFER: usize = 2;
 const CONTROL_QUEUE: usize = 16;
 
 /// Bytes of inbound frames that may wait for the consensus layer.
-const FRAME_QUEUE_BYTES: usize = 8 * wire::MAX_FRAME_BYTES;
+const FRAME_QUEUE_BYTES: usize = 8 * v2::MAX_FRAME_BYTES;
 
 /// Events for the consensus-facing logical peer.
 ///
@@ -181,7 +181,7 @@ pub struct Config {
     /// from an authenticated validator network. Accepting the same data from a
     /// permissionless network would add risk and unnecessary consensus work.
     /// They still receive the requests of `tempo/2`, which fit
-    /// [`wire::MAX_CONTROL_FRAME_BYTES`].
+    /// [`v2::MAX_CONTROL_FRAME_BYTES`].
     pub ingest: bool,
     /// Frames per second accepted from a single connection.
     pub peer_frame_rate: NonZeroU32,
@@ -513,13 +513,13 @@ impl Outbound {
         let id = frame.first().copied();
         let frame = (self.queued, frame);
         match (version, id) {
-            (Version::V1, _) | (Version::V2, Some(wire::FINALIZATION)) => {
+            (Version::V1, _) | (Version::V2, Some(v2::FINALIZATION)) => {
                 self.certificate = Some(frame)
             }
-            (Version::V2, Some(wire::ANNOUNCE)) => self.announce = Some(frame),
+            (Version::V2, Some(v2::ANNOUNCE)) => self.announce = Some(frame),
             (Version::V2, _) => {
                 // A choke tells the peer that no certificate follows.
-                if id == Some(wire::CHOKE) {
+                if id == Some(v2::CHOKE) {
                     self.certificate = None;
                 }
                 if self.control.len() == CONTROL_QUEUE
@@ -868,6 +868,7 @@ mod tests {
     use tokio_stream::wrappers::UnboundedReceiverStream;
 
     use super::*;
+    use crate::gossip::wire::Scheme;
 
     fn test_config() -> Config {
         Config {
@@ -1200,12 +1201,6 @@ mod tests {
         ));
     }
 
-    fn frame(message: &wire::Message) -> Bytes {
-        Version::V2
-            .encode(message)
-            .expect("tempo/2 encodes every message")
-    }
-
     fn round(view: u64) -> Round {
         Round::new(Epoch::zero(), View::new(view))
     }
@@ -1213,8 +1208,8 @@ mod tests {
     /// A `tempo/2` certificate frame of exactly `len` bytes.
     fn certificate(view: u8, len: usize) -> Bytes {
         let mut frame = vec![0u8; len];
-        frame[0] = wire::FINALIZATION;
-        frame[1] = wire::Scheme::MlDsa65 as u8;
+        frame[0] = v2::FINALIZATION;
+        frame[1] = Scheme::MlDsa65 as u8;
         frame[3] = view;
         frame.into()
     }
@@ -1263,13 +1258,13 @@ mod tests {
             Some(PeerEvent::Up(known, Version::V2)) if known == peer
         ));
 
-        let stale_announce = frame(&wire::Message::Announce(round(1)));
+        let stale_announce = v2::encode(&v2::Message::Announce(round(1)));
         let stale_certificate = certificate(1, 64);
         let sent = [
-            frame(&wire::Message::Graft),
+            v2::encode(&v2::Message::Graft),
             certificate(2, 64),
-            frame(&wire::Message::Announce(round(3))),
-            frame(&wire::Message::Get { after: round(3) }),
+            v2::encode(&v2::Message::Announce(round(3))),
+            v2::encode(&v2::Message::Get { after: round(3) }),
         ];
         for queued in [
             sent[0].clone(),
@@ -1299,7 +1294,7 @@ mod tests {
         coordinator.on_command(command);
         assert!(register(&mut connection).await);
 
-        let choke = frame(&wire::Message::Choke);
+        let choke = v2::encode(&v2::Message::Choke);
         for queued in [certificate(1, 64), choke.clone()] {
             transport.sender.try_send(peer, queued).unwrap();
             let outbound = coordinator.outbound.recv().await.unwrap();
@@ -1326,7 +1321,7 @@ mod tests {
                 .sender
                 .try_send(
                     peer,
-                    frame(&wire::Message::Get {
+                    v2::encode(&v2::Message::Get {
                         after: round(queued as u64),
                     }),
                 )
@@ -1337,7 +1332,7 @@ mod tests {
         // Every request still waits, so the connection has lost nothing.
         assert_eq!(
             next_outbound(&mut connection).await,
-            frame(&wire::Message::Get { after: round(0) })
+            v2::encode(&v2::Message::Get { after: round(0) })
         );
 
         for queued in 0..2 {
@@ -1345,7 +1340,7 @@ mod tests {
                 .sender
                 .try_send(
                     peer,
-                    frame(&wire::Message::Get {
+                    v2::encode(&v2::Message::Get {
                         after: round(queued),
                     }),
                 )
@@ -1366,7 +1361,7 @@ mod tests {
         coordinator.on_command(command);
         assert!(register(&mut first).await);
 
-        let before = frame(&wire::Message::Graft);
+        let before = v2::encode(&v2::Message::Graft);
         transport.sender.try_send(peer, before.clone()).unwrap();
         let outbound = coordinator.outbound.recv().await.unwrap();
         coordinator.on_outbound(outbound);
@@ -1377,7 +1372,7 @@ mod tests {
         assert!(register(&mut second).await);
         assert!(futures::poll!(second.next()).is_pending());
 
-        let after = frame(&wire::Message::Prune);
+        let after = v2::encode(&v2::Message::Prune);
         transport.sender.try_send(peer, after.clone()).unwrap();
         let outbound = coordinator.outbound.recv().await.unwrap();
         coordinator.on_outbound(outbound);
@@ -1412,9 +1407,9 @@ mod tests {
     }
 
     #[test_case(Version::V1, vec![0; 64] => (true, false))]
-    #[test_case(Version::V2, frame(&wire::Message::Graft).to_vec() => (true, true))]
-    #[test_case(Version::V2, frame(&wire::Message::Get { after: round(u64::MAX) }).to_vec() => (true, true))]
-    #[test_case(Version::V2, certificate(1, wire::MAX_CONTROL_FRAME_BYTES + 1).to_vec() => (false, false))]
+    #[test_case(Version::V2, v2::encode(&v2::Message::Graft).to_vec() => (true, true))]
+    #[test_case(Version::V2, v2::encode(&v2::Message::Get { after: round(u64::MAX) }).to_vec() => (true, true))]
+    #[test_case(Version::V2, certificate(1, v2::MAX_CONTROL_FRAME_BYTES + 1).to_vec() => (false, false))]
     fn validator_accepts_only_tempo_2_requests(version: Version, inbound: Vec<u8>) -> (bool, bool) {
         let mut config = test_config();
         config.ingest = false;
@@ -1441,8 +1436,8 @@ mod tests {
         let mut config = test_config();
         config.frame_queue = 32;
         let (handler, _coordinator, mut transport) = build_protocol(config, Version::V2);
-        let largest = BytesMut::from(&certificate(1, wire::MAX_FRAME_BYTES)[..]);
-        let fit = FRAME_QUEUE_BYTES / wire::MAX_FRAME_BYTES;
+        let largest = BytesMut::from(&certificate(1, v2::MAX_FRAME_BYTES)[..]);
+        let fit = FRAME_QUEUE_BYTES / v2::MAX_FRAME_BYTES;
 
         // The per-connection rate limit admits a burst of 8, so spread the
         // frames over connections.
@@ -1469,7 +1464,7 @@ mod tests {
         assert_eq!(held.len(), fit);
 
         // A request does not fit either while the certificates are held.
-        let graft = BytesMut::from(&frame(&wire::Message::Graft)[..]);
+        let graft = BytesMut::from(&v2::encode(&v2::Message::Graft)[..]);
         assert!(matches!(
             connections[0].on_inbound(graft.clone()),
             InboundAction::Continue

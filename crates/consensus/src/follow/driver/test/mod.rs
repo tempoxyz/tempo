@@ -590,8 +590,7 @@ fn gossiped_certificate_not_in_the_layout_of_its_scheme_is_invalid(
 
         let mut frame = vec![0x01, scheme as u8];
         frame.extend_from_slice(&finalization[..finalization.len() - truncated]);
-        let wire::Message::Finalization(certificate) =
-            wire::Version::V2.decode(&frame.into()).unwrap()
+        let wire::v2::Message::Finalization(certificate) = wire::v2::decode(&frame.into()).unwrap()
         else {
             panic!("frame is a finalization");
         };

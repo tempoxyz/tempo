@@ -23,7 +23,7 @@ use commonware_utils::{Acknowledgement as _, acknowledgement::Exact};
 use parking_lot::Mutex;
 use tempo_node::gossip::{
     self, Frame, PeerControl, PeerEvent, TransportSender,
-    wire::{self, Version},
+    wire::{self, Version, v1, v2},
 };
 use test_case::{test_case, test_matrix};
 use tokio::sync::{mpsc, oneshot};
@@ -231,9 +231,7 @@ impl Rig {
 
     /// Builds a `tempo/1` frame carrying a real certificate over a synthetic block.
     fn frame(&self, view: u64) -> Bytes {
-        Version::V1
-            .encode(&wire::Message::Finalization(self.certificate(view)))
-            .expect("tempo/1 carries threshold certificates")
+        v1::encode(&self.certificate(view)).expect("tempo/1 carries threshold certificates")
     }
 
     fn certificate(&self, view: u64) -> wire::Certificate {
@@ -359,24 +357,19 @@ fn full_frame_layout_is_frozen() {
         "000001000000000000000000000000000000000000000000000000000000000000000001893a6fba4f0630edd4f1f610258f9b3a1e1fbf9c1abefaea77a62bfd27b0dea1d448c4b4b992fa094bf96c8789b49cfa8565f0bc98152e274fd6d0e3b85955736432cdca1a52201ff244bf69a65b566ffbcf642a53a23e66b4d9bd6819dd95cc",
     )
     .expect("golden frame is valid hex");
-    let wire::Message::Finalization(certificate) = Version::V1
-        .decode(&frame.clone().into())
-        .expect("golden finalization frame still decodes")
-    else {
-        panic!("tempo/1 has only finalizations");
-    };
+    let certificate =
+        v1::decode(&frame.clone().into()).expect("golden finalization frame still decodes");
     let finalization = Certificate::decode(commonware_codec::Copying(certificate.finalization()))
         .expect("golden finalization still decodes");
 
     assert_eq!(finalization.round(), round(1));
     assert_eq!(
-        Version::V1
-            .encode(&wire::Message::Finalization(wire::Certificate::new(
-                wire::Scheme::Bls12381Threshold,
-                &finalization,
-            )))
-            .expect("tempo/1 carries threshold certificates")
-            .as_ref(),
+        v1::encode(&wire::Certificate::new(
+            wire::Scheme::Bls12381Threshold,
+            &finalization,
+        ))
+        .expect("tempo/1 carries threshold certificates")
+        .as_ref(),
         frame.as_slice(),
     );
 }
@@ -1119,19 +1112,15 @@ fn failed_publication_can_be_retried() {
 }
 
 /// Sends a `tempo/2` message as `peer`.
-async fn say(rig: &Rig, peer: B512, message: wire::Message) {
-    rig.send(peer, Version::V2.encode(&message).unwrap()).await;
+async fn say(rig: &Rig, peer: B512, message: v2::Message) {
+    rig.send(peer, v2::encode(&message)).await;
 }
 
 /// Returns every `tempo/2` message sent to a peer so far.
-fn heard(rig: &mut Rig, peer: B512) -> Vec<wire::Message> {
+fn heard(rig: &mut Rig, peer: B512) -> Vec<v2::Message> {
     rig.relayed(peer)
         .iter()
-        .map(|frame| {
-            Version::V2
-                .decode(frame)
-                .expect("the actor sends valid frames")
-        })
+        .map(|frame| v2::decode(frame).expect("the actor sends valid frames"))
         .collect()
 }
 
@@ -1141,8 +1130,7 @@ fn opaque(scheme: wire::Scheme, view: u64, len: usize) -> wire::Certificate {
     let mut frame = vec![0x01, scheme as u8];
     frame.extend(round(view).encode());
     frame.resize(len, 0xaa);
-    let wire::Message::Finalization(certificate) = Version::V2.decode(&frame.into()).unwrap()
-    else {
+    let v2::Message::Finalization(certificate) = v2::decode(&frame.into()).unwrap() else {
         panic!("frame is a finalization");
     };
     certificate
@@ -1152,13 +1140,13 @@ fn opaque(scheme: wire::Scheme, view: u64, len: usize) -> wire::Certificate {
 /// certificate once the follower has grafted it.
 async fn adopt_parent(context: &deterministic::Context, rig: &mut Rig, parent: B512, view: u64) {
     rig.connect(parent, Version::V2);
-    say(rig, parent, wire::Message::Announce(round(view))).await;
-    wait_until(context, || heard(rig, parent) == [wire::Message::Graft]).await;
+    say(rig, parent, v2::Message::Announce(round(view))).await;
+    wait_until(context, || heard(rig, parent) == [v2::Message::Graft]).await;
     rig.sink.answer(Ok(()));
     say(
         rig,
         parent,
-        wire::Message::Finalization(rig.certificate(view)),
+        v2::Message::Finalization(rig.certificate(view)),
     )
     .await;
     wait_until(context, || rig.sink.requests().last() == Some(&round(view))).await;
@@ -1179,8 +1167,8 @@ fn publication_is_announced_to_peers_that_did_not_graft() {
         assert_eq!(
             heard(&mut rig, peer(1)),
             [
-                wire::Message::Announce(round(5)),
-                wire::Message::Announce(round(6)),
+                v2::Message::Announce(round(5)),
+                v2::Message::Announce(round(6)),
             ]
         );
     });
@@ -1196,7 +1184,7 @@ fn grafted_peer_is_pushed_every_certificate() {
         rig.connect(peer(1), Version::V2);
         wait_until(&context, || !rig.relayed(peer(1)).is_empty()).await;
 
-        say(&rig, peer(1), wire::Message::Graft).await;
+        say(&rig, peer(1), v2::Message::Graft).await;
         wait_until(&context, || rig.relayed(peer(1)).len() == 2).await;
         rig.publish(6);
         wait_until(&context, || rig.relayed(peer(1)).len() == 3).await;
@@ -1204,9 +1192,9 @@ fn grafted_peer_is_pushed_every_certificate() {
         assert_eq!(
             heard(&mut rig, peer(1)),
             [
-                wire::Message::Announce(round(5)),
-                wire::Message::Finalization(rig.certificate(5)),
-                wire::Message::Finalization(rig.certificate(6)),
+                v2::Message::Announce(round(5)),
+                v2::Message::Finalization(rig.certificate(5)),
+                v2::Message::Finalization(rig.certificate(6)),
             ]
         );
         assert_eq!(metric(&context, "gossip_pushing"), 1);
@@ -1220,17 +1208,17 @@ fn prune_is_confirmed_and_ends_pushing() {
         let mut rig = start(&mut context);
         rig.connect(peer(1), Version::V2);
 
-        say(&rig, peer(1), wire::Message::Graft).await;
-        say(&rig, peer(1), wire::Message::Prune).await;
+        say(&rig, peer(1), v2::Message::Graft).await;
+        say(&rig, peer(1), v2::Message::Prune).await;
         // The peer is no longer pushed to, so it was already told.
-        say(&rig, peer(1), wire::Message::Prune).await;
+        say(&rig, peer(1), v2::Message::Prune).await;
         wait_until(&context, || !rig.relayed(peer(1)).is_empty()).await;
         rig.publish(5);
         wait_until(&context, || rig.relayed(peer(1)).len() == 2).await;
 
         assert_eq!(
             heard(&mut rig, peer(1)),
-            [wire::Message::Choke, wire::Message::Announce(round(5))]
+            [v2::Message::Choke, v2::Message::Announce(round(5))]
         );
         assert_eq!(metric(&context, "gossip_pushing"), 0);
     });
@@ -1246,32 +1234,32 @@ fn graft_beyond_capacity_is_refused_and_rotates() {
             rig.connect(peer(id), Version::V2);
         }
         for id in 1..=8 {
-            say(&rig, peer(id), wire::Message::Graft).await;
+            say(&rig, peer(id), v2::Message::Graft).await;
         }
         wait_until(&context, || metric(&context, "gossip_pushing") == 8).await;
 
-        say(&rig, peer(9), wire::Message::Graft).await;
+        say(&rig, peer(9), v2::Message::Graft).await;
         wait_until(&context, || !rig.relayed(peer(1)).is_empty()).await;
-        assert_eq!(heard(&mut rig, peer(9)), [wire::Message::Choke]);
-        assert_eq!(heard(&mut rig, peer(1)), [wire::Message::Choke]);
+        assert_eq!(heard(&mut rig, peer(9)), [v2::Message::Choke]);
+        assert_eq!(heard(&mut rig, peer(1)), [v2::Message::Choke]);
         assert_eq!(metric(&context, "gossip_pushing"), 7);
 
         // The freed place goes to whoever asks next.
-        say(&rig, peer(10), wire::Message::Graft).await;
+        say(&rig, peer(10), v2::Message::Graft).await;
         wait_until(&context, || metric(&context, "gossip_pushing") == 8).await;
         assert!(rig.relayed(peer(10)).is_empty());
 
         // A second refusal within the 30 seconds frees nothing.
-        say(&rig, peer(11), wire::Message::Graft).await;
+        say(&rig, peer(11), v2::Message::Graft).await;
         wait_until(&context, || !rig.relayed(peer(11)).is_empty()).await;
-        assert_eq!(heard(&mut rig, peer(11)), [wire::Message::Choke]);
+        assert_eq!(heard(&mut rig, peer(11)), [v2::Message::Choke]);
         assert!(rig.relayed(peer(2)).is_empty());
         assert_eq!(metric(&context, "gossip_pushing"), 8);
 
         context.sleep(Duration::from_secs(30)).await;
-        say(&rig, peer(11), wire::Message::Graft).await;
+        say(&rig, peer(11), v2::Message::Graft).await;
         wait_until(&context, || !rig.relayed(peer(2)).is_empty()).await;
-        assert_eq!(heard(&mut rig, peer(2)), [wire::Message::Choke]);
+        assert_eq!(heard(&mut rig, peer(2)), [v2::Message::Choke]);
         assert_eq!(metric(&context, "gossip_grafts_refused_total"), 3);
     });
 }
@@ -1286,20 +1274,20 @@ fn request_is_answered_once_a_second_per_peer() {
         context.sleep(Duration::from_millis(1)).await;
         rig.connect(peer(1), Version::V2);
 
-        say(&rig, peer(1), wire::Message::Get { after: round(4) }).await;
-        say(&rig, peer(1), wire::Message::Get { after: round(4) }).await;
+        say(&rig, peer(1), v2::Message::Get { after: round(4) }).await;
+        say(&rig, peer(1), v2::Message::Get { after: round(4) }).await;
         wait_until(&context, || rig.relayed(peer(1)).len() == 3).await;
         context.sleep(Duration::from_secs(1)).await;
-        say(&rig, peer(1), wire::Message::Get { after: round(4) }).await;
+        say(&rig, peer(1), v2::Message::Get { after: round(4) }).await;
         wait_until(&context, || rig.relayed(peer(1)).len() == 4).await;
 
         assert_eq!(
             heard(&mut rig, peer(1)),
             [
-                wire::Message::Announce(round(5)),
-                wire::Message::Finalization(rig.certificate(5)),
-                wire::Message::Choke,
-                wire::Message::Finalization(rig.certificate(5)),
+                v2::Message::Announce(round(5)),
+                v2::Message::Finalization(rig.certificate(5)),
+                v2::Message::Choke,
+                v2::Message::Finalization(rig.certificate(5)),
             ]
         );
     });
@@ -1316,7 +1304,7 @@ fn requests_share_a_budget_across_peers() {
         context.sleep(Duration::from_millis(1)).await;
         rig.publish(5);
         for id in 1..=3 {
-            say(&rig, peer(id), wire::Message::Get { after: round(4) }).await;
+            say(&rig, peer(id), v2::Message::Get { after: round(4) }).await;
         }
         wait_until(&context, || rig.relayed(peer(3)).len() == 2).await;
 
@@ -1324,14 +1312,14 @@ fn requests_share_a_budget_across_peers() {
             assert_eq!(
                 heard(&mut rig, peer(id)),
                 [
-                    wire::Message::Announce(round(5)),
-                    wire::Message::Finalization(rig.certificate(5)),
+                    v2::Message::Announce(round(5)),
+                    v2::Message::Finalization(rig.certificate(5)),
                 ]
             );
         }
         assert_eq!(
             heard(&mut rig, peer(3)),
-            [wire::Message::Announce(round(5)), wire::Message::Choke]
+            [v2::Message::Announce(round(5)), v2::Message::Choke]
         );
         assert_eq!(metric(&context, "gossip_requests_answered_total"), 2);
         assert_eq!(metric(&context, "gossip_requests_refused_total"), 1);
@@ -1347,17 +1335,17 @@ fn request_without_a_newer_certificate_is_refused(published: Option<u64>) {
         rig.connect(peer(1), Version::V2);
         if let Some(view) = published {
             // The peer already claims the round, so it is not announced to.
-            say(&rig, peer(1), wire::Message::Get { after: round(view) }).await;
+            say(&rig, peer(1), v2::Message::Get { after: round(view) }).await;
             wait_until(&context, || !rig.relayed(peer(1)).is_empty()).await;
             rig.publish(view);
             context.sleep(Duration::from_millis(1)).await;
         }
 
-        say(&rig, peer(1), wire::Message::Get { after: round(5) }).await;
+        say(&rig, peer(1), v2::Message::Get { after: round(5) }).await;
         let expected = published.map_or(1, |_| 3);
         wait_until(&context, || rig.relayed(peer(1)).len() == expected).await;
 
-        assert_eq!(heard(&mut rig, peer(1)).last(), Some(&wire::Message::Choke));
+        assert_eq!(heard(&mut rig, peer(1)).last(), Some(&v2::Message::Choke));
         assert_eq!(metric(&context, "gossip_requests_answered_total"), 0);
     });
 }
@@ -1371,14 +1359,9 @@ fn validator_ends_the_connection_of_a_peer_that_sends_a_certificate() {
         rig.connect(peer(1), Version::V2);
         rig.connect(peer(2), Version::V2);
 
-        say(&rig, peer(1), wire::Message::Announce(round(5))).await;
-        say(&rig, peer(1), wire::Message::Choke).await;
-        say(
-            &rig,
-            peer(2),
-            wire::Message::Finalization(rig.certificate(5)),
-        )
-        .await;
+        say(&rig, peer(1), v2::Message::Announce(round(5))).await;
+        say(&rig, peer(1), v2::Message::Choke).await;
+        say(&rig, peer(2), v2::Message::Finalization(rig.certificate(5))).await;
         wait_until(&context, || !rig.peer_control.disconnected().is_empty()).await;
 
         assert_eq!(rig.peer_control.disconnected(), [peer(2)]);
@@ -1395,7 +1378,7 @@ fn tempo_1_peer_cannot_send_requests() {
         let mut rig = start(&mut context);
         rig.connect(peer(1), Version::V1);
 
-        say(&rig, peer(1), wire::Message::Graft).await;
+        say(&rig, peer(1), v2::Message::Graft).await;
         wait_until(&context, || !rig.peer_control.penalized().is_empty()).await;
 
         assert_eq!(rig.peer_control.penalized(), [peer(1)]);
@@ -1412,12 +1395,12 @@ fn first_newer_announcement_is_grafted() {
         rig.connect(peer(1), Version::V2);
         rig.connect(peer(2), Version::V2);
 
-        say(&rig, peer(1), wire::Message::Announce(round(5))).await;
-        say(&rig, peer(2), wire::Message::Announce(round(5))).await;
+        say(&rig, peer(1), v2::Message::Announce(round(5))).await;
+        say(&rig, peer(2), v2::Message::Announce(round(5))).await;
         wait_until(&context, || !rig.relayed(peer(1)).is_empty()).await;
         context.sleep(Duration::from_millis(10)).await;
 
-        assert_eq!(heard(&mut rig, peer(1)), [wire::Message::Graft]);
+        assert_eq!(heard(&mut rig, peer(1)), [v2::Message::Graft]);
         assert!(rig.relayed(peer(2)).is_empty());
         assert_eq!(metric(&context, "gossip_grafts_total"), 1);
     });
@@ -1431,12 +1414,7 @@ fn unsolicited_certificate_ends_the_connection() {
         let mut rig = start(&mut context);
         rig.connect(peer(1), Version::V2);
 
-        say(
-            &rig,
-            peer(1),
-            wire::Message::Finalization(rig.certificate(5)),
-        )
-        .await;
+        say(&rig, peer(1), v2::Message::Finalization(rig.certificate(5))).await;
         wait_until(&context, || !rig.peer_control.disconnected().is_empty()).await;
 
         assert_eq!(rig.peer_control.disconnected(), [peer(1)]);
@@ -1454,15 +1432,10 @@ fn certificate_in_time_is_not_requested() {
         adopt_parent(&context, &mut rig, peer(1), 5).await;
         rig.connect(peer(2), Version::V2);
 
-        say(&rig, peer(2), wire::Message::Announce(round(6))).await;
+        say(&rig, peer(2), v2::Message::Announce(round(6))).await;
         context.sleep(Duration::from_millis(200)).await;
         rig.sink.answer(Ok(()));
-        say(
-            &rig,
-            peer(1),
-            wire::Message::Finalization(rig.certificate(6)),
-        )
-        .await;
+        say(&rig, peer(1), v2::Message::Finalization(rig.certificate(6))).await;
         context.sleep(Duration::from_secs(1)).await;
 
         assert_eq!(rig.sink.requests(), [round(5), round(6)]);
@@ -1480,26 +1453,21 @@ fn late_certificate_is_requested_from_the_announcer() {
         adopt_parent(&context, &mut rig, peer(1), 5).await;
         rig.connect(peer(2), Version::V2);
 
-        say(&rig, peer(2), wire::Message::Announce(round(6))).await;
+        say(&rig, peer(2), v2::Message::Announce(round(6))).await;
         context.sleep(Duration::from_millis(290)).await;
         assert!(rig.relayed(peer(2)).is_empty());
         wait_until(&context, || !rig.relayed(peer(2)).is_empty()).await;
         assert_eq!(
             heard(&mut rig, peer(2)),
-            [wire::Message::Get { after: round(5) }]
+            [v2::Message::Get { after: round(5) }]
         );
 
         rig.sink.answer(Ok(()));
-        say(
-            &rig,
-            peer(2),
-            wire::Message::Finalization(rig.certificate(6)),
-        )
-        .await;
+        say(&rig, peer(2), v2::Message::Finalization(rig.certificate(6))).await;
         wait_until(&context, || rig.sink.requests().len() == 2).await;
 
         assert_eq!(rig.sink.requests(), [round(5), round(6)]);
-        assert_eq!(heard(&mut rig, peer(1)), [wire::Message::Graft]);
+        assert_eq!(heard(&mut rig, peer(1)), [v2::Message::Graft]);
         assert!(rig.peer_control.disconnected().is_empty());
         assert_eq!(metric(&context, "gossip_rescues_total"), 1);
     });
@@ -1516,10 +1484,10 @@ fn unanswered_requests_mute_the_announcer(silent: bool) -> usize {
         rig.connect(peer(2), Version::V2);
 
         for view in 6..=9 {
-            say(&rig, peer(2), wire::Message::Announce(round(view))).await;
+            say(&rig, peer(2), v2::Message::Announce(round(view))).await;
             context.sleep(Duration::from_millis(400)).await;
             if !silent {
-                say(&rig, peer(2), wire::Message::Choke).await;
+                say(&rig, peer(2), v2::Message::Choke).await;
             }
             context.sleep(Duration::from_secs(1)).await;
         }
@@ -1529,7 +1497,7 @@ fn unanswered_requests_mute_the_announcer(silent: bool) -> usize {
         assert_eq!(metric(&context, "gossip_muted_total"), i64::from(silent),);
         heard(&mut rig, peer(2))
             .into_iter()
-            .filter(|message| matches!(message, wire::Message::Get { .. }))
+            .filter(|message| matches!(message, v2::Message::Get { .. }))
             .count()
     })
 }
@@ -1548,34 +1516,34 @@ fn slow_parent_is_replaced_by_the_first_announcer() {
         // Eight rescues in 16 seconds are enough to replace the parent but
         // come too early.
         for view in 6..=13 {
-            say(&rig, peer(2), wire::Message::Announce(round(view))).await;
+            say(&rig, peer(2), v2::Message::Announce(round(view))).await;
             context.sleep(Duration::from_millis(400)).await;
             say(
                 &rig,
                 peer(2),
-                wire::Message::Finalization(rig.certificate(view)),
+                v2::Message::Finalization(rig.certificate(view)),
             )
             .await;
             context.sleep(Duration::from_millis(1600)).await;
             // Read the request so the peer's queue does not fill.
             assert_eq!(
                 heard(&mut rig, peer(2)).last(),
-                Some(&wire::Message::Get {
+                Some(&v2::Message::Get {
                     after: round(view - 1)
                 })
             );
         }
         assert_eq!(metric(&context, "gossip_rescues_total"), 8);
-        assert_eq!(heard(&mut rig, peer(1)), [wire::Message::Graft]);
+        assert_eq!(heard(&mut rig, peer(1)), [v2::Message::Graft]);
 
         context.sleep(Duration::from_secs(14)).await;
-        say(&rig, peer(2), wire::Message::Announce(round(14))).await;
+        say(&rig, peer(2), v2::Message::Announce(round(14))).await;
         context.sleep(Duration::from_millis(400)).await;
-        assert_eq!(heard(&mut rig, peer(1)), [wire::Message::Graft]);
+        assert_eq!(heard(&mut rig, peer(1)), [v2::Message::Graft]);
         say(
             &rig,
             peer(2),
-            wire::Message::Finalization(rig.certificate(14)),
+            v2::Message::Finalization(rig.certificate(14)),
         )
         .await;
         wait_until(&context, || rig.relayed(peer(1)).len() == 2).await;
@@ -1583,20 +1551,17 @@ fn slow_parent_is_replaced_by_the_first_announcer() {
 
         assert_eq!(
             heard(&mut rig, peer(1)),
-            [wire::Message::Graft, wire::Message::Prune]
+            [v2::Message::Graft, v2::Message::Prune]
         );
         let to_replacement = heard(&mut rig, peer(2));
         assert_eq!(
             to_replacement[to_replacement.len() - 2..],
-            [
-                wire::Message::Get { after: round(13) },
-                wire::Message::Graft,
-            ]
+            [v2::Message::Get { after: round(13) }, v2::Message::Graft,]
         );
         assert_eq!(metric(&context, "gossip_parent_changes_total"), 1);
 
         // The old parent confirms and stays connected.
-        say(&rig, peer(1), wire::Message::Choke).await;
+        say(&rig, peer(1), v2::Message::Choke).await;
         context.sleep(Duration::from_secs(3)).await;
         assert!(rig.peer_control.disconnected().is_empty());
     });
@@ -1611,17 +1576,17 @@ fn parent_that_never_delivers_is_replaced_after_three_rounds() {
         rig.sink.always(Ok(()));
         rig.connect(peer(1), Version::V2);
         rig.connect(peer(2), Version::V2);
-        say(&rig, peer(1), wire::Message::Announce(round(5))).await;
+        say(&rig, peer(1), v2::Message::Announce(round(5))).await;
         wait_until(&context, || !rig.relayed(peer(1)).is_empty()).await;
 
         for view in 5..=7 {
-            assert_eq!(heard(&mut rig, peer(1)), [wire::Message::Graft]);
-            say(&rig, peer(2), wire::Message::Announce(round(view))).await;
+            assert_eq!(heard(&mut rig, peer(1)), [v2::Message::Graft]);
+            say(&rig, peer(2), v2::Message::Announce(round(view))).await;
             context.sleep(Duration::from_millis(400)).await;
             say(
                 &rig,
                 peer(2),
-                wire::Message::Finalization(rig.certificate(view)),
+                v2::Message::Finalization(rig.certificate(view)),
             )
             .await;
             context.sleep(Duration::from_millis(100)).await;
@@ -1629,9 +1594,9 @@ fn parent_that_never_delivers_is_replaced_after_three_rounds() {
 
         assert_eq!(
             heard(&mut rig, peer(1)),
-            [wire::Message::Graft, wire::Message::Prune]
+            [v2::Message::Graft, v2::Message::Prune]
         );
-        assert_eq!(heard(&mut rig, peer(2)).last(), Some(&wire::Message::Graft));
+        assert_eq!(heard(&mut rig, peer(2)).last(), Some(&v2::Message::Graft));
         assert_eq!(metric(&context, "gossip_parent_changes_total"), 1);
     });
 }
@@ -1645,27 +1610,27 @@ fn refused_graft_falls_back_to_requests() {
         rig.connect(peer(1), Version::V2);
         rig.connect(peer(2), Version::V2);
 
-        say(&rig, peer(1), wire::Message::Announce(round(5))).await;
-        say(&rig, peer(1), wire::Message::Choke).await;
-        say(&rig, peer(1), wire::Message::Announce(round(6))).await;
+        say(&rig, peer(1), v2::Message::Announce(round(5))).await;
+        say(&rig, peer(1), v2::Message::Choke).await;
+        say(&rig, peer(1), v2::Message::Announce(round(6))).await;
         context.sleep(Duration::from_millis(300)).await;
         wait_until(&context, || rig.relayed(peer(1)).len() == 2).await;
         assert_eq!(
             heard(&mut rig, peer(1)),
-            [wire::Message::Graft, wire::Message::Get { after: round(0) },]
+            [v2::Message::Graft, v2::Message::Get { after: round(0) },]
         );
 
-        say(&rig, peer(2), wire::Message::Announce(round(7))).await;
+        say(&rig, peer(2), v2::Message::Announce(round(7))).await;
         wait_until(&context, || !rig.relayed(peer(2)).is_empty()).await;
-        assert_eq!(heard(&mut rig, peer(2)), [wire::Message::Graft]);
+        assert_eq!(heard(&mut rig, peer(2)), [v2::Message::Graft]);
 
         // Ten seconds after the refusal the peer may be grafted again.
-        say(&rig, peer(2), wire::Message::Choke).await;
+        say(&rig, peer(2), v2::Message::Choke).await;
         context.sleep(Duration::from_secs(10)).await;
-        say(&rig, peer(1), wire::Message::Choke).await;
-        say(&rig, peer(1), wire::Message::Announce(round(8))).await;
+        say(&rig, peer(1), v2::Message::Choke).await;
+        say(&rig, peer(1), v2::Message::Announce(round(8))).await;
         wait_until(&context, || rig.relayed(peer(1)).len() == 3).await;
-        assert_eq!(heard(&mut rig, peer(1)).last(), Some(&wire::Message::Graft));
+        assert_eq!(heard(&mut rig, peer(1)).last(), Some(&v2::Message::Graft));
     });
 }
 
@@ -1677,12 +1642,12 @@ fn parent_that_announces_instead_of_pushing_is_pruned() {
         let mut rig = start(&mut context);
         adopt_parent(&context, &mut rig, peer(1), 5).await;
 
-        say(&rig, peer(1), wire::Message::Announce(round(6))).await;
+        say(&rig, peer(1), v2::Message::Announce(round(6))).await;
         context.sleep(Duration::from_millis(300)).await;
         wait_until(&context, || rig.relayed(peer(1)).len() == 2).await;
         assert_eq!(
             heard(&mut rig, peer(1)),
-            [wire::Message::Graft, wire::Message::Prune]
+            [v2::Message::Graft, v2::Message::Prune]
         );
         assert!(rig.peer_control.disconnected().is_empty());
 
@@ -1701,7 +1666,7 @@ fn quarantine_stops_the_flow_of_certificates() {
         let mut rig = start(&mut context);
         rig.connect(peer(1), Version::V2);
         rig.connect(peer(2), Version::V2);
-        say(&rig, peer(1), wire::Message::Announce(round(11))).await;
+        say(&rig, peer(1), v2::Message::Announce(round(11))).await;
         wait_until(&context, || !rig.relayed(peer(1)).is_empty()).await;
 
         rig.sink.answer(Err(CertificateError::NeedsScheme {
@@ -1710,17 +1675,17 @@ fn quarantine_stops_the_flow_of_certificates() {
         say(
             &rig,
             peer(1),
-            wire::Message::Finalization(rig.certificate(11)),
+            v2::Message::Finalization(rig.certificate(11)),
         )
         .await;
         wait_until(&context, || rig.relayed(peer(1)).len() == 2).await;
         assert_eq!(
             heard(&mut rig, peer(1)),
-            [wire::Message::Graft, wire::Message::Prune]
+            [v2::Message::Graft, v2::Message::Prune]
         );
-        say(&rig, peer(1), wire::Message::Choke).await;
+        say(&rig, peer(1), v2::Message::Choke).await;
 
-        say(&rig, peer(2), wire::Message::Announce(round(12))).await;
+        say(&rig, peer(2), v2::Message::Announce(round(12))).await;
         context.sleep(Duration::from_secs(1)).await;
         assert!(rig.relayed(peer(2)).is_empty());
         assert!(rig.peer_control.disconnected().is_empty());
@@ -1728,9 +1693,9 @@ fn quarantine_stops_the_flow_of_certificates() {
         rig.sink.answer(Ok(()));
         rig.exit_epoch(Epoch::new(3));
         wait_until(&context, || rig.sink.requests().len() == 2).await;
-        say(&rig, peer(2), wire::Message::Announce(round(13))).await;
+        say(&rig, peer(2), v2::Message::Announce(round(13))).await;
         wait_until(&context, || !rig.relayed(peer(2)).is_empty()).await;
-        assert_eq!(heard(&mut rig, peer(2)), [wire::Message::Graft]);
+        assert_eq!(heard(&mut rig, peer(2)), [v2::Message::Graft]);
     });
 }
 
@@ -1741,16 +1706,11 @@ fn invalid_certificate_ends_the_connection_of_a_tempo_2_peer() {
     deterministic::Runner::default().start(|mut context| async move {
         let mut rig = start(&mut context);
         rig.connect(peer(1), Version::V2);
-        say(&rig, peer(1), wire::Message::Announce(round(5))).await;
+        say(&rig, peer(1), v2::Message::Announce(round(5))).await;
         wait_until(&context, || !rig.relayed(peer(1)).is_empty()).await;
 
         rig.sink.answer(Err(CertificateError::Invalid));
-        say(
-            &rig,
-            peer(1),
-            wire::Message::Finalization(rig.certificate(5)),
-        )
-        .await;
+        say(&rig, peer(1), v2::Message::Finalization(rig.certificate(5))).await;
         wait_until(&context, || !rig.peer_control.disconnected().is_empty()).await;
 
         assert_eq!(rig.peer_control.penalized(), [peer(1)]);
@@ -1770,14 +1730,14 @@ fn certificate_of_any_scheme_is_judged_and_relayed_unchanged(scheme: wire::Schem
         rig.connect(peer(2), Version::V2);
         rig.connect(peer(3), Version::V1);
 
-        say(&rig, peer(1), wire::Message::Announce(round(5))).await;
-        say(&rig, peer(2), wire::Message::Graft).await;
+        say(&rig, peer(1), v2::Message::Announce(round(5))).await;
+        say(&rig, peer(2), v2::Message::Graft).await;
         wait_until(&context, || !rig.relayed(peer(1)).is_empty()).await;
         rig.sink.answer(Ok(()));
         say(
             &rig,
             peer(1),
-            wire::Message::Finalization(certificate.clone()),
+            v2::Message::Finalization(certificate.clone()),
         )
         .await;
         wait_until(&context, || !rig.sink.requests().is_empty()).await;
@@ -1793,19 +1753,16 @@ fn certificate_of_any_scheme_is_judged_and_relayed_unchanged(scheme: wire::Schem
 
         assert_eq!(
             heard(&mut rig, peer(2)),
-            [wire::Message::Finalization(certificate.clone())]
+            [v2::Message::Finalization(certificate.clone())]
         );
         // The parent already holds the round.
-        assert_eq!(heard(&mut rig, peer(1)), [wire::Message::Graft]);
+        assert_eq!(heard(&mut rig, peer(1)), [v2::Message::Graft]);
         // tempo/1 carries only the threshold scheme.
         let to_v1 = rig.relayed(peer(3));
         match scheme {
-            wire::Scheme::Bls12381Threshold => assert_eq!(
-                to_v1,
-                [Version::V1
-                    .encode(&wire::Message::Finalization(certificate))
-                    .unwrap()]
-            ),
+            wire::Scheme::Bls12381Threshold => {
+                assert_eq!(to_v1, [v1::encode(&certificate).unwrap()])
+            }
             wire::Scheme::MlDsa65 => assert!(to_v1.is_empty()),
         }
     });

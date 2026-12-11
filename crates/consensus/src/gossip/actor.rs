@@ -33,7 +33,7 @@ use commonware_runtime::{
 use futures::{FutureExt as _, future::BoxFuture};
 use tempo_node::gossip::{
     Frame, PeerControl, PeerEvent, TransportHandle, TransportSender,
-    wire::{self, Version},
+    wire::{self, Version, v1, v2},
 };
 use tokio::{select, sync::mpsc};
 use tracing::debug;
@@ -493,19 +493,24 @@ where
             return;
         };
 
-        let Ok(message) = state.version.decode(&frame) else {
+        let decoded = match state.version {
+            // The one message of `tempo/1` is also a message of `tempo/2`.
+            Version::V1 => v1::decode(&frame).map(v2::Message::Finalization),
+            Version::V2 => v2::decode(&frame),
+        };
+        let Ok(message) = decoded else {
             self.metrics.dropped_malformed.inc();
             self.penalize(peer);
             return;
         };
 
         match message {
-            wire::Message::Finalization(certificate) => self.on_certificate(peer, certificate),
-            wire::Message::Announce(round) => self.on_announce(peer, round),
-            wire::Message::Choke => self.on_choke(peer),
-            wire::Message::Get { after } => self.on_get(peer, after),
-            wire::Message::Graft => self.on_graft(peer),
-            wire::Message::Prune => self.on_prune(peer),
+            v2::Message::Finalization(certificate) => self.on_certificate(peer, certificate),
+            v2::Message::Announce(round) => self.on_announce(peer, round),
+            v2::Message::Choke => self.on_choke(peer),
+            v2::Message::Get { after } => self.on_get(peer, after),
+            v2::Message::Graft => self.on_graft(peer),
+            v2::Message::Prune => self.on_prune(peer),
         }
     }
 
@@ -656,7 +661,7 @@ where
 
     /// Asks `peer` to push every certificate and makes it the parent.
     fn graft(&mut self, peer: PeerKey, now: SystemTime) {
-        if !self.send(peer, &wire::Message::Graft) {
+        if !self.send(peer, &v2::Message::Graft) {
             return;
         }
         let state = self
@@ -678,7 +683,7 @@ where
         let Some(parent) = self.parent.take() else {
             return;
         };
-        if !self.send(parent.peer, &wire::Message::Prune) {
+        if !self.send(parent.peer, &v2::Message::Prune) {
             return;
         }
         let state = self
@@ -724,7 +729,7 @@ where
 
         if pushed >= MAX_PUSHED_PEERS {
             self.metrics.grafts_refused.inc();
-            self.send(peer, &wire::Message::Choke);
+            self.send(peer, &v2::Message::Choke);
             self.rotate();
             return;
         }
@@ -782,7 +787,7 @@ where
     fn stop_pushing(&mut self, peer: PeerKey) {
         let state = self.peers.get_mut(&peer).expect("peer is connected");
         if state.link.stop() {
-            self.send(peer, &wire::Message::Choke);
+            self.send(peer, &v2::Message::Choke);
             self.update_pushing_metric();
         }
     }
@@ -825,17 +830,15 @@ where
 
         // Every request is answered, so the peer knows not to wait.
         self.metrics.requests_refused.inc();
-        self.send(peer, &wire::Message::Choke);
+        self.send(peer, &v2::Message::Choke);
     }
 
     /// Queues a `tempo/2` request for `peer`.
     ///
     /// A request that cannot be queued leaves the two sides with different
     /// views of the link, so the connection is closed and both start over.
-    fn send(&mut self, peer: PeerKey, message: &wire::Message) -> bool {
-        let frame = Version::V2
-            .encode(message)
-            .expect("tempo/2 encodes every message");
+    fn send(&mut self, peer: PeerKey, message: &v2::Message) -> bool {
+        let frame = v2::encode(message);
         let sent = self.config.transport.sender.try_send(peer, frame).is_ok();
         if !sent {
             self.metrics.relay_dropped.inc();
@@ -913,7 +916,7 @@ where
             .get(&awaited.announcer)
             .is_some_and(|state| state.is_usable(now) && state.answer_due.is_none());
         let after = self.latest_verified_round;
-        if usable && self.send(awaited.announcer, &wire::Message::Get { after }) {
+        if usable && self.send(awaited.announcer, &v2::Message::Get { after }) {
             let state = self
                 .peers
                 .get_mut(&awaited.announcer)
@@ -1023,17 +1026,11 @@ where
             }
         }
 
-        let announce = Version::V2
-            .encode(&wire::Message::Announce(round))
-            .expect("tempo/2 encodes every message");
-        let certificate = wire::Message::Finalization(certificate);
         self.latest = Some(Published {
             round,
-            v1: Version::V1.encode(&certificate),
-            v2: Version::V2
-                .encode(&certificate)
-                .expect("tempo/2 encodes every message"),
-            announce,
+            v1: v1::encode(&certificate),
+            v2: v2::encode(&v2::Message::Finalization(certificate)),
+            announce: v2::encode(&v2::Message::Announce(round)),
         });
         self.relay();
     }
