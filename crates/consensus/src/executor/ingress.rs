@@ -186,43 +186,13 @@ impl std::fmt::Debug for DeferredCeremonyOutput {
 /// The execution layer accepted a verified block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ValidBlock {
-    /// How the verification walk reached the VALID verdict.
-    pub(crate) verified: Verified,
-}
-
-impl ValidBlock {
-    /// Time of the block's own `newPayload` call, if one timed its execution
-    /// alone. Only [`Verified::Executed`] does.
-    pub(crate) fn validation_latency(&self) -> Option<Duration> {
-        match self.verified {
-            Verified::Executed(elapsed) => Some(elapsed),
-            Verified::AlreadyDelivered(_) | Verified::CaughtUp { .. } => None,
-        }
-    }
-}
-
-/// How a verification walk reached a VALID verdict, with the engine time it
-/// spent. Every duration is wall-clock time around `newPayload` calls.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Verified {
-    /// The first and only probe of the block answered VALID: the time of the
-    /// block's own execution.
-    Executed(Duration),
-    /// Another walk had delivered the block before its first probe, which
-    /// answered VALID from what the execution layer already had. The time
-    /// does not cover the block's execution.
-    AlreadyDelivered(Duration),
-    /// The walk delivered missing ancestors or probed the block again. The
-    /// execution layer may have executed the block inside an ancestor's call,
-    /// so no single call times it.
-    CaughtUp {
-        /// Ancestors the walk delivered.
-        ancestors: u32,
-        /// Probes of the block, including the final VALID one.
-        probes: u32,
-        /// Total time of every engine call the walk made.
-        engine_time: Duration,
-    },
+    /// Time of the block's own `newPayload` call, when the first probe of the
+    /// block answered VALID and no other walk had delivered it. `None` when
+    /// the verification walk also delivered ancestors or probed the block
+    /// again, or another walk delivered it first: the execution layer can
+    /// then execute the block inside another call, so the probe's time is
+    /// not this block's validation latency.
+    pub(crate) validation_latency: Option<Duration>,
 }
 
 #[derive(Debug)]

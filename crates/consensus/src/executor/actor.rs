@@ -123,7 +123,7 @@ use tracing::{
 
 use super::{
     Config, ExecutionLayer, Finalized, Marshal,
-    ingress::{Build, Command, Message, ValidBlock, Verified, VerifyBlock},
+    ingress::{Build, Command, Message, ValidBlock, VerifyBlock},
 };
 use crate::{
     consensus::{Digest, block::Block},
@@ -296,12 +296,9 @@ struct Metrics {
     /// Number of verification requests that joined a pending verification
     /// for the same round and candidate instead of starting their own.
     verification_requests_joined: commonware_runtime::telemetry::metrics::Counter,
-    /// Number of valid verdicts whose block another walk had delivered first,
-    /// so their probe did not time the block's execution.
-    verifications_already_delivered: commonware_runtime::telemetry::metrics::Counter,
-    /// Number of valid verdicts whose walk delivered ancestors or probed the
-    /// block again, so no single engine call timed the block.
-    verifications_caught_up: commonware_runtime::telemetry::metrics::Counter,
+    /// Number of valid verdicts that took more than one engine call, so their
+    /// time was not reported as validation latency.
+    verifications_without_latency: commonware_runtime::telemetry::metrics::Counter,
 }
 
 impl Metrics {
@@ -337,16 +334,10 @@ impl Metrics {
             same round and candidate",
             Counter::default(),
         );
-        let verifications_already_delivered = context.register(
-            "verifications_already_delivered",
-            "number of valid verdicts for blocks another walk delivered first, \
-            reported without validation latency",
-            Counter::default(),
-        );
-        let verifications_caught_up = context.register(
-            "verifications_caught_up",
-            "number of valid verdicts reached by delivering ancestors or probing \
-            again, reported without validation latency",
+        let verifications_without_latency = context.register(
+            "verifications_without_latency",
+            "number of valid verdicts that took more than one engine call and \
+            report no validation latency",
             Counter::default(),
         );
         Self {
@@ -355,8 +346,7 @@ impl Metrics {
             convergence_depth,
             verification_requests,
             verification_requests_joined,
-            verifications_already_delivered,
-            verifications_caught_up,
+            verifications_without_latency,
         }
     }
 
@@ -735,12 +725,7 @@ where
         if active.key() != key || !active.walk.awaits(digest) {
             return Ok(());
         }
-        if active.walk.at_target() {
-            active.target_probes += 1;
-        } else {
-            active.ancestor_deliveries += 1;
-        }
-        active.engine_time += duration;
+        active.engine_calls += 1;
         let walk = &mut active.walk;
         let (_, finalized_height, finalized_digest) = self.network_finalized_tip;
         if walk.conflicts_with_finality(finalized_height, finalized_digest) {
@@ -757,18 +742,17 @@ where
         }
         let verdict = match status {
             PayloadStatusEnum::Valid if walk.at_target() => {
-                let verified = active.verified(duration);
-                match verified {
-                    Verified::Executed(_) => {}
-                    Verified::AlreadyDelivered(_) => {
-                        self.metrics.verifications_already_delivered.inc();
-                    }
-                    Verified::CaughtUp { .. } => {
-                        self.metrics.verifications_caught_up.inc();
-                    }
+                // Only a first probe of a target no other walk delivered
+                // times the target alone. Otherwise earlier calls were
+                // SYNCING probes or ancestor deliveries, and the execution
+                // layer may have executed the target inside another call.
+                let validation_latency = (active.engine_calls == 1
+                    && !active.target_delivered_before)
+                    .then_some(duration);
+                if validation_latency.is_none() {
+                    self.metrics.verifications_without_latency.inc();
                 }
-                debug!(?verified, "execution layer accepted the candidate");
-                Some(ValidBlock { verified })
+                Some(ValidBlock { validation_latency })
             }
             PayloadStatusEnum::Valid => {
                 walk.reprobe();
@@ -1830,7 +1814,7 @@ where
             && matches!(active.walk.step, WalkStep::Probe)
         {
             let block = active.walk.probe();
-            if active.engine_calls() == 0 {
+            if active.engine_calls == 0 {
                 active.target_delivered_before = self.walk_deliveries.contains_key(&block.digest());
             }
             self.walk_deliveries.insert(block.digest(), block.height());
@@ -2044,12 +2028,8 @@ struct Verification {
     /// rejected it. Dropped without a value when verification failed or the
     /// request was dropped.
     responses: Vec<oneshot::Sender<Option<ValidBlock>>>,
-    /// Ancestors this walk delivered whose engine calls were answered.
-    ancestor_deliveries: u32,
-    /// Probes of the target whose engine calls were answered.
-    target_probes: u32,
-    /// Total time of the answered engine calls.
-    engine_time: Duration,
+    /// Engine calls answered for this walk, whichever block they delivered.
+    engine_calls: u32,
     /// Whether another walk delivered the target before this walk's first
     /// probe of it.
     target_delivered_before: bool,
@@ -2066,9 +2046,7 @@ impl Verification {
             round,
             walk: AncestryWalk::new(cause, candidate),
             responses: vec![response],
-            ancestor_deliveries: 0,
-            target_probes: 0,
-            engine_time: Duration::ZERO,
+            engine_calls: 0,
             target_delivered_before: false,
         }
     }
@@ -2078,30 +2056,6 @@ impl Verification {
         VerificationKey {
             round: self.round,
             digest: self.walk.target.digest(),
-        }
-    }
-
-    /// Engine calls answered for this walk, whichever block they delivered.
-    fn engine_calls(&self) -> u32 {
-        self.ancestor_deliveries + self.target_probes
-    }
-
-    /// How the walk reached VALID, given the time of the final probe. Only a
-    /// first probe of a target no other walk delivered times the target
-    /// alone. Otherwise earlier calls were SYNCING probes or ancestor
-    /// deliveries, and the execution layer may have executed the target
-    /// inside another call.
-    fn verified(&self, final_probe: Duration) -> Verified {
-        if self.engine_calls() != 1 {
-            Verified::CaughtUp {
-                ancestors: self.ancestor_deliveries,
-                probes: self.target_probes,
-                engine_time: self.engine_time,
-            }
-        } else if self.target_delivered_before {
-            Verified::AlreadyDelivered(final_probe)
-        } else {
-            Verified::Executed(final_probe)
         }
     }
 

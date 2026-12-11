@@ -571,9 +571,9 @@ where
 
         match self.executor.verify_block(context, block.clone()).await {
             Ok(Some(valid)) => {
-                // Only a verification whose single probe executed the block
-                // reports latency: other engine time is not this block's replay.
-                if let Some(latency) = valid.validation_latency() {
+                // A verification that had to catch up on ancestors reports no
+                // latency: its engine time is not this block's replay.
+                if let Some(latency) = valid.validation_latency {
                     self.estimator.on_block_verified(
                         block.height().get(),
                         ValidationLatencyWorkload::new(
