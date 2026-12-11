@@ -1514,11 +1514,13 @@ contract ZonePortal is IZonePortal {
         } else if (
             (isUserWithdrawal
                     && (_isUnpayableRecipient(withdrawal.to)
-                        || !_canReceivePlainWithdrawal(withdrawal.to))) || !_canPayOut(_token)
+                        || !_canReceivePlainWithdrawal(withdrawal.to)
+                        || !_isAuthorizedRecipient(_token, withdrawal.to))) || !_canPayOut(_token)
         ) {
             // No transfer to address(0) or a TIP-20 address can succeed, and a recipient that
-            // fails its role checks would bounce once paid, so such a withdrawal bounces back at
-            // once rather than holding the token queue.
+            // fails its role checks, the token's transfer policy or its own receive policy would
+            // bounce once paid, so such a withdrawal bounces back at once rather than holding the
+            // token queue.
             // Every transfer fails while the token is blocked, so the entry fails as it would with
             // no limit: a plain withdrawal bounces back and a deposit bounce-back is parked.
             _payWithdrawal(withdrawal);
@@ -1648,9 +1650,13 @@ contract ZonePortal is IZonePortal {
         address to = entry.to;
         uint64 fallbackNonce = entry.fallbackNonce;
 
-        // A plain withdrawal whose recipient now fails its role checks would bounce once paid, so
-        // its remainder returns to the zone now instead of holding the queue until capacity refills.
-        if (fallbackNonce != 0 && !_canReceivePlainWithdrawal(to)) {
+        // A plain withdrawal whose recipient now fails its role checks, the token's transfer
+        // policy or its own receive policy would bounce once paid, so its remainder returns to
+        // the zone now instead of holding the queue until capacity refills.
+        if (
+            fallbackNonce != 0
+                && !(_canReceivePlainWithdrawal(to) && _isAuthorizedRecipient(token, to))
+        ) {
             _bounceWithdrawal(token, to, entry.senderTag, remaining, fallbackNonce);
             emit QueuedWithdrawalPaid(token, queueIndex, 0, 0);
             return (true, available);
@@ -1916,9 +1922,9 @@ contract ZonePortal is IZonePortal {
     }
 
     /// @notice Attempt a TIP-20 transfer without bubbling recipient/policy reverts.
-    /// @dev Returns false if the receive policy blocks direct delivery, or if the token transfer
-    ///      reverts or returns false. Callers decide whether a failed transfer should be ignored,
-    ///      parked for refund, or reverted.
+    /// @dev Returns false if the token's transfer policy or the recipient's receive policy blocks
+    ///      direct delivery, or if the token transfer reverts or returns false. Callers decide
+    ///      whether a failed transfer should be ignored, parked for refund, or reverted.
     /// @param token The TIP-20 token to transfer.
     /// @param to The recipient address.
     /// @param amount The token amount to transfer.
@@ -1951,22 +1957,7 @@ contract ZonePortal is IZonePortal {
         internal
         returns (bool success)
     {
-        address effectiveRecipient;
-        try StdPrecompiles.ADDRESS_REGISTRY.resolveRecipient(to) returns (address resolved) {
-            effectiveRecipient = resolved;
-        } catch {
-            return false;
-        }
-
-        try TIP403_REGISTRY.validateReceivePolicy(
-            token, address(this), effectiveRecipient
-        ) returns (
-            bool authorized, ITIP403Registry.BlockedReason
-        ) {
-            if (!authorized) return false;
-        } catch {
-            return false;
-        }
+        if (!_isAuthorizedRecipient(token, to)) return false;
 
         if (memo != bytes32(0)) {
             try ITIP20(token).transferWithMemo(to, amount, memo) {
@@ -1978,6 +1969,43 @@ contract ZonePortal is IZonePortal {
 
         try ITIP20(token).transfer(to, amount) returns (bool ok) {
             return ok;
+        } catch {
+            return false;
+        }
+    }
+
+    /// @dev True if the token's transfer policy authorizes `to` as a recipient and `to`'s receive
+    ///      policy accepts the token from the portal, resolving a virtual address to its master
+    ///      first. A lookup that reverts counts as unauthorized.
+    function _isAuthorizedRecipient(address token, address to) internal view returns (bool) {
+        address effectiveRecipient;
+        try StdPrecompiles.ADDRESS_REGISTRY.resolveRecipient(to) returns (address resolved) {
+            effectiveRecipient = resolved;
+        } catch {
+            return false;
+        }
+
+        uint64 policyId;
+        try ITIP20(token).transferPolicyId() returns (uint64 id) {
+            policyId = id;
+        } catch {
+            return false;
+        }
+
+        try TIP403_REGISTRY.isAuthorizedRecipient(policyId, effectiveRecipient) returns (
+            bool authorized
+        ) {
+            if (!authorized) return false;
+        } catch {
+            return false;
+        }
+
+        try TIP403_REGISTRY.validateReceivePolicy(
+            token, address(this), effectiveRecipient
+        ) returns (
+            bool authorized, ITIP403Registry.BlockedReason
+        ) {
+            return authorized;
         } catch {
             return false;
         }

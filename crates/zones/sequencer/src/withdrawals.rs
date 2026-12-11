@@ -1169,7 +1169,7 @@ mod tests {
         value.abi_encode().into()
     }
 
-    fn abi_encode_multicall(values: Vec<Bytes>) -> Bytes {
+    pub(super) fn abi_encode_multicall(values: Vec<Bytes>) -> Bytes {
         (U256::ZERO, values).abi_encode_params().into()
     }
 
@@ -1622,7 +1622,7 @@ mod tests {
         value.into()
     }
 
-    fn test_processor(
+    pub(super) fn test_processor(
         l1: Asserter,
         store: SharedWithdrawalStore,
         repair_notify: Arc<Notify>,
