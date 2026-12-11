@@ -26,13 +26,18 @@ impl SignatureVerifier {
         self.__initialize()
     }
 
+    /// `recover`: from T15 also accepts SLH-DSA (TIP-1190) signatures over `hash`.
     pub fn recover(&self, hash: B256, signature: &[u8]) -> Result<Address> {
         // Parse and validate signature (handles size checks + type disambiguation).
         let sig = PrimitiveSignature::from_bytes(signature)
             .map_err(|_| SignatureVerifierError::invalid_format())?;
+        if sig.is_slh_dsa() && !self.storage.spec().is_t15() {
+            return Err(SignatureVerifierError::invalid_format().into());
+        }
         self.recover_primitive(hash, &sig)
     }
 
+    /// Charges the verification gas of `sig` and recovers its signer over `hash`.
     fn recover_primitive(&self, hash: B256, sig: &PrimitiveSignature) -> Result<Address> {
         // Charge verification gas before performing verification.
         self.storage.deduct_gas(sig.base_verification_gas())?;
@@ -47,9 +52,11 @@ impl SignatureVerifier {
     /// From T14, `false` when a primitive inner signature's key ID has a nonzero configuration
     /// commitment (TIP-1113), even under a stored grant, or when the inner signature type differs
     /// from the stored key type.
+    ///
+    /// From T15 the access key, or a configurable delegate's owner approvals, may be SLH-DSA
+    /// (TIP-1190), signing the same keychain signing hash as classical signatures.
     pub fn verify_keychain(&self, account: Address, hash: B256, signature: &[u8]) -> Result<bool> {
-        let sig = TempoSignature::from_bytes(signature)
-            .map_err(|_| SignatureVerifierError::invalid_format())?;
+        let sig = self.decode_keychain_signature(signature)?;
         if self.storage.spec().is_t14()
             && let Some(keychain_sig) = sig.as_keychain()
             && let Some(delegate) = keychain_sig.signature.as_configurable_account()
@@ -94,8 +101,7 @@ impl SignatureVerifier {
         hash: B256,
         signature: &[u8],
     ) -> Result<bool> {
-        let sig = TempoSignature::from_bytes(signature)
-            .map_err(|_| SignatureVerifierError::invalid_format())?;
+        let sig = self.decode_keychain_signature(signature)?;
         let recovered = self.recover_keychain_key(hash, &sig)?;
         if recovered.account != account || self.storage.is_retired_root(recovered.key_id)? {
             return Ok(false);
@@ -136,6 +142,17 @@ impl SignatureVerifier {
         }
     }
 
+    /// Decodes a `verifyKeychain` or `verifyKeychainAdmin` signature. SLH-DSA (TIP-1190) is
+    /// malformed before T15.
+    fn decode_keychain_signature(&self, signature: &[u8]) -> Result<TempoSignature> {
+        let sig = TempoSignature::from_bytes(signature)
+            .map_err(|_| SignatureVerifierError::invalid_format())?;
+        if sig.carries_slh_dsa() && !self.storage.spec().is_t15() {
+            return Err(SignatureVerifierError::invalid_format().into());
+        }
+        Ok(sig)
+    }
+
     fn recover_keychain_key(
         &self,
         hash: B256,
@@ -174,6 +191,10 @@ impl SignatureVerifier {
         let Some(signature) = signature.as_configurable_account() else {
             return Err(SignatureVerifierError::invalid_format().into());
         };
+        // SLH-DSA owner approvals (TIP-1190) are malformed before T15.
+        if signature.has_slh_dsa_approval() && !self.storage.spec().is_t15() {
+            return Err(SignatureVerifierError::invalid_format().into());
+        }
         Ok(self
             .verify_configurable_signature(account, hash, signature)?
             .is_some())
@@ -223,8 +244,13 @@ impl SignatureVerifier {
         } else {
             0
         };
-        let verification_gas = signature
-            .verification_gas()
+        // From T15 the input cost covers the approval bytes (TIP-1190).
+        let verification_gas = if self.storage.spec().is_t15() {
+            signature.precompile_verification_gas()
+        } else {
+            signature.verification_gas()
+        };
+        let verification_gas = verification_gas
             .and_then(|gas| gas.checked_add(initial_proof_gas))
             .ok_or(TempoPrecompileError::OutOfGas)?;
         self.storage.deduct_gas(verification_gas)?;

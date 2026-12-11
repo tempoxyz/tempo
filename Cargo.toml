@@ -123,6 +123,15 @@ opt-level = 3
 [profile.dev.package.ml-kem]
 opt-level = 3
 
+# SLH-DSA signing and verification in tests is far too slow unoptimized.
+[profile.dev.package.slh-dsa]
+opt-level = 3
+
+# SLH-DSA-SHAKE-128s's Keccak code is all #[inline], so it compiles at the opt-level of the crate
+# that instantiates SLH-DSA, which is tempo-primitives: unoptimized, one signature takes minutes.
+[profile.dev.package.tempo-primitives]
+opt-level = 3
+
 # Meant for testing - all optimizations, but with debug assertions and overflow checks.
 [profile.hivetests]
 inherits = "test"
@@ -435,6 +444,10 @@ serde = { version = "1.0.228", features = ["derive"], default-features = false }
 serde_json = { version = "1.0.149", features = ["alloc", "raw_value"], default-features = false }
 schnellru = "0.2"
 sha2 = { version = "0.10", default-features = false }
+# SHAKE256 for the TIP-1190 SLH-DSA address derivation; matches slh-dsa's.
+sha3 = { version = "0.11", default-features = false }
+# SLH-DSA (FIPS 205).
+slh-dsa = { version = "0.2.0", default-features = false }
 tar = "0.4.46"
 tempfile = "3.24.0"
 thiserror = "2.0.18"

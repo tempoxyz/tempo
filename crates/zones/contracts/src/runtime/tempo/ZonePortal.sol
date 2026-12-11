@@ -64,15 +64,9 @@ contract ZonePortal is IZonePortal {
     /// @dev Matches the replaced runtime's cap, so the first range after bootstrap fits a block.
     uint64 public constant DEPOSITS_PER_BUCKET = 230;
 
-    /// @notice Unsettled queue entries per congestion price tier.
-    /// @dev The first tier is free, matching the depth the replaced runtime admitted.
-    uint64 public constant DEPOSITS_PER_CONGESTION_TIER = 230;
-
-    /// @notice Price tiers over which the congestion premium rises linearly to its cap.
-    uint64 public constant CONGESTION_MAX_TIER = 32;
-
-    /// @notice Maximum congestion premium on a deposit, in token units.
-    uint128 public constant CONGESTION_MAX_FEE = 100_000;
+    /// @notice Gas a user deposit consumes inside the portal, at least (TIP-1171).
+    /// @dev Deposits that use less burn the rest in a call frame that halts (see `burnForwardedGas`).
+    uint256 public constant DEPOSIT_GAS_FLOOR = 900_000;
 
     /// @notice Checkpoints one pruning run may delete.
     /// @dev Appends add at most one checkpoint each, so pruning keeps pace while settlement does.
@@ -275,36 +269,20 @@ contract ZonePortal is IZonePortal {
     /// @notice Deposit-queue checkpoints (slot 29). Pruning zeroes entries, keeping indices stable.
     DepositBucket[] public depositBuckets;
 
-    // Every append and settlement writes slot 30, so the per-block price snapshot shares it.
-
-    /// @dev Reserved for the cumulative entry weight appended since bootstrap (slot 30).
-    ///      Unwritten while every entry weighs one unit.
-    uint64 internal depositWeight;
-
-    /// @dev Reserved for the lower bound on the entry weight settled since bootstrap (slot 30).
-    ///      Unwritten while every entry weighs one unit.
-    uint64 internal settledDepositWeight;
-
-    /// @notice Tempo block whose first append or settlement fixed `depositPriceTier` (slot 30).
-    uint64 public depositPriceBlock;
-
-    /// @notice Tier charged in `depositPriceBlock`: start tier, lowered by settlement (slot 30).
-    uint64 public depositPriceTier;
-
-    /// @notice `depositCount` when checkpoints bootstrapped (slot 31).
+    /// @notice `depositCount` when checkpoints bootstrapped (slot 30).
     uint64 public depositBucketBase;
 
-    /// @notice First checkpoint index not yet pruned (slot 31).
+    /// @notice First checkpoint index not yet pruned (slot 30).
     uint64 public nextDepositBucketToPrune;
 
     /// @dev TIP-1094 minimum accepted key version; zero means the initial minimum of 1. Kept out of
     ///      slot 28, which TIP-1180 fills with the identity registrar and enforcement flag.
     uint8 internal _minimumAddressVersion;
 
-    /// @notice TIP-1150 per-token withdrawal limits (slot 32).
+    /// @notice TIP-1150 per-token withdrawal limits (slot 31).
     mapping(address token => WithdrawalLimit) internal _withdrawalLimits;
 
-    /// @notice TIP-1150 per-token queues of withdrawals waiting for limit capacity (slot 33).
+    /// @notice TIP-1150 per-token queues of withdrawals waiting for limit capacity (slot 32).
     mapping(address token => QueuedWithdrawals) internal _queuedWithdrawals;
 
     /*//////////////////////////////////////////////////////////////
@@ -1108,24 +1086,10 @@ contract ZonePortal is IZonePortal {
     /// @return fee The deposit fee in zone token units
     function calculateDepositFee() external view returns (uint128 fee) {
         fee = _operationalDepositFee();
-        // Match _chargeDepositFee: a withdrawal callback's one deposit pays no premium.
-        if (_withdrawalReentrancyStatus != CALLBACK_DEPOSIT_AVAILABLE) {
-            fee += _congestionFee(_unsettledCongestionTier());
-        }
     }
 
     function _operationalDepositFee() internal view returns (uint128) {
         return uint128(FIXED_DEPOSIT_GAS) * zoneGasRate;
-    }
-
-    /// @dev The tier of the entries unsettled in the current state.
-    function _unsettledCongestionTier() internal view returns (uint64) {
-        return (depositCount - lastProcessedDepositNumber) / DEPOSITS_PER_CONGESTION_TIER;
-    }
-
-    function _congestionFee(uint64 tier) internal pure returns (uint128) {
-        uint64 rampedTiers = tier < CONGESTION_MAX_TIER ? tier : CONGESTION_MAX_TIER;
-        return CONGESTION_MAX_FEE * rampedTiers / CONGESTION_MAX_TIER;
     }
 
     /// @notice Calculate the reserved fee for a failed-deposit bounce-back
@@ -1161,13 +1125,12 @@ contract ZonePortal is IZonePortal {
 
     function _collectDepositFunds(
         address _token,
-        uint128 amount,
-        uint128 maxFee
+        uint128 amount
     )
         internal
         returns (uint128 fee, uint128 netAmount)
     {
-        (fee, netAmount) = _chargeDepositFee(amount, maxFee);
+        (fee, netAmount) = _chargeDepositFee(amount);
 
         // TIP-20 transfers revert on failure, so no boolean check is needed here.
         ITIP20(_token).transferFrom(msg.sender, address(this), amount);
@@ -1176,34 +1139,50 @@ contract ZonePortal is IZonePortal {
         }
     }
 
-    /// @dev The fee for one deposit of `amount`, reverting above `maxFee` or when too little is
-    ///      left for a bounce-back.
-    function _chargeDepositFee(
-        uint128 amount,
-        uint128 maxFee
-    )
-        internal
-        returns (uint128 fee, uint128 netAmount)
-    {
+    /// @dev The fee for one deposit of `amount`, reverting when too little is left for a
+    ///      bounce-back.
+    function _chargeDepositFee(uint128 amount) internal returns (uint128 fee, uint128 netAmount) {
         fee = _operationalDepositFee();
-        // A withdrawal callback may return one deposit, which already paid Zone fees.
+        // A withdrawal callback may return one deposit, which skips the deposit gas floor.
         if (_withdrawalReentrancyStatus == CALLBACK_DEPOSIT_AVAILABLE) {
             _withdrawalReentrancyStatus = CALLBACK_DEPOSIT_CONSUMED;
-        } else {
-            // Neither entries nor settlements earlier in the block can raise the tier.
-            fee += _congestionFee(_snapshotCongestionTier());
         }
-        if (fee > maxFee) revert FeeTooHigh(fee, maxFee);
         if (amount < fee + calculateBouncebackFee()) revert DepositTooSmall();
         netAmount = amount - fee;
     }
 
-    /// @dev Returns this block's tier, fixed from the state before the block's first change.
-    function _snapshotCongestionTier() internal returns (uint64 tier) {
-        if (depositPriceBlock == block.number) return depositPriceTier;
-        tier = _unsettledCongestionTier();
-        depositPriceBlock = uint64(block.number);
-        depositPriceTier = tier;
+    /// @dev TIP-1171: a user deposit consumes at least `DEPOSIT_GAS_FLOOR` gas inside the portal,
+    ///      measured from entry to after its event. A withdrawal callback's one returned deposit
+    ///      is exempt, because the sequencer pays its gas.
+    modifier depositGasFloor() {
+        uint256 gasAtEntry = gasleft();
+        bool exempt = _withdrawalReentrancyStatus == CALLBACK_DEPOSIT_AVAILABLE;
+        _;
+        if (!exempt) _burnToDepositGasFloor(gasAtEntry);
+    }
+
+    /// @dev Burns the gas this deposit has used below `DEPOSIT_GAS_FLOOR` by forwarding exactly the
+    ///      shortfall to `burnForwardedGas`, which halts and consumes all of it. Reverts first if
+    ///      the 63/64 forwarding limit would forward less, so a short-gas revert stays cheap.
+    function _burnToDepositGasFloor(uint256 gasAtEntry) internal view {
+        uint256 used = gasAtEntry - gasleft();
+        if (used >= DEPOSIT_GAS_FLOOR) return;
+        uint256 shortfall = DEPOSIT_GAS_FLOOR - used;
+        if (gasleft() - gasleft() / 64 < shortfall) {
+            revert DepositGasFloorNotMet();
+        }
+        // Always fails: the callee halts. The impl is called directly, skipping the proxy hop.
+        (bool ok,) = ZONE_PORTAL_IMPL_ADDRESS.staticcall{ gas: shortfall }(
+            abi.encodeCall(this.burnForwardedGas, ())
+        );
+        ok;
+    }
+
+    /// @notice Halts, consuming all gas forwarded to it. The deposit gas floor calls it.
+    function burnForwardedGas() external pure {
+        assembly ("memory-safe") {
+            invalid()
+        }
     }
 
     /// @dev Appends one entry, checkpointing every `DEPOSITS_PER_BUCKET` entries.
@@ -1221,9 +1200,6 @@ contract ZonePortal is IZonePortal {
             depositBuckets.push().hash = currentDepositQueueHash;
             StdPrecompiles.STORAGE_CREDITS.setMode(IStorageCredits.Mode.Refund);
         }
-
-        // Exempt entries also fix the block's price before they count toward it.
-        _snapshotCongestionTier();
 
         currentDepositQueueHash = newCurrentDepositQueueHash;
         thisDeposit = ++depositCount;
@@ -1265,28 +1241,11 @@ contract ZonePortal is IZonePortal {
         address tempoRefundRecipient
     )
         external
+        depositGasFloor
         whenNotPaused
         returns (bytes32 newCurrentDepositQueueHash)
     {
-        return _deposit(
-            _token, amount, keyIndex, encrypted, tempoRefundRecipient, _operationalDepositFee()
-        );
-    }
-
-    /// @inheritdoc IZonePortal
-    function deposit(
-        address _token,
-        uint128 amount,
-        uint256 keyIndex,
-        DepositPayload calldata encrypted,
-        address tempoRefundRecipient,
-        uint128 maxFee
-    )
-        external
-        whenNotPaused
-        returns (bytes32 newCurrentDepositQueueHash)
-    {
-        return _deposit(_token, amount, keyIndex, encrypted, tempoRefundRecipient, maxFee);
+        return _deposit(_token, amount, keyIndex, encrypted, tempoRefundRecipient);
     }
 
     /// @notice Deposit with encrypted recipient and memo
@@ -1307,28 +1266,11 @@ contract ZonePortal is IZonePortal {
         address tempoRefundRecipient
     )
         external
+        depositGasFloor
         whenNotPaused
         returns (bytes32 newCurrentDepositQueueHash)
     {
-        return _deposit(
-            _token, amount, keyIndex, encrypted, tempoRefundRecipient, _operationalDepositFee()
-        );
-    }
-
-    /// @inheritdoc IZonePortal
-    function depositEncrypted(
-        address _token,
-        uint128 amount,
-        uint256 keyIndex,
-        DepositPayload calldata encrypted,
-        address tempoRefundRecipient,
-        uint128 maxFee
-    )
-        external
-        whenNotPaused
-        returns (bytes32 newCurrentDepositQueueHash)
-    {
-        return _deposit(_token, amount, keyIndex, encrypted, tempoRefundRecipient, maxFee);
+        return _deposit(_token, amount, keyIndex, encrypted, tempoRefundRecipient);
     }
 
     /// @notice TIP-1094: queue a TIP-20 transfer to a zone deposit address.
@@ -1343,6 +1285,7 @@ contract ZonePortal is IZonePortal {
         bytes32 memo
     )
         external
+        depositGasFloor
         whenNotPaused
         returns (bytes32 newCurrentDepositQueueHash)
     {
@@ -1373,9 +1316,7 @@ contract ZonePortal is IZonePortal {
             revert ITIP20.PolicyForbids();
         }
 
-        // A plain transfer cannot pass `maxFee`, so it accepts only the operational fee, like the
-        // legacy deposit signatures: during congestion the transfer reverts with `FeeTooHigh`.
-        (uint128 fee, uint128 netAmount) = _chargeDepositFee(grossAmount, _operationalDepositFee());
+        (uint128 fee, uint128 netAmount) = _chargeDepositFee(grossAmount);
         if (fee > 0) {
             ITIP20(token).transfer(admin, fee);
         }
@@ -1411,8 +1352,7 @@ contract ZonePortal is IZonePortal {
         uint128 amount,
         uint256 keyIndex,
         DepositPayload calldata encrypted,
-        address tempoRefundRecipient,
-        uint128 maxFee
+        address tempoRefundRecipient
     )
         internal
         returns (bytes32 newCurrentDepositQueueHash)
@@ -1466,7 +1406,7 @@ contract ZonePortal is IZonePortal {
             revert EncryptionKeyExpired(keyIndex, key.activationBlock, nextKey.activationBlock);
         }
 
-        (uint128 fee, uint128 netAmount) = _collectDepositFunds(_token, amount, maxFee);
+        (uint128 fee, uint128 netAmount) = _collectDepositFunds(_token, amount);
 
         // Build the queued deposit.
         Deposit memory depositData = Deposit({
@@ -2211,15 +2151,10 @@ contract ZonePortal is IZonePortal {
         );
     }
 
-    /// @dev Advances settlement, may lower this block's tier, then prunes.
+    /// @dev Advances settlement, then prunes.
     /// TODO: weigh entries as TIP-1171 specifies once an entry type weighs more than 1 unit.
     function _settleDeposits(uint64 settled) internal {
-        _snapshotCongestionTier();
         lastProcessedDepositNumber = settled;
-
-        // Appends only raise the tier, so every deposit later in the block can pay the lower one.
-        uint64 tier = _unsettledCongestionTier();
-        if (tier < depositPriceTier) depositPriceTier = tier;
         _pruneDepositBuckets();
     }
 

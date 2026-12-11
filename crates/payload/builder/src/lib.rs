@@ -64,7 +64,7 @@ use tempo_payload_types::{
     Estimator, TempoBuiltPayload, TempoPayloadAttributes, ValidationLatencyWorkload,
     estimator::FinishedBuild,
 };
-use tempo_primitives::{TempoHeader, TempoReceipt, TempoTxEnvelope};
+use tempo_primitives::{AASigned, TempoHeader, TempoReceipt, TempoTxEnvelope};
 use tempo_transaction_pool::{
     StateAwareBestTransactions, TempoTransactionPool, best::BestTransaction,
     transaction::TempoPoolTransactionError,
@@ -78,6 +78,11 @@ use tracing::{Level, Span, debug, debug_span, info, instrument, trace, warn};
 /// this margin together with known transaction, withdrawal, and extra-data lengths for Osaka size
 /// checks and pacing estimates.
 const NON_TRANSACTION_SIZE_ESTIMATE: usize = 2048;
+
+/// Most SLH-DSA signature verifications (TIP-1190) the builder includes in one block, counting the
+/// signatures of each transaction and of its inline key authorization. This bounds the time a
+/// block's SLH-DSA verification takes; it is builder policy, not a consensus rule.
+pub const MAX_BLOCK_SLH_DSA_VERIFICATIONS: usize = 256;
 
 /// Source of transactions for payload building.
 enum PayloadTransactions {
@@ -381,6 +386,7 @@ where
         let mut cumulative_gas_used = 0;
         let mut cumulative_state_gas_used = 0u64;
         let mut non_payment_gas_used = 0;
+        let mut slh_dsa_verifications = 0;
         let mut estimated_rlp_block_size = attributes
             .withdrawals
             .as_ref()
@@ -609,6 +615,22 @@ where
                 continue;
             }
 
+            let tx_slh_dsa_verifications = tx
+                .transaction
+                .inner()
+                .as_aa()
+                .map_or(0, AASigned::slh_dsa_verification_count);
+            if slh_dsa_verifications + tx_slh_dsa_verifications > MAX_BLOCK_SLH_DSA_VERIFICATIONS {
+                best_txs.mark_invalid(
+                    &pool_tx,
+                    InvalidPoolTransactionError::Other(Box::new(
+                        TempoPoolTransactionError::ExceedsBlockSlhDsaLimit,
+                    )),
+                );
+                self.metrics.inc_pool_tx_skipped("exceeds_slh_dsa_limit");
+                continue;
+            }
+
             check_cancel!();
             if is_payment {
                 payment_transactions += 1;
@@ -740,6 +762,7 @@ where
 
             trace!("Transaction executed");
             pool_transactions_included += 1;
+            slh_dsa_verifications += tx_slh_dsa_verifications;
             estimated_rlp_block_size += tx_rlp_length;
             let receipt = executor.receipts().last().unwrap().clone();
             if !receipt.success {
