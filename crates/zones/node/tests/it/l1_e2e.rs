@@ -8,9 +8,9 @@ use crate::utils::{
     AllowlistSetup, ClusterConfig, DEFAULT_POLL, L1_TIMEOUT, L1TestNode, Network, PolicySeed,
     RouterCallbackArgs, RouterDepositArgs, STABLECOIN_DEX_ADDRESS, WithdrawalArgs, ZoneAccount,
     ZoneCreationConfig, ZoneGenesis, ZoneLaunch, ZoneTestNode, assert_same_block,
-    deposit_allowlist_admin, fetch_submit_batch_call, poll_until, seed_raw_tip403_policy,
-    seed_raw_tip403_token_policy, spawn_sequencer, spawn_sequencer_with_config,
-    start_real_p2p_cluster, wait_all_at,
+    deposit_allowlist_admin, dev_account, fetch_submit_batch_call, poll_until,
+    seed_raw_tip403_policy, seed_raw_tip403_token_policy, signer_at, spawn_sequencer,
+    spawn_sequencer_with_config, start_real_p2p_cluster, wait_all_at,
 };
 use alloy::{
     primitives::{Address, B256, Bytes, U256},
@@ -513,8 +513,8 @@ async fn test_many_concurrent_withdrawals_are_batched() -> eyre::Result<()> {
     const WITHDRAWAL_COUNT: usize =
         ACCOUNT_COUNT as usize + REPEATED_ACCOUNT_COUNT * (WITHDRAWALS_PER_REPEATED_ACCOUNT - 1);
     const MAX_WITHDRAWALS_PER_BATCH: usize = 2;
-    // The 1.25M per-transaction overhead plus two 1M simple withdrawals.
-    const TEST_MAX_BATCH_GAS: u64 = 3_250_000;
+    // The 1.25M per-transaction overhead plus two 1.4M simple withdrawals, the T15 reservation.
+    const TEST_MAX_BATCH_GAS: u64 = 4_050_000;
     const TEST_MAX_IN_FLIGHT_BATCHES: usize = 2;
     const DEPOSIT_AMOUNT: u128 = 2_000_000;
     const WITHDRAWAL_AMOUNT: u128 = 250_000;
@@ -562,6 +562,7 @@ async fn test_many_concurrent_withdrawals_are_batched() -> eyre::Result<()> {
             max_batch_gas: TEST_MAX_BATCH_GAS,
             max_in_flight_batches: TEST_MAX_IN_FLIGHT_BATCHES,
         },
+        Duration::from_millis(500),
     )
     .await;
     let withdrawal_start_block = l1.provider().get_block_number().await?;
@@ -1065,6 +1066,84 @@ async fn test_queued_plain_withdrawal_bounces_after_recipient_revocation() -> ey
         ],
     )
     .await?;
+
+    Ok(())
+}
+
+/// TIP-1150: a plain withdrawal larger than its token's withdrawal limit enters the token queue and
+/// is paid in installments by the sequencer's drain, with no other call. Drains run on the
+/// withdrawal processor's wakes, so they do not wait for its fallback poll interval.
+#[test_case::test_case(Duration::from_millis(500))]
+#[test_case::test_case(Duration::from_secs(3_600))]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_withdrawal_over_limit_is_paid_automatically_in_installments(
+    withdrawal_poll_interval: Duration,
+) -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let l1 = L1TestNode::start().await?;
+    let portal_address = l1.deploy_zone().await?;
+    let zone = ZoneTestNode::start_from_l1(&l1, portal_address).await?;
+    zone.wait_for_l2_tempo_finalized(0, L1_TIMEOUT).await?;
+
+    // Only the portal admin may set the limit.
+    let max_amount = 100_000u128;
+    let admin = l1.admin_provider();
+    let portal = ZonePortal::new(portal_address, &admin);
+    let receipt = portal
+        .setWithdrawalLimit(PATH_USD_ADDRESS, max_amount, 1)
+        .send()
+        .await?
+        .get_receipt()
+        .await?;
+    eyre::ensure!(receipt.status(), "setWithdrawalLimit reverted");
+
+    let mut account = ZoneAccount::from_l1_and_zone(&l1, &zone, portal_address);
+    let recipient = l1.admin_address();
+    let amount = 250_000u128;
+    l1.fund_user(account.address(), 2 * amount).await?;
+    account.deposit(2 * amount, L1_TIMEOUT, &zone).await?;
+    let before = l1.balance_of(PATH_USD_ADDRESS, recipient).await?;
+    let mut args = WithdrawalArgs::new(amount);
+    args.to = Some(recipient);
+    account.withdraw_with(args).await?;
+
+    let _sequencer = spawn_sequencer_with_config(
+        &l1,
+        &zone,
+        portal_address,
+        l1.dev_signer(),
+        zone_sequencer::BatchAnchorConfig::default(),
+        zone_sequencer::WithdrawalBatchLimits::default(),
+        withdrawal_poll_interval,
+    )
+    .await;
+    l1.wait_for_balance(
+        PATH_USD_ADDRESS,
+        recipient,
+        before + U256::from(amount),
+        Duration::from_secs(90),
+    )
+    .await?;
+
+    let reader = ZonePortal::new(portal_address, l1.provider());
+    let bounds = reader.queuedWithdrawals(PATH_USD_ADDRESS).call().await?;
+    assert_eq!(bounds.head, 1, "the withdrawal was queued once");
+    assert_eq!(bounds.tail, 1, "the token queue is empty");
+    let paid = reader
+        .QueuedWithdrawalPaid_filter()
+        .topic1(PATH_USD_ADDRESS)
+        .from_block(0)
+        .query()
+        .await?
+        .into_iter()
+        .map(|(event, _)| (event.paid, event.remaining))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paid,
+        [(100_000, 150_000), (100_000, 50_000), (50_000, 0)],
+        "installments of at most maxAmount, in order"
+    );
 
     Ok(())
 }
@@ -2516,8 +2595,8 @@ async fn test_transfer_allowlist_restricts_both_parties() -> eyre::Result<()> {
     const AMOUNT: u128 = 1_000_000;
     const TRANSFER_GAS: u64 = 500_000;
 
-    let [alice] = signers();
-    let [bob, carol] = actors();
+    let alice = signer_at(300);
+    let [bob, carol] = [dev_account(301), dev_account(302)];
     let cluster = start_real_p2p_cluster(ClusterConfig {
         deposit_allowlist: Some(AllowlistSetup {
             seed: vec![alice.address(), bob],
@@ -2529,7 +2608,7 @@ async fn test_transfer_allowlist_restricts_both_parties() -> eyre::Result<()> {
     let rpc = cluster.rpc_node();
     let (l1, leader) = (&cluster.l1, &cluster.nodes[0]);
 
-    let opt_in_block = leader.enable_transfers(true).await?;
+    let opt_in_block = leader.enable_transfers().await?;
     let mut account = ZoneAccount::with_signer(alice.clone(), l1, leader, cluster.portal_address);
     // Alice is a fresh key, so fund her L1 gas too.
     l1.fund_user(alice.address(), 2 * AMOUNT).await?;
@@ -2692,8 +2771,8 @@ async fn test_rpc_node_mirrors_transfer_allowlist() -> eyre::Result<()> {
     const AMOUNT: u128 = 1_000_000;
     const TRANSFER_GAS: u64 = 500_000;
 
-    let [alice] = signers();
-    let [bob] = actors();
+    let alice = signer_at(300);
+    let bob = dev_account(301);
     // Without the admin the RPC node relays no writes but still mirrors the sequencers' list.
     let cluster = start_real_p2p_cluster(ClusterConfig {
         deposit_allowlist: Some(AllowlistSetup {
@@ -2706,7 +2785,7 @@ async fn test_rpc_node_mirrors_transfer_allowlist() -> eyre::Result<()> {
     let rpc = cluster.rpc_node();
     let (l1, leader) = (&cluster.l1, &cluster.nodes[0]);
 
-    let opt_in_block = leader.enable_transfers(true).await?;
+    let opt_in_block = leader.enable_transfers().await?;
     let mut account = ZoneAccount::with_signer(alice.clone(), l1, leader, cluster.portal_address);
     // Alice is a fresh key, so fund her L1 gas too.
     l1.fund_user(alice.address(), 2 * AMOUNT).await?;
@@ -3085,7 +3164,7 @@ async fn test_blacklisted_sender_transfer_rejected() -> eyre::Result<()> {
     zone.wait_for_l2_tempo_finalized(0, L1_TIMEOUT).await?;
 
     // Opt the zone into transfers so the rejection below comes from the sender blacklist.
-    zone.enable_transfers(true).await?;
+    zone.enable_transfers().await?;
 
     // --- Step 4: Deposit to Alice via the admin account ---
     // Alice is blacklisted as a sender, so she can't transfer pathUSD on L1
@@ -3128,7 +3207,7 @@ async fn test_blacklisted_sender_transfer_rejected() -> eyre::Result<()> {
     // --- Step 5: Alice simulates a transfer → should be rejected ---
     // Use an exact stateful call instead of waiting on pool inclusion: policy-invalid
     // transactions are allowed to remain pending, so absence of a receipt is not proof.
-    let bob = Address::with_last_byte(0xBB);
+    let bob = dev_account(301);
 
     let alice_provider = alloy::providers::ProviderBuilder::new()
         .wallet(alice_signer)

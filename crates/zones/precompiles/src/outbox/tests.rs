@@ -3,6 +3,7 @@ use super::*;
 use alloy_primitives::{Bytes, address};
 use alloy_sol_types::{SolCall, SolInterface};
 use evm2::precompiles::PrecompileHalt;
+use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::zones::IZoneOutbox as ZoneOutboxAbi;
 use tempo_precompiles::{
     PATH_USD_ADDRESS,
@@ -130,6 +131,34 @@ fn pending_withdrawal_getters_require_sequencer_or_system(calldata: Vec<u8>) -> 
     );
 
     Ok(())
+}
+
+#[test_case(TempoHardfork::T14, ZoneOutboxAbi::pendingWithdrawalsCountCall {}.abi_encode() => true)]
+#[test_case(TempoHardfork::T14, ZoneOutboxAbi::getPendingWithdrawalsCall {}.abi_encode() => true)]
+#[test_case(TempoHardfork::T15, ZoneOutboxAbi::pendingWithdrawalsCountCall {}.abi_encode() => false)]
+#[test_case(TempoHardfork::T15, ZoneOutboxAbi::getPendingWithdrawalsCall {}.abi_encode() => false)]
+fn pending_withdrawal_getters_require_zero_caller_from_t15(
+    hardfork: TempoHardfork,
+    calldata: Vec<u8>,
+) -> bool {
+    let mut env = ZoneSpec { hardfork, ..spec() }.apply().unwrap();
+    assert!(
+        env.call(Address::ZERO, ZONE_OUTBOX_ADDRESS, &calldata)
+            .unwrap()
+            .is_success()
+    );
+    assert_revert(
+        env.call(ALICE, ZONE_OUTBOX_ADDRESS, &calldata),
+        ZoneOutboxError::only_sequencer(),
+    );
+
+    let output = env.call(SEQUENCER, ZONE_OUTBOX_ADDRESS, calldata).unwrap();
+    if output.is_revert() {
+        assert_eq!(output.bytes, ZoneOutboxError::only_sequencer().abi_encode());
+        false
+    } else {
+        true
+    }
 }
 
 #[test]

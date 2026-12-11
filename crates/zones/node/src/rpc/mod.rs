@@ -1035,7 +1035,7 @@ fn filter_earlier_block(block: Option<BlockId>) -> Option<BlockId> {
     block.filter(|block| !block.is_latest() && !block.is_pending())
 }
 
-/// Fails with `E`'s `Unauthorized()` revert unless `ZoneIdentity.canRead` allows all `reads`.
+/// Fails with `E`'s `Unauthorized()` revert unless `ZoneIdentity` allows all `reads` at the latest block.
 fn ensure_can_read<E, P>(
     provider: &P,
     reads: alloy_map::HashSet<DelegatedRead>,
@@ -1049,7 +1049,7 @@ where
     }
     match read_access::identity_allows(provider, |identity| {
         for read in reads {
-            if !identity.can_read(read.reader, read.account)? {
+            if !identity.allows_read(&read)? {
                 return Ok(false);
             }
         }
@@ -1528,7 +1528,7 @@ where
             }
 
             self.enforce_authorized(&mut request, &auth)?;
-            zone_rpc::policy::enforce_registration_recipient(&request, auth.caller)?;
+            zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
 
             let Some(block) = filter_earlier_block(block) else {
                 let result = EthCall::call(
@@ -1580,7 +1580,7 @@ where
             }
 
             self.enforce_authorized(&mut request, &auth)?;
-            zone_rpc::policy::enforce_registration_recipient(&request, auth.caller)?;
+            zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
 
             let Some(block) = filter_earlier_block(block) else {
                 let result = EthCall::estimate_gas_at(
@@ -1649,7 +1649,7 @@ where
             self.enforce_authorized(&mut request, &auth)?;
             // Filling without a gas limit estimates gas, which simulates the call.
             if request.inner.gas.is_none() {
-                zone_rpc::policy::enforce_registration_recipient(&request, auth.caller)?;
+                zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
             }
 
             // Prefill the users request so the `fill_transaction` doesnt leak dynamic fee estimates via
@@ -1790,6 +1790,13 @@ where
 
             let scope =
                 zone_rpc::filter::scope_log_filter(&mut filter, &caller, &self.zone_tokens())?;
+            // Checked up front, like `eth_getLogs`, so a reader without access is refused rather
+            // than subscribed to logs it can never receive.
+            if !read_access::can_read_logs(&provider, caller, scope).map_err(eyre_internal)? {
+                return Err(JsonRpcError::invalid_params(
+                    "no read access to the filtered logs",
+                ));
+            }
 
             let stream = provider
                 .canonical_state_stream()
@@ -1825,21 +1832,20 @@ where
                             ),
                         }
                     }
-                    // Rechecked per update, so a revoked reader stops receiving logs.
-                    if !all_logs.is_empty()
-                        && !read_access::can_read_logs(api.provider(), caller, scope)
-                            .unwrap_or_else(|error| {
-                                tracing::error!(
-                                    target: "rpc",
-                                    %error,
-                                    "Failed to check subscription log read access"
-                                );
-                                false
-                            })
-                    {
-                        all_logs.clear();
+                    // Rechecked per update; a revoked reader's subscription fails, which closes
+                    // the session, at the first logs it may no longer read.
+                    if !all_logs.is_empty() {
+                        let denied = match read_access::can_read_logs(api.provider(), caller, scope)
+                        {
+                            Ok(true) => None,
+                            Ok(false) => Some(JsonRpcError::internal("log read access revoked")),
+                            Err(error) => Some(eyre_internal(error)),
+                        };
+                        if let Some(error) = denied {
+                            return futures::stream::iter(vec![Err(error)]);
+                        }
                     }
-                    futures::stream::iter(all_logs)
+                    futures::stream::iter(all_logs.into_iter().map(Ok).collect::<Vec<_>>())
                 });
 
             // Renumber `log_index` per-transaction so a log seen live over the
@@ -1848,11 +1854,12 @@ where
             // Logs arrive in block order grouped by tx, which is what `LogOrderingRedactor` needs.
             let mut log_redactor = zone_rpc::filter::LogOrderingRedactor::default();
             let stream = stream.filter_map(move |log| {
-                std::future::ready(
-                    scope
+                std::future::ready(match log {
+                    Ok(log) => scope
                         .includes(&log)
                         .then(|| to_raw(&log_redactor.redact(log))),
-                )
+                    Err(error) => Some(Err(error)),
+                })
             });
             let stream: zone_rpc::WsSubscriptionStream = Box::pin(stream);
             Ok(stream)
@@ -1950,51 +1957,69 @@ where
             })?;
             to_raw(&DeriveDepositAddressesResponse {
                 zone_block_hash: settled,
-                version: derived.0,
-                addresses: derived.1,
+                version: derived.version,
+                recipient: derived.recipient,
+                creator: derived.creator,
+                addresses: derived.addresses,
             })
         })
     }
 }
 
+/// Deposit addresses derived for one master ID, with the bindings they were derived from.
+#[derive(Debug, PartialEq, Eq)]
+struct DerivedDepositAddresses {
+    version: u8,
+    recipient: Address,
+    creator: Address,
+    addresses: Vec<Address>,
+}
+
 /// Derives TIP-1094 deposit addresses for `request` from zone state in the current storage context.
 ///
-/// The master ID must be registered to `caller`; an unregistered ID and another recipient's ID
-/// fail alike, so the method does not reveal registrations. The version defaults to the highest
-/// initialized key version and must not be below the portal's minimum.
+/// The caller must be the master ID's recipient or its nonzero creator; an unregistered ID and
+/// anyone else's ID fail alike, so the method does not reveal registrations. The version defaults
+/// to the highest initialized key version and must not be below the portal's minimum.
 fn derive_deposit_addresses(
     zone_id: u32,
     minimum_version: u8,
     caller: Address,
     request: &DeriveDepositAddressesRequest,
-) -> Result<(u8, Vec<Address>), JsonRpcError> {
-    let recipient = zone_precompiles::address_registry::ZoneAddressRegistry::new()
-        .recipient_of(request.master_id)
-        .map_err(internal)?;
-    if recipient.is_zero() || recipient != caller {
+) -> Result<DerivedDepositAddresses, JsonRpcError> {
+    let registry = zone_precompiles::address_registry::ZoneAddressRegistry::new();
+    let recipient = registry.recipient_of(request.master_id).map_err(internal)?;
+    let creator = registry.creator_of(request.master_id).map_err(internal)?;
+    if !zone_rpc::policy::is_registration_party(caller, recipient, creator) {
         return Err(JsonRpcError::invalid_params(
             "masterId is not registered to the caller",
         ));
     }
 
-    // Keys initialize in order, so the initialized versions are 1 through the first gap.
     let inbox = zone_precompiles::inbox::ZoneInbox::new();
-    let mut keys = Vec::new();
-    for version in 1..=u8::MAX {
-        match inbox.virtual_address_key(version).map_err(internal)? {
-            Some(key) => keys.push(key),
-            None => break,
+    let selected = match request.version {
+        Some(0) => None,
+        Some(version) => inbox
+            .virtual_address_key(version)
+            .map_err(internal)?
+            .map(|key| (version, key)),
+        // Keys initialize in order, so the highest initialized version is the last before the
+        // first gap.
+        None => {
+            let mut highest = None;
+            for version in 1..=u8::MAX {
+                let Some(key) = inbox.virtual_address_key(version).map_err(internal)? else {
+                    break;
+                };
+                highest = Some((version, key));
+            }
+            highest
         }
-    }
-    let highest = keys.len() as u8;
-    let version = request.version.unwrap_or(highest);
-    if version == 0 || version > highest || version < minimum_version {
+    };
+    let Some((version, key)) = selected.filter(|&(version, _)| version >= minimum_version) else {
         return Err(JsonRpcError::invalid_params(
             "address version is not initialized or is retired",
         ));
-    }
-
-    let key = keys[usize::from(version - 1)];
+    };
     let addresses = request
         .user_tags
         .iter()
@@ -2011,7 +2036,12 @@ fn derive_deposit_addresses(
             .encode()
         })
         .collect();
-    Ok((version, addresses))
+    Ok(DerivedDepositAddresses {
+        version,
+        recipient,
+        creator,
+        addresses,
+    })
 }
 
 /// Who created a filter, and whose logs it returns.
@@ -2278,7 +2308,7 @@ mod tests {
     use alloy_provider::ProviderBuilder;
     use jsonrpsee::{
         Methods,
-        types::{Response, response::Success},
+        types::{ErrorCode, Response, response::Success},
     };
     use reth_provider::test_utils::MockEthProvider;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2688,7 +2718,7 @@ mod tests {
         )
         .await
         .expect_err("zone_setLeader no longer accepts runtime recovery options");
-        assert!(error.to_string().contains("Invalid params"));
+        assert_eq!(error.code(), ErrorCode::InvalidParams.code());
 
         let error = rpc_call::<ForceRecoveryResponse>(
             &module,
@@ -2866,5 +2896,90 @@ mod tests {
         let stale_ids = stale_filter_owner_ids(Vec::new(), &HashSet::new());
 
         assert!(stale_ids.is_empty());
+    }
+
+    #[test]
+    fn derivation_is_served_to_the_recipient_and_creator_only() {
+        let recipient = Address::repeat_byte(0xb0);
+        let creator = Address::repeat_byte(0xc0);
+        let other = Address::repeat_byte(0xd0);
+        crate::test_utils::with_address_key(B256::repeat_byte(0x01), || {
+            let mut registry = zone_precompiles::address_registry::ZoneAddressRegistry::new();
+            let plain = registry
+                .register_master(7, recipient, Address::ZERO, B256::ZERO)
+                .unwrap();
+            let created = registry
+                .register_master(7, recipient, creator, B256::ZERO)
+                .unwrap();
+            const NOT_REGISTERED: &str = "masterId is not registered to the caller";
+            let derive = |caller, master_id| {
+                derive_deposit_addresses(
+                    7,
+                    1,
+                    caller,
+                    &DeriveDepositAddressesRequest {
+                        master_id,
+                        user_tags: vec![1, 2],
+                        version: None,
+                    },
+                )
+            };
+
+            let by_recipient = derive(recipient, created).unwrap();
+            let by_creator = derive(creator, created).unwrap();
+            assert_eq!(by_recipient, by_creator);
+            assert_eq!(by_creator.recipient, recipient);
+            assert_eq!(by_creator.creator, creator);
+            assert_eq!(by_creator.addresses.len(), 2);
+
+            // The creator can't derive the recipient's other master IDs, nor can anyone else.
+            assert_eq!(derive(creator, plain).unwrap_err().message, NOT_REGISTERED);
+            assert_eq!(derive(other, created).unwrap_err().message, NOT_REGISTERED);
+            assert_eq!(
+                derive(Address::ZERO, plain).unwrap_err().message,
+                NOT_REGISTERED
+            );
+            let own = derive(recipient, plain).unwrap();
+            assert_eq!(own.creator, Address::ZERO);
+            assert_ne!(own.addresses, by_creator.addresses);
+        });
+    }
+
+    #[test]
+    fn derivation_uses_the_requested_or_highest_initialized_version() {
+        let recipient = Address::repeat_byte(0xb0);
+        crate::test_utils::with_address_key(B256::repeat_byte(0x01), || {
+            zone_precompiles::inbox::ZoneInbox::new()
+                .initialize_virtual_address_key_for_test(2, B256::repeat_byte(0x02))
+                .unwrap();
+            let master_id = zone_precompiles::address_registry::ZoneAddressRegistry::new()
+                .register_master(7, recipient, Address::ZERO, B256::ZERO)
+                .unwrap();
+            const UNAVAILABLE: &str = "address version is not initialized or is retired";
+            let derive = |minimum_version, version| {
+                derive_deposit_addresses(
+                    7,
+                    minimum_version,
+                    recipient,
+                    &DeriveDepositAddressesRequest {
+                        master_id,
+                        user_tags: vec![1],
+                        version,
+                    },
+                )
+            };
+
+            let highest = derive(1, None).unwrap();
+            assert_eq!(highest.version, 2);
+            assert_eq!(derive(1, Some(2)).unwrap(), highest);
+            let first = derive(1, Some(1)).unwrap();
+            assert_eq!(first.version, 1);
+            assert_ne!(first.addresses, highest.addresses);
+
+            assert_eq!(derive(1, Some(0)).unwrap_err().message, UNAVAILABLE);
+            assert_eq!(derive(1, Some(3)).unwrap_err().message, UNAVAILABLE);
+            assert_eq!(derive(2, Some(1)).unwrap_err().message, UNAVAILABLE);
+            assert_eq!(derive(3, None).unwrap_err().message, UNAVAILABLE);
+        });
     }
 }
