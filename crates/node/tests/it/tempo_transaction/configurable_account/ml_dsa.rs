@@ -1,7 +1,7 @@
 //! ML-DSA-87 standalone senders, configurable account owner approvals and `ISignatureVerifier`
-//! signatures (TIP-1193, signature type `0x0a`) from T15, and their rejection before it.
+//! signatures (TIP-1193, signature type `0x0a`) from T16, and their rejection before it.
 use super::{
-    slh_dsa::{SlhDsaOwner, Target, config, signed_by_all, t15_environment},
+    slh_dsa::{SlhDsaOwner, Target, config, signed_by_all, t15_environment, t16_environment},
     *,
 };
 use alloy::{consensus::SignableTransaction, sol_types::SolError};
@@ -72,7 +72,7 @@ fn standalone(ml: &MlDsaOwner, tx: &TempoTransaction) -> TempoSignature {
 /// accepts the mixed quorum.
 #[tokio::test(flavor = "multi_thread")]
 async fn ecdsa_slh_dsa_and_ml_dsa_sign_three_of_three() -> eyre::Result<()> {
-    let mut env = t15_environment().await?;
+    let mut env = t16_environment().await?;
     let chain_id = env.chain_id();
     let ecdsa = signer(0xa1);
     let slh = SlhDsaOwner::new(0xa2);
@@ -196,12 +196,12 @@ async fn ecdsa_slh_dsa_and_ml_dsa_sign_three_of_three() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A standalone ML-DSA-87 EOA (`0x0a`) sends from T15 for exactly its intrinsic verification gas
+/// A standalone ML-DSA-87 EOA (`0x0a`) sends from T16 for exactly its intrinsic verification gas
 /// over an ECDSA EOA, its estimate covers the send, and a signature in the message context or over
 /// other transaction bytes does not recover the sender.
 #[tokio::test(flavor = "multi_thread")]
 async fn standalone_ml_dsa_eoa_sends() -> eyre::Result<()> {
-    let mut env = t15_environment().await?;
+    let mut env = t16_environment().await?;
     let chain_id = env.chain_id();
     let ml = MlDsaOwner::new(0xb1);
     let ecdsa = signer(0xb2);
@@ -256,11 +256,11 @@ async fn standalone_ml_dsa_eoa_sends() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Before T15, a standalone ML-DSA sender, an ML-DSA owner approval and an ML-DSA `recover` are
+/// Before T16, a standalone ML-DSA sender, an ML-DSA owner approval and an ML-DSA `recover` are
 /// rejected.
 #[tokio::test(flavor = "multi_thread")]
 async fn ml_dsa_rejected_when_inactive() -> eyre::Result<()> {
-    let mut env = environment().await?;
+    let mut env = t15_environment().await?;
     let chain_id = env.chain_id();
     let ml = MlDsaOwner::new(0xb3);
     env.fund_account(ml.address()).await?;
@@ -298,11 +298,11 @@ async fn ml_dsa_rejected_when_inactive() -> eyre::Result<()> {
     Ok(())
 }
 
-/// From T15, `recover` and `verify` accept an ML-DSA signature in the `tempo:message:v1` context
+/// From T16, `recover` and `verify` accept an ML-DSA signature in the `tempo:message:v1` context
 /// only.
 #[tokio::test(flavor = "multi_thread")]
 async fn signature_verifier_recovers_ml_dsa() -> eyre::Result<()> {
-    let env = t15_environment().await?;
+    let env = t16_environment().await?;
     let ml = MlDsaOwner::new(0xb5);
     let verifier = ISignatureVerifier::new(SIGNATURE_VERIFIER_ADDRESS, env.provider());
     let hash = B256::repeat_byte(0x60);

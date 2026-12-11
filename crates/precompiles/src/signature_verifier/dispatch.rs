@@ -11,7 +11,7 @@ use tempo_primitives::MAX_WEBAUTHN_SIGNATURE_LENGTH;
 pub const MAX_CALLDATA_LEN: usize =
     4 + 32 * 4 + (MAX_WEBAUTHN_SIGNATURE_LENGTH + 1).next_multiple_of(32);
 
-/// From T15, the maximum `recover` and `verify` calldata size: `verify(address,bytes32,bytes)`
+/// From T16, the maximum `recover` and `verify` calldata size: `verify(address,bytes32,bytes)`
 /// with an SLH-DSA signature (`8,036` bytes) fits (TIP-1190). Other selectors keep
 /// [`MAX_CALLDATA_LEN`].
 const MAX_VERIFIER_RECOVER_CALLDATA: usize = 8_192;
@@ -24,7 +24,7 @@ impl Precompile for SignatureVerifier {
 
         // `verifyConfigurableAccount` and `verifyKeychain` input, which can carry a configurable
         // account signature, is bounded by its decoder and already charged.
-        let max_calldata_len = if self.storage.spec().is_t15()
+        let max_calldata_len = if self.storage.spec().is_t16()
             && [
                 ISignatureVerifier::recoverCall::SELECTOR,
                 ISignatureVerifier::verifyCall::SELECTOR,
@@ -521,9 +521,9 @@ mod tests {
 
     #[test_case(slh_signature)]
     #[test_case(ml_signature)]
-    fn test_post_quantum_recover_and_verify_from_t15(sign: PostQuantumSigner) -> eyre::Result<()> {
+    fn test_post_quantum_recover_and_verify_from_t16(sign: PostQuantumSigner) -> eyre::Result<()> {
         use tempo_primitives::crypto::SlhDsaPayload;
-        with_storage(TempoHardfork::T15, || {
+        with_storage(TempoHardfork::T16, || {
             let hash = B256::repeat_byte(0xA5);
             let (owner, signature) = sign(7, &SlhDsaPayload::message(hash));
 
@@ -568,16 +568,16 @@ mod tests {
 
     #[test_case(slh_signature)]
     #[test_case(ml_signature)]
-    fn test_post_quantum_recover_rejected_before_t15(sign: PostQuantumSigner) -> eyre::Result<()> {
+    fn test_post_quantum_recover_rejected_before_t16(sign: PostQuantumSigner) -> eyre::Result<()> {
         use tempo_primitives::crypto::SlhDsaPayload;
-        with_storage(TempoHardfork::T14, || {
+        with_storage(TempoHardfork::T15, || {
             let hash = B256::repeat_byte(0xA5);
             let (_, signature) = sign(7, &SlhDsaPayload::message(hash));
             let calldata = ISignatureVerifier::recoverCall { hash, signature }.abi_encode();
             let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
             expect_precompile_revert(&result, SignatureVerifierError::invalid_format());
 
-            // Decoding alone also rejects it before T15.
+            // Decoding alone also rejects it before T16.
             let (_, signature) = sign(7, &SlhDsaPayload::message(hash));
             assert!(SignatureVerifier::new().recover(hash, &signature).is_err());
             Ok(())
@@ -585,8 +585,8 @@ mod tests {
     }
 
     #[test]
-    fn test_padded_keychain_admin_calldata_reverts_from_t15() -> eyre::Result<()> {
-        with_storage(TempoHardfork::T15, || {
+    fn test_padded_keychain_admin_calldata_reverts_from_t16() -> eyre::Result<()> {
+        with_storage(TempoHardfork::T16, || {
             let root = PrivateKeySigner::random();
             let account = root.address();
             let hash = B256::repeat_byte(0x67);
@@ -612,8 +612,8 @@ mod tests {
     }
 
     #[test]
-    fn test_oversized_calldata_reverts_from_t15() -> eyre::Result<()> {
-        with_storage(TempoHardfork::T15, || {
+    fn test_oversized_calldata_reverts_from_t16() -> eyre::Result<()> {
+        with_storage(TempoHardfork::T16, || {
             let calldata = vec![0u8; MAX_VERIFIER_RECOVER_CALLDATA + 1];
             let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
             expect_precompile_revert(&result, SignatureVerifierError::invalid_format());

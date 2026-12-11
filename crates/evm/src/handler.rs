@@ -1408,8 +1408,8 @@ fn prepare_aa(
     }) {
         return Err(ConfigurableAccountError::InvalidSignatureContext.into());
     }
-    // Standalone SLH-DSA and ML-DSA senders (TIP-1190, TIP-1193) activate at T15.
-    if signed.signature().is_post_quantum() && !spec.is_t15() {
+    // Standalone SLH-DSA and ML-DSA senders (TIP-1190, TIP-1193) activate at T16.
+    if signed.signature().is_post_quantum() && !spec.is_t16() {
         return Err(ConfigurableAccountError::PostQuantumInactive.into());
     }
     // Validate AA transaction structure (calls list, CREATE rules)

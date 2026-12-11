@@ -26,11 +26,11 @@ impl SignatureVerifier {
         self.__initialize()
     }
 
-    /// `recover`: from T15 also accepts SLH-DSA (TIP-1190) and ML-DSA (TIP-1193), signed under
+    /// `recover`: from T16 also accepts SLH-DSA (TIP-1190) and ML-DSA (TIP-1193), signed under
     /// `tempo:message:v1`.
     pub fn recover(&self, hash: B256, signature: &[u8]) -> Result<Address> {
         // Parse and validate signature (handles size checks + type disambiguation).
-        let sig = if self.storage.spec().is_t15() {
+        let sig = if self.storage.spec().is_t16() {
             PrimitiveSignature::from_standalone_bytes(signature)
         } else {
             PrimitiveSignature::from_bytes(signature)
@@ -190,8 +190,8 @@ impl SignatureVerifier {
         let Some(signature) = signature.as_configurable_account() else {
             return Err(SignatureVerifierError::invalid_format().into());
         };
-        // Post-quantum owner approvals (TIP-1190, TIP-1193) are malformed before T15.
-        if signature.has_post_quantum_approval() && !self.storage.spec().is_t15() {
+        // Post-quantum owner approvals (TIP-1190, TIP-1193) are malformed before T16.
+        if signature.has_post_quantum_approval() && !self.storage.spec().is_t16() {
             return Err(SignatureVerifierError::invalid_format().into());
         }
         Ok(self

@@ -336,12 +336,12 @@ fn validate_configurable_roles(
     if roles.iter().any(Option::is_some) && !spec.is_t14() {
         return Err(ConfigurableAccountError::UnsupportedContext.into());
     }
-    // Post-quantum owner approvals (TIP-1190, TIP-1193) activate at T15 and authorize only the
+    // Post-quantum owner approvals (TIP-1190, TIP-1193) activate at T16 and authorize only the
     // account's own
     // transaction.
     for role in roles.iter().flatten() {
         if role.signature.has_post_quantum_approval() {
-            if !spec.is_t15() {
+            if !spec.is_t16() {
                 return Err(ConfigurableAccountError::PostQuantumInactive.into());
             }
             if !matches!(role.signed, ConfigurableRoleSigned::Transaction) {

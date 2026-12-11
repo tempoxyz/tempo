@@ -1,5 +1,5 @@
 //! SLH-DSA-SHAKE-128s configurable account owner approvals (TIP-1190, signature type `0x06`)
-//! from T15, and their rejection before it.
+//! from T16, and their rejection before it.
 use super::*;
 use alloy::{consensus::SignableTransaction, sol_types::SolError};
 use jsonrpsee::types::error::INVALID_PARAMS_CODE;
@@ -39,10 +39,19 @@ impl SlhDsaOwner {
     }
 }
 
-/// A network with T15 active from genesis.
+/// A network with T15 active from genesis and T16 not scheduled.
 pub(super) async fn t15_environment() -> eyre::Result<Localnet> {
     environment_with_genesis(|genesis| {
         genesis["config"]["t15Time"] = json!(0);
+    })
+    .await
+}
+
+/// A network with T15 and T16 active from genesis.
+pub(super) async fn t16_environment() -> eyre::Result<Localnet> {
+    environment_with_genesis(|genesis| {
+        genesis["config"]["t15Time"] = json!(0);
+        genesis["config"]["t16Time"] = json!(0);
     })
     .await
 }
@@ -207,7 +216,7 @@ async fn estimate(
 /// SLH-DSA-signed `updateConfig`, and then rejects a passkey-signed transaction.
 #[tokio::test(flavor = "multi_thread")]
 async fn slh_dsa_owner_signs_and_removes_the_passkey() -> eyre::Result<()> {
-    let mut env = t15_environment().await?;
+    let mut env = t16_environment().await?;
     let chain_id = env.chain_id();
     let passkey = P256Owner::new(0x61);
     let slh = SlhDsaOwner::new(0x62);
@@ -324,11 +333,11 @@ async fn slh_dsa_owner_signs_and_removes_the_passkey() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Before T15, a configurable account signature with an SLH-DSA approval is rejected before
+/// Before T16, a configurable account signature with an SLH-DSA approval is rejected before
 /// execution, while the same account still signs with its passkey.
 #[tokio::test(flavor = "multi_thread")]
 async fn slh_dsa_owner_rejected_when_inactive() -> eyre::Result<()> {
-    let mut env = environment().await?;
+    let mut env = t15_environment().await?;
     let chain_id = env.chain_id();
     let passkey = P256Owner::new(0x71);
     let slh = SlhDsaOwner::new(0x72);
@@ -367,7 +376,7 @@ async fn slh_dsa_owner_rejected_when_inactive() -> eyre::Result<()> {
 /// approval costs exactly its verification and encoding gas over a second ECDSA approval.
 #[tokio::test(flavor = "multi_thread")]
 async fn ecdsa_and_slh_dsa_128s_sign_two_of_two() -> eyre::Result<()> {
-    let mut env = t15_environment().await?;
+    let mut env = t16_environment().await?;
     let chain_id = env.chain_id();
     let ecdsa = signer(0x81);
     let slh = SlhDsaOwner::new(0x82);
@@ -452,12 +461,12 @@ fn standalone(slh: &SlhDsaOwner, tx: &TempoTransaction) -> TempoSignature {
     TempoSignature::Primitive(slh.sign(&SlhDsaPayload::tx(&signing_bytes)))
 }
 
-/// A standalone SLH-DSA EOA (`0x06`) sends from T15 for exactly its intrinsic verification gas
+/// A standalone SLH-DSA EOA (`0x06`) sends from T16 for exactly its intrinsic verification gas
 /// over an ECDSA EOA, its estimate covers the send, and a signature in the message context or
 /// over other transaction bytes does not recover the sender.
 #[tokio::test(flavor = "multi_thread")]
 async fn standalone_slh_dsa_eoa_sends() -> eyre::Result<()> {
-    let mut env = t15_environment().await?;
+    let mut env = t16_environment().await?;
     let chain_id = env.chain_id();
     let slh = SlhDsaOwner::new(0x91);
     let ecdsa = signer(0x92);
@@ -513,10 +522,10 @@ async fn standalone_slh_dsa_eoa_sends() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Before T15, a standalone SLH-DSA sender and an SLH-DSA `recover` are rejected.
+/// Before T16, a standalone SLH-DSA sender and an SLH-DSA `recover` are rejected.
 #[tokio::test(flavor = "multi_thread")]
 async fn standalone_slh_dsa_rejected_when_inactive() -> eyre::Result<()> {
-    let mut env = environment().await?;
+    let mut env = t15_environment().await?;
     let slh = SlhDsaOwner::new(0x93);
     env.fund_account(slh.address()).await?;
     let tx = create_basic_aa_tx(env.chain_id(), 0, vec![noop()], GAS_LIMIT);
@@ -541,11 +550,11 @@ async fn standalone_slh_dsa_rejected_when_inactive() -> eyre::Result<()> {
     Ok(())
 }
 
-/// From T15, `recover` and `verify` accept an SLH-DSA signature in the `tempo:message:v1`
+/// From T16, `recover` and `verify` accept an SLH-DSA signature in the `tempo:message:v1`
 /// context only.
 #[tokio::test(flavor = "multi_thread")]
 async fn signature_verifier_recovers_slh_dsa() -> eyre::Result<()> {
-    let env = t15_environment().await?;
+    let env = t16_environment().await?;
     let slh = SlhDsaOwner::new(0x94);
     let verifier = ISignatureVerifier::new(SIGNATURE_VERIFIER_ADDRESS, env.provider());
     let hash = B256::repeat_byte(0x5c);
@@ -587,7 +596,7 @@ async fn signature_verifier_recovers_slh_dsa() -> eyre::Result<()> {
 /// and the configuration witness can (TIP-1113, TIP-1190).
 #[tokio::test(flavor = "multi_thread")]
 async fn standalone_slh_dsa_eoa_upgrades() -> eyre::Result<()> {
-    let mut env = t15_environment().await?;
+    let mut env = t16_environment().await?;
     let slh = SlhDsaOwner::new(0x95);
     let mut account = ConfigurableAccount::migrated(slh.address(), 0x96, 2);
     env.fund_account(account.address).await?;

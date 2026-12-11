@@ -3387,7 +3387,7 @@ mod tests {
 
     #[test_case(tempo_primitives::SignatureType::SlhDsa128s)]
     #[test_case(tempo_primitives::SignatureType::MlDsa87)]
-    fn test_t15_post_quantum_voucher_rejected(
+    fn test_t16_post_quantum_voucher_rejected(
         key_type: tempo_primitives::SignatureType,
     ) -> eyre::Result<()> {
         use tempo_primitives::{
@@ -3400,7 +3400,7 @@ mod tests {
                 MlDsa87Signature, PrimitiveSignature, SlhDsa128sSignature,
             },
         };
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
         let payer = Address::random();
         let payee = Address::random();
         let salt = B256::random();
@@ -3470,7 +3470,7 @@ mod tests {
                     cumulativeAmount: U96::from(30),
                 })?;
             // A valid post-quantum signature by the voucher signer, as `recover` accepts it from
-            // T15.
+            // T16.
             let signature = sign(digest).to_bytes();
             assert_eq!(
                 SignatureVerifier::new().recover(digest, &signature)?,

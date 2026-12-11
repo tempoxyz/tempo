@@ -333,7 +333,7 @@ impl ConfigurableAccountSignature {
     }
 
     /// Whether any owner approval is a post-quantum signature (SLH-DSA or ML-DSA), which authorizes
-    /// only the account's own transactions and `verifyConfigurableAccount`, and only from T15.
+    /// only the account's own transactions and `verifyConfigurableAccount`, and only from T16.
     pub fn has_post_quantum_approval(&self) -> bool {
         self.signatures
             .iter()
