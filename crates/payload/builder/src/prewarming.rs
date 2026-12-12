@@ -17,6 +17,7 @@ use reth_transaction_pool::{
     BestTransactions, PoolTransaction, error::InvalidPoolTransactionError,
 };
 use tempo_evm::{ExpiringNonceReplay, StorageActionReplay, TempoEvmConfig, evm::TempoEvm};
+use tempo_precompiles::NONCE_PRECOMPILE_ADDRESS;
 use tempo_transaction_pool::{AASequenceId, StateAwarePoolTransaction, best::BestTransaction};
 use tracing::{instrument, trace};
 
@@ -96,9 +97,27 @@ impl BestTransactionsPrewarming {
             }
 
             let advance = |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>| {
-                let Some(tx) = ctx.best_txs.next() else {
-                    let _ = ctx.transactions_tx.send(None);
-                    return;
+                let block_ts: u64 = ctx.prewarm.evm_env.block.timestamp.saturating_to();
+                let tx = loop {
+                    let Some(tx) = ctx.best_txs.next() else {
+                        let _ = ctx.transactions_tx.send(None);
+                        return;
+                    };
+                    if let Some(cache) = ctx.prewarm.cache.as_ref()
+                        && let Some(seen_slot) = tx.transaction.expiring_nonce_slot()
+                        && matches!(
+                            cache.cache().get_or_try_insert_storage_with(
+                                NONCE_PRECOMPILE_ADDRESS,
+                                seen_slot.into(),
+                                || Err(()),
+                            ),
+                            Ok(reth_execution_cache::CachedStatus::Cached(val))
+                                if val.saturating_to::<u64>() > block_ts
+                        )
+                    {
+                        continue;
+                    }
+                    break tx;
                 };
                 let expiring_nonce_offset = if tx.transaction.is_expiring_nonce() {
                     let offset = ctx.next_expiring_nonce_offset;
