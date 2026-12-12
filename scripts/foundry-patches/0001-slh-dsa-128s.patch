@@ -1,0 +1,120 @@
+From 237a54208f65cb9e3008f98fbf24e736fbdf76c9 Mon Sep 17 00:00:00 2001
+From: Tanishk Goyal <64212892+legion2002@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:34:12 +0000
+Subject: [PATCH] fix(tempo): handle the SLH-DSA-SHAKE-128s signature type
+
+---
+ crates/anvil/src/eth/backend/mem/mod.rs       | 11 +++++++++--
+ crates/cast/src/cmd/keychain.rs               |  2 ++
+ crates/common/fmt/src/configurable_account.rs |  1 +
+ crates/common/src/provider/mpp/transport.rs   |  1 +
+ crates/common/src/tempo/keystore.rs           |  3 +++
+ 5 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/crates/anvil/src/eth/backend/mem/mod.rs b/crates/anvil/src/eth/backend/mem/mod.rs
+index 3492fb0d0..778c5b650 100644
+--- a/crates/anvil/src/eth/backend/mem/mod.rs
++++ b/crates/anvil/src/eth/backend/mem/mod.rs
+@@ -194,10 +194,11 @@
+ };
+ use tempo_primitives::{
+     AASigned, SignatureType, TEMPO_TX_TYPE_ID, TempoHeader, TempoSignature,
++    crypto::SLH_DSA_128S_SIGNATURE_LENGTH,
+     transaction::{
+         ConfigurableAccountConfig, ConfigurableAccountQuorumError, ConfigurableAccountSignature,
+         ConfigurableAccountWeightAccumulator, KeychainSignature, MAX_WEBAUTHN_SIGNATURE_LENGTH,
+-        PrimitiveSignature,
++        PrimitiveSignature, SlhDsa128sSignature,
+         tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
+     },
+ };
+@@ -887,7 +888,8 @@ fn mock_tempo_signature(
+     is_t1c: bool,
+ ) -> Option<TempoSignature> {
+     let key_type = match key_type {
+-        SignatureType::ConfigurableAccount => return None,
++        // SLH-DSA (TIP-1190) signs only as a configurable account owner approval.
++        SignatureType::ConfigurableAccount | SignatureType::SlhDsa128s => return None,
+         SignatureType::Secp256k1 => PrimitiveSignatureType::Secp256k1,
+         SignatureType::P256 => PrimitiveSignatureType::P256,
+         SignatureType::WebAuthn => PrimitiveSignatureType::WebAuthn,
+@@ -935,6 +937,11 @@ fn mock_primitive_signature(
+                 .unwrap_or(DEFAULT_SIZE);
+             mock_webauthn_signature(size.min(max_webauthn_data_len))
+         }
++        // Every byte nonzero, so the estimate bounds the calldata gas of the fixed-size encoding.
++        PrimitiveSignatureType::SlhDsa128 => PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
++            public_key: B256::repeat_byte(0xff),
++            signature: Bytes::from(vec![0xff; SLH_DSA_128S_SIGNATURE_LENGTH]),
++        }),
+     }
+ }
+ 
+diff --git a/crates/cast/src/cmd/keychain.rs b/crates/cast/src/cmd/keychain.rs
+index be0ff5b98..aac47b5c9 100644
+--- a/crates/cast/src/cmd/keychain.rs
++++ b/crates/cast/src/cmd/keychain.rs
+@@ -628,6 +628,7 @@ const fn key_type_name(t: KeyType) -> &'static str {
+         KeyType::P256 => "p256",
+         KeyType::WebAuthn => "webauthn",
+         KeyType::ConfigurableAccount => "configurableaccount",
++        KeyType::SlhDsa128 => "slhdsa128",
+     }
+ }
+ 
+@@ -637,6 +638,7 @@ const fn key_type_label(t: KeyType) -> &'static str {
+         KeyType::P256 => "P256",
+         KeyType::WebAuthn => "WebAuthn",
+         KeyType::ConfigurableAccount => "ConfigurableAccount",
++        KeyType::SlhDsa128 => "SlhDsa128",
+     }
+ }
+ 
+diff --git a/crates/common/fmt/src/configurable_account.rs b/crates/common/fmt/src/configurable_account.rs
+index ef112f56b..fcbb994e4 100644
+--- a/crates/common/fmt/src/configurable_account.rs
++++ b/crates/common/fmt/src/configurable_account.rs
+@@ -169,6 +169,7 @@ fn pretty(&self) -> String {
+                     SignatureType::P256 => "p256",
+                     SignatureType::WebAuthn => "webAuthn",
+                     SignatureType::ConfigurableAccount => "configurableAccount",
++                    SignatureType::SlhDsa128s => "slhDsa128",
+                 };
+                 match (approval.owner, approval.weight) {
+                     (Some(owner), Some(weight)) => format!("{owner} ({ty}, weight {weight})"),
+diff --git a/crates/common/src/provider/mpp/transport.rs b/crates/common/src/provider/mpp/transport.rs
+index 4e8f582e6..aa0f03887 100644
+--- a/crates/common/src/provider/mpp/transport.rs
++++ b/crates/common/src/provider/mpp/transport.rs
+@@ -563,6 +563,7 @@ fn challenge(method: &str, intent: &str) -> PaymentChallenge {
+             digest: None,
+             opaque: None,
+             header: None,
++            legacy_unicode_escape: false,
+         }
+     }
+ 
+diff --git a/crates/common/src/tempo/keystore.rs b/crates/common/src/tempo/keystore.rs
+index c94aefcf7..e07ae499e 100644
+--- a/crates/common/src/tempo/keystore.rs
++++ b/crates/common/src/tempo/keystore.rs
+@@ -23,6 +23,8 @@ pub enum KeyType {
+     WebAuthn,
+     /// A configurable account (owner quorum) acting as an access key, from T14.
+     ConfigurableAccount,
++    /// An SLH-DSA-SHAKE-128s key (TIP-1190).
++    SlhDsa128,
+ }
+ 
+ impl From<SignatureType> for KeyType {
+@@ -32,6 +34,7 @@ fn from(value: SignatureType) -> Self {
+             SignatureType::P256 => Self::P256,
+             SignatureType::WebAuthn => Self::WebAuthn,
+             SignatureType::ConfigurableAccount => Self::ConfigurableAccount,
++            SignatureType::SlhDsa128s => Self::SlhDsa128,
+         }
+     }
+ }
+-- 
+2.53.0
+

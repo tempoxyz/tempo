@@ -11,7 +11,9 @@ pub use tt_authorization::{MAGIC, RecoveredTempoAuthorization, TempoSignedAuthor
 // Re-export Authorization from alloy for convenience
 pub use tt_signature::{
     AccountSignature, AccountSignatureError, KeychainSignature, KeychainVersion,
-    KeychainVersionError, PrimitiveSignature, TempoSignature, derive_p256_address,
+    KeychainVersionError, ML_DSA_65_SIGNATURE_ENCODED_LENGTH, MlDsa65Signature, PrimitiveSignature,
+    SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH, SlhDsa128sSignature, TempoSignature,
+    derive_ml_dsa_65_address, derive_p256_address, derive_slh_dsa_128s_address,
 };
 
 pub use crate::address::TIP20_TOKEN_PREFIX as TIP20_PAYMENT_PREFIX;

@@ -297,8 +297,9 @@ fn a_withdrawal_is_finalized_with_its_sender_revealed_at_the_end_of_its_block() 
         data: Bytes::new(),
         revealTo: REVEAL_TO,
     };
+    // T15 rejects `revealTo` keys (TIP-1202).
     let outcome = execute(
-        TempoHardfork::T15,
+        TempoHardfork::T14,
         l1(true),
         vec![vec![
             call(0, PATH_USD_ADDRESS, approve.abi_encode()),
@@ -489,7 +490,7 @@ fn l1_mirrored_policy_and_finite_outbox_allowance_hold_on_zones() {
                     gasLimit: 0,
                     zoneFallbackRecipient: SENDER,
                     data: Bytes::new(),
-                    revealTo: REVEAL_TO,
+                    revealTo: Bytes::new(),
                 }
                 .abi_encode(),
             ),

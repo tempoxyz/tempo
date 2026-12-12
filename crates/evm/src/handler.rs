@@ -495,9 +495,9 @@ fn access_key_id(
     {
         return Ok(Some(delegate.account()));
     }
-    signature
-        .key_id(&signed.signature_hash())
-        .map(Some)
+    signed
+        .access_key_id()
+        .transpose()
         .map_err(|_| TempoInvalidTransaction::AccessKeyRecoveryFailed)
 }
 
@@ -512,10 +512,6 @@ fn validate_key_authorization(
     let Some(key_auth) = tx.key_authorization.as_ref() else {
         return Ok(());
     };
-    if aa.granted_configurable_account().is_some() && !spec.is_t14() {
-        return Err(ConfigurableAccountError::UnsupportedContext.into());
-    }
-
     let access_key = access_key_id(aa, context)?;
     let same_tx_auth_use = access_key == Some(key_auth.key_id);
     if access_key.is_some() && !same_tx_auth_use && !spec.is_t6() {
@@ -1401,13 +1397,26 @@ fn prepare_aa(
         return Err(TempoInvalidTransaction::SubblockTransactionsDisabled.into());
     }
 
-    // A configurable-account quorum cannot sign an EIP-7702 delegation.
+    // A configurable-account quorum, standalone or keychain-wrapped, cannot sign an EIP-7702
+    // delegation at any fork.
     if tx
         .tempo_authorization_list
         .iter()
         .any(|authorization| authorization.signature().is_or_wraps_configurable_account())
     {
         return Err(ConfigurableAccountError::InvalidSignatureContext.into());
+    }
+    // Signatures, owner approvals, authorizations and granted key types must be active at this fork.
+    if !signed.signature().is_active_at(spec)
+        || tx
+            .tempo_authorization_list
+            .iter()
+            .any(|authorization| !authorization.signature().is_active_at(spec))
+        || tx.key_authorization.as_ref().is_some_and(|auth| {
+            !auth.key_type.is_active_at(spec) || !auth.signature().is_active_at(spec)
+        })
+    {
+        return Err(ConfigurableAccountError::InactiveSignatureType.into());
     }
     // Validate AA transaction structure (calls list, CREATE rules)
     validate_calls(&tx.calls, !tx.tempo_authorization_list.is_empty())

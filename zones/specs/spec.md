@@ -537,7 +537,7 @@ The newest deposit is always outermost, making onchain addition O(1). The zone t
 
 Before T15, at most `MAX_UNPROCESSED_DEPOSITS` (230) entries may remain queued on the portal but unprocessed by an accepted zone batch. The bound covers encrypted deposits and internal withdrawal bounce-backs because both use the same queue. Public deposits normally stop at 210 outstanding entries, reserving 20 slots for one maximum-size withdrawal batch to bounce back; one guarded withdrawal callback may consume a reserved slot when returning value through a deposit. The global bound keeps the complete deferred deposit suffix within the zone's `advanceTempo()` execution and proof budget and guarantees withdrawal progress under sustained public deposit load. Before T15, `advanceTempo()` reads the portal's `currentDepositQueueHash` from Tempo L1 at the zone's finalized checkpoint and must process deposits through the current queue head: after rebuilding the hash chain, the resulting `processedDepositQueueHash` must equal the portal's `currentDepositQueueHash`.
 
-From T15 (TIP-1171), the queue is unbounded. Each full zone block receives at most `DEPOSITS_PER_BUCKET` (230) entries after `processedDepositNumber`, ending at the queue head or the next portal checkpoint, and executes all of them. Deposits pay a congestion premium of up to `CONGESTION_MAX_FEE`; the `maxFee` overloads revert with `FeeTooHigh` above the caller's cap.
+From T15 (TIP-1171), the queue is unbounded. Each full zone block receives at most `DEPOSITS_PER_BUCKET` (230) entries after `processedDepositNumber`, ending at the queue head or the next portal checkpoint, and executes all of them. Each deposit consumes at least `DEPOSIT_GAS_FLOOR` (900,000) gas on Tempo: the portal burns the shortfall by forwarding exactly that much gas to its own `burnForwardedGas()`, which executes `INVALID` and consumes all of it, and reverts with `DepositGasFloorNotMet` if the transaction cannot pay it. Only the first deposit a withdrawal callback makes back into the portal processing that withdrawal is exempt, because the sequencer pays its gas. Every other deposit in the callback pays the floor from the callback's `gasLimit`.
 
 After a batch is accepted, the portal updates `lastSyncedTempoBlockNumber` to record how far Tempo state was synced, and updates `lastProcessedDepositNumber` from the proven `DepositQueueTransition`. Users should track deposit inclusion by deposit number: `DepositMade` emits `depositNumber`, `ZoneInbox.TempoAdvanced` emits the inbox's `lastProcessedDepositNumber`, and `ZonePortal.BatchSubmitted` emits the accepted portal value. A deposit with number `N` is processed once `lastProcessedDepositNumber >= N`.
 
@@ -738,7 +738,7 @@ A user withdraws by calling `requestWithdrawal(token, to, amount, memo, gasLimit
 
 From T15, a sender may call the `requestWithdrawal(..., revealTo, revealOrg)` overload with `revealOrg` set to reveal its `ZoneIdentity` org to the callback receiver. Revealing requires a callback (`gasLimit > 0`) or the request reverts with `OrgRevealRequiresCallback`. While ZoneIdentity is enforced, the outbox records the sender's org as `senderOrg`, emits `WithdrawalSenderOrg` and commits it to the withdrawal queue hash, so it is public on Tempo; the receiver reads it from `ZonePortal.callbackSenderOrg()` during the callback. Every other withdrawal carries `senderOrg = 0`, so a receiver reads 0 for a sender in org 0 and for one that did not reveal its org.
 
-Withdrawal requests are bounded before they enter the pending queue. `gasLimit` must be less than or equal to `MAX_WITHDRAWAL_GAS_LIMIT` or the request reverts with `GasLimitTooHigh`; `data.length` must be less than or equal to `MAX_CALLBACK_DATA_SIZE` (1,024 bytes) or the request reverts with `CallbackDataTooLarge`; and `revealTo`, when non-empty, must be a valid 33-byte compressed secp256k1 public key or the request reverts with `InvalidRevealTo`. The Zone EVM supplies the current transaction hash directly to the native outbox; if it is zero, the request reverts with `InvalidCurrentTxHash`, because the transaction hash is part of the authenticated-withdrawal sender tag.
+Withdrawal requests are bounded before they enter the pending queue. `gasLimit` must be less than or equal to `MAX_WITHDRAWAL_GAS_LIMIT` or the request reverts with `GasLimitTooHigh`; `data.length` must be less than or equal to `MAX_CALLBACK_DATA_SIZE` (1,024 bytes) or the request reverts with `CallbackDataTooLarge`; and `revealTo` must be empty ([TIP-1202](https://github.com/tempoxyz/tempo/pull/9882)) or the request reverts with `InvalidRevealTo`. The Zone EVM supplies the current transaction hash directly to the native outbox; if it is zero, the request reverts with `InvalidCurrentTxHash`, because the transaction hash is part of the authenticated-withdrawal sender tag.
 
 The sequencer can additionally configure `maxWithdrawalsPerBlock` on the outbox. A value of `0` means unlimited. When nonzero, only that many `requestWithdrawal` calls can be accepted in a single zone block; further requests in the same block revert with `TooManyWithdrawalsThisBlock` before any token transfer or burn. The outbox tracks the last block number counted and resets the per-block counter when `block.number` changes.
 
@@ -761,7 +761,7 @@ fee = (WITHDRAWAL_BASE_GAS + gasLimit) * tempoGasRate
 
 ### Withdrawal Batching
 
-A withdrawal batch ends with exactly one call to `finalizeWithdrawalBatch(count, blockNumber, encryptedSenders)` on the `ZoneOutbox` in the final block of that batch. The block builder includes this as the last transaction using the zone system caller (`msg.sender == address(0)`), and the `blockNumber` argument must match the current zone block number. The encrypted-senders array carries one sequencer-supplied ciphertext per finalized withdrawal for [authenticated withdrawals](#authenticated-withdrawals) (empty bytes for withdrawals without `revealTo`); `senderTag` is recomputed by the outbox from the queued withdrawal sender, transaction hash, and fallback nonce. This constructs a hash chain from pending withdrawals in LIFO order (newest to oldest), so the oldest withdrawal ends up outermost, enabling FIFO processing on Tempo:
+A withdrawal batch ends with exactly one call to `finalizeWithdrawalBatch(count, blockNumber, encryptedSenders)` on the `ZoneOutbox` in the final block of that batch. The block builder includes this as the last transaction using the zone system caller (`msg.sender == address(0)`), and the `blockNumber` argument must match the current zone block number. The encrypted-senders array contains one entry per finalized withdrawal. Each entry must be empty unless the withdrawal qualifies for [legacy encrypted sender reveal](#legacy-encrypted-sender-reveal). The outbox recomputes `senderTag` from the queued withdrawal sender, transaction hash, and fallback nonce. This constructs a hash chain from pending withdrawals in LIFO order (newest to oldest), so the oldest withdrawal ends up outermost, enabling FIFO processing on Tempo:
 
 ```
 withdrawalQueueHash = 0
@@ -849,7 +849,13 @@ senderTag = keccak256(abi.encodePacked(sender, txHash, fallbackNonce))
 
 The `txHash` is the hash of the `requestWithdrawal` transaction on the zone. Since zone transaction data is not published, `txHash` acts as a blinding factor known only to the sender and the sequencer. `fallbackNonce` is the public, monotonically increasing identifier already assigned to each user withdrawal. Including it prevents multiple withdrawals from the same private transaction from sharing a public tag. Internal deposit bounce-backs retain the canonical `keccak256(address(0) || bytes32(0))` tag.
 
-The sender can optionally specify a `revealTo` public key (compressed secp256k1, 33 bytes) when requesting the withdrawal. If provided, the sequencer encrypts `(sender, txHash)` to that key using ECDH and populates `encryptedSender` in the withdrawal struct. The wire format is `ephemeralPubKey (33 bytes) || nonce (12 bytes) || ciphertext (52 bytes) || tag (16 bytes)` totaling 113 bytes.
+New withdrawal requests must leave `revealTo` empty, so they finalize with an empty `encryptedSender`. To disclose the sender, the sender shares `txHash` with a verifier off-chain. The verifier reads the public `fallbackNonce` from the withdrawal and checks `keccak256(abi.encodePacked(sender, txHash, fallbackNonce)) == senderTag`.
+
+For callback withdrawals, `IWithdrawalReceiver.onWithdrawalReceived` receives the source zone ID, source portal, and `bytes32 senderTag` instead of a plaintext sender address.
+
+#### Legacy encrypted sender reveal
+
+Before T15, `requestWithdrawal` accepted an empty `revealTo` or a valid 33-byte compressed secp256k1 public key, and rejected other values with `InvalidRevealTo`. Pending withdrawals requested with a key before T15 still finalize with an encrypted sender after activation. The sequencer encrypts `(sender, txHash)` to that key using ECDH and populates `encryptedSender`. The wire format is `ephemeralPubKey (33 bytes) || nonce (12 bytes) || ciphertext (52 bytes) || tag (16 bytes)`, totaling 113 bytes.
 
 Unlike user-created encrypted deposits, authenticated-withdrawal sender reveals are sequencer-created data that is hashed into the withdrawal queue. To keep zone blocks deterministic, the sequencer must not use fresh randomness when producing `encryptedSender`. It first derives a purpose-specific authenticated-withdrawal HMAC key from the registered sequencer encryption private key:
 
@@ -859,14 +865,7 @@ withdrawalHmacKey = HMAC-SHA256(uint256_be(sequencerEncryptionPrivKey), "tempo-z
 
 Here, `uint256_be` is the 32-byte big-endian encoding of the private scalar. Using `withdrawalHmacKey`, the sequencer derives the ECIES ephemeral scalar deterministically from the zone id, `revealTo`, `sender`, `txHash`, and the 8-byte big-endian `fallbackNonce`, retrying with a counter if the derived value is not a valid secp256k1 scalar. It derives the AES-GCM nonce from the same context plus the resulting ephemeral public key. The same withdrawal is therefore byte-for-byte reproducible, while distinct withdrawals from one private transaction use different encryption material.
 
-Two disclosure modes are available:
-
-- **Manual reveal**: The sender shares `txHash` with a verifier off-chain. The verifier reads the public `fallbackNonce` from the withdrawal and checks `keccak256(abi.encodePacked(sender, txHash, fallbackNonce)) == senderTag`.
-- **Encrypted reveal**: The holder of the `revealTo` private key decrypts `encryptedSender` to obtain `(sender, txHash)`, reads the public `fallbackNonce`, and verifies against `senderTag`. No off-chain communication needed.
-
-During `finalizeWithdrawalBatch`, the outbox recomputes `senderTag` from the sender, `txHash`, and `fallbackNonce` stored when `requestWithdrawal` executed. The sequencer supplies only `encryptedSender`; this is trusted because a malicious sequencer could provide an incorrect ciphertext or omit it. The plaintext sender commitment remains deterministic and is covered by the same state transition checks as the rest of the withdrawal queue.
-
-For callback withdrawals, `IWithdrawalReceiver.onWithdrawalReceived` receives the source zone ID, source portal, and `bytes32 senderTag` instead of a plaintext sender address.
+The holder of the `revealTo` private key decrypts `encryptedSender` to obtain `(sender, txHash)`, reads the public `fallbackNonce`, and verifies the result against `senderTag`. The outbox checks the ciphertext length but trusts the sequencer to supply the correct ciphertext; it derives `senderTag` independently from the queued withdrawal data.
 
 ### Zone-to-Zone Transfers
 
@@ -1039,6 +1038,8 @@ Authorization token signatures follow the same format as Tempo transaction signa
 | Keychain V1 | Prefix `0x03` | Not accepted: its signing hash does not bind `user_address`. Rejected as an invalid signature. |
 | Keychain V2 | Prefix `0x04` | Wraps inner sig + `user_address` (binding it into the signing hash), authenticates as root account |
 | Configurable account | Prefix `0x05` | Owner quorum of a configurable account, authenticates as the account |
+| SLH-DSA-SHAKE-128s | Prefix `0x06` | Public key embedded in signature (TIP-1190); also accepted as a Keychain V2 access key |
+| ML-DSA-65 | Prefix `0x0a` | Public key embedded in signature (TIP-1193); also accepted as a Keychain V2 access key |
 
 Keychain keys allow session keys and scoped access keys to authenticate to the RPC with the same permissions as the root account. The zone has its own independent `AccountKeychain` instance, not mirrored from Tempo. Users must register keychain keys on the zone directly.
 
@@ -1952,7 +1953,7 @@ interface IZonePortal {
     error InvalidProofOfPossession();
     error DepositTooSmall();
     error DepositBlockCapacityExceeded(uint64 maximum); // before T15
-    error FeeTooHigh(uint128 fee, uint128 maxFee); // T15+
+    error DepositGasFloorNotMet(); // T15+
     error TokenEnablementBlockCapacityExceeded(uint64 maximum);
     error TokenMetadataTooLong();
     error GasFeeRateTooHigh();
@@ -1973,9 +1974,7 @@ interface IZonePortal {
     function FIXED_DEPOSIT_GAS() external view returns (uint64);
     function MAX_UNPROCESSED_DEPOSITS() external view returns (uint64); // before T15
     function DEPOSITS_PER_BUCKET() external view returns (uint64); // T15+
-    function DEPOSITS_PER_CONGESTION_TIER() external view returns (uint64); // T15+
-    function CONGESTION_MAX_TIER() external view returns (uint64); // T15+
-    function CONGESTION_MAX_FEE() external view returns (uint128); // T15+
+    function DEPOSIT_GAS_FLOOR() external view returns (uint256); // T15+
     function MAX_UNPROCESSED_TOKEN_ENABLEMENTS() external view returns (uint64);
     function MAX_TOKEN_METADATA_BYTES() external view returns (uint256);
     function MAX_WITHDRAWAL_GAS_LIMIT() external view returns (uint64);
@@ -2027,18 +2026,6 @@ interface IZonePortal {
         address token, uint128 amount, uint256 keyIndex,
         DepositPayload calldata encrypted, address tempoRefundRecipient
     ) external returns (bytes32 newCurrentDepositQueueHash);
-    /// @dev T15+. Reverts with FeeTooHigh if the total fee exceeds maxFee.
-    function deposit(
-        address token, uint128 amount, uint256 keyIndex,
-        DepositPayload calldata encrypted, address tempoRefundRecipient, uint128 maxFee
-    ) external returns (bytes32 newCurrentDepositQueueHash);
-    /// @dev T15+. Reverts with FeeTooHigh if the total fee exceeds maxFee.
-    function depositEncrypted(
-        address token, uint128 amount, uint256 keyIndex,
-        DepositPayload calldata encrypted, address tempoRefundRecipient, uint128 maxFee
-    ) external returns (bytes32 newCurrentDepositQueueHash);
-    /// @dev From T15, includes the congestion premium for the next block, except inside a
-    ///      withdrawal callback whose premium-exempt deposit is still unused.
     function calculateDepositFee() external view returns (uint128 fee);
     function calculateBouncebackFee() external view returns (uint128 fee);
     function bouncebackGas() external view returns (uint64);

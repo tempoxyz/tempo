@@ -335,6 +335,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           ref: ${{ steps.checkout-ref.outputs.ref }}
+      - name: Private git dependencies
+        uses: $/.github/actions/private-git-deps
 
       - name: Resolve job URL and update status
         if: env.BENCH_COMMENT_ID

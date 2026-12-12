@@ -10,7 +10,8 @@ import {
     QueuedWithdrawal,
     Withdrawal,
     WithdrawalBounceBackDeposit,
-    ZONE_FACTORY_ADDRESS
+    ZONE_FACTORY_ADDRESS,
+    ZONE_PORTAL_IMPL_ADDRESS
 } from "../../src/runtime/interfaces/IZone.sol";
 import { DepositQueueLib } from "../../src/runtime/libraries/DepositQueueLib.sol";
 import { ZonePortal } from "../../src/runtime/tempo/ZonePortal.sol";
@@ -88,8 +89,8 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
 
     bytes32 internal constant TOKEN_CURSOR_SLOT = bytes32(uint256(28));
     bytes32 internal constant DEPOSIT_COUNTERS_SLOT = bytes32(uint256(4));
-    uint256 internal constant WITHDRAWAL_LIMITS_SLOT = 32;
-    uint256 internal constant QUEUED_WITHDRAWALS_SLOT = 33;
+    uint256 internal constant WITHDRAWAL_LIMITS_SLOT = 31;
+    uint256 internal constant QUEUED_WITHDRAWALS_SLOT = 32;
     uint128 internal constant MAX = 1000e6;
     uint64 internal constant PERIOD = 1000; // refills 1e6 units per second
     uint64 internal constant CALLBACK_GAS = 200_000;
@@ -790,6 +791,135 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         assertEq(pathUSD.balanceOf(charlie), 100e6);
     }
 
+    /// A queued plain withdrawal whose recipient's receive policy now rejects the payout bounces
+    /// its remainder back as soon as it reaches the head, without first waiting for capacity.
+    function test_queuedWithdrawal_policyBlockedRecipientBouncesWithoutWaitingForCapacity() public {
+        Withdrawal memory w = _queueBobBehindSpentCapacity();
+        _blockReceiver(bob);
+        _assertHeadBouncesWithoutCapacity(w);
+    }
+
+    /// A plain withdrawal that would queue but whose recipient's receive policy rejects the payout
+    /// bounces back at once instead of holding the token queue.
+    function test_policyBlockedRecipient_bouncesInsteadOfQueuing() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        _blockReceiver(bob);
+        _assertBouncesInsteadOfQueuing(bob);
+    }
+
+    /// A plain withdrawal that would queue but whose recipient the token's transfer policy does not
+    /// authorize bounces back at once instead of holding the token queue.
+    function test_transferPolicyBlockedRecipient_bouncesInsteadOfQueuing() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        _blockRecipient(bob);
+        _assertBouncesInsteadOfQueuing(bob);
+    }
+
+    /// A queued plain withdrawal whose recipient the token's transfer policy no longer authorizes
+    /// bounces its remainder back as soon as it reaches the head, without waiting for capacity.
+    function test_queuedWithdrawal_transferPolicyBlockedRecipientBouncesWithoutWaitingForCapacity()
+        public
+    {
+        Withdrawal memory w = _queueBobBehindSpentCapacity();
+        _blockRecipient(bob);
+        _assertHeadBouncesWithoutCapacity(w);
+    }
+
+    /// A transfer policy recipient lookup that reverts counts as unauthorized, so a plain
+    /// withdrawal that would queue bounces back at once.
+    function test_revertingRecipientLookup_bouncesInsteadOfQueuing() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        _revertRecipientLookup(bob);
+        _assertBouncesInsteadOfQueuing(bob);
+    }
+
+    /// A receive policy lookup that reverts counts as unauthorized too.
+    function test_revertingReceivePolicyLookup_bouncesInsteadOfQueuing() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        vm.mockCallRevert(
+            StdPrecompiles.TIP403_REGISTRY_ADDRESS,
+            abi.encodeCall(
+                ITIP403Registry.validateReceivePolicy, (address(pathUSD), address(portal), bob)
+            ),
+            "InvalidPolicyType"
+        );
+        _assertBouncesInsteadOfQueuing(bob);
+    }
+
+    /// A queued plain withdrawal whose recipient lookup now reverts bounces its remainder back as
+    /// soon as it reaches the head, without waiting for capacity.
+    function test_queuedWithdrawal_revertingRecipientLookupBouncesWithoutWaitingForCapacity()
+        public
+    {
+        Withdrawal memory w = _queueBobBehindSpentCapacity();
+        _revertRecipientLookup(bob);
+        _assertHeadBouncesWithoutCapacity(w);
+    }
+
+    /// @dev Queues 1500e6 to bob ahead of a record to charlie and pays bob's first installment,
+    ///      which leaves 500e6 at the head and no capacity.
+    function _queueBobBehindSpentCapacity() internal returns (Withdrawal memory w) {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        w = _plain(address(pathUSD), bob, 1500e6);
+        _withdraw(_two(w, _plain(address(pathUSD), charlie, 100e6)));
+        _processQueued(address(pathUSD));
+        assertEq(_available(address(pathUSD)), 0);
+    }
+
+    /// @dev Asserts the head record `w` left by `_queueBobBehindSpentCapacity` bounces its remainder
+    ///      although no capacity has refilled.
+    function _assertHeadBouncesWithoutCapacity(Withdrawal memory w) internal {
+        uint64 depositsBefore = portal.depositCount();
+        vm.expectEmit(address(portal));
+        emit IZonePortal.WithdrawalProcessed(bob, w.senderTag, address(pathUSD), 500e6, false);
+        vm.expectEmit(address(portal));
+        emit IZonePortal.QueuedWithdrawalPaid(address(pathUSD), 0, 0, 0);
+        assertEq(_processQueued(address(pathUSD)), 1);
+        assertEq(portal.depositCount(), depositsBefore + 1);
+        assertEq(_available(address(pathUSD)), 0, "no capacity spent");
+        (uint64 head,) = _queue(address(pathUSD));
+        assertEq(head, 1, "the next record waits for capacity");
+    }
+
+    /// @dev Asserts a plain withdrawal to `to` that would queue bounces back at once instead.
+    function _assertBouncesInsteadOfQueuing(address to) internal {
+        uint64 depositsBefore = portal.depositCount();
+        _withdraw(_one(_plain(address(pathUSD), to, MAX + 1)));
+        assertEq(portal.depositCount(), depositsBefore + 1, "bounced");
+        (, uint64 tail) = _queue(address(pathUSD));
+        assertEq(tail, 0, "nothing queued");
+        assertEq(_available(address(pathUSD)), MAX, "no capacity spent");
+    }
+
+    /// @dev Makes pathUSD's transfer policy stop authorizing `recipient` as a recipient.
+    function _blockRecipient(address recipient) internal {
+        vm.mockCall(
+            StdPrecompiles.TIP403_REGISTRY_ADDRESS,
+            abi.encodeCall(
+                ITIP403Registry.isAuthorizedRecipient, (pathUSD.transferPolicyId(), recipient)
+            ),
+            abi.encode(false)
+        );
+    }
+
+    /// @dev Makes pathUSD's transfer policy lookup for `recipient` revert.
+    function _revertRecipientLookup(address recipient) internal {
+        vm.mockCallRevert(
+            StdPrecompiles.TIP403_REGISTRY_ADDRESS,
+            abi.encodeCall(
+                ITIP403Registry.isAuthorizedRecipient, (pathUSD.transferPolicyId(), recipient)
+            ),
+            "InvalidPolicyType"
+        );
+    }
+
+    /// @dev Sets a receive policy for `receiver` that rejects every sender (policy 0) for every
+    ///      token (filter 1), so it rejects a payout from the portal.
+    function _blockReceiver(address receiver) internal {
+        vm.prank(receiver);
+        registry.setReceivePolicy(0, 1, address(0));
+    }
+
     /// A plain withdrawal that would queue but whose recipient fails its role checks bounces back
     /// at once instead of holding the token queue.
     function test_disallowedRecipient_bouncesInsteadOfQueuing() public {
@@ -971,6 +1101,20 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         _allow(sink);
         _withdraw(_one(_plain(address(token1), sink, MAX)));
 
+        // Whitelists for token1's transfer policy and each recipient's receive policy, so every
+        // recipient policy check reads policy storage, as it does for a restricted token.
+        address[] memory accounts = new address[](1);
+        accounts[0] = address(portal);
+        uint64 senders = registry.createPolicyWithAccounts(
+            address(this), ITIP403Registry.PolicyType.WHITELIST, accounts
+        );
+        accounts[0] = address(token1);
+        uint64 tokens = registry.createPolicyWithAccounts(
+            address(this), ITIP403Registry.PolicyType.WHITELIST, accounts
+        );
+        accounts = new address[](kinds.length + 1);
+        accounts[kinds.length] = admin;
+
         Withdrawal[] memory ws = new Withdrawal[](kinds.length);
         for (uint256 i; i < kinds.length; ++i) {
             ws[i] = _plain(address(token1), address(uint160(0x6000 + i)), MAX / 10);
@@ -978,7 +1122,16 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
             if (kinds[i] == DrainedRecord.RefundPaid || kinds[i] == DrainedRecord.RefundParked) {
                 ws[i].fallbackNonce = 0;
             }
+            accounts[i] = ws[i].to;
+            vm.prank(ws[i].to);
+            registry.setReceivePolicy(senders, tokens, address(0));
         }
+        uint64 recipients = registry.createPolicyWithAccounts(
+            address(this), ITIP403Registry.PolicyType.WHITELIST, accounts
+        );
+        token1.changeTransferPolicyId(
+            registry.createCompoundPolicy(senders, recipients, recipients)
+        );
         // Every record queues with access open; enforcing it again fails the recipients left
         // unallowed, without freeing a role slot that would earn the portal storage credits.
         vm.prank(admin);
@@ -1072,8 +1225,9 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
     }
 
     /// @notice Drains fit what the sequencer reserves for them, with cold accounts, no storage
-    ///         credits and the storage each record can create: recipient balances, the admin's fee
-    ///         balance, a parked refund, and the deposit checkpoints a bounce-back starts.
+    ///         credits, whitelist policies for each recipient policy check to read, and the
+    ///         storage each record can create: recipient balances, the admin's fee balance, a
+    ///         parked refund, and the deposit checkpoints a bounce-back starts.
     function test_gas_drainsFitQueuedEntryReservation() public {
         _assertDrainFits(_kinds(DrainedRecord.Paid), false);
         _assertDrainFits(_kinds(DrainedRecord.RefundPaid), false);
@@ -1347,8 +1501,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
     }
 
     /// @dev A queued transfer that bounces appends to the TIP-1171 deposit queue like any other
-    ///      bounce-back: it lands on a real checkpoint, counts toward congestion, and pays no
-    ///      premium.
+    ///      bounce-back: it lands on a real checkpoint and burns no gas for the deposit gas floor.
     function test_queuedTransferBounce_crossesDepositCheckpoint() public {
         _setLimit(address(pathUSD), MAX, PERIOD);
         address outsider = address(0xD00D);
@@ -1374,7 +1527,6 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         uint256 checkpoint = (thisDeposit - base) / perBucket;
         vm.expectRevert();
         portal.depositBuckets(checkpoint);
-        uint128 feeBefore = portal.calculateDepositFee();
 
         bytes32 expectedHash = DepositQueueLib.enqueue(
             portal.currentDepositQueueHash(),
@@ -1392,17 +1544,16 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         );
         vm.expectEmit(address(portal));
         emit IZonePortal.QueuedWithdrawalPaid(address(pathUSD), 0, 0, 0);
+        vm.expectCall(ZONE_PORTAL_IMPL_ADDRESS, _burnCall(), 0);
         assertEq(_processQueued(address(pathUSD)), 1);
 
         assertEq(portal.currentDepositQueueHash(), expectedHash);
         assertEq(portal.depositCount(), thisDeposit);
-        (bytes32 bucketHash,) = portal.depositBuckets(checkpoint);
+        bytes32 bucketHash = portal.depositBuckets(checkpoint);
         assertEq(bucketHash, expectedHash);
         assertEq(pathUSD.balanceOf(address(portal)), escrowBefore, "the whole amount stays");
-        assertEq(pathUSD.balanceOf(admin), adminBefore, "no premium or fee");
+        assertEq(pathUSD.balanceOf(admin), adminBefore, "no fee");
         assertEq(_available(address(pathUSD)), MAX, "no capacity used");
-        // It crosses a congestion tier, so the next deposit pays a premium this one did not.
-        assertGt(portal.calculateDepositFee(), feeBefore, "premium for the next deposit");
     }
 
     /*//////////////////////////////////////////////////////////////
