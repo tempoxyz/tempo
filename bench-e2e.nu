@@ -45,6 +45,12 @@ const E2E_LOCAL_RETH_ARGS = [
     "--txpool.max-account-slots" "150000"
 ]
 
+# Prefix non-empty RUSTFLAGS with a space so they append to the defaults in tempo.nu.
+def prefix-rustflags [flags: string] {
+    let trimmed = ($flags | str trim)
+    if $trimmed == "" { "" } else { $" ($trimmed)" }
+}
+
 def merge-e2e-features [...features: string] {
     $features
     | each { |f| $f | split row "," }
@@ -1433,6 +1439,8 @@ def "main e2e" [
     --features: string = ""                             # Additional Cargo features appended to the e2e defaults
     --baseline-features: string = ""                    # Additional Cargo features for baseline build (defaults to --features)
     --feature-features: string = ""                     # Additional Cargo features for feature build (defaults to --features)
+    --baseline-rustflags: string = ""                   # Extra RUSTFLAGS for baseline build, appended after the defaults
+    --feature-rustflags: string = ""                    # Extra RUSTFLAGS for feature build, appended after the defaults
     --no-default-features                               # Disable Cargo default features
     --samply                                            # Profile validators with samply
     --samply-args: string = ""                          # Additional samply arguments
@@ -1718,16 +1726,16 @@ def "main e2e" [
     # so cargo invocations don't collide.
     mut builds = []
     if $needs_baseline {
-        $builds = ($builds | append { wt: $baseline_wt, ref_name: $baseline, sha: $baseline, label: "baseline", features: $baseline_tbc.features, extra_rustflags: $baseline_tbc.extra_rustflags, bench_features: $baseline_build_features })
+        $builds = ($builds | append { wt: $baseline_wt, ref_name: $baseline, sha: $baseline, label: "baseline", features: $baseline_tbc.features, extra_rustflags: $"($baseline_tbc.extra_rustflags)(prefix-rustflags $baseline_rustflags)", bench_features: $baseline_build_features })
     }
     if $needs_feature {
-        $builds = ($builds | append { wt: $feature_wt, ref_name: $feature, sha: $feature, label: "feature", features: $feature_tbc.features, extra_rustflags: $feature_tbc.extra_rustflags, bench_features: $feature_build_features })
+        $builds = ($builds | append { wt: $feature_wt, ref_name: $feature, sha: $feature, label: "feature", features: $feature_tbc.features, extra_rustflags: $"($feature_tbc.extra_rustflags)(prefix-rustflags $feature_rustflags)", bench_features: $feature_build_features })
     }
     $builds | par-each { |b|
         if $effective_no_cache {
             build-in-worktree --no-cache --no-default-features=$no_default_features --extra-rustflags $b.extra_rustflags --bench-features $b.bench_features $b.wt $b.ref_name $profile $b.features $b.sha
         } else {
-            build-in-worktree --no-default-features=$no_default_features $b.wt $b.ref_name $profile $b.features $b.sha
+            build-in-worktree --no-default-features=$no_default_features --extra-rustflags $b.extra_rustflags $b.wt $b.ref_name $profile $b.features $b.sha
         }
     } | ignore
     let baseline_tempo = if $needs_baseline { worktree-bin $baseline_wt $profile "tempo" } else { "" }
