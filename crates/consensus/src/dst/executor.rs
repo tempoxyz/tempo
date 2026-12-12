@@ -16,15 +16,20 @@
 //! chain.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    num::NonZeroU64,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     time::{Duration, UNIX_EPOCH},
 };
 
-use alloy_primitives::B256;
+use alloy_primitives::{B256, Bytes};
 use alloy_rpc_types_engine::PayloadId;
-use commonware_consensus::types::View;
+use commonware_consensus::{
+    simplex::types::Context,
+    types::{Epoch, Epocher as _, FixedEpocher, Height, Round, View},
+};
+use commonware_cryptography::Digestible as _;
 use commonware_runtime::{
     Clock as _, Handle, Runner as _, Spawner as _, Supervisor as _, deterministic,
 };
@@ -32,15 +37,21 @@ use commonware_utils::rng::FuzzRng;
 use futures::FutureExt as _;
 use parking_lot::Mutex;
 use reth_node_core::primitives::SealedBlock;
-use tempo_primitives::ed25519::PublicKey;
+use tempo_dkg_onchain_artifacts::{CeremonyOutput, OnchainDkgOutcome};
+use tempo_payload_types::TempoPayloadAttributes;
+use tempo_primitives::{TempoConsensusContext, ed25519::PublicKey};
+use tokio::sync::oneshot;
 
 use crate::{
-    consensus::{Digest, block::Block},
+    consensus::{
+        Digest,
+        block::{Block, round_from_context},
+    },
     executor::{
-        ExecutionLayer as _,
+        DeferredCeremonyOutput, ExecutionLayer as _,
         harness::{
             ElCall, FakeExecution, FakeMarshal, GENESIS, Harness, HarnessOptions, built_payload,
-            make_block_with_parent_view, round,
+            make_block_with_parent_view,
         },
     },
 };
@@ -144,6 +155,8 @@ pub mod signature {
     pub const VERIFY_REJECTED_VALID: &str = "EXEC-VERIFY-REJECTED-VALID";
     /// A build delivered a payload on another parent than requested.
     pub const BUILD_WRONG_PARENT: &str = "EXEC-BUILD-WRONG-PARENT";
+    /// The executor asked for a ceremony before validating its parent or used the wrong output.
+    pub const BUILD_CEREMONY: &str = "EXEC-BUILD-CEREMONY";
     /// A proposal with an inconsistent body was retained for later delivery.
     pub const MALFORMED_RETAINED: &str = "EXEC-BUILD-MALFORMED-RETAINED";
     /// A finalized block was acknowledged before a forkchoice update finalized it.
@@ -248,6 +261,14 @@ pub struct Features {
     pub restarts: u64,
     /// Delivered blocks above the recovered marshal cursor at each interruption.
     pub replay_backlog: u64,
+    /// Finalized epoch boundaries crossed.
+    pub epochs: u64,
+    /// Boundary proposal requests, including those canceled before their parent executed.
+    pub boundary_builds: u64,
+    /// Deferred output requests the executor made after validating the parent.
+    pub ceremonies: u64,
+    /// Deferred requests answered with an error.
+    pub ceremony_failures: u64,
     /// Whether a fatal fault was injected.
     pub fatal_fault_injected: bool,
     /// Whether the actor exited.
@@ -441,6 +462,12 @@ enum Op {
     SnapshotFault { kind: u8 },
     /// Abort the executor and resume at the acknowledged prefix or an older checkpoint.
     Restart { rewind: bool },
+    /// Finalize through the boundary's parent, optionally including the boundary itself.
+    AdvanceEpoch { cross: bool },
+    /// Ask for the closing proposal on the current finalized tip, if it is the boundary's parent.
+    BoundaryBuild,
+    /// Release all outstanding deferred DKG responses with outputs or an error.
+    Ceremony { success: bool },
 }
 
 impl Op {
@@ -505,6 +532,13 @@ impl Op {
                 (EXTENDED, kind @ 0x38..=0x3f) => Self::Restart {
                     rewind: kind & 1 != 0,
                 },
+                (EXTENDED, kind @ 0x40..=0x43) => Self::AdvanceEpoch {
+                    cross: kind & 1 == 0,
+                },
+                (EXTENDED, 0x44..=0x45) => Self::BoundaryBuild,
+                (EXTENDED, kind @ 0x46..=0x49) => Self::Ceremony {
+                    success: kind & 1 == 0,
+                },
                 (_, other) => Self::Sleep(other),
             },
         }
@@ -530,11 +564,15 @@ struct Tree {
     /// Views strictly between the bounds of each pair were nullified: a block or consensus
     /// context in the upper view selected a parent from the lower one.
     nullified: Vec<(u64, u64)>,
+    // Logical view numbers order the whole trace. On the wire views restart at one;
+    // view zero names the boundary in the previous epoch.
     next_view: u64,
+    epoch_bases: Vec<u64>,
+    epocher: Option<FixedEpocher>,
 }
 
 impl Tree {
-    fn new() -> Self {
+    fn new(epocher: Option<FixedEpocher>) -> Self {
         Self {
             nodes: vec![Node {
                 block: None,
@@ -548,7 +586,37 @@ impl Tree {
             finalized: vec![0],
             nullified: Vec::new(),
             next_view: 1,
+            epoch_bases: vec![0],
+            epocher,
         }
+    }
+
+    fn round(&self, logical: u64) -> Round {
+        let index = self
+            .epoch_bases
+            .partition_point(|base| *base < logical)
+            .saturating_sub(1);
+        Round::new(
+            Epoch::new(u64::try_from(index).expect("bounded epochs")),
+            View::new(logical - self.epoch_bases[index]),
+        )
+    }
+
+    fn logical_view(&self, context: TempoConsensusContext) -> u64 {
+        self.epoch_bases[usize::try_from(context.epoch).expect("bounded epochs")] + context.view
+    }
+
+    fn parent_view(&self, view: u64, parent: usize) -> View {
+        let base = view - self.round(view).view().get();
+        View::new(self.nodes[parent].view.saturating_sub(base))
+    }
+
+    fn boundary(&self) -> Option<u64> {
+        let next = Height::new(self.nodes[self.finalized_tip()].height + 1);
+        self.epocher
+            .as_ref()?
+            .containing(next)
+            .map(|epoch| epoch.last().get())
     }
 
     /// Creates a block on `parent` in a fresh view.
@@ -570,8 +638,8 @@ impl Tree {
             (parent.view, parent.height + 1, parent.digest)
         };
         let block = make_block_with_parent_view(
-            view,
-            parent_view,
+            self.round(view),
+            self.parent_view(view, parent).get(),
             height,
             parent_digest,
             PublicKey::from_seed(proposer_seed),
@@ -689,6 +757,10 @@ struct Records {
     /// Delivered height and outcome; `Accepted` is an acknowledgement.
     acknowledgements: Vec<(u64, RequestOutcome)>,
     violations: Vec<Violation>,
+    /// A boundary build must not reach forkchoice until its exact output is known.
+    boundaries: BTreeMap<Round, Option<CeremonyOutput>>,
+    ceremonies: u64,
+    ceremony_failures: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -719,6 +791,7 @@ struct Scenario {
     first_ack: usize,
     prior_lookup_failures: u64,
     prior: Features,
+    ceremonies: Vec<oneshot::Sender<bool>>,
     build_parents: BTreeSet<B256>,
     /// The newest consensus context's view and the block it selected.
     latest_context: Option<(u64, usize)>,
@@ -742,7 +815,17 @@ async fn simulate(
     ops: Vec<Op>,
     ops_executed: Arc<Mutex<usize>>,
 ) -> Report {
-    let mut tree = Tree::new();
+    // Keep the prehistory in epoch zero. Without a boundary operation, preserve
+    // the original single-epoch interpretation even for long imported traces.
+    let epocher = ops
+        .iter()
+        .any(|op| matches!(op, Op::AdvanceEpoch { .. } | Op::BoundaryBuild))
+        .then(|| {
+            FixedEpocher::new(
+                NonZeroU64::new((setup.prehistory + 2).max(4)).expect("at least four"),
+            )
+        });
+    let mut tree = Tree::new(epocher);
     // One chain at views twice its heights, so that every other view was nullified; the finalized
     // chain is its prefix up to the tip.
     let mut chain = vec![0];
@@ -798,7 +881,7 @@ async fn simulate(
     let tip = &tree.nodes[tree.finalized_at(setup.network_tip)];
     let options = HarnessOptions {
         finalized_floor: setup.floor,
-        finalized_tip: (round(tip.view), setup.network_tip, tip.digest),
+        finalized_tip: (tree.round(tip.view), setup.network_tip, tip.digest),
         fcu_heartbeat_interval: setup.heartbeat,
         public_key: setup
             .validator
@@ -835,6 +918,7 @@ async fn simulate(
         first_ack: 0,
         prior_lookup_failures: 0,
         prior: Features::default(),
+        ceremonies: Vec::new(),
         build_parents: BTreeSet::new(),
         latest_context: None,
         expected_head: None,
@@ -887,7 +971,10 @@ impl Scenario {
     }
 
     fn pick_live(&self, byte: u8) -> usize {
-        let live = self.tree.live();
+        let mut live = self.tree.live();
+        if let Some(boundary) = self.tree.boundary() {
+            live.retain(|&node| self.tree.nodes[node].height < boundary);
+        }
         live[usize::from(byte) % live.len()]
     }
 
@@ -902,8 +989,10 @@ impl Scenario {
             }
             Op::Extend => {
                 let live = self.tree.live();
+                let boundary = self.tree.boundary();
                 let highest = live
                     .into_iter()
+                    .filter(|&node| boundary != Some(self.tree.nodes[node].height))
                     .max_by_key(|&node| (self.tree.nodes[node].height, self.tree.nodes[node].view))
                     .expect("the finalized tip is live");
                 self.tree.add_child(highest, OTHER_PROPOSER_SEED, false);
@@ -929,27 +1018,7 @@ impl Scenario {
                     return;
                 }
                 let tip = candidates[usize::from(pick) % candidates.len()];
-                let mut path = vec![tip];
-                while let Some(parent) = self.tree.nodes[*path.last().expect("never empty")].parent
-                    && parent != self.tree.finalized_tip()
-                {
-                    path.push(parent);
-                }
-                for node in path.into_iter().rev() {
-                    self.tree.finalized.push(node);
-                    let height = self.tree.nodes[node].height;
-                    self.harness
-                        .marshal
-                        .add_block(self.tree.block(node).clone());
-                    self.harness
-                        .marshal
-                        .add_info(height, self.tree.nodes[node].digest);
-                }
-                let node = &self.tree.nodes[tip];
-                self.network_tip = node.height;
-                execution.accept_once(None);
-                self.harness
-                    .deliver_tip(round(node.view), node.height, node.digest);
+                self.announce_tip(tip);
             }
             Op::DeliverFinalized { count } => {
                 for _ in 0..=count % 4 {
@@ -1048,6 +1117,27 @@ impl Scenario {
             Op::FailForkchoiceUpdate => execution.fail_next_fcu(true),
             Op::FailBlockLookups(fail) => execution.fail_block_lookups(fail),
             Op::Restart { rewind } => self.restart(rewind).await,
+            Op::AdvanceEpoch { cross } => {
+                // Limit automatic chain growth. Ordinary block operations are still available.
+                if let Some(boundary) = self.tree.boundary()
+                    && self.tree.epoch_bases.len() <= 4
+                {
+                    let end = boundary - u64::from(!cross);
+                    let mut tip = self.tree.finalized_tip();
+                    while self.tree.nodes[tip].height < end {
+                        tip = self.tree.add_child(tip, OTHER_PROPOSER_SEED, false);
+                    }
+                    if end > self.network_tip {
+                        self.announce_tip(tip);
+                    }
+                }
+            }
+            Op::BoundaryBuild => {
+                if self.tree.boundary() == Some(self.network_tip + 1) {
+                    self.build(self.tree.finalized_tip());
+                }
+            }
+            Op::Ceremony { success } => self.answer_ceremonies(success),
             Op::DeferHead => {
                 let target = self
                     .tree
@@ -1076,10 +1166,13 @@ impl Scenario {
                     && let Some(parent) = execution.payload_parent(job)
                     && let Some(&index) = self.tree.by_digest.get(&parent.0)
                 {
-                    let view = self.tree.take_view();
+                    let context = execution
+                        .payload_context(job)
+                        .expect("every simulation build has a context");
+                    let view = self.tree.logical_view(context);
                     let block = make_block_with_parent_view(
-                        view,
-                        self.tree.nodes[index].view,
+                        self.tree.round(view),
+                        context.parent_view,
                         self.tree.nodes[index].height + 1,
                         parent,
                         PublicKey::from_seed(OWN_PROPOSER_SEED),
@@ -1092,9 +1185,10 @@ impl Scenario {
                     self.malformed.insert(malformed.digest().0);
                     // An application that validates the body would discard it. Even if a
                     // context later names the digest, it must not be served from built_blocks.
+                    let next = self.tree.take_view();
                     if let Err(error) = self.harness.mailbox.report_pending_head(
-                        round(self.tree.take_view()),
-                        (View::new(view), malformed.digest()),
+                        self.tree.round(next),
+                        (self.tree.round(view).view(), malformed.digest()),
                     ) {
                         self.actor_exit = Some(format!("{error:#}"));
                     }
@@ -1153,6 +1247,43 @@ impl Scenario {
 }
 
 impl Scenario {
+    fn announce_tip(&mut self, tip: usize) {
+        let boundary = self.tree.boundary();
+        let mut path = vec![tip];
+        while let Some(parent) = self.tree.nodes[*path.last().expect("never empty")].parent
+            && parent != self.tree.finalized_tip()
+        {
+            path.push(parent);
+        }
+        for node in path.into_iter().rev() {
+            self.tree.finalized.push(node);
+            let height = self.tree.nodes[node].height;
+            self.harness
+                .marshal
+                .add_block(self.tree.block(node).clone());
+            self.harness
+                .marshal
+                .add_info(height, self.tree.nodes[node].digest);
+        }
+        let node = &self.tree.nodes[tip];
+        self.network_tip = node.height;
+        self.harness.execution.accept_once(None);
+        self.harness
+            .deliver_tip(self.tree.round(node.view), node.height, node.digest);
+        if boundary == Some(node.height) {
+            self.tree.epoch_bases.push(self.tree.next_view - 1);
+        }
+    }
+
+    fn answer_ceremonies(&mut self, success: bool) {
+        for answer in self.ceremonies.drain(..) {
+            // A build canceled or superseded before the answer drops the receiver.
+            if answer.send(success).is_err() {
+                continue;
+            }
+        }
+    }
+
     /// Stop only the executor. Its mailbox, jobs, walks and retained builds disappear,
     /// but the engine and marshal keep their stores. The new actor gets no old requests.
     async fn restart(&mut self, rewind: bool) {
@@ -1217,10 +1348,11 @@ impl Scenario {
         execution.fail_next_new_payload(false);
         execution.accept_once(None);
         self.prior_lookup_failures = execution.failed_block_lookups();
+        self.ceremonies.clear();
         let tip = &self.tree.nodes[self.tree.finalized_tip()];
         let options = HarnessOptions {
             finalized_floor: floor,
-            finalized_tip: (round(tip.view), self.network_tip, tip.digest),
+            finalized_tip: (self.tree.round(tip.view), self.network_tip, tip.digest),
             fcu_heartbeat_interval: self.heartbeat,
             public_key: self
                 .validator
@@ -1339,7 +1471,7 @@ impl Scenario {
         let parent = candidate.parent.expect("genesis is never verified");
         let verdict = self
             .harness
-            .verify(round(view), self.tree.block(node).clone());
+            .verify(self.tree.round(view), self.tree.block(node).clone());
         self.observe_context(view, parent);
         let records = self.records.clone();
         let record = {
@@ -1370,7 +1502,10 @@ impl Scenario {
         if self
             .harness
             .mailbox
-            .report_pending_head(round(view), (View::new(target_view), target))
+            .report_pending_head(
+                self.tree.round(view),
+                (self.tree.parent_view(view, node), target),
+            )
             .is_ok()
         {
             self.observe_context(view, node);
@@ -1381,7 +1516,64 @@ impl Scenario {
         let view = self.tree.take_view();
         let (parent_view, digest) = (self.tree.nodes[parent].view, self.tree.nodes[parent].digest);
         self.tree.nullified.push((parent_view, view));
-        let payload = self.harness.build_on(round(view), parent_view, digest);
+        let round = self.tree.round(view);
+        let parent_view = self.tree.parent_view(view, parent);
+        let proposer = PublicKey::from_seed(OWN_PROPOSER_SEED);
+        let block_context = TempoConsensusContext {
+            epoch: round.epoch().get(),
+            view: round.view().get(),
+            parent_view: parent_view.get(),
+            proposer,
+        };
+        let attributes = TempoPayloadAttributes::new(None, 0, 0, Bytes::new(), Some(block_context));
+        let boundary = self.tree.boundary() == Some(self.tree.nodes[parent].height + 1);
+        let deferred = boundary.then(|| {
+            let (answer, response) = oneshot::channel();
+            self.ceremonies.push(answer);
+            let records = self.records.clone();
+            let execution = self.harness.execution.clone();
+            records.lock().boundaries.insert(round, None);
+            DeferredCeremonyOutput::new(move |block| {
+                if block.digest() != digest
+                    || !execution.knows_block(digest)
+                    || execution.calls().last() != Some(&ElCall::NewPayload(digest))
+                {
+                    records.lock().violations.push(Violation {
+                        signature: signature::BUILD_CEREMONY,
+                        details: format!(
+                            "ceremony for {round} requested without valid parent {digest}"
+                        ),
+                    });
+                }
+                records.lock().ceremonies += 1;
+                async move {
+                    if !response.await? {
+                        records.lock().ceremony_failures += 1;
+                        eyre::bail!("ceremony output unavailable");
+                    }
+                    let output = OnchainDkgOutcome::dealt(round.epoch().get() + 1, 3).output;
+                    records
+                        .lock()
+                        .boundaries
+                        .insert(round, Some(output.clone()));
+                    Ok(output)
+                }
+                .boxed()
+            })
+        });
+        let payload = self
+            .harness
+            .mailbox
+            .build_proposal(
+                Context {
+                    round,
+                    leader: proposer.to_inner(),
+                    parent: (parent_view, digest),
+                },
+                attributes,
+                deferred,
+            )
+            .expect("the executor is running");
         self.build_parents.insert(digest.0);
         self.observe_context(view, parent);
         let records = self.records.clone();
@@ -1436,7 +1628,15 @@ impl Scenario {
                 .and_then(|parent| self.tree.by_digest.get(&parent.0).copied());
             match parent {
                 Some(parent) => {
-                    let block = self.tree.add_child(parent, OWN_PROPOSER_SEED, false);
+                    let context = self
+                        .harness
+                        .execution
+                        .payload_context(job)
+                        .expect("every simulation build has a context");
+                    let view = self.tree.logical_view(context);
+                    let block = self
+                        .tree
+                        .add_child_in_view(parent, view, OWN_PROPOSER_SEED, false);
                     self.harness
                         .execution
                         .deliver_payload(job, built_payload(self.tree.block(block)));
@@ -1487,6 +1687,7 @@ impl Scenario {
     }
 
     fn serve(&mut self) {
+        self.answer_ceremonies(true);
         for (digest, _) in self.harness.marshal.open_subscriptions() {
             self.fulfil_fetch(digest);
         }
@@ -1716,6 +1917,7 @@ impl Scenario {
                 !self.tree.descends_from(node, tip) && !self.tree.descends_from(tip, node)
             })),
             marshal_fetches: count(self.harness.marshal.subscribe_log().iter()),
+            epochs: count(self.tree.epoch_bases.iter().skip(1)),
             ancestor_drops: self.ancestor_drops,
             malformed_builds: count(self.malformed.iter()),
             fatal_fault_injected: self.fatal_fault(),
@@ -1800,6 +2002,30 @@ impl Scenario {
 
         {
             let records = self.records.lock();
+            features.boundary_builds = count(records.boundaries.iter());
+            features.ceremonies = records.ceremonies;
+            features.ceremony_failures = records.ceremony_failures;
+            for attributes in self.harness.execution.payload_attributes() {
+                let Some(context) = attributes.consensus_context() else {
+                    violations.push(Violation {
+                        signature: signature::BUILD_CEREMONY,
+                        details: "build lost its consensus context".into(),
+                    });
+                    continue;
+                };
+                let round = round_from_context(context);
+                let valid = match records.boundaries.get(&round) {
+                    Some(Some(expected)) => attributes.dkg_ceremony_output() == Some(expected),
+                    Some(None) => false,
+                    None => attributes.dkg_ceremony_output().is_none(),
+                };
+                if !valid {
+                    violations.push(Violation {
+                        signature: signature::BUILD_CEREMONY,
+                        details: format!("wrong or premature ceremony output in build for {round}"),
+                    });
+                }
+            }
             for &(node, outcome) in &records.verifications {
                 let candidate = &self.tree.nodes[node];
                 match outcome {

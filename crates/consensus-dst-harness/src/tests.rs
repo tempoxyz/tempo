@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
 use super::*;
+use test_case::test_case;
 
 /// Pseudo-random inputs of varying length; the same `seed` always yields the same input.
 fn input(seed: u64) -> Vec<u8> {
@@ -76,16 +77,15 @@ fn convergence_retries_the_dropped_parent_subscription() {
     assert_eq!(report.heights.execution_head, 2);
 }
 
-#[test]
-fn restored_floor_must_be_canonical_before_skipping_an_update() {
-    // The same restored floor is checked with a mismatch, a missing hash, and a read error.
-    for fault in 0x35..=0x37 {
-        let report = executor::run(&[5, 5, 5, 0, 1, 0, 1, 1, 0xbf, fault]);
-        assert_eq!(report.violations, vec![]);
-        assert!(report.features.actor_exited);
-        assert_eq!(report.features.forkchoice_updates, 1);
-        assert_eq!(report.heights.last_reported, Some(1));
-    }
+#[test_case(0x35)]
+#[test_case(0x36)]
+#[test_case(0x37)]
+fn restored_floor_must_be_canonical_before_skipping_an_update(fault: u8) {
+    let report = executor::run(&[5, 5, 5, 0, 1, 0, 1, 1, 0xbf, fault]);
+    assert_eq!(report.violations, vec![]);
+    assert!(report.features.actor_exited);
+    assert_eq!(report.features.forkchoice_updates, 1);
+    assert_eq!(report.heights.last_reported, Some(1));
 }
 
 #[test]
@@ -163,5 +163,97 @@ fn restart_cancels_the_old_walk_and_recovers_from_marshal() {
     assert_eq!(report.features.dropped_verifications, 1);
     assert_eq!(report.features.marshal_fetches, 3);
     assert_eq!(report.heights.execution_head, 2);
+    assert_eq!(report, executor::run(&input));
+}
+
+#[test]
+fn first_build_of_new_epoch_extends_its_finalized_boundary() {
+    // A four-block epoch includes genesis. The next round is (1, 1) on parent view zero.
+    let input = [
+        0, 0, 0, 0, 0, 5, 1, 9, 0xbf, 64, 24, 3, 3, 41, 0, 3, 44, 3, 38, 1, 3,
+    ];
+    let report = executor::run(&input);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.epochs, 1);
+    assert_eq!(report.features.delivered_builds, 1);
+    assert_eq!(report.heights.execution_head, 4);
+    assert_eq!(report.heights.execution_finalized, 3);
+    assert_eq!(report, executor::run(&input));
+}
+
+#[test]
+fn boundary_build_waits_for_the_ceremony_before_crossing() {
+    let input = [
+        0, 0, 0, 0, 0, 5, 1, 18, 0xbf, 65, 24, 3, 3, 0xbf, 68, 3, 0xbf, 70, 3, 44, 3, 20, 0, 24, 3,
+        3, 41, 0, 3, 44, 3, 38, 1, 3,
+    ];
+    let report = executor::run(&input);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.epochs, 1);
+    assert_eq!(report.features.boundary_builds, 1);
+    assert_eq!(report.features.ceremonies, 1);
+    assert_eq!(report.features.delivered_builds, 2);
+    assert_eq!(report.heights.execution_head, 4);
+    assert_eq!(report, executor::run(&input));
+}
+
+#[test]
+fn failed_ceremony_drops_only_its_build() {
+    let input = [
+        0, 0, 0, 0, 0, 5, 1, 10, 0xbf, 65, 24, 3, 3, 0xbf, 68, 3, 0xbf, 71, 3, 0xbf, 64, 24, 3, 3,
+    ];
+    let report = executor::run(&input);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.epochs, 1);
+    assert_eq!(report.features.ceremony_failures, 1);
+    assert_eq!(report.features.failed_builds, 1);
+    assert_eq!(report.features.delivered_builds, 0);
+    assert_eq!(report.heights.execution_finalized, 3);
+    assert_eq!(report, executor::run(&input));
+}
+
+#[test]
+fn canceling_a_deferred_build_releases_the_slot() {
+    let input = [
+        0, 0, 0, 0, 0, 5, 1, 15, 0xbf, 65, 24, 3, 3, 0xbf, 68, 3, 47, 0, 3, 0xbf, 70, 3, 0xbf, 68,
+        3, 0xbf, 70, 3, 44, 3,
+    ];
+    let report = executor::run(&input);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.boundary_builds, 2);
+    assert_eq!(report.features.ceremonies, 2);
+    assert_eq!(report.features.delivered_builds, 1);
+    assert_eq!(report, executor::run(&input));
+}
+
+#[test]
+fn restart_discards_only_the_interrupted_ceremony() {
+    let input = [
+        0, 0, 0, 0, 0, 5, 1, 16, 0xbf, 65, 24, 3, 3, 0xbf, 68, 3, 0xbf, 56, 3, 0xbf, 68, 3, 0xbf,
+        70, 3, 44, 3, 20, 0, 24, 3, 3,
+    ];
+    let report = executor::run(&input);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.restarts, 1);
+    assert_eq!(report.features.epochs, 1);
+    assert_eq!(report.features.ceremonies, 2);
+    assert_eq!(report.features.failed_builds, 1);
+    assert_eq!(report.features.delivered_builds, 1);
+    assert_eq!(report, executor::run(&input));
+}
+
+#[test]
+fn restart_replays_old_epoch_before_new_context() {
+    let input = [
+        0, 0, 0, 0, 0, 5, 1, 17, 0xbf, 64, 24, 3, 3, 0xbf, 57, 3, 24, 3, 3, 0xbf, 64, 24, 3, 3,
+        0xbf, 56, 3, 8, 38, 1, 3, 48, 0, 3,
+    ];
+    let report = executor::run(&input);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.epochs, 2);
+    assert_eq!(report.features.restarts, 2);
+    assert_eq!(report.features.replay_backlog, 3);
+    assert_eq!(report.heights.execution_head, 8);
+    assert_eq!(report.heights.execution_finalized, 7);
     assert_eq!(report, executor::run(&input));
 }

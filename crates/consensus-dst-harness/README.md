@@ -135,3 +135,24 @@ archives and network tip survive. The mailbox and actor-local state do not. Subs
 start after the recovered floor. The runner checks reports and calls separately for each actor
 lifetime, and still checks that execution finality never regresses across starts. A run permits up
 to four restarts. This is an executor crash, not a crash of the execution database.
+
+### Epoch changes and boundary builds
+
+A trace with an epoch advance or boundary build uses a fixed epoch length of
+`max(4, prehistory + 2)`. The last block must finalize before the next epoch can build on it.
+The runner keeps a logical view order for its tree, but uses real epoch/view pairs on the
+mailbox and blocks. View zero is the boundary **parent**; the first proposal has view one.
+Delayed payload jobs keep the context from their request, rather than getting a new view on
+completion.
+
+| Parameter after `0xbf` | Effect |
+| --- | --- |
+| `0x40`, `0x42` | Extend and finalize through the epoch boundary, without forcing delivery. |
+| `0x41`, `0x43` | Stop one height earlier for a boundary build. |
+| `0x44–0x45` | Request a boundary build if the tip is its parent. |
+| `0x46`, `0x48` | Release deferred ceremony outputs. |
+| `0x47`, `0x49` | Fail outstanding ceremony requests. |
+
+Ordinary builds at the boundary also defer their output. Check that parent validation precedes
+the request and that the build FCU carries the right ceremony output, never a failed or unresolved
+one. The DKG result is a seeded fixture, not a simulation of the DKG protocol.

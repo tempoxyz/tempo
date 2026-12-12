@@ -75,13 +75,18 @@ pub(crate) fn make_block_with_proposer(
     parent: Digest,
     proposer: tempo_primitives::ed25519::PublicKey,
 ) -> Block {
-    make_block_with_parent_view(view, view.saturating_sub(1), height, parent, proposer)
+    make_block_with_parent_view(
+        round(view),
+        view.saturating_sub(1),
+        height,
+        parent,
+        proposer,
+    )
 }
 
-/// Builds a block constructed in `view` at `height` on top of `parent`,
-/// which was proposed in `parent_view`.
+/// Builds a block constructed in `round`; a parent in the previous epoch has view zero.
 pub(crate) fn make_block_with_parent_view(
-    view: u64,
+    round: Round,
     parent_view: u64,
     height: u64,
     parent: Digest,
@@ -95,8 +100,8 @@ pub(crate) fn make_block_with_parent_view(
                 ..Default::default()
             },
             consensus_context: Some(TempoConsensusContext {
-                epoch: 0,
-                view,
+                epoch: round.epoch().get(),
+                view: round.view().get(),
                 parent_view,
                 proposer,
             }),
@@ -290,8 +295,8 @@ struct FakeExecutionInner {
     manual_persistence: AtomicBool,
     /// Holds every new-payload and forkchoice-update response while set.
     engine_held: watch::Sender<bool>,
-    /// The head of the forkchoice update that registered each payload build.
-    payload_parents: Mutex<HashMap<PayloadId, B256>>,
+    /// The parent and proposal context of each job, even if delivery crosses an epoch.
+    payload_parents: Mutex<HashMap<PayloadId, (B256, Option<TempoConsensusContext>)>>,
     /// Fails the next new-payload request with a transport error.
     fail_next_new_payload: AtomicBool,
     /// Fails the next forkchoice update with a transport error.
@@ -589,8 +594,7 @@ impl FakeExecution {
             .payload_parents
             .lock()
             .get(&payload_id)
-            .copied()
-            .map(Digest)
+            .map(|(parent, _)| Digest(*parent))
     }
 
     pub(crate) fn canceled_payload_jobs(&self) -> Vec<PayloadId> {
@@ -738,6 +742,11 @@ impl FakeExecution {
     /// Block lookups that failed because of [`Self::fail_block_lookups`].
     pub(crate) fn failed_block_lookups(&self) -> u64 {
         self.inner.failed_block_lookups.load(Ordering::SeqCst)
+    }
+
+    /// The context attached to the FCU for this payload, absent for unregistered jobs.
+    pub(crate) fn payload_context(&self, job: PayloadId) -> Option<TempoConsensusContext> {
+        self.inner.payload_parents.lock().get(&job)?.1
     }
 
     /// Answer ACCEPTED the next time this digest is delivered. None disarms the fault.
@@ -1016,11 +1025,15 @@ impl ExecutionLayer for FakeExecution {
                                 .to_be_bytes(),
                         );
                         if !execution.inner.omit_payload_job.load(Ordering::SeqCst) {
-                            execution
-                                .inner
-                                .payload_parents
-                                .lock()
-                                .insert(payload_id, state.head_block_hash);
+                            execution.inner.payload_parents.lock().insert(
+                                payload_id,
+                                (
+                                    state.head_block_hash,
+                                    attributes
+                                        .as_ref()
+                                        .and_then(TempoPayloadAttributes::consensus_context),
+                                ),
+                            );
                             let (sender, receiver) = oneshot::channel();
                             match execution.inner.scripted_builds.lock().pop_front() {
                                 Some(payload) => {
