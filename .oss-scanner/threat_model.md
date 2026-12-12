@@ -22,7 +22,7 @@ Most important:
 - `crates/precompiles`: TIP-20 balances, mint/burn, allowances, rewards; the Fee AMM and fee manager; the stablecoin
   DEX; TIP-403 policy enforcement; account keychain and nonce precompiles; validator config. Any way to create,
   steal, freeze or misaccount tokens lives here.
-- `crates/primitives`, `crates/revm`, `crates/evm`: transaction encoding, signature verification and execution. Every
+- `crates/primitives`, `crates/evm`: transaction encoding, signature verification and execution. Every
   node must reach the same state root from the same block; any non-determinism is consensus-breaking.
 - `crates/transaction-pool`: validation and admission, payment lanes, the 2D nonce pool, fee-token liquidity checks.
 - `crates/consensus`, `crates/payload`, `crates/node`: block building, finalization, DKG and epochs, subblocks.
