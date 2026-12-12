@@ -156,3 +156,47 @@ completion.
 Ordinary builds at the boundary also defer their output. Check that parent validation precedes
 the request and that the build FCU carries the right ceremony output, never a failed or unresolved
 one. The DKG result is a seeded fixture, not a simulation of the DKG protocol.
+
+## Commonware marshal
+
+Prefix a tape with the five bytes `MRSH\0` to replace the scripted marshal with
+Commonware's standard marshal, its immutable certificate archive, Tempo's hybrid block
+store and the opaque resolver. The executor still uses the in-memory engine. A simulated
+Simplex reporter supplies signed finalizations, and an in-memory peer supplies encoded
+responses to real resolver requests. This exercises resolution, verification, repair,
+delivery, acknowledgment and reopening storage, not validator voting or network transport.
+
+The fixture has one chain, 3–10 blocks after genesis (`3 + L % 8`), and four heights per
+epoch. Genesis and closing blocks carry the next signing scheme's DKG outcome. The first
+block of the next epoch cannot be announced until marshal delivers the boundary. The
+acknowledgment window is `1 + floor % 4`. Manual persistence and initially unavailable
+peers use setup bits 1 and 3. Immutable signed blocks are shared across simulations;
+clocks, stores, actors, requests and the peer are fresh for every input.
+
+- Extend/fork caches a block in marshal. Verify/propose requests execution of a signed-chain
+  candidate. Successful validation also puts that block in the verified cache.
+- Announce advances the signed tip; marshal chooses which ancestors to fetch and when to
+  dispatch. Deliver samples the processed cursor instead of pushing a block.
+- Drop/fulfil disables or restores the peer. Tag 61 with an odd parameter truncates the
+  next peer reply; an even parameter cancels it. Build, complete, abort, cancel, select parent,
+  hold engine, manual persistence and persist operate through the same interfaces as above.
+- Restart aborts both actors and reopens the same storage partitions, at most twice.
+  The runner uses the recovered cursor, the archived certificate range and the same
+  initial-epoch gap check as the node. It keeps the execution layer and its pending
+  durability state. Commands specific to the scripted marshal are ignored.
+
+After healing, the peer and engine respond normally and the reporter announces through the
+last epoch. Deliveries must be canonical and consecutive from the recovered position.
+The durable cursor cannot outrun finalized, persisted blocks (the predecessor of an installed
+floor is a cursor, not an acknowledgment). Reports must not regress within an actor lifetime.
+The cursor, execution head, finality and last report must all reach the signed tip.
+
+A two-command regression input announces block 2 and restarts while its parent is missing:
+
+```sh
+printf '4d5253480000000000000000021401bf38ff' | xxd -r -p > restart.bin
+cargo run --release -p tempo-consensus-dst-harness --features dst -- restart.bin
+```
+
+It must record one prefix repair and finish at height 3. No private keys from a live chain,
+RPC endpoint or external fixture files are needed.

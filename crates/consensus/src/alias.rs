@@ -8,7 +8,7 @@ pub(crate) mod marshal {
     use commonware_codec::ReadExt as _;
     use commonware_consensus::{
         Epochable as _,
-        marshal::{self, core, standard::Standard},
+        marshal::{self, core, standard::Standard, store::Blocks},
         simplex::scheme::bls12381_threshold::vrf::Scheme,
         types::{Epoch, Epocher as _, FixedEpocher, Height, Round, ViewDelta},
     };
@@ -196,9 +196,13 @@ pub(crate) mod marshal {
             "selected finalized startup range"
         );
 
-        let start =
-            start_from_finalized_floor(&finalizations_by_height, &execution_node, finalized_floor)
-                .await?;
+        let mut startup_floor_height = finalized_floor.0;
+        let mut start = start_from_finalized_floor(
+            &finalizations_by_height,
+            &execution_node,
+            startup_floor_height,
+        )
+        .await?;
 
         if let marshal::Start::Floor(finalization) = &start {
             register_scheme(
@@ -209,6 +213,19 @@ pub(crate) mod marshal {
                 finalization,
             )
             .await?;
+
+            // Keep authenticating the archived certificate even if marshal must first
+            // fill holes below it. The archive tip is unchanged in either case.
+            if needs_genesis_repair(&finalized_blocks, tip_round.epoch(), startup_floor_height) {
+                info!(floor = %startup_floor_height, "repairing incomplete initial epoch from genesis");
+                startup_floor_height = Height::zero();
+                start = start_from_finalized_floor(
+                    &finalizations_by_height,
+                    &execution_node,
+                    startup_floor_height,
+                )
+                .await?;
+            }
         }
 
         let (actor, mailbox, marshal_floor) = core::Actor::init(
@@ -249,7 +266,6 @@ pub(crate) mod marshal {
             );
         }
 
-        let startup_floor_height = finalized_floor.0;
         let last_finalized_height = marshal_floor
             .processed()
             .map(|processed| processed.height())
@@ -364,17 +380,33 @@ pub(crate) mod marshal {
         Ok(())
     }
 
+    /// A first certificate can be durable before its ancestors. Installing it as
+    /// a floor would skip those ancestors in marshal, while requiring the executor
+    /// and DKG manager to read them locally. Limit repair to a tip in epoch zero:
+    /// later snapshots need their anchor and may not have earlier epoch schemes.
+    pub(crate) fn needs_genesis_repair(
+        blocks: &impl Blocks,
+        tip_epoch: Epoch,
+        floor: Height,
+    ) -> bool {
+        tip_epoch == Epoch::zero()
+            && blocks
+                .next_gap(Height::zero())
+                .0
+                .is_none_or(|end| end < floor)
+    }
+
     async fn start_from_finalized_floor<TContext>(
         archive: &immutable::Archive<TContext, Digest, Certificate>,
         execution_node: &TempoFullNode,
-        finalized_floor: (Height, Digest),
+        finalized_floor: Height,
     ) -> eyre::Result<marshal::Start<Scheme<PublicKey, MinSig>, Digest, Digested<Block>>>
     where
         TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
     {
-        if !finalized_floor.0.is_zero() {
+        if !finalized_floor.is_zero() {
             match archive
-                .get(Identifier::Index(finalized_floor.0.get()))
+                .get(Identifier::Index(finalized_floor.get()))
                 .await
                 .wrap_err("failed reading finalization")?
             {
@@ -399,15 +431,13 @@ pub(crate) mod marshal {
         )))
     }
 
+    /// Check the floor certificate against the epoch boundary and register its verifier.
     #[instrument(skip_all, fields(epoch = %finalization.epoch()), err)]
-    async fn register_scheme<TContext>(
+    pub(crate) async fn register_scheme<TContext>(
         context: &mut TContext,
         epoch_strategy: &FixedEpocher,
         scheme_provider: &SchemeProvider,
-        finalized_blocks: &Hybrid<
-            TContext,
-            BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, DatabaseEnv>>,
-        >,
+        finalized_blocks: &Hybrid<TContext, impl storage::FinalizedBlocksProvider + 'static>,
         finalization: &Certificate,
     ) -> eyre::Result<()>
     where
