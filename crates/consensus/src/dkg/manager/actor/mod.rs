@@ -571,7 +571,7 @@ where
     /// Turns freshly opened storage into storage that is guaranteed to hold a
     /// state matching the finalized floor:
     ///
-    /// 1. The persisted state is up-to-date: it is used as-is.
+    /// 1. The persisted state is up-to-date: check any local share before reusing it.
     /// 2. The persisted state is stale: the state is re-initialized from the
     ///    chain, reusing the stale share if it still matches the on-chain
     ///    outcome, or recovering it from revealed dealings otherwise.
@@ -601,6 +601,12 @@ where
                 );
                 share_candidate = state.share.clone();
             } else {
+                // Current state also has local ceremony history. Don't rewrite
+                // it or resume signing if the stored share isn't ours.
+                if let ShareState::Plaintext(Some(share)) = &state.share {
+                    self.check_local_share(&state.output, share)
+                        .wrap_err("checking the persisted DKG share")?;
+                }
                 let state = state.clone();
                 return Ok(storage.init_verified(state).await);
             }
@@ -1431,14 +1437,36 @@ where
             .wrap_err("could not instruct epoch manager to enter epoch")
     }
 
+    /// The polynomial authenticates a share at its index, not the holder's
+    /// identity. The output's players own the current shares; the next
+    /// ceremony can have a different roster.
+    fn check_local_share(
+        &self,
+        output: &Output<MinSig, PublicKey>,
+        share: &Share,
+    ) -> eyre::Result<()> {
+        ensure!(
+            output.players().get(usize::from(share.index)) == Some(&self.config.me.public_key()),
+            "the DKG share index does not belong to this validator"
+        );
+        let partial = output
+            .public()
+            .partial_public(share.index)
+            .map_err(|_| eyre!("the DKG share index is outside the public polynomial"))?;
+        ensure!(
+            share.public::<MinSig>() == partial,
+            "the DKG share does not match the public polynomial"
+        );
+        Ok(())
+    }
+
     /// Constructs a fresh state from the on-chain DKG outcome at the last
     /// finalized boundary.
     ///
     /// The share is sourced, in order of preference, from the configured
     /// initial share, from `share_candidate` (salvaged from a stale persisted
     /// state), or by recovering it from publicly revealed dealings. The first
-    /// two are only used if they match the polynomial of the on-chain
-    /// outcome.
+    /// two are only used if they match our identity and the on-chain polynomial.
     #[instrument(skip_all, err)]
     async fn establish_initial_state(
         &mut self,
@@ -1483,18 +1511,8 @@ where
             let Some(candidate) = candidate else {
                 continue;
             };
-            let Ok(partial) = onchain_outcome.sharing().partial_public(candidate.index) else {
-                warn!(
-                    "the index of the provided share exceeds the polynomial of the \
-                    on-chain DKG outcome; ignoring the share"
-                );
-                continue;
-            };
-            if candidate.public::<MinSig>() != partial {
-                warn!(
-                    "the provided share does not match the polynomial of the \
-                    on-chain DKG outcome; ignoring the share"
-                );
+            if let Err(error) = self.check_local_share(&onchain_outcome.output, &candidate) {
+                warn!(%error, "ignoring DKG share during startup");
                 continue;
             }
             share = Some(candidate);
