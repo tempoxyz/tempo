@@ -14483,6 +14483,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tempo-confidential-space-attestation"
+version = "1.19.3"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "hex-literal",
+ "serde",
+ "serde_json",
+ "test-case",
+ "x509-cert",
+]
+
+[[package]]
 name = "tempo-consensus"
 version = "1.19.3"
 dependencies = [
@@ -15107,6 +15120,7 @@ dependencies = [
  "alloy-signer",
  "alloy-signer-local",
  "antithesis_sdk",
+ "aws-lc-rs",
  "base64 0.22.1",
  "bitflags 2.13.2",
  "codspeed-criterion-compat",
@@ -15129,6 +15143,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempo-chainspec",
+ "tempo-confidential-space-attestation",
  "tempo-contracts",
  "tempo-evm",
  "tempo-nitro-attestation",

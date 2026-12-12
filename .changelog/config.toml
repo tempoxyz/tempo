@@ -12,6 +12,7 @@ ignore = [
     "tempo",
     "tempo-consensus",
     "tempo-consensus-config",
+    "tempo-confidential-space-attestation",
     "tempo-corpus",
     "tempo-dkg-onchain-artifacts",
     "tempo-e2e",
