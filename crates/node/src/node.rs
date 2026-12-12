@@ -801,7 +801,6 @@ impl TempoPoolBuilder {
         validator: EthTransactionValidatorBuilder<Client, TempoEvmConfig>,
         executor: Runtime,
         pool_config: PoolConfig,
-        lazy_kzg_settings: bool,
     ) -> eyre::Result<TempoTransactionPool<Client>>
     where
         Client: StateProviderFactory
@@ -816,15 +815,7 @@ impl TempoPoolBuilder {
             .disable_balance_check()
             .with_custom_tx_type(TempoTxType::AA as u8)
             .no_eip4844()
-            .build_with_tasks(executor.clone(), blob_store.clone());
-
-        if !lazy_kzg_settings {
-            let kzg_settings = validator.validator().kzg_settings().clone();
-            executor.spawn_blocking_task(async move {
-                let _ = kzg_settings.get();
-                debug!(target: "reth::cli", "Initialized KZG settings");
-            });
-        }
+            .build_with_tasks(executor, blob_store.clone());
 
         let aa_2d_config = AA2dPoolConfig {
             price_bump_config: pool_config.price_bumps,
@@ -1032,13 +1023,11 @@ where
                 .set_block_gas_limit(ctx.chain_spec().inner.genesis().gas_limit)
                 .with_minimum_priority_fee(ctx.config().txpool.minimum_priority_fee)
                 .with_additional_tasks(ctx.config().txpool.additional_validation_tasks);
-        let lazy_kzg_settings = ctx.config().debug.lazy_kzg_settings;
         let transaction_pool = self.build_with_validator(
             ctx.provider().clone(),
             validator,
             ctx.task_executor().clone(),
             pool_config.clone(),
-            lazy_kzg_settings,
         )?;
 
         spawn_maintenance_tasks(ctx, transaction_pool.clone(), &pool_config)?;

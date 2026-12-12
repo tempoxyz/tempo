@@ -149,7 +149,6 @@ impl PayloadBench {
                 .with_additional_tasks(std::thread::available_parallelism()?.get()),
                 runtime.clone(),
                 pool_config,
-                true,
             )?;
 
         let started = Instant::now();
