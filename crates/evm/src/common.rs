@@ -20,10 +20,11 @@ use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_precompiles::{
     error::{Result as TempoResult, TempoPrecompileError},
     storage::{
-        ConfigCommitmentWriteGas, Handler, PrecompileStorageProvider, StorageAction,
-        StorageActions, StorageCtx, account_config_commitment,
+        ConfigCommitmentWriteGas, Handler, PrecompileStorageProvider, Slot, StorageAction,
+        StorageActions, StorageCtx, StorageKey, account_config_commitment,
+        bytes_like::BytesLikeHandler,
     },
-    tip20::{ITIP20, TIP20Token},
+    tip20::{ITIP20, TIP20Error, TIP20Token, USD_CURRENCY, tip20_slots},
     validator_config_v2::{IValidatorConfigV2, ValidatorConfigV2, ValidatorConfigV2Error},
 };
 use tempo_primitives::{TempoAddressExt, TempoBlockEnv, TempoTxEnvelope};
@@ -147,6 +148,13 @@ pub trait TempoStateAccess<M = ()> {
     /// Returns the storage value for the given address and key.
     fn sload(&mut self, address: Address, key: U256) -> Result<U256, DatabaseError>;
 
+    /// Reads a slot for the read-only storage provider. Load the account first so that
+    /// account errors precede slot errors, and warm both on a live EVM.
+    fn sload_with_account(&mut self, address: Address, key: U256) -> TempoResult<U256> {
+        self.basic(address)?;
+        Ok(self.sload(address, key)?)
+    }
+
     /// Returns a read-only storage provider for the given spec.
     fn with_read_only_storage_ctx<R>(
         &mut self,
@@ -176,9 +184,8 @@ pub trait TempoStateAccess<M = ()> {
         Self: Sized,
     {
         self.with_read_only_storage_ctx(spec, actions, || {
-            // SAFETY: caller must ensure prefix is already checked
-            let token = TIP20Token::from_address_unchecked(fee_token);
-            Ok(token.currency.len()? == 3 && token.currency.read()?.as_str() == "USD")
+            let currency = tip20_currency(fee_token);
+            Ok(currency.len()? == USD_CURRENCY.len() && currency.read()? == USD_CURRENCY)
         })
     }
 
@@ -195,17 +202,16 @@ pub trait TempoStateAccess<M = ()> {
         Self: Sized,
     {
         self.with_read_only_storage_ctx(spec, actions, || {
-            // SAFETY: caller must ensure prefix is already checked
-            let token = TIP20Token::from_address_unchecked(fee_token);
-            let len = token.currency.len()?;
+            let currency = tip20_currency(fee_token);
+            let len = currency.len()?;
 
             let currency = if len > 31 {
                 format!("<{len} bytes>")
             } else {
-                token.currency.read()?
+                currency.read()?
             };
 
-            if currency.as_str() != "USD" {
+            if currency != USD_CURRENCY {
                 return Ok(Err(HandlerError::external(
                     TempoInvalidTransaction::FeeTokenNotUsdCurrency {
                         address: fee_token,
@@ -255,7 +261,7 @@ pub trait TempoStateAccess<M = ()> {
 
     /// Returns the balance of the given token for the given account.
     ///
-    /// IMPORTANT: the caller must ensure `token` is a valid TIP20Token address.
+    /// Returns `InvalidToken` if the address lacks the TIP-20 prefix.
     fn get_token_balance(
         &mut self,
         token: Address,
@@ -267,8 +273,10 @@ pub trait TempoStateAccess<M = ()> {
         Self: Sized,
     {
         self.with_read_only_storage_ctx(spec, actions, || {
-            // Load the token balance for the given account.
-            TIP20Token::from_address(token)?.balances[account].read()
+            if !token.is_tip20() {
+                return Err(TIP20Error::invalid_token().into());
+            }
+            Slot::<U256>::new(account.mapping_slot(tip20_slots::BALANCES), token).read()
         })
     }
 
@@ -372,6 +380,14 @@ impl TempoStateAccess<((),)> for Evm<'_, TempoEvmTypes> {
                 slot.current()
             })
     }
+
+    fn sload_with_account(&mut self, address: Address, key: U256) -> TempoResult<U256> {
+        // Keep the account handle instead of cloning its info and looking it up again.
+        let mut account = self.state_mut().account(&address)?;
+        account.warm();
+        let (slot, _) = account.storage().into_slot_with_skip_and_warm(key, false)?;
+        Ok(slot.current())
+    }
 }
 
 impl TempoStateAccess<((), ())> for &mut dyn DynDatabase {
@@ -462,8 +478,7 @@ where
     }
 
     fn sload(&mut self, address: Address, key: U256) -> TempoResult<U256> {
-        let _ = self.state.basic(address)?;
-        let value = self.state.sload(address, key)?;
+        let value = self.state.sload_with_account(address, key)?;
 
         if let Some(actions) = &self.actions {
             actions.record(StorageAction::Sload(address, key, value));
@@ -581,6 +596,11 @@ where
     }
 }
 
+fn tip20_currency(token: Address) -> BytesLikeHandler<String> {
+    debug_assert!(token.is_tip20(), "address must have TIP20 prefix");
+    BytesLikeHandler::new(tip20_slots::CURRENCY, token)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,7 +618,7 @@ mod tests {
     use tempo_precompiles::{
         PATH_USD_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
         tip_fee_manager::TipFeeManager,
-        tip20::{IRolesAuth::*, ITIP20::*, TIP20Token, slots as tip20_slots},
+        tip20::{IRolesAuth::*, ITIP20::*, TIP20Token},
     };
     use tempo_primitives::{
         AASigned, TempoSignature, TempoTransaction, transaction::tt_signature::PrimitiveSignature,
@@ -829,6 +849,69 @@ mod tests {
     }
 
     #[test]
+    fn invalid_balance_token_fails_before_storage_access() {
+        let actions = StorageActions::enabled();
+        let result = InMemoryDB::default().get_token_balance(
+            Address::ZERO,
+            Address::ZERO,
+            TempoHardfork::T15,
+            actions.clone(),
+        );
+        assert_eq!(
+            result,
+            Err(TempoPrecompileError::TIP20(TIP20Error::invalid_token()))
+        );
+        assert_eq!(actions.take_replay(), Some(Vec::new()));
+    }
+
+    #[test_case(false)]
+    #[test_case(true)]
+    fn read_only_balance_warmth_rolls_back(account_already_warm: bool) {
+        let spec = TempoHardfork::T15;
+        let payer = Address::random();
+        let token = PATH_USD_ADDRESS;
+        let slot = TIP20Token::from_address(token).unwrap().balances[payer].slot();
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(&token, AccountInfo::default());
+        db.insert_account_storage(&token, &slot, &U256::MAX);
+        let mut evm = build_tempo_evm(
+            spec,
+            1,
+            TempoBlockEnv::default(),
+            db,
+            NoPrecompiles::default(),
+            TempoEvmExt::default(),
+        );
+        if account_already_warm {
+            assert!(evm.state_mut().account(&token).unwrap().warm());
+        }
+        let checkpoint = evm.state().checkpoint();
+        let actions = StorageActions::enabled();
+        for _ in 0..2 {
+            assert_eq!(
+                evm.get_token_balance(token, payer, spec, actions.clone())
+                    .unwrap(),
+                U256::MAX
+            );
+        }
+        assert_eq!(
+            actions.take_replay().unwrap(),
+            [StorageAction::Sload(token, slot, U256::MAX); 2]
+        );
+        {
+            let mut account = evm.state_mut().account(&token).unwrap();
+            assert!(account.is_warm());
+            assert!(!account.is_touched());
+            assert!(account.storage().is_warm(&slot));
+        }
+        let features = evm.version().features;
+        evm.state_mut().rollback(checkpoint, features);
+        let mut account = evm.state_mut().account(&token).unwrap();
+        assert_eq!(account.is_warm(), account_already_warm);
+        assert!(!account.storage().is_warm(&slot));
+    }
+
+    #[test]
     fn test_is_tip20_fee_inference_call() {
         for spec in [(TempoHardfork::T6), (TempoHardfork::T7)] {
             // Allowed selectors
@@ -926,14 +1009,30 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn owned_database_errors_survive_tempo_storage_adapters() {
+    #[test_case(false)]
+    #[test_case(true)]
+    fn owned_database_errors_survive_tempo_storage_adapters(account_in_bal: bool) {
+        let slot =
+            TIP20Token::from_address(PATH_USD_ADDRESS).unwrap().balances[Address::ZERO].slot();
+        let mut bal = Bal::default();
+        let expected = if account_in_bal {
+            bal.accounts.entry(PATH_USD_ADDRESS).or_default();
+            BalError::SlotNotFound {
+                address: PATH_USD_ADDRESS,
+                slot,
+            }
+        } else {
+            BalError::AccountNotFound {
+                address: PATH_USD_ADDRESS,
+            }
+        };
         let mut db = InMemoryDB {
             bal_context: BalContext::new()
-                .with_bal(Arc::new(Bal::default()))
+                .with_bal(Arc::new(bal))
                 .with_allow_db_fallback(false),
             ..InMemoryDB::default()
         };
+        db.insert_account_info(&PATH_USD_ADDRESS, AccountInfo::default());
         let db_error = db
             .get_token_balance(
                 PATH_USD_ADDRESS,
@@ -959,7 +1058,7 @@ mod tests {
             )
             .unwrap_err();
         let precompile_error =
-            StorageCtx::enter_evm(&mut evm, || StorageCtx.sload(PATH_USD_ADDRESS, U256::ZERO))
+            StorageCtx::enter_evm(&mut evm, || StorageCtx.sload(PATH_USD_ADDRESS, slot))
                 .unwrap_err();
         for error in [db_error, live_error, precompile_error] {
             let HandlerError::Database(handler_error) = HandlerError::from(error.clone()) else {
@@ -971,12 +1070,7 @@ mod tests {
             };
             assert_eq!(handler_error, precompile_error);
             assert!(!handler_error.is_fatal());
-            assert_eq!(
-                handler_error.downcast_ref::<BalError>(),
-                Some(&BalError::AccountNotFound {
-                    address: PATH_USD_ADDRESS,
-                })
-            );
+            assert_eq!(handler_error.downcast_ref::<BalError>(), Some(&expected));
         }
     }
 }
