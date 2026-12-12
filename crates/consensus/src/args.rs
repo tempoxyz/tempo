@@ -394,7 +394,7 @@ pub struct Args {
     #[arg(long = "consensus.fcu-heartbeat-interval", default_value = "5m")]
     pub fcu_heartbeat_interval: PositiveDuration,
 
-    /// Offer the `tempo/1` subprotocol, which gossips finalization
+    /// Offer the `tempo/1` and `tempo/2` subprotocols, which gossip finalization
     /// certificates between nodes. On by default; set to `false` to disable.
     #[arg(
         long = "consensus.devp2p.finalizations",
@@ -543,7 +543,7 @@ impl Args {
         Ok(())
     }
 
-    /// Transport settings for `tempo/1`.
+    /// Transport settings for certificate gossip.
     ///
     /// Ingest is enabled only for a certified follower because other modes have
     /// no driver that can verify a certificate.

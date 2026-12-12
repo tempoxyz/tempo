@@ -2,7 +2,7 @@
 //!
 //! Threshold certificates need a dealt DKG output, which is expensive to
 //! reproduce and easy to get subtly wrong. Both the follower driver and the
-//! `tempo/1` actor need one, so it lives here rather than in either.
+//! gossip actor need one, so it lives here rather than in either.
 
 use std::iter::repeat_with;
 

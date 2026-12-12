@@ -51,7 +51,7 @@ pub struct Config<TUpstream> {
     /// The execution node to drive.
     pub execution_node: Arc<TempoFullNode>,
 
-    /// Optional `tempo/1` transport. Its receivers make this configuration single-use.
+    /// Optional gossip transport. Its receivers make this configuration single-use.
     pub gossip: Option<crate::gossip::Config>,
 
     /// Feed state handle for RPC serving.
@@ -214,6 +214,7 @@ impl<TUpstream> Config<TUpstream> {
                     crate::gossip::actor::Config {
                         verify_rate: gossip_config.verify_rate,
                         transport: gossip_config.transport,
+                        ingest: true,
                         epoch_strategy: epoch_strategy.clone(),
                         finalized_floor: last_finalized_height,
                         peer_control: self.execution_node.network.clone(),

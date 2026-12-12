@@ -1,5 +1,5 @@
 use alloy_consensus::BlockHeader as _;
-use commonware_codec::ReadExt as _;
+use commonware_codec::{Copying, DecodeExt as _, ReadExt as _};
 use commonware_consensus::{
     Epochable as _, Heightable as _, marshal,
     simplex::types::Activity,
@@ -12,9 +12,12 @@ use eyre::{OptionExt as _, Report, WrapErr as _, ensure};
 use rand_core::{CryptoRng, Rng};
 use tempo_chainspec::NetworkIdentity;
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
-use tempo_node::rpc::consensus::{CertifiedBlock, Event};
+use tempo_node::{
+    gossip::wire,
+    rpc::consensus::{CertifiedBlock, Event},
+};
 use tokio::{select, sync::mpsc};
-use tracing::{debug, info, instrument, warn};
+use tracing::{Span, debug, info, instrument, warn};
 
 use super::{Config, ExecutionProvider, Mailbox, Marshal, ingress::Message};
 use crate::{
@@ -211,7 +214,7 @@ where
                             }
                         }
                         Message::Certificate { certificate, response } => {
-                            let result = self.process_certificate(*certificate).await;
+                            let result = self.process_certificate(certificate).await;
                             let _ = response.send(result);
                         }
                     }
@@ -406,12 +409,38 @@ where
         Ok(())
     }
 
-    /// Verifies a gossiped certificate and applies it if valid.
-    #[instrument(skip_all, fields(round = %certificate.round(), digest = %certificate.proposal.payload))]
+    /// Decodes a gossiped certificate in the layout of its scheme, verifies
+    /// it, and applies it if valid.
+    #[instrument(skip_all, fields(round = %certificate.round(), digest = tracing::field::Empty))]
     async fn process_certificate(
         &mut self,
-        certificate: Certificate,
+        certificate: wire::Certificate,
     ) -> eyre::Result<(), CertificateError> {
+        // Every epoch this node can follow uses the threshold scheme, so a
+        // certificate of another scheme cannot be the one its epoch needs.
+        let certificate = match certificate.scheme() {
+            wire::Scheme::Bls12381Threshold => {
+                match Certificate::decode(Copying(certificate.finalization())) {
+                    Ok(certificate) => certificate,
+                    Err(error) => {
+                        debug!(%error, "certificate does not decode in the layout of its scheme");
+                        return Err(CertificateError::Invalid);
+                    }
+                }
+            }
+            scheme @ wire::Scheme::MlDsa65 => {
+                debug!(
+                    ?scheme,
+                    "certificate is of a scheme that no followed epoch uses"
+                );
+                return Err(CertificateError::Invalid);
+            }
+        };
+        Span::current().record(
+            "digest",
+            tracing::field::display(&certificate.proposal.payload),
+        );
+
         if certificate.round() <= self.latest_verified_round {
             return Ok(());
         }

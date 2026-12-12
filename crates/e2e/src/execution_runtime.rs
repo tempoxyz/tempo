@@ -281,7 +281,7 @@ pub struct ExecutionNodeConfig {
     pub feed_state: Option<FeedStateHandle>,
     /// Share the engine's sparse trie pipeline with the payload builder.
     pub share_sparse_trie_with_payload_builder: bool,
-    /// `tempo/1` transport settings. `None` leaves the subprotocol unannounced.
+    /// Gossip transport settings. `None` leaves the subprotocol unannounced.
     ///
     /// The protocol is registered before the network starts because `RLPx`
     /// negotiates capabilities during the handshake.
@@ -309,7 +309,7 @@ impl ExecutionNodeConfig {
     }
 }
 
-/// `tempo/1` transport settings for nodes launched by tests.
+/// Gossip transport settings for nodes launched by tests.
 ///
 /// Validators publish only. A follower ingests so gossiped certificates reach
 /// its driver, which is the only component able to verify them.
@@ -844,7 +844,7 @@ pub struct ExecutionNode {
     pub runtime: Runtime,
     /// The exist future that resolves when the node's engine future resolves.
     pub exit_fut: NodeExitFuture,
-    /// The consensus-facing end of the `tempo/1` transport, if announced.
+    /// The consensus-facing end of the gossip transport, if announced.
     ///
     /// The consensus layer takes this when it starts. It carries receivers, so
     /// only one consensus instance can own it.
@@ -998,7 +998,7 @@ pub async fn launch_execution_node<P: AsRef<Path>>(
         });
 
     // Register before launch: each RLPx session negotiates its subprotocols
-    // during the handshake, so sessions opened later cannot pick `tempo/1` up.
+    // during the handshake, so sessions opened later cannot pick the subprotocol up.
     let (gossip_protocol, gossip_transport) = match gossip {
         Some(gossip) => {
             let (protocol, transport) = tempo_node::gossip::init(gossip, &runtime);

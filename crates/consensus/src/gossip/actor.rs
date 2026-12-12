@@ -1,35 +1,108 @@
-//! The `tempo/1` actor.
+//! The `tempo` gossip actor.
 //!
 //! The actor publishes certificates after marshal confirms they are durable. In
-//! follow mode, it also admits and schedules peer certificates for verification.
-//! It uses the runtime clock so scheduling and rate limits work in deterministic
-//! tests.
+//! follow mode, it also chooses which peers send it certificates, and admits and
+//! schedules those certificates for verification. It uses the runtime clock so
+//! scheduling, timers and rate limits work in deterministic tests.
+//!
+//! A `tempo/1` peer is sent every certificate and may send any.
+//!
+//! In `tempo/2` a node pushes every certificate to at most [`MAX_PUSHED_PEERS`]
+//! peers that asked with `Graft`, and announces the round to the others. A
+//! follower grafts one peer, its parent. When a certificate that another peer
+//! announced does not arrive within [`RESCUE_AFTER`], the follower asks the
+//! announcer for it with `Get`. A parent that other peers are often faster
+//! than is replaced by the peer that most often announced first. [`Link`]
+//! decides whether a certificate was asked for, and one that was not ends the
+//! connection.
+//!
+//! The actor treats certificates as opaque beyond their round, so these rules
+//! hold for every signature scheme.
 
-use std::{collections::HashMap, num::NonZeroU32};
-
-use alloy_primitives::{B256, Bytes, keccak256};
-use commonware_consensus::{
-    Epochable as _,
-    types::{Epoch, Epocher as _, FixedEpocher, Height, Round},
+use std::{
+    collections::{BTreeMap, VecDeque},
+    num::NonZeroU32,
+    time::{Duration, SystemTime},
 };
+
+use alloy_primitives::{B256, Bytes, Keccak256};
+use commonware_consensus::types::{Epoch, Epocher as _, FixedEpocher, Height, Round};
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics as RuntimeMetrics, Quota, RateLimiter, Spawner, spawn_cell,
 };
 use futures::{FutureExt as _, future::BoxFuture};
-use tempo_node::gossip::{Frame, PeerControl, PeerEvent, TransportHandle, TransportSender, wire};
+use tempo_node::gossip::{
+    Frame, PeerControl, PeerEvent, TransportHandle, TransportSender,
+    wire::{self, Version, v1, v2},
+};
 use tokio::{select, sync::mpsc};
 use tracing::debug;
 
 use super::{
-    Certificate, CertificateError, CertificateMailbox, Marshal, ingress::Message, metrics::Metrics,
+    CertificateError, CertificateMailbox, Marshal,
+    ingress::Message,
+    link::{Choked, Link},
+    metrics::Metrics,
 };
 use crate::utils::OptionFuture;
 
-/// Hash of the exact frame bytes used to match duplicate peer slots.
+/// Peers this node pushes every certificate to.
+///
+/// This bounds the bytes a node sends per round. With one parent per follower,
+/// certificates still reach 8 times more followers with every hop.
+const MAX_PUSHED_PEERS: usize = 8;
+
+/// How long a certificate may trail the first announcement of its round before
+/// this node asks the announcer for it.
+///
+/// A certificate is thousands of times larger than its announcement and may
+/// cross a continent, so a shorter wait would ask for certificates that are
+/// about to arrive.
+const RESCUE_AFTER: Duration = Duration::from_millis(300);
+
+/// Rounds, among the last 32, that another peer delivered before the parent,
+/// after which the parent is replaced.
+const RESCUES_TO_REPLACE: u32 = 8;
+
+/// Shortest time a parent is kept before it can be replaced for being slow,
+/// and shortest time between two peers a node stops pushing to because it
+/// refused another.
+///
+/// Both move load between peers. This keeps either side from moving it faster
+/// than the other can settle.
+const PARENT_TENURE: Duration = Duration::from_secs(30);
+
+/// How long a peer has to answer a `Get`.
+const ANSWER_WITHIN: Duration = Duration::from_secs(1);
+
+/// Failures in a row after which a peer is given up on. A peer that leaves this
+/// many requests unanswered has its announcements ignored for [`MUTE`]. A
+/// parent that lets other peers deliver this many rounds before it delivered
+/// one is replaced without regard to [`PARENT_TENURE`].
+const STRIKES: u8 = 3;
+
+/// How long the announcements of a peer that does not answer are ignored.
+const MUTE: Duration = Duration::from_secs(60);
+
+/// How long a pruned peer has to confirm with `Choke`.
+const CHOKE_WITHIN: Duration = Duration::from_secs(2);
+
+/// How long this node waits before it grafts a peer that refused it or stopped
+/// pushing. Until then it asks that peer for single certificates.
+const REGRAFT_AFTER: Duration = Duration::from_secs(10);
+
+/// Shortest time between two answers to the requests of one peer.
+const ANSWER_EVERY: Duration = Duration::from_secs(1);
+
+/// Requests answered per second across all peers.
+const ANSWERS_PER_SECOND: usize = 2;
+
+/// Hash of the scheme and the exact certificate bytes, used to match duplicate
+/// peer slots.
 ///
 /// Different certificates can name the same block. A key based on the block
 /// would let a forged certificate suppress a valid certificate for that block.
-type FrameId = B256;
+type CertificateId = B256;
 
 /// A slot's position in the ready queue.
 ///
@@ -49,20 +122,63 @@ enum SlotState {
 
 /// A peer's current candidate or quarantined certificate.
 struct Slot {
-    certificate: Certificate,
-    id: FrameId,
+    certificate: wire::Certificate,
+    id: CertificateId,
     state: SlotState,
     ready_ticket: ReadyTicket,
 }
 
 struct Peer {
-    /// Highest round this peer claimed or this node accepted for outbound routing.
+    version: Version,
+    /// Highest round this peer claimed to hold or this node sent it the
+    /// certificate of.
     seen_round: Option<Round>,
+    /// Highest round of the certificates this peer sent.
+    sent_round: Option<Round>,
+    /// Highest round this node announced to the peer.
+    told_round: Option<Round>,
     /// Pending inbound certificate work, kept until it settles or the peer disconnects.
     slot: Option<Slot>,
+    /// What this node and the peer asked of each other.
+    link: Link,
+    /// Orders the peers this node pushes to by when it began.
+    pushed_ticket: u64,
+    /// When this node last answered a request of the peer.
+    answered_at: Option<SystemTime>,
+    /// When the peer must have answered this node's request.
+    answer_due: Option<SystemTime>,
+    /// When the peer must have confirmed this node's prune.
+    choke_due: Option<SystemTime>,
+    /// Requests the peer left unanswered since it last answered one.
+    strikes: u8,
+    /// Until when the peer's announcements are ignored.
+    muted_until: Option<SystemTime>,
+    /// When the peer last refused a graft or stopped pushing.
+    refused_at: Option<SystemTime>,
+    /// Rounds the peer announced before anyone else since the parent changed.
+    firsts: u32,
 }
 
 impl Peer {
+    fn new(version: Version) -> Self {
+        Self {
+            version,
+            seen_round: None,
+            sent_round: None,
+            told_round: None,
+            slot: None,
+            link: Link::default(),
+            pushed_ticket: 0,
+            answered_at: None,
+            answer_due: None,
+            choke_due: None,
+            strikes: 0,
+            muted_until: None,
+            refused_at: None,
+            firsts: 0,
+        }
+    }
+
     fn has_seen(&self, round: Round) -> bool {
         self.seen_round.is_some_and(|seen| seen >= round)
     }
@@ -70,6 +186,13 @@ impl Peer {
     fn observe(&mut self, round: Round) {
         debug_assert!(!self.has_seen(round));
         self.seen_round = Some(round);
+    }
+
+    /// Whether a follower may graft this peer or ask it for a certificate.
+    fn is_usable(&self, now: SystemTime) -> bool {
+        self.version == Version::V2
+            && self.link.is_idle()
+            && self.muted_until.is_none_or(|until| until <= now)
     }
 
     /// Offers a certificate if the peer has not seen its round or a later one.
@@ -92,26 +215,70 @@ impl Peer {
         self.observe(round);
         Ok(true)
     }
+
+    /// Announces a round if the peer has not seen it and was not told of it.
+    ///
+    /// Returns `true` when the coordinator queue accepts the frame. A failed
+    /// enqueue does not advance `told_round`, so a later call can try again.
+    fn tell(
+        &mut self,
+        sender: &TransportSender,
+        peer: PeerKey,
+        round: Round,
+        frame: &Bytes,
+    ) -> Result<bool, mpsc::error::TrySendError<Bytes>> {
+        if self.has_seen(round) || self.told_round.is_some_and(|told| told >= round) {
+            return Ok(false);
+        }
+
+        sender.try_send(peer, frame.clone())?;
+        self.told_round = Some(round);
+        Ok(true)
+    }
 }
 
-/// Latest certificate with a block stored locally.
+/// Latest certificate with a block stored locally, encoded once per use.
 struct Published {
     round: Round,
-    frame: Bytes,
+    /// The `tempo/1` frame, if that version carries the certificate's scheme.
+    v1: Option<Bytes>,
+    /// The `tempo/2` frame carrying the certificate.
+    v2: Bytes,
+    /// The `tempo/2` frame announcing the round.
+    announce: Bytes,
+}
+
+/// The peer a follower asked to push every certificate.
+struct Parent {
+    peer: PeerKey,
+    since: SystemTime,
+    /// One bit per round whose certificate first arrived while this peer was
+    /// the parent, newest lowest. A set bit is a round another peer delivered
+    /// first.
+    rescued: u32,
+    /// Whether this peer delivered a round before every other peer.
+    delivered: bool,
+}
+
+/// The first announcement of a round whose certificate has not arrived.
+struct Awaited {
+    round: Round,
+    announcer: PeerKey,
+    due: SystemTime,
 }
 
 /// A certificate the driver is judging.
 struct Pending {
     peer: PeerKey,
     round: Round,
-    id: FrameId,
+    id: CertificateId,
 }
 
 type PendingJudgement = (Pending, Option<eyre::Result<(), CertificateError>>);
 
 type PeerKey = alloy_primitives::B512;
 
-/// Inputs and limits for the `tempo/1` actor.
+/// Inputs and limits for the gossip actor.
 pub(crate) struct Config<K, P, M = crate::alias::marshal::Mailbox> {
     /// Maximum inbound certificate judgements per second across all peers.
     ///
@@ -119,13 +286,18 @@ pub(crate) struct Config<K, P, M = crate::alias::marshal::Mailbox> {
     /// acknowledges blocks to marshal. This limit bounds how much a flood can
     /// delay block import.
     pub(crate) verify_rate: NonZeroU32,
-    /// The consensus layer's end of the `tempo/1` transport.
+    /// The consensus layer's end of the gossip transport.
     pub(crate) transport: TransportHandle,
+    /// Whether this node follows certificates from its peers.
+    ///
+    /// A validator does not. It answers requests and ends the connection of a
+    /// `tempo/2` peer that sends it a certificate.
+    pub(crate) ingest: bool,
     /// Epoch layout used to interpret gap-free marshal block updates.
     pub(crate) epoch_strategy: FixedEpocher,
     /// Finalized height processed before marshal starts reporting updates.
     pub(crate) finalized_floor: Height,
-    /// Reputation control for peers that misbehave.
+    /// Reputation and connection control for peers that misbehave.
     pub(crate) peer_control: P,
     /// Capability used to verify and process inbound peer certificates.
     pub(crate) driver: K,
@@ -160,12 +332,21 @@ where
         config,
         mailbox,
         latest_processed_epoch,
-        peers: HashMap::new(),
+        peers: BTreeMap::new(),
         latest: None,
         pending: OptionFuture::none(),
         budget_wakeup: OptionFuture::none(),
         latest_verified_round: Round::zero(),
         next_ready_ticket: 0,
+        parent: None,
+        awaited: None,
+        claimed_round: Round::zero(),
+        delivered_round: Round::zero(),
+        answers: VecDeque::new(),
+        next_pushed_ticket: 0,
+        rotated_at: None,
+        deadline: OptionFuture::none(),
+        deadline_at: None,
         metrics,
     }
 }
@@ -175,11 +356,12 @@ pub(crate) struct Actor<TContext: Clock, K, P, M = crate::alias::marshal::Mailbo
     config: Config<K, P, M>,
     mailbox: mpsc::UnboundedReceiver<Message>,
 
-    /// Active logical `tempo/1` peers and their certificate slots.
+    /// Active logical peers and their certificate slots.
     ///
     /// Publication and scheduling scan every entry, so the actor relies on the
-    /// RLPx network's peer limit to keep this map small.
-    peers: HashMap<PeerKey, Peer>,
+    /// RLPx network's peer limit to keep this map small. The map is ordered so
+    /// that a run repeats exactly under the deterministic runtime.
+    peers: BTreeMap<PeerKey, Peer>,
     latest: Option<Published>,
 
     pending: OptionFuture<BoxFuture<'static, PendingJudgement>>,
@@ -191,6 +373,25 @@ pub(crate) struct Actor<TContext: Clock, K, P, M = crate::alias::marshal::Mailbo
     latest_processed_epoch: Epoch,
     /// Next available ticket to assign to a slot.
     next_ready_ticket: ReadyTicket,
+
+    /// The peer this follower asked to push every certificate.
+    parent: Option<Parent>,
+    /// The announcement whose certificate this follower waits for.
+    awaited: Option<Awaited>,
+    /// Highest round any peer announced or delivered.
+    claimed_round: Round,
+    /// Highest round any peer delivered or marshal reported.
+    delivered_round: Round,
+    /// When this node answered its latest requests, oldest first.
+    answers: VecDeque<SystemTime>,
+    /// Next available ticket to assign to a peer this node starts pushing to.
+    next_pushed_ticket: u64,
+    /// When this node last stopped pushing to a peer to make room.
+    rotated_at: Option<SystemTime>,
+    /// Wakes the actor at `deadline_at`.
+    deadline: OptionFuture<BoxFuture<'static, ()>>,
+    /// The earliest time at which a request or an awaited certificate is overdue.
+    deadline_at: Option<SystemTime>,
 
     verify_limiter: RateLimiter<TContext>,
     metrics: Metrics,
@@ -210,7 +411,7 @@ where
     async fn run(mut self) {
         loop {
             // Biased order keeps incoming peer frames last. A flood cannot delay
-            // driver results, budget wakeups, control changes, publications, or
+            // driver results, wakeups, control changes, publications, or
             // marshal progress updates.
             select! {
                 biased;
@@ -226,6 +427,12 @@ where
                     self.try_dispatch();
                 }
 
+                _ = (&mut self.deadline).fuse() => {
+                    self.deadline = OptionFuture::none();
+                    self.deadline_at = None;
+                    self.on_deadline();
+                }
+
                 Some(event) = self.config.transport.control.recv() => self.on_peer(event),
 
                 Some(message) = self.mailbox.recv() => self.on_message(message).await,
@@ -237,23 +444,22 @@ where
 
     fn on_peer(&mut self, event: PeerEvent) {
         match event {
-            PeerEvent::Up(peer) => {
+            PeerEvent::Up(peer, version) => {
                 if self.peers.contains_key(&peer) {
                     return;
                 }
 
-                let mut state = Peer {
-                    seen_round: None,
-                    slot: None,
-                };
+                let mut state = Peer::new(version);
 
                 if let Some(latest) = &self.latest {
-                    match state.offer(
-                        &self.config.transport.sender,
-                        peer,
-                        latest.round,
-                        &latest.frame,
-                    ) {
+                    let sender = &self.config.transport.sender;
+                    let sent = match version {
+                        Version::V1 => latest.v1.as_ref().map_or(Ok(false), |frame| {
+                            state.offer(sender, peer, latest.round, frame)
+                        }),
+                        Version::V2 => state.tell(sender, peer, latest.round, &latest.announce),
+                    };
+                    match sent {
                         Ok(true) => {
                             self.metrics.relayed.inc();
                         }
@@ -269,41 +475,80 @@ where
             }
             PeerEvent::Down(peer) => {
                 if self.peers.remove(&peer).is_some() {
+                    self.parent.take_if(|parent| parent.peer == peer);
+                    self.awaited.take_if(|awaited| awaited.announcer == peer);
                     self.metrics.peers.set(self.peers.len() as i64);
                     self.update_slot_metrics();
+                    self.update_pushing_metric();
                 }
             }
         }
     }
 
     fn on_frame(&mut self, frame: Frame) {
-        let Frame { peer, frame } = frame;
+        let Frame { peer, frame, .. } = frame;
 
-        if !self.peers.contains_key(&peer) {
+        let Some(state) = self.peers.get(&peer) else {
             self.metrics.dropped_disconnected_peer.inc();
             return;
-        }
+        };
 
-        let Some(certificate) = decode(&frame) else {
+        let decoded = match state.version {
+            // The one message of `tempo/1` is also a message of `tempo/2`.
+            Version::V1 => v1::decode(&frame).map(v2::Message::Finalization),
+            Version::V2 => v2::decode(&frame),
+        };
+        let Ok(message) = decoded else {
             self.metrics.dropped_malformed.inc();
             self.penalize(peer);
             return;
         };
 
+        match message {
+            v2::Message::Finalization(certificate) => self.on_certificate(peer, certificate),
+            v2::Message::Announce(round) => self.on_announce(peer, round),
+            v2::Message::Choke => self.on_choke(peer),
+            v2::Message::Get { after } => self.on_get(peer, after),
+            v2::Message::Graft => self.on_graft(peer),
+            v2::Message::Prune => self.on_prune(peer),
+        }
+    }
+
+    fn on_certificate(&mut self, peer: PeerKey, certificate: wire::Certificate) {
         let round = certificate.round();
         let state = self.peers.get_mut(&peer).expect("peer was checked above");
-        if state.has_seen(round) {
+
+        if state.version == Version::V2 {
+            // A validator asks for nothing. The peer may have sent this
+            // certificate twice over a duplicate connection that reth has not
+            // closed yet, so its reputation is left alone.
+            if !self.config.ingest || !state.link.on_certificate() {
+                self.metrics.unsolicited.inc();
+                self.disconnect(peer);
+                return;
+            }
+            state.answer_due = None;
+            state.strikes = 0;
+        }
+
+        if state.sent_round.is_some_and(|sent| sent >= round) {
             self.metrics.dropped_replay.inc();
             return;
         }
-        state.observe(round);
+        state.sent_round = Some(round);
+        state.seen_round = state.seen_round.max(Some(round));
+        self.on_arrival(peer, round);
+        // Replacing the parent prunes it, which does not affect this certificate.
 
         if round <= self.latest_verified_round {
             self.metrics.dropped_stale.inc();
             return;
         }
 
-        let id = keccak256(&frame);
+        let mut hasher = Keccak256::new();
+        hasher.update([certificate.scheme() as u8]);
+        hasher.update(certificate.finalization());
+        let id = hasher.finalize();
 
         // A higher-round replacement keeps the slot's ticket because the ticket
         // tracks how long the peer has waited, not the age of the certificate.
@@ -341,6 +586,401 @@ where
         self.try_dispatch();
     }
 
+    /// Records that a certificate for `round` arrived from `peer`.
+    fn on_arrival(&mut self, peer: PeerKey, round: Round) {
+        self.claimed_round = self.claimed_round.max(round);
+        self.awaited.take_if(|awaited| awaited.round <= round);
+        if round <= self.delivered_round {
+            return;
+        }
+        self.delivered_round = round;
+
+        let Some(parent) = &mut self.parent else {
+            return;
+        };
+        let rescued = parent.peer != peer;
+        parent.rescued = parent.rescued << 1 | u32::from(rescued);
+        if rescued {
+            self.replace_slow_parent();
+        } else {
+            parent.delivered = true;
+        }
+    }
+
+    fn on_announce(&mut self, peer: PeerKey, round: Round) {
+        if !self.config.ingest {
+            return;
+        }
+
+        let now = self.context.current();
+        let behind = self.is_behind();
+        let state = self.peers.get_mut(&peer).expect("peer was checked above");
+        if state.has_seen(round) {
+            self.metrics.dropped_replay.inc();
+            return;
+        }
+        state.observe(round);
+
+        if round <= self.latest_verified_round {
+            self.metrics.dropped_stale.inc();
+            return;
+        }
+        // While a certificate waits for its epoch, newer ones would wait too.
+        if behind || state.muted_until.is_some_and(|until| until > now) {
+            return;
+        }
+
+        if round > self.claimed_round {
+            self.claimed_round = round;
+            state.firsts = state.firsts.saturating_add(1);
+        }
+
+        let graftable = state.is_usable(now)
+            && state
+                .refused_at
+                .is_none_or(|refused| refused + REGRAFT_AFTER <= now);
+        if self.parent.is_none() && graftable {
+            self.graft(peer, now);
+            return;
+        }
+
+        // Give the certificate time to follow before asking the announcer for
+        // it. The parent announces only while it does not push, which a graft
+        // that has not reached it explains. If its certificate still does not
+        // follow, the parent is pruned.
+        if self.awaited.is_none() {
+            let due = now + RESCUE_AFTER;
+            self.awaited = Some(Awaited {
+                round,
+                announcer: peer,
+                due,
+            });
+            self.arm(due);
+        }
+    }
+
+    /// Asks `peer` to push every certificate and makes it the parent.
+    fn graft(&mut self, peer: PeerKey, now: SystemTime) {
+        if !self.send(peer, &v2::Message::Graft) {
+            return;
+        }
+        let state = self
+            .peers
+            .get_mut(&peer)
+            .expect("grafted peer is connected");
+        state.link.graft();
+        self.parent = Some(Parent {
+            peer,
+            since: now,
+            rescued: 0,
+            delivered: false,
+        });
+        self.metrics.grafts.inc();
+    }
+
+    /// Asks the parent to stop pushing and leaves this node without a parent.
+    fn prune_parent(&mut self, now: SystemTime) {
+        let Some(parent) = self.parent.take() else {
+            return;
+        };
+        if !self.send(parent.peer, &v2::Message::Prune) {
+            return;
+        }
+        let state = self
+            .peers
+            .get_mut(&parent.peer)
+            .expect("the parent is connected");
+        state.link.prune();
+        let due = now + CHOKE_WITHIN;
+        state.choke_due = Some(due);
+        self.arm(due);
+        self.metrics.prunes.inc();
+    }
+
+    fn on_choke(&mut self, peer: PeerKey) {
+        if !self.config.ingest {
+            return;
+        }
+
+        let now = self.context.current();
+        let state = self.peers.get_mut(&peer).expect("peer was checked above");
+        match state.link.on_choke() {
+            Choked::Get => state.answer_due = None,
+            Choked::Graft => {
+                state.refused_at = Some(now);
+                self.parent.take_if(|parent| parent.peer == peer);
+                self.metrics.choked.inc();
+            }
+            Choked::Prune => state.choke_due = None,
+            Choked::Nothing => {}
+        }
+    }
+
+    fn on_graft(&mut self, peer: PeerKey) {
+        let pushed = self
+            .peers
+            .values()
+            .filter(|state| state.link.is_pushing())
+            .count();
+        let state = self.peers.get_mut(&peer).expect("peer was checked above");
+        if state.link.is_pushing() {
+            return;
+        }
+
+        if pushed >= MAX_PUSHED_PEERS {
+            self.metrics.grafts_refused.inc();
+            self.send(peer, &v2::Message::Choke);
+            self.rotate();
+            return;
+        }
+
+        state.link.push();
+        state.pushed_ticket = self.next_pushed_ticket;
+        self.next_pushed_ticket += 1;
+        if let Some(latest) = &self.latest {
+            match state.offer(
+                &self.config.transport.sender,
+                peer,
+                latest.round,
+                &latest.v2,
+            ) {
+                Ok(true) => {
+                    self.metrics.relayed.inc();
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    self.metrics.relay_dropped.inc();
+                }
+            }
+        }
+        self.update_pushing_metric();
+    }
+
+    /// Stops pushing to the peer this node has pushed to longest, so that a
+    /// node with more askers than room serves each of them some of the time.
+    fn rotate(&mut self) {
+        let now = self.context.current();
+        if self
+            .rotated_at
+            .is_some_and(|rotated| rotated + PARENT_TENURE > now)
+        {
+            return;
+        }
+        let Some(oldest) = self
+            .peers
+            .iter()
+            .filter(|(_, state)| state.link.is_pushing())
+            .min_by_key(|(_, state)| state.pushed_ticket)
+            .map(|(peer, _)| *peer)
+        else {
+            return;
+        };
+        self.rotated_at = Some(now);
+        self.stop_pushing(oldest);
+    }
+
+    fn on_prune(&mut self, peer: PeerKey) {
+        self.stop_pushing(peer);
+    }
+
+    /// Stops pushing to `peer` and tells it so, unless it was already told.
+    fn stop_pushing(&mut self, peer: PeerKey) {
+        let state = self.peers.get_mut(&peer).expect("peer is connected");
+        if state.link.stop() {
+            self.send(peer, &v2::Message::Choke);
+            self.update_pushing_metric();
+        }
+    }
+
+    fn on_get(&mut self, peer: PeerKey, after: Round) {
+        let now = self.context.current();
+        let state = self.peers.get_mut(&peer).expect("peer was checked above");
+        // The peer receives every certificate anyway.
+        if state.link.is_pushing() {
+            return;
+        }
+
+        while self
+            .answers
+            .front()
+            .is_some_and(|answered| *answered + Duration::from_secs(1) <= now)
+        {
+            self.answers.pop_front();
+        }
+        let allowed = self.answers.len() < ANSWERS_PER_SECOND
+            && state
+                .answered_at
+                .is_none_or(|answered| answered + ANSWER_EVERY <= now);
+        let newer = self.latest.as_ref().filter(|latest| latest.round > after);
+
+        if let Some(latest) = newer.filter(|_| allowed)
+            && self
+                .config
+                .transport
+                .sender
+                .try_send(peer, latest.v2.clone())
+                .is_ok()
+        {
+            state.seen_round = state.seen_round.max(Some(latest.round));
+            state.answered_at = Some(now);
+            self.answers.push_back(now);
+            self.metrics.requests_answered.inc();
+            return;
+        }
+
+        // Every request is answered, so the peer knows not to wait.
+        self.metrics.requests_refused.inc();
+        self.send(peer, &v2::Message::Choke);
+    }
+
+    /// Queues a `tempo/2` request for `peer`.
+    ///
+    /// A request that cannot be queued leaves the two sides with different
+    /// views of the link, so the connection is closed and both start over.
+    fn send(&mut self, peer: PeerKey, message: &v2::Message) -> bool {
+        let frame = v2::encode(message);
+        let sent = self.config.transport.sender.try_send(peer, frame).is_ok();
+        if !sent {
+            self.metrics.relay_dropped.inc();
+            self.disconnect(peer);
+        }
+        sent
+    }
+
+    /// Wakes the actor at `at` unless it already wakes earlier.
+    fn arm(&mut self, at: SystemTime) {
+        if self.deadline_at.is_some_and(|armed| armed <= at) {
+            return;
+        }
+        self.deadline_at = Some(at);
+        self.deadline.replace(self.context.sleep_until(at).boxed());
+    }
+
+    fn on_deadline(&mut self) {
+        let now = self.context.current();
+
+        if let Some(awaited) = self.awaited.take_if(|awaited| awaited.due <= now) {
+            self.rescue(awaited, now);
+        }
+
+        let mut silent = Vec::new();
+        for (peer, state) in &mut self.peers {
+            if state.answer_due.take_if(|due| *due <= now).is_some() {
+                self.metrics.requests_unanswered.inc();
+                state.strikes += 1;
+                if state.strikes >= STRIKES {
+                    state.strikes = 0;
+                    state.muted_until = Some(now + MUTE);
+                    self.metrics.muted.inc();
+                }
+            }
+            if state.choke_due.take_if(|due| *due <= now).is_some() {
+                silent.push(*peer);
+            }
+        }
+        // The peer kept the right to push after it was told to stop.
+        for peer in silent {
+            self.disconnect(peer);
+        }
+
+        let next = self
+            .peers
+            .values()
+            .flat_map(|state| [state.answer_due, state.choke_due])
+            .chain([self.awaited.as_ref().map(|awaited| awaited.due)])
+            .flatten()
+            .min();
+        if let Some(next) = next {
+            self.arm(next);
+        }
+    }
+
+    /// Asks the announcer for a certificate that did not follow its announcement.
+    fn rescue(&mut self, awaited: Awaited, now: SystemTime) {
+        if self.is_behind() {
+            return;
+        }
+
+        // The parent announced instead of pushing.
+        if self
+            .parent
+            .as_ref()
+            .is_some_and(|parent| parent.peer == awaited.announcer)
+        {
+            self.prune_parent(now);
+            return;
+        }
+
+        let usable = self
+            .peers
+            .get(&awaited.announcer)
+            .is_some_and(|state| state.is_usable(now) && state.answer_due.is_none());
+        let after = self.latest_verified_round;
+        if usable && self.send(awaited.announcer, &v2::Message::Get { after }) {
+            let state = self
+                .peers
+                .get_mut(&awaited.announcer)
+                .expect("the announcer is connected");
+            state.link.get();
+            let due = now + ANSWER_WITHIN;
+            state.answer_due = Some(due);
+            self.arm(due);
+            self.metrics.rescues.inc();
+        }
+    }
+
+    /// Replaces a parent that other peers were faster than too often with the
+    /// peer that most often announced first.
+    fn replace_slow_parent(&mut self) {
+        let now = self.context.current();
+        let Some(parent) = &self.parent else {
+            return;
+        };
+        let rescued = parent.rescued.count_ones();
+        let slow = rescued >= RESCUES_TO_REPLACE && parent.since + PARENT_TENURE <= now;
+        // A parent that has delivered nothing has no claim to be kept.
+        let dead = !parent.delivered && rescued >= u32::from(STRIKES);
+        if !slow && !dead {
+            return;
+        }
+
+        // Ties go to the smaller key so that a run repeats exactly.
+        let Some(replacement) = self
+            .peers
+            .iter()
+            .filter(|(peer, state)| {
+                **peer != parent.peer
+                    && state.firsts > 0
+                    && state.is_usable(now)
+                    && state
+                        .refused_at
+                        .is_none_or(|refused| refused + REGRAFT_AFTER <= now)
+            })
+            .max_by(|(a_peer, a), (b_peer, b)| a.firsts.cmp(&b.firsts).then(b_peer.cmp(a_peer)))
+            .map(|(peer, _)| *peer)
+        else {
+            return;
+        };
+
+        self.prune_parent(now);
+        self.graft(replacement, now);
+        for state in self.peers.values_mut() {
+            state.firsts = 0;
+        }
+        self.metrics.parent_changes.inc();
+    }
+
+    /// Whether a certificate waits for the scheme of an epoch this node has not
+    /// reached. Certificates of later rounds would wait for it too.
+    fn is_behind(&self) -> bool {
+        self.peers.values().any(|state| {
+            state
+                .slot
+                .as_ref()
+                .is_some_and(|slot| matches!(slot.state, SlotState::NeedsScheme(_)))
+        })
+    }
+
     async fn on_message(&mut self, message: Message) {
         match message {
             Message::FinalizedTip { round, height } => {
@@ -348,10 +988,9 @@ where
                     debug!(%height, "finalized tip is missing its persisted certificate");
                     return;
                 };
-                debug_assert_eq!(round, certificate.proposal.round);
+                debug_assert_eq!(round, certificate.round());
                 self.advance_latest_verified_round(round);
-                let frame = wire::encode(&certificate).freeze().into();
-                self.publish(round, frame);
+                self.publish(certificate);
             }
             Message::FinalizedBlock { height } => {
                 let info = self
@@ -370,27 +1009,30 @@ where
         }
     }
 
-    fn publish(&mut self, round: Round, frame: Bytes) {
+    fn publish(&mut self, certificate: wire::Certificate) {
+        let round = certificate.round();
         // Keep one publication for the latest round. Repeating that round
         // retries only peers whose coordinator enqueue failed because `offer`
-        // skips attempts accepted by the coordinator. Reuse the cached bytes so
-        // another frame for the same round cannot replace what we advertised.
+        // and `tell` skip attempts accepted by the coordinator. Reuse the cached
+        // bytes so another certificate for the same round cannot replace what
+        // we advertised.
         if let Some(latest) = &self.latest {
             if latest.round > round {
                 return;
             }
             if latest.round == round {
-                let frame = latest.frame.clone();
-                self.relay(round, &frame);
+                self.relay();
                 return;
             }
         }
 
         self.latest = Some(Published {
             round,
-            frame: frame.clone(),
+            v1: v1::encode(&certificate),
+            v2: v2::encode(&v2::Message::Finalization(certificate)),
+            announce: v2::encode(&v2::Message::Announce(round)),
         });
-        self.relay(round, &frame);
+        self.relay();
     }
 
     /// Releases live quarantines covered by a processed epoch boundary.
@@ -424,7 +1066,6 @@ where
                 %epoch,
                 %available,
                 round = %slot.certificate.round(),
-                digest = %slot.certificate.proposal.payload,
                 "releasing quarantined certificate after processing its epoch boundary",
             );
             slot.state = SlotState::Ready;
@@ -443,6 +1084,9 @@ where
         }
 
         self.latest_verified_round = round;
+        self.claimed_round = self.claimed_round.max(round);
+        self.delivered_round = self.delivered_round.max(round);
+        self.awaited.take_if(|awaited| awaited.round <= round);
         self.metrics
             .latest_verified_epoch
             .set(round.epoch().get() as i64);
@@ -540,7 +1184,7 @@ where
             // the same slot again on every loop and consume the full budget.
             debug!("no judgement for certificate; treating it as settled");
             self.metrics.unanswered.inc();
-            let _peers = self.remove_frame_slots(pending.id);
+            let _peers = self.remove_certificate_slots(pending.id);
             return;
         };
 
@@ -551,13 +1195,22 @@ where
             }
             Err(CertificateError::Invalid) => {
                 self.metrics.invalid.inc();
-                let mut peers = self.remove_frame_slots(pending.id);
+                let mut peers = self.remove_certificate_slots(pending.id);
                 // The source may have disconnected, which already dropped its slot.
                 if !peers.contains(&pending.peer) {
                     peers.push(pending.peer);
                 }
                 for peer in peers {
                     self.penalize(peer);
+                    // A `tempo/2` peer sent this because it was asked to. Stop
+                    // asking it.
+                    if self
+                        .peers
+                        .get(&peer)
+                        .is_some_and(|state| state.version == Version::V2)
+                    {
+                        self.disconnect(peer);
+                    }
                 }
             }
             Err(CertificateError::NeedsScheme { epoch }) => {
@@ -568,15 +1221,31 @@ where
                 self.metrics.needs_scheme.inc();
                 self.quarantine(&pending, epoch);
                 self.release_quarantines(self.latest_processed_epoch);
+                // Later certificates would wait for the same epoch, so stop
+                // receiving them until this one is judged.
+                if self.is_behind() {
+                    self.prune_parent(self.context.current());
+                }
             }
         }
     }
 
-    fn relay(&mut self, round: Round, frame: &Bytes) {
+    fn relay(&mut self) {
+        let Some(latest) = &self.latest else {
+            return;
+        };
+        let sender = &self.config.transport.sender;
         let mut sent = 0u64;
         let mut full = 0u64;
         for (peer, state) in &mut self.peers {
-            match state.offer(&self.config.transport.sender, *peer, round, frame) {
+            let offered = match (state.version, state.link.is_pushing()) {
+                (Version::V1, _) => latest.v1.as_ref().map_or(Ok(false), |frame| {
+                    state.offer(sender, *peer, latest.round, frame)
+                }),
+                (Version::V2, true) => state.offer(sender, *peer, latest.round, &latest.v2),
+                (Version::V2, false) => state.tell(sender, *peer, latest.round, &latest.announce),
+            };
+            match offered {
                 Ok(true) => sent += 1,
                 Ok(false) => {}
                 Err(_) => full += 1,
@@ -587,11 +1256,11 @@ where
         self.metrics.relay_dropped.inc_by(full);
     }
 
-    /// Removes every slot that holds the same frame bytes and returns the owning peers.
+    /// Removes every slot that holds the same certificate and returns the owning peers.
     ///
     /// A terminal judgement settles all identical copies. A missing scheme is
     /// not terminal, so that outcome does not call this method.
-    fn remove_frame_slots(&mut self, id: FrameId) -> Vec<PeerKey> {
+    fn remove_certificate_slots(&mut self, id: CertificateId) -> Vec<PeerKey> {
         let mut removed = Vec::new();
         for (peer, state) in &mut self.peers {
             if state.slot.as_ref().is_some_and(|slot| slot.id == id) {
@@ -618,9 +1287,7 @@ where
         debug!(
             peer = %pending.peer,
             %required,
-            certificate_epoch = %slot.certificate.epoch(),
             round = %pending.round,
-            digest = %slot.certificate.proposal.payload,
             "quarantining certificate until marshal processes its epoch boundary",
         );
         slot.state = SlotState::NeedsScheme(required);
@@ -641,12 +1308,22 @@ where
         self.metrics.quarantined.set(quarantined);
     }
 
+    fn update_pushing_metric(&self) {
+        let pushing = self
+            .peers
+            .values()
+            .filter(|state| state.link.is_pushing())
+            .count();
+        self.metrics.pushing.set(pushing as i64);
+    }
+
     fn penalize(&mut self, peer: PeerKey) {
         self.config.peer_control.penalize(peer);
         self.metrics.penalties.inc();
     }
-}
 
-fn decode(frame: &Bytes) -> Option<Certificate> {
-    wire::decode(frame).ok()
+    fn disconnect(&mut self, peer: PeerKey) {
+        self.config.peer_control.disconnect(peer);
+        self.metrics.disconnects.inc();
+    }
 }

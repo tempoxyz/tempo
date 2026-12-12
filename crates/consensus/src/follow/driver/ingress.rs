@@ -1,20 +1,20 @@
 use commonware_actor::Feedback;
 use commonware_consensus::{Reporter, marshal};
-use tempo_node::rpc::consensus::Event;
+use tempo_node::{gossip::wire, rpc::consensus::Event};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     consensus::Block,
-    gossip::{Certificate, CertificateError, CertificateMailbox},
+    gossip::{CertificateError, CertificateMailbox},
 };
 
 #[derive(Debug)]
 pub(super) enum Message {
     Event(Box<Event>),
     Finalized(marshal::Update<Block>),
-    /// A `tempo/1` certificate waiting for verification.
+    /// A gossiped certificate waiting to be decoded and verified.
     Certificate {
-        certificate: Box<Certificate>,
+        certificate: wire::Certificate,
         response: oneshot::Sender<eyre::Result<(), CertificateError>>,
     },
 }
@@ -35,13 +35,13 @@ impl From<marshal::Update<Block>> for Message {
 impl CertificateMailbox for Mailbox {
     fn process_certificate(
         &self,
-        certificate: Certificate,
+        certificate: wire::Certificate,
     ) -> oneshot::Receiver<eyre::Result<(), CertificateError>> {
         let (response, receiver) = oneshot::channel();
         // If the driver has stopped, the response sender is dropped and the
         // caller receives an error.
         let _ = self.0.send(Message::Certificate {
-            certificate: Box::new(certificate),
+            certificate,
             response,
         });
         receiver

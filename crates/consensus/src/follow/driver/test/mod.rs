@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use commonware_codec::Encode as _;
 use commonware_consensus::{
     Reporter as _,
     marshal::Update,
@@ -12,7 +13,8 @@ use commonware_macros::test_traced;
 use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
 use commonware_utils::{Acknowledgement as _, acknowledgement::Exact};
 use tempo_chainspec::NetworkIdentity;
-use tempo_node::rpc::consensus::Event;
+use tempo_node::{gossip::wire, rpc::consensus::Event};
+use test_case::test_case;
 
 use super::{Config, try_init};
 use crate::{
@@ -352,7 +354,10 @@ fn gossiped_certificate_is_admitted_and_reported_only_to_marshal() {
         );
 
         let result = mailbox
-            .process_certificate(finalization)
+            .process_certificate(wire::Certificate::new(
+                wire::Scheme::Bls12381Threshold,
+                &finalization,
+            ))
             .await
             .expect("driver should answer");
         assert_eq!(result, Ok(()));
@@ -373,7 +378,10 @@ fn gossiped_certificate_is_admitted_and_reported_only_to_marshal() {
             &network_fixture.schemes,
         );
         let result = mailbox
-            .process_certificate(repeat)
+            .process_certificate(wire::Certificate::new(
+                wire::Scheme::Bls12381Threshold,
+                &repeat,
+            ))
             .await
             .expect("driver should answer");
         assert_eq!(result, Ok(()));
@@ -441,7 +449,10 @@ fn newer_certificate_advances_latest_verified_round() {
         let first_certificate = make_finalization(&first, Epoch::zero(), &rig.fixture.schemes);
         let result = rig
             .mailbox
-            .process_certificate(first_certificate)
+            .process_certificate(wire::Certificate::new(
+                wire::Scheme::Bls12381Threshold,
+                &first_certificate,
+            ))
             .await
             .expect("driver should answer");
         assert_eq!(result, Ok(()));
@@ -449,7 +460,10 @@ fn newer_certificate_advances_latest_verified_round() {
         let second_certificate = make_finalization(&second, Epoch::zero(), &rig.fixture.schemes);
         let result = rig
             .mailbox
-            .process_certificate(second_certificate)
+            .process_certificate(wire::Certificate::new(
+                wire::Scheme::Bls12381Threshold,
+                &second_certificate,
+            ))
             .await
             .expect("driver should answer");
 
@@ -458,7 +472,10 @@ fn newer_certificate_advances_latest_verified_round() {
         let repeated_second = make_finalization(&second, Epoch::zero(), &rig.fixture.schemes);
         let result = rig
             .mailbox
-            .process_certificate(repeated_second)
+            .process_certificate(wire::Certificate::new(
+                wire::Scheme::Bls12381Threshold,
+                &repeated_second,
+            ))
             .await
             .expect("driver should answer");
         assert_eq!(result, Ok(()));
@@ -483,7 +500,10 @@ fn upstream_event_advances_p2p_admission() {
 
         let result = rig
             .mailbox
-            .process_certificate(certificate)
+            .process_certificate(wire::Certificate::new(
+                wire::Scheme::Bls12381Threshold,
+                &certificate,
+            ))
             .await
             .expect("driver should answer");
         assert_eq!(result, Ok(()));
@@ -509,7 +529,10 @@ fn marshal_tip_advances_latest_verified_round() {
                 .report(Update::Tip(round, Height::new(1), digest));
         let result = rig
             .mailbox
-            .process_certificate(certificate)
+            .process_certificate(wire::Certificate::new(
+                wire::Scheme::Bls12381Threshold,
+                &certificate,
+            ))
             .await
             .expect("driver should answer");
         assert_eq!(result, Ok(()));
@@ -528,7 +551,10 @@ fn gossiped_certificate_failing_registered_scheme_is_invalid() {
 
         let result = rig
             .mailbox
-            .process_certificate(certificate)
+            .process_certificate(wire::Certificate::new(
+                wire::Scheme::Bls12381Threshold,
+                &certificate,
+            ))
             .await
             .expect("driver should answer");
 
@@ -538,10 +564,45 @@ fn gossiped_certificate_failing_registered_scheme_is_invalid() {
         let valid = make_finalization(&block, Epoch::zero(), &rig.fixture.schemes);
         let result = rig
             .mailbox
-            .process_certificate(valid)
+            .process_certificate(wire::Certificate::new(
+                wire::Scheme::Bls12381Threshold,
+                &valid,
+            ))
             .await
             .expect("driver should answer");
         assert_eq!(result, Ok(()));
+    });
+}
+
+/// The scheme a certificate names is part of what is verified. A threshold
+/// finalization that names another scheme, or one that does not decode, is
+/// invalid and is not reported to marshal.
+#[test_case(wire::Scheme::MlDsa65, 0)]
+#[test_case(wire::Scheme::Bls12381Threshold, 1)]
+fn gossiped_certificate_not_in_the_layout_of_its_scheme_is_invalid(
+    scheme: wire::Scheme,
+    truncated: usize,
+) {
+    deterministic::Runner::default().start(|mut context| async move {
+        let rig = start_rig(&mut context).await;
+        let block = make_block(1, None);
+        let finalization = make_finalization(&block, Epoch::zero(), &rig.fixture.schemes).encode();
+
+        let mut frame = vec![0x01, scheme as u8];
+        frame.extend_from_slice(&finalization[..finalization.len() - truncated]);
+        let wire::v2::Message::Finalization(certificate) = wire::v2::decode(&frame.into()).unwrap()
+        else {
+            panic!("frame is a finalization");
+        };
+
+        let result = rig
+            .mailbox
+            .process_certificate(certificate)
+            .await
+            .expect("driver should answer");
+
+        assert_eq!(result, Err(CertificateError::Invalid));
+        assert_eq!(rig.marshal.report_count(), 0);
     });
 }
 
@@ -692,7 +753,10 @@ fn reshared_boundaries_register_the_epoch_without_advancing_the_persisted_identi
             context
                 .timeout(
                     Duration::from_secs(1),
-                    rig.mailbox.process_certificate(certificate)
+                    rig.mailbox.process_certificate(wire::Certificate::new(
+                        wire::Scheme::Bls12381Threshold,
+                        &certificate
+                    ))
                 )
                 .await
                 .unwrap()
@@ -1061,7 +1125,10 @@ fn unverifiable_gossiped_certificate_is_not_blamed_on_the_sender() {
         let finalization = make_finalization(&block, Epoch::new(1), &rotated.schemes);
 
         let result = mailbox
-            .process_certificate(finalization)
+            .process_certificate(wire::Certificate::new(
+                wire::Scheme::Bls12381Threshold,
+                &finalization,
+            ))
             .await
             .expect("driver should answer");
         assert_eq!(
@@ -1076,7 +1143,10 @@ fn unverifiable_gossiped_certificate_is_not_blamed_on_the_sender() {
         let probe = make_block(1, None);
         let valid = make_finalization(&probe, Epoch::zero(), &fixture.schemes);
         let result = mailbox
-            .process_certificate(valid)
+            .process_certificate(wire::Certificate::new(
+                wire::Scheme::Bls12381Threshold,
+                &valid,
+            ))
             .await
             .expect("driver should answer");
         assert_eq!(result, Ok(()));
@@ -1128,7 +1198,10 @@ fn missing_scheme_catches_up_through_each_boundary() {
         let block = make_block(EPOCH_LENGTH.get() * 2 + 1, None);
         let certificate = make_finalization(&block, Epoch::new(2), &epoch_two.schemes);
         let result = mailbox
-            .process_certificate(certificate)
+            .process_certificate(wire::Certificate::new(
+                wire::Scheme::Bls12381Threshold,
+                &certificate,
+            ))
             .await
             .expect("driver should answer");
         assert_eq!(
@@ -1511,7 +1584,10 @@ fn gossiped_certificate_without_a_usable_identity_needs_scheme() {
             &missing_fixture.schemes,
         );
         let result = mailbox
-            .process_certificate(certificate)
+            .process_certificate(wire::Certificate::new(
+                wire::Scheme::Bls12381Threshold,
+                &certificate,
+            ))
             .await
             .expect("driver should answer");
 
@@ -1527,7 +1603,10 @@ fn gossiped_certificate_without_a_usable_identity_needs_scheme() {
         let probe = make_block(1, None);
         let valid = make_finalization(&probe, Epoch::zero(), &fixture.schemes);
         let result = mailbox
-            .process_certificate(valid)
+            .process_certificate(wire::Certificate::new(
+                wire::Scheme::Bls12381Threshold,
+                &valid,
+            ))
             .await
             .expect("driver should answer");
         assert_eq!(result, Ok(()));
