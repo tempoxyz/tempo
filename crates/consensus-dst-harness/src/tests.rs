@@ -275,3 +275,89 @@ fn rejecting_an_already_held_forkchoice_stops_the_actor() {
     assert!(report.features.fatal_fault_injected);
     assert_eq!(report.features.forkchoice_updates, 1);
 }
+
+/// An input for the Commonware marshal uses the same operation encoding.
+fn with_marshal(tape: &[u8]) -> executor::Report {
+    let input = [executor::MARSHAL_PREFIX, tape].concat();
+    let report = executor::run(&input);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report, executor::run(&input));
+    assert_eq!(
+        report.features.marshal_processed,
+        report.heights.network_tip
+    );
+    assert_eq!(
+        report.heights.last_reported,
+        Some(report.heights.network_tip)
+    );
+    report
+}
+
+#[test]
+fn marshal_repairs_the_missing_parent_of_its_first_certificate() {
+    // Announce 2 and interrupt marshal after storing 2, before fetching 1.
+    // The last byte selects the interleaving; there are just two commands.
+    let report = with_marshal(&[0, 0, 0, 0, 0, 0, 0, 2, 20, 1, 0xbf, 0x38, 255]);
+    assert_eq!(report.features.restarts, 1);
+    assert_eq!(report.features.prefix_repairs, 1);
+    assert_eq!(report.features.marshal_blocks, 4); // genesis and blocks 1 through 3
+    assert_eq!(report.heights.execution_finalized, 3);
+}
+
+#[test_case(0, 1)]
+#[test_case(3, 3)]
+fn marshal_replays_the_unpersisted_window_after_restart(window: u8, backlog: u64) {
+    let report = with_marshal(&[
+        7, 5, 3, 7, window, 5, 3, 10, 56, 1, 5, 20, 3, 5, 0xbf, 0x38, 3, 56, 0, 5, 20, 3, 3,
+    ]);
+    assert_eq!(report.features.replay_backlog, backlog);
+    assert_eq!(report.features.marshal_blocks, 11 + backlog);
+    assert_eq!(report.features.epochs, 2);
+    assert_eq!(report.heights.execution_finalized, 10);
+}
+
+#[test]
+fn marshal_retries_after_a_peer_outage_spanning_a_restart() {
+    let report = with_marshal(&[
+        4, 0, 0, 5, 0, 5, 1, 9, 51, 255, 20, 3, 5, 0xbf, 0x38, 5, 48, 255, 5, 20, 3, 5,
+    ]);
+    assert!(report.features.marshal_fetches > report.features.marshal_blocks);
+    assert_eq!(report.features.restarts, 1);
+    assert_eq!(report.features.marshal_processed, 7);
+}
+
+#[test]
+fn marshal_caches_verified_blocks_in_two_epochs() {
+    let report = with_marshal(&[
+        4, 0, 0, 5, 0, 5, 1, 8, 30, 2, 5, 20, 2, 5, 0xbf, 0x38, 3, 30, 3, 3,
+    ]);
+    assert_eq!(report.features.accepted_verifications, 2);
+    assert_eq!(report.features.epochs, 2);
+    assert_eq!(report.features.marshal_blocks, 8);
+}
+
+#[test]
+fn marshal_serves_the_parent_of_a_build_after_an_aborted_job() {
+    let report = with_marshal(&[4, 0, 0, 5, 0, 5, 1, 8, 41, 0, 3, 46, 0, 5, 41, 0, 3, 44, 3]);
+    assert_eq!(report.features.delivered_builds, 1);
+    assert_eq!(report.features.failed_builds, 1);
+    assert_eq!(report.features.marshal_processed, 7);
+}
+
+#[test]
+fn marshal_restarts_after_canceling_an_engine_request() {
+    let report = with_marshal(&[
+        4, 0, 0, 5, 0, 5, 1, 13, 52, 1, 41, 0, 3, 47, 0, 30, 1, 3, 47, 0, 52, 0, 5, 0xbf, 0x38, 3,
+        20, 3, 5,
+    ]);
+    assert_eq!(report.features.accepted_verifications, 0);
+    assert_eq!(report.features.delivered_builds, 0);
+    assert_eq!(report.features.restarts, 1);
+}
+
+#[test]
+fn marshal_discards_a_truncated_peer_reply_and_retries() {
+    let report = with_marshal(&[4, 0, 0, 5, 0, 5, 1, 5, 61, 1, 20, 2, 5, 3, 24, 3]);
+    assert_eq!(report.features.truncated_replies, 1);
+    assert_eq!(report.features.marshal_processed, 7);
+}

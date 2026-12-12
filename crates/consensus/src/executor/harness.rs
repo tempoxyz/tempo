@@ -344,7 +344,14 @@ impl FakeExecution {
     /// A fake whose chain consists only of the genesis block, with no
     /// finalized marker set.
     pub(crate) fn new() -> Self {
-        let genesis = GENESIS.0;
+        Self::from_genesis(Block::from_execution_block_unchecked(
+            SealedBlock::new_unchecked(TempoBlock::default(), GENESIS.0),
+        ))
+    }
+
+    /// A marshal archive round-trips block bytes, so its genesis needs an actual header hash.
+    pub(crate) fn from_genesis(block: Block) -> Self {
+        let genesis = block.digest().0;
         Self {
             inner: Arc::new(FakeExecutionInner {
                 genesis,
@@ -370,13 +377,7 @@ impl FakeExecution {
                 payload_receivers: Mutex::new(HashMap::new()),
                 canceled_payload_jobs: Mutex::new(Vec::new()),
                 scripted_builds: Mutex::new(VecDeque::new()),
-                bodies: Mutex::new(HashMap::from([(
-                    genesis,
-                    Block::from_execution_block_unchecked(SealedBlock::new_unchecked(
-                        TempoBlock::default(),
-                        genesis,
-                    )),
-                )])),
+                bodies: Mutex::new(HashMap::from([(genesis, block)])),
                 durable: watch::Sender::new(Some(BlockNumHash::new(0, genesis))),
                 manual_persistence: AtomicBool::new(false),
                 engine_held: watch::Sender::new(false),
@@ -582,9 +583,11 @@ impl FakeExecution {
         self.inner.scripted_builds.lock().push_back(payload);
     }
 
-    /// The IDs of registered builds that have not been delivered or aborted.
+    /// IDs of undelivered payload builds in deterministic registration order.
     pub(crate) fn pending_payload_jobs(&self) -> Vec<PayloadId> {
-        self.inner.payload_senders.lock().keys().copied().collect()
+        let mut jobs: Vec<_> = self.inner.payload_senders.lock().keys().copied().collect();
+        jobs.sort_unstable_by_key(|job| job.0);
+        jobs
     }
 
     /// The head of the forkchoice update that registered `payload_id`.

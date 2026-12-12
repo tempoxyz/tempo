@@ -431,15 +431,13 @@ pub(crate) mod marshal {
         )))
     }
 
+    /// Check the floor certificate against the epoch boundary and register its verifier.
     #[instrument(skip_all, fields(epoch = %finalization.epoch()), err)]
-    async fn register_scheme<TContext>(
+    pub(crate) async fn register_scheme<TContext>(
         context: &mut TContext,
         epoch_strategy: &FixedEpocher,
         scheme_provider: &SchemeProvider,
-        finalized_blocks: &Hybrid<
-            TContext,
-            BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, DatabaseEnv>>,
-        >,
+        finalized_blocks: &Hybrid<TContext, impl storage::FinalizedBlocksProvider + 'static>,
         finalization: &Certificate,
     ) -> eyre::Result<()>
     where

@@ -24,7 +24,7 @@ pub(crate) mod network_identity;
 pub(crate) mod peer_manager;
 pub(crate) mod startup;
 pub mod storage;
-#[cfg(test)]
+#[cfg(any(test, feature = "dst"))]
 pub(crate) mod test_utils;
 pub(crate) mod utils;
 pub(crate) mod validators;
