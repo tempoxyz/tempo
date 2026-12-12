@@ -1,0 +1,29 @@
+[package]
+name = "tempo-consensus-dst-harness"
+description = "Replay deterministic consensus executor scenarios"
+
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Workspace tests also build the node, whose runtime is paced in wall time.
+# Build this binary on its own so the simulator skips idle time instead.
+[[bin]]
+name = "tempo-consensus-dst-harness"
+path = "src/main.rs"
+required-features = ["dst"]
+
+[[example]]
+name = "throughput"
+required-features = ["dst"]
+
+[features]
+dst = ["dep:tempo-consensus"]
+
+[dependencies]
+tempo-consensus = { workspace = true, optional = true, features = ["dst"] }
