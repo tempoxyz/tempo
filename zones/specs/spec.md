@@ -855,7 +855,7 @@ For callback withdrawals, `IWithdrawalReceiver.onWithdrawalReceived` receives th
 
 #### Legacy encrypted sender reveal
 
-Before T15, `requestWithdrawal` accepted an empty `revealTo` or a valid 33-byte compressed secp256k1 public key, and rejected other values with `InvalidRevealTo`. Pending withdrawals requested with a key before T15 still finalize with an encrypted sender after activation. The sequencer encrypts `(sender, txHash)` to that key using ECDH and populates `encryptedSender`. The wire format is `ephemeralPubKey (33 bytes) || nonce (12 bytes) || ciphertext (52 bytes) || tag (16 bytes)`, totaling 113 bytes.
+Before T15, `requestWithdrawal` accepted an empty `revealTo` or a valid 33-byte compressed secp256k1 public key, and rejected other values with `InvalidRevealTo`. Every Zone block that requests a withdrawal finalizes all pending withdrawals, so these reveals were all finalized before T15. The sequencer encrypted `(sender, txHash)` to that key using ECDH and populated `encryptedSender`. The wire format is `ephemeralPubKey (33 bytes) || nonce (12 bytes) || ciphertext (52 bytes) || tag (16 bytes)`, totaling 113 bytes.
 
 Unlike user-created encrypted deposits, authenticated-withdrawal sender reveals are sequencer-created data that is hashed into the withdrawal queue. To keep zone blocks deterministic, the sequencer must not use fresh randomness when producing `encryptedSender`. It first derives a purpose-specific authenticated-withdrawal HMAC key from the registered sequencer encryption private key:
 
