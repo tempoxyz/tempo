@@ -1,7 +1,7 @@
 //! Which accounts' and orgs' private data a caller may read through the redacted RPC.
 
 use alloy_consensus::BlockHeader as _;
-use alloy_primitives::{Address, BlockNumber};
+use alloy_primitives::{Address, BlockNumber, map::AddressHashSet};
 use eyre::OptionExt as _;
 use reth_provider::ChainSpecProvider;
 use reth_storage_api::{BlockReaderIdExt, StateProviderFactory};
@@ -53,6 +53,33 @@ where
         })?
         .is_some(),
     })
+}
+
+/// `reader` and those of `accounts` whose data `canRead` lets `reader` read at the latest block.
+///
+/// Checks every account against one `ZoneIdentity` state, so cost grows with distinct accounts only.
+pub(super) fn readable_accounts<P>(
+    provider: &P,
+    reader: Address,
+    accounts: impl IntoIterator<Item = Address>,
+) -> eyre::Result<AddressHashSet>
+where
+    P: BlockReaderIdExt + StateProviderFactory + ChainSpecProvider<ChainSpec: TempoHardforks>,
+{
+    let mut readable = AddressHashSet::from_iter([reader]);
+    let others: AddressHashSet = accounts.into_iter().filter(|a| *a != reader).collect();
+    if others.is_empty() {
+        return Ok(readable);
+    }
+    identity_allows(provider, |identity| {
+        for account in others {
+            if identity.can_read(reader, account)? {
+                readable.insert(account);
+            }
+        }
+        Ok(true)
+    })?;
+    Ok(readable)
 }
 
 /// The latest block's number if `allows` holds for its `ZoneIdentity`; `None` otherwise or pre-T15.

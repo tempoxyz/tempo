@@ -630,6 +630,21 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
                 "{method} of {hash} as signer {index}: {body}"
             );
         }
+        // The block lists the transaction exactly when its sender's data is readable.
+        let receipt = rpc(163, "eth_getTransactionReceipt", serde_json::json!([hash])).await?;
+        let block_hash = &receipt["result"]["blockHash"];
+        let body = rpc(
+            index,
+            "eth_getBlockByHash",
+            serde_json::json!([block_hash, false]),
+        )
+        .await?;
+        let listed = serde_json::from_value::<Vec<B256>>(body["result"]["transactions"].clone())?;
+        assert_eq!(
+            listed.contains(&hash),
+            readable,
+            "block of {hash} as signer {index}: {body}"
+        );
         eyre::Ok(())
     };
     for (index, readable) in [(163, true), (161, true), (170, true), (162, false)] {

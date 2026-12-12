@@ -18006,6 +18006,7 @@ dependencies = [
  "metrics",
  "p256 0.13.2",
  "parking_lot 0.12.5",
+ "proptest",
  "reqwest 0.13.5",
  "reth-metrics",
  "serde",

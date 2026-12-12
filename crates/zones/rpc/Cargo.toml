@@ -52,6 +52,7 @@ url = "2"
 [dev-dependencies]
 base64 = { workspace = true, default-features = true }
 p256 = { workspace = true, features = ["ecdsa"] }
+proptest.workspace = true
 sha2 = { workspace = true, default-features = true }
 tempo-primitives = { workspace = true, features = ["test-utils"] }
 test-case.workspace = true

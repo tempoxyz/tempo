@@ -17,12 +17,12 @@ use alloy_consensus::{BlockHeader, Sealable as _, Transaction as _, transaction:
 use alloy_eips::eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS};
 use alloy_network::{ReceiptResponse, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{
-    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, U64, U256, keccak256, map as alloy_map,
+    Address, B256, Bytes, KECCAK256_EMPTY, U64, U256, keccak256, map as alloy_map,
 };
 use alloy_provider::{DynProvider, Provider};
 use alloy_rpc_types_eth::{
-    Block, BlockId, BlockNumberOrTag, BlockTransactions, EIP1186AccountProofResponse, FeeHistory,
-    Filter, FilterChanges, FilterId, Log, TransactionRequest,
+    BlockId, BlockNumberOrTag, EIP1186AccountProofResponse, FeeHistory, Filter, FilterChanges,
+    FilterId, Log, TransactionRequest,
     error::EthRpcErrorCode,
     state::{EvmOverrides, StateOverride},
 };
@@ -42,12 +42,13 @@ use reth_evm::{
     witness::ExecutionWitnessRecord,
 };
 use reth_execution_types::BundleSource;
+use reth_primitives_traits::RecoveredBlock;
 use reth_provider::{BlockReader, CanonStateSubscriptions, ChainSpecProvider, HeaderProvider};
 use reth_rpc::{EthFilter, eth::filter::EthFilterError};
 use reth_rpc_api::Web3ApiServer;
 use reth_rpc_builder::EthHandlers;
 use reth_rpc_eth_api::{
-    AsEthApiError, EthApiTypes, EthFilterApiServer, FromEvmError, RpcConvert,
+    AsEthApiError, EthApiTypes, EthFilterApiServer, FromEvmError,
     helpers::{EthApiSpec, EthBlocks, EthCall, EthFees, EthState, EthTransactions, FullEthApi},
 };
 use reth_rpc_eth_types::{
@@ -63,7 +64,7 @@ use reth_trie_common::{ExecutionWitnessMode, HashedPostState, HashedStorage};
 use tempo_alloy::{
     TempoNetwork,
     provider::ext::TempoProviderExt as _,
-    rpc::{TempoCallBuilderExt as _, TempoHeaderResponse, TempoTransactionRequest},
+    rpc::{TempoCallBuilderExt as _, TempoTransactionRequest},
 };
 use tempo_chainspec::{
     TempoHardforks,
@@ -80,7 +81,7 @@ use tempo_node::rpc::{
     strip_fee_payer_marker,
 };
 use tempo_primitives::{
-    TempoHeader, TempoPrimitives, TempoTxEnvelope,
+    TempoHeader, TempoPrimitives,
     account::{
         CONFIGURABLE_ACCOUNT_CODE, CONFIGURABLE_ACCOUNT_CODE_HASH, encode_config_commitment,
     },
@@ -109,6 +110,7 @@ use zone_precompiles::{
 use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
 use zone_rpc::{
     auth::AuthContext,
+    block_view::filter_block,
     filter::LogScope,
     types::{
         ActiveLeaderInfo, AuthorizationTokenInfoResponse, BoundDecryptionKey, BoxEyreFut, BoxFut,
@@ -960,7 +962,76 @@ where
     })
 }
 
-type RpcBlock = Block<alloy_rpc_types_eth::Transaction<TempoTxEnvelope>, TempoHeaderResponse>;
+/// Block `id` as `caller` sees it, with full transactions if `full`: see [`filter_block`].
+async fn caller_block<Api>(
+    api: &Api,
+    id: BlockId,
+    full: bool,
+    caller: Address,
+) -> Result<Option<zone_rpc::block_view::RpcBlock>, JsonRpcError>
+where
+    Api: FullEthApi<Primitives = TempoPrimitives> + EthApiTypes<NetworkTypes = TempoNetwork>,
+    Api::Provider: ChainSpecProvider<ChainSpec: TempoHardforks>,
+{
+    let Some(block) = api.recovered_block(id).await? else {
+        return Ok(None);
+    };
+    caller_view(api, block.as_ref(), full, caller).map(Some)
+}
+
+/// `block` as `caller` sees it (see [`filter_block`]). Only the transactions `caller` may read
+/// are cloned and converted.
+fn caller_view<Api>(
+    api: &Api,
+    block: &RecoveredBlock<tempo_primitives::Block>,
+    full: bool,
+    caller: Address,
+) -> Result<zone_rpc::block_view::RpcBlock, JsonRpcError>
+where
+    Api: FullEthApi<Primitives = TempoPrimitives> + EthApiTypes<NetworkTypes = TempoNetwork>,
+    Api::Provider: ChainSpecProvider<ChainSpec: TempoHardforks>,
+{
+    let readable =
+        read_access::readable_accounts(api.provider(), caller, block.senders().iter().copied())
+            .map_err(eyre_internal)?;
+    let (transactions, senders): (Vec<_>, Vec<_>) = block
+        .transactions_with_sender()
+        .filter(|(sender, _)| readable.contains(*sender))
+        .map(|(sender, transaction)| {
+            // Fill the hash and keychain key ID caches on the shared block before cloning, so
+            // they stay cached for the next request (see `TempoEthApi::convert_block`).
+            if let Some(aa) = transaction.as_aa() {
+                aa.hash();
+                if full {
+                    aa.populate_key_id();
+                }
+            }
+            (transaction.clone(), *sender)
+        })
+        .unzip();
+    let body = block.body();
+    let readable_block = RecoveredBlock::new(
+        tempo_primitives::Block::new(
+            block.clone_header(),
+            tempo_primitives::BlockBody {
+                transactions,
+                ommers: body.ommers.clone(),
+                withdrawals: body.withdrawals.clone(),
+            },
+        ),
+        senders,
+        block.hash(),
+    );
+    if !full {
+        // Hashes only: no transaction is converted.
+        let mut view = api.convert_block(&readable_block, false)?;
+        zone_rpc::block_view::redact_body(&mut view);
+        return Ok(view);
+    }
+    let rpc_block = api.convert_block(&readable_block, true)?;
+    filter_block(rpc_block, |sender| readable.contains(&sender), true)
+}
+
 const FILTER_OWNER_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Bounds the Tempo reads of token authentication and session rechecks, so they fail instead of
@@ -1114,8 +1185,8 @@ async fn prune_filter_owners<Api: EthApiTypes + 'static>(
 /// For every allowed endpoint it applies typed privacy checks *before*
 /// serializing to JSON:
 ///
-/// - **Block redaction** — zeroing `logsBloom` and clearing transaction
-///   lists on the redacted RPC.
+/// - **Block redaction** — zeroing `logsBloom` and other activity-derived header fields, and
+///   listing only the transactions whose sender the caller may read.
 /// - **Account-scoped access** — `null`, `0x0` or no logs unless the authenticated caller may read
 ///   the account, or the org whose `ZoneIdentity` events it queries.
 /// - **`from`-enforcement** — `eth_call` / `eth_estimateGas` may only
@@ -1238,28 +1309,19 @@ impl<Api: EthApiTypes + 'static> ZoneRpc<Api> {
 
 impl<Api> ZoneRpc<Api>
 where
-    Api: FullEthApi + EthApiTypes<NetworkTypes = TempoNetwork>,
-{
-    fn block_by_id(&self, id: BlockId) -> BoxFut<'_> {
-        Box::pin(async move {
-            let block = EthBlocks::rpc_block(&self.eth.api, id, false).await?;
-
-            let Some(mut block) = block else {
-                return Ok(raw_null());
-            };
-
-            redact_block(&mut block);
-
-            to_raw(&block)
-        })
-    }
-}
-
-impl<Api> ZoneRpc<Api>
-where
-    Api: FullEthApi + EthApiTypes<NetworkTypes = TempoNetwork>,
+    Api: FullEthApi<Primitives = TempoPrimitives> + EthApiTypes<NetworkTypes = TempoNetwork>,
     Api::Provider: ChainSpecProvider<ChainSpec: TempoHardforks>,
 {
+    /// Block `id` as `caller` sees it, with full transactions if `full`: see [`caller_block`].
+    fn block_by_id(&self, id: BlockId, full: bool, caller: Address) -> BoxFut<'_> {
+        Box::pin(async move {
+            match caller_block(&self.eth.api, id, full, caller).await? {
+                Some(block) => to_raw(&block),
+                None => Ok(raw_null()),
+            }
+        })
+    }
+
     /// Where `reader` reads `account`'s state, with delegated `latest` pinned; `None` if denied.
     fn readable_block(
         &self,
@@ -1303,7 +1365,7 @@ where
 
 impl<Api> zone_rpc::ZoneRpcApi for ZoneRpc<Api>
 where
-    Api: FullEthApi + EthApiTypes<NetworkTypes = TempoNetwork>,
+    Api: FullEthApi<Primitives = TempoPrimitives> + EthApiTypes<NetworkTypes = TempoNetwork>,
     Api::Provider: ChainSpecProvider<ChainSpec: TempoHardforks>,
     Api::Evm: ConfigureEvm<BlockExecutorFactory: BlockExecutorFactory<EvmEnv = TempoEvmEnv>>,
 {
@@ -1465,14 +1527,14 @@ where
     fn block_by_number(
         &self,
         number: BlockNumberOrTag,
-        _full: bool,
-        _auth: AuthContext,
+        full: bool,
+        auth: AuthContext,
     ) -> BoxFut<'_> {
-        self.block_by_id(number.into())
+        self.block_by_id(number.into(), full, auth.caller)
     }
 
-    fn block_by_hash(&self, hash: B256, _full: bool, _auth: AuthContext) -> BoxFut<'_> {
-        self.block_by_id(hash.into())
+    fn block_by_hash(&self, hash: B256, full: bool, auth: AuthContext) -> BoxFut<'_> {
+        self.block_by_id(hash.into(), full, auth.caller)
     }
 
     fn transaction_by_hash(&self, hash: B256, auth: AuthContext) -> BoxFut<'_> {
@@ -1743,39 +1805,39 @@ where
         })
     }
 
-    fn ws_subscribe_new_heads(&self, _auth: AuthContext) -> BoxWsSubscriptionFut<'_> {
+    /// Each new block as the subscriber sees it, with the hashes of the transactions it may read:
+    /// the header fields a `newHeads` client expects, plus `transactions` as `eth_getBlockByHash`
+    /// returns them with `full` unset.
+    fn ws_subscribe_new_heads(&self, auth: AuthContext) -> BoxWsSubscriptionFut<'_> {
         Box::pin(async move {
             let api = self.eth.api.clone();
-            let provider = self.eth.api.provider().clone();
-            let stream = provider
+            let caller = auth.caller;
+            let stream = self
+                .eth
+                .api
+                .provider()
                 .canonical_state_stream()
                 .flat_map(move |new_chain| {
-                    let api = api.clone();
-                    let headers = new_chain
+                    // Built from the committed blocks themselves. A block whose view can't be
+                    // built is skipped rather than ending the stream, which would close the whole
+                    // WebSocket session.
+                    let views = new_chain
                         .committed()
                         .blocks_iter()
-                        .filter_map(move |block| {
-                            match api.converter().convert_header(
-                                block.clone_sealed_header(),
-                                Some(block.rlp_length()),
-                            ) {
-                                Ok(header) => Some(header),
+                        .filter_map(|block| {
+                            match caller_view(&api, block.as_ref(), false, caller)
+                                .and_then(|view| to_raw(&view))
+                            {
+                                Ok(raw) => Some(Ok(raw)),
                                 Err(err) => {
-                                    tracing::error!(
-                                        target: "rpc",
-                                        %err,
-                                        "Failed to convert header"
-                                    );
+                                    let hash = block.hash();
+                                    tracing::error!(%hash, ?err, "failed to build newHeads block view");
                                     None
                                 }
                             }
                         })
                         .collect::<Vec<_>>();
-                    futures::stream::iter(headers)
-                })
-                .map(move |mut header| {
-                    redact_header(&mut header);
-                    to_raw(&header)
+                    futures::stream::iter(views)
                 });
             let stream: zone_rpc::WsSubscriptionStream = Box::pin(stream);
             Ok(stream)
@@ -2230,21 +2292,6 @@ where
     })
 }
 
-/// Clear RPC header fields that reveal private execution state from the header
-fn redact_header(header: &mut TempoHeaderResponse) {
-    header.inner.size = header.inner.size.map(|_| U256::ZERO);
-    let inner = &mut header.inner.inner.inner;
-    inner.gas_used = 0;
-    inner.state_root = B256::ZERO;
-    inner.transactions_root = B256::ZERO;
-    inner.receipts_root = B256::ZERO;
-    inner.logs_bloom = Bloom::ZERO;
-    inner.extra_data = Bytes::new();
-    inner.blob_gas_used = inner.blob_gas_used.map(|_| 0);
-    inner.excess_blob_gas = inner.excess_blob_gas.map(|_| 0);
-    inner.withdrawals_root = inner.withdrawals_root.map(|_| B256::ZERO);
-}
-
 /// Clear gas related fields that leak the size (and therefore tx counts)
 fn redact_fee_history(history: &mut FeeHistory) {
     history.base_fee_per_gas.fill(u128::from(TEMPO_T0_BASE_FEE));
@@ -2284,13 +2331,6 @@ fn apply_public_fee_policy(request: &mut TempoTransactionRequest) {
     }
 }
 
-/// Strip privacy-sensitive fields from a block returned by the redacted RPC.
-fn redact_block(block: &mut RpcBlock) {
-    redact_header(&mut block.header);
-    block.transactions = BlockTransactions::Hashes(Vec::new());
-    block.withdrawals = block.withdrawals.take().map(|_| Default::default());
-}
-
 pub(crate) fn rpc_connection_config(retry_connection_interval: Duration) -> ConnectionConfig {
     ConnectionConfig::new()
         .with_max_retries(u32::MAX)
@@ -2312,7 +2352,7 @@ mod tests {
     };
     use reth_provider::test_utils::MockEthProvider;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tempo_alloy::rpc::ForkSchedule;
+    use tempo_alloy::rpc::{ForkSchedule, TempoHeaderResponse};
     use tempo_chainspec::{hardfork::TempoHardfork, spec::DEV};
     use zone_chainspec::{ZoneChainSpec, test_utils::set_tempo_fork};
     use zone_primitives::constants::zone_chain_id;
@@ -2830,48 +2870,6 @@ mod tests {
         apply_public_fee_policy(&mut request);
 
         assert_eq!(request.inner.max_fee_per_blob_gas, Some(0));
-    }
-
-    #[test]
-    fn redact_header_clears_activity_metadata() {
-        let mut header = TempoHeaderResponse {
-            inner: alloy_rpc_types_eth::Header {
-                hash: B256::with_last_byte(7),
-                inner: tempo_primitives::TempoHeader {
-                    inner: alloy_consensus::Header {
-                        gas_used: 123,
-                        state_root: B256::with_last_byte(1),
-                        transactions_root: B256::with_last_byte(2),
-                        receipts_root: B256::with_last_byte(3),
-                        extra_data: Bytes::from_static(b"private"),
-                        blob_gas_used: Some(4),
-                        excess_blob_gas: Some(5),
-                        withdrawals_root: Some(B256::with_last_byte(6)),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                size: Some(U256::from(8)),
-                ..Default::default()
-            },
-            timestamp_millis: 123_000,
-        };
-
-        redact_header(&mut header);
-
-        let inner = &header.inner.inner.inner;
-        assert_eq!(header.inner.hash, B256::with_last_byte(7));
-        assert_eq!(header.inner.size, Some(U256::ZERO));
-        assert_eq!(header.timestamp_millis, 123_000);
-        assert_eq!(inner.gas_used, 0);
-        assert_eq!(inner.state_root, B256::ZERO);
-        assert_eq!(inner.transactions_root, B256::ZERO);
-        assert_eq!(inner.receipts_root, B256::ZERO);
-        assert_eq!(inner.logs_bloom, Bloom::ZERO);
-        assert!(inner.extra_data.is_empty());
-        assert_eq!(inner.blob_gas_used, Some(0));
-        assert_eq!(inner.excess_blob_gas, Some(0));
-        assert_eq!(inner.withdrawals_root, Some(B256::ZERO));
     }
 
     #[test]
