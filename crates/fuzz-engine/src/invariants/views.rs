@@ -305,9 +305,9 @@ impl<D: Database> Database for Recorder<D> {
 }
 
 /// The state before a step: what `reader` reads, with the step's `net` changes undone.
-pub(super) struct PreView<'a> {
-    pub(super) reader: Reader<'a>,
-    pub(super) net: &'a Net,
+pub(crate) struct PreView<'a> {
+    pub(crate) reader: Reader<'a>,
+    pub(crate) net: &'a Net,
 }
 
 impl Database for PreView<'_> {

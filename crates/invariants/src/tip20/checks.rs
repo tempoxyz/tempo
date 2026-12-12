@@ -2,12 +2,17 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use alloy_primitives::{Address, U256, U512};
-use invariants_core::{check, ensure, ensure_eq};
-use tempo_precompiles::tip20::TIP20Token;
+use alloy_primitives::{Address, B256, U256, U512};
+use alloy_sol_types::SolCall;
+use invariants_core::{Frame, check, ensure, ensure_eq};
+use tempo_contracts::{
+    precompiles::{ITIP20, TIP20_CHANNEL_RESERVE_ADDRESS},
+    zones::{ZoneDepositAddress, ZonePortal},
+};
+use tempo_precompiles::{tip20::TIP20Token, zone_factory::portal_address};
 use tempo_primitives::is_tip20_prefix;
 
-use super::{Ledger, moves, verdict};
+use super::{Ledger, moves, selector, verdict};
 use crate::{
     Check, Checked, TempoHardfork,
     storage::{Change, Changed, Diff},
@@ -20,6 +25,8 @@ pub const OPTED_IN_FROZEN: &str = "TEMPO-TIP20-OPTED-IN-FROZEN";
 pub const PERMIT_NONCE_MONOTONIC: &str = "TEMPO-TIP20-PERMIT-NONCE-MONOTONIC";
 pub const TRANSFER_EVENTS: &str = "TEMPO-TIP20-TRANSFER-EVENTS";
 pub const SUPPLY_BALANCES: &str = "TEMPO-TIP20-SUPPLY-BALANCES";
+pub const ZONE_DEPOSIT_CREDIT: &str = "TEMPO-TIP20-ZONE-DEPOSIT-CREDIT";
+pub const ZONE_DEPOSIT_INTERCEPT: &str = "TEMPO-TIP20-ZONE-DEPOSIT-INTERCEPT";
 
 /// A token's stored supply, opted-in supply, quote chain and logo URI.
 pub const CHECKS: &[Check<Ledger>] = &[
@@ -124,17 +131,18 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
             let mismatches: Vec<String> = replays
                 .iter()
                 .filter_map(|(account, replay)| {
-                    let account = account.map_or("totalSupply".to_string(), |a| a.to_string());
+                    // Named only on a mismatch: formatting each costs more than checking it.
+                    let account = || account.map_or("totalSupply".to_string(), |a| a.to_string());
                     let (before, after) = replay.change.map_or((U512::ZERO, U512::ZERO), |c| {
                         (U512::from(c.before), U512::from(c.after))
                     });
                     let (lhs, rhs) = (before + replay.added, after + replay.taken);
                     if lhs != rhs {
-                        Some(format!("{account} and its events disagree: {lhs} != {rhs}"))
+                        Some(format!("{} and its events disagree: {lhs} != {rhs}", account()))
                     } else {
                         replay
                             .left_u256_at
-                            .map(|index| format!("{account} leaves U256 at transfer {index}"))
+                            .map(|index| format!("{} leaves U256 at transfer {index}", account()))
                     }
                 })
                 .collect();
@@ -173,7 +181,168 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
             ensure!(changed.is_none(), "optedInSupply changed: {changed:?}")
         },
     },
+    // A channel opened before T15 may still pay out to a deposit address, and from T15 opening
+    // one with a deposit-address payee reverts, so any channel reserve payout is exempt.
+    check! {
+        id: ZONE_DEPOSIT_CREDIT,
+        doc: "From T15, no step raises a token balance of a zone deposit address, except a TIP-20 channel reserve payout.",
+        tip: "TIP-1094",
+        covers: ["TIP-1094-2"],
+        since: TempoHardfork::T15,
+        over: |diff: &Diff| diff.contracts().filter(|contract| is_tip20_prefix(*contract)),
+        judge: |diff, address| {
+            let token = TIP20Token::from_address_unchecked(*address);
+            let raised: Vec<String> = token
+                .balances
+                .changed(diff)
+                .into_iter()
+                .filter(|(holder, _)| ZoneDepositAddress::is_reserved(holder))
+                .filter_map(|(holder, balance)| {
+                    let c = balance.changed(diff)?;
+                    (c.after > c.before).then(|| format!("{holder}: {} -> {}", c.before, c.after))
+                })
+                .collect();
+            if raised.is_empty() {
+                return None;
+            }
+            let payout = diff.calls.as_deref()?.iter().any(|frame| {
+                frame.committed
+                    && frame.caller == TIP20_CHANNEL_RESERVE_ADDRESS
+                    && frame.target == *address
+            });
+            ensure!(payout, "deposit address credited: {}", raised.join(", "))
+        },
+    },
+    check! {
+        id: ZONE_DEPOSIT_INTERCEPT,
+        doc: "From T15, each committed TIP-20 transfer to a zone deposit address makes exactly one committed `depositVirtual` call on that zone's portal, carrying its originator, amount, deposit address and memo, and no mint to a deposit address commits.",
+        tip: "TIP-1094",
+        covers: ["TIP-1094-2"],
+        since: TempoHardfork::T15,
+        over: |diff: &Diff| {
+            diff.calls
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, frame)| DepositTransfer::decode(index, frame))
+                .collect::<Vec<_>>()
+        },
+        judge: |diff, transfer| {
+            if transfer.function.starts_with("mint") {
+                return ensure!(false, "{} to a deposit address committed", transfer.function);
+            }
+            let calls = diff.calls.as_deref()?;
+            let deposits: Vec<_> = calls
+                .iter()
+                .filter(|child| {
+                    child.parent == Some(transfer.frame)
+                        && child.committed
+                        && selector(child) == Some(ZonePortal::depositVirtualCall::SELECTOR)
+                })
+                .collect();
+            let [deposit] = deposits.as_slice() else {
+                return ensure!(false, "{} depositVirtual calls", deposits.len());
+            };
+            let portal = portal_address(transfer.zone_id);
+            let Some(call) = deposit.decode::<ZonePortal::depositVirtualCall>() else {
+                return ensure!(false, "undecodable depositVirtual call");
+            };
+            let expected = (
+                portal,
+                transfer.originator,
+                U256::from(call.grossAmount),
+                transfer.to,
+                transfer.memo.is_some(),
+                transfer.memo.unwrap_or_default(),
+            );
+            let actual = (
+                deposit.target,
+                call.originator,
+                transfer.amount,
+                call.destination,
+                call.hasMemo,
+                call.memo,
+            );
+            ensure_eq!(actual, expected, "depositVirtual (portal, originator, amount, destination, hasMemo, memo)")
+        },
+    },
 ];
+
+/// A committed TIP-20 transfer or mint to a zone deposit address.
+#[derive(Debug)]
+struct DepositTransfer {
+    /// The frame's index in the step's calls.
+    frame: usize,
+    function: &'static str,
+    /// Whose funds move: the caller, or `from` for `transferFrom`.
+    originator: Address,
+    to: Address,
+    zone_id: u32,
+    amount: U256,
+    memo: Option<B256>,
+}
+
+impl DepositTransfer {
+    fn decode(frame: usize, call: &Frame) -> Option<Self> {
+        if !call.committed || !is_tip20_prefix(call.target) {
+            return None;
+        }
+        let (function, originator, to, amount, memo) = match selector(call)? {
+            ITIP20::transferCall::SELECTOR => {
+                let c = call.decode::<ITIP20::transferCall>()?;
+                ("transfer", call.caller, c.to, c.amount, None)
+            }
+            ITIP20::transferWithMemoCall::SELECTOR => {
+                let c = call.decode::<ITIP20::transferWithMemoCall>()?;
+                (
+                    "transferWithMemo",
+                    call.caller,
+                    c.to,
+                    c.amount,
+                    Some(c.memo),
+                )
+            }
+            ITIP20::transferFromCall::SELECTOR => {
+                let c = call.decode::<ITIP20::transferFromCall>()?;
+                ("transferFrom", c.from, c.to, c.amount, None)
+            }
+            ITIP20::transferFromWithMemoCall::SELECTOR => {
+                let c = call.decode::<ITIP20::transferFromWithMemoCall>()?;
+                ("transferFromWithMemo", c.from, c.to, c.amount, Some(c.memo))
+            }
+            ITIP20::mintCall::SELECTOR => {
+                let c = call.decode::<ITIP20::mintCall>()?;
+                ("mint", call.caller, c.to, c.amount, None)
+            }
+            ITIP20::mintWithMemoCall::SELECTOR => {
+                let c = call.decode::<ITIP20::mintWithMemoCall>()?;
+                ("mintWithMemo", call.caller, c.to, c.amount, Some(c.memo))
+            }
+            _ => return None,
+        };
+        let zone_id = ZoneDepositAddress::decode(&to)?.zone_id;
+        Some(Self {
+            frame,
+            function,
+            originator,
+            to,
+            zone_id,
+            amount,
+            memo,
+        })
+    }
+}
+
+impl fmt::Display for DepositTransfer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} of {} to {} by {}",
+            self.function, self.amount, self.to, self.originator
+        )
+    }
+}
 
 impl fmt::Display for Ledger {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -4,7 +4,8 @@ use std::{
 };
 
 use alloy_consensus::{
-    SignableTransaction, TxLegacy, proofs::calculate_transaction_root, transaction::Recovered,
+    Sealable as _, SignableTransaction, TxLegacy, proofs::calculate_transaction_root,
+    transaction::Recovered,
 };
 use alloy_eips::{Decodable2718, Encodable2718, eip2935::HISTORY_STORAGE_ADDRESS};
 use alloy_primitives::{
@@ -14,12 +15,13 @@ use alloy_sol_types::{SolCall, SolValue as _};
 use bincode::Options as _;
 use commonware_codec::Encode as _;
 use evm2::evm::{AccountInfo, Cache, Database as _};
-use invariants_core::Report;
+use invariants_core::{Report, Violation};
 use reth_consensus::HeaderValidator as _;
 use reth_evm::{BlockExecutionError, ConfigureEvm as _};
 use reth_execution_types::{AccountUpdate, StateUpdate};
 use reth_trie_common::{
     TrieAccount,
+    bundle_state::PlainAccount,
     root::{state_root_unhashed, storage_root_unhashed},
 };
 use tempo_chainspec::{
@@ -74,7 +76,7 @@ use tempo_primitives::{
 use test_case::test_case;
 
 use crate::{
-    Chain, Engine, Rejection, Tempo, chain, execute,
+    Chain, Engine, GenesisState, Rejection, Tempo, chain, execute,
     ffi::bincode_options,
     invariants,
     state::{self, Contracts, Net},
@@ -262,7 +264,7 @@ fn exact_genesis(edits: StateInput, blocks: &[TempoBlock]) -> StateInput {
     }
     let blocks: Vec<_> = blocks
         .iter()
-        .map(|block| execute::recover_block(spec.as_ref(), block).unwrap())
+        .map(|block| execute::recover_block(spec.as_ref(), block, None, false).unwrap())
         .collect();
     let mut outcome = TempoExecutionOutcome::default();
     let (_, _, rejection) = execute::execute_blocks(
@@ -272,6 +274,7 @@ fn exact_genesis(edits: StateInput, blocks: &[TempoBlock]) -> StateInput {
         &db,
         &blocks,
         &mut outcome,
+        &mut |_, _| {},
     );
     assert_eq!((outcome.error, rejection), (ErrorClass::None, None));
 
@@ -370,6 +373,12 @@ fn a_transfer_reports_its_receipt_changes_and_state_root() {
         1
     );
     assert_eq!(counts(&outcome, tx::GAS_LIMIT), (1, 1, 0));
+    // The block's returned state is judged against what it streamed, account by account.
+    let (evaluated, armed, fired) = counts(&outcome, "TEMPO-BLOCK-BUNDLE");
+    assert!(
+        armed > 0 && armed <= evaluated && fired == 0,
+        "{evaluated} {armed} {fired}"
+    );
 
     // The transfer moves two pathUSD balances and creates the sender, which
     // the dev genesis funds only with pathUSD; the block's total includes it all.
@@ -389,6 +398,56 @@ fn a_transfer_reports_its_receipt_changes_and_state_root() {
 
     assert_eq!(outcome.state_root, Some(trie_root(&outcome.final_state)));
     assert_ne!(outcome.final_state, genesis_state());
+}
+
+#[test]
+fn the_state_root_commits_to_account_extensions() {
+    let extension = [0xab; 32];
+    let account = |extension: &[u8]| PlainAccount {
+        info: AccountInfo {
+            balance: U256::from(1),
+            extension: extension.to_vec().into(),
+            ..Default::default()
+        },
+        storage: Default::default(),
+    };
+    let expected = state_root_unhashed([(
+        RECIPIENT,
+        TrieAccount {
+            balance: U256::from(1),
+            storage_root: storage_root_unhashed([]),
+            code_hash: alloy_primitives::KECCAK256_EMPTY,
+            extension: extension.to_vec().into(),
+            ..Default::default()
+        },
+    )]);
+
+    let root = state::state_root(
+        &BTreeMap::from([(RECIPIENT, account(&extension))]),
+        Tempo.genesis(),
+    );
+
+    assert_eq!(root, expected);
+    assert_ne!(
+        root,
+        state::state_root(
+            &BTreeMap::from([(RECIPIENT, account(&[]))]),
+            Tempo.genesis()
+        )
+    );
+}
+
+#[test]
+fn the_state_root_follows_storage_set_on_the_genesis() {
+    let mut genesis = Tempo.genesis().clone();
+    genesis.set_storage(PATH_USD_ADDRESS, [(U256::from(1), U256::from(2))]);
+    let accounts = state::after(&genesis.cache, &Default::default());
+    let contracts = Contracts(&[&genesis.cache.contracts]);
+
+    assert_eq!(
+        state::state_root(&accounts, &genesis),
+        trie_root(&state::encode(&accounts, &contracts))
+    );
 }
 
 #[test]
@@ -421,7 +480,7 @@ fn the_dev_genesis_holds_every_invariant_at_every_judged_hardfork() {
             &Tempo,
             &db,
             &evm_config,
-            env,
+            &env,
             &InvariantScope::Execution,
             |_| true,
             &[],
@@ -1041,6 +1100,7 @@ impl Engine for Opening {
     type ChainSpec = <Tempo as Engine>::ChainSpec;
     type EvmConfig = <Tempo as Engine>::EvmConfig;
     type Consensus = <Tempo as Engine>::Consensus;
+    type Checks = ();
 
     const IMPLEMENTATION: &'static str = "opening";
     const HARDFORKS: &'static [TempoHardfork] = Tempo::HARDFORKS;
@@ -1059,7 +1119,7 @@ impl Engine for Opening {
         })
     }
 
-    fn genesis(&self) -> &Cache {
+    fn genesis(&self) -> &GenesisState {
         Tempo.genesis()
     }
 
@@ -1217,6 +1277,93 @@ fn mock_signatures_verify_end_to_end() {
         sent(3, p256_sender, 1),
         "the WebAuthn key's account sent it"
     );
+}
+
+/// An access key spends under the pathUSD limit its root granted it, and the keychain's checks
+/// judge the spends of a key the state before them already knew.
+#[test]
+fn an_access_key_spending_within_its_limit_holds_the_keychain_checks() {
+    use tempo_invariants::keychain;
+    use tempo_primitives::transaction::{
+        KeyAuthorization, KeychainSignature, SignatureType, TokenLimit,
+    };
+
+    assert!(crate::crypto::enable(), "mocks are enabled");
+    let key = address!("00000000000000000000000000000000000000c1");
+    let transfer = |amount: u64| {
+        Call::new(
+            PATH_USD_ADDRESS,
+            ITIP20::transferCall {
+                to: RECIPIENT,
+                amount: U256::from(amount),
+            }
+            .abi_encode(),
+        )
+    };
+    let signed = |aa: TempoTransaction| {
+        let hash = KeychainSignature::signing_hash(aa.signature_hash(), SENDER);
+        let signature = PrimitiveSignature::Secp256k1(mock::secp256k1(key, &hash));
+        let envelope = TempoTxEnvelope::AA(aa.into_signed(TempoSignature::Keychain(
+            KeychainSignature::new(SENDER, signature),
+        )));
+        Bytes::from(envelope.encoded_2718())
+    };
+    let grant = KeyAuthorization {
+        chain_id: CHAIN_ID,
+        key_type: SignatureType::Secp256k1,
+        key_id: key,
+        expiry: None,
+        limits: Some(vec![TokenLimit {
+            token: PATH_USD_ADDRESS,
+            limit: U256::from(10u64.pow(12)),
+            period: 0,
+        }]),
+        allowed_calls: None,
+        witness: None,
+        is_admin: false,
+        account: None,
+    };
+    let root = PrimitiveSignature::Secp256k1(mock::secp256k1(SENDER, &grant.signature_hash()));
+    let aa = |nonce: u64, amount: u64| TempoTransaction {
+        chain_id: CHAIN_ID,
+        fee_token: Some(PATH_USD_ADDRESS),
+        calls: vec![transfer(amount)],
+        gas_limit: 3_000_000,
+        nonce,
+        ..Default::default()
+    };
+    let txs = vec![
+        signed(TempoTransaction {
+            key_authorization: Some(grant.into_signed(root)),
+            ..aa(0, 5)
+        }),
+        signed(aa(1, 7)),
+    ];
+    let block = TempoBlock {
+        senders: Vec::new(),
+        ..judged_block(txs)
+    };
+    let (outcome, rejection) = run_on(&Tempo, input(genesis(), vec![block]));
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success),
+        "{:?}",
+        outcome.receipts
+    );
+    assert!(
+        outcome.invariant_failures.is_empty(),
+        "{:?}",
+        outcome.invariant_failures
+    );
+    // The grant's own spend is not judged: the state before it did not know the key.
+    for id in [keychain::REVOKED, keychain::EXPIRED, keychain::SPEND_LIMIT] {
+        assert_eq!(counts(&outcome, id), (1, 1, 0), "{id}");
+    }
+    let (evaluated, armed, fired) = counts(&outcome, keychain::VIEW);
+    assert!(evaluated > 0 && armed == evaluated && fired == 0);
 }
 
 // The dev account holds pathUSD's issuer role, so its traced mint is judged.
@@ -2312,5 +2459,223 @@ fn virtual_address_operations_hold_every_check_they_arm(hardfork: TempoHardfork)
                 check.0
             );
         }
+    }
+}
+
+/// An account no test's pre-state lists.
+const UNLISTED: Address = address!("00000000000000000000000000000000000000bb");
+/// The nonce that makes [`Watching`] flag an account.
+const FLAGGED_NONCE: u64 = 7;
+
+/// Tempo L1 without the account invariants, whose own check reads [`UNLISTED`] after every
+/// step, records what ran and whether the read missed, and flags `flag` while its nonce is
+/// [`FLAGGED_NONCE`].
+#[derive(Default)]
+struct Watching {
+    flag: Option<Address>,
+    seen: std::cell::RefCell<Vec<(tempo_invariants::Ran, bool, bool)>>,
+    /// How many steps of its run each check came after.
+    steps: std::cell::RefCell<Vec<usize>>,
+}
+
+impl Engine for Watching {
+    type ChainSpec = <Tempo as Engine>::ChainSpec;
+    type EvmConfig = <Tempo as Engine>::EvmConfig;
+    type Consensus = <Tempo as Engine>::Consensus;
+    type Checks = usize;
+
+    const IMPLEMENTATION: &'static str = "watching";
+    const HARDFORKS: &'static [TempoHardfork] = Tempo::HARDFORKS;
+    const INPUTS: &'static [HarnessInputKind] = Tempo::INPUTS;
+
+    fn chain(&self, input: &ChainSpecInput) -> Result<Chain<Self>, Rejection> {
+        let Chain {
+            spec,
+            evm_config,
+            consensus,
+        } = Tempo.chain(input)?;
+        Ok(Chain {
+            spec,
+            evm_config,
+            consensus,
+        })
+    }
+
+    fn runs(area: tempo_invariants::Area) -> bool {
+        area != tempo_invariants::Area::ConfigurableAccount
+    }
+
+    fn genesis(&self) -> &GenesisState {
+        Tempo.genesis()
+    }
+
+    fn check_step(
+        &self,
+        steps: &mut usize,
+        state: &crate::StepState<'_, Self::EvmConfig>,
+        report: &mut Report,
+    ) {
+        self.steps.borrow_mut().push(*steps);
+        *steps += 1;
+        state.forget_missed();
+        let _ = state.account(UNLISTED);
+        self.seen
+            .borrow_mut()
+            .push((state.effects().ran.clone(), state.missed(), state.start()));
+        if let Some(flag) = self.flag
+            && let Some(Some(info)) = state.account(flag)
+            && info.nonce == FLAGGED_NONCE
+        {
+            report.violations.push(Violation {
+                id: "TEST-FLAGGED".into(),
+                subject: flag.to_string(),
+                detail: String::new(),
+            });
+        }
+    }
+
+    fn own_invariants() -> Vec<tempo_fuzz_types::InvariantInfo> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn a_chain_without_account_invariants_leaves_them_out_of_its_catalog() {
+    use tempo_invariants::configurable_account as account;
+
+    let ids = |catalog: Vec<tempo_fuzz_types::InvariantInfo>| -> HashSet<String> {
+        catalog.into_iter().map(|info| info.id).collect()
+    };
+    let accounts: Vec<&str> = account::STEP_CHECKS
+        .iter()
+        .map(|check| check.id)
+        .chain(account::LEAF_CHECKS.iter().map(|check| check.id))
+        .chain([account::VIEW])
+        .collect();
+    let (tempo, watching) = (
+        ids(invariants::catalog::<Tempo>()),
+        ids(invariants::catalog::<Watching>()),
+    );
+    for id in accounts {
+        assert!(tempo.contains(id), "Tempo's catalog lacks {id}");
+        assert!(!watching.contains(id), "a chain without them lists {id}");
+    }
+    // A transaction's own signature checks need no commitments, so they stay.
+    for check in account::TX_CHECKS {
+        assert!(
+            watching.contains(check.id),
+            "a chain without commitments lacks {}",
+            check.id
+        );
+    }
+    // Only the account invariants are left out.
+    assert_eq!(
+        tempo.difference(&watching).count(),
+        account::STEP_CHECKS.len() + account::LEAF_CHECKS.len() + 1
+    );
+}
+
+#[test]
+fn the_chains_own_check_missing_an_exact_pre_state_leaves_execution_complete() {
+    let engine = Watching::default();
+    let state = exact_genesis(StateInput::default(), &[transfer_block()]);
+    let (outcome, rejection) = run_on(&engine, input(exact(state), vec![transfer_block()]));
+    assert_eq!((outcome.error, rejection), (ErrorClass::None, None));
+    assert_eq!(outcome.receipts.len(), 1);
+    // Every check's read missed, and none counted against execution.
+    let seen = engine.seen.borrow();
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(|(_, missed, _)| *missed), "{seen:?}");
+}
+
+#[test]
+fn the_chains_own_check_sees_the_blocks_post_execution_changes() {
+    let engine = Watching::default();
+    let (outcome, _) = run_on(&engine, input(genesis(), vec![transfer_block()]));
+    assert_eq!(outcome.error, ErrorClass::None);
+    let ran: Vec<_> = engine
+        .seen
+        .borrow()
+        .iter()
+        .map(|(ran, _, start)| {
+            assert!(!start, "only a pre-state checked on its own is a start");
+            ran.clone()
+        })
+        .collect();
+    assert!(
+        matches!(ran.first(), Some(tempo_invariants::Ran::PreBlock)),
+        "{ran:?}"
+    );
+    assert!(
+        matches!(ran.last(), Some(tempo_invariants::Ran::PostBlock)),
+        "{ran:?}"
+    );
+    assert_eq!(ran.iter().filter(|ran| ran.tx().is_some()).count(), 1);
+}
+
+#[test]
+fn each_run_starts_the_chains_own_checks_afresh() {
+    let engine = Watching::default();
+    for _ in 0..2 {
+        let (outcome, _) = run_on(&engine, input(genesis(), vec![transfer_block()]));
+        assert_eq!(outcome.error, ErrorClass::None);
+    }
+    let steps = engine.steps.borrow();
+    let per_run = steps.len() / 2;
+    let expected: Vec<usize> = (0..per_run).chain(0..per_run).collect();
+    assert_eq!(*steps, expected);
+}
+
+#[test]
+fn a_pre_state_breaking_the_chains_own_check_is_broken() {
+    let flag = address!("00000000000000000000000000000000000000cc");
+    let engine = Watching {
+        flag: Some(flag),
+        ..Default::default()
+    };
+    let pre_state = PreState::Genesis(one_account(
+        flag,
+        AccountInput {
+            nonce: FLAGGED_NONCE,
+            ..Default::default()
+        },
+    ));
+    let (outcome, rejection) = run_on(&engine, input(pre_state, vec![transfer_block()]));
+    assert_eq!(outcome.error, ErrorClass::BrokenPreState);
+    assert_eq!(
+        rejection.map(|r| r.class()),
+        Some(ErrorClass::BrokenPreState)
+    );
+    // The pre-state was checked on its own, after the steps that broke the check.
+    assert!(matches!(engine.seen.borrow().last(), Some((_, _, true))));
+    let failures: Vec<_> = outcome
+        .invariant_failures
+        .iter()
+        .map(|failure| (failure.violation.id.as_ref(), failure.scope.clone()))
+        .collect();
+    assert_eq!(failures, [("TEST-FLAGGED", InvariantScope::Execution)]);
+}
+
+#[test]
+fn an_anchored_chain_answers_blockhash_with_its_own_headers() {
+    let blocks = vec![
+        judged_block(Vec::new()),
+        judged_block(Vec::new()),
+        judged_block(Vec::new()),
+    ];
+    let (outcome, rejection, anchors) =
+        crate::execute_anchored(&ChainSpecInput::default(), &genesis(), &blocks);
+    assert_eq!(rejection, None, "{outcome:?}");
+    assert_eq!(anchors.len(), blocks.len() + 1, "genesis and every block");
+    for pair in anchors.windows(2) {
+        let (parent, child) = (pair[0].header(), pair[1].header());
+        let number = parent.inner.number;
+        assert_eq!(child.inner.parent_hash, parent.hash_slow());
+        assert_eq!(
+            pair[1].block_hash(number),
+            Some(parent.hash_slow()),
+            "BLOCKHASH({number}) after block {}",
+            child.inner.number
+        );
     }
 }

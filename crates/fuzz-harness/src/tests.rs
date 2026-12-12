@@ -119,13 +119,14 @@ fn the_c_abi_round_trips_and_rejects_what_does_not_decode() {
             .find(|info| info.id == id)
             .unwrap_or_else(|| panic!("{id} is in the catalog"))
     };
-    // The keychain and receive-policy checks are not run here, so they are not listed.
+    // The keychain's checks run here; the receive policy's are not run, so they are not listed.
+    info("TEMPO-KEYCHAIN-SPEND-LIMIT");
+    info("TEMPO-KEYCHAIN-VIEW");
     assert!(
         capabilities
             .invariants
             .iter()
-            .all(|info| !info.id.starts_with("TEMPO-KEYCHAIN-")
-                && !info.id.starts_with("TEMPO-RECEIVE-"))
+            .all(|info| !info.id.starts_with("TEMPO-RECEIVE-"))
     );
     let retired = info("TEMPO-ACCOUNT-ROOT-KEY-RETIRED");
     assert_eq!(

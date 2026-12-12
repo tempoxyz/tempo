@@ -6,7 +6,10 @@ use std::{
     fmt,
 };
 
-use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, map::B256Map};
+use alloy_primitives::{
+    Address, B256, Bytes, KECCAK256_EMPTY, U256,
+    map::{AddressMap, B256Map, U256Map},
+};
 use evm2::{
     bytecode::Bytecode,
     evm::{AccountInfo, Cache, Database, EmptyDB},
@@ -49,16 +52,14 @@ impl Db {
         }
     }
 
-    /// The accounts invariants hold over, sorted: for an exact pre-state those execution touched,
-    /// as the pre-state may list many more, for a genesis one every account. Either may not exist,
-    /// as a TIP-20 balance needs no account.
+    /// The accounts invariants hold over, in no order: for an exact pre-state those execution
+    /// touched, as the pre-state may list many more, for a genesis one every account. Either may
+    /// not exist, as a TIP-20 balance needs no account.
     pub(crate) fn held(&self) -> Vec<Address> {
         if self.pre.exact {
             return self.touched.borrow().iter().copied().collect();
         }
-        let mut held: Vec<Address> = self.cache.borrow().accounts.keys().copied().collect();
-        held.sort_unstable();
-        held
+        self.cache.borrow().accounts.keys().copied().collect()
     }
 
     /// A database that records what it loads in the cache, as an executing EVM reads it.
@@ -120,6 +121,11 @@ pub(crate) struct PreStateDb {
 }
 
 impl PreStateDb {
+    /// Whether the pre-state is exact, holding only what execution touched.
+    pub(crate) fn exact(&self) -> bool {
+        self.exact
+    }
+
     /// Whether a read missed an exact pre-state.
     pub(crate) fn missed(&self) -> bool {
         self.missed.get()
@@ -265,38 +271,65 @@ impl Database for Reader<'_> {
     }
 }
 
-/// `genesis`'s allocation as a cache, which a genesis pre-state starts from.
-pub fn genesis_cache(genesis: &alloy_genesis::Genesis) -> Cache {
-    try_genesis_cache(genesis).expect("the genesis code is well-formed")
+/// A genesis allocation as a genesis pre-state starts from it, with the storage root of each
+/// account's storage, which `state_root` reuses for an account whose storage is still the
+/// genesis one: most of a run's state root is otherwise rehashing genesis storage.
+#[derive(Debug, Clone)]
+pub struct GenesisState {
+    pub(crate) cache: Cache,
+    storage_roots: AddressMap<B256>,
 }
 
-/// [`genesis_cache`], or `None` if an account's code is not well-formed.
-pub(crate) fn try_genesis_cache(genesis: &alloy_genesis::Genesis) -> Option<Cache> {
-    let mut cache = Cache::default();
-    for (address, account) in &genesis.alloc {
-        let account = AccountInput {
-            balance: account.balance,
-            nonce: account.nonce.unwrap_or_default(),
-            code: account.code.clone().unwrap_or_default(),
-            storage: account
-                .storage
-                .iter()
-                .flatten()
-                .map(|(slot, value)| ((*slot).into(), (*value).into()))
-                .collect(),
-        };
-        insert(&mut cache, *address, &account).ok()?;
+impl GenesisState {
+    /// `genesis`'s allocation.
+    pub fn new(genesis: &alloy_genesis::Genesis) -> Self {
+        Self::try_new(genesis).expect("the genesis code is well-formed")
     }
-    Some(cache)
+
+    /// [`Self::new`], or `None` if an account's code is not well-formed.
+    pub(crate) fn try_new(genesis: &alloy_genesis::Genesis) -> Option<Self> {
+        let mut cache = Cache::default();
+        for (address, account) in &genesis.alloc {
+            let account = AccountInput {
+                balance: account.balance,
+                nonce: account.nonce.unwrap_or_default(),
+                code: account.code.clone().unwrap_or_default(),
+                storage: account
+                    .storage
+                    .iter()
+                    .flatten()
+                    .map(|(slot, value)| ((*slot).into(), (*value).into()))
+                    .collect(),
+            };
+            insert(&mut cache, *address, &account).ok()?;
+        }
+        let storage_roots = cache
+            .storage
+            .iter()
+            .map(|(address, storage)| (*address, storage_root(&storage.slots)))
+            .collect();
+        Some(Self {
+            cache,
+            storage_roots,
+        })
+    }
+
+    /// Sets `slots` of `address`'s storage.
+    pub fn set_storage(&mut self, address: Address, slots: impl IntoIterator<Item = (U256, U256)>) {
+        let storage = &mut self.cache.storage.entry(address).or_default().slots;
+        storage.extend(slots);
+        self.storage_roots.insert(address, storage_root(storage));
+    }
 }
 
 /// `pre_state` as a database. A genesis pre-state's account at a genesis address replaces it whole,
 /// but must keep the genesis code: a protocol contract's code marks it deployed. `InvalidInput` if it
 /// does not, or if an account's code starts with the EIP-7702 prefix `0xef01` but is not a valid
 /// delegation.
-pub(crate) fn seed(pre_state: &PreState, genesis: &Cache) -> Result<Db, ErrorClass> {
+pub(crate) fn seed(pre_state: &PreState, genesis: &GenesisState) -> Result<Db, ErrorClass> {
     let (state, mut cache, exact) = match pre_state {
         PreState::Genesis(state) => {
+            let genesis = &genesis.cache;
             let keeps_code = |(address, account): (&Address, &AccountInput)| {
                 genesis
                     .accounts
@@ -543,22 +576,39 @@ impl Contracts<'_> {
     }
 }
 
-/// The state root of `accounts`, which must be the whole state.
-pub(crate) fn state_root(accounts: &BTreeMap<Address, PlainAccount>) -> B256 {
+/// The state root of `accounts`, which must be the whole state, on `genesis`.
+pub(crate) fn state_root(
+    accounts: &BTreeMap<Address, PlainAccount>,
+    genesis: &GenesisState,
+) -> B256 {
     state_root_unhashed(accounts.iter().map(|(address, account)| {
-        let storage = account
-            .storage
-            .iter()
-            .map(|(slot, value)| (B256::from(*slot), *value));
+        let genesis_root = genesis.storage_roots.get(address).filter(|_| {
+            genesis
+                .cache
+                .storage
+                .get(address)
+                .is_some_and(|storage| storage.slots == account.storage)
+        });
         let trie_account = TrieAccount {
             nonce: account.info.nonce,
             balance: account.info.balance,
-            storage_root: storage_root_unhashed(storage),
+            storage_root: genesis_root
+                .copied()
+                .unwrap_or_else(|| storage_root(&account.storage)),
             code_hash: account.info.code_hash,
-            extension: Default::default(),
+            extension: account.info.extension.to_vec().into(),
         };
         (*address, trie_account)
     }))
+}
+
+/// The storage root of `slots`.
+fn storage_root(slots: &U256Map<U256>) -> B256 {
+    storage_root_unhashed(
+        slots
+            .iter()
+            .map(|(slot, value)| (B256::from(*slot), *value)),
+    )
 }
 
 /// `net` as an outcome reports it, by address and then slot.

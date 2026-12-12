@@ -37,7 +37,6 @@ zone-checker = { workspace = true, optional = true }
 # reth
 reth-chain-state.workspace = true
 reth-chainspec = { workspace = true, default-features = true }
-reth-consensus.workspace = true
 reth-eth-wire-types.workspace = true
 reth-ethereum = { workspace = true, features = ["cli", "node"], optional = true }
 reth-evm = { workspace = true, features = ["witness"] }
@@ -112,6 +111,8 @@ sha2 = { workspace = true, optional = true }
 [dev-dependencies]
 zone-chainspec = { workspace = true, features = ["test-utils"] }
 zone-node = { path = ".", features = ["test-utils"] }
+zone-fuzz-harness = { path = "../fuzz-harness" }
+tempo-fuzz-types.workspace = true
 
 alloy = { workspace = true, features = ["full", "genesis", "providers", "rpc-types", "signer-local", "signer-mnemonic-all-languages", "signers"] }
 alloy-contract.workspace = true
@@ -192,7 +193,6 @@ test-utils = [
   "reth-trie?/test-utils",
   "reth-trie-db?/test-utils",
   "reth-chainspec/test-utils",
-  "reth-consensus/test-utils",
   "reth-ethereum?/test-utils",
   "reth-node-builder/test-utils",
   "reth-payload-builder/test-utils",

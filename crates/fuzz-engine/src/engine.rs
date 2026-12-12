@@ -6,22 +6,22 @@ use std::sync::{Arc, OnceLock};
 
 use alloy_consensus::transaction::Recovered;
 use alloy_genesis::Genesis;
-use alloy_primitives::{Address, U256};
-use evm2::evm::Cache;
+use alloy_primitives::{Address, Log, U256};
+use invariants_core::{Frame, Report};
 use reth_consensus::{Consensus, HeaderValidator};
 use reth_evm::{BlockExecutionError, BlockExecutorFactory, ConfigureEvm, Database};
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork, spec::TempoConsensusSpec};
 use tempo_evm::{TempoEvm, TempoEvmConfig, TempoEvmEnv, consensus::TempoConsensus};
-use tempo_fuzz_types::{ChainSpecInput, HarnessInputKind};
+use tempo_fuzz_types::{ChainSpecInput, HarnessInputKind, InvariantInfo};
 use tempo_invariants::Area;
 use tempo_primitives::{Block, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope};
 
-use crate::{Rejection, chain, state};
+use crate::{CallState, GenesisState, Rejection, StepState, chain};
 
 /// The genesis a [`tempo_fuzz_types::PreState::Genesis`] pre-state starts from on [`Tempo`], and
 /// its allocation: the dev genesis unless [`set_genesis`] replaced it first. Fixed by the first
 /// input that runs.
-static GENESIS: OnceLock<(Genesis, Cache)> = OnceLock::new();
+static GENESIS: OnceLock<(Genesis, GenesisState)> = OnceLock::new();
 
 /// The dev genesis this build ships, whether or not [`set_genesis`] replaced it.
 pub fn dev_genesis() -> &'static Genesis {
@@ -34,10 +34,10 @@ pub fn dev_genesis() -> &'static Genesis {
 /// state root.
 /// False, leaving the genesis as it is, if an account's code in `genesis` is not well-formed.
 pub fn set_genesis(genesis: Genesis) -> bool {
-    let Some(cache) = state::try_genesis_cache(&genesis) else {
+    let Some(state) = GenesisState::try_new(&genesis) else {
         return false;
     };
-    match GENESIS.set((genesis, cache)) {
+    match GENESIS.set((genesis, state)) {
         Ok(()) => true,
         Err((genesis, _)) => GENESIS.get().is_some_and(|(set, _)| *set == genesis),
     }
@@ -89,6 +89,9 @@ pub trait Engine {
     type EvmConfig: EvmConfig;
     /// The chain's consensus rules.
     type Consensus: BlockConsensus;
+    /// What the chain's own checks carry from one step of a run to the next, such as what the state
+    /// showed after the last step. Every run starts from its default.
+    type Checks: Default;
 
     /// The implementation the harness's capabilities name.
     const IMPLEMENTATION: &'static str;
@@ -106,12 +109,20 @@ pub trait Engine {
     }
 
     /// The state a [`tempo_fuzz_types::PreState::Genesis`] pre-state starts from.
-    fn genesis(&self) -> &Cache;
+    fn genesis(&self) -> &GenesisState;
 
     /// The account the view call `input` to `target` runs as: on a chain that answers an
     /// account-scoped view only to the account it reads, that account. `Address::ZERO` by default.
     fn view_caller(&self, _target: Address, _input: &[u8]) -> Address {
         Address::ZERO
+    }
+
+    /// Observes each traced call before execution, against its live state. The index identifies
+    /// its frame in the transaction's trace and starts at zero for each transaction. The observer
+    /// must clear any earlier transaction's observations at index zero, including ones from a
+    /// transaction later left out as invalid. Does nothing by default.
+    fn call_observer(&self) -> impl FnMut(usize, &Frame, &mut CallState<'_, '_>) + 'static {
+        |_, _, _| {}
     }
 
     /// Reads `address`'s `slot` from `db` at `spec`, applying any chain-specific storage overlay.
@@ -135,6 +146,16 @@ pub trait Engine {
         Ok(Vec::new())
     }
 
+    /// Transactions to simulate, not execute, on the state a harness-built block opens on, which
+    /// [`Self::open_block`] just built: none by default, forged `advanceTempo` calls on zones.
+    fn probes(&self) -> Vec<Recovered<TempoTxEnvelope>> {
+        Vec::new()
+    }
+
+    /// How each of [`Self::probes`] ended, in order: whether it succeeded and its logs, or
+    /// `None` when it read a key an exact pre-state lacks, which leaves its end unknown.
+    fn probed(&self, _ends: Vec<Option<(bool, Vec<Log>)>>) {}
+
     /// Transactions that close a block (header built by the harness) after the input's, built
     /// against the state they leave: None by default, `finalizeWithdrawalBatch` on zones.
     fn close_block(
@@ -143,6 +164,40 @@ pub trait Engine {
         _header: &TempoHeader,
     ) -> Result<Vec<Recovered<TempoTxEnvelope>>, BlockExecutionError> {
         Ok(Vec::new())
+    }
+
+    /// Checks the chain's own invariants on the state after each step, beyond the protocol's,
+    /// recording what they find in `report`, with what the run's earlier steps left in `checks`.
+    /// Runs after the protocol invariants, unless the process turns invariants off. None by
+    /// default.
+    fn check_step(
+        &self,
+        _checks: &mut Self::Checks,
+        _state: &StepState<'_, Self::EvmConfig>,
+        _report: &mut Report,
+    ) {
+    }
+
+    /// Whether a block the harness builds leaves out each of the input's transactions that the
+    /// chain's block builder would, rather than failing: one invalid at its position or needing
+    /// more gas than the block has left, and a system or subblock transaction, which its pool never
+    /// admits. A left-out transaction has no receipt and empty changes. A block given as an RLP
+    /// header executes exactly its own transactions, as imported, and the chain's own
+    /// transactions from [`Self::open_block`] and [`Self::close_block`] are never left out.
+    fn skips_invalid_txs(&self) -> bool {
+        false
+    }
+
+    /// Whether the input's system transaction `tx` is one the chain's sequencer adds to the blocks
+    /// it builds, which a block the harness builds keeps where the input places it rather than
+    /// leaving it out with the other system transactions. None by default.
+    fn keeps_system_tx(&self, _tx: &TempoTxEnvelope) -> bool {
+        false
+    }
+
+    /// The invariants [`Self::check_step`] checks, for the harness's catalog.
+    fn own_invariants() -> Vec<InvariantInfo> {
+        Vec::new()
     }
 }
 
@@ -154,6 +209,7 @@ impl Engine for Tempo {
     type ChainSpec = TempoChainSpec;
     type EvmConfig = TempoEvmConfig;
     type Consensus = TempoConsensus;
+    type Checks = ();
 
     const IMPLEMENTATION: &'static str = "tempo";
     const HARDFORKS: &'static [TempoHardfork] = TempoHardfork::VARIANTS;
@@ -172,12 +228,12 @@ impl Engine for Tempo {
         })
     }
 
-    fn genesis(&self) -> &Cache {
+    fn genesis(&self) -> &GenesisState {
         &GENESIS
             .get_or_init(|| {
                 let genesis = dev_genesis().clone();
-                let cache = state::genesis_cache(&genesis);
-                (genesis, cache)
+                let state = GenesisState::new(&genesis);
+                (genesis, state)
             })
             .1
     }

@@ -1,6 +1,6 @@
 # Tempo invariants
 
-Generated from each check's metadata by `the_catalog_lists_every_check`.
+Generated from each check's metadata by `the_catalog_lists_every_check`. No harness runs `TEMPO-RECEIVE-POLICY-CLAIM-AUTHORITY` yet.
 
 Invariants judge only blocks from T13 (`MIN_INV_HARDFORK`) on; corpus replay covers older history.
 
@@ -10,6 +10,8 @@ Invariants judge only blocks from T13 (`MIN_INV_HARDFORK`) on; corpus replay cov
 | `TEMPO-TIP20-TRANSFER-EVENTS` |  |  |  |  | TEMPO-TIP1, TEMPO-TIP2, TEMPO-TIP6, TEMPO-TIP8, TEMPO-TIP9, TEMPO-TIP18 | Each balance moves by exactly the step's `Transfer` events into and out of it, and the supply by its mints and burns, never leaving `U256` between them. |
 | `TEMPO-TIP20-PERMIT-NONCE-MONOTONIC` |  |  |  |  | TEMPO-TIP31 | A token's permit nonce for an account only ever increases. |
 | `TEMPO-TIP20-OPTED-IN-FROZEN` |  |  |  |  |  | A token's opted-in supply never changes. |
+| `TEMPO-TIP20-ZONE-DEPOSIT-CREDIT` |  | T15 |  | TIP-1094 | TIP-1094-2 | From T15, no step raises a token balance of a zone deposit address, except a TIP-20 channel reserve payout. |
+| `TEMPO-TIP20-ZONE-DEPOSIT-INTERCEPT` |  | T15 |  | TIP-1094 | TIP-1094-2 | From T15, each committed TIP-20 transfer to a zone deposit address makes exactly one committed `depositVirtual` call on that zone's portal, carrying its originator, amount, deposit address and memo, and no mint to a deposit address commits. |
 | `TEMPO-TIP20-SUPPLY-CAP` |  |  |  |  | TEMPO-TIP7, TEMPO-TIP22 | A token's total supply never exceeds its supply cap. |
 | `TEMPO-TIP20-QUOTE-GRAPH` |  |  |  |  | TEMPO-FAC7, TEMPO-FAC12 | A token's quote token chain is acyclic, and a USD token's quote token is also USD. |
 | `TEMPO-TIP20-LOGO-URI` |  |  |  | TIP-1026 | TEMPO-1026-1 | A token's logo URI is at most 256 bytes and either empty or uses an allowed scheme. |
@@ -75,29 +77,25 @@ Invariants judge only blocks from T13 (`MIN_INV_HARDFORK`) on; corpus replay cov
 | `TEMPO-ACCOUNT-COMMITMENT-BY-SELF` |  |  |  | TIP-1107 |  | Only registration, the account's own owner update or its migration changes its commitment. |
 | `TEMPO-ACCOUNT-COMMITMENT-EVENT` |  |  |  | TIP-1107 |  | A changed commitment is announced, registration included. |
 | `TEMPO-ACCOUNT-COMMITMENT-HASH` |  |  |  | TIP-1107 |  | The commitment is the hash of the configuration that wrote it. |
-| `TEMPO-ACCOUNT-CONFIG-RULES` |  |  |  | TIP-1107 |  | Every carried or announced configuration passes the configuration rules. |
 | `TEMPO-ACCOUNT-SIGNER-REGISTERED` |  |  |  | TIP-1107 |  | Every configurable signer has a commitment afterwards. |
 | `TEMPO-ACCOUNT-QUORUM-COMMITMENT` |  |  |  | TIP-1107 |  | A quorum matches its account's commitment, or derives its address. |
-| `TEMPO-ACCOUNT-SENDER-QUORUM` |  |  |  | TIP-1107 |  | The transaction's own configurable signature names its sender. |
-| `TEMPO-ACCOUNT-QUORUM-WEIGHT` |  |  |  | TIP-1107 |  | Approvals are ascending owners that reach the threshold and fall below it without any one. |
-| `TEMPO-ACCOUNT-APPROVAL-BOUNDS` |  |  |  | TIP-1107 |  | 1 to 8 approvals, each at most 2,049 bytes unless post-quantum (TIP-1190, TIP-1193). |
 | `TEMPO-ACCOUNT-UPDATE-QUORUM` |  |  |  | TIP-1107 |  | Owner updates are signed directly by the account's quorum. |
 | `TEMPO-ACCOUNT-UPDATE-VERSION` |  |  |  | TIP-1107 |  | Each owner update keeps the salt and bumps the version by one. |
 | `TEMPO-ACCOUNT-UPGRADE-ROOT` |  |  |  | TIP-1113 |  | Migration is signed by the sender's own original key, without an authorization list. |
 | `TEMPO-ACCOUNT-UPGRADE-FRESH` |  |  |  | TIP-1113 |  | Only an account without a commitment migrates. |
 | `TEMPO-ACCOUNT-UPGRADE-CONFIG` |  |  |  | TIP-1113 |  | Migration stores the version-1 configuration's hash under the upgrade salt. |
 | `TEMPO-ACCOUNT-ROOT-KEY-RETIRED` |  | T14 |  | TIP-1113 |  | An ordinary signature is never authority for an account with a commitment. |
-| `TEMPO-ACCOUNT-FORK-GATED` |  |  | T14 | TIP-1111 |  | Before T14, no configurable signatures or key-type-3 grants. |
 | `TEMPO-ACCOUNT-FAILED-ROLLBACK` |  |  |  | TIP-1107 |  | A failed transaction keeps no owner update or migration, only registration. |
 | `TEMPO-ACCOUNT-DERIVED-ADDRESS` |  |  |  | TIP-1107 |  | A registering account's address is outside the reserved address spaces. |
-| `TEMPO-ACCOUNT-GRANT-SIGNER` |  | T14 |  | TIP-1111 |  | An inline grant is signed by its parent's own key or quorum, or by an admin key the parent already had that also signs the transaction. |
-| `TEMPO-ACCOUNT-GRANT-TYPE` |  | T14 |  | TIP-1111 |  | An access key using a grant made in the same transaction signs as the grant's key type. |
 | `TEMPO-ACCOUNT-ACCESS-KEY-TYPE` |  | T14 |  | TIP-1111 |  | An access key signs as the key type its grant stores, except that a configurable signature may use an ordinary grant whose key ID already has a commitment. |
-| `TEMPO-ACCOUNT-GRANT-AUTHORITY` |  | T14 |  | TIP-1111 |  | Grants change only in the parent's own transactions, by its key or quorum, and never as an admin key. |
 | `TEMPO-ACCOUNT-MARKER` |  |  |  | TIP-1107 |  | An account with a commitment has the 0xef marker as code. |
 | `TEMPO-ACCOUNT-MARKER-INSTALL` |  |  |  | TIP-1107 |  | Only registration and migration install the marker. |
-| `TEMPO-ACCOUNT-GRANT-DELEGATE` |  |  |  | TIP-1111 |  | A key-type-3 grant names a delegate other than the parent, outside the reserved spaces, without other code. |
 | `TEMPO-ACCOUNT-MARKER-KEPT` |  |  |  | TIP-1107 |  | Nothing changes or clears the marker. |
+| `TEMPO-ACCOUNT-CONFIG-RULES` |  |  |  | TIP-1107 |  | Every carried or announced configuration passes the configuration rules. |
+| `TEMPO-ACCOUNT-FORK-GATED` |  |  | T14 | TIP-1111 |  | Before T14, no configurable signatures or key-type-3 grants. |
+| `TEMPO-ACCOUNT-GRANT-SIGNER` |  | T14 |  | TIP-1111 |  | An inline grant is signed by its parent's own key or quorum, or by an admin key the parent already had that also signs the transaction. |
+| `TEMPO-ACCOUNT-GRANT-AUTHORITY` |  | T14 |  | TIP-1111 |  | Grants change only in the parent's own transactions, by its key, quorum or an access key with its own address, and never as an admin key. |
+| `TEMPO-ACCOUNT-GRANT-DELEGATE` |  |  |  | TIP-1111 |  | A key-type-3 grant names a delegate other than the parent, outside the reserved spaces, without other code. |
 | `TEMPO-VAL-APPEND-ONLY` |  |  |  |  | TEMPO-VAL2 | The V1 validator count never decreases. |
 | `TEMPO-VAL-RECORD` |  |  |  |  | TEMPO-VAL2, TEMPO-VAL9, TEMPO-VAL10, TEMPO-VAL15, TEMPO-VAL16 | Every V1 validator in the array has a non-zero public key, matching address, sequential index and unique address in the array, and every live mapping entry sits at its index in the array. |
 | `TEMPO-VAL-AUTHZ` |  |  |  |  | TEMPO-VAL1, TEMPO-VAL4, TEMPO-VAL5, TEMPO-VAL8, TEMPO-VAL13 | Only the V1 owner adds validators, changes statuses, transfers ownership or sets the DKG epoch, and only a registered validator calls updateValidator. |
@@ -137,6 +135,61 @@ Invariants judge only blocks from T13 (`MIN_INV_HARDFORK`) on; corpus replay cov
 | `TEMPO-SV-REVERT` |  |  |  | TIP-1020 | SV4 | Invalid signatures revert with `InvalidFormat` or `InvalidSignature`, never returning a signer or an unknown error. |
 | `TEMPO-SV-TYPE` |  |  |  | TIP-1020 | SV6 | Non-65-byte signatures with an unknown type prefix revert with `InvalidFormat`. |
 | `TEMPO-SV-KEYCHAIN-REJECT` |  |  |  | TIP-1020 | SV7 | Non-65-byte signatures with a keychain prefix (`0x03` or `0x04`) revert with `InvalidFormat` on `recover` and `verify`. |
+| `TEMPO-CR-COMMITMENT-FIXED` |  |  |  | TIP-1166 | TIP-1166-1 | A channel's opening-commitment flag never changes while the channel exists. |
+| `TEMPO-CR-STATE-BITS` |  |  |  | TIP-1166 | TIP-1166-7 | A packed channel state's two flags are each 0 or 1 and its bits 240..255 are zero. |
+| `TEMPO-CR-OPEN-COMMITMENT` |  |  |  | TIP-1166 | TIP-1166-3 | From T15 an open records the signer's nonzero configuration commitment, which its salt equals, in the channel's flag and an OpeningCommitmentRecorded event; before T15 it records none. |
+| `TEMPO-CR-TOPUP-COMMITMENT` |  | T15 |  | TIP-1166 | TIP-1166-4 | From T15 a nonzero topUp succeeds only while the signer's configuration commitment equals the channel's opening commitment, or both are zero. |
+| `TEMPO-CR-COMMITTED-VOUCHERS` |  | T15 |  | TIP-1166 | TIP-1166-5 | From T15 a channel opened with a configuration commitment accepts only configurable account (0x05) vouchers. |
+| `TEMPO-CR-OPEN-LIVE` |  | T15 |  | TIP-1166 |  | From T15 an open reverts with SaltNotSignerCommitment only when the signer has a configuration commitment and the salt differs from it. |
+| `TEMPO-CR-TOPUP-LIVE` |  | T15 |  | TIP-1166 |  | From T15 a nonzero topUp reverts with SignerConfigChanged or RootKeyRetired only when the signer's configuration commitment differs from the channel's opening commitment. |
+| `TEMPO-CR-VOUCHER-LIVE` |  | T15 |  | TIP-1166 |  | From T15 a settle or close refuses a voucher with InvalidSignature only when TIP-1166's voucher table rejects it: a configurable account signature of the signer is accepted under the opening commitment, or at version 0 deriving the signer when there is none, and the signer's own signature only when there is none. |
+| `TEMPO-ACCOUNT-UPDATE-LIVE` |  | T14 |  | TIP-1111 |  | An owner update the account's own quorum authorized reverts with a configuration error only when its current configuration is not the stored one or the next is invalid for the account. |
+| `TEMPO-ACCOUNT-UPGRADE-LIVE` |  | T14 |  | TIP-1113 |  | A migration reverts with AccountHasCode only for an account with code, with AccountAlreadyConfigurable only for one with a commitment, and with InvalidConfig only for a configuration invalid for the account. |
 | `TEMPO-TX-GAS-LIMIT` |  |  |  |  |  | A transaction never spends more gas than its gas limit. |
+| `TEMPO-ACCOUNT-SENDER-QUORUM` |  |  |  | TIP-1107 |  | The transaction's own configurable signature names its sender. |
+| `TEMPO-ACCOUNT-GRANT-TYPE` |  | T14 |  | TIP-1111 |  | An access key using a grant made in the same transaction signs as the grant's key type. |
+| `TEMPO-ACCOUNT-QUORUM-WEIGHT` |  |  |  | TIP-1107 |  | Approvals are ascending owners that reach the threshold and fall below it without any one. |
+| `TEMPO-ACCOUNT-APPROVAL-BOUNDS` |  |  |  | TIP-1107 |  | 1 to 8 approvals, each at most 2,049 bytes unless post-quantum (TIP-1190, TIP-1193). |
 | `TEMPO-BLOCK-GAS-MONOTONIC` |  |  |  |  |  | A block's receipts never lower its cumulative gas used. |
 | `TEMPO-STORAGE-LAYOUT` |  |  |  |  |  | Every slot a step changes in a protocol contract belongs to a field of the contract's storage layout, and a step sets no bits of a field's own slot or a mapping's value outside its fields. |
+| `TEMPO-ZONE-ACCOUNT-COMMITMENT-MIRROR` |  | T14 |  | TIP-1154 |  | Every commitment the zone reads is Tempo's at the zone's anchor. |
+| `TEMPO-ZONE-ACCOUNT-INELIGIBLE` |  | T14 |  | TIP-1154 |  | A reserved address or an account with zone code reads no commitment from Tempo. |
+| `TEMPO-ZONE-ACCOUNT-MARKER-CALL` |  | T14 |  | TIP-1154 |  | An eligible account answers as the account marker exactly when Tempo holds a commitment for it at the anchor. |
+| `TEMPO-ZONE-ACCOUNT-ANCHOR-ADVANCE` |  | T14 |  | TIP-1154 |  | Only a system transaction moves the anchor, forward, to the last Tempo block it finalized. |
+| `TEMPO-ZONE-ACCOUNT-COMMITMENT-ANCHORED` |  | T14 |  | TIP-1154 |  | While the anchor stays, no step changes a commitment or the account marker. |
+| `TEMPO-ZONE-ACCOUNT-NO-WRITE` |  | T14 |  | TIP-1154 |  | A zone never writes a commitment: the precompile emits no configuration event. |
+| `TEMPO-ZONE-ACCOUNT-PERMIT-RETIRED` |  | T14 |  | TIP-1154 |  | A permit's owner has no Tempo commitment at the anchor, whose root key it would have retired. |
+| `TEMPO-ZONE-ACCOUNT-NO-AUTHORIZATION-LIST` |  | T14 |  | TIP-1154 |  | No zone transaction carries an authorization list. |
+| `TEMPO-ZONE-ACCOUNT-QUORUM-COMMITMENT` |  | T14 |  | TIP-1154 |  | A configurable-account signature matches Tempo's commitment at the anchor, or derives its unregistered account at version zero. |
+| `TEMPO-ZONE-ACCOUNT-ROOT-KEY-RETIRED` |  | T14 |  | TIP-1154 |  | An ordinary signature never authorizes for an account with a Tempo commitment at the anchor. |
+| `TEMPO-ZONE-ACCOUNT-ACCESS-KEY-TYPE` |  | T14 |  | TIP-1154 |  | An access key signs as the key type its grant stores, except that a configurable signature may use an ordinary grant whose key ID has a Tempo commitment at the anchor. |
+| `TEMPO-ZONE-ACCOUNT-STATE-CLEAN` |  | T14 |  | TIP-1154 |  | Zone state never stores a commitment or the account marker. |
+| `TEMPO-ZONE-ACCOUNT-CODE-SERVED` |  | T14 |  | TIP-1154 |  | The zone serves the marker for an eligible account without code that has a Tempo commitment, its stored code otherwise. |
+| `TEMPO-ZONE-IDENTITY-LIVE` |  | T15 |  | TIP-1180 |  | A ZoneIdentity call reverts with Unauthorized, UnknownOrg, InvalidAddress or AlreadyMember only when TIP-1180's permission model refuses it: the registrar creates orgs and replaces admins, an org's admin adds accounts in no org that may join, removes its members, sets its half of an edge between existing orgs other than 0, and sets its Tempo rules and nonzero readers. |
+| `TEMPO-ZONE-TRANSFER-LIVE` |  | T15 |  | TIP-1180 |  | While ZoneIdentity is enforced, a transfer reverts with OrgPolicyForbids only when its sender or recipient is in org 0 or the edge between their orgs lacks a half for the token. |
+| `TEMPO-ZONE-TRANSFER-ADMISSION` |  |  |  | TIP-1160 |  | A user transaction moves a TIP-20 between zone accounts only while ZoneIdentity is enforced at the anchor, never to a deposit address, and a nonzero amount only along an edge both orgs allow. |
+| `TEMPO-ZONE-MINT-BURN-AUTHORITY` |  |  |  | TIP-1160 |  | Only the outbox burns, and a user transaction mints only the refunds the inbox pays out. |
+| `TEMPO-ZONE-IDENTITY-AUTHORITY` |  | T15 |  | TIP-1180 |  | Only the registrar creates orgs and sets their admins, only an org's admin changes its members, Tempo rules and readers, and each org's admin only its own half of an edge. |
+| `TEMPO-ZONE-IDENTITY-WELLFORMED` |  | T15 |  | TIP-1180 |  | The ZoneIdentity registry changes only with its events, numbers orgs in order with a nonzero admin, and each membership event leaves its account in the org it names. |
+| `TEMPO-ZONE-WITHDRAWAL-REQUEST` |  |  |  | TIP-1094 |  | A withdrawal request takes the next index, burns its amount and fee, and names a nonzero fallback recipient. |
+| `TEMPO-ZONE-WITHDRAWAL-DEPOSIT-ADDRESS` |  | T15 |  | TIP-1094 |  | A withdrawal request names neither a deposit address as Tempo recipient nor one as fallback. |
+| `TEMPO-ZONE-WITHDRAWAL-RATE` |  |  |  | TIP-1094 |  | With a per-block withdrawal cap set, each user withdrawal request counts against its block, and no block admits more requests than the cap. |
+| `TEMPO-ZONE-DEPOSIT-SETTLEMENT` |  |  |  | TIP-1094 |  | Each imported deposit-queue entry settles once: credited or parked with its own token and amount, refunded only when refused, parked only as a bounce-back, and never resolved once the sequencer rejected it. |
+| `TEMPO-ZONE-DEPOSIT-ACCOUNTING` |  |  |  | TIP-1094 |  | An advanceTempo mints exactly what its settlement events credit and queues one fee-free Tempo refund for each imported deposit it did not credit. |
+| `TEMPO-ZONE-BOUNCE-BACK-PARKING` |  |  |  | TIP-1094 |  | An advanceTempo that parks bounce-backs raises the inbox's held balance for each token and fallback recipient by exactly the amounts it parks for them. |
+| `TEMPO-ZONE-WITHDRAWAL-IDENTITY` |  | T15 |  | TIP-1180 |  | While ZoneIdentity is enforced a withdrawal request goes only where the sender's org may withdraw, bounces back only along an edge the sender may pay, and commits the sender's org exactly when it reveals it with a callback; every other request commits org 0. |
+| `TEMPO-ZONE-RESERVED-NO-CREDIT` |  | T15 |  | TIP-1160 |  | No zone transfer or mint credits ReceivePolicyGuard, a virtual address or a deposit address. |
+| `TEMPO-ZONE-T15-PREDEPLOYS` |  | T15 |  | TIP-1160 |  | From T15 no zone step ends with code at the Permit2 or Multicall3 predeploys. |
+| `TEMPO-ZONE-TRANSFER-LOCKED` |  |  | T15 | TIP-1160 |  | Before T15 every transfer-family call on a zone token reverts with Unauthorized. |
+| `TEMPO-ZONE-TRANSFER-CALLS` |  | T15 |  | TIP-1160 |  | From T15 no transfer-family call on a zone token returns unless ZoneIdentity is enforced at the anchor. |
+| `TEMPO-ZONE-PAUSE-MIRROR` |  | T15 |  | TIP-1160 |  | From T15 a zone token answers paused() with Tempo's flag for the token at the anchor. |
+| `TEMPO-ZONE-MIRRORED-NO-WRITE` |  |  |  | TIP-1160 |  | A zone step never writes a TIP-20 paused slot or the TIP-403 registry, which the zone mirrors from Tempo. |
+| `TEMPO-ZONE-DEPOSIT-KEYS` |  |  |  | TIP-1094 |  | An initialized deposit-address key never changes, and keys are initialized in version order, at most one per step, each with its VirtualAddressKeyInitialized event. |
+| `TEMPO-ZONE-DEPOSIT-QUEUE` |  | T15 |  | TIP-1171 |  | From T15 an advanceTempo moves the processed deposit number by exactly the entries it imports, and leaves it between the portal's settled number and its deposit count at the anchor. |
+| `TEMPO-ZONE-READ-SCOPE` |  |  |  | TIP-1180 |  | An account-scoped getter returns to a caller exactly when it is one of the accounts it reads or, from T15, ZoneIdentity lets it read one of them. |
+| `TEMPO-ZONE-FORGED-ADVANCE` |  |  |  | TIP-1094 |  | An advanceTempo that changes the header, deposits, decryptions or enabled tokens the sequencer read from Tempo reverts, except that one whose decryption proofs do not verify may refund those deposits and credits none. |
+| `TEMPO-ZONE-CHECKPOINT-ONLY` |  |  |  | TIP-1096 |  | An advanceTempoHeaders advances the imported Tempo block number by exactly the headers it imports and leaves the processed deposit and token-enablement cursors unchanged. |
+| `TEMPO-ZONE-T15-BOUNDARY` |  | T15 |  | TIP-1160 |  | A zone that crosses into T15 holds, at its first T15 block, the predeploy code of a zone started at T15. |
+| `TEMPO-ZONE-OUTBOX-CONFIG` |  |  |  | TIP-1094 |  | The outbox's Tempo gas rate and withdrawal cap change only by the sequencer's setter calls, and the gas rate never exceeds the portal's maximum at the anchor. |
+| `TEMPO-ZONE-WITHDRAWAL-PAUSE` |  |  |  | TIP-1094 |  | No withdrawal request is queued while the portal's pause at the anchor is active. |
+| `TEMPO-ZONE-WITHDRAWAL-FEE` |  |  |  | TIP-1094 |  | A withdrawal request's fee is (50,000 + gasLimit) times the outbox's Tempo gas rate. |
