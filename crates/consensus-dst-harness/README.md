@@ -108,3 +108,51 @@ serves fetches and builds, and lets the actor settle for about a simulated minut
 | `EXEC-LIVENESS-HEAD-NOT-CONVERGED` | after healing, the head is the selected block (or, if that is the finalized tip, a descendant) | `convergence.rs` |
 | `EXEC-LIVENESS-VERIFY-PENDING`, `EXEC-LIVENESS-BUILD-PENDING` | after healing, every request has an answer | `verify.rs`, `build.rs` |
 | `EXEC-PANIC`, `EXEC-RUNTIME-TIMEOUT`, `EXEC-RUNTIME-STALLED`, `EXEC-INIT-FAILED` | the simulation itself completes | runtime |
+
+## Directed operations
+
+The raw tag `0xbf` uses the same two bytes as a parameterized sleep. The following parameters
+drive sequences that are unlikely under byte-wise mutation:
+
+| Parameter | Effect |
+| --- | --- |
+| `0x30` | Have the engine answer ACCEPTED once for the newest unexecuted live block. Select the block, serve it, then reselect to restart the stopped walk. |
+| `0x31` | Supply a conflicting sibling in a later round at the finalized height. The executor must not move its head there. |
+| `0x32` | Return a built payload with a mismatched transactions root. Selecting its digest must not deliver the malformed body from the actor's retained builds. |
+| `0x33` | Replay the already-finalized floor before delivering the next height. |
+| `0x34` | Drop open fetches for ancestors of the selected head; the convergence walk should retry. |
+| `0x35–0x37` | As the first operation of a restore below execution finality, return a conflicting canonical hash, no hash, or an error for the floor. Only the readiness probe may reach the engine. |
+
+The conflicting sibling, malformed build and canonicality faults are negative controls, not
+ordinary histories. The simulation never finalizes the sibling or broadcasts the malformed body.
+
+### Executor restart
+
+`0xbf 0x38–0x3f` interrupts the actor, including in-flight engine, verification, build and
+fetch work. Even parameters resume at the highest contiguous acknowledgment observed by marshal;
+odd ones restore the previous checkpoint. The same execution layer, durable frontier, block
+archives and network tip survive. The mailbox and actor-local state do not. Subsequent deliveries
+start after the recovered floor. The runner checks reports and calls separately for each actor
+lifetime, and still checks that execution finality never regresses across starts. A run permits up
+to four restarts. This is an executor crash, not a crash of the execution database.
+
+### Epoch changes and boundary builds
+
+A trace with an epoch advance or boundary build uses a fixed epoch length of
+`max(4, prehistory + 2)`. The last block must finalize before the next epoch can build on it.
+The runner keeps a logical view order for its tree, but uses real epoch/view pairs on the
+mailbox and blocks. View zero is the boundary **parent**; the first proposal has view one.
+Delayed payload jobs keep the context from their request, rather than getting a new view on
+completion.
+
+| Parameter after `0xbf` | Effect |
+| --- | --- |
+| `0x40`, `0x42` | Extend and finalize through the epoch boundary, without forcing delivery. |
+| `0x41`, `0x43` | Stop one height earlier for a boundary build. |
+| `0x44–0x45` | Request a boundary build if the tip is its parent. |
+| `0x46`, `0x48` | Release deferred ceremony outputs. |
+| `0x47`, `0x49` | Fail outstanding ceremony requests. |
+
+Ordinary builds at the boundary also defer their output. Check that parent validation precedes
+the request and that the build FCU carries the right ceremony output, never a failed or unresolved
+one. The DKG result is a seeded fixture, not a simulation of the DKG protocol.

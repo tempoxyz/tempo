@@ -7,8 +7,8 @@
 //! heals every injected fault, lets the actor settle, and checks the guarantees documented on the
 //! actor and on `crate::executor::Finalized`.
 //!
-//! Generated inputs stay within what a marshal actor, simplex consensus and an execution layer can
-//! produce: finalized blocks extend one chain and arrive in height order no further than the
+//! Except for explicit negative controls (conflicting snapshot, historical head or malformed
+//! build), inputs stay within what marshal, simplex consensus and an execution layer can produce: finalized blocks extend one chain and arrive in height order no further than the
 //! announced tip; blocks and consensus contexts only build on descendants of the announced
 //! finalized tip; a block or context in view `v` on a parent from view `p` nullifies every view
 //! between them, and a block in a nullified view is never finalized; an invalid block is only
@@ -16,7 +16,8 @@
 //! chain.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    num::NonZeroU64,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     task::{Wake, Waker},
@@ -25,30 +26,42 @@ use std::{
 
 use alloy_primitives::{B256, Bytes};
 use alloy_rpc_types_engine::PayloadId;
-use commonware_consensus::{simplex::types::Context, types::View};
+use commonware_consensus::{
+    simplex::types::Context,
+    types::{Epoch, Epocher as _, FixedEpocher, Height, Round, View},
+};
+use commonware_cryptography::Digestible as _;
 use commonware_runtime::{
     Clock as _, Handle, Runner as _, Spawner as _, Supervisor as _, deterministic,
 };
 use commonware_utils::rng::FuzzRng;
 use futures::FutureExt as _;
 use parking_lot::Mutex;
+use reth_node_core::primitives::SealedBlock;
+use tempo_dkg_onchain_artifacts::{CeremonyOutput, OnchainDkgOutcome};
 use tempo_payload_types::TempoPayloadAttributes;
 use tempo_primitives::{TempoConsensusContext, ed25519::PublicKey};
 use tokio::sync::oneshot;
 
 use crate::{
-    consensus::{Digest, block::Block},
+    consensus::{
+        Digest,
+        block::{Block, round_from_context},
+    },
     executor::{
-        ExecutionLayer as _,
+        DeferredCeremonyOutput, ExecutionLayer as _,
         harness::{
             ElCall, FakeExecution, FakeMarshal, GENESIS, Harness, HarnessOptions, built_payload,
-            make_block_with_parent_view, round,
+            make_block_with_parent_view,
         },
     },
 };
 
 /// The most operations a scenario runs.
 pub const MAX_OPS: usize = 128;
+
+/// Bound the cost of reconstructing a long snapshot and re-delivering its suffix.
+const MAX_RESTARTS: u64 = 4;
 
 /// The longest finalized chain that exists before the actor starts.
 const MAX_PREHISTORY: u8 = 24;
@@ -90,6 +103,9 @@ const FATAL_GRACE: Duration = Duration::from_secs(60);
 /// The parameter byte that turns the last operation tag into the fatal fault.
 const FATAL_PARAM: u8 = 0xfa;
 
+/// The extended operations share the existing two-byte sleep encoding.
+const EXTENDED: u8 = 0xbf;
+
 /// The proposer seed of this node's own proposals; the validator key derives from it.
 const OWN_PROPOSER_SEED: u64 = 42;
 const OTHER_PROPOSER_SEED: u64 = 7;
@@ -109,6 +125,8 @@ pub mod signature {
     /// The actor kept running after the execution layer rejected one of its forkchoice updates,
     /// or after an engine call failed with a transport error.
     pub const FATAL_NO_SHUTDOWN: &str = "EXEC-FATAL-NO-SHUTDOWN";
+    /// The actor submitted an update after it could not confirm the finalized canonical hash.
+    pub const SNAPSHOT_FCU: &str = "EXEC-SNAPSHOT-FCU";
     /// The actor called the engine again after the execution layer rejected a forkchoice update,
     /// or after an engine call failed with a transport error.
     pub const FATAL_CALLS_AFTER_REJECTION: &str = "EXEC-FATAL-CALLS-AFTER-REJECTION";
@@ -138,6 +156,10 @@ pub mod signature {
     pub const VERIFY_REJECTED_VALID: &str = "EXEC-VERIFY-REJECTED-VALID";
     /// A build delivered a payload on another parent than requested.
     pub const BUILD_WRONG_PARENT: &str = "EXEC-BUILD-WRONG-PARENT";
+    /// The executor asked for a ceremony before validating its parent or used the wrong output.
+    pub const BUILD_CEREMONY: &str = "EXEC-BUILD-CEREMONY";
+    /// A proposal with an inconsistent body was retained for later delivery.
+    pub const MALFORMED_RETAINED: &str = "EXEC-BUILD-MALFORMED-RETAINED";
     /// A finalized block was acknowledged before a forkchoice update finalized it.
     pub const ACK_BEFORE_FINALIZED: &str = "EXEC-ACK-BEFORE-FINALIZED";
     /// A finalized block was acknowledged before the execution layer persisted it.
@@ -232,6 +254,22 @@ pub struct Features {
     pub marshal_fetches: u64,
     /// Finalized reports.
     pub finalized_reports: u64,
+    /// Open subscriptions for an ancestor of the selected head that marshal dropped.
+    pub ancestor_drops: u64,
+    /// Malformed payloads returned by the builder instead of a proposal.
+    pub malformed_builds: u64,
+    /// Completed cold starts on the same engine and marshal, excluding the initial start.
+    pub restarts: u64,
+    /// Delivered blocks above the recovered marshal cursor at each interruption.
+    pub replay_backlog: u64,
+    /// Finalized epoch boundaries crossed.
+    pub epochs: u64,
+    /// Boundary proposal requests, including those canceled before their parent executed.
+    pub boundary_builds: u64,
+    /// Deferred output requests the executor made after validating the parent.
+    pub ceremonies: u64,
+    /// Deferred requests answered with an error.
+    pub ceremony_failures: u64,
     /// Whether a fatal fault was injected.
     pub fatal_fault_injected: bool,
     /// Whether the actor exited.
@@ -411,11 +449,32 @@ enum Op {
     FailBlockLookups(bool),
     /// Reports a new consensus context selecting the newest context's parent again.
     Reselect,
+    /// Return ACCEPTED once for an unexecuted, non-finalized block.
+    DeferHead,
+    /// Supply a late, conflicting sibling whose body is at the finalized height.
+    HistoricalHead,
+    /// Deliver a built payload with a transaction root inconsistent with its body.
+    MalformedBuild,
+    /// Replay the floor as the first block after a snapshot restore.
+    RedeliverFloor,
+    /// Drop only open ancestor subscriptions for the selected head.
+    DropAncestor,
+    /// Fail the first canonicality check after startup, before other commands.
+    SnapshotFault { kind: u8 },
+    /// Abort the executor and resume at the acknowledged prefix or an older checkpoint.
+    Restart { rewind: bool },
+    /// Finalize through the boundary's parent, optionally including the boundary itself.
+    AdvanceEpoch { cross: bool },
+    /// Ask for the closing proposal on the current finalized tip, if it is the boundary's parent.
+    BoundaryBuild,
+    /// Release all outstanding deferred DKG responses with outputs or an error.
+    Ceremony { success: bool },
 }
 
 impl Op {
     fn decode(cursor: &mut Cursor<'_>) -> Self {
-        let tag = cursor.next() % 64;
+        let raw = cursor.next();
+        let tag = raw % 64;
         match tag {
             0..=7 => Self::Sleep(tag),
             8..=13 | 18 => Self::Extend,
@@ -463,9 +522,25 @@ impl Op {
             60 => Self::FailForkchoiceUpdate,
             61 => Self::FailBlockLookups(cursor.next() & 1 == 1),
             62 => Self::Reselect,
-            _ => match cursor.next() {
-                FATAL_PARAM => Self::RejectForkchoiceUpdates,
-                other => Self::Sleep(other),
+            _ => match (raw, cursor.next()) {
+                (_, FATAL_PARAM) => Self::RejectForkchoiceUpdates,
+                (EXTENDED, 0x30) => Self::DeferHead,
+                (EXTENDED, 0x31) => Self::HistoricalHead,
+                (EXTENDED, 0x32) => Self::MalformedBuild,
+                (EXTENDED, 0x33) => Self::RedeliverFloor,
+                (EXTENDED, 0x34) => Self::DropAncestor,
+                (EXTENDED, kind @ 0x35..=0x37) => Self::SnapshotFault { kind },
+                (EXTENDED, kind @ 0x38..=0x3f) => Self::Restart {
+                    rewind: kind & 1 != 0,
+                },
+                (EXTENDED, kind @ 0x40..=0x43) => Self::AdvanceEpoch {
+                    cross: kind & 1 == 0,
+                },
+                (EXTENDED, 0x44..=0x45) => Self::BoundaryBuild,
+                (EXTENDED, kind @ 0x46..=0x49) => Self::Ceremony {
+                    success: kind & 1 == 0,
+                },
+                (_, other) => Self::Sleep(other),
             },
         }
     }
@@ -490,11 +565,15 @@ struct Tree {
     /// Views strictly between the bounds of each pair were nullified: a block or consensus
     /// context in the upper view selected a parent from the lower one.
     nullified: Vec<(u64, u64)>,
+    // Logical view numbers order the whole trace. On the wire views restart at one;
+    // view zero names the boundary in the previous epoch.
     next_view: u64,
+    epoch_bases: Vec<u64>,
+    epocher: Option<FixedEpocher>,
 }
 
 impl Tree {
-    fn new() -> Self {
+    fn new(epocher: Option<FixedEpocher>) -> Self {
         Self {
             nodes: vec![Node {
                 block: None,
@@ -508,7 +587,37 @@ impl Tree {
             finalized: vec![0],
             nullified: Vec::new(),
             next_view: 1,
+            epoch_bases: vec![0],
+            epocher,
         }
+    }
+
+    fn round(&self, logical: u64) -> Round {
+        let index = self
+            .epoch_bases
+            .partition_point(|base| *base < logical)
+            .saturating_sub(1);
+        Round::new(
+            Epoch::new(u64::try_from(index).expect("bounded epochs")),
+            View::new(logical - self.epoch_bases[index]),
+        )
+    }
+
+    fn logical_view(&self, context: TempoConsensusContext) -> u64 {
+        self.epoch_bases[usize::try_from(context.epoch).expect("bounded epochs")] + context.view
+    }
+
+    fn parent_view(&self, view: u64, parent: usize) -> View {
+        let base = view - self.round(view).view().get();
+        View::new(self.nodes[parent].view.saturating_sub(base))
+    }
+
+    fn boundary(&self) -> Option<u64> {
+        let next = Height::new(self.nodes[self.finalized_tip()].height + 1);
+        self.epocher
+            .as_ref()?
+            .containing(next)
+            .map(|epoch| epoch.last().get())
     }
 
     /// Creates a block on `parent` in a fresh view.
@@ -530,8 +639,8 @@ impl Tree {
             (parent.view, parent.height + 1, parent.digest)
         };
         let block = make_block_with_parent_view(
-            view,
-            parent_view,
+            self.round(view),
+            self.parent_view(view, parent).get(),
             height,
             parent_digest,
             PublicKey::from_seed(proposer_seed),
@@ -649,6 +758,10 @@ struct Records {
     /// Delivered height and outcome; `Accepted` is an acknowledgement.
     acknowledgements: Vec<(u64, RequestOutcome)>,
     violations: Vec<Violation>,
+    /// A boundary build must not reach forkchoice until its exact output is known.
+    boundaries: BTreeMap<Round, Option<CeremonyOutput>>,
+    ceremonies: u64,
+    ceremony_failures: u64,
 }
 
 /// Exact wakes its waiter synchronously on acknowledgment or cancellation. Sample
@@ -710,9 +823,16 @@ struct Scenario {
     tree: Tree,
     floor: u64,
     heartbeat: Duration,
+    validator: bool,
     network_tip: u64,
     delivered: u64,
     deliveries: Vec<Delivery>,
+    /// Boundaries of this lifetime in the shared engine, waiter and lookup histories.
+    first_call: usize,
+    first_ack: usize,
+    prior_lookup_failures: u64,
+    prior: Features,
+    ceremonies: Vec<oneshot::Sender<bool>>,
     build_parents: BTreeSet<B256>,
     /// The newest consensus context's view and the block it selected.
     latest_context: Option<(u64, usize)>,
@@ -724,6 +844,10 @@ struct Scenario {
     rejecting_fcus: bool,
     /// Initial readiness probes that return SYNCING before the normal readiness update.
     readiness_retries: usize,
+    /// A canonicality failure in a restored snapshot must stop the actor before its first update.
+    snapshot_fault: bool,
+    ancestor_drops: u64,
+    malformed: BTreeSet<B256>,
     actor_exit: Option<String>,
     liveness_checked: bool,
 }
@@ -734,7 +858,17 @@ async fn simulate(
     ops: Vec<Op>,
     ops_executed: Arc<Mutex<usize>>,
 ) -> Report {
-    let mut tree = Tree::new();
+    // Keep the prehistory in epoch zero. Without a boundary operation, preserve
+    // the original single-epoch interpretation even for long imported traces.
+    let epocher = ops
+        .iter()
+        .any(|op| matches!(op, Op::AdvanceEpoch { .. } | Op::BoundaryBuild))
+        .then(|| {
+            FixedEpocher::new(
+                NonZeroU64::new((setup.prehistory + 2).max(4)).expect("at least four"),
+            )
+        });
+    let mut tree = Tree::new(epocher);
     // One chain at views twice its heights, so that every other view was nullified; the finalized
     // chain is its prefix up to the tip.
     let mut chain = vec![0];
@@ -790,7 +924,7 @@ async fn simulate(
     let tip = &tree.nodes[tree.finalized_at(setup.network_tip)];
     let options = HarnessOptions {
         finalized_floor: setup.floor,
-        finalized_tip: (round(tip.view), setup.network_tip, tip.digest),
+        finalized_tip: (tree.round(tip.view), setup.network_tip, tip.digest),
         fcu_heartbeat_interval: setup.heartbeat,
         public_key: setup
             .validator
@@ -819,9 +953,15 @@ async fn simulate(
         tree,
         floor: setup.floor,
         heartbeat: setup.heartbeat,
+        validator: setup.validator,
         network_tip: setup.network_tip,
         delivered: setup.floor,
         deliveries: Vec::new(),
+        first_call: 0,
+        first_ack: 0,
+        prior_lookup_failures: 0,
+        prior: Features::default(),
+        ceremonies: Vec::new(),
         build_parents: BTreeSet::new(),
         latest_context: None,
         expected_head: None,
@@ -829,14 +969,17 @@ async fn simulate(
         records: Arc::default(),
         rejecting_fcus: false,
         readiness_retries: usize::try_from(setup.readiness_delay).expect("at most three delays"),
+        snapshot_fault: false,
+        ancestor_drops: 0,
+        malformed: BTreeSet::new(),
         actor_exit: None,
         liveness_checked: false,
     };
-    for op in ops {
+    for (position, op) in ops.into_iter().enumerate() {
         if scenario.actor_exited() {
             break;
         }
-        scenario.apply(op).await;
+        scenario.apply(position, op).await;
         *ops_executed.lock() += 1;
         if scenario.fatal_fault() {
             break;
@@ -853,7 +996,9 @@ async fn simulate(
 impl Scenario {
     /// Whether a fault the actor must treat as fatal was injected or hit.
     fn fatal_fault(&self) -> bool {
-        self.rejecting_fcus || self.harness.execution.failed_engine_call().is_some()
+        self.snapshot_fault
+            || self.rejecting_fcus
+            || self.harness.execution.failed_engine_call().is_some()
     }
 
     /// Whether the actor exited, recording how the first time it is seen.
@@ -870,11 +1015,14 @@ impl Scenario {
     }
 
     fn pick_live(&self, byte: u8) -> usize {
-        let live = self.tree.live();
+        let mut live = self.tree.live();
+        if let Some(boundary) = self.tree.boundary() {
+            live.retain(|&node| self.tree.nodes[node].height < boundary);
+        }
         live[usize::from(byte) % live.len()]
     }
 
-    async fn apply(&mut self, op: Op) {
+    async fn apply(&mut self, position: usize, op: Op) {
         let execution = self.harness.execution.clone();
         match op {
             Op::Sleep(class) => {
@@ -885,8 +1033,10 @@ impl Scenario {
             }
             Op::Extend => {
                 let live = self.tree.live();
+                let boundary = self.tree.boundary();
                 let highest = live
                     .into_iter()
+                    .filter(|&node| boundary != Some(self.tree.nodes[node].height))
                     .max_by_key(|&node| (self.tree.nodes[node].height, self.tree.nodes[node].view))
                     .expect("the finalized tip is live");
                 self.tree.add_child(highest, OTHER_PROPOSER_SEED, false);
@@ -912,26 +1062,7 @@ impl Scenario {
                     return;
                 }
                 let tip = candidates[usize::from(pick) % candidates.len()];
-                let mut path = vec![tip];
-                while let Some(parent) = self.tree.nodes[*path.last().expect("never empty")].parent
-                    && parent != self.tree.finalized_tip()
-                {
-                    path.push(parent);
-                }
-                for node in path.into_iter().rev() {
-                    self.tree.finalized.push(node);
-                    let height = self.tree.nodes[node].height;
-                    self.harness
-                        .marshal
-                        .add_block(self.tree.block(node).clone());
-                    self.harness
-                        .marshal
-                        .add_info(height, self.tree.nodes[node].digest);
-                }
-                let node = &self.tree.nodes[tip];
-                self.network_tip = node.height;
-                self.harness
-                    .deliver_tip(round(node.view), node.height, node.digest);
+                self.announce_tip(tip);
             }
             Op::DeliverFinalized { count } => {
                 for _ in 0..=count % 4 {
@@ -1029,6 +1160,124 @@ impl Scenario {
             Op::FailNewPayload => execution.fail_next_new_payload(true),
             Op::FailForkchoiceUpdate => execution.fail_next_fcu(true),
             Op::FailBlockLookups(fail) => execution.fail_block_lookups(fail),
+            Op::Restart { rewind } => self.restart(rewind).await,
+            Op::AdvanceEpoch { cross } => {
+                // Limit automatic chain growth. Ordinary block operations are still available.
+                if let Some(boundary) = self.tree.boundary()
+                    && self.tree.epoch_bases.len() <= 4
+                {
+                    let end = boundary - u64::from(!cross);
+                    let mut tip = self.tree.finalized_tip();
+                    while self.tree.nodes[tip].height < end {
+                        tip = self.tree.add_child(tip, OTHER_PROPOSER_SEED, false);
+                    }
+                    if end > self.network_tip {
+                        self.announce_tip(tip);
+                    }
+                }
+            }
+            Op::BoundaryBuild => {
+                if self.tree.boundary() == Some(self.network_tip + 1) {
+                    self.build(self.tree.finalized_tip());
+                }
+            }
+            Op::Ceremony { success } => self.answer_ceremonies(success),
+            Op::DeferHead => {
+                let target = self
+                    .tree
+                    .live()
+                    .into_iter()
+                    .rev()
+                    .map(|index| &self.tree.nodes[index])
+                    .find(|node| {
+                        node.height > self.network_tip && !execution.knows_block(node.digest)
+                    });
+                execution.accept_once(target.map(|node| node.digest));
+            }
+            Op::HistoricalHead => {
+                // Negative input, not a new finalized fork: the context's parent is from a
+                // later round but its body is already at the finalized height. Never make it
+                // an eligible parent, even when the execution layer has the body locally.
+                if self.network_tip > 0 {
+                    let parent = self.tree.finalized_at(self.network_tip - 1);
+                    let sibling = self.tree.add_child(parent, OTHER_PROPOSER_SEED, false);
+                    execution.add_body(self.tree.block(sibling).clone());
+                    self.report_pending_head(sibling);
+                }
+            }
+            Op::MalformedBuild => {
+                if let Some(job) = self.pending_payload_jobs().first().copied()
+                    && let Some(parent) = execution.payload_parent(job)
+                    && let Some(&index) = self.tree.by_digest.get(&parent.0)
+                {
+                    let context = execution
+                        .payload_context(job)
+                        .expect("every simulation build has a context");
+                    let view = self.tree.logical_view(context);
+                    let block = make_block_with_parent_view(
+                        self.tree.round(view),
+                        context.parent_view,
+                        self.tree.nodes[index].height + 1,
+                        parent,
+                        PublicKey::from_seed(OWN_PROPOSER_SEED),
+                    );
+                    let mut bad = block.block().clone_block();
+                    bad.header.inner.transactions_root = B256::ZERO;
+                    let malformed =
+                        Block::from_execution_block_unchecked(SealedBlock::seal_slow(bad));
+                    execution.deliver_payload(job, built_payload(&malformed));
+                    self.malformed.insert(malformed.digest().0);
+                    // An application that validates the body would discard it. Even if a
+                    // context later names the digest, it must not be served from built_blocks.
+                    let next = self.tree.take_view();
+                    if let Err(error) = self.harness.mailbox.report_pending_head(
+                        self.tree.round(next),
+                        (self.tree.round(view).view(), malformed.digest()),
+                    ) {
+                        self.actor_exit = Some(format!("{error:#}"));
+                    }
+                }
+            }
+            Op::RedeliverFloor => {
+                if self.floor > 0
+                    && self.deliveries.is_empty()
+                    && execution
+                        .finalized()
+                        .is_some_and(|(height, _)| height >= self.floor)
+                {
+                    self.deliver_finalized(self.floor);
+                }
+            }
+            Op::DropAncestor => {
+                if let Some((_, head)) = self.latest_context {
+                    for (digest, _) in self.harness.marshal.open_subscriptions() {
+                        if let Some(&index) = self.tree.by_digest.get(&digest.0)
+                            && index != head
+                            && self.tree.descends_from(head, index)
+                            && self.harness.marshal.drop_subscription(digest)
+                        {
+                            self.ancestor_drops += 1;
+                        }
+                    }
+                }
+            }
+            Op::SnapshotFault { kind } => {
+                // Keep this negative control separate from normal operations. The first
+                // heartbeat must validate the restored floor, even when it would skip the FCU.
+                if position == 0
+                    && execution
+                        .finalized()
+                        .is_some_and(|(height, _)| height > self.floor)
+                {
+                    let result = match kind {
+                        0x35 => Ok(Some(B256::repeat_byte(0xab))),
+                        0x36 => Ok(None),
+                        _ => Err("canonical hash unavailable"),
+                    };
+                    execution.script_canonical_block_hash(self.floor, result);
+                    self.snapshot_fault = true;
+                }
+            }
             Op::Reselect => {
                 let tip = self.tree.finalized_tip();
                 if let Some((_, parent)) = self.latest_context
@@ -1042,6 +1291,147 @@ impl Scenario {
 }
 
 impl Scenario {
+    fn announce_tip(&mut self, tip: usize) {
+        let boundary = self.tree.boundary();
+        let mut path = vec![tip];
+        while let Some(parent) = self.tree.nodes[*path.last().expect("never empty")].parent
+            && parent != self.tree.finalized_tip()
+        {
+            path.push(parent);
+        }
+        for node in path.into_iter().rev() {
+            self.tree.finalized.push(node);
+            let height = self.tree.nodes[node].height;
+            self.harness
+                .marshal
+                .add_block(self.tree.block(node).clone());
+            self.harness
+                .marshal
+                .add_info(height, self.tree.nodes[node].digest);
+        }
+        let node = &self.tree.nodes[tip];
+        self.network_tip = node.height;
+        self.harness.execution.accept_once(None);
+        self.harness
+            .deliver_tip(self.tree.round(node.view), node.height, node.digest);
+        if boundary == Some(node.height) {
+            self.tree.epoch_bases.push(self.tree.next_view - 1);
+        }
+    }
+
+    fn answer_ceremonies(&mut self, success: bool) {
+        for answer in self.ceremonies.drain(..) {
+            // A build canceled or superseded before the answer drops the receiver.
+            if answer.send(success).is_err() {
+                continue;
+            }
+        }
+    }
+
+    /// Stop only the executor. Its mailbox, jobs, walks and retained builds disappear,
+    /// but the engine and marshal keep their stores. The new actor gets no old requests.
+    async fn restart(&mut self, rewind: bool) {
+        if self.prior.restarts >= MAX_RESTARTS {
+            return;
+        }
+        let execution = self.harness.execution.clone();
+        let mut floor = self.floor;
+        {
+            let mut records = self.records.lock();
+            // An acknowledgment only counts if marshal observed it before the crash.
+            // A later acknowledgment cannot cover a hole in the prefix.
+            for &(height, outcome) in &records.acknowledgements[self.first_ack..] {
+                if outcome == RequestOutcome::Dropped {
+                    records.violations.push(Violation {
+                        signature: signature::ACK_DROPPED,
+                        details: format!("dropped height {height} before restart"),
+                    });
+                    break;
+                }
+                if !rewind && outcome == RequestOutcome::Accepted && height == floor + 1 {
+                    floor = height;
+                }
+            }
+            self.first_ack = records.acknowledgements.len();
+        }
+        let calls = execution.calls();
+        let reports = self.harness.finalized_reports.reports();
+        let mut violations = Vec::new();
+        let mut prior = self.prior;
+        self.check_forkchoice_updates(&calls, &mut violations, &mut prior);
+        self.check_reports(&reports, &mut violations);
+        prior.finalized_reports += count(reports.iter());
+        self.records.lock().violations.extend(violations);
+
+        self.harness.actor.abort();
+        // Wait for the abort to actually drop the engine future and every outstanding
+        // subscription before the new actor can race it. The runtime bounds all waits.
+        if !matches!(
+            (&mut self.harness.actor).await,
+            Err(commonware_runtime::Error::Closed)
+        ) {
+            self.actor_exit = Some("unexpected completion while restarting".into());
+            return;
+        }
+        for (handle, _) in self.requests.drain(..) {
+            match handle.await {
+                Ok(()) | Err(commonware_runtime::Error::Closed) => {}
+                Err(error) => {
+                    self.records.lock().violations.push(Violation {
+                        signature: signature::PANIC,
+                        details: format!("request task failed on restart: {error}"),
+                    });
+                }
+            }
+        }
+        for job in self.pending_payload_jobs() {
+            execution.abort_payload(job);
+        }
+        execution.fail_block_lookups(false);
+        execution.fail_next_fcu(false);
+        execution.fail_next_new_payload(false);
+        execution.accept_once(None);
+        execution.delay_readiness(0);
+        self.readiness_retries = 0;
+        self.prior_lookup_failures = execution.failed_block_lookups();
+        self.ceremonies.clear();
+        let tip = &self.tree.nodes[self.tree.finalized_tip()];
+        let options = HarnessOptions {
+            finalized_floor: floor,
+            finalized_tip: (self.tree.round(tip.view), self.network_tip, tip.digest),
+            fcu_heartbeat_interval: self.heartbeat,
+            public_key: self
+                .validator
+                .then(|| PublicKey::from_seed(OWN_PROPOSER_SEED).to_inner()),
+        };
+        let harness = Harness::builder()
+            .execution(execution)
+            .marshal(self.harness.marshal.clone())
+            .harness_options(options)
+            .try_start(&self.harness.context);
+        let harness = match harness {
+            Ok(harness) => harness,
+            Err(error) => {
+                self.actor_exit = Some(format!("{error:#}"));
+                self.records.lock().violations.push(Violation {
+                    signature: signature::INIT_FAILED,
+                    details: format!("restart from height {floor}: {error:#}"),
+                });
+                return;
+            }
+        };
+        self.harness = harness;
+        prior.restarts += 1;
+        prior.replay_backlog += self.delivered - floor;
+        self.prior = prior;
+        self.first_call = calls.len();
+        self.floor = floor;
+        self.delivered = floor;
+        self.deliveries.clear();
+        self.build_parents.clear();
+        self.latest_context = None;
+    }
+
     fn height_index(&self, node: usize) -> usize {
         usize::try_from(self.tree.nodes[node].height).expect("heights stay small")
     }
@@ -1060,8 +1450,11 @@ impl Scenario {
         if self.delivered >= self.network_tip {
             return;
         }
-        self.delivered += 1;
-        let height = self.delivered;
+        self.deliver_finalized(self.delivered + 1);
+    }
+
+    fn deliver_finalized(&mut self, height: u64) {
+        self.delivered = height;
         let node = self.tree.finalized_at(height);
         let digest = self.tree.nodes[node].digest;
         self.deliveries.push(Delivery {
@@ -1119,7 +1512,7 @@ impl Scenario {
         let parent = candidate.parent.expect("genesis is never verified");
         let verdict = self
             .harness
-            .verify(round(view), self.tree.block(node).clone());
+            .verify(self.tree.round(view), self.tree.block(node).clone());
         self.observe_context(view, parent);
         let records = self.records.clone();
         let record = {
@@ -1150,7 +1543,10 @@ impl Scenario {
         if self
             .harness
             .mailbox
-            .report_pending_head(round(view), (View::new(target_view), target))
+            .report_pending_head(
+                self.tree.round(view),
+                (self.tree.parent_view(view, node), target),
+            )
             .is_ok()
         {
             self.observe_context(view, node);
@@ -1161,25 +1557,62 @@ impl Scenario {
         let view = self.tree.take_view();
         let (parent_view, digest) = (self.tree.nodes[parent].view, self.tree.nodes[parent].digest);
         self.tree.nullified.push((parent_view, view));
+        let round = self.tree.round(view);
+        let parent_view = self.tree.parent_view(view, parent);
         let proposer = PublicKey::from_seed(OWN_PROPOSER_SEED);
         let block_context = TempoConsensusContext {
-            epoch: 0,
-            view,
-            parent_view,
+            epoch: round.epoch().get(),
+            view: round.view().get(),
+            parent_view: parent_view.get(),
             proposer,
         };
         let attributes = TempoPayloadAttributes::new(None, 0, 0, Bytes::new(), Some(block_context));
+        let boundary = self.tree.boundary() == Some(self.tree.nodes[parent].height + 1);
+        let deferred = boundary.then(|| {
+            let (answer, response) = oneshot::channel();
+            self.ceremonies.push(answer);
+            let records = self.records.clone();
+            let execution = self.harness.execution.clone();
+            records.lock().boundaries.insert(round, None);
+            DeferredCeremonyOutput::new(move |block| {
+                if block.digest() != digest
+                    || !execution.knows_block(digest)
+                    || execution.calls().last() != Some(&ElCall::NewPayload(digest))
+                {
+                    records.lock().violations.push(Violation {
+                        signature: signature::BUILD_CEREMONY,
+                        details: format!(
+                            "ceremony for {round} requested without valid parent {digest}"
+                        ),
+                    });
+                }
+                records.lock().ceremonies += 1;
+                async move {
+                    if !response.await? {
+                        records.lock().ceremony_failures += 1;
+                        eyre::bail!("ceremony output unavailable");
+                    }
+                    let output = OnchainDkgOutcome::dealt(round.epoch().get() + 1, 3).output;
+                    records
+                        .lock()
+                        .boundaries
+                        .insert(round, Some(output.clone()));
+                    Ok(output)
+                }
+                .boxed()
+            })
+        });
         let payload = self
             .harness
             .mailbox
             .build_proposal(
                 Context {
-                    round: round(view),
+                    round,
                     leader: proposer.to_inner(),
-                    parent: (View::new(parent_view), digest),
+                    parent: (parent_view, digest),
                 },
                 attributes,
-                None,
+                deferred,
             )
             .expect("the executor is running");
         self.build_parents.insert(digest.0);
@@ -1241,9 +1674,10 @@ impl Scenario {
                         .execution
                         .payload_context(job)
                         .expect("every simulation build has a context");
-                    let block =
-                        self.tree
-                            .add_child_in_view(parent, context.view, OWN_PROPOSER_SEED, false);
+                    let view = self.tree.logical_view(context);
+                    let block = self
+                        .tree
+                        .add_child_in_view(parent, view, OWN_PROPOSER_SEED, false);
                     self.harness
                         .execution
                         .deliver_payload(job, built_payload(self.tree.block(block)));
@@ -1294,6 +1728,7 @@ impl Scenario {
     }
 
     fn serve(&mut self) {
+        self.answer_ceremonies(true);
         for (digest, _) in self.harness.marshal.open_subscriptions() {
             self.fulfil_fetch(digest);
         }
@@ -1306,7 +1741,7 @@ impl Scenario {
     async fn await_shutdown(&mut self) {
         // A held engine would keep a failing call from answering.
         self.harness.execution.hold_engine(false);
-        while self.delivered < self.network_tip && !self.actor_exited() {
+        while !self.snapshot_fault && self.delivered < self.network_tip && !self.actor_exited() {
             self.deliver_next_finalized();
         }
         let deadline = self.harness.context.current() + self.heartbeat * 2 + FATAL_GRACE;
@@ -1327,6 +1762,7 @@ impl Scenario {
         execution.suppress_payload_ids(false);
         execution.omit_payload_job(false);
         execution.set_manual_persistence(false);
+        execution.accept_once(None);
         execution.fail_next_new_payload(false);
         execution.fail_next_fcu(false);
         execution.fail_block_lookups(false);
@@ -1375,22 +1811,21 @@ impl Scenario {
         violations: &mut Vec<Violation>,
         features: &mut Features,
     ) {
+        // Each lifetime starts with the engine's own readiness probe. It may name finality
+        // above the restored floor, but no later update can go back below its marker.
         let mut previous: Option<(u64, usize)> = None;
-        // The readiness FCUs may reaffirm finality above the snapshot floor. They also
-        // establish the lower bound for subsequent calls, even before the first delivery.
-        let updates = calls
-            .iter()
-            .enumerate()
-            .filter_map(|(position, call)| match *call {
+        let updates = calls.iter().enumerate().skip(self.first_call).filter_map(
+            |(position, call)| match *call {
                 ElCall::Fcu {
                     head,
                     finalized,
                     with_attrs,
                 } => Some((position, head, finalized, with_attrs)),
                 _ => None,
-            });
+            },
+        );
         for (position, head, finalized, with_attrs) in updates {
-            if position <= self.readiness_retries && !with_attrs {
+            if position <= self.first_call + self.readiness_retries && !with_attrs {
                 let height = self
                     .tree
                     .by_digest
@@ -1464,68 +1899,7 @@ impl Scenario {
         }
     }
 
-    fn finish(mut self, context: &deterministic::Context, ops_executed: usize) -> Report {
-        let actor_exited = self.actor_exited();
-        let mut violations = std::mem::take(&mut self.records.lock().violations);
-        let calls = self.harness.execution.calls();
-        let mut features = Features {
-            forkchoice_updates: count(
-                calls
-                    .iter()
-                    .filter(|call| matches!(call, ElCall::Fcu { .. })),
-            ),
-            new_payloads: count(
-                calls
-                    .iter()
-                    .filter(|call| matches!(call, ElCall::NewPayload(_))),
-            ),
-            orphaned_blocks: count((0..self.tree.nodes.len()).filter(|&node| {
-                let tip = self.tree.finalized_tip();
-                !self.tree.descends_from(node, tip) && !self.tree.descends_from(tip, node)
-            })),
-            marshal_fetches: count(self.harness.marshal.subscribe_log().iter()),
-            fatal_fault_injected: self.fatal_fault(),
-            actor_exited,
-            ..Features::default()
-        };
-
-        // The first engine call that failed: a forkchoice update the execution layer rejected,
-        // or one that failed with an injected transport error.
-        let rejected = self.harness.execution.failed_engine_call();
-        // A failed block lookup is fatal during the startup backfill, which can overlap the
-        // first operations, and is not afterwards.
-        let exit_expected = self.fatal_fault()
-            || (self.harness.finalized_reports.reports().is_empty()
-                && self.harness.execution.failed_block_lookups() > 0);
-        match (&self.actor_exit, exit_expected, rejected) {
-            (Some(exit), false, _) => violations.push(Violation {
-                signature: signature::ACTOR_EXITED,
-                details: format!(
-                    "actor {exit}; last engine calls: {:?}",
-                    &calls[calls.len().saturating_sub(4)..],
-                ),
-            }),
-            (None, _, Some(position)) => violations.push(Violation {
-                signature: signature::FATAL_NO_SHUTDOWN,
-                details: format!("failed engine call {:?}", calls[position]),
-            }),
-            _ => {}
-        }
-        if let Some(position) = rejected
-            && let Some(call) = calls[position + 1..]
-                .iter()
-                .find(|call| matches!(call, ElCall::Fcu { .. } | ElCall::NewPayload(_)))
-        {
-            violations.push(Violation {
-                signature: signature::FATAL_CALLS_AFTER_REJECTION,
-                details: format!("{call:?} after failed {:?}", calls[position]),
-            });
-        }
-
-        self.check_forkchoice_updates(&calls, &mut violations, &mut features);
-
-        let reports = self.harness.finalized_reports.reports();
-        features.finalized_reports = count(reports.iter());
+    fn check_reports(&self, reports: &[(u64, Digest)], violations: &mut Vec<Violation>) {
         let startup = (
             self.floor,
             self.tree.nodes[self.tree.finalized_at(self.floor)].digest,
@@ -1562,9 +1936,134 @@ impl Scenario {
                 });
             }
         }
+    }
+
+    fn finish(mut self, context: &deterministic::Context, ops_executed: usize) -> Report {
+        let actor_exited = self.actor_exited();
+        let mut violations = std::mem::take(&mut self.records.lock().violations);
+        let calls = self.harness.execution.calls();
+        let mut features = Features {
+            forkchoice_updates: count(
+                calls
+                    .iter()
+                    .filter(|call| matches!(call, ElCall::Fcu { .. })),
+            ),
+            new_payloads: count(
+                calls
+                    .iter()
+                    .filter(|call| matches!(call, ElCall::NewPayload(_))),
+            ),
+            orphaned_blocks: count((0..self.tree.nodes.len()).filter(|&node| {
+                let tip = self.tree.finalized_tip();
+                !self.tree.descends_from(node, tip) && !self.tree.descends_from(tip, node)
+            })),
+            marshal_fetches: count(self.harness.marshal.subscribe_log().iter()),
+            epochs: count(self.tree.epoch_bases.iter().skip(1)),
+            ancestor_drops: self.ancestor_drops,
+            malformed_builds: count(self.malformed.iter()),
+            fatal_fault_injected: self.fatal_fault(),
+            actor_exited,
+            ..self.prior
+        };
+
+        // The first engine call that failed: a forkchoice update the execution layer rejected,
+        // or one that failed with an injected transport error.
+        let rejected = self.harness.execution.failed_engine_call();
+        // A failed block lookup is fatal during the startup backfill, which can overlap the
+        // first operations, and is not afterwards.
+        let exit_expected = self.fatal_fault()
+            || (self.harness.finalized_reports.reports().is_empty()
+                && self.harness.execution.failed_block_lookups() > self.prior_lookup_failures);
+        match (&self.actor_exit, exit_expected, rejected) {
+            (Some(exit), false, _) => violations.push(Violation {
+                signature: signature::ACTOR_EXITED,
+                details: format!(
+                    "actor {exit}; last engine calls: {:?}",
+                    &calls[calls.len().saturating_sub(4)..],
+                ),
+            }),
+            (None, _, Some(position)) => violations.push(Violation {
+                signature: signature::FATAL_NO_SHUTDOWN,
+                details: format!("failed engine call {:?}", calls[position]),
+            }),
+            _ => {}
+        }
+        if let Some(position) = rejected
+            && let Some(call) = calls[position + 1..]
+                .iter()
+                .find(|call| matches!(call, ElCall::Fcu { .. } | ElCall::NewPayload(_)))
+        {
+            violations.push(Violation {
+                signature: signature::FATAL_CALLS_AFTER_REJECTION,
+                details: format!("{call:?} after failed {:?}", calls[position]),
+            });
+        }
+
+        self.check_forkchoice_updates(&calls, &mut violations, &mut features);
+        if let Some(digest) = calls.iter().find_map(|call| match call {
+            ElCall::NewPayload(digest) if self.malformed.contains(&digest.0) => Some(digest),
+            _ => None,
+        }) {
+            violations.push(Violation {
+                signature: signature::MALFORMED_RETAINED,
+                details: format!("malformed proposal {digest} reached newPayload"),
+            });
+        }
+
+        if self.snapshot_fault {
+            if !actor_exited {
+                violations.push(Violation {
+                    signature: signature::FATAL_NO_SHUTDOWN,
+                    details: "continued after an unverifiable restored floor".into(),
+                });
+            }
+            if calls.len() != self.readiness_retries + 1
+                || !calls.iter().all(|call| {
+                    matches!(
+                        call,
+                        ElCall::Fcu {
+                            with_attrs: false,
+                            ..
+                        }
+                    )
+                })
+            {
+                violations.push(Violation {
+                    signature: signature::SNAPSHOT_FCU,
+                    details: format!("expected only the readiness probe, got {calls:?}"),
+                });
+            }
+        }
+        let reports = self.harness.finalized_reports.reports();
+        features.finalized_reports += count(reports.iter());
+        self.check_reports(&reports, &mut violations);
 
         {
             let records = self.records.lock();
+            features.boundary_builds = count(records.boundaries.iter());
+            features.ceremonies = records.ceremonies;
+            features.ceremony_failures = records.ceremony_failures;
+            for attributes in self.harness.execution.payload_attributes() {
+                let Some(context) = attributes.consensus_context() else {
+                    violations.push(Violation {
+                        signature: signature::BUILD_CEREMONY,
+                        details: "build lost its consensus context".into(),
+                    });
+                    continue;
+                };
+                let round = round_from_context(context);
+                let valid = match records.boundaries.get(&round) {
+                    Some(Some(expected)) => attributes.dkg_ceremony_output() == Some(expected),
+                    Some(None) => false,
+                    None => attributes.dkg_ceremony_output().is_none(),
+                };
+                if !valid {
+                    violations.push(Violation {
+                        signature: signature::BUILD_CEREMONY,
+                        details: format!("wrong or premature ceremony output in build for {round}"),
+                    });
+                }
+            }
             for &(node, outcome) in &records.verifications {
                 let candidate = &self.tree.nodes[node];
                 match outcome {
@@ -1614,7 +2113,7 @@ impl Scenario {
                     | RequestOutcome::Canceled => {}
                 }
             }
-            for &(height, outcome) in &records.acknowledgements {
+            for &(height, outcome) in &records.acknowledgements[self.first_ack..] {
                 match outcome {
                     RequestOutcome::Dropped if !actor_exited => violations.push(Violation {
                         signature: signature::ACK_DROPPED,

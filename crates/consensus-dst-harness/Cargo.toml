@@ -27,3 +27,6 @@ dst = ["dep:tempo-consensus"]
 
 [dependencies]
 tempo-consensus = { workspace = true, optional = true, features = ["dst"] }
+
+[dev-dependencies]
+test-case.workspace = true
