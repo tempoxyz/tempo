@@ -451,7 +451,10 @@ where
 
         debug!("building new payload");
 
-        let (roots_tx, roots_rx) = self.spawn_roots_task();
+        const ROOTS_SEND_BATCH_SIZE: usize = 64;
+        let (tx_roots_tx, rcpt_roots_tx, roots_rx) = self.spawn_roots_task();
+        let mut tx_roots_batch = Vec::with_capacity(ROOTS_SEND_BATCH_SIZE);
+        let mut rcpt_roots_batch = Vec::with_capacity(ROOTS_SEND_BATCH_SIZE);
 
         if is_osaka && estimated_rlp_block_size > MAX_RLP_BLOCK_SIZE {
             return Err(PayloadBuilderError::other(ConsensusError::BlockTooLarge {
@@ -768,7 +771,20 @@ where
             if !receipt.success {
                 reverted_transactions += 1;
             }
-            let _ = roots_tx.send((tx, receipt));
+            tx_roots_batch.push(tx);
+            rcpt_roots_batch.push(receipt);
+            if tx_roots_batch.len() >= ROOTS_SEND_BATCH_SIZE {
+                let tx_batch = core::mem::replace(
+                    &mut tx_roots_batch,
+                    Vec::with_capacity(ROOTS_SEND_BATCH_SIZE),
+                );
+                let rcpt_batch = core::mem::replace(
+                    &mut rcpt_roots_batch,
+                    Vec::with_capacity(ROOTS_SEND_BATCH_SIZE),
+                );
+                let _ = tx_roots_tx.send(tx_batch);
+                let _ = rcpt_roots_tx.send(rcpt_batch);
+            }
         };
 
         // cancel pre-warming, if any, by dropping the iter
@@ -822,8 +838,13 @@ where
 
         let builder_finish_start = Instant::now();
 
-        // Drop the roots task handle to trigger finalization
-        drop(roots_tx);
+        if !tx_roots_batch.is_empty() {
+            let _ = tx_roots_tx.send(tx_roots_batch);
+            let _ = rcpt_roots_tx.send(rcpt_roots_batch);
+        }
+        // Drop the roots task handles to trigger finalization
+        drop(tx_roots_tx);
+        drop(rcpt_roots_tx);
 
         let execution_output = executor.finish()?;
         let execution_result = &execution_output.result;
@@ -1161,47 +1182,70 @@ where
     fn spawn_roots_task(
         &self,
     ) -> (
-        Sender<(BestTransaction, TempoReceipt)>,
+        Sender<Vec<BestTransaction>>,
+        Sender<Vec<TempoReceipt>>,
         oneshot::Receiver<RootsTaskResult>,
     ) {
         let (transactions_tx, transactions_rx) =
-            crossbeam_channel::unbounded::<(BestTransaction, TempoReceipt)>();
+            crossbeam_channel::unbounded::<Vec<BestTransaction>>();
+        let (receipts_tx, receipts_rx) = crossbeam_channel::unbounded::<Vec<TempoReceipt>>();
+        let (receipts_res_tx, receipts_res_rx) = oneshot::channel::<(B256, Bloom)>();
         let (result_tx, result_rx) = oneshot::channel();
         let parent = Span::current();
+        let parent_rcpt = parent.clone();
+
+        self.executor
+            .spawn_blocking_named("builder-rcpt-root", move || {
+                let _span = debug_span!(
+                    target: "payload_builder",
+                    parent: &parent_rcpt,
+                    "builder_receipts_root"
+                )
+                .entered();
+                let mut receipts_root = OrderedTrieRootEncodedBuilder::new();
+                let mut receipts_bloom = Bloom::ZERO;
+                let mut buf = Vec::with_capacity(1024);
+                for batch in receipts_rx.into_iter() {
+                    for receipt in batch {
+                        let receipt = receipt.with_bloom_ref();
+                        buf.clear();
+                        receipt.encode_2718(&mut buf);
+                        receipts_root.push_next(&buf);
+                        receipts_bloom |= receipt.bloom();
+                    }
+                }
+                let _ = receipts_res_tx.send((receipts_root.finalize(), receipts_bloom));
+            });
 
         self.executor
             .spawn_blocking_named("builder-roots-task", move || {
                 let _span =
                     debug_span!(target: "payload_builder", parent: &parent, "builder_roots")
                         .entered();
-                let mut transactions = Vec::new();
-                let mut senders = Vec::new();
+                let mut transactions = Vec::with_capacity(4096);
+                let mut senders = Vec::with_capacity(4096);
 
                 let mut transactions_root = OrderedTrieRootEncodedBuilder::new();
-                let mut receipts_root = OrderedTrieRootEncodedBuilder::new();
-                let mut receipts_bloom = Bloom::ZERO;
-                let mut encoded_block_transactions = EncodedBlockTransactionsBuilder::default();
+                let mut encoded_block_transactions =
+                    EncodedBlockTransactionsBuilder::with_capacity(1024 * 1024);
 
-                let mut buf = Vec::new();
+                let mut buf = Vec::with_capacity(1024);
 
-                for (tx, receipt) in transactions_rx.into_iter() {
-                    let (tx, sender) = tx.transaction.inner().clone().into_parts();
-                    buf.clear();
-                    tx.encode_2718(&mut buf);
-                    transactions_root.push_next(&buf);
-                    encoded_block_transactions.push(&tx, &buf);
-                    transactions.push(tx);
-                    senders.push(sender);
-
-                    let receipt = receipt.with_bloom_ref();
-
-                    buf.clear();
-                    receipt.encode_2718(&mut buf);
-                    receipts_root.push_next(&buf);
-                    receipts_bloom |= receipt.bloom();
+                for batch in transactions_rx.into_iter() {
+                    for tx in batch {
+                        let (tx, sender) = tx.transaction.inner().clone().into_parts();
+                        buf.clear();
+                        tx.encode_2718(&mut buf);
+                        transactions_root.push_next(&buf);
+                        encoded_block_transactions.push(&tx, &buf);
+                        transactions.push(tx);
+                        senders.push(sender);
+                    }
                 }
                 let transactions_root = transactions_root.finalize();
-                let receipts_root = receipts_root.finalize();
+                let Ok((receipts_root, receipts_bloom)) = receipts_res_rx.blocking_recv() else {
+                    return;
+                };
                 let _ = result_tx.send(RootsTaskResult {
                     transactions_root,
                     receipts_root,
@@ -1212,7 +1256,7 @@ where
                 });
             });
 
-        (transactions_tx, result_rx)
+        (transactions_tx, receipts_tx, result_rx)
     }
 }
 

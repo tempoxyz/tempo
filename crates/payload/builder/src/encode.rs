@@ -118,6 +118,16 @@ impl Default for EncodedBlockTransactionsBuilder {
 }
 
 impl EncodedBlockTransactionsBuilder {
+    /// Creates a builder with pre-allocated payload capacity to avoid repeated reallocations.
+    pub(crate) fn with_capacity(payload_bytes: usize) -> Self {
+        let mut buffer = Vec::with_capacity(MAX_LIST_HEADER_LEN + payload_bytes);
+        buffer.resize(MAX_LIST_HEADER_LEN, 0);
+        Self {
+            transaction_count: 0,
+            buffer,
+        }
+    }
+
     /// Appends one encoded transaction as a block-body transaction-list element.
     ///
     /// Legacy transaction bytes are already RLP list elements. Typed EIP-2718 transaction bytes are
