@@ -7,8 +7,8 @@
 //! heals every injected fault, lets the actor settle, and checks the guarantees documented on the
 //! actor and on `crate::executor::Finalized`.
 //!
-//! Generated inputs stay within what a marshal actor, simplex consensus and an execution layer can
-//! produce: finalized blocks extend one chain and arrive in height order no further than the
+//! Except for explicit negative controls (conflicting snapshot, historical head or malformed
+//! build), inputs stay within what marshal, simplex consensus and an execution layer can produce: finalized blocks extend one chain and arrive in height order no further than the
 //! announced tip; blocks and consensus contexts only build on descendants of the announced
 //! finalized tip; a block or context in view `v` on a parent from view `p` nullifies every view
 //! between them, and a block in a nullified view is never finalized; an invalid block is only
@@ -31,6 +31,7 @@ use commonware_runtime::{
 use commonware_utils::rng::FuzzRng;
 use futures::FutureExt as _;
 use parking_lot::Mutex;
+use reth_node_core::primitives::SealedBlock;
 use tempo_primitives::ed25519::PublicKey;
 
 use crate::{
@@ -87,6 +88,9 @@ const FATAL_GRACE: Duration = Duration::from_secs(60);
 /// The parameter byte that turns the last operation tag into the fatal fault.
 const FATAL_PARAM: u8 = 0xfa;
 
+/// The extended operations share the existing two-byte sleep encoding.
+const EXTENDED: u8 = 0xbf;
+
 /// The proposer seed of this node's own proposals; the validator key derives from it.
 const OWN_PROPOSER_SEED: u64 = 42;
 const OTHER_PROPOSER_SEED: u64 = 7;
@@ -106,6 +110,8 @@ pub mod signature {
     /// The actor kept running after the execution layer rejected one of its forkchoice updates,
     /// or after an engine call failed with a transport error.
     pub const FATAL_NO_SHUTDOWN: &str = "EXEC-FATAL-NO-SHUTDOWN";
+    /// The actor submitted an update after it could not confirm the finalized canonical hash.
+    pub const SNAPSHOT_FCU: &str = "EXEC-SNAPSHOT-FCU";
     /// The actor called the engine again after the execution layer rejected a forkchoice update,
     /// or after an engine call failed with a transport error.
     pub const FATAL_CALLS_AFTER_REJECTION: &str = "EXEC-FATAL-CALLS-AFTER-REJECTION";
@@ -135,6 +141,8 @@ pub mod signature {
     pub const VERIFY_REJECTED_VALID: &str = "EXEC-VERIFY-REJECTED-VALID";
     /// A build delivered a payload on another parent than requested.
     pub const BUILD_WRONG_PARENT: &str = "EXEC-BUILD-WRONG-PARENT";
+    /// A proposal with an inconsistent body was retained for later delivery.
+    pub const MALFORMED_RETAINED: &str = "EXEC-BUILD-MALFORMED-RETAINED";
     /// A finalized block was acknowledged before a forkchoice update finalized it.
     pub const ACK_BEFORE_FINALIZED: &str = "EXEC-ACK-BEFORE-FINALIZED";
     /// A finalized block was acknowledged before the execution layer persisted it.
@@ -229,6 +237,10 @@ pub struct Features {
     pub marshal_fetches: u64,
     /// Finalized reports.
     pub finalized_reports: u64,
+    /// Open subscriptions for an ancestor of the selected head that marshal dropped.
+    pub ancestor_drops: u64,
+    /// Malformed payloads returned by the builder instead of a proposal.
+    pub malformed_builds: u64,
     /// Whether a fatal fault was injected.
     pub fatal_fault_injected: bool,
     /// Whether the actor exited.
@@ -408,11 +420,24 @@ enum Op {
     FailBlockLookups(bool),
     /// Reports a new consensus context selecting the newest context's parent again.
     Reselect,
+    /// Return ACCEPTED once for an unexecuted, non-finalized block.
+    DeferHead,
+    /// Supply a late, conflicting sibling whose body is at the finalized height.
+    HistoricalHead,
+    /// Deliver a built payload with a transaction root inconsistent with its body.
+    MalformedBuild,
+    /// Replay the floor as the first block after a snapshot restore.
+    RedeliverFloor,
+    /// Drop only open ancestor subscriptions for the selected head.
+    DropAncestor,
+    /// Fail the first canonicality check after startup, before other commands.
+    SnapshotFault { kind: u8 },
 }
 
 impl Op {
     fn decode(cursor: &mut Cursor<'_>) -> Self {
-        let tag = cursor.next() % 64;
+        let raw = cursor.next();
+        let tag = raw % 64;
         match tag {
             0..=7 => Self::Sleep(tag),
             8..=13 | 18 => Self::Extend,
@@ -460,9 +485,15 @@ impl Op {
             60 => Self::FailForkchoiceUpdate,
             61 => Self::FailBlockLookups(cursor.next() & 1 == 1),
             62 => Self::Reselect,
-            _ => match cursor.next() {
-                FATAL_PARAM => Self::RejectForkchoiceUpdates,
-                other => Self::Sleep(other),
+            _ => match (raw, cursor.next()) {
+                (_, FATAL_PARAM) => Self::RejectForkchoiceUpdates,
+                (EXTENDED, 0x30) => Self::DeferHead,
+                (EXTENDED, 0x31) => Self::HistoricalHead,
+                (EXTENDED, 0x32) => Self::MalformedBuild,
+                (EXTENDED, 0x33) => Self::RedeliverFloor,
+                (EXTENDED, 0x34) => Self::DropAncestor,
+                (EXTENDED, kind @ 0x35..=0x37) => Self::SnapshotFault { kind },
+                (_, other) => Self::Sleep(other),
             },
         }
     }
@@ -679,6 +710,10 @@ struct Scenario {
     records: Arc<Mutex<Records>>,
     /// Engine calls recorded before the fatal fault, once it was injected.
     fatal: Option<usize>,
+    /// A canonicality failure in a restored snapshot must stop the actor before its first update.
+    snapshot_fault: bool,
+    ancestor_drops: u64,
+    malformed: BTreeSet<B256>,
     actor_exit: Option<String>,
     liveness_checked: bool,
 }
@@ -783,14 +818,17 @@ async fn simulate(
         requests: Vec::new(),
         records: Arc::default(),
         fatal: None,
+        snapshot_fault: false,
+        ancestor_drops: 0,
+        malformed: BTreeSet::new(),
         actor_exit: None,
         liveness_checked: false,
     };
-    for op in ops {
+    for (position, op) in ops.into_iter().enumerate() {
         if scenario.actor_exited() {
             break;
         }
-        scenario.apply(op).await;
+        scenario.apply(position, op).await;
         *ops_executed.lock() += 1;
         if scenario.fatal_fault() {
             break;
@@ -807,7 +845,9 @@ async fn simulate(
 impl Scenario {
     /// Whether a fault the actor must treat as fatal was injected or hit.
     fn fatal_fault(&self) -> bool {
-        self.fatal.is_some() || self.harness.execution.failed_engine_call().is_some()
+        self.snapshot_fault
+            || self.fatal.is_some()
+            || self.harness.execution.failed_engine_call().is_some()
     }
 
     /// Whether the actor exited, recording how the first time it is seen.
@@ -828,7 +868,7 @@ impl Scenario {
         live[usize::from(byte) % live.len()]
     }
 
-    async fn apply(&mut self, op: Op) {
+    async fn apply(&mut self, position: usize, op: Op) {
         let execution = self.harness.execution.clone();
         match op {
             Op::Sleep(class) => {
@@ -884,6 +924,7 @@ impl Scenario {
                 }
                 let node = &self.tree.nodes[tip];
                 self.network_tip = node.height;
+                execution.accept_once(None);
                 self.harness
                     .deliver_tip(round(node.view), node.height, node.digest);
             }
@@ -983,6 +1024,98 @@ impl Scenario {
             Op::FailNewPayload => execution.fail_next_new_payload(true),
             Op::FailForkchoiceUpdate => execution.fail_next_fcu(true),
             Op::FailBlockLookups(fail) => execution.fail_block_lookups(fail),
+            Op::DeferHead => {
+                let target = self
+                    .tree
+                    .live()
+                    .into_iter()
+                    .rev()
+                    .map(|index| &self.tree.nodes[index])
+                    .find(|node| {
+                        node.height > self.network_tip && !execution.knows_block(node.digest)
+                    });
+                execution.accept_once(target.map(|node| node.digest));
+            }
+            Op::HistoricalHead => {
+                // Negative input, not a new finalized fork: the context's parent is from a
+                // later round but its body is already at the finalized height. Never make it
+                // an eligible parent, even when the execution layer has the body locally.
+                if self.network_tip > 0 {
+                    let parent = self.tree.finalized_at(self.network_tip - 1);
+                    let sibling = self.tree.add_child(parent, OTHER_PROPOSER_SEED, false);
+                    execution.add_body(self.tree.block(sibling).clone());
+                    self.report_pending_head(sibling);
+                }
+            }
+            Op::MalformedBuild => {
+                if let Some(job) = self.pending_payload_jobs().first().copied()
+                    && let Some(parent) = execution.payload_parent(job)
+                    && let Some(&index) = self.tree.by_digest.get(&parent.0)
+                {
+                    let view = self.tree.take_view();
+                    let block = make_block_with_parent_view(
+                        view,
+                        self.tree.nodes[index].view,
+                        self.tree.nodes[index].height + 1,
+                        parent,
+                        PublicKey::from_seed(OWN_PROPOSER_SEED),
+                    );
+                    let mut bad = block.block().clone_block();
+                    bad.header.inner.transactions_root = B256::ZERO;
+                    let malformed =
+                        Block::from_execution_block_unchecked(SealedBlock::seal_slow(bad));
+                    execution.deliver_payload(job, built_payload(&malformed));
+                    self.malformed.insert(malformed.digest().0);
+                    // An application that validates the body would discard it. Even if a
+                    // context later names the digest, it must not be served from built_blocks.
+                    if let Err(error) = self.harness.mailbox.report_pending_head(
+                        round(self.tree.take_view()),
+                        (View::new(view), malformed.digest()),
+                    ) {
+                        self.actor_exit = Some(format!("{error:#}"));
+                    }
+                }
+            }
+            Op::RedeliverFloor => {
+                if self.floor > 0
+                    && self.deliveries.is_empty()
+                    && execution
+                        .finalized()
+                        .is_some_and(|(height, _)| height >= self.floor)
+                {
+                    self.deliver_finalized(self.floor);
+                }
+            }
+            Op::DropAncestor => {
+                if let Some((_, head)) = self.latest_context {
+                    for (digest, _) in self.harness.marshal.open_subscriptions() {
+                        if let Some(&index) = self.tree.by_digest.get(&digest.0)
+                            && index != head
+                            && self.tree.descends_from(head, index)
+                            && self.harness.marshal.drop_subscription(digest)
+                        {
+                            self.ancestor_drops += 1;
+                        }
+                    }
+                }
+            }
+            Op::SnapshotFault { kind } => {
+                // Keep this negative control separate from normal operations. The first
+                // heartbeat must validate the restored floor, even when it would skip the FCU.
+                if position == 0
+                    && execution
+                        .finalized()
+                        .is_some_and(|(height, _)| height > self.floor)
+                {
+                    let result = match kind {
+                        0x35 => Ok(Some(B256::repeat_byte(0xab))),
+                        0x36 => Ok(None),
+                        _ => Err("canonical hash unavailable"),
+                    };
+                    execution.script_canonical_block_hash(self.floor, result);
+                    self.snapshot_fault = true;
+                }
+            }
             Op::Reselect => {
                 let tip = self.tree.finalized_tip();
                 if let Some((_, parent)) = self.latest_context
@@ -1014,8 +1147,11 @@ impl Scenario {
         if self.delivered >= self.network_tip {
             return;
         }
-        self.delivered += 1;
-        let height = self.delivered;
+        self.deliver_finalized(self.delivered + 1);
+    }
+
+    fn deliver_finalized(&mut self, height: u64) {
+        self.delivered = height;
         let node = self.tree.finalized_at(height);
         let digest = self.tree.nodes[node].digest;
         self.deliveries.push(Delivery {
@@ -1238,7 +1374,7 @@ impl Scenario {
     async fn await_shutdown(&mut self) {
         // A held engine would keep a failing call from answering.
         self.harness.execution.hold_engine(false);
-        while self.delivered < self.network_tip && !self.actor_exited() {
+        while !self.snapshot_fault && self.delivered < self.network_tip && !self.actor_exited() {
             self.deliver_next_finalized();
         }
         let deadline = self.harness.context.current() + self.heartbeat * 2 + FATAL_GRACE;
@@ -1259,6 +1395,7 @@ impl Scenario {
         execution.suppress_payload_ids(false);
         execution.omit_payload_job(false);
         execution.set_manual_persistence(false);
+        execution.accept_once(None);
         execution.fail_next_new_payload(false);
         execution.fail_next_fcu(false);
         execution.fail_block_lookups(false);
@@ -1406,6 +1543,8 @@ impl Scenario {
                 !self.tree.descends_from(node, tip) && !self.tree.descends_from(tip, node)
             })),
             marshal_fetches: count(self.harness.marshal.subscribe_log().iter()),
+            ancestor_drops: self.ancestor_drops,
+            malformed_builds: count(self.malformed.iter()),
             fatal_fault_injected: self.fatal_fault(),
             actor_exited,
             ..Features::default()
@@ -1452,7 +1591,36 @@ impl Scenario {
         }
 
         self.check_forkchoice_updates(&calls, &mut violations, &mut features);
+        if let Some(digest) = calls.iter().find_map(|call| match call {
+            ElCall::NewPayload(digest) if self.malformed.contains(&digest.0) => Some(digest),
+            _ => None,
+        }) {
+            violations.push(Violation {
+                signature: signature::MALFORMED_RETAINED,
+                details: format!("malformed proposal {digest} reached newPayload"),
+            });
+        }
 
+        if self.snapshot_fault {
+            if !actor_exited {
+                violations.push(Violation {
+                    signature: signature::FATAL_NO_SHUTDOWN,
+                    details: "continued after an unverifiable restored floor".into(),
+                });
+            }
+            if !matches!(
+                calls.as_slice(),
+                [ElCall::Fcu {
+                    with_attrs: false,
+                    ..
+                }]
+            ) {
+                violations.push(Violation {
+                    signature: signature::SNAPSHOT_FCU,
+                    details: format!("expected only the readiness probe, got {calls:?}"),
+                });
+            }
+        }
         let reports = self.harness.finalized_reports.reports();
         features.finalized_reports = count(reports.iter());
         let startup = (

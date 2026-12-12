@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use tempo_consensus::dst::executor;
+use super::*;
 
 /// Pseudo-random inputs of varying length; the same `seed` always yields the same input.
 fn input(seed: u64) -> Vec<u8> {
@@ -52,4 +52,67 @@ fn empty_input_runs_an_idle_scenario() {
     assert_eq!(report.violations, vec![]);
     assert_eq!(report.ops_decoded, 0);
     assert_eq!(report.heights.last_reported, Some(0));
+}
+
+#[test]
+fn stopped_head_is_reprobed_when_selected_again() {
+    // Extend, arm ACCEPTED, select and serve the head, let the walk stop, then reselect.
+    let report = executor::run(&[
+        0, 0, 0, 0, 0, 5, 0, 8, 8, 0xbf, 0x30, 38, 1, 3, 48, 0, 3, 62, 3,
+    ]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.new_payloads, 2);
+    assert_eq!(report.heights.execution_head, 1);
+}
+
+#[test]
+fn convergence_retries_the_dropped_parent_subscription() {
+    let report = executor::run(&[
+        0, 0, 0, 0, 0, 5, 0, 10, 8, 8, 38, 2, 3, 48, 0, 3, 0xbf, 0x34, 3, 48, 0, 3,
+    ]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.ancestor_drops, 1);
+    assert_eq!(report.features.marshal_fetches, 3);
+    assert_eq!(report.heights.execution_head, 2);
+}
+
+#[test]
+fn restored_floor_must_be_canonical_before_skipping_an_update() {
+    // The same restored floor is checked with a mismatch, a missing hash, and a read error.
+    for fault in 0x35..=0x37 {
+        let report = executor::run(&[5, 5, 5, 0, 1, 0, 1, 1, 0xbf, fault]);
+        assert_eq!(report.violations, vec![]);
+        assert!(report.features.actor_exited);
+        assert_eq!(report.features.forkchoice_updates, 1);
+        assert_eq!(report.heights.last_reported, Some(1));
+    }
+}
+
+#[test]
+fn malformed_build_is_not_a_source_for_delivery() {
+    let report = executor::run(&[0, 0, 0, 0, 0, 5, 1, 4, 41, 0, 3, 0xbf, 0x32, 5]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.malformed_builds, 1);
+    assert_eq!(report.features.marshal_fetches, 1);
+    assert_eq!(report.features.new_payloads, 1);
+}
+
+#[test]
+fn historical_head_cannot_replace_finality() {
+    let report = executor::run(&[
+        0, 0, 0, 0, 0, 5, 1, 7, 8, 20, 0, 24, 3, 3, 0xbf, 0x31, 3, 48, 0,
+    ]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.orphaned_blocks, 1);
+    assert_eq!(report.features.new_payloads, 1);
+    assert_eq!(report.heights.execution_finalized, 1);
+}
+
+#[test]
+fn replayed_floor_does_not_regress_execution_finality() {
+    let report = executor::run(&[6, 6, 5, 0, 2, 5, 0, 5, 3, 0xbf, 0x33, 3, 24, 3, 3]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.new_payloads, 4);
+    assert_eq!(report.features.forkchoice_updates, 2);
+    assert_eq!(report.heights.last_reported, Some(5));
 }

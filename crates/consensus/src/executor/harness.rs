@@ -303,6 +303,8 @@ struct FakeExecutionInner {
     fail_block_lookups: AtomicBool,
     /// Block lookups that failed because of [`Self::fail_block_lookups`].
     failed_block_lookups: AtomicU64,
+    /// Give a single unexecuted proposal an ACCEPTED response, without caching it as invalid.
+    accept_once: Mutex<Option<Digest>>,
     /// Readiness checks still to answer "not ready" without asking the engine.
     not_ready: Mutex<u64>,
 }
@@ -379,6 +381,7 @@ impl FakeExecution {
                 failed_engine_call: Mutex::new(None),
                 fail_block_lookups: AtomicBool::new(false),
                 failed_block_lookups: AtomicU64::new(0),
+                accept_once: Mutex::new(None),
                 not_ready: Mutex::new(0),
             }),
         }
@@ -737,6 +740,11 @@ impl FakeExecution {
         self.inner.failed_block_lookups.load(Ordering::SeqCst)
     }
 
+    /// Answer ACCEPTED the next time this digest is delivered. None disarms the fault.
+    pub(crate) fn accept_once(&self, digest: Option<Digest>) {
+        *self.inner.accept_once.lock() = digest;
+    }
+
     /// Answers the next `checks` readiness checks with "not ready".
     pub(crate) fn delay_readiness(&self, checks: u64) {
         *self.inner.not_ready.lock() = checks;
@@ -875,6 +883,14 @@ impl ExecutionLayer for FakeExecution {
                     "injected new-payload transport error for `{}`",
                     Digest(digest)
                 );
+            }
+            if inner
+                .accept_once
+                .lock()
+                .take_if(|target| target.0 == digest)
+                .is_some()
+            {
+                return Ok(PayloadStatus::from_status(PayloadStatusEnum::Accepted));
             }
             let outcome = match scripted_result {
                 Some(result) => result.resolve().await,
