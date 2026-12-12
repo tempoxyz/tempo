@@ -137,25 +137,25 @@ impl TIP20Token {
 
     /// Low-level role check without calldata decoding.
     pub fn has_role_internal(&self, account: Address, role: B256) -> Result<bool> {
-        self.roles[account][role].read()
+        self.roles.entry(&account).entry(&role).read()
     }
 
     /// Low-level role grant without authorization checks or events.
     pub fn grant_role_internal(&mut self, account: Address, role: B256) -> Result<()> {
-        self.roles[account][role].write(true)
+        self.roles.entry(&account).entry(&role).write(true)
     }
 
     fn revoke_role_internal(&mut self, account: Address, role: B256) -> Result<()> {
-        self.roles[account][role].write(false)
+        self.roles.entry(&account).entry(&role).write(false)
     }
 
     /// Returns the admin role for `role`. An unset entry reads as zero, which is `DEFAULT_ADMIN_ROLE`.
     fn get_role_admin_internal(&self, role: B256) -> Result<B256> {
-        self.role_admins[role].read()
+        self.role_admins.entry(&role).read()
     }
 
     fn set_role_admin_internal(&mut self, role: B256, admin_role: B256) -> Result<()> {
-        self.role_admins[role].write(admin_role)
+        self.role_admins.entry(&role).write(admin_role)
     }
 
     fn check_role_internal(&self, account: Address, role: B256) -> Result<()> {

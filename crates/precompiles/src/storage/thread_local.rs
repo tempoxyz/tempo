@@ -9,8 +9,11 @@ use evm2::{
     precompiles::{PrecompileError, PrecompileResult},
     version::GasParams,
 };
-use scoped_tls::scoped_thread_local;
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    ptr,
+    sync::Arc,
+};
 use tempo_chainspec::{hardfork::TempoHardfork, zone_verifier::PcrPolicy};
 use tempo_primitives::{TempoBlockEnv, TempoBlockExt, TempoEvmKind};
 
@@ -22,7 +25,24 @@ use crate::{
     },
 };
 
-scoped_thread_local!(static STORAGE: RefCell<&mut dyn PrecompileStorageProvider>);
+thread_local! {
+    /// The provider of the innermost [`StorageCtx::enter`] running on this thread, or null outside
+    /// one.
+    static STORAGE: Cell<*const ActiveStorage> = const { Cell::new(ptr::null()) };
+}
+
+/// The provider installed by [`StorageCtx::enter`]. The `RefCell` rejects re-entrant borrows, such
+/// as storage access from inside a [`StorageCtx::with_account_info`] callback.
+type ProviderCell = RefCell<&'static mut dyn PrecompileStorageProvider>;
+
+/// Active thread-local storage context installed by [`StorageCtx::enter`].
+/// Caches per-context metadata (`spec` and `is_static`) so hot checks avoid
+/// `RefCell` borrow tracking and dynamic provider dispatch.
+struct ActiveStorage {
+    provider: ProviderCell,
+    spec: Cell<TempoHardfork>,
+    is_static: bool,
+}
 
 /// Thread-local storage accessor that implements `PrecompileStorageProvider` without the trait bound.
 ///
@@ -55,50 +75,69 @@ impl StorageCtx {
     where
         S: PrecompileStorageProvider,
     {
-        // SAFETY: `scoped_tls` ensures the pointer is only accessible within the closure scope.
+        /// Puts back the provider of the enclosing `enter`, also when `f` unwinds.
+        struct Restore(*const ActiveStorage);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                STORAGE.set(self.0);
+            }
+        }
+
+        // SAFETY: the `'static` lifetime never escapes this call: `cell` is reachable only through
+        // `STORAGE`, and `_restore` unlinks it before `cell` is dropped, also on unwind.
+        let spec = storage.spec();
+        let is_static = storage.is_static();
         let storage: &mut dyn PrecompileStorageProvider = storage;
         let storage_static: &mut (dyn PrecompileStorageProvider + 'static) =
             unsafe { std::mem::transmute(storage) };
-        let cell = RefCell::new(storage_static);
-        STORAGE.set(&cell, f)
+        let active = ActiveStorage {
+            provider: RefCell::new(storage_static),
+            spec: Cell::new(spec),
+            is_static,
+        };
+        let _restore = Restore(STORAGE.replace(&active));
+        f()
+    }
+
+    /// Returns the provider of the innermost running `enter`, or `None` outside one.
+    #[inline]
+    fn current<'a>() -> Option<&'a ActiveStorage> {
+        // SAFETY: a non-null pointer was set by an `enter` call that is still running on this
+        // thread (`Restore` resets it before the cell is dropped), and callers use the reference only
+        // within their own call, which ends before that `enter` does.
+        unsafe { STORAGE.get().as_ref() }
     }
 
     /// Execute an infallible function with access to the current thread-local storage provider.
     ///
     /// # Panics
     /// Panics if no storage context is set.
+    #[inline]
     fn with_storage<F, R>(f: F) -> R
     where
         F: FnOnce(&mut dyn PrecompileStorageProvider) -> R,
     {
-        assert!(
-            STORAGE.is_set(),
-            "No storage context. 'StorageCtx::enter' must be called first"
-        );
-        STORAGE.with(|cell| {
-            // SAFETY: `scoped_tls` ensures the pointer is only accessible within the closure scope.
-            // Holding the guard prevents re-entrant borrows.
-            let mut guard = cell.borrow_mut();
-            f(&mut **guard)
-        })
+        let active =
+            Self::current().expect("No storage context. 'StorageCtx::enter' must be called first");
+        // Holding the guard prevents re-entrant borrows.
+        let mut guard = active.provider.borrow_mut();
+        f(&mut **guard)
     }
 
     /// Execute a (fallible) function with access to the current thread-local storage provider.
+    #[inline]
     fn try_with_storage<F, R>(f: F) -> Result<R>
     where
         F: FnOnce(&mut dyn PrecompileStorageProvider) -> Result<R>,
     {
-        if !STORAGE.is_set() {
+        let Some(active) = Self::current() else {
             return Err(TempoPrecompileError::Fatal(
                 "No storage context. 'StorageCtx::enter' must be called first".to_string(),
             ));
-        }
-        STORAGE.with(|cell| {
-            // SAFETY: `scoped_tls` ensures the pointer is only accessible within the closure scope.
-            // Holding the guard prevents re-entrant borrows.
-            let mut guard = cell.borrow_mut();
-            f(&mut **guard)
-        })
+        };
+        // Holding the guard prevents re-entrant borrows.
+        let mut guard = active.provider.borrow_mut();
+        f(&mut **guard)
     }
 
     // `PrecompileStorageProvider` methods (with modified mutability for read-only methods)
@@ -106,6 +145,7 @@ impl StorageCtx {
     /// Executes a closure with access to the account info, returning the closure's result.
     ///
     /// This is an ergonomic wrapper that flattens the Result, avoiding double `?`.
+    #[inline]
     pub fn with_account_info<T>(
         &self,
         address: Address,
@@ -118,6 +158,13 @@ impl StorageCtx {
             })
         })?;
         result.unwrap()
+    }
+
+    /// Returns whether the account at `address` has non-empty bytecode, charging normal
+    /// account-access gas.
+    #[inline]
+    pub fn has_code(&self, address: Address) -> Result<bool> {
+        Self::try_with_storage(|s| s.has_code(address))
     }
 
     /// Reads the already-warm execution caller without charging account access twice.
@@ -172,36 +219,43 @@ impl StorageCtx {
     }
 
     /// Performs an SLOAD operation (persistent storage read).
+    #[inline]
     pub fn sload(&self, address: Address, key: U256) -> Result<U256> {
         Self::try_with_storage(|s| s.sload(address, key))
     }
 
     /// Performs a TLOAD operation (transient storage read).
+    #[inline]
     pub fn tload(&self, address: Address, key: U256) -> Result<U256> {
         Self::try_with_storage(|s| s.tload(address, key))
     }
 
     /// Performs an SSTORE operation (persistent storage write).
+    #[inline]
     pub fn sstore(&mut self, address: Address, key: U256, value: U256) -> Result<()> {
         Self::try_with_storage(|s| s.sstore(address, key, value))
     }
 
     /// Increments a persistent storage slot by `delta`.
+    #[inline]
     pub fn sinc(&mut self, address: Address, key: U256, delta: U256) -> Result<()> {
         Self::try_with_storage(|s| s.sinc(address, key, delta))
     }
 
     /// Decrements a persistent storage slot by `delta`.
+    #[inline]
     pub fn sdec(&mut self, address: Address, key: U256, delta: U256) -> Result<()> {
         Self::try_with_storage(|s| s.sdec(address, key, delta))
     }
 
     /// Performs a TSTORE operation (transient storage write).
+    #[inline]
     pub fn tstore(&mut self, address: Address, key: U256, value: U256) -> Result<()> {
         Self::try_with_storage(|s| s.tstore(address, key, value))
     }
 
     /// Emits an event from the given contract address.
+    #[inline]
     pub fn emit_event(&mut self, address: Address, event: LogData) -> Result<()> {
         Self::try_with_storage(|s| s.emit_event(address, event))
     }
@@ -258,8 +312,12 @@ impl StorageCtx {
     }
 
     /// Returns the currently active hardfork.
+    #[inline]
     pub fn spec(&self) -> TempoHardfork {
-        Self::with_storage(|s| s.spec())
+        Self::current()
+            .expect("No storage context. 'StorageCtx::enter' must be called first")
+            .spec
+            .get()
     }
 
     /// Returns the shared storage-actions recorder for the current storage context.
@@ -279,8 +337,11 @@ impl StorageCtx {
     }
 
     /// Returns whether the current call context is static.
+    #[inline]
     pub fn is_static(&self) -> bool {
-        Self::with_storage(|s| s.is_static())
+        Self::current()
+            .expect("No storage context. 'StorageCtx::enter' must be called first")
+            .is_static
     }
 
     /// The precompile this call frame runs, see [`PrecompileStorageProvider::call_frame_address`].
@@ -344,6 +405,7 @@ impl StorageCtx {
     ///
     /// Gas accounting is allowed during static execution and does not grant state-write access,
     /// so callers only need a shared storage context.
+    #[inline]
     pub fn deduct_gas(&self, gas: u64) -> Result<()> {
         Self::try_with_storage(|s| s.deduct_gas(gas))
     }
@@ -594,7 +656,10 @@ impl StorageCtx {
 
     /// NOTE: assumes storage tests always use the `HashMapStorageProvider`
     pub fn set_spec(&mut self, spec: TempoHardfork) {
-        self.as_hashmap().set_spec(spec)
+        self.as_hashmap().set_spec(spec);
+        if let Some(active) = Self::current() {
+            active.spec.set(spec);
+        }
     }
 
     /// NOTE: assumes storage tests always use the `HashMapStorageProvider`
@@ -660,6 +725,54 @@ mod tests {
                 StorageCtx::with_storage(|_| ())
             })
         });
+    }
+
+    #[test]
+    fn test_nested_enter_restores_outer_context() {
+        let mut outer = HashMapStorageProvider::new(1);
+        let mut inner = HashMapStorageProvider::new(2);
+        let ctx = StorageCtx;
+
+        StorageCtx::enter(&mut outer, || {
+            assert_eq!(ctx.chain_id(), 1);
+            StorageCtx::enter(&mut inner, || assert_eq!(ctx.chain_id(), 2));
+            assert_eq!(ctx.chain_id(), 1);
+        });
+
+        assert!(matches!(
+            ctx.sload(Address::ZERO, U256::ZERO),
+            Err(TempoPrecompileError::Fatal(_))
+        ));
+    }
+
+    #[test]
+    fn test_enter_restores_outer_context_after_panic() {
+        let mut outer = HashMapStorageProvider::new(1);
+        let mut inner = HashMapStorageProvider::new(2);
+        let ctx = StorageCtx;
+
+        StorageCtx::enter(&mut outer, || {
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                StorageCtx::enter(&mut inner, || panic!("callee panicked"))
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(ctx.chain_id(), 1);
+        });
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            StorageCtx::enter(&mut outer, || panic!("outer panicked"))
+        }));
+        assert!(unwound.is_err());
+        assert!(matches!(
+            ctx.sload(Address::ZERO, U256::ZERO),
+            Err(TempoPrecompileError::Fatal(_))
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "No storage context")]
+    fn test_with_storage_outside_enter_panics() {
+        StorageCtx.chain_id();
     }
 
     #[test]
