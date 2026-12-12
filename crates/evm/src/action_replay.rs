@@ -2,7 +2,7 @@ use crate::{TempoBlockExecutor, TempoEvmTypes, TempoHardfork, TempoTxResult};
 use alloy_consensus::transaction::TxHashRef;
 use alloy_primitives::{
     Address, B256, KECCAK256_EMPTY, U256,
-    map::{AddressMap, U256Map, hash_map::Entry},
+    map::{AddressMap, hash_map::Entry},
 };
 use evm2::{
     TxResult, TxResultWithState,
@@ -10,8 +10,7 @@ use evm2::{
     evm::{AccountInfo, CacheDB, DynDatabase, PendingState},
 };
 use reth_evm::{
-    BlockExecutionError, BlockExecutor, ExecutorTx, InternalBlockExecutionError, RecoveredTx,
-    execute::map_database_error,
+    BlockExecutionError, BlockExecutor, InternalBlockExecutionError, execute::map_database_error,
 };
 use tempo_precompiles::{
     NONCE_PRECOMPILE_ADDRESS,
@@ -23,18 +22,13 @@ use tempo_precompiles::{
 use tempo_primitives::account::encode_config_commitment;
 
 impl TempoBlockExecutor<'_> {
-    /// Commits a precomputed transaction by replaying recorded storage actions.
-    ///
-    /// `result_closure` observes the synthesized result before the replayed state is committed.
-    pub fn execute_transaction_with_actions(
+    /// Commits a precomputed transaction without constructing or cloning a [`crate::TempoTxEnv`].
+    pub fn execute_recovered_with_actions(
         &mut self,
-        tx: impl ExecutorTx<Self>,
+        original: &tempo_primitives::TempoTxEnvelope,
         replay: StorageActionReplay,
         result_closure: impl FnOnce(&TempoTxResult),
     ) -> Result<(), BlockExecutionError> {
-        let (_, recovered) = tx.into_parts();
-        let original = recovered.tx();
-
         let StorageActionReplay {
             result,
             accounts,
@@ -63,25 +57,27 @@ impl TempoBlockExecutor<'_> {
         } else {
             gas.tx_gas_used()
         };
-        self.validate_tx(
-            *original.tx_hash(),
-            is_system_tx,
-            self.is_payment(original),
-            block_gas_used,
-        )
-        .inspect_err(|_| self.replay_state.reset_tx_changes())?;
+        let is_payment = self.is_payment(original);
+        let next_section = self
+            .validate_tx(
+                *original.tx_hash(),
+                is_system_tx,
+                is_payment,
+                block_gas_used,
+            )
+            .inspect_err(|_| self.replay_state.reset_tx_changes())?;
 
         let result = TempoTxResult::new_precomputed(
             original,
             result,
             state,
             is_system_tx,
-            self.is_payment(original),
+            is_payment,
             block_gas_used,
         );
         result_closure(&result);
 
-        self.commit_transaction(result)
+        self.commit_validated_transaction(next_section, result)
             .inspect_err(|_| self.replay_state.reset_tx_changes())?;
 
         Ok(())
@@ -97,19 +93,14 @@ impl TempoBlockExecutor<'_> {
         let is_expiring_nonce = expiring_nonce.is_some();
 
         let spec = self.evm().config_spec_id();
-        for read in accounts {
-            if AccountRead::new(
-                read.address,
-                self.inner
-                    .evm_mut()
-                    .overlay_db_mut()
-                    .get_account(&read.address)
-                    .map_err(map_database_error)?
-                    .as_ref(),
-                spec,
-            )? != *read
-            {
-                return Err(StorageActionReplayError::ActionConflict.into());
+        {
+            let cache = &self.inner.evm().overlay_db().cache.accounts;
+            for read in accounts {
+                if let Some(cached) = cache.get(&read.address)
+                    && !read.matches_cached(cached.as_ref(), spec)?
+                {
+                    return Err(StorageActionReplayError::ActionConflict.into());
+                }
             }
         }
 
@@ -118,8 +109,9 @@ impl TempoBlockExecutor<'_> {
         }
 
         let db = self.inner.evm_mut().overlay_db_mut();
-        // Config commitments per account, as (before the tx, current).
-        let mut commitments = AddressMap::<(B256, B256)>::default();
+        // Config commitments per account, as (before the tx, current); allocated only if used.
+        let mut commitments: Option<AddressMap<(B256, B256)>> = None;
+        let mut storage_cursor = StorageCacheCursor::default();
         for action in actions {
             // Expiring nonces are handled above
             if is_expiring_nonce && action.address() == NONCE_PRECOMPILE_ADDRESS {
@@ -128,7 +120,13 @@ impl TempoBlockExecutor<'_> {
 
             match action {
                 StorageAction::Sload(address, key, value) => {
-                    let _ = self.replay_state.sload_exact(db, address, key, value)?;
+                    let _ = self.replay_state.sload_exact_cached(
+                        &db.cache,
+                        &mut storage_cursor,
+                        address,
+                        key,
+                        value,
+                    )?;
                 }
                 StorageAction::FeeTokenBalanceCheck(
                     address,
@@ -137,39 +135,65 @@ impl TempoBlockExecutor<'_> {
                     required,
                     sufficient,
                 ) => {
-                    let balance =
-                        self.replay_state
-                            .sload_current_or(db, address, key, sload_value)?;
+                    let balance = self.replay_state.sload_current_or_cached(
+                        &db.cache,
+                        &mut storage_cursor,
+                        address,
+                        key,
+                        sload_value,
+                    )?;
                     if (balance >= required) != sufficient {
                         return Err(StorageActionReplayError::ActionConflict.into());
                     }
                 }
                 StorageAction::Sstore(address, key, sload_value, value) => {
-                    self.replay_state
-                        .sstore_exact(db, address, key, sload_value, value)?;
+                    self.replay_state.sstore_exact_cached(
+                        &db.cache,
+                        &mut storage_cursor,
+                        address,
+                        key,
+                        sload_value,
+                        value,
+                    )?;
                 }
                 StorageAction::Sinc(address, key, sload_value, delta) => {
-                    let current =
-                        self.replay_state
-                            .sload_current_or(db, address, key, sload_value)?;
+                    let current = self.replay_state.sload_current_or_cached(
+                        &db.cache,
+                        &mut storage_cursor,
+                        address,
+                        key,
+                        sload_value,
+                    )?;
+                    if current.is_zero() && !sload_value.is_zero() {
+                        return Err(StorageActionReplayError::ActionConflict.into());
+                    }
                     let value = current
                         .checked_add(delta)
                         .ok_or(StorageActionReplayError::Overflow)?;
                     self.replay_state.sstore(address, key, value)?;
                 }
                 StorageAction::Sdec(address, key, sload_value, delta) => {
-                    let current =
-                        self.replay_state
-                            .sload_current_or(db, address, key, sload_value)?;
+                    let current = self.replay_state.sload_current_or_cached(
+                        &db.cache,
+                        &mut storage_cursor,
+                        address,
+                        key,
+                        sload_value,
+                    )?;
                     let value = current
                         .checked_sub(delta)
                         .ok_or(StorageActionReplayError::Underflow)?;
+                    if value.is_zero() && !sload_value.saturating_sub(delta).is_zero() {
+                        return Err(StorageActionReplayError::ActionConflict.into());
+                    }
                     self.replay_state.sstore(address, key, value)?;
                 }
                 StorageAction::FeeAmmSwap(key, sload_value, amount_in) => {
-                    let pool_slot = self.replay_state.sload_current_or(
-                        db,
-                        action.address(),
+                    let addr = action.address();
+                    let pool_slot = self.replay_state.sload_current_or_cached(
+                        &db.cache,
+                        &mut storage_cursor,
+                        addr,
                         key,
                         sload_value,
                     )?;
@@ -183,7 +207,7 @@ impl TempoBlockExecutor<'_> {
                     let value = pool
                         .encode_to_slot()
                         .map_err(|_| StorageActionReplayError::ActionConflict)?;
-                    self.replay_state.sstore(action.address(), key, value)?;
+                    self.replay_state.sstore(addr, key, value)?;
                 }
                 StorageAction::Marker(_) => {}
                 StorageAction::FeeAmmLiquidityCheck(
@@ -192,8 +216,9 @@ impl TempoBlockExecutor<'_> {
                     amount_out,
                     has_enough_liquidity,
                 ) => {
-                    let pool_slot = self.replay_state.sload_current_or(
-                        db,
+                    let pool_slot = self.replay_state.sload_current_or_cached(
+                        &db.cache,
+                        &mut storage_cursor,
                         action.address(),
                         key,
                         sload_value,
@@ -204,7 +229,9 @@ impl TempoBlockExecutor<'_> {
                     }
                 }
                 StorageAction::ConfigCommitment(address, before, after) => {
-                    let (_, current) = match commitments.entry(address) {
+                    storage_cursor = StorageCacheCursor::default();
+                    let map = commitments.get_or_insert_with(AddressMap::default);
+                    let (_, current) = match map.entry(address) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
                             let initial = Self::config_commitment(db, address, spec)?;
@@ -220,35 +247,53 @@ impl TempoBlockExecutor<'_> {
         }
 
         let mut state = PendingState::default();
+        let mut inserted_accounts: [Address; 8] = [Address::ZERO; 8];
+        let mut inserted_len = 0usize;
+        let mut inserted_overflow: Option<Vec<Address>> = None;
 
-        for (address, slots) in self.replay_state.tx_changes.iter() {
-            let mut inserted_account = false;
-            for (slot, change) in slots {
-                if !change.written {
-                    continue;
-                }
-
-                if !inserted_account {
-                    let original = db.get_account(address).map_err(map_database_error)?;
-                    state.insert_account(*address, original.clone(), original);
-                    inserted_account = true;
-                }
-                state.insert_storage(*address, *slot, change.original, change.current);
+        for change in &self.replay_state.tx_changes {
+            if !change.written {
+                continue;
             }
+            let address = change.address;
+            let already = inserted_accounts[..inserted_len].contains(&address)
+                || inserted_overflow
+                    .as_ref()
+                    .is_some_and(|v| v.contains(&address));
+            if !already {
+                let original = match db.cache.accounts.get(&address) {
+                    Some(cached) => cached.as_ref().map(clone_account_no_code),
+                    None => db
+                        .get_account(&address)
+                        .map_err(map_database_error)?
+                        .map(|info| clone_account_no_code(&info)),
+                };
+                let current = original.as_ref().map(clone_account_no_code);
+                state.insert_account(address, original, current);
+                if inserted_len < inserted_accounts.len() {
+                    inserted_accounts[inserted_len] = address;
+                    inserted_len += 1;
+                } else {
+                    inserted_overflow.get_or_insert_with(Vec::new).push(address);
+                }
+            }
+            state.insert_storage(address, change.slot, change.original, change.current);
         }
 
         // Mirrors set_config_commitment: the first commitment also installs the marker code.
-        for (address, (initial, commitment)) in commitments {
-            if initial == commitment {
-                continue;
+        if let Some(commitments) = commitments {
+            for (address, (initial, commitment)) in commitments {
+                if initial == commitment {
+                    continue;
+                }
+                let original = db.get_account(&address).map_err(map_database_error)?;
+                let mut current = original.clone().unwrap_or_default();
+                if initial.is_zero() {
+                    current = current.with_code(Bytecode::new_raw(CONFIGURABLE_ACCOUNT_CODE));
+                }
+                current.extension = encode_config_commitment(commitment).into();
+                state.insert_account(address, original, Some(current));
             }
-            let original = db.get_account(&address).map_err(map_database_error)?;
-            let mut current = original.clone().unwrap_or_default();
-            if initial.is_zero() {
-                current = current.with_code(Bytecode::new_raw(CONFIGURABLE_ACCOUNT_CODE));
-            }
-            current.extension = encode_config_commitment(commitment).into();
-            state.insert_account(address, original, Some(current));
         }
 
         Ok(state)
@@ -287,7 +332,7 @@ impl TempoBlockExecutor<'_> {
         let now = U256::from(block_timestamp);
         let ptr = self.replay_state.expiring_nonce.ring_ptr(db)?;
 
-        let seen_slot = nonce_manager.expiring_nonce_seen[expiring_nonce.hash].slot();
+        let seen_slot = expiring_nonce.seen_slot;
         let seen_expiry = db
             .get_storage(&NONCE_PRECOMPILE_ADDRESS, &seen_slot)
             .map_err(map_database_error)?;
@@ -298,7 +343,7 @@ impl TempoBlockExecutor<'_> {
         let ptr_u32 = ptr
             .try_into()
             .map_err(|_| StorageActionReplayError::ActionConflict)?;
-        let ring_slot = nonce_manager.expiring_nonce_ring[ptr_u32].slot();
+        let ring_slot = tempo_precompiles::nonce::expiring_nonce_ring_slot(ptr_u32);
         let old_hash = db
             .get_storage(&NONCE_PRECOMPILE_ADDRESS, &ring_slot)
             .map_err(map_database_error)?;
@@ -337,7 +382,7 @@ impl TempoBlockExecutor<'_> {
             .unwrap_or(U256::ZERO);
         self.replay_state.record_sstore(
             NONCE_PRECOMPILE_ADDRESS,
-            nonce_manager.expiring_nonce_ring_ptr.slot(),
+            *EXPIRING_NONCE_RING_PTR_SLOT,
             ptr,
             next,
         );
@@ -385,11 +430,10 @@ impl StorageActionReplay {
         expiring_nonce: Option<ExpiringNonceReplay>,
         spec: TempoHardfork,
     ) -> Result<Self, BlockExecutionError> {
-        let accounts = executed
-            .pending_state
-            .account_changes()
-            .map(|changes| AccountRead::new(changes.address, changes.original, spec))
-            .collect::<Result<_, _>>()?;
+        let mut accounts = Vec::with_capacity(6);
+        for changes in executed.pending_state.account_changes() {
+            accounts.push(AccountRead::new(changes.address, changes.original, spec)?);
+        }
         Ok(Self {
             result: executed.result,
             accounts,
@@ -430,18 +474,62 @@ impl AccountRead {
         Ok(Self {
             address,
             code_hash: info.code_hash,
-            commitment: account_config_commitment(info, spec)
-                .map_err(BlockExecutionError::other)?,
+            commitment: if info.extension.is_empty() {
+                B256::ZERO
+            } else {
+                account_config_commitment(info, spec).map_err(BlockExecutionError::other)?
+            },
             empty: info.is_empty(),
         })
+    }
+
+    /// Fast-path comparison against a cached [`AccountInfo`] without re-computing
+    /// `account_config_commitment` when the account has no extension.
+    #[inline]
+    fn matches_cached(
+        &self,
+        info: Option<&AccountInfo>,
+        spec: TempoHardfork,
+    ) -> Result<bool, BlockExecutionError> {
+        let Some(info) = info else {
+            return Ok(self.empty
+                && self.code_hash == KECCAK256_EMPTY
+                && self.commitment.is_zero());
+        };
+        if info.code_hash != self.code_hash || info.is_empty() != self.empty {
+            return Ok(false);
+        }
+        if info.extension.is_empty() && self.commitment.is_zero() {
+            return Ok(true);
+        }
+        Ok(
+            account_config_commitment(info, spec).map_err(BlockExecutionError::other)?
+                == self.commitment,
+        )
     }
 }
 
 /// Replay data for expiring nonce transactions.
 #[derive(Debug, Clone, Copy)]
 pub struct ExpiringNonceReplay {
+    /// Expiring-nonce replay hash.
     pub hash: B256,
+    /// Transaction `valid_before` timestamp.
     pub valid_before: u64,
+    /// Precomputed `NonceManager::expiring_nonce_seen[hash].slot()`.
+    pub seen_slot: U256,
+}
+
+impl ExpiringNonceReplay {
+    /// Creates replay data with `seen_slot` precomputed.
+    pub fn new(hash: B256, valid_before: u64) -> Self {
+        let seen_slot = NonceManager::new().expiring_nonce_seen[hash].slot();
+        Self {
+            hash,
+            valid_before,
+            seen_slot,
+        }
+    }
 }
 
 /// Reason a precomputed storage-action replay cannot be used.
@@ -484,8 +572,8 @@ impl From<StorageActionReplayError> for BlockExecutionError {
 
 #[derive(Debug, Default)]
 pub struct StorageActionReplayState {
-    /// Changes for the current transaction.
-    tx_changes: AddressMap<U256Map<SlotChange>>,
+    /// Changes for the current transaction (flat reusable buffer; typical tx touches ~6 slots).
+    tx_changes: Vec<TxSlotChange>,
     /// Expiring nonce replay state.
     expiring_nonce: ExpiringNonceReplayState,
 }
@@ -497,31 +585,28 @@ impl StorageActionReplayState {
     }
 
     /// Stores the value of a slot that has already been loaded for this transaction.
+    #[inline]
+    fn find_slot_mut(&mut self, address: Address, slot: U256) -> Option<&mut TxSlotChange> {
+        self.tx_changes
+            .iter_mut()
+            .find(|c| c.slot == slot && c.address == address)
+    }
+
     fn sstore(
         &mut self,
         address: Address,
         slot: U256,
         value: U256,
     ) -> Result<(), BlockExecutionError> {
-        // This helper only updates an already loaded tx-local slot value. First-touch
-        // absolute stores must go through `sstore_exact` with the action's recorded
-        // pre-store value; otherwise replay would invent `original` and reuse
-        // gas/refund data from a different storage transition.
         let change = self
-            .tx_changes
-            .get_mut(&address)
-            .and_then(|slots| slots.get_mut(&slot))
+            .find_slot_mut(address, slot)
             .ok_or(StorageActionReplayError::ActionConflict)?;
         change.current = value;
         change.written = true;
-
         Ok(())
     }
 
-    /// Stores the value of a slot after establishing its exact replay view.
-    ///
-    /// Uses [`Self::sload_exact`] to validate the recorded pre-store value against
-    /// the tx-local/cache view when available, then records the store.
+    #[allow(dead_code)]
     fn sstore_exact<DB>(
         &mut self,
         db: &CacheDB<DB>,
@@ -530,29 +615,129 @@ impl StorageActionReplayState {
         expected: U256,
         value: U256,
     ) -> Result<(), BlockExecutionError> {
-        // TODO: we can save on `self.tx_changes` lookup here
-        // by returning an entry from `self.sload_exact`
-        self.sload_exact(db, address, slot, expected)?;
-        self.sstore(address, slot, value)
+        if let Some(change) = self.find_slot_mut(address, slot) {
+            if change.current != expected {
+                return Err(StorageActionReplayError::ActionConflict.into());
+            }
+            change.current = value;
+            change.written = true;
+            return Ok(());
+        }
+        let current = Self::cached_storage_value(db, address, slot).unwrap_or(expected);
+        if current != expected {
+            return Err(StorageActionReplayError::ActionConflict.into());
+        }
+        self.tx_changes.push(TxSlotChange {
+            address,
+            slot,
+            original: current,
+            current: value,
+            written: true,
+        });
+        Ok(())
     }
 
     /// Records a storage slot write with a known transaction-start value.
     fn record_sstore(&mut self, address: Address, slot: U256, original: U256, current: U256) {
-        self.tx_changes
-            .entry(address)
-            .or_default()
-            .entry(slot)
-            .and_modify(|change| {
-                change.current = current;
-                change.written = true;
-            })
-            .or_insert(SlotChange {
+        if let Some(change) = self.find_slot_mut(address, slot) {
+            change.current = current;
+            change.written = true;
+        } else {
+            self.tx_changes.push(TxSlotChange {
+                address,
+                slot,
                 original,
                 current,
                 written: true,
             });
+        }
     }
 
+    #[inline]
+    fn sload_exact_cached<'a>(
+        &mut self,
+        cache: &'a evm2::evm::Cache,
+        cursor: &mut StorageCacheCursor<'a>,
+        address: Address,
+        slot: U256,
+        expected: U256,
+    ) -> Result<U256, BlockExecutionError> {
+        if let Some(change) = self.find_slot_mut(address, slot) {
+            if change.current != expected {
+                return Err(StorageActionReplayError::ActionConflict.into());
+            }
+            return Ok(change.current);
+        }
+        let current = cursor.get_storage(cache, address, slot).unwrap_or(expected);
+        if current != expected {
+            return Err(StorageActionReplayError::ActionConflict.into());
+        }
+        self.tx_changes.push(TxSlotChange {
+            address,
+            slot,
+            original: current,
+            current,
+            written: false,
+        });
+        Ok(current)
+    }
+
+    #[inline]
+    fn sload_current_or_cached<'a>(
+        &mut self,
+        cache: &'a evm2::evm::Cache,
+        cursor: &mut StorageCacheCursor<'a>,
+        address: Address,
+        slot: U256,
+        fallback: U256,
+    ) -> Result<U256, BlockExecutionError> {
+        if let Some(change) = self.find_slot_mut(address, slot) {
+            return Ok(change.current);
+        }
+        let current = cursor.get_storage(cache, address, slot).unwrap_or(fallback);
+        self.tx_changes.push(TxSlotChange {
+            address,
+            slot,
+            original: current,
+            current,
+            written: false,
+        });
+        Ok(current)
+    }
+
+    #[inline]
+    fn sstore_exact_cached<'a>(
+        &mut self,
+        cache: &'a evm2::evm::Cache,
+        cursor: &mut StorageCacheCursor<'a>,
+        address: Address,
+        slot: U256,
+        expected: U256,
+        value: U256,
+    ) -> Result<(), BlockExecutionError> {
+        if let Some(change) = self.find_slot_mut(address, slot) {
+            if change.current != expected {
+                return Err(StorageActionReplayError::ActionConflict.into());
+            }
+            change.current = value;
+            change.written = true;
+            return Ok(());
+        }
+        let current = cursor.get_storage(cache, address, slot).unwrap_or(expected);
+        if current != expected {
+            return Err(StorageActionReplayError::ActionConflict.into());
+        }
+        self.tx_changes.push(TxSlotChange {
+            address,
+            slot,
+            original: current,
+            current: value,
+            written: true,
+        });
+        Ok(())
+    }
+
+    #[allow(dead_code)]
     fn cached_storage_value<DB>(db: &CacheDB<DB>, address: Address, slot: U256) -> Option<U256> {
         db.cache.accounts.get(&address).and_then(|cached_account| {
             let Some(_account) = cached_account.as_ref() else {
@@ -577,6 +762,7 @@ impl StorageActionReplayState {
     /// If the tx has already touched the slot, validates that the current value matches `expected`.
     /// On first touch, uses the EVM state cache when available and requires it to match `expected`.
     /// When the slot is not cached, records `expected` as the current value.
+    #[allow(dead_code)]
     fn sload_exact<DB>(
         &mut self,
         db: &CacheDB<DB>,
@@ -584,37 +770,27 @@ impl StorageActionReplayState {
         slot: U256,
         expected: U256,
     ) -> Result<U256, BlockExecutionError> {
-        match self.tx_changes.entry(address).or_default().entry(slot) {
-            Entry::Occupied(change) => {
-                if change.get().current != expected {
-                    return Err(StorageActionReplayError::ActionConflict.into());
-                }
-                Ok(change.get().current)
+        if let Some(change) = self.find_slot_mut(address, slot) {
+            if change.current != expected {
+                return Err(StorageActionReplayError::ActionConflict.into());
             }
-            Entry::Vacant(change) => {
-                // We can avoid querying the database at all here, and instead rely on
-                // the EVM cache and expected value to determine the current value
-                let current = Self::cached_storage_value(db, address, slot)
-                    // If the slot was not found in cache, it means it's the first access,
-                    // and we can just use the expected value.
-                    .unwrap_or(expected);
-                if current != expected {
-                    return Err(StorageActionReplayError::ActionConflict.into());
-                }
-
-                change.insert(SlotChange {
-                    original: current,
-                    current,
-                    written: false,
-                });
-                Ok(current)
-            }
+            return Ok(change.current);
         }
+        let current = Self::cached_storage_value(db, address, slot).unwrap_or(expected);
+        if current != expected {
+            return Err(StorageActionReplayError::ActionConflict.into());
+        }
+        self.tx_changes.push(TxSlotChange {
+            address,
+            slot,
+            original: current,
+            current,
+            written: false,
+        });
+        Ok(current)
     }
 
-    /// Returns the current slot value for semantic replay.
-    ///
-    /// Falls back to `fallback` when the current value is not already known.
+    #[allow(dead_code)]
     fn sload_current_or<DB>(
         &mut self,
         db: &CacheDB<DB>,
@@ -622,18 +798,18 @@ impl StorageActionReplayState {
         slot: U256,
         fallback: U256,
     ) -> Result<U256, BlockExecutionError> {
-        match self.tx_changes.entry(address).or_default().entry(slot) {
-            Entry::Occupied(change) => Ok(change.get().current),
-            Entry::Vacant(change) => {
-                let current = Self::cached_storage_value(db, address, slot).unwrap_or(fallback);
-                change.insert(SlotChange {
-                    original: current,
-                    current,
-                    written: false,
-                });
-                Ok(current)
-            }
+        if let Some(change) = self.find_slot_mut(address, slot) {
+            return Ok(change.current);
         }
+        let current = Self::cached_storage_value(db, address, slot).unwrap_or(fallback);
+        self.tx_changes.push(TxSlotChange {
+            address,
+            slot,
+            original: current,
+            current,
+            written: false,
+        });
+        Ok(current)
     }
 
     /// Resets the accumulated transaction changes.
@@ -650,7 +826,9 @@ impl StorageActionReplayState {
 }
 
 #[derive(Debug)]
-struct SlotChange {
+struct TxSlotChange {
+    address: Address,
+    slot: U256,
     original: U256,
     current: U256,
     written: bool,
@@ -704,6 +882,68 @@ impl ExpiringNonceReplayState {
     }
 }
 
+#[inline]
+fn clone_account_no_code(info: &AccountInfo) -> AccountInfo {
+    AccountInfo {
+        balance: info.balance,
+        nonce: info.nonce,
+        code_hash: info.code_hash,
+        extension: info.extension.clone(),
+        ..Default::default()
+    }
+}
+
+static EXPIRING_NONCE_RING_PTR_SLOT: std::sync::LazyLock<U256> =
+    std::sync::LazyLock::new(|| NonceManager::new().expiring_nonce_ring_ptr.slot());
+
+#[derive(Default)]
+enum CachedAccountStorage<'a> {
+    #[default]
+    Empty,
+    NonExistent,
+    Uncached,
+    Storage(&'a evm2::evm::AccountStorageCache),
+}
+
+#[derive(Default)]
+struct StorageCacheCursor<'a> {
+    last_address: Option<Address>,
+    state: CachedAccountStorage<'a>,
+}
+
+impl<'a> StorageCacheCursor<'a> {
+    #[inline]
+    fn get_storage(
+        &mut self,
+        cache: &'a evm2::evm::Cache,
+        address: Address,
+        slot: U256,
+    ) -> Option<U256> {
+        if self.last_address != Some(address) {
+            self.last_address = Some(address);
+            self.state = match cache.accounts.get(&address) {
+                None => CachedAccountStorage::Uncached,
+                Some(None) => CachedAccountStorage::NonExistent,
+                Some(Some(_)) => match cache.storage.get(&address) {
+                    Some(storage) => CachedAccountStorage::Storage(storage),
+                    None => CachedAccountStorage::Uncached,
+                },
+            };
+        }
+        match self.state {
+            CachedAccountStorage::NonExistent => Some(U256::ZERO),
+            CachedAccountStorage::Storage(cached_storage) => {
+                if let Some(&val) = cached_storage.slots.get(&slot) {
+                    Some(val)
+                } else {
+                    cached_storage.wiped.then_some(U256::ZERO)
+                }
+            }
+            CachedAccountStorage::Empty | CachedAccountStorage::Uncached => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,7 +954,6 @@ mod tests {
     use alloy_consensus::{SignableTransaction, TxLegacy};
     use alloy_primitives::{Signature, TxKind};
     use evm2::evm::{InMemoryDB, precompile::NoPrecompiles};
-    use reth_primitives_traits::SignedTransaction;
     use std::sync::Arc;
     use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
     use tempo_primitives::TempoTxEnvelope;
@@ -755,7 +994,7 @@ mod tests {
     #[test]
     fn config_commitment_replays_only_when_unchanged() {
         let chainspec = test_chainspec();
-        let sender = Address::repeat_byte(0x11);
+        let sender = Address::repeat_byte(0x44);
         let current = B256::repeat_byte(0x77);
         let tx = TempoTxEnvelope::Legacy(
             TxLegacy {
@@ -788,11 +1027,7 @@ mod tests {
                 actions: vec![StorageAction::ConfigCommitment(sender, recorded, recorded)],
                 expiring_nonce: None,
             };
-            let result = executor.execute_transaction_with_actions(
-                tx.clone().with_signer(sender),
-                replay,
-                |_| {},
-            );
+            let result = executor.execute_recovered_with_actions(&tx, replay, |_| {});
             let reason = result
                 .as_ref()
                 .err()
@@ -841,7 +1076,7 @@ mod tests {
     #[test]
     fn config_commitment_write_replays_registration() {
         let chainspec = test_chainspec();
-        let sender = Address::repeat_byte(0x11);
+        let sender = Address::repeat_byte(0x44);
         let commitment = B256::repeat_byte(0x77);
         let tx = TempoTxEnvelope::Legacy(
             TxLegacy {
@@ -873,7 +1108,7 @@ mod tests {
             expiring_nonce: None,
         };
         executor
-            .execute_transaction_with_actions(tx.with_signer(sender), replay, |_| {})
+            .execute_recovered_with_actions(&tx, replay, |_| {})
             .unwrap();
         let info = executor
             .evm_mut()
@@ -894,7 +1129,6 @@ mod tests {
     #[test]
     fn rejected_replay_does_not_leak_expiring_nonce_pointer() {
         let chainspec = chainspec_with_general_gas_limit(&test_chainspec(), 30_000);
-        let sender = Address::repeat_byte(0x11);
         let tx = TempoTxEnvelope::Legacy(
             TxLegacy {
                 chain_id: Some(1),
@@ -917,14 +1151,14 @@ mod tests {
             },
             accounts: vec![],
             actions: vec![],
-            expiring_nonce: Some(ExpiringNonceReplay {
-                hash: B256::repeat_byte(0x99),
+            expiring_nonce: Some(ExpiringNonceReplay::new(
+                B256::repeat_byte(0x99),
                 valid_before,
-            }),
+            )),
         };
 
         let err = executor
-            .execute_transaction_with_actions(tx.with_signer(sender), replay, |_| {})
+            .execute_recovered_with_actions(&tx, replay, |_| {})
             .unwrap_err();
         assert_eq!(err.to_string(), "transaction exceeds its gas lane");
         assert_eq!(executor.replay_state.expiring_nonce.pending_ring_ptr, None);
@@ -1044,8 +1278,8 @@ mod tests {
         );
         let change = replay_state
             .tx_changes
-            .get(&address)
-            .and_then(|slots| slots.get(&slot))
+            .iter()
+            .find(|c| c.address == address && c.slot == slot)
             .expect("slot change recorded");
         assert_eq!(change.original, U256::from(10));
         assert_eq!(change.current, U256::from(10));
@@ -1070,8 +1304,8 @@ mod tests {
         );
         let change = replay_state
             .tx_changes
-            .get(&address)
-            .and_then(|slots| slots.get(&slot))
+            .iter()
+            .find(|c| c.address == address && c.slot == slot)
             .expect("slot change recorded");
         assert_eq!(change.original, U256::from(10));
         assert_eq!(change.current, U256::from(10));
@@ -1139,8 +1373,8 @@ mod tests {
 
         let change = replay_state
             .tx_changes
-            .get(&address)
-            .and_then(|slots| slots.get(&slot))
+            .iter()
+            .find(|c| c.address == address && c.slot == slot)
             .expect("slot change recorded");
         assert_eq!(change.original, U256::from(10));
         assert_eq!(change.current, U256::from(11));
@@ -1178,8 +1412,8 @@ mod tests {
 
         let change = replay_state
             .tx_changes
-            .get(&address)
-            .and_then(|slots| slots.get(&slot))
+            .iter()
+            .find(|c| c.address == address && c.slot == slot)
             .expect("slot change recorded");
         assert_eq!(change.original, U256::from(11));
         assert_eq!(change.current, U256::from(14));
