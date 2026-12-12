@@ -241,3 +241,47 @@ is retired by the same adapter that saw the votes.
 sending more finalizations. A fresh adapter must certify the next block (or the last block
 of the current epoch for 0x62/0x63) within five simulated seconds. Odd values also require a
 positive optimistic vote. The check only runs when an unfinalized fixture block remains.
+
+### Four validators
+
+Prefix a tape with `SMPL\0` instead of `MRSH\0`. This starts four Simplex engines with
+threshold signatures on Commonware's simulated network. Each validator runs its own
+buffered broadcast, P2P resolver, marshal, hybrid store, executor and Tempo DKG manager.
+The DKG managers exchange dealings, publish signed dealer logs and supply the boundary
+output. They decide when to exit and enter each epoch. Epoch channels are multiplexed:
+a vote for a later epoch tells a lagging node where to request its boundary certificate.
+
+The execution layer is still in memory. A small application bridge builds empty blocks,
+checks the embedded consensus context and DKG data, and keeps the committee fixed. It does
+not execute the EVM, run Tempo's proposal estimator or model changes to validator membership.
+A journal restart stops only the selected Simplex engine. Its application adapter is new;
+marshal, DKG, execution and their stores remain running.
+
+The setup reuses the eight-byte prefix. Byte 0 picks `6 + b % 25` heights per epoch.
+Bytes 1 and 2 vary link latency and jitter; byte 5 selects the executor heartbeat.
+Byte 6 bit 0 selects two epochs instead of one, bit 2 preserves the engine's canonical
+head on ancestor updates, and bit 3 enables leader skipping. Only the first 20 commands
+run. The scheduler seed still begins after all the encoded commands.
+
+| Command | Effect |
+| --- | --- |
+| 0–7 | Advance time by the normal sleep, capped at 500 ms |
+| 38–40 | Select validator `argument % 4`, initially zero |
+| 46 | Abort pending payload builds on the selected validator |
+| 48–50 | Repair the links of validator `argument % 4` |
+| 51 | Select validator `argument % 4` and change its links. `(argument / 4) % 5` chooses isolation, outbound cut, inbound cut, 50% loss or added latency and jitter |
+| 52–56 | Toggle holding the engine, suppressing payload IDs, omitting jobs or manual persistence |
+| `0xbf 0x38–0x3f` | Reopen the selected Simplex journal, up to three times |
+| `0xbf 0x40–0x43` | Wait for the selected validator to finalize the boundary (even) or its parent (odd) |
+| `0xbf 0x44–0x45` | Wait for a new ceremony request |
+| `0xbf 0x46–0x49` | Resolve boundary build outputs promptly (even) or after a leader timeout (odd) |
+
+A milestone waits at most 1.2 simulated seconds. Other commands advance the schedule without
+changing a fault. After healing, the next epoch continues voting without proposing past
+the target. This lets laggards observe future votes even after three peers finish first.
+
+The witness compares votes and certificates by round across all peers and journal lifetimes.
+It permits duplicate broadcasts and a notarize followed by a nullify. It also checks the
+marshal cursors against persistence, agreement at every reported height, and that all four
+validators install the same next polynomial and finish on the same block. Feature counts
+sum events across validators and can include repeated certificates; heights are per chain.

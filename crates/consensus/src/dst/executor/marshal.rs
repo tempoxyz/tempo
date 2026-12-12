@@ -61,6 +61,8 @@ use crate::{
     test_utils::{dkg_fixture, sign_finalization},
 };
 
+pub(super) mod cluster;
+
 const EPOCH_LENGTH: u64 = 4;
 const STEP: Duration = Duration::from_millis(10);
 const LIMIT: Duration = Duration::from_secs(5);
@@ -324,8 +326,14 @@ impl Application<deterministic::Context> for Bridge {
         );
         let attrs =
             TempoPayloadAttributes::new(None, 0, 0, Default::default(), expected.consensus_context);
-        let response = self.0.build_proposal(context, attrs, None).ok()?;
-        let payload = response.await.ok()?;
+        let response = self
+            .0
+            .build_proposal(context, attrs, None)
+            .expect("live executor");
+        // A newer proposal can cancel an outstanding payload job.
+        let Ok(payload) = response.await else {
+            return None;
+        };
         let block = Block::try_from_execution_block(payload.into_execution_data().block)
             .expect("valid fixture payload");
         assert_eq!(
@@ -616,11 +624,11 @@ pub(super) async fn simulate(
     let max_acks = 1 + usize::try_from(setup.floor % 4)?;
     let mut pair = Pair::start(context.child("node"), &network, &execution, max_acks).await?;
     let mut tip = 0;
-    let mut probe = None;
     let mut previous = 0;
     let mut cached = 0;
     let mut restarts = 0;
     let mut prefix_repairs = 0;
+    let mut probe = None;
     let mut requests: Vec<Handle<()>> = Vec::new();
     let outcomes = Arc::new(Mutex::new(Features::default()));
     let mut reported = 0;
