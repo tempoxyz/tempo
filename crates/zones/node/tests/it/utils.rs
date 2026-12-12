@@ -1359,6 +1359,7 @@ impl ZoneTestNode {
             )
             .apply(|mut c| {
                 c.network.discovery.disable_discovery = true;
+                c.builder.interval = zone_node::engine::OPEN_BLOCK_REBUILD_INTERVAL;
                 // A node attached to a real portal may have the standalone sequencer started
                 // after launch. Match production by making every settleable block durable
                 // immediately. Synthetic P2P nodes need the same policy for replication.
@@ -1428,7 +1429,8 @@ impl ZoneTestNode {
                 None,
             )
             .with_deposit_allowlist(deposit_allowlist)
-            .with_zone_state(zone_node::engine::zone_state_reader(provider.clone()));
+            .with_zone_state(zone_node::engine::zone_state_reader(provider.clone()))
+            .with_open_block();
             node_handle
                 .node
                 .task_executor

@@ -9,7 +9,7 @@ use alloy_eip7928::{BlockAccessIndex, BlockAccessList};
 use alloy_primitives::{Address, Bytes, TxKind};
 use alloy_sol_types::{SolCall as _, SolEvent as _};
 use evm2::{
-    SpecId, TxResultWithState,
+    EvmFeatures, SpecId, TxResultWithState,
     bytecode::Bytecode,
     evm::{Bal, HISTORY_STORAGE_ADDRESS, PendingState, SystemTx},
 };
@@ -251,6 +251,32 @@ impl<'a> ZoneBlockExecutor<'a> {
             ),
             phase: ZoneBlockPhase::AwaitingAdvanceTempo,
             prague_active,
+        }
+    }
+
+    /// Largest transaction gas limit that can pass the executor's block-capacity check.
+    pub fn remaining_transaction_gas(&self) -> u64 {
+        let evm = self.inner.evm();
+        let block_limit = evm.block().gas_limit.to::<u64>();
+        let version = evm.version();
+        let separate = version.feature(EvmFeatures::EIP8037);
+        let regular_used = if separate {
+            self.inner.inner.block_regular_gas_used
+        } else {
+            self.inner.inner.cumulative_gas_used
+        };
+        let regular_left = block_limit.saturating_sub(regular_used);
+        // The executor caps the regular-gas charge at the per-transaction limit, but not state
+        // gas. Match its check without using the header's combined gas from finalization.
+        let regular_limit = if regular_left >= version.tx_gas_limit_cap {
+            u64::MAX
+        } else {
+            regular_left
+        };
+        if separate {
+            regular_limit.min(block_limit.saturating_sub(self.inner.inner.block_state_gas_used))
+        } else {
+            regular_limit
         }
     }
 

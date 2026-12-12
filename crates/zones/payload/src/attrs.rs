@@ -5,7 +5,7 @@
 //! portion. This avoids pulling in Tempo-specific concepts the zone doesn't
 //! use (interrupts, subblocks, DKG extra-data).
 
-use alloy_primitives::{Address, B256, Bytes};
+use alloy_primitives::{Address, B256, Bytes, TxHash};
 use alloy_rpc_types_engine::{PayloadAttributes as EthPayloadAttributes, PayloadId};
 use alloy_rpc_types_eth::Withdrawal;
 use reth_node_api::{
@@ -14,10 +14,14 @@ use reth_node_api::{
 use reth_payload_primitives::PayloadAttributes;
 use reth_primitives_traits::{AlloyBlockHeader, SealedBlock, SealedHeader};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+};
 use tempo_node::engine::TempoEngineValidator;
 use tempo_payload_types::{TempoBuiltPayload, TempoExecutionData};
 use tempo_primitives::{Block, TempoHeader};
+use tokio::sync::Notify;
 use zone_l1::PreparedL1Block;
 
 /// Explicit opening Tempo system-call variant for a Zone payload.
@@ -74,6 +78,28 @@ pub struct ZonePayloadAttributes {
     /// encoding have already been performed by the engine; TIP-403 policy is
     /// enforced during `advanceTempo` when the deposits mint TIP-20 tokens.
     pub tempo_import: TempoImport,
+
+    /// In-process coordination between this payload job and the Zone engine.
+    #[serde(skip)]
+    pub build_state: ZonePayloadBuildState,
+}
+
+/// State shared by builds of a single Zone payload job, discarded with its attributes.
+#[derive(Debug, Clone, Default)]
+pub struct ZonePayloadBuildState {
+    /// A permit signals that the first completed build already included user transactions.
+    pub first_build_with_users: Arc<Notify>,
+    pub(crate) previous: Arc<Mutex<Option<PreviousBuild>>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PreviousBuild {
+    /// Only use this snapshot if Reth still reports the matching best payload.
+    pub(crate) best_hash: B256,
+    /// Pool candidates visible before the last attempt, even if an iterator rejected them.
+    pub(crate) considered: HashSet<TxHash>,
+    pub(crate) remaining_gas: u64,
+    pub(crate) remaining_bytes: usize,
 }
 
 impl reth_node_api::PayloadAttributes for ZonePayloadAttributes {
