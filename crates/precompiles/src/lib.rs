@@ -366,9 +366,14 @@ where
         if !has_input_gas(self.spec, evm.message_input(message).len(), gas.remaining()) {
             return Some(Err(PrecompileHalt::OutOfGas.into()));
         }
-        Some(self.execute_in_frame(evm, message, gas, |input| {
+        let start_len = self.actions.len();
+        let result = self.execute_in_frame(evm, message, gas, |input| {
             self.call_tempo(message.call_target, input, message.caller)
-        }))
+        });
+        if result.is_err() && self.actions.len() > start_len {
+            self.actions.mark_unreplayable();
+        }
+        Some(result)
     }
 }
 

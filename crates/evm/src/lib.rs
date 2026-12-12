@@ -19,6 +19,7 @@ mod instructions;
 #[cfg(feature = "jit")]
 pub mod jit;
 mod signature_gas;
+mod speculative_replay;
 #[cfg(test)]
 mod test_utils;
 mod transaction;
@@ -26,7 +27,7 @@ pub mod transaction_error;
 
 pub use action_replay::{
     AccountRead, ExpiringNonceReplay, StorageActionReplay, StorageActionReplayError,
-    StorageActionReplayOutcome, StorageActionReplayState,
+    StorageActionReplayOutcome, StorageActionReplayState, is_parallel_precompile_candidate,
 };
 pub use assemble::TempoBlockAssembler;
 pub use block::{
@@ -45,6 +46,9 @@ pub use handler::{
     TempoBlockEnv, TempoBlockExt, TempoConfig, TempoConfigSelector, TempoEvmExt, TempoEvmTypes,
     TempoTxResultExt, build_tempo_evm, configurable_account::account_access_gas,
     tempo_execution_config, tempo_opcode_config, tempo_tx_registry,
+};
+pub use speculative_replay::{
+    ExactAccountRead, ExactSlotAccess, SpeculativeEvmReplay, TxReplay, is_speculative_evm_candidate,
 };
 pub use transaction::{ExecutionContext, RecoveredTxEnvelope, TempoAaTx, TempoEvmTx, TempoTxEnv};
 pub use transaction_error::{FeePaymentError, TempoInvalidTransaction};
