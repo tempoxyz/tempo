@@ -1,21 +1,20 @@
 use commonware_actor::Feedback;
-use commonware_codec::DecodeExt as _;
 use commonware_consensus::{Reporter, marshal};
 use tempo_node::{gossip::wire, rpc::consensus::Event};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     consensus::Block,
-    gossip::{Certificate, CertificateError, CertificateMailbox},
+    gossip::{CertificateError, CertificateMailbox},
 };
 
 #[derive(Debug)]
 pub(super) enum Message {
     Event(Box<Event>),
     Finalized(marshal::Update<Block>),
-    /// A gossiped certificate waiting for verification.
+    /// A gossiped certificate waiting to be decoded and verified.
     Certificate {
-        certificate: Box<Certificate>,
+        certificate: wire::Certificate,
         response: oneshot::Sender<eyre::Result<(), CertificateError>>,
     },
 }
@@ -39,22 +38,10 @@ impl CertificateMailbox for Mailbox {
         certificate: wire::Certificate,
     ) -> oneshot::Receiver<eyre::Result<(), CertificateError>> {
         let (response, receiver) = oneshot::channel();
-        // Every epoch this node can follow uses the threshold scheme, so a
-        // certificate of another scheme cannot be the one its epoch needs.
-        let decoded = match certificate.scheme() {
-            wire::Scheme::Bls12381Threshold => {
-                Certificate::decode(commonware_codec::Copying(certificate.finalization())).ok()
-            }
-            wire::Scheme::MlDsa65 => None,
-        };
-        let Some(certificate) = decoded else {
-            let _ = response.send(Err(CertificateError::Invalid));
-            return receiver;
-        };
         // If the driver has stopped, the response sender is dropped and the
         // caller receives an error.
         let _ = self.0.send(Message::Certificate {
-            certificate: Box::new(certificate),
+            certificate,
             response,
         });
         receiver

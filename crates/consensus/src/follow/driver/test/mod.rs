@@ -576,7 +576,7 @@ fn gossiped_certificate_failing_registered_scheme_is_invalid() {
 
 /// The scheme a certificate names is part of what is verified. A threshold
 /// finalization that names another scheme, or one that does not decode, is
-/// invalid without reaching the driver.
+/// invalid and is not reported to marshal.
 #[test_case(wire::Scheme::MlDsa65, 0)]
 #[test_case(wire::Scheme::Bls12381Threshold, 1)]
 fn gossiped_certificate_not_in_the_layout_of_its_scheme_is_invalid(
@@ -599,7 +599,7 @@ fn gossiped_certificate_not_in_the_layout_of_its_scheme_is_invalid(
             .mailbox
             .process_certificate(certificate)
             .await
-            .expect("the mailbox answers");
+            .expect("driver should answer");
 
         assert_eq!(result, Err(CertificateError::Invalid));
         assert_eq!(rig.marshal.report_count(), 0);
