@@ -103,9 +103,11 @@ pub mod signature {
     pub const RUNTIME_STALLED: &str = "EXEC-RUNTIME-STALLED";
     /// The actor exited without a fatal fault being injected.
     pub const ACTOR_EXITED: &str = "EXEC-ACTOR-EXITED";
-    /// The actor kept running after the execution layer rejected one of its forkchoice updates.
+    /// The actor kept running after the execution layer rejected one of its forkchoice updates,
+    /// or after an engine call failed with a transport error.
     pub const FATAL_NO_SHUTDOWN: &str = "EXEC-FATAL-NO-SHUTDOWN";
-    /// The actor called the engine again after the execution layer rejected a forkchoice update.
+    /// The actor called the engine again after the execution layer rejected a forkchoice update,
+    /// or after an engine call failed with a transport error.
     pub const FATAL_CALLS_AFTER_REJECTION: &str = "EXEC-FATAL-CALLS-AFTER-REJECTION";
     /// Finalized reports did not strictly increase in height.
     pub const FINALIZED_NOT_MONOTONIC: &str = "EXEC-FINALIZED-NOT-MONOTONIC";
@@ -313,6 +315,14 @@ struct Setup {
     heartbeat: Duration,
     validator: bool,
     manual_persistence: bool,
+    /// The execution layer's head is a block of a nullified view instead of the chain's block at
+    /// its height, as after a crash while consensus moved on.
+    side_branch_head: bool,
+    /// Marshal pruned its finalized blocks up to the floor that the execution layer still has, so
+    /// the startup backfill reads them from the execution layer.
+    pruned_marshal: bool,
+    /// Readiness checks the execution layer answers "not ready" at startup.
+    readiness_delay: u64,
 }
 
 impl Setup {
@@ -335,6 +345,9 @@ impl Setup {
             heartbeat,
             validator: flags & 1 == 1,
             manual_persistence: flags & 2 == 2,
+            side_branch_head: flags & 4 == 4,
+            pruned_marshal: flags & 8 == 8,
+            readiness_delay: u64::from((flags >> 4) & 3),
         }
     }
 }
@@ -370,7 +383,7 @@ enum Op {
     Cancel { request: u8 },
     /// Serves one open marshal fetch, or all of them.
     FulfilFetches { which: u8 },
-    /// Makes marshal give up on one open fetch.
+    /// Makes marshal give up on one open fetch, or on all of them for [`u8::MAX`].
     DropFetch { which: u8 },
     /// Holds or releases every engine response.
     HoldEngine(bool),
@@ -384,6 +397,17 @@ enum Op {
     Persist { height: u8 },
     /// Rejects every forkchoice update, which the actor must treat as fatal. Ends the scenario.
     RejectForkchoiceUpdates,
+    /// Fails the next new-payload request with a transport error, which the actor must treat as
+    /// fatal. The scenario ends once it is sent.
+    FailNewPayload,
+    /// Fails the next forkchoice update with a transport error, which the actor must treat as
+    /// fatal. The scenario ends once it is sent.
+    FailForkchoiceUpdate,
+    /// Fails every execution-layer block lookup, or stops doing so. The actor falls back to
+    /// marshal.
+    FailBlockLookups(bool),
+    /// Reports a new consensus context selecting the newest context's parent again.
+    Reselect,
 }
 
 impl Op {
@@ -432,7 +456,10 @@ impl Op {
             57..=58 => Self::Persist {
                 height: cursor.next(),
             },
-            59..=62 => Self::Sleep(tag - 55),
+            59 => Self::FailNewPayload,
+            60 => Self::FailForkchoiceUpdate,
+            61 => Self::FailBlockLookups(cursor.next() & 1 == 1),
+            62 => Self::Reselect,
             _ => match cursor.next() {
                 FATAL_PARAM => Self::RejectForkchoiceUpdates,
                 other => Self::Sleep(other),
@@ -484,6 +511,17 @@ impl Tree {
     /// Creates a block on `parent` in a fresh view.
     fn add_child(&mut self, parent: usize, proposer_seed: u64, invalid: bool) -> usize {
         let view = self.take_view();
+        self.add_child_in_view(parent, view, proposer_seed, invalid)
+    }
+
+    /// Creates a block on `parent` in `view`, which no other block or context uses.
+    fn add_child_in_view(
+        &mut self,
+        parent: usize,
+        view: u64,
+        proposer_seed: u64,
+        invalid: bool,
+    ) -> usize {
         let (parent_view, height, parent_digest) = {
             let parent = &self.nodes[parent];
             (parent.view, parent.height + 1, parent.digest)
@@ -645,9 +683,11 @@ async fn simulate(
     ops_executed: Arc<Mutex<usize>>,
 ) -> Report {
     let mut tree = Tree::new();
-    // One chain at views equal to heights; the finalized chain is its prefix up to the tip.
+    // One chain at views twice its heights, so that every other view was nullified; the finalized
+    // chain is its prefix up to the tip.
     let mut chain = vec![0];
     for _ in 0..setup.prehistory {
+        tree.take_view();
         let child = tree.add_child(
             *chain.last().expect("never empty"),
             OTHER_PROPOSER_SEED,
@@ -659,18 +699,40 @@ async fn simulate(
     tree.finalized =
         chain[..=usize::try_from(setup.network_tip).expect("heights stay small")].to_vec();
     let execution = FakeExecution::new();
-    for height in 1..=setup.execution_head {
+    // A side branch replaces the execution layer's head with a block in the nullified view
+    // just before the chain's block at that height.
+    let side_branch = setup.side_branch_head && setup.execution_head > setup.execution_finalized;
+    let canonical_height = setup.execution_head - u64::from(side_branch);
+    for height in 1..=canonical_height {
         execution.seed_canonical_block(tree.block(at(height)));
     }
+    if side_branch {
+        let parent = at(canonical_height);
+        let view = tree.nodes[parent].view + 1;
+        let side = tree.add_child_in_view(parent, view, OTHER_PROPOSER_SEED, false);
+        execution.seed_canonical_block(tree.block(side));
+    }
+    execution.delay_readiness(setup.readiness_delay);
     if setup.execution_finalized > 0 {
         let finalized = at(setup.execution_finalized);
         execution.set_finalized(setup.execution_finalized, tree.nodes[finalized].digest);
     }
     execution.set_manual_persistence(setup.manual_persistence);
     let marshal = FakeMarshal::new();
+    // Marshal serves genesis like any finalized block, also while execution-layer lookups fail.
+    if let Ok(Some(genesis)) = execution.block_by_digest(GENESIS) {
+        marshal.add_block(genesis);
+    }
+    let pruned = if setup.pruned_marshal {
+        setup.floor.min(canonical_height)
+    } else {
+        0
+    };
     for height in 1..=setup.network_tip {
         let node = tree.finalized_at(height);
-        marshal.add_block(tree.block(node).clone());
+        if height > pruned {
+            marshal.add_block(tree.block(node).clone());
+        }
         marshal.add_info(height, tree.nodes[node].digest);
     }
     let tip = &tree.nodes[tree.finalized_at(setup.network_tip)];
@@ -723,11 +785,11 @@ async fn simulate(
         }
         scenario.apply(op).await;
         *ops_executed.lock() += 1;
-        if scenario.fatal.is_some() {
+        if scenario.fatal_fault() {
             break;
         }
     }
-    if scenario.fatal.is_some() {
+    if scenario.fatal_fault() {
         scenario.await_shutdown().await;
     } else if !scenario.actor_exited() {
         scenario.heal_and_settle().await;
@@ -736,6 +798,11 @@ async fn simulate(
 }
 
 impl Scenario {
+    /// Whether a fault the actor must treat as fatal was injected or hit.
+    fn fatal_fault(&self) -> bool {
+        self.fatal.is_some() || self.harness.execution.failed_engine_call().is_some()
+    }
+
     /// Whether the actor exited, recording how the first time it is seen.
     fn actor_exited(&mut self) -> bool {
         if self.actor_exit.is_none()
@@ -887,7 +954,11 @@ impl Scenario {
             }
             Op::DropFetch { which } => {
                 let fetches = self.harness.marshal.open_subscriptions();
-                if !fetches.is_empty() {
+                if which == u8::MAX {
+                    for (digest, _) in fetches {
+                        self.harness.marshal.drop_subscription(digest);
+                    }
+                } else if !fetches.is_empty() {
                     let (digest, _) = fetches[usize::from(which) % fetches.len()];
                     self.harness.marshal.drop_subscription(digest);
                 }
@@ -901,6 +972,17 @@ impl Scenario {
                 execution.hold_engine(false);
                 execution.reject_all_fcus(true);
                 self.fatal = Some(execution.calls().len());
+            }
+            Op::FailNewPayload => execution.fail_next_new_payload(true),
+            Op::FailForkchoiceUpdate => execution.fail_next_fcu(true),
+            Op::FailBlockLookups(fail) => execution.fail_block_lookups(fail),
+            Op::Reselect => {
+                let tip = self.tree.finalized_tip();
+                if let Some((_, parent)) = self.latest_context
+                    && self.tree.descends_from(parent, tip)
+                {
+                    self.report_pending_head(parent);
+                }
             }
         }
     }
@@ -1144,7 +1226,9 @@ impl Scenario {
     /// Delivers the finalized chain up to the announced tip first: an actor whose tracked
     /// finality is below the execution layer's skips its forkchoice updates as stale.
     async fn await_shutdown(&mut self) {
-        while self.delivered < self.network_tip {
+        // A held engine would keep a failing call from answering.
+        self.harness.execution.hold_engine(false);
+        while self.delivered < self.network_tip && !self.actor_exited() {
             self.deliver_next_finalized();
         }
         let deadline = self.harness.context.current() + self.heartbeat * 2 + FATAL_GRACE;
@@ -1165,6 +1249,9 @@ impl Scenario {
         execution.suppress_payload_ids(false);
         execution.omit_payload_job(false);
         execution.set_manual_persistence(false);
+        execution.fail_next_new_payload(false);
+        execution.fail_next_fcu(false);
+        execution.fail_block_lookups(false);
         let head = execution.head();
         if let Some(&node) = self.tree.by_digest.get(&head.0) {
             execution.persist(self.tree.nodes[node].height, head);
@@ -1313,26 +1400,35 @@ impl Scenario {
                 !self.tree.descends_from(node, tip) && !self.tree.descends_from(tip, node)
             })),
             marshal_fetches: count(self.harness.marshal.subscribe_log().iter()),
-            fatal_fault_injected: self.fatal.is_some(),
+            fatal_fault_injected: self.fatal_fault(),
             actor_exited,
             ..Features::default()
         };
 
-        // The first forkchoice update the execution layer rejected.
+        // The first engine call that failed: a forkchoice update the execution layer rejected,
+        // or one that failed with an injected transport error.
         let rejected = self.fatal.and_then(|injected| {
             (injected..calls.len()).find(|&position| matches!(calls[position], ElCall::Fcu { .. }))
         });
-        match (&self.actor_exit, self.fatal, rejected) {
-            (Some(exit), None, _) => violations.push(Violation {
+        let failed = self.harness.execution.failed_engine_call();
+        let rejected = match (rejected, failed) {
+            (Some(rejected), Some(failed)) => Some(rejected.min(failed)),
+            (rejected, failed) => rejected.or(failed),
+        };
+        // A failed block lookup is fatal during the startup backfill, which can overlap the
+        // first operations, and is not afterwards.
+        let exit_expected = self.fatal_fault() || self.harness.execution.failed_block_lookups() > 0;
+        match (&self.actor_exit, exit_expected, rejected) {
+            (Some(exit), false, _) => violations.push(Violation {
                 signature: signature::ACTOR_EXITED,
                 details: format!(
                     "actor {exit}; last engine calls: {:?}",
                     &calls[calls.len().saturating_sub(4)..],
                 ),
             }),
-            (None, Some(_), Some(position)) => violations.push(Violation {
+            (None, _, Some(position)) => violations.push(Violation {
                 signature: signature::FATAL_NO_SHUTDOWN,
-                details: format!("rejected forkchoice update {:?}", calls[position]),
+                details: format!("failed engine call {:?}", calls[position]),
             }),
             _ => {}
         }
@@ -1343,7 +1439,7 @@ impl Scenario {
         {
             violations.push(Violation {
                 signature: signature::FATAL_CALLS_AFTER_REJECTION,
-                details: format!("{call:?} after rejected {:?}", calls[position]),
+                details: format!("{call:?} after failed {:?}", calls[position]),
             });
         }
 

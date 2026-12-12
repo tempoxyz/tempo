@@ -292,6 +292,19 @@ struct FakeExecutionInner {
     engine_held: watch::Sender<bool>,
     /// The head of the forkchoice update that registered each payload build.
     payload_parents: Mutex<HashMap<PayloadId, B256>>,
+    /// Fails the next new-payload request with a transport error.
+    fail_next_new_payload: AtomicBool,
+    /// Fails the next forkchoice update with a transport error.
+    fail_next_fcu: AtomicBool,
+    /// The position in [`FakeExecutionInner::calls`] of the first engine call
+    /// that failed with an injected transport error.
+    failed_engine_call: Mutex<Option<usize>>,
+    /// Fails every block lookup while set.
+    fail_block_lookups: AtomicBool,
+    /// Block lookups that failed because of [`Self::fail_block_lookups`].
+    failed_block_lookups: AtomicU64,
+    /// Readiness checks still to answer "not ready" without asking the engine.
+    not_ready: Mutex<u64>,
 }
 
 /// Records cancellation when an unresolved fake payload future is dropped.
@@ -361,6 +374,12 @@ impl FakeExecution {
                 manual_persistence: AtomicBool::new(false),
                 engine_held: watch::Sender::new(false),
                 payload_parents: Mutex::new(HashMap::new()),
+                fail_next_new_payload: AtomicBool::new(false),
+                fail_next_fcu: AtomicBool::new(false),
+                failed_engine_call: Mutex::new(None),
+                fail_block_lookups: AtomicBool::new(false),
+                failed_block_lookups: AtomicU64::new(0),
+                not_ready: Mutex::new(0),
             }),
         }
     }
@@ -542,6 +561,47 @@ impl FakeExecution {
         self.inner.omit_payload_job.store(omit, Ordering::SeqCst);
     }
 
+    /// Fails the next new-payload request with a transport error, or stops
+    /// doing so if it has not been sent yet.
+    pub(crate) fn fail_next_new_payload(&self, fail: bool) {
+        self.inner
+            .fail_next_new_payload
+            .store(fail, Ordering::SeqCst);
+    }
+
+    /// Fails the next forkchoice update with a transport error, or stops
+    /// doing so if it has not been sent yet.
+    pub(crate) fn fail_next_fcu(&self, fail: bool) {
+        self.inner.fail_next_fcu.store(fail, Ordering::SeqCst);
+    }
+
+    /// The position in [`Self::calls`] of the first engine call that failed
+    /// with an injected transport error.
+    pub(crate) fn failed_engine_call(&self) -> Option<usize> {
+        *self.inner.failed_engine_call.lock()
+    }
+
+    /// Fails every block lookup while `fail` is set.
+    pub(crate) fn fail_block_lookups(&self, fail: bool) {
+        self.inner.fail_block_lookups.store(fail, Ordering::SeqCst);
+    }
+
+    /// Block lookups that failed because of [`Self::fail_block_lookups`].
+    pub(crate) fn failed_block_lookups(&self) -> u64 {
+        self.inner.failed_block_lookups.load(Ordering::SeqCst)
+    }
+
+    /// Answers the next `checks` readiness checks with "not ready".
+    pub(crate) fn delay_readiness(&self, checks: u64) {
+        *self.inner.not_ready.lock() = checks;
+    }
+
+    /// Records the engine call just recorded as failed, if it is the first.
+    fn record_engine_failure(&self) {
+        let position = self.inner.calls.lock().len() - 1;
+        self.inner.failed_engine_call.lock().get_or_insert(position);
+    }
+
     // ---- payload builds ----
 
     /// Auto-delivers `payload` to the next payload build registered by an
@@ -681,6 +741,31 @@ impl FakeExecution {
 }
 
 impl ExecutionLayer for FakeExecution {
+    fn is_ready(&self) -> impl Future<Output = eyre::Result<bool>> + Send + 'static {
+        let delayed = {
+            let mut not_ready = self.inner.not_ready.lock();
+            let delayed = *not_ready > 0;
+            *not_ready = not_ready.saturating_sub(1);
+            delayed
+        };
+        let execution = self.clone();
+        async move {
+            if delayed {
+                return Ok(false);
+            }
+            let response = execution
+                .fork_choice_updated(execution.current_forkchoice_state()?, None)
+                .await?;
+            if response.is_valid() {
+                return Ok(true);
+            }
+            if response.payload_status.is_syncing() {
+                return Ok(false);
+            }
+            Err(Report::msg(response.payload_status))
+        }
+    }
+
     fn current_forkchoice_state(&self) -> eyre::Result<ForkchoiceState> {
         let state = self.inner.state.lock();
         eyre::ensure!(!state.head.is_zero(), "fake has a zero canonical head");
@@ -737,6 +822,12 @@ impl ExecutionLayer for FakeExecution {
     }
 
     fn block_by_digest(&self, digest: Digest) -> eyre::Result<Option<Block>> {
+        if self.inner.fail_block_lookups.load(Ordering::SeqCst) {
+            self.inner
+                .failed_block_lookups
+                .fetch_add(1, Ordering::SeqCst);
+            eyre::bail!("injected block lookup failure for `{digest}`");
+        }
         if let Some(outcome) = self.inner.block_overrides.pop(&digest.0) {
             return outcome
                 .map_err(Report::msg)
@@ -756,6 +847,13 @@ impl ExecutionLayer for FakeExecution {
             block.parent_digest().0,
         );
         self.record(ElCall::NewPayload(Digest(digest)));
+        let fail = self
+            .inner
+            .fail_next_new_payload
+            .swap(false, Ordering::SeqCst);
+        if fail {
+            self.record_engine_failure();
+        }
         let scripted_result = match self.inner.payload_overrides.next_scripted(&digest) {
             NextScriptedResult::Scripted(result) => Some(result),
             NextScriptedResult::Unscripted => None,
@@ -769,6 +867,12 @@ impl ExecutionLayer for FakeExecution {
 
         async move {
             wait_for_engine(&mut engine_held).await;
+            if fail {
+                eyre::bail!(
+                    "injected new-payload transport error for `{}`",
+                    Digest(digest)
+                );
+            }
             let outcome = match scripted_result {
                 Some(result) => result.resolve().await,
                 None => {
@@ -833,10 +937,20 @@ impl ExecutionLayer for FakeExecution {
                 .push(attributes.clone());
         }
 
+        let fail = self.inner.fail_next_fcu.swap(false, Ordering::SeqCst);
+        if fail {
+            self.record_engine_failure();
+        }
         let execution = self.clone();
         let mut engine_held = self.inner.engine_held.subscribe();
         async move {
             wait_for_engine(&mut engine_held).await;
+            if fail {
+                eyre::bail!(
+                    "injected forkchoice-update transport error for head `{}`",
+                    Digest(state.head_block_hash)
+                );
+            }
             let outcome = if execution.inner.reject_all_fcus.load(Ordering::SeqCst) {
                 Ok(PayloadStatusEnum::Invalid {
                     validation_error: "rejected by test".into(),
