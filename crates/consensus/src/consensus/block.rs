@@ -2,7 +2,7 @@
 //!
 //! The Tempo [`Block`] wraps the execution-layer block transmitted over commonware p2p.
 
-use alloy_consensus::BlockHeader as _;
+use alloy_consensus::{BlockHeader as _, proofs::ordered_trie_root_encoded};
 use alloy_primitives::{B256, Bytes};
 use bytes::{Buf, BufMut};
 use commonware_codec::{EncodeSize, Read, Write};
@@ -26,6 +26,7 @@ use tracing::warn;
 use crate::consensus::Digest;
 use tempo_evm::consensus::{
     MAX_BLOCK_TRANSACTIONS, TempoConsensusError, validate_body_against_header,
+    validate_body_against_header_with_transactions_root,
 };
 
 /// Error message for a block with more than [`MAX_BLOCK_TRANSACTIONS`] transactions.
@@ -71,6 +72,21 @@ impl Block {
     {
         let execution_block = execution_block.into();
         validate_body_against_header(execution_block.body(), execution_block.header())?;
+        Self::try_from_execution_block_with_checked_body(execution_block, execution_block_encoded)
+    }
+
+    /// Creates a block with the checks of [`Self::try_from_execution_block_with_encoded_cache`]
+    /// except the body against the header, which the caller has checked or which holds by
+    /// construction: the payload builder computes the header's commitments from the body it
+    /// returns, so checking a payload this node built again would only delay its proposal.
+    pub(crate) fn try_from_execution_block_with_checked_body<T>(
+        execution_block: T,
+        execution_block_encoded: EncodedBlock,
+    ) -> Result<Self, Error>
+    where
+        T: Into<SealedOrRecoveredBlock<tempo_primitives::Block>>,
+    {
+        let execution_block = execution_block.into();
         let transaction_count = execution_block.body().transactions.len();
         if transaction_count > MAX_BLOCK_TRANSACTIONS {
             return Err(
@@ -231,6 +247,8 @@ impl Read for Block {
         let mut transactions =
             alloy_rlp::Header::decode_bytes(&mut fields, true).map_err(rlp_error)?;
         let mut transaction_count = 0;
+        // The EIP-2718 encoding of each transaction, which its transactions root leaf holds.
+        let mut encoded_transactions = Vec::new();
         while !transactions.is_empty() {
             transaction_count += 1;
             if transaction_count > MAX_BLOCK_TRANSACTIONS {
@@ -242,7 +260,13 @@ impl Read for Block {
             let mut item = transactions;
             let tx_header = alloy_rlp::Header::decode(&mut item).map_err(rlp_error)?;
             if tx_header.list {
-                transactions = &item[tx_header.payload_length..];
+                // Skip the legacy transaction's list; `decode_bytes` checks its length against the
+                // remaining input.
+                let mut rest = transactions;
+                alloy_rlp::Header::decode_bytes(&mut rest, true).map_err(rlp_error)?;
+                // `rest` is a suffix of `transactions`.
+                encoded_transactions.push(&transactions[..transactions.len() - rest.len()]);
+                transactions = rest;
             } else {
                 // `item` starts at the type byte: past the string header, or where it was for a bare
                 // type byte, which `Header::decode` reads as a one-byte string without advancing.
@@ -251,6 +275,8 @@ impl Read for Block {
                     .ok_or_else(|| rlp_error(alloy_rlp::Error::InputTooShort))?;
                 // Skip the typed transaction's list.
                 alloy_rlp::Header::decode_bytes(&mut transactions, true).map_err(rlp_error)?;
+                // `transactions` is a suffix of `item`.
+                encoded_transactions.push(&item[..item.len() - transactions.len()]);
             }
         }
 
@@ -260,11 +286,23 @@ impl Read for Block {
         .map_err(|rlp_err| {
             commonware_codec::Error::Wrapped("reading RLP encoded block", rlp_err.into())
         })?;
+        // Decoding accepts only canonical encodings, so a block that decodes holds exactly the
+        // transactions whose encodings are hashed here. The root is computed on the calling task:
+        // `Read` has no runtime context to spawn work through.
+        let transactions_root = ordered_trie_root_encoded(&encoded_transactions);
+        let validating = |error: Error| {
+            commonware_codec::Error::Wrapped("validating execution block", error.into())
+        };
+        validate_body_against_header_with_transactions_root(
+            inner.body(),
+            inner.header(),
+            transactions_root,
+        )
+        .map_err(|error| validating(error.into()))?;
 
         let execution_block_encoded = EncodedBlock::new(bytes.into());
-        Self::try_from_execution_block_with_encoded_cache(inner, execution_block_encoded).map_err(
-            |error| commonware_codec::Error::Wrapped("validating execution block", error.into()),
-        )
+        Self::try_from_execution_block_with_checked_body(inner, execution_block_encoded)
+            .map_err(validating)
     }
 }
 
@@ -777,12 +815,49 @@ mod tests {
             },
         });
 
-        let err = Block::try_from_execution_block(execution_block).unwrap_err();
+        let err = Block::try_from_execution_block(execution_block.clone()).unwrap_err();
 
         assert!(matches!(
             err,
             Error(ConsensusError::BodyWithdrawalsRootDiff(_))
         ));
+
+        // A built payload's body is not checked against its header again.
+        let digest = Digest(execution_block.hash());
+        let block = Block::try_from_execution_block_with_checked_body(
+            execution_block,
+            EncodedBlock::default(),
+        )
+        .unwrap();
+        assert_eq!(block.digest(), digest);
+    }
+
+    #[test]
+    fn read_rejects_transactions_that_do_not_match_transactions_root() {
+        let transactions = vec![
+            eip1559_transaction(),
+            TempoTxEnvelope::Legacy(TxLegacy::default().into_signed(Signature::test_signature())),
+        ];
+        let mut encoded_transactions = Vec::new();
+        for transaction in &transactions {
+            alloy_rlp::Encodable::encode(transaction, &mut encoded_transactions);
+        }
+        let encoded =
+            encoded_block_with_raw_transaction_list(&encoded_transactions, &transactions[..1]);
+
+        let err =
+            Block::read_cfg(&mut commonware_codec::Copying(encoded.as_slice()), &()).unwrap_err();
+
+        let commonware_codec::Error::Wrapped("validating execution block", error) = err else {
+            panic!("unexpected error: {err:?}");
+        };
+        assert!(
+            matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error(ConsensusError::BodyTransactionRootDiff(_)))
+            ),
+            "unexpected error: {error:?}"
+        );
     }
 
     #[test]
