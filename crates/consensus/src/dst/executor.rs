@@ -136,6 +136,8 @@ pub mod signature {
     pub const FINALIZED_WRONG_BLOCK: &str = "EXEC-FINALIZED-WRONG-BLOCK";
     /// The first finalized report was not the block the actor started from.
     pub const FINALIZED_FIRST_NOT_STARTUP: &str = "EXEC-FINALIZED-FIRST-NOT-STARTUP";
+    /// A historical sibling from a negative control became the forkchoice head.
+    pub const FCU_HISTORICAL_HEAD: &str = "EXEC-FCU-HISTORICAL-HEAD";
     /// A forkchoice update named a block the scenario never created.
     pub const FCU_UNKNOWN_BLOCK: &str = "EXEC-FCU-UNKNOWN-BLOCK";
     /// A forkchoice update finalized a block off the finalized chain.
@@ -593,10 +595,14 @@ impl Tree {
     }
 
     fn round(&self, logical: u64) -> Round {
+        if logical == 0 {
+            return Round::zero();
+        }
         let index = self
             .epoch_bases
             .partition_point(|base| *base < logical)
-            .saturating_sub(1);
+            .checked_sub(1)
+            .expect("every positive view follows the genesis epoch base");
         Round::new(
             Epoch::new(u64::try_from(index).expect("bounded epochs")),
             View::new(logical - self.epoch_bases[index]),
@@ -623,10 +629,12 @@ impl Tree {
     /// Creates a block on `parent` in a fresh view.
     fn add_child(&mut self, parent: usize, proposer_seed: u64, invalid: bool) -> usize {
         let view = self.take_view();
+        self.nullified.push((self.nodes[parent].view, view));
         self.add_child_in_view(parent, view, proposer_seed, invalid)
     }
 
-    /// Creates a block on `parent` in `view`, which no other block or context uses.
+    /// Record a body in an assigned view. Only a proposal or build request
+    /// can nullify views; replayed bodies and historical siblings cannot.
     fn add_child_in_view(
         &mut self,
         parent: usize,
@@ -634,10 +642,8 @@ impl Tree {
         proposer_seed: u64,
         invalid: bool,
     ) -> usize {
-        let (parent_view, height, parent_digest) = {
-            let parent = &self.nodes[parent];
-            (parent.view, parent.height + 1, parent.digest)
-        };
+        let height = self.nodes[parent].height + 1;
+        let parent_digest = self.nodes[parent].digest;
         let block = make_block_with_parent_view(
             self.round(view),
             self.parent_view(view, parent).get(),
@@ -645,7 +651,6 @@ impl Tree {
             parent_digest,
             PublicKey::from_seed(proposer_seed),
         );
-        self.nullified.push((parent_view, view));
         let index = self.nodes.len();
         self.by_digest.insert(block.digest().0, index);
         self.nodes.push(Node {
@@ -848,6 +853,8 @@ struct Scenario {
     snapshot_fault: bool,
     ancestor_drops: u64,
     malformed: BTreeSet<B256>,
+    /// Conflicting siblings of announced finality, even before its delivery.
+    historical: BTreeSet<B256>,
     actor_exit: Option<String>,
     liveness_checked: bool,
 }
@@ -972,6 +979,7 @@ async fn simulate(
         snapshot_fault: false,
         ancestor_drops: 0,
         malformed: BTreeSet::new(),
+        historical: BTreeSet::new(),
         actor_exit: None,
         liveness_checked: false,
     };
@@ -1200,7 +1208,11 @@ impl Scenario {
                 // an eligible parent, even when the execution layer has the body locally.
                 if self.network_tip > 0 {
                     let parent = self.tree.finalized_at(self.network_tip - 1);
-                    let sibling = self.tree.add_child(parent, OTHER_PROPOSER_SEED, false);
+                    let view = self.tree.take_view();
+                    let sibling =
+                        self.tree
+                            .add_child_in_view(parent, view, OTHER_PROPOSER_SEED, false);
+                    self.historical.insert(self.tree.nodes[sibling].digest.0);
                     execution.add_body(self.tree.block(sibling).clone());
                     self.report_pending_head(sibling);
                 }
@@ -1881,6 +1893,15 @@ impl Scenario {
                 violations.push(Violation {
                     signature: signature::FCU_HEAD_NOT_DESCENDANT,
                     details: format!("head {head}, finalized {finalized}"),
+                });
+            }
+            if self.historical.contains(&head.0) {
+                violations.push(Violation {
+                    signature: signature::FCU_HISTORICAL_HEAD,
+                    details: format!(
+                        "selected sibling {head} at height {}",
+                        self.tree.nodes[head_node].height
+                    ),
                 });
             }
             if self.tree.nodes[head_node].invalid {

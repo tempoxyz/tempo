@@ -68,8 +68,9 @@ fn stopped_head_is_reprobed_when_selected_again() {
 
 #[test]
 fn convergence_retries_the_dropped_parent_subscription() {
+    // Restart before healing can reselect the target and retry on the actor's behalf.
     let report = executor::run(&[
-        0, 0, 0, 0, 0, 5, 0, 10, 8, 8, 38, 2, 3, 48, 0, 3, 0xbf, 0x34, 3, 48, 0, 3,
+        0, 0, 0, 0, 0, 5, 1, 11, 8, 8, 38, 2, 3, 48, 0, 3, 0xbf, 0x34, 3, 48, 0, 3, 0xbf, 0x38,
     ]);
     assert_eq!(report.violations, vec![]);
     assert_eq!(report.features.ancestor_drops, 1);
@@ -167,15 +168,17 @@ fn restart_cancels_the_old_walk_and_recovers_from_marshal() {
 }
 
 #[test]
-fn first_build_of_new_epoch_extends_its_finalized_boundary() {
-    // A four-block epoch includes genesis. The next round is (1, 1) on parent view zero.
+fn new_epoch_builds_extend_the_boundary_and_its_unfinalized_child() {
+    // The first build names the finalized boundary as parent view zero.
+    // The second names its child at (1, 1). Its digest differs from the tip,
+    // so it only passes the stale-build check if (1, 1) sorts after (0, 3).
     let input = [
-        0, 0, 0, 0, 0, 5, 1, 9, 0xbf, 64, 24, 3, 3, 41, 0, 3, 44, 3, 38, 1, 3,
+        0, 0, 0, 0, 0, 5, 1, 13, 0xbf, 64, 24, 3, 3, 41, 0, 3, 44, 3, 41, 1, 3, 44, 3, 38, 1, 3,
     ];
     let report = executor::run(&input);
     assert_eq!(report.violations, vec![]);
     assert_eq!(report.features.epochs, 1);
-    assert_eq!(report.features.delivered_builds, 1);
+    assert_eq!(report.features.delivered_builds, 2);
     assert_eq!(report.heights.execution_head, 4);
     assert_eq!(report.heights.execution_finalized, 3);
     assert_eq!(report, executor::run(&input));
@@ -215,13 +218,15 @@ fn failed_ceremony_drops_only_its_build() {
 #[test]
 fn canceling_a_deferred_build_releases_the_slot() {
     let input = [
-        0, 0, 0, 0, 0, 5, 1, 15, 0xbf, 65, 24, 3, 3, 0xbf, 68, 3, 47, 0, 3, 0xbf, 70, 3, 0xbf, 68,
-        3, 0xbf, 70, 3, 44, 3,
+        // Do not answer either ceremony. The second request must reach the DKG
+        // manager before the restart drops both, then a fresh build can finish.
+        0, 0, 0, 0, 0, 5, 1, 17, 0xbf, 65, 24, 3, 3, 0xbf, 68, 3, 47, 0, 3, 0xbf, 68, 3, 0xbf, 56,
+        3, 0xbf, 68, 3, 0xbf, 70, 3, 44, 3,
     ];
     let report = executor::run(&input);
     assert_eq!(report.violations, vec![]);
-    assert_eq!(report.features.boundary_builds, 2);
-    assert_eq!(report.features.ceremonies, 2);
+    assert_eq!(report.features.boundary_builds, 3);
+    assert_eq!(report.features.ceremonies, 3);
     assert_eq!(report.features.delivered_builds, 1);
     assert_eq!(report, executor::run(&input));
 }
@@ -256,6 +261,27 @@ fn restart_replays_old_epoch_before_new_context() {
     assert_eq!(report.heights.execution_head, 8);
     assert_eq!(report.heights.execution_finalized, 7);
     assert_eq!(report, executor::run(&input));
+}
+
+#[test]
+fn a_historical_sibling_cannot_nullify_a_pending_child() {
+    // Finalize 1, propose 2, deliver a late sibling of 1 and then finalize 2.
+    let report = executor::run(&[
+        0, 0, 0, 0, 0, 5, 1, 10, 8, 20, 0, 24, 3, 3, 8, 0xbf, 49, 3, 20, 0, 24, 3, 3,
+    ]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.heights.network_tip, 2);
+    assert_eq!(report.heights.execution_finalized, 2);
+}
+
+#[test]
+fn announced_finality_disqualifies_a_sibling_before_delivery() {
+    // The engine still has genesis as its marker when the sibling is offered.
+    let report = executor::run(&[0, 0, 0, 0, 0, 5, 1, 6, 3, 8, 20, 0, 3, 0xbf, 0x31, 3]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.orphaned_blocks, 1);
+    assert_eq!(report.features.new_payloads, 1);
+    assert_eq!(report.heights.execution_finalized, 1);
 }
 
 #[test]

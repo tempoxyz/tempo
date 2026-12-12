@@ -88,6 +88,7 @@ serves fetches and builds, and lets the actor settle for about a simulated minut
 | `EXEC-FINALIZED-NOT-MONOTONIC` | finalized reports strictly increase in height | `Finalized` docs |
 | `EXEC-FINALIZED-WRONG-BLOCK` | each report is the delivered finalized block at its height | `Finalized` docs, `finalized_blocks_are_reported_once_finalized_before_they_are_durable` |
 | `EXEC-FINALIZED-FIRST-NOT-STARTUP` | the first report is the floor block the actor started from | `reports_the_finalized_floor_once_after_startup_backfill`, `reports_the_floor_below_execution_finality_after_snapshot_restore` |
+| `EXEC-FCU-HISTORICAL-HEAD` | no update selects an injected sibling of an announced finalized block, even before delivery | historical head control |
 | `EXEC-FCU-UNKNOWN-BLOCK` | forkchoice updates only name blocks that exist | stateful fake contract |
 | `EXEC-FCU-FINALIZED-NOT-FINAL` | an update only finalizes blocks of the finalized chain | `finalizing_a_conflicting_branch_moves_the_head` |
 | `EXEC-FCU-FINALIZED-UNDELIVERED` | an update only finalizes blocks marshal already delivered | `finalized_blocks_are_forwarded_in_order` |
