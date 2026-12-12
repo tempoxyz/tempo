@@ -653,12 +653,30 @@ jobs:
 
           TXGEN_GIT_URL="https://github.com/tempoxyz/txgen"
           install_args=(--git "$TXGEN_GIT_URL" --locked)
-          if [ -n "$BENCH_TXGEN_REF" ]; then
-            TXGEN_REV="$(git ls-remote "$TXGEN_GIT_URL" "$BENCH_TXGEN_REF" "refs/heads/$BENCH_TXGEN_REF" "refs/tags/$BENCH_TXGEN_REF" | awk 'BEGIN { rev = "" } /\^\{\}$/ { rev = $1; exit } rev == "" { rev = $1 } END { if (rev != "") print rev }')"
-            install_args+=(--rev "${TXGEN_REV:-$BENCH_TXGEN_REF}")
+          # Pin the commit (the default branch's head without txgen-ref) so each run records it. A refs/... name
+          # goes to cargo as given.
+          lookup="${BENCH_TXGEN_REF:-HEAD}"
+          if [ "$lookup" = HEAD ]; then
+            TXGEN_REV="$(git ls-remote "$TXGEN_GIT_URL" HEAD | awk '$2 == "HEAD" { print $1; exit }')"
+          elif [[ "$lookup" != refs/* ]]; then
+            # The branch wins, then the tag's commit (listed for an annotated tag only when its peeled ref is
+            # asked for by name), then the tag. ls-remote matches patterns by their last components, so only
+            # these exact names count.
+            TXGEN_REV="$(git ls-remote "$TXGEN_GIT_URL" "refs/heads/$lookup" "refs/tags/$lookup" "refs/tags/$lookup^{}" | awk -v ref="$lookup" '$2 == "refs/heads/" ref { r[1] = $1 } $2 == "refs/tags/" ref "^{}" { r[2] = $1 } $2 == "refs/tags/" ref { r[3] = $1 } END { for (i = 1; i <= 3; i++) if (i in r) { print r[i]; exit } }')"
+          fi
+          TXGEN_REV="${TXGEN_REV:-$BENCH_TXGEN_REF}"
+          if [ -n "$TXGEN_REV" ]; then
+            install_args+=(--rev "$TXGEN_REV")
           fi
 
           cargo install "${install_args[@]}" txgen-tempo bench-cli
+          # ls-remote doesn't list an abbreviated hash, so take the commit cargo recorded installing.
+          if ! [[ "$TXGEN_REV" =~ ^[0-9a-f]{40}$ ]]; then
+            TXGEN_REV="$(awk -F '#' 'index($0, "\"txgen-tempo ") == 1 { print substr($2, 1, 40); exit }' "${CARGO_HOME:-$HOME/.cargo}/.crates.toml")"
+          fi
+          if [[ "$TXGEN_REV" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "BENCH_TXGEN_SHA=$TXGEN_REV" >> "$GITHUB_ENV"
+          fi
           echo "TXGEN_TEMPO_BIN=$CARGO_BIN_DIR/txgen-tempo" >> "$GITHUB_ENV"
           echo "TXGEN_BENCH_BIN=$CARGO_BIN_DIR/bench" >> "$GITHUB_ENV"
           command -v txgen-tempo
