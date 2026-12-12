@@ -100,6 +100,7 @@ serves fetches and builds, and lets the actor settle for about a simulated minut
 | `EXEC-ACK-BEFORE-FINALIZED`, `EXEC-ACK-NOT-DURABLE` | acknowledgements wait for the finalizing update and persistence | `finalized_blocks_are_acknowledged_once_durable` |
 | `EXEC-ACK-DROPPED` | a running actor never drops a finalized block | `syncing_finalized_block_is_fatal` |
 | `EXEC-ACTOR-EXITED` | the actor survives every non-fatal scenario | fatal-error docs in `actor.rs` |
+| `EXEC-FATAL-NO-FORKCHOICE` | when rejection is armed, an idle actor still sends an update within two heartbeats and a grace period | forkchoice heartbeat |
 | `EXEC-FATAL-NO-SHUTDOWN` | a rejected forkchoice update shuts the actor down | `rejected_heartbeat_is_fatal`, `rejected_notarized_fcu_is_fatal` |
 | `EXEC-FATAL-CALLS-AFTER-REJECTION` | no engine call follows a rejected update | `invalid_finalized_block_is_fatal` |
 | `EXEC-LIVENESS-NOT-FINALIZED` | after healing, the execution layer is finalized at the tip | `finalization.rs` |

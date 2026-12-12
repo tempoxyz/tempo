@@ -64,6 +64,15 @@ fn readiness_retries_reaffirm_execution_finality_above_the_floor() {
 }
 
 #[test]
+fn idle_actor_reaches_the_rejecting_forkchoice_on_its_heartbeat() {
+    // Let readiness succeed first so the rejection requires a new call.
+    let report = executor::run(&[0, 0, 0, 0, 0, 1, 0, 2, 2, 63, 0xfa]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.forkchoice_updates, 2);
+    assert!(report.features.actor_exited);
+}
+
+#[test]
 fn rejecting_an_already_held_forkchoice_stops_the_actor() {
     let report = executor::run(&[0, 0, 0, 0, 0, 5, 0, 3, 52, 1, 3, 63, 0xfa]);
     assert_eq!(report.violations, vec![]);

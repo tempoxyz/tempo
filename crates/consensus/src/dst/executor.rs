@@ -106,6 +106,8 @@ pub mod signature {
     pub const RUNTIME_STALLED: &str = "EXEC-RUNTIME-STALLED";
     /// The actor exited without a fatal fault being injected.
     pub const ACTOR_EXITED: &str = "EXEC-ACTOR-EXITED";
+    /// Rejection was armed, but the running actor never sent another forkchoice update.
+    pub const FATAL_NO_FORKCHOICE: &str = "EXEC-FATAL-NO-FORKCHOICE";
     /// The actor kept running after the execution layer rejected one of its forkchoice updates,
     /// or after an engine call failed with a transport error.
     pub const FATAL_NO_SHUTDOWN: &str = "EXEC-FATAL-NO-SHUTDOWN";
@@ -1316,6 +1318,19 @@ impl Scenario {
                 .context
                 .sleep(SETTLE_SLOW_STEP.min(self.heartbeat))
                 .await;
+        }
+
+        // Arming rejection ends the input, but only a recorded failure
+        // can justify the actor exiting. An idle actor must hit a heartbeat.
+        self.rejecting_fcus = false;
+        if !self.actor_exited() && !self.fatal_fault() {
+            self.records.lock().violations.push(Violation {
+                signature: signature::FATAL_NO_FORKCHOICE,
+                details: format!(
+                    "no rejected call within two {:?} heartbeats plus {FATAL_GRACE:?}",
+                    self.heartbeat
+                ),
+            });
         }
     }
 
