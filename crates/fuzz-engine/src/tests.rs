@@ -284,6 +284,7 @@ fn genesis_state() -> StateInput {
 /// listing what they read, as an extractor reading a witness would: every account and slot
 /// execution loads, zeros included, with its value before the blocks.
 fn exact_genesis(edits: StateInput, blocks: &[TempoBlock]) -> StateInput {
+    crate::crypto::settle();
     let spec = Arc::new(chain::chain_spec(&ChainSpecInput::default()).unwrap());
     let db = state::seed(&genesis(), Tempo.genesis()).unwrap();
     for (address, account) in &edits.accounts {
