@@ -5,7 +5,6 @@ use alloy_primitives::{
     Address, U256,
     map::{AddressMap, HashMap, U256Map},
 };
-use itertools::Itertools;
 use parking_lot::RwLock;
 use reth_chainspec::EthChainSpec;
 use reth_primitives_traits::SealedHeader;
@@ -146,17 +145,25 @@ impl AmmLiquidityCache {
                 || -> TempoResult<bool> {
                     let manager = TipFeeManager::new();
                     for validator_token in missing_in_cache {
-                        let (route, intermediate, pools) =
-                            manager.plan_fee_route(user_token, validator_token, fee)?;
-                        if !pools.is_empty() || intermediate.is_some() {
+                        // The planner reads at most three pools (direct, then both two-hop legs).
+                        let mut pools = [(((Address::ZERO, Address::ZERO), 0u128), U256::ZERO); 3];
+                        let mut n_pools = 0;
+                        let (route, intermediate) = manager.plan_fee_route_with(
+                            user_token,
+                            validator_token,
+                            fee,
+                            |pool, slot| {
+                                pools[n_pools] = (pool, slot);
+                                n_pools += 1;
+                            },
+                        )?;
+                        if n_pools != 0 || intermediate.is_some() {
                             let mut inner = self.inner.write();
                             // The state read here can be older than the cache: skip caching if
                             // newer state was applied since the lookup started, and never
                             // overwrite cached entries, which `on_new_state` keeps current.
                             if inner.generation == generation {
-                                for &(pair, reserve) in &pools {
-                                    let id = manager.pool_id(pair.0, pair.1);
-                                    let slot = manager.pools[id].base_slot();
+                                for &((pair, reserve), slot) in &pools[..n_pools] {
                                     inner.pool_cache.entry(pair).or_insert(U256::from(reserve));
                                     inner.slot_to_pool.insert(slot, pair);
                                 }
@@ -267,10 +274,11 @@ impl AmmLiquidityCache {
         };
 
         let mut state = None;
+        let manager = TipFeeManager::new();
 
         for header in headers {
             let beneficiary = header.beneficiary();
-            let validator_token_slot = TipFeeManager::new().validator_tokens[beneficiary].slot();
+            let validator_token_slot = manager.validator_token_slot(beneficiary);
 
             let cached_preference = self
                 .inner
@@ -306,7 +314,8 @@ impl AmmLiquidityCache {
                 preference
             };
 
-            let mut inner = self.inner.write();
+            let mut guard = self.inner.write();
+            let inner = &mut *guard;
 
             // Track the new fee token preference, if any
             if cached_preference.is_none() {
@@ -321,25 +330,31 @@ impl AmmLiquidityCache {
             if inner.last_seen_tokens.len() > LAST_SEEN_WINDOW {
                 inner.last_seen_tokens.pop_front();
             }
-            inner.unique_tokens = inner.last_seen_tokens.iter().copied().unique().collect();
+            dedup_into(&inner.last_seen_tokens, &mut inner.unique_tokens);
 
             // Track the new observed validator (block producer)
             inner.last_seen_validators.push_back(beneficiary);
             if inner.last_seen_validators.len() > LAST_SEEN_WINDOW {
                 inner.last_seen_validators.pop_front();
             }
-            inner.unique_validators = inner
-                .last_seen_validators
-                .iter()
-                .copied()
-                .unique()
-                .collect();
+            dedup_into(&inner.last_seen_validators, &mut inner.unique_validators);
         }
 
         // Refresh the cached active hardfork from the latest seen header.
         self.inner.write().hardfork = client.chain_spec().tempo_hardfork_at(latest_timestamp);
 
         Ok(())
+    }
+}
+
+/// Replaces `out` with the distinct addresses of `window` in first-seen order, reusing its
+/// allocation (`window` holds at most [`LAST_SEEN_WINDOW`] entries, so a linear scan is cheapest).
+fn dedup_into(window: &VecDeque<Address>, out: &mut Vec<Address>) {
+    out.clear();
+    for &address in window {
+        if !out.contains(&address) {
+            out.push(address);
+        }
     }
 }
 
@@ -823,12 +838,7 @@ mod tests {
             Some(&Address::repeat_byte(1))
         );
 
-        inner.unique_validators = inner
-            .last_seen_validators
-            .iter()
-            .copied()
-            .unique()
-            .collect();
+        dedup_into(&inner.last_seen_validators, &mut inner.unique_validators);
         assert!(inner.unique_validators.contains(&new_validator));
     }
 
@@ -844,7 +854,7 @@ mod tests {
         inner.last_seen_tokens.push_back(token_b);
         inner.last_seen_tokens.push_back(token_b);
 
-        inner.unique_tokens = inner.last_seen_tokens.iter().copied().unique().collect();
+        dedup_into(&inner.last_seen_tokens, &mut inner.unique_tokens);
 
         assert_eq!(inner.unique_tokens.len(), 2, "duplicates must be removed");
         assert_eq!(inner.unique_tokens[0], token_a);
