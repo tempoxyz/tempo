@@ -288,6 +288,16 @@ pub struct Features {
     pub rejected_start: bool,
     /// FCUs returning VALID for a strict canonical ancestor without moving markers.
     pub ancestor_updates: u64,
+    /// An isolated certification completed after healing the network and engine.
+    pub certification_probe: bool,
+    /// Optimistic votes for a block with the requested embedded context.
+    pub votes: u64,
+    /// Completed certifications, including recovery without a local verification task.
+    pub certifications: u64,
+    /// Locally proposed blocks handed to the relay.
+    pub relayed: u64,
+    /// Signed notarizations reported through the adapter.
+    pub notarizations: u64,
     /// Truncated replies sent by the simulated peer to the real resolver.
     pub truncated_replies: u64,
     /// Restarts where the first archived certificate lacked a contiguous local prefix.
@@ -310,7 +320,7 @@ pub fn run(input: &[u8]) -> Report {
     let setup = Setup::decode(&mut cursor);
     let count = usize::from(cursor.next()) % (MAX_OPS + 1);
     let ops: Vec<Op> = (0..count)
-        .map(|index| Op::decode(&mut cursor, index == 0))
+        .map(|index| Op::decode(&mut cursor, index == 0, integration.is_some()))
         .collect();
     let ops_decoded = ops.len();
     let config = deterministic::Config::new()
@@ -515,6 +525,10 @@ enum Op {
     MissingFloorHash,
     /// Fail the lookup of the restored floor's hash during initialization.
     UnreadableFloorHash,
+    /// Exercise an optimistic vote, certification, relay or notarization through the real adapter.
+    Gate { phase: u8, offset: u8 },
+    /// Require a fresh certification to complete before advancing finality during healing.
+    ProbeCertification { verify: bool, deep: bool },
     /// Fail a canonical read when marshal re-delivers a finalized block.
     RedeliveryFault,
     /// Fail a durability read on notification, not in the FCU completion path.
@@ -526,7 +540,7 @@ enum Op {
 }
 
 impl Op {
-    fn decode(cursor: &mut Cursor<'_>, first: bool) -> Self {
+    fn decode(cursor: &mut Cursor<'_>, first: bool, marshal: bool) -> Self {
         let raw = cursor.next();
         let tag = raw % 64;
         match tag {
@@ -600,6 +614,14 @@ impl Op {
                 (EXTENDED, 0x4d) if first => Self::UnreadableFloorHash,
                 (EXTENDED, 0x4e) if first => Self::RedeliveryFault,
                 (EXTENDED, 0x4f) if first => Self::PersistenceFault,
+                (EXTENDED, kind @ 0x50..=0x5f) if marshal => Self::Gate {
+                    phase: kind & 3,
+                    offset: (kind - 0x50) >> 2,
+                },
+                (EXTENDED, kind @ 0x60..=0x63) if marshal => Self::ProbeCertification {
+                    verify: kind & 1 != 0,
+                    deep: kind & 2 != 0,
+                },
                 (_, other) => Self::Sleep(other),
             },
         }
@@ -1394,6 +1416,9 @@ impl Scenario {
             | Op::MissingFloorHash
             | Op::UnreadableFloorHash
             | Op::RetainCanonicalHead => {}
+            Op::Gate { .. } | Op::ProbeCertification { .. } => {
+                unreachable!("only the marshal adapter decodes gate commands")
+            }
             Op::RedeliveryFault => {
                 if self.floor > 0 && execution.finalized_num_hash().number >= self.floor {
                     execution.script_canonical_block_hash(

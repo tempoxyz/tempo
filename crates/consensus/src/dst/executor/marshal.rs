@@ -2,7 +2,7 @@
 //! opaque resolver. A deterministic peer serves encoded blocks and signed certificates.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, LazyLock},
     time::{Duration, UNIX_EPOCH},
 };
@@ -12,11 +12,19 @@ use bytes::Bytes;
 use commonware_actor::Feedback;
 use commonware_codec::Encode as _;
 use commonware_consensus::{
-    CertifiableBlock as _, Heightable as _, Reporter,
-    marshal::{self, Update, core, resolver::handler, standard::Standard},
+    Application, Automaton as _, CertifiableAutomaton as _, CertifiableBlock as _, Heightable as _,
+    Relay as _, Reporter,
+    marshal::{
+        self, Update,
+        ancestry::Ancestry,
+        core,
+        resolver::handler,
+        standard::{Deferred, Standard},
+    },
     simplex::{
+        Plan,
         scheme::bls12381_threshold::vrf::Scheme,
-        types::{Activity, Notarization, Notarize, Proposal},
+        types::{Activity, Context, Notarization, Notarize, Proposal},
     },
     types::{Epoch, FixedEpocher, Height, Round, View, ViewDelta},
 };
@@ -31,7 +39,7 @@ use commonware_runtime::{
 use commonware_storage::archive::{Archive as _, Identifier, immutable};
 use commonware_utils::{NZU16, NZU64, NZUsize, acknowledgement::Exact, non_empty};
 use eyre::{OptionExt as _, ensure};
-use futures::FutureExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use parking_lot::Mutex;
 use rand::{SeedableRng as _, rngs::StdRng};
 use reth_node_core::primitives::SealedBlock;
@@ -195,6 +203,7 @@ impl Reporter for Dispatch {
 struct Chain {
     blocks: Vec<Block>,
     certificates: Vec<Certificate>,
+    notarizations: Vec<Notarization<Scheme<PublicKey, MinSig>, Digest>>,
     responses: BTreeMap<handler::Key<Digest>, Bytes>,
     schemes: BTreeMap<Epoch, Scheme<PublicKey, MinSig>>,
 }
@@ -211,6 +220,7 @@ impl Chain {
             SealedBlock::seal_slow(genesis),
         )];
         let mut certificates = Vec::new();
+        let mut notarizations = Vec::new();
         let mut responses = BTreeMap::new();
         for height in 1..=length {
             let epoch = Epoch::new(height / EPOCH_LENGTH);
@@ -255,14 +265,16 @@ impl Chain {
             );
             responses.insert(
                 handler::Key::Notarized { round },
-                (notarization, block.clone()).encode(),
+                (notarization.clone(), block.clone()).encode(),
             );
             blocks.push(block);
             certificates.push(finalization);
+            notarizations.push(notarization);
         }
         Self {
             blocks,
             certificates,
+            notarizations,
             responses,
             schemes: fixtures
                 .into_iter()
@@ -286,8 +298,71 @@ impl Chain {
     }
 }
 
+/// Only the signing and payload policy is scripted. Commonware owns the vote,
+/// certification and relay gates; execution still goes through the real mailbox.
+#[derive(Clone)]
+struct Bridge(executor::Mailbox);
+
+impl Application<deterministic::Context> for Bridge {
+    type SigningScheme = Scheme<PublicKey, MinSig>;
+    type Context = Context<Digest, PublicKey>;
+    type Block = Block;
+    type Input = ();
+
+    async fn propose(
+        &mut self,
+        (_, context): (deterministic::Context, Self::Context),
+        mut ancestry: impl Ancestry<Block>,
+        (): (),
+    ) -> Option<Digested<Block>> {
+        let height = ancestry.next().await?.height().next().get();
+        let expected = CHAIN.block(height);
+        assert_eq!(
+            expected.context(),
+            context,
+            "proposal parent did not match the fixture"
+        );
+        let attrs =
+            TempoPayloadAttributes::new(None, 0, 0, Default::default(), expected.consensus_context);
+        let response = self.0.build_proposal(context, attrs, None).ok()?;
+        let payload = response.await.ok()?;
+        let block = Block::try_from_execution_block(payload.into_execution_data().block)
+            .expect("valid fixture payload");
+        assert_eq!(
+            block.digest(),
+            expected.digest(),
+            "proposal changed during execution"
+        );
+        Some(Digested::from(block))
+    }
+
+    async fn verify(
+        &mut self,
+        (_, context): (deterministic::Context, Self::Context),
+        mut ancestry: impl Ancestry<Block>,
+    ) -> bool {
+        let block = ancestry
+            .next()
+            .await
+            .expect("a gate starts at the proposed block");
+        assert_eq!(
+            block.inner().context(),
+            context,
+            "embedded context mismatch"
+        );
+        match self.0.verify_block(context, block).await {
+            Ok(duration) => duration.is_some(),
+            // Tempo abstains rather than casting a negative vote after cancellation.
+            Err(_) => std::future::pending().await,
+        }
+    }
+}
+
 struct Pair {
     marshal: alias::marshal::Mailbox,
+    adapter:
+        Deferred<deterministic::Context, Scheme<PublicKey, MinSig>, Bridge, Block, FixedEpocher>,
+    issued: BTreeSet<(u64, u8)>,
     marshal_task: Handle<()>,
     executor: executor::Mailbox,
     executor_task: Handle<()>,
@@ -370,7 +445,7 @@ impl Pair {
                 blocks,
                 marshal::Config {
                     provider,
-                    epocher,
+                    epocher: epocher.clone(),
                     start,
                     partition_prefix: prefix.to_string(),
                     mailbox_size: NZUsize!(32),
@@ -425,8 +500,16 @@ impl Pair {
             },
             (receiver, resolver),
         );
+        let adapter = Deferred::new(
+            context.child("adapter"),
+            Bridge(executor.clone()),
+            marshal.clone(),
+            epocher,
+        );
         Ok(Self {
             marshal,
+            adapter,
+            issued: BTreeSet::new(),
             marshal_task,
             executor,
             executor_task,
@@ -454,7 +537,7 @@ impl Pair {
             CHAIN.certificates[usize::try_from(height - 1).expect("positive height")].clone();
         network.0.lock().announced = height;
         ensure!(
-            self.marshal
+            self.adapter
                 .report(Activity::Finalization(certificate))
                 .accepted(),
             "marshal rejected finalization {height}"
@@ -533,6 +616,7 @@ pub(super) async fn simulate(
     let max_acks = 1 + usize::try_from(setup.floor % 4)?;
     let mut pair = Pair::start(context.child("node"), &network, &execution, max_acks).await?;
     let mut tip = 0;
+    let mut probe = None;
     let mut previous = 0;
     let mut cached = 0;
     let mut restarts = 0;
@@ -575,6 +659,63 @@ pub(super) async fn simulate(
                 let context = CHAIN.block(height).context();
                 pair.executor
                     .report_pending_head(context.round, context.parent)?;
+            }
+            Op::ProbeCertification { verify, deep } => probe = Some((verify, deep)),
+            Op::Gate { phase, offset } if tip < ceiling => {
+                let height = tip + 1 + u64::from(offset) % (ceiling - tip);
+                // One local proposal or optimistic verification per round. A later
+                // certification can also arrive without either (process recovery).
+                let key = if phase == 2 { 0 } else { phase };
+                if (key == 0 && pair.issued.contains(&(height, 1)))
+                    || !pair.issued.insert((height, key))
+                {
+                    continue;
+                }
+                let block = CHAIN.block(height);
+                let proposal = block.context();
+                let round = proposal.round;
+                let digest = block.digest();
+                let stats = outcomes.clone();
+                let mut adapter = pair.adapter.clone();
+                if phase == 3 {
+                    let cert = CHAIN.notarizations[usize::try_from(height - 1)?].clone();
+                    ensure!(
+                        adapter.report(Activity::Notarization(cert)).accepted(),
+                        "notarization rejected at {height}"
+                    );
+                    stats.lock().notarizations += 1;
+                } else if phase == 2 {
+                    let built = adapter.propose(proposal).await;
+                    requests.push(context.child("propose").spawn(move |_| async move {
+                        if let Ok(actual) = built.await {
+                            assert_eq!(actual, digest, "adapter proposed an unexpected block");
+                            if adapter
+                                .broadcast(actual, Plan::Propose { round })
+                                .accepted()
+                            {
+                                stats.lock().relayed += 1;
+                            }
+                        }
+                    }));
+                } else {
+                    let verdict = if phase == 0 {
+                        adapter.verify(proposal, digest).await
+                    } else {
+                        adapter.certify(round, digest).await
+                    };
+                    requests.push(context.child("verdict").spawn(move |_| async move {
+                        if let Ok(ok) = verdict.await {
+                            let mut stats = stats.lock();
+                            if !ok {
+                                stats.rejected_verifications += 1;
+                            } else if phase == 0 {
+                                stats.votes += 1;
+                            } else {
+                                stats.certifications += 1;
+                            }
+                        }
+                    }));
+                }
             }
             Op::Verify { node } | Op::Propose { parent: node, .. } if tip < ceiling => {
                 let height = tip + 1 + u64::from(node) % (ceiling - tip);
@@ -735,6 +876,53 @@ pub(super) async fn simulate(
         let mut peer = network.0.lock();
         peer.available = true;
         peer.truncate_next = false;
+    }
+
+    // Earlier requests may have been abandoned, overtaken by finality, or canceled.
+    // A new adapter has no old certification gates. Require a fresh request on its
+    // live chain to finish without a later finalization waking it up.
+    if let Some((verify, deep)) = probe
+        && tip < length
+    {
+        let deadline = context.current() + LIMIT;
+        while pair.processed(&context, &execution).await? < tip {
+            ensure!(
+                context.current() < deadline,
+                "marshal did not catch up to {tip} before certification"
+            );
+            context.sleep(STEP).await;
+        }
+        let height = if deep { pair.ceiling(length) } else { tip + 1 };
+        let block = CHAIN.block(height);
+        let digest = block.digest();
+        let proposal = block.context();
+        let mut fresh = Deferred::<_, Scheme<PublicKey, MinSig>, _, Block, _>::new(
+            context.child("recovery"),
+            Bridge(pair.executor.clone()),
+            pair.marshal.clone(),
+            FixedEpocher::new(NZU64!(EPOCH_LENGTH)),
+        );
+        let vote = if verify {
+            Some(fresh.verify(proposal.clone(), digest).await)
+        } else {
+            None
+        };
+        let result = fresh.certify(proposal.round, digest).await;
+        let verdict = context.timeout(LIMIT, result).await;
+        ensure!(
+            matches!(verdict, Ok(Ok(true))),
+            "certifying {height} after {tip} (verify={verify}): {verdict:?}"
+        );
+        if let Some(vote) = vote {
+            ensure!(
+                matches!(vote.await, Ok(true)),
+                "certified {height} without a positive verification"
+            );
+            outcomes.lock().votes += 1;
+        }
+        let mut stats = outcomes.lock();
+        stats.certifications += 1;
+        stats.certification_probe = true;
     }
 
     let deadline = context.current() + LIMIT;

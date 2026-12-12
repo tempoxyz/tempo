@@ -223,3 +223,21 @@ head and finalized markers the engine actually exposes. An acknowledgment still 
 matching durable block and accepted finality. The next actor starts from the real markers,
 not the accepted target. The report's `execution_finalized` can therefore lag `last_reported`
 until the next update at the current head or a new block.
+
+### Deferred verification
+
+In the marshal lane, `0xbf 0x50–0x5f` drives Commonware's standard deferred adapter. The low
+two bits choose optimistic verification, certification, proposal plus relay, or a signed
+notarization. Each group of four targets the next block, its child, and so on within the
+current epoch. A small application bridge passes proposals and verification to the executor.
+Simplex voting, Tempo's transaction/header policy and transport are not under test.
+
+Certification with no local vote exercises recovery from a block's embedded context.
+Certification while verification waits for the body exercises the adapter's notarized fetch.
+A proposal goes through the build job; use command 44 to deliver it. Once finalized, a round
+is retired by the same adapter that saw the votes.
+
+`0xbf 0x60–0x63` adds a liveness check after restoring engine and peer availability, before
+sending more finalizations. A fresh adapter must certify the next block (or the last block
+of the current epoch for 0x62/0x63) within five simulated seconds. Odd values also require a
+positive optimistic vote. The check only runs when an unfinalized fixture block remains.

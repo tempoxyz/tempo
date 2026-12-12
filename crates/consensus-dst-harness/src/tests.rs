@@ -417,3 +417,46 @@ fn a_failed_durability_read_on_notification_stops_the_actor() {
     assert_eq!(report.features.forkchoice_updates, 2);
     assert_eq!(report.heights.last_reported, Some(1));
 }
+
+#[test]
+fn certification_nudges_an_optimistic_vote_with_no_cached_body() {
+    let report = with_marshal(&[4, 0, 0, 5, 0, 5, 1, 5, 0xbf, 80, 3, 0xbf, 81, 5, 0xbf, 99]);
+    assert!(report.features.certification_probe);
+    assert_eq!(report.features.votes, 2);
+    assert_eq!(report.features.certifications, 2);
+    assert_eq!(report.features.notarizations, 0);
+}
+
+#[test]
+fn certification_recovers_from_embedded_context_after_restart() {
+    let report = with_marshal(&[
+        4, 0, 0, 5, 0, 5, 1, 7, 8, 0xbf, 80, 5, 0xbf, 56, 0xbf, 81, 5, 0xbf, 96,
+    ]);
+    assert_eq!(report.features.restarts, 1);
+    assert_eq!(report.features.votes, 1);
+    assert_eq!(report.features.certifications, 2);
+    assert!(report.features.certification_probe);
+}
+
+#[test]
+fn a_local_proposal_reaches_the_relay_and_certification_gate() {
+    let report = with_marshal(&[
+        4, 0, 0, 5, 0, 5, 1, 9, 0xbf, 82, 3, 44, 3, 0xbf, 83, 3, 0xbf, 81, 5, 0xbf, 97,
+    ]);
+    assert_eq!(report.features.relayed, 1);
+    assert_eq!(report.features.notarizations, 1);
+    assert_eq!(report.features.certifications, 2);
+    assert!(report.features.certification_probe);
+}
+
+#[test]
+fn a_new_epoch_can_certify_before_the_next_finalization() {
+    let report = with_marshal(&[
+        4, 0, 0, 5, 0, 5, 1, 15, 20, 3, 5, 0xbf, 80, 3, 0xbf, 83, 3, 0xbf, 81, 5, 20, 0, 3, 0xbf,
+        80, 3, 0xbf, 81, 5, 0xbf, 98,
+    ]);
+    assert_eq!(report.features.epochs, 2);
+    assert_eq!(report.features.votes, 2);
+    assert_eq!(report.features.certifications, 3);
+    assert!(report.features.certification_probe);
+}
