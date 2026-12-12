@@ -192,7 +192,11 @@ impl BestTransactionsPrewarming {
                 tx_env.set_expiring_nonce_idx(expiring_nonce_offset);
                 let tx_env = Recovered::new_unchecked(tx_env, tx.transaction.sender());
 
-                let result = match evm.transact(&tx_env).map(|executed| executed.detach()) {
+                let result = match evm.transact(&tx_env).map(|executed| {
+                    // Only replay needs owned state. Dropping the execution in sequential mode
+                    // lets EVM2 clear and reuse its account and storage maps.
+                    prewarm.parallel.then(|| executed.detach())
+                }) {
                     Ok(executed) => executed,
                     Err(err) => {
                         // Discard actions recorded by the failed transaction before reusing this worker.
@@ -209,10 +213,7 @@ impl BestTransactionsPrewarming {
 
                 trace!(target: "payload_builder", "Prewarmed transaction");
 
-                if !prewarm.parallel {
-                    return None;
-                }
-
+                let result = result?;
                 let actions = evm.ext().actions.take_replay()?;
                 let expiring_nonce = tx
                     .transaction
@@ -528,7 +529,7 @@ mod tests {
     use tempo_chainspec::TempoChainSpec;
     use tempo_evm::{TempoEvmConfig, TempoNextBlockEnvAttributes};
     use tempo_precompiles::{
-        PATH_USD_ADDRESS,
+        NONCE_PRECOMPILE_ADDRESS, PATH_USD_ADDRESS,
         storage::{StorageCtx, StorageKey, actions::StorageAction},
         tip20::{ITIP20, TIP20Token, tip20_slots},
     };
@@ -1123,6 +1124,47 @@ mod tests {
                     .unwrap(),
                 U256::from(100)
             );
+        });
+    }
+
+    #[test]
+    fn sequential_prewarm_discards_writes_between_transactions() {
+        let mut context = prewarming_context(TaskExecutor::test(), false);
+        context.evm_env.block.basefee = U256::ZERO;
+        let pool = WorkerStatefulPool::new(Arc::new(WorkerPool::new(1, "prewarm-discard-test")));
+        pool.init::<PrewarmEvmState>(|_| {
+            let mut evm = context.evm_for_ctx().expect("prewarm EVM");
+            // Observe writes even though sequential prewarming never returns a replay.
+            context.evm_config.record_storage_actions(&mut evm);
+            Some(evm)
+        });
+
+        pool.install_fn(|| {
+            let tx = test_payment_tx(Address::random(), 500_000);
+            let slot = tx.transaction.nonce_key_slot().unwrap();
+            for _ in 0..2 {
+                let prewarmed = BestTransactionsPrewarming::prewarm_transaction(
+                    &pool,
+                    context.clone(),
+                    tx.clone(),
+                    None,
+                );
+                assert!(prewarmed.replay.is_none());
+                pool.get_or_init(
+                    || context.evm_for_ctx(),
+                    |evm| {
+                        let evm = evm.as_ref().expect("prewarm EVM");
+                        assert_eq!(evm.state().loaded_accounts().count(), 0);
+                        let actions = evm.ext().actions.take().expect("enabled recorder");
+                        assert!(actions.contains(&StorageAction::Sstore(
+                            NONCE_PRECOMPILE_ADDRESS,
+                            slot,
+                            U256::ZERO,
+                            U256::ONE,
+                        )));
+                    },
+                );
+            }
         });
     }
 
