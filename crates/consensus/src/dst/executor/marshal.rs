@@ -294,6 +294,7 @@ struct Pair {
     reports: FinalizedRecorder,
     deliveries: Arc<Mutex<Vec<(u64, Digest)>>>,
     floor: Option<u64>,
+    last_processed: Option<u64>,
     startup_floor: u64,
     repair: bool,
 }
@@ -340,29 +341,29 @@ impl Pair {
         for (&epoch, scheme) in &CHAIN.schemes {
             assert!(provider.register(epoch, scheme.clone()));
         }
-        let mut first = certificates.first_index();
-        let mut repair = false;
-        let start = if let Some(height) = first {
+        let first = certificates.first_index();
+        let (anchor, start) = if let Some(height) = first {
             let cert = certificates
                 .get(Identifier::Index(height))
                 .await?
                 .ok_or_eyre("no floor certificate")?;
             alias::marshal::register_scheme(&mut context, &epocher, &provider, &blocks, &cert)
                 .await?;
-            if alias::marshal::needs_genesis_repair(
+            alias::marshal::start_from_certificate(
                 &blocks,
+                CHAIN.block(0).digest(),
                 finalized_tip.0.epoch(),
                 Height::new(height),
-            ) {
-                first = None;
-                repair = true;
-                marshal::Start::Genesis(Digested::from(CHAIN.block(0).clone()))
-            } else {
-                marshal::Start::Floor(cert)
-            }
+                cert,
+            )
+            .await?
         } else {
-            marshal::Start::Genesis(Digested::from(CHAIN.block(0).clone()))
+            (
+                Height::zero(),
+                marshal::Start::Genesis(Digested::from(CHAIN.block(0).clone())),
+            )
         };
+        let repair = first.is_some() && anchor.is_zero();
         let (actor, marshal, floor) =
             core::Actor::<_, Standard<Block>, _, _, _, _, _, Exact>::init(
                 context.child("marshal"),
@@ -389,7 +390,7 @@ impl Pair {
             )
             .await;
         let floor = floor.processed().map(|cursor| cursor.height().get());
-        let startup_floor = first.max(floor).unwrap_or_default();
+        let startup_floor = anchor.get().max(floor.unwrap_or_default());
         let deliveries = Arc::default();
         let reports = FinalizedRecorder::default();
         let (actor_executor, executor) = executor::init(
@@ -433,6 +434,7 @@ impl Pair {
             reports,
             deliveries,
             floor,
+            last_processed: floor,
             startup_floor,
             repair,
         })
@@ -504,7 +506,14 @@ impl Pair {
                 mailbox.get_processed().await
             })
             .await?;
-        let processed = cursor.map_or(0, |cursor| cursor.height().get());
+        let cursor = cursor.map(|cursor| cursor.height().get());
+        ensure!(
+            cursor >= self.last_processed,
+            "marshal cursor regressed from {:?} to {cursor:?}",
+            self.last_processed
+        );
+        self.last_processed = cursor;
+        let processed = cursor.unwrap_or_default();
         let durable = execution.durable_block_at_or_below(u64::MAX)?.number;
         let finalized = execution.finalized_num_hash().number;
         ensure!(
@@ -530,7 +539,6 @@ pub(super) async fn simulate(
     let max_acks = 1 + usize::try_from(setup.floor % 4)?;
     let mut pair = Pair::start(context.child("node"), &network, &execution, max_acks).await?;
     let mut tip = 0;
-    let mut previous = 0;
     let mut cached = 0;
     let mut restarts = 0;
     let mut prefix_repairs = 0;
@@ -662,6 +670,9 @@ pub(super) async fn simulate(
                 for job in execution.pending_payload_jobs() {
                     execution.abort_payload(job);
                 }
+                // Keep None distinct from Some(0): re-dispatching an acknowledged
+                // genesis is a rollback even though both map to height zero.
+                let before = pair.last_processed;
                 pair.marshal_task.abort();
                 pair.executor_task.abort();
                 ensure!(
@@ -689,7 +700,11 @@ pub(super) async fn simulate(
                 )
                 .await?;
                 prefix_repairs += u64::from(pair.repair);
-                previous = pair.floor.unwrap_or_default();
+                ensure!(
+                    pair.floor >= before,
+                    "marshal reopened at {:?} after acknowledging {before:?}",
+                    pair.floor
+                );
                 if tip > 0 {
                     pair.announce(&network, tip)?;
                 }
@@ -708,12 +723,7 @@ pub(super) async fn simulate(
             Op::FulfilFetches { .. } => network.0.lock().available = true,
             Op::DeliverFinalized { .. } => {
                 context.sleep(STEP).await;
-                let processed = pair.processed(&context, &execution).await?;
-                ensure!(
-                    processed >= previous,
-                    "marshal regressed from {previous} to {processed}"
-                );
-                previous = processed;
+                pair.processed(&context, &execution).await?;
             }
             _ => {}
         }
