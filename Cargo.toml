@@ -464,7 +464,27 @@ bitflags = "2.11.1"
 # build deps
 smolgen = { version = "0.1.2", features = ["build", "cargo", "emit_and_set", "gitcl"] }
 
+# The consensus source uses path dependencies. Keep them on the same
+# release as the node so shared types have a single crate identity.
+[patch."https://github.com/commonwarexyz/monorepo"]
+commonware-actor = "=2026.11.0"
+commonware-broadcast = "=2026.11.0"
+commonware-codec = "=2026.11.0"
+commonware-coding = "=2026.11.0"
+commonware-cryptography = "=2026.11.0"
+commonware-formatting = "=2026.11.0"
+commonware-macros = "=2026.11.0"
+commonware-math = "=2026.11.0"
+commonware-p2p = "=2026.11.0"
+commonware-parallel = "=2026.11.0"
+commonware-resolver = "=2026.11.0"
+commonware-runtime = "=2026.11.0"
+commonware-storage = "=2026.11.0"
+commonware-utils = "=2026.11.0"
+
 [patch.crates-io]
+# Remove both overrides when adopting the next Commonware release.
+commonware-consensus = { git = "https://github.com/commonwarexyz/monorepo", rev = "0a2a1b0cada9d2a1e2fc1e7fdfc25670dc9f371d" }
 # LLVM 23 support is not released yet.
 inkwell = { git = "https://github.com/TheDan64/inkwell", rev = "c9d9734ae17dbaf1d9902dab3b8ee9d2041781ff" }
 
