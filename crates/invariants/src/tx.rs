@@ -9,7 +9,7 @@ pub const GAS_LIMIT: &str = "TEMPO-TX-GAS-LIMIT";
 pub const CHECKS: &[Check<Tx>] = &[check! {
     id: GAS_LIMIT,
     doc: "A transaction never spends more gas than its gas limit.",
-    judge: |tx: &Tx| ensure_le!(tx.gas_spent, tx.gas_limit),
+    judge: |tx: &Tx| ensure_le!(tx.gas.spent, tx.gas_limit()),
 }];
 
 impl Checked<TempoHardfork> for Tx {
@@ -18,19 +18,37 @@ impl Checked<TempoHardfork> for Tx {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::Arc;
+
+    use alloy_consensus::{Signed, TxLegacy, transaction::Recovered};
+    use alloy_primitives::{Address, B256, Signature, TxKind};
+    use tempo_primitives::TempoTxEnvelope;
+
     use super::*;
+    use crate::{BlockEnv, TxGas, TxOutcome};
 
     /// A successful transaction with `gas_limit` that spent `gas_spent`.
-    pub(crate) fn tx(gas_limit: u64, gas_spent: u64) -> Tx {
-        Tx {
-            hash: Default::default(),
-            gas_limit,
-            sender: Default::default(),
-            success: true,
-            gas_spent,
-            fee_limit: Default::default(),
+    pub(crate) fn tx(gas_limit: u64, gas_spent: u64) -> Arc<Tx> {
+        let signed = Signed::new_unchecked(
+            TxLegacy {
+                gas_limit,
+                to: TxKind::Call(Address::ZERO),
+                ..Default::default()
+            },
+            Signature::test_signature(),
+            B256::ZERO,
+        );
+        Arc::new(Tx {
+            tx: Recovered::new_unchecked(TempoTxEnvelope::Legacy(signed), Address::ZERO),
+            fee_payer: Address::ZERO,
+            block: BlockEnv::default(),
+            gas: TxGas {
+                spent: gas_spent,
+                ..Default::default()
+            },
+            outcome: TxOutcome::Success,
             authority: Default::default(),
-        }
+        })
     }
 
     #[test]
