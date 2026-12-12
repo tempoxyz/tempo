@@ -701,6 +701,7 @@ where
             .then(|| ctx.config().datadir().data_dir().join("jit"));
 
         let (mut evm_config, jit_metrics) = build_evm_config(ctx.chain_spec(), jit, dump_dir)?;
+        evm_config = evm_config.with_state_hook_coalescing(true);
         if let Some(cache) = ctx.sender_recovery_cache() {
             evm_config = evm_config.with_sender_recovery_cache(cache.clone());
         }
