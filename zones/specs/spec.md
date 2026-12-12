@@ -1047,7 +1047,7 @@ Keychain keys allow session keys and scoped access keys to authenticate to the R
 
 The RPC uses a default-deny model. Any method not explicitly listed returns `-32601` (method not found). Exposed methods fall into two categories:
 
-**Allowed.** `eth_chainId`, `eth_blockNumber`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_getBlockByNumber` and `eth_getBlockByHash` (without full transactions), `eth_syncing`, `eth_coinbase`, `net_version`, `net_listening`, `web3_clientVersion`, `web3_sha3`, `zone_getAuthorizationTokenInfo`, `zone_getZoneInfo`, and `zone_getEncryptionKey`.
+**Allowed.** `eth_chainId`, `eth_blockNumber`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_getBlockByNumber` and `eth_getBlockByHash` (without full transactions), `eth_syncing`, `eth_coinbase`, `net_version`, `net_listening`, `web3_clientVersion`, `web3_sha3`, `zone_getAuthorizationTokenInfo`, `zone_getZoneInfo`, `zone_getEncryptionKey`, and `zone_estimateWithdrawalFee`.
 
 **Recipient- or creator-scoped.** `zone_deriveDepositAddresses` derives TIP-1094 deposit addresses only for a master ID whose recipient or registration-named creator is the authenticated account, from the last settled zone block. The response names the master ID's recipient and creator.
 
@@ -1134,6 +1134,7 @@ operator RPC transports and the authenticated redacted RPC.
 | `zone_getZoneInfo` | Operator RPC and authenticated redacted RPC | Returns `zoneId`, `isAccessEnforced`, `isGatewayOpen`, `zoneTokens`, `sequencers`, `chainId`, and `tempoBlockNumber` |
 | `zone_getEncryptionKey` | Operator RPC and authenticated redacted RPC | Returns the active sequencer encryption key at the current Tempo L1 head |
 | `zone_deriveDepositAddresses` | Authenticated redacted RPC only | Returns TIP-1094 deposit addresses, with the master ID's recipient and creator, for a master ID whose recipient or creator is the caller and up to 1024 user tags, using the registry and key versions at the zone block the portal last settled |
+| `zone_estimateWithdrawalFee` | Authenticated redacted RPC only | Simulates a withdrawal's callback on Tempo and returns the callback gas limit it needs with the withdrawal fee for it |
 
 `zone_getEncryptionKey` reads the active key directly from the portal at the current Tempo L1 head.
 Its response is:
@@ -1149,6 +1150,26 @@ Its response is:
 This is the portal's `encryptionKeyAtBlock` return value without additional wrapping. The key index
 uses JSON-RPC quantity encoding. Key rotation is visible immediately on L1 and does not wait for the
 Zone to process the corresponding Tempo block.
+
+`zone_estimateWithdrawalFee({ token, to, amount, data?, revealOrg? })` takes the fields of a
+`requestWithdrawal` that its callback depends on, and doesn't check what the outbox checks. Without
+`data` it estimates a plain withdrawal. With `data` it simulates the portal's `deliverWithdrawal`
+call on the latest Tempo block, with a zero sender tag and the caller's org only when `revealOrg` is
+set and ZoneIdentity is enforced, as the outbox does. If `eth_estimateGas` of that call fails, it returns Tempo's error,
+such as code 3 with the revert data. Otherwise it searches below that estimate for the least callback
+gas limit that succeeds, stopping within 1.5% above it. The Tempo reads and simulations time out after
+10 seconds. Its response is:
+
+```ts
+{
+  gasLimit: bigint, // the callback gas limit to request, or 0 for a plain withdrawal
+  withdrawalFee: bigint, // outbox calculateWithdrawalFee(gasLimit) at the Zone head
+}
+```
+
+Amounts are in units of the withdrawn token and use JSON-RPC quantity encoding. The callback runs
+and fees are charged when the withdrawal is processed, so its gas use and the charged amounts can
+differ from the estimate.
 
 There are no state-changing methods via authorization token. Withdrawals require a signed transaction submitted via `eth_sendRawTransaction`.
 

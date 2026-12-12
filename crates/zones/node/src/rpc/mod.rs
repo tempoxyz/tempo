@@ -17,7 +17,7 @@ use alloy_consensus::{BlockHeader, Sealable as _, Transaction as _, transaction:
 use alloy_eips::eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS};
 use alloy_network::{ReceiptResponse, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{
-    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, U64, U256, keccak256, map as alloy_map,
+    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, U64, U128, U256, keccak256, map as alloy_map,
 };
 use alloy_provider::{DynProvider, Provider};
 use alloy_rpc_types_eth::{
@@ -97,7 +97,8 @@ use zone_sequencer::DurableBlockReader;
 
 use alloy_rpc_client::{ConnectionConfig, WebSocketConfig};
 use tempo_contracts::zones::{
-    IZoneInbox, Unauthorized, ZONE_INBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal,
+    IZoneIdentity, IZoneInbox, IZoneOutbox, Unauthorized, ZONE_IDENTITY_ADDRESS,
+    ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal,
 };
 use tempo_evm::TempoEvmEnv;
 use zone_evm::ZoneEvmConfig;
@@ -106,14 +107,15 @@ use zone_precompiles::{
     is_zone_precompile,
     zone_identity::{DelegatedRead, audit_reads},
 };
-use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
+use zone_primitives::constants::{MAX_WITHDRAWAL_GAS_LIMIT, MAX_WS_FRAME_AND_MESSAGE_SIZE};
 use zone_rpc::{
     auth::AuthContext,
     filter::LogScope,
     types::{
         ActiveLeaderInfo, AuthorizationTokenInfoResponse, BoundDecryptionKey, BoxEyreFut, BoxFut,
         DecryptionKeyCandidate, DecryptionKeyStatus, DeriveDepositAddressesRequest,
-        DeriveDepositAddressesResponse, ForceRecoveryResponse, JsonRpcError, LocalSequencerInfo,
+        DeriveDepositAddressesResponse, EstimateWithdrawalFeeRequest,
+        EstimateWithdrawalFeeResponse, ForceRecoveryResponse, JsonRpcError, LocalSequencerInfo,
         MAX_DERIVE_DEPOSIT_ADDRESSES, PeerTipInfo, SequencerInfoResponse, SequencerPeerInfo,
         SequencerProgress, SequencerReadiness, SetLeaderResponse, ZoneExecutionWitness,
         ZoneInfoResponse, internal, raw_null, raw_zero, to_raw,
@@ -1900,6 +1902,125 @@ where
         Box::pin(async move {
             let key = encryption_key(self.config.zone_portal, &self.l1_provider).await?;
             to_raw(&key)
+        })
+    }
+
+    fn zone_estimate_withdrawal_fee(
+        &self,
+        request: EstimateWithdrawalFeeRequest,
+        auth: AuthContext,
+    ) -> BoxFut<'_> {
+        Box::pin(async move {
+            let gas_limit = if let Some(data) = &request.data {
+                // Simulate the callback on Tempo at the latest block for the least gas limit it
+                // succeeds with, within 1.5%.
+                let number = self
+                    .l1_provider
+                    .get_block_number()
+                    .await
+                    .map_err(internal)?;
+                let at = BlockId::number(number);
+                let portal = ZonePortal::new(self.config.zone_portal, &self.l1_provider);
+                let identity_enforced = portal
+                    .isIdentityEnforced()
+                    .block(at)
+                    .call()
+                    .await
+                    .map_err(internal)?;
+
+                // As the outbox, the callback sees the caller's org only while ZoneIdentity is
+                // enforced.
+                let sender_org = if request.reveal_org && identity_enforced {
+                    let org_request = TempoTransactionRequest::default()
+                        .with_from(auth.caller)
+                        .with_to(ZONE_IDENTITY_ADDRESS)
+                        .with_call(&IZoneIdentity::orgOfCall {
+                            account: auth.caller,
+                        });
+                    let output =
+                        EthCall::call(&self.eth.api, org_request, None, EvmOverrides::default())
+                            .await?;
+                    IZoneIdentity::orgOfCall::abi_decode_returns(output.as_ref())
+                        .map_err(internal)?
+                } else {
+                    0
+                };
+
+                // The portal delivers a callback by calling itself, so simulate that call. The
+                // real sender tag commits to a zone transaction that doesn't exist yet.
+                let deliver = |gas_limit: u64| {
+                    TempoTransactionRequest::default()
+                        .with_from(self.config.zone_portal)
+                        .with_to(self.config.zone_portal)
+                        .with_call(&ZonePortal::deliverWithdrawalCall {
+                            token: request.token,
+                            target: request.to,
+                            amount: request.amount.to(),
+                            senderTag: B256::ZERO,
+                            senderOrg: sender_org,
+                            gasLimit: gas_limit,
+                            data: data.clone(),
+                        })
+                };
+                // Keep Tempo's error, such as code 3 with the callback's revert data.
+                let tempo_error = |error: alloy_transport::TransportError| {
+                    error.as_error_resp().map_or_else(
+                        || internal(&error),
+                        |response| JsonRpcError {
+                            code: response.code,
+                            message: response.message.to_string(),
+                            data: response.data.clone(),
+                        },
+                    )
+                };
+
+                // `eth_estimateGas` bounds the search and returns the callback's revert if it
+                // always fails.
+                let bound = self
+                    .l1_provider
+                    .estimate_gas(deliver(MAX_WITHDRAWAL_GAS_LIMIT))
+                    .block(at)
+                    .await
+                    .map_err(tempo_error)?;
+                // As reth's `eth_estimateGas`, stop within 1.5% of the least that succeeds.
+                let (mut failing, mut succeeding) = (0, bound.min(MAX_WITHDRAWAL_GAS_LIMIT));
+                while succeeding - failing > 1 && (succeeding - failing) * 1000 > succeeding * 15 {
+                    let mid = failing + (succeeding - failing) / 2;
+                    match self.l1_provider.call(deliver(mid)).block(at).await {
+                        Ok(_) => succeeding = mid,
+                        Err(error)
+                            if error
+                                .as_error_resp()
+                                .and_then(|response| response.as_revert_data())
+                                .is_some() =>
+                        {
+                            failing = mid
+                        }
+                        Err(error) => return Err(tempo_error(error)),
+                    }
+                }
+
+                succeeding
+            } else {
+                0
+            };
+
+            let fee_request = TempoTransactionRequest::default()
+                .with_to(ZONE_OUTBOX_ADDRESS)
+                .with_call(&IZoneOutbox::calculateWithdrawalFeeCall {
+                    gasLimit: gas_limit,
+                });
+            let output = EthCall::call(&self.eth.api, fee_request, None, EvmOverrides::default())
+                .await
+                .map_err(internal)?;
+            let withdrawal_fee =
+                IZoneOutbox::calculateWithdrawalFeeCall::abi_decode_returns(output.as_ref())
+                    .map_err(internal)?;
+
+            to_raw(&EstimateWithdrawalFeeResponse {
+                gas_limit: U64::from(gas_limit),
+                withdrawal_fee: U128::from(withdrawal_fee),
+            })
         })
     }
 
