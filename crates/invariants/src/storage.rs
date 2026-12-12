@@ -110,12 +110,8 @@ impl Diff {
         &self,
         contract: Address,
     ) -> impl Iterator<Item = (Address, Change<V>)> + '_ {
-        let start = self
-            .writes
-            .partition_point(|write| write.change.address < contract);
-        self.writes[start..]
+        self.contract_writes(contract)
             .iter()
-            .take_while(move |write| write.change.address == contract)
             .filter(|write| is_address_slot(write.change.slot))
             .map(|write| {
                 (
@@ -139,6 +135,15 @@ impl Diff {
     /// The word `address`'s `slot` held before the step, `None` if the step left it as it was.
     pub(crate) fn word_before(&self, address: Address, slot: U256) -> Option<U256> {
         self.write(address, slot).map(|write| write.change.before)
+    }
+
+    /// Storage writes on `contract` when it is running as a precompile.
+    pub(crate) fn contract_writes(&self, contract: Address) -> &[Write] {
+        let start = self
+            .writes
+            .partition_point(|write| write.change.address < contract);
+        let len = self.writes[start..].partition_point(|write| write.change.address == contract);
+        &self.writes[start..start + len]
     }
 
     /// The entries the step wrote under `address`'s mapping or data at `base_slot`, in order.
@@ -243,9 +248,9 @@ impl<T: Storable> Changed for BytesLikeHandler<T> {
 
 /// A changed slot of a protocol contract, and where its layout holds it.
 #[derive(Debug)]
-struct Write {
+pub(crate) struct Write {
     /// The slot and its words before and after the step.
-    change: SlotChange,
+    pub(crate) change: SlotChange,
     /// The bits of the slot no field holds, `None` when no field holds it.
     unheld: Option<U256>,
 }
@@ -358,7 +363,7 @@ impl fmt::Display for Write {
 }
 
 /// Whether `slot` is a left-padded 20-byte address (zero in its upper 12 bytes).
-fn is_address_slot(slot: U256) -> bool {
+pub(crate) fn is_address_slot(slot: U256) -> bool {
     (slot >> (Address::len_bytes() * 8)).is_zero()
 }
 
