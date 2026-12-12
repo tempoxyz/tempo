@@ -1,12 +1,13 @@
 use super::SignatureType;
 use crate::transaction::AccountSignature;
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use alloy_consensus::crypto::RecoveryError;
 use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_rlp::Encodable;
 use core::{
     hash::{Hash, Hasher},
     num::NonZeroU64,
+    ops::Deref,
 };
 
 #[cfg(not(feature = "std"))]
@@ -409,15 +410,26 @@ pub struct KeyAuthorizationChainIdError {
 }
 
 /// Signed key authorization that can be attached to a transaction.
-#[derive(Clone, Debug, alloy_rlp::RlpEncodable, alloy_rlp::RlpDecodable, derive_more::Deref)]
+///
+/// Keep the optional grant one pointer wide: its storage is otherwise reserved in every
+/// transaction envelope, even for transactions that never provision a key.
+#[derive(Clone, Debug, alloy_rlp::RlpEncodableWrapper, alloy_rlp::RlpDecodableWrapper)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(transparent)
+)]
+#[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
+#[cfg_attr(test, reth_codecs::add_arbitrary_tests(compact, rlp))]
+pub struct SignedKeyAuthorization(Box<SignedKeyAuthorizationInner>);
+
+#[derive(Clone, Debug, alloy_rlp::RlpEncodable, alloy_rlp::RlpDecodable)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 #[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
-#[cfg_attr(test, reth_codecs::add_arbitrary_tests(compact, rlp))]
-pub struct SignedKeyAuthorization {
+struct SignedKeyAuthorizationInner {
     /// Key authorization for provisioning access keys
     #[cfg_attr(feature = "serde", serde(flatten))]
-    #[deref]
     authorization: KeyAuthorization,
 
     /// Direct primitive or configurable account signature authorizing this key.
@@ -435,34 +447,34 @@ pub struct SignedKeyAuthorization {
 impl SignedKeyAuthorization {
     /// Create a signed key authorization with an empty signer cache.
     pub fn new(authorization: KeyAuthorization, signature: impl Into<AccountSignature>) -> Self {
-        Self {
+        Self(Box::new(SignedKeyAuthorizationInner {
             authorization,
             signature: signature.into(),
             signer: OnceLock::new(),
-        }
+        }))
     }
 
     /// Returns the key authorization.
     pub const fn authorization(&self) -> &KeyAuthorization {
-        &self.authorization
+        &self.0.authorization
     }
 
     /// Returns the signature authorizing the key.
     pub const fn signature(&self) -> &AccountSignature {
-        &self.signature
+        &self.0.signature
     }
 
     /// Recover the signer of the [`KeyAuthorization`]. Returns `Err` for a configurable account
     /// signature, which has no single signer.
     pub fn recover_signer(&self) -> Result<Address, RecoveryError> {
-        let AccountSignature::Primitive(signature) = &self.signature else {
+        let AccountSignature::Primitive(signature) = self.signature() else {
             return Err(RecoveryError::new());
         };
-        if let Some(signer) = self.signer.get() {
+        if let Some(signer) = self.0.signer.get() {
             return Ok(*signer);
         }
 
-        let signer = signature.recover_signer(&self.authorization.signature_hash())?;
+        let signer = signature.recover_signer(&self.authorization().signature_hash())?;
         self.cache_signer(signer);
 
         Ok(signer)
@@ -475,7 +487,7 @@ impl SignedKeyAuthorization {
     /// only the account's configuration commitment and code must be checked against state.
     /// Primitive results still require grant-authority checks.
     pub fn authorizing_account(&self) -> Result<Address, RecoveryError> {
-        match &self.signature {
+        match self.signature() {
             AccountSignature::Primitive(_) => self.recover_signer(),
             AccountSignature::ConfigurableAccount(signature) => Ok(signature.account()),
         }
@@ -483,23 +495,44 @@ impl SignedKeyAuthorization {
 
     #[cfg(feature = "std")]
     fn cache_signer(&self, signer: Address) {
-        let _ = self.signer.set(signer);
+        let _ = self.0.signer.set(signer);
     }
 
     #[cfg(not(feature = "std"))]
     fn cache_signer(&self, signer: Address) {
-        let _ = self.signer.set(alloc::boxed::Box::new(signer));
+        let _ = self.0.signer.set(Box::new(signer));
     }
 
     /// Calculates a heuristic for the in-memory size of the signed key authorization
     pub fn size(&self) -> usize {
-        self.authorization.size() + self.signature.size()
+        size_of::<Self>() + self.heap_size()
+    }
+
+    /// Heap bytes in addition to the pointer already counted in a transaction.
+    pub(super) fn heap_size(&self) -> usize {
+        let signature_heap = match self.signature() {
+            AccountSignature::Primitive(signature) => signature.size() - size_of_val(signature),
+            AccountSignature::ConfigurableAccount(signature) => {
+                signature.size() - size_of_val(signature)
+            }
+        };
+        size_of::<SignedKeyAuthorizationInner>()
+            + (self.authorization().size() - size_of::<KeyAuthorization>())
+            + signature_heap
+    }
+}
+
+impl Deref for SignedKeyAuthorization {
+    type Target = KeyAuthorization;
+
+    fn deref(&self) -> &Self::Target {
+        self.authorization()
     }
 }
 
 impl PartialEq for SignedKeyAuthorization {
     fn eq(&self, other: &Self) -> bool {
-        self.authorization == other.authorization && self.signature == other.signature
+        self.authorization() == other.authorization() && self.signature() == other.signature()
     }
 }
 
@@ -507,8 +540,8 @@ impl Eq for SignedKeyAuthorization {}
 
 impl Hash for SignedKeyAuthorization {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.authorization.hash(state);
-        self.signature.hash(state);
+        self.authorization().hash(state);
+        self.signature().hash(state);
     }
 }
 
@@ -768,9 +801,11 @@ mod selector_hex_serde {
 mod tests {
     use super::*;
     use crate::transaction::{
-        TempoSignature,
+        ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountSignature,
+        PrimitiveSignature, TempoSignature, TempoTransaction,
         tt_authorization::tests::{generate_secp256k1_keypair, sign_hash},
     };
+    use alloy_primitives::Signature;
     use alloy_rlp::{Decodable, Encodable};
     use arbitrary::{Arbitrary, Unstructured};
 
@@ -809,6 +844,60 @@ mod tests {
             is_admin: false,
             account: None,
         }
+    }
+
+    #[test]
+    fn optional_grant_only_reserves_a_pointer() {
+        assert_eq!(
+            size_of::<Option<SignedKeyAuthorization>>(),
+            size_of::<usize>()
+        );
+        let signed = make_auth(None, None).into_signed(Signature::test_signature());
+        assert_eq!(
+            signed.size(),
+            size_of::<SignedKeyAuthorization>() + size_of::<SignedKeyAuthorizationInner>()
+        );
+    }
+
+    #[test]
+    fn transaction_counts_grant_and_owner_allocations_once() {
+        let config = ConfigurableAccountConfig {
+            salt: B256::ZERO,
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner {
+                owner: Address::with_last_byte(1),
+                weight: 1,
+            }],
+        };
+        let signature = ConfigurableAccountSignature::try_new(
+            config.derive_account().unwrap(),
+            config,
+            vec![PrimitiveSignature::Secp256k1(Signature::test_signature())],
+        )
+        .unwrap();
+        let mut tx = TempoTransaction::default();
+        let empty_size = tx.size();
+        tx.key_authorization = Some(make_auth(None, None).into_signed(signature));
+        assert_eq!(
+            tx.size() - empty_size,
+            size_of::<SignedKeyAuthorizationInner>()
+                + size_of::<ConfigurableAccountOwner>()
+                + size_of::<PrimitiveSignature>()
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn signed_key_authorization_json_is_flat() {
+        let signed = make_auth(Some(1000), None).into_signed(Signature::test_signature());
+        let mut expected = serde_json::to_value(signed.authorization()).unwrap();
+        expected["signature"] = serde_json::to_value(signed.signature()).unwrap();
+        assert_eq!(serde_json::to_value(&signed).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<SignedKeyAuthorization>(expected).unwrap(),
+            signed
+        );
     }
 
     #[test]
