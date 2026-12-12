@@ -13,9 +13,9 @@ use tempo_contracts::precompiles::{
 use tempo_precompiles::{
     TIP_FEE_MANAGER_ADDRESS,
     error::Result as TempoResult,
-    storage::{Handler, StorageAction, StorageActions, StorageCtx},
-    tip_fee_manager::TipFeeManager,
-    tip20::{TIP20Error, TIP20Token},
+    storage::{Handler, Slot, StorageAction, StorageActions, StorageCtx, StorageKey},
+    tip_fee_manager::{TipFeeManager, slots},
+    tip20::{TIP20Error, tip20_slots},
 };
 use tempo_primitives::transaction::calc_gas_balance_spending;
 
@@ -298,8 +298,11 @@ where
 
     // Check stored user token preference
     let user_token = state.with_read_only_storage_ctx(spec, actions.clone(), || {
-        // ensure TIP_FEE_MANAGER_ADDRESS is loaded
-        TipFeeManager::new().user_tokens[fee_payer].read()
+        Slot::<Address>::new(
+            fee_payer.mapping_slot(slots::USER_TOKENS),
+            TIP_FEE_MANAGER_ADDRESS,
+        )
+        .read()
     })?;
 
     if !user_token.is_zero() {
@@ -317,6 +320,10 @@ where
     }
 
     let candidates = spec.fallback_fee_tokens();
+    // Every fallback token uses the same mapping layout for the payer's balance.
+    let balance_slot = actions
+        .is_enabled()
+        .then(|| fee_payer.mapping_slot(tip20_slots::BALANCES));
     let mut richest_token = DEFAULT_FEE_TOKEN;
     let mut highest_balance = U256::ZERO;
     // Replay depends on affordability, not the exact balance.
@@ -324,13 +331,11 @@ where
         let balance = actions
             .unrecorded(|| state.get_token_balance(token, fee_payer, spec, actions.clone()))?;
         let sufficient = balance >= max_fee;
-        actions.record(StorageAction::FeeTokenBalanceCheck(
-            token,
-            TIP20Token::from_address_unchecked(token).balances[fee_payer].slot(),
-            balance,
-            max_fee,
-            sufficient,
-        ));
+        if let Some(slot) = balance_slot {
+            actions.record(StorageAction::FeeTokenBalanceCheck(
+                token, slot, balance, max_fee, sufficient,
+            ));
+        }
         if sufficient {
             return Ok(ResolvedFeeToken::Fallback(token));
         }
