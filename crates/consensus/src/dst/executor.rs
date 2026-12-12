@@ -5,7 +5,7 @@
 //! the deterministic runtime orders tasks. The scenario drives the executor actor through the
 //! operations against the stateful execution-layer and marshal fakes of the executor harness,
 //! heals every injected fault, lets the actor settle, and checks the guarantees documented on the
-//! actor and on [`crate::executor::Finalized`].
+//! actor and on `crate::executor::Finalized`.
 //!
 //! Generated inputs stay within what a marshal actor, simplex consensus and an execution layer can
 //! produce: finalized blocks extend one chain and arrive in height order no further than the
@@ -654,6 +654,14 @@ enum Request {
     Build(usize),
 }
 
+/// The engine and reporter histories just before sending a block to the executor. The
+/// deterministic runtime cannot run the actor between these snapshots and the send.
+struct Delivery {
+    calls: usize,
+    reports: usize,
+    height: u64,
+}
+
 struct Scenario {
     harness: Harness,
     tree: Tree,
@@ -661,8 +669,7 @@ struct Scenario {
     heartbeat: Duration,
     network_tip: u64,
     delivered: u64,
-    /// Engine calls recorded before each finalized delivery, and its height.
-    deliveries: Vec<(usize, u64)>,
+    deliveries: Vec<Delivery>,
     build_parents: BTreeSet<B256>,
     /// The newest consensus context's view and the block it selected.
     latest_context: Option<(u64, usize)>,
@@ -1011,8 +1018,11 @@ impl Scenario {
         let height = self.delivered;
         let node = self.tree.finalized_at(height);
         let digest = self.tree.nodes[node].digest;
-        self.deliveries
-            .push((self.harness.execution.calls().len(), height));
+        self.deliveries.push(Delivery {
+            calls: self.harness.execution.calls().len(),
+            reports: self.harness.finalized_reports.reports().len(),
+            height,
+        });
         let acknowledged = self
             .harness
             .deliver_finalized(self.tree.block(node).clone());
@@ -1283,15 +1293,12 @@ impl Scenario {
         self.liveness_checked = true;
     }
 
-    /// The highest finalized block delivered before the engine call at `position`.
-    fn delivered_before(&self, position: usize) -> u64 {
+    /// Use the frontier at the event, not the one reached after healing.
+    fn delivered_before(&self, event: impl Fn(&Delivery) -> bool) -> u64 {
         self.deliveries
             .iter()
-            .take_while(|(calls, _)| *calls <= position)
-            .map(|(_, height)| *height)
-            .max()
-            .unwrap_or(self.floor)
-            .max(self.floor)
+            .rfind(|delivery| event(delivery))
+            .map_or(self.floor, |delivery| delivery.height)
     }
 
     fn check_forkchoice_updates(
@@ -1325,6 +1332,7 @@ impl Scenario {
                 continue;
             };
             let finalized_height = self.tree.nodes[finalized_node].height;
+            let delivered = self.delivered_before(|delivery| delivery.calls <= position);
             if self.tree.finalized.get(self.height_index(finalized_node)) != Some(&finalized_node)
                 || finalized_height > self.network_tip
             {
@@ -1332,13 +1340,11 @@ impl Scenario {
                     signature: signature::FCU_FINALIZED_NOT_FINAL,
                     details: format!("finalized {finalized} at height {finalized_height}"),
                 });
-            } else if finalized_height > self.delivered_before(position) {
+            } else if finalized_height > delivered {
                 violations.push(Violation {
                     signature: signature::FCU_FINALIZED_UNDELIVERED,
                     details: format!(
-                        "finalized {finalized} at height {finalized_height} with height {} \
-                        delivered",
-                        self.delivered_before(position),
+                        "finalized {finalized} at height {finalized_height} with height {delivered} delivered",
                     ),
                 });
             }
@@ -1469,8 +1475,9 @@ impl Scenario {
                 });
             }
         }
-        for &(height, digest) in &reports {
-            let on_chain = height <= self.delivered
+        for (position, &(height, digest)) in reports.iter().enumerate() {
+            let delivered = self.delivered_before(|delivery| delivery.reports <= position);
+            let on_chain = height <= delivered
                 && usize::try_from(height)
                     .ok()
                     .and_then(|height| self.tree.finalized.get(height))
@@ -1479,8 +1486,7 @@ impl Scenario {
                 violations.push(Violation {
                     signature: signature::FINALIZED_WRONG_BLOCK,
                     details: format!(
-                        "report {digest} at height {height}, delivered up to {}",
-                        self.delivered
+                        "report {digest} at height {height}, delivered up to {delivered}"
                     ),
                 });
             }
