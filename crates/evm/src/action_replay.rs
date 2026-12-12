@@ -1,7 +1,7 @@
 use crate::{TempoBlockExecutor, TempoEvmTypes, TempoHardfork, TempoTxResult};
 use alloy_consensus::transaction::TxHashRef;
 use alloy_primitives::{
-    Address, B256, KECCAK256_EMPTY, U256,
+    Address, B256, KECCAK256_EMPTY, TxKind, U256,
     map::{AddressMap, U256Map, hash_map::Entry},
 };
 use evm2::{
@@ -13,6 +13,10 @@ use reth_evm::{
     BlockExecutionError, BlockExecutor, ExecutorTx, InternalBlockExecutionError, RecoveredTx,
     execute::map_database_error,
 };
+use std::sync::{
+    RwLock,
+    atomic::{AtomicBool, Ordering},
+};
 use tempo_precompiles::{
     NONCE_PRECOMPILE_ADDRESS,
     configurable_account::CONFIGURABLE_ACCOUNT_CODE,
@@ -20,7 +24,14 @@ use tempo_precompiles::{
     storage::{StorageAction, account_config_commitment},
     tip_fee_manager::amm::{Pool, compute_amount_out},
 };
-use tempo_primitives::account::encode_config_commitment;
+use tempo_primitives::{TempoAddressExt as _, TempoTxEnvelope, account::encode_config_commitment};
+
+/// Number of consecutive per-block replay conflicts on a single contract target before
+/// switching background workers to prewarm-only mode for that target.
+const CONTENDED_CONFLICT_THRESHOLD: u8 = 4;
+
+/// Maximum distinct targets tracked per block to keep contention lookups bounded.
+const MAX_TRACKED_CONTENDED_TARGETS: usize = 32;
 
 impl TempoBlockExecutor<'_> {
     /// Commits a precomputed transaction by replaying recorded storage actions.
@@ -704,6 +715,108 @@ impl ExpiringNonceReplayState {
     }
 }
 
+/// Per-block adaptive circuit breaker for heavily contended contract targets.
+///
+/// Uses single-instruction [`AtomicBool`] fast paths so uncontended blocks pay no lock
+/// overhead. Once a target records `CONTENDED_CONFLICT_THRESHOLD` consecutive replay
+/// conflicts without an intervening successful replay in the current block, background
+/// workers skip speculative replay construction for that target while continuing to warm
+/// its cold storage reads.
+#[derive(Debug, Default)]
+pub struct ContendedTargetTracker {
+    has_tracked: AtomicBool,
+    has_contended: AtomicBool,
+    entries: RwLock<Vec<(Address, u8)>>,
+}
+
+impl ContendedTargetTracker {
+    /// Creates an empty per-block contention tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if `target` has reached the per-block contention threshold.
+    #[inline]
+    pub fn is_contended(&self, target: Address) -> bool {
+        if !self.has_contended.load(Ordering::Acquire) {
+            return false;
+        }
+        let entries = self
+            .entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries
+            .iter()
+            .any(|&(addr, count)| addr == target && count >= CONTENDED_CONFLICT_THRESHOLD)
+    }
+
+    /// Resets the consecutive-conflict streak for `target` after a successful replay commit.
+    ///
+    /// Prevents sparse random collisions on shared router/settlement contracts from tripping
+    /// the circuit breaker while preserving fast detection for genuinely serialized contracts.
+    #[inline]
+    pub fn record_success(&self, target: Address) {
+        if !self.has_tracked.load(Ordering::Acquire) {
+            return;
+        }
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, count)) = entries.iter_mut().find(|(addr, _)| *addr == target)
+            && *count < CONTENDED_CONFLICT_THRESHOLD
+        {
+            *count = 0;
+        }
+    }
+
+    /// Records one replay conflict against `target` and returns whether `target` is now
+    /// marked contended for the remainder of the block.
+    pub fn record_conflict(&self, target: Address) -> bool {
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.has_tracked.store(true, Ordering::Release);
+        if let Some((_, count)) = entries.iter_mut().find(|(addr, _)| *addr == target) {
+            *count = count.saturating_add(1);
+            if *count >= CONTENDED_CONFLICT_THRESHOLD {
+                self.has_contended.store(true, Ordering::Release);
+                return true;
+            }
+            return false;
+        }
+        if entries.len() < MAX_TRACKED_CONTENDED_TARGETS {
+            entries.push((target, 1));
+        } else if let Some((idx, _)) = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, count))| *count < CONTENDED_CONFLICT_THRESHOLD)
+            .min_by_key(|(_, (_, count))| *count)
+        {
+            entries[idx] = (target, 1);
+        }
+        false
+    }
+}
+
+/// Returns the primary non-precompile EVM contract target used for per-block contention tracking.
+///
+/// For multi-call AA transactions that combine a precompile preamble (such as a TIP-20
+/// `approve`) with an EVM contract call (such as a vault `deposit`), this returns the first
+/// non-precompile call target so contention on a shared contract never throttles unrelated
+/// TIP-20 or precompile transactions. Pure TIP-20 and precompile transactions return `None`
+/// because their storage actions are commutative and per-account conflicts should not disable
+/// parallel replay for the whole token or precompile.
+#[inline]
+pub fn primary_replay_target(tx: &TempoTxEnvelope, spec: TempoHardfork) -> Option<Address> {
+    let calls = &tx.as_aa()?.tx().calls;
+    calls.iter().find_map(|call| match call.to {
+        TxKind::Call(to) if !to.is_tip20() && !to.is_precompile(spec) => Some(to),
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,6 +831,7 @@ mod tests {
     use std::sync::Arc;
     use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
     use tempo_primitives::TempoTxEnvelope;
+    use test_case::test_case;
 
     fn empty_evm(database: InMemoryDB) -> TempoEvm<'static> {
         build_tempo_evm(
@@ -1184,5 +1298,87 @@ mod tests {
         assert_eq!(change.original, U256::from(11));
         assert_eq!(change.current, U256::from(14));
         assert!(change.written);
+    }
+
+    #[test]
+    fn contended_target_tracker_trips_at_threshold_and_isolates_targets() {
+        let tracker = ContendedTargetTracker::new();
+        let hot = Address::repeat_byte(0x7a);
+        let cold = Address::repeat_byte(0x8b);
+        assert!(!tracker.is_contended(hot));
+        for _ in 0..CONTENDED_CONFLICT_THRESHOLD - 1 {
+            assert!(!tracker.record_conflict(hot));
+            assert!(!tracker.is_contended(hot));
+        }
+        assert!(tracker.record_conflict(hot));
+        assert!(tracker.is_contended(hot));
+        assert!(!tracker.is_contended(cold));
+    }
+
+    #[test]
+    fn contended_target_tracker_resets_streak_on_success() {
+        let tracker = ContendedTargetTracker::new();
+        let shared_router = Address::repeat_byte(0x9c);
+        for _ in 0..10 {
+            assert!(!tracker.record_conflict(shared_router));
+            assert!(!tracker.record_conflict(shared_router));
+            tracker.record_success(shared_router);
+            assert!(!tracker.is_contended(shared_router));
+        }
+        for _ in 0..CONTENDED_CONFLICT_THRESHOLD - 1 {
+            assert!(!tracker.record_conflict(shared_router));
+        }
+        assert!(tracker.record_conflict(shared_router));
+        assert!(tracker.is_contended(shared_router));
+        // Once tripped for the block, a stray success does not untrip it.
+        tracker.record_success(shared_router);
+        assert!(tracker.is_contended(shared_router));
+    }
+
+    #[test]
+    fn contended_target_tracker_evicts_uncontended_when_full() {
+        let tracker = ContendedTargetTracker::new();
+        for i in 0..MAX_TRACKED_CONTENDED_TARGETS {
+            assert!(!tracker.record_conflict(Address::with_last_byte(i as u8 + 1)));
+        }
+        let hot = Address::repeat_byte(0xee);
+        for _ in 0..CONTENDED_CONFLICT_THRESHOLD - 1 {
+            assert!(!tracker.record_conflict(hot));
+        }
+        assert!(tracker.record_conflict(hot));
+        assert!(tracker.is_contended(hot));
+    }
+
+    #[test_case(vec![TxKind::Call(tempo_contracts::precompiles::PATH_USD_ADDRESS), TxKind::Call(Address::repeat_byte(0x7a))], Some(Address::repeat_byte(0x7a)))]
+    #[test_case(vec![TxKind::Call(tempo_contracts::precompiles::PATH_USD_ADDRESS)], None)]
+    #[test_case(vec![TxKind::Call(tempo_contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS)], None)]
+    #[test_case(vec![TxKind::Create], None)]
+    fn primary_replay_target_prefers_non_precompile_contract(
+        targets: Vec<TxKind>,
+        expected: Option<Address>,
+    ) {
+        let calls = targets
+            .into_iter()
+            .map(|to| tempo_primitives::transaction::Call {
+                to,
+                value: U256::ZERO,
+                input: alloy_primitives::Bytes::new(),
+            })
+            .collect();
+        let tx = TempoTxEnvelope::AA(tempo_primitives::AASigned::new_unhashed(
+            tempo_primitives::TempoTransaction {
+                chain_id: 1,
+                nonce_key: tempo_primitives::transaction::TEMPO_EXPIRING_NONCE_KEY,
+                gas_limit: 300_000,
+                calls,
+                ..Default::default()
+            },
+            tempo_primitives::transaction::TempoSignature::Primitive(
+                tempo_primitives::transaction::PrimitiveSignature::Secp256k1(
+                    Signature::test_signature(),
+                ),
+            ),
+        ));
+        assert_eq!(primary_replay_target(&tx, TempoHardfork::T15), expected);
     }
 }
