@@ -290,8 +290,8 @@ struct FakeExecutionInner {
     manual_persistence: AtomicBool,
     /// Holds every new-payload and forkchoice-update response while set.
     engine_held: watch::Sender<bool>,
-    /// The head of the forkchoice update that registered each payload build.
-    payload_parents: Mutex<HashMap<PayloadId, B256>>,
+    /// The parent and proposal context of each job, even if delivery crosses a round.
+    payload_parents: Mutex<HashMap<PayloadId, (B256, Option<TempoConsensusContext>)>>,
     /// Fails the next new-payload request with a transport error.
     fail_next_new_payload: AtomicBool,
     /// Fails the next forkchoice update with a transport error.
@@ -561,9 +561,8 @@ impl FakeExecution {
         self.inner.omit_payload_job.store(omit, Ordering::SeqCst);
     }
 
-    /// Records the engine call just recorded as failed, if it is the first.
-    fn record_engine_failure(&self) {
-        let position = self.inner.calls.lock().len() - 1;
+    /// Record the call which failed, including a request held across fault injection.
+    fn record_engine_failure(&self, position: usize) {
         self.inner.failed_engine_call.lock().get_or_insert(position);
     }
 
@@ -586,8 +585,7 @@ impl FakeExecution {
             .payload_parents
             .lock()
             .get(&payload_id)
-            .copied()
-            .map(Digest)
+            .map(|(parent, _)| Digest(*parent))
     }
 
     pub(crate) fn canceled_payload_jobs(&self) -> Vec<PayloadId> {
@@ -661,8 +659,11 @@ impl FakeExecution {
         self.inner.state.lock().blocks.contains_key(&digest.0)
     }
 
-    fn record(&self, call: ElCall) {
-        self.inner.calls.lock().push(call);
+    fn record(&self, call: ElCall) -> usize {
+        let mut calls = self.inner.calls.lock();
+        let position = calls.len();
+        calls.push(call);
+        position
     }
 
     /// Applies an accepted forkchoice update to the fake chain state.
@@ -737,6 +738,11 @@ impl FakeExecution {
         self.inner.failed_block_lookups.load(Ordering::SeqCst)
     }
 
+    /// The context attached to the FCU for this payload, absent for unregistered jobs.
+    pub(crate) fn payload_context(&self, job: PayloadId) -> Option<TempoConsensusContext> {
+        self.inner.payload_parents.lock().get(&job)?.1
+    }
+
     /// Answers the next `checks` readiness checks with "not ready".
     pub(crate) fn delay_readiness(&self, checks: u64) {
         *self.inner.not_ready.lock() = checks;
@@ -744,31 +750,6 @@ impl FakeExecution {
 }
 
 impl ExecutionLayer for FakeExecution {
-    fn is_ready(&self) -> impl Future<Output = eyre::Result<bool>> + Send + 'static {
-        let delayed = {
-            let mut not_ready = self.inner.not_ready.lock();
-            let delayed = *not_ready > 0;
-            *not_ready = not_ready.saturating_sub(1);
-            delayed
-        };
-        let execution = self.clone();
-        async move {
-            if delayed {
-                return Ok(false);
-            }
-            let response = execution
-                .fork_choice_updated(execution.current_forkchoice_state()?, None)
-                .await?;
-            if response.is_valid() {
-                return Ok(true);
-            }
-            if response.payload_status.is_syncing() {
-                return Ok(false);
-            }
-            Err(Report::msg(response.payload_status))
-        }
-    }
-
     fn current_forkchoice_state(&self) -> eyre::Result<ForkchoiceState> {
         let state = self.inner.state.lock();
         eyre::ensure!(!state.head.is_zero(), "fake has a zero canonical head");
@@ -849,13 +830,13 @@ impl ExecutionLayer for FakeExecution {
             block.height().get(),
             block.parent_digest().0,
         );
-        self.record(ElCall::NewPayload(Digest(digest)));
+        let position = self.record(ElCall::NewPayload(Digest(digest)));
         let fail = self
             .inner
             .fail_next_new_payload
             .swap(false, Ordering::SeqCst);
         if fail {
-            self.record_engine_failure();
+            self.record_engine_failure(position);
         }
         let scripted_result = match self.inner.payload_overrides.next_scripted(&digest) {
             NextScriptedResult::Scripted(result) => Some(result),
@@ -928,7 +909,7 @@ impl ExecutionLayer for FakeExecution {
         state: ForkchoiceState,
         attributes: Option<TempoPayloadAttributes>,
     ) -> impl Future<Output = eyre::Result<ForkchoiceUpdated>> + Send + 'static {
-        self.record(ElCall::Fcu {
+        let position = self.record(ElCall::Fcu {
             head: Digest(state.head_block_hash),
             finalized: Digest(state.finalized_block_hash),
             with_attrs: attributes.is_some(),
@@ -942,7 +923,7 @@ impl ExecutionLayer for FakeExecution {
 
         let fail = self.inner.fail_next_fcu.swap(false, Ordering::SeqCst);
         if fail {
-            self.record_engine_failure();
+            self.record_engine_failure(position);
         }
         let execution = self.clone();
         let mut engine_held = self.inner.engine_held.subscribe();
@@ -954,10 +935,19 @@ impl ExecutionLayer for FakeExecution {
                     Digest(state.head_block_hash)
                 );
             }
+            let not_ready = {
+                let mut remaining = execution.inner.not_ready.lock();
+                let delayed = *remaining > 0;
+                *remaining = remaining.saturating_sub(1);
+                delayed
+            };
             let outcome = if execution.inner.reject_all_fcus.load(Ordering::SeqCst) {
+                execution.record_engine_failure(position);
                 Ok(PayloadStatusEnum::Invalid {
                     validation_error: "rejected by test".into(),
                 })
+            } else if not_ready {
+                Ok(PayloadStatusEnum::Syncing)
             } else {
                 match execution.inner.fcu_overrides.next_scripted(&state) {
                     NextScriptedResult::Scripted(outcome) => {
@@ -1000,11 +990,15 @@ impl ExecutionLayer for FakeExecution {
                                 .to_be_bytes(),
                         );
                         if !execution.inner.omit_payload_job.load(Ordering::SeqCst) {
-                            execution
-                                .inner
-                                .payload_parents
-                                .lock()
-                                .insert(payload_id, state.head_block_hash);
+                            execution.inner.payload_parents.lock().insert(
+                                payload_id,
+                                (
+                                    state.head_block_hash,
+                                    attributes
+                                        .as_ref()
+                                        .and_then(TempoPayloadAttributes::consensus_context),
+                                ),
+                            );
                             let (sender, receiver) = oneshot::channel();
                             match execution.inner.scripted_builds.lock().pop_front() {
                                 Some(payload) => {

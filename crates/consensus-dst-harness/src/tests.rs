@@ -53,3 +53,21 @@ fn empty_input_runs_an_idle_scenario() {
     assert_eq!(report.ops_decoded, 0);
     assert_eq!(report.heights.last_reported, Some(0));
 }
+
+#[test]
+fn readiness_retries_reaffirm_execution_finality_above_the_floor() {
+    // Three SYNCING responses followed by readiness, then two re-deliveries.
+    let report = executor::run(&[4, 4, 4, 0, 2, 5, 48, 0]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.forkchoice_updates, 5);
+    assert_eq!(report.heights.last_reported, Some(4));
+}
+
+#[test]
+fn rejecting_an_already_held_forkchoice_stops_the_actor() {
+    let report = executor::run(&[0, 0, 0, 0, 0, 5, 0, 3, 52, 1, 3, 63, 0xfa]);
+    assert_eq!(report.violations, vec![]);
+    assert!(report.features.actor_exited);
+    assert!(report.features.fatal_fault_injected);
+    assert_eq!(report.features.forkchoice_updates, 1);
+}

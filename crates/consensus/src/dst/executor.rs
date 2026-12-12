@@ -19,19 +19,22 @@ use std::{
     collections::{BTreeSet, HashMap},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
+    task::{Wake, Waker},
     time::{Duration, UNIX_EPOCH},
 };
 
-use alloy_primitives::B256;
+use alloy_primitives::{B256, Bytes};
 use alloy_rpc_types_engine::PayloadId;
-use commonware_consensus::types::View;
+use commonware_consensus::{simplex::types::Context, types::View};
 use commonware_runtime::{
     Clock as _, Handle, Runner as _, Spawner as _, Supervisor as _, deterministic,
 };
 use commonware_utils::rng::FuzzRng;
 use futures::FutureExt as _;
 use parking_lot::Mutex;
-use tempo_primitives::ed25519::PublicKey;
+use tempo_payload_types::TempoPayloadAttributes;
+use tempo_primitives::{TempoConsensusContext, ed25519::PublicKey};
+use tokio::sync::oneshot;
 
 use crate::{
     consensus::{Digest, block::Block},
@@ -648,6 +651,46 @@ struct Records {
     violations: Vec<Violation>,
 }
 
+/// Exact wakes its waiter synchronously on acknowledgment or cancellation. Sample
+/// engine state there: even one more poll of the actor can move both frontiers.
+struct AckObserver {
+    execution: FakeExecution,
+    height: u64,
+    digest: Digest,
+    snapshot: Mutex<Option<oneshot::Sender<Vec<Violation>>>>,
+}
+
+impl Wake for AckObserver {
+    fn wake(self: Arc<Self>) {
+        let Some(snapshot) = self.snapshot.lock().take() else {
+            return;
+        };
+        let mut violations = Vec::new();
+        let finalized = self.execution.finalized().map_or(0, |(height, _)| height);
+        if finalized < self.height {
+            violations.push(Violation {
+                signature: signature::ACK_BEFORE_FINALIZED,
+                details: format!(
+                    "acknowledged {} at height {} while finalized at {finalized}",
+                    self.digest, self.height
+                ),
+            });
+        }
+        match self.execution.durable_block_at_or_below(self.height) {
+            Ok(durable) if durable.number == self.height && durable.hash == self.digest.0 => {}
+            durable => violations.push(Violation {
+                signature: signature::ACK_NOT_DURABLE,
+                details: format!(
+                    "acknowledged {} at height {} with durable block {durable:?}",
+                    self.digest, self.height
+                ),
+            }),
+        }
+        // The collector may have been dropped when the simulation stopped.
+        drop(snapshot.send(violations));
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Request {
     Verification(usize),
@@ -677,8 +720,10 @@ struct Scenario {
     expected_head: Option<usize>,
     requests: Vec<(Handle<()>, Request)>,
     records: Arc<Mutex<Records>>,
-    /// Engine calls recorded before the fatal fault, once it was injected.
-    fatal: Option<usize>,
+    /// The fake is armed; the recorded failure position comes from the actual response.
+    rejecting_fcus: bool,
+    /// Initial readiness probes that return SYNCING before the normal readiness update.
+    readiness_retries: usize,
     actor_exit: Option<String>,
     liveness_checked: bool,
 }
@@ -782,7 +827,8 @@ async fn simulate(
         expected_head: None,
         requests: Vec::new(),
         records: Arc::default(),
-        fatal: None,
+        rejecting_fcus: false,
+        readiness_retries: usize::try_from(setup.readiness_delay).expect("at most three delays"),
         actor_exit: None,
         liveness_checked: false,
     };
@@ -807,7 +853,7 @@ async fn simulate(
 impl Scenario {
     /// Whether a fault the actor must treat as fatal was injected or hit.
     fn fatal_fault(&self) -> bool {
-        self.fatal.is_some() || self.harness.execution.failed_engine_call().is_some()
+        self.rejecting_fcus || self.harness.execution.failed_engine_call().is_some()
     }
 
     /// Whether the actor exited, recording how the first time it is seen.
@@ -978,7 +1024,7 @@ impl Scenario {
             Op::RejectForkchoiceUpdates => {
                 execution.hold_engine(false);
                 execution.reject_all_fcus(true);
-                self.fatal = Some(execution.calls().len());
+                self.rejecting_fcus = true;
             }
             Op::FailNewPayload => execution.fail_next_new_payload(true),
             Op::FailForkchoiceUpdate => execution.fail_next_fcu(true),
@@ -1023,10 +1069,24 @@ impl Scenario {
             reports: self.harness.finalized_reports.reports().len(),
             height,
         });
-        let acknowledged = self
-            .harness
-            .deliver_finalized(self.tree.block(node).clone());
-        let execution = self.harness.execution.clone();
+        let mut acknowledged = Box::pin(
+            self.harness
+                .deliver_finalized(self.tree.block(node).clone()),
+        );
+        let (snapshot, observation) = oneshot::channel();
+        let waker = Waker::from(Arc::new(AckObserver {
+            execution: self.harness.execution.clone(),
+            height,
+            digest,
+            snapshot: Mutex::new(Some(snapshot)),
+        }));
+        // No actor poll can intervene between the send and registering this observer.
+        assert!(
+            acknowledged
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
         let records = self.records.clone();
         let record = {
             let mut records = records.lock();
@@ -1039,30 +1099,11 @@ impl Scenario {
             .context
             .child("acknowledgement")
             .spawn(move |_| async move {
+                let Ok(violations) = observation.await else {
+                    return;
+                };
                 let outcome = match acknowledged.await {
                     Ok(()) => {
-                        let mut violations = Vec::new();
-                        let finalized = execution.finalized().map_or(0, |(height, _)| height);
-                        if finalized < height {
-                            violations.push(Violation {
-                                signature: signature::ACK_BEFORE_FINALIZED,
-                                details: format!(
-                                    "block {digest} at height {height} was acknowledged while the \
-                                    execution layer is finalized at height {finalized}"
-                                ),
-                            });
-                        }
-                        match execution.durable_block_at_or_below(height) {
-                            Ok(durable) if durable.number == height && durable.hash == digest.0 => {
-                            }
-                            durable => violations.push(Violation {
-                                signature: signature::ACK_NOT_DURABLE,
-                                details: format!(
-                                    "block {digest} at height {height} was acknowledged while the \
-                                    durable block at or below it is {durable:?}"
-                                ),
-                            }),
-                        }
                         records.lock().violations.extend(violations);
                         RequestOutcome::Accepted
                     }
@@ -1120,7 +1161,27 @@ impl Scenario {
         let view = self.tree.take_view();
         let (parent_view, digest) = (self.tree.nodes[parent].view, self.tree.nodes[parent].digest);
         self.tree.nullified.push((parent_view, view));
-        let payload = self.harness.build_on(round(view), parent_view, digest);
+        let proposer = PublicKey::from_seed(OWN_PROPOSER_SEED);
+        let block_context = TempoConsensusContext {
+            epoch: 0,
+            view,
+            parent_view,
+            proposer,
+        };
+        let attributes = TempoPayloadAttributes::new(None, 0, 0, Bytes::new(), Some(block_context));
+        let payload = self
+            .harness
+            .mailbox
+            .build_proposal(
+                Context {
+                    round: round(view),
+                    leader: proposer.to_inner(),
+                    parent: (View::new(parent_view), digest),
+                },
+                attributes,
+                None,
+            )
+            .expect("the executor is running");
         self.build_parents.insert(digest.0);
         self.observe_context(view, parent);
         let records = self.records.clone();
@@ -1175,7 +1236,14 @@ impl Scenario {
                 .and_then(|parent| self.tree.by_digest.get(&parent.0).copied());
             match parent {
                 Some(parent) => {
-                    let block = self.tree.add_child(parent, OWN_PROPOSER_SEED, false);
+                    let context = self
+                        .harness
+                        .execution
+                        .payload_context(job)
+                        .expect("every simulation build has a context");
+                    let block =
+                        self.tree
+                            .add_child_in_view(parent, context.view, OWN_PROPOSER_SEED, false);
                     self.harness
                         .execution
                         .deliver_payload(job, built_payload(self.tree.block(block)));
@@ -1308,7 +1376,8 @@ impl Scenario {
         features: &mut Features,
     ) {
         let mut previous: Option<(u64, usize)> = None;
-        // The first update is the readiness probe, which reaffirms the execution layer's own state.
+        // The readiness FCUs may reaffirm finality above the snapshot floor. They also
+        // establish the lower bound for subsequent calls, even before the first delivery.
         let updates = calls
             .iter()
             .enumerate()
@@ -1320,7 +1389,16 @@ impl Scenario {
                 } => Some((position, head, finalized, with_attrs)),
                 _ => None,
             });
-        for (position, head, finalized, with_attrs) in updates.skip(1) {
+        for (position, head, finalized, with_attrs) in updates {
+            if position <= self.readiness_retries && !with_attrs {
+                let height = self
+                    .tree
+                    .by_digest
+                    .get(&finalized.0)
+                    .map_or(0, |&index| self.tree.nodes[index].height);
+                previous = self.tree.by_digest.get(&head.0).map(|&node| (height, node));
+                continue;
+            }
             let (Some(&head_node), Some(&finalized_node)) = (
                 self.tree.by_digest.get(&head.0),
                 self.tree.by_digest.get(&finalized.0),
@@ -1413,14 +1491,7 @@ impl Scenario {
 
         // The first engine call that failed: a forkchoice update the execution layer rejected,
         // or one that failed with an injected transport error.
-        let rejected = self.fatal.and_then(|injected| {
-            (injected..calls.len()).find(|&position| matches!(calls[position], ElCall::Fcu { .. }))
-        });
-        let failed = self.harness.execution.failed_engine_call();
-        let rejected = match (rejected, failed) {
-            (Some(rejected), Some(failed)) => Some(rejected.min(failed)),
-            (rejected, failed) => rejected.or(failed),
-        };
+        let rejected = self.harness.execution.failed_engine_call();
         // A failed block lookup is fatal during the startup backfill, which can overlap the
         // first operations, and is not afterwards.
         let exit_expected = self.fatal_fault()
