@@ -15,6 +15,8 @@ on:
       - scripts/sanitize_source.py
       - scripts/sanitize_toml.py
       - Cargo.toml
+      - .github/workflows/publish.yml
+      - .github/workflows/publish-check.yml
   merge_group:
 
 concurrency:
@@ -46,6 +48,30 @@ jobs:
       - name: Private git dependencies
         uses: $/.github/actions/private-git-deps
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          toolchain: 1.100.1
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
-      - name: Verify crates are publishable
-        run: ./scripts/publish-crates.sh
+
+      # Same preparation as the verify job in publish.yml; it runs every check
+      # of the default mode, then links the sibling crates for cargo-publish.
+      - name: Prepare sanitized crates
+        run: ./scripts/publish-crates.sh --prepare "$RUNNER_TEMP/crates"
+
+      # Run only cargo-publish's plan step (publish order and publishability),
+      # without its cargo publish --dry-run build, which the verify job runs.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: tempoxyz/gh-actions
+          ref: ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+          path: .gh-actions
+          persist-credentials: false
+      - name: Plan crates.io publish
+        working-directory: ${{ runner.temp }}/crates
+        env:
+          CARGO_PUBLISH: ${{ github.workspace }}/.gh-actions/actions/cargo-publish/publish.cjs
+          INPUT_DRY_RUN: "true"
+        run: node "$CARGO_PUBLISH" plan
