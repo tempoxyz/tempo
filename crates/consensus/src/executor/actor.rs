@@ -516,9 +516,13 @@ where
                 self.pending_head.height,
             );
 
+            // State updates run first; the scheduler only fills the engine
+            // slot, so it sees every walk or task they made ready.
             self.update_verifications();
-            self.start_next_execution_task();
+            self.pending_build
+                .take_if(|(_, _, build)| build.response.is_canceled());
             self.update_block_fetches();
+            self.start_next_execution_task();
             self.update_fcu_heartbeat_timer();
 
             select! {
@@ -1747,36 +1751,22 @@ where
         // A build proposes for its round; it goes before verifications.
         if let Some((_, cause, build)) = self.pending_build.take() {
             let parent = build.context.parent.1;
-            let parent_round = Round::new(build.context.round.epoch(), build.context.parent.0);
-            let (finalized_round, _, finalized_digest) = self.network_finalized_tip;
-            // A certified parent must be the finalized tip or come from
-            // a later round. Decide eligibility before starting its fetch.
-            if parent == finalized_digest || parent_round > finalized_round {
-                let target = self.local_state.update_finalized(
-                    self.delivered_finalized_tip.1,
-                    self.delivered_finalized_tip.2,
-                );
-                let fut = execute_build(
-                    self.execution_node.clone(),
-                    self.marshal.clone(),
-                    cause,
-                    target,
-                    build,
-                    self.built_blocks.get(&parent).cloned(),
-                )
-                .map(ExecutionTaskOutcome::Build);
-                self.set_execution_task(ExecutionTask::new(ExecutionTaskType::Build, fut));
-                return;
-            } else {
-                warn!(
-                    parent: &cause,
-                    %parent,
-                    %parent_round,
-                    %finalized_round,
-                    %finalized_digest,
-                    "dropping build whose parent is stale relative to finality",
-                );
-            }
+            let target = self.local_state.update_finalized(
+                self.delivered_finalized_tip.1,
+                self.delivered_finalized_tip.2,
+            );
+            let fut = execute_build(
+                self.execution_node.clone(),
+                self.marshal.clone(),
+                cause,
+                target,
+                self.network_finalized_tip,
+                build,
+                self.built_blocks.get(&parent).cloned(),
+            )
+            .map(ExecutionTaskOutcome::Build);
+            self.set_execution_task(ExecutionTask::new(ExecutionTaskType::Build, fut));
+            return;
         }
 
         // Only the verification holding the ancestry slot probes.
@@ -2541,6 +2531,7 @@ async fn execute_build(
     marshal: impl Marshal,
     cause: Span,
     mut target: LocalState,
+    (finalized_round, _, finalized_digest): (Round, Height, Digest),
     build: Box<Build>,
     retained_parent: Option<Digested<Block>>,
 ) -> BuildOutcome {
@@ -2553,6 +2544,20 @@ async fn execute_build(
     let mut attributes = *attributes;
     let parent_digest = context.parent.1;
     let parent_round = Round::new(context.round.epoch(), context.parent.0);
+    // A certified parent must be the finalized tip or come from a later round.
+    // Abort in the task so its completion wakes the actor to reconsider the
+    // pending head fetch that the queued build suppressed.
+    if parent_digest != finalized_digest && parent_round <= finalized_round {
+        warn!(
+            %parent_round,
+            %finalized_round,
+            %finalized_digest,
+            "build parent is stale relative to finality",
+        );
+        return BuildOutcome::Aborted {
+            delivery_attempted: false,
+        };
+    }
     let block = select! {
         biased;
 
