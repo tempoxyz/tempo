@@ -361,3 +361,59 @@ fn marshal_discards_a_truncated_peer_reply_and_retries() {
     assert_eq!(report.features.truncated_replies, 1);
     assert_eq!(report.features.marshal_processed, 7);
 }
+
+#[test_case(0x38, 4, 0)]
+#[test_case(0x39, 0, 4)]
+fn a_valid_ancestor_fcu_can_leave_the_engine_marker_behind(restart: u8, floor: u64, replayed: u64) {
+    // Execution knows 1..=6. Marshal delivers through 4 and then reopens.
+    let input = [
+        6, 6, 0, 4, 0, 5, 1, 6, 0xbf, 0x4a, 24, 3, 3, 0xbf, restart, 24, 3, 3,
+    ];
+    let report = executor::run(&input);
+    assert_eq!(report, executor::run(&input));
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.heights.floor, floor);
+    assert_eq!(report.features.replay_backlog, replayed);
+    assert!(report.features.ancestor_updates >= 4);
+    assert_eq!(report.heights.execution_head, 6);
+    assert_eq!(report.heights.execution_finalized, 0);
+    assert_eq!(report.heights.last_reported, Some(4));
+}
+
+#[test]
+fn the_next_update_at_the_actual_head_moves_the_finalized_marker() {
+    let report = executor::run(&[6, 6, 0, 4, 0, 5, 1, 5, 0xbf, 0x4a, 24, 3, 3, 38, 2, 3]);
+    assert_eq!(report.violations, vec![]);
+    assert!(report.features.ancestor_updates > 0);
+    assert_eq!(report.heights.execution_head, 6);
+    assert_eq!(report.heights.execution_finalized, 4);
+}
+
+#[test_case(0x4b)]
+#[test_case(0x4c)]
+#[test_case(0x4d)]
+fn an_unusable_checkpoint_does_not_start_the_actor(fault: u8) {
+    let report = executor::run(&[6, 5, 5, 0, 2, 5, 1, 1, 0xbf, fault]);
+    assert_eq!(report.violations, vec![]);
+    assert!(report.features.rejected_start);
+    assert_eq!(report.features.forkchoice_updates, 0);
+    assert_eq!(report.features.new_payloads, 0);
+}
+
+#[test]
+fn a_replayed_floor_requires_a_canonical_lookup() {
+    let report = executor::run(&[6, 5, 5, 0, 2, 0, 49, 1, 0xbf, 0x4e]);
+    assert_eq!(report.violations, vec![]);
+    assert!(report.features.actor_exited);
+    assert_eq!(report.features.forkchoice_updates, 4);
+    assert_eq!(report.features.new_payloads, 1);
+}
+
+#[test]
+fn a_failed_durability_read_on_notification_stops_the_actor() {
+    let report = executor::run(&[4, 0, 0, 4, 0, 5, 1, 1, 0xbf, 0x4f]);
+    assert_eq!(report.violations, vec![]);
+    assert!(report.features.actor_exited);
+    assert_eq!(report.features.forkchoice_updates, 2);
+    assert_eq!(report.heights.last_reported, Some(1));
+}

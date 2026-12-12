@@ -284,6 +284,10 @@ pub struct Features {
     pub marshal_blocks: u64,
     /// Last height the real marshal recorded as processed.
     pub marshal_processed: u64,
+    /// The runner rejected the deliberately inconsistent startup state before spawning.
+    pub rejected_start: bool,
+    /// FCUs returning VALID for a strict canonical ancestor without moving markers.
+    pub ancestor_updates: u64,
     /// Truncated replies sent by the simulated peer to the real resolver.
     pub truncated_replies: u64,
     /// Restarts where the first archived certificate lacked a contiguous local prefix.
@@ -305,7 +309,9 @@ pub fn run(input: &[u8]) -> Report {
     };
     let setup = Setup::decode(&mut cursor);
     let count = usize::from(cursor.next()) % (MAX_OPS + 1);
-    let ops: Vec<Op> = (0..count).map(|_| Op::decode(&mut cursor)).collect();
+    let ops: Vec<Op> = (0..count)
+        .map(|index| Op::decode(&mut cursor, index == 0))
+        .collect();
     let ops_decoded = ops.len();
     let config = deterministic::Config::new()
         .with_rng(FuzzRng::new(cursor.rest().to_vec()))
@@ -503,12 +509,24 @@ enum Op {
     AdvanceEpoch { cross: bool },
     /// Ask for the closing proposal on the current finalized tip, if it is the boundary's parent.
     BoundaryBuild,
+    /// Set the restored floor higher than the archived tip.
+    FloorAboveTip,
+    /// Remove the restored floor's hash during initialization.
+    MissingFloorHash,
+    /// Fail the lookup of the restored floor's hash during initialization.
+    UnreadableFloorHash,
+    /// Fail a canonical read when marshal re-delivers a finalized block.
+    RedeliveryFault,
+    /// Fail a durability read on notification, not in the FCU completion path.
+    PersistenceFault,
+    /// Use reth's non-unwinding canonical ancestor behavior for the whole input.
+    RetainCanonicalHead,
     /// Release all outstanding deferred DKG responses with outputs or an error.
     Ceremony { success: bool },
 }
 
 impl Op {
-    fn decode(cursor: &mut Cursor<'_>) -> Self {
+    fn decode(cursor: &mut Cursor<'_>, first: bool) -> Self {
         let raw = cursor.next();
         let tag = raw % 64;
         match tag {
@@ -576,6 +594,12 @@ impl Op {
                 (EXTENDED, kind @ 0x46..=0x49) => Self::Ceremony {
                     success: kind & 1 == 0,
                 },
+                (EXTENDED, 0x4a) if first => Self::RetainCanonicalHead,
+                (EXTENDED, 0x4b) if first => Self::FloorAboveTip,
+                (EXTENDED, 0x4c) if first => Self::MissingFloorHash,
+                (EXTENDED, 0x4d) if first => Self::UnreadableFloorHash,
+                (EXTENDED, 0x4e) if first => Self::RedeliveryFault,
+                (EXTENDED, 0x4f) if first => Self::PersistenceFault,
                 (_, other) => Self::Sleep(other),
             },
         }
@@ -815,7 +839,7 @@ impl Wake for AckObserver {
             return;
         };
         let mut violations = Vec::new();
-        let finalized = self.execution.finalized().map_or(0, |(height, _)| height);
+        let (_, (finalized, _)) = self.execution.accepted_forkchoice();
         if finalized < self.height {
             violations.push(Violation {
                 signature: signature::ACK_BEFORE_FINALIZED,
@@ -882,6 +906,8 @@ struct Scenario {
     readiness_retries: usize,
     /// A canonicality failure in a restored snapshot must stop the actor before its first update.
     snapshot_fault: bool,
+    /// Engine call count at the first failed storage read. No subsequent work is allowed.
+    storage_fault: Option<usize>,
     ancestor_drops: u64,
     malformed: BTreeSet<B256>,
     actor_exit: Option<String>,
@@ -921,6 +947,9 @@ async fn simulate(
     tree.finalized =
         chain[..=usize::try_from(setup.network_tip).expect("heights stay small")].to_vec();
     let execution = FakeExecution::new();
+    if matches!(ops.first(), Some(Op::RetainCanonicalHead)) {
+        execution.retain_canonical_head();
+    }
     // A side branch replaces the execution layer's head with a block in the nullified view
     // just before the chain's block at that height.
     let side_branch = setup.side_branch_head && setup.execution_head > setup.execution_finalized;
@@ -958,7 +987,7 @@ async fn simulate(
         marshal.add_info(height, tree.nodes[node].digest);
     }
     let tip = &tree.nodes[tree.finalized_at(setup.network_tip)];
-    let options = HarnessOptions {
+    let mut options = HarnessOptions {
         finalized_floor: setup.floor,
         finalized_tip: (tree.round(tip.view), setup.network_tip, tip.digest),
         fcu_heartbeat_interval: setup.heartbeat,
@@ -966,12 +995,51 @@ async fn simulate(
             .validator
             .then(|| PublicKey::from_seed(OWN_PROPOSER_SEED).to_inner()),
     };
+    let expected_error = match ops.first() {
+        Some(Op::FloorAboveTip) => {
+            options.finalized_floor = setup.network_tip + 1;
+            Some("is below the finalized floor")
+        }
+        Some(Op::MissingFloorHash) if setup.floor < setup.execution_finalized => {
+            execution.script_canonical_block_hash(setup.floor, Ok(None));
+            Some("no canonical execution block hash at the finalized floor")
+        }
+        Some(Op::UnreadableFloorHash) if setup.floor < setup.execution_finalized => {
+            execution.script_canonical_block_hash(setup.floor, Err("canonical index unavailable"));
+            Some("canonical index unavailable")
+        }
+        _ => None,
+    };
     let harness = match Harness::builder()
         .execution(execution)
         .marshal(marshal)
         .harness_options(options)
         .try_start(&context)
     {
+        Err(error)
+            if expected_error.is_some_and(|message| format!("{error:#}").contains(message)) =>
+        {
+            return Report {
+                ops_executed: 1,
+                features: Features {
+                    rejected_start: true,
+                    fatal_fault_injected: true,
+                    ..Features::default()
+                },
+                auditor_digest: context.auditor().state(),
+                ..Report::default()
+            };
+        }
+        Ok(_) if expected_error.is_some() => {
+            return Report {
+                ops_executed: 1,
+                violations: vec![Violation {
+                    signature: signature::INIT_FAILED,
+                    details: format!("accepted startup despite {expected_error:?}"),
+                }],
+                ..Report::default()
+            };
+        }
         Ok(harness) => harness,
         Err(error) => {
             return Report {
@@ -1006,6 +1074,7 @@ async fn simulate(
         rejecting_fcus: false,
         readiness_retries: usize::try_from(setup.readiness_delay).expect("at most three delays"),
         snapshot_fault: false,
+        storage_fault: None,
         ancestor_drops: 0,
         malformed: BTreeSet::new(),
         actor_exit: None,
@@ -1033,6 +1102,7 @@ impl Scenario {
     /// Whether a fault the actor must treat as fatal was injected or hit.
     fn fatal_fault(&self) -> bool {
         self.snapshot_fault
+            || self.storage_fault.is_some()
             || self.rejecting_fcus
             || self.harness.execution.failed_engine_call().is_some()
     }
@@ -1317,6 +1387,40 @@ impl Scenario {
                     };
                     execution.script_canonical_block_hash(self.floor, result);
                     self.snapshot_fault = true;
+                }
+            }
+            // Applied before actor startup.
+            Op::FloorAboveTip
+            | Op::MissingFloorHash
+            | Op::UnreadableFloorHash
+            | Op::RetainCanonicalHead => {}
+            Op::RedeliveryFault => {
+                if self.floor > 0 && execution.finalized_num_hash().number >= self.floor {
+                    execution.script_canonical_block_hash(
+                        self.floor,
+                        Err("redelivered block unavailable"),
+                    );
+                    self.deliver_finalized(self.floor);
+                    // Readiness probes and the replayed newPayload are the only allowed calls.
+                    self.storage_fault = Some(self.readiness_retries + 2);
+                }
+            }
+            Op::PersistenceFault => {
+                if self.floor == 0
+                    && self.network_tip > 0
+                    && execution.head() == GENESIS
+                    && self.readiness_retries == 0
+                {
+                    execution.persist_manually();
+                    self.deliver_next_finalized();
+                    // Wait for the FCU without making the block durable. Its ack is now
+                    // pending, so the next read occurs in the watch notification arm.
+                    self.harness.context.sleep(SETTLE_FAST_STEP).await;
+                    if let Some((1, digest)) = execution.finalized() {
+                        self.storage_fault = Some(execution.calls().len());
+                        execution.fail_next_durable_read();
+                        execution.persist(1, digest);
+                    }
                 }
             }
             Op::Reselect => {
@@ -1775,7 +1879,11 @@ impl Scenario {
     async fn await_shutdown(&mut self) {
         // A held engine would keep a failing call from answering.
         self.harness.execution.hold_engine(false);
-        while !self.snapshot_fault && self.delivered < self.network_tip && !self.actor_exited() {
+        while !self.snapshot_fault
+            && self.storage_fault.is_none()
+            && self.delivered < self.network_tip
+            && !self.actor_exited()
+        {
             self.deliver_next_finalized();
         }
         let deadline = self.harness.context.current() + self.heartbeat * 2 + FATAL_GRACE;
@@ -1994,6 +2102,7 @@ impl Scenario {
             marshal_fetches: count(self.harness.marshal.subscribe_log().iter()),
             epochs: count(self.tree.epoch_bases.iter().skip(1)),
             ancestor_drops: self.ancestor_drops,
+            ancestor_updates: self.harness.execution.ancestor_updates(),
             malformed_builds: count(self.malformed.iter()),
             fatal_fault_injected: self.fatal_fault(),
             actor_exited,
@@ -2044,6 +2153,22 @@ impl Scenario {
             });
         }
 
+        if let Some(expected_calls) = self.storage_fault {
+            if !actor_exited {
+                violations.push(Violation {
+                    signature: signature::FATAL_NO_SHUTDOWN,
+                    details: "continued after a failed storage read".into(),
+                });
+            }
+            if calls.len() != expected_calls {
+                violations.push(Violation {
+                    signature: signature::FATAL_CALLS_AFTER_REJECTION,
+                    details: format!(
+                        "storage fault: expected {expected_calls} calls, got {calls:?}"
+                    ),
+                });
+            }
+        }
         if self.snapshot_fault {
             if !actor_exited {
                 violations.push(Violation {
@@ -2171,11 +2296,12 @@ impl Scenario {
         );
         let execution_finalized = execution.finalized().unwrap_or((0, GENESIS));
         if self.liveness_checked {
-            if execution_finalized != tip {
+            let (accepted_head, accepted_finalized) = execution.accepted_forkchoice();
+            if accepted_finalized != tip {
                 violations.push(Violation {
                     signature: signature::LIVENESS_NOT_FINALIZED,
                     details: format!(
-                        "execution layer finalized {execution_finalized:?}, network tip {tip:?}"
+                        "accepted {accepted_finalized:?}, engine marker {execution_finalized:?}, network tip {tip:?}"
                     ),
                 });
             }
@@ -2190,19 +2316,19 @@ impl Scenario {
             // already there, as after a restart, so the head may stay on a descendant.
             let converged = match (
                 self.expected_head,
-                self.tree.by_digest.get(&execution.head().0),
+                self.tree.by_digest.get(&accepted_head.0),
             ) {
                 (Some(expected), Some(&head)) if expected == self.tree.finalized_tip() => {
                     self.tree.descends_from(head, expected)
                 }
-                (Some(expected), _) => self.tree.nodes[expected].digest == execution.head(),
+                (Some(expected), _) => self.tree.nodes[expected].digest == accepted_head,
                 (None, _) => false,
             };
             if !converged {
                 violations.push(Violation {
                     signature: signature::LIVENESS_HEAD_NOT_CONVERGED,
                     details: format!(
-                        "execution layer head {}, consensus selected {expected_head:?}",
+                        "accepted {accepted_head}, engine head {}, consensus selected {expected_head:?}",
                         execution.head(),
                     ),
                 });

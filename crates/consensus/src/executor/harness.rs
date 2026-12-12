@@ -181,6 +181,12 @@ struct ElState {
     canonical: BTreeMap<u64, B256>,
     head: B256,
     finalized: Option<BlockNumHash>,
+    /// In reth mode, count accepted FCUs to strict ancestors and keep the last
+    /// such request separate from the engine's unchanged canonical markers.
+    #[cfg(feature = "dst")]
+    ancestor_updates: Option<u64>,
+    #[cfg(feature = "dst")]
+    retained_request: Option<ForkchoiceState>,
     /// Blocks the execution layer rejects, together with every descendant
     /// submitted after them, like Reth's invalid-header cache.
     invalid: HashSet<B256>,
@@ -304,6 +310,8 @@ struct FakeExecutionInner {
     /// The position in [`FakeExecutionInner::calls`] of the first engine call
     /// that failed with an injected transport error.
     failed_engine_call: Mutex<Option<usize>>,
+    #[cfg(feature = "dst")]
+    fail_durable_read: AtomicBool,
     /// Fails every block lookup while set.
     fail_block_lookups: AtomicBool,
     /// Block lookups that failed because of [`Self::fail_block_lookups`].
@@ -361,6 +369,10 @@ impl FakeExecution {
                     canonical: BTreeMap::from([(0, genesis)]),
                     head: genesis,
                     finalized: None,
+                    #[cfg(feature = "dst")]
+                    ancestor_updates: None,
+                    #[cfg(feature = "dst")]
+                    retained_request: None,
                     invalid: HashSet::new(),
                 }),
                 calls: Mutex::new(Vec::new()),
@@ -385,6 +397,8 @@ impl FakeExecution {
                 fail_next_new_payload: AtomicBool::new(false),
                 fail_next_fcu: AtomicBool::new(false),
                 failed_engine_call: Mutex::new(None),
+                #[cfg(feature = "dst")]
+                fail_durable_read: AtomicBool::new(false),
                 fail_block_lookups: AtomicBool::new(false),
                 failed_block_lookups: AtomicU64::new(0),
                 accept_once: Mutex::new(None),
@@ -684,6 +698,21 @@ impl FakeExecution {
             return PayloadStatusEnum::Syncing;
         };
 
+        #[cfg(feature = "dst")]
+        {
+            // Reth's canonical ancestor path can return VALID (and start a payload
+            // job) without unwinding the chain or moving safe/finalized markers.
+            if state.head != fcu.head_block_hash
+                && state.canonical.get(&head_height) == Some(&fcu.head_block_hash)
+                && let Some(count) = &mut state.ancestor_updates
+            {
+                *count += 1;
+                state.retained_request = Some(*fcu);
+                return PayloadStatusEnum::Valid;
+            }
+            state.retained_request = None;
+        }
+
         // Rebuild the canonical index: everything above the new head is
         // gone; the head's ancestry becomes canonical down to where it
         // links up with the existing index.
@@ -719,6 +748,39 @@ impl FakeExecution {
 
 #[cfg(feature = "dst")]
 impl FakeExecution {
+    /// Fail the first read of the durable frontier after the next notification.
+    pub(crate) fn fail_next_durable_read(&self) {
+        self.inner.fail_durable_read.store(true, Ordering::SeqCst);
+    }
+
+    /// Keep reth's canonical head when an FCU targets one of its ancestors.
+    pub(crate) fn retain_canonical_head(&self) {
+        self.inner.state.lock().ancestor_updates = Some(0);
+    }
+
+    /// Number of FCUs that returned VALID without updating canonical markers.
+    pub(crate) fn ancestor_updates(&self) -> u64 {
+        self.inner.state.lock().ancestor_updates.unwrap_or_default()
+    }
+
+    /// Last accepted target, distinct from the markers exposed to the actor. The
+    /// actor must still finalize and persist a block before acknowledging it.
+    pub(crate) fn accepted_forkchoice(&self) -> (Digest, (u64, Digest)) {
+        let state = self.inner.state.lock();
+        if let Some(request) = state.retained_request {
+            let finalized = request.finalized_block_hash;
+            let (height, _) = state.blocks[&finalized];
+            return (Digest(request.head_block_hash), (height, Digest(finalized)));
+        }
+        let finalized = state
+            .finalized
+            .unwrap_or_else(|| BlockNumHash::new(0, self.inner.genesis));
+        (
+            Digest(state.head),
+            (finalized.number, Digest(finalized.hash)),
+        )
+    }
+
     /// Fails the next new-payload request with a transport error, or stops
     /// doing so if it has not been sent yet.
     pub(crate) fn fail_next_new_payload(&self, fail: bool) {
@@ -801,6 +863,10 @@ impl ExecutionLayer for FakeExecution {
     }
 
     fn durable_block_at_or_below(&self, height: u64) -> eyre::Result<BlockNumHash> {
+        #[cfg(feature = "dst")]
+        if self.inner.fail_durable_read.swap(false, Ordering::SeqCst) {
+            eyre::bail!("durability lookup unavailable");
+        }
         let mut durable = self
             .inner
             .durable

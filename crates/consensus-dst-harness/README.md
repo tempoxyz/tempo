@@ -200,3 +200,26 @@ cargo run --release -p tempo-consensus-dst-harness --features dst -- restart.bin
 
 It must record one prefix repair and finish at height 3. No private keys from a live chain,
 RPC endpoint or external fixture files are needed.
+
+## Canonical ancestors and storage failures
+
+These controls apply **only as the first command** (`0xbf` followed by the byte below).
+Elsewhere they keep their original sleep behavior.
+
+| Parameter | Effect |
+| --- | --- |
+| `0x4a` | Both lanes: model reth returning VALID for a strict canonical ancestor without unwinding the head or advancing its finalized marker. |
+| `0x4b` | Set the startup floor above the archive tip. Initialization must fail. |
+| `0x4c`, `0x4d` | Restore below execution finality. Return a missing canonical hash or a storage error during initialization, respectively. |
+| `0x4e` | Re-deliver a nonzero floor already finalized by the engine and fail its canonical lookup. |
+| `0x4f` | From genesis with a nonempty tip and no readiness delay, finalize one block, then fail the durable lookup on the persistence notification. |
+
+The final five controls use the scripted marshal. A control without its prerequisite does
+nothing. An expected initialization failure sets `rejected_start`; a failed storage read on a
+running actor must end it without more engine calls.
+
+In ancestor mode, the oracle separately records the target accepted by the engine and the
+head and finalized markers the engine actually exposes. An acknowledgment still requires a
+matching durable block and accepted finality. The next actor starts from the real markers,
+not the accepted target. The report's `execution_finalized` can therefore lag `last_reported`
+until the next update at the current head or a new block.

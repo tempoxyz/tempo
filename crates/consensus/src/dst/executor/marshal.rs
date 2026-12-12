@@ -506,7 +506,7 @@ impl Pair {
             .await?;
         let processed = cursor.map_or(0, |cursor| cursor.height().get());
         let durable = execution.durable_block_at_or_below(u64::MAX)?.number;
-        let finalized = execution.finalized_num_hash().number;
+        let (_, (finalized, _)) = execution.accepted_forkchoice();
         ensure!(
             // Installing a floor marks its predecessor as processed without an application ack.
             processed + 1 == self.startup_floor || (processed <= durable && processed <= finalized),
@@ -525,6 +525,9 @@ pub(super) async fn simulate(
     let length = 3 + setup.prehistory % (MAX_HEIGHT - 2);
     let network = Network::default();
     let execution = FakeExecution::from_genesis(CHAIN.block(0).clone());
+    if matches!(ops.first(), Some(Op::RetainCanonicalHead)) {
+        execution.retain_canonical_head();
+    }
     execution.set_manual_persistence(setup.manual_persistence);
     network.0.lock().available = !setup.pruned_marshal;
     let max_acks = 1 + usize::try_from(setup.floor % 4)?;
@@ -780,6 +783,7 @@ pub(super) async fn simulate(
         },
         features: Features {
             marshal_fetches: fetches,
+            ancestor_updates: execution.ancestor_updates(),
             truncated_replies: network.0.lock().truncated,
             marshal_blocks: dispatched,
             restarts,
