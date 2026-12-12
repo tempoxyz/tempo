@@ -1,5 +1,27 @@
 # Changelog
 
+## `tempo-chainspec@1.17.0`
+
+### Minor Changes
+
+- Added `tempo_chainspec::is_valid_native_account`. (by @joshieDo, [#8741](https://github.com/tempoxyz/tempo/pull/8741))
+- Moved EVM execution from revm and alloy-evm to evm2 and removed the `tempo-revm` crate. `tempo-hardfork`, `tempo-primitives` and `tempo-chainspec` expose evm2 types behind their `evm` features in place of their revm and alloy-evm equivalents. `tempo-alloy` drops its `revm` feature and `TempoTransactionRequest::try_into_tempo_tx_env`; its `reth` feature now converts requests into evm2 transaction environments. (by Arsenii Kulikov, [#7871](https://github.com/tempoxyz/tempo/pull/7871))
+- Scheduled T13 activation on Moderato for 29 October 2026 at 15:00 UTC and mainnet for 3 November 2026 at 15:00 UTC. Updated public hardfork timestamp lookups to return the scheduled times. (by @decofe, [#8480](https://github.com/tempoxyz/tempo/pull/8480))
+- Scheduled T14 activation on Moderato for 24 November 2026 at 15:00 UTC and mainnet for 8 December 2026 at 15:00 UTC. Updated public hardfork timestamp lookups to return the scheduled times. (by Jennifer, [#9413](https://github.com/tempoxyz/tempo/pull/9413))
+- Adds `zone_verifier::PcrPolicy`, which a custom chain sets in its `zoneVerifier` genesis config field and `TempoChainSpec::zone_verifier_pcrs` exposes, defaulting to the compiled-in `APPROVED_PCRS`, and `TempoChainSpec::try_from_genesis`, which fails on an invalid field. (by @0xrusowsky, [#9750](https://github.com/tempoxyz/tempo/pull/9750))
+
+### Patch Changes
+
+- The T15 `ZonePortal` runtime's `calculateDepositFee()` returns the operational fee alone inside a withdrawal callback whose premium-exempt deposit is still unused, matching what that deposit is charged. The T15 runtime and the dev genesis that embeds it are regenerated. (by @0xrusowsky, [#9514](https://github.com/tempoxyz/tempo/pull/9514))
+- Added portal transfer opt-in controls, contract bindings, and the T15 portal runtime. Updated development genesis bytecode and hardened zone transfer admission checks. (by @adityapk00, [#8549](https://github.com/tempoxyz/tempo/pull/8549))
+- Moved function-local `use`s to module scope. No public API or behavior changes. (by @joshieDo, [#8920](https://github.com/tempoxyz/tempo/pull/8920))
+- Added the `T15` hardfork with no public-network activation; dev and test genesis activate it at genesis. (by Alexey Shekhirin, [#8706](https://github.com/tempoxyz/tempo/pull/8706))
+- Added the `T16` hardfork with no public-network activation; dev and test genesis activate it at genesis. (by Alexey Shekhirin, [#8706](https://github.com/tempoxyz/tempo/pull/8706))
+- Added `IZoneIdentity` bindings and `ZONE_IDENTITY_ADDRESS` for the T15 ZoneIdentity predeploy, and `setIdentityConfig` and `IdentityConfigUpdated` to `IZonePortal`. The T15 `ZonePortal` runtime, and the dev genesis that embeds it, store the ZoneIdentity registrar and enforcement flag. (by Arsenii Kulikov, [#9432](https://github.com/tempoxyz/tempo/pull/9432))
+- Added `isIdentityEnforced()` to the T15 `ZonePortal`. The T15 runtime and the dev genesis that embeds it are regenerated. (by Arsenii Kulikov, [#9855](https://github.com/tempoxyz/tempo/pull/9855))
+- The T15 `ZonePortal` bounces a plain withdrawal whose recipient the token's transfer policy or receive policy blocks instead of queuing it, and returns a queued one at the head without waiting for capacity. The T15 runtime and the dev genesis that embeds it are regenerated. (by @Rjected, [#9864](https://github.com/tempoxyz/tempo/pull/9864))
+- `ZonePortal.retireAddressVersionsBelow` now reverts once the `AccessPolicy` abdication takes effect, as TIP-1094 specifies. The T15 runtime and the dev genesis that embeds it are regenerated. (by @Rjected, [#9865](https://github.com/tempoxyz/tempo/pull/9865))
+
 ## `tempo-chainspec@1.16.0`
 
 ### Minor Changes
