@@ -509,8 +509,12 @@ enum Op {
     AdvanceEpoch { cross: bool },
     /// Ask for the closing proposal on the current finalized tip, if it is the boundary's parent.
     BoundaryBuild,
-    /// Invalid archive interval or missing/unreadable canonical history during initialization.
-    StartupFault { kind: u8 },
+    /// Set the restored floor higher than the archived tip.
+    FloorAboveTip,
+    /// Remove the restored floor's hash during initialization.
+    MissingFloorHash,
+    /// Fail the lookup of the restored floor's hash during initialization.
+    UnreadableFloorHash,
     /// Fail a canonical read when marshal re-delivers a finalized block.
     RedeliveryFault,
     /// Fail a durability read on notification, not in the FCU completion path.
@@ -591,7 +595,9 @@ impl Op {
                     success: kind & 1 == 0,
                 },
                 (EXTENDED, 0x4a) if first => Self::RetainCanonicalHead,
-                (EXTENDED, kind @ 0x4b..=0x4d) if first => Self::StartupFault { kind },
+                (EXTENDED, 0x4b) if first => Self::FloorAboveTip,
+                (EXTENDED, 0x4c) if first => Self::MissingFloorHash,
+                (EXTENDED, 0x4d) if first => Self::UnreadableFloorHash,
                 (EXTENDED, 0x4e) if first => Self::RedeliveryFault,
                 (EXTENDED, 0x4f) if first => Self::PersistenceFault,
                 (_, other) => Self::Sleep(other),
@@ -990,24 +996,17 @@ async fn simulate(
             .then(|| PublicKey::from_seed(OWN_PROPOSER_SEED).to_inner()),
     };
     let expected_error = match ops.first() {
-        Some(Op::StartupFault { kind: 0x4b }) => {
+        Some(Op::FloorAboveTip) => {
             options.finalized_floor = setup.network_tip + 1;
             Some("is below the finalized floor")
         }
-        Some(Op::StartupFault { kind }) if setup.floor < setup.execution_finalized => {
-            let (result, message) = if *kind == 0x4c {
-                (
-                    Ok(None),
-                    "no canonical execution block hash at the finalized floor",
-                )
-            } else {
-                (
-                    Err("canonical index unavailable"),
-                    "canonical index unavailable",
-                )
-            };
-            execution.script_canonical_block_hash(setup.floor, result);
-            Some(message)
+        Some(Op::MissingFloorHash) if setup.floor < setup.execution_finalized => {
+            execution.script_canonical_block_hash(setup.floor, Ok(None));
+            Some("no canonical execution block hash at the finalized floor")
+        }
+        Some(Op::UnreadableFloorHash) if setup.floor < setup.execution_finalized => {
+            execution.script_canonical_block_hash(setup.floor, Err("canonical index unavailable"));
+            Some("canonical index unavailable")
         }
         _ => None,
     };
@@ -1390,7 +1389,11 @@ impl Scenario {
                     self.snapshot_fault = true;
                 }
             }
-            Op::StartupFault { .. } | Op::RetainCanonicalHead => {} // Applied before actor startup.
+            // Applied before actor startup.
+            Op::FloorAboveTip
+            | Op::MissingFloorHash
+            | Op::UnreadableFloorHash
+            | Op::RetainCanonicalHead => {}
             Op::RedeliveryFault => {
                 if self.floor > 0 && execution.finalized_num_hash().number >= self.floor {
                     execution.script_canonical_block_hash(
