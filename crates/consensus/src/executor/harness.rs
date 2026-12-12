@@ -75,13 +75,18 @@ pub(crate) fn make_block_with_proposer(
     parent: Digest,
     proposer: tempo_primitives::ed25519::PublicKey,
 ) -> Block {
-    make_block_with_parent_view(view, view.saturating_sub(1), height, parent, proposer)
+    make_block_with_parent_view(
+        round(view),
+        view.saturating_sub(1),
+        height,
+        parent,
+        proposer,
+    )
 }
 
-/// Builds a block constructed in `view` at `height` on top of `parent`,
-/// which was proposed in `parent_view`.
+/// Builds a block constructed in `round`; a parent in the previous epoch has view zero.
 pub(crate) fn make_block_with_parent_view(
-    view: u64,
+    round: Round,
     parent_view: u64,
     height: u64,
     parent: Digest,
@@ -95,8 +100,8 @@ pub(crate) fn make_block_with_parent_view(
                 ..Default::default()
             },
             consensus_context: Some(TempoConsensusContext {
-                epoch: 0,
-                view,
+                epoch: round.epoch().get(),
+                view: round.view().get(),
                 parent_view,
                 proposer,
             }),
@@ -290,7 +295,7 @@ struct FakeExecutionInner {
     manual_persistence: AtomicBool,
     /// Holds every new-payload and forkchoice-update response while set.
     engine_held: watch::Sender<bool>,
-    /// The parent and proposal context of each job, even if delivery crosses a round.
+    /// The parent and proposal context of each job, even if delivery crosses an epoch.
     payload_parents: Mutex<HashMap<PayloadId, (B256, Option<TempoConsensusContext>)>>,
     /// Fails the next new-payload request with a transport error.
     fail_next_new_payload: AtomicBool,
@@ -303,6 +308,8 @@ struct FakeExecutionInner {
     fail_block_lookups: AtomicBool,
     /// Block lookups that failed because of [`Self::fail_block_lookups`].
     failed_block_lookups: AtomicU64,
+    /// Give a single unexecuted proposal an ACCEPTED response, without caching it as invalid.
+    accept_once: Mutex<Option<Digest>>,
     /// Readiness checks still to answer "not ready" without asking the engine.
     not_ready: Mutex<u64>,
 }
@@ -379,6 +386,7 @@ impl FakeExecution {
                 failed_engine_call: Mutex::new(None),
                 fail_block_lookups: AtomicBool::new(false),
                 failed_block_lookups: AtomicU64::new(0),
+                accept_once: Mutex::new(None),
                 not_ready: Mutex::new(0),
             }),
         }
@@ -743,6 +751,11 @@ impl FakeExecution {
         self.inner.payload_parents.lock().get(&job)?.1
     }
 
+    /// Answer ACCEPTED the next time this digest is delivered. None disarms the fault.
+    pub(crate) fn accept_once(&self, digest: Option<Digest>) {
+        *self.inner.accept_once.lock() = digest;
+    }
+
     /// Answers the next `checks` readiness checks with "not ready".
     pub(crate) fn delay_readiness(&self, checks: u64) {
         *self.inner.not_ready.lock() = checks;
@@ -856,6 +869,14 @@ impl ExecutionLayer for FakeExecution {
                     "injected new-payload transport error for `{}`",
                     Digest(digest)
                 );
+            }
+            if inner
+                .accept_once
+                .lock()
+                .take_if(|target| target.0 == digest)
+                .is_some()
+            {
+                return Ok(PayloadStatus::from_status(PayloadStatusEnum::Accepted));
             }
             let outcome = match scripted_result {
                 Some(result) => result.resolve().await,
