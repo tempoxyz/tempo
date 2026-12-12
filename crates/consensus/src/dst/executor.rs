@@ -65,6 +65,9 @@ mod marshal;
 /// Prefix a normal input with these bytes to run the integration lane instead of the fake marshal.
 pub const MARSHAL_PREFIX: &[u8] = b"MRSH\0";
 
+/// Start a four-validator network with real Simplex, broadcast, marshal and executor actors.
+pub const SIMPLEX_PREFIX: &[u8] = b"SMPL\0";
+
 /// The most operations a scenario runs.
 pub const MAX_OPS: usize = 128;
 
@@ -120,6 +123,8 @@ const OTHER_PROPOSER_SEED: u64 = 7;
 
 /// Stable violation signatures.
 pub mod signature {
+    /// Validators disagreed or did not all process the target boundary.
+    pub const SIMPLEX: &str = "EXEC-SIMPLEX";
     /// The real marshal or its integration with the executor failed.
     pub const MARSHAL: &str = "EXEC-MARSHAL";
     /// The actor failed to initialize from a generated configuration.
@@ -288,6 +293,40 @@ pub struct Features {
     pub rejected_start: bool,
     /// FCUs returning VALID for a strict canonical ancestor without moving markers.
     pub ancestor_updates: u64,
+    /// An isolated certification completed after healing the network and engine.
+    pub certification_probe: bool,
+    /// Optimistic votes for a block with the requested embedded context.
+    pub votes: u64,
+    /// Completed certifications, including recovery without a local verification task.
+    pub certifications: u64,
+    /// Locally proposed blocks handed to the relay.
+    pub relayed: u64,
+    /// Signed notarizations reported through the adapter.
+    pub notarizations: u64,
+    /// Changes to the simulated validator network.
+    pub link_changes: u64,
+    /// Simplex journal reopens with the other actors still running.
+    pub simplex_restarts: u64,
+    /// Requests for the current boundary triggered by future-epoch votes.
+    pub boundary_hints: u64,
+    /// Epochs entered through the DKG manager, summed over validators.
+    pub dkg_enters: u64,
+    /// Accepted signed dealer log checks, including repeat verifications.
+    pub dealer_logs: u64,
+    /// Local signers entering a post-genesis epoch with a matching share.
+    pub next_signers: u64,
+    /// Validator transitions to a different public polynomial.
+    pub reshared: u64,
+    /// Distinct signer/round pairs per voting phase, across engine lifetimes.
+    pub checked_votes: u64,
+    /// Changes to lossy or delayed directed links.
+    pub impaired_links: u64,
+    /// Cursor samples before the network heals.
+    pub live_cursor_checks: u64,
+    /// Quorum certificates from the Simplex engines across all validators.
+    pub quorum_reports: u64,
+    /// Total nullification certificates reported by the validators.
+    pub nullifications: u64,
     /// Truncated replies sent by the simulated peer to the real resolver.
     pub truncated_replies: u64,
     /// Restarts where the first archived certificate lacked a contiguous local prefix.
@@ -301,7 +340,8 @@ pub struct Features {
 /// Runs the scenario that `input` describes. Every byte string is a valid input; the same input
 /// always yields the same report.
 pub fn run(input: &[u8]) -> Report {
-    let integration = input.strip_prefix(MARSHAL_PREFIX);
+    let cluster = input.strip_prefix(SIMPLEX_PREFIX);
+    let integration = cluster.or_else(|| input.strip_prefix(MARSHAL_PREFIX));
     let input = integration.unwrap_or(input);
     let mut cursor = Cursor {
         bytes: input,
@@ -310,12 +350,19 @@ pub fn run(input: &[u8]) -> Report {
     let setup = Setup::decode(&mut cursor);
     let count = usize::from(cursor.next()) % (MAX_OPS + 1);
     let ops: Vec<Op> = (0..count)
-        .map(|index| Op::decode(&mut cursor, index == 0))
+        .map(|index| Op::decode(&mut cursor, index == 0, integration.is_some()))
         .collect();
     let ops_decoded = ops.len();
+    // Network commands wait at most 1.2 seconds each for a milestone,
+    // with at most 20 commands and a final catch-up window under 12 s.
+    let deadline = if cluster.is_some() {
+        Duration::from_secs(60)
+    } else {
+        SIMULATED_DEADLINE
+    };
     let config = deterministic::Config::new()
         .with_rng(FuzzRng::new(cursor.rest().to_vec()))
-        .with_timeout(Some(SIMULATED_DEADLINE))
+        .with_timeout(Some(deadline))
         .with_catch_panics(false);
 
     let ops_executed = Arc::new(Mutex::new(0));
@@ -323,12 +370,21 @@ pub fn run(input: &[u8]) -> Report {
         let progress = ops_executed.clone();
         deterministic::Runner::new(config).start(|context| async move {
             if integration.is_some() {
-                match marshal::simulate(context, setup, ops, progress.clone()).await {
+                let result = if cluster.is_some() {
+                    marshal::cluster::simulate(context, setup, ops, progress.clone()).await
+                } else {
+                    marshal::simulate(context, setup, ops, progress.clone()).await
+                };
+                match result {
                     Ok(report) => report,
                     Err(error) => Report {
                         ops_executed: *progress.lock(),
                         violations: vec![Violation {
-                            signature: signature::MARSHAL,
+                            signature: if cluster.is_some() {
+                                signature::SIMPLEX
+                            } else {
+                                signature::MARSHAL
+                            },
                             details: format!("{error:#}"),
                         }],
                         ..Report::default()
@@ -515,6 +571,10 @@ enum Op {
     MissingFloorHash,
     /// Fail the lookup of the restored floor's hash during initialization.
     UnreadableFloorHash,
+    /// Exercise an optimistic vote, certification, relay or notarization through the real adapter.
+    Gate { phase: u8, offset: u8 },
+    /// Require a fresh certification to complete before advancing finality during healing.
+    ProbeCertification { verify: bool, deep: bool },
     /// Fail a canonical read when marshal re-delivers a finalized block.
     RedeliveryFault,
     /// Fail a durability read on notification, not in the FCU completion path.
@@ -526,7 +586,7 @@ enum Op {
 }
 
 impl Op {
-    fn decode(cursor: &mut Cursor<'_>, first: bool) -> Self {
+    fn decode(cursor: &mut Cursor<'_>, first: bool, marshal: bool) -> Self {
         let raw = cursor.next();
         let tag = raw % 64;
         match tag {
@@ -600,6 +660,14 @@ impl Op {
                 (EXTENDED, 0x4d) if first => Self::UnreadableFloorHash,
                 (EXTENDED, 0x4e) if first => Self::RedeliveryFault,
                 (EXTENDED, 0x4f) if first => Self::PersistenceFault,
+                (EXTENDED, kind @ 0x50..=0x5f) if marshal => Self::Gate {
+                    phase: kind & 3,
+                    offset: (kind - 0x50) >> 2,
+                },
+                (EXTENDED, kind @ 0x60..=0x63) if marshal => Self::ProbeCertification {
+                    verify: kind & 1 != 0,
+                    deep: kind & 2 != 0,
+                },
                 (_, other) => Self::Sleep(other),
             },
         }
@@ -1394,6 +1462,9 @@ impl Scenario {
             | Op::MissingFloorHash
             | Op::UnreadableFloorHash
             | Op::RetainCanonicalHead => {}
+            Op::Gate { .. } | Op::ProbeCertification { .. } => {
+                unreachable!("only the marshal adapter decodes gate commands")
+            }
             Op::RedeliveryFault => {
                 if self.floor > 0 && execution.finalized_num_hash().number >= self.floor {
                     execution.script_canonical_block_hash(

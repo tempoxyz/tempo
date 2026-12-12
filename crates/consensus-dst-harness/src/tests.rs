@@ -417,3 +417,123 @@ fn a_failed_durability_read_on_notification_stops_the_actor() {
     assert_eq!(report.features.forkchoice_updates, 2);
     assert_eq!(report.heights.last_reported, Some(1));
 }
+
+#[test]
+fn certification_nudges_an_optimistic_vote_with_no_cached_body() {
+    let report = with_marshal(&[4, 0, 0, 5, 0, 5, 1, 5, 0xbf, 80, 3, 0xbf, 81, 5, 0xbf, 99]);
+    assert!(report.features.certification_probe);
+    assert_eq!(report.features.votes, 2);
+    assert_eq!(report.features.certifications, 2);
+    assert_eq!(report.features.notarizations, 0);
+}
+
+#[test]
+fn certification_recovers_from_embedded_context_after_restart() {
+    let report = with_marshal(&[
+        4, 0, 0, 5, 0, 5, 1, 7, 8, 0xbf, 80, 5, 0xbf, 56, 0xbf, 81, 5, 0xbf, 96,
+    ]);
+    assert_eq!(report.features.restarts, 1);
+    assert_eq!(report.features.votes, 1);
+    assert_eq!(report.features.certifications, 2);
+    assert!(report.features.certification_probe);
+}
+
+#[test]
+fn a_local_proposal_reaches_the_relay_and_certification_gate() {
+    let report = with_marshal(&[
+        4, 0, 0, 5, 0, 5, 1, 9, 0xbf, 82, 3, 44, 3, 0xbf, 83, 3, 0xbf, 81, 5, 0xbf, 97,
+    ]);
+    assert_eq!(report.features.relayed, 1);
+    assert_eq!(report.features.notarizations, 1);
+    assert_eq!(report.features.certifications, 2);
+    assert!(report.features.certification_probe);
+}
+
+#[test]
+fn a_new_epoch_can_certify_before_the_next_finalization() {
+    let report = with_marshal(&[
+        4, 0, 0, 5, 0, 5, 1, 15, 20, 3, 5, 0xbf, 80, 3, 0xbf, 83, 3, 0xbf, 81, 5, 20, 0, 3, 0xbf,
+        80, 3, 0xbf, 81, 5, 0xbf, 98,
+    ]);
+    assert_eq!(report.features.epochs, 2);
+    assert_eq!(report.features.votes, 2);
+    assert_eq!(report.features.certifications, 3);
+    assert!(report.features.certification_probe);
+}
+
+/// The deterministic P2P transport schedules the same votes and link changes on replay.
+fn validators(tape: &[u8]) -> executor::Report {
+    let input = [executor::SIMPLEX_PREFIX, tape].concat();
+    let report = executor::run(&input);
+    assert_eq!(report.violations, vec![]);
+    assert!(!report.auditor_digest.is_empty());
+    assert!(report.features.checked_votes > 0);
+    assert!(report.features.quorum_reports > 0);
+    assert_eq!(
+        report.features.marshal_processed,
+        4 * report.heights.network_tip
+    );
+    assert_eq!(
+        report.features.marshal_blocks,
+        4 * (report.heights.network_tip + 1)
+    );
+    assert_eq!(report.features.dkg_enters, 4 * (report.features.epochs + 1));
+    report
+}
+
+#[test]
+fn simplex_journals_replay_across_a_real_dkg_transition() {
+    // An epoch of sixteen heights leaves enough proposals for a dealer quorum.
+    let tape = [
+        10, 0, 0, 0, 0, 5, 1, 6, 4, 38, 0, 0xbf, 0x38, 3, 3, 0xbf, 0x39, b'c', b'o', b'n', b't',
+        b'r', b'o', b'l',
+    ];
+    let report = validators(&tape);
+    assert_eq!(
+        report,
+        executor::run(&[executor::SIMPLEX_PREFIX, &tape].concat())
+    );
+    assert_eq!(report.heights.network_tip, 31);
+    assert_eq!(report.features.simplex_restarts, 2);
+    assert_eq!(report.features.next_signers, 8);
+    assert!(report.features.reshared >= 4);
+    assert!(report.features.dealer_logs > 0);
+    assert!(report.features.ceremonies >= 2);
+}
+
+#[test]
+fn a_future_vote_brings_a_partitioned_validator_across_the_boundary() {
+    let report = validators(&[
+        0, 0, 0, 0, 0, 5, 1, 5, 51, 1, 4, 4, 4, 48, 1, b'c', b'o', b'n', b't', b'r', b'o', b'l',
+    ]);
+    assert_eq!(report.features.link_changes, 12);
+    assert!(report.features.boundary_hints > 0);
+    assert_eq!(report.heights.network_tip, 11);
+    assert!(report.features.live_cursor_checks > 0);
+}
+
+#[test_case(0, 12, 0)]
+#[test_case(4, 6, 0)]
+#[test_case(8, 6, 0)]
+#[test_case(12, 12, 6)]
+#[test_case(16, 12, 6)]
+fn a_link_fault_heals_in_both_directions(fault: u8, changes: u64, impaired: u64) {
+    let report = validators(&[
+        0, 1, 0, 0, 0, 5, 1, 4, 2, 51, fault, 5, 48, 0, 0, 72, 93, 191,
+    ]);
+    assert_eq!(report.features.link_changes, changes);
+    assert_eq!(report.features.impaired_links, impaired);
+    assert_eq!(report.heights.last_reported, Some(11));
+}
+
+#[test]
+fn leader_skipping_recovers_from_a_late_ceremony_and_engine_pause() {
+    // Wait for a boundary before holding the builder, then reopen the journal.
+    let report = validators(&[
+        0, 0, 0, 0, 0, 5, 9, 10, 38, 1, 0xbf, 0x47, 0xbf, 0x41, 52, 1, 5, 0xbf, 0x38, 52, 0, 0xbf,
+        0x46, 55, 1, 4,
+    ]);
+    assert_eq!(report.features.epochs, 2);
+    assert_eq!(report.features.simplex_restarts, 1);
+    assert!(report.features.ceremonies >= 2);
+}

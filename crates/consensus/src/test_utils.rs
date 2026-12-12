@@ -46,6 +46,15 @@ pub(crate) fn dkg_fixture(rng: &mut impl CryptoRng, epoch: Epoch) -> DkgFixture 
     )
     .expect("test players should be unique");
 
+    dkg_for_players(rng, epoch, players)
+}
+
+/// Deal a new threshold key without changing the validator set.
+pub(crate) fn dkg_for_players(
+    rng: &mut impl CryptoRng,
+    epoch: Epoch,
+    players: ordered::Set<PublicKey>,
+) -> DkgFixture {
     let (output, shares) =
         dkg::deal::<_, _, N3f1>(&mut *rng, Mode::NonZeroCounter, players).expect("test DKG");
 
