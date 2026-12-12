@@ -618,6 +618,37 @@ fn builds_at_or_below_finality_are_rejected_before_fetching() {
 }
 
 #[test_traced]
+fn canceling_a_queued_build_allows_head_fetch_while_the_slot_is_busy() {
+    deterministic::Runner::default().start(|context| async move {
+        let h = Harness::start_at_genesis(&context);
+        let block = make_block(1, 1, GENESIS);
+        let digest = block.digest();
+        let release = h
+            .execution
+            .script_delayed_new_payload(digest, Ok(PayloadStatusEnum::Valid));
+        let mut verify = Box::pin(h.verify(round(1), block));
+        assert!(futures::poll!(&mut verify).is_pending());
+        h.wait_until(|| h.execution.new_payloads() == vec![digest])
+            .await;
+
+        let parent = make_block(2, 2, digest).digest();
+        let build = h.build_on(round(3), 2, parent);
+        h.run_for(Duration::from_millis(10)).await;
+        assert!(h.marshal.subscribe_log().is_empty());
+
+        drop(build);
+        // Wake the actor without freeing the execution slot.
+        h.mailbox
+            .report_pending_head(round(4), (round(2).view(), parent))
+            .unwrap();
+        h.wait_until(|| h.marshal.open_subscriptions() == vec![(parent, round(2))])
+            .await;
+        release.send(()).unwrap();
+        verify.await.unwrap().unwrap();
+    });
+}
+
+#[test_traced]
 fn queued_build_is_checked_against_finality_when_scheduled() {
     deterministic::Runner::default().start(|context| async move {
         let mut h = Harness::start_at_genesis(&context);
@@ -645,6 +676,15 @@ fn queued_build_is_checked_against_finality_when_scheduled() {
                 .is_none()
         );
 
+        // A newer head needs a fetch, but the queued build suppresses it
+        // until the build task aborts. No other event should be needed.
+        let d2 = make_block(2, 2, d1).digest();
+        h.mailbox
+            .report_pending_head(round(3), (round(2).view(), d2))
+            .unwrap();
+        h.run_for(Duration::from_millis(10)).await;
+        assert!(h.marshal.subscribe_log().is_empty());
+
         release.send(()).unwrap();
         let _ = verify
             .await
@@ -655,7 +695,8 @@ fn queued_build_is_checked_against_finality_when_scheduled() {
         finalized
             .await
             .expect("rejecting the build should let finalization proceed");
-        assert!(h.marshal.subscribe_log().is_empty());
+        h.wait_until(|| h.marshal.subscribe_log() == vec![(d2, round(2))])
+            .await;
         assert!(h.execution.fcus().iter().all(|(_, _, attrs)| !attrs));
         assert_eq!(h.execution.new_payloads(), vec![d1, d1]);
     });
