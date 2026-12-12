@@ -125,3 +125,13 @@ drive sequences that are unlikely under byte-wise mutation:
 
 The conflicting sibling, malformed build and canonicality faults are negative controls, not
 ordinary histories. The simulation never finalizes the sibling or broadcasts the malformed body.
+
+### Executor restart
+
+`0xbf 0x38–0x3f` interrupts the actor, including in-flight engine, verification, build and
+fetch work. Even parameters resume at the highest contiguous acknowledgment observed by marshal;
+odd ones restore the previous checkpoint. The same execution layer, durable frontier, block
+archives and network tip survive. The mailbox and actor-local state do not. Subsequent deliveries
+start after the recovered floor. The runner checks reports and calls separately for each actor
+lifetime, and still checks that execution finality never regresses across starts. A run permits up
+to four restarts. This is an executor crash, not a crash of the execution database.

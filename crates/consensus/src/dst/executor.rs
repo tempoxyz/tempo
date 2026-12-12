@@ -48,6 +48,9 @@ use crate::{
 /// The most operations a scenario runs.
 pub const MAX_OPS: usize = 128;
 
+/// Bound the cost of reconstructing a long snapshot and re-delivering its suffix.
+const MAX_RESTARTS: u64 = 4;
+
 /// The longest finalized chain that exists before the actor starts.
 const MAX_PREHISTORY: u8 = 24;
 
@@ -241,6 +244,10 @@ pub struct Features {
     pub ancestor_drops: u64,
     /// Malformed payloads returned by the builder instead of a proposal.
     pub malformed_builds: u64,
+    /// Completed cold starts on the same engine and marshal, excluding the initial start.
+    pub restarts: u64,
+    /// Delivered blocks above the recovered marshal cursor at each interruption.
+    pub replay_backlog: u64,
     /// Whether a fatal fault was injected.
     pub fatal_fault_injected: bool,
     /// Whether the actor exited.
@@ -432,6 +439,8 @@ enum Op {
     DropAncestor,
     /// Fail the first canonicality check after startup, before other commands.
     SnapshotFault { kind: u8 },
+    /// Abort the executor and resume at the acknowledged prefix or an older checkpoint.
+    Restart { rewind: bool },
 }
 
 impl Op {
@@ -493,6 +502,9 @@ impl Op {
                 (EXTENDED, 0x33) => Self::RedeliverFloor,
                 (EXTENDED, 0x34) => Self::DropAncestor,
                 (EXTENDED, kind @ 0x35..=0x37) => Self::SnapshotFault { kind },
+                (EXTENDED, kind @ 0x38..=0x3f) => Self::Restart {
+                    rewind: kind & 1 != 0,
+                },
                 (_, other) => Self::Sleep(other),
             },
         }
@@ -698,9 +710,15 @@ struct Scenario {
     tree: Tree,
     floor: u64,
     heartbeat: Duration,
+    validator: bool,
     network_tip: u64,
     delivered: u64,
     deliveries: Vec<Delivery>,
+    /// Boundaries of this lifetime in the shared engine, waiter and lookup histories.
+    first_call: usize,
+    first_ack: usize,
+    prior_lookup_failures: u64,
+    prior: Features,
     build_parents: BTreeSet<B256>,
     /// The newest consensus context's view and the block it selected.
     latest_context: Option<(u64, usize)>,
@@ -809,9 +827,14 @@ async fn simulate(
         tree,
         floor: setup.floor,
         heartbeat: setup.heartbeat,
+        validator: setup.validator,
         network_tip: setup.network_tip,
         delivered: setup.floor,
         deliveries: Vec::new(),
+        first_call: 0,
+        first_ack: 0,
+        prior_lookup_failures: 0,
+        prior: Features::default(),
         build_parents: BTreeSet::new(),
         latest_context: None,
         expected_head: None,
@@ -1024,6 +1047,7 @@ impl Scenario {
             Op::FailNewPayload => execution.fail_next_new_payload(true),
             Op::FailForkchoiceUpdate => execution.fail_next_fcu(true),
             Op::FailBlockLookups(fail) => execution.fail_block_lookups(fail),
+            Op::Restart { rewind } => self.restart(rewind).await,
             Op::DeferHead => {
                 let target = self
                     .tree
@@ -1129,6 +1153,107 @@ impl Scenario {
 }
 
 impl Scenario {
+    /// Stop only the executor. Its mailbox, jobs, walks and retained builds disappear,
+    /// but the engine and marshal keep their stores. The new actor gets no old requests.
+    async fn restart(&mut self, rewind: bool) {
+        if self.prior.restarts >= MAX_RESTARTS {
+            return;
+        }
+        let execution = self.harness.execution.clone();
+        let mut floor = self.floor;
+        {
+            let mut records = self.records.lock();
+            // An acknowledgment only counts if marshal observed it before the crash.
+            // A later acknowledgment cannot cover a hole in the prefix.
+            for &(height, outcome) in &records.acknowledgements[self.first_ack..] {
+                if outcome == RequestOutcome::Dropped {
+                    records.violations.push(Violation {
+                        signature: signature::ACK_DROPPED,
+                        details: format!("dropped height {height} before restart"),
+                    });
+                    break;
+                }
+                if !rewind && outcome == RequestOutcome::Accepted && height == floor + 1 {
+                    floor = height;
+                }
+            }
+            self.first_ack = records.acknowledgements.len();
+        }
+        let calls = execution.calls();
+        let reports = self.harness.finalized_reports.reports();
+        let mut violations = Vec::new();
+        let mut prior = self.prior;
+        self.check_forkchoice_updates(&calls, &mut violations, &mut prior);
+        self.check_reports(&reports, &mut violations);
+        prior.finalized_reports += count(reports.iter());
+        self.records.lock().violations.extend(violations);
+
+        self.harness.actor.abort();
+        // Wait for the abort to actually drop the engine future and every outstanding
+        // subscription before the new actor can race it. The runtime bounds all waits.
+        if !matches!(
+            (&mut self.harness.actor).await,
+            Err(commonware_runtime::Error::Closed)
+        ) {
+            self.actor_exit = Some("unexpected completion while restarting".into());
+            return;
+        }
+        for (handle, _) in self.requests.drain(..) {
+            match handle.await {
+                Ok(()) | Err(commonware_runtime::Error::Closed) => {}
+                Err(error) => {
+                    self.records.lock().violations.push(Violation {
+                        signature: signature::PANIC,
+                        details: format!("request task failed on restart: {error}"),
+                    });
+                }
+            }
+        }
+        for job in self.pending_payload_jobs() {
+            execution.abort_payload(job);
+        }
+        execution.fail_block_lookups(false);
+        execution.fail_next_fcu(false);
+        execution.fail_next_new_payload(false);
+        execution.accept_once(None);
+        self.prior_lookup_failures = execution.failed_block_lookups();
+        let tip = &self.tree.nodes[self.tree.finalized_tip()];
+        let options = HarnessOptions {
+            finalized_floor: floor,
+            finalized_tip: (round(tip.view), self.network_tip, tip.digest),
+            fcu_heartbeat_interval: self.heartbeat,
+            public_key: self
+                .validator
+                .then(|| PublicKey::from_seed(OWN_PROPOSER_SEED).to_inner()),
+        };
+        let harness = Harness::builder()
+            .execution(execution)
+            .marshal(self.harness.marshal.clone())
+            .harness_options(options)
+            .try_start(&self.harness.context);
+        let harness = match harness {
+            Ok(harness) => harness,
+            Err(error) => {
+                self.actor_exit = Some(format!("{error:#}"));
+                self.records.lock().violations.push(Violation {
+                    signature: signature::INIT_FAILED,
+                    details: format!("restart from height {floor}: {error:#}"),
+                });
+                return;
+            }
+        };
+        self.harness = harness;
+        prior.restarts += 1;
+        prior.replay_backlog += self.delivered - floor;
+        self.prior = prior;
+        self.first_call = calls.len();
+        self.floor = floor;
+        self.delivered = floor;
+        self.deliveries.clear();
+        self.build_parents.clear();
+        self.latest_context = None;
+    }
+
     fn height_index(&self, node: usize) -> usize {
         usize::try_from(self.tree.nodes[node].height).expect("heights stay small")
     }
@@ -1444,20 +1569,29 @@ impl Scenario {
         violations: &mut Vec<Violation>,
         features: &mut Features,
     ) {
+        // Each lifetime starts with the engine's own readiness probe. It may name finality
+        // above the restored floor, but no later update can go back below its marker.
         let mut previous: Option<(u64, usize)> = None;
-        // The first update is the readiness probe, which reaffirms the execution layer's own state.
-        let updates = calls
-            .iter()
-            .enumerate()
-            .filter_map(|(position, call)| match *call {
+        let updates = calls.iter().enumerate().skip(self.first_call).filter_map(
+            |(position, call)| match *call {
                 ElCall::Fcu {
                     head,
                     finalized,
                     with_attrs,
                 } => Some((position, head, finalized, with_attrs)),
                 _ => None,
-            });
-        for (position, head, finalized, with_attrs) in updates.skip(1) {
+            },
+        );
+        for (position, head, finalized, with_attrs) in updates {
+            if position == self.first_call && !with_attrs {
+                let height = self
+                    .tree
+                    .by_digest
+                    .get(&finalized.0)
+                    .map_or(0, |&index| self.tree.nodes[index].height);
+                previous = self.tree.by_digest.get(&head.0).map(|&node| (height, node));
+                continue;
+            }
             let (Some(&head_node), Some(&finalized_node)) = (
                 self.tree.by_digest.get(&head.0),
                 self.tree.by_digest.get(&finalized.0),
@@ -1523,6 +1657,45 @@ impl Scenario {
         }
     }
 
+    fn check_reports(&self, reports: &[(u64, Digest)], violations: &mut Vec<Violation>) {
+        let startup = (
+            self.floor,
+            self.tree.nodes[self.tree.finalized_at(self.floor)].digest,
+        );
+        if let Some(&first) = reports.first()
+            && first != startup
+        {
+            violations.push(Violation {
+                signature: signature::FINALIZED_FIRST_NOT_STARTUP,
+                details: format!("first report {first:?}, started from {startup:?}"),
+            });
+        }
+        for pair in reports.windows(2) {
+            if pair[1].0 <= pair[0].0 {
+                violations.push(Violation {
+                    signature: signature::FINALIZED_NOT_MONOTONIC,
+                    details: format!("report at height {} after {}", pair[1].0, pair[0].0),
+                });
+            }
+        }
+        for (position, &(height, digest)) in reports.iter().enumerate() {
+            let delivered = self.delivered_before(|delivery| delivery.reports <= position);
+            let on_chain = height <= delivered
+                && usize::try_from(height)
+                    .ok()
+                    .and_then(|height| self.tree.finalized.get(height))
+                    .is_some_and(|&node| self.tree.nodes[node].digest == digest);
+            if !on_chain {
+                violations.push(Violation {
+                    signature: signature::FINALIZED_WRONG_BLOCK,
+                    details: format!(
+                        "report {digest} at height {height}, delivered up to {delivered}"
+                    ),
+                });
+            }
+        }
+    }
+
     fn finish(mut self, context: &deterministic::Context, ops_executed: usize) -> Report {
         let actor_exited = self.actor_exited();
         let mut violations = std::mem::take(&mut self.records.lock().violations);
@@ -1547,7 +1720,7 @@ impl Scenario {
             malformed_builds: count(self.malformed.iter()),
             fatal_fault_injected: self.fatal_fault(),
             actor_exited,
-            ..Features::default()
+            ..self.prior
         };
 
         // The first engine call that failed: a forkchoice update the execution layer rejected,
@@ -1564,7 +1737,7 @@ impl Scenario {
         // first operations, and is not afterwards.
         let exit_expected = self.fatal_fault()
             || (self.harness.finalized_reports.reports().is_empty()
-                && self.harness.execution.failed_block_lookups() > 0);
+                && self.harness.execution.failed_block_lookups() > self.prior_lookup_failures);
         match (&self.actor_exit, exit_expected, rejected) {
             (Some(exit), false, _) => violations.push(Violation {
                 signature: signature::ACTOR_EXITED,
@@ -1622,43 +1795,8 @@ impl Scenario {
             }
         }
         let reports = self.harness.finalized_reports.reports();
-        features.finalized_reports = count(reports.iter());
-        let startup = (
-            self.floor,
-            self.tree.nodes[self.tree.finalized_at(self.floor)].digest,
-        );
-        if let Some(&first) = reports.first()
-            && first != startup
-        {
-            violations.push(Violation {
-                signature: signature::FINALIZED_FIRST_NOT_STARTUP,
-                details: format!("first report {first:?}, started from {startup:?}"),
-            });
-        }
-        for pair in reports.windows(2) {
-            if pair[1].0 <= pair[0].0 {
-                violations.push(Violation {
-                    signature: signature::FINALIZED_NOT_MONOTONIC,
-                    details: format!("report at height {} after {}", pair[1].0, pair[0].0),
-                });
-            }
-        }
-        for (position, &(height, digest)) in reports.iter().enumerate() {
-            let delivered = self.delivered_before(|delivery| delivery.reports <= position);
-            let on_chain = height <= delivered
-                && usize::try_from(height)
-                    .ok()
-                    .and_then(|height| self.tree.finalized.get(height))
-                    .is_some_and(|&node| self.tree.nodes[node].digest == digest);
-            if !on_chain {
-                violations.push(Violation {
-                    signature: signature::FINALIZED_WRONG_BLOCK,
-                    details: format!(
-                        "report {digest} at height {height}, delivered up to {delivered}"
-                    ),
-                });
-            }
-        }
+        features.finalized_reports += count(reports.iter());
+        self.check_reports(&reports, &mut violations);
 
         {
             let records = self.records.lock();
@@ -1711,7 +1849,7 @@ impl Scenario {
                     | RequestOutcome::Canceled => {}
                 }
             }
-            for &(height, outcome) in &records.acknowledgements {
+            for &(height, outcome) in &records.acknowledgements[self.first_ack..] {
                 match outcome {
                     RequestOutcome::Dropped if !actor_exited => violations.push(Violation {
                         signature: signature::ACK_DROPPED,

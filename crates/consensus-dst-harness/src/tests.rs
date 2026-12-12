@@ -116,3 +116,52 @@ fn replayed_floor_does_not_regress_execution_finality() {
     assert_eq!(report.features.forkchoice_updates, 2);
     assert_eq!(report.heights.last_reported, Some(5));
 }
+
+#[test]
+fn restart_replays_only_the_unacknowledged_suffix() {
+    // Persist the first four, hold persistence for the next four, then restart.
+    let report = executor::run(&[
+        8, 0, 0, 8, 0, 5, 1, 8, 24, 3, 3, 56, 1, 24, 3, 3, 0xbf, 0x38, 56, 0, 3,
+    ]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.restarts, 1);
+    assert_eq!(report.features.replay_backlog, 4);
+    assert_eq!(report.heights.floor, 4);
+    assert_eq!(report.heights.last_reported, Some(8));
+    assert_eq!(report.features.new_payloads, 12);
+}
+
+#[test]
+fn restart_from_an_older_cursor_skips_stale_forkchoice() {
+    let report = executor::run(&[8, 8, 5, 0, 1, 5, 0, 6, 24, 3, 3, 0xbf, 0x39, 3, 24, 3, 3]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.replay_backlog, 4);
+    assert_eq!(report.heights.floor, 1);
+    assert_eq!(report.features.new_payloads, 8);
+    assert_eq!(report.heights.last_reported, Some(5));
+}
+
+#[test]
+fn restart_cancels_inflight_work_before_reusing_the_engine() {
+    let report = executor::run(&[
+        0, 0, 0, 0, 0, 5, 1, 7, 41, 0, 3, 0xbf, 0x38, 41, 0, 3, 44, 3,
+    ]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.restarts, 1);
+    assert_eq!(report.features.failed_builds, 1);
+    assert_eq!(report.features.delivered_builds, 1);
+    assert_eq!(report.features.finalized_reports, 2);
+}
+
+#[test]
+fn restart_cancels_the_old_walk_and_recovers_from_marshal() {
+    let input = [
+        0, 0, 0, 0, 0, 5, 1, 10, 8, 8, 30, 1, 3, 0xbf, 0x38, 38, 2, 3, 48, 0, 3, 3,
+    ];
+    let report = executor::run(&input);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.dropped_verifications, 1);
+    assert_eq!(report.features.marshal_fetches, 3);
+    assert_eq!(report.heights.execution_head, 2);
+    assert_eq!(report, executor::run(&input));
+}
