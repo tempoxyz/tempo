@@ -5,9 +5,11 @@ use crate::tempo_transaction::helpers::{
 use alloy::{
     consensus::{BlockHeader, SignableTransaction, TxEip1559, TxLegacy},
     primitives::Signature,
+    providers::ext::DebugApi,
     rpc::types::{
         simulate::{SimBlock, SimulatePayload, SimulatedBlock},
         state::StateOverridesBuilder,
+        trace::geth::{CallConfig, CallLogFrame, GethDebugTracingOptions},
     },
     sol_types::{SolError, SolEvent},
     transports::TransportError,
@@ -823,10 +825,33 @@ async fn configurable_account_rpc_registration_revert_retry_and_rotation() -> ey
         )],
     );
     let signature = account.sign(&tx)?;
-    account.submit(&mut env, tx, signature, false).await?;
+    let receipt = account.submit(&mut env, tx, signature, false).await?;
     assert_eq!(
         commitment(&env, account.address).await?,
         account.config.commitment().unwrap()
+    );
+    // The handler emits the registration and the fee transfer outside the calls. The trace
+    // holds them on its top-level frame, in receipt order.
+    let trace = env
+        .provider()
+        .debug_trace_transaction(
+            receipt.transaction_hash,
+            GethDebugTracingOptions::call_tracer(CallConfig::default().with_log()),
+        )
+        .await?
+        .try_into_call_frame()?;
+    assert_eq!(receipt.logs().len(), 2);
+    assert_eq!(
+        trace
+            .logs
+            .into_iter()
+            .map(CallLogFrame::into_log)
+            .collect::<Vec<_>>(),
+        receipt
+            .logs()
+            .iter()
+            .map(|log| log.inner.clone())
+            .collect::<Vec<_>>()
     );
     let account_info: Value = env
         .provider()
