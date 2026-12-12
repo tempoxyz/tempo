@@ -673,12 +673,35 @@ where
             };
 
             let execution_result = if let Some(replay) = pool_tx.replay.take() {
-                parallel_transactions_executed += 1;
-                executor.execute_transaction_with_actions(
+                match executor.execute_transaction_with_actions(
                     tx.transaction.executable(),
                     *replay,
-                    result_closure,
-                )
+                    &mut result_closure,
+                ) {
+                    Ok(()) => {
+                        parallel_transactions_executed += 1;
+                        Ok(())
+                    }
+                    Err(err)
+                        if StorageActionReplayError::from_block_execution_error(&err).is_some() =>
+                    {
+                        self.metrics.inc_pool_tx_skipped("replay_fallback");
+                        trace!(
+                            target: "payload_builder",
+                            tx_hash = ?tx.hash(),
+                            %err,
+                            "Storage action replay conflicted; falling back to sequential execution"
+                        );
+                        executor.invalidate_expiring_nonce_cache();
+                        executor
+                            .execute_transaction_without_commit(tx.transaction.executable())
+                            .and_then(|result| {
+                                result_closure(&result);
+                                executor.commit_transaction(result).map(|_| ())
+                            })
+                    }
+                    Err(err) => Err(err),
+                }
             } else {
                 executor.invalidate_expiring_nonce_cache();
                 executor
