@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
 
 use crate::{
-    EncodedBlock, LeadershipSchedule, P2pPeerId, PeerTip,
+    EncodedBlock, Leadership, P2pPeerId, PeerTip,
     capabilities::{ANNOUNCEMENT_INTERVAL, LOCAL_CAPABILITIES_VERSION, PeerCapabilities},
     protocol::{RequestFrame, ResponseFrame},
     routing::{RoutingMembership, RoutingPolicy},
@@ -209,7 +209,7 @@ impl BackfillJob {
 pub(crate) struct BackfillCoordinator<Rq = CommonwareReceiver, Rs = CommonwareReceiver> {
     local: PublicKey,
     membership: RoutingMembership,
-    leadership: LeadershipSchedule,
+    leadership: Leadership,
     request_sender: CommonwareSender,
     request_receiver: Rq,
     response_sender: CommonwareSender,
@@ -229,7 +229,7 @@ where
     pub(crate) fn new(
         local: PublicKey,
         membership: RoutingMembership,
-        leadership: LeadershipSchedule,
+        leadership: Leadership,
         capabilities: PeerCapabilities,
         channels: BackfillRuntimeChannels<Rq, Rs>,
     ) -> Self {

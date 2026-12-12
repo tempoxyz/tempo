@@ -416,70 +416,14 @@ where
         leader: &P2pPeerId,
         proposal: Vec<u8>,
     ) -> eyre::Result<u64> {
-        let proposal = SettlementAttestation::decode(&proposal)?;
-        let height: u64 = proposal
-            .zoneHeight
-            .try_into()
-            .wrap_err("settlement height does not fit in u64")?;
-        let durable = self
-            .context
-            .provider
-            .last_durable_block_num_hash()
-            .wrap_err("failed reading persisted zone head")?;
-        let persisted_head = durable.number;
-        eyre::ensure!(
-            height <= persisted_head,
-            "settlement proposal at height {height} is not durable; persisted head is {persisted_head}"
-        );
-        if height == persisted_head {
-            // The attestation is rebuilt from the canonical header, which may be served from
-            // memory. At the durable tip it must be the block a restart keeps.
-            let canonical = self
-                .context
-                .provider
-                .sealed_header(height)?
-                .ok_or_eyre("durable zone header is missing")?
-                .hash();
-            eyre::ensure!(
-                canonical == durable.hash,
-                "canonical block {canonical} at durable height {height} is not the committed block {}",
-                durable.hash
-            );
-        }
-        let verifier_mode = VerifierMode::try_from(proposal.verifierConfigHash)?;
-        let expected = build_settlement_attestation(
+        sign_settlement_proposal(
             &self.context.provider,
-            height,
             &self.context.attestation,
-            (proposal.anchorBlockNumber, proposal.anchorBlockHash),
-            verifier_mode,
+            &self.p2p.commands,
+            leader,
+            proposal,
         )
-        .await?
-        .ok_or_eyre("proposed block is not a batch boundary")?;
-        eyre::ensure!(
-            proposal == expected,
-            "settlement proposal does not match follower state"
-        );
-
-        // Unreachable on an rpc-only member: the P2P layer never routes a proposal to one.
-        // Fails closed rather than panicking if it ever does.
-        let signer = self.context.attestation.signer.as_ref().ok_or_eyre(
-            "this node holds no individual secp256k1 key, so it cannot sign a settlement attestation",
-        )?;
-        let signed =
-            SignedSettlementAttestation::sign(proposal, self.context.attestation.domain, signer)?;
-
-        // During a scheduled handoff, return the attestation to the outgoing leader that
-        // proposed it, rather than the most recently observed leader.
-        self.p2p
-            .commands
-            .send(P2pCommand::SendSettlementSignature {
-                leader: leader.clone(),
-                signature: signed.encode(),
-            })
-            .await
-            .wrap_err("P2P command channel closed")?;
-        Ok(height)
+        .await
     }
 
     async fn process_follower_block(
@@ -619,8 +563,6 @@ where
             );
         }
 
-        let tempo_import = decode_advance_tempo(&block)?;
-
         // 3. Require the block to import a non-empty contiguous L1 header range
         // beginning immediately after the local Tempo checkpoint.
         let local = self
@@ -628,9 +570,8 @@ where
             .provider
             .state_by_block_hash(parent.hash())?
             .tempo_num_hash()?;
-        let headers = tempo_import.headers();
-        validate_l1_checkpoint_range(headers, local.number, local.hash, block_number)?;
-        let anchor = headers.last().expect("validated nonempty range").num_hash();
+        let tempo_import = decode_import_on(&block, local)?;
+        let anchor = tempo_import.anchor();
         let leader_anchor = tempo_import.leader_anchor()?;
 
         // The subscriber enqueues each L1 block before publishing its observation, and observations
@@ -670,24 +611,7 @@ where
             block_number,
         )?;
 
-        if let DecodedTempoImport::Full {
-            deposits,
-            enabled_tokens,
-            ..
-        } = &tempo_import
-        {
-            validate_full_portal_inputs(
-                &self.context.deposit_queue,
-                anchor,
-                deposits,
-                enabled_tokens,
-            )
-            .wrap_err_with(|| {
-                format!("peer block {block_number} does not match observed portal events")
-            })?;
-        }
-
-        validate_body_against_header(block.body(), block.header())?;
+        validate_import_inputs(&self.context.deposit_queue, &tempo_import, &block)?;
 
         // Bind the received witness to this block. Its contents are trusted here; execution
         // still goes through the normal engine, without an additional stateless replay.
@@ -762,26 +686,116 @@ where
         // behind would stall the subscriber once the lookahead window fills. Advancing the queue is
         // likewise tolerant of drift; it fails only on a genuine hash conflict.
         self.context.l1_block_tracker.prune_through(anchor.number);
-        match &tempo_import {
-            DecodedTempoImport::CheckpointOnly { .. } => self
-                .context
-                .deposit_queue
-                .defer_through(anchor)
-                .wrap_err_with(|| {
-                    format!("cannot defer checkpoint work from block {block_number}")
-                })?,
-            DecodedTempoImport::Full { deposits, .. } => self
-                .context
-                .deposit_queue
-                .confirm_operational_through(anchor, deposits.len())
-                .wrap_err_with(|| {
-                    format!("cannot advance the deposit queue past block {block_number}")
-                })?,
-        }
+        reconcile_canonical_import(&self.context.deposit_queue, &tempo_import).wrap_err_with(
+            || format!("cannot advance the deposit queue past block {block_number}"),
+        )?;
         self.context.schedule.record_applied_anchor(anchor.number);
 
         info!(target: "zone::p2p", block_number, ?hash, "Imported canonical peer block");
         Ok(PeerBlockImportOutcome::Imported)
+    }
+}
+
+/// Signs a settlement proposal from `leader` once it matches this node's durable chain, and
+/// returns the signature to `leader`. Returns the proposal's zone height.
+async fn sign_settlement_proposal<P>(
+    provider: &P,
+    attestation: &AttestationContext,
+    commands: &mpsc::Sender<P2pCommand>,
+    leader: &P2pPeerId,
+    proposal: Vec<u8>,
+) -> eyre::Result<u64>
+where
+    P: BlockReader<Block = Block>
+        + HeaderProvider<Header = TempoHeader>
+        + DurableBlockReader
+        + StateProviderFactory,
+{
+    let proposal = SettlementAttestation::decode(&proposal)?;
+    let height: u64 = proposal
+        .zoneHeight
+        .try_into()
+        .wrap_err("settlement height does not fit in u64")?;
+    let durable = provider
+        .last_durable_block_num_hash()
+        .wrap_err("failed reading persisted zone head")?;
+    let persisted_head = durable.number;
+    eyre::ensure!(
+        height <= persisted_head,
+        "settlement proposal at height {height} is not durable; persisted head is {persisted_head}"
+    );
+    if height == persisted_head {
+        // The attestation is rebuilt from the canonical header, which may be served from
+        // memory. At the durable tip it must be the block a restart keeps.
+        let canonical = provider
+            .sealed_header(height)?
+            .ok_or_eyre("durable zone header is missing")?
+            .hash();
+        eyre::ensure!(
+            canonical == durable.hash,
+            "canonical block {canonical} at durable height {height} is not the committed block {}",
+            durable.hash
+        );
+    }
+    let verifier_mode = VerifierMode::try_from(proposal.verifierConfigHash)?;
+    let expected = build_settlement_attestation(
+        provider,
+        height,
+        attestation,
+        (proposal.anchorBlockNumber, proposal.anchorBlockHash),
+        verifier_mode,
+    )
+    .await?
+    .ok_or_eyre("proposed block is not a batch boundary")?;
+    eyre::ensure!(
+        proposal == expected,
+        "settlement proposal does not match follower state"
+    );
+
+    // Unreachable on an rpc-only member: the P2P layer never routes a proposal to one.
+    // Fails closed rather than panicking if it ever does.
+    let signer = attestation.signer.as_ref().ok_or_eyre(
+        "this node holds no individual secp256k1 key, so it cannot sign a settlement attestation",
+    )?;
+    let signed = SignedSettlementAttestation::sign(proposal, attestation.domain, signer)?;
+
+    // During a scheduled handoff, return the attestation to the outgoing leader that
+    // proposed it, rather than the most recently observed leader.
+    commands
+        .send(P2pCommand::SendSettlementSignature {
+            leader: leader.clone(),
+            signature: signed.encode(),
+        })
+        .await
+        .wrap_err("P2P command channel closed")?;
+    Ok(height)
+}
+
+/// Signs every settlement proposal routed to this follower until the event channel closes.
+///
+/// Used under consensus, where blocks arrive through marshal instead of follower block sync.
+pub(crate) async fn sign_settlement_proposals<P>(
+    provider: P,
+    attestation: AttestationContext,
+    commands: mpsc::Sender<P2pCommand>,
+    mut events: mpsc::Receiver<P2pEvent>,
+) where
+    P: BlockReader<Block = Block>
+        + HeaderProvider<Header = TempoHeader>
+        + DurableBlockReader
+        + StateProviderFactory,
+{
+    while let Some(event) = events.recv().await {
+        let P2pEvent::SettlementProposalReceived { leader, proposal } = event else {
+            continue;
+        };
+        match sign_settlement_proposal(&provider, &attestation, &commands, &leader, proposal).await
+        {
+            Ok(height) => info!(target: "zone::p2p", %leader, height, "Signed settlement proposal"),
+            Err(err) => {
+                tracing::warn!(target: "zone::p2p", %leader, %err, "Rejected settlement proposal")
+            }
+        }
     }
 }
 
@@ -813,15 +827,53 @@ fn validate_live_block_sender(
     }
 }
 
-fn reconcile_canonical_import(
+/// Decodes the Tempo import of a peer block and checks that it continues `checkpoint`, the
+/// Tempo checkpoint of the block's parent.
+pub(crate) fn decode_import_on(
+    block: &SealedBlock<Block>,
+    checkpoint: NumHash,
+) -> eyre::Result<DecodedTempoImport> {
+    let import = decode_advance_tempo(block)?;
+    validate_l1_checkpoint_range(
+        import.headers(),
+        checkpoint.number,
+        checkpoint.hash,
+        block.number(),
+    )?;
+    Ok(import)
+}
+
+/// Checks a peer block's portal inputs against `deposit_queue` and its body against its header,
+/// once the local L1 view has observed the import's anchor.
+pub(crate) fn validate_import_inputs(
+    deposit_queue: &DepositQueue,
+    import: &DecodedTempoImport,
+    block: &SealedBlock<Block>,
+) -> eyre::Result<()> {
+    if let DecodedTempoImport::Full {
+        deposits,
+        enabled_tokens,
+        ..
+    } = import
+    {
+        validate_full_portal_inputs(deposit_queue, import.anchor(), deposits, enabled_tokens)
+            .wrap_err_with(|| {
+                format!(
+                    "peer block {} does not match observed portal events",
+                    block.number()
+                )
+            })?;
+    }
+    validate_body_against_header(block.body(), block.header())?;
+    Ok(())
+}
+
+/// Advances `deposit_queue` past a canonical block's Tempo import.
+pub(crate) fn reconcile_canonical_import(
     deposit_queue: &DepositQueue,
     tempo_import: &DecodedTempoImport,
 ) -> eyre::Result<()> {
-    let anchor = tempo_import
-        .headers()
-        .last()
-        .expect("decoded Tempo imports are nonempty")
-        .num_hash();
+    let anchor = tempo_import.anchor();
     match tempo_import {
         DecodedTempoImport::CheckpointOnly { .. } => deposit_queue.defer_through(anchor),
         DecodedTempoImport::Full { deposits, .. } => {
@@ -1007,7 +1059,7 @@ fn decode_advance_tempo_header(
 }
 
 #[derive(Debug)]
-enum DecodedTempoImport {
+pub(crate) enum DecodedTempoImport {
     Full {
         header: Box<SealedHeader<TempoHeader>>,
         deposits: Vec<zone_payload::abi::QueuedDeposit>,
@@ -1019,11 +1071,19 @@ enum DecodedTempoImport {
 }
 
 impl DecodedTempoImport {
-    fn headers(&self) -> &[SealedHeader<TempoHeader>] {
+    pub(crate) fn headers(&self) -> &[SealedHeader<TempoHeader>] {
         match self {
             Self::Full { header, .. } => core::slice::from_ref(header),
             Self::CheckpointOnly { headers } => headers,
         }
+    }
+
+    /// The last Tempo header the block imports, which becomes its Tempo checkpoint.
+    pub(crate) fn anchor(&self) -> NumHash {
+        self.headers()
+            .last()
+            .expect("decoded Tempo imports are nonempty")
+            .num_hash()
     }
 
     /// Tempo anchor whose leader must produce this Zone block.
@@ -1037,7 +1097,7 @@ impl DecodedTempoImport {
     }
 }
 
-fn decode_advance_tempo(block: &SealedBlock<Block>) -> eyre::Result<DecodedTempoImport> {
+pub(crate) fn decode_advance_tempo(block: &SealedBlock<Block>) -> eyre::Result<DecodedTempoImport> {
     // Do some basic checks
 
     // 1. `advanceTempo` is the first tx
@@ -1108,7 +1168,7 @@ fn decode_advance_tempo(block: &SealedBlock<Block>) -> eyre::Result<DecodedTempo
 }
 
 /// Reject peer blocks too far ahead of the local clock before they reach `newPayload`.
-fn validate_block_timestamp(timestamp_millis: u64, now: SystemTime) -> eyre::Result<()> {
+pub(crate) fn validate_block_timestamp(timestamp_millis: u64, now: SystemTime) -> eyre::Result<()> {
     let now_millis = now.duration_since(UNIX_EPOCH)?.as_millis();
     eyre::ensure!(
         u128::from(timestamp_millis) <= now_millis + 100,
