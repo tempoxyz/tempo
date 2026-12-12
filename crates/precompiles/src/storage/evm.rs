@@ -160,8 +160,7 @@ where
         self.gas_tracker.deduct_state_gas(gas)
     }
 
-    /// Loads a storage slot for a raw journaled access. Borrow the account handle in
-    /// place: moving it copies its entire rollback snapshot on every SLOAD and SSTORE.
+    /// Loads a storage slot for a raw journaled access.
     #[inline]
     fn with_storage_slot<R>(
         &mut self,
@@ -174,6 +173,10 @@ where
             .evm
             .state_mut()
             .account_with_skip(&address, skip_cold_load && self.spec.is_t15());
+        #[expect(
+            clippy::question_mark,
+            reason = "`?` moves the account handle and copies its rollback snapshot on every SLOAD and SSTORE"
+        )]
         let account = match loaded {
             Ok(ref mut account) => account,
             Err(err) => return Err(err.into()),
