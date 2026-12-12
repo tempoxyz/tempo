@@ -5,23 +5,22 @@
 use alloy_consensus::transaction::SignerRecoverable;
 use alloy_eips::eip2718::Decodable2718;
 use alloy_network::TransactionBuilder;
-use alloy_primitives::Address;
+use alloy_primitives::{Address, TxKind};
 use alloy_sol_types::SolCall;
 use tempo_alloy::rpc::TempoTransactionRequest;
-use tempo_contracts::zones::{IZoneAddressRegistry, ZONE_ADDRESS_REGISTRY_ADDRESS};
-use tempo_primitives::TempoTxEnvelope;
-use zone_primitives::constants::CONTRACT_DEPLOYER_ALLOWLIST;
+use tempo_contracts::{
+    precompiles::{
+        ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS,
+        STORAGE_CREDITS_ADDRESS,
+    },
+    zones::{
+        IZoneAddressRegistry, IZoneInbox, IZoneOutbox, ZONE_ADDRESS_REGISTRY_ADDRESS,
+        ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS,
+    },
+};
+use tempo_primitives::{TempoTxEnvelope, is_tip20_prefix, transaction::FEE_PAYER_SIGNATURE_MARKER};
 
 use crate::{auth::AuthContext, types::JsonRpcError};
-
-/// Enforce all redacted RPC authorization rules for simulation-style requests.
-pub fn enforce_authorized(
-    request: &mut TempoTransactionRequest,
-    auth: &AuthContext,
-) -> Result<(), JsonRpcError> {
-    enforce_from(request, auth)?;
-    enforce_contract_creation(request, auth.caller)
-}
 
 /// Whether `caller` may derive a TIP-1094 master ID's addresses and read its registration: it is
 /// the master ID's recipient or its nonzero creator. A zero caller never qualifies, so an
@@ -66,6 +65,55 @@ pub fn enforce_registration_party(
     Ok(())
 }
 
+/// Whether every target of `request` is allowed when simulating as another readable account.
+///
+/// Limits delegated simulations to account-scoped precompiles and user-initiated withdrawal/refund
+/// calls so `ZoneIdentity`, `ZoneAddressRegistry`, sequencer-only views, and deployed contracts
+/// stay bound to the authenticated caller. Rejects non-marker `fee_payer_signature` values so
+/// delegated simulations cannot debit another sponsor.
+pub fn is_delegated_simulation_request(request: &TempoTransactionRequest) -> bool {
+    if !matches!(
+        request.fee_payer_signature,
+        None | Some(FEE_PAYER_SIGNATURE_MARKER)
+    ) {
+        return false;
+    }
+    let allowed = |to: TxKind, input: &[u8]| {
+        let Some(target) = to.to().copied() else {
+            return false;
+        };
+        let selector = input.get(..4);
+        is_tip20_prefix(target)
+            || matches!(
+                target,
+                NONCE_PRECOMPILE_ADDRESS
+                    | ACCOUNT_KEYCHAIN_ADDRESS
+                    | STORAGE_CREDITS_ADDRESS
+                    | RECEIVE_POLICY_GUARD_ADDRESS
+            )
+            || (target == ZONE_OUTBOX_ADDRESS
+                && (selector == Some(IZoneOutbox::requestWithdrawal_0Call::SELECTOR.as_slice())
+                    || selector == Some(IZoneOutbox::requestWithdrawal_1Call::SELECTOR.as_slice())))
+            || (target == ZONE_INBOX_ADDRESS
+                && selector == Some(IZoneInbox::claimRefundCall::SELECTOR.as_slice()))
+    };
+    let outer_input = request
+        .inner
+        .input
+        .input()
+        .map(|input| input.as_ref())
+        .unwrap_or_default();
+    if request.calls.is_empty() {
+        request.inner.to.is_some_and(|to| allowed(to, outer_input))
+    } else {
+        request.inner.to.is_none_or(|to| allowed(to, outer_input))
+            && request
+                .calls
+                .iter()
+                .all(|call| allowed(call.to, &call.input))
+    }
+}
+
 /// Enforce that `from` matches the authenticated caller.
 ///
 /// - If `from` is omitted, sets it to `auth.caller`.
@@ -82,38 +130,6 @@ pub fn enforce_from(
         }
         _ => Ok(()),
     }
-}
-
-/// Apply the protocol contract-deployer allowlist to create-style transaction requests.
-///
-/// Plain Ethereum-style create requests (`to = null`) and Tempo AA calls to `TxKind::Create`
-/// are rejected with `-32602 Invalid params` unless the caller is a protocol-allowed deployer.
-pub fn enforce_contract_creation(
-    request: &TempoTransactionRequest,
-    caller: Address,
-) -> Result<(), JsonRpcError> {
-    enforce_contract_creation_with_allowlist(request, caller, CONTRACT_DEPLOYER_ALLOWLIST)
-}
-
-fn enforce_contract_creation_with_allowlist(
-    request: &TempoTransactionRequest,
-    caller: Address,
-    allowlist: &[Address],
-) -> Result<(), JsonRpcError> {
-    if allowlist.contains(&caller) {
-        return Ok(());
-    }
-
-    let outer_create = request.inner.to.is_some_and(|to| to.is_create());
-    let implicit_plain_create = request.calls.is_empty() && request.inner.to.is_none();
-    let tempo_create = request.calls.iter().any(|call| call.to.is_create());
-    if outer_create || implicit_plain_create || tempo_create {
-        return Err(JsonRpcError::invalid_params(
-            "contract creation not supported on zones",
-        ));
-    }
-
-    Ok(())
 }
 
 /// Decode a raw transaction and verify the recovered sender matches the
@@ -135,15 +151,15 @@ pub fn verify_raw_tx_sender(data: &[u8], auth: &AuthContext) -> Result<(), JsonR
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{Address, Bytes, TxKind, U256};
+    use super::*;
+    use alloy_primitives::{Bytes, U256};
     use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-    use tempo_alloy::rpc::TempoTransactionRequest;
-    use tempo_primitives::transaction::Call;
-
-    use super::{
-        IZoneAddressRegistry, SolCall, ZONE_ADDRESS_REGISTRY_ADDRESS, enforce_contract_creation,
-        enforce_contract_creation_with_allowlist, enforce_registration_party,
+    use tempo_contracts::{
+        precompiles::{PATH_USD_ADDRESS, TIP403_REGISTRY_ADDRESS},
+        zones::ZONE_IDENTITY_ADDRESS,
     };
+    use tempo_primitives::transaction::Call;
+    use test_case::test_case;
 
     fn call_target(byte: u8) -> TxKind {
         TxKind::Call(Address::repeat_byte(byte))
@@ -158,63 +174,6 @@ mod tests {
             },
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn contract_creation_policy_allows_standard_call_request() {
-        let request = call_request(Some(call_target(0x11)));
-        assert!(enforce_contract_creation(&request, Address::repeat_byte(0x01)).is_ok());
-    }
-
-    #[test]
-    fn contract_creation_policy_rejects_plain_create_request() {
-        let request = call_request(None);
-        let err = enforce_contract_creation(&request, Address::repeat_byte(0x01)).unwrap_err();
-        assert_eq!(err.code, -32602);
-        assert_eq!(err.message, "contract creation not supported on zones");
-    }
-
-    #[test]
-    fn contract_creation_policy_rejects_explicit_outer_create_request() {
-        let request = call_request(Some(TxKind::Create));
-        let err = enforce_contract_creation(&request, Address::repeat_byte(0x01)).unwrap_err();
-        assert_eq!(err.code, -32602);
-        assert_eq!(err.message, "contract creation not supported on zones");
-    }
-
-    #[test]
-    fn contract_creation_policy_allows_tempo_calls_without_outer_to() {
-        let mut request = call_request(None);
-        request.calls = vec![Call {
-            to: call_target(0x22),
-            value: U256::ZERO,
-            input: Bytes::default(),
-        }];
-
-        assert!(enforce_contract_creation(&request, Address::repeat_byte(0x01)).is_ok());
-    }
-
-    #[test]
-    fn contract_creation_policy_rejects_tempo_create_call() {
-        let mut request = call_request(None);
-        request.calls = vec![Call {
-            to: TxKind::Create,
-            value: U256::ZERO,
-            input: Bytes::default(),
-        }];
-
-        let err = enforce_contract_creation(&request, Address::repeat_byte(0x01)).unwrap_err();
-        assert_eq!(err.code, -32602);
-        assert_eq!(err.message, "contract creation not supported on zones");
-    }
-
-    #[test]
-    fn contract_creation_policy_allows_designated_deployer() {
-        let caller = Address::repeat_byte(0x11);
-        let request = call_request(None);
-
-        assert!(enforce_contract_creation_with_allowlist(&request, caller, &[]).is_err());
-        assert!(enforce_contract_creation_with_allowlist(&request, caller, &[caller]).is_ok());
     }
 
     #[test]
@@ -252,5 +211,75 @@ mod tests {
                 .message,
             REFUSED
         );
+    }
+
+    #[test_case(Some(TxKind::Call(PATH_USD_ADDRESS)), &[] => true)]
+    #[test_case(Some(TxKind::Call(NONCE_PRECOMPILE_ADDRESS)), &[] => true)]
+    #[test_case(Some(TxKind::Call(ACCOUNT_KEYCHAIN_ADDRESS)), &[] => true)]
+    #[test_case(Some(TxKind::Call(STORAGE_CREDITS_ADDRESS)), &[] => true)]
+    #[test_case(Some(TxKind::Call(RECEIVE_POLICY_GUARD_ADDRESS)), &[] => true)]
+    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &IZoneOutbox::requestWithdrawal_0Call::SELECTOR => true)]
+    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &IZoneOutbox::requestWithdrawal_1Call::SELECTOR => true)]
+    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &IZoneOutbox::getPendingWithdrawalsCall::SELECTOR => false)]
+    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &[] => false)]
+    #[test_case(Some(TxKind::Call(ZONE_INBOX_ADDRESS)), &IZoneInbox::claimRefundCall::SELECTOR => true)]
+    #[test_case(Some(TxKind::Call(ZONE_INBOX_ADDRESS)), &IZoneInbox::refundsCall::SELECTOR => false)]
+    #[test_case(Some(TxKind::Call(ZONE_IDENTITY_ADDRESS)), &[] => false)]
+    #[test_case(Some(TxKind::Call(ZONE_ADDRESS_REGISTRY_ADDRESS)), &[] => false)]
+    #[test_case(Some(TxKind::Call(TIP403_REGISTRY_ADDRESS)), &[] => false)]
+    #[test_case(Some(call_target(0x42)), &[] => false)]
+    #[test_case(Some(TxKind::Create), &[] => false)]
+    #[test_case(None, &[] => false)]
+    fn delegated_simulation_request_single_target(to: Option<TxKind>, input: &[u8]) -> bool {
+        let mut request = call_request(to);
+        request.inner.input = TransactionInput::new(Bytes::copy_from_slice(input));
+        is_delegated_simulation_request(&request)
+    }
+
+    #[test]
+    fn delegated_simulation_request_aa_batches() {
+        let mut request = call_request(None);
+        request.calls = vec![
+            Call {
+                to: TxKind::Call(PATH_USD_ADDRESS),
+                value: U256::ZERO,
+                input: Bytes::default(),
+            },
+            Call {
+                to: TxKind::Call(ZONE_OUTBOX_ADDRESS),
+                value: U256::ZERO,
+                input: Bytes::copy_from_slice(&IZoneOutbox::requestWithdrawal_1Call::SELECTOR),
+            },
+        ];
+        assert!(is_delegated_simulation_request(&request));
+
+        // Any disallowed call in the batch rejects the whole request.
+        request.calls.push(Call {
+            to: TxKind::Call(ZONE_IDENTITY_ADDRESS),
+            value: U256::ZERO,
+            input: Bytes::default(),
+        });
+        assert!(!is_delegated_simulation_request(&request));
+    }
+
+    #[test]
+    fn delegated_simulation_request_fee_payer_signature() {
+        let mut request = call_request(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)));
+        request.inner.input = TransactionInput::new(Bytes::copy_from_slice(
+            &IZoneOutbox::requestWithdrawal_0Call::SELECTOR,
+        ));
+        assert!(is_delegated_simulation_request(&request));
+
+        // The sponsor gas-estimation marker carries no sponsor and is stripped before execution.
+        request.fee_payer_signature = Some(FEE_PAYER_SIGNATURE_MARKER);
+        assert!(is_delegated_simulation_request(&request));
+
+        // Any real fee payer signature is rejected.
+        request.fee_payer_signature = Some(alloy_primitives::Signature::new(
+            U256::from(1),
+            U256::from(1),
+            false,
+        ));
+        assert!(!is_delegated_simulation_request(&request));
     }
 }
