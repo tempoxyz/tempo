@@ -11,12 +11,16 @@
 
 pub(in crate::storage) mod utils;
 
+use commonware_consensus::types::Epoch;
 use commonware_macros::test_traced;
 use commonware_runtime::{Runner as _, Spawner, deterministic};
 use commonware_utils::NZU64;
 
 use super::*;
-use crate::{consensus::block::Error as BlockError, storage::PRUNABLE_ITEMS_PER_SECTION};
+use crate::{
+    alias::marshal::needs_genesis_repair, consensus::block::Error as BlockError,
+    storage::PRUNABLE_ITEMS_PER_SECTION,
+};
 use utils::{StubProvider, fresh_prunable_with_section_size, make_block, make_chain};
 
 /// Force every height into its own section so the prunable archive's
@@ -95,6 +99,37 @@ impl SetupHybrid {
         });
         (hybrid, provider)
     }
+}
+
+#[test_traced]
+fn an_initial_certificate_does_not_skip_unfetched_ancestors() {
+    deterministic::Runner::default().start(|context| async move {
+        let (hybrid, provider) = SetupHybrid::default().build(&context).await;
+        let floor = Height::new(2);
+        let epoch = Epoch::zero();
+
+        // The archive has a certificate for 2. Neither its body nor 1 is local yet.
+        assert!(needs_genesis_repair(&hybrid, epoch, floor));
+        let chain = make_chain(1, 2);
+        let hybrid = hybrid
+            .put_block(chain[1].clone())
+            .await
+            .unwrap()
+            .sync()
+            .await
+            .unwrap();
+        assert_eq!(
+            hybrid.next_gap(Height::zero()),
+            (Some(Height::zero()), Some(floor))
+        );
+        assert!(needs_genesis_repair(&hybrid, epoch, floor));
+        assert!(!needs_genesis_repair(&hybrid, Epoch::new(1), floor));
+
+        // The contiguous prefix can be split across reth and the prunable store.
+        provider.add_block(&chain[0]);
+        provider.set_reth_finalized(1);
+        assert!(!needs_genesis_repair(&hybrid, epoch, floor));
+    });
 }
 
 #[test_traced]
