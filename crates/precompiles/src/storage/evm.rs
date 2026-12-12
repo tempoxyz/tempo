@@ -12,7 +12,7 @@ use bitflags::bitflags;
 use evm2::{
     Evm, EvmFeatures, EvmTypes, ExecutionError, HostError, Version,
     bytecode::Bytecode,
-    evm::{AccountExtension, AccountInfo, SLoad, SStore, StateCheckpoint},
+    evm::{AccountExtension, AccountInfo, SLoad, SStore, StateCheckpoint, StorageSlotHandle},
     interpreter::{GasTracker, Host, InstrStop, MessageExt, MessageKind, gas},
     version::{GasId, GasParams},
 };
@@ -160,6 +160,34 @@ where
         self.gas_tracker.deduct_state_gas(gas)
     }
 
+    /// Loads a storage slot for a raw journaled access. Borrow the account handle in
+    /// place: moving it copies its entire rollback snapshot on every SLOAD and SSTORE.
+    #[inline]
+    fn with_storage_slot<R>(
+        &mut self,
+        address: Address,
+        key: U256,
+        skip_cold_load: bool,
+        access: impl FnOnce(StorageSlotHandle<'_, '_>, bool) -> R,
+    ) -> Result<R, TempoPrecompileError> {
+        let mut loaded = self
+            .evm
+            .state_mut()
+            .account_with_skip(&address, skip_cold_load && self.spec.is_t15());
+        let account = match loaded {
+            Ok(ref mut account) => account,
+            Err(err) => return Err(err.into()),
+        };
+        account.warm();
+        let storage = account.storage();
+        let (slot, is_cold) = if self.version.feature(EvmFeatures::EIP2929) {
+            storage.into_slot_with_skip_and_warm(key, skip_cold_load)?
+        } else {
+            (storage.into_slot_with_skip(key, skip_cold_load)?, false)
+        };
+        Ok(access(slot, is_cold))
+    }
+
     /// Performs a raw journaled SLOAD without metering gas or recording a storage action.
     #[inline]
     fn sload_journal(
@@ -168,18 +196,7 @@ where
         key: U256,
         skip_cold_load: bool,
     ) -> Result<SLoad, TempoPrecompileError> {
-        let mut account = self
-            .evm
-            .state_mut()
-            .account_with_skip(&address, skip_cold_load && self.spec.is_t15())?;
-        account.warm();
-        let storage = account.storage();
-        let (slot, is_cold) = if self.version.feature(EvmFeatures::EIP2929) {
-            storage.into_slot_with_skip_and_warm(key, skip_cold_load)?
-        } else {
-            (storage.into_slot_with_skip(key, skip_cold_load)?, false)
-        };
-        Ok(SLoad {
+        self.with_storage_slot(address, key, skip_cold_load, |slot, is_cold| SLoad {
             value: slot.current(),
             is_cold,
             _non_exhaustive: (),
@@ -196,24 +213,15 @@ where
         skip_cold_load: bool,
     ) -> Result<SStore, TempoPrecompileError> {
         self.ensure_not_static()?;
-        let mut account = self
-            .evm
-            .state_mut()
-            .account_with_skip(&address, skip_cold_load && self.spec.is_t15())?;
-        account.warm();
-        let storage = account.storage();
-        let (mut slot, is_cold) = if self.version.feature(EvmFeatures::EIP2929) {
-            storage.into_slot_with_skip_and_warm(key, skip_cold_load)?
-        } else {
-            (storage.into_slot_with_skip(key, skip_cold_load)?, false)
-        };
-        let (original_value, present_value) = slot.write(value);
-        Ok(SStore {
-            original_value,
-            present_value,
-            new_value: value,
-            is_cold,
-            _non_exhaustive: (),
+        self.with_storage_slot(address, key, skip_cold_load, |mut slot, is_cold| {
+            let (original_value, present_value) = slot.write(value);
+            SStore {
+                original_value,
+                present_value,
+                new_value: value,
+                is_cold,
+                _non_exhaustive: (),
+            }
         })
     }
 
