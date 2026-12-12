@@ -4,15 +4,18 @@ use std::{future::Future, pin::Pin};
 
 use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U256};
 use alloy_rpc_types_debug::ExecutionWitness;
-use jsonrpsee::types::ErrorObjectOwned;
+use jsonrpsee::types::{ErrorObjectOwned, Id};
 use serde::{Deserialize, Deserializer, Serialize, de};
-use serde_json::{Value, value::RawValue};
+use serde_json::value::RawValue;
 use tempo_primitives::TempoHeader;
 
 /// Maximum byte length of a string request ID.
 ///
 /// The ID is echoed in every response, so it is bounded at parse time.
 const MAX_REQUEST_ID_LEN: usize = 128;
+
+/// A JSON-RPC request ID.
+pub type RequestId = Id<'static>;
 
 /// Shorthand for the boxed future returned by [`ZoneRpcApi`](crate::handlers::ZoneRpcApi) methods.
 ///
@@ -53,9 +56,9 @@ pub struct JsonRpcRequest {
     pub method: String,
     /// The parameters (raw JSON).
     pub params: Option<Box<serde_json::value::RawValue>>,
-    /// The request ID: a string of at most `MAX_REQUEST_ID_LEN` bytes, a number, or null.
+    /// The request ID: a string of at most `MAX_REQUEST_ID_LEN` bytes, a `u64`, or null.
     #[serde(deserialize_with = "deserialize_request_id")]
-    pub id: Value,
+    pub id: RequestId,
 }
 
 /// A JSON-RPC 2.0 response.
@@ -70,12 +73,12 @@ pub struct JsonRpcResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<JsonRpcError>,
     /// The request ID.
-    pub id: Value,
+    pub id: RequestId,
 }
 
 impl JsonRpcResponse {
     /// Create a successful response from a pre-serialized result.
-    pub fn success(id: Value, result: Box<RawValue>) -> Self {
+    pub fn success(id: RequestId, result: Box<RawValue>) -> Self {
         Self {
             jsonrpc: "2.0",
             result: Some(result),
@@ -85,7 +88,7 @@ impl JsonRpcResponse {
     }
 
     /// Create an error response.
-    pub fn error(id: Value, error: JsonRpcError) -> Self {
+    pub fn error(id: RequestId, error: JsonRpcError) -> Self {
         Self {
             jsonrpc: "2.0",
             result: None,
@@ -583,21 +586,26 @@ pub fn internal(e: impl std::fmt::Display) -> JsonRpcError {
     JsonRpcError::internal(e.to_string())
 }
 
-/// Deserializes a request ID, accepting only a short string, a number, or null.
-fn deserialize_request_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
-    let id = Value::deserialize(deserializer)?;
-    match &id {
-        Value::Null | Value::Number(_) => Ok(id),
-        Value::String(value) if value.len() <= MAX_REQUEST_ID_LEN => Ok(id),
+/// Deserializes a request ID, accepting only a short string, a `u64`, or null.
+fn deserialize_request_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RequestId, D::Error> {
+    match Id::deserialize(deserializer) {
+        Ok(id) if id.as_str().is_none_or(|id| id.len() <= MAX_REQUEST_ID_LEN) => {
+            Ok(id.into_owned())
+        }
         _ => Err(de::Error::custom(format_args!(
-            "request id must be null, a number, or a string of at most {MAX_REQUEST_ID_LEN} bytes"
+            "{INVALID_REQUEST_ID} or a string of at most {MAX_REQUEST_ID_LEN} bytes"
         ))),
     }
 }
 
+const INVALID_REQUEST_ID: &str = "request id must be null, an unsigned 64-bit integer,";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_case::test_case;
 
     #[test]
     fn from_error_object_keeps_code_message_and_data() {
@@ -622,5 +630,34 @@ mod tests {
 
         assert_eq!(error.code, -32000);
         assert!(error.data.is_none());
+    }
+
+    fn parse_request_id(id: &str) -> Result<RequestId, String> {
+        serde_json::from_str::<JsonRpcRequest>(&format!(
+            r#"{{"jsonrpc":"2.0","method":"eth_chainId","id":{id}}}"#
+        ))
+        .map(|req| req.id)
+        .map_err(|err| err.to_string())
+    }
+
+    #[test_case("null" => RequestId::Null; "null")]
+    #[test_case("7" => RequestId::Number(7); "number")]
+    #[test_case("18446744073709551615" => RequestId::Number(u64::MAX); "u64 max")]
+    #[test_case(&format!(r#""{}""#, "a".repeat(MAX_REQUEST_ID_LEN)) => RequestId::Str("a".repeat(MAX_REQUEST_ID_LEN).into()); "max length string")]
+    fn request_id_accepted(id: &str) -> RequestId {
+        parse_request_id(id).unwrap()
+    }
+
+    #[test_case(&format!(r#""{}""#, "a".repeat(MAX_REQUEST_ID_LEN + 1)); "too long string")]
+    #[test_case("-1"; "negative")]
+    #[test_case("1.5"; "fractional")]
+    #[test_case("18446744073709551616"; "above u64")]
+    #[test_case("{}"; "empty object")]
+    #[test_case(r#"{"a":1}"#; "object")]
+    #[test_case("[1]"; "array")]
+    #[test_case("true"; "bool")]
+    fn request_id_rejected(id: &str) {
+        let err = parse_request_id(id).unwrap_err();
+        assert!(err.starts_with(INVALID_REQUEST_ID), "{err}");
     }
 }
