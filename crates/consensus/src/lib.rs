@@ -13,6 +13,7 @@ pub(crate) mod executor;
 pub mod feed;
 pub mod finalization_verifier;
 pub mod finalized_header_stream;
+#[cfg(any(test, feature = "follow"))]
 pub mod follow;
 pub mod gossip;
 pub mod metrics;
@@ -28,12 +29,11 @@ pub(crate) mod validators;
 
 use std::sync::Arc;
 
-use commonware_consensus::types::FixedEpocher;
 use commonware_runtime::Supervisor as _;
 use eyre::{OptionExt, WrapErr as _, eyre};
 use tempo_consensus_config::SigningShare;
 use tempo_node::TempoFullNode;
-use tracing::{info, warn};
+use tracing::warn;
 
 pub use crate::config::{
     BROADCASTER_CHANNEL_IDENT, BROADCASTER_LIMIT, CERTIFICATES_CHANNEL_IDENT, CERTIFICATES_LIMIT,
@@ -178,6 +178,7 @@ pub async fn run_consensus_stack(
 
 /// Run the follower stack. This uses RPC to sync consensus state and drive
 /// the execution layer from the upstream node.
+#[cfg(any(test, feature = "follow"))]
 pub async fn run_follow_stack(
     context: commonware_runtime::tokio::Context,
     config: Args,
@@ -203,7 +204,7 @@ pub async fn run_follow_stack(
         .network_identity()
         .unwrap_or(chain_spec_network_identity);
 
-    info!(%network_identity.from_epoch, %network_identity.identity, "registered network identity");
+    tracing::info!(%network_identity.from_epoch, %network_identity.identity, "registered network identity");
 
     let (upstream, upstream_mailbox) = crate::follow::upstream::init(
         context.child("upstream"),
@@ -222,7 +223,7 @@ pub async fn run_follow_stack(
         upstream_mailbox,
         network_identity,
         partition_prefix: PARTITION_PREFIX.into(),
-        epoch_strategy: FixedEpocher::new(epoch_length),
+        epoch_strategy: commonware_consensus::types::FixedEpocher::new(epoch_length),
         mailbox_size: config.mailbox_size,
         upstream_request_timeout,
         fcu_heartbeat_interval: config.fcu_heartbeat_interval.into_duration(),
