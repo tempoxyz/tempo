@@ -447,6 +447,7 @@ where
             warn!(%err, "failed to apply pre-execution changes");
             PayloadBuilderError::Internal(err.into())
         })?;
+        let pre_execution_storage = executor.pre_execution_storage_overrides();
         check_cancel!();
 
         debug!("building new payload");
@@ -476,7 +477,8 @@ where
             prewarm_evm_env,
             self.evm_config.clone(),
             self.config.enable_parallel,
-        );
+        )
+        .with_pre_execution_storage(pre_execution_storage);
         let mut best_txs = if self.config.enable_prewarming {
             if self.config.enable_parallel {
                 PayloadTransactions::Parallel(BestTransactionsPrewarming::new(
