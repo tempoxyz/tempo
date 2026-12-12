@@ -9,7 +9,7 @@ use std::{
 };
 
 use commonware_broadcast::buffered;
-use commonware_codec::Encode as _;
+use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use commonware_consensus::{
     Heightable as _, Reporters,
     marshal::{
@@ -50,11 +50,12 @@ use parking_lot::Mutex;
 use rand::{SeedableRng as _, rngs::StdRng};
 use reth_node_core::primitives::SealedBlock;
 use tempo_chainspec::NetworkIdentity;
+use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 
 mod application;
 mod observer;
 
-use application::{Builder, Epochs, Transition};
+use application::{BoundaryGate, Builder, Epochs, Transition};
 use observer::{Journal, Witness};
 
 use super::{Dispatch, Publication};
@@ -74,6 +75,9 @@ use crate::{
 };
 
 const QUOTA: Quota = Quota::per_second(NZU32!(4096));
+const LEADER_TIMEOUT: Duration = Duration::from_millis(80);
+const PROMPT: Duration = Duration::from_millis(1);
+const LATE: Duration = Duration::from_millis(200);
 const TICK: Duration = Duration::from_millis(2);
 const DRAIN: Duration = Duration::from_secs(4);
 
@@ -106,30 +110,55 @@ impl LinkFault {
 }
 
 struct Validator {
+    /// Long-lived tasks that must stay up while Simplex restarts.
     tasks: Vec<Handle<()>>,
+    /// This validator's independent engine state and payload queue.
     execution: FakeExecution,
+    /// Finalized block queries and catch-up hints to the local marshal.
     marshal: alias::marshal::Mailbox,
+    /// Heights published by the executor, in delivery order.
     reports: FinalizedRecorder,
+    /// Blocks sent by marshal, including those awaiting execution.
     deliveries: Arc<Mutex<Vec<(u64, Digest)>>>,
+    /// Last observed application acknowledgement cursor.
     processed: u64,
+    /// Parent of the short-lived engine tasks.
     context: deterministic::Context,
+    /// Persistent journal namespace for this validator only.
     prefix: String,
+    /// Peer handle for registering channels and reporting misbehavior.
     control: simulated::Control<PublicKey, deterministic::Context>,
+    /// Vote routes keyed by epoch, with a fallback for future votes.
     votes: MuxHandle<simulated::Sender<PublicKey, deterministic::Context>>,
+    /// Certificate routes keyed by epoch.
     certificates: MuxHandle<simulated::Sender<PublicKey, deterministic::Context>>,
+    /// Simplex fetch routes keyed by epoch, separate from marshal's resolver.
     resolver: MuxHandle<simulated::Sender<PublicKey, deterministic::Context>>,
+    /// Epoch used by the fallback vote route; absent between engines.
     watching: Arc<Mutex<Option<Epoch>>>,
+    /// Schemes marshal uses to verify certificates, including past epochs.
     provider: SchemeProvider,
+    /// Last epoch entered, initially zero.
     epoch: Epoch,
+    /// Genesis digest or the finalized boundary that opened this epoch.
     anchor: Digest,
+    /// Unique engine task index, including same-epoch restarts.
     generation: u64,
+    /// Local signer or verifier installed by the DKG manager.
     scheme: Scheme<PublicKey, MinSig>,
+    /// Vote and certificate history shared by all peers and generations.
     witness: Arc<Mutex<Witness>>,
+    /// Pending DKG instructions in emission order.
     transitions: Epochs,
+    /// Current engine task, absent before entry and after exit.
     active: Option<Handle<()>>,
+    /// Application retained across engine restarts.
     builder: Builder,
+    /// Fixed mapping from block heights to epochs.
     epocher: FixedEpocher,
+    /// Enable inactive-leader skipping when setup flag 3 is set.
     skip: bool,
+    /// Journal page cache shared across engines on this validator.
     pages: CacheRef,
 }
 
@@ -191,7 +220,7 @@ impl Validator {
                     replay_buffer: NZUsize!(16384),
                     write_buffer: NZUsize!(4096),
                     page_cache: pages,
-                    leader_timeout: Duration::from_millis(80),
+                    leader_timeout: LEADER_TIMEOUT,
                     certification_timeout: Duration::from_millis(150),
                     timeout_retry: Duration::from_millis(100),
                     fetch_timeout: NZDuration!(Duration::from_millis(100)),
@@ -249,8 +278,8 @@ pub(in crate::dst::executor) async fn simulate(
     .await;
     let network = network.start();
     let good = Link {
-        latency: Duration::from_millis(1 + setup.execution_head % 5),
-        jitter: Duration::from_millis(setup.execution_finalized % 2),
+        latency: setup.latency,
+        jitter: setup.jitter,
         success_rate: probability!(1.0),
     };
     for source in &validators {
@@ -263,6 +292,7 @@ pub(in crate::dst::executor) async fn simulate(
         }
     }
     let events = Arc::new(Mutex::new(Features::default()));
+    let gate = Arc::new(Mutex::new(BoundaryGate::Idle));
     let witness = Arc::<Mutex<Witness>>::default();
     let mut nodes = Vec::new();
     for (index, (key, scheme)) in validators.iter().zip(fixture.schemes).enumerate() {
@@ -432,7 +462,8 @@ pub(in crate::dst::executor) async fn simulate(
             epochs,
             committee: fixture.outcome.players().clone(),
             manager,
-            ceremony_delay: Arc::new(Mutex::new(Duration::from_millis(1))),
+            gate: gate.clone(),
+            ceremony_delay: Arc::new(Mutex::new(PROMPT)),
             events: events.clone(),
         };
         let validator = Validator {
@@ -468,7 +499,6 @@ pub(in crate::dst::executor) async fn simulate(
     let mut cut = [LinkFault::Healthy; 4];
     // Milestone waits are bounded even when the selected validator cannot progress.
     let mut await_height = None;
-    let mut await_ceremony = None;
     let mut next_observation = context.current() + Duration::from_millis(40);
     let mut ops = ops.into_iter().take(20);
     let mut draining = None;
@@ -485,15 +515,25 @@ pub(in crate::dst::executor) async fn simulate(
         {
             next = context.current();
         }
-        if let Some(previous) = await_ceremony
-            && events.lock().ceremonies > previous
-        {
+        if matches!(*gate.lock(), BoundaryGate::Held(_)) {
             next = context.current();
         }
         if draining.is_none() && context.current() >= next {
             await_height = None;
-            await_ceremony = None;
             let op = ops.next();
+            // A following timing command controls this request only. Any
+            // other command, including end of tape, resumes its local policy.
+            let timing = match op {
+                Some(Op::Ceremony { success }) => Some(if success { PROMPT } else { LATE }),
+                _ => None,
+            };
+            if let BoundaryGate::Held(tx) = std::mem::take(&mut *gate.lock()) {
+                if tx.send(timing).is_err() {
+                    tracing::trace!("leader canceled the intercepted proposal");
+                }
+            } else if let Some(delay) = timing {
+                *nodes[target].builder.ceremony_delay.lock() = delay;
+            }
             if op.is_some() {
                 *progress.lock() += 1;
             }
@@ -523,7 +563,7 @@ pub(in crate::dst::executor) async fn simulate(
                     delay = Duration::from_millis(1200);
                 }
                 Some(Op::BoundaryBuild) => {
-                    await_ceremony = Some(events.lock().ceremonies);
+                    *gate.lock() = BoundaryGate::Armed;
                     delay = Duration::from_millis(1200);
                 }
                 Some(Op::OmitPayloadJob(omit)) => nodes[target].execution.omit_payload_job(omit),
@@ -542,10 +582,6 @@ pub(in crate::dst::executor) async fn simulate(
                     node.start_simplex().await?;
                     events.lock().simplex_restarts += 1;
                 }
-                Some(Op::Ceremony { success }) => {
-                    *nodes[target].builder.ceremony_delay.lock() =
-                        Duration::from_millis(if success { 1 } else { 200 });
-                }
                 Some(Op::HoldEngine(hold)) => nodes[target].execution.hold_engine(hold),
                 Some(Op::ManualPersistence(manual)) => {
                     nodes[target].execution.set_manual_persistence(manual)
@@ -561,7 +597,7 @@ pub(in crate::dst::executor) async fn simulate(
                 None => {
                     cut = [LinkFault::Healthy; 4];
                     for node in &nodes {
-                        *node.builder.ceremony_delay.lock() = Duration::from_millis(1);
+                        *node.builder.ceremony_delay.lock() = PROMPT;
                         node.execution.hold_engine(false);
                         node.execution.suppress_payload_ids(false);
                         node.execution.omit_payload_job(false);
@@ -698,13 +734,24 @@ pub(in crate::dst::executor) async fn simulate(
                             node.provider.register(epoch, scheme.clone());
                             let h = epoch.get() * epoch_len - 1;
                             let mailbox = node.marshal.clone();
-                            let (_, digest) = context
+                            let boundary = context
                                 .timeout(Duration::from_millis(300), async move {
-                                    mailbox.get_info(Height::new(h)).await
+                                    mailbox.get_block(Height::new(h)).await
                                 })
                                 .await?
                                 .ok_or_eyre("boundary not available locally")?;
-                            node.anchor = digest;
+                            // Agreement between peers alone would allow all four to reuse
+                            // an earlier polynomial. A failed reshare may legitimately carry
+                            // it forward, but only when the finalized outcome does too.
+                            let extra = &boundary.inner().header().inner.extra_data;
+                            let outcome = OnchainDkgOutcome::decode(Copying(extra.as_ref()))?;
+                            ensure!(
+                                outcome.epoch() == epoch
+                                    && scheme.polynomial() == outcome.sharing()
+                                    && scheme.participants() == outcome.players(),
+                                "peer {i} installed a different DKG outcome than boundary {h}"
+                            );
+                            node.anchor = boundary.inner().digest();
                         }
                         node.scheme = scheme;
                         node.epoch = epoch;
@@ -739,12 +786,24 @@ pub(in crate::dst::executor) async fn simulate(
                     })
                     .await?
                     .map_or(0, |c| c.height().get());
-                let durable = node.execution.durable_block_at_or_below(u64::MAX)?.number;
+                // A persisted side branch can be just as tall as the
+                // acknowledged chain. Match the actual block at the cursor.
+                let durable = node.execution.durable_block_at_or_below(cursor)?;
+                let dispatched = if cursor == 0 {
+                    genesis.digest()
+                } else {
+                    node.deliveries
+                        .lock()
+                        .get(usize::try_from(cursor)?)
+                        .map(|&(_, digest)| digest)
+                        .ok_or_eyre("processed an undispatched height")?
+                };
                 ensure!(
                     cursor >= node.processed
-                        && cursor <= durable
+                        && cursor == durable.number
+                        && durable.hash == dispatched.0
                         && cursor <= node.execution.accepted_forkchoice().1.0,
-                    "peer {i}: cursor={cursor}, durable={durable}"
+                    "peer {i}: cursor={cursor}, expected {dispatched}, durable={durable:?}"
                 );
                 if draining.is_none() {
                     events.lock().live_cursor_checks += 1;

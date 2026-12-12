@@ -323,6 +323,10 @@ pub struct Features {
     pub impaired_links: u64,
     /// Cursor samples before the network heals.
     pub live_cursor_checks: u64,
+    /// Observed ceremony requests that received an explicit delay on the next command.
+    pub held_ceremonies: u64,
+    /// Deferred resolutions that began a delay longer than the proposal timeout.
+    pub late_ceremonies: u64,
     /// Quorum certificates from the Simplex engines across all validators.
     pub quorum_reports: u64,
     /// Total nullification certificates reported by the validators.
@@ -447,6 +451,10 @@ struct Setup {
     /// Blocks of one chain that exist at startup, at views twice their heights. The finalized
     /// chain is its prefix up to `network_tip`.
     prehistory: u64,
+    /// Simulated network delay before each message is delivered, independent of epoch length.
+    latency: Duration,
+    /// Simulated link jitter; independent of the selected latency.
+    jitter: Duration,
     execution_head: u64,
     execution_finalized: u64,
     network_tip: u64,
@@ -467,8 +475,10 @@ struct Setup {
 impl Setup {
     fn decode(cursor: &mut Cursor<'_>) -> Self {
         let prehistory = u64::from(cursor.next() % (MAX_PREHISTORY + 1));
-        let execution_head = pick(cursor.next(), prehistory);
-        let execution_finalized = pick(cursor.next(), execution_head);
+        let head = cursor.next();
+        let finalized = cursor.next();
+        let execution_head = pick(head, prehistory);
+        let execution_finalized = pick(finalized, execution_head);
         // The execution layer is never finalized past the finalized tip marshal reports.
         let network_tip =
             execution_finalized + pick(cursor.next(), prehistory - execution_finalized);
@@ -477,6 +487,8 @@ impl Setup {
         let flags = cursor.next();
         Self {
             prehistory,
+            latency: Duration::from_millis(1 + u64::from(head % 5)),
+            jitter: Duration::from_millis(u64::from(finalized % 2)),
             execution_head,
             execution_finalized,
             network_tip,

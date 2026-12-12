@@ -7,10 +7,7 @@ use commonware_actor::Feedback;
 use commonware_consensus::{
     Reporter,
     marshal::standard::Deferred,
-    simplex::{
-        scheme::bls12381_threshold::vrf::Scheme,
-        types::{Activity, Attributable as _},
-    },
+    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Activity},
     types::{FixedEpocher, Participant, Round, View},
 };
 use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
@@ -56,7 +53,7 @@ impl Reporter for Journal {
         let mut observed = self.witness.lock();
         match &activity {
             Activity::Notarize(v) => {
-                let key = (v.proposal.round, v.signer());
+                let key = (v.proposal.round, v.attestation.signer);
                 let value = (v.proposal.parent, v.proposal.payload);
                 assert_eq!(
                     observed.notarize.entry(key).or_insert(value),
@@ -65,7 +62,7 @@ impl Reporter for Journal {
                 );
             }
             Activity::Nullify(v) => {
-                let key = (v.round, v.signer());
+                let key = (v.round, v.attestation.signer);
                 assert_eq!(
                     observed.decide.entry(key).or_default(),
                     &None,
@@ -73,7 +70,7 @@ impl Reporter for Journal {
                 );
             }
             Activity::Finalize(v) => {
-                let key = (v.proposal.round, v.signer());
+                let key = (v.proposal.round, v.attestation.signer);
                 let value = Some((v.proposal.parent, v.proposal.payload));
                 assert_eq!(
                     observed.decide.entry(key).or_insert(value),

@@ -19,7 +19,7 @@ use commonware_cryptography::{
 use commonware_runtime::{Clock as _, deterministic};
 use commonware_utils::ordered;
 use eyre::{OptionExt as _, ensure};
-use futures::{FutureExt as _, StreamExt as _};
+use futures::{FutureExt as _, StreamExt as _, channel::oneshot};
 use parking_lot::Mutex;
 use tempo_chainspec::{TempoChainSpec, spec::DEV};
 use tempo_dkg_onchain_artifacts::{CeremonyOutput, OnchainDkgOutcome};
@@ -38,6 +38,17 @@ use crate::{
     utils::public_key_to_tempo_primitive,
 };
 
+/// The next leader is chosen by Simplex, not by the tape's validator selector.
+/// Let the driver set the timing of that exact request before the simulated sleep.
+#[derive(Default)]
+pub(super) enum BoundaryGate {
+    #[default]
+    Idle,
+    Armed,
+    /// A missing override keeps the leader's local setting.
+    Held(oneshot::Sender<Option<Duration>>),
+}
+
 #[derive(Clone)]
 pub(super) struct Builder {
     /// Executor for this validator.
@@ -50,7 +61,9 @@ pub(super) struct Builder {
     pub(super) manager: manager::Mailbox,
     /// The participant set that the fake parent state returns.
     pub(super) committee: ordered::Set<PublicKey>,
-    /// Extra delay before resolving the next boundary build.
+    /// One optional interception shared across all validators.
+    pub(super) gate: Arc<Mutex<BoundaryGate>>,
+    /// Local delay for requests without an override.
     pub(super) ceremony_delay: Arc<Mutex<Duration>>,
     /// Counters shared by the four validators.
     pub(super) events: Arc<Mutex<Features>>,
@@ -102,13 +115,38 @@ impl Application<deterministic::Context> for Builder {
         let (extra, deferred) = if (height + 1).is_multiple_of(self.epoch_len) {
             let receive = self.manager.subscribe_dkg_ceremony(parent.clone());
             let events = self.events.clone();
-            let delay = *self.ceremony_delay.lock();
+            let delay = self.ceremony_delay.clone();
+            let gate = self.gate.clone();
             let digest = context.parent.1;
             self.events.lock().boundary_builds += 1;
             let wait = DeferredCeremonyOutput::new(move |block| {
                 async move {
                     ensure!(block.inner().digest() == digest, "wrong DKG parent");
                     events.lock().ceremonies += 1;
+                    let decision = {
+                        let mut gate = gate.lock();
+                        if matches!(*gate, BoundaryGate::Armed) {
+                            let (tx, rx) = oneshot::channel();
+                            *gate = BoundaryGate::Held(tx);
+                            Some(rx)
+                        } else {
+                            None
+                        }
+                    };
+                    let timing = if let Some(decision) = decision {
+                        runtime
+                            .timeout(Duration::from_millis(1500), decision)
+                            .await??
+                    } else {
+                        None
+                    };
+                    if timing.is_some() {
+                        events.lock().held_ceremonies += 1;
+                    }
+                    let delay = timing.unwrap_or_else(|| *delay.lock());
+                    if delay > super::LEADER_TIMEOUT {
+                        events.lock().late_ceremonies += 1;
+                    }
                     runtime.sleep(delay).await;
                     Ok(receive.await?)
                 }
@@ -116,11 +154,14 @@ impl Application<deterministic::Context> for Builder {
             });
             (Bytes::new(), Some(wait))
         } else {
-            let log = self
-                .manager
-                .get_dealer_log(context.round.epoch())
-                .await
-                .expect("live DKG task");
+            // As in the node, an epoch transition can leave no log to include.
+            let log = match self.manager.get_dealer_log(context.round.epoch()).await {
+                Ok(log) => log,
+                Err(reason) => {
+                    tracing::debug!(%reason, "no dealer log available for this proposal");
+                    None
+                }
+            };
             (log.map_or_else(Bytes::new, |log| log.encode().into()), None)
         };
         let attrs = TempoPayloadAttributes::new(None, 0, 0, extra, expected.consensus_context);
@@ -164,11 +205,16 @@ impl Application<deterministic::Context> for Builder {
             Some(self.manager.subscribe_dkg_ceremony(parent))
         } else {
             if !extra.is_empty() {
-                let dealer = self
+                let Ok(dealer) = self
                     .manager
                     .verify_dealer_log(epoch, 0, extra.clone())
                     .await
-                    .expect("live DKG task");
+                else {
+                    // The DKG task drops stale requests at an epoch change. Abstain
+                    // until Simplex cancels this vote, just like the node.
+                    self.events.lock().dropped_verifications += 1;
+                    return std::future::pending().await;
+                };
                 if dealer.as_ref() != Some(&context.leader) {
                     self.events.lock().rejected_verifications += 1;
                     return false;

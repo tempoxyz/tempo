@@ -467,8 +467,6 @@ fn validators(tape: &[u8]) -> executor::Report {
     let report = executor::run(&input);
     assert_eq!(report.violations, vec![]);
     assert!(!report.auditor_digest.is_empty());
-    assert!(report.features.checked_votes > 0);
-    assert!(report.features.quorum_reports > 0);
     assert_eq!(
         report.features.marshal_processed,
         4 * report.heights.network_tip
@@ -484,9 +482,11 @@ fn validators(tape: &[u8]) -> executor::Report {
 #[test]
 fn simplex_journals_replay_across_a_real_dkg_transition() {
     // An epoch of sixteen heights leaves enough proposals for a dealer quorum.
+    // Keep the journal check independent of the order in which the
+    // executor probes a retained build. The last five bytes schedule tasks.
     let tape = [
-        10, 0, 0, 0, 0, 5, 1, 6, 4, 38, 0, 0xbf, 0x38, 3, 3, 0xbf, 0x39, b'c', b'o', b'n', b't',
-        b'r', b'o', b'l',
+        10, 0, 0, 0, 0, 5, 1, 6, 4, 38, 0, 0xbf, 0x38, 3, 3, 0xbf, 0x39, b'e', b'p', b'o', b'c',
+        b'h',
     ];
     let report = validators(&tape);
     assert_eq!(
@@ -496,9 +496,11 @@ fn simplex_journals_replay_across_a_real_dkg_transition() {
     assert_eq!(report.heights.network_tip, 31);
     assert_eq!(report.features.simplex_restarts, 2);
     assert_eq!(report.features.next_signers, 8);
-    assert!(report.features.reshared >= 4);
-    assert!(report.features.dealer_logs > 0);
-    assert!(report.features.ceremonies >= 2);
+    assert_eq!(report.features.checked_votes, 259);
+    assert_eq!(report.features.quorum_reports, 130);
+    assert_eq!(report.features.reshared, 8);
+    assert_eq!(report.features.dealer_logs, 24);
+    assert_eq!(report.features.ceremonies, 2);
 }
 
 #[test]
@@ -507,9 +509,12 @@ fn a_future_vote_brings_a_partitioned_validator_across_the_boundary() {
         0, 0, 0, 0, 0, 5, 1, 5, 51, 1, 4, 4, 4, 48, 1, b'c', b'o', b'n', b't', b'r', b'o', b'l',
     ]);
     assert_eq!(report.features.link_changes, 12);
-    assert!(report.features.boundary_hints > 0);
+    assert_eq!(report.features.boundary_hints, 7);
     assert_eq!(report.heights.network_tip, 11);
-    assert!(report.features.live_cursor_checks > 0);
+    assert_eq!(report.features.live_cursor_checks, 36);
+    // Six heights are too few for a quorum of dealer logs on this schedule.
+    // The previous output is carried forward on chain, not just in memory.
+    assert_eq!(report.features.reshared, 0);
 }
 
 #[test_case(0, 12, 0)]
@@ -526,14 +531,32 @@ fn a_link_fault_heals_in_both_directions(fault: u8, changes: u64, impaired: u64)
     assert_eq!(report.heights.last_reported, Some(11));
 }
 
+#[test_case(0x46, 0, 2, 0)]
+#[test_case(0x47, 1, 3, 4)]
+fn a_timing_command_applies_to_the_observed_proposal(
+    timing: u8,
+    late: u64,
+    attempts: u64,
+    nullifications: u64,
+) {
+    // Both tapes intercept the same actual leader. Only the
+    // slow response misses a proposal timeout, requiring another attempt.
+    let report = validators(&[10, 0, 0, 0, 0, 5, 9, 3, 0xbf, 0x44, 0xbf, timing, 5]);
+    assert_eq!(report.features.held_ceremonies, 1);
+    assert_eq!(report.features.late_ceremonies, late);
+    assert_eq!(report.features.boundary_builds, attempts);
+    assert_eq!(report.features.ceremonies, attempts);
+    assert_eq!(report.features.nullifications, nullifications);
+}
+
 #[test]
 fn leader_skipping_recovers_from_a_late_ceremony_and_engine_pause() {
-    // Wait for a boundary before holding the builder, then reopen the journal.
     let report = validators(&[
-        0, 0, 0, 0, 0, 5, 9, 10, 38, 1, 0xbf, 0x47, 0xbf, 0x41, 52, 1, 5, 0xbf, 0x38, 52, 0, 0xbf,
-        0x46, 55, 1, 4,
+        10, 0, 0, 0, 0, 5, 9, 9, 0xbf, 0x44, 0xbf, 0x47, 5, 38, 1, 52, 1, 4, 0xbf, 0x38, 52, 0, 5,
     ]);
     assert_eq!(report.features.epochs, 2);
     assert_eq!(report.features.simplex_restarts, 1);
-    assert!(report.features.ceremonies >= 2);
+    assert_eq!(report.features.held_ceremonies, 1);
+    assert_eq!(report.features.late_ceremonies, 1);
+    assert_eq!(report.features.ceremonies, 3);
 }

@@ -258,7 +258,8 @@ A journal restart stops only the selected Simplex engine. Its application adapte
 marshal, DKG, execution and their stores remain running.
 
 The setup reuses the eight-byte prefix. Byte 0 picks `6 + b % 25` heights per epoch.
-Bytes 1 and 2 vary link latency and jitter; byte 5 selects the executor heartbeat.
+Bytes 1 and 2 independently select latency (`1 + b % 5` ms) and jitter (`b % 2` ms).
+Byte 5 selects the executor heartbeat.
 Byte 6 bit 0 selects two epochs instead of one, bit 2 preserves the engine's canonical
 head on ancestor updates, and bit 3 enables leader skipping. Only the first 20 commands
 run. The scheduler seed still begins after all the encoded commands.
@@ -273,15 +274,18 @@ run. The scheduler seed still begins after all the encoded commands.
 | 52–56 | Toggle holding the engine, suppressing payload IDs, omitting jobs or manual persistence |
 | `0xbf 0x38–0x3f` | Reopen the selected Simplex journal, up to three times |
 | `0xbf 0x40–0x43` | Wait for the selected validator to finalize the boundary (even) or its parent (odd) |
-| `0xbf 0x44–0x45` | Wait for a new ceremony request |
-| `0xbf 0x46–0x49` | Resolve boundary build outputs promptly (even) or after a leader timeout (odd) |
+| `0xbf 0x44–0x45` | Pause the next leader’s ceremony request until the following command |
+| `0xbf 0x46–0x49` | Resolve promptly (even) or late (odd). Apply to the intercepted request, otherwise to the selected validator’s future builds |
 
-A milestone waits at most 1.2 simulated seconds. Other commands advance the schedule without
+An intercepted request resumes with its local setting if the next command is not a
+timing change. A milestone waits at most 1.2 simulated seconds. Other commands advance the schedule without
 changing a fault. After healing, the next epoch continues voting without proposing past
 the target. This lets laggards observe future votes even after three peers finish first.
 
 The witness compares votes and certificates by round across all peers and journal lifetimes.
 It permits duplicate broadcasts and a notarize followed by a nullify. It also checks the
-marshal cursors against persistence, agreement at every reported height, and that all four
-validators install the same next polynomial and finish on the same block. Feature counts
+marshal cursors against the height and hash of the durable block, agreement at every reported height, and that all four
+validators finish on the same block. At every epoch entry it compares the installed
+polynomial and signers with the finalized boundary outcome, including the last epoch
+that does not propose any blocks. Feature counts
 sum events across validators and can include repeated certificates; heights are per chain.
