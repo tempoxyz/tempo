@@ -40,8 +40,8 @@ const ACCOUNT: Address = Address::repeat_byte(1);
 const INITIAL: B256 = B256::repeat_byte(2);
 const ROTATED: B256 = B256::repeat_byte(3);
 
-fn new_evm(spec: TempoHardfork, amsterdam_eip8037_enabled: bool) -> Evm<'static, TestTypes> {
-    new_evm_with_version(version(SpecId::OSAKA, spec, amsterdam_eip8037_enabled))
+fn new_evm(spec: TempoHardfork, tip1016_enabled: bool) -> Evm<'static, TestTypes> {
+    new_evm_with_version(version(SpecId::OSAKA, spec, tip1016_enabled))
 }
 
 fn new_evm_with_version(version: Version) -> Evm<'static, TestTypes> {
@@ -55,8 +55,8 @@ fn new_evm_with_version(version: Version) -> Evm<'static, TestTypes> {
     )
 }
 
-fn gas_params(spec: TempoHardfork, amsterdam_eip8037_enabled: bool) -> GasParams {
-    version(SpecId::OSAKA, spec, amsterdam_eip8037_enabled).gas_params
+fn gas_params(spec: TempoHardfork, tip1016_enabled: bool) -> GasParams {
+    version(SpecId::OSAKA, spec, tip1016_enabled).gas_params
 }
 
 /// Runs `f` inside a [`StorageCtx`] over the in-memory provider, then over the EVM provider.

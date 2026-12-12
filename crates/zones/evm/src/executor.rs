@@ -10,6 +10,7 @@ use alloy_primitives::{Address, Bytes, TxKind};
 use alloy_sol_types::{SolCall as _, SolEvent as _};
 use evm2::{
     SpecId, TxResultWithState,
+    block::ethereum::BlockGasPolicy,
     bytecode::Bytecode,
     evm::{Bal, HISTORY_STORAGE_ADDRESS, PendingState, SystemTx},
 };
@@ -226,7 +227,8 @@ pub struct ZoneExecutorState {
 /// Enforces the successful block-opening `advanceTempo` system transaction and same-block
 /// finalization of requested withdrawals and T13 processed deposits, then delegates ordinary
 /// execution to [`EthBlockExecutor`] without Tempo subblock validation, gas-section tracking, or
-/// end-of-block metadata requirements.
+/// end-of-block metadata requirements. With TIP-1016 enabled, only refund-adjusted execution
+/// gas consumes block capacity and appears in the header; receipts retain total fee-paying gas.
 pub struct ZoneBlockExecutor<'a> {
     inner: EthBlockExecutor<'a, TempoEvmTypes, TempoReceiptBuilder>,
     phase: ZoneBlockPhase,
@@ -242,13 +244,15 @@ impl<'a> ZoneBlockExecutor<'a> {
     ) -> Self {
         let prague_active =
             chain_spec.is_prague_active_at_timestamp(evm.block().timestamp.saturating_to::<u64>());
+        let mut inner =
+            EthBlockExecutor::new(evm, ctx.inner, chain_spec, TempoReceiptBuilder::default());
+        if inner.evm().version().feature(evm2::EvmFeatures::EIP8037) {
+            inner
+                .inner
+                .set_block_gas_policy(BlockGasPolicy::ExecutionOnly);
+        }
         Self {
-            inner: EthBlockExecutor::new(
-                evm,
-                ctx.inner,
-                chain_spec,
-                TempoReceiptBuilder::default(),
-            ),
+            inner,
             phase: ZoneBlockPhase::AwaitingAdvanceTempo,
             prague_active,
         }
@@ -258,7 +262,7 @@ impl<'a> ZoneBlockExecutor<'a> {
     ///
     /// With [`Self::with_executor_state`] this executes one transaction from its exact prestate
     /// (as `tempo-corpus` does), not a whole block. The inner executor's separate regular/state
-    /// block gas counters are not restorable; they only gate block-gas admission, which a
+    /// block gas counters are not restored. They only gate block-gas admission, which a
     /// canonical transaction passes either way.
     #[doc(hidden)]
     pub fn executor_state(&self) -> ZoneExecutorState {
@@ -277,6 +281,28 @@ impl<'a> ZoneBlockExecutor<'a> {
         self.phase = state.phase;
         self.inner.inner.cumulative_gas_used = state.cumulative_gas_used;
         self.inner.inner.blob_gas_used = state.blob_gas_used;
+    }
+
+    /// Validate actual execution gas at commit, when the remaining capacity may have changed.
+    fn validate_execution_gas(&self, gas_used: u64) -> Result<(), BlockExecutionError> {
+        let block_gas_limit = self.inner.evm().block().gas_limit.to::<u64>();
+        let available = block_gas_limit
+            .checked_sub(self.inner.inner.block_regular_gas_used)
+            .ok_or_else(|| {
+                BlockValidationError::msg(
+                    "committed execution gas exceeds the zone block gas limit",
+                )
+            })?;
+        if gas_used > available {
+            return Err(
+                BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                    transaction_gas_limit: gas_used,
+                    block_available_gas: available,
+                }
+                .into(),
+            );
+        }
+        Ok(())
     }
 
     /// Clears the code of [`T15_REMOVED_PREDEPLOYS`], keeping their balance, nonce, and storage.
@@ -367,11 +393,10 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
 
         let next_phase = self.phase.validate_transaction(recovered.tx())?;
 
-        let result = self
+        // The inner executor checks block capacity before running the EVM.
+        let inner = self
             .inner
-            .execute_transaction_without_commit((tx_env, recovered));
-
-        let inner = result?;
+            .execute_transaction_without_commit((tx_env, recovered))?;
         validate_pending_state(&inner.result().pending_state)
             .map_err(BlockExecutionError::other)?;
 
@@ -382,8 +407,18 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
         &mut self,
         output: Self::TransactionResultWithState,
     ) -> Result<GasOutput, BlockExecutionError> {
+        if self.evm().version().feature(evm2::EvmFeatures::EIP8037) {
+            self.validate_execution_gas(
+                output
+                    .inner
+                    .result()
+                    .result
+                    .execution_gas_used_after_refund(),
+            )?;
+        }
+        let gas_output = self.inner.commit_transaction(output.inner)?;
         self.phase.advance_to(output.next_phase);
-        self.inner.commit_transaction(output.inner)
+        Ok(gas_output)
     }
 
     fn finish_with_block_access_list(
@@ -507,12 +542,11 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ADVANCE_TEMPO_SELECTOR, T15_REMOVED_PREDEPLOYS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS,
-        ZoneBlockExecutor, ZoneBlockPhase, ZoneTransactionKind,
-    };
+    use super::*;
 
-    use alloy_consensus::{Header, Sealable as _, SignableTransaction, TxLegacy};
+    use alloy_consensus::{
+        Header, Sealable as _, SignableTransaction, TxLegacy, transaction::TxHashRef as _,
+    };
     use alloy_eips::{
         eip2935::{HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
         eip4788::BEACON_ROOTS_ADDRESS,
@@ -522,7 +556,7 @@ mod tests {
     use alloy_primitives::{Address, B256, Bytes, Log, Signature, U256};
     use alloy_sol_types::{SolCall, SolEvent};
     use evm2::{
-        EvmFeatures,
+        EvmFeatures, TxResult,
         bytecode::Bytecode,
         evm::{
             AccountInfo, BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS,
@@ -531,7 +565,9 @@ mod tests {
         registry::HandlerError,
     };
     use reth_chainspec::EthChainSpec as _;
-    use reth_evm::{BlockExecutor, BlockExecutorFactory, InternalBlockExecutionError};
+    use reth_evm::{
+        BlockExecutor, BlockExecutorFactory, CommitChanges, InternalBlockExecutionError,
+    };
     use reth_evm_ethereum::EthBlockExecutionCtx;
     use reth_primitives_traits::Recovered;
     use tempo_chainspec::{hardfork::TempoHardfork, spec::DEV};
@@ -573,6 +609,308 @@ mod tests {
     };
 
     use crate::{ZoneDbError, ZoneEvmConfig, zone_evm::tests::fee_free_env};
+
+    fn gas_executor(
+        config: &ZoneEvmConfig<MockL1Reader>,
+        db: InMemoryDB,
+        enabled: bool,
+        gas_limit: u64,
+    ) -> ZoneBlockExecutor<'_> {
+        let mut env = fee_free_env(TempoHardfork::T17);
+        env.version.features.set(EvmFeatures::EIP8037, enabled);
+        env.block.gas_limit = U256::from(gas_limit);
+        let mut executor = ZoneBlockExecutor::new(
+            config.evm_with_env(db, env),
+            TempoBlockExecutionCtx {
+                inner: EthBlockExecutionCtx {
+                    parent_hash: B256::ZERO,
+                    parent_beacon_block_root: None,
+                    ommers: &[],
+                    withdrawals: None,
+                    extra_data: Bytes::new(),
+                    tx_count_hint: None,
+                    slot_number: None,
+                },
+                general_gas_limit: gas_limit,
+                shared_gas_limit: 0,
+                consensus_context: None,
+            },
+            config.chain_spec(),
+        );
+        executor.phase = ZoneBlockPhase::Executing;
+        executor
+    }
+
+    fn gas_tx(
+        nonce: u64,
+        to: Address,
+        chain_id: u64,
+        gas_limit: u64,
+    ) -> Recovered<TempoTxEnvelope> {
+        Recovered::new_unchecked(
+            TempoTxEnvelope::Legacy(
+                TxLegacy {
+                    chain_id: Some(chain_id),
+                    nonce,
+                    to: to.into(),
+                    gas_limit,
+                    ..Default::default()
+                }
+                .into_signed(Signature::test_signature()),
+            ),
+            Address::repeat_byte(0x77),
+        )
+    }
+
+    #[test]
+    fn tip1016_state_gas_does_not_consume_zone_block_capacity() {
+        let config = crate::zone_evm::tests::config(MockL1Reader::default());
+        let mut db = crate::zone_evm::tests::sender_db(Address::repeat_byte(0x77));
+        let code = (0..160u8)
+            .flat_map(|slot| [0x60, 1, 0x60, slot, 0x55])
+            .collect::<Vec<_>>();
+        for address in [
+            Address::repeat_byte(0x31),
+            Address::repeat_byte(0x32),
+            Address::repeat_byte(0x33),
+        ] {
+            db.insert_account_info(
+                &address,
+                AccountInfo::default().with_code(Bytecode::new_legacy(code.clone().into())),
+            );
+        }
+        let mut executor = gas_executor(&config, db, true, 30_000_000);
+        executor.enable_block_access_list_builder();
+        assert!(executor.validate_transaction_gas_limit(70_000_000).is_ok());
+        let mut paid = 0;
+        let mut execution = 0;
+        for nonce in 1..=3u8 {
+            let tx = gas_tx(
+                u64::from(nonce),
+                Address::repeat_byte(0x30 + nonce),
+                executor.evm().version().chain_id,
+                70_000_000,
+            );
+            let gas = if nonce == 2 {
+                assert_eq!(
+                    executor
+                        .execute_transaction_with_commit_condition(tx.clone(), |result, _| {
+                            assert!(result.status);
+                            CommitChanges::No
+                        })
+                        .unwrap(),
+                    None
+                );
+                assert_eq!(executor.inner.inner.block_regular_gas_used, execution);
+                assert_eq!(executor.receipts().len(), 1);
+                executor
+                    .execute_transaction_with_commit_condition(tx, |result, _| {
+                        assert!(result.status);
+                        CommitChanges::Yes
+                    })
+                    .unwrap()
+                    .unwrap()
+            } else {
+                let result = executor.execute_transaction_without_commit(tx).unwrap();
+                assert!(result.result().result.status);
+                executor.commit_transaction(result).unwrap()
+            };
+            assert!(gas.state_gas_used() > 30_000_000);
+            assert_eq!(
+                gas.regular_gas_used(),
+                gas.tx_gas_used() - gas.state_gas_used()
+            );
+            paid += gas.tx_gas_used();
+            execution += gas.regular_gas_used();
+            assert_eq!(
+                executor.receipts().last().unwrap().cumulative_gas_used,
+                paid
+            );
+        }
+        assert!(paid > 90_000_000);
+        let (output, bal) = executor.finish_with_block_access_list().unwrap();
+        assert_eq!(output.result.gas_used, execution);
+        assert!(output.result.gas_used < 30_000_000);
+        assert_eq!(
+            output.result.receipts.last().unwrap().cumulative_gas_used,
+            paid
+        );
+        let bal = bal.unwrap();
+        for index in 1..=3u8 {
+            let account = bal
+                .iter()
+                .find(|account| account.address == Address::repeat_byte(0x30 + index))
+                .unwrap();
+            assert_eq!(account.storage_changes.len(), 160);
+            for slot in &account.storage_changes {
+                assert_eq!(slot.changes.len(), 1);
+                assert_eq!(
+                    slot.changes[0].block_access_index,
+                    BlockAccessIndex::new(u64::from(index))
+                );
+                assert_eq!(slot.changes[0].new_value, U256::ONE);
+            }
+        }
+    }
+
+    #[test_case(0)]
+    #[test_case(1)]
+    fn tip1016_detached_commit_revalidates_execution_capacity(excess: u64) {
+        let config = crate::zone_evm::tests::config(MockL1Reader::default());
+        let db = crate::zone_evm::tests::sender_db(Address::repeat_byte(0x77));
+        let mut executor = gas_executor(&config, db, true, 30_000_000);
+        let tx = gas_tx(
+            1,
+            Address::repeat_byte(0x33),
+            executor.evm().version().chain_id,
+            70_000_000,
+        );
+        let result = executor.execute_transaction_without_commit(tx).unwrap();
+        let gas_used = result.result().result.execution_gas_used_after_refund();
+        executor.inner.inner.block_regular_gas_used = 30_000_000 - gas_used + excess;
+        let committed = executor.commit_transaction(result);
+        if excess == 0 {
+            assert_eq!(committed.unwrap().regular_gas_used(), gas_used);
+            assert_eq!(executor.inner.inner.block_regular_gas_used, 30_000_000);
+            assert_eq!(executor.receipts().len(), 1);
+        } else {
+            assert!(
+                matches!(committed.unwrap_err(), BlockExecutionError::Validation(
+                BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                    transaction_gas_limit, block_available_gas,
+                }
+            ) if transaction_gas_limit == gas_used && block_available_gas == gas_used - 1)
+            );
+            assert_eq!(executor.receipts().len(), 0);
+        }
+    }
+
+    #[test]
+    fn tip1016_checks_block_capacity_before_transaction_validation() {
+        let config = crate::zone_evm::tests::config(MockL1Reader::default());
+        let db = crate::zone_evm::tests::sender_db(Address::repeat_byte(0x77));
+        let mut executor = gas_executor(&config, db, true, 30_000_000);
+        executor.inner.inner.block_regular_gas_used = 20_000_000;
+        let cap = executor.evm().version().tx_gas_limit_cap;
+        // The gas-limit error must take precedence over the EVM's nonce check.
+        let tx = gas_tx(
+            0,
+            Address::repeat_byte(0x33),
+            executor.evm().version().chain_id,
+            70_000_000,
+        );
+        let error = executor
+            .execute_transaction_with_commit_condition(tx, |_, _| {
+                panic!("over-capacity transaction must not reach the callback")
+            })
+            .unwrap_err();
+        assert!(matches!(error, BlockExecutionError::Validation(
+            BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                transaction_gas_limit, block_available_gas: 10_000_000,
+            }
+        ) if transaction_gas_limit == cap));
+        assert_eq!(executor.inner.inner.block_regular_gas_used, 20_000_000);
+        assert!(executor.receipts().is_empty());
+    }
+
+    #[test]
+    fn tip1016_invalid_nonce_preserves_transaction_classification() {
+        let config = crate::zone_evm::tests::config(MockL1Reader::default());
+        let db = crate::zone_evm::tests::sender_db(Address::repeat_byte(0x77));
+        let mut executor = gas_executor(&config, db, true, 30_000_000);
+        let tx = gas_tx(
+            0,
+            Address::repeat_byte(0x33),
+            executor.evm().version().chain_id,
+            70_000_000,
+        );
+        let hash = *tx.tx().tx_hash();
+        let error = executor.execute_transaction_without_commit(tx).unwrap_err();
+        let BlockExecutionError::Validation(BlockValidationError::InvalidTx {
+            hash: actual_hash,
+            error,
+        }) = error
+        else {
+            panic!("expected invalid transaction, got {error:?}");
+        };
+        assert_eq!(actual_hash, hash);
+        assert!(error.is_nonce_too_low());
+    }
+
+    #[test_case(true, 53_000, 53_000)]
+    #[test_case(true, 21_000, 50_000)]
+    #[test_case(false, 53_000, 295_000)]
+    fn tip1016_commit_uses_refund_aware_execution_gas(
+        enabled: bool,
+        floor_gas: u64,
+        expected: u64,
+    ) {
+        let config = crate::zone_evm::tests::config(MockL1Reader::default());
+        let mut executor = gas_executor(&config, InMemoryDB::default(), enabled, 30_000_000);
+        let gas = executor
+            .commit_transaction(ZoneTxResult {
+                inner: EthTransactionResultWithState::new(
+                    TxResultWithState {
+                        result: TxResult::<TempoEvmTypes> {
+                            status: true,
+                            total_gas_spent: 300_000,
+                            state_gas_spent: 245_000,
+                            refunded: 5_000,
+                            floor_gas,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    TempoTxType::Legacy,
+                    0,
+                ),
+                next_phase: ZoneBlockPhase::Executing,
+            })
+            .unwrap();
+        assert_eq!(gas.tx_gas_used(), 295_000);
+        if enabled {
+            assert_eq!(gas.regular_gas_used(), expected);
+        }
+        let output = executor.finish().unwrap();
+        assert_eq!(output.result.gas_used, expected);
+        assert_eq!(output.result.receipts[0].cumulative_gas_used, 295_000);
+    }
+
+    #[test]
+    fn tip1016_disabled_preserves_admission_and_header_gas() {
+        let config = crate::zone_evm::tests::config(MockL1Reader::default());
+        let db = crate::zone_evm::tests::sender_db(Address::repeat_byte(0x77));
+        let mut executor = gas_executor(&config, db, false, 1_000_000);
+        let tx = gas_tx(
+            1,
+            Address::repeat_byte(0x33),
+            executor.evm().version().chain_id,
+            1_000_001,
+        );
+        let error = executor.execute_transaction_without_commit(tx).unwrap_err();
+        assert!(matches!(
+            error,
+            BlockExecutionError::Validation(
+                BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                    transaction_gas_limit: 1_000_001,
+                    block_available_gas: 1_000_000,
+                }
+            )
+        ));
+        let tx = gas_tx(
+            1,
+            Address::repeat_byte(0x33),
+            executor.evm().version().chain_id,
+            1_000_000,
+        );
+        let gas = executor.execute_transaction(tx).unwrap();
+        let output = executor.finish().unwrap();
+        assert_eq!(output.result.gas_used, gas.tx_gas_used());
+        assert_eq!(
+            output.result.receipts[0].cumulative_gas_used,
+            gas.tx_gas_used()
+        );
+    }
 
     fn system_tx(to: Address, input: Bytes) -> TempoTxEnvelope {
         TempoTxEnvelope::Legacy(
@@ -1414,7 +1752,7 @@ mod tests {
         let tempo_tx_env = tx_env.as_aa().unwrap();
         assert_eq!(tempo_tx_env.expiring_nonce_idx(), None);
         assert_eq!(
-            tempo_tx_env.tx().valid_before,
+            tempo_tx_env.inner().tx().valid_before,
             std::num::NonZeroU64::new(123)
         );
     }
