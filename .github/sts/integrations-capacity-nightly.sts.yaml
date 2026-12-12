@@ -1,0 +1,11 @@
+# Allow tempoxyz/integrations' nightly capacity bench (.github/workflows/capacity-nightly.yml on main,
+# scheduled or dispatched by hand) to dispatch bench-e2e runs, cancel a rerun that landed on the bench
+# host it must avoid, and read run results and artifacts.
+subject: repo:tempoxyz@211589300/integrations@1421678110:ref:refs/heads/main
+claim_pattern:
+  event_name: (?:schedule|workflow_dispatch)
+  job_workflow_ref: tempoxyz/integrations/\.github/workflows/capacity-nightly\.yml@refs/heads/main
+permissions:
+  actions: write
+  contents: read
+max_ttl: 1h
