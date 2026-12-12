@@ -8,6 +8,7 @@ on:
   push:
     branches: [main]
     paths:
+      - ".github/workflows/codspeed-microbench.yml"
       - "Cargo.lock"
       - "Cargo.toml"
       - "crates/**/Cargo.toml"
@@ -24,6 +25,7 @@ on:
       - "crates/evm/**"
   pull_request:
     paths:
+      - ".github/workflows/codspeed-microbench.yml"
       - "Cargo.lock"
       - "Cargo.toml"
       - "crates/**/Cargo.toml"
@@ -95,11 +97,12 @@ jobs:
       - uses: tempoxyz/gh-actions/actions/setup-mold@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
       - name: Install cargo-codspeed
+        working-directory: ${{ runner.temp }}
         run: |
-          cargo install cargo-codspeed \
-            --git https://github.com/CodSpeedHQ/codspeed-rust \
-            --rev 0c6ccae11dc48654fd83c8dd77d231e386ebd9bd \
-            --locked
+          curl -fsSL --retry 3 -o cargo-codspeed \
+            https://github.com/CodSpeedHQ/codspeed-rust/releases/download/v4.6.0/cargo-codspeed-x86_64-unknown-linux-musl
+          echo '536071c261b10572aca5fd717f597b30ee6e38538f38095a9ee021d710d2b731  cargo-codspeed' | sha256sum --check --strict
+          install -Dm755 cargo-codspeed "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-codspeed"
       - name: Resolve cargo codspeed arguments
         id: args
         env:
