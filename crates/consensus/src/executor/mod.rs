@@ -27,6 +27,15 @@ use tokio::sync::{oneshot, watch};
 use tracing::warn;
 
 mod actor;
+#[cfg(any(test, feature = "dst"))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the simulation runner uses a subset of the test harness"
+    )
+)]
+pub(crate) mod harness;
 mod ingress;
 
 pub(crate) use actor::Actor;
