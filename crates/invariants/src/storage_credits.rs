@@ -33,15 +33,15 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
         doc: "Every changed storage credit slot is keyed by an address other than the precompile itself and stores a uint64 balance with zero upper 192 bits.",
         tip: "TIP-1060",
         covers: ["SC1"],
-        over: |diff: &Diff| diff.contract_writes(STORAGE_CREDITS_ADDRESS).iter().filter(|write| write.change.before != write.change.after),
+        over: |diff: &Diff| diff.contract_writes(STORAGE_CREDITS_ADDRESS),
         judge: |_, write| {
             let change = write.change;
             if !storage::is_address_slot(change.slot) {
-                return ensure!(false, "storage credit slot {:#x} has non-zero upper 96 bits", change.slot);
+                return Some(Verdict::Broken(format!("storage credit slot {:#x} has non-zero upper 96 bits", change.slot)));
             }
             let owner = Address::from_word(B256::from(change.slot));
             if owner == STORAGE_CREDITS_ADDRESS {
-                return ensure!(false, "storage credits precompile changed its own balance: {} -> {}", change.before, change.after);
+                return Some(Verdict::Broken(format!("storage credits precompile changed its own balance: {} -> {}", change.before, change.after)));
             }
             ensure!(change.after <= U256::from(u64::MAX), "account {owner} credit word {:#x} has non-zero upper 192 bits", change.after)
         },
@@ -52,12 +52,10 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
         tip: "TIP-1060",
         covers: ["SC8"],
         over: |diff: &Diff| diff.ran.tx().is_some_and(|tx| !tx.success()).then_some(STORAGE_CREDITS_ADDRESS),
-        judge: |diff, _| {
-            let Some(write) = diff.contract_writes(STORAGE_CREDITS_ADDRESS).iter().find(|write| write.change.before != write.change.after) else {
-                return ensure!(true, "");
-            };
-            ensure!(false, "failed transaction changed storage credit slot {:#x}: {} -> {}", write.change.slot, write.change.before, write.change.after)
-        },
+        judge: |diff, _| Some(match diff.contract_writes(STORAGE_CREDITS_ADDRESS).first() {
+            None => Verdict::Holds,
+            Some(write) => Verdict::Broken(format!("failed transaction changed storage credit slot {:#x}: {} -> {}", write.change.slot, write.change.before, write.change.after)),
+        }),
     },
 ];
 
@@ -68,9 +66,6 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
     tip: "TIP-1060",
     covers: ["SC3", "SC4", "SC6", "SC7", "SC9", "SC10", "SC11"],
     judge: |step: &CreditStep| {
-        if step.accounts.is_empty() {
-            return None;
-        }
         let mut total_paid = 0u128;
         for account in &step.accounts {
             let delta = account.credits.map_or(0, |credits| i128::from(credits.after) - i128::from(credits.before));
@@ -82,10 +77,10 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
             });
             if !account.destroyed && !may_saturate {
                 if delta < -i128::from(account.created) {
-                    return ensure!(false, "account {} consumed {} net credits with only {} net created slots", account.owner, -delta, account.created);
+                    return Some(Verdict::Broken(format!("account {} consumed {} net credits with only {} net created slots", account.owner, -delta, account.created)));
                 }
                 if paid < 0 {
-                    return ensure!(false, "account {} cleared {} and created {} slots but credit delta was {delta}", account.owner, account.cleared, account.created);
+                    return Some(Verdict::Broken(format!("account {} cleared {} and created {} slots but credit delta was {delta}", account.owner, account.cleared, account.created)));
                 }
             }
             if paid > 0 {
@@ -93,7 +88,7 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
             }
         }
         if step.tx.is_system_tx() {
-            return ensure!(true, "");
+            return Some(Verdict::Holds);
         }
         let required_gas = total_paid.saturating_mul(u128::from(STORAGE_CREDIT_VALUE));
         let net_gas = u128::from(step.tx.gas.used());
@@ -174,17 +169,6 @@ impl fmt::Display for AccountLedger {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "account {}", self.owner)
     }
-}
-
-/// A kept write that bears on one account's credits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CreditEvent {
-    /// One of the account's own storage slots crossed zero.
-    Crossing(Change<U256>),
-    /// The account's persistent credit word changed.
-    Credits(Change<U256>),
-    /// The account's transient credit state word changed.
-    State(Change<U256>),
 }
 
 impl AccountLedger {
@@ -294,6 +278,17 @@ impl AccountLedger {
     }
 }
 
+/// A kept write that bears on one account's credits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreditEvent {
+    /// One of the account's own storage slots crossed zero.
+    Crossing(Change<U256>),
+    /// The account's persistent credit word changed.
+    Credits(Change<U256>),
+    /// The account's transient credit state word changed.
+    State(Change<U256>),
+}
+
 /// Checks TIP-1060 storage-credit invariants across a step.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let Some(diff) = scope
@@ -393,41 +388,33 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         }
     }
 
-    let mut accounts: BTreeMap<Address, AccountCredits> = changed_credits
-        .iter()
-        .map(|(&owner, &change)| {
-            (
-                owner,
-                AccountCredits {
-                    owner,
-                    credits: Some(change),
-                    created: 0,
-                    cleared: 0,
-                    destroyed: false,
-                },
-            )
-        })
-        .collect();
-
-    // Include non-exempt accounts that created or cleared slots without a credit write so
+    // Non-exempt accounts that created or cleared slots without a credit write count too, so
     // missed mints and underpriced creations still trigger conservation.
-    for change in &diff.changes {
-        let created = change.before.is_zero() && !change.after.is_zero();
-        let cleared = !change.before.is_zero() && change.after.is_zero();
-        if (!created && !cleared) || is_exempt(change.address) {
-            continue;
-        }
-        let account = accounts
-            .entry(change.address)
-            .or_insert_with(|| AccountCredits {
-                owner: change.address,
-                credits: credits_of(reader, change.address),
-                created: 0,
-                cleared: 0,
-                destroyed: false,
-            });
-        account.created += u64::from(created);
-        account.cleared += u64::from(cleared);
+    let crossings = diff
+        .changes
+        .iter()
+        .filter(|change| {
+            change.before.is_zero() != change.after.is_zero() && !is_exempt(change.address)
+        })
+        .map(|change| {
+            let created = change.before.is_zero();
+            (change.address, u64::from(created), u64::from(!created))
+        });
+    let mut accounts = BTreeMap::<Address, AccountCredits>::new();
+    for (owner, created, cleared) in changed_credits
+        .keys()
+        .map(|&owner| (owner, 0, 0))
+        .chain(crossings)
+    {
+        let account = accounts.entry(owner).or_insert_with(|| AccountCredits {
+            owner,
+            credits: credits_of(reader, owner),
+            created: 0,
+            cleared: 0,
+            destroyed: false,
+        });
+        account.created += created;
+        account.cleared += cleared;
     }
 
     if accounts.is_empty() {
