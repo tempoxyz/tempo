@@ -1019,7 +1019,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Request Docker Hub token
         id: docker-sts
-        uses: tempoxyz/gh-actions/actions/docker-sts@8efd99019fb561c683944543d254b30f9da07ca6 # 2026-11-30T06-59-06Z-8efd9901
+        uses: tempoxyz/gh-actions/actions/docker-sts@8eba11aac43032e8bb0c13dad555b8e2b1fe54ea # 2026-12-10T22-15-25Z-8eba11aa
         with:
           policy: zones-docker
           ttl: 15m
@@ -1193,7 +1193,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Request Docker Hub token
         id: docker-sts
-        uses: tempoxyz/gh-actions/actions/docker-sts@8efd99019fb561c683944543d254b30f9da07ca6 # 2026-11-30T06-59-06Z-8efd9901
+        uses: tempoxyz/gh-actions/actions/docker-sts@8eba11aac43032e8bb0c13dad555b8e2b1fe54ea # 2026-12-10T22-15-25Z-8eba11aa
         with:
           policy: zones-docker
           ttl: 15m
@@ -1467,7 +1467,7 @@ jobs:
 
       - name: Request Docker Hub token
         id: docker-sts
-        uses: tempoxyz/gh-actions/actions/docker-sts@8efd99019fb561c683944543d254b30f9da07ca6 # 2026-11-30T06-59-06Z-8efd9901
+        uses: tempoxyz/gh-actions/actions/docker-sts@8eba11aac43032e8bb0c13dad555b8e2b1fe54ea # 2026-12-10T22-15-25Z-8eba11aa
         with:
           policy: zones-docker
           ttl: 15m
