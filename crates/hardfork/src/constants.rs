@@ -119,6 +119,10 @@ pub mod gas {
     /// Total: 2*2100 + 100 + 3*2900 = 13,000 gas
     pub const EXPIRING_NONCE_GAS: u64 = 2 * COLD_SLOAD + WARM_SLOAD + 3 * WARM_SSTORE_RESET;
 
+    /// Gas a keychain signature adds to its inner signature's verification for validating the
+    /// access key (cold SLOAD + processing).
+    pub const KEYCHAIN_VALIDATION_GAS: u64 = COLD_SLOAD + 900;
+
     /// Gas cost for using a new 2D nonce key (cold SLOAD + SSTORE set for 0 -> non-zero).
     pub const TEMPO_T1_NEW_NONCE_KEY_GAS: u64 = COLD_SLOAD + T1_SSTORE_SET;
     /// T2 adds 2 warm SLOADs for the extended nonce key lookup.

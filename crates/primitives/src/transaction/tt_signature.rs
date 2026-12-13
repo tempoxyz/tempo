@@ -11,8 +11,8 @@ use crate::{
         SLH_DSA_128S_PUBLIC_KEY_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH,
     },
     gas::{
-        KEYCHAIN_VALIDATION_GAS, ML_DSA_65_VERIFY_GAS, P256_VERIFY_GAS, SECP256K1_VERIFY_GAS,
-        SLH_DSA_128S_VERIFY_GAS, WEBAUTHN_VERIFY_GAS,
+        ML_DSA_65_VERIFY_GAS, P256_VERIFY_GAS, SECP256K1_VERIFY_GAS, SLH_DSA_128S_VERIFY_GAS,
+        WEBAUTHN_VERIFY_GAS,
     },
 };
 use alloc::{boxed::Box, vec::Vec};
@@ -21,7 +21,7 @@ use alloy_eips::eip7623::{STANDARD_TOKEN_COST, tokens_in_calldata};
 use alloy_primitives::{Address, B256, Bytes, FixedBytes, Signature, keccak256};
 use alloy_rlp::{BufMut, Decodable, Encodable, Error as RlpError, Header, decode_exact};
 use sha2::{Digest, Sha256};
-use tempo_hardfork::TempoHardfork;
+use tempo_hardfork::{TempoHardfork, constants::gas::KEYCHAIN_VALIDATION_GAS};
 
 // Always mark `p256` as used to avoid `unused_crate_dependencies` warnings in `std` builds.
 use p256 as _;
