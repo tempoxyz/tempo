@@ -483,38 +483,78 @@ pub(crate) mod tests {
         assert_eq!(stale, [] as [&str; 0]);
     }
 
-    /// Raising [`MIN_INV_HARDFORK`] leaves production fork gates it makes always true to clean up.
+    /// Raising [`MIN_INV_HARDFORK`] leaves production fork gates it makes always true, and fork
+    /// literals and wording it makes stale, to clean up.
     #[test]
     fn no_code_is_gated_at_or_below_min_inv_hardfork() {
-        fn scan(dir: &std::path::Path, gates: &[String], stale: &mut Vec<String>) {
+        /// Production lines naming a fork at or below the floor as a protocol fact, by file and
+        /// the text naming it.
+        const FACTS: &[(&str, &str)] = &[
+            // Zones launched on T13.
+            ("zones/fuzz-harness/src/engine.rs", "TempoHardfork::T13"),
+            // Moderato's books still hold the ghost orders placed before T1A.
+            ("dex/flows.rs", "from before T1A"),
+            ("dex/mod.rs", "from before T1A"),
+        ];
+        /// What precedes a fork name that gates on it or describes behaviour before or up to it.
+        const PREFIXES: &[&str] = &["tempohardfork::", "before ", "pre-", "(-", "until "];
+
+        let forks = &TempoHardfork::VARIANTS[..=MIN_INV_HARDFORK as usize];
+        let names: Vec<_> = forks
+            .iter()
+            .map(|fork| fork.name().to_lowercase())
+            .collect();
+        let gates: Vec<_> = names.iter().map(|name| format!("is_{name}()")).collect();
+        let is_stale = |line: &str| {
+            let line = line.to_lowercase();
+            gates.iter().any(|gate| line.contains(gate))
+                || PREFIXES.iter().any(|prefix| {
+                    line.match_indices(prefix).any(|(at, _)| {
+                        let rest = &line[at + prefix.len()..];
+                        let name = &rest[..rest
+                            .find(|c: char| !c.is_ascii_alphanumeric())
+                            .unwrap_or(rest.len())];
+                        names.iter().any(|stale| stale == name)
+                    })
+                })
+        };
+
+        let mut files = Vec::new();
+        let mut dirs: Vec<_> = ["src", "../fuzz-engine/src", "../zones/fuzz-harness/src"]
+            .map(|dir| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir))
+            .into();
+        while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
-                    scan(&path, gates, stale);
+                    dirs.push(path);
                 } else if path.file_name().is_some_and(|name| name != "tests.rs") {
-                    let source = std::fs::read_to_string(&path).unwrap();
-                    // Each file's unit tests follow its production code.
-                    let production = source.lines().take_while(|line| *line != "#[cfg(test)]");
-                    for (index, line) in production.enumerate() {
-                        if gates.iter().any(|gate| line.contains(gate)) {
-                            stale.push(format!("{}:{}", path.display(), index + 1));
-                        }
-                    }
+                    files.push(path);
                 }
             }
         }
-        let gates: Vec<_> = TempoHardfork::VARIANTS[..=MIN_INV_HARDFORK as usize]
-            .iter()
-            .map(|fork| format!("is_{}()", fork.to_string().to_lowercase()))
-            .collect();
         let mut stale = Vec::new();
-        for dir in ["src", "../fuzz-engine/src"] {
-            scan(
-                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir),
-                &gates,
-                &mut stale,
-            );
+        for path in files {
+            let source = std::fs::read_to_string(&path).unwrap();
+            let (mut testing, mut depth) = (false, 0isize);
+            for (index, line) in source.lines().enumerate() {
+                if testing {
+                    depth += line.matches('{').count() as isize;
+                    depth -= line.matches('}').count() as isize;
+                    // A test item ends where its braces close, or at its `;` if it has none.
+                    testing = depth > 0 || !(line.contains('}') || line.trim_end().ends_with(';'));
+                } else if line.trim() == "#[cfg(test)]" {
+                    testing = true;
+                } else if is_stale(line)
+                    && !FACTS
+                        .iter()
+                        .any(|(file, fact)| path.ends_with(file) && line.contains(fact))
+                {
+                    stale.push(format!("{}:{}: {}", path.display(), index + 1, line.trim()));
+                }
+            }
         }
+        stale.sort();
         assert_eq!(stale, [] as [String; 0]);
     }
 
