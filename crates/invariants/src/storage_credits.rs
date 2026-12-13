@@ -473,22 +473,9 @@ mod tests {
 
     struct MemReader {
         kind: TempoEvmKind,
-        spec: TempoHardfork,
         sparse_storage: bool,
         accounts: BTreeMap<Address, Change<AccountState>>,
         report: crate::Report,
-    }
-
-    impl MemReader {
-        fn new(spec: TempoHardfork) -> Self {
-            Self {
-                kind: TempoEvmKind::L1,
-                spec,
-                sparse_storage: false,
-                accounts: BTreeMap::new(),
-                report: crate::Report::default(),
-            }
-        }
     }
 
     impl Reader for MemReader {
@@ -497,7 +484,7 @@ mod tests {
             unreachable!()
         }
         fn spec(&self) -> TempoHardfork {
-            self.spec
+            MIN_INV_HARDFORK
         }
         fn is_precompile(&self, address: &Address) -> bool {
             *address == STORAGE_CREDITS_ADDRESS
@@ -515,7 +502,7 @@ mod tests {
             self.accounts.get(&address).copied()
         }
         fn run<C>(&mut self, checks: &[Check<C>], ctx: &C) {
-            self.report.run(checks, ctx, Some(&self.spec));
+            self.report.run(checks, ctx, Some(&MIN_INV_HARDFORK));
         }
         fn probe<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
         where
@@ -552,12 +539,13 @@ mod tests {
         )
     }
 
-    fn check_with(
-        spec: TempoHardfork,
-        diff: &Diff,
-        setup: impl FnOnce(&mut MemReader),
-    ) -> Vec<String> {
-        let mut reader = MemReader::new(spec);
+    fn check_with(diff: &Diff, setup: impl FnOnce(&mut MemReader)) -> Vec<String> {
+        let mut reader = MemReader {
+            kind: TempoEvmKind::L1,
+            sparse_storage: false,
+            accounts: BTreeMap::new(),
+            report: crate::Report::default(),
+        };
         setup(&mut reader);
         let kind = reader.kind;
         check(
@@ -567,7 +555,7 @@ mod tests {
                 holders: &[],
                 block: BlockEnv {
                     kind,
-                    spec,
+                    spec: MIN_INV_HARDFORK,
                     ..Default::default()
                 },
                 changed: &[],
@@ -744,7 +732,6 @@ mod tests {
             let mut tx = (*tx(300_000, 21_000)).clone();
             tx.writes = Some(changes.iter().copied().map(TxWrite::Persistent).collect());
             check_with(
-                MIN_INV_HARDFORK,
                 &diff_with(Ran::Tx(Arc::new(tx)), changes, None, true),
                 |_| {},
             )
@@ -808,24 +795,16 @@ mod tests {
             None,
         );
         assert!(crate::model::touched(&missed_mint, STORAGE_CREDITS_ADDRESS));
-        assert_eq!(
-            check_with(MIN_INV_HARDFORK, &missed_mint, |_| {}),
-            [CONSERVATION]
-        );
+        assert_eq!(check_with(&missed_mint, |_| {}), [CONSERVATION]);
 
         let underpriced = tx_diff(
             vec![slot_change(CONTRACT, U256::ZERO, U256::ZERO, U256::ONE)],
             None,
         );
         assert!(crate::model::touched(&underpriced, STORAGE_CREDITS_ADDRESS));
+        assert_eq!(check_with(&underpriced, |_| {}), [CONSERVATION]);
         assert_eq!(
-            check_with(MIN_INV_HARDFORK, &underpriced, |_| {}),
-            [CONSERVATION]
-        );
-        assert_eq!(
-            check_with(MIN_INV_HARDFORK, &underpriced, |reader| {
-                reader.sparse_storage = true
-            }),
+            check_with(&underpriced, |reader| reader.sparse_storage = true),
             [CONSERVATION]
         );
 
@@ -848,7 +827,6 @@ mod tests {
         };
         assert_eq!(
             check_with(
-                MIN_INV_HARDFORK,
                 &tx_diff(vec![eoa_debit], None),
                 set_eoa(AccountState::EMPTY)
             ),
@@ -868,7 +846,6 @@ mod tests {
         };
         assert!(
             check_with(
-                MIN_INV_HARDFORK,
                 &tx_diff(vec![eoa_debit], Some(vec![create_frame.clone()])),
                 set_eoa(AccountState::EMPTY)
             )
@@ -892,7 +869,7 @@ mod tests {
             ..AccountState::EMPTY
         };
         assert_eq!(
-            check_with(MIN_INV_HARDFORK, &empty_runtime_create, set_eoa(survived)),
+            check_with(&empty_runtime_create, set_eoa(survived)),
             [CONSERVATION]
         );
     }
@@ -927,25 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn zone_exempts_receive_policy_guard_from_conservation() {
-        let change = slot_change(
-            RECEIVE_POLICY_GUARD_ADDRESS,
-            U256::ZERO,
-            U256::ONE,
-            U256::ZERO,
-        );
-        let diff = diff_with(Ran::Tx(tx(100_000, 30_000)), vec![change], None, true);
-        assert_eq!(check_with(MIN_INV_HARDFORK, &diff, |_| {}), [CONSERVATION]);
-        assert!(
-            check_with(TempoHardfork::T13, &diff, |reader| {
-                reader.kind = TempoEvmKind::Zone
-            })
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn zone_exempts_receive_policy_guard_only_for_a_committed_claim() {
+    fn zone_exempts_receive_policy_guard_only_for_a_committed_or_untraced_claim() {
         let change = slot_change(
             RECEIVE_POLICY_GUARD_ADDRESS,
             U256::ZERO,
@@ -963,18 +922,14 @@ mod tests {
             committed,
             logs: 0..0,
         };
-        let on_zone = |calls| {
-            let diff = diff_with(
-                Ran::Tx(tx(100_000, 30_000)),
-                vec![change],
-                Some(calls),
-                true,
-            );
-            check_with(MIN_INV_HARDFORK, &diff, |reader| {
-                reader.kind = TempoEvmKind::Zone
-            })
+        let run = |kind, calls| {
+            let diff = diff_with(Ran::Tx(tx(100_000, 30_000)), vec![change], calls, true);
+            check_with(&diff, |reader| reader.kind = kind)
         };
+        let on_zone = |calls| run(TempoEvmKind::Zone, Some(calls));
         let claim = IReceivePolicyGuard::claimCall::SELECTOR;
+        assert_eq!(run(TempoEvmKind::L1, None), [CONSERVATION]);
+        assert!(run(TempoEvmKind::Zone, None).is_empty());
         assert_eq!(on_zone(vec![]), [CONSERVATION]);
         assert_eq!(on_zone(vec![guard_call(claim, false)]), [CONSERVATION]);
         assert_eq!(

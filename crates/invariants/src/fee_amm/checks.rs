@@ -425,7 +425,7 @@ mod tests {
     use alloy_primitives::{Bytes, Log, TxKind};
     use alloy_sol_types::SolEvent;
     use invariants_core::{CallKind, Effects, Frame, Outcome, Report};
-    use tempo_contracts::precompiles::{PATH_USD_ADDRESS, TIP_FEE_MANAGER_ADDRESS};
+    use tempo_contracts::precompiles::PATH_USD_ADDRESS;
     use tempo_precompiles::storage::slot_keys::SlotKeys;
     use tempo_primitives::test_utils::actors;
     use test_case::test_case;
