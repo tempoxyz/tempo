@@ -70,7 +70,7 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
                 return None;
             }
             let unwritten = remaining(before.remaining, before.period);
-            let ran = if pays_fee {
+            let charged = if pays_fee {
                 let left = token.start(k);
                 let Some(charged) = left.checked_sub(fee) else {
                     return ensure!(false, "fee of {fee} charged with {left} left");
@@ -83,10 +83,11 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
                         return ensure!(false, "fee of {fee} charged with {left} left first wrote {first:?}");
                     }
                 }
-                token.written.as_ref().and_then(|written| written.last()).map_or(charged, |&last| stored(last))
+                charged
             } else {
-                token.written.as_ref().and_then(|written| written.last()).map_or(unwritten, |&last| stored(last))
+                unwritten
             };
+            let ran = token.written.as_ref().and_then(|written| written.last()).map_or(charged, |&last| stored(last));
             let refund = fee.saturating_sub(tx.fee());
             let live = !k.key.after.is_revoked && tx.block.timestamp < k.key.after.expiry && k.key.after.enforce_limits;
             let expected = if pays_fee && !refund.is_zero() && live {

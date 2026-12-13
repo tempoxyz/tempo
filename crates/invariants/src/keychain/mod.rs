@@ -32,7 +32,9 @@ pub use checks::{CHECKS, EXPIRED, FEE_REFUND, REVOKED, SPEND_LIMIT};
 /// A committed transaction signed by `key_id`, one of its sender's access keys.
 #[derive(Debug, Clone)]
 pub struct AccessKeyTx {
+    /// The transaction.
     pub tx: Arc<Tx>,
+    /// The access key that signed it.
     pub key_id: Address,
     /// The key's row before and after the transaction.
     pub key: Change<AuthorizedKey>,
@@ -49,6 +51,7 @@ pub struct AccessKeyTx {
 /// An access key's limit in one token around its transaction, and the spends it logged in it.
 #[derive(Debug, Clone)]
 pub struct TokenSpends {
+    /// The token.
     pub token: Address,
     /// The key's limit in the token before and after the transaction.
     pub limit: Change<SpendingLimitState>,

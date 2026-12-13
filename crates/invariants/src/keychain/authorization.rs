@@ -23,7 +23,9 @@ pub const KEY_AUTHORIZATION_LIMITS: &str = "TEMPO-KEYCHAIN-KEY-AUTHORIZATION-LIM
 /// A committed transaction carrying a key authorization for its sender.
 #[derive(Debug, Clone)]
 pub struct KeyAuthorizationTx {
+    /// The transaction.
     pub tx: Arc<Tx>,
+    /// The key authorization it carried.
     pub authorization: SignedKeyAuthorization,
     /// The account that signed the authorization, or `None` if its signature recovers none.
     pub signer: Option<Address>,
@@ -35,17 +37,6 @@ pub struct KeyAuthorizationTx {
     pub limits: Vec<AuthorizedLimit>,
     /// Whether the transaction's calls also revoked the key or set one of its limits.
     pub rewritten: bool,
-}
-
-/// The limit a key authorization set in one token.
-#[derive(Debug, Clone)]
-pub struct AuthorizedLimit {
-    /// The authorization's last limit in the token.
-    pub limit: TokenLimit,
-    /// The key's limit in the token before and after the transaction.
-    pub state: Change<SpendingLimitState>,
-    /// Whether the key spent from the limit in the transaction.
-    pub spent: bool,
 }
 
 impl KeyAuthorizationTx {
@@ -102,10 +93,32 @@ impl KeyAuthorizationTx {
             rewritten,
         })
     }
+}
 
-    /// Whether the rows are judged: not rewritten by the calls.
-    fn recorded(&self) -> bool {
-        !self.rewritten
+impl fmt::Display for KeyAuthorizationTx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} authorizing key {}",
+            self.tx, self.authorization.key_id
+        )
+    }
+}
+
+/// The limit a key authorization set in one token.
+#[derive(Debug, Clone)]
+pub struct AuthorizedLimit {
+    /// The authorization's last limit in the token.
+    pub limit: TokenLimit,
+    /// The key's limit in the token before and after the transaction.
+    pub state: Change<SpendingLimitState>,
+    /// Whether the key spent from the limit in the transaction.
+    pub spent: bool,
+}
+
+impl fmt::Display for AuthorizedLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "token {}", self.limit.token)
     }
 }
 
@@ -121,22 +134,6 @@ pub(super) fn registered_key(authorization: &SignedKeyAuthorization) -> Option<A
         is_revoked: false,
         is_admin: authorization.is_admin(),
     })
-}
-
-impl fmt::Display for KeyAuthorizationTx {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} authorizing key {}",
-            self.tx, self.authorization.key_id
-        )
-    }
-}
-
-impl fmt::Display for AuthorizedLimit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "token {}", self.limit.token)
-    }
 }
 
 pub const CHECKS: &[Check<KeyAuthorizationTx>] = &[
@@ -155,8 +152,7 @@ pub const CHECKS: &[Check<KeyAuthorizationTx>] = &[
             if signer == account {
                 return Some(Verdict::Holds);
             }
-            let spec = a.tx.block.spec;
-            let by_admin = !spec.is_t14()
+            let by_admin = !a.tx.block.spec.is_t14()
                 && a.authorization.account == Some(account)
                 && a.access_key.as_ref().is_some_and(|(id, row)| {
                     *id == signer
@@ -185,7 +181,7 @@ pub const CHECKS: &[Check<KeyAuthorizationTx>] = &[
         id: KEY_AUTHORIZATION_RECORDED,
         doc: "A committed transaction's key authorization registers exactly the key it describes: a live row with its signature type, admin flag, expiry (none meaning never) and whether it limits spending, with that expiry after the block's timestamp. Not judged when the transaction's calls revoke the key or set its limits.",
         judge: |a: &KeyAuthorizationTx| {
-            if !a.recorded() {
+            if a.rewritten {
                 return None;
             }
             let Some(expected) = registered_key(&a.authorization) else {
@@ -205,7 +201,7 @@ pub const CHECKS: &[Check<KeyAuthorizationTx>] = &[
     check! {
         id: KEY_AUTHORIZATION_LIMITS,
         doc: "A committed transaction's key authorization sets, in each token it limits, the remainder to its last limit for the token and the max to that limit, its period, and the period's end to one period past the block's timestamp (0 for none). The remainder is not judged once the key spends from it in the transaction. Not judged when the transaction's calls revoke the key or set its limits.",
-        over: |a: &KeyAuthorizationTx| a.limits.iter().filter(|_| a.recorded()),
+        over: |a: &KeyAuthorizationTx| a.limits.iter().filter(|_| !a.rewritten),
         judge: |a, l| {
             let (after, limit) = (&l.state.after, &l.limit);
             if !l.spent && after.remaining != limit.limit {
