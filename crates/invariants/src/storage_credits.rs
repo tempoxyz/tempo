@@ -105,11 +105,20 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
 pub const MODEL_CHECKS: &[Check<CreditStep<AccountLedger>>] = &[
     check! {
         id: MODEL,
-        doc: "Replaying a successful transaction's kept storage writes in order from the default transient state (Refund mode, no budget, no pending refunds), a non-exempt account's credit balance changes only right after one of its own slots crosses zero, exactly as TIP-1060 prices it: x->0 mints one credit, saturating at u64::MAX; 0->x in Direct mode with credits and budget left spends one credit and one unit of budget (none of a u64::MAX budget), in Refund mode adds one pending refund, and otherwise changes nothing. Otherwise its transient state changes only as a mode or budget setter changes it, keeping its pending refunds and a zero budget outside Direct mode. The committed balance is the replayed one less min(pending refunds, replayed balance), the refunds settled at the end; a system transaction, which bypasses the handler that settles them, settles none.",
+        doc: "Replaying a successful transaction's kept storage writes in order from the default transient state (Refund mode, no budget, no pending refunds), a non-exempt account's credit balance changes only right after one of its own slots crosses zero, exactly as TIP-1060 prices it: x->0 mints one credit, saturating at u64::MAX; 0->x in Direct mode with credits and budget left spends one credit and one unit of budget (none of a u64::MAX budget), in Refund mode adds one pending refund, and otherwise changes nothing. Otherwise its transient state changes only as a mode or budget setter changes it, keeping its pending refunds and a zero budget outside Direct mode. The committed balance is the replayed one less min(pending refunds, replayed balance), the refunds settled at the end; a system transaction, which bypasses the handler that settles them, settles none. The transaction's gas refund is at least 245,000 gas per settled credit, capped at the gas it spent, as other refunds only add to it.",
         tip: "TIP-1060",
         covers: ["SC1", "SC2", "SC3", "SC4"],
-        over: |step: &CreditStep<AccountLedger>| step.accounts.iter(),
-        judge: |step, account| account.replay(!step.tx.is_system_tx()),
+        judge: |step: &CreditStep<AccountLedger>| {
+            let mut settled = 0u64;
+            for account in &step.accounts {
+                match account.replay(!step.tx.is_system_tx()) {
+                    Ok(account_settled) => settled = settled.saturating_add(account_settled),
+                    Err(detail) => return Some(Verdict::Broken(detail)),
+                }
+            }
+            let required = settled.saturating_mul(STORAGE_CREDIT_VALUE).min(step.tx.gas.spent);
+            ensure!(step.tx.gas.refunded >= required, "settling {settled} credits must refund {required} gas, tx refunded {}", step.tx.gas.refunded)
+        },
     },
     check! {
         id: TRANSIENT_RESET,
@@ -179,8 +188,8 @@ pub enum CreditEvent {
 
 impl AccountLedger {
     /// Replays the events against the TIP-1060 model, settling pending refunds at the end when
-    /// `settles`.
-    fn replay(&self, settles: bool) -> Option<Verdict> {
+    /// `settles`, and returns the credits settled or why the account broke the model.
+    fn replay(&self, settles: bool) -> Result<u64, String> {
         let owner = self.owner;
         let mut credits = self.credits.before;
         let mut state = TransientState::default();
@@ -191,10 +200,9 @@ impl AccountLedger {
             match *event {
                 CreditEvent::Crossing(change) => {
                     if (credits, state) != (model_credits, model_state) {
-                        return ensure!(
-                            false,
+                        return Err(format!(
                             "{owner} crossed zero at a slot before its previous crossing was accounted: credits {credits}, state {state:?}, model {model_credits}, {model_state:?}"
-                        );
+                        ));
                     }
                     if change.after.is_zero() {
                         model_credits = model_credits.saturating_add(1);
@@ -216,23 +224,20 @@ impl AccountLedger {
                 }
                 CreditEvent::Credits(change) => {
                     let Ok(after) = u64::try_from(change.after) else {
-                        return ensure!(
-                            false,
+                        return Err(format!(
                             "{owner} credit word {:#x} is not a uint64",
                             change.after
-                        );
+                        ));
                     };
                     if credits == model_credits {
-                        return ensure!(
-                            false,
+                        return Err(format!(
                             "{owner} credits changed {credits} -> {after} with no zero crossing of its own storage to account for"
-                        );
+                        ));
                     }
                     if after != model_credits {
-                        return ensure!(
-                            false,
+                        return Err(format!(
                             "{owner} credits changed {credits} -> {after}, model expects {model_credits}"
-                        );
+                        ));
                     }
                     credits = after;
                 }
@@ -241,28 +246,24 @@ impl AccountLedger {
                         TransientState::try_from(change.before),
                         TransientState::try_from(change.after),
                     ) else {
-                        return ensure!(
-                            false,
+                        return Err(format!(
                             "{owner} transient credit state {:#x} -> {:#x} does not decode",
-                            change.before,
-                            change.after
-                        );
+                            change.before, change.after
+                        ));
                     };
                     // Between a crossing and its accounting no setter runs.
                     if (credits, state) != (model_credits, model_state) {
                         if after != model_state {
-                            return ensure!(
-                                false,
+                            return Err(format!(
                                 "{owner} transient credit state changed {before:?} -> {after:?}, model expects {model_state:?}"
-                            );
+                            ));
                         }
                     } else if after.pending_refunds != before.pending_refunds
                         || (after.mode != CreditMode::Direct && after.budget != 0)
                     {
-                        return ensure!(
-                            false,
+                        return Err(format!(
                             "{owner} transient credit state changed {before:?} -> {after:?} with no zero crossing to account for, as no mode or budget setter does"
-                        );
+                        ));
                     } else {
                         model_state = after;
                     }
@@ -271,22 +272,24 @@ impl AccountLedger {
             }
         }
         if (credits, state) != (model_credits, model_state) {
-            return ensure!(
-                false,
+            return Err(format!(
                 "{owner}'s last zero crossing was never accounted: credits {credits}, state {state:?}, model {model_credits}, {model_state:?}"
-            );
+            ));
         }
         let settled = if settles {
             model_state.pending_refunds.min(model_credits)
         } else {
             0
         };
-        ensure_eq!(
-            self.credits.after,
-            model_credits - settled,
-            "{owner} committed credits after settling {settled} of {} pending refunds",
-            model_state.pending_refunds
-        )
+        if self.credits.after != model_credits - settled {
+            return Err(format!(
+                "{owner} committed credits {} after settling {settled} of {} pending refunds, model expects {}",
+                self.credits.after,
+                model_state.pending_refunds,
+                model_credits - settled
+            ));
+        }
+        Ok(settled)
     }
 }
 
@@ -586,7 +589,13 @@ mod tests {
     }
 
     fn replay(credits: (u64, u64), events: Vec<CreditEvent>) -> Vec<String> {
-        replay_in(tx(300_000, 21_000), credits, events)
+        replay_in(refunded_tx(21_000, 21_000), credits, events)
+    }
+
+    fn refunded_tx(spent: u64, refunded: u64) -> Arc<Tx> {
+        let mut tx = (*tx(300_000, spent)).clone();
+        tx.gas.refunded = refunded;
+        Arc::new(tx)
     }
 
     fn replay_in(tx: Arc<Tx>, credits: (u64, u64), events: Vec<CreditEvent>) -> Vec<String> {
@@ -644,6 +653,15 @@ mod tests {
             State(word(U256::ZERO, state(Refund, 0, 1))),
         ];
         assert_eq!(replay((3, 3), dirty), none);
+        // Each settled credit refunds STORAGE_CREDIT_VALUE gas, up to the gas spent.
+        let settle = |tx| replay_in(tx, (3, 2), vec![create, refund]);
+        assert_eq!(settle(refunded_tx(21_000, 0)), [MODEL]);
+        assert_eq!(settle(refunded_tx(21_000, 20_999)), [MODEL]);
+        assert_eq!(
+            settle(refunded_tx(300_000, STORAGE_CREDIT_VALUE - 1)),
+            [MODEL]
+        );
+        assert_eq!(settle(refunded_tx(300_000, STORAGE_CREDIT_VALUE)), none);
         // Settlement burns no more credits than the account has.
         assert_eq!(replay((0, 0), vec![create, refund]), none);
         // A system transaction settles no refunds.
@@ -741,7 +759,7 @@ mod tests {
         let misdirected = run(vec![clear, mint(EOA)]);
         assert_eq!(
             misdirected.iter().filter(|id| *id == MODEL).count(),
-            2,
+            1,
             "{misdirected:?}"
         );
     }
