@@ -4088,3 +4088,70 @@ fn signature_verifier_recovers_every_active_signature_type() {
         );
     }
 }
+
+#[test]
+fn validator_config_v2_migration_calls_revert_once_initialized() {
+    let mut nonce = 0;
+    let mut mk = |to: Address, input: Vec<u8>| {
+        nonce += 1;
+        call(nonce - 1, to, input.into(), 5_000_000)
+    };
+    let txs = vec![
+        mk(
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::addValidatorCall {
+                newValidatorAddress: Address::repeat_byte(0x11),
+                publicKey: B256::from(PublicKey::from_seed(1)),
+                active: true,
+                inboundAddress: "10.0.0.1:8000".into(),
+                outboundAddress: "10.0.0.1:9000".into(),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::migrateValidatorCall { idx: 0 }.abi_encode(),
+        ),
+        mk(
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::initializeIfMigratedCall {}.abi_encode(),
+        ),
+        mk(
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::initializeIfMigratedCall {}.abi_encode(),
+        ),
+        mk(
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::migrateValidatorCall { idx: 0 }.abi_encode(),
+        ),
+    ];
+    let blk = TempoBlock {
+        header: BlockHeaderInput::Context(BlockContextInput {
+            block_number: 10,
+            ..context(MIN_INV_HARDFORK, 0)
+        }),
+        senders: vec![SENDER; txs.len()],
+        txs,
+    };
+    let v2_uninit = AccountInput {
+        code: Bytes::from_static(&[0xef]),
+        storage: BTreeMap::from([(U256::ZERO, U256::ZERO)]),
+        ..Default::default()
+    };
+    let outcome = run(
+        PreState::Genesis(one_account(VALIDATOR_CONFIG_V2_ADDRESS, v2_uninit)),
+        vec![blk],
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    let outcomes: Vec<_> = outcome.receipts.iter().map(|r| r.outcome.clone()).collect();
+    assert_eq!(
+        outcomes,
+        [
+            TxOutcome::Success,
+            TxOutcome::Success,
+            TxOutcome::Success,
+            TxOutcome::Revert,
+            TxOutcome::Revert,
+        ]
+    );
+}

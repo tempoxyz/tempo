@@ -183,9 +183,9 @@ pub struct Flows {
     pub active_ingress: BTreeMap<B256, Change<bool>>,
     /// `active_ingress_ips` keys written during the step.
     pub active_ingress_written: BTreeSet<B256>,
-    /// Whether the step ran V1-to-V2 migration calls, V2 stayed uninitialized across it, or V2
-    /// was migrated at genesis. Migration has already run on every live network, after genesis,
-    /// so V2 checks skip these steps.
+    /// Whether V2 was uninitialized before the step (migrating or idle) or was migrated at genesis.
+    /// Migration has already run on every live network, after genesis, so V2 checks skip these
+    /// steps.
     pub migrating: bool,
     /// Committed mutating calls into V2 during the transaction, `None` when calls were not
     /// traced or the step was not a transaction.
@@ -331,10 +331,10 @@ impl Flows {
         // Migrated at genesis: V2 activated after genesis on every live network.
         let migrated_at_genesis =
             |c: &Config| c.is_init && c.init_at_height == 0 && c.v1_validator_count > 0;
-        let migrating = has_migration_call
-            || config.is_some_and(|c| {
-                (!c.before.is_init && !c.after.is_init) || migrated_at_genesis(&c.after)
-            });
+        let migrating = config.map_or(has_migration_call, |c| {
+            (!c.before.is_init && (has_migration_call || !c.after.is_init))
+                || migrated_at_genesis(&c.after)
+        });
 
         // Read active_indices and pull any referenced validator indices into `val_indices`.
         let mut active_indices_after = BTreeMap::new();
@@ -1005,7 +1005,7 @@ pub const CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: AUTHZ,
-        doc: "Each committed V2 call obeys its initialization gate and caller authorization (owner-only or owner-or-validator).",
+        doc: "Each committed V2 call obeys its initialization gate (migration calls never commit once V2 is initialized) and caller authorization (owner-only or owner-or-validator).",
         covers: ["TEMPO-VALV2-1", "TEMPO-VALV2-2", "TEMPO-VALV2-5"],
         judge: |f: &Flows| judge_authz(f),
     },
@@ -1151,7 +1151,15 @@ fn judge_authz(f: &Flows) -> Option<Verdict> {
                     )));
                 }
             }
-            Called::MigrateValidator(_) | Called::InitializeIfMigrated => return None,
+            Called::MigrateValidator(_) | Called::InitializeIfMigrated => {
+                if cfg.is_init {
+                    return Some(Verdict::Broken(format!(
+                        "{:?} committed after init",
+                        call.called
+                    )));
+                }
+                return None;
+            }
             Called::Unknown(sel) => {
                 return Some(Verdict::Broken(format!(
                     "unknown V2 selector 0x{} committed",
@@ -1899,6 +1907,35 @@ mod tests {
             Some(vec![frame]),
         );
         fired(&Flows::read(&mut after, Some(&diff), 10))
+    }
+
+    #[test_case(true, initializeIfMigratedCall {}.abi_encode() => (false, vec![AUTHZ.to_string()]) ; "initialize after init")]
+    #[test_case(true, migrateValidatorCall { idx: 0 }.abi_encode() => (false, vec![AUTHZ.to_string()]) ; "migrate after init")]
+    #[test_case(false, initializeIfMigratedCall {}.abi_encode() => (true, Vec::<String>::new()) ; "initialize before init")]
+    fn v2_migration_calls_commit_only_before_init(
+        is_init: bool,
+        input: Vec<u8>,
+    ) -> (bool, Vec<String>) {
+        let frame = Frame {
+            input: input.into(),
+            ..call_frame(OWNER, &initializeIfMigratedCall {}, Bytes::new(), 0..0)
+        };
+        let (mut after, diff) = run_step(
+            |s| {
+                put_cfg(
+                    s,
+                    Config {
+                        is_init,
+                        ..init_cfg()
+                    },
+                );
+            },
+            |_| {},
+            vec![],
+            Some(vec![frame]),
+        );
+        let flows = Flows::read(&mut after, Some(&diff), 10);
+        (flows.migrating, fired(&flows))
     }
 
     #[test]
