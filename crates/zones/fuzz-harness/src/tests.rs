@@ -584,6 +584,67 @@ fn refused_registry_calls_and_transfers_are_judged_against_the_rules() {
     }
 }
 
+#[test]
+fn refused_transfer_uses_the_edge_at_call_entry() {
+    let admin = IZoneIdentity::setOrgAdminCall {
+        orgId: 1,
+        admin: SENDER,
+    };
+    let close = IZoneIdentity::setEdgeCall {
+        fromOrg: 1,
+        toOrg: 1,
+        tokens: vec![PATH_USD_ADDRESS],
+        allowed: false,
+    };
+    let send = ITIP20::transferCall {
+        to: RECIPIENT,
+        amount: U256::from(1),
+    };
+    let batch = TempoTransaction {
+        chain_id: chain_id(),
+        nonce: 1,
+        gas_limit: 10_000_000,
+        fee_token: Some(PATH_USD_ADDRESS),
+        calls: vec![
+            Call {
+                to: TxKind::Call(ZONE_IDENTITY_ADDRESS),
+                value: U256::ZERO,
+                input: close.abi_encode().into(),
+            },
+            Call {
+                to: TxKind::Call(PATH_USD_ADDRESS),
+                value: U256::ZERO,
+                input: send.abi_encode().into(),
+            },
+        ],
+        ..Default::default()
+    };
+    let signed = batch.into_signed(TempoSignature::from(Signature::test_signature()));
+    let outcome = execute(
+        TempoHardfork::T15,
+        l1_registered(true, SENDER),
+        vec![vec![
+            call(0, ZONE_IDENTITY_ADDRESS, admin.abi_encode()),
+            TempoTxEnvelope::AA(signed).encoded_2718().into(),
+            // Reverting the batch rolls back the edge change.
+            transfer(2, RECIPIENT, 1),
+        ]],
+    );
+    assert_eq!(
+        receipts(&outcome),
+        [
+            ADVANCED,
+            (TxIndex::Input(0), TxOutcome::Success),
+            (TxIndex::Input(1), TxOutcome::Revert),
+            (TxIndex::Input(2), TxOutcome::Success),
+        ]
+    );
+    assert_eq!(
+        outcome.invariant_counts["TEMPO-ZONE-TRANSFER-LIVE"].armed,
+        1
+    );
+}
+
 /// An empty block on `fork`, its input edited by `edit`.
 fn empty_block(
     fork: TempoHardfork,

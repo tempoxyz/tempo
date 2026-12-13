@@ -62,7 +62,7 @@ use tempo_precompiles::{
     SIGNATURE_VERIFIER_ADDRESS, STORAGE_CREDITS_ADDRESS,
     dispatch::abi_decoder_config_for_spec,
     error::TempoPrecompileError,
-    storage::{LayoutCtx, Slot, Storable, StorageActions, StorageOps},
+    storage::{Handler, LayoutCtx, Slot, Storable, StorageActions, StorageOps},
     tip20::{ISSUER_ROLE, TIP20Token, is_tip20_prefix, tip20_slots},
     tip403_registry::{AuthRole, TIP403Registry},
     zone_factory::ZonePortalStorage,
@@ -123,30 +123,73 @@ pub(crate) fn catalog() -> impl Iterator<Item = InvariantInfo> {
     invariant_infos(zone_protocol::CHECKS)
 }
 
-/// Whether a scoped getter's caller may read its accounts at call entry; `None` for other calls
-/// or when the state cannot answer. Reading the snapshot never uses the call's outcome.
-pub(crate) fn read_permission(frame: &Frame, state: &mut CallState<'_, '_>) -> Option<bool> {
+/// The registry's answer at call entry, before a revert can undo earlier calls in the batch.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Permission {
+    Read(bool),
+    Transfer {
+        from: Address,
+        to: Address,
+        route: Route,
+    },
+}
+
+/// Snapshot the policy independently of the call's eventual outcome.
+pub(crate) fn permission(frame: &Frame, state: &mut CallState<'_, '_>) -> Option<Permission> {
     if !frame.enters(frame.target) {
         return None;
     }
     let spec = state.spec();
+    if spec.is_t15() && is_tip20_prefix(frame.target) {
+        use ITIP20::ITIP20Calls as C;
+        let config = abi_decoder_config_for_spec(spec);
+        let ends = match C::abi_decode_with_config(&frame.input, config).ok()? {
+            C::transfer(c) => Some((frame.caller, c.to)),
+            C::transferWithMemo(c) => Some((frame.caller, c.to)),
+            C::transferFrom(c) => Some((c.from, c.to)),
+            C::transferFromWithMemo(c) => Some((c.from, c.to)),
+            _ => None,
+        };
+        if let Some((from, to)) = ends {
+            let route =
+                state.with_read_only_storage_ctx(spec, StorageActions::disabled(), || {
+                    route(frame.target, from, to)
+                })?;
+            return Some(Permission::Transfer { from, to, route });
+        }
+    }
     let accounts = scoped_accounts(frame.target, &frame.input, spec)?;
     if accounts.contains(&frame.caller) {
-        return Some(true);
+        return Some(Permission::Read(true));
     }
     if !spec.is_t15() {
-        return Some(false);
+        return Some(Permission::Read(false));
     }
     // From T15 the inbox's refunds and the outbox's pending withdrawals also answer the zero
     // caller, which an input may name as a transaction's sender.
     if frame.caller.is_zero() && [ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS].contains(&frame.target) {
-        return Some(true);
+        return Some(Permission::Read(true));
     }
     state
         .with_read_only_storage_ctx(spec, StorageActions::disabled(), || {
             ZoneIdentity::new().can_read_any(frame.caller, &accounts)
         })
         .ok()
+        .map(Permission::Read)
+}
+
+/// Read the two memberships and both halves of the token edge from the active snapshot.
+fn route(token: Address, from: Address, to: Address) -> Option<Route> {
+    let identity = ZoneIdentity::new();
+    let from_org = identity.members[from].read().ok()?;
+    let to_org = identity.members[to].read().ok()?;
+    let edge = identity.orgs[from_org].edges[to_org][token].read().ok()?;
+    Some(Route {
+        from_org,
+        to_org,
+        from_ok: edge.from_ok,
+        to_ok: edge.to_ok,
+    })
 }
 
 /// Judges the step `state` ends against the zone protocol checks. A pre-state checked on its own
@@ -154,17 +197,14 @@ pub(crate) fn read_permission(frame: &Frame, state: &mut CallState<'_, '_>) -> O
 pub(crate) fn check(
     state: &StepState<'_, ZoneEvmConfig<L1>>,
     forged: Vec<Forged>,
-    read_permissions: &BTreeMap<usize, bool>,
+    permissions: &BTreeMap<usize, Permission>,
     started: Option<&BTreeMap<Address, B256>>,
     report: &mut Report,
 ) {
     if state.start() {
         return;
     }
-    let reads = Reads {
-        state,
-        read_permissions,
-    };
+    let reads = Reads { state, permissions };
     let mut executed = reads.executed();
     executed.forged = forged;
     executed.boundary = started.map_or_else(Vec::new, |started| reads.boundary(started));
@@ -174,7 +214,7 @@ pub(crate) fn check(
 /// Reads of the zone's state around one step, and of Tempo's at its anchor.
 struct Reads<'a, 's> {
     state: &'a StepState<'s, ZoneEvmConfig<L1>>,
-    read_permissions: &'a BTreeMap<usize, bool>,
+    permissions: &'a BTreeMap<usize, Permission>,
 }
 
 impl Reads<'_, '_> {
@@ -236,7 +276,11 @@ impl Reads<'_, '_> {
                     && movement.from != ZONE_INBOX_ADDRESS
                     && movement.from != ZONE_OUTBOX_ADDRESS;
                 if user && governed && !movement.amount.is_zero() && !identity_changed {
-                    movement.route = self.route(&movement);
+                    movement.route = PreStep(self).with_read_only_storage_ctx(
+                        spec,
+                        StorageActions::disabled(),
+                        || route(movement.token, movement.from, movement.to),
+                    );
                 }
                 Some(movement)
             })
@@ -296,8 +340,8 @@ impl Reads<'_, '_> {
         };
 
         let mut identity = self.identity(anchor, &portal);
-        if user && spec.is_t15() && !identity_changed {
-            if let Some(registrar) = identity.registrar {
+        if user && spec.is_t15() {
+            if !identity_changed && let Some(registrar) = identity.registrar {
                 identity.refused = self.refused_identity(registrar);
             }
             if enforced == Some(true) {
@@ -514,7 +558,10 @@ impl Reads<'_, '_> {
                 let accounts = scoped_accounts(frame.target, &frame.input, spec)?;
                 let end = call_end(frame)?;
                 let caller = frame.caller;
-                let delegated = self.read_permissions.get(&index).copied();
+                let delegated = match self.permissions.get(&index) {
+                    Some(Permission::Read(allowed)) => Some(*allowed),
+                    _ => None,
+                };
                 Some(ScopedRead {
                     target: frame.target,
                     caller,
@@ -594,16 +641,18 @@ impl Reads<'_, '_> {
             .collect()
     }
 
-    /// Each transfer-family call that reverted with `OrgPolicyForbids`, beside the route the
-    /// registry gave it as the step found it.
+    /// Match a refusal to the route observed when that exact call began.
     fn refused_transfers(&self) -> Vec<RefusedTransfer> {
-        let config = abi_decoder_config_for_spec(self.state.env().spec);
-        self.effects()
-            .calls
+        let Some(calls) = &self.effects().calls else {
+            return Vec::new();
+        };
+        self.permissions
             .iter()
-            .flatten()
-            .filter(|frame| is_tip20_prefix(frame.target) && frame.enters(frame.target))
-            .filter_map(|frame| {
+            .filter_map(|(&index, permission)| {
+                let &Permission::Transfer { from, to, route } = permission else {
+                    return None;
+                };
+                let frame = calls.get(index)?;
                 let Outcome::Revert(data) = &frame.outcome else {
                     return None;
                 };
@@ -612,44 +661,14 @@ impl Reads<'_, '_> {
                 else {
                     return None;
                 };
-                use ITIP20::ITIP20Calls as C;
-                let (from, to) = match C::abi_decode_with_config(&frame.input, config).ok()? {
-                    C::transfer(c) => (frame.caller, c.to),
-                    C::transferWithMemo(c) => (frame.caller, c.to),
-                    C::transferFrom(c) => (c.from, c.to),
-                    C::transferFromWithMemo(c) => (c.from, c.to),
-                    _ => return None,
-                };
-                let token = frame.target;
-                let route = self.route(&Movement {
-                    token,
-                    from,
-                    to,
-                    amount: U256::ZERO,
-                    route: None,
-                })?;
                 Some(RefusedTransfer {
-                    token,
+                    token: frame.target,
                     from,
                     to,
                     route,
                 })
             })
             .collect()
-    }
-
-    /// The ZoneIdentity route `movement` took, as the registry stood before the step.
-    fn route(&self, movement: &Movement) -> Option<Route> {
-        let identity = ZoneIdentity::new();
-        let from_org = self.before(&identity.members[movement.from])?;
-        let to_org = self.before(&identity.members[movement.to])?;
-        let edge = &identity.orgs[from_org].edges[to_org][movement.token];
-        Some(Route {
-            from_org,
-            to_org,
-            from_ok: self.before(&edge.from_ok)?,
-            to_ok: self.before(&edge.to_ok)?,
-        })
     }
 
     /// Whether each withdrawal request the step committed, by index, asked to reveal its sender's

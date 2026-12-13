@@ -118,8 +118,8 @@ pub struct Zone {
     /// How each forged `advanceTempo` simulated since the last step ended, which that step's
     /// checks judge.
     probed: Arc<Mutex<Vec<Forged>>>,
-    /// Read permissions observed at call entry, keyed by the transaction's trace frame index.
-    read_permissions: Arc<Mutex<BTreeMap<usize, bool>>>,
+    /// Permissions observed at call entry, keyed by the transaction's trace frame index.
+    permissions: Arc<Mutex<BTreeMap<usize, protocol::Permission>>>,
     /// The forged `advanceTempo` calls built for the block opening, for the engine to simulate.
     forging: Arc<Mutex<Vec<Forging>>>,
     /// The Tempo headers each checkpoint-only zone block imports, by the block's number.
@@ -206,7 +206,7 @@ impl Zone {
             imported_deposits: Default::default(),
             forged: Arc::new([]),
             probed: Default::default(),
-            read_permissions: Default::default(),
+            permissions: Default::default(),
             forging: Default::default(),
             checkpoints: Default::default(),
             last_spec: Default::default(),
@@ -471,7 +471,7 @@ impl Engine for Zone {
     }
 
     fn call_observer(&self) -> impl FnMut(usize, &Frame, &mut CallState<'_, '_>) + 'static {
-        let permissions = Arc::clone(&self.read_permissions);
+        let permissions = Arc::clone(&self.permissions);
         move |index, frame, state| {
             let mut permissions = permissions
                 .lock()
@@ -479,8 +479,8 @@ impl Engine for Zone {
             if index == 0 {
                 permissions.clear();
             }
-            if let Some(allowed) = protocol::read_permission(frame, state) {
-                permissions.insert(index, allowed);
+            if let Some(permission) = protocol::permission(frame, state) {
+                permissions.insert(index, permission);
             }
         }
     }
@@ -517,16 +517,16 @@ impl Engine for Zone {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
-        let read_permissions = mem::take(
+        let permissions = mem::take(
             &mut *self
-                .read_permissions
+                .permissions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
         protocol::check(
             state,
             forged,
-            &read_permissions,
+            &permissions,
             crossed.then(|| &*T15_START),
             report,
         );
