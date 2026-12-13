@@ -479,11 +479,6 @@ fn execute_block<E: Engine>(
     let ctx = evm_config.context_for_block(sealed).map_err(rejected)?;
     let mut executor = evm_config.create_executor(evm, ctx);
     executor.enable_block_access_list_builder();
-    let block_env = BlockEnv::from_header(
-        block.recovered.header(),
-        executor.evm().config_spec_id(),
-        executor.evm().version().chain_id,
-    );
     let hooked = Updates::default();
     let installed = executor.set_state_hook({
         let hooked = Arc::clone(&hooked);
@@ -497,10 +492,16 @@ fn execute_block<E: Engine>(
         db,
         hooked_updates: hooked,
         block_index,
-        block_env,
+        block: block::Block {
+            env: BlockEnv::from_header(
+                block.recovered.header(),
+                executor.evm().config_spec_id(),
+                executor.evm().version().chain_id,
+            ),
+            txs: Vec::new(),
+        },
         view_cache: invariants::ViewCache::default(),
         calls: None,
-        committed_txs: Vec::new(),
         state_updates: Vec::new(),
         outputs: BlockOutputs::default(),
     };
@@ -512,10 +513,7 @@ fn execute_block<E: Engine>(
         .map_err(|err| failed(&mut run, &err))?;
     let env = env(executor.evm());
     invariants::check_block::<E>(
-        &block::Block {
-            env: run.block_env,
-            txs: mem::take(&mut run.committed_txs),
-        },
+        &run.block,
         &InvariantScope::Block { block_index },
         &mut run.outputs.invariant_failures,
         &mut run.outputs.invariant_report,
@@ -540,7 +538,7 @@ fn execute_block<E: Engine>(
         engine,
         db,
         evm_config,
-        run.block_env,
+        run.block.env,
         env,
         &InvariantScope::PostBlock { block_index },
         |_| true,
@@ -565,14 +563,13 @@ struct BlockRun<'a, E: Engine> {
     evm_config: &'a E::EvmConfig,
     db: &'a Db,
     block_index: u64,
-    block_env: BlockEnv,
+    /// The block's context and, once invariants are checked, the txs it committed so far.
+    block: block::Block,
     hooked_updates: Updates,
     state_updates: Vec<StateUpdate>,
     view_cache: invariants::ViewCache,
     /// The call frames of each transaction, recorded once invariants are checked.
     calls: Option<Calls>,
-    /// Committed transactions in block order, recorded once invariants are checked.
-    committed_txs: Vec<block::CommittedTx>,
     outputs: BlockOutputs,
 }
 
@@ -588,13 +585,7 @@ impl<E: Engine> BlockRun<'_, E> {
         let scope = InvariantScope::Block {
             block_index: self.block_index,
         };
-        self.outputs.changes.pre_block = self.step(
-            executor,
-            scope,
-            invariants::ENABLED.then_some(Ran::PreBlock),
-            &[],
-            None,
-        );
+        self.outputs.changes.pre_block = self.step(executor, scope, Some(Ran::PreBlock), &[], None);
         // Only invariant checks read the trace.
         self.calls = invariants::ENABLED.then(|| Calls::install(executor.evm_mut()));
 
@@ -677,7 +668,7 @@ impl<E: Engine> BlockRun<'_, E> {
             let tx = Arc::new(Tx {
                 tx: tx.cloned(),
                 fee_payer: authority.fee_payer(sender),
-                block: self.block_env,
+                block: self.block.env,
                 gas: TxGas {
                     spent: receipt.gas.total_gas_spent,
                     state_spent: receipt.gas.state_gas_spent,
@@ -691,7 +682,7 @@ impl<E: Engine> BlockRun<'_, E> {
                 },
                 authority,
             });
-            self.committed_txs.push(block::CommittedTx {
+            self.block.txs.push(block::CommittedTx {
                 tx: Arc::clone(&tx),
                 cumulative_gas_used: receipt.cumulative_gas_used,
             });
@@ -710,9 +701,9 @@ impl<E: Engine> BlockRun<'_, E> {
         Ok(changes)
     }
 
-    /// Ends a step that ran `ran`, emitted `logs` and, when traced, made `calls`: writes its
-    /// changes to the db, checks invariants at `scope`, reading again only the views that read what
-    /// it changed, and returns the step's changes.
+    /// Ends a step that emitted `logs` and, when traced, made `calls`: writes its changes to the db,
+    /// checks invariants at `scope` on what it `ran` unless that is `None`, reading again only the
+    /// views that read what it changed, and returns the step's changes.
     fn step<'e>(
         &mut self,
         executor: &impl BlockExecutor<Evm = TempoEvm<'e>>,
@@ -735,7 +726,7 @@ impl<E: Engine> BlockRun<'_, E> {
                 self.engine,
                 self.db,
                 self.evm_config,
-                self.block_env,
+                self.block.env,
                 env(executor.evm()),
                 &scope,
                 |_| true,
