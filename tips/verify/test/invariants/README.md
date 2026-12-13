@@ -48,84 +48,10 @@ The Nonce precompile manages 2D nonces for accounts, enabling multiple independe
 
 - **TEMPO-NON11**: Reserved expiring nonce key - `type(uint256).max` is reserved for `TEMPO_EXPIRING_NONCE_KEY`. Reading it returns 0 for uninitialized accounts (readable but reserved for special use).
 
-## TIP-1015 Compound Policies
+## TIP-403 Registry and TIP-1015 Compound Policies
 
-TIP-1015 extends TIP-403 with compound policies that specify different authorization rules for senders, recipients, and mint recipients.
-
-### Global Invariants
-
-These are checked after every fuzz run:
-
-- **TEMPO-1015-2**: Compound policy immutability - compound policies have `PolicyType.COMPOUND` and `admin == address(0)`.
-- **TEMPO-1015-3**: Compound policy existence - all created compound policies return true for `policyExists()`.
-- **TEMPO-1015-4**: Simple policy equivalence - for simple policies, `isAuthorizedSender == isAuthorizedRecipient == isAuthorizedMintRecipient`.
-- **TEMPO-1015-5**: isAuthorized equivalence - for compound policies, `isAuthorized(p, u) == isAuthorizedSender(p, u) && isAuthorizedRecipient(p, u)`.
-- **TEMPO-1015-6**: Compound delegation correctness - directional authorization delegates to the correct sub-policy.
-
-### Per-Handler Assertions
-
-#### Compound Policy Creation
-
-- **TEMPO-1015-1**: Simple policy constraint - `createCompoundPolicy` reverts with `PolicyNotSimple` if any referenced policy is compound.
-- **TEMPO-1015-2**: Immutability - newly created compound policies have no admin (address(0)).
-- **TEMPO-1015-3**: Existence check - `createCompoundPolicy` reverts with `PolicyNotFound` if any referenced policy doesn't exist.
-- **TEMPO-1015-6**: Built-in policy compatibility - compound policies can reference built-in policies 0 (always-reject) and 1 (always-allow).
-
-#### Compound Policy Modification
-
-- **TEMPO-1015-2**: Cannot modify compound policy - `modifyPolicyWhitelist` and `modifyPolicyBlacklist` revert for compound policies.
-
-#### TIP-20 Integration
-
-- Mint uses `mintRecipientPolicyId` for authorization (not sender or recipient).
-- Transfer uses `senderPolicyId` for sender and `recipientPolicyId` for recipient.
-- `burnBlocked` uses `senderPolicyId` to check if address is blocked.
-- DEX `cancelStaleOrder` uses `senderPolicyId` to check if maker is blocked.
-
-## TIP403Registry
-
-The TIP403Registry manages transfer policies (whitelists and blacklists) that control which addresses can send or receive tokens.
-
-### Global Invariants
-
-These are checked after every fuzz run:
-
-- **TEMPO-REG13**: Special policy existence - policies 0 and 1 always exist (return true for `policyExists`).
-- **TEMPO-REG15**: Counter monotonicity - `policyIdCounter` only increases and equals `2 + totalPoliciesCreated`.
-- **TEMPO-REG16**: Policy type immutability - a policy's type cannot change after creation.
-- **TEMPO-REG19**: Policy membership consistency - ghost policy membership state matches registry `isAuthorized` for all tracked accounts, respecting whitelist/blacklist semantics.
-
-### Per-Handler Assertions
-
-These verify correct behavior when the specific function is called:
-
-#### Policy Creation
-
-- **TEMPO-REG1**: Policy ID assignment - newly created policy ID equals `policyIdCounter` before creation.
-- **TEMPO-REG2**: Counter increment - `policyIdCounter` increments by 1 after each policy creation.
-- **TEMPO-REG3**: Policy existence - all created policies return true for `policyExists()`.
-- **TEMPO-REG4**: Policy data accuracy - `policyData()` returns the correct type and admin as specified during creation.
-- **TEMPO-REG5**: Bulk creation - `createPolicyWithAccounts` correctly initializes all provided accounts in the policy.
-
-#### Admin Management
-
-- **TEMPO-REG6**: Admin transfer - `setPolicyAdmin` correctly updates the policy admin.
-- **TEMPO-REG7**: Admin-only enforcement - non-admins cannot modify policy admin (reverts with `Unauthorized`).
-
-#### Policy Modification
-
-- **TEMPO-REG8**: Whitelist modification - adding an account to a whitelist makes `isAuthorized` return true for that account.
-- **TEMPO-REG9**: Blacklist modification - adding an account to a blacklist makes `isAuthorized` return false for that account.
-- **TEMPO-REG10**: Policy type enforcement - `modifyPolicyWhitelist` on a blacklist (or vice versa) reverts with `IncompatiblePolicyType`.
-
-#### Special Policies
-
-- **TEMPO-REG11**: Always-reject policy - policy ID 0 returns false for all `isAuthorized` checks.
-- **TEMPO-REG12**: Always-allow policy - policy ID 1 returns true for all `isAuthorized` checks.
-- **TEMPO-REG14**: Non-existent policies - policy IDs >= `policyIdCounter` return false for `policyExists()`.
-- **TEMPO-REG17**: Special policy immutability - policies 0 and 1 cannot be modified via `modifyPolicyWhitelist` or `modifyPolicyBlacklist`.
-- **TEMPO-REG18**: Special policy admin immutability - the admin of policies 0 and 1 cannot be changed (attempts revert with `Unauthorized` since admin is `address(0)`).
-- **TEMPO-REG20**: Non-existent policy reverts - `isAuthorized` reverts with `PolicyNotFound` for policy IDs that have never been created.
+Migrated to Rust invariants in `crates/invariants` (`TEMPO-TIP403-*`).
+See `crates/invariants/INVARIANTS.md` for the full catalog.
 
 
 ## ValidatorConfig
