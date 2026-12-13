@@ -892,7 +892,7 @@ pub const CHECKS: &[Check<Flows>] = &[
     check! {
         id: PUBKEY_LOOKUP,
         doc: "Every V2 validator has a non-zero valid Ed25519 public key uniquely mapped by pubkeyToIndex to its slot, and pubkeyToIndex entries are never cleared.",
-        covers: ["TEMPO-VALV2-7", "TEMPO-VALV2-12", "TEMPO-VALV2-19", "TEMPO-VALV2-24"],
+        covers: ["TEMPO-VALV2-7", "TEMPO-VALV2-12", "TEMPO-VALV2-19"],
         judge: |f: &Flows| {
             let mut judged = false;
             let mut seen = BTreeMap::new();
@@ -1023,9 +1023,6 @@ pub const CHECKS: &[Check<Flows>] = &[
             "TEMPO-VALV2-20",
             "TEMPO-VALV2-21",
             "TEMPO-VALV2-22",
-            "TEMPO-VALV2-23",
-            "TEMPO-VALV2-24",
-            "TEMPO-VALV2-25",
         ],
         judge: |f: &Flows| judge_calls(f),
     },
