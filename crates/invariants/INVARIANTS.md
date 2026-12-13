@@ -102,6 +102,7 @@ Invariants judge only blocks from T13 (`MIN_INV_HARDFORK`) on; corpus replay cov
 | `TEMPO-ACCOUNT-MARKER-INSTALL` |  |  |  | TIP-1107 |  | Only registration and migration install the marker. |
 | `TEMPO-ACCOUNT-GRANT-DELEGATE` |  |  |  | TIP-1111 |  | A key-type-3 grant names a delegate other than the parent, outside the reserved spaces, without other code. |
 | `TEMPO-ACCOUNT-MARKER-KEPT` |  |  |  | TIP-1107 |  | Nothing changes or clears the marker. |
+| `TEMPO-VAL-ERRORS` |  |  |  |  |  | A mutating call into ValidatorConfig or ValidatorConfigV2 that reverts does so with one of that precompile's errors, `UnknownFunctionSelector`, or empty data, never a panic or another error. |
 | `TEMPO-VAL-APPEND-ONLY` |  |  |  |  | TEMPO-VAL2 | The V1 validator count never decreases. |
 | `TEMPO-VAL-RECORD` |  |  |  |  | TEMPO-VAL2, TEMPO-VAL9, TEMPO-VAL10, TEMPO-VAL15, TEMPO-VAL16 | Every V1 validator in the array has a non-zero public key, matching address, sequential index and unique address in the array, and every live mapping entry sits at its index in the array. |
 | `TEMPO-VAL-AUTHZ` |  |  |  |  | TEMPO-VAL1, TEMPO-VAL4, TEMPO-VAL5, TEMPO-VAL8, TEMPO-VAL13 | Only the V1 owner adds validators, changes statuses, transfers ownership or sets the DKG epoch, and only a registered validator calls updateValidator. |

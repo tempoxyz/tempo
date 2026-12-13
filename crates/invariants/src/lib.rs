@@ -405,6 +405,7 @@ areas! {
         view: configurable_account::VIEW => "The configurable account precompile's views answer.",
     }
     ValidatorConfig {
+        diff: [validator_config::DIFF_CHECKS],
         model: validator_config::check => [validator_config::v1::CHECKS, validator_config::v2::CHECKS],
     }
     VirtualAddresses {

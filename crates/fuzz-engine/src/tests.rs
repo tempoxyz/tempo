@@ -4155,3 +4155,69 @@ fn validator_config_v2_migration_calls_revert_once_initialized() {
         ]
     );
 }
+
+#[test]
+fn validator_config_reverts_carry_declared_errors() {
+    let add_validator = IValidatorConfig::addValidatorCall {
+        newValidatorAddress: Address::repeat_byte(0x11),
+        publicKey: B256::from(PublicKey::from_seed(1)),
+        active: true,
+        inboundAddress: "10.0.0.1:8000".into(),
+        outboundAddress: "10.0.0.1:9000".into(),
+    }
+    .abi_encode();
+    let txs = vec![
+        call(
+            0,
+            VALIDATOR_CONFIG_ADDRESS,
+            add_validator.clone().into(),
+            5_000_000,
+        ),
+        call(1, VALIDATOR_CONFIG_ADDRESS, add_validator.into(), 5_000_000),
+        call(
+            2,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::transferOwnershipCall {
+                newOwner: Address::repeat_byte(0x22),
+            }
+            .abi_encode()
+            .into(),
+            5_000_000,
+        ),
+        call(
+            3,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+            5_000_000,
+        ),
+    ];
+    let blk = TempoBlock {
+        header: BlockHeaderInput::Context(BlockContextInput {
+            block_number: 10,
+            ..context(MIN_INV_HARDFORK, 0)
+        }),
+        senders: vec![SENDER; txs.len()],
+        txs,
+    };
+    let v2_uninit = AccountInput {
+        code: Bytes::from_static(&[0xef]),
+        storage: BTreeMap::from([(U256::ZERO, U256::ZERO)]),
+        ..Default::default()
+    };
+    let outcome = run(
+        PreState::Genesis(one_account(VALIDATOR_CONFIG_V2_ADDRESS, v2_uninit)),
+        vec![blk],
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    let outcomes: Vec<_> = outcome.receipts.iter().map(|r| r.outcome.clone()).collect();
+    assert_eq!(
+        outcomes,
+        [
+            TxOutcome::Success,
+            TxOutcome::Revert,
+            TxOutcome::Revert,
+            TxOutcome::Revert,
+        ]
+    );
+    assert_eq!(counts(&outcome, validator_config::ERRORS), (4, 3, 0));
+}
