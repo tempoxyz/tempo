@@ -147,7 +147,7 @@ pub const CHECKS: &[Check<TokenCalls>] = &[
     },
     check! {
         id: CALL,
-        doc: "Each committed transfer, mint, burn, `burnBlocked`, `burnAt`, `setSupplyCap`, `setLogoURI`, `changeTransferPolicyId`, `setNextQuoteToken` and `completeQuoteTokenUpdate` returns its expected value and emits the matching events.",
+        doc: "Each committed transfer, mint, burn, `burnBlocked`, `burnAt`, `setSupplyCap`, `setLogoURI`, `changeTransferPolicyId`, `setNextQuoteToken` and `completeQuoteTokenUpdate` returns its expected value and emits the matching events; `completeQuoteTokenUpdate` installs the staged next quote token, and each setter's last call in a step leaves the value it set stored.",
         covers: ["TEMPO-TIP1", "TEMPO-TIP2", "TEMPO-TIP6", "TEMPO-TIP8", "TEMPO-TIP9", "TEMPO-TIP23"],
         over: |c: &TokenCalls| &c.calls,
         judge: |_, call| verdict(&call.result),
@@ -876,15 +876,11 @@ fn build_calls<R: Reader>(
     diff: &Diff,
     frames: &[&Frame],
 ) -> Vec<CallCheck> {
-    let last_logo_idx = frames
-        .iter()
-        .rposition(|frame| selector(frame) == Some(ITIP20::setLogoURICall::SELECTOR));
     frames
         .iter()
         .enumerate()
         .filter_map(|(idx, frame)| {
-            let (function, result) =
-                check_call(reader, token, diff, frame, last_logo_idx == Some(idx))?;
+            let (function, result) = check_call(reader, token, diff, frames, idx)?;
             Some(CallCheck {
                 function,
                 caller: frame.caller,
@@ -898,10 +894,16 @@ fn check_call<R: Reader>(
     reader: &mut R,
     token: Address,
     diff: &Diff,
-    frame: &Frame,
-    is_last_logo: bool,
+    frames: &[&Frame],
+    idx: usize,
 ) -> Option<(&'static str, Result<(), String>)> {
+    let frame = frames[idx];
     let sel = selector(frame)?;
+    // Setters store what they set only when no later call to them in the step overwrites it.
+    let is_last = frames[idx + 1..]
+        .iter()
+        .all(|later| selector(later) != Some(sel));
+    let handler = TIP20Token::from_address_unchecked(token);
     let logs = frame_logs(diff, frame);
     let blocked = guard_blocked_receiver(diff, frame, token).is_some();
     let check_xfer = |from, to, amount, memo: Option<B256>, guard: bool| -> Result<(), String> {
@@ -1057,6 +1059,14 @@ fn check_call<R: Reader>(
                 e.updater == frame.caller && e.newSupplyCap == c.newSupplyCap
             }) {
                 Err("setSupplyCap missing SupplyCapUpdate event".to_string())
+            } else if is_last
+                && let Some(stored) = reader.read(&handler.supply_cap)
+                && stored != c.newSupplyCap
+            {
+                Err(format!(
+                    "setSupplyCap stored {stored} != {}",
+                    c.newSupplyCap
+                ))
             } else {
                 Ok(())
             };
@@ -1070,8 +1080,7 @@ fn check_call<R: Reader>(
                 e.updater == frame.caller && e.newLogoURI == c.newLogoURI
             }) {
                 Err("setLogoURI missing LogoURIUpdated event".to_string())
-            } else if is_last_logo {
-                let handler = TIP20Token::from_address_unchecked(token);
+            } else if is_last {
                 match read_string(
                     reader,
                     &handler.logo_uri,
@@ -1093,12 +1102,20 @@ fn check_call<R: Reader>(
         }
         ITIP20::changeTransferPolicyIdCall::SELECTOR => {
             let c = frame.decode::<ITIP20::changeTransferPolicyIdCall>()?;
-            let res = if has_event::<TransferPolicyUpdate>(logs, token, |e| {
+            let res = if !has_event::<TransferPolicyUpdate>(logs, token, |e| {
                 e.updater == frame.caller && e.newPolicyId == c.newPolicyId
             }) {
-                Ok(())
-            } else {
                 Err("changeTransferPolicyId missing TransferPolicyUpdate".to_string())
+            } else if is_last
+                && let Some(stored) = token_policy_id(reader, token)
+                && stored != c.newPolicyId
+            {
+                Err(format!(
+                    "changeTransferPolicyId stored policy {stored} != {}",
+                    c.newPolicyId
+                ))
+            } else {
+                Ok(())
             };
             ("changeTransferPolicyId", res)
         }
@@ -1115,16 +1132,46 @@ fn check_call<R: Reader>(
                 e.updater == frame.caller && e.nextQuoteToken == c.newQuoteToken
             }) {
                 Err("setNextQuoteToken missing NextQuoteTokenSet".to_string())
+            } else if is_last
+                && let Some(stored) = reader.read(&handler.next_quote_token)
+                && stored != c.newQuoteToken
+            {
+                Err(format!(
+                    "setNextQuoteToken stored {stored} != {}",
+                    c.newQuoteToken
+                ))
             } else {
                 Ok(())
             };
             ("setNextQuoteToken", res)
         }
         ITIP20::completeQuoteTokenUpdateCall::SELECTOR => {
-            let res = if has_event::<QuoteTokenUpdate>(logs, token, |e| e.updater == frame.caller) {
-                Ok(())
+            // The quote token staged by the step's latest earlier `setNextQuoteToken`, else before it.
+            let staged = frames[..idx]
+                .iter()
+                .rev()
+                .filter(|earlier| {
+                    selector(earlier) == Some(ITIP20::setNextQuoteTokenCall::SELECTOR)
+                })
+                .find_map(|earlier| earlier.decode::<ITIP20::setNextQuoteTokenCall>())
+                .map(|c| c.newQuoteToken)
+                .or_else(|| around(reader, diff, &handler.next_quote_token).map(|c| c.before));
+            let res = if !has_event::<QuoteTokenUpdate>(logs, token, |e| {
+                e.updater == frame.caller && staged.is_none_or(|next| e.newQuoteToken == next)
+            }) {
+                Err(format!(
+                    "completeQuoteTokenUpdate missing QuoteTokenUpdate for staged {staged:?}"
+                ))
+            } else if is_last
+                && let Some(next) = staged
+                && let Some(stored) = reader.read(&handler.quote_token)
+                && stored != next
+            {
+                Err(format!(
+                    "completeQuoteTokenUpdate stored {stored} != staged {next}"
+                ))
             } else {
-                Err("completeQuoteTokenUpdate missing QuoteTokenUpdate".to_string())
+                Ok(())
             };
             ("completeQuoteTokenUpdate", res)
         }
@@ -1146,7 +1193,7 @@ mod tests {
     };
     use tempo_precompiles::{
         storage::{
-            PrecompileStorageProvider, StorageCtx,
+            Handler, PrecompileStorageProvider, StorageCtx,
             hashmap::HashMapStorageProvider,
             slot_keys::{self, SlotKeys},
         },
@@ -1482,6 +1529,167 @@ mod tests {
             &SlotKeys::default(),
         );
         assert_eq!(report.counts[CALL].armed, 1);
+        report.counts[CALL].fired
+    }
+
+    fn written_storage(
+        write: impl FnOnce() -> tempo_precompiles::error::Result<()>,
+        slots: &[(Address, U256)],
+    ) -> BTreeMap<(Address, U256), U256> {
+        let mut provider = HashMapStorageProvider::new_with_spec(1, MIN_INV_HARDFORK);
+        StorageCtx::enter(&mut provider, write).unwrap();
+        slots
+            .iter()
+            .map(|&(address, slot)| ((address, slot), provider.sload(address, slot).unwrap()))
+            .collect()
+    }
+
+    #[test_case(&[1000], 500 => 1 ; "stored cap differs from calldata")]
+    #[test_case(&[1000], 1000 => 0 ; "stored cap matches calldata")]
+    #[test_case(&[500, 1000], 1000 => 0 ; "only the last cap is stored")]
+    fn set_supply_cap_verifies_stored_value(caps: &[u64], stored: u64) -> u64 {
+        let handler = TIP20Token::from_address_unchecked(TOKEN);
+        let storage = BTreeMap::from([((TOKEN, handler.supply_cap.slot()), U256::from(stored))]);
+        let mut effects = empty_tx();
+        for (idx, &cap) in caps.iter().enumerate() {
+            let cap = U256::from(cap);
+            effects = effects
+                .call(
+                    ALICE,
+                    TOKEN,
+                    &ITIP20::setSupplyCapCall { newSupplyCap: cap },
+                    Outcome::Return(Bytes::new()),
+                )
+                .event(
+                    TOKEN,
+                    &SupplyCapUpdate {
+                        updater: ALICE,
+                        newSupplyCap: cap,
+                    },
+                );
+            effects.calls.as_mut().unwrap()[idx].logs = idx..idx + 1;
+        }
+        let report = run_calls(
+            MIN_INV_HARDFORK,
+            false,
+            0,
+            storage,
+            effects,
+            &SlotKeys::default(),
+        );
+        assert_eq!(report.counts[CALL].armed, caps.len() as u64);
+        report.counts[CALL].fired
+    }
+
+    #[test_case(3 => 1 ; "stored policy differs from calldata")]
+    #[test_case(7 => 0 ; "stored policy matches calldata")]
+    fn change_transfer_policy_id_verifies_stored_value(stored: u64) -> u64 {
+        let storage = written_storage(
+            || TIP403Registry::new().set_token_transfer_policy(TOKEN, stored),
+            &[(
+                TIP403_REGISTRY_ADDRESS,
+                TIP403Registry::new().token_transfer_policies[TOKEN].base_slot(),
+            )],
+        );
+        let mut effects = empty_tx()
+            .call(
+                ALICE,
+                TOKEN,
+                &ITIP20::changeTransferPolicyIdCall { newPolicyId: 7 },
+                Outcome::Return(Bytes::new()),
+            )
+            .event(
+                TOKEN,
+                &TransferPolicyUpdate {
+                    updater: ALICE,
+                    newPolicyId: 7,
+                },
+            );
+        effects.calls.as_mut().unwrap()[0].logs = 0..1;
+        let report = run_calls(
+            MIN_INV_HARDFORK,
+            false,
+            0,
+            storage,
+            effects,
+            &SlotKeys::default(),
+        );
+        assert_eq!(report.counts[CALL].armed, 1);
+        report.counts[CALL].fired
+    }
+
+    const QUOTE_A: Address = address!("0x20C0000000000000000000000000000000000002");
+    const QUOTE_B: Address = address!("0x20C0000000000000000000000000000000000003");
+
+    #[test_case(None, QUOTE_A, QUOTE_A, QUOTE_A => 0 ; "installs next quote token staged before the step")]
+    #[test_case(None, QUOTE_A, QUOTE_B, QUOTE_B => 1 ; "installs other than the staged next quote token")]
+    #[test_case(None, QUOTE_A, QUOTE_A, QUOTE_B => 1 ; "stored quote token differs from announced")]
+    #[test_case(Some(QUOTE_B), QUOTE_B, QUOTE_B, QUOTE_B => 0 ; "installs next quote token staged earlier in the step")]
+    #[test_case(Some(QUOTE_B), QUOTE_A, QUOTE_B, QUOTE_B => 1 ; "stored next quote token differs from calldata")]
+    fn quote_token_update_verifies_staged_and_stored_values(
+        set_next: Option<Address>,
+        stored_next: Address,
+        announced: Address,
+        stored_quote: Address,
+    ) -> u64 {
+        let handler = TIP20Token::from_address_unchecked(TOKEN);
+        let storage = written_storage(
+            || {
+                let mut token = TIP20Token::from_address_unchecked(TOKEN);
+                token.next_quote_token.write(stored_next)?;
+                token.quote_token.write(stored_quote)
+            },
+            &[
+                (TOKEN, handler.next_quote_token.slot()),
+                (TOKEN, handler.quote_token.slot()),
+            ],
+        );
+        let mut effects = empty_tx();
+        if let Some(next) = set_next {
+            effects = effects
+                .call(
+                    ALICE,
+                    TOKEN,
+                    &ITIP20::setNextQuoteTokenCall {
+                        newQuoteToken: next,
+                    },
+                    Outcome::Return(Bytes::new()),
+                )
+                .event(
+                    TOKEN,
+                    &NextQuoteTokenSet {
+                        updater: ALICE,
+                        nextQuoteToken: next,
+                    },
+                );
+            effects.calls.as_mut().unwrap()[0].logs = 0..1;
+        }
+        // One call and one log per call so far.
+        let idx = effects.logs.len();
+        effects = effects
+            .call(
+                ALICE,
+                TOKEN,
+                &ITIP20::completeQuoteTokenUpdateCall {},
+                Outcome::Return(Bytes::new()),
+            )
+            .event(
+                TOKEN,
+                &QuoteTokenUpdate {
+                    updater: ALICE,
+                    newQuoteToken: announced,
+                },
+            );
+        effects.calls.as_mut().unwrap()[idx].logs = idx..idx + 1;
+        let report = run_calls(
+            MIN_INV_HARDFORK,
+            false,
+            0,
+            storage,
+            effects,
+            &SlotKeys::default(),
+        );
+        assert_eq!(report.counts[CALL].armed, 1 + u64::from(set_next.is_some()));
         report.counts[CALL].fired
     }
 

@@ -3956,3 +3956,64 @@ fn a_dex_maker_can_cancel_every_live_order_a_step_wrote() {
     assert_eq!(outcome.invariant_failures, []);
     assert_eq!(counts(&outcome, dex::MAKER_CANCEL), (3, 3, 0));
 }
+
+#[test]
+fn tip20_admin_setters_leave_the_values_they_set_stored() {
+    let (token, _) = compute_tip20_address(SENDER, B256::repeat_byte(0x41));
+    let (next_quote, _) = compute_tip20_address(SENDER, B256::repeat_byte(0x42));
+    let create = |salt: u8| createTokenCall {
+        name: "Token".into(),
+        symbol: "TKN".into(),
+        currency: "USD".into(),
+        quoteToken: PATH_USD_ADDRESS,
+        admin: SENDER,
+        salt: B256::repeat_byte(salt),
+    };
+    let inputs: Vec<(Address, Vec<u8>)> = vec![
+        (TIP20_FACTORY_ADDRESS, create(0x41).abi_encode()),
+        (TIP20_FACTORY_ADDRESS, create(0x42).abi_encode()),
+        (
+            token,
+            ITIP20::setSupplyCapCall {
+                newSupplyCap: U256::from(5_000),
+            }
+            .abi_encode(),
+        ),
+        (
+            TIP403_REGISTRY_ADDRESS,
+            ITIP403Registry::createPolicyCall {
+                admin: SENDER,
+                policyType: PolicyType::BLACKLIST,
+            }
+            .abi_encode(),
+        ),
+        (
+            token,
+            ITIP20::changeTransferPolicyIdCall { newPolicyId: 2 }.abi_encode(),
+        ),
+        (
+            token,
+            ITIP20::setNextQuoteTokenCall {
+                newQuoteToken: next_quote,
+            }
+            .abi_encode(),
+        ),
+        (token, ITIP20::completeQuoteTokenUpdateCall {}.abi_encode()),
+    ];
+    let txs = inputs
+        .into_iter()
+        .enumerate()
+        .map(|(nonce, (to, input))| call(nonce as u64, to, input.into(), 5_000_000))
+        .collect();
+    let outcome = run(genesis(), vec![judged_block(txs)]);
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success),
+        "{:?}",
+        outcome.receipts
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    assert!(counts(&outcome, tip20::calls::CALL).1 >= 4);
+}
