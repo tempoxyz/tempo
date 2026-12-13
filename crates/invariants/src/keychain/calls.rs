@@ -18,7 +18,7 @@ use tempo_precompiles::account_keychain::{
     AccountKeychain, SpendingLimitState, StoredSignatureType,
 };
 
-use super::{effective_stored_remaining, keychain_events, read_limit_now, signature_type_allowed};
+use super::{keychain_events, read_limit_now, remaining, signature_type_allowed};
 use crate::{TempoHardfork, Verdict, model::Reader, storage::Diff};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +132,7 @@ pub(super) fn read<R: Reader>(reader: &mut R, diff: &Diff, timestamp: u64) -> Ve
     }
     let kc = AccountKeychain::new();
     let spec = reader.spec();
-    let tx_sender = diff.ran.tx().map(|t| t.sender);
+    let tx_sender = diff.ran.tx().map(|t| t.signer());
 
     diff.calls_to(ACCOUNT_KEYCHAIN_ADDRESS)
         .filter(|frame| frame.committed)
@@ -436,7 +436,7 @@ pub(super) fn judge(call: &KeychainCall) -> Option<Verdict> {
                     let Some(after) = &lim.stored_after else {
                         continue;
                     };
-                    let eff = effective_stored_remaining(after.remaining, after.period);
+                    let eff = remaining(after.remaining, after.period);
                     if eff != lim.amount {
                         return Some(Verdict::Broken(format!(
                             "initial spending limit for {} stored {eff}, expected {}",

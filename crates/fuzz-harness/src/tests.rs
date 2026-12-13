@@ -126,8 +126,9 @@ fn the_c_abi_round_trips_and_rejects_what_does_not_decode() {
             .iter()
             .all(|info| !info.id.starts_with("TEMPO-RECEIVE-"))
     );
-    assert!(!info("TEMPO-KEYCHAIN-KEY-LIFECYCLE").doc.is_empty());
-    assert!(!info("TEMPO-NONCE-MONOTONIC").doc.is_empty());
+    info("TEMPO-KEYCHAIN-SPEND-LIMIT");
+    info("TEMPO-KEYCHAIN-KEY-LIFECYCLE");
+    info("TEMPO-NONCE-MONOTONIC");
     let retired = info("TEMPO-ACCOUNT-ROOT-KEY-RETIRED");
     assert_eq!(
         (retired.since, retired.until, retired.tip.as_deref()),

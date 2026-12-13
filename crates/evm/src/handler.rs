@@ -11,8 +11,7 @@ pub use self::config::{
 use self::config::{TempoFeeContext, TempoHandlerHooks};
 use crate::{
     ExecutionContext, FeePaymentError, TempoAaTx, TempoInvalidTransaction, TempoTxEnv,
-    signature_gas::{calldata_tokens, tempo_signature_verification_gas},
-    transaction_error::ConfigurableAccountError,
+    signature_gas::calldata_tokens, transaction_error::ConfigurableAccountError,
 };
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, TxKind, U256, map::AddressSet};
 use evm2::{
@@ -26,16 +25,16 @@ use evm2::{
         validate_priority_fee, validate_tx_gas_limit_cap, warm_access_list,
     },
     evm::handler::{GasSettlement, TxHandlerHooks},
-    interpreter::{
-        GasTracker, InstrStop, MessageResult,
-        gas::{COLD_SLOAD_COST, WARM_SSTORE_RESET},
-    },
+    interpreter::{GasTracker, InstrStop, MessageResult},
     precompiles::PrecompileError,
     registry::{HandlerError, HandlerResult, TxRequest},
     version::{GasId, GasParams},
 };
 use std::cmp::Ordering;
-use tempo_chainspec::{constants::gas::STORAGE_CREDIT_VALUE, hardfork::TempoHardfork};
+use tempo_chainspec::{
+    constants::gas::{EXPIRING_NONCE_GAS, STORAGE_CREDIT_VALUE},
+    hardfork::TempoHardfork,
+};
 use tempo_contracts::precompiles::{
     IAccountKeychain::SignatureType as PrecompileSignatureType, NonceError,
 };
@@ -61,29 +60,6 @@ const KEY_AUTH_PER_LIMIT_GAS: u64 = 22_000;
 
 /// Rounded buffer for each extra LOG3/no-data event emitted by key authorizations.
 const KEY_AUTH_EXTRA_EVENT_BUFFER: u64 = 1_500;
-
-/// Gas cost for expiring nonce transactions (replay check + insert).
-///
-/// See [TIP-1009] for full specification.
-///
-/// [TIP-1009]: <https://docs.tempo.xyz/protocol/tips/tip-1009>
-///
-/// Operations charged:
-/// - 2 cold SLOADs: `seen[tx_hash]`, `ring[idx]` (unique slots per tx)
-/// - 1 warm SLOAD: `seen[old_hash]` (warm because we just read `ring[idx]` which points to it)
-/// - 3 SSTOREs at RESET price: `seen[old_hash]=0`, `ring[idx]=tx_hash`, `seen[tx_hash]=valid_before`
-///
-/// Excluded from gas calculation:
-/// - `ring_ptr` SLOAD/SSTORE: Accessed by almost every expiring nonce tx in a block, so
-///   amortized cost approaches ~200 gas. May be moved out of EVM storage in the future.
-///
-/// Why SSTORE_RESET (2,900) instead of SSTORE_SET (20,000) for `seen[tx_hash]`:
-/// - SSTORE_SET cost exists to penalize permanent state growth
-/// - Expiring nonce data is ephemeral: evicted within 30 seconds, fixed-size buffer (300k)
-/// - No permanent state growth, so the 20k penalty doesn't apply
-///
-/// Total: 2*2100 + 100 + 3*2900 = 13,000 gas
-const EXPIRING_NONCE_GAS: u64 = 2 * COLD_SLOAD_COST as u64 + 100 + 3 * WARM_SSTORE_RESET as u64;
 
 /// Counts the scope storage rows that pay the dynamic SSTORE-set path for the active spec.
 ///
@@ -315,7 +291,7 @@ fn intrinsic_gas(
     let mut tokens = 0u64;
 
     // 2. Signature verification gas
-    regular = regular.saturating_add(tempo_signature_verification_gas(signed.signature()));
+    regular = regular.saturating_add(signed.signature().intrinsic_verification_gas());
 
     // 3. Per-call overhead: account access for calls after the first. The 21k base stipend
     // already covers the first call's target access.
@@ -347,7 +323,7 @@ fn intrinsic_gas(
     for authorization in &tx.tempo_authorization_list {
         regular = regular
             .saturating_add(params.get(GasId::TxEip7702PerEmptyAccountCost))
-            .saturating_add(tempo_signature_verification_gas(authorization.signature()));
+            .saturating_add(authorization.signature().intrinsic_verification_gas());
         state = state
             .saturating_add(params.new_account_state_gas())
             .saturating_add(params.get(GasId::TxEip7702PerAuthState));

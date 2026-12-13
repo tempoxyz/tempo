@@ -11,8 +11,8 @@ use crate::{
         SLH_DSA_128S_PUBLIC_KEY_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH,
     },
     gas::{
-        ML_DSA_65_VERIFY_GAS, P256_VERIFY_GAS, SECP256K1_VERIFY_GAS, SLH_DSA_128S_VERIFY_GAS,
-        WEBAUTHN_VERIFY_GAS,
+        KEYCHAIN_VALIDATION_GAS, ML_DSA_65_VERIFY_GAS, P256_VERIFY_GAS, SECP256K1_VERIFY_GAS,
+        SLH_DSA_128S_VERIFY_GAS, WEBAUTHN_VERIFY_GAS,
     },
 };
 use alloc::{boxed::Box, vec::Vec};
@@ -1021,6 +1021,25 @@ pub enum TempoSignature {
 }
 
 impl TempoSignature {
+    /// Verification gas this signature adds to the base 21k, which covers one secp256k1
+    /// verification; a keychain signature also pays [`KEYCHAIN_VALIDATION_GAS`].
+    pub fn intrinsic_verification_gas(&self) -> u64 {
+        match self {
+            Self::Primitive(signature) => signature.intrinsic_verification_gas(),
+            Self::Keychain(signature) => match &signature.signature {
+                AccountSignature::Primitive(signature) => signature.intrinsic_verification_gas(),
+                // Only a `u64` overflow fails; saturating keeps such a transaction unaffordable.
+                AccountSignature::ConfigurableAccount(signature) => {
+                    signature.intrinsic_verification_gas().unwrap_or(u64::MAX)
+                }
+            }
+            .saturating_add(KEYCHAIN_VALIDATION_GAS),
+            Self::ConfigurableAccount(signature) => {
+                signature.intrinsic_verification_gas().unwrap_or(u64::MAX)
+            }
+        }
+    }
+
     /// Returns the primitive signatures this signature carries, including the approvals inside
     /// a keychain or configurable account signature.
     pub fn primitive_signatures(&self) -> &[PrimitiveSignature] {

@@ -37,8 +37,8 @@ pub mod exit;
 
 pub use calls::{Called, FeeCall};
 pub use checks::{
-    CALL, CHECKS, DISTRIBUTE, FEE_CUSTODY, LP_BALANCE, LP_SUPPLY, POOL_FLOW, POOL_PAIR, POOL_SHAPE,
-    ROUTE, SETTLE, TOKEN_SET, TRANSIENT, VIEW,
+    CALL, CHARGE, CHECKS, DIFF_CHECKS, DISTRIBUTE, FEE_CUSTODY, LP_BALANCE, LP_SUPPLY, POOL_FLOW,
+    POOL_PAIR, POOL_SHAPE, ROUTE, SETTLE, TOKEN_SET, TRANSIENT, VIEW,
 };
 pub use exit::Exit;
 
@@ -48,7 +48,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let Some(diff) = scope.diff.filter(|_| (scope.selected)(&fee_manager)) else {
         return;
     };
-    let flows = Flows::read(reader, diff, scope.beneficiary, scope.tokens);
+    let flows = Flows::read(reader, diff, scope.block.beneficiary, scope.tokens);
     reader.run(CHECKS, &flows);
     // Pauses decide whether LP can exit.
     let paused: Vec<Address> = diff
@@ -462,17 +462,8 @@ impl Settled {
         beneficiary: Address,
         validator_token: Address,
     ) -> Option<Self> {
-        let frames = diff.calls.as_ref()?;
         // Settlement's `Transfer` of what the transaction spent follows every call's logs.
-        let paid = diff
-            .logs
-            .iter()
-            .enumerate()
-            .filter(|(i, log)| {
-                is_tip20_prefix(log.address) && !frames.iter().any(|frame| frame.logs.contains(i))
-            })
-            .filter_map(|(_, log)| Some((log.address, tip20::transfer(&log.data)?)))
-            .filter(|(_, t)| t.to == TIP_FEE_MANAGER_ADDRESS)
+        let paid = settlement(diff, TIP_FEE_MANAGER_ADDRESS)?
             .last()
             .map(|(token, t)| (token, t.amount));
         let swapped = pools
@@ -519,6 +510,25 @@ impl Settled {
     }
 }
 
+/// The TIP-20 `Transfer`s to `to` that `diff` logged outside every call, with their tokens,
+/// `None` when calls were not traced.
+pub(crate) fn settlement(
+    diff: &Diff,
+    to: Address,
+) -> Option<impl Iterator<Item = (Address, tip20::Transfer)> + '_> {
+    let frames = diff.calls.as_ref()?;
+    Some(
+        diff.logs
+            .iter()
+            .enumerate()
+            .filter(|(i, log)| {
+                is_tip20_prefix(log.address) && !frames.iter().any(|frame| frame.logs.contains(i))
+            })
+            .filter_map(|(_, log)| Some((log.address, tip20::transfer(&log.data)?)))
+            .filter(move |(_, t)| t.to == to),
+    )
+}
+
 /// What the fee manager read before a transaction ran to plan its fee route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Planned {
@@ -552,7 +562,7 @@ impl Planned {
             Some(model::around(reader, diff, &pool.reserve_validator_token)?.before)
         };
         Some(Self {
-            out: checks::swap_out(diff.ran.tx()?.fee_limit)?,
+            out: checks::swap_out(diff.ran.tx()?.fee_limit())?,
             direct: reserve((token, validator_token))?,
             hops: match *route {
                 [_] => None,

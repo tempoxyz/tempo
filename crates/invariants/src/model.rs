@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, Log, U256};
 use invariants_core::Probe;
-use tempo_contracts::precompiles::TIP403_REGISTRY_ADDRESS;
+use tempo_contracts::precompiles::{STORAGE_CREDITS_ADDRESS, TIP403_REGISTRY_ADDRESS};
 use tempo_precompiles::{
     storage::{Slot, Storable},
     tip20::TIP20Token,
@@ -12,11 +12,11 @@ use tempo_precompiles::{
 use tempo_primitives::is_tip20_prefix;
 
 use crate::{
-    Check, Checked, Observe, Ran, StepChecked, TempoHardfork, Views,
-    configurable_account::LeafChange,
+    AccountState, BlockEnv, Change, Check, Checked, Observe, Ran, StepChecked, TempoHardfork,
+    Views,
     dex::STABLECOIN_DEX_ADDRESS,
     fee_amm::TIP_FEE_MANAGER_ADDRESS,
-    storage::{self, Change, Changed, Diff},
+    storage::{self, Changed, Diff},
 };
 
 /// What a runner checks: the accounts its state holds, and the step that led to it.
@@ -25,14 +25,8 @@ pub struct Scope<'a> {
     pub tokens: &'a [Address],
     /// The accounts whose balances to read, sorted.
     pub holders: &'a [Address],
-    /// The block's fee recipient.
-    pub beneficiary: Address,
-    /// The block's timestamp in seconds.
-    pub timestamp: U256,
-    /// The chain's EIP-155 chain ID.
-    pub chain_id: u64,
-    /// The block's height.
-    pub block_number: u64,
+    /// Pre-execution block context.
+    pub block: BlockEnv,
     /// The accounts the step changed, sorted.
     pub changed: &'a [Address],
     /// What the step did and wrote to the protocol contracts, `None` for a state checked on its
@@ -80,9 +74,9 @@ pub trait Reader {
         ))
     }
 
-    /// An account's leaf before and after the step, `None` for a state checked on its own or one
-    /// that lacks the account.
-    fn leaf(&mut self, account: Address) -> Option<LeafChange>;
+    /// An account's state before and after the step, `None` for a state checked on its own or
+    /// one that lacks the account.
+    fn account(&mut self, account: Address) -> Option<Change<AccountState>>;
 
     /// Runs `checks` on `ctx`, a model the area built itself.
     fn run<C>(&mut self, checks: &[Check<C>], ctx: &C);
@@ -97,11 +91,17 @@ pub trait Reader {
 /// Whether `diff` could break `contract`'s model: it wrote its storage, moved its balance of a
 /// TIP-20 or logged its events; for the fee manager, paused or unpaused a token, which gates its
 /// pools' LP exits; for the DEX, changed a transfer policy, which decides whether its orders are
-/// stale; for either, committed a call into it, which may wrongly leave its books unchanged.
+/// stale; for either, committed a call into it, which may wrongly leave its books unchanged. For
+/// storage credits, it wrote its address directly or created or cleared any storage slot.
 pub fn touched(diff: &Diff, contract: Address) -> bool {
     diff.logs_from(contract).next().is_some()
         || [TIP_FEE_MANAGER_ADDRESS, STABLECOIN_DEX_ADDRESS].contains(&contract)
             && diff.calls_to(contract).any(|f| f.committed)
+        || contract == STORAGE_CREDITS_ADDRESS
+            && diff.changes.iter().any(|change| {
+                change.address == STORAGE_CREDITS_ADDRESS
+                    || change.before.is_zero() != change.after.is_zero()
+            })
         || diff.contracts().any(|written| {
             written == contract
                 || contract == STABLECOIN_DEX_ADDRESS && written == TIP403_REGISTRY_ADDRESS
@@ -146,14 +146,14 @@ pub fn logged_addresses<'a>(
 }
 
 /// `slot`'s value before and after the step, `None` when the state lacks it.
-pub(crate) fn around<R: Reader, T: Storable + Copy>(
+pub(crate) fn around<R: Reader, T: Storable + Clone>(
     reader: &mut R,
     diff: &Diff,
     slot: &Slot<T>,
 ) -> Option<Change<T>> {
     slot.changed(diff).or_else(|| {
         reader.read(slot).map(|value| Change {
-            before: value,
+            before: value.clone(),
             after: value,
         })
     })

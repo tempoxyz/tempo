@@ -9,16 +9,22 @@
 //! executed. Invariant IDs follow the Tempo fuzz harness's
 //! `TEMPO-<AREA>-<NAME>` scheme, though not every ID exists in the harness.
 
-use std::fmt;
+use std::{fmt, ops::Deref, sync::Arc};
 
-use alloy_primitives::{Address, TxHash, U256};
+use alloy_consensus::{
+    BlockHeader as _,
+    transaction::{Recovered, Transaction as _, TxHashRef as _},
+};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 pub use invariants_core::{
     AnyCheck, Checked, Observe, ObserveError, Replay, Report, Step, StepChecked, Verdict, Views,
     Violation, view,
 };
-use invariants_core::{Batch, optional, view_many};
+use invariants_core::{Batch, SlotChange, optional, view_many};
 pub use tempo_hardfork::TempoHardfork;
 use tempo_hardfork::constants::{mainnet::MAINNET_CHAIN_ID, moderato::MODERATO_CHAIN_ID};
+pub use tempo_primitives::TempoEvmKind;
+use tempo_primitives::{TempoHeader, TempoTxEnvelope, transaction::calc_gas_balance_spending};
 
 use crate::storage::Diff;
 
@@ -32,6 +38,7 @@ pub mod nonce;
 pub mod receive_policy;
 pub mod signature_verifier;
 pub mod storage;
+pub mod storage_credits;
 pub mod tip20;
 pub mod tip403;
 pub mod tx;
@@ -60,42 +67,206 @@ pub const MIN_INV_HARDFORK: TempoHardfork = {
 /// A Tempo check, applying from and until the hardforks its metadata names.
 pub type Check<C> = invariants_core::Check<C, TempoHardfork>;
 
+/// A value before and after a step.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Change<V> {
+    pub before: V,
+    pub after: V,
+}
+
+/// Core account fields before or after a step (`commitment` is zero if unconfigured,
+/// `code_hash` is `KECCAK256_EMPTY` when absent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountState {
+    pub nonce: u64,
+    pub balance: U256,
+    pub commitment: B256,
+    pub code_hash: B256,
+}
+
+impl AccountState {
+    /// State of a non-existent account.
+    pub const EMPTY: Self = Self {
+        nonce: 0,
+        balance: U256::ZERO,
+        commitment: B256::ZERO,
+        code_hash: KECCAK256_EMPTY,
+    };
+}
+
+/// Pre-execution block context shared across transaction, block, and model checks (`basefee` in
+/// attodollars).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BlockEnv {
+    pub kind: TempoEvmKind,
+    pub spec: TempoHardfork,
+    pub chain_id: u64,
+    pub number: u64,
+    pub timestamp: u64,
+    pub gas_limit: u64,
+    pub general_gas_limit: u64,
+    pub shared_gas_limit: u64,
+    pub basefee: u64,
+    pub beneficiary: Address,
+}
+
+impl BlockEnv {
+    /// Builds the pre-execution block context from `header`.
+    pub fn from_header(
+        header: &TempoHeader,
+        kind: TempoEvmKind,
+        spec: TempoHardfork,
+        chain_id: u64,
+    ) -> Self {
+        Self {
+            kind,
+            spec,
+            chain_id,
+            number: header.number(),
+            timestamp: header.timestamp(),
+            gas_limit: header.gas_limit(),
+            general_gas_limit: header.general_gas_limit,
+            shared_gas_limit: header.shared_gas_limit,
+            basefee: header.base_fee_per_gas().unwrap_or_default(),
+            beneficiary: header.beneficiary(),
+        }
+    }
+}
+
 /// The transaction a step ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tx {
-    /// Its hash.
-    pub hash: TxHash,
-    /// The most gas it may spend.
-    pub gas_limit: u64,
-    /// Who sent it.
-    pub sender: Address,
-    /// Whether execution succeeded (not reverted or halted).
-    pub success: bool,
-    /// The gas it spent before the refund, execution and state gas together.
-    pub gas_spent: u64,
-    /// The most fee it may pay, which the fee manager plans its fee swap for.
-    pub fee_limit: U256,
+    /// Signed transaction envelope with its recovered sender.
+    pub tx: Recovered<TempoTxEnvelope>,
+    /// Fee-payer signer, or the sender when unsponsored.
+    pub fee_payer: Address,
+    /// Block and hardfork context this transaction ran in.
+    pub block: BlockEnv,
+    /// Gas breakdown from execution.
+    pub gas: TxGas,
+    /// Execution result status.
+    pub outcome: TxOutcome,
     /// Who its signatures authorize it for.
     pub authority: configurable_account::Authority,
+    /// The storage writes a successful transaction kept, in the order it made them; `None` when
+    /// it failed or they were not recorded.
+    pub writes: Option<Vec<TxWrite>>,
+}
+
+/// A storage write a transaction made and kept, with the value it replaced and the one it wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxWrite {
+    /// A persistent storage slot changed.
+    Persistent(SlotChange),
+    /// A transient (EIP-1153) storage slot changed.
+    Transient(SlotChange),
+}
+
+impl Tx {
+    /// Maximum gas the transaction may spend.
+    pub fn gas_limit(&self) -> u64 {
+        self.tx.gas_limit()
+    }
+
+    /// Whether execution succeeded.
+    pub const fn success(&self) -> bool {
+        matches!(self.outcome, TxOutcome::Success)
+    }
+
+    /// Effective gas price under `self.block.basefee`.
+    pub fn effective_gas_price(&self) -> u128 {
+        self.tx.effective_gas_price(Some(self.block.basefee))
+    }
+
+    /// Maximum fee in fee-token base units, used by the fee manager to plan its fee swap.
+    pub fn fee_limit(&self) -> U256 {
+        calc_gas_balance_spending(self.gas_limit(), self.effective_gas_price())
+    }
+
+    /// Fee its gas used costs at its effective gas price, in fee-token base units.
+    pub fn fee(&self) -> U256 {
+        calc_gas_balance_spending(self.gas.used(), self.effective_gas_price())
+    }
+
+    /// Execution lane under `self.block.spec`.
+    pub fn lane(&self) -> TxLane {
+        if self.tx.is_system_tx() {
+            return TxLane::System;
+        }
+        let payment = if self.block.spec.is_t15() {
+            self.tx.is_payment_v3()
+        } else {
+            self.tx.is_payment_v2()
+        };
+        if payment {
+            TxLane::Payment
+        } else {
+            TxLane::General
+        }
+    }
+}
+
+impl Deref for Tx {
+    type Target = Recovered<TempoTxEnvelope>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
 }
 
 impl fmt::Display for Tx {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "tx {}", self.hash)
+        write!(f, "tx {}", self.tx.tx_hash())
     }
+}
+
+/// Gas breakdown recorded from executing a transaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TxGas {
+    /// Total gas spent before refunds (execution and state gas combined).
+    pub spent: u64,
+    /// State-creation component of `spent`.
+    pub state_spent: u64,
+    /// Refund before applying the calldata floor.
+    pub refunded: u64,
+    /// EIP-7623 calldata gas floor.
+    pub floor: u64,
+}
+
+impl TxGas {
+    /// Net gas charged after refunds and calldata floor.
+    pub fn used(self) -> u64 {
+        self.spent.saturating_sub(self.refunded).max(self.floor)
+    }
+}
+
+/// Execution outcome of a committed transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxOutcome {
+    Success,
+    Revert,
+    Halt,
+}
+
+/// Execution lane a transaction belongs to under a hardfork's classification rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxLane {
+    System,
+    Payment,
+    General,
 }
 
 /// What a step ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ran {
     PreBlock,
-    Tx(Tx),
+    Tx(Arc<Tx>),
     PostBlock,
 }
 
 impl Ran {
     /// The transaction, when the step ran one.
-    pub fn tx(&self) -> Option<&Tx> {
+    pub fn tx(&self) -> Option<&Arc<Tx>> {
         match self {
             Self::Tx(tx) => Some(tx),
             Self::PreBlock | Self::PostBlock => None,
@@ -168,8 +339,8 @@ macro_rules! areas {
                 }
             }
 
-            /// The checks of a block's receipts.
-            pub const fn block_checks(self) -> &'static [&'static [Check<block::Receipts>]] {
+            /// The checks of a block once its transactions have run.
+            pub const fn block_checks(self) -> &'static [&'static [Check<block::Block>]] {
                 match self {
                     $(Self::$area => &[$($($block),+)?],)+
                 }
@@ -209,6 +380,7 @@ areas! {
         view: tip403::VIEW => "The TIP-403 registry's views answer.",
     }
     FeeAmm {
+        diff: [fee_amm::DIFF_CHECKS],
         model: fee_amm::check => [fee_amm::CHECKS, fee_amm::exit::CHECKS],
         view: fee_amm::VIEW => "The fee manager's views answer.",
     }
@@ -236,6 +408,7 @@ areas! {
     Keychain {
         model: keychain::check => [
             keychain::CHECKS,
+            keychain::authorization::CHECKS,
             keychain::FLOW_CHECKS,
             keychain::probe::CHECKS,
         ],
@@ -251,8 +424,16 @@ areas! {
     SignatureVerifier {
         model: signature_verifier::check => [signature_verifier::CHECKS],
     }
+    StorageCredits {
+        diff: [storage_credits::DIFF_CHECKS],
+        model: storage_credits::check => [
+            storage_credits::CHECKS,
+            storage_credits::MODEL_CHECKS,
+        ],
+    }
     Tx {
         tx: [tx::CHECKS],
+        model: tx::check => [tx::STATE_CHECKS],
     }
     Block {
         block: [block::CHECKS],
@@ -268,8 +449,18 @@ pub fn all() -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn fired<C>(checks: &[Check<C>], ctx: &C, spec: TempoHardfork) -> Vec<String> {
+        let mut report = Report::default();
+        report.run(checks, ctx, Some(&spec));
+        report
+            .violations
+            .into_iter()
+            .map(|v| v.id.into_owned())
+            .collect()
+    }
 
     /// Runners count checks by ID, so two checks sharing one would merge their counts.
     #[test]

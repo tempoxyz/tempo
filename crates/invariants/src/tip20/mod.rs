@@ -541,9 +541,7 @@ pub(crate) mod tests {
     use tempo_precompiles::{storage::slot_keys, tip20::TIP20Token};
     use test_case::test_case;
 
-    use crate::{
-        Check, Checked, Ran, Report, Views, configurable_account::LeafChange, storage::Diff, tx,
-    };
+    use crate::{AccountState, Change, Check, Checked, Ran, Report, Views, storage::Diff, tx};
 
     pub(crate) struct NoViews;
 
@@ -596,7 +594,7 @@ pub(crate) mod tests {
                     .unwrap_or_default(),
             )
         }
-        fn leaf(&mut self, _: Address) -> Option<LeafChange> {
+        fn account(&mut self, _: Address) -> Option<Change<AccountState>> {
             None
         }
         fn run<C>(&mut self, checks: &[Check<C>], ctx: &C) {
@@ -763,7 +761,7 @@ pub(crate) mod tests {
             fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
                 self.0.get(&(address, slot)).copied()
             }
-            fn leaf(&mut self, _: Address) -> Option<LeafChange> {
+            fn account(&mut self, _: Address) -> Option<Change<AccountState>> {
                 None
             }
             fn run<C>(&mut self, _: &[Check<C>], _: &C) {}

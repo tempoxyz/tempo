@@ -1,45 +1,45 @@
-//! Account keychain invariants: key authorization and permanent revocation lifecycle, spending
-//! limit updates and enforcement, call scoping, witness burning, committed call checks, and
-//! view consistency.
+//! The account keychain: the access key that signed a committed transaction, judged against its
+//! row and spending limits around the transaction, and the key authorization it carried.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    sync::Arc,
 };
 
 use alloy_primitives::{Address, B256, Log, U256};
 use alloy_sol_types::SolEventInterface;
 use tempo_contracts::precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS,
-    IAccountKeychain::{
-        IAccountKeychainEvents, KeyInfo, SignatureType, getKeyCall,
-        getRemainingLimitWithPeriodCall, getRemainingLimitWithPeriodReturn,
-    },
+    IAccountKeychain::{AccessKeySpend, IAccountKeychainEvents, SpendingLimitUpdated},
     PATH_USD_ADDRESS,
 };
 use tempo_precompiles::{
     account_keychain::{
         AccountKeychain, AuthorizedKey, SpendingLimitState, StoredSignatureType,
-        ZERO_PERIODIC_REMAINING_SENTINEL,
+        ZERO_PERIODIC_REMAINING_SENTINEL, slots,
     },
     error::Result as PrecompileResult,
-    storage::{LayoutCtx, Storable, StorageOps},
+    storage::{LayoutCtx, Mapping, Slot, Storable, StorageKey as _, StorageOps},
 };
+use tempo_primitives::TempoTxEnvelope;
 
 use crate::{
-    Observe, ObserveError, TempoHardfork, Views,
+    Change, TempoEvmKind, TempoHardfork, Tx, TxWrite,
+    configurable_account::Role,
+    fee_amm,
     model::{Reader, Scope, around},
-    storage::{Change, Changed, Diff},
-    view,
+    storage::{Changed, Diff},
 };
 
+pub mod authorization;
 mod calls;
 mod checks;
 pub mod probe;
 
 pub use checks::{
-    CALL, CHECKS, EXPIRED, FLOW_CHECKS, KEY_EVENTS, KEY_LIFECYCLE, LIMITS, REVOKED, SPEND_LIMIT,
-    WITNESS,
+    CALL, CHECKS, EXPIRED, FEE_REFUND, FLOW_CHECKS, KEY_EVENTS, KEY_LIFECYCLE, LIMITS, REVOKED,
+    SPEND_LIMIT, WITNESS,
 };
 
 /// Counter of account keychain view or probe reads that failed unexpectedly.
@@ -48,123 +48,262 @@ pub const VIEW: &str = "TEMPO-KEYCHAIN-VIEW";
 const MAX_PROBED_KEYS: usize = 16;
 const MAX_PROBED_LIMITS: usize = 16;
 
-/// The state of an access key at a point in time, from `IAccountKeychain` views.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Key {
-    pub info: KeyInfo,
-    pub limit: getRemainingLimitWithPeriodReturn,
+/// A committed transaction signed by `key_id`, one of its sender's access keys.
+#[derive(Debug, Clone)]
+pub struct AccessKeyTx {
+    pub tx: Arc<Tx>,
+    pub key_id: Address,
+    /// The key's row before and after the transaction.
+    pub key: Change<AuthorizedKey>,
+    /// Whether the transaction's own key authorization registered the key it is signed by.
+    pub authorizes_itself: bool,
+    /// The token the fee was paid in, `Some(None)` when none was, `None` when calls were not
+    /// traced.
+    pub fee_token: Option<Option<Address>>,
+    /// The key's limits per token: the fee token's first, then the tokens in the order the keychain
+    /// first logged a spend of them.
+    pub tokens: Vec<TokenSpends>,
 }
 
-/// Where to read an access key's state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct At {
-    pub keychain: Address,
-    pub account: Address,
-    pub key: Address,
+/// An access key's limit in one token around its transaction, and the spends it logged in it.
+#[derive(Debug, Clone)]
+pub struct TokenSpends {
     pub token: Address,
-}
-
-impl Observe for Key {
-    type At<'a> = At;
-
-    /// Reads `account`'s access key `key` and its remaining limit for `token`
-    /// from the keychain at `keychain`.
-    fn observe<V: Views>(views: &mut V, at: Self::At<'_>) -> Result<Self, ObserveError<V::Error>> {
-        let At {
-            keychain,
-            account,
-            key,
-            token,
-        } = at;
-        Ok(Self {
-            info: view(
-                views,
-                keychain,
-                getKeyCall {
-                    account,
-                    keyId: key,
-                },
-            )?,
-            limit: view(
-                views,
-                keychain,
-                getRemainingLimitWithPeriodCall {
-                    account,
-                    keyId: key,
-                    token,
-                },
-            )?,
-        })
-    }
-}
-
-/// Reads `account`'s access key `key` and its remaining limit for `token` from `keychain`.
-pub fn key_state<V: Views>(
-    views: &mut V,
-    keychain: Address,
-    account: Address,
-    key: Address,
-    token: Address,
-) -> Result<Key, ObserveError<V::Error>> {
-    Key::observe(
-        views,
-        At {
-            keychain,
-            account,
-            key,
-            token,
-        },
-    )
-}
-
-/// What a block's spends under one `(account, key, token)` did, against the key's state before
-/// the block. A key that state does not know may have been authorized in the same block, so it is
-/// not judged.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Spend {
-    pub key: Key,
-    pub timestamp: u64,
-    /// Whether the block also updated this key's limit for this token.
+    /// The key's limit in the token before and after the transaction.
+    pub limit: Change<SpendingLimitState>,
+    /// The spends, in log order.
+    pub spends: Vec<AccessKeySpend>,
+    /// Whether the transaction also set the key's limit in the token.
     pub limit_updated: bool,
-    pub amount: U256,
+    /// The remainders the transaction wrote to the limit before settling its fee, in order; `None`
+    /// when it failed or its writes were not recorded.
+    pub written: Option<Vec<U256>>,
 }
 
-impl fmt::Display for Spend {
+impl TokenSpends {
+    /// What the key could spend of the token as `k` started: the limit `k`'s own authorization set,
+    /// else the full limit once a periodic limit's period has ended, else the prior remainder.
+    fn start(&self, k: &AccessKeyTx) -> U256 {
+        let before = &self.limit.before;
+        if k.authorizes_itself {
+            U256::from(self.limit.after.max)
+        } else if before.period != 0 && k.tx.block.timestamp >= before.period_end {
+            U256::from(before.max)
+        } else {
+            remaining(before.remaining, before.period)
+        }
+    }
+}
+
+impl fmt::Display for TokenSpends {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "key {}", self.key.info.keyId)
+        write!(f, "token {}", self.token)
     }
 }
 
-/// Builds the `Spend` subject for a block's spends under one key and token.
-pub fn spend(key: Key, timestamp: u64, limit_updated: bool, amount: U256) -> Spend {
-    Spend {
-        key,
-        timestamp,
-        limit_updated,
-        amount,
+impl AccessKeyTx {
+    /// The key's row its spends are judged by: as the transaction's own authorization registered
+    /// it, else as it stood before the transaction.
+    pub fn spending_key(&self) -> &AuthorizedKey {
+        if self.authorizes_itself {
+            &self.key.after
+        } else {
+            &self.key.before
+        }
+    }
+
+    /// The tokens whose limits the spend checks judge: none unless the key enforces limits, and
+    /// not those whose limit the transaction also sets.
+    fn limited_tokens(&self) -> impl Iterator<Item = &TokenSpends> {
+        self.tokens
+            .iter()
+            .filter(|token| self.spending_key().enforce_limits && !token.limit_updated)
     }
 }
 
-/// Checks account keychain storage diffs, events, spends, committed calls, and view probes.
+impl fmt::Display for AccessKeyTx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} signed by access key {}", self.tx, self.key_id)
+    }
+}
+
+/// What a limit of `period` storing `stored` lets its key spend: a periodic limit stores a
+/// spent-down period as `U256::MAX`, so that its row stays distinguishable from an unset one.
+fn remaining(stored: U256, period: u64) -> U256 {
+    if period != 0 && stored == ZERO_PERIODIC_REMAINING_SENTINEL {
+        U256::ZERO
+    } else {
+        stored
+    }
+}
+
+fn key_around<R: Reader>(
+    reader: &mut R,
+    diff: &Diff,
+    account: Address,
+    key_id: Address,
+) -> Option<Change<AuthorizedKey>> {
+    let row = Slot::<AuthorizedKey>::new(
+        key_id.mapping_slot(account.mapping_slot(slots::KEYS)),
+        ACCOUNT_KEYCHAIN_ADDRESS,
+    );
+    around(reader, diff, &row)
+}
+
+fn limit_around<R: Reader>(
+    reader: &mut R,
+    diff: &Diff,
+    account: Address,
+    key_id: Address,
+    token: Address,
+) -> Option<Change<SpendingLimitState>> {
+    let limits = Mapping::<_, Mapping<Address, SpendingLimitState>>::new(
+        slots::SPENDING_LIMITS,
+        ACCOUNT_KEYCHAIN_ADDRESS,
+    );
+    let limit = &limits[AccountKeychain::spending_limit_key(account, key_id)][token];
+    let remaining = around(reader, diff, &limit.remaining)?;
+    let max = around(reader, diff, &limit.max)?;
+    let period = around(reader, diff, &limit.period)?;
+    let period_end = around(reader, diff, &limit.period_end)?;
+    Some(Change {
+        before: SpendingLimitState {
+            remaining: remaining.before,
+            max: max.before,
+            period: period.before,
+            period_end: period_end.before,
+        },
+        after: SpendingLimitState {
+            remaining: remaining.after,
+            max: max.after,
+            period: period.after,
+            period_end: period_end.after,
+        },
+    })
+}
+
+/// Check lifecycle transitions and views independently of the transaction's signer.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
-    let timestamp = scope.timestamp.saturating_to::<u64>();
-    if let Some(diff) = scope.diff {
-        if let Some((flows, spends)) = Flows::read(reader, diff, timestamp) {
-            let at = probe_at_step(reader, &flows, timestamp);
-            for s in &spends {
-                reader.run(CHECKS, s);
-            }
-            reader.run(FLOW_CHECKS, &flows);
+    let timestamp = scope.block.timestamp;
+    let Some(diff) = scope.diff else {
+        if (scope.selected)(&ACCOUNT_KEYCHAIN_ADDRESS) {
+            let at = probe_at_snapshot(reader, timestamp);
             reader.probe::<probe::KeychainProbe>(&at, ACCOUNT_KEYCHAIN_ADDRESS, VIEW);
         }
         return;
-    }
-
-    if !(scope.selected)(&ACCOUNT_KEYCHAIN_ADDRESS) {
+    };
+    if !reader.is_precompile(&ACCOUNT_KEYCHAIN_ADDRESS) {
         return;
     }
-    let at = probe_at_snapshot(reader, timestamp);
-    reader.probe::<probe::KeychainProbe>(&at, ACCOUNT_KEYCHAIN_ADDRESS, VIEW);
+    if let Some(flows) = Flows::read(reader, diff, timestamp) {
+        let at = probe_at_step(reader, &flows, timestamp);
+        reader.run(FLOW_CHECKS, &flows);
+        reader.probe::<probe::KeychainProbe>(&at, ACCOUNT_KEYCHAIN_ADDRESS, VIEW);
+    }
+    let Some(tx) = diff.ran.tx() else {
+        return;
+    };
+    let TempoTxEnvelope::AA(aa) = tx.inner() else {
+        return;
+    };
+    let access_key = tx
+        .authority
+        .keys
+        .iter()
+        .find(|key| key.role == Role::AccessKey)
+        .map(|key| key.account);
+    let authorization = aa.tx().key_authorization.as_ref();
+    if let Some(authorization) = authorization
+        && let Some(model) =
+            authorization::KeyAuthorizationTx::new(reader, diff, tx, authorization, access_key)
+    {
+        reader.run(authorization::CHECKS, &model);
+    }
+    let Some(key_id) = access_key else {
+        return;
+    };
+    let account = tx.signer();
+    let Some(key) = key_around(reader, diff, account, key_id) else {
+        return;
+    };
+    let updated: Vec<_> = diff
+        .events::<SpendingLimitUpdated>(ACCOUNT_KEYCHAIN_ADDRESS)
+        .into_iter()
+        .filter(|update| update.account == account && update.publicKey == key_id)
+        .map(|update| update.token)
+        .collect();
+    // Settlement's `Transfer` names the fee token, and is kept when the transaction fails. A zone
+    // escrows the fee without a log and logs only its payment to the beneficiary.
+    let settled_to = match tx.block.kind {
+        TempoEvmKind::L1 => fee_amm::TIP_FEE_MANAGER_ADDRESS,
+        TempoEvmKind::Zone => tx.block.beneficiary,
+    };
+    let fee_token = fee_amm::settlement(diff, settled_to).map(|mut transfers| {
+        transfers
+            .find(|(_, transfer)| transfer.from == tx.fee_payer)
+            .map(|(token, _)| token)
+    });
+    let spends: Vec<_> = diff
+        .events::<AccessKeySpend>(ACCOUNT_KEYCHAIN_ADDRESS)
+        .into_iter()
+        .filter(|spend| spend.account == account && spend.publicKey == key_id)
+        .collect();
+    let mut tokens: Vec<TokenSpends> = Vec::new();
+    for token in fee_token
+        .flatten()
+        .into_iter()
+        .chain(spends.iter().map(|spend| spend.token))
+    {
+        if tokens.iter().any(|t| t.token == token) {
+            continue;
+        }
+        let Some(limit) = limit_around(reader, diff, account, key_id, token) else {
+            return;
+        };
+        // `remaining` is the first slot of the limit's row.
+        let remaining_slot = token.mapping_slot(
+            AccountKeychain::spending_limit_key(account, key_id)
+                .mapping_slot(slots::SPENDING_LIMITS),
+        );
+        let written = tx.writes.as_ref().map(|writes| {
+            writes
+                .iter()
+                .filter_map(|write| match write {
+                    TxWrite::Persistent(change)
+                        if change.address == ACCOUNT_KEYCHAIN_ADDRESS
+                            && change.slot == remaining_slot =>
+                    {
+                        Some(change.after)
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        tokens.push(TokenSpends {
+            token,
+            limit,
+            spends: spends
+                .iter()
+                .filter(|spend| spend.token == token)
+                .cloned()
+                .collect(),
+            limit_updated: updated.contains(&token),
+            written,
+        });
+    }
+    let authorizes_itself =
+        authorization.is_some_and(|authorization| authorization.key_id == key_id);
+    reader.run(
+        CHECKS,
+        &AccessKeyTx {
+            tx: Arc::clone(tx),
+            key_id,
+            key,
+            authorizes_itself,
+            fee_token,
+            tokens,
+        },
+    );
 }
 
 /// Decoded raw word of `AccountKeychain.keys[account][keyId]`.
@@ -202,15 +341,6 @@ impl StoredKey {
     }
 }
 
-/// Decodes `SpendingLimitState.remaining`, translating the T7+ periodic zero sentinel.
-pub(super) fn effective_stored_remaining(remaining: U256, period: u64) -> U256 {
-    if period != 0 && remaining == ZERO_PERIODIC_REMAINING_SENTINEL {
-        U256::ZERO
-    } else {
-        remaining
-    }
-}
-
 /// Computes `(remaining, period_end)` for a stored key and limit state at `timestamp`, matching
 /// `AccountKeychain::effective_limit_state_with_key`.
 pub(super) fn expected_effective_limit(
@@ -225,7 +355,7 @@ pub(super) fn expected_effective_limit(
     if limit.period == 0 {
         return (limit.remaining, 0);
     }
-    let remaining = effective_stored_remaining(limit.remaining, limit.period);
+    let remaining = remaining(limit.remaining, limit.period);
     if timestamp < limit.period_end {
         return (remaining, limit.period_end);
     }
@@ -250,7 +380,7 @@ pub struct Flows {
 }
 
 impl Flows {
-    fn read<R: Reader>(reader: &mut R, diff: &Diff, timestamp: u64) -> Option<(Self, Vec<Spend>)> {
+    fn read<R: Reader>(reader: &mut R, diff: &Diff, timestamp: u64) -> Option<Self> {
         let has_writes = diff.contracts().any(|c| c == ACCOUNT_KEYCHAIN_ADDRESS);
         let has_logs = diff.logs_from(ACCOUNT_KEYCHAIN_ADDRESS).next().is_some();
         let has_calls = diff
@@ -292,7 +422,6 @@ impl Flows {
         let mut limit_events: BTreeMap<(Address, Address, Address), LimitEventSummary> =
             BTreeMap::new();
         let mut witness_burned_events: BTreeSet<(Address, B256)> = BTreeSet::new();
-        let mut spend_totals: BTreeMap<(Address, Address, Address), U256> = BTreeMap::new();
 
         for (idx, event) in keychain_events(diff.logs_from(ACCOUNT_KEYCHAIN_ADDRESS)).enumerate() {
             match event {
@@ -333,10 +462,6 @@ impl Flows {
                         .or_default();
                     entry.spends += 1;
                     entry.last_spend_order = Some(idx);
-                    let total = spend_totals
-                        .entry((e.account, e.publicKey, e.token))
-                        .or_default();
-                    *total = total.saturating_add(e.amount);
                 }
                 IAccountKeychainEvents::KeyAuthorizationWitnessBurned(e) => {
                     witness_burned_events.insert((e.account, e.witness));
@@ -407,7 +532,10 @@ impl Flows {
                 .get(&(account, key_id))
                 .cloned()
                 .unwrap_or_else(|| read_key_around(reader, diff, &kc, account, key_id));
-            let (before, after) = read_limit_around(reader, diff, &kc, account, key_id, token);
+            let (before, after) = limit_around(reader, diff, account, key_id, token)
+                .map_or((None, None), |change| {
+                    (Some(change.before), Some(change.after))
+                });
             let ev = limit_events
                 .remove(&(account, key_id, token))
                 .unwrap_or_default();
@@ -430,55 +558,6 @@ impl Flows {
                 spends: ev.spends,
                 last_spend_order: ev.last_spend_order,
             });
-        }
-
-        // Build Spend subjects for the existing spending-enforcement checks.
-        let mut spends = Vec::with_capacity(spend_totals.len());
-        for ((account, key_id, token), amount) in spend_totals {
-            let (key_before, _) = key_states
-                .get(&(account, key_id))
-                .cloned()
-                .unwrap_or_else(|| read_key_around(reader, diff, &kc, account, key_id));
-            let (limit_before, _) = read_limit_around(reader, diff, &kc, account, key_id, token);
-            let (Some(StoredKey::Valid(k)), Some(l)) = (key_before, limit_before) else {
-                continue;
-            };
-            let info = if k.expiry == 0 || k.is_revoked {
-                KeyInfo {
-                    signatureType: SignatureType::Secp256k1,
-                    keyId: Address::ZERO,
-                    expiry: 0,
-                    enforceLimits: false,
-                    isRevoked: k.is_revoked,
-                }
-            } else {
-                KeyInfo {
-                    signatureType: k.signature_type.into(),
-                    keyId: key_id,
-                    expiry: k.expiry,
-                    enforceLimits: k.enforce_limits,
-                    isRevoked: false,
-                }
-            };
-            let remaining = effective_stored_remaining(l.remaining, l.period);
-            let limit_updated = limits.iter().any(|f| {
-                f.account == account
-                    && f.key_id == key_id
-                    && f.token == token
-                    && !f.updates.is_empty()
-            });
-            spends.push(spend(
-                Key {
-                    info,
-                    limit: getRemainingLimitWithPeriodReturn {
-                        remaining,
-                        periodEnd: l.period_end,
-                    },
-                },
-                timestamp,
-                limit_updated,
-                amount,
-            ));
         }
 
         let all_witnesses: BTreeSet<(Address, B256)> = written_witnesses
@@ -504,19 +583,16 @@ impl Flows {
         }
 
         let tx = diff.ran.tx();
-        Some((
-            Self {
-                is_tx: tx.is_some(),
-                tx_success: tx.is_some_and(|t| t.success),
-                timestamp,
-                spec,
-                keys,
-                limits,
-                witnesses,
-                calls,
-            },
-            spends,
-        ))
+        Some(Self {
+            is_tx: tx.is_some(),
+            tx_success: tx.is_some_and(|t| t.success()),
+            timestamp,
+            spec,
+            keys,
+            limits,
+            witnesses,
+            calls,
+        })
     }
 }
 
@@ -536,39 +612,6 @@ fn read_key_around<R: Reader>(
         before_word.map(StoredKey::decode),
         after_word.map(StoredKey::decode),
     )
-}
-
-fn read_limit_around<R: Reader>(
-    reader: &mut R,
-    diff: &Diff,
-    kc: &AccountKeychain,
-    account: Address,
-    key_id: Address,
-    token: Address,
-) -> (Option<SpendingLimitState>, Option<SpendingLimitState>) {
-    let limit_key = AccountKeychain::spending_limit_key(account, key_id);
-    let slot = &kc.spending_limits[limit_key][token];
-    let remaining = around(reader, diff, &slot.remaining);
-    let max = around(reader, diff, &slot.max);
-    let period = around(reader, diff, &slot.period);
-    let period_end = around(reader, diff, &slot.period_end);
-    match (remaining, max, period, period_end) {
-        (Some(r), Some(m), Some(p), Some(pe)) => (
-            Some(SpendingLimitState {
-                remaining: r.before,
-                max: m.before,
-                period: p.before,
-                period_end: pe.before,
-            }),
-            Some(SpendingLimitState {
-                remaining: r.after,
-                max: m.after,
-                period: p.after,
-                period_end: pe.after,
-            }),
-        ),
-        _ => (None, None),
-    }
 }
 
 pub(super) fn read_limit_now<R: Reader>(

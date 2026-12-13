@@ -15,9 +15,9 @@ pub use tempo_contracts::precompiles::{
 };
 
 use crate::{
-    TempoHardfork,
+    Change, TempoHardfork,
     model::{Reader, Scope, around},
-    storage::{Change, Changed, Diff},
+    storage::{Changed, Diff},
 };
 
 mod checks;
@@ -37,7 +37,7 @@ pub(crate) const LARGE_NONCE_KEY: U256 =
 /// Checks nonce manager storage diffs, events, and `getNonce` view probes.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     if let Some(diff) = scope.diff {
-        let timestamp = scope.timestamp.saturating_to::<u64>();
+        let timestamp = scope.block.timestamp;
         if let Some(flows) = Flows::read(reader, diff, timestamp) {
             let at = probe_at_step(reader, &flows);
             reader.run(CHECKS, &flows);
@@ -141,7 +141,7 @@ impl Flows {
         let tx = diff.ran.tx();
         Some(Self {
             is_tx: tx.is_some(),
-            tx_success: tx.is_some_and(|t| t.success),
+            tx_success: tx.is_some_and(|t| t.success()),
             timestamp,
             spec: reader.spec(),
             lanes,

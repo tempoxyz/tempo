@@ -45,4 +45,5 @@ thiserror.workspace = true
 alloy-eips.workspace = true
 bincode.workspace = true
 tempo-precompiles = { workspace = true, features = ["test-utils"] }
+tempo-primitives = { workspace = true, features = ["test-utils"] }
 test-case.workspace = true

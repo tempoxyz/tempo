@@ -15,7 +15,7 @@ workspace = true
 alloy-consensus.workspace = true
 alloy-eip7928.workspace = true
 alloy-eips.workspace = true
-alloy-primitives = { workspace = true, features = ["asm-keccak"] }
+alloy-primitives = { workspace = true, features = ["asm-keccak", "map-foldhash"] }
 alloy-genesis.workspace = true
 alloy-rlp.workspace = true
 bincode.workspace = true

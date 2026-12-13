@@ -6,8 +6,11 @@ use alloy_primitives::{Address, U256, U512};
 use invariants_core::{check, ensure, ensure_eq};
 use tempo_precompiles::tip_fee_manager::amm::{M, N, SCALE};
 
-use super::{Called, FeeCall, Flows, ITIPFeeAMMEvents, MIN_LIQUIDITY, PoolFlow, calls};
-use crate::{Check, Verdict};
+use super::{
+    Called, FeeCall, Flows, ITIPFeeAMMEvents, MIN_LIQUIDITY, PoolFlow, TIP_FEE_MANAGER_ADDRESS,
+    calls,
+};
+use crate::{Check, Verdict, storage::Diff};
 
 /// The fee manager's views answer. Counted by runners that probe exits, not judged by a check here.
 pub const VIEW: &str = "TEMPO-FEE-VIEW";
@@ -23,6 +26,20 @@ pub const TRANSIENT: &str = "TEMPO-FEE-TRANSIENT";
 pub const SETTLE: &str = "TEMPO-FEE-SETTLE";
 pub const ROUTE: &str = "TEMPO-FEE-ROUTE";
 pub const CALL: &str = "TEMPO-FEE-CALL";
+pub const CHARGE: &str = "TEMPO-FEE-CHARGE";
+
+pub const DIFF_CHECKS: &[Check<Diff>] = &[check! {
+    id: CHARGE,
+    doc: "Outside its calls, a transaction with a non-zero fee limit logs exactly one `Transfer` into the fee manager, from its fee payer, of its gas used at its effective gas price; one with a zero fee limit logs none. With `TEMPO-TIP20-TRANSFER-EVENTS`, its fee payer, not a sponsored transaction's sender, pays exactly that fee and no other account pays any of it.",
+    covers: ["TX10"],
+    over: |diff: &Diff| diff.ran.tx(),
+    judge: |diff, tx| {
+        let mut charged = super::settlement(diff, TIP_FEE_MANAGER_ADDRESS)?.map(|(_, t)| (t.from, t.amount));
+        // Neither collected nor settled when the fee limit is zero.
+        let fee = (!tx.fee_limit().is_zero()).then(|| (tx.fee_payer, tx.fee()));
+        ensure_eq!((charged.next(), charged.next()), (fee, None), "fee limit {}", tx.fee_limit())
+    },
+}];
 
 pub const CHECKS: &[Check<Flows>] = &[
     // More can come in than it comes to owe, such as a plain transfer or mint to it.
@@ -400,4 +417,106 @@ fn replay_events(pool: &PoolFlow) -> Option<Result<Left, Verdict>> {
         }
     }
     Some(Ok((u, v, s)))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_consensus::TxLegacy;
+    use alloy_primitives::{Bytes, Log, TxKind};
+    use alloy_sol_types::SolEvent;
+    use invariants_core::{CallKind, Effects, Frame, Outcome, Report};
+    use tempo_contracts::precompiles::{PATH_USD_ADDRESS, TIP_FEE_MANAGER_ADDRESS};
+    use tempo_precompiles::storage::slot_keys::SlotKeys;
+    use tempo_primitives::test_utils::actors;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::{BlockEnv, MIN_INV_HARDFORK, Ran, tip20::Transfer, tx::tests::legacy_tx};
+
+    enum Paid {
+        Nothing,
+        Fee,
+        FeeLimit,
+        FeeFromSender,
+        FeeTwice,
+        FeeAndInCall,
+    }
+
+    fn log(from: Address, amount: U256) -> Log {
+        Log {
+            address: PATH_USD_ADDRESS,
+            data: Transfer {
+                from,
+                to: TIP_FEE_MANAGER_ADDRESS,
+                amount,
+            }
+            .encode_log_data(),
+        }
+    }
+
+    const PRICE: u128 = 2_000_000_000_000;
+
+    /// Returns `CHARGE`'s (armed, fired) counts.
+    #[test_case(PRICE, Paid::Fee, true => (1, 0) ; "fee from fee payer")]
+    #[test_case(PRICE, Paid::FeeAndInCall, true => (1, 0) ; "fee beside a call's transfer")]
+    #[test_case(PRICE, Paid::Nothing, true => (1, 1) ; "fee not charged")]
+    #[test_case(PRICE, Paid::FeeLimit, true => (1, 1) ; "unused fee not refunded")]
+    #[test_case(PRICE, Paid::FeeFromSender, true => (1, 1) ; "fee from sender")]
+    #[test_case(PRICE, Paid::FeeTwice, true => (1, 1) ; "fee charged twice")]
+    #[test_case(0, Paid::Nothing, true => (1, 0) ; "free")]
+    #[test_case(0, Paid::Fee, true => (1, 1) ; "free but settled")]
+    #[test_case(PRICE, Paid::Nothing, false => (0, 0) ; "calls not traced")]
+    fn charge(gas_price: u128, paid: Paid, traced: bool) -> (u64, u64) {
+        let mut tx = legacy_tx(
+            BlockEnv {
+                spec: MIN_INV_HARDFORK,
+                gas_limit: 1_000_000,
+                ..Default::default()
+            },
+            TxLegacy {
+                gas_price,
+                gas_limit: 100_000,
+                to: TxKind::Call(PATH_USD_ADDRESS),
+                ..Default::default()
+            },
+            60_000,
+        );
+        let [sponsor] = actors();
+        tx.fee_payer = sponsor;
+        let (fee, sender) = (tx.fee(), tx.signer());
+        let in_call = log(sender, U256::ONE);
+        let (logs, call_logs) = match paid {
+            Paid::Nothing => (vec![], 0..0),
+            Paid::Fee => (vec![log(sponsor, fee)], 0..0),
+            Paid::FeeLimit => (vec![log(sponsor, tx.fee_limit())], 0..0),
+            Paid::FeeFromSender => (vec![log(sender, fee)], 0..0),
+            Paid::FeeTwice => (vec![log(sponsor, fee), log(sponsor, fee)], 0..0),
+            Paid::FeeAndInCall => (vec![in_call, log(sponsor, fee)], 0..1),
+        };
+        let frame = Frame {
+            parent: None,
+            kind: CallKind::Call,
+            caller: sender,
+            target: PATH_USD_ADDRESS,
+            input: Bytes::new(),
+            value: U256::ZERO,
+            outcome: Outcome::Return(Bytes::new()),
+            committed: true,
+            logs: call_logs,
+        };
+        let effects = Effects {
+            changes: Vec::new(),
+            logs,
+            calls: traced.then(|| vec![frame]),
+            ran: Ran::Tx(tx.into()),
+        };
+        let mut report = Report::default();
+        report.run(
+            DIFF_CHECKS,
+            &Diff::new(effects, &SlotKeys::default(), |_| true),
+            None,
+        );
+        let counts = report.counts[CHARGE];
+        (counts.armed, counts.fired)
+    }
 }
