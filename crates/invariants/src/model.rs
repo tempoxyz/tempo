@@ -14,7 +14,7 @@ use tempo_primitives::is_tip20_prefix;
 use crate::{
     AccountState, BlockEnv, Change, Check, Checked, Observe, Ran, StepChecked, TempoHardfork,
     TxWrite, Views,
-    dex::STABLECOIN_DEX_ADDRESS,
+    dex::{self, STABLECOIN_DEX_ADDRESS},
     fee_amm::TIP_FEE_MANAGER_ADDRESS,
     storage::{self, Changed, Diff},
 };
@@ -91,12 +91,14 @@ pub trait Reader {
 /// Whether `diff` could break `contract`'s model: it wrote its storage, moved its balance of a
 /// TIP-20 or logged its events; for the fee manager, paused or unpaused a token, which gates its
 /// pools' LP exits; for the DEX, changed a transfer policy, which decides whether its orders are
-/// stale; for either, committed a call into it, which may wrongly leave its books unchanged. For
+/// stale, or opened a transaction with a swap on it, which the swap's quote decides even where it
+/// reverted; for either, committed a call into it, which may wrongly leave its books unchanged. For
 /// storage credits, it kept a transient write to it, or created or cleared any storage slot.
 pub fn touched(diff: &Diff, contract: Address) -> bool {
     diff.logs_from(contract).next().is_some()
         || [TIP_FEE_MANAGER_ADDRESS, STABLECOIN_DEX_ADDRESS].contains(&contract)
             && diff.calls_to(contract).any(|f| f.committed)
+        || contract == STABLECOIN_DEX_ADDRESS && dex::quote::opening_swap(diff).is_some()
         || contract == STORAGE_CREDITS_ADDRESS
             && (diff
                 .changes

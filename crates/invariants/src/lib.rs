@@ -388,7 +388,12 @@ areas! {
         view: fee_amm::VIEW => "The fee manager's views answer.",
     }
     Dex {
-        model: dex::check => [dex::CHECKS, dex::FLOW_CHECKS, dex::stale::CHECKS],
+        model: dex::check => [
+            dex::CHECKS,
+            dex::FLOW_CHECKS,
+            dex::quote::STEP_CHECKS,
+            dex::stale::CHECKS,
+        ],
         view: dex::VIEW => "The stablecoin DEX's views answer.",
     }
     ConfigurableAccount {

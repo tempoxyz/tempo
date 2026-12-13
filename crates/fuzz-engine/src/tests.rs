@@ -3849,3 +3849,62 @@ fn the_beneficiarys_collected_fees_are_distributed_on_a_throwaway_state(hardfork
     );
     assert_eq!(counts(&outcome, fee_amm::exit::PAYOUT), (2, 2, 0));
 }
+
+#[test]
+fn a_dex_swap_a_transaction_opens_with_pays_what_quoting_it_returned() {
+    let base = Address::with_last_byte(1) | PATH_USD_ADDRESS;
+    let approve = ITIP20::approveCall {
+        spender: STABLECOIN_DEX_ADDRESS,
+        amount: U256::MAX,
+    };
+    let place = |is_bid, tick| IStablecoinDEX::placeCall {
+        token: base,
+        amount: 100_000_000,
+        isBid: is_bid,
+        tick,
+    };
+    let swap_in = |token_in, token_out, amount| IStablecoinDEX::swapExactAmountInCall {
+        tokenIn: token_in,
+        tokenOut: token_out,
+        amountIn: amount,
+        minAmountOut: 0,
+    };
+    let dex_calls = [
+        IStablecoinDEX::createPairCall { base }.abi_encode(),
+        place(false, 10).abi_encode(),
+        place(false, 20).abi_encode(),
+        place(true, -10).abi_encode(),
+        swap_in(PATH_USD_ADDRESS, base, 150_000_000).abi_encode(),
+        IStablecoinDEX::swapExactAmountOutCall {
+            tokenIn: base,
+            tokenOut: PATH_USD_ADDRESS,
+            amountOut: 30_000_000,
+            maxAmountIn: u128::MAX,
+        }
+        .abi_encode(),
+        // More than the asks left hold.
+        swap_in(PATH_USD_ADDRESS, base, 100_000_000).abi_encode(),
+    ];
+    let txs = [
+        (base, approve.abi_encode()),
+        (PATH_USD_ADDRESS, approve.abi_encode()),
+    ]
+    .into_iter()
+    .chain(dex_calls.map(|input| (STABLECOIN_DEX_ADDRESS, input)))
+    .enumerate()
+    .map(|(nonce, (to, input))| call(nonce as u64, to, input.into(), 5_000_000))
+    .collect();
+    let header = BlockHeaderInput::Context(context(MIN_INV_HARDFORK, 0));
+    let outcome = run(genesis(), vec![block(header, txs)]);
+    let reverted: Vec<_> = outcome
+        .receipts
+        .iter()
+        .map(|receipt| receipt.outcome != TxOutcome::Success)
+        .collect();
+    assert_eq!(
+        reverted,
+        [false, false, false, false, false, false, false, false, true]
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    assert_eq!(counts(&outcome, dex::QUOTE), (3, 3, 0));
+}
