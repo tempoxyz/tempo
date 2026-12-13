@@ -55,7 +55,7 @@ pub const CHECKS: &[Check<Tx>] = &[
     },
     check! {
         id: GAS_BOUNDS,
-        doc: "Every non-system transaction stays within the hardfork per-transaction and block gas caps, records and covers the EIP-7623 calldata floor, and respects the fork's refund cap.",
+        doc: "Every non-system transaction stays within the hardfork per-transaction and block gas caps, records and covers the EIP-7623 calldata floor, and never refunds more gas than it spent.",
         tip: "TIP-1000",
         covers: ["BGL4", "GP9", "GP11", "GP12", "GP13", "TEMPO-BLOCK3", "TEMPO-GAS2", "TEMPO-GAS3", "TEMPO-GAS4"],
         judge: |tx: &Tx| {
@@ -336,21 +336,23 @@ impl Checked<TempoHardfork> for Tx {
 /// Sender state and creation counts observed around a committed non-system transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxState {
+    /// The committed transaction.
     pub tx: Arc<Tx>,
+    /// The sender's account before and after, `None` for a state that lacks it.
     pub sender: Option<Change<AccountState>>,
     /// Every 2D nonce the transaction changed, by account and nonce key, in order.
     pub nonces_2d: Vec<(Address, U256, Change<u64>)>,
+    /// Storage slots it took from zero to nonzero, outside TIP-1060-exempt and precompile accounts.
     pub created_slots: u64,
+    /// Contracts its committed CREATE frames deployed.
     pub created_contracts: u64,
+    /// Bytes of code those contracts returned.
     pub created_code_bytes: u64,
-    /// The expiry an expiring-nonce transaction's replay entry held before and after it, `None`
-    /// for other transactions or a state that lacks the entry.
+    /// An expiring-nonce transaction's replay-entry expiry before and after, else `None`.
     pub expiring_nonce_seen: Option<Change<u64>>,
-    /// A CREATE transaction's first call frame and the account that frame targets, `None` for
-    /// other transactions, one that ran no frame, or a state that lacks the account.
+    /// A CREATE transaction's first frame and the account it targets, else `None`.
     pub create: Option<(Frame, Change<AccountState>)>,
-    /// The slots a failed transaction changed beyond its protocol bookkeeping (see [`ROLLBACK`]),
-    /// empty for a successful one.
+    /// Slots a failed transaction changed beyond its protocol bookkeeping (see [`ROLLBACK`]).
     pub rollback_writes: Vec<SlotChange>,
 }
 
