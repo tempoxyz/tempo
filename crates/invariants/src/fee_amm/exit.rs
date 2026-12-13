@@ -1,6 +1,6 @@
-//! Every observed LP holder of a pool burning its whole position in turn, and every observed
-//! account a validator token's transfer policy forbids sending minting with it, on throwaway
-//! copies of the state.
+//! Every observed LP holder of a pool burning its whole position in turn, every observed account a
+//! validator token's transfer policy forbids sending minting with it, and a validator's collected
+//! fees in a token being distributed, on throwaway copies of the state.
 
 use std::fmt;
 
@@ -14,13 +14,14 @@ use tempo_contracts::{
 use tempo_precompiles::tip403_registry::ALLOW_ALL_POLICY_ID;
 use tempo_primitives::{TempoAddressExt, is_tip20_prefix};
 
-use super::{ITIPFeeAMM, MIN_LIQUIDITY};
+use super::{IFeeManager, ITIPFeeAMM, MIN_LIQUIDITY};
 use crate::{Batch, Check, Checked, ObserveError, TempoHardfork, Verdict, optional};
 
 pub const BURN_PRO_RATA: &str = "TEMPO-AMM-BURN-PRO-RATA";
 pub const EXIT: &str = "TEMPO-AMM-EXIT";
 pub const BLOCKED_BURN: &str = "TEMPO-AMM-BLOCKED-BURN";
 pub const BLOCKED_MINT: &str = "TEMPO-AMM-BLOCKED-MINT";
+pub const PAYOUT: &str = "TEMPO-FEE-PAYOUT";
 
 /// A pool before its observed LP holders exit it, and how each exit ended, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,7 +148,7 @@ impl Probe for Exit {
         let answers = batch.run(views)?;
         let pool = answers.decode(&pool)?;
         let total_supply = answers.decode(&supply)?;
-        let manager_sends = both(&answers, manager_sends);
+        let manager_sends = all(&answers, manager_sends);
 
         let mut mints = Vec::new();
         for (minter, sends, balance) in minters {
@@ -192,30 +193,13 @@ impl Probe for Exit {
                     liquidity,
                     to: holder,
                 };
-                // TIP-20 resolves or reserves these recipients, so the holder's own policies do not
-                // say whether it can be paid.
-                let resolved = holder.is_virtual()
-                    || ZoneDepositAddress::is_reserved(&holder)
-                    || holder == RECEIVE_POLICY_GUARD_ADDRESS;
-                let access = match (
-                    manager_sends,
-                    both(&answers, sends),
-                    both(&answers, receives),
+                let access = Access::paying(
+                    holder,
                     unpaused,
-                ) {
-                    _ if resolved => None,
-                    (Some(manager), Some(sends), Some(receives), Some(unpaused)) => Some(Access {
-                        // The zero address and token addresses never receive a transfer.
-                        free: unpaused
-                            && !holder.is_zero()
-                            && !is_tip20_prefix(holder)
-                            && manager
-                            && sends
-                            && receives,
-                        forbidden: !manager || !receives,
-                    }),
-                    _ => None,
-                };
+                    manager_sends,
+                    all(&answers, sends),
+                    all(&answers, receives),
+                );
                 burns.push((
                     holder,
                     liquidity,
@@ -266,13 +250,46 @@ pub struct ExitBurn {
     pub outcome: Option<Outcome>,
 }
 
-/// What the pool tokens' pauses and transfer policies allow a holder's burn.
+/// What the tokens' pauses and transfer policies allow a payment out of the fee manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Access {
-    /// Nothing is paused and every policy lets the burn's transfers through.
+    /// Nothing is paused and every policy lets the payment's transfers through.
     pub free: bool,
-    /// A policy forbids the fee manager sending a token or the holder receiving it.
+    /// A policy forbids the fee manager sending a token or the recipient receiving it.
     pub forbidden: bool,
+}
+
+impl Access {
+    /// What the tokens allow paying `recipient`, given whether none is paused, every policy lets the
+    /// fee manager send them and `recipient` send and receive them. `None` when one of those is
+    /// unknown, or TIP-20 resolves or reserves `recipient`, so its own policies do not say whether
+    /// it can be paid.
+    fn paying(
+        recipient: Address,
+        unpaused: Option<bool>,
+        manager_sends: Option<bool>,
+        sends: Option<bool>,
+        receives: Option<bool>,
+    ) -> Option<Self> {
+        if recipient.is_virtual()
+            || ZoneDepositAddress::is_reserved(&recipient)
+            || recipient == RECEIVE_POLICY_GUARD_ADDRESS
+        {
+            return None;
+        }
+        let (unpaused, manager_sends, sends, receives) =
+            (unpaused?, manager_sends?, sends?, receives?);
+        Some(Self {
+            // The zero address and token addresses never receive a transfer.
+            free: unpaused
+                && !recipient.is_zero()
+                && !is_tip20_prefix(recipient)
+                && manager_sends
+                && sends
+                && receives,
+            forbidden: !manager_sends || !receives,
+        })
+    }
 }
 
 /// A mint with the whole validator token balance of an account its policy forbids sending.
@@ -307,26 +324,128 @@ pub struct At<'a> {
     pub actors: &'a [Address],
 }
 
-/// Pushes an authorization read under each pool token's policy, `None` for a policy not read.
-fn push_authorized<C: SolCall>(
+/// Pushes an authorization read under each token's policy, `None` for a policy not read.
+fn push_authorized<C: SolCall, const N: usize>(
     batch: &mut Batch,
-    policy_ids: [Option<u64>; 2],
+    policy_ids: [Option<u64>; N],
     call: impl Fn(u64) -> C,
-) -> [Option<Handle<C>>; 2] {
+) -> [Option<Handle<C>>; N] {
     policy_ids.map(|id| Some(batch.push(None, TIP403_REGISTRY_ADDRESS, &call(id?))))
 }
 
-/// Whether both authorization reads said yes, `None` when one is missing or reverted.
-fn both<C: SolCall<Return = bool>>(
+/// Whether every authorization read said yes, `None` when one is missing or reverted.
+fn all<C: SolCall<Return = bool>, const N: usize>(
     answers: &Answers,
-    reads: [Option<Handle<C>>; 2],
+    reads: [Option<Handle<C>>; N],
 ) -> Option<bool> {
     reads.iter().try_fold(true, |yes, read| {
         Some(yes && answers.outcome(read.as_ref()?)?.returns::<C>()?)
     })
 }
 
-/// The verdict on a burn or mint that panicked.
+/// A validator's collected fees in a token, distributed on a throwaway copy of the state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Payout {
+    /// The validator they are collected for.
+    pub validator: Address,
+    /// The token they are collected in.
+    pub token: Address,
+    /// The collected fees distributed.
+    pub amount: U256,
+    /// What the token's pause and transfer policy allow paying the validator, `None` when a read
+    /// went unanswered.
+    pub access: Option<Access>,
+    /// `None` when nothing answered it.
+    pub outcome: Option<Outcome>,
+}
+
+/// The fee manager, and the validator's collected fees in a token to distribute.
+#[derive(Debug, Clone, Copy)]
+pub struct PayoutAt {
+    /// The fee manager to read and distribute at.
+    pub fee_manager: Address,
+    /// The validator the fees are collected for.
+    pub validator: Address,
+    /// The token the fees are collected in.
+    pub token: Address,
+    /// The collected fees.
+    pub amount: U256,
+}
+
+impl Probe for Payout {
+    type At<'a> = PayoutAt;
+
+    /// Distributes the validator's fees, called by the validator.
+    fn probe<V: Simulate>(views: &mut V, at: PayoutAt) -> Result<Self, ObserveError<V::Error>> {
+        let PayoutAt {
+            fee_manager,
+            validator,
+            token,
+            amount,
+        } = at;
+        let mut batch = Batch::default();
+        let policy = batch.push(None, token, &ITIP20::transferPolicyIdCall {});
+        let paused = batch.push(None, token, &ITIP20::pausedCall {});
+        let answers = batch.run(views)?;
+        let policy_id = answers
+            .outcome(&policy)
+            .and_then(|o| o.returns::<ITIP20::transferPolicyIdCall>());
+        let unpaused = answers
+            .outcome(&paused)
+            .and_then(|o| o.returns::<ITIP20::pausedCall>())
+            .map(|paused| !paused);
+
+        let mut batch = Batch::default();
+        let manager_sends = push_authorized(&mut batch, [policy_id], |policy_id| {
+            ITIP403Registry::isAuthorizedSenderCall {
+                policyId: policy_id,
+                user: fee_manager,
+            }
+        });
+        let receives = push_authorized(&mut batch, [policy_id], |policy_id| {
+            ITIP403Registry::isAuthorizedRecipientCall {
+                policyId: policy_id,
+                user: validator,
+            }
+        });
+        let answers = batch.run(views)?;
+        let access = Access::paying(
+            validator,
+            unpaused,
+            all(&answers, manager_sends),
+            // The fee manager sends, so the validator's own sending is never checked.
+            Some(true),
+            all(&answers, receives),
+        );
+
+        let mut batch = Batch::default();
+        let distribute = batch.push(
+            Some(validator),
+            fee_manager,
+            &IFeeManager::distributeFeesCall { validator, token },
+        );
+        let outcome = batch.simulate(views)?.outcome(&distribute).cloned();
+        Ok(Self {
+            validator,
+            token,
+            amount,
+            access,
+            outcome,
+        })
+    }
+}
+
+impl fmt::Display for Payout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} fees collected for {} in {}",
+            self.amount, self.validator, self.token
+        )
+    }
+}
+
+/// The verdict on a burn, mint or payout that panicked.
 fn panicked(panic: &Panic) -> Option<Verdict> {
     Some(Verdict::Broken(format!(
         "panicked with code {}",
@@ -409,7 +528,7 @@ pub const CHECKS: &[Check<Exit>] = &[
     check! {
         id: EXIT,
         doc: "An LP holder burning its whole position never halts or panics, and succeeds whenever neither token is paused and their transfer policies let it send and receive them and the fee manager send them.",
-        covers: ["TEMPO-AMM24"],
+        covers: ["TEMPO-AMM24", "TEMPO-AMM34"],
         over: |e: &Exit| turns(e),
         judge: |_, turn| match turn.burn.outcome.as_ref()? {
             Outcome::Halt => Some(Verdict::Broken("halted".to_string())),
@@ -460,6 +579,30 @@ pub const CHECKS: &[Check<Exit>] = &[
 
 impl Checked<TempoHardfork> for Exit {
     const CHECKS: &'static [Check<Self>] = CHECKS;
+}
+
+pub const PAYOUT_CHECKS: &[Check<Payout>] = &[check! {
+    id: PAYOUT,
+    doc: "Distributing a validator's collected fees in a token never halts or panics, never succeeds while the token's transfer policy forbids the fee manager sending it or the validator receiving it, and succeeds whenever the token is not paused and its policy lets both through.",
+    covers: ["TEMPO-AMM24", "TEMPO-AMM34"],
+    judge: |payout: &Payout| match payout.outcome.as_ref()? {
+        Outcome::Halt => Some(Verdict::Broken("halted".to_string())),
+        Outcome::Return(_) => ensure!(
+            !payout.access.is_some_and(|a| a.forbidden),
+            "paid out though the policy forbids it"
+        ),
+        outcome => match outcome.revert::<GenericContractError>() {
+            Some(ContractError::Panic(panic)) => panicked(&panic),
+            _ => ensure!(
+                !payout.access.is_some_and(|a| a.free),
+                "reverted with {outcome:?} with nothing in its way"
+            ),
+        },
+    },
+}];
+
+impl Checked<TempoHardfork> for Payout {
+    const CHECKS: &'static [Check<Self>] = PAYOUT_CHECKS;
 }
 
 #[cfg(test)]
@@ -553,5 +696,38 @@ mod tests {
             judge(&exit(Some(Outcome::Halt), paid(250, 750)))[1],
             (2, 2, 1)
         );
+    }
+
+    #[test]
+    fn a_payout_succeeds_exactly_when_the_token_lets_it() {
+        let judge = |access: Option<(bool, bool)>, outcome: Option<Outcome>| {
+            let payout = Payout {
+                validator: ALICE,
+                token: Address::ZERO,
+                amount: U256::from(100),
+                access: access.map(|(free, forbidden)| Access { free, forbidden }),
+                outcome,
+            };
+            let mut report = Report::default();
+            report.run(PAYOUT_CHECKS, &payout, None);
+            let counts = report.counts[PAYOUT];
+            (counts.evaluated, counts.armed, counts.fired)
+        };
+        let returned = || Some(Outcome::Return(Bytes::new()));
+        let reverted = || Some(Outcome::Revert(Bytes::from_static(&[1, 2, 3, 4])));
+        let panicked = Some(Outcome::Revert(
+            alloy_sol_types::Panic::from(PanicKind::UnderOverflow)
+                .abi_encode()
+                .into(),
+        ));
+        assert_eq!(judge(Some((true, false)), returned()), (1, 1, 0));
+        assert_eq!(judge(Some((false, true)), reverted()), (1, 1, 0));
+        assert_eq!(judge(Some((false, false)), reverted()), (1, 1, 0));
+        assert_eq!(judge(None, reverted()), (1, 1, 0));
+        assert_eq!(judge(None, None), (1, 0, 0));
+        assert_eq!(judge(Some((false, true)), returned()), (1, 1, 1));
+        assert_eq!(judge(Some((true, false)), reverted()), (1, 1, 1));
+        assert_eq!(judge(None, panicked), (1, 1, 1));
+        assert_eq!(judge(None, Some(Outcome::Halt)), (1, 1, 1));
     }
 }

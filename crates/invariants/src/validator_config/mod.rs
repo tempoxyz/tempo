@@ -4,7 +4,8 @@
 use std::cell::{Cell, RefCell};
 
 use alloy_primitives::{Address, B256, Keccak256, U256};
-use invariants_core::{CallKind, Frame};
+use alloy_sol_types::{SolError, SolInterface};
+use invariants_core::{CallKind, Frame, Outcome, check, ensure};
 use tempo_precompiles::{
     error::TempoPrecompileError,
     storage::{
@@ -16,8 +17,12 @@ use tempo_precompiles::{
 pub use tempo_contracts::precompiles::{
     IValidatorConfig, IValidatorConfigV2, VALIDATOR_CONFIG_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS,
 };
+use tempo_contracts::precompiles::{
+    UnknownFunctionSelector, ValidatorConfigError, ValidatorConfigV2Error,
+};
 
 use crate::{
+    Check,
     model::{Reader, Scope},
     storage::{self, Change, Changed, Diff},
 };
@@ -36,6 +41,35 @@ const MAX_ENDPOINT_LEN: usize = 64 * 1024;
 /// Upper bound on dynamic array indices dereferenced from storage so slot offset math
 /// (`idx * T::SLOTS`) cannot overflow.
 pub(crate) const MAX_VEC_INDEX: u64 = u32::MAX as u64;
+
+pub const ERRORS: &str = "TEMPO-VAL-ERRORS";
+
+/// Checks over a step's calls into ValidatorConfig V1 and V2.
+pub const DIFF_CHECKS: &[Check<Diff>] = &[check! {
+    id: ERRORS,
+    doc: "A mutating call into ValidatorConfig or ValidatorConfigV2 that reverts does so with one of that precompile's errors, `UnknownFunctionSelector`, or empty data, never a panic or another error.",
+    over: |diff: &Diff| [VALIDATOR_CONFIG_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS]
+        .into_iter()
+        .flat_map(|target| diff.calls_to(target))
+        .filter(|frame| frame.kind == CallKind::Call),
+    judge: |diff, frame| {
+        let Outcome::Revert(data) = &frame.outcome else {
+            return None;
+        };
+        let declared = if frame.target == VALIDATOR_CONFIG_ADDRESS {
+            v1::decode_call(frame)?;
+            ValidatorConfigError::abi_decode(data).is_ok()
+        } else {
+            v2::decode_call(diff, frame)?;
+            ValidatorConfigV2Error::abi_decode(data).is_ok()
+        };
+        ensure!(
+            declared || data.is_empty() || UnknownFunctionSelector::abi_decode(data).is_ok(),
+            "reverted with an undeclared error: {}",
+            frame.outcome
+        )
+    },
+}];
 
 /// Checks ValidatorConfig V1 and V2 when the scope selects them or when a step committed a
 /// mutating call or log against the precompile with an empty storage diff.
@@ -503,6 +537,7 @@ mod tests {
     use alloy_primitives::{Address, Bytes, U256};
     use alloy_sol_types::SolCall;
     use invariants_core::{CallKind, Frame, Outcome, Report};
+    use test_case::test_case;
 
     use super::{
         test_util::{After, NoViews, State, put, put_string, run_step},
@@ -645,5 +680,44 @@ mod tests {
             v2::AUTHZ,
             reader.broken
         );
+    }
+
+    #[test_case(VALIDATOR_CONFIG_ADDRESS, ValidatorConfigError::unauthorized().abi_encode() => Vec::<String>::new() ; "v1 declared error")]
+    #[test_case(VALIDATOR_CONFIG_V2_ADDRESS, ValidatorConfigV2Error::unauthorized().abi_encode() => Vec::<String>::new() ; "v2 declared error")]
+    #[test_case(VALIDATOR_CONFIG_V2_ADDRESS, Vec::new() => Vec::<String>::new() ; "empty revert")]
+    #[test_case(VALIDATOR_CONFIG_V2_ADDRESS, UnknownFunctionSelector { selector: [1; 4].into() }.abi_encode() => Vec::<String>::new() ; "unknown selector")]
+    #[test_case(VALIDATOR_CONFIG_ADDRESS, ValidatorConfigV2Error::not_initialized().abi_encode() => vec![ERRORS.to_string()] ; "v1 reverts with v2 error")]
+    #[test_case(VALIDATOR_CONFIG_V2_ADDRESS, alloy_sol_types::Panic::from(0x11).abi_encode() => vec![ERRORS.to_string()] ; "v2 panics")]
+    fn errors_flags_undeclared_reverts(target: Address, data: Vec<u8>) -> Vec<String> {
+        let input = if target == VALIDATOR_CONFIG_ADDRESS {
+            IValidatorConfig::changeOwnerCall {
+                newOwner: Address::ZERO,
+            }
+            .abi_encode()
+        } else {
+            IValidatorConfigV2::transferOwnershipCall {
+                newOwner: Address::ZERO,
+            }
+            .abi_encode()
+        };
+        let frame = Frame {
+            parent: None,
+            kind: CallKind::Call,
+            caller: Address::repeat_byte(0x99),
+            target,
+            value: U256::ZERO,
+            input: input.into(),
+            outcome: Outcome::Revert(data.into()),
+            logs: 0..0,
+            committed: false,
+        };
+        let (_, diff) = run_step(|_| {}, |_| {}, Vec::new(), Some(vec![frame]));
+        let mut report = Report::default();
+        report.run(DIFF_CHECKS, &diff, Some(&crate::MIN_INV_HARDFORK));
+        report
+            .violations
+            .into_iter()
+            .map(|v| v.id.into_owned())
+            .collect()
     }
 }

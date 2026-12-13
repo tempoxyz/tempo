@@ -381,11 +381,21 @@ areas! {
     }
     FeeAmm {
         diff: [fee_amm::DIFF_CHECKS],
-        model: fee_amm::check => [fee_amm::CHECKS, fee_amm::exit::CHECKS],
+        model: fee_amm::check => [
+            fee_amm::CHECKS,
+            fee_amm::exit::CHECKS,
+            fee_amm::exit::PAYOUT_CHECKS,
+        ],
         view: fee_amm::VIEW => "The fee manager's views answer.",
     }
     Dex {
-        model: dex::check => [dex::CHECKS, dex::FLOW_CHECKS, dex::stale::CHECKS],
+        model: dex::check => [
+            dex::CHECKS,
+            dex::FLOW_CHECKS,
+            dex::quote::STEP_CHECKS,
+            dex::stale::CHECKS,
+            dex::cancel::CHECKS,
+        ],
         view: dex::VIEW => "The stablecoin DEX's views answer.",
     }
     ConfigurableAccount {
@@ -396,6 +406,7 @@ areas! {
         view: configurable_account::VIEW => "The configurable account precompile's views answer.",
     }
     ValidatorConfig {
+        diff: [validator_config::DIFF_CHECKS],
         model: validator_config::check => [validator_config::v1::CHECKS, validator_config::v2::CHECKS],
     }
     VirtualAddresses {

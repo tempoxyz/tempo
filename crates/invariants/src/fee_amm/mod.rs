@@ -42,7 +42,8 @@ pub use checks::{
 };
 pub use exit::Exit;
 
-/// Checks the fee manager's books a step wrote, and probes exits and blocked mints of its pools.
+/// Checks the fee manager's books a step wrote, and probes exits and blocked mints of its pools and
+/// distributions of its collected fees.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let fee_manager = TIP_FEE_MANAGER_ADDRESS;
     let Some(diff) = scope.diff.filter(|_| (scope.selected)(&fee_manager)) else {
@@ -50,7 +51,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     };
     let flows = Flows::read(reader, diff, scope.block.beneficiary, scope.tokens);
     reader.run(CHECKS, &flows);
-    // Pauses decide whether LP can exit.
+    // Pauses decide whether LP can exit and fees be distributed.
     let paused: Vec<Address> = diff
         .contracts()
         .filter(|&token| {
@@ -93,6 +94,33 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             actors: scope.holders,
         };
         reader.probe::<Exit>(at, fee_manager, VIEW);
+    }
+    let mut payouts: Vec<(Address, Address)> = flows
+        .fees
+        .iter()
+        .map(|fee| (fee.validator, fee.token))
+        .chain(
+            paused
+                .iter()
+                .flat_map(|&paused| scope.holders.iter().map(move |&holder| (holder, paused))),
+        )
+        .collect();
+    payouts.sort_unstable();
+    payouts.dedup();
+    for (validator, token) in payouts {
+        let Some(amount) = reader
+            .read(&manager.collected_fees[validator][token])
+            .filter(|amount| !amount.is_zero())
+        else {
+            continue;
+        };
+        let at = exit::PayoutAt {
+            fee_manager,
+            validator,
+            token,
+            amount,
+        };
+        reader.probe::<exit::Payout>(at, fee_manager, VIEW);
     }
 }
 
