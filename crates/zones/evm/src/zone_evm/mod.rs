@@ -451,9 +451,11 @@ pub(crate) mod tests {
                 gas_price: 20_000_000_000_000,
                 gas_limit: 1_000_000,
                 to: TxKind::Call(ZONE_OUTBOX_ADDRESS),
-                input: IZoneOutbox::pendingWithdrawalsCountCall {}
-                    .abi_encode()
-                    .into(),
+                input: IZoneOutbox::setMaxWithdrawalsPerBlockCall {
+                    _maxWithdrawalsPerBlock: 0,
+                }
+                .abi_encode()
+                .into(),
                 ..Default::default()
             }
             .into_signed(Signature::test_signature()),
@@ -464,12 +466,12 @@ pub(crate) mod tests {
 
         // Gas of [discarded, retry, fresh replay]. T13 fee txs keep their cache-dependent gas.
         for (hardfork, is_fee, expected) in [
-            (TempoHardfork::T13, false, [27_394; 3]),
-            (TempoHardfork::T13, true, [25_294, 27_394, 25_294]),
-            (TempoHardfork::T14, false, [39_994; 3]),
-            (TempoHardfork::T14, true, [39_994; 3]),
-            (TempoHardfork::T15, false, [39_994; 3]),
-            (TempoHardfork::T15, true, [39_994; 3]),
+            (TempoHardfork::T13, false, [28_658; 3]),
+            (TempoHardfork::T13, true, [26_558, 28_658, 26_558]),
+            (TempoHardfork::T14, false, [41_258; 3]),
+            (TempoHardfork::T14, true, [41_258; 3]),
+            (TempoHardfork::T15, false, [41_258; 3]),
+            (TempoHardfork::T15, true, [41_258; 3]),
         ] {
             let l1 = MockL1Reader::default();
             l1.seed_active_sequencer(Address::ZERO, 0, sender);

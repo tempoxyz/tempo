@@ -74,7 +74,9 @@ impl ZoneIdentity {
                         self.set_reader(caller, call.orgId, &call.readers, call.allowed)
                     }),
                     canRead(call) => view(call, |call| self.can_read(msg_sender, call.account)),
-                    orgAdmin(call) => view(call, |call| self.org_admin(call.orgId)),
+                    orgAdmin(call) => view(call, |call| {
+                        self.org_admin(msg_sender, registrar()?, call.orgId)
+                    }),
                     orgOf(call) => view(call, |call| {
                         self.org_of(msg_sender, registrar()?, call.account)
                     }),

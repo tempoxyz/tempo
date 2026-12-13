@@ -341,17 +341,87 @@ send-withdrawal amount="1000000" to="" token="0x20C00000000000000000000000000000
     HTTP_RPC=$(echo "$L1_RPC" | sed 's|^wss://|https://|' | sed 's|^ws://|http://|')
     FROM_BLOCK=$(cast block-number --rpc-url "$HTTP_RPC")
     echo "Waiting for withdrawal to be processed on L1 (from block $FROM_BLOCK)..."
+    # Match the portal's events by this request's senderTag, keccak256(sender || zone tx hash ||
+    # fallbackNonce), so another withdrawal to the same recipient is never taken for this one.
+    REQUESTED_TOPIC=$(cast sig-event "WithdrawalRequested(uint64 indexed withdrawalIndex, address indexed sender, address token, address to, uint128 amount, uint128 fee, bytes32 memo, uint64 gasLimit, uint64 fallbackNonce, bytes data, bytes revealTo)")
+    REQUESTED=$(echo "$L2_OUTPUT" | jq -r --arg topic "$REQUESTED_TOPIC" \
+        '[.logs[] | select(.topics[0] == $topic)][0] // empty | "\(.topics[2]),\(.data)"')
+    if [[ -z "$REQUESTED" ]]; then
+        echo "No WithdrawalRequested event in the L2 receipt!"
+        exit 1
+    fi
+    SENDER="0x${REQUESTED:26:40}"
+    # Prints line $1 (1-based) of DECODED, one decoded field per line. Avoids mapfile and other
+    # bash-4 features, since /bin/bash on stock macOS is bash 3.2.
+    field() { echo "$DECODED" | sed -n "${1}p"; }
+    DECODED=$(cast abi-decode \
+        --input "f(address,address,uint128,uint128,bytes32,uint64,uint64,bytes,bytes)" "${REQUESTED#*,}")
+    FALLBACK_NONCE=$(printf '0x%016x' "$(field 7 | cut -d' ' -f1)")
+    SENDER_TAG=$(cast keccak "$(cast concat-hex "$SENDER" "$L2_TX" "$FALLBACK_NONCE")" | tr '[:upper:]' '[:lower:]')
+    QUEUE_INDEX=""
     while true; do
-        LOGS=$(cast logs --address "$PORTAL" --from-block "$FROM_BLOCK" --rpc-url "$HTTP_RPC" \
-            "WithdrawalProcessed(address indexed to, bytes32 indexed senderTag, address token, uint128 amount, bool callbackSuccess)" \
-            "$TO" --json 2>/dev/null || echo "[]")
-        if [[ "$LOGS" != "[]" && "$LOGS" != "" && "$LOGS" != "null" ]]; then
-            L1_TX=$(echo "$LOGS" | jq -r '.[-1].transactionHash')
-            L1_BLOCK=$(echo "$LOGS" | jq -r '.[-1].blockNumber')
-            L1_BLOCK_DEC=$(printf '%d' "$L1_BLOCK")
-            echo "Withdrawal processed on L1! (block $L1_BLOCK_DEC)"
-            echo "Explorer: https://explore.moderato.tempo.xyz/tx/$L1_TX"
-            break
+        # Under a TIP-1150 limit the withdrawal may be queued and paid in installments, each with
+        # its own WithdrawalProcessed: wait for its record's last QueuedWithdrawalPaid instead.
+        if [[ -z "$QUEUE_INDEX" ]]; then
+            # Read WithdrawalProcessed before WithdrawalQueued: an installment is always emitted
+            # after its record was queued, so a queued record is never mistaken for a payout.
+            # Retry the poll if either lookup fails: without the queue log, an installment's
+            # WithdrawalProcessed would be taken for the whole withdrawal.
+            if ! LOGS=$(cast logs --address "$PORTAL" --from-block "$FROM_BLOCK" --rpc-url "$HTTP_RPC" \
+                "WithdrawalProcessed(address indexed to, bytes32 indexed senderTag, address token, uint128 amount, bool callbackSuccess)" \
+                "$TO" "$SENDER_TAG" --json 2>/dev/null); then
+                sleep 0.25
+                continue
+            fi
+            if ! QUEUED=$(cast logs --address "$PORTAL" --from-block "$FROM_BLOCK" --rpc-url "$HTTP_RPC" \
+                "WithdrawalQueued(address indexed token, uint256 indexed queueIndex, address to, uint128 amount, bytes32 senderTag, uint64 fallbackNonce)" \
+                "{{token}}" --json 2>/dev/null); then
+                sleep 0.25
+                continue
+            fi
+            for row in $(echo "$QUEUED" | jq -r '.[]? | "\(.topics[2]),\(.data)"'); do
+                DECODED=$(cast abi-decode --input "f(address,uint128,bytes32,uint64)" "${row#*,}")
+                if [[ "$(field 3 | tr '[:upper:]' '[:lower:]')" == "$SENDER_TAG" ]]; then
+                    QUEUE_INDEX="${row%%,*}"
+                    echo "Withdrawal queued by the token's outflow limit (queue index $(printf '%d' "$QUEUE_INDEX")); waiting for its last installment..."
+                    break
+                fi
+            done
+            if [[ -z "$QUEUE_INDEX" && "$LOGS" != "[]" && "$LOGS" != "" && "$LOGS" != "null" ]]; then
+                L1_TX=$(echo "$LOGS" | jq -r '.[-1].transactionHash')
+                L1_BLOCK_DEC=$(printf '%d' "$(echo "$LOGS" | jq -r '.[-1].blockNumber')")
+                DECODED=$(cast abi-decode --input "f(address,uint128,bool)" "$(echo "$LOGS" | jq -r '.[-1].data')")
+                if [[ "$(field 3)" != "true" ]]; then
+                    echo "Withdrawal failed on L1 and was returned to the zone (block $L1_BLOCK_DEC)."
+                    echo "Explorer: https://explore.moderato.tempo.xyz/tx/$L1_TX"
+                    exit 1
+                fi
+                echo "Withdrawal processed on L1! (block $L1_BLOCK_DEC)"
+                echo "Explorer: https://explore.moderato.tempo.xyz/tx/$L1_TX"
+                break
+            fi
+        fi
+        if [[ -n "$QUEUE_INDEX" ]]; then
+            LOGS=$(cast logs --address "$PORTAL" --from-block "$FROM_BLOCK" --rpc-url "$HTTP_RPC" \
+                "QueuedWithdrawalPaid(address indexed token, uint256 indexed queueIndex, uint128 paid, uint128 remaining)" \
+                "{{token}}" "$QUEUE_INDEX" --json 2>/dev/null || echo "[]")
+            LAST=$(echo "$LOGS" | jq -r '.[-1]? // empty | "\(.transactionHash),\(.blockNumber),\(.data)"')
+            if [[ -n "$LAST" ]]; then
+                DECODED=$(cast abi-decode --input "f(uint128,uint128)" "${LAST##*,}")
+                if [[ "$(field 2 | cut -d' ' -f1)" == "0" ]]; then
+                    L1_TX="${LAST%%,*}"
+                    L1_BLOCK=$(echo "$LAST" | cut -d, -f2)
+                    # A completion that released nothing returned the unpaid remainder to the zone.
+                    if [[ "$(field 1 | cut -d' ' -f1)" == "0" ]]; then
+                        echo "Withdrawal failed on L1 and its unpaid remainder was returned to the zone (block $(printf '%d' "$L1_BLOCK"))."
+                        echo "Explorer: https://explore.moderato.tempo.xyz/tx/$L1_TX"
+                        exit 1
+                    fi
+                    echo "Withdrawal completed on L1! (block $(printf '%d' "$L1_BLOCK"))"
+                    echo "Explorer: https://explore.moderato.tempo.xyz/tx/$L1_TX"
+                    break
+                fi
+            fi
         fi
         sleep 0.25
     done

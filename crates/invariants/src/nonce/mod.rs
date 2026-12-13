@@ -285,13 +285,9 @@ mod tests {
         assert_eq!(fired(&flow, TempoHardfork::T14), expected);
     }
 
-    #[test_case(TempoHardfork::Genesis, U256::ZERO, vec![RESERVED_KEYS] ; "genesis_protocol_key")]
-    #[test_case(TempoHardfork::Genesis, TEMPO_EXPIRING_NONCE_KEY, vec![] ; "genesis_max_key_is_regular_2d_lane")]
-    #[test_case(TempoHardfork::T0, TEMPO_EXPIRING_NONCE_KEY, vec![] ; "t0_max_key_is_regular_2d_lane")]
-    #[test_case(TempoHardfork::T1, TEMPO_EXPIRING_NONCE_KEY, vec![RESERVED_KEYS] ; "t1_expiring_key_reserved")]
     #[test_case(TempoHardfork::T14, U256::ZERO, vec![RESERVED_KEYS] ; "t14_protocol_key")]
     #[test_case(TempoHardfork::T14, TEMPO_EXPIRING_NONCE_KEY, vec![RESERVED_KEYS] ; "t14_expiring_key_reserved")]
-    fn reserved_keys_respects_fork_gate(spec: TempoHardfork, key: U256, expected: Vec<&str>) {
+    fn reserved_keys_cannot_increment(spec: TempoHardfork, key: U256, expected: Vec<&str>) {
         let flow = flow_with_lanes(
             spec,
             vec![LaneFlow {

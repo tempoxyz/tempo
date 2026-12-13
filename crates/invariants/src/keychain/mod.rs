@@ -203,12 +203,8 @@ impl StoredKey {
 }
 
 /// Decodes `SpendingLimitState.remaining`, translating the T7+ periodic zero sentinel.
-pub(super) fn effective_stored_remaining(
-    spec: TempoHardfork,
-    remaining: U256,
-    period: u64,
-) -> U256 {
-    if spec.is_t7() && period != 0 && remaining == ZERO_PERIODIC_REMAINING_SENTINEL {
+pub(super) fn effective_stored_remaining(remaining: U256, period: u64) -> U256 {
+    if period != 0 && remaining == ZERO_PERIODIC_REMAINING_SENTINEL {
         U256::ZERO
     } else {
         remaining
@@ -218,28 +214,18 @@ pub(super) fn effective_stored_remaining(
 /// Computes `(remaining, period_end)` for a stored key and limit state at `timestamp`, matching
 /// `AccountKeychain::effective_limit_state_with_key`.
 pub(super) fn expected_effective_limit(
-    spec: TempoHardfork,
     key_id: Address,
     key: &AuthorizedKey,
     limit: &SpendingLimitState,
     timestamp: u64,
 ) -> (U256, u64) {
-    if !spec.is_t2() {
+    if key_id.is_zero() || key.is_revoked || timestamp >= key.expiry {
+        return (U256::ZERO, 0);
+    }
+    if limit.period == 0 {
         return (limit.remaining, 0);
     }
-    if key_id.is_zero() && spec.is_t3() {
-        return (U256::ZERO, 0);
-    }
-    if key.is_revoked || key.expiry == 0 {
-        return (U256::ZERO, 0);
-    }
-    if spec.is_t3() && timestamp >= key.expiry {
-        return (U256::ZERO, 0);
-    }
-    if !spec.is_t3() || limit.period == 0 {
-        return (limit.remaining, 0);
-    }
-    let remaining = effective_stored_remaining(spec, limit.remaining, limit.period);
+    let remaining = effective_stored_remaining(limit.remaining, limit.period);
     if timestamp < limit.period_end {
         return (remaining, limit.period_end);
     }
@@ -474,7 +460,7 @@ impl Flows {
                     isRevoked: false,
                 }
             };
-            let remaining = effective_stored_remaining(spec, l.remaining, l.period);
+            let remaining = effective_stored_remaining(l.remaining, l.period);
             let limit_updated = limits.iter().any(|f| {
                 f.account == account
                     && f.key_id == key_id
@@ -607,12 +593,7 @@ pub(super) fn read_limit_now<R: Reader>(
 }
 
 pub(super) fn signature_type_allowed(spec: TempoHardfork, ty: StoredSignatureType) -> bool {
-    match ty {
-        StoredSignatureType::Secp256k1
-        | StoredSignatureType::P256
-        | StoredSignatureType::WebAuthn => true,
-        StoredSignatureType::ConfigurableAccount => spec.is_t14(),
-    }
+    tempo_primitives::transaction::SignatureType::from(ty).is_active_at(spec)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -682,7 +663,6 @@ pub(super) fn keychain_events<'a>(
 
 fn probe_at_step<R: Reader>(reader: &mut R, flows: &Flows, timestamp: u64) -> probe::At {
     let kc = AccountKeychain::new();
-    let spec = reader.spec();
     let mut seen_keys = BTreeSet::new();
     let mut keys = Vec::new();
 
@@ -763,7 +743,6 @@ fn probe_at_step<R: Reader>(reader: &mut R, flows: &Flows, timestamp: u64) -> pr
         .map_or(probe::PROBE_ACCOUNT, |k| k.account);
 
     probe::At {
-        spec,
         timestamp,
         zero_key_account,
         keys,
@@ -773,7 +752,6 @@ fn probe_at_step<R: Reader>(reader: &mut R, flows: &Flows, timestamp: u64) -> pr
 
 fn probe_at_snapshot<R: Reader>(reader: &mut R, timestamp: u64) -> probe::At {
     let kc = AccountKeychain::new();
-    let spec = reader.spec();
     let target_key = read_target_key(reader, &kc, probe::PROBE_ACCOUNT, probe::PROBE_MISSING_KEY);
     let stored_limit = read_limit_now(
         reader,
@@ -783,7 +761,6 @@ fn probe_at_snapshot<R: Reader>(reader: &mut R, timestamp: u64) -> probe::At {
         PATH_USD_ADDRESS,
     );
     probe::At {
-        spec,
         timestamp,
         zero_key_account: probe::PROBE_ACCOUNT,
         limits: vec![probe::TargetLimit {
@@ -1067,62 +1044,28 @@ mod tests {
         assert_eq!(fired(&flows, spec), expected);
     }
 
-    #[test_case(TempoHardfork::Genesis, 0, 2_000, vec![], vec![] ; "genesis_zero_expiry_then_nonzero_holds")]
-    #[test_case(TempoHardfork::Genesis, 0, 0, vec![], vec![] ; "genesis_repeated_zero_expiry_holds")]
-    #[test_case(TempoHardfork::Genesis, 1_500, 2_000, vec![], vec![KEY_EVENTS] ; "genesis_nonzero_then_reauth_breaks")]
-    #[test_case(TempoHardfork::T0, 0, 2_000, vec![], vec![KEY_EVENTS] ; "t0_repeated_auth_breaks")]
-    #[test_case(TempoHardfork::Genesis, 0, 2_000, vec![1], vec![KEY_EVENTS] ; "genesis_revoke_before_last_auth_breaks")]
-    fn repeated_key_authorized_respects_pre_t0_zero_expiry(
-        spec: TempoHardfork,
-        first_expiry: u64,
-        second_expiry: u64,
-        revoked: Vec<usize>,
-        expected: Vec<&str>,
-    ) {
-        let account = Address::repeat_byte(0x11);
-        let key_id = Address::repeat_byte(0x22);
-        let is_revoked = !revoked.is_empty();
-        let after = if is_revoked {
-            AuthorizedKey {
-                is_revoked: true,
-                ..Default::default()
-            }
-        } else {
-            AuthorizedKey {
-                signature_type: StoredSignatureType::P256,
-                expiry: second_expiry,
-                enforce_limits: false,
-                is_revoked: false,
-                is_admin: false,
-            }
-        };
+    #[test]
+    fn repeated_key_authorization_breaks() {
         let flows = Flows {
-            spec,
             keys: vec![KeyFlow {
-                account,
-                key_id,
+                account: Address::repeat_byte(0x11),
+                key_id: Address::repeat_byte(0x22),
                 written: true,
                 before: Some(StoredKey::Valid(AuthorizedKey::default())),
-                after: Some(StoredKey::Valid(after)),
-                authorized: vec![
-                    AuthorizedEvent {
-                        order: 0,
-                        signature_type: StoredSignatureType::Secp256k1 as u8,
-                        expiry: first_expiry,
-                    },
-                    AuthorizedEvent {
-                        order: 2,
+                after: Some(active_key(2_000, false)),
+                authorized: (0..2)
+                    .map(|order| AuthorizedEvent {
+                        order,
                         signature_type: StoredSignatureType::P256 as u8,
-                        expiry: second_expiry,
-                    },
-                ],
+                        expiry: 2_000,
+                    })
+                    .collect(),
                 admin_authorized: 0,
-                revoked,
+                revoked: vec![],
                 limit_updated: false,
             }],
             ..base_flows()
         };
-        let expected: Vec<String> = expected.into_iter().map(str::to_string).collect();
-        assert_eq!(fired(&flows, spec), expected);
+        assert_eq!(fired(&flows, flows.spec), vec![KEY_EVENTS]);
     }
 }

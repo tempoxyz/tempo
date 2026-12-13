@@ -24,7 +24,8 @@ pub struct ConfigurableAccountSimulationSpec {
 pub struct ConfigurableAccountSimulationApproval {
     /// Configured owner whose approval is modeled.
     pub owner: Address,
-    /// Omission conservatively models a maximum-size `WebAuthn` approval.
+    /// Omission conservatively models a maximum-size `WebAuthn` approval, an upper bound for every
+    /// type but SLH-DSA: an SLH-DSA owner must pass `slhDsa128`, or the estimate comes out low.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_type: Option<PrimitiveSignatureType>,
     /// `WebAuthn` data-length hint; see [`TempoTransactionRequest::key_data`](super::TempoTransactionRequest::key_data).
@@ -43,6 +44,13 @@ pub enum PrimitiveSignatureType {
     P256,
     /// A `WebAuthn` P256 assertion.
     WebAuthn,
+    /// An SLH-DSA-SHAKE-128s signature (TIP-1190), modeled at its fixed 7,889 bytes with every
+    /// byte nonzero, so the estimate is an upper bound on its calldata gas.
+    #[serde(alias = "slhDsa", alias = "slhDsa128s")]
+    SlhDsa128,
+    /// An ML-DSA-65 signature (TIP-1193), modeled at its fixed 5,262 bytes with every byte
+    /// nonzero, so the estimate is an upper bound on its calldata gas.
+    MlDsa65,
 }
 
 mod serde_configurable_account_config {

@@ -22,7 +22,7 @@ on:
         type: boolean
         default: true
       tempo-hardfork:
-        description: Tempo L1 hardfork for both phases; empty uses t14 for cold-accounts, else t13.
+        description: Tempo L1 hardfork for both phases; empty uses t15.
         type: string
         required: false
       region:
@@ -180,8 +180,9 @@ jobs:
       BENCH_RUN_KIND: ${{ inputs.run-type || 'manual' }}
       BENCH_PROVER: ${{ (inputs.prover == false || inputs.prover == 'false') && 'false' || 'true' }}
       BENCH_REGION: ${{ inputs.region || 'us-east-1' }}
-      # cold-accounts only makes commitment reads from T14.
-      BENCH_TEMPO_HARDFORK: ${{ inputs['tempo-hardfork'] || (inputs.preset == 'cold-accounts' && 't14') || 't13' }}
+      # The L1 snapshot installs the current ZonePortal runtime, which is T15's. Sequencers encode
+      # processWithdrawals for the active L1 fork's portal, so an earlier fork reverts every batch.
+      BENCH_TEMPO_HARDFORK: ${{ inputs['tempo-hardfork'] || 't15' }}
       BENCH_PRESET: ${{ inputs.preset || 'full-journey' }}
       BENCH_ACCOUNTS: ${{ inputs.accounts || '20' }}
       BENCH_COUNT: ${{ inputs.count }}
@@ -203,6 +204,8 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts
           sparse-checkout-cone-mode: true
+      - name: Private git dependencies
+        uses: $/.github/actions/private-git-deps
       - name: Resolve baseline and feature refs
         id: refs
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -281,7 +284,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: tempoxyz/tempo-multi-region-benchmark
-          ref: 2f9e304e21cbce241a117560b3677b7511aeb3cd # tempo-multi-region-benchmark main (#501)
+          ref: c07d08380ea27db8274ef1ae8058e405e42d2901 # tempo-multi-region-benchmark main (#519)
           path: benchmark
           token: ${{ steps.benchmark-token.outputs.token }}
           persist-credentials: false
@@ -355,7 +358,7 @@ jobs:
           aws-region: ${{ env.BENCH_REGION }}
           role-duration-seconds: 21600
       - name: Configure S3 transfers
-        run: bash benchmark/scripts/configure_aws_s3_transfer.sh
+        run: bash benchmark/scripts/zones_prover/configure_aws_s3_transfer.sh
       - name: Run matched benchmark phases
         id: bench
         env:

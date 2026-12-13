@@ -18,6 +18,10 @@ The two settings are never compared with each other. Runs start from:
   the last commit that completed the nightly successfully, with the prover on.
 - **Manual dispatch** of `zones-prover-benchmark.yml` on main, with every workload input.
 
+Both phases run Tempo L1 at `tempo-hardfork=t15` unless told otherwise. The L1 snapshot installs
+the current ZonePortal runtime, which is T15's, and Zone sequencers encode `processWithdrawals`
+for the active L1 fork's portal, so on an earlier fork every withdrawal batch reverts.
+
 Workload arguments override the defaults for both phases. Each phase sends `tps` journeys
 per second for 20 seconds. `l1-latency-ms=N` adds N ms to every L1 RPC round trip on the
 benchmark host, which the colocated topology otherwise answers over loopback. `recipient-mode=random` sends private transfers to fresh addresses,
@@ -30,7 +34,7 @@ many of them in one block. The summary reports the mean Zone block build time fr
 instance is one sponsored Zone transaction with 32 zero-value calls to fresh random
 addresses, so from T14 it makes 32 cold commitment reads with no L1 deposit or withdrawal
 and the ZonePortal deposit limit never applies. Setup still seeds each account once for
-pool admission. It defaults to `tempo-hardfork=t14`, and both phases run the baseline's harness,
+pool admission. Both phases run the baseline's harness,
 so the baseline must include the preset. Compare the mean Zone block build time between phases,
 for example with `derek bench zones prover=false preset=cold-accounts tps=5 accounts=500 l1-latency-ms=40`
 (at 20 TPS main cannot drain the load within the step timeout).

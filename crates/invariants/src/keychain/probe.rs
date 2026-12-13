@@ -3,12 +3,12 @@
 use std::fmt;
 
 use alloy_primitives::Address;
-use invariants_core::{Handle, Outcome, Probe, Simulate, check, ensure, ensure_eq};
+use invariants_core::{Outcome, Probe, Simulate, check, ensure, ensure_eq};
 use tempo_contracts::precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS,
     IAccountKeychain::{
-        KeyInfo, SignatureType, getAllowedCallsCall, getKeyCall, getRemainingLimitCall,
-        getRemainingLimitWithPeriodCall, getTransactionKeyCall,
+        KeyInfo, SignatureType, getAllowedCallsCall, getKeyCall, getRemainingLimitWithPeriodCall,
+        getTransactionKeyCall,
     },
 };
 use tempo_precompiles::account_keychain::{AuthorizedKey, SpendingLimitState};
@@ -27,7 +27,6 @@ pub(super) const PROBE_MISSING_KEY: Address = Address::repeat_byte(0x5e);
 /// Probe inputs: sampled keys and key-token limits along with their stored state.
 #[derive(Debug, Clone)]
 pub struct At {
-    pub(super) spec: TempoHardfork,
     pub(super) timestamp: u64,
     pub(super) zero_key_account: Address,
     pub(super) keys: Vec<TargetKey>,
@@ -54,7 +53,6 @@ pub(super) struct TargetLimit {
 /// Observations from read-only view calls against the account keychain precompile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeychainProbe {
-    spec: TempoHardfork,
     timestamp: u64,
     tx_key: Option<Outcome>,
     keys: Vec<ProbedKey>,
@@ -98,17 +96,15 @@ impl Probe for KeychainProbe {
 
         let mut key_handles = Vec::with_capacity(at.keys.len());
         let mut scope_handles = Vec::new();
-        if at.spec.is_t3() {
-            let h_zero = batch.push(
-                None,
-                ACCOUNT_KEYCHAIN_ADDRESS,
-                &getAllowedCallsCall {
-                    account: at.zero_key_account,
-                    keyId: Address::ZERO,
-                },
-            );
-            scope_handles.push((at.zero_key_account, Address::ZERO, None, None, h_zero));
-        }
+        let h_zero = batch.push(
+            None,
+            ACCOUNT_KEYCHAIN_ADDRESS,
+            &getAllowedCallsCall {
+                account: at.zero_key_account,
+                keyId: Address::ZERO,
+            },
+        );
+        scope_handles.push((at.zero_key_account, Address::ZERO, None, None, h_zero));
         for target in &at.keys {
             let h_key = batch.push(
                 None,
@@ -119,7 +115,7 @@ impl Probe for KeychainProbe {
                 },
             );
             key_handles.push((target, h_key));
-            if at.spec.is_t3() && !target.key_id.is_zero() {
+            if !target.key_id.is_zero() {
                 let h_scope = batch.push(
                     None,
                     ACCOUNT_KEYCHAIN_ADDRESS,
@@ -138,36 +134,19 @@ impl Probe for KeychainProbe {
             }
         }
 
-        enum LimitHandle {
-            WithPeriod(Handle<getRemainingLimitWithPeriodCall>),
-            Legacy(Handle<getRemainingLimitCall>),
-        }
-
         let limit_handles: Vec<_> = at
             .limits
             .iter()
             .map(|target| {
-                let h = if at.spec.is_t3() {
-                    LimitHandle::WithPeriod(batch.push(
-                        None,
-                        ACCOUNT_KEYCHAIN_ADDRESS,
-                        &getRemainingLimitWithPeriodCall {
-                            account: target.account,
-                            keyId: target.key_id,
-                            token: target.token,
-                        },
-                    ))
-                } else {
-                    LimitHandle::Legacy(batch.push(
-                        None,
-                        ACCOUNT_KEYCHAIN_ADDRESS,
-                        &getRemainingLimitCall {
-                            account: target.account,
-                            keyId: target.key_id,
-                            token: target.token,
-                        },
-                    ))
-                };
+                let h = batch.push(
+                    None,
+                    ACCOUNT_KEYCHAIN_ADDRESS,
+                    &getRemainingLimitWithPeriodCall {
+                        account: target.account,
+                        keyId: target.key_id,
+                        token: target.token,
+                    },
+                );
                 (target, h)
             })
             .collect();
@@ -184,19 +163,13 @@ impl Probe for KeychainProbe {
             .collect();
         let limits = limit_handles
             .into_iter()
-            .map(|(target, h)| {
-                let view = match &h {
-                    LimitHandle::WithPeriod(handle) => answers.outcome(handle).cloned(),
-                    LimitHandle::Legacy(handle) => answers.outcome(handle).cloned(),
-                };
-                ProbedLimit {
-                    account: target.account,
-                    key_id: target.key_id,
-                    token: target.token,
-                    stored_key: target.stored_key.clone(),
-                    stored_limit: target.stored_limit.clone(),
-                    view,
-                }
+            .map(|(target, h)| ProbedLimit {
+                account: target.account,
+                key_id: target.key_id,
+                token: target.token,
+                stored_key: target.stored_key.clone(),
+                stored_limit: target.stored_limit.clone(),
+                view: answers.outcome(&h).cloned(),
             })
             .collect();
         let scopes = scope_handles
@@ -213,7 +186,6 @@ impl Probe for KeychainProbe {
             .collect();
 
         Ok(Self {
-            spec: at.spec,
             timestamp: at.timestamp,
             tx_key: answers.outcome(&h_tx_key).cloned(),
             keys,
@@ -288,7 +260,7 @@ pub const CHECKS: &[Check<KeychainProbe>] = &[
     },
     check! {
         id: GET_LIMIT,
-        doc: "`getRemainingLimit` (pre-T3) and `getRemainingLimitWithPeriod` (T3+) agree with stored spending-limit state, returning zero for missing, revoked, or (on T3+) expired/zero keys and rolling over expired periods.",
+        doc: "`getRemainingLimitWithPeriod` agrees with stored spending-limit state, returning zero for missing, revoked, or expired/zero keys and rolling over expired periods.",
         covers: ["TEMPO-KEY2", "TEMPO-KEY5", "TEMPO-KEY10", "TEMPO-KEY14"],
         over: |p: &KeychainProbe| p.limits.iter(),
         judge: |p, l| {
@@ -298,33 +270,23 @@ pub const CHECKS: &[Check<KeychainProbe>] = &[
                 l.view.as_ref()?,
             );
             let (exp_rem, exp_end) =
-                expected_effective_limit(p.spec, l.key_id, stored_key, stored_limit, p.timestamp);
-            if p.spec.is_t3() {
-                let Some(got) = outcome.returns::<getRemainingLimitWithPeriodCall>() else {
-                    return Some(Verdict::Broken(format!(
-                        "getRemainingLimitWithPeriod reverted unexpectedly: {outcome:?}"
-                    )));
-                };
-                ensure!(
-                    got.remaining == exp_rem && got.periodEnd == exp_end,
-                    "getRemainingLimitWithPeriod returned ({}, {}), expected ({exp_rem}, {exp_end})",
-                    got.remaining,
-                    got.periodEnd
-                )
-            } else {
-                let Some(got) = outcome.returns::<getRemainingLimitCall>() else {
-                    return Some(Verdict::Broken(format!(
-                        "getRemainingLimit reverted unexpectedly: {outcome:?}"
-                    )));
-                };
-                ensure_eq!(got, exp_rem, "getRemainingLimit disagrees with stored limit")
-            }
+                expected_effective_limit(l.key_id, stored_key, stored_limit, p.timestamp);
+            let Some(got) = outcome.returns::<getRemainingLimitWithPeriodCall>() else {
+                return Some(Verdict::Broken(format!(
+                    "getRemainingLimitWithPeriod reverted unexpectedly: {outcome:?}"
+                )));
+            };
+            ensure!(
+                got.remaining == exp_rem && got.periodEnd == exp_end,
+                "getRemainingLimitWithPeriod returned ({}, {}), expected ({exp_rem}, {exp_end})",
+                got.remaining,
+                got.periodEnd
+            )
         },
     },
     check! {
         id: ALLOWED_CALLS,
         doc: "`getAllowedCalls(account, keyId)` returns unrestricted for `keyId == 0`, scoped deny-all for missing, revoked, or expired keys, and matches stored `is_scoped` for active keys.",
-        since: TempoHardfork::T3,
         over: |p: &KeychainProbe| p.scopes.iter(),
         judge: |p, s| {
             let outcome = s.view.as_ref()?;

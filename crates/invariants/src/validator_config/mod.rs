@@ -59,7 +59,9 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             }))
     {
         let flows = v2::Flows::read(reader, scope.diff, scope.block_number);
-        reader.run(v2::CHECKS, &flows);
+        if !flows.migrating {
+            reader.run(v2::CHECKS, &flows);
+        }
     }
 }
 
@@ -503,7 +505,7 @@ mod tests {
     use invariants_core::{CallKind, Frame, Outcome, Report};
 
     use super::{
-        test_util::{After, NoViews, State, put_string, run_step},
+        test_util::{After, NoViews, State, put, put_string, run_step},
         *,
     };
     use crate::{
@@ -581,7 +583,7 @@ mod tests {
 
         fn run<C>(&mut self, checks: &[Check<C>], ctx: &C) {
             let mut report = Report::default();
-            report.run(checks, ctx, Some(&TempoHardfork::T4));
+            report.run(checks, ctx, Some(&crate::MIN_INV_HARDFORK));
             self.broken
                 .extend(report.violations.into_iter().map(|v| v.id.into_owned()));
         }
@@ -608,7 +610,20 @@ mod tests {
             logs: 0..0,
             committed: true,
         };
-        let (after, diff) = run_step(|_| {}, |_| {}, Vec::new(), Some(vec![frame]));
+        let (after, diff) = run_step(
+            |s| {
+                put(
+                    s,
+                    &tempo_precompiles::validator_config_v2::ValidatorConfigV2::new()
+                        .config
+                        .is_init,
+                    true,
+                )
+            },
+            |_| {},
+            Vec::new(),
+            Some(vec![frame]),
+        );
         let mut reader = RecordingReader {
             inner: after,
             broken: Vec::new(),

@@ -90,7 +90,13 @@ jobs:
               pull_number: context.payload.issue.number,
             });
             const prAuthor = pr.user.login;
-            if (!await checkMembership(prAuthor)) {
+            const updatePR =
+              pr.user.id === 312736176 &&
+              pr.base.repo.full_name === 'tempoxyz/tempo' &&
+              pr.base.ref === 'main' &&
+              pr.head.ref === 'reth-auto-bump' &&
+              pr.head.repo?.full_name === pr.base.repo.full_name;
+            if (!updatePR && !await checkMembership(prAuthor)) {
               core.setFailed(`PR author @${prAuthor} is not a member of ${org}`);
             }
 

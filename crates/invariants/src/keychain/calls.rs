@@ -347,8 +347,7 @@ fn build_initial_limits<R: Reader>(
 }
 
 pub(super) fn judge(call: &KeychainCall) -> Option<Verdict> {
-    if call.spec.is_t2()
-        && let Some(sender) = call.tx_sender
+    if let Some(sender) = call.tx_sender
         && call.caller != sender
     {
         return Some(Verdict::Broken(format!(
@@ -368,19 +367,9 @@ pub(super) fn judge(call: &KeychainCall) -> Option<Verdict> {
             has_duplicate_token,
             limits,
         } => {
-            if *legacy && call.spec.is_t3() {
+            if *legacy {
                 return Some(Verdict::Broken(
                     "legacy authorizeKey committed on T3+".to_string(),
-                ));
-            }
-            if !*legacy && !call.spec.is_t3() {
-                return Some(Verdict::Broken(
-                    "T3+ authorizeKey committed before T3".to_string(),
-                ));
-            }
-            if witness.is_some() && !call.spec.is_t5() {
-                return Some(Verdict::Broken(
-                    "authorizeKey with witness committed before T5".to_string(),
                 ));
             }
             if key_id.is_zero() {
@@ -399,7 +388,7 @@ pub(super) fn judge(call: &KeychainCall) -> Option<Verdict> {
                     call.spec
                 )));
             }
-            if call.spec.is_t0() && *expiry <= call.timestamp {
+            if *expiry <= call.timestamp {
                 return Some(Verdict::Broken(format!(
                     "authorizeKey committed with expiry {expiry} <= timestamp {}",
                     call.timestamp
@@ -435,7 +424,7 @@ pub(super) fn judge(call: &KeychainCall) -> Option<Verdict> {
                 )));
             }
             if *enforce_limits {
-                if call.spec.is_t3() && *has_duplicate_token {
+                if *has_duplicate_token {
                     return Some(Verdict::Broken(
                         "T3+ authorizeKey committed with duplicate token limits".to_string(),
                     ));
@@ -447,28 +436,26 @@ pub(super) fn judge(call: &KeychainCall) -> Option<Verdict> {
                     let Some(after) = &lim.stored_after else {
                         continue;
                     };
-                    let eff = effective_stored_remaining(call.spec, after.remaining, after.period);
+                    let eff = effective_stored_remaining(after.remaining, after.period);
                     if eff != lim.amount {
                         return Some(Verdict::Broken(format!(
                             "initial spending limit for {} stored {eff}, expected {}",
                             lim.token, lim.amount
                         )));
                     }
-                    if call.spec.is_t3() {
-                        let expected_period_end = if lim.period == 0 {
-                            0
-                        } else {
-                            call.timestamp.saturating_add(lim.period)
-                        };
-                        if U256::from(after.max) != lim.amount
-                            || after.period != lim.period
-                            || after.period_end != expected_period_end
-                        {
-                            return Some(Verdict::Broken(format!(
-                                "initial T3 limit metadata for {} stored {after:?}, expected max={} period={} period_end={expected_period_end}",
-                                lim.token, lim.amount, lim.period
-                            )));
-                        }
+                    let expected_period_end = if lim.period == 0 {
+                        0
+                    } else {
+                        call.timestamp.saturating_add(lim.period)
+                    };
+                    if U256::from(after.max) != lim.amount
+                        || after.period != lim.period
+                        || after.period_end != expected_period_end
+                    {
+                        return Some(Verdict::Broken(format!(
+                            "initial T3 limit metadata for {} stored {after:?}, expected max={} period={} period_end={expected_period_end}",
+                            lim.token, lim.amount, lim.period
+                        )));
                     }
                 }
             }
@@ -479,7 +466,7 @@ pub(super) fn judge(call: &KeychainCall) -> Option<Verdict> {
             signature_type,
             witness,
         } => {
-            if !call.spec.is_t6() || call.spec.is_t14() {
+            if call.spec.is_t14() {
                 return Some(Verdict::Broken(format!(
                     "authorizeAdminKey committed outside [T6, T14) at {:?}",
                     call.spec
@@ -562,11 +549,6 @@ pub(super) fn judge(call: &KeychainCall) -> Option<Verdict> {
             }
         }
         Called::BurnWitness { witness } => {
-            if !call.spec.is_t5() {
-                return Some(Verdict::Broken(
-                    "burnKeyAuthorizationWitness committed before T5".to_string(),
-                ));
-            }
             let ok = matches!(
                 call.events.as_slice(),
                 [IAccountKeychainEvents::KeyAuthorizationWitnessBurned(e)]
@@ -586,11 +568,6 @@ pub(super) fn judge(call: &KeychainCall) -> Option<Verdict> {
             has_zero_target,
             ..
         } => {
-            if !call.spec.is_t3() {
-                return Some(Verdict::Broken(
-                    "setAllowedCalls committed before T3".to_string(),
-                ));
-            }
             if *empty || *has_zero_target {
                 return Some(Verdict::Broken(format!(
                     "setAllowedCalls committed with empty={empty} has_zero_target={has_zero_target}"
@@ -598,63 +575,28 @@ pub(super) fn judge(call: &KeychainCall) -> Option<Verdict> {
             }
             Some(Verdict::Holds)
         }
-        Called::RemoveAllowedCalls { .. } => {
-            if !call.spec.is_t3() {
-                return Some(Verdict::Broken(
-                    "removeAllowedCalls committed before T3".to_string(),
-                ));
-            }
-            Some(Verdict::Holds)
-        }
+        Called::RemoveAllowedCalls { .. } => Some(Verdict::Holds),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use tempo_contracts::precompiles::IAccountKeychain::KeyAuthorized;
-    use test_case::test_case;
 
     use super::*;
 
-    #[test_case(TempoHardfork::T2, true, 20, true ; "pre_t3_duplicate_token_last_entry_wins")]
-    #[test_case(TempoHardfork::T2, true, 10, false ; "pre_t3_duplicate_token_first_entry_mismatch")]
-    #[test_case(TempoHardfork::T3, false, 20, false ; "t3_rejects_duplicate_tokens")]
-    fn authorize_key_duplicate_token_limits(
-        spec: TempoHardfork,
-        legacy: bool,
-        stored_remaining: u64,
-        expect_holds: bool,
-    ) {
+    #[test]
+    fn authorize_key_duplicate_token_limits() {
         let caller = Address::repeat_byte(0x11);
         let key_id = Address::repeat_byte(0x22);
         let token = Address::repeat_byte(0x33);
 
-        let (by_token, has_duplicate_token) =
+        let (_, has_duplicate_token) =
             dedupe_initial_limits([(token, U256::from(10), 0), (token, U256::from(20), 0)]);
-        assert!(has_duplicate_token);
-        assert_eq!(by_token.len(), 1);
-        assert_eq!(by_token[&token], (U256::from(20), 0));
-
-        let limits = by_token
-            .into_iter()
-            .map(|(tok, (amount, period))| InitialLimitCheck {
-                token: tok,
-                amount,
-                period,
-                stored_after: Some(SpendingLimitState {
-                    remaining: U256::from(stored_remaining),
-                    max: u128::from(stored_remaining),
-                    period: 0,
-                    period_end: 0,
-                }),
-                mutated_later: false,
-            })
-            .collect();
-
         let call = KeychainCall {
             caller,
             tx_sender: Some(caller),
-            spec,
+            spec: TempoHardfork::T13,
             timestamp: 1_000,
             called: Called::AuthorizeKey {
                 key_id,
@@ -662,9 +604,9 @@ mod tests {
                 expiry: 2_000,
                 enforce_limits: true,
                 witness: None,
-                legacy,
+                legacy: false,
                 has_duplicate_token,
-                limits,
+                limits: vec![],
             },
             events: vec![IAccountKeychainEvents::KeyAuthorized(KeyAuthorized {
                 account: caller,
@@ -674,6 +616,6 @@ mod tests {
             })],
         };
 
-        assert_eq!(matches!(judge(&call), Some(Verdict::Holds)), expect_holds);
+        assert!(matches!(judge(&call), Some(Verdict::Broken(_))));
     }
 }

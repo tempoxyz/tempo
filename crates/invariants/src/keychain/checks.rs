@@ -136,7 +136,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
             }
             // Fresh authorization (was absent, now active).
             if before.expiry == 0 && after.expiry > 0 {
-                if f.spec.is_t0() && after.expiry <= f.timestamp {
+                if after.expiry <= f.timestamp {
                     return Some(Verdict::Broken(format!(
                         "authorized key with past/current expiry {} at timestamp {}",
                         after.expiry, f.timestamp
@@ -226,13 +226,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
             if !f.tx_success && !has_events && newly_authorized {
                 return Some(Verdict::Holds);
             }
-            // Before T0, authorizeKey accepts expiry == 0 and treats stored expiry == 0 as absent,
-            // so the same key can be authorized again in one step while prior authorizations set expiry == 0.
-            let repeated_zero_expiry_ok = !f.spec.is_t0()
-                && k.authorized[..k.authorized.len().saturating_sub(1)]
-                    .iter()
-                    .all(|a| a.expiry == 0);
-            if k.authorized.len() > 1 && !repeated_zero_expiry_ok {
+            if k.authorized.len() > 1 {
                 return Some(Verdict::Broken(format!(
                     "key emitted {} KeyAuthorized events in one step",
                     k.authorized.len()
@@ -338,8 +332,8 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
             if !has_updates && !changed {
                 return None;
             }
-            if f.spec.is_t3() && after.period != 0 {
-                let eff = effective_stored_remaining(f.spec, after.remaining, after.period);
+            if after.period != 0 {
+                let eff = effective_stored_remaining(after.remaining, after.period);
                 if eff > U256::from(after.max) {
                     return Some(Verdict::Broken(format!(
                         "periodic remaining {eff} exceeds configured max {}",
@@ -386,24 +380,22 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
                         "SpendingLimitUpdated left enforce_limits false".to_string(),
                     ));
                 }
-                if f.spec.is_t3() {
-                    if new_limit > U256::from(u128::MAX) {
-                        return Some(Verdict::Broken(format!(
-                            "SpendingLimitUpdated newLimit {new_limit} exceeds u128::MAX"
-                        )));
-                    }
-                    if U256::from(after.max) != new_limit {
-                        return Some(Verdict::Broken(format!(
-                            "stored limit max {} != SpendingLimitUpdated newLimit {new_limit}",
-                            after.max
-                        )));
-                    }
+                if new_limit > U256::from(u128::MAX) {
+                    return Some(Verdict::Broken(format!(
+                        "SpendingLimitUpdated newLimit {new_limit} exceeds u128::MAX"
+                    )));
+                }
+                if U256::from(after.max) != new_limit {
+                    return Some(Verdict::Broken(format!(
+                        "stored limit max {} != SpendingLimitUpdated newLimit {new_limit}",
+                        after.max
+                    )));
                 }
                 let spent_after_update = l
                     .last_spend_order
                     .is_some_and(|spend_order| spend_order > last_update_order);
                 if !spent_after_update && l.spends == 0 {
-                    let eff = effective_stored_remaining(f.spec, after.remaining, after.period);
+                    let eff = effective_stored_remaining(after.remaining, after.period);
                     if eff != new_limit {
                         return Some(Verdict::Broken(format!(
                             "stored remaining {eff} != SpendingLimitUpdated newLimit {new_limit}"
@@ -417,7 +409,6 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: WITNESS,
         doc: "Key-authorization witnesses only transition from unburned to burned and match `KeyAuthorizationWitnessBurned` events.",
-        since: TempoHardfork::T5,
         over: |f: &Flows| f.witnesses.iter(),
         judge: |f, w| {
             let burned = w.burned?;

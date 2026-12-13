@@ -36,8 +36,8 @@ pub mod rewards;
 pub mod roles;
 
 pub use checks::{
-    CHECKS, DIFF_CHECKS, LOGO_URI, LOGO_URI_PRE_T5, OPTED_IN_FROZEN, OPTED_IN_SUPPLY,
-    PERMIT_NONCE_MONOTONIC, QUOTE_GRAPH, SUPPLY_BALANCES, SUPPLY_CAP, TRANSFER_EVENTS,
+    CHECKS, DIFF_CHECKS, LOGO_URI, OPTED_IN_FROZEN, PERMIT_NONCE_MONOTONIC, QUOTE_GRAPH,
+    SUPPLY_BALANCES, SUPPLY_CAP, TRANSFER_EVENTS,
 };
 pub use roles::{ROLE_AUTHZ, Roles};
 
@@ -47,7 +47,6 @@ const MAX_METADATA_BYTES: usize = 4 << 20;
 /// Checks each token's storage invariants and, when a step ran, its traced calls, roles, rewards
 /// and factory deployments.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
-    let spec = reader.spec();
     let tokens: Vec<Address> = match scope.diff {
         Some(diff) => diff.contracts().filter(|&c| is_tip20_prefix(c)).collect(),
         None => scope
@@ -62,15 +61,14 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         let supply = reader
             .read(&handler.total_supply)
             .zip(reader.read(&handler.supply_cap));
-        let opted_in_supply = (!spec.is_t8())
-            .then(|| reader.read(&handler.opted_in_supply))
-            .flatten();
         let quote = scope
             .diff
             .is_none_or(|diff| handler.quote_token.changed(diff).is_some())
             .then(|| read_quote_chain(reader, token))
             .flatten();
-        let logo = (spec.is_t5() && scope.diff.is_none_or(|diff| handler.logo_uri.changed(diff)))
+        let logo = scope
+            .diff
+            .is_none_or(|diff| handler.logo_uri.changed(diff))
             .then(|| read_logo_uri(reader, &handler))
             .flatten();
         if supply.is_some() || quote.is_some() || logo.is_some() {
@@ -79,7 +77,6 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
                 &Ledger {
                     token,
                     supply,
-                    opted_in_supply,
                     quote,
                     logo,
                 },
@@ -120,8 +117,6 @@ pub struct Ledger {
     pub token: Address,
     /// `(total_supply, supply_cap)`, `None` when the state lacks either.
     pub supply: Option<(U256, U256)>,
-    /// Opted-in reward supply, `None` from T8 or when the state lacks it.
-    pub opted_in_supply: Option<u128>,
     /// Quote-token graph walk and USD quote currency check, `Some` when checked.
     pub quote: Option<Result<(), String>>,
     /// Stored TIP-1026 logo URI check, `Some` when checked.
@@ -385,24 +380,18 @@ pub(crate) fn is_protected_burn_address(
     PROTECTED
         .iter()
         .any(|(hf, addrs)| spec >= *hf && addrs.contains(&account))
-        || (spec.is_t5() && account == token)
-        || (spec.is_t12() && account.as_slice().starts_with(&Address::ZONE_PORTAL_PREFIX))
+        || account == token
+        || account.as_slice().starts_with(&Address::ZONE_PORTAL_PREFIX)
 }
 
-/// Reads `token`'s active TIP-403 transfer policy ID at `spec`.
-pub(crate) fn token_policy_id<R: Reader>(
-    reader: &mut R,
-    token: Address,
-    spec: TempoHardfork,
-) -> Option<u64> {
-    if spec.is_t9() {
-        // Packed `TokenTransferPolicy { policy_id: u64 (bytes 0..8), is_set: bool (byte 8) }`.
-        let slot = TIP403Registry::new().token_transfer_policies[token].base_slot();
-        if let Some(word) = reader.sload(TIP403_REGISTRY_ADDRESS, slot)
-            && word.byte(8) != 0
-        {
-            return Some(word.as_limbs()[0]);
-        }
+/// Reads `token`'s active TIP-403 transfer policy ID.
+pub(crate) fn token_policy_id<R: Reader>(reader: &mut R, token: Address) -> Option<u64> {
+    // Packed `TokenTransferPolicy { policy_id: u64 (bytes 0..8), is_set: bool (byte 8) }`.
+    let slot = TIP403Registry::new().token_transfer_policies[token].base_slot();
+    if let Some(word) = reader.sload(TIP403_REGISTRY_ADDRESS, slot)
+        && word.byte(8) != 0
+    {
+        return Some(word.as_limbs()[0]);
     }
     reader.read(&TIP20Token::from_address_unchecked(token).transfer_policy_id)
 }

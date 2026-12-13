@@ -66,10 +66,10 @@ pub const CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: RESERVED_KEYS,
-        doc: "Protocol nonce key 0 (and from T1, the expiring nonce key `U256::MAX`) are never stored or incremented in `NonceManager.nonces`.",
+        doc: "Protocol nonce key 0 and the expiring nonce key `U256::MAX` are never stored or incremented in `NonceManager.nonces`.",
         covers: ["TEMPO-NON10", "TEMPO-NON11"],
         over: |f: &Flows| f.lanes.iter(),
-        judge: |f, lane| {
+        judge: |_f, lane| {
             let touched =
                 lane.nonce.is_some_and(|c| c.before != c.after) || !lane.events.is_empty();
             if !touched {
@@ -80,7 +80,7 @@ pub const CHECKS: &[Check<Flows>] = &[
                     "protocol nonce key 0 was written or emitted in NonceManager".to_string(),
                 ));
             }
-            if f.spec.is_t1() && lane.nonce_key == TEMPO_EXPIRING_NONCE_KEY {
+            if lane.nonce_key == TEMPO_EXPIRING_NONCE_KEY {
                 return Some(Verdict::Broken(
                     "expiring nonce key (U256::MAX) was written or emitted in NonceManager.nonces"
                         .to_string(),
@@ -92,7 +92,6 @@ pub const CHECKS: &[Check<Flows>] = &[
     check! {
         id: EXPIRING_WINDOW,
         doc: "Each expiring nonce entry written to `expiring_nonce_seen` replaces only an absent or expired entry and expires within `(now, now + expiring_nonce_max_expiry_secs]`, and any cleared entry was already expired.",
-        since: TempoHardfork::T1,
         over: |f: &Flows| f.expiring_seen.iter(),
         judge: |f, entry| {
             let c = entry.expiry;
@@ -128,7 +127,6 @@ pub const CHECKS: &[Check<Flows>] = &[
     check! {
         id: EXPIRING_RING,
         doc: "The expiring nonce ring buffer pointer stays strictly below the active fork's ring capacity.",
-        since: TempoHardfork::T1,
         judge: |f: &Flows| {
             let ptr = f.ring_ptr?;
             let capacity = f.spec.expiring_nonce_set_capacity();

@@ -230,22 +230,15 @@ impl Flows {
                     })
                 })
                 .collect();
-            let (mut ends, mut totals) = (BTreeMap::new(), BTreeMap::new());
+            let mut ends = BTreeMap::new();
             for level in levels.iter().filter(|level| level.book == key) {
                 let handler = book.tick_level_handler(level.tick, level.is_bid);
                 let at = (level.is_bid, level.tick);
-                // From T12 the DEX reads and writes only a level's links, leaving its total stale.
                 let read = |words: &Words<'_, '_, R>| {
                     TickLevelLinks::load(words, handler.base_slot(), LayoutCtx::FULL).ok()
                 };
                 if let (Some(before), Some(after)) = (read(&before), read(&after)) {
                     ends.insert(at, Change { before, after });
-                }
-                let total = &handler.total_liquidity;
-                let read =
-                    |words: &Words<'_, '_, R>| u128::load(words, total.slot(), total.ctx()).ok();
-                if let (Some(before), Some(after)) = (read(&before), read(&after)) {
-                    totals.insert(at, Change { before, after });
                 }
             }
             let best_bid_tick = reader.borrow_mut().read(&book.best_bid_tick);
@@ -259,7 +252,6 @@ impl Flows {
                     best_ask_tick,
                     bitmap,
                     levels: ends,
-                    totals,
                 },
             );
         }
@@ -345,15 +337,6 @@ impl Flows {
         })
     }
 
-    /// The levels whose total liquidity was read, in order.
-    pub(super) fn totals(&self) -> impl Iterator<Item = Level> {
-        self.books.iter().flat_map(|(&book, b)| {
-            b.totals
-                .keys()
-                .map(move |&(is_bid, tick)| Level { book, is_bid, tick })
-        })
-    }
-
     /// The tokens whose holdings or claims the step changed.
     pub(super) fn tokens(&self) -> BTreeSet<Address> {
         self.held
@@ -428,8 +411,6 @@ pub struct Book {
     /// The links of the levels the step wrote, flipped the bitmap bit of, or moved a written order
     /// into or out of, before and after it, keyed `(is_bid, tick)`, but for those the state lacks.
     pub levels: BTreeMap<(bool, i16), Change<TickLevelLinks>>,
-    /// The total liquidity of those levels, but for those the state lacks, as it does from T12.
-    pub totals: BTreeMap<(bool, i16), Change<u128>>,
 }
 
 impl Book {
