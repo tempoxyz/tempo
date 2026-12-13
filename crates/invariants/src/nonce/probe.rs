@@ -24,7 +24,7 @@ pub struct At {
     pub(super) lanes: Vec<TargetLane>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TargetLane {
     pub(super) account: Address,
     pub(super) nonce_key: U256,
@@ -43,9 +43,7 @@ pub struct NonceProbe {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProbedLane {
-    account: Address,
-    nonce_key: U256,
-    stored: Option<u64>,
+    target: TargetLane,
     view: Option<Outcome>,
 }
 
@@ -89,10 +87,8 @@ impl Probe for NonceProbe {
         let answers = batch.run(views)?;
         let lanes = lane_handles
             .into_iter()
-            .map(|(lane, h)| ProbedLane {
-                account: lane.account,
-                nonce_key: lane.nonce_key,
-                stored: lane.stored,
+            .map(|(target, h)| ProbedLane {
+                target,
                 view: answers.outcome(&h).cloned(),
             })
             .collect();
@@ -115,7 +111,7 @@ pub const CHECKS: &[Check<NonceProbe>] = &[
         covers: ["TEMPO-NON2", "TEMPO-NON3", "TEMPO-NON7"],
         over: |p: &NonceProbe| p.lanes.iter(),
         judge: |_, lane| {
-            let (stored, view) = (lane.stored?, lane.view.as_ref()?);
+            let (stored, view) = (lane.target.stored?, lane.view.as_ref()?);
             let Some(got) = view.returns::<getNonceCall>() else {
                 return Some(Verdict::Broken(format!(
                     "getNonce reverted unexpectedly: {view:?}"
@@ -170,7 +166,11 @@ impl fmt::Display for NonceProbe {
 
 impl fmt::Display for ProbedLane {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "nonce[{}, {}]", self.account, self.nonce_key)
+        write!(
+            f,
+            "nonce[{}, {}]",
+            self.target.account, self.target.nonce_key
+        )
     }
 }
 
