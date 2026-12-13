@@ -500,7 +500,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
             "TEMPO-KEY19",
         ],
         over: |f: &Flows| f.calls.iter(),
-        judge: |_, call| calls::judge(call),
+        judge: |f, call| calls::judge(call, f.spec, f.timestamp),
     },
 ];
 

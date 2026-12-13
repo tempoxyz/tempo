@@ -33,7 +33,7 @@ pub struct At {
     pub(super) limits: Vec<TargetLimit>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TargetKey {
     pub(super) account: Address,
     pub(super) key_id: Address,
@@ -41,7 +41,7 @@ pub(super) struct TargetKey {
     pub(super) is_scoped: Option<bool>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TargetLimit {
     pub(super) account: Address,
     pub(super) key_id: Address,
@@ -62,28 +62,19 @@ pub struct KeychainProbe {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProbedKey {
-    account: Address,
-    key_id: Address,
-    stored: Option<AuthorizedKey>,
+    target: TargetKey,
     view: Option<Outcome>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProbedLimit {
-    account: Address,
-    key_id: Address,
-    token: Address,
-    stored_key: Option<AuthorizedKey>,
-    stored_limit: Option<SpendingLimitState>,
+    target: TargetLimit,
     view: Option<Outcome>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProbedScope {
-    account: Address,
-    key_id: Address,
-    stored_key: Option<AuthorizedKey>,
-    stored_is_scoped: Option<bool>,
+    target: TargetKey,
     view: Option<Outcome>,
 }
 
@@ -104,7 +95,13 @@ impl Probe for KeychainProbe {
                 keyId: Address::ZERO,
             },
         );
-        scope_handles.push((at.zero_key_account, Address::ZERO, None, None, h_zero));
+        let zero_key = TargetKey {
+            account: at.zero_key_account,
+            key_id: Address::ZERO,
+            stored: None,
+            is_scoped: None,
+        };
+        scope_handles.push((&zero_key, h_zero));
         for target in &at.keys {
             let h_key = batch.push(
                 None,
@@ -124,13 +121,7 @@ impl Probe for KeychainProbe {
                         keyId: target.key_id,
                     },
                 );
-                scope_handles.push((
-                    target.account,
-                    target.key_id,
-                    target.stored.clone(),
-                    target.is_scoped,
-                    h_scope,
-                ));
+                scope_handles.push((target, h_scope));
             }
         }
 
@@ -155,34 +146,23 @@ impl Probe for KeychainProbe {
         let keys = key_handles
             .into_iter()
             .map(|(target, h)| ProbedKey {
-                account: target.account,
-                key_id: target.key_id,
-                stored: target.stored.clone(),
+                target: target.clone(),
                 view: answers.outcome(&h).cloned(),
             })
             .collect();
         let limits = limit_handles
             .into_iter()
             .map(|(target, h)| ProbedLimit {
-                account: target.account,
-                key_id: target.key_id,
-                token: target.token,
-                stored_key: target.stored_key.clone(),
-                stored_limit: target.stored_limit.clone(),
+                target: target.clone(),
                 view: answers.outcome(&h).cloned(),
             })
             .collect();
         let scopes = scope_handles
             .into_iter()
-            .map(
-                |(account, key_id, stored_key, stored_is_scoped, h)| ProbedScope {
-                    account,
-                    key_id,
-                    stored_key,
-                    stored_is_scoped,
-                    view: answers.outcome(&h).cloned(),
-                },
-            )
+            .map(|(target, h)| ProbedScope {
+                target: target.clone(),
+                view: answers.outcome(&h).cloned(),
+            })
             .collect();
 
         Ok(Self {
@@ -225,7 +205,7 @@ pub const CHECKS: &[Check<KeychainProbe>] = &[
         ],
         over: |p: &KeychainProbe| p.keys.iter(),
         judge: |_, k| {
-            let (stored, outcome) = (k.stored.as_ref()?, k.view.as_ref()?);
+            let (stored, outcome) = (k.target.stored.as_ref()?, k.view.as_ref()?);
             let Some(got) = outcome.returns::<getKeyCall>() else {
                 return Some(Verdict::Broken(format!(
                     "getKey reverted unexpectedly: {outcome:?}"
@@ -242,7 +222,7 @@ pub const CHECKS: &[Check<KeychainProbe>] = &[
             } else {
                 KeyInfo {
                     signatureType: stored.signature_type.into(),
-                    keyId: k.key_id,
+                    keyId: k.target.key_id,
                     expiry: stored.expiry,
                     enforceLimits: stored.enforce_limits,
                     isRevoked: false,
@@ -265,12 +245,12 @@ pub const CHECKS: &[Check<KeychainProbe>] = &[
         over: |p: &KeychainProbe| p.limits.iter(),
         judge: |p, l| {
             let (stored_key, stored_limit, outcome) = (
-                l.stored_key.as_ref()?,
-                l.stored_limit.as_ref()?,
+                l.target.stored_key.as_ref()?,
+                l.target.stored_limit.as_ref()?,
                 l.view.as_ref()?,
             );
             let (exp_rem, exp_end) =
-                expected_effective_limit(l.key_id, stored_key, stored_limit, p.timestamp);
+                expected_effective_limit(l.target.key_id, stored_key, stored_limit, p.timestamp);
             let Some(got) = outcome.returns::<getRemainingLimitWithPeriodCall>() else {
                 return Some(Verdict::Broken(format!(
                     "getRemainingLimitWithPeriod reverted unexpectedly: {outcome:?}"
@@ -295,20 +275,20 @@ pub const CHECKS: &[Check<KeychainProbe>] = &[
                     "getAllowedCalls reverted unexpectedly: {outcome:?}"
                 )));
             };
-            if s.key_id.is_zero() {
+            if s.target.key_id.is_zero() {
                 return ensure!(
                     !got.isScoped && got.scopes.is_empty(),
                     "getAllowedCalls(keyId=0) returned {got:?}, expected unrestricted empty"
                 );
             }
-            let stored_key = s.stored_key.as_ref()?;
+            let stored_key = s.target.stored.as_ref()?;
             if stored_key.expiry == 0 || stored_key.is_revoked || p.timestamp >= stored_key.expiry {
                 return ensure!(
                     got.isScoped && got.scopes.is_empty(),
                     "getAllowedCalls for missing/revoked/expired key returned {got:?}, expected scoped empty"
                 );
             }
-            let is_scoped = s.stored_is_scoped?;
+            let is_scoped = s.target.is_scoped?;
             if !is_scoped {
                 return ensure!(
                     !got.isScoped && got.scopes.is_empty(),
@@ -331,7 +311,7 @@ impl fmt::Display for KeychainProbe {
 
 impl fmt::Display for ProbedKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "key[{}, {}]", self.account, self.key_id)
+        write!(f, "key[{}, {}]", self.target.account, self.target.key_id)
     }
 }
 
@@ -340,14 +320,14 @@ impl fmt::Display for ProbedLimit {
         write!(
             f,
             "limit[{}, {}, {}]",
-            self.account, self.key_id, self.token
+            self.target.account, self.target.key_id, self.target.token
         )
     }
 }
 
 impl fmt::Display for ProbedScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "scope[{}, {}]", self.account, self.key_id)
+        write!(f, "scope[{}, {}]", self.target.account, self.target.key_id)
     }
 }
 

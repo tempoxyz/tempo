@@ -19,8 +19,7 @@ use tempo_precompiles::{
         AccountKeychain, AuthorizedKey, SpendingLimitState, SpendingLimitStateHandler,
         StoredSignatureType, ZERO_PERIODIC_REMAINING_SENTINEL, slots,
     },
-    error::Result as PrecompileResult,
-    storage::{LayoutCtx, Slot, Storable, StorableType as _, StorageKey as _, StorageOps},
+    storage::{LayoutCtx, Slot, Storable, StorableType as _, StorageKey as _, packing::PackedSlot},
 };
 use tempo_primitives::TempoTxEnvelope;
 
@@ -194,7 +193,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let timestamp = scope.block.timestamp;
     let Some(diff) = scope.diff else {
         if (scope.selected)(&ACCOUNT_KEYCHAIN_ADDRESS) {
-            let at = probe_at_snapshot(reader, timestamp);
+            let at = probe_at(reader, &[], &[], timestamp);
             reader.probe::<probe::KeychainProbe>(&at, ACCOUNT_KEYCHAIN_ADDRESS, VIEW);
         }
         return;
@@ -203,7 +202,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         return;
     }
     if let Some(flows) = Flows::read(reader, diff, timestamp) {
-        let at = probe_at_step(reader, &flows, timestamp);
+        let at = probe_at(reader, &flows.keys, &flows.limits, timestamp);
         reader.run(FLOW_CHECKS, &flows);
         reader.probe::<probe::KeychainProbe>(&at, ACCOUNT_KEYCHAIN_ADDRESS, VIEW);
     }
@@ -330,21 +329,9 @@ pub(super) enum StoredKey {
     Corrupt(U256),
 }
 
-struct SingleWord(U256);
-
-impl StorageOps for SingleWord {
-    fn load(&self, _slot: U256) -> PrecompileResult<U256> {
-        Ok(self.0)
-    }
-
-    fn store(&mut self, _slot: U256, _value: U256) -> PrecompileResult<()> {
-        unreachable!("read-only word decoder")
-    }
-}
-
 impl StoredKey {
     pub(super) fn decode(word: U256) -> Self {
-        match AuthorizedKey::load(&SingleWord(word), U256::ZERO, LayoutCtx::FULL) {
+        match AuthorizedKey::load(&PackedSlot(word), U256::ZERO, LayoutCtx::FULL) {
             Ok(key) => Self::Valid(key),
             Err(_) => Self::Corrupt(word),
         }
@@ -400,16 +387,12 @@ impl Flows {
     fn read<R: Reader>(reader: &mut R, diff: &Diff, timestamp: u64) -> Option<Self> {
         let has_writes = diff.contracts().any(|c| c == ACCOUNT_KEYCHAIN_ADDRESS);
         let has_logs = diff.logs_from(ACCOUNT_KEYCHAIN_ADDRESS).next().is_some();
-        let has_calls = diff
-            .calls_to(ACCOUNT_KEYCHAIN_ADDRESS)
-            .any(|f| f.committed && calls::is_keychain_call(f));
-        if !has_writes && !has_logs && !has_calls {
+        let calls = calls::read(reader, diff);
+        if !has_writes && !has_logs && calls.is_empty() {
             return None;
         }
 
         let kc = AccountKeychain::new();
-        let spec = reader.spec();
-
         let mut written_keys: BTreeSet<(Address, Address)> = BTreeSet::new();
         for (account, key_map) in kc.keys.changed(diff) {
             for (key_id, _) in key_map.changed(diff) {
@@ -487,12 +470,6 @@ impl Flows {
             }
         }
 
-        let calls = if has_calls {
-            calls::read(reader, diff, timestamp)
-        } else {
-            Vec::new()
-        };
-
         if written_keys.is_empty()
             && written_witnesses.is_empty()
             && written_limit_tokens.is_empty()
@@ -512,11 +489,8 @@ impl Flows {
             .collect();
 
         let mut keys = Vec::with_capacity(all_keys.len());
-        let mut key_states: BTreeMap<(Address, Address), (Option<StoredKey>, Option<StoredKey>)> =
-            BTreeMap::new();
         for (account, key_id) in all_keys {
             let (before, after) = read_key_around(reader, diff, &kc, account, key_id);
-            key_states.insert((account, key_id), (before.clone(), after.clone()));
             let ev = key_events.remove(&(account, key_id)).unwrap_or_default();
             keys.push(KeyFlow {
                 account,
@@ -534,21 +508,26 @@ impl Flows {
         // Collect every (account, key_id, token) triple touched via events, calls, or storage.
         let mut all_limits: BTreeSet<(Address, Address, Address)> =
             limit_events.keys().copied().collect();
-        for &(account, key_id) in key_states.keys() {
-            let limit_key = AccountKeychain::spending_limit_key(account, key_id);
+        for k in &keys {
+            let limit_key = AccountKeychain::spending_limit_key(k.account, k.key_id);
             if let Some(tokens) = written_limit_tokens.get(&limit_key) {
                 for &token in tokens {
-                    all_limits.insert((account, key_id, token));
+                    all_limits.insert((k.account, k.key_id, token));
                 }
             }
         }
 
         let mut limits = Vec::with_capacity(all_limits.len());
         for (account, key_id, token) in all_limits {
-            let (key_before, key_after) = key_states
-                .get(&(account, key_id))
-                .cloned()
-                .unwrap_or_else(|| read_key_around(reader, diff, &kc, account, key_id));
+            // `keys` is sorted by (account, key_id), as it was built from a set.
+            let key_flow = keys
+                .binary_search_by_key(&(account, key_id), |k| (k.account, k.key_id))
+                .ok()
+                .map(|i| &keys[i]);
+            let (key_before, key_after) = key_flow.map_or_else(
+                || read_key_around(reader, diff, &kc, account, key_id),
+                |k| (k.before.clone(), k.after.clone()),
+            );
             let (before, after) = limit_around(reader, diff, account, key_id, token)
                 .map_or((None, None), |change| {
                     (Some(change.before), Some(change.after))
@@ -556,9 +535,6 @@ impl Flows {
             let ev = limit_events
                 .remove(&(account, key_id, token))
                 .unwrap_or_default();
-            let key_flow = keys
-                .iter()
-                .find(|k| k.account == account && k.key_id == key_id);
             let authorized_expiry = key_flow.and_then(|k| k.authorized.last()).map(|a| a.expiry);
             let revoked_in_step = key_flow.is_some_and(|k| !k.revoked.is_empty());
             limits.push(LimitFlow {
@@ -604,7 +580,7 @@ impl Flows {
             is_tx: tx.is_some(),
             tx_success: tx.is_some_and(|t| t.success()),
             timestamp,
-            spec,
+            spec: reader.spec(),
             keys,
             limits,
             witnesses,
@@ -633,22 +609,16 @@ fn read_key_around<R: Reader>(
 
 pub(super) fn read_limit_now<R: Reader>(
     reader: &mut R,
-    kc: &AccountKeychain,
     account: Address,
     key_id: Address,
     token: Address,
 ) -> Option<SpendingLimitState> {
-    let limit_key = AccountKeychain::spending_limit_key(account, key_id);
-    let slot = &kc.spending_limits[limit_key][token];
-    let remaining = reader.read(&slot.remaining)?;
-    let max = reader.read(&slot.max)?;
-    let period = reader.read(&slot.period)?;
-    let period_end = reader.read(&slot.period_end)?;
+    let limit = limit_row(account, key_id, token);
     Some(SpendingLimitState {
-        remaining,
-        max,
-        period,
-        period_end,
+        remaining: reader.read(&limit.remaining)?,
+        max: reader.read(&limit.max)?,
+        period: reader.read(&limit.period)?,
+        period_end: reader.read(&limit.period_end)?,
     })
 }
 
@@ -721,139 +691,98 @@ pub(super) fn keychain_events<'a>(
     logs.filter_map(|log| IAccountKeychainEvents::decode_log(log).ok().map(|e| e.data))
 }
 
-fn probe_at_step<R: Reader>(reader: &mut R, flows: &Flows, timestamp: u64) -> probe::At {
+/// Picks the keys and limits a step changed, plus a missing key and a pathUSD limit so every
+/// probe runs at least once.
+fn probe_at<R: Reader>(
+    reader: &mut R,
+    key_flows: &[KeyFlow],
+    limit_flows: &[LimitFlow],
+    timestamp: u64,
+) -> probe::At {
     let kc = AccountKeychain::new();
-    let mut seen_keys = BTreeSet::new();
-    let mut keys = Vec::new();
-
-    for k in &flows.keys {
-        if keys.len() >= MAX_PROBED_KEYS {
-            break;
-        }
-        if seen_keys.insert((k.account, k.key_id)) {
-            let stored = k.after.as_ref().and_then(StoredKey::as_valid).cloned();
-            let limit_key = AccountKeychain::spending_limit_key(k.account, k.key_id);
-            let is_scoped = reader.read(&kc.key_scopes[limit_key].is_scoped);
-            keys.push(probe::TargetKey {
-                account: k.account,
-                key_id: k.key_id,
-                stored,
-                is_scoped,
-            });
-        }
-    }
-
+    let mut keys: Vec<_> = key_flows
+        .iter()
+        .take(MAX_PROBED_KEYS)
+        .map(|k| probe::TargetKey {
+            account: k.account,
+            key_id: k.key_id,
+            stored: k.after.as_ref().and_then(StoredKey::as_valid).cloned(),
+            is_scoped: read_is_scoped(reader, &kc, k.account, k.key_id),
+        })
+        .collect();
     if keys.len() < MAX_PROBED_KEYS
-        && seen_keys.insert((probe::PROBE_ACCOUNT, probe::PROBE_MISSING_KEY))
+        && !keys
+            .iter()
+            .any(|k| (k.account, k.key_id) == (probe::PROBE_ACCOUNT, probe::PROBE_MISSING_KEY))
     {
-        keys.push(read_target_key(
-            reader,
-            &kc,
-            probe::PROBE_ACCOUNT,
-            probe::PROBE_MISSING_KEY,
-        ));
+        let (account, key_id) = (probe::PROBE_ACCOUNT, probe::PROBE_MISSING_KEY);
+        keys.push(probe::TargetKey {
+            account,
+            key_id,
+            stored: read_stored_key(reader, &kc, account, key_id),
+            is_scoped: read_is_scoped(reader, &kc, account, key_id),
+        });
     }
 
-    let mut seen_limits = BTreeSet::new();
-    let mut limits = Vec::new();
-    for l in &flows.limits {
-        if limits.len() >= MAX_PROBED_LIMITS {
-            break;
-        }
-        if seen_limits.insert((l.account, l.key_id, l.token)) {
-            limits.push(probe::TargetLimit {
-                account: l.account,
-                key_id: l.key_id,
-                token: l.token,
-                stored_key: l.key_after.as_ref().and_then(StoredKey::as_valid).cloned(),
-                stored_limit: l.after.clone(),
-            });
-        }
-    }
-
-    // Ensure at least one limit probe runs on every step touching the keychain.
-    if limits.len() < MAX_PROBED_LIMITS {
-        let (account, key_id) = flows
-            .keys
-            .first()
-            .map_or((probe::PROBE_ACCOUNT, probe::PROBE_MISSING_KEY), |k| {
-                (k.account, k.key_id)
-            });
-        if seen_limits.insert((account, key_id, PATH_USD_ADDRESS)) {
-            let stored_key = reader
-                .sload(
-                    ACCOUNT_KEYCHAIN_ADDRESS,
-                    kc.keys[account][key_id].expiry.slot(),
-                )
-                .and_then(|w| StoredKey::decode(w).as_valid().cloned());
-            let stored_limit = read_limit_now(reader, &kc, account, key_id, PATH_USD_ADDRESS);
-            limits.push(probe::TargetLimit {
-                account,
-                key_id,
-                token: PATH_USD_ADDRESS,
-                stored_key,
-                stored_limit,
-            });
-        }
-    }
-
-    let zero_key_account = flows
-        .keys
+    let mut limits: Vec<_> = limit_flows
+        .iter()
+        .take(MAX_PROBED_LIMITS)
+        .map(|l| probe::TargetLimit {
+            account: l.account,
+            key_id: l.key_id,
+            token: l.token,
+            stored_key: l.key_after.as_ref().and_then(StoredKey::as_valid).cloned(),
+            stored_limit: l.after.clone(),
+        })
+        .collect();
+    let (account, key_id) = key_flows
         .first()
-        .map_or(probe::PROBE_ACCOUNT, |k| k.account);
+        .map_or((probe::PROBE_ACCOUNT, probe::PROBE_MISSING_KEY), |k| {
+            (k.account, k.key_id)
+        });
+    if limits.len() < MAX_PROBED_LIMITS
+        && !limits
+            .iter()
+            .any(|l| (l.account, l.key_id, l.token) == (account, key_id, PATH_USD_ADDRESS))
+    {
+        limits.push(probe::TargetLimit {
+            account,
+            key_id,
+            token: PATH_USD_ADDRESS,
+            stored_key: read_stored_key(reader, &kc, account, key_id),
+            stored_limit: read_limit_now(reader, account, key_id, PATH_USD_ADDRESS),
+        });
+    }
 
     probe::At {
         timestamp,
-        zero_key_account,
+        zero_key_account: account,
         keys,
         limits,
     }
 }
 
-fn probe_at_snapshot<R: Reader>(reader: &mut R, timestamp: u64) -> probe::At {
-    let kc = AccountKeychain::new();
-    let target_key = read_target_key(reader, &kc, probe::PROBE_ACCOUNT, probe::PROBE_MISSING_KEY);
-    let stored_limit = read_limit_now(
-        reader,
-        &kc,
-        probe::PROBE_ACCOUNT,
-        probe::PROBE_MISSING_KEY,
-        PATH_USD_ADDRESS,
-    );
-    probe::At {
-        timestamp,
-        zero_key_account: probe::PROBE_ACCOUNT,
-        limits: vec![probe::TargetLimit {
-            account: probe::PROBE_ACCOUNT,
-            key_id: probe::PROBE_MISSING_KEY,
-            token: PATH_USD_ADDRESS,
-            stored_key: target_key.stored.clone(),
-            stored_limit,
-        }],
-        keys: vec![target_key],
-    }
-}
-
-fn read_target_key<R: Reader>(
+fn read_stored_key<R: Reader>(
     reader: &mut R,
     kc: &AccountKeychain,
     account: Address,
     key_id: Address,
-) -> probe::TargetKey {
-    let stored = reader
-        .sload(
-            ACCOUNT_KEYCHAIN_ADDRESS,
-            kc.keys[account][key_id].expiry.slot(),
-        )
-        .and_then(|w| StoredKey::decode(w).as_valid().cloned());
+) -> Option<AuthorizedKey> {
+    let word = reader.sload(
+        ACCOUNT_KEYCHAIN_ADDRESS,
+        kc.keys[account][key_id].expiry.slot(),
+    )?;
+    StoredKey::decode(word).as_valid().cloned()
+}
+
+fn read_is_scoped<R: Reader>(
+    reader: &mut R,
+    kc: &AccountKeychain,
+    account: Address,
+    key_id: Address,
+) -> Option<bool> {
     let limit_key = AccountKeychain::spending_limit_key(account, key_id);
-    let is_scoped = reader.read(&kc.key_scopes[limit_key].is_scoped);
-    probe::TargetKey {
-        account,
-        key_id,
-        stored,
-        is_scoped,
-    }
+    reader.read(&kc.key_scopes[limit_key].is_scoped)
 }
 
 #[cfg(test)]
