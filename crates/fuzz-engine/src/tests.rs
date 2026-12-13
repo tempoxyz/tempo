@@ -3848,3 +3848,32 @@ fn an_access_key_revoking_itself_is_judged_by_the_row_its_authorization_register
     assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
     assert_eq!(counts(&outcome, keychain::EXPIRED), (1, 1, 0));
 }
+
+#[test]
+fn storage_credit_checks_run_on_transient_only_credit_writes() {
+    let set_mode = |nonce| {
+        encode_aa(TempoTransaction {
+            calls: vec![Call::new(
+                STORAGE_CREDITS_ADDRESS,
+                IStorageCredits::setModeCall {
+                    newMode: IStorageCredits::Mode::Preserve,
+                }
+                .abi_encode(),
+            )],
+            ..paying_aa(nonce)
+        })
+    };
+    let outcome = run_clean(
+        genesis(),
+        vec![judged_block(vec![set_mode(0), set_mode(1)])],
+    );
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success)
+    );
+    for id in [storage_credits::MODEL, storage_credits::TRANSIENT_RESET] {
+        assert_eq!(counts(&outcome, id).0, 2, "{id}");
+    }
+}
