@@ -44,11 +44,14 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
                 }
                 left = spend.remainingLimit;
             }
-            // A spend that leaves the remainder as it was writes nothing.
-            let Some(&stored) = token.written.as_ref().and_then(|written| written.last()) else {
+            // An empty trace means the slot kept its prior value. A missing trace proves nothing.
+            let Some(written) = &token.written else {
                 return Some(Verdict::Holds);
             };
-            let held = remaining(stored, token.limit.after.period);
+            let held = match written.last() {
+                Some(&stored) => remaining(stored, token.limit.after.period),
+                None => remaining(token.limit.before.remaining, token.limit.before.period),
+            };
             ensure!(held == left, "limit holds {held} after spends down to {left}")
         },
     },
@@ -237,6 +240,8 @@ mod tests {
         let mut unwritten = access_key_tx(100, vec![spend(10, 90)]);
         unwritten.tokens[0].written = Some(vec![U256::from(100)]);
         unwritten.tokens[0].limit.after.remaining = U256::from(100);
+        assert_eq!(fired_on(&unwritten), [SPEND_LIMIT]);
+        unwritten.tokens[0].written = Some(vec![]);
         assert_eq!(fired_on(&unwritten), [SPEND_LIMIT]);
     }
 
