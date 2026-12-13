@@ -78,8 +78,7 @@ impl Diff {
             .iter()
             .filter(|change| runs(&change.address))
             .filter_map(|change| {
-                let layout = tempo_precompiles::storage_layout(change.address)?;
-                Some(match layout {
+                Some(match tempo_precompiles::storage_layout(change.address)? {
                     StorageLayout::Fields(fields) => {
                         Write::from_fields(*change, keys, fields, &mut entries)
                     }
@@ -399,8 +398,6 @@ mod tests {
     use super::*;
 
     use std::cell::RefCell;
-
-    use alloy_primitives::B256;
 
     use tempo_precompiles::{
         STORAGE_CREDITS_ADDRESS, stablecoin_dex::StablecoinDEX, storage::slot_keys,
