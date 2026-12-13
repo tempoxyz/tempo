@@ -3823,3 +3823,28 @@ fn an_aa_transaction_advances_only_the_2d_nonce_key_it_signs() {
         [(nonces[signed_key].slot(), U256::from(2), U256::from(3))]
     );
 }
+
+#[test]
+fn an_access_key_revoking_itself_is_judged_by_the_row_its_authorization_registers() {
+    let [admin_key] = actors();
+    let authorization =
+        KeyAuthorization::unrestricted(CHAIN_ID, SignatureType::Secp256k1, admin_key)
+            .into_admin(SENDER);
+    let hash = authorization.signature_hash();
+    let revoke = IAccountKeychain::revokeKeyCall { keyId: admin_key };
+    let tx = access_key_signed(
+        admin_key,
+        TempoTransaction {
+            gas_limit: 3_000_000,
+            key_authorization: Some(authorization.into_signed(mock::secp256k1(SENDER, &hash))),
+            calls: vec![Call::new(ACCOUNT_KEYCHAIN_ADDRESS, revoke.abi_encode())],
+            ..paying_aa(0)
+        },
+    );
+    let outcome = run_clean(
+        genesis(),
+        vec![block_at(context(MIN_INV_HARDFORK, JUDGED_NOW), vec![tx])],
+    );
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(counts(&outcome, keychain::EXPIRED), (1, 1, 0));
+}

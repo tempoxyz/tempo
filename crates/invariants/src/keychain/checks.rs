@@ -79,7 +79,7 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
                     // A transaction's own authorization writes the limit before the fee is charged,
                     // and a charge that leaves the remainder as it was writes nothing.
                     let first = written.first().map(|&first| stored(first));
-                    if !k.authorizes_itself && charged != unwritten && first != Some(charged) {
+                    if k.registered.is_none() && charged != unwritten && first != Some(charged) {
                         return ensure!(false, "fee of {fee} charged with {left} left first wrote {first:?}");
                     }
                 }
@@ -158,7 +158,7 @@ mod tests {
                 before: active(),
                 after: active(),
             },
-            authorizes_itself: false,
+            registered: None,
             fee_token: Some(None),
             tokens: vec![TokenSpends {
                 token: TOKEN,
@@ -190,13 +190,21 @@ mod tests {
         expired.key.before.expiry = NOW;
         assert_eq!(fired_on(&expired), [EXPIRED]);
 
-        // A key the transaction registers is judged by the row it registered.
-        let mut registered = ok;
-        registered.key.before = AuthorizedKey::default();
-        registered.authorizes_itself = true;
-        assert_eq!(fired_on(&registered), [] as [&str; 0]);
-        registered.key.after.expiry = NOW;
-        assert_eq!(fired_on(&registered), [EXPIRED]);
+        // A key the transaction registers is judged by the row it registered, even once its calls
+        // revoke it.
+        let mut authorized = ok;
+        authorized.key.before = AuthorizedKey::default();
+        authorized.registered = Some(active());
+        authorized.key.after = AuthorizedKey {
+            is_revoked: true,
+            ..Default::default()
+        };
+        assert_eq!(fired_on(&authorized), [] as [&str; 0]);
+        authorized.registered = Some(AuthorizedKey {
+            expiry: NOW,
+            ..active()
+        });
+        assert_eq!(fired_on(&authorized), [EXPIRED]);
     }
 
     #[test]
@@ -232,9 +240,9 @@ mod tests {
         assert_eq!(fired_on(&unlimited), [] as [&str; 0]);
 
         // A key the transaction registers starts at the limit it set.
-        let mut registered = access_key_tx(0, vec![spend(100, 0)]);
-        registered.authorizes_itself = true;
-        assert_eq!(fired_on(&registered), [] as [&str; 0]);
+        let mut authorized = access_key_tx(0, vec![spend(100, 0)]);
+        authorized.registered = Some(active());
+        assert_eq!(fired_on(&authorized), [] as [&str; 0]);
 
         // The limit holds the last remainder logged once the calls have run.
         let mut unwritten = access_key_tx(100, vec![spend(10, 90)]);

@@ -112,6 +112,20 @@ impl KeyAuthorizationTx {
     }
 }
 
+/// The row `authorization` registers for its key: live, with its signature type, admin flag,
+/// expiry (none meaning never) and whether it limits spending. `None` when the keychain stores no
+/// key of its type.
+pub(super) fn registered_key(authorization: &SignedKeyAuthorization) -> Option<AuthorizedKey> {
+    Some(AuthorizedKey {
+        signature_type: StoredSignatureType::try_from(SignatureType::from(authorization.key_type))
+            .ok()?,
+        expiry: authorization.expiry.map_or(u64::MAX, |expiry| expiry.get()),
+        enforce_limits: authorization.limits.is_some(),
+        is_revoked: false,
+        is_admin: authorization.is_admin(),
+    })
+}
+
 impl fmt::Display for KeyAuthorizationTx {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -177,15 +191,8 @@ pub const CHECKS: &[Check<KeyAuthorizationTx>] = &[
             if !a.recorded() {
                 return None;
             }
-            let Ok(signature_type) = StoredSignatureType::try_from(SignatureType::from(a.authorization.key_type)) else {
+            let Some(expected) = registered_key(&a.authorization) else {
                 return ensure!(false, "a key of type {:?} was registered", a.authorization.key_type);
-            };
-            let expected = AuthorizedKey {
-                signature_type,
-                expiry: a.authorization.expiry.map_or(u64::MAX, |expiry| expiry.get()),
-                enforce_limits: a.authorization.limits.is_some(),
-                is_revoked: false,
-                is_admin: a.authorization.is_admin(),
             };
             if a.key.after != expected {
                 return ensure!(false, "registered {:?}, authorized {expected:?}", a.key.after);

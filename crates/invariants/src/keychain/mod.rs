@@ -34,8 +34,8 @@ pub struct AccessKeyTx {
     pub key_id: Address,
     /// The key's row before and after the transaction.
     pub key: Change<AuthorizedKey>,
-    /// Whether the transaction's own key authorization registered the key it is signed by.
-    pub authorizes_itself: bool,
+    /// The key's row as the transaction's own key authorization registers it, if it does.
+    pub registered: Option<AuthorizedKey>,
     /// The token the fee was paid in, `Some(None)` when none was, `None` when calls were not
     /// traced.
     pub fee_token: Option<Option<Address>>,
@@ -64,7 +64,7 @@ impl TokenSpends {
     /// else the full limit once a periodic limit's period has ended, else the prior remainder.
     fn start(&self, k: &AccessKeyTx) -> U256 {
         let before = &self.limit.before;
-        if k.authorizes_itself {
+        if k.registered.is_some() {
             U256::from(self.limit.after.max)
         } else if before.period != 0 && k.tx.block.timestamp >= before.period_end {
             U256::from(before.max)
@@ -84,11 +84,7 @@ impl AccessKeyTx {
     /// The key's row its spends are judged by: as the transaction's own authorization registered
     /// it, else as it stood before the transaction.
     pub fn spending_key(&self) -> &AuthorizedKey {
-        if self.authorizes_itself {
-            &self.key.after
-        } else {
-            &self.key.before
-        }
+        self.registered.as_ref().unwrap_or(&self.key.before)
     }
 
     /// The tokens whose limits the spend checks judge: none unless the key enforces limits, and
@@ -261,15 +257,16 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             written,
         });
     }
-    let authorizes_itself =
-        authorization.is_some_and(|authorization| authorization.key_id == key_id);
+    let registered = authorization
+        .filter(|authorization| authorization.key_id == key_id)
+        .and_then(authorization::registered_key);
     reader.run(
         CHECKS,
         &AccessKeyTx {
             tx: Arc::clone(tx),
             key_id,
             key,
-            authorizes_itself,
+            registered,
             fee_token,
             tokens,
         },
