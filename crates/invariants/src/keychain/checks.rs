@@ -483,7 +483,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: CALL,
-        doc: "Each committed `AccountKeychain` mutating call is made by the transaction's sender, satisfies valid key/expiry/signature-type preconditions, and emits its matching events and initial spending limits.",
+        doc: "Each committed `AccountKeychain` mutating call is made by the transaction's sender in a transaction its root key signed (or, before T14, an admin access key), satisfies valid key/expiry/signature-type preconditions, and emits its matching events and initial spending limits.",
         covers: [
             "TEMPO-KEY1",
             "TEMPO-KEY2",
@@ -498,6 +498,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
             "TEMPO-KEY17",
             "TEMPO-KEY18",
             "TEMPO-KEY19",
+            "TEMPO-KEY20",
         ],
         over: |f: &Flows| f.calls.iter(),
         judge: |f, call| calls::judge(call, f.spec, f.timestamp),

@@ -4042,3 +4042,54 @@ fn storage_credit_checks_run_on_transient_only_credit_writes() {
         assert_eq!(counts(&outcome, id).0, 2, "{id}");
     }
 }
+
+#[test]
+fn keychain_management_signed_by_a_regular_access_key_never_commits() {
+    let [admin_key, regular_key, granted_key] = actors();
+    let admin_authorization =
+        KeyAuthorization::unrestricted(CHAIN_ID, SignatureType::Secp256k1, admin_key)
+            .into_admin(SENDER);
+    let hash = admin_authorization.signature_hash();
+    let grant = IAccountKeychain::authorizeKey_1Call {
+        keyId: granted_key,
+        signatureType: IAccountKeychain::SignatureType::Secp256k1,
+        config: IAccountKeychain::KeyRestrictions {
+            expiry: u64::MAX,
+            enforceLimits: false,
+            limits: Vec::new(),
+            allowAnyCalls: true,
+            allowedCalls: Vec::new(),
+        },
+    };
+    let by_admin = access_key_signed(
+        admin_key,
+        TempoTransaction {
+            gas_limit: 3_000_000,
+            key_authorization: Some(
+                admin_authorization.into_signed(mock::secp256k1(SENDER, &hash)),
+            ),
+            calls: vec![Call::new(ACCOUNT_KEYCHAIN_ADDRESS, grant.abi_encode())],
+            ..paying_aa(0)
+        },
+    );
+    let revoke = IAccountKeychain::revokeKeyCall { keyId: granted_key };
+    let by_regular = access_key_signed(
+        regular_key,
+        TempoTransaction {
+            gas_limit: 3_000_000,
+            key_authorization: Some(authorize(regular_key, None)),
+            calls: vec![Call::new(ACCOUNT_KEYCHAIN_ADDRESS, revoke.abi_encode())],
+            ..paying_aa(1)
+        },
+    );
+    let outcome = run_clean(
+        genesis(),
+        vec![block_at(
+            context(MIN_INV_HARDFORK, JUDGED_NOW),
+            vec![by_admin, by_regular],
+        )],
+    );
+    let tx_outcomes: Vec<_> = outcome.receipts.iter().map(|r| &r.outcome).collect();
+    assert_eq!(tx_outcomes, [&TxOutcome::Success, &TxOutcome::Revert]);
+    assert_eq!(counts(&outcome, keychain::CALL), (1, 1, 0));
+}

@@ -16,13 +16,19 @@ use tempo_contracts::precompiles::{
 };
 use tempo_precompiles::account_keychain::{SpendingLimitState, StoredSignatureType};
 
-use super::{keychain_events, read_limit_now, remaining, signature_type_allowed};
+use super::{
+    key_around, keychain_events, read_limit_now, registered_by, remaining, signature_type_allowed,
+    signing_access_key,
+};
 use crate::{TempoHardfork, Verdict, model::Reader, storage::Diff};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct KeychainCall {
     caller: Address,
     tx_sender: Option<Address>,
+    /// The access key that signed the call's transaction, `None` when its root key did or the
+    /// key's row is unreadable.
+    access_key: Option<SigningAccessKey>,
     called: Called,
     events: Vec<IAccountKeychainEvents>,
 }
@@ -56,6 +62,14 @@ impl fmt::Display for KeychainCall {
         };
         write!(f, "{} called {function}", self.caller)
     }
+}
+
+/// An access key that signed a transaction, and whether its row, as the transaction's own key
+/// authorization registers it or else as it stood before the transaction, is an admin key's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SigningAccessKey {
+    key_id: Address,
+    is_admin: bool,
 }
 
 /// An initial spending limit `authorizeKey` set that no later event in the step touched, with the
@@ -109,10 +123,29 @@ enum Called {
 }
 
 pub(super) fn read<R: Reader>(reader: &mut R, diff: &Diff) -> Vec<KeychainCall> {
-    let tx_sender = diff.ran.tx().map(|t| t.signer());
-    diff.calls_to(ACCOUNT_KEYCHAIN_ADDRESS)
+    let frames: Vec<_> = diff
+        .calls_to(ACCOUNT_KEYCHAIN_ADDRESS)
         .filter(|frame| frame.committed)
-        .filter_map(|frame| keychain_call(reader, diff, tx_sender, frame))
+        .collect();
+    if frames.is_empty() {
+        return Vec::new();
+    }
+    let tx = diff.ran.tx();
+    let tx_sender = tx.map(|t| t.signer());
+    let access_key = tx.and_then(|tx| {
+        let key_id = signing_access_key(tx)?;
+        let key = match registered_by(tx, key_id) {
+            Some(key) => key,
+            None => key_around(reader, diff, tx.signer(), key_id)?.before,
+        };
+        Some(SigningAccessKey {
+            key_id,
+            is_admin: key.is_admin,
+        })
+    });
+    frames
+        .into_iter()
+        .filter_map(|frame| keychain_call(reader, diff, tx_sender, access_key, frame))
         .collect()
 }
 
@@ -120,6 +153,7 @@ fn keychain_call<R: Reader>(
     reader: &mut R,
     diff: &Diff,
     tx_sender: Option<Address>,
+    access_key: Option<SigningAccessKey>,
     frame: &Frame,
 ) -> Option<KeychainCall> {
     let caller = frame.caller;
@@ -225,6 +259,7 @@ fn keychain_call<R: Reader>(
     Some(KeychainCall {
         caller,
         tx_sender,
+        access_key,
         called,
         events: keychain_events(
             diff.logs_of(frame)
@@ -242,6 +277,17 @@ pub(super) fn judge(call: &KeychainCall, spec: TempoHardfork, timestamp: u64) ->
         return Some(Verdict::Broken(format!(
             "mutating keychain call committed with caller {} != tx.origin {sender}",
             call.caller
+        )));
+    }
+    // Only admin keys may manage the keychain, and from T14 (TIP-1137) they act as regular keys.
+    // The keychain takes an access key named like its account for the account's root key.
+    if let Some(access_key) = call.access_key
+        && (spec.is_t14() || !access_key.is_admin)
+        && call.tx_sender != Some(access_key.key_id)
+    {
+        return Some(Verdict::Broken(format!(
+            "mutating keychain call committed in a transaction signed by access key {} (admin: {})",
+            access_key.key_id, access_key.is_admin
         )));
     }
 
@@ -456,7 +502,9 @@ pub(super) fn judge(call: &KeychainCall, spec: TempoHardfork, timestamp: u64) ->
 
 #[cfg(test)]
 mod tests {
-    use tempo_contracts::precompiles::IAccountKeychain::KeyAuthorized;
+    use tempo_contracts::precompiles::IAccountKeychain::{KeyAuthorized, KeyRevoked};
+    use tempo_primitives::test_utils::actors;
+    use test_case::test_case;
 
     use super::*;
     use crate::MIN_INV_HARDFORK;
@@ -468,6 +516,7 @@ mod tests {
         let call = KeychainCall {
             caller,
             tx_sender: Some(caller),
+            access_key: None,
             called: Called::AuthorizeKey {
                 key_id,
                 signature_type: SignatureType::P256,
@@ -489,6 +538,46 @@ mod tests {
             Some(Verdict::Broken(
                 "authorizeKey committed with duplicate token limits".to_string()
             ))
+        );
+    }
+
+    #[test_case(MIN_INV_HARDFORK, false, true ; "regular key")]
+    #[test_case(MIN_INV_HARDFORK, true, false ; "admin key before t14")]
+    #[test_case(TempoHardfork::T14, true, true ; "admin key from t14")]
+    fn access_key_signed_management(spec: TempoHardfork, is_admin: bool, broken: bool) {
+        let [caller, key_id] = actors();
+        let revoke = |access_key| KeychainCall {
+            caller,
+            tx_sender: Some(caller),
+            access_key,
+            called: Called::RevokeKey { key_id },
+            events: vec![IAccountKeychainEvents::KeyRevoked(KeyRevoked {
+                account: caller,
+                publicKey: key_id,
+            })],
+        };
+
+        let verdict = judge(
+            &revoke(Some(SigningAccessKey { key_id, is_admin })),
+            spec,
+            1_000,
+        );
+        let expected = if broken {
+            Verdict::Broken(format!(
+                "mutating keychain call committed in a transaction signed by access key {key_id} (admin: {is_admin})"
+            ))
+        } else {
+            Verdict::Holds
+        };
+        assert_eq!(verdict, Some(expected));
+        assert_eq!(judge(&revoke(None), spec, 1_000), Some(Verdict::Holds));
+        let named_like_account = SigningAccessKey {
+            key_id: caller,
+            is_admin: false,
+        };
+        assert_eq!(
+            judge(&revoke(Some(named_like_account)), spec, 1_000),
+            Some(Verdict::Holds)
         );
     }
 }

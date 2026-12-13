@@ -213,13 +213,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         return;
     };
     let account = tx.signer();
-    let access_key = tx
-        .authority
-        .keys
-        .iter()
-        .find(|key| key.role == Role::AccessKey)
-        .map(|key| key.account);
-    let access_key = match access_key {
+    let access_key = match signing_access_key(tx) {
         Some(key_id) => {
             let Some(key) = key_around(reader, diff, account, key_id) else {
                 return;
@@ -306,9 +300,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             written,
         });
     }
-    let registered = authorization
-        .filter(|authorization| authorization.key_id == key_id)
-        .and_then(authorization::registered_key);
+    let registered = registered_by(tx, key_id);
     reader.run(
         CHECKS,
         &AccessKeyTx {
@@ -320,6 +312,27 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             tokens,
         },
     );
+}
+
+/// The access key that signed `tx`, if one did.
+fn signing_access_key(tx: &Tx) -> Option<Address> {
+    tx.authority
+        .keys
+        .iter()
+        .find(|key| key.role == Role::AccessKey)
+        .map(|key| key.account)
+}
+
+/// The row `tx`'s own key authorization registers for its sender's `key_id`, if it does.
+fn registered_by(tx: &Tx, key_id: Address) -> Option<AuthorizedKey> {
+    let TempoTxEnvelope::AA(aa) = tx.inner() else {
+        return None;
+    };
+    aa.tx()
+        .key_authorization
+        .as_ref()
+        .filter(|authorization| authorization.key_id == key_id)
+        .and_then(authorization::registered_key)
 }
 
 /// Decoded raw word of `AccountKeychain.keys[account][keyId]`.
