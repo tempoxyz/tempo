@@ -362,7 +362,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: LIMITS,
-        doc: "Every `SpendingLimitUpdated` event targets an active non-revoked key, leaves `enforce_limits` enabled, and matches the stored spending limit (with `max` capped to `u128::MAX` on T3+ and periodic remaining bounded by `max`).",
+        doc: "Every `SpendingLimitUpdated` event targets an active non-revoked key, leaves `enforce_limits` enabled, and matches the stored spending limit (with `max` capped to `u128::MAX` and periodic remaining bounded by `max`).",
         covers: [
             "TEMPO-KEY2",
             "TEMPO-KEY5",
@@ -483,7 +483,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: CALL,
-        doc: "Each committed `AccountKeychain` mutating call satisfies T2+ caller-origin rules, valid key/expiry/signature-type preconditions, and emits its matching events and initial spending limits.",
+        doc: "Each committed `AccountKeychain` mutating call is made by the transaction's sender, satisfies valid key/expiry/signature-type preconditions, and emits its matching events and initial spending limits.",
         covers: [
             "TEMPO-KEY1",
             "TEMPO-KEY2",

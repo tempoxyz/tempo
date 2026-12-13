@@ -952,7 +952,7 @@ mod tests {
             vec![KEY_LIFECYCLE, KEY_EVENTS]
         );
 
-        // Newly authorized key with expiry == timestamp is rejected on T0+.
+        // Newly authorized key with expiry == timestamp is rejected.
         let past_expiry = Flows {
             keys: vec![KeyFlow {
                 account,

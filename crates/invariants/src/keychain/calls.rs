@@ -34,7 +34,8 @@ pub(super) struct KeychainCall {
 impl KeychainCall {
     pub(super) fn key_pair(&self) -> Option<(Address, Address)> {
         let key_id = match &self.called {
-            Called::AuthorizeKey { key_id, .. }
+            Called::LegacyAuthorizeKey { key_id }
+            | Called::AuthorizeKey { key_id, .. }
             | Called::AuthorizeAdminKey { key_id, .. }
             | Called::RevokeKey { key_id }
             | Called::UpdateSpendingLimit { key_id, .. }
@@ -49,7 +50,7 @@ impl KeychainCall {
 impl fmt::Display for KeychainCall {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let function = match self.called {
-            Called::AuthorizeKey { .. } => "authorizeKey",
+            Called::LegacyAuthorizeKey { .. } | Called::AuthorizeKey { .. } => "authorizeKey",
             Called::AuthorizeAdminKey { .. } => "authorizeAdminKey",
             Called::RevokeKey { .. } => "revokeKey",
             Called::UpdateSpendingLimit { .. } => "updateSpendingLimit",
@@ -72,13 +73,15 @@ struct InitialLimitCheck {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Called {
+    LegacyAuthorizeKey {
+        key_id: Address,
+    },
     AuthorizeKey {
         key_id: Address,
         signature_type: SignatureType,
         expiry: u64,
         enforce_limits: bool,
         witness: Option<B256>,
-        legacy: bool,
         has_duplicate_token: bool,
         limits: Vec<InitialLimitCheck>,
     },
@@ -169,25 +172,7 @@ fn keychain_call<R: Reader>(
     let called = match selector {
         authorizeKey_0Call::SELECTOR => {
             let c = authorizeKey_0Call::abi_decode(&frame.input).ok()?;
-            let (limits, has_duplicate_token) = build_initial_limits(
-                reader,
-                kc,
-                caller,
-                c.keyId,
-                c.enforceLimits,
-                c.limits.into_iter().map(|l| (l.token, l.amount, 0)),
-                &later_events,
-            );
-            Called::AuthorizeKey {
-                key_id: c.keyId,
-                signature_type: c.signatureType,
-                expiry: c.expiry,
-                enforce_limits: c.enforceLimits,
-                witness: None,
-                legacy: true,
-                has_duplicate_token,
-                limits,
-            }
+            Called::LegacyAuthorizeKey { key_id: c.keyId }
         }
         authorizeKey_1Call::SELECTOR => {
             let c = authorizeKey_1Call::abi_decode(&frame.input).ok()?;
@@ -209,7 +194,6 @@ fn keychain_call<R: Reader>(
                 expiry: c.config.expiry,
                 enforce_limits: c.config.enforceLimits,
                 witness: None,
-                legacy: false,
                 has_duplicate_token,
                 limits,
             }
@@ -234,7 +218,6 @@ fn keychain_call<R: Reader>(
                 expiry: c.config.expiry,
                 enforce_limits: c.config.enforceLimits,
                 witness: Some(c.witness),
-                legacy: false,
                 has_duplicate_token,
                 limits,
             }
@@ -291,8 +274,8 @@ fn keychain_call<R: Reader>(
     })
 }
 
-/// Deduplicates initial token limits keeping the last entry per token (matching pre-T3 sequential
-/// overwrites) and reports whether any token appeared more than once.
+/// Deduplicates initial token limits keeping the last entry per token and reports whether any token
+/// appeared more than once.
 fn dedupe_initial_limits(
     limits: impl IntoIterator<Item = (Address, U256, u64)>,
 ) -> (BTreeMap<Address, (U256, u64)>, bool) {
@@ -329,9 +312,6 @@ fn build_initial_limits<R: Reader>(
                 IAccountKeychainEvents::AccessKeySpend(e) => {
                     e.account == caller && e.publicKey == key_id && e.token == token
                 }
-                IAccountKeychainEvents::KeyAuthorized(e) => {
-                    e.account == caller && e.publicKey == key_id
-                }
                 _ => false,
             });
             InitialLimitCheck {
@@ -351,27 +331,24 @@ pub(super) fn judge(call: &KeychainCall) -> Option<Verdict> {
         && call.caller != sender
     {
         return Some(Verdict::Broken(format!(
-            "T2+ mutating keychain call committed with caller {} != tx.origin {sender}",
+            "mutating keychain call committed with caller {} != tx.origin {sender}",
             call.caller
         )));
     }
 
     match &call.called {
+        Called::LegacyAuthorizeKey { .. } => {
+            Some(Verdict::Broken("legacy authorizeKey committed".to_string()))
+        }
         Called::AuthorizeKey {
             key_id,
             signature_type,
             expiry,
             enforce_limits,
             witness,
-            legacy,
             has_duplicate_token,
             limits,
         } => {
-            if *legacy {
-                return Some(Verdict::Broken(
-                    "legacy authorizeKey committed on T3+".to_string(),
-                ));
-            }
             if key_id.is_zero() {
                 return Some(Verdict::Broken(
                     "authorizeKey committed with zero keyId".to_string(),
@@ -426,7 +403,7 @@ pub(super) fn judge(call: &KeychainCall) -> Option<Verdict> {
             if *enforce_limits {
                 if *has_duplicate_token {
                     return Some(Verdict::Broken(
-                        "T3+ authorizeKey committed with duplicate token limits".to_string(),
+                        "authorizeKey committed with duplicate token limits".to_string(),
                     ));
                 }
                 for lim in limits {
@@ -453,7 +430,7 @@ pub(super) fn judge(call: &KeychainCall) -> Option<Verdict> {
                         || after.period_end != expected_period_end
                     {
                         return Some(Verdict::Broken(format!(
-                            "initial T3 limit metadata for {} stored {after:?}, expected max={} period={} period_end={expected_period_end}",
+                            "initial limit metadata for {} stored {after:?}, expected max={} period={} period_end={expected_period_end}",
                             lim.token, lim.amount, lim.period
                         )));
                     }
@@ -468,7 +445,7 @@ pub(super) fn judge(call: &KeychainCall) -> Option<Verdict> {
         } => {
             if call.spec.is_t14() {
                 return Some(Verdict::Broken(format!(
-                    "authorizeAdminKey committed outside [T6, T14) at {:?}",
+                    "authorizeAdminKey committed at {:?}, after TIP-1137 removed it",
                     call.spec
                 )));
             }
@@ -584,6 +561,7 @@ mod tests {
     use tempo_contracts::precompiles::IAccountKeychain::KeyAuthorized;
 
     use super::*;
+    use crate::MIN_INV_HARDFORK;
 
     #[test]
     fn authorize_key_duplicate_token_limits() {
@@ -596,7 +574,7 @@ mod tests {
         let call = KeychainCall {
             caller,
             tx_sender: Some(caller),
-            spec: TempoHardfork::T13,
+            spec: MIN_INV_HARDFORK,
             timestamp: 1_000,
             called: Called::AuthorizeKey {
                 key_id,
@@ -604,7 +582,6 @@ mod tests {
                 expiry: 2_000,
                 enforce_limits: true,
                 witness: None,
-                legacy: false,
                 has_duplicate_token,
                 limits: vec![],
             },
