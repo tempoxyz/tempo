@@ -3273,7 +3273,7 @@ def "main coverage" [
     --tests                                # Include unit + integration test coverage
     --invariants                           # Run Solidity invariant fuzz tests (builds instrumented forge)
     --invariant-profile: string = "ci"     # Foundry profile for invariants (ci, fuzz500, default)
-    --invariant-contract: string = ""      # Run only a specific invariant contract (e.g. TempoTransactionInvariantTest)
+    --invariant-contract: string = ""      # Run only a specific invariant contract
     --live                                 # Include live node coverage (runs localnet + traffic)
     --preset: string = ""                  # Txgen preset name for live mode
     --script: string = ""                  # External script to run against live node (instead of bench)
