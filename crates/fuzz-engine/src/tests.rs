@@ -3805,3 +3805,47 @@ fn storage_credit_checks_run_on_transient_only_credit_writes() {
         assert_eq!(counts(&outcome, id).0, 2, "{id}");
     }
 }
+
+#[test_case(MIN_INV_HARDFORK)]
+#[test_case(TempoHardfork::latest())]
+fn the_beneficiarys_collected_fees_are_distributed_on_a_throwaway_state(hardfork: TempoHardfork) {
+    let [validator] = actors();
+    let header = BlockContextInput {
+        basefee: 10_000_000_000,
+        beneficiary: validator,
+        ..context(hardfork, JUDGED_NOW)
+    };
+    let paying = |nonce, to, input: Vec<u8>| {
+        encode_aa(TempoTransaction {
+            calls: vec![Call::new(to, input)],
+            gas_limit: 5_000_000,
+            ..paying_aa(nonce)
+        })
+    };
+    // The validator is paid until pathUSD's policy blacklists it.
+    let txs = vec![
+        paying(
+            0,
+            TIP403_REGISTRY_ADDRESS,
+            ITIP403Registry::createPolicyWithAccountsCall {
+                admin: SENDER,
+                policyType: ITIP403Registry::PolicyType::BLACKLIST,
+                accounts: vec![validator],
+            }
+            .abi_encode(),
+        ),
+        paying(
+            1,
+            PATH_USD_ADDRESS,
+            ITIP20::changeTransferPolicyIdCall { newPolicyId: 2 }.abi_encode(),
+        ),
+    ];
+    let outcome = run_clean(genesis(), vec![block_at(header, txs)]);
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success)
+    );
+    assert_eq!(counts(&outcome, fee_amm::exit::PAYOUT), (2, 2, 0));
+}

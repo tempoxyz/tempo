@@ -380,7 +380,11 @@ areas! {
     }
     FeeAmm {
         diff: [fee_amm::DIFF_CHECKS],
-        model: fee_amm::check => [fee_amm::CHECKS, fee_amm::exit::CHECKS],
+        model: fee_amm::check => [
+            fee_amm::CHECKS,
+            fee_amm::exit::CHECKS,
+            fee_amm::exit::PAYOUT_CHECKS,
+        ],
         view: fee_amm::VIEW => "The fee manager's views answer.",
     }
     Dex {
