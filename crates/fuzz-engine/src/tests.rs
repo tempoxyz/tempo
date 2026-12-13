@@ -4221,3 +4221,31 @@ fn validator_config_reverts_carry_declared_errors() {
     );
     assert_eq!(counts(&outcome, validator_config::ERRORS), (4, 3, 0));
 }
+
+#[test]
+fn a_token_created_earlier_in_a_batch_completes_its_quote_token_update() {
+    let salt = B256::repeat_byte(0x43);
+    let (token, _) = compute_tip20_address(SENDER, salt);
+    let batch = TempoTransaction {
+        calls: vec![
+            Call::new(
+                TIP20_FACTORY_ADDRESS,
+                createTokenCall {
+                    name: "Token".into(),
+                    symbol: "TKN".into(),
+                    currency: "USD".into(),
+                    quoteToken: PATH_USD_ADDRESS,
+                    admin: SENDER,
+                    salt,
+                }
+                .abi_encode(),
+            ),
+            Call::new(token, ITIP20::completeQuoteTokenUpdateCall {}.abi_encode()),
+        ],
+        gas_limit: 5_000_000,
+        ..aa_base()
+    };
+    let outcome = run_clean(genesis(), vec![judged_block(vec![encode_aa(batch)])]);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(counts(&outcome, tip20::calls::CALL), (1, 1, 0));
+}
