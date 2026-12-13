@@ -276,9 +276,7 @@ mod tests {
 
     fn failed_fee_paying_tx(after: u64) -> AccessKeyTx {
         let mut k = fee_paying_tx(after);
-        let mut tx = (*k.tx).clone();
-        tx.outcome = TxOutcome::Revert;
-        k.tx = Arc::new(tx);
+        Arc::make_mut(&mut k.tx).outcome = TxOutcome::Revert;
         k.tokens[0].spends.clear();
         k.tokens[0].written = None;
         k
@@ -302,9 +300,7 @@ mod tests {
         revoked.tokens[0].limit.after.remaining = U256::from(979_000);
         assert_eq!(fired_on(&revoked), [FEE_REFUND]);
         let mut sponsored = fee_paying_tx(900_000);
-        let mut tx = (*sponsored.tx).clone();
-        tx.fee_payer = KEY;
-        sponsored.tx = Arc::new(tx);
+        Arc::make_mut(&mut sponsored.tx).fee_payer = KEY;
         assert_eq!(fired_on(&sponsored), [] as [&str; 0]);
         sponsored.tokens[0].limit.after.remaining = U256::from(979_000);
         assert_eq!(fired_on(&sponsored), [FEE_REFUND]);
@@ -323,9 +319,7 @@ mod tests {
 
         // ...but a failed sponsored transaction leaves the limit as it was.
         let mut sponsored = failed_fee_paying_tx(1_000_000);
-        let mut tx = (*sponsored.tx).clone();
-        tx.fee_payer = KEY;
-        sponsored.tx = Arc::new(tx);
+        Arc::make_mut(&mut sponsored.tx).fee_payer = KEY;
         assert_eq!(fired_on(&sponsored), [] as [&str; 0]);
         sponsored.tokens[0].limit.after.remaining = U256::from(900_000);
         assert_eq!(fired_on(&sponsored), [FEE_REFUND]);
