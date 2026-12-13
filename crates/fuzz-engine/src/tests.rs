@@ -68,6 +68,7 @@ use tempo_precompiles::{
         tip20_slots,
     },
     tip20_factory::compute_tip20_address,
+    tip403_registry::{ALLOW_ALL_POLICY_ID, REJECT_ALL_POLICY_ID},
     validator_config_v2::{VALIDATOR_NS_ADD, VALIDATOR_NS_ROTATE},
 };
 use tempo_primitives::{
@@ -4248,4 +4249,55 @@ fn a_token_created_earlier_in_a_batch_completes_its_quote_token_update() {
     let outcome = run_clean(genesis(), vec![judged_block(vec![encode_aa(batch)])]);
     assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
     assert_eq!(counts(&outcome, tip20::calls::CALL), (1, 1, 0));
+}
+
+#[test]
+fn fees_distributed_to_a_validator_whose_receive_policy_blocks_them_reach_the_guard() {
+    let header = BlockContextInput {
+        basefee: 10_000_000_000,
+        beneficiary: SENDER,
+        ..context(MIN_INV_HARDFORK, JUDGED_NOW)
+    };
+    let block_all = encode_aa(TempoTransaction {
+        calls: vec![Call::new(
+            TIP403_REGISTRY_ADDRESS,
+            ITIP403Registry::setReceivePolicyCall {
+                senderPolicyId: REJECT_ALL_POLICY_ID,
+                tokenFilterId: ALLOW_ALL_POLICY_ID,
+                recoveryAuthority: SENDER,
+            }
+            .abi_encode(),
+        )],
+        gas_limit: 5_000_000,
+        ..paying_aa(0)
+    });
+    let outcome = run_clean(genesis(), vec![block_at(header, vec![block_all])]);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(counts(&outcome, fee_amm::exit::PAYOUT), (1, 1, 0));
+}
+
+#[test_case(None ; "the fee manager pays itself")]
+#[test_case(Some(UserTag::repeat_byte(1)) ; "a virtual validator is paid at its master")]
+fn fees_distributed_to_a_validator_paid_elsewhere_are_not_credited_to_it(tag: Option<UserTag>) {
+    let salt = B256::from(U256::from(0xabf52bafu64));
+    let hash = keccak256((SENDER, salt).abi_encode_packed());
+    let beneficiary = tag.map_or(TIP_FEE_MANAGER_ADDRESS, |tag| {
+        Address::new_virtual(MasterId::from_slice(&hash[4..8]), tag)
+    });
+    let header = BlockContextInput {
+        basefee: 10_000_000_000,
+        beneficiary,
+        ..context(MIN_INV_HARDFORK, JUDGED_NOW)
+    };
+    let register = encode_aa(TempoTransaction {
+        calls: vec![Call::new(
+            ADDRESS_REGISTRY_ADDRESS,
+            IAddressRegistry::registerVirtualMasterCall { salt }.abi_encode(),
+        )],
+        gas_limit: 5_000_000,
+        ..paying_aa(0)
+    });
+    let outcome = run_clean(genesis(), vec![block_at(header, vec![register])]);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(counts(&outcome, fee_amm::exit::PAYOUT), (1, 1, 0));
 }
