@@ -182,24 +182,37 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     if !reader.is_precompile(&ACCOUNT_KEYCHAIN_ADDRESS) {
         return;
     }
+    let account = tx.signer();
     let access_key = tx
         .authority
         .keys
         .iter()
         .find(|key| key.role == Role::AccessKey)
         .map(|key| key.account);
+    let access_key = match access_key {
+        Some(key_id) => {
+            let Some(key) = key_around(reader, diff, account, key_id) else {
+                return;
+            };
+            Some((key_id, key))
+        }
+        None => None,
+    };
     let authorization = aa.tx().key_authorization.as_ref();
     if let Some(authorization) = authorization
-        && let Some(model) =
-            authorization::KeyAuthorizationTx::new(reader, diff, tx, authorization, access_key)
+        && let Some(model) = authorization::KeyAuthorizationTx::new(
+            reader,
+            diff,
+            tx,
+            authorization,
+            access_key
+                .as_ref()
+                .map(|(key_id, key)| (*key_id, key.before.clone())),
+        )
     {
         reader.run(authorization::CHECKS, &model);
     }
-    let Some(key_id) = access_key else {
-        return;
-    };
-    let account = tx.signer();
-    let Some(key) = key_around(reader, diff, account, key_id) else {
+    let Some((key_id, key)) = access_key else {
         return;
     };
     let updated: Vec<_> = diff

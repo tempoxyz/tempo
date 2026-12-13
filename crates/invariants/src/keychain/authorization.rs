@@ -50,12 +50,13 @@ pub struct AuthorizedLimit {
 
 impl KeyAuthorizationTx {
     /// Reads the rows `authorization` registers for `tx`'s sender, `None` if one is unreadable.
+    /// `access_key` is the access key that signed `tx` and its row before it, if one did.
     pub(super) fn new<R: Reader>(
         reader: &mut R,
         diff: &Diff,
         tx: &Arc<Tx>,
         authorization: &SignedKeyAuthorization,
-        access_key: Option<Address>,
+        access_key: Option<(Address, AuthorizedKey)>,
     ) -> Option<Self> {
         let account = tx.signer();
         let key_id = authorization.key_id;
@@ -76,10 +77,6 @@ impl KeyAuthorizationTx {
             .filter(|spend| names_key(spend.account, spend.publicKey))
             .map(|spend| spend.token)
             .collect();
-        let access_key = match access_key {
-            Some(id) => Some((id, key_around(reader, diff, account, id)?.before)),
-            None => None,
-        };
         let mut limits: Vec<AuthorizedLimit> = Vec::new();
         for limit in authorization.limits.iter().flatten() {
             if let Some(seen) = limits
