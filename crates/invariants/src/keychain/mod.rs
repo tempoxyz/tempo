@@ -9,8 +9,10 @@ use tempo_contracts::precompiles::{
     IAccountKeychain::{AccessKeySpend, SpendingLimitUpdated},
 };
 use tempo_precompiles::{
-    account_keychain::{AccountKeychain, AuthorizedKey, SpendingLimitState, slots},
-    storage::{Mapping, Slot, StorageKey as _},
+    account_keychain::{
+        AccountKeychain, AuthorizedKey, SpendingLimitState, SpendingLimitStateHandler, slots,
+    },
+    storage::{LayoutCtx, Slot, StorableType as _, StorageKey as _},
 };
 use tempo_primitives::TempoTxEnvelope;
 
@@ -125,6 +127,18 @@ fn key_around<R: Reader>(
     around(reader, diff, &row)
 }
 
+/// The storage of `account`'s access key `key_id`'s limit in `token`.
+fn limit_row(account: Address, key_id: Address, token: Address) -> SpendingLimitStateHandler {
+    SpendingLimitState::handle(
+        token.mapping_slot(
+            AccountKeychain::spending_limit_key(account, key_id)
+                .mapping_slot(slots::SPENDING_LIMITS),
+        ),
+        LayoutCtx::FULL,
+        ACCOUNT_KEYCHAIN_ADDRESS,
+    )
+}
+
 fn limit_around<R: Reader>(
     reader: &mut R,
     diff: &Diff,
@@ -132,11 +146,7 @@ fn limit_around<R: Reader>(
     key_id: Address,
     token: Address,
 ) -> Option<Change<SpendingLimitState>> {
-    let limits = Mapping::<_, Mapping<Address, SpendingLimitState>>::new(
-        slots::SPENDING_LIMITS,
-        ACCOUNT_KEYCHAIN_ADDRESS,
-    );
-    let limit = &limits[AccountKeychain::spending_limit_key(account, key_id)][token];
+    let limit = limit_row(account, key_id, token);
     let remaining = around(reader, diff, &limit.remaining)?;
     let max = around(reader, diff, &limit.max)?;
     let period = around(reader, diff, &limit.period)?;
@@ -226,11 +236,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         let Some(limit) = limit_around(reader, diff, account, key_id, token) else {
             return;
         };
-        // `remaining` is the first slot of the limit's row.
-        let remaining_slot = token.mapping_slot(
-            AccountKeychain::spending_limit_key(account, key_id)
-                .mapping_slot(slots::SPENDING_LIMITS),
-        );
+        let remaining_slot = limit_row(account, key_id, token).remaining.slot();
         let written = tx.writes.as_ref().map(|writes| {
             writes
                 .iter()
