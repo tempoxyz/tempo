@@ -629,7 +629,6 @@ impl<E: Engine> BlockRun<'_, E> {
         index: TxIndex,
         basefee: Option<u64>,
     ) -> Result<StateChanges, BlockExecutionError> {
-        let sender = tx.signer();
         let effective_gas_price = tx.effective_gas_price(basefee);
         let result = executor.execute_transaction_without_commit(tx)?;
         let execution = &result.result().result;
@@ -662,7 +661,8 @@ impl<E: Engine> BlockRun<'_, E> {
             output,
             logs: receipt.logs.clone(),
         };
-        let ran = (*invariants::ENABLED).then(|| {
+        let ran = invariants::ENABLED.then(|| {
+            let sender = tx.signer();
             // Recovering every signer is costly, and only the invariants read it.
             let authority = tempo_invariants::configurable_account::authority(tx.inner(), sender);
             let tx = Arc::new(Tx {
