@@ -3,11 +3,12 @@
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
+use alloy_sol_types::SolCall;
 use invariants_core::{CallKind, check, ensure, ensure_eq};
 use tempo_contracts::precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, CURRENT_COMMITTEE_ADDRESS,
-    NONCE_PRECOMPILE_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, STORAGE_CREDITS_ADDRESS,
-    TIP_FEE_MANAGER_ADDRESS,
+    IReceivePolicyGuard, NONCE_PRECOMPILE_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS,
+    STORAGE_CREDITS_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
 };
 use tempo_hardfork::constants::gas::STORAGE_CREDIT_VALUE;
 use tempo_precompiles::storage_credits::{CreditMode, StorageCredits, TransientState};
@@ -32,15 +33,15 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
         doc: "Every changed storage credit slot is keyed by an address other than the precompile itself and stores a uint64 balance with zero upper 192 bits.",
         tip: "TIP-1060",
         covers: ["SC1"],
-        over: |diff: &Diff| diff.contract_writes(STORAGE_CREDITS_ADDRESS).iter().filter(|write| write.change.before != write.change.after),
+        over: |diff: &Diff| diff.contract_writes(STORAGE_CREDITS_ADDRESS),
         judge: |_, write| {
             let change = write.change;
             if !storage::is_address_slot(change.slot) {
-                return ensure!(false, "storage credit slot {:#x} has non-zero upper 96 bits", change.slot);
+                return Some(Verdict::Broken(format!("storage credit slot {:#x} has non-zero upper 96 bits", change.slot)));
             }
             let owner = Address::from_word(B256::from(change.slot));
             if owner == STORAGE_CREDITS_ADDRESS {
-                return ensure!(false, "storage credits precompile changed its own balance: {} -> {}", change.before, change.after);
+                return Some(Verdict::Broken(format!("storage credits precompile changed its own balance: {} -> {}", change.before, change.after)));
             }
             ensure!(change.after <= U256::from(u64::MAX), "account {owner} credit word {:#x} has non-zero upper 192 bits", change.after)
         },
@@ -51,12 +52,10 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
         tip: "TIP-1060",
         covers: ["SC8"],
         over: |diff: &Diff| diff.ran.tx().is_some_and(|tx| !tx.success()).then_some(STORAGE_CREDITS_ADDRESS),
-        judge: |diff, _| {
-            let Some(write) = diff.contract_writes(STORAGE_CREDITS_ADDRESS).iter().find(|write| write.change.before != write.change.after) else {
-                return ensure!(true, "");
-            };
-            ensure!(false, "failed transaction changed storage credit slot {:#x}: {} -> {}", write.change.slot, write.change.before, write.change.after)
-        },
+        judge: |diff, _| Some(match diff.contract_writes(STORAGE_CREDITS_ADDRESS).first() {
+            None => Verdict::Holds,
+            Some(write) => Verdict::Broken(format!("failed transaction changed storage credit slot {:#x}: {} -> {}", write.change.slot, write.change.before, write.change.after)),
+        }),
     },
 ];
 
@@ -67,9 +66,6 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
     tip: "TIP-1060",
     covers: ["SC3", "SC4", "SC6", "SC7", "SC9", "SC10", "SC11"],
     judge: |step: &CreditStep| {
-        if step.accounts.is_empty() {
-            return None;
-        }
         let mut total_paid = 0u128;
         for account in &step.accounts {
             let delta = account.credits.map_or(0, |credits| i128::from(credits.after) - i128::from(credits.before));
@@ -81,10 +77,10 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
             });
             if !account.destroyed && !may_saturate {
                 if delta < -i128::from(account.created) {
-                    return ensure!(false, "account {} consumed {} net credits with only {} net created slots", account.owner, -delta, account.created);
+                    return Some(Verdict::Broken(format!("account {} consumed {} net credits with only {} net created slots", account.owner, -delta, account.created)));
                 }
                 if paid < 0 {
-                    return ensure!(false, "account {} cleared {} and created {} slots but credit delta was {delta}", account.owner, account.cleared, account.created);
+                    return Some(Verdict::Broken(format!("account {} cleared {} and created {} slots but credit delta was {delta}", account.owner, account.cleared, account.created)));
                 }
             }
             if paid > 0 {
@@ -92,7 +88,7 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
             }
         }
         if step.tx.is_system_tx() {
-            return ensure!(true, "");
+            return Some(Verdict::Holds);
         }
         let required_gas = total_paid.saturating_mul(u128::from(STORAGE_CREDIT_VALUE));
         let net_gas = u128::from(step.tx.gas.used());
@@ -105,11 +101,20 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
 pub const MODEL_CHECKS: &[Check<CreditStep<AccountLedger>>] = &[
     check! {
         id: MODEL,
-        doc: "Replaying a successful transaction's kept storage writes in order from the default transient state (Refund mode, no budget, no pending refunds), a non-exempt account's credit balance changes only right after one of its own slots crosses zero, exactly as TIP-1060 prices it: x->0 mints one credit, saturating at u64::MAX; 0->x in Direct mode with credits and budget left spends one credit and one unit of budget (none of a u64::MAX budget), in Refund mode adds one pending refund, and otherwise changes nothing. Otherwise its transient state changes only as a mode or budget setter changes it, keeping its pending refunds and a zero budget outside Direct mode. The committed balance is the replayed one less min(pending refunds, replayed balance), the refunds settled at the end; a system transaction, which bypasses the handler that settles them, settles none.",
+        doc: "Replaying a successful transaction's kept storage writes in order from the default transient state (Refund mode, no budget, no pending refunds), a non-exempt account's credit balance changes only right after one of its own slots crosses zero, exactly as TIP-1060 prices it: x->0 mints one credit, saturating at u64::MAX; 0->x in Direct mode with credits and budget left spends one credit and one unit of budget (none of a u64::MAX budget), in Refund mode adds one pending refund, and otherwise changes nothing. Otherwise its transient state changes only as a mode or budget setter changes it, keeping its pending refunds and a zero budget outside Direct mode. The committed balance is the replayed one less min(pending refunds, replayed balance), the refunds settled at the end; a system transaction, which bypasses the handler that settles them, settles none. The transaction's gas refund is at least 245,000 gas per settled credit, capped at the gas it spent, as other refunds only add to it.",
         tip: "TIP-1060",
         covers: ["SC1", "SC2", "SC3", "SC4"],
-        over: |step: &CreditStep<AccountLedger>| step.accounts.iter(),
-        judge: |step, account| account.replay(!step.tx.is_system_tx()),
+        judge: |step: &CreditStep<AccountLedger>| {
+            let mut settled = 0u64;
+            for account in &step.accounts {
+                match account.replay(!step.tx.is_system_tx()) {
+                    Ok(account_settled) => settled = settled.saturating_add(account_settled),
+                    Err(detail) => return Some(Verdict::Broken(detail)),
+                }
+            }
+            let required = settled.saturating_mul(STORAGE_CREDIT_VALUE).min(step.tx.gas.spent);
+            ensure!(step.tx.gas.refunded >= required, "settling {settled} credits must refund {required} gas, tx refunded {}", step.tx.gas.refunded)
+        },
     },
     check! {
         id: TRANSIENT_RESET,
@@ -166,21 +171,10 @@ impl fmt::Display for AccountLedger {
     }
 }
 
-/// A kept write that bears on one account's credits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CreditEvent {
-    /// One of the account's own storage slots crossed zero.
-    Crossing(Change<U256>),
-    /// The account's persistent credit word changed.
-    Credits(Change<U256>),
-    /// The account's transient credit state word changed.
-    State(Change<U256>),
-}
-
 impl AccountLedger {
     /// Replays the events against the TIP-1060 model, settling pending refunds at the end when
-    /// `settles`.
-    fn replay(&self, settles: bool) -> Option<Verdict> {
+    /// `settles`, and returns the credits settled or why the account broke the model.
+    fn replay(&self, settles: bool) -> Result<u64, String> {
         let owner = self.owner;
         let mut credits = self.credits.before;
         let mut state = TransientState::default();
@@ -191,10 +185,9 @@ impl AccountLedger {
             match *event {
                 CreditEvent::Crossing(change) => {
                     if (credits, state) != (model_credits, model_state) {
-                        return ensure!(
-                            false,
+                        return Err(format!(
                             "{owner} crossed zero at a slot before its previous crossing was accounted: credits {credits}, state {state:?}, model {model_credits}, {model_state:?}"
-                        );
+                        ));
                     }
                     if change.after.is_zero() {
                         model_credits = model_credits.saturating_add(1);
@@ -216,23 +209,20 @@ impl AccountLedger {
                 }
                 CreditEvent::Credits(change) => {
                     let Ok(after) = u64::try_from(change.after) else {
-                        return ensure!(
-                            false,
+                        return Err(format!(
                             "{owner} credit word {:#x} is not a uint64",
                             change.after
-                        );
+                        ));
                     };
                     if credits == model_credits {
-                        return ensure!(
-                            false,
+                        return Err(format!(
                             "{owner} credits changed {credits} -> {after} with no zero crossing of its own storage to account for"
-                        );
+                        ));
                     }
                     if after != model_credits {
-                        return ensure!(
-                            false,
+                        return Err(format!(
                             "{owner} credits changed {credits} -> {after}, model expects {model_credits}"
-                        );
+                        ));
                     }
                     credits = after;
                 }
@@ -241,28 +231,24 @@ impl AccountLedger {
                         TransientState::try_from(change.before),
                         TransientState::try_from(change.after),
                     ) else {
-                        return ensure!(
-                            false,
+                        return Err(format!(
                             "{owner} transient credit state {:#x} -> {:#x} does not decode",
-                            change.before,
-                            change.after
-                        );
+                            change.before, change.after
+                        ));
                     };
                     // Between a crossing and its accounting no setter runs.
                     if (credits, state) != (model_credits, model_state) {
                         if after != model_state {
-                            return ensure!(
-                                false,
+                            return Err(format!(
                                 "{owner} transient credit state changed {before:?} -> {after:?}, model expects {model_state:?}"
-                            );
+                            ));
                         }
                     } else if after.pending_refunds != before.pending_refunds
                         || (after.mode != CreditMode::Direct && after.budget != 0)
                     {
-                        return ensure!(
-                            false,
+                        return Err(format!(
                             "{owner} transient credit state changed {before:?} -> {after:?} with no zero crossing to account for, as no mode or budget setter does"
-                        );
+                        ));
                     } else {
                         model_state = after;
                     }
@@ -271,23 +257,36 @@ impl AccountLedger {
             }
         }
         if (credits, state) != (model_credits, model_state) {
-            return ensure!(
-                false,
+            return Err(format!(
                 "{owner}'s last zero crossing was never accounted: credits {credits}, state {state:?}, model {model_credits}, {model_state:?}"
-            );
+            ));
         }
         let settled = if settles {
             model_state.pending_refunds.min(model_credits)
         } else {
             0
         };
-        ensure_eq!(
-            self.credits.after,
-            model_credits - settled,
-            "{owner} committed credits after settling {settled} of {} pending refunds",
-            model_state.pending_refunds
-        )
+        if self.credits.after != model_credits - settled {
+            return Err(format!(
+                "{owner} committed credits {} after settling {settled} of {} pending refunds, model expects {}",
+                self.credits.after,
+                model_state.pending_refunds,
+                model_credits - settled
+            ));
+        }
+        Ok(settled)
     }
+}
+
+/// A kept write that bears on one account's credits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreditEvent {
+    /// One of the account's own storage slots crossed zero.
+    Crossing(Change<U256>),
+    /// The account's persistent credit word changed.
+    Credits(Change<U256>),
+    /// The account's transient credit state word changed.
+    State(Change<U256>),
 }
 
 /// Checks TIP-1060 storage-credit invariants across a step.
@@ -304,10 +303,25 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let Some(tx) = diff.ran.tx() else {
         return;
     };
-    let kind = scope.block.kind;
+    // Only a zone guard `claim` runs with TIP-1060 accounting off, behind its fixed gas charge.
+    let guard_claimed = match scope.block.kind {
+        TempoEvmKind::L1 => false,
+        TempoEvmKind::Zone => {
+            diff.calls.is_none()
+                || diff.calls_to(RECEIVE_POLICY_GUARD_ADDRESS).any(|frame| {
+                    frame.committed
+                        && frame
+                            .input
+                            .starts_with(&IReceivePolicyGuard::claimCall::SELECTOR)
+                })
+        }
+    };
+    let is_exempt = |address: Address| {
+        is_tip1060_exempt(address) || guard_claimed && address == RECEIVE_POLICY_GUARD_ADDRESS
+    };
     let changed_credits: BTreeMap<Address, Change<u64>> = diff
         .address_keyed::<u64>(STORAGE_CREDITS_ADDRESS)
-        .filter(|(owner, change)| !is_exempt(*owner, kind) && change.before != change.after)
+        .filter(|(owner, change)| !is_exempt(*owner) && change.before != change.after)
         .collect();
     // The account's credit balance across the step, `None` when the state lacks it.
     let credits_of = |reader: &mut R, owner: Address| {
@@ -349,7 +363,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             } else {
                 continue;
             };
-            if !is_exempt(owner, kind) {
+            if !is_exempt(owner) {
                 ledgers.entry(owner).or_default().push(event);
             }
         }
@@ -374,41 +388,33 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         }
     }
 
-    let mut accounts: BTreeMap<Address, AccountCredits> = changed_credits
-        .iter()
-        .map(|(&owner, &change)| {
-            (
-                owner,
-                AccountCredits {
-                    owner,
-                    credits: Some(change),
-                    created: 0,
-                    cleared: 0,
-                    destroyed: false,
-                },
-            )
-        })
-        .collect();
-
-    // Include non-exempt accounts that created or cleared slots without a credit write so
+    // Non-exempt accounts that created or cleared slots without a credit write count too, so
     // missed mints and underpriced creations still trigger conservation.
-    for change in &diff.changes {
-        let created = change.before.is_zero() && !change.after.is_zero();
-        let cleared = !change.before.is_zero() && change.after.is_zero();
-        if (!created && !cleared) || is_exempt(change.address, kind) {
-            continue;
-        }
-        let account = accounts
-            .entry(change.address)
-            .or_insert_with(|| AccountCredits {
-                owner: change.address,
-                credits: credits_of(reader, change.address),
-                created: 0,
-                cleared: 0,
-                destroyed: false,
-            });
-        account.created += u64::from(created);
-        account.cleared += u64::from(cleared);
+    let crossings = diff
+        .changes
+        .iter()
+        .filter(|change| {
+            change.before.is_zero() != change.after.is_zero() && !is_exempt(change.address)
+        })
+        .map(|change| {
+            let created = change.before.is_zero();
+            (change.address, u64::from(created), u64::from(!created))
+        });
+    let mut accounts = BTreeMap::<Address, AccountCredits>::new();
+    for (owner, created, cleared) in changed_credits
+        .keys()
+        .map(|&owner| (owner, 0, 0))
+        .chain(crossings)
+    {
+        let account = accounts.entry(owner).or_insert_with(|| AccountCredits {
+            owner,
+            credits: credits_of(reader, owner),
+            created: 0,
+            cleared: 0,
+            destroyed: false,
+        });
+        account.created += created;
+        account.cleared += cleared;
     }
 
     if accounts.is_empty() {
@@ -450,14 +456,6 @@ pub(crate) fn is_tip1060_exempt(address: Address) -> bool {
         )
 }
 
-fn is_exempt(address: Address, kind: TempoEvmKind) -> bool {
-    is_tip1060_exempt(address)
-        || match kind {
-            TempoEvmKind::L1 => false,
-            TempoEvmKind::Zone => address == RECEIVE_POLICY_GUARD_ADDRESS,
-        }
-}
-
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{Bytes, address};
@@ -475,22 +473,9 @@ mod tests {
 
     struct MemReader {
         kind: TempoEvmKind,
-        spec: TempoHardfork,
         sparse_storage: bool,
         accounts: BTreeMap<Address, Change<AccountState>>,
         report: crate::Report,
-    }
-
-    impl MemReader {
-        fn new(spec: TempoHardfork) -> Self {
-            Self {
-                kind: TempoEvmKind::L1,
-                spec,
-                sparse_storage: false,
-                accounts: BTreeMap::new(),
-                report: crate::Report::default(),
-            }
-        }
     }
 
     impl Reader for MemReader {
@@ -499,7 +484,7 @@ mod tests {
             unreachable!()
         }
         fn spec(&self) -> TempoHardfork {
-            self.spec
+            MIN_INV_HARDFORK
         }
         fn is_precompile(&self, address: &Address) -> bool {
             *address == STORAGE_CREDITS_ADDRESS
@@ -517,7 +502,7 @@ mod tests {
             self.accounts.get(&address).copied()
         }
         fn run<C>(&mut self, checks: &[Check<C>], ctx: &C) {
-            self.report.run(checks, ctx, Some(&self.spec));
+            self.report.run(checks, ctx, Some(&MIN_INV_HARDFORK));
         }
         fn probe<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
         where
@@ -554,12 +539,13 @@ mod tests {
         )
     }
 
-    fn check_with(
-        spec: TempoHardfork,
-        diff: &Diff,
-        setup: impl FnOnce(&mut MemReader),
-    ) -> Vec<String> {
-        let mut reader = MemReader::new(spec);
+    fn check_with(diff: &Diff, setup: impl FnOnce(&mut MemReader)) -> Vec<String> {
+        let mut reader = MemReader {
+            kind: TempoEvmKind::L1,
+            sparse_storage: false,
+            accounts: BTreeMap::new(),
+            report: crate::Report::default(),
+        };
         setup(&mut reader);
         let kind = reader.kind;
         check(
@@ -569,7 +555,7 @@ mod tests {
                 holders: &[],
                 block: BlockEnv {
                     kind,
-                    spec,
+                    spec: MIN_INV_HARDFORK,
                     ..Default::default()
                 },
                 changed: &[],
@@ -586,7 +572,13 @@ mod tests {
     }
 
     fn replay(credits: (u64, u64), events: Vec<CreditEvent>) -> Vec<String> {
-        replay_in(tx(300_000, 21_000), credits, events)
+        replay_in(refunded_tx(21_000, 21_000), credits, events)
+    }
+
+    fn refunded_tx(spent: u64, refunded: u64) -> Arc<Tx> {
+        let mut tx = (*tx(300_000, spent)).clone();
+        tx.gas.refunded = refunded;
+        Arc::new(tx)
     }
 
     fn replay_in(tx: Arc<Tx>, credits: (u64, u64), events: Vec<CreditEvent>) -> Vec<String> {
@@ -644,6 +636,15 @@ mod tests {
             State(word(U256::ZERO, state(Refund, 0, 1))),
         ];
         assert_eq!(replay((3, 3), dirty), none);
+        // Each settled credit refunds STORAGE_CREDIT_VALUE gas, up to the gas spent.
+        let settle = |tx| replay_in(tx, (3, 2), vec![create, refund]);
+        assert_eq!(settle(refunded_tx(21_000, 0)), [MODEL]);
+        assert_eq!(settle(refunded_tx(21_000, 20_999)), [MODEL]);
+        assert_eq!(
+            settle(refunded_tx(300_000, STORAGE_CREDIT_VALUE - 1)),
+            [MODEL]
+        );
+        assert_eq!(settle(refunded_tx(300_000, STORAGE_CREDIT_VALUE)), none);
         // Settlement burns no more credits than the account has.
         assert_eq!(replay((0, 0), vec![create, refund]), none);
         // A system transaction settles no refunds.
@@ -731,7 +732,6 @@ mod tests {
             let mut tx = (*tx(300_000, 21_000)).clone();
             tx.writes = Some(changes.iter().copied().map(TxWrite::Persistent).collect());
             check_with(
-                MIN_INV_HARDFORK,
                 &diff_with(Ran::Tx(Arc::new(tx)), changes, None, true),
                 |_| {},
             )
@@ -741,7 +741,7 @@ mod tests {
         let misdirected = run(vec![clear, mint(EOA)]);
         assert_eq!(
             misdirected.iter().filter(|id| *id == MODEL).count(),
-            2,
+            1,
             "{misdirected:?}"
         );
     }
@@ -795,24 +795,16 @@ mod tests {
             None,
         );
         assert!(crate::model::touched(&missed_mint, STORAGE_CREDITS_ADDRESS));
-        assert_eq!(
-            check_with(MIN_INV_HARDFORK, &missed_mint, |_| {}),
-            [CONSERVATION]
-        );
+        assert_eq!(check_with(&missed_mint, |_| {}), [CONSERVATION]);
 
         let underpriced = tx_diff(
             vec![slot_change(CONTRACT, U256::ZERO, U256::ZERO, U256::ONE)],
             None,
         );
         assert!(crate::model::touched(&underpriced, STORAGE_CREDITS_ADDRESS));
+        assert_eq!(check_with(&underpriced, |_| {}), [CONSERVATION]);
         assert_eq!(
-            check_with(MIN_INV_HARDFORK, &underpriced, |_| {}),
-            [CONSERVATION]
-        );
-        assert_eq!(
-            check_with(MIN_INV_HARDFORK, &underpriced, |reader| {
-                reader.sparse_storage = true
-            }),
+            check_with(&underpriced, |reader| reader.sparse_storage = true),
             [CONSERVATION]
         );
 
@@ -835,7 +827,6 @@ mod tests {
         };
         assert_eq!(
             check_with(
-                MIN_INV_HARDFORK,
                 &tx_diff(vec![eoa_debit], None),
                 set_eoa(AccountState::EMPTY)
             ),
@@ -855,7 +846,6 @@ mod tests {
         };
         assert!(
             check_with(
-                MIN_INV_HARDFORK,
                 &tx_diff(vec![eoa_debit], Some(vec![create_frame.clone()])),
                 set_eoa(AccountState::EMPTY)
             )
@@ -879,7 +869,7 @@ mod tests {
             ..AccountState::EMPTY
         };
         assert_eq!(
-            check_with(MIN_INV_HARDFORK, &empty_runtime_create, set_eoa(survived)),
+            check_with(&empty_runtime_create, set_eoa(survived)),
             [CONSERVATION]
         );
     }
@@ -914,20 +904,41 @@ mod tests {
     }
 
     #[test]
-    fn zone_exempts_receive_policy_guard_from_conservation() {
+    fn zone_exempts_receive_policy_guard_only_for_a_committed_or_untraced_claim() {
         let change = slot_change(
             RECEIVE_POLICY_GUARD_ADDRESS,
             U256::ZERO,
             U256::ONE,
             U256::ZERO,
         );
-        let diff = diff_with(Ran::Tx(tx(100_000, 30_000)), vec![change], None, true);
-        assert_eq!(check_with(MIN_INV_HARDFORK, &diff, |_| {}), [CONSERVATION]);
-        assert!(
-            check_with(TempoHardfork::T13, &diff, |reader| {
-                reader.kind = TempoEvmKind::Zone
-            })
-            .is_empty()
+        let guard_call = |selector: [u8; 4], committed| Frame {
+            parent: None,
+            kind: CallKind::Call,
+            caller: EOA,
+            target: RECEIVE_POLICY_GUARD_ADDRESS,
+            input: Bytes::copy_from_slice(&selector),
+            value: U256::ZERO,
+            outcome: Outcome::Return(Bytes::new()),
+            committed,
+            logs: 0..0,
+        };
+        let run = |kind, calls| {
+            let diff = diff_with(Ran::Tx(tx(100_000, 30_000)), vec![change], calls, true);
+            check_with(&diff, |reader| reader.kind = kind)
+        };
+        let on_zone = |calls| run(TempoEvmKind::Zone, Some(calls));
+        let claim = IReceivePolicyGuard::claimCall::SELECTOR;
+        assert_eq!(run(TempoEvmKind::L1, None), [CONSERVATION]);
+        assert!(run(TempoEvmKind::Zone, None).is_empty());
+        assert_eq!(on_zone(vec![]), [CONSERVATION]);
+        assert_eq!(on_zone(vec![guard_call(claim, false)]), [CONSERVATION]);
+        assert_eq!(
+            on_zone(vec![guard_call(
+                IReceivePolicyGuard::balanceOfCall::SELECTOR,
+                true
+            )]),
+            [CONSERVATION]
         );
+        assert!(on_zone(vec![guard_call(claim, true)]).is_empty());
     }
 }

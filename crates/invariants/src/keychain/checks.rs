@@ -76,7 +76,7 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
                 return None;
             }
             let unwritten = remaining(before.remaining, before.period);
-            let ran = if pays_fee {
+            let charged = if pays_fee {
                 let left = token.start(k);
                 let Some(charged) = left.checked_sub(fee) else {
                     return ensure!(false, "fee of {fee} charged with {left} left");
@@ -85,14 +85,15 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
                     // A transaction's own authorization writes the limit before the fee is charged,
                     // and a charge that leaves the remainder as it was writes nothing.
                     let first = written.first().map(|&first| stored(first));
-                    if !k.authorizes_itself && charged != unwritten && first != Some(charged) {
+                    if k.registered.is_none() && charged != unwritten && first != Some(charged) {
                         return ensure!(false, "fee of {fee} charged with {left} left first wrote {first:?}");
                     }
                 }
-                token.written.as_ref().and_then(|written| written.last()).map_or(charged, |&last| stored(last))
+                charged
             } else {
-                token.written.as_ref().and_then(|written| written.last()).map_or(unwritten, |&last| stored(last))
+                unwritten
             };
+            let ran = token.written.as_ref().and_then(|written| written.last()).map_or(charged, |&last| stored(last));
             let refund = fee.saturating_sub(tx.fee());
             let live = !k.key.after.is_revoked && tx.block.timestamp < k.key.after.expiry && k.key.after.enforce_limits;
             let expected = if pays_fee && !refund.is_zero() && live {
@@ -592,7 +593,7 @@ mod tests {
                 before: active(),
                 after: active(),
             },
-            authorizes_itself: false,
+            registered: None,
             fee_token: Some(None),
             tokens: vec![TokenSpends {
                 token: TOKEN,
@@ -624,13 +625,21 @@ mod tests {
         expired.key.before.expiry = NOW;
         assert_eq!(fired_on(&expired), [EXPIRED]);
 
-        // A key the transaction registers is judged by the row it registered.
-        let mut registered = ok;
-        registered.key.before = AuthorizedKey::default();
-        registered.authorizes_itself = true;
-        assert_eq!(fired_on(&registered), [] as [&str; 0]);
-        registered.key.after.expiry = NOW;
-        assert_eq!(fired_on(&registered), [EXPIRED]);
+        // A key the transaction registers is judged by the row it registered, even once its calls
+        // revoke it.
+        let mut authorized = ok;
+        authorized.key.before = AuthorizedKey::default();
+        authorized.registered = Some(active());
+        authorized.key.after = AuthorizedKey {
+            is_revoked: true,
+            ..Default::default()
+        };
+        assert_eq!(fired_on(&authorized), [] as [&str; 0]);
+        authorized.registered = Some(AuthorizedKey {
+            expiry: NOW,
+            ..active()
+        });
+        assert_eq!(fired_on(&authorized), [EXPIRED]);
     }
 
     #[test]
@@ -666,9 +675,9 @@ mod tests {
         assert_eq!(fired_on(&unlimited), [] as [&str; 0]);
 
         // A key the transaction registers starts at the limit it set.
-        let mut registered = access_key_tx(0, vec![spend(100, 0)]);
-        registered.authorizes_itself = true;
-        assert_eq!(fired_on(&registered), [] as [&str; 0]);
+        let mut authorized = access_key_tx(0, vec![spend(100, 0)]);
+        authorized.registered = Some(active());
+        assert_eq!(fired_on(&authorized), [] as [&str; 0]);
 
         // The limit holds the last remainder logged once the calls have run.
         let mut unwritten = access_key_tx(100, vec![spend(10, 90)]);
@@ -701,9 +710,7 @@ mod tests {
 
     fn failed_fee_paying_tx(after: u64) -> AccessKeyTx {
         let mut k = fee_paying_tx(after);
-        let mut tx = (*k.tx).clone();
-        tx.outcome = TxOutcome::Revert;
-        k.tx = Arc::new(tx);
+        Arc::make_mut(&mut k.tx).outcome = TxOutcome::Revert;
         k.tokens[0].spends.clear();
         k.tokens[0].written = None;
         k
@@ -727,9 +734,7 @@ mod tests {
         revoked.tokens[0].limit.after.remaining = U256::from(979_000);
         assert_eq!(fired_on(&revoked), [FEE_REFUND]);
         let mut sponsored = fee_paying_tx(900_000);
-        let mut tx = (*sponsored.tx).clone();
-        tx.fee_payer = KEY;
-        sponsored.tx = Arc::new(tx);
+        Arc::make_mut(&mut sponsored.tx).fee_payer = KEY;
         assert_eq!(fired_on(&sponsored), [] as [&str; 0]);
         sponsored.tokens[0].limit.after.remaining = U256::from(979_000);
         assert_eq!(fired_on(&sponsored), [FEE_REFUND]);
@@ -748,9 +753,7 @@ mod tests {
 
         // ...but a failed sponsored transaction leaves the limit as it was.
         let mut sponsored = failed_fee_paying_tx(1_000_000);
-        let mut tx = (*sponsored.tx).clone();
-        tx.fee_payer = KEY;
-        sponsored.tx = Arc::new(tx);
+        Arc::make_mut(&mut sponsored.tx).fee_payer = KEY;
         assert_eq!(fired_on(&sponsored), [] as [&str; 0]);
         sponsored.tokens[0].limit.after.remaining = U256::from(900_000);
         assert_eq!(fired_on(&sponsored), [FEE_REFUND]);

@@ -12,7 +12,7 @@ use tempo_contracts::{
 use tempo_primitives::{MasterId, TempoAddressExt};
 
 use super::{AllowanceOp, Flows, ForwardCall, TokenEvent};
-use crate::{Check, Checked, TempoHardfork, Verdict};
+use crate::{Check, Checked, MIN_INV_HARDFORK, TempoHardfork, Verdict};
 
 /// The address registry's views answer. Counted by runners that probe it, not judged here.
 pub const VIEW: &str = "TEMPO-VA-VIEW";
@@ -49,7 +49,7 @@ pub const CHECKS: &[Check<Flows>] = &[
                 )));
             }
             ensure!(
-                write.change.after.is_valid_master(TempoHardfork::T3),
+                write.change.after.is_valid_master(MIN_INV_HARDFORK),
                 "masterId {} stored invalid master {}",
                 write.master_id,
                 write.change.after
@@ -212,7 +212,7 @@ fn judge_register(f: &Flows) -> Option<Verdict> {
     let mut expected_writes: BTreeMap<MasterId, Address> = BTreeMap::new();
     let mut seen_ids: BTreeSet<MasterId> = BTreeSet::new();
     for call in calls {
-        if !call.caller.is_valid_master(TempoHardfork::T3) {
+        if !call.caller.is_valid_master(MIN_INV_HARDFORK) {
             return Some(Verdict::Broken(format!(
                 "registerVirtualMaster committed from invalid master {}",
                 call.caller

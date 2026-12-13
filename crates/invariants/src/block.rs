@@ -8,7 +8,7 @@ use invariants_core::{check, ensure, ensure_eq};
 
 use tempo_hardfork::constants::gas::TEMPO_T1_GENERAL_GAS_LIMIT;
 
-use crate::{BlockEnv, Check, Checked, TempoEvmKind, TempoHardfork, Tx, TxLane};
+use crate::{BlockEnv, Check, Checked, TempoEvmKind, TempoHardfork, Tx, TxLane, Verdict};
 
 pub const GAS_MONOTONIC: &str = "TEMPO-BLOCK-GAS-MONOTONIC";
 pub const CUMULATIVE_GAS: &str = "TEMPO-BLOCK-CUMULATIVE-GAS";
@@ -49,7 +49,7 @@ pub const CHECKS: &[Check<Block>] = &[
                     return ensure!(false, "tx {index}: cumulative gas {} exceeds block gas limit {}", committed.cumulative_gas_used, block.env.gas_limit);
                 }
             }
-            ensure!(true, "")
+            Some(Verdict::Holds)
         },
     },
     check! {
@@ -76,23 +76,18 @@ pub const CHECKS: &[Check<Block>] = &[
         tip: "TIP-1010",
         covers: ["BGL1", "BGL2", "BGL5", "BGL6", "BGL8"],
         judge: |block: &Block| {
-            match block.env.kind {
-                TempoEvmKind::L1 => {}
-                TempoEvmKind::Zone => return None,
+            if block.env.kind == TempoEvmKind::Zone {
+                return None;
             }
-            let mut general = None::<u128>;
-            for committed in &block.txs {
-                match committed.tx.lane() {
-                    TxLane::System => continue,
-                    TxLane::Payment => {
-                        general.get_or_insert(0);
-                    }
-                    TxLane::General => {
-                        *general.get_or_insert(0) += u128::from(committed.tx.gas.used());
-                    }
-                }
-            }
-            let general = general?;
+            let general = block
+                .txs
+                .iter()
+                .filter_map(|committed| match committed.tx.lane() {
+                    TxLane::System => None,
+                    TxLane::Payment => Some(0),
+                    TxLane::General => Some(u128::from(committed.tx.gas.used())),
+                })
+                .reduce(|acc, gas| acc + gas)?;
             ensure!(general <= u128::from(block.env.general_gas_limit), "general-lane gas used {general} exceeds general gas limit {}", block.env.general_gas_limit)
         },
     },
@@ -120,7 +115,7 @@ pub const CHECKS: &[Check<Block>] = &[
             }
             match block.txs.iter().position(|committed| committed.tx.is_system_tx() && committed.tx.to() == Some(Address::ZERO)) {
                 Some(index) => ensure!(false, "tx {index}: subblocks system transaction present on {}", block.env.spec),
-                None => ensure!(true, ""),
+                None => Some(Verdict::Holds),
             }
         },
     },

@@ -31,8 +31,8 @@ impl Calls {
     /// The frames are `None` when a frame never ended or a successful transaction's logs are not
     /// the ones the frames saw, as when the executor emitted some outside the inspector, so their
     /// log ranges would be wrong. The writes, kept when the last top-level frame ended, miss what
-    /// the executor wrote after it; `None` when the transaction failed or a frame never ended or
-    /// none ran.
+    /// the executor wrote after it; `None` when the transaction failed, a frame never ended, none
+    /// ran or a written slot's value was not in the state.
     pub(crate) fn take(
         &self,
         logs: usize,

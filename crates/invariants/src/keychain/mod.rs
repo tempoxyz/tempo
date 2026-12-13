@@ -16,11 +16,11 @@ use tempo_contracts::precompiles::{
 };
 use tempo_precompiles::{
     account_keychain::{
-        AccountKeychain, AuthorizedKey, SpendingLimitState, StoredSignatureType,
-        ZERO_PERIODIC_REMAINING_SENTINEL, slots,
+        AccountKeychain, AuthorizedKey, SpendingLimitState, SpendingLimitStateHandler,
+        StoredSignatureType, ZERO_PERIODIC_REMAINING_SENTINEL, slots,
     },
     error::Result as PrecompileResult,
-    storage::{LayoutCtx, Mapping, Slot, Storable, StorageKey as _, StorageOps},
+    storage::{LayoutCtx, Slot, Storable, StorableType as _, StorageKey as _, StorageOps},
 };
 use tempo_primitives::TempoTxEnvelope;
 
@@ -51,12 +51,14 @@ const MAX_PROBED_LIMITS: usize = 16;
 /// A committed transaction signed by `key_id`, one of its sender's access keys.
 #[derive(Debug, Clone)]
 pub struct AccessKeyTx {
+    /// The transaction.
     pub tx: Arc<Tx>,
+    /// The access key that signed it.
     pub key_id: Address,
     /// The key's row before and after the transaction.
     pub key: Change<AuthorizedKey>,
-    /// Whether the transaction's own key authorization registered the key it is signed by.
-    pub authorizes_itself: bool,
+    /// The key's row as the transaction's own key authorization registers it, if it does.
+    pub registered: Option<AuthorizedKey>,
     /// The token the fee was paid in, `Some(None)` when none was, `None` when calls were not
     /// traced.
     pub fee_token: Option<Option<Address>>,
@@ -68,6 +70,7 @@ pub struct AccessKeyTx {
 /// An access key's limit in one token around its transaction, and the spends it logged in it.
 #[derive(Debug, Clone)]
 pub struct TokenSpends {
+    /// The token.
     pub token: Address,
     /// The key's limit in the token before and after the transaction.
     pub limit: Change<SpendingLimitState>,
@@ -85,7 +88,7 @@ impl TokenSpends {
     /// else the full limit once a periodic limit's period has ended, else the prior remainder.
     fn start(&self, k: &AccessKeyTx) -> U256 {
         let before = &self.limit.before;
-        if k.authorizes_itself {
+        if k.registered.is_some() {
             U256::from(self.limit.after.max)
         } else if before.period != 0 && k.tx.block.timestamp >= before.period_end {
             U256::from(before.max)
@@ -105,11 +108,7 @@ impl AccessKeyTx {
     /// The key's row its spends are judged by: as the transaction's own authorization registered
     /// it, else as it stood before the transaction.
     pub fn spending_key(&self) -> &AuthorizedKey {
-        if self.authorizes_itself {
-            &self.key.after
-        } else {
-            &self.key.before
-        }
+        self.registered.as_ref().unwrap_or(&self.key.before)
     }
 
     /// The tokens whose limits the spend checks judge: none unless the key enforces limits, and
@@ -150,6 +149,18 @@ fn key_around<R: Reader>(
     around(reader, diff, &row)
 }
 
+/// The storage of `account`'s access key `key_id`'s limit in `token`.
+fn limit_row(account: Address, key_id: Address, token: Address) -> SpendingLimitStateHandler {
+    SpendingLimitState::handle(
+        token.mapping_slot(
+            AccountKeychain::spending_limit_key(account, key_id)
+                .mapping_slot(slots::SPENDING_LIMITS),
+        ),
+        LayoutCtx::FULL,
+        ACCOUNT_KEYCHAIN_ADDRESS,
+    )
+}
+
 fn limit_around<R: Reader>(
     reader: &mut R,
     diff: &Diff,
@@ -157,11 +168,7 @@ fn limit_around<R: Reader>(
     key_id: Address,
     token: Address,
 ) -> Option<Change<SpendingLimitState>> {
-    let limits = Mapping::<_, Mapping<Address, SpendingLimitState>>::new(
-        slots::SPENDING_LIMITS,
-        ACCOUNT_KEYCHAIN_ADDRESS,
-    );
-    let limit = &limits[AccountKeychain::spending_limit_key(account, key_id)][token];
+    let limit = limit_row(account, key_id, token);
     let remaining = around(reader, diff, &limit.remaining)?;
     let max = around(reader, diff, &limit.max)?;
     let period = around(reader, diff, &limit.period)?;
@@ -206,24 +213,37 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let TempoTxEnvelope::AA(aa) = tx.inner() else {
         return;
     };
+    let account = tx.signer();
     let access_key = tx
         .authority
         .keys
         .iter()
         .find(|key| key.role == Role::AccessKey)
         .map(|key| key.account);
+    let access_key = match access_key {
+        Some(key_id) => {
+            let Some(key) = key_around(reader, diff, account, key_id) else {
+                return;
+            };
+            Some((key_id, key))
+        }
+        None => None,
+    };
     let authorization = aa.tx().key_authorization.as_ref();
     if let Some(authorization) = authorization
-        && let Some(model) =
-            authorization::KeyAuthorizationTx::new(reader, diff, tx, authorization, access_key)
+        && let Some(model) = authorization::KeyAuthorizationTx::new(
+            reader,
+            diff,
+            tx,
+            authorization,
+            access_key
+                .as_ref()
+                .map(|(key_id, key)| (*key_id, key.before.clone())),
+        )
     {
         reader.run(authorization::CHECKS, &model);
     }
-    let Some(key_id) = access_key else {
-        return;
-    };
-    let account = tx.signer();
-    let Some(key) = key_around(reader, diff, account, key_id) else {
+    let Some((key_id, key)) = access_key else {
         return;
     };
     let updated: Vec<_> = diff
@@ -260,11 +280,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         let Some(limit) = limit_around(reader, diff, account, key_id, token) else {
             return;
         };
-        // `remaining` is the first slot of the limit's row.
-        let remaining_slot = token.mapping_slot(
-            AccountKeychain::spending_limit_key(account, key_id)
-                .mapping_slot(slots::SPENDING_LIMITS),
-        );
+        let remaining_slot = limit_row(account, key_id, token).remaining.slot();
         let written = tx.writes.as_ref().map(|writes| {
             writes
                 .iter()
@@ -291,15 +307,16 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             written,
         });
     }
-    let authorizes_itself =
-        authorization.is_some_and(|authorization| authorization.key_id == key_id);
+    let registered = authorization
+        .filter(|authorization| authorization.key_id == key_id)
+        .and_then(authorization::registered_key);
     reader.run(
         CHECKS,
         &AccessKeyTx {
             tx: Arc::clone(tx),
             key_id,
             key,
-            authorizes_itself,
+            registered,
             fee_token,
             tokens,
         },

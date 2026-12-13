@@ -206,9 +206,9 @@ pub(crate) struct Move {
 }
 
 /// The `Transfer`s in a token's `logs`, in order. A `Transfer` from the zero address is a mint and
-/// one to it a burn, except that one from and to it is a (-T3) mint to the zero address' balance or
-/// a burn from it, which only the `Mint` or `Burn*` event to or from the zero address that follows
-/// it, before the next `Transfer`, tells apart.
+/// one to it a burn, except that one from and to it is a burn from the zero address' balance or a
+/// mint to it, which only the `Mint` or `Burn*` event to or from the zero address that follows it,
+/// before the next `Transfer`, tells apart.
 pub(crate) fn moves<'a>(logs: impl IntoIterator<Item = &'a Log>) -> Vec<Move> {
     let logs: Vec<&LogData> = logs.into_iter().map(|log| &log.data).collect();
     let account = |address: Address| (!address.is_zero()).then_some(address);
@@ -541,7 +541,10 @@ pub(crate) mod tests {
     use tempo_precompiles::{storage::slot_keys, tip20::TIP20Token};
     use test_case::test_case;
 
-    use crate::{AccountState, Change, Check, Checked, Ran, Report, Views, storage::Diff, tx};
+    use crate::{
+        AccountState, Change, Check, Checked, MIN_INV_HARDFORK, Ran, Report, Views, storage::Diff,
+        tx,
+    };
 
     pub(crate) struct NoViews;
 
@@ -747,7 +750,7 @@ pub(crate) mod tests {
                 unreachable!()
             }
             fn spec(&self) -> TempoHardfork {
-                TempoHardfork::default()
+                MIN_INV_HARDFORK
             }
             fn is_precompile(&self, _: &Address) -> bool {
                 false
