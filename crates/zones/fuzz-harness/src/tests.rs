@@ -214,12 +214,8 @@ fn blockchain(fork: TempoHardfork, blocks: Vec<Vec<Bytes>>) -> TempoBlockchainIn
     }
 }
 
-fn execute(
-    fork: TempoHardfork,
-    l1: L1StateInput,
-    blocks: Vec<Vec<Bytes>>,
-) -> TempoExecutionOutcome {
-    let input = TempoHarnessInput::Blockchain(blockchain(fork, blocks));
+fn execute(l1: L1StateInput, input: TempoBlockchainInput) -> TempoExecutionOutcome {
+    let input = TempoHarnessInput::Blockchain(input);
     let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(ZoneHarnessInput { l1, input })
     else {
         panic!("a blockchain input has a blockchain outcome");
@@ -241,7 +237,7 @@ fn receipts(outcome: &TempoExecutionOutcome) -> Vec<(TxIndex, TxOutcome)> {
 #[test]
 fn empty_blocks_execute_on_every_zone_hardfork() {
     for &fork in Zone::HARDFORKS {
-        let outcome = execute(fork, l1(true), vec![vec![], vec![]]);
+        let outcome = execute(l1(true), blockchain(fork, vec![vec![], vec![]]));
         // Each block opens with advanceTempo, whose receipt the outcome records.
         let blocks: Vec<_> = outcome
             .receipts
@@ -261,9 +257,8 @@ fn empty_blocks_execute_on_every_zone_hardfork() {
 #[test]
 fn t15_transfers_follow_identity_enforcement() {
     let outcome = execute(
-        TempoHardfork::T15,
         l1(true),
-        vec![vec![transfer(0, RECIPIENT, 100)]],
+        blockchain(TempoHardfork::T15, vec![vec![transfer(0, RECIPIENT, 100)]]),
     );
     assert_eq!(
         receipts(&outcome),
@@ -291,7 +286,10 @@ fn t15_transfers_follow_identity_enforcement() {
     }
 
     for (fork, enabled) in [(TempoHardfork::T14, true), (TempoHardfork::T15, false)] {
-        let outcome = execute(fork, l1(enabled), vec![vec![transfer(0, RECIPIENT, 100)]]);
+        let outcome = execute(
+            l1(enabled),
+            blockchain(fork, vec![vec![transfer(0, RECIPIENT, 100)]]),
+        );
         let reverted = [ADVANCED, (TxIndex::Input(0), TxOutcome::Revert)];
         assert_eq!(receipts(&outcome), reverted, "{fork:?} enabled={enabled}");
     }
@@ -323,15 +321,7 @@ fn a_reverted_zone_tx_keeps_only_its_fee_settlement() {
         beneficiary: RECIPIENT,
         ..context(TempoHardfork::T15, 0)
     });
-    let (outcome, rejection) = run(ZoneHarnessInput {
-        l1: l1(true),
-        input: TempoHarnessInput::Blockchain(input),
-    });
-    let TempoHarnessOutcome::Blockchain(outcome) = outcome else {
-        panic!("{rejection:?}")
-    };
-    assert_eq!(rejection, None, "{:?}", outcome.error);
-    assert_eq!(outcome.invariant_failures, []);
+    let outcome = execute(l1(true), input);
     assert_eq!(
         receipts(&outcome),
         [ADVANCED, (TxIndex::Input(0), TxOutcome::Revert)]
@@ -385,15 +375,7 @@ fn an_access_key_pays_its_zone_fee_from_its_limit() {
         beneficiary: RECIPIENT,
         ..context(TempoHardfork::T15, 0)
     });
-    let (outcome, rejection) = run(ZoneHarnessInput {
-        l1: l1(true),
-        input: TempoHarnessInput::Blockchain(input),
-    });
-    let TempoHarnessOutcome::Blockchain(outcome) = outcome else {
-        panic!("{rejection:?}")
-    };
-    assert_eq!(rejection, None, "{:?}", outcome.error);
-    assert_eq!(outcome.invariant_failures, []);
+    let outcome = execute(l1(true), input);
     assert_eq!(
         receipts(&outcome),
         [
@@ -439,12 +421,14 @@ fn a_withdrawal_is_finalized_with_its_sender_revealed_at_the_end_of_its_block() 
     };
     // T15 rejects `revealTo` keys (TIP-1202).
     let outcome = execute(
-        TempoHardfork::T14,
         l1(true),
-        vec![vec![
-            call(0, PATH_USD_ADDRESS, approve.abi_encode()),
-            call(1, ZONE_OUTBOX_ADDRESS, withdraw.abi_encode()),
-        ]],
+        blockchain(
+            TempoHardfork::T14,
+            vec![vec![
+                call(0, PATH_USD_ADDRESS, approve.abi_encode()),
+                call(1, ZONE_OUTBOX_ADDRESS, withdraw.abi_encode()),
+            ]],
+        ),
     );
 
     assert_eq!(
@@ -567,14 +551,17 @@ fn signature_verifier_invariants_gate_on_zone_t14() {
         }
         .abi_encode(),
     );
-    let t13 = execute(TempoHardfork::T13, l1(true), vec![vec![tx.clone()]]);
+    let t13 = execute(
+        l1(true),
+        blockchain(TempoHardfork::T13, vec![vec![tx.clone()]]),
+    );
     assert!(
         t13.invariant_counts
             .get("TEMPO-SV-SIZE")
             .is_none_or(|c| c.armed == 0)
     );
 
-    let t14 = execute(TempoHardfork::T14, l1(true), vec![vec![tx]]);
+    let t14 = execute(l1(true), blockchain(TempoHardfork::T14, vec![vec![tx]]));
     assert_eq!(t14.invariant_counts["TEMPO-SV-SIZE"].armed, 1);
 }
 
