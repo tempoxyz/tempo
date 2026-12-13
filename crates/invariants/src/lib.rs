@@ -393,6 +393,7 @@ areas! {
             dex::FLOW_CHECKS,
             dex::quote::STEP_CHECKS,
             dex::stale::CHECKS,
+            dex::cancel::CHECKS,
         ],
         view: dex::VIEW => "The stablecoin DEX's views answer.",
     }

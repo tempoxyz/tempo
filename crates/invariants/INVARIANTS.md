@@ -74,6 +74,7 @@ Invariants judge only blocks from T13 (`MIN_INV_HARDFORK`) on; corpus replay cov
 | `TEMPO-DEX-QUOTE` |  |  |  |  | TEMPO-DEX7 | A swap a transaction opens with pays out, for an exact amount in, or takes in, for an exact amount out, exactly what quoting it before the transaction returns, and runs out of liquidity only where that quote reverts. |
 | `TEMPO-DEX-STALE-CANCEL` |  |  |  |  | TEMPO-DEX18 | Anyone can cancel a live order whose maker its escrow token's transfer policy blocks from sending, deleting it and refunding its escrow to the maker's internal balance. |
 | `TEMPO-DEX-STALE-CANCEL-PAYOUT` |  |  |  |  | TEMPO-DEX18 | Anyone can cancel a live order whose maker its payout token's transfer policy blocks from receiving, deleting it and refunding its escrow to the maker's internal balance. |
+| `TEMPO-DEX-MAKER-CANCEL` |  |  |  |  | TEMPO-DEX3 | A maker can cancel any live order of theirs a step wrote, deleting it and refunding its escrow to their internal balance. |
 | `TEMPO-ACCOUNT-COMMITMENT-KEPT` |  |  |  | TIP-1107 |  | A commitment is never cleared. |
 | `TEMPO-ACCOUNT-COMMITMENT-BY-SELF` |  |  |  | TIP-1107 |  | Only registration, the account's own owner update or its migration changes its commitment. |
 | `TEMPO-ACCOUNT-COMMITMENT-EVENT` |  |  |  | TIP-1107 |  | A changed commitment is announced, registration included. |

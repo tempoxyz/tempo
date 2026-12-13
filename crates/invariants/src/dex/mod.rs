@@ -27,12 +27,14 @@ pub use tempo_contracts::precompiles::{
 };
 
 mod calls;
+pub mod cancel;
 mod checks;
 mod flows;
 pub mod quote;
 pub mod stale;
 
 pub use calls::{Called, DexCall};
+pub use cancel::{MAKER_CANCEL, MakerCancels};
 pub use checks::{
     BEST_TICK, BITMAP, CALL, CHECKS, CUSTODY_STEP, DEX_CUSTODY, DUST, FLIP_TICK, FLOW_CHECKS,
     LEVEL_ENDS, ORDER_ID, ORDER_LINKS, ORDER_RECORD, SWAP_PLACES, VIEW,
@@ -46,7 +48,7 @@ const MAX_ORDERS: u128 = 256;
 
 /// Checks the DEX's books, over its newest orders, when the scope selects them and, after a step,
 /// what it changed of them, the swap it opened with against its quote, and cancelling its stale
-/// orders.
+/// orders and, by their makers, the live orders it wrote.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let dex = STABLECOIN_DEX_ADDRESS;
     if !(scope.selected)(&dex) {
@@ -75,6 +77,15 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         let flows = Flows::read(reader, diff);
         if !flows.ghost_fill() {
             reader.run(FLOW_CHECKS, &flows);
+            let written: Vec<u128> = flows
+                .orders
+                .iter()
+                .filter(|(_, change)| change.after.is_some())
+                .map(|(&id, _)| id)
+                .collect();
+            if !written.is_empty() {
+                reader.probe::<MakerCancels>(&written, dex, VIEW);
+            }
         }
     }
 }

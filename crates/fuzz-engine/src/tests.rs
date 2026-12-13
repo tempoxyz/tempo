@@ -3908,3 +3908,51 @@ fn a_dex_swap_a_transaction_opens_with_pays_what_quoting_it_returned() {
     assert_eq!(outcome.invariant_failures, []);
     assert_eq!(counts(&outcome, dex::QUOTE), (3, 3, 0));
 }
+
+#[test]
+fn a_dex_maker_can_cancel_every_live_order_a_step_wrote() {
+    let base = Address::with_last_byte(1) | PATH_USD_ADDRESS;
+    let approve = ITIP20::approveCall {
+        spender: STABLECOIN_DEX_ADDRESS,
+        amount: U256::MAX,
+    };
+    let place = |is_bid, tick| IStablecoinDEX::placeCall {
+        token: base,
+        amount: 100_000_000,
+        isBid: is_bid,
+        tick,
+    };
+    let dex_calls = [
+        IStablecoinDEX::createPairCall { base }.abi_encode(),
+        place(false, 10).abi_encode(),
+        place(true, -10).abi_encode(),
+        // Fills part of the ask.
+        IStablecoinDEX::swapExactAmountInCall {
+            tokenIn: PATH_USD_ADDRESS,
+            tokenOut: base,
+            amountIn: 50_000_000,
+            minAmountOut: 0,
+        }
+        .abi_encode(),
+        IStablecoinDEX::cancelCall { orderId: 2 }.abi_encode(),
+    ];
+    let txs = [
+        (base, approve.abi_encode()),
+        (PATH_USD_ADDRESS, approve.abi_encode()),
+    ]
+    .into_iter()
+    .chain(dex_calls.map(|input| (STABLECOIN_DEX_ADDRESS, input)))
+    .enumerate()
+    .map(|(nonce, (to, input))| call(nonce as u64, to, input.into(), 5_000_000))
+    .collect();
+    let header = BlockHeaderInput::Context(context(MIN_INV_HARDFORK, 0));
+    let outcome = run(genesis(), vec![block(header, txs)]);
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success)
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    assert_eq!(counts(&outcome, dex::MAKER_CANCEL), (3, 3, 0));
+}
