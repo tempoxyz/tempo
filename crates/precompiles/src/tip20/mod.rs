@@ -1957,6 +1957,70 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_compound_policy_directional_auth() -> eyre::Result<()> {
+        let [admin, alice, bob] = actors();
+        let amount = U256::from(100);
+
+        with_storage(TempoHardfork::T13, || {
+            let mut registry = TIP403Registry::new();
+            let sender_policy = TIP403Setup::whitelist(admin).apply()?;
+            let recipient_policy = TIP403Setup::whitelist(admin).with_members([bob]).apply()?;
+            let mint_policy = TIP403Setup::whitelist(admin)
+                .with_members([alice])
+                .apply()?;
+            let mut token = TIP20Setup::create("Test", "TST", admin)
+                .with_issuer(admin)
+                .with_role(admin, BURN_BLOCKED_ROLE)
+                .with_transfer_policy(TIP403Setup::compound(
+                    sender_policy,
+                    recipient_policy,
+                    mint_policy,
+                ))
+                .apply()?;
+            let forbidden = Err(TIP20Error::policy_forbids().into());
+
+            token.mint(admin, ITIP20::mintCall { to: alice, amount })?;
+            assert_eq!(
+                token.mint(admin, ITIP20::mintCall { to: bob, amount }),
+                forbidden
+            );
+
+            let to_bob = ITIP20::transferCall {
+                to: bob,
+                amount: amount / U256::from(2),
+            };
+            assert_eq!(token.transfer(alice, to_bob.clone()).map(|_| ()), forbidden);
+            registry.modify_policy_whitelist(
+                admin,
+                ITIP403Registry::modifyPolicyWhitelistCall {
+                    policyId: sender_policy,
+                    account: alice,
+                    allowed: true,
+                },
+            )?;
+            token.transfer(alice, to_bob)?;
+            assert_eq!(
+                token
+                    .transfer(
+                        alice,
+                        ITIP20::transferCall {
+                            to: alice,
+                            amount: U256::ONE
+                        }
+                    )
+                    .map(|_| ()),
+                forbidden
+            );
+
+            assert_eq!(token.burn_blocked(admin, alice, U256::ONE, true), forbidden);
+            token.burn_blocked(admin, bob, U256::ONE, true)?;
+            assert_eq!(token.get_balance(bob)?, amount / U256::from(2) - U256::ONE);
+            assert_eq!(token.total_supply()?, amount - U256::ONE);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn test_transfer_moves_balance() -> eyre::Result<()> {
         let (mut storage, admin) = setup_storage();
         let [from, to] = actors();
