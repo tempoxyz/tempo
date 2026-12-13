@@ -3,11 +3,12 @@
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
+use alloy_sol_types::SolCall;
 use invariants_core::{CallKind, check, ensure, ensure_eq};
 use tempo_contracts::precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, CURRENT_COMMITTEE_ADDRESS,
-    NONCE_PRECOMPILE_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, STORAGE_CREDITS_ADDRESS,
-    TIP_FEE_MANAGER_ADDRESS,
+    IReceivePolicyGuard, NONCE_PRECOMPILE_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS,
+    STORAGE_CREDITS_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
 };
 use tempo_hardfork::constants::gas::STORAGE_CREDIT_VALUE;
 use tempo_precompiles::storage_credits::{CreditMode, StorageCredits, TransientState};
@@ -307,10 +308,25 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let Some(tx) = diff.ran.tx() else {
         return;
     };
-    let kind = scope.block.kind;
+    // Only a zone guard `claim` runs with TIP-1060 accounting off, behind its fixed gas charge.
+    let guard_claimed = match scope.block.kind {
+        TempoEvmKind::L1 => false,
+        TempoEvmKind::Zone => {
+            diff.calls.is_none()
+                || diff.calls_to(RECEIVE_POLICY_GUARD_ADDRESS).any(|frame| {
+                    frame.committed
+                        && frame
+                            .input
+                            .starts_with(&IReceivePolicyGuard::claimCall::SELECTOR)
+                })
+        }
+    };
+    let is_exempt = |address: Address| {
+        is_tip1060_exempt(address) || guard_claimed && address == RECEIVE_POLICY_GUARD_ADDRESS
+    };
     let changed_credits: BTreeMap<Address, Change<u64>> = diff
         .address_keyed::<u64>(STORAGE_CREDITS_ADDRESS)
-        .filter(|(owner, change)| !is_exempt(*owner, kind) && change.before != change.after)
+        .filter(|(owner, change)| !is_exempt(*owner) && change.before != change.after)
         .collect();
     // The account's credit balance across the step, `None` when the state lacks it.
     let credits_of = |reader: &mut R, owner: Address| {
@@ -352,7 +368,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             } else {
                 continue;
             };
-            if !is_exempt(owner, kind) {
+            if !is_exempt(owner) {
                 ledgers.entry(owner).or_default().push(event);
             }
         }
@@ -398,7 +414,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     for change in &diff.changes {
         let created = change.before.is_zero() && !change.after.is_zero();
         let cleared = !change.before.is_zero() && change.after.is_zero();
-        if (!created && !cleared) || is_exempt(change.address, kind) {
+        if (!created && !cleared) || is_exempt(change.address) {
             continue;
         }
         let account = accounts
@@ -451,14 +467,6 @@ pub(crate) fn is_tip1060_exempt(address: Address) -> bool {
                 | CONFIGURABLE_ACCOUNT_ADDRESS
                 | CURRENT_COMMITTEE_ADDRESS
         )
-}
-
-fn is_exempt(address: Address, kind: TempoEvmKind) -> bool {
-    is_tip1060_exempt(address)
-        || match kind {
-            TempoEvmKind::L1 => false,
-            TempoEvmKind::Zone => address == RECEIVE_POLICY_GUARD_ADDRESS,
-        }
 }
 
 #[cfg(test)]
@@ -947,5 +955,48 @@ mod tests {
             })
             .is_empty()
         );
+    }
+
+    #[test]
+    fn zone_exempts_receive_policy_guard_only_for_a_committed_claim() {
+        let change = slot_change(
+            RECEIVE_POLICY_GUARD_ADDRESS,
+            U256::ZERO,
+            U256::ONE,
+            U256::ZERO,
+        );
+        let guard_call = |selector: [u8; 4], committed| Frame {
+            parent: None,
+            kind: CallKind::Call,
+            caller: EOA,
+            target: RECEIVE_POLICY_GUARD_ADDRESS,
+            input: Bytes::copy_from_slice(&selector),
+            value: U256::ZERO,
+            outcome: Outcome::Return(Bytes::new()),
+            committed,
+            logs: 0..0,
+        };
+        let on_zone = |calls| {
+            let diff = diff_with(
+                Ran::Tx(tx(100_000, 30_000)),
+                vec![change],
+                Some(calls),
+                true,
+            );
+            check_with(MIN_INV_HARDFORK, &diff, |reader| {
+                reader.kind = TempoEvmKind::Zone
+            })
+        };
+        let claim = IReceivePolicyGuard::claimCall::SELECTOR;
+        assert_eq!(on_zone(vec![]), [CONSERVATION]);
+        assert_eq!(on_zone(vec![guard_call(claim, false)]), [CONSERVATION]);
+        assert_eq!(
+            on_zone(vec![guard_call(
+                IReceivePolicyGuard::balanceOfCall::SELECTOR,
+                true
+            )]),
+            [CONSERVATION]
+        );
+        assert!(on_zone(vec![guard_call(claim, true)]).is_empty());
     }
 }
