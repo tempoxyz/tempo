@@ -72,7 +72,7 @@ use tempo_precompiles::{
 };
 use tempo_primitives::{
     MasterId, TempoAddressExt, TempoHeader, TempoTxEnvelope, UserTag,
-    crypto::mock,
+    crypto::{mock, post_quantum_test_utils},
     ed25519::PublicKey,
     is_tip20_prefix,
     test_utils::actors,
@@ -4016,4 +4016,75 @@ fn tip20_admin_setters_leave_the_values_they_set_stored() {
     );
     assert_eq!(outcome.invariant_failures, []);
     assert!(counts(&outcome, tip20::calls::CALL).1 >= 4);
+}
+
+#[test]
+fn signature_verifier_recovers_every_active_signature_type() {
+    let hash = B256::repeat_byte(0xA5);
+    let (_, x, y, p256_signer) = p256_keypair();
+    let (r, s) = mock::p256(&x, &y, &hash);
+    let p256 = PrimitiveSignature::P256(P256SignatureWithPreHash {
+        r,
+        s,
+        pub_key_x: x,
+        pub_key_y: y,
+        pre_hash: false,
+    });
+    let webauthn = PrimitiveSignature::WebAuthn(
+        mock::webauthn(x, y, mock::webauthn_data(&hash), &hash).unwrap(),
+    );
+    let post_quantum = [SignatureType::SlhDsa128s, SignatureType::MlDsa65].map(|signature_type| {
+        (
+            post_quantum_test_utils::address(signature_type, 7),
+            post_quantum_test_utils::sign(signature_type, 7, &hash).to_bytes(),
+        )
+    });
+    // Post-quantum signatures exceed the pre-T15 calldata cap and are active from T15.
+    for (spec, signatures) in [
+        (
+            MIN_INV_HARDFORK,
+            vec![
+                (p256_signer, p256.to_bytes()),
+                (p256_signer, webauthn.to_bytes()),
+            ],
+        ),
+        (TempoHardfork::T15, post_quantum.to_vec()),
+    ] {
+        let mut txs = Vec::new();
+        for (signer, signature) in &signatures {
+            for input in [
+                ISignatureVerifier::recoverCall {
+                    hash,
+                    signature: signature.clone(),
+                }
+                .abi_encode(),
+                ISignatureVerifier::verifyCall {
+                    signer: *signer,
+                    hash,
+                    signature: signature.clone(),
+                }
+                .abi_encode(),
+            ] {
+                txs.push(call(
+                    txs.len() as u64,
+                    SIGNATURE_VERIFIER_ADDRESS,
+                    input.into(),
+                    5_000_000,
+                ));
+            }
+        }
+        let outcome = run(
+            genesis(),
+            vec![block(BlockHeaderInput::Context(context(spec, 0)), txs)],
+        );
+        for receipt in &outcome.receipts {
+            assert_eq!(receipt.outcome, TxOutcome::Success, "{spec:?}");
+        }
+        assert_eq!(outcome.invariant_failures, [], "{spec:?}");
+        assert_eq!(
+            counts(&outcome, signature_verifier::VERIFY).1,
+            2 * signatures.len() as u64,
+            "{spec:?}"
+        );
+    }
 }
