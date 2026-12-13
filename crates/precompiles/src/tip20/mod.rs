@@ -4327,6 +4327,59 @@ pub(crate) mod tests {
         })
     }
 
+    #[test_case(TIP403Setup::whitelist, true ; "whitelisted master")]
+    #[test_case(TIP403Setup::blacklist, false ; "blacklisted master")]
+    fn test_virtual_recipient_policy_applies_to_master(
+        master_policy: fn(Address) -> TIP403Setup,
+        allowed: bool,
+    ) -> eyre::Result<()> {
+        let [admin, sender] = actors();
+        let amount = U256::from(100);
+
+        with_storage(TempoHardfork::T13, || {
+            let (_, virtual_addr) = register_virtual_master(&mut AddressRegistry::new())?;
+            let policy_id = master_policy(admin)
+                .with_members([VIRTUAL_MASTER])
+                .apply()?;
+            let mut token = TIP20Setup::create("Test", "TST", admin)
+                .with_mint(sender, amount)
+                .with_transfer_policy(TIP403Setup::compound(
+                    ALLOW_ALL_POLICY_ID,
+                    policy_id,
+                    policy_id,
+                ))
+                .apply()?;
+
+            let transfer = token.transfer(
+                sender,
+                ITIP20::transferCall {
+                    to: virtual_addr,
+                    amount,
+                },
+            );
+            let mint = token.mint(
+                admin,
+                ITIP20::mintCall {
+                    to: virtual_addr,
+                    amount,
+                },
+            );
+            if allowed {
+                assert_eq!(transfer, Ok(true));
+                assert_eq!(mint, Ok(()));
+                assert_eq!(token.get_balance(VIRTUAL_MASTER)?, amount * U256::from(2));
+            } else {
+                let forbids: TempoPrecompileError = TIP20Error::policy_forbids().into();
+                assert_eq!(transfer.unwrap_err(), forbids);
+                assert_eq!(mint.unwrap_err(), forbids);
+                assert_eq!(token.get_balance(VIRTUAL_MASTER)?, U256::ZERO);
+            }
+            assert_eq!(token.get_balance(virtual_addr)?, U256::ZERO);
+
+            Ok(())
+        })
+    }
+
     // ═══════════════════════════════════════════════════════════
     //  EIP-2612 Permit Tests (TIP-1004)
     // ═══════════════════════════════════════════════════════════
