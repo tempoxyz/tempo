@@ -2912,17 +2912,17 @@ fn test_tip1060_refund_settlement_min_pending_balance(
 }
 
 // Clear mint: SSTORE(0, 0); REVERT(0, 0)
-#[test_case(CreditMode::Refund, bytes!("600060005560006000fd"), U256::ONE, 0 => (InstrStop::Revert, U256::ONE, 0, 288_568))]
+#[test_case(CreditMode::Refund, bytes!("600060005560006000fd"), U256::ONE, 0 => 288_568)]
 // Refund pending creation: SSTORE(0, 1); REVERT(0, 0)
-#[test_case(CreditMode::Refund, bytes!("600160005560006000fd"), U256::ZERO, 1 => (InstrStop::Revert, U256::ZERO, 1, 532_968))]
+#[test_case(CreditMode::Refund, bytes!("600160005560006000fd"), U256::ZERO, 1 => 532_968)]
 // Direct debit: setMode(Direct); SSTORE(0, 1); REVERT(0, 0)
-#[test_case(CreditMode::Direct, bytes!("600160005560006000fd"), U256::ZERO, 1 => (InstrStop::Revert, U256::ZERO, 1, 293_933))]
+#[test_case(CreditMode::Direct, bytes!("600160005560006000fd"), U256::ZERO, 1 => 293_933)]
 fn test_tip1060_failed_top_level_frame_leaves_credits_untouched(
     mode: CreditMode,
     body: Bytes,
     initial_slot: U256,
     initial_credits: u64,
-) -> (InstrStop, U256, u64, u64) {
+) -> u64 {
     let contract = Address::repeat_byte(0x8a);
     let (result, mut evm) = transact_tip1060_contract(mode, contract, &body, |evm, contract| {
         evm.overlay_db_mut()
@@ -2932,14 +2932,15 @@ fn test_tip1060_failed_top_level_frame_leaves_credits_untouched(
     })
     .unwrap();
 
-    (
-        result.stop,
+    assert_eq!(result.stop, InstrStop::Revert);
+    assert_eq!(
         evm.overlay_db_mut()
             .get_storage(&contract, &U256::ZERO)
             .unwrap(),
-        storage_credit_balance(&mut evm, contract),
-        result.tx_gas_used(),
-    )
+        initial_slot
+    );
+    assert_eq!(storage_credit_balance(&mut evm, contract), initial_credits);
+    result.tx_gas_used()
 }
 
 /// TIP-1060: Refund settlement is per-account, including across nested calls.
