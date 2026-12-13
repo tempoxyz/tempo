@@ -50,8 +50,8 @@ use tempo_fuzz_types::{
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
 use tempo_invariants::{
-    Area, BlockEnv, MIN_INV_HARDFORK, block, dex, fee_amm, keychain, nonce, signature_verifier,
-    storage, storage_credits, tip20, tx, validator_config, virtual_addresses,
+    Area, BlockEnv, MIN_INV_HARDFORK, block, dex, fee_amm, keychain, signature_verifier, storage,
+    storage_credits, tip20, tx, validator_config, virtual_addresses,
 };
 use tempo_precompiles::{
     nonce::NonceManager,
@@ -3758,7 +3758,6 @@ fn nonce_2d_and_expiring_flows_hold_every_check_they_arm(hardfork: TempoHardfork
     let spec = chain::chain_spec(&ChainSpecInput::default()).unwrap();
     let header_input = BlockHeaderInput::Context(context(hardfork, 0));
     let timestamp = chain::header(&spec, &header_input).unwrap().inner.timestamp;
-    let large_key = U256::from_limbs([u64::MAX - 1, u64::MAX, u64::MAX, u64::MAX]);
     let aa_tx = |nonce_key: U256, nonce: u64, valid_before: Option<u64>, call: Call| -> Bytes {
         encode_aa(TempoTransaction {
             fee_token: Some(PATH_USD_ADDRESS),
@@ -3784,7 +3783,7 @@ fn nonce_2d_and_expiring_flows_hold_every_check_they_arm(hardfork: TempoHardfork
         aa_tx(U256::from(1u64), 0, None, transfer_call.clone()),
         aa_tx(U256::from(1u64), 1, None, transfer_call.clone()),
         aa_tx(U256::from(2u64), 0, None, transfer_call.clone()),
-        aa_tx(large_key, 0, None, transfer_call.clone()),
+        aa_tx(U256::MAX - U256::ONE, 0, None, transfer_call.clone()),
         aa_tx(U256::from(3u64), 0, None, revert_call),
         aa_tx(
             TEMPO_EXPIRING_NONCE_KEY,
@@ -3795,27 +3794,27 @@ fn nonce_2d_and_expiring_flows_hold_every_check_they_arm(hardfork: TempoHardfork
     ];
 
     let outcome = run_clean(genesis(), vec![block(header_input, txs)]);
-    assert_eq!(outcome.receipts.len(), 6);
-    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
-    assert_eq!(outcome.receipts[1].outcome, TxOutcome::Success);
-    assert_eq!(outcome.receipts[2].outcome, TxOutcome::Success);
-    assert_eq!(outcome.receipts[3].outcome, TxOutcome::Success);
-    assert!(matches!(outcome.receipts[4].outcome, TxOutcome::Revert));
-    assert_eq!(outcome.receipts[5].outcome, TxOutcome::Success);
-    for check in nonce::CHECKS
-        .iter()
-        .map(|c| (c.id, c.meta.applies(&hardfork)))
-        .chain(
-            nonce::probe::CHECKS
-                .iter()
-                .map(|c| (c.id, c.meta.applies(&hardfork))),
-        )
-    {
-        if check.1 {
+    assert_eq!(
+        outcome
+            .receipts
+            .iter()
+            .map(|receipt| receipt.outcome.clone())
+            .collect::<Vec<_>>(),
+        [
+            TxOutcome::Success,
+            TxOutcome::Success,
+            TxOutcome::Success,
+            TxOutcome::Success,
+            TxOutcome::Revert,
+            TxOutcome::Success
+        ]
+    );
+    for check in Area::Nonce.checks() {
+        if check.meta().applies(&hardfork) {
             assert!(
-                counts(&outcome, check.0).1 > 0,
+                counts(&outcome, check.id()).1 > 0,
                 "{} is not armed at {hardfork:?}",
-                check.0
+                check.id()
             );
         }
     }
@@ -3975,29 +3974,18 @@ fn keychain_lifecycle_spend_and_views_hold_every_check_they_arm(hardfork: TempoH
         outcome.receipts
     );
 
-    for check in keychain::FLOW_CHECKS
+    let checks = keychain::CHECKS
         .iter()
-        .map(|c| (c.id, c.meta.applies(&hardfork)))
-        .chain(
-            keychain::probe::CHECKS
-                .iter()
-                .map(|c| (c.id, c.meta.applies(&hardfork))),
-        )
-    {
-        if check.1 {
+        .map(|c| (c.id, &c.meta))
+        .chain(keychain::FLOW_CHECKS.iter().map(|c| (c.id, &c.meta)))
+        .chain(keychain::probe::CHECKS.iter().map(|c| (c.id, &c.meta)));
+    for (id, meta) in checks {
+        if meta.applies(&hardfork) {
             assert!(
-                counts(&outcome, check.0).1 > 0,
-                "{} is not armed at {hardfork:?}",
-                check.0
+                counts(&outcome, id).1 > 0,
+                "{id} is not armed at {hardfork:?}"
             );
         }
-    }
-    for check in keychain::CHECKS {
-        assert!(
-            counts(&outcome, check.id).1 > 0,
-            "{} is not armed at {hardfork:?}",
-            check.id
-        );
     }
 }
 
