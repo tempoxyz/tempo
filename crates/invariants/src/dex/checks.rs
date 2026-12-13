@@ -75,7 +75,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: DUST,
         doc: "A step raises what the DEX holds beyond what it owes, over all its tokens, by at most one unit per order it fills plus one per book each call fills them in, plus what transfers outside its calls paid it.",
-        covers: ["TEMPO-DEX8"],
+        covers: ["TEMPO-DEX8", "TEMPO-DEX9"],
         judge: |f: &Flows| {
             let direct_transfers = f.direct_transfers?;
             // A fill's book is its order's base token, from the order's record or, for one placed and
