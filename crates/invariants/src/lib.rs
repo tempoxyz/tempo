@@ -274,7 +274,7 @@ impl Ran {
 }
 
 /// Declares [`Area`]: each area's checks by what they judge (a step's storage diff, its transaction,
-/// a block's receipts, or the models its model function reads, or `unrun` while no function reads
+/// a block, or the models its model function reads, or `unrun` while no function reads
 /// them) and, for an area read through views, the ID and doc of its counter of reads that failed.
 macro_rules! areas {
     (@view) => { None };
