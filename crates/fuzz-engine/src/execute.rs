@@ -263,6 +263,8 @@ fn prepare<E: Engine>(
 /// finding: the outcome is `BrokenPreState`, with these failures at `Execution` scope. Only the
 /// accounts it lists can break one. It is judged as of the first of `blocks` from
 /// [`MIN_INV_HARDFORK`] on, the first whose invariants are checked.
+/// It judges the seeded state, so failures the unjudged blocks before that one cause surface
+/// against it instead.
 fn broken_start<E: Engine>(
     engine: &E,
     evm_config: &E::EvmConfig,

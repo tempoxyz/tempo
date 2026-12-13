@@ -7,15 +7,12 @@ use std::{collections::BTreeMap, fmt};
 use alloy_primitives::{Address, FixedBytes, U256};
 use alloy_sol_types::SolCall;
 use invariants_core::{Handle, Outcome, Probe, Simulate, check, ensure};
-use tempo_contracts::{
-    precompiles::{
-        ADDRESS_REGISTRY_ADDRESS,
-        IAddressRegistry::{self, IAddressRegistryErrors},
-        ITIP20::{self, ITIP20Errors},
-        ITIP403Registry::{self, ITIP403RegistryErrors, PolicyType},
-        TIP403_REGISTRY_ADDRESS,
-    },
-    zones::ZoneDepositAddress,
+use tempo_contracts::precompiles::{
+    ADDRESS_REGISTRY_ADDRESS,
+    IAddressRegistry::{self, IAddressRegistryErrors},
+    ITIP20::{self, ITIP20Errors},
+    ITIP403Registry::{self, ITIP403RegistryErrors, PolicyType},
+    TIP403_REGISTRY_ADDRESS,
 };
 use tempo_precompiles::tip403_registry::ALLOW_ALL_POLICY_ID;
 use tempo_primitives::{MasterId, TempoAddressExt, UserTag};
@@ -308,9 +305,7 @@ fn probe_policy_and_blocked<V: Simulate>(
         .masters
         .iter()
         .copied()
-        .filter(|(_, m)| {
-            m.is_valid_master(TempoHardfork::T3) && !ZoneDepositAddress::is_reserved(m)
-        })
+        .filter(|(_, m)| m.is_valid_master(TempoHardfork::T15))
         .collect();
 
     let mut batch = Batch::default();
