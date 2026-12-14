@@ -15,7 +15,7 @@ use super::{ExpiringNonce, ExpiringNonceSet, PRESENT, bucket_key};
 use alloy_primitives::{B256, Bytes, keccak256, map::B256Map};
 use alloy_rlp::Decodable;
 use reth_trie_common::{
-    EMPTY_ROOT_HASH, HashBuilder, Nibbles, ProofTrieNodeV2, TrieNode, depth_first_cmp,
+    EMPTY_ROOT_HASH, HashBuilder, Nibbles, ProofTrieNode, TrieNode, depth_first_cmp,
     proof::ProofRetainer,
 };
 use reth_trie_sparse::{
@@ -346,15 +346,14 @@ fn decode(bytes: &[u8]) -> Result<TrieNode, WitnessError> {
     TrieNode::decode(&mut &bytes[..]).map_err(|_| WitnessError::InvalidNode)
 }
 
-/// Decodes every node reachable from `node` at `path` through `pool`, as V2 proof nodes.
+/// Decodes the proof nodes reachable from `node` at `path` through `pool`.
 ///
-/// V2 nodes merge an extension into its child branch, so an extension whose child the pool lacks
-/// is left out, together with its subtree.
+/// Leave an extension blinded until its child is available so a retry can reveal both together.
 fn decode_subtree(
     path: Nibbles,
     node: &Bytes,
     pool: &B256Map<Bytes>,
-) -> Result<Vec<ProofTrieNodeV2>, WitnessError> {
+) -> Result<Vec<ProofTrieNode>, WitnessError> {
     let resolve = |child: &reth_trie_common::RlpNode| -> Result<Option<TrieNode>, WitnessError> {
         match child.as_hash() {
             Some(hash) => pool.get(&hash).map(|bytes| decode(bytes)).transpose(),
@@ -394,10 +393,14 @@ fn decode_subtree(
             }
             TrieNode::EmptyRoot => {}
         }
-        out.push((path, node, None));
+        out.push(ProofTrieNode {
+            path,
+            node,
+            masks: None,
+        });
     }
-    out.sort_by(|(a, _, _), (b, _, _)| depth_first_cmp(a, b));
-    Ok(ProofTrieNodeV2::from_sorted_trie_nodes(out))
+    out.sort_by(|a, b| depth_first_cmp(&a.path, &b.path));
+    Ok(out)
 }
 
 /// Returns a key whose proof reveals what blocks revealing `node` at `path`: the node itself, or

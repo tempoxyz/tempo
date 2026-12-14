@@ -8,6 +8,7 @@ pub use alloy_consensus::Header;
 
 mod address;
 pub use address::{MasterId, TempoAddressExt, UserTag, is_tip20_prefix};
+pub mod crypto;
 pub mod ed25519;
 pub mod gas;
 
@@ -37,6 +38,9 @@ pub mod account;
 pub mod test_utils;
 
 use once_cell as _;
+// ML-DSA verifies with aws-lc under `std`; `ml-dsa` is the no_std fallback and signs in tests.
+#[cfg(all(feature = "std", not(feature = "test-utils")))]
+use ml_dsa as _;
 // TODO: Remove this import and feature-only dependency after updating Reth's feature forwarding.
 #[cfg(feature = "rpc")]
 use reth_evm as _;

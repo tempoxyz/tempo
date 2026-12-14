@@ -21,9 +21,8 @@ use reth_storage_api::{
     errors::{ProviderError, ProviderResult},
 };
 use reth_trie::{
-    AccountProof, DecodedMultiProofV2, HashedPostState, HashedStorage, MultiProof,
-    MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInput,
-    updates::TrieUpdates,
+    AccountProof, DecodedMultiProofV2, HashedPostState, HashedStorage, MultiProofTargetsV2,
+    StorageMultiProof, StorageProof, updates::TrieUpdates,
 };
 use std::{
     num::NonZeroU64,
@@ -146,18 +145,9 @@ impl StateRootProvider for InMemoryStateProvider {
     fn state_root(&self, _hashed_state: HashedPostState) -> ProviderResult<B256> {
         Err(ProviderError::UnsupportedProvider)
     }
-    fn state_root_from_nodes(&self, _input: TrieInput) -> ProviderResult<B256> {
-        Err(ProviderError::UnsupportedProvider)
-    }
     fn state_root_with_updates(
         &self,
         _hashed_state: HashedPostState,
-    ) -> ProviderResult<(B256, TrieUpdates)> {
-        Err(ProviderError::UnsupportedProvider)
-    }
-    fn state_root_from_nodes_with_updates(
-        &self,
-        _input: TrieInput,
     ) -> ProviderResult<(B256, TrieUpdates)> {
         Err(ProviderError::UnsupportedProvider)
     }
@@ -188,19 +178,7 @@ impl StorageRootProvider for InMemoryStateProvider {
     }
 }
 impl StateProofProvider for InMemoryStateProvider {
-    fn proof(
-        &self,
-        _input: TrieInput,
-        _address: Address,
-        _slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
-        Err(ProviderError::UnsupportedProvider)
-    }
-    fn multiproof(
-        &self,
-        _input: TrieInput,
-        _targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
+    fn proof(&self, _address: Address, _slots: &[B256]) -> ProviderResult<AccountProof> {
         Err(ProviderError::UnsupportedProvider)
     }
     fn multiproof_v2(
@@ -212,7 +190,6 @@ impl StateProofProvider for InMemoryStateProvider {
     }
     fn witness(
         &self,
-        _input: TrieInput,
         _target: HashedPostState,
         _mode: reth_trie::ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {

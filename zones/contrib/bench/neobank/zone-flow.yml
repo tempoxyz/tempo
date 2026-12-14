@@ -16,6 +16,7 @@ artifacts:
   TIP20: abis/tip20.json
   ZoneOutbox: abis/zone-outbox.json
   ZoneInbox: abis/neobank-zone-inbox.json
+  ZoneInboxPreT15: abis/neobank-zone-inbox-pre-t15.json
   EarnRouter: abis/earn-router.json
 
 setup: { steps: [] }

@@ -128,6 +128,14 @@ async fn authenticates_then_exchanges_prover_frames_with_a_reused_certificate() 
                 Some(rustls::ProtocolVersion::TLSv1_3)
             );
             assert_eq!(
+                tls.get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .unwrap()
+                    .name(),
+                rustls::NamedGroup::X25519MLKEM768
+            );
+            assert_eq!(
                 tls.get_ref().1.peer_certificates().unwrap()[0],
                 server.certificate
             );

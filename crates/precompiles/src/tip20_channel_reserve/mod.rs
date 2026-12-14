@@ -25,6 +25,7 @@ pub use tempo_contracts::precompiles::{
     ITIP20ChannelReserve, TIP20_CHANNEL_RESERVE_ADDRESS, TIP20ChannelReserveError,
     TIP20ChannelReserveEvent,
 };
+use tempo_contracts::zones::ZoneDepositAddress;
 use tempo_precompiles_macros::{Storable, contract};
 use tempo_primitives::{TempoAddressExt, transaction::tt_signature::TempoSignature};
 
@@ -169,9 +170,12 @@ impl TIP20ChannelReserve {
         msg_sender: Address,
         call: ITIP20ChannelReserve::openCall,
     ) -> Result<B256> {
+        // +T15: A TIP-1094 zone deposit address cannot receive a channel payout: TIP-20 only routes
+        // plain transfers to it, and it can never submit vouchers.
         if call.payee.is_zero()
             || is_tip20_prefix(call.payee)
             || (call.payee.is_virtual() && (call.operator.is_zero() || call.operator.is_virtual()))
+            || (self.storage.spec().is_t15() && ZoneDepositAddress::is_reserved(&call.payee))
         {
             return Err(TIP20ChannelReserveError::invalid_payee().into());
         }
@@ -1073,9 +1077,9 @@ mod tests {
     };
     use tempo_primitives::transaction::{
         ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountSignature,
-        configurable_account_digest, tt_signature::PrimitiveSignature,
+        SignatureType, configurable_account_digest, tt_signature::PrimitiveSignature,
     };
-    use test_case::test_case;
+    use test_case::{test_case, test_matrix};
 
     #[test]
     fn const_domain_separators_match_abi_encoding() {
@@ -1331,6 +1335,52 @@ mod tests {
             )?;
             Ok(())
         })
+    }
+
+    #[test]
+    fn test_open_rejects_zone_deposit_address_payees_from_t15() -> eyre::Result<()> {
+        let deposit_address = ZoneDepositAddress {
+            zone_id: 1,
+            version: 1,
+            ciphertext: alloy::primitives::fixed_bytes!("010203040506"),
+        }
+        .encode();
+        for (spec, rejected) in [(TempoHardfork::T14, false), (TempoHardfork::T15, true)] {
+            let mut storage = HashMapStorageProvider::new_with_spec(1, spec);
+            let payer = Address::random();
+            StorageCtx::enter(&mut storage, || {
+                let token = TIP20Setup::path_usd(payer)
+                    .with_issuer(payer)
+                    .with_mint(payer, U256::from(100u128))
+                    .apply()?;
+                let mut reserve = TIP20ChannelReserve::initialized()?;
+                seed_expiring_nonce_hash(&mut reserve)?;
+                let result = reserve.open(
+                    payer,
+                    open_call(
+                        deposit_address,
+                        Address::ZERO,
+                        token.address(),
+                        1,
+                        B256::random(),
+                        Address::ZERO,
+                    ),
+                );
+                if rejected {
+                    assert_eq!(
+                        result.unwrap_err(),
+                        TIP20ChannelReserveError::invalid_payee().into()
+                    );
+                } else {
+                    assert!(
+                        !matches!(&result, Err(err) if *err == TIP20ChannelReserveError::invalid_payee().into()),
+                        "{result:?}"
+                    );
+                }
+                eyre::Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -3315,6 +3365,63 @@ mod tests {
                 token.balance_of(ITIP20::balanceOfCall { account: payee })?,
                 U256::from(50)
             );
+            Ok(())
+        })
+    }
+
+    /// Settles a post-quantum voucher at `spec`: valid from T15 (TIP-1190, TIP-1193), malformed
+    /// before.
+    #[test_matrix(
+        [TempoHardfork::T14, TempoHardfork::T15],
+        [SignatureType::SlhDsa128s, SignatureType::MlDsa65]
+    )]
+    fn test_post_quantum_voucher(
+        spec: TempoHardfork,
+        signature_type: SignatureType,
+    ) -> eyre::Result<()> {
+        use tempo_primitives::crypto::post_quantum_test_utils;
+        let mut storage = HashMapStorageProvider::new_with_spec(1, spec);
+        let payer = Address::random();
+        let payee = Address::random();
+        let salt = B256::random();
+        let signer = post_quantum_test_utils::address(signature_type, 9);
+
+        StorageCtx::enter(&mut storage, || {
+            let token = TIP20Setup::path_usd(payee)
+                .with_issuer(payee)
+                .with_mint(payer, U256::from(1_000u128))
+                .apply()?;
+            let mut reserve = TIP20ChannelReserve::new();
+            reserve.initialize()?;
+            let expiring_nonce_hash = seed_expiring_nonce_hash(&mut reserve)?;
+            let channel_id = reserve.open(
+                payer,
+                open_call(payee, Address::ZERO, token.address(), 100, salt, signer),
+            )?;
+            let descriptor = descriptor(
+                payer,
+                payee,
+                Address::ZERO,
+                token.address(),
+                salt,
+                signer,
+                expiring_nonce_hash,
+            );
+            let digest =
+                reserve.get_voucher_digest(ITIP20ChannelReserve::getVoucherDigestCall {
+                    channelId: channel_id,
+                    cumulativeAmount: U96::from(30),
+                })?;
+            let signature = post_quantum_test_utils::sign(signature_type, 9, &digest).to_bytes();
+            if !spec.is_t15() {
+                assert_eq!(
+                    reserve.settle(payee, settle_call(&descriptor, 30, signature)),
+                    Err(TIP20ChannelReserveError::invalid_signature().into())
+                );
+                return Ok(());
+            }
+            assert!(reserve.verify_voucher(verify_call(&descriptor, 30, signature.clone()))?);
+            reserve.settle(payee, settle_call(&descriptor, 30, signature))?;
             Ok(())
         })
     }

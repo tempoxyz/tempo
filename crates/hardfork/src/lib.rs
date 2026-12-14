@@ -255,7 +255,7 @@ tempo_hardfork!(
         T15,
         /// T16 hardfork.
         ///
-        /// Moves expiring nonce replay protection out of state (TIP-1173).
+        /// See <https://docs.tempo.xyz/docs/protocol/upgrades/t16>.
         T16,
     }
 );

@@ -14,8 +14,10 @@ use reth_network_peers::NodeRecord;
 use std::{fmt::Display, sync::Arc};
 use tempo_chainspec::{
     TempoChainSpec, TempoConsensusSpec,
+    constants::{mainnet::MAINNET_CHAIN_ID, moderato::MODERATO_CHAIN_ID},
     hardfork::TempoHardfork,
     spec::{DEV, TempoHardforks, chainspec_from_chain_id},
+    zone_verifier::{self, PolicyError},
 };
 use tempo_primitives::TempoHeader;
 use zone_primitives::constants::{ZoneChainIdError, decode_l1_chain_id, decode_zone_chain_id};
@@ -43,19 +45,29 @@ impl ZoneChainSpec {
         if let Some(parent) = tempo_chain_spec_for_l1(parent_chain_id) {
             return Self::from_genesis_with_l1(genesis, parent.as_ref());
         }
-        Ok(Self::from_explicit_genesis(genesis))
+        Self::from_explicit_genesis(genesis)
     }
 
     /// Converts a genesis configuration using an already-resolved L1 chain specification.
     ///
-    /// This supports custom L1 chains whose hardfork schedule is not globally registered.
+    /// This supports custom L1 chains whose hardfork schedule is not globally registered. A Zone
+    /// of mainnet or Moderato can't set its own zone verifier PCRs, since those chains use the
+    /// compiled-in ones.
     pub fn from_genesis_with_l1(
         mut genesis: Genesis,
         l1: &TempoChainSpec,
     ) -> Result<Self, ZoneChainSpecError> {
         decode_l1_chain_id(genesis.config.chain_id)?;
+        if matches!(l1.chain_id(), MAINNET_CHAIN_ID | MODERATO_CHAIN_ID)
+            && genesis
+                .config
+                .extra_fields
+                .contains_key(zone_verifier::GENESIS_KEY)
+        {
+            return Err(PolicyError::BuiltInChain(l1.chain_id()).into());
+        }
         inherit_parent_fork_activations(&mut genesis, l1)?;
-        Ok(Self::from_explicit_genesis(genesis))
+        Self::from_explicit_genesis(genesis)
     }
 
     /// Zone identifier encoded in the genesis chain ID.
@@ -65,11 +77,10 @@ impl ZoneChainSpec {
             .1
     }
 
-    fn from_explicit_genesis(genesis: Genesis) -> Self {
-        let zone = TempoChainSpec::from_genesis(genesis);
-        Self {
-            inner: Arc::new(zone),
-        }
+    fn from_explicit_genesis(genesis: Genesis) -> Result<Self, ZoneChainSpecError> {
+        Ok(Self {
+            inner: Arc::new(TempoChainSpec::try_from_genesis(genesis)?),
+        })
     }
 }
 
@@ -230,6 +241,9 @@ pub enum ZoneChainSpecError {
     /// The inherited parent fork activations could not be applied to the Zone genesis.
     #[error("failed to compose Zone genesis config: {0}")]
     InvalidGenesisConfig(#[from] serde_json::Error),
+    /// The genesis config has an invalid zone verifier PCR policy.
+    #[error(transparent)]
+    InvalidZoneVerifier(#[from] tempo_chainspec::zone_verifier::PolicyError),
 }
 
 /// Returns the Tempo chain specification whose hardfork schedule a parent uses.
@@ -248,7 +262,7 @@ mod tests {
     use super::*;
     #[cfg(feature = "cli")]
     use reth_cli::chainspec::ChainSpecParser;
-    use tempo_chainspec::spec::{DEV, MODERATO};
+    use tempo_chainspec::spec::{DEV, MODERATO, PRESTO};
     use zone_primitives::constants::zone_chain_id;
 
     fn dev_zone_spec(zone_id: u32) -> ZoneChainSpec {
@@ -368,6 +382,43 @@ mod tests {
             zone.tempo_fork_activation(TempoHardfork::T11),
             ForkCondition::Timestamp(789)
         );
+    }
+
+    fn with_zone_verifier(mut genesis: Genesis, pcr: &str) -> Genesis {
+        genesis.config.extra_fields.insert(
+            zone_verifier::GENESIS_KEY.to_string(),
+            test_utils::zone_verifier_entries(TempoHardfork::VARIANTS.iter().copied(), pcr),
+        );
+        genesis
+    }
+
+    #[test]
+    fn custom_l1_zone_reads_zone_verifier_pcrs_from_genesis() {
+        let mut genesis = DEV.genesis().clone();
+        genesis.config.chain_id = zone_chain_id(31_318, 12).unwrap();
+        let zone = ZoneChainSpec::from_genesis(with_zone_verifier(genesis, "11")).unwrap();
+
+        assert_eq!(
+            zone.inner.zone_verifier_pcrs.at(TempoHardfork::T13),
+            Some([[0x11; 48]; 3])
+        );
+    }
+
+    #[test]
+    fn built_in_l1_zone_rejects_zone_verifier_pcrs() {
+        for parent in [&*PRESTO, &*MODERATO] {
+            let mut genesis = parent.genesis().clone();
+            genesis.config.chain_id = zone_chain_id(parent.chain_id(), 13).unwrap();
+            let error = ZoneChainSpec::from_genesis(with_zone_verifier(genesis, "11")).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ZoneChainSpecError::InvalidZoneVerifier(PolicyError::BuiltInChain(id))
+                        if id == parent.chain_id()
+                ),
+                "{error}"
+            );
+        }
     }
 
     #[test]

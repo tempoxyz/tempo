@@ -23,7 +23,7 @@ pub use tempo_contracts::precompiles::{
     },
     authorizeKeyCall, authorizeKeyWithWitnessCall, getAllowedCallsReturn, getRemainingLimitReturn,
 };
-use tempo_primitives::TempoAddressExt;
+use tempo_primitives::{TempoAddressExt, transaction::SignatureType as PrimitiveSignatureType};
 
 use crate::{
     ACCOUNT_KEYCHAIN_ADDRESS,
@@ -83,6 +83,8 @@ pub enum StoredSignatureType {
     P256,
     WebAuthn,
     ConfigurableAccount,
+    SlhDsa128,
+    MlDsa65,
 }
 
 impl TryFrom<SignatureType> for StoredSignatureType {
@@ -94,6 +96,8 @@ impl TryFrom<SignatureType> for StoredSignatureType {
             SignatureType::P256 => Ok(Self::P256),
             SignatureType::WebAuthn => Ok(Self::WebAuthn),
             SignatureType::ConfigurableAccount => Ok(Self::ConfigurableAccount),
+            SignatureType::SlhDsa128 => Ok(Self::SlhDsa128),
+            SignatureType::MlDsa65 => Ok(Self::MlDsa65),
             _ => Err(AccountKeychainError::invalid_signature_type().into()),
         }
     }
@@ -106,6 +110,21 @@ impl From<StoredSignatureType> for SignatureType {
             StoredSignatureType::P256 => Self::P256,
             StoredSignatureType::WebAuthn => Self::WebAuthn,
             StoredSignatureType::ConfigurableAccount => Self::ConfigurableAccount,
+            StoredSignatureType::SlhDsa128 => Self::SlhDsa128,
+            StoredSignatureType::MlDsa65 => Self::MlDsa65,
+        }
+    }
+}
+
+impl From<StoredSignatureType> for PrimitiveSignatureType {
+    fn from(value: StoredSignatureType) -> Self {
+        match value {
+            StoredSignatureType::Secp256k1 => Self::Secp256k1,
+            StoredSignatureType::P256 => Self::P256,
+            StoredSignatureType::WebAuthn => Self::WebAuthn,
+            StoredSignatureType::ConfigurableAccount => Self::ConfigurableAccount,
+            StoredSignatureType::SlhDsa128 => Self::SlhDsa128s,
+            StoredSignatureType::MlDsa65 => Self::MlDsa65,
         }
     }
 }
@@ -920,6 +939,41 @@ impl AccountKeychain {
         }
     }
 
+    /// Returns `KeyAlreadyExists` if any call-scope set `authorize_key` would replace is non-empty.
+    ///
+    /// A key that was never authorized has no call-scope rows.
+    pub fn ensure_no_stale_call_scopes(
+        &self,
+        account: Address,
+        key_id: Address,
+        allowed_calls: &[CallScope],
+    ) -> Result<()> {
+        let spec = self.storage.spec();
+        if !spec.is_t3() {
+            return Ok(());
+        }
+
+        let key_scope = &self.key_scopes[Self::spending_limit_key(account, key_id)];
+        let mut stale = !key_scope.targets.is_empty()?;
+        for scope in allowed_calls {
+            let target_scope = &key_scope.target_scopes[scope.target];
+            stale |= !target_scope.selectors.is_empty()?;
+            for rule in &scope.selectorRules {
+                // T4+ doesn't touch an unrestricted selector's recipients.
+                if !spec.is_t4() || !rule.recipients.is_empty() {
+                    stale |= !target_scope.selector_scopes[rule.selector]
+                        .recipients
+                        .is_empty()?;
+                }
+            }
+        }
+
+        if stale {
+            return Err(AccountKeychainError::key_already_exists().into());
+        }
+        Ok(())
+    }
+
     /// Replaces the full call-scope tree for an account key.
     ///
     /// `None` switches the key back to unrestricted mode, while `Some([])` preserves scoped mode
@@ -1633,18 +1687,16 @@ impl AccountKeychain {
         self.verify_and_update_spending(account, transaction_key, token, approval_increase)
     }
 
-    /// Rejects the ConfigurableAccount signature type before T14.
+    /// Rejects a signature type not active at this fork ([`PrimitiveSignatureType::is_active_at`]).
     fn ensure_signature_type_active(&self, signature_type: StoredSignatureType) -> Result<()> {
-        if signature_type == StoredSignatureType::ConfigurableAccount
-            && !self.storage.spec().is_t14()
-        {
+        if !PrimitiveSignatureType::from(signature_type).is_active_at(self.storage.spec()) {
             return Err(AccountKeychainError::invalid_signature_type().into());
         }
         Ok(())
     }
 
     /// Returns whether `key` accepts a signature of `signature_type`
-    /// (0=Secp256k1, 1=P256, 2=WebAuthn, 3=ConfigurableAccount).
+    /// (0=Secp256k1, 1=P256, 2=WebAuthn, 3=ConfigurableAccount, 4=SlhDsa128, 5=MlDsa65).
     ///
     /// A signature must have the key's stored type. From T14, a primitive key also accepts a
     /// configurable account signature when its key ID has a nonzero configuration commitment: the
@@ -1676,7 +1728,7 @@ mod tests {
     use crate::{
         Precompile,
         error::TempoPrecompileError,
-        storage::{ConfigCommitmentWriteGas, StorageCtx, hashmap::HashMapStorageProvider},
+        storage::{ConfigCommitmentWriteGas, Slot, StorageCtx, hashmap::HashMapStorageProvider},
         test_util::{TIP20Setup, with_storage},
     };
     use alloy::primitives::{Address, B256, Bytes, TxKind, U256};
@@ -3274,6 +3326,65 @@ mod tests {
             }
 
             Ok(())
+        })
+    }
+
+    #[test_case(1, 0, 0, true => Some(true))]
+    #[test_case(0, 1, 0, true => Some(true))]
+    #[test_case(0, 0, 1, true => Some(true))]
+    #[test_case(0, 0, 1, false => None)]
+    #[test_case(0, 0, 0, true => None)]
+    fn test_ensure_no_stale_call_scopes(
+        targets_len: u64,
+        selectors_len: u64,
+        recipients_len: u64,
+        rule_has_recipients: bool,
+    ) -> Option<bool> {
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T13);
+        let (account, key_id, target) = (Address::random(), Address::random(), Address::random());
+        let selector = FixedBytes::<4>::from([1, 2, 3, 4]);
+        StorageCtx::enter(&mut storage, || {
+            let keychain = AccountKeychain::initialized().unwrap();
+            let key_scope =
+                &keychain.key_scopes[AccountKeychain::spending_limit_key(account, key_id)];
+            let target_scope = &key_scope.target_scopes[target];
+            // Set the lengths directly, without writing any rows.
+            for (slot, len) in [
+                (key_scope.targets.base_slot(), targets_len),
+                (target_scope.selectors.base_slot(), selectors_len),
+                (
+                    target_scope.selector_scopes[selector]
+                        .recipients
+                        .base_slot(),
+                    recipients_len,
+                ),
+            ] {
+                Slot::<U256>::new(slot, ACCOUNT_KEYCHAIN_ADDRESS)
+                    .write(U256::from(len))
+                    .unwrap();
+            }
+            let scope = CallScope {
+                target,
+                selectorRules: vec![SelectorRule {
+                    selector,
+                    recipients: if rule_has_recipients {
+                        vec![Address::random()]
+                    } else {
+                        vec![]
+                    },
+                }],
+            };
+            keychain
+                .ensure_no_stale_call_scopes(account, key_id, &[scope])
+                .err()
+                .map(|e| {
+                    matches!(
+                        e,
+                        TempoPrecompileError::AccountKeychainError(
+                            AccountKeychainError::KeyAlreadyExists(_)
+                        )
+                    )
+                })
         })
     }
 
