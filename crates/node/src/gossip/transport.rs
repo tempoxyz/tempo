@@ -69,7 +69,7 @@ use reth_tracing::tracing::{warn, warn_span};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_stream::wrappers::WatchStream;
 
-use super::wire::{Version, v2};
+use super::wire::{Version, v1, v2};
 
 /// Allow two connections per peer.
 ///
@@ -248,6 +248,8 @@ fn build(config: Config) -> (GossipProtocol, TransportCoordinator, TransportHand
         config,
         next_connection: AtomicU64::new(0),
         metrics: Arc::clone(&metrics),
+        received: FrameBytes::new("received"),
+        sent: FrameBytes::new("sent"),
     });
     let sender = TransportSender::new({
         move |peer, frame| match outbound_tx.try_send((peer, frame)) {
@@ -285,6 +287,8 @@ struct Shared {
     config: Config,
     next_connection: AtomicU64,
     metrics: Arc<GossipMetrics>,
+    received: FrameBytes,
+    sent: FrameBytes,
 }
 
 /// The `tempo` protocol before it is installed into Reth's network.
@@ -715,7 +719,8 @@ impl<S> Connection<S> {
         // budget. The limit keeps one peer from monopolizing this task.
         for _ in 0..INBOUND_DRAIN_BUDGET {
             match self.conn.poll_next_unpin(cx) {
-                Poll::Ready(Some(_)) => {
+                Poll::Ready(Some(frame)) => {
+                    self.shared.received.record(self.version, &frame);
                     self.shared.metrics.frames_received.increment(1);
                     self.shared.metrics.dropped_registering.increment(1);
                 }
@@ -732,6 +737,7 @@ impl<S> Connection<S> {
     }
 
     fn on_inbound(&mut self, frame: BytesMut) -> InboundAction {
+        self.shared.received.record(self.version, &frame);
         self.shared.metrics.frames_received.increment(1);
 
         // Reth applies the local ingress limit before decompression allocation
@@ -868,6 +874,7 @@ impl<S> Connection<S> {
                 }
                 if let Some((queued, frame)) = self.pending.next_after(self.sent) {
                     self.sent = *queued;
+                    self.shared.sent.record(self.version, frame);
                     let mut out = BytesMut::with_capacity(frame.len());
                     out.put_slice(frame);
                     return Poll::Ready(Some(out));
@@ -960,6 +967,47 @@ impl<S> Drop for Connection<S> {
             peer: self.peer,
             id: self.id,
         });
+    }
+}
+
+/// Uncompressed frame bytes at the RLPx handoff, not queue offers or TCP bytes.
+/// Bind all labels once so even malformed input costs only a counter increment.
+#[derive(Debug)]
+struct FrameBytes {
+    v1: Counter,
+    v1_unknown: Counter,
+    v2: [Counter; v2::MESSAGE_COUNT as usize],
+    v2_unknown: Counter,
+}
+
+impl FrameBytes {
+    fn new(direction: &'static str) -> Self {
+        let counter = |version: &'static str, message: &'static str| {
+            metrics::counter!(
+                "tempo_gossip_frame_bytes",
+                "direction" => direction,
+                "version" => version,
+                "message" => message,
+            )
+        };
+        Self {
+            v1: counter("1", "finalization"),
+            v1_unknown: counter("1", "unknown"),
+            v2: v2::MESSAGE_NAMES.map(|name| counter("2", name)),
+            v2_unknown: counter("2", "unknown"),
+        }
+    }
+
+    fn record(&self, version: Version, frame: &[u8]) {
+        let counter = match version {
+            Version::V1 if frame.first() == Some(&v1::NEW_FINALIZATION) => &self.v1,
+            Version::V1 => &self.v1_unknown,
+            Version::V2 => frame
+                .first()
+                .and_then(|id| self.v2.get(usize::from(*id)))
+                .unwrap_or(&self.v2_unknown),
+        };
+        counter.increment(frame.len() as u64);
     }
 }
 
@@ -1390,9 +1438,34 @@ mod tests {
         assert_eq!(second, Version::V1.protocol());
     }
 
+    #[test]
+    fn frame_bytes_keep_versions_and_unknown_ids_separate() {
+        let mut bytes = FrameBytes::new("received");
+        let v1 = Arc::new(AtomicU64::new(0));
+        let v1_unknown = Arc::new(AtomicU64::new(0));
+        let v2_unknown = Arc::new(AtomicU64::new(0));
+        bytes.v1 = Counter::from_arc(v1.clone());
+        bytes.v1_unknown = Counter::from_arc(v1_unknown.clone());
+        bytes.v2_unknown = Counter::from_arc(v2_unknown.clone());
+        bytes.record(Version::V1, &[0, 1, 2]);
+        bytes.record(Version::V2, &[0, 1, 2]);
+        bytes.record(Version::V1, &[1, 2]);
+        bytes.record(Version::V2, &[255]);
+        bytes.record(Version::V2, &[]);
+        assert_eq!(v1.load(Ordering::Relaxed), 3);
+        assert_eq!(v1_unknown.load(Ordering::Relaxed), 2);
+        assert_eq!(v2_unknown.load(Ordering::Relaxed), 1);
+    }
+
     #[tokio::test]
     async fn requests_keep_their_order_and_newer_broadcasts_replace_older() {
-        let (handler, mut coordinator, mut transport) = build_protocol(test_config(), Version::V2);
+        let (mut handler, mut coordinator, mut transport) =
+            build_protocol(test_config(), Version::V2);
+        let sent_bytes = Arc::new(AtomicU64::new(0));
+        let received_bytes = Arc::new(AtomicU64::new(0));
+        let shared = Arc::get_mut(&mut handler.shared).unwrap();
+        shared.sent.v2[usize::from(v2::FINALIZATION)] = Counter::from_arc(sent_bytes.clone());
+        shared.received.v2[usize::from(v2::ANNOUNCE)] = Counter::from_arc(received_bytes.clone());
         let peer = PeerId::with_last_byte(5);
         let mut connection = connection(&handler, peer, stream::pending::<BytesMut>());
         let command = coordinator.commands.recv().await.unwrap();
@@ -1424,9 +1497,17 @@ mod tests {
             coordinator.on_outbound(outbound);
         }
 
+        assert_eq!(sent_bytes.load(Ordering::Relaxed), 0);
+        let inbound = v2::encode(&v2::Message::Announce(round(9)));
+        assert!(matches!(
+            connection.on_inbound(BytesMut::from(inbound.as_ref())),
+            InboundAction::Continue
+        ));
+        assert_eq!(received_bytes.load(Ordering::Relaxed), inbound.len() as u64);
         for expected in sent {
             assert_eq!(next_outbound(&mut connection).await, expected);
         }
+        assert_eq!(sent_bytes.load(Ordering::Relaxed), 64);
         assert!(futures::poll!(connection.next()).is_pending());
     }
 

@@ -48,6 +48,17 @@ pub(super) enum Choked {
     Nothing,
 }
 
+/// How a certificate reached the follower.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Source {
+    /// Unconditional broadcast on `tempo/1`.
+    V1,
+    /// A push on a grafted link, possibly still in flight after a prune.
+    V2Push,
+    /// The answer to an outstanding `Get`, even if a graft followed it.
+    V2Get,
+}
+
 /// The requests in force on one link, in both directions.
 #[derive(Debug, Default)]
 pub(super) struct Link {
@@ -100,14 +111,13 @@ impl Link {
         }
     }
 
-    /// Records a certificate from the peer and returns whether this node asked
-    /// for it.
-    pub(super) fn on_certificate(&mut self) -> bool {
+    /// Records a certificate and returns its source, or `None` if unsolicited.
+    pub(super) fn on_certificate(&mut self) -> Option<Source> {
         if self.asked > 0 {
             self.asked -= 1;
-            return true;
+            return Some(Source::V2Get);
         }
-        self.pull != Pull::Idle
+        (self.pull != Pull::Idle).then_some(Source::V2Push)
     }
 
     /// Whether this node pushes every certificate to the peer.
@@ -284,7 +294,9 @@ mod tests {
 
         fn deliver_to_puller(&mut self) {
             match self.to_puller.pop_front() {
-                Some(Message::Certificate) if self.puller.on_certificate() => self.accepted += 1,
+                Some(Message::Certificate) if self.puller.on_certificate().is_some() => {
+                    self.accepted += 1
+                }
                 Some(Message::Certificate) => self.unsolicited += 1,
                 Some(Message::Choke) => {
                     self.puller.on_choke();
@@ -348,7 +360,7 @@ mod tests {
                 if request {
                     puller.get();
                     requests += 1;
-                } else if puller.on_certificate() {
+                } else if puller.on_certificate().is_some() {
                     accepted += 1;
                 }
                 prop_assert!(accepted <= requests);
@@ -361,13 +373,13 @@ mod tests {
             let mut puller = Link::default();
             if grafted {
                 puller.graft();
-                prop_assert!(puller.on_certificate());
+                prop_assert_eq!(puller.on_certificate(), Some(Source::V2Push));
                 prop_assert_eq!(puller.on_choke(), Choked::Graft);
             } else {
                 puller.get();
                 prop_assert_eq!(puller.on_choke(), Choked::Get);
             }
-            prop_assert!(!puller.on_certificate());
+            prop_assert_eq!(puller.on_certificate(), None);
         }
     }
 
@@ -385,6 +397,15 @@ mod tests {
     }
 
     #[test]
+    fn certificate_answers_an_older_get_before_counting_as_a_push() {
+        let mut puller = Link::default();
+        puller.get();
+        puller.graft();
+        assert_eq!(puller.on_certificate(), Some(Source::V2Get));
+        assert_eq!(puller.on_certificate(), Some(Source::V2Push));
+    }
+
+    #[test]
     fn prune_waits_for_its_choke() {
         let mut puller = Link::default();
         puller.graft();
@@ -393,7 +414,7 @@ mod tests {
         assert!(!puller.is_grafted());
         assert!(!puller.is_idle());
         // Certificates sent before the peer read the prune are still welcome.
-        assert!(puller.on_certificate());
+        assert_eq!(puller.on_certificate(), Some(Source::V2Push));
         assert_eq!(puller.on_choke(), Choked::Prune);
         assert!(puller.is_idle());
     }

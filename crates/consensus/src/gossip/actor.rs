@@ -46,8 +46,8 @@ use tracing::debug;
 use super::{
     CertificateError, CertificateMailbox, Marshal,
     ingress::Message,
-    link::{Choked, Link},
-    metrics::Metrics,
+    link::{Choked, Link, Source},
+    metrics::{Metrics, Receipt},
 };
 use crate::utils::OptionFuture;
 
@@ -136,6 +136,7 @@ enum SlotState {
 struct Slot {
     certificate: wire::Certificate,
     id: CertificateId,
+    receipt: Receipt,
     state: SlotState,
     ready_ticket: ReadyTicket,
 }
@@ -289,6 +290,7 @@ struct Pending {
     peer: PeerKey,
     round: Round,
     id: CertificateId,
+    receipt: Receipt,
 }
 
 type PendingJudgement = (Pending, Option<eyre::Result<(), CertificateError>>);
@@ -486,11 +488,15 @@ where
                 }
 
                 self.peers.insert(peer, state);
+                self.metrics.peers_for(version).inc();
                 self.metrics.peers.set(self.peers.len() as i64);
             }
             PeerEvent::Down(peer) => {
-                if self.peers.remove(&peer).is_some() {
-                    self.parent.take_if(|parent| parent.peer == peer);
+                if let Some(state) = self.peers.remove(&peer) {
+                    self.metrics.peers_for(state.version).dec();
+                    if self.parent.take_if(|parent| parent.peer == peer).is_some() {
+                        self.metrics.parent_changed(false);
+                    }
                     self.awaited.take_if(|awaited| awaited.announcer == peer);
                     self.metrics.peers.set(self.peers.len() as i64);
                     self.update_slot_metrics();
@@ -533,18 +539,23 @@ where
         let round = certificate.round();
         let state = self.peers.get_mut(&peer).expect("peer was checked above");
 
+        let source = match state.version {
+            Version::V1 => Some(Source::V1),
+            Version::V2 if self.config.ingest => state.link.on_certificate(),
+            Version::V2 => None,
+        };
+        // A validator asks for nothing. The peer may have sent this certificate
+        // twice over a duplicate connection, so its reputation is left alone.
+        let Some(source) = source else {
+            self.metrics.unsolicited.inc();
+            self.disconnect(peer);
+            return;
+        };
         if state.version == Version::V2 {
-            // A validator asks for nothing. The peer may have sent this
-            // certificate twice over a duplicate connection that reth has not
-            // closed yet, so its reputation is left alone.
-            if !self.config.ingest || !state.link.on_certificate() {
-                self.metrics.unsolicited.inc();
-                self.disconnect(peer);
-                return;
-            }
             state.answer_due = None;
             state.strikes = 0;
         }
+        let receipt = self.metrics.received(source, round);
 
         if state.sent_round.is_some_and(|sent| sent >= round) {
             self.metrics.dropped_replay.inc();
@@ -584,6 +595,7 @@ where
 
                 current.certificate = certificate;
                 current.id = id;
+                current.receipt = receipt;
                 false
             }
             None => {
@@ -591,6 +603,7 @@ where
                 state.slot = Some(Slot {
                     certificate,
                     id,
+                    receipt,
                     state: SlotState::Ready,
                     ready_ticket,
                 });
@@ -650,6 +663,7 @@ where
             return;
         }
 
+        self.metrics.announced(round, now);
         let graftable = state.is_usable(now)
             && state
                 .refused_at
@@ -691,6 +705,7 @@ where
             delivered: false,
         });
         self.metrics.grafts.inc();
+        self.metrics.parent_changed(true);
     }
 
     /// Asks the parent to stop pushing and leaves this node without a parent.
@@ -698,6 +713,7 @@ where
         let Some(parent) = self.parent.take() else {
             return;
         };
+        self.metrics.parent_changed(false);
         if !self.send(parent.peer, &v2::Message::Prune) {
             return;
         }
@@ -723,7 +739,9 @@ where
             Choked::Get => state.answer_due = None,
             Choked::Graft => {
                 state.refused_at = Some(now);
-                self.parent.take_if(|parent| parent.peer == peer);
+                if self.parent.take_if(|parent| parent.peer == peer).is_some() {
+                    self.metrics.parent_changed(false);
+                }
                 self.metrics.choked.inc();
             }
             Choked::Prune => state.choke_due = None,
@@ -1176,6 +1194,7 @@ where
                     peer,
                     round,
                     id: slot.id,
+                    receipt: slot.receipt,
                 },
                 slot.certificate.clone(),
             )
@@ -1221,6 +1240,14 @@ where
 
         match result {
             Ok(()) => {
+                self.metrics.verified(
+                    pending.receipt,
+                    pending.round,
+                    self.parent
+                        .as_ref()
+                        .is_some_and(|parent| parent.peer == pending.peer),
+                    self.context.current(),
+                );
                 self.on_delivered(pending.peer, pending.round);
                 self.advance_latest_verified_round(pending.round);
                 self.metrics.settled.inc();

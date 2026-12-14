@@ -1,9 +1,52 @@
+use std::{collections::VecDeque, time::SystemTime};
+
+use commonware_consensus::types::Round;
 use commonware_runtime::{
     Metrics as RuntimeMetrics,
-    telemetry::metrics::{Counter, Gauge, MetricsExt as _},
+    telemetry::metrics::{
+        Counter, CounterFamily, Gauge, Histogram, HistogramExt as _, MetricsExt as _,
+    },
 };
+use tempo_node::gossip::wire::Version;
+
+use super::link::Source;
+
+/// Bound memory even if a peer announces arbitrary future rounds.
+const TRACKED_ROUNDS: usize = 64;
+
+type SourceLabels = [(&'static str, &'static str); 1];
+
+impl Source {
+    fn labels(self) -> SourceLabels {
+        [(
+            "source",
+            match self {
+                Self::V1 => "v1",
+                Self::V2Push => "v2_push",
+                Self::V2Get => "v2_get",
+            },
+        )]
+    }
+}
+
+/// Attribution stays with the certificate across verification retries and peer churn.
+#[derive(Clone, Copy)]
+pub(super) struct Receipt {
+    source: Source,
+    /// The graft count identifies the current subscription even across a reconnect to the same peer.
+    graft: u64,
+    announced_at: Option<SystemTime>,
+}
 
 pub(super) struct Metrics {
+    peers_v1: Gauge,
+    peers_v2: Gauge,
+    parent_present: Gauge,
+    parent_last_verified_timestamp_seconds: Gauge,
+    certificates_received: CounterFamily<SourceLabels>,
+    certificates_verified: CounterFamily<SourceLabels>,
+    announcement_to_verified_seconds: Histogram,
+    announcements: VecDeque<(Round, SystemTime)>,
     pub(super) peers: Gauge,
     pub(super) slots: Gauge,
     pub(super) quarantined: Gauge,
@@ -40,7 +83,35 @@ pub(super) struct Metrics {
 
 impl Metrics {
     pub(super) fn init(context: &impl RuntimeMetrics) -> Self {
+        let received: CounterFamily<SourceLabels> = context.family(
+            "certificates_received",
+            "requested or tempo/1 certificates before deduplication and verification",
+        );
+        let verified: CounterFamily<SourceLabels> = context.family(
+            "certificates_verified",
+            "certificates the driver verified by delivery path",
+        );
+        // Keep zero traffic distinguishable from an absent series during rollout.
+        for source in [Source::V1, Source::V2Push, Source::V2Get] {
+            drop(received.get_or_create(&source.labels()));
+            drop(verified.get_or_create(&source.labels()));
+        }
         Self {
+            peers_v1: context.gauge("peers_v1", "logical peers using tempo/1"),
+            peers_v2: context.gauge("peers_v2", "logical peers using tempo/2"),
+            parent_present: context.gauge("parent_present", "whether this follower has a parent"),
+            parent_last_verified_timestamp_seconds: context.gauge(
+                "parent_last_verified_timestamp_seconds",
+                "Unix time of the last verified push from the current parent, zero until its first",
+            ),
+            certificates_received: received,
+            certificates_verified: verified,
+            announcement_to_verified_seconds: context.histogram(
+                "announcement_to_verified_seconds",
+                "seconds from the first eligible announcement to driver verification of the same round",
+                [0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.5, 0.75, 1.0, 2.0, 5.0],
+            ),
+            announcements: VecDeque::new(),
             peers: context.gauge("peers", "peers offering tempo/1 or tempo/2"),
             slots: context.gauge("slots", "peers with a candidate or quarantined certificate"),
             quarantined: context.gauge(
@@ -147,5 +218,66 @@ impl Metrics {
                 "connections this node closed over the rules of tempo/2",
             ),
         }
+    }
+
+    pub(super) fn peers_for(&self, version: Version) -> &Gauge {
+        match version {
+            Version::V1 => &self.peers_v1,
+            Version::V2 => &self.peers_v2,
+        }
+    }
+
+    pub(super) fn parent_changed(&self, present: bool) {
+        self.parent_last_verified_timestamp_seconds.set(0);
+        self.parent_present.set(i64::from(present));
+    }
+
+    pub(super) fn announced(&mut self, round: Round, now: SystemTime) {
+        if self.announcements.iter().any(|(r, _)| *r == round) {
+            return;
+        }
+        if self.announcements.len() == TRACKED_ROUNDS {
+            self.announcements.pop_front();
+        }
+        self.announcements.push_back((round, now));
+    }
+
+    pub(super) fn received(&self, source: Source, round: Round) -> Receipt {
+        self.certificates_received
+            .get_or_create(&source.labels())
+            .inc();
+        Receipt {
+            source,
+            graft: self.grafts.get(),
+            announced_at: self
+                .announcements
+                .iter()
+                .find_map(|(r, at)| (*r == round).then_some(*at)),
+        }
+    }
+
+    pub(super) fn verified(
+        &mut self,
+        receipt: Receipt,
+        round: Round,
+        from_parent: bool,
+        now: SystemTime,
+    ) {
+        self.certificates_verified
+            .get_or_create(&receipt.source.labels())
+            .inc();
+        if from_parent && receipt.source == Source::V2Push && receipt.graft == self.grafts.get() {
+            let seconds = now
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            self.parent_last_verified_timestamp_seconds
+                .set(i64::try_from(seconds).unwrap_or(i64::MAX));
+        }
+        if let Some(start) = receipt.announced_at {
+            self.announcement_to_verified_seconds
+                .observe_between(start, now);
+        }
+        self.announcements.retain(|(r, _)| *r > round);
     }
 }

@@ -7,7 +7,7 @@ use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroU32,
     sync::Arc,
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use alloy_primitives::{B256, B512, Bytes};
@@ -63,6 +63,17 @@ fn metric(context: &impl commonware_runtime::Metrics, name: &str) -> i64 {
         .find_map(|line| line.strip_prefix(&prefix))
         .and_then(|value| value.parse().ok())
         .unwrap_or_else(|| panic!("metric `{name}` was not registered"))
+}
+
+/// Received and verified certificates, respectively.
+fn delivery_counts(context: &impl commonware_runtime::Metrics, source: &str) -> (i64, i64) {
+    let count = |event: &str| {
+        metric(
+            context,
+            &format!(r#"gossip_certificates_{event}_total{{source="{source}"}}"#),
+        )
+    };
+    (count("received"), count("verified"))
 }
 
 /// Records verification requests and returns outcomes chosen by each test.
@@ -1429,6 +1440,88 @@ fn unsolicited_certificate_ends_the_connection() {
         assert!(rig.peer_control.penalized().is_empty());
         assert!(rig.sink.requests().is_empty());
         assert_eq!(metric(&context, "gossip_unsolicited_total"), 1);
+        assert_eq!(delivery_counts(&context, "v2_push"), (0, 0));
+    });
+}
+
+/// A healthy v1 fallback must not look like a working push path.
+#[test_traced]
+fn mixed_versions_attribute_only_verified_deliveries_to_their_source() {
+    let config =
+        deterministic::Config::default().with_start_time(UNIX_EPOCH + Duration::from_secs(10));
+    deterministic::Runner::new(config).start(|mut context| async move {
+        let mut rig = start(&mut context);
+        rig.connect(peer(1), Version::V2);
+        rig.connect(peer(2), Version::V1);
+        say(&rig, peer(1), v2::Message::Announce(round(5))).await;
+        wait_until(&context, || metric(&context, "gossip_parent_present") == 1).await;
+        assert_eq!(metric(&context, "gossip_peers_v1"), 1);
+        assert_eq!(metric(&context, "gossip_peers_v2"), 1);
+
+        rig.sink.answer(Ok(()));
+        rig.send(peer(2), rig.frame(5)).await;
+        wait_until(&context, || metric(&context, "gossip_settled_total") == 1).await;
+        say(&rig, peer(1), v2::Message::Finalization(rig.certificate(5))).await;
+        wait_until(&context, || {
+            metric(&context, "gossip_dropped_stale_total") == 1
+        })
+        .await;
+        assert_eq!(delivery_counts(&context, "v1"), (1, 1));
+        assert_eq!(delivery_counts(&context, "v2_push"), (1, 0));
+        assert_eq!(
+            metric(&context, "gossip_parent_last_verified_timestamp_seconds"),
+            0
+        );
+        assert_eq!(
+            metric(&context, "gossip_announcement_to_verified_seconds_count"),
+            1
+        );
+
+        rig.sink.answer(Ok(()));
+        say(&rig, peer(1), v2::Message::Finalization(rig.certificate(6))).await;
+        wait_until(&context, || metric(&context, "gossip_settled_total") == 2).await;
+        assert_eq!(delivery_counts(&context, "v2_push"), (2, 1));
+        assert_eq!(
+            metric(&context, "gossip_parent_last_verified_timestamp_seconds"),
+            10
+        );
+        // A push without a prior announcement is not a zero-latency sample.
+        assert_eq!(
+            metric(&context, "gossip_announcement_to_verified_seconds_count"),
+            1
+        );
+        rig.disconnect(peer(1));
+        wait_until(&context, || metric(&context, "gossip_peers_v2") == 0).await;
+        assert_eq!(metric(&context, "gossip_parent_present"), 0);
+        assert_eq!(
+            metric(&context, "gossip_parent_last_verified_timestamp_seconds"),
+            0
+        );
+    });
+}
+
+#[test_traced]
+fn verification_from_a_previous_graft_does_not_refresh_the_new_parent() {
+    let config =
+        deterministic::Config::default().with_start_time(UNIX_EPOCH + Duration::from_secs(10));
+    deterministic::Runner::new(config).start(|mut context| async move {
+        let mut rig = start(&mut context);
+        rig.connect(peer(1), Version::V2);
+        say(&rig, peer(1), v2::Message::Announce(round(5))).await;
+        wait_until(&context, || metric(&context, "gossip_parent_present") == 1).await;
+        say(&rig, peer(1), v2::Message::Finalization(rig.certificate(5))).await;
+        wait_until(&context, || rig.sink.requests().len() == 1).await;
+        rig.disconnect(peer(1));
+        rig.connect(peer(1), Version::V2);
+        say(&rig, peer(1), v2::Message::Announce(round(6))).await;
+        wait_until(&context, || metric(&context, "gossip_grafts_total") == 2).await;
+        rig.sink.release(Ok(()));
+        wait_until(&context, || metric(&context, "gossip_settled_total") == 1).await;
+        assert_eq!(metric(&context, "gossip_parent_present"), 1);
+        assert_eq!(
+            metric(&context, "gossip_parent_last_verified_timestamp_seconds"),
+            0
+        );
     });
 }
 
@@ -1470,9 +1563,22 @@ fn late_certificate_is_requested_from_the_announcer() {
             [v2::Message::Get { after: round(5) }]
         );
 
+        context.sleep(Duration::from_millis(50)).await;
         rig.sink.answer(Ok(()));
         say(&rig, peer(2), v2::Message::Finalization(rig.certificate(6))).await;
-        wait_until(&context, || rig.sink.requests().len() == 2).await;
+        wait_until(&context, || metric(&context, "gossip_settled_total") == 2).await;
+        assert_eq!(delivery_counts(&context, "v2_get"), (1, 1));
+        assert_eq!(
+            metric(&context, "gossip_announcement_to_verified_seconds_count"),
+            2
+        );
+        assert_eq!(
+            metric(
+                &context,
+                r#"gossip_announcement_to_verified_seconds_bucket{le="0.3"}"#
+            ),
+            1
+        );
 
         assert_eq!(rig.sink.requests(), [round(5), round(6)]);
         assert_eq!(heard(&mut rig, peer(1)), [v2::Message::Graft]);
@@ -1637,6 +1743,7 @@ fn refused_graft_falls_back_to_requests() {
         // Ten seconds after the refusal the peer may be grafted again.
         say(&rig, peer(2), v2::Message::Choke).await;
         context.sleep(Duration::from_secs(10)).await;
+        assert_eq!(metric(&context, "gossip_parent_present"), 0);
         say(&rig, peer(1), v2::Message::Choke).await;
         say(&rig, peer(1), v2::Message::Announce(round(8))).await;
         wait_until(&context, || rig.relayed(peer(1)).len() == 3).await;
@@ -1659,6 +1766,7 @@ fn parent_that_announces_instead_of_pushing_is_pruned() {
             heard(&mut rig, peer(1)),
             [v2::Message::Graft, v2::Message::Prune]
         );
+        assert_eq!(metric(&context, "gossip_parent_present"), 0);
         assert!(rig.peer_control.disconnected().is_empty());
 
         context.sleep(Duration::from_secs(2)).await;
@@ -1837,6 +1945,11 @@ fn forged_certificate_does_not_cancel_a_request() {
         let forged = v1::encode(&opaque(wire::Scheme::Bls12381Threshold, 6, 200)).unwrap();
         rig.send(peer(9), forged).await;
         wait_until(&context, || rig.peer_control.penalized() == [peer(9)]).await;
+        assert_eq!(delivery_counts(&context, "v1"), (1, 0));
+        assert_eq!(
+            metric(&context, "gossip_announcement_to_verified_seconds_count"),
+            1
+        );
         assert!(rig.relayed(peer(2)).is_empty());
 
         context.sleep(Duration::from_millis(200)).await;

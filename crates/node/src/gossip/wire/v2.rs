@@ -70,7 +70,11 @@ use commonware_consensus::types::Round;
 use super::{Certificate, FrameError, Scheme};
 
 /// Number of message IDs the version reserves.
-pub(super) const MESSAGE_COUNT: u8 = 6;
+pub(in crate::gossip) const MESSAGE_COUNT: u8 = 6;
+
+/// Transport metric labels indexed by message ID.
+pub(in crate::gossip) const MESSAGE_NAMES: [&str; MESSAGE_COUNT as usize] =
+    ["announce", "finalization", "get", "graft", "prune", "choke"];
 
 /// Message ID of [`Message::Announce`].
 pub(in crate::gossip) const ANNOUNCE: u8 = 0x00;

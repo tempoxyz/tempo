@@ -19,7 +19,7 @@ use super::{Certificate, FrameError, Scheme};
 pub(super) const MESSAGE_COUNT: u8 = 1;
 
 /// Message ID of `NewFinalization`.
-const NEW_FINALIZATION: u8 = 0x00;
+pub(in crate::gossip) const NEW_FINALIZATION: u8 = 0x00;
 
 /// Largest frame.
 ///
