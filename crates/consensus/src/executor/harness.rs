@@ -49,6 +49,12 @@ use crate::{
     executor::{Config, DeferredCeremonyOutput, ExecutionLayer, Finalized, Mailbox, Marshal, init},
 };
 
+#[cfg(feature = "dst")]
+tokio::task_local! {
+    /// Only set while a failed verification drops its own response senders.
+    pub(crate) static FAILED_VERIFICATION: Digest;
+}
+
 /// The genesis digest all harness chains hang off.
 pub(crate) const GENESIS: Digest = Digest(B256::repeat_byte(0x1e));
 
