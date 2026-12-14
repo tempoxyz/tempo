@@ -18,7 +18,6 @@ mod handler;
 mod instructions;
 #[cfg(feature = "jit")]
 pub mod jit;
-mod signature_gas;
 #[cfg(test)]
 mod test_utils;
 mod transaction;
