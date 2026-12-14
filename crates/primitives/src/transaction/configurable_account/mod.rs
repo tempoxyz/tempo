@@ -48,10 +48,10 @@ pub const CONFIGURABLE_ACCOUNT_UPGRADE_DOMAIN: &[u8] = b"tempo:configurable-acco
 pub const CONFIGURABLE_ACCOUNT_CONFIG_DOMAIN: &[u8] = b"tempo:configurable-account:config";
 
 /// Domain prefix for `configV1` configurable account address derivation (TIP-1190).
-pub const CONFIGURABLE_ACCOUNT_V1_DOMAIN: &[u8] = b"tempo:configurable-account:account:v1";
+pub const CONFIGURABLE_ACCOUNT_V1_DOMAIN: &[u8] = b"tempo:configurable-account:v1:account";
 
 /// Domain prefix for `configV1` configuration commitments (TIP-1190).
-pub const CONFIGURABLE_ACCOUNT_CONFIG_V1_DOMAIN: &[u8] = b"tempo:configurable-account:config:v1";
+pub const CONFIGURABLE_ACCOUNT_CONFIG_V1_DOMAIN: &[u8] = b"tempo:configurable-account:v1:config";
 
 /// Maximum RLP byte length of a `configV1` configuration (TIP-1190).
 pub const MAX_CONFIGURABLE_ACCOUNT_CONFIG_V1_BYTES: usize = 4_096;
@@ -1317,5 +1317,37 @@ mod arbitrary_impl {
             Ok(Self::try_new(account, config, signatures)
                 .expect("generated configurable account signature satisfies its shape limits"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use alloy_primitives::{address, b256};
+
+    #[test]
+    fn config_v1_hash_domains() {
+        let config = ConfigurableAccountConfigV1 {
+            salt: B256::ZERO,
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwnerV1 {
+                owner_id: B256::repeat_byte(0x11),
+                weight: 1,
+            }],
+        };
+        assert_eq!(
+            config.derive_account().unwrap(),
+            address!("e6091e72b53b08537c3668bfa1c023f4bb9c80e6")
+        );
+        assert_eq!(
+            config.commitment_validated(),
+            b256!("a2c3502b76a66ccfa36acd7c2373991775b1500f11e6a0dbdd8ee87aa7a387e3")
+        );
+        assert!(!CONFIGURABLE_ACCOUNT_V1_DOMAIN.starts_with(CONFIGURABLE_ACCOUNT_DOMAIN));
+        assert!(
+            !CONFIGURABLE_ACCOUNT_CONFIG_V1_DOMAIN.starts_with(CONFIGURABLE_ACCOUNT_CONFIG_DOMAIN)
+        );
     }
 }
