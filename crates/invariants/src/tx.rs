@@ -876,7 +876,7 @@ pub(crate) mod tests {
             pub_key_y: B256::ZERO,
             webauthn_data: Bytes::from_static(&[1, 0]),
         }));
-        let keychain = TempoSignature::Keychain(KeychainSignature::new(
+        let keychain_sig = TempoSignature::Keychain(KeychainSignature::new(
             SENDER,
             PrimitiveSignature::Secp256k1(Signature::test_signature()),
         ));
@@ -950,7 +950,7 @@ pub(crate) mod tests {
                 21_000 + 5_000 + 16 + 4,
             ),
             (
-                aa(MIN_INV_HARDFORK, existing(vec![call()]), keychain),
+                aa(MIN_INV_HARDFORK, existing(vec![call()]), keychain_sig),
                 21_000 + 3_000,
             ),
             // ML-DSA-65, active from T15: 37k plus the calldata of its 5,262-byte encoding, all
@@ -1016,8 +1016,8 @@ pub(crate) mod tests {
 
     #[test]
     fn rollback_allows_only_protocol_bookkeeping_after_a_failed_tx() {
-        let [validator, delegate, other, access_key] = actors();
-        let [other_token, validator_token, mid] = tokens();
+        let [validator, recipient, other, access_key] = actors();
+        let [other_token, validator_token, quote_token] = tokens();
         let token = TIP20Token::from_address_unchecked(PATH_USD_ADDRESS);
         let manager = TipFeeManager::new();
         let keychain = AccountKeychain::new();
@@ -1037,7 +1037,7 @@ pub(crate) mod tests {
             opted_in_supply,
             payer_reward_per_token,
             payer_reward_balance,
-            delegate_reward_balance,
+            recipient_reward_balance,
             pool,
             collected_fees,
             spending_limit,
@@ -1067,7 +1067,7 @@ pub(crate) mod tests {
                 ),
                 (
                     PATH_USD_ADDRESS,
-                    token.user_reward_info[delegate].reward_balance.slot(),
+                    token.user_reward_info[recipient].reward_balance.slot(),
                 ),
                 reserves(PATH_USD_ADDRESS, validator_token),
                 (
@@ -1094,8 +1094,8 @@ pub(crate) mod tests {
                     keychain.keys[SENDER][access_key].expiry.slot(),
                 ),
                 reserves(other_token, validator_token),
-                reserves(PATH_USD_ADDRESS, mid),
-                reserves(mid, validator_token),
+                reserves(PATH_USD_ADDRESS, quote_token),
+                reserves(quote_token, validator_token),
                 (
                     TIP_FEE_MANAGER_ADDRESS,
                     manager.collected_fees[validator][PATH_USD_ADDRESS].slot(),
@@ -1109,7 +1109,7 @@ pub(crate) mod tests {
             opted_in_supply,
             payer_reward_per_token,
             payer_reward_balance,
-            delegate_reward_balance,
+            recipient_reward_balance,
             pool,
             collected_fees,
             spending_limit,
@@ -1161,7 +1161,7 @@ pub(crate) mod tests {
                             PATH_USD_ADDRESS,
                             token.user_reward_info[SENDER].reward_recipient.slot(),
                         ),
-                        delegate.into_word().into(),
+                        recipient.into_word().into(),
                     ),
                     (
                         (
@@ -1172,7 +1172,7 @@ pub(crate) mod tests {
                     ),
                     (
                         (PATH_USD_ADDRESS, token.quote_token.slot()),
-                        mid.into_word().into(),
+                        quote_token.into_word().into(),
                     ),
                 ]),
                 report: Report::default(),

@@ -173,6 +173,10 @@ pub(crate) mod tests {
         }
     }
 
+    fn l1_env() -> BlockEnv {
+        block_env(60_000_000, TEMPO_T1_GENERAL_GAS_LIMIT, 0)
+    }
+
     fn payment_tx(env: BlockEnv, gas: u64) -> Arc<Tx> {
         Arc::new(legacy_tx(
             env,
@@ -203,7 +207,7 @@ pub(crate) mod tests {
         Arc::new(Tx {
             tx: Recovered::new_unchecked(TempoTxEnvelope::Legacy(signed), TEMPO_SYSTEM_TX_SENDER),
             fee_payer: TEMPO_SYSTEM_TX_SENDER,
-            block: block_env(60_000_000, 30_000_000, 0),
+            block: l1_env(),
             gas: TxGas::default(),
             outcome: TxOutcome::Success,
             authority: Default::default(),
@@ -228,7 +232,7 @@ pub(crate) mod tests {
 
     #[test]
     fn cumulative_gas_never_falls_and_matches_billed_sum() {
-        let env = block_env(60_000_000, 30_000_000, 0);
+        let env = l1_env();
         let t = tx(21_000, 21_000);
         assert!(
             fired(
@@ -245,7 +249,7 @@ pub(crate) mod tests {
 
     #[test]
     fn lane_and_non_shared_gas_limits() {
-        let env = block_env(60_000_000, 30_000_000, 0);
+        let env = l1_env();
         let pay = payment_tx(env, 25_000_000);
         assert!(fired(env, [(Arc::clone(&pay), 25_000_000), (pay, 50_000_000)]).is_empty());
 
@@ -321,7 +325,7 @@ pub(crate) mod tests {
 
     #[test]
     fn subblocks_system_tx_never_appears() {
-        let env = block_env(60_000_000, 30_000_000, 0);
+        let env = l1_env();
         assert!(fired(env, [(tx(21_000, 21_000), 21_000)]).is_empty());
         assert_eq!(fired(env, [(system_tx(), 0)]), [SYSTEM_TX_ORDER]);
     }
