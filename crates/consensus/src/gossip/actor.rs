@@ -12,9 +12,14 @@
 //! follower grafts one peer, its parent. When a certificate that another peer
 //! announced does not arrive within [`RESCUE_AFTER`], the follower asks the
 //! announcer for it with `Get`. A parent that other peers are often faster
-//! than is replaced by the peer that most often announced first. [`Link`]
+//! than is replaced by the peer that most often delivered first. [`Link`]
 //! decides whether a certificate was asked for, and one that was not ends the
 //! connection.
+//!
+//! Peers are not trusted, and a round is only a claim until the driver has
+//! verified its certificate. A claim changes what this node knows about the
+//! peer that made it. Which peer is the parent, and whether a round still has
+//! to be asked for, follow verified certificates only.
 //!
 //! The actor treats certificates as opaque beyond their round, so these rules
 //! hold for every signature scheme.
@@ -155,7 +160,8 @@ struct Peer {
     muted_until: Option<SystemTime>,
     /// When the peer last refused a graft or stopped pushing.
     refused_at: Option<SystemTime>,
-    /// Rounds the peer announced before anyone else since the parent changed.
+    /// Rounds whose certificate the driver verified from this peer before the
+    /// parent delivered one, since the parent changed.
     firsts: u32,
 }
 
@@ -252,11 +258,12 @@ struct Published {
 struct Parent {
     peer: PeerKey,
     since: SystemTime,
-    /// One bit per round whose certificate first arrived while this peer was
-    /// the parent, newest lowest. A set bit is a round another peer delivered
-    /// first.
+    /// One bit per round whose certificate the driver verified while this peer
+    /// was the parent, newest lowest. A set bit is a round another peer
+    /// delivered first.
     rescued: u32,
-    /// Whether this peer delivered a round before every other peer.
+    /// Whether the driver verified a certificate this peer delivered before
+    /// every other peer.
     delivered: bool,
 }
 
@@ -340,7 +347,6 @@ where
         next_ready_ticket: 0,
         parent: None,
         awaited: None,
-        claimed_round: Round::zero(),
         delivered_round: Round::zero(),
         answers: VecDeque::new(),
         next_pushed_ticket: 0,
@@ -378,9 +384,8 @@ pub(crate) struct Actor<TContext: Clock, K, P, M = crate::alias::marshal::Mailbo
     parent: Option<Parent>,
     /// The announcement whose certificate this follower waits for.
     awaited: Option<Awaited>,
-    /// Highest round any peer announced or delivered.
-    claimed_round: Round,
-    /// Highest round any peer delivered or marshal reported.
+    /// Highest round of a certificate that a peer delivered and the driver
+    /// verified. A round that a peer only claims never moves it.
     delivered_round: Round,
     /// When this node answered its latest requests, oldest first.
     answers: VecDeque<SystemTime>,
@@ -537,8 +542,11 @@ where
         }
         state.sent_round = Some(round);
         state.seen_round = state.seen_round.max(Some(round));
-        self.on_arrival(peer, round);
-        // Replacing the parent prunes it, which does not affect this certificate.
+        // The announcer delivered what it announced. A certificate from any
+        // other peer ends the wait only once it is verified, so that a forged
+        // one cannot stop this node from asking the announcer.
+        self.awaited
+            .take_if(|awaited| awaited.announcer == peer && awaited.round <= round);
 
         if round <= self.latest_verified_round {
             self.metrics.dropped_stale.inc();
@@ -586,10 +594,9 @@ where
         self.try_dispatch();
     }
 
-    /// Records that a certificate for `round` arrived from `peer`.
-    fn on_arrival(&mut self, peer: PeerKey, round: Round) {
-        self.claimed_round = self.claimed_round.max(round);
-        self.awaited.take_if(|awaited| awaited.round <= round);
+    /// Records that the driver verified a certificate for `round` that `peer`
+    /// delivered, and judges the parent by it.
+    fn on_delivered(&mut self, peer: PeerKey, round: Round) {
         if round <= self.delivered_round {
             return;
         }
@@ -600,11 +607,14 @@ where
         };
         let rescued = parent.peer != peer;
         parent.rescued = parent.rescued << 1 | u32::from(rescued);
-        if rescued {
-            self.replace_slow_parent();
-        } else {
+        if !rescued {
             parent.delivered = true;
+            return;
         }
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.firsts = state.firsts.saturating_add(1);
+        }
+        self.replace_slow_parent();
     }
 
     fn on_announce(&mut self, peer: PeerKey, round: Round) {
@@ -628,11 +638,6 @@ where
         // While a certificate waits for its epoch, newer ones would wait too.
         if behind || state.muted_until.is_some_and(|until| until > now) {
             return;
-        }
-
-        if round > self.claimed_round {
-            self.claimed_round = round;
-            state.firsts = state.firsts.saturating_add(1);
         }
 
         let graftable = state.is_usable(now)
@@ -930,7 +935,7 @@ where
     }
 
     /// Replaces a parent that other peers were faster than too often with the
-    /// peer that most often announced first.
+    /// peer that most often delivered first.
     fn replace_slow_parent(&mut self) {
         let now = self.context.current();
         let Some(parent) = &self.parent else {
@@ -1084,8 +1089,6 @@ where
         }
 
         self.latest_verified_round = round;
-        self.claimed_round = self.claimed_round.max(round);
-        self.delivered_round = self.delivered_round.max(round);
         self.awaited.take_if(|awaited| awaited.round <= round);
         self.metrics
             .latest_verified_epoch
@@ -1190,6 +1193,7 @@ where
 
         match result {
             Ok(()) => {
+                self.on_delivered(pending.peer, pending.round);
                 self.advance_latest_verified_round(pending.round);
                 self.metrics.settled.inc();
             }
@@ -1212,6 +1216,12 @@ where
                         self.disconnect(peer);
                     }
                 }
+            }
+            Err(CertificateError::Stale) => {
+                // The driver verified this round another way and did not check
+                // this certificate, so its sender delivered nothing.
+                self.advance_latest_verified_round(pending.round);
+                self.metrics.dropped_stale.inc();
             }
             Err(CertificateError::NeedsScheme { epoch }) => {
                 // A missing scheme is provisional because the sender may be

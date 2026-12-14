@@ -95,7 +95,7 @@ impl Metrics {
             dropped_malformed: context.counter("dropped_malformed", "frames that did not decode"),
             dropped_stale: context.counter(
                 "dropped_stale",
-                "frames at or below the latest verified round on arrival",
+                "certificates at or below the latest verified round",
             ),
             dropped_locked_replacement: context.counter(
                 "dropped_locked_replacement",

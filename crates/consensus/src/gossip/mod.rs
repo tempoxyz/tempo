@@ -103,6 +103,13 @@ pub(crate) enum CertificateError {
         /// Certificate epoch, used to retry after its boundary is processed.
         epoch: Epoch,
     },
+    /// The driver already verified this round or a later one, so it did not
+    /// check the certificate.
+    ///
+    /// The round is final. The sender is neither to blame nor shown to hold a
+    /// valid certificate.
+    #[error("certificate is not newer than the latest verified round")]
+    Stale,
 }
 
 /// Verifies certificates and applies them to the consensus layer.

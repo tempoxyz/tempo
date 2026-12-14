@@ -1503,7 +1503,7 @@ fn unanswered_requests_mute_the_announcer(silent: bool) -> usize {
 }
 
 /// A parent that another peer was faster than in 8 of the last 32 rounds is
-/// replaced by the peer that announced first, but not before it was kept for
+/// replaced by the peer that delivered first, but not before it was kept for
 /// 30 seconds.
 #[test_traced]
 fn slow_parent_is_replaced_by_the_first_announcer() {
@@ -1568,15 +1568,17 @@ fn slow_parent_is_replaced_by_the_first_announcer() {
 }
 
 /// A parent that has delivered nothing is not kept for 30 seconds. It is
-/// replaced once another peer delivered three rounds.
-#[test_traced]
-fn parent_that_never_delivers_is_replaced_after_three_rounds() {
+/// replaced once another peer delivered three rounds, whichever round it
+/// announced to be grafted.
+#[test_case(5 ; "announced a round that exists")]
+#[test_case(u64::MAX ; "announced a round far ahead")]
+fn parent_that_never_delivers_is_replaced_after_three_rounds(announced: u64) {
     deterministic::Runner::default().start(|mut context| async move {
         let mut rig = start(&mut context);
         rig.sink.always(Ok(()));
         rig.connect(peer(1), Version::V2);
         rig.connect(peer(2), Version::V2);
-        say(&rig, peer(1), v2::Message::Announce(round(5))).await;
+        say(&rig, peer(1), v2::Message::Announce(round(announced))).await;
         wait_until(&context, || !rig.relayed(peer(1)).is_empty()).await;
 
         for view in 5..=7 {
@@ -1765,5 +1767,111 @@ fn certificate_of_any_scheme_is_judged_and_relayed_unchanged(scheme: wire::Schem
             }
             wire::Scheme::MlDsa65 => assert!(to_v1.is_empty()),
         }
+    });
+}
+
+/// A round is a claim until its certificate is verified. A forged `tempo/1`
+/// certificate for a round far ahead costs its sender a penalty and changes
+/// nothing else: a parent that never delivers is still replaced.
+#[test_traced]
+fn forged_round_does_not_keep_a_parent_that_never_delivers() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        rig.connect(peer(9), Version::V1);
+        rig.sink.answer(Err(CertificateError::Invalid));
+        rig.sink.always(Ok(()));
+        let forged = v1::encode(&opaque(wire::Scheme::Bls12381Threshold, u64::MAX, 200)).unwrap();
+        rig.send(peer(9), forged).await;
+        wait_until(&context, || rig.peer_control.penalized() == [peer(9)]).await;
+        rig.disconnect(peer(9));
+
+        rig.connect(peer(1), Version::V2);
+        rig.connect(peer(2), Version::V2);
+        say(&rig, peer(1), v2::Message::Announce(round(5))).await;
+        wait_until(&context, || !rig.relayed(peer(1)).is_empty()).await;
+
+        for view in 5..=7 {
+            assert_eq!(heard(&mut rig, peer(1)), [v2::Message::Graft]);
+            say(&rig, peer(2), v2::Message::Announce(round(view))).await;
+            context.sleep(Duration::from_millis(400)).await;
+            say(
+                &rig,
+                peer(2),
+                v2::Message::Finalization(rig.certificate(view)),
+            )
+            .await;
+            context.sleep(Duration::from_millis(100)).await;
+        }
+
+        assert_eq!(
+            heard(&mut rig, peer(1)),
+            [v2::Message::Graft, v2::Message::Prune]
+        );
+        assert_eq!(heard(&mut rig, peer(2)).last(), Some(&v2::Message::Graft));
+        assert_eq!(metric(&context, "gossip_parent_changes_total"), 1);
+    });
+}
+
+/// Only the announcer or a verified certificate ends the wait for a round. A
+/// forged `tempo/1` certificate for that round does not, so the announcer is
+/// still asked.
+#[test_traced]
+fn forged_certificate_does_not_cancel_a_request() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        adopt_parent(&context, &mut rig, peer(1), 5).await;
+        rig.connect(peer(2), Version::V2);
+        rig.connect(peer(9), Version::V1);
+
+        say(&rig, peer(2), v2::Message::Announce(round(6))).await;
+        context.sleep(Duration::from_millis(100)).await;
+        rig.sink.answer(Err(CertificateError::Invalid));
+        let forged = v1::encode(&opaque(wire::Scheme::Bls12381Threshold, 6, 200)).unwrap();
+        rig.send(peer(9), forged).await;
+        wait_until(&context, || rig.peer_control.penalized() == [peer(9)]).await;
+        assert!(rig.relayed(peer(2)).is_empty());
+
+        context.sleep(Duration::from_millis(200)).await;
+        wait_until(&context, || !rig.relayed(peer(2)).is_empty()).await;
+        assert_eq!(
+            heard(&mut rig, peer(2)),
+            [v2::Message::Get { after: round(5) }]
+        );
+        assert_eq!(metric(&context, "gossip_rescues_total"), 1);
+    });
+}
+
+/// A certificate for a round the driver already passed is not checked. Its
+/// round is final, but its sender has shown nothing, so it earns no credit
+/// against a parent that never delivers.
+#[test_traced]
+fn certificate_the_driver_did_not_check_earns_no_credit() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        rig.sink.always(Err(CertificateError::Stale));
+        rig.connect(peer(1), Version::V2);
+        rig.connect(peer(2), Version::V2);
+        say(&rig, peer(1), v2::Message::Announce(round(5))).await;
+        wait_until(&context, || !rig.relayed(peer(1)).is_empty()).await;
+
+        for view in 5..=10 {
+            say(&rig, peer(2), v2::Message::Announce(round(view))).await;
+            context.sleep(Duration::from_millis(400)).await;
+            say(
+                &rig,
+                peer(2),
+                v2::Message::Finalization(rig.certificate(view)),
+            )
+            .await;
+            context.sleep(Duration::from_millis(100)).await;
+            // Read the request so the peer's queue does not fill.
+            let _ = heard(&mut rig, peer(2));
+        }
+
+        assert_eq!(heard(&mut rig, peer(1)), [v2::Message::Graft]);
+        assert_eq!(metric(&context, "gossip_parent_changes_total"), 0);
+        assert_eq!(metric(&context, "gossip_latest_verified_view"), 10);
+        assert!(rig.peer_control.penalized().is_empty());
+        assert!(rig.peer_control.disconnected().is_empty());
     });
 }

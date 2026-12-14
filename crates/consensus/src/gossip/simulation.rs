@@ -221,6 +221,9 @@ enum Adversary {
     Liar,
     /// Announces every round, accepts every graft, and sends no certificate.
     Silent,
+    /// Announces a round far ahead, accepts every graft, and sends no
+    /// certificate.
+    Squatter,
     /// Announces every round and answers grafts and requests with certificates
     /// that do not verify.
     Forger,
@@ -478,7 +481,10 @@ impl Simulation {
                 while let Ok((from, message)) = receiver.recv().await {
                     let frame = Bytes::from(alloy_primitives::bytes::Bytes::from(message));
                     let answer = match (behavior, v2::decode(&frame)) {
-                        (Adversary::Silent | Adversary::Forger, Ok(v2::Message::Graft)) => {
+                        (
+                            Adversary::Silent | Adversary::Squatter | Adversary::Forger,
+                            Ok(v2::Message::Graft),
+                        ) => {
                             grafted.lock().insert(from.clone());
                             (behavior == Adversary::Forger).then(|| {
                                 v2::Message::Finalization(certificate(
@@ -531,7 +537,8 @@ impl Simulation {
                                 true,
                             )),
                             Adversary::Liar => v2::Message::Announce(round(view + 5)),
-                            Adversary::Silent if pushed => continue,
+                            Adversary::Silent | Adversary::Squatter if pushed => continue,
+                            Adversary::Squatter => v2::Message::Announce(round(u64::MAX)),
                             Adversary::Forger if pushed => {
                                 v2::Message::Finalization(certificate(size, view, node, false))
                             }
@@ -987,12 +994,14 @@ fn forger_is_penalized_and_disconnected() {
 /// A parent that accepts a graft and then sends nothing costs its followers
 /// the wait for a rescue on a few rounds. It is replaced once another peer
 /// delivered three rounds, and disconnected when it does not confirm the prune.
-#[test]
-fn silent_parent_is_rescued_then_replaced() {
+/// The round it announced to be grafted makes no difference.
+#[test_case(Adversary::Silent)]
+#[test_case(Adversary::Squatter)]
+fn silent_parent_is_rescued_then_replaced(behavior: Adversary) {
     const ROUNDS: u64 = 24;
     /// Rounds a follower may need to see three rescues and replace its parent.
     const REPLACED_BY: u64 = 14;
-    let observations = with_adversary(Adversary::Silent, true, ROUNDS);
+    let observations = with_adversary(behavior, true, ROUNDS);
 
     assert_eq!(observations.penalized, []);
     assert_eq!(

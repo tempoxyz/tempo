@@ -384,7 +384,7 @@ fn gossiped_certificate_is_admitted_and_reported_only_to_marshal() {
             ))
             .await
             .expect("driver should answer");
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Err(CertificateError::Stale));
         assert_eq!(marshal.report_count(), 1);
     });
 }
@@ -478,7 +478,7 @@ fn newer_certificate_advances_latest_verified_round() {
             ))
             .await
             .expect("driver should answer");
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Err(CertificateError::Stale));
     });
 }
 
@@ -506,7 +506,7 @@ fn upstream_event_advances_p2p_admission() {
             ))
             .await
             .expect("driver should answer");
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Err(CertificateError::Stale));
         assert_eq!(rig.marshal.report_count(), 1);
     });
 }
@@ -535,7 +535,7 @@ fn marshal_tip_advances_latest_verified_round() {
             ))
             .await
             .expect("driver should answer");
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Err(CertificateError::Stale));
     });
 }
 

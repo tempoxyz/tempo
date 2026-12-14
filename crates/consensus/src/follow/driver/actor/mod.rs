@@ -442,7 +442,7 @@ where
         );
 
         if certificate.round() <= self.latest_verified_round {
-            return Ok(());
+            return Err(CertificateError::Stale);
         }
 
         match self
