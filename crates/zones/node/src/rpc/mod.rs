@@ -1137,7 +1137,8 @@ async fn prune_filter_owners<Api: EthApiTypes + 'static>(
 /// - **`from`-enforcement** — `eth_call` / `eth_estimateGas` simulate from
 ///   the authenticated account (auto-set when omitted), or from T15 a member
 ///   readable via `ZoneIdentity.canRead` at the latest block for calls outside
-///   `ZoneIdentity` (`-32004` on mismatch); state overrides are rejected (`-32602`).
+///   `ZoneIdentity` at `latest`/`pending` (`-32004` on mismatch); state
+///   overrides and historical delegated blocks are rejected (`-32602`).
 /// - **Sender verification** — `eth_sendRawTransaction` checks that the
 ///   recovered transaction sender matches the authenticated account
 ///   (`-32003` on mismatch).
@@ -1320,6 +1321,11 @@ where
                 None => (block.unwrap_or_default(), ReadAudit::None),
             }
         } else {
+            if filter_earlier_block(block).is_some() {
+                return Err(JsonRpcError::invalid_params(
+                    "delegated simulations only support latest or pending block",
+                ));
+            }
             if from.is_zero() || !zone_rpc::policy::is_delegated_simulation_request(request) {
                 return Err(JsonRpcError::account_mismatch());
             }
@@ -1327,8 +1333,7 @@ where
             else {
                 return Err(JsonRpcError::account_mismatch());
             };
-            let block = filter_earlier_block(block).unwrap_or_else(|| latest.into());
-            (block, ReadAudit::Delegated(from))
+            (latest.into(), ReadAudit::Delegated(from))
         };
 
         zone_rpc::policy::enforce_registration_party(request, auth.caller)?;

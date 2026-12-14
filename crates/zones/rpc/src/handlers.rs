@@ -111,9 +111,9 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     /// creating a transaction.
     ///
     /// Enforces that `from` equals the authenticated account (sets it if omitted),
-    /// or from T15 a readable member for calls outside `ZoneIdentity`
-    /// (rejects with `-32004` otherwise). State/block overrides are rejected
-    /// with `-32602`.
+    /// or from T15 a readable member at `latest`/`pending` for calls outside
+    /// `ZoneIdentity` (rejects with `-32004` otherwise). State/block overrides
+    /// and historical delegated blocks are rejected with `-32602`.
     fn call(
         &self,
         request: TempoTransactionRequest,

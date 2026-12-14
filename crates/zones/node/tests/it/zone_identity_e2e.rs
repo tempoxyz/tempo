@@ -820,7 +820,7 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         assert_call(method, 162, &before_reader, &allowance, false).await?;
     }
 
-    // A reader or org admin simulates allowlisted precompiles as a member it can read.
+    // A reader or org admin simulates as a member it can read, at latest/pending only.
     let transfer_to_carol = (
         PATH_USD_ADDRESS,
         Bytes::from(
@@ -882,6 +882,33 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
             body["error"]["code"].as_i64(),
             Some(-32004),
             "{method} sponsored delegated simulation as Alice: {body}"
+        );
+        // Delegated simulations allow pending and reject earlier blocks with -32602.
+        let delegated_balance = serde_json::json!({
+            "from": alice.address,
+            "to": balance.0,
+            "input": balance.1,
+        });
+        let pending_body = rpc(
+            170,
+            method,
+            serde_json::json!([delegated_balance, "pending"]),
+        )
+        .await?;
+        assert!(
+            pending_body.get("error").is_none(),
+            "{method} pending delegated simulation as Alice: {pending_body}"
+        );
+        let historical_body = rpc(
+            170,
+            method,
+            serde_json::json!([delegated_balance, &before_reader]),
+        )
+        .await?;
+        assert_eq!(
+            historical_body["error"]["code"].as_i64(),
+            Some(-32602),
+            "{method} historical delegated simulation as Alice: {historical_body}"
         );
     }
     // eth_fillTransaction never simulates as another account.
