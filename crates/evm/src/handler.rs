@@ -11,9 +11,8 @@ pub use self::config::{
 use self::config::{TempoFeeContext, TempoHandlerHooks};
 use crate::{
     ExecutionContext, FeePaymentError, TempoAaTx, TempoInvalidTransaction, TempoTxEnv,
-    transaction_error::ConfigurableAccountError,
+    signature_gas::calldata_tokens, transaction_error::ConfigurableAccountError,
 };
-use alloy_eips::eip7623::tokens_in_calldata;
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, TxKind, U256, map::AddressSet};
 use evm2::{
     Evm, EvmFeatures, TxResult,
@@ -352,7 +351,7 @@ fn intrinsic_gas(
             return Err(TempoInvalidTransaction::ValueTransferNotAllowedInAATx);
         }
         // 4a. Calldata gas using EVM2's token pricing.
-        tokens = tokens.saturating_add(tokens_in_calldata(&call.input));
+        tokens = tokens.saturating_add(calldata_tokens(&call.input));
         if call.to.is_create() {
             // 4b. CREATE-specific costs
             // CREATE costs 500,000 gas in TIP-1000 (T1), 32,000 before
