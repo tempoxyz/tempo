@@ -856,6 +856,25 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         _assertHeadBouncesWithoutCapacity(w);
     }
 
+    function test_receivePolicyGuard_bouncesInsteadOfQueuing() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        _assertBouncesInsteadOfQueuing(StdPrecompiles.RECEIVE_POLICY_GUARD_ADDRESS);
+    }
+
+    function test_queuedReceivePolicyGuard_bouncesWithoutWaitingForCapacity() public {
+        Withdrawal memory w = _queueBobBehindSpentCapacity();
+        // Simulate a record queued by the previous runtime. Preserve the packed fallback nonce.
+        bytes32 queue = keccak256(abi.encode(address(pathUSD), QUEUED_WITHDRAWALS_SLOT));
+        bytes32 slot = keccak256(abi.encode(uint256(0), uint256(queue) + 1));
+        w.to = StdPrecompiles.RECEIVE_POLICY_GUARD_ADDRESS;
+        vm.store(
+            address(portal),
+            slot,
+            bytes32(uint256(uint160(w.to)) | (uint256(w.fallbackNonce) << 160))
+        );
+        _assertHeadBouncesWithoutCapacity(w);
+    }
+
     /// @dev Queues 1500e6 to bob ahead of a record to charlie and pays bob's first installment,
     ///      which leaves 500e6 at the head and no capacity.
     function _queueBobBehindSpentCapacity() internal returns (Withdrawal memory w) {
@@ -871,7 +890,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
     function _assertHeadBouncesWithoutCapacity(Withdrawal memory w) internal {
         uint64 depositsBefore = portal.depositCount();
         vm.expectEmit(address(portal));
-        emit IZonePortal.WithdrawalProcessed(bob, w.senderTag, address(pathUSD), 500e6, false);
+        emit IZonePortal.WithdrawalProcessed(w.to, w.senderTag, address(pathUSD), 500e6, false);
         vm.expectEmit(address(portal));
         emit IZonePortal.QueuedWithdrawalPaid(address(pathUSD), 0, 0, 0);
         assertEq(_processQueued(address(pathUSD)), 1);
