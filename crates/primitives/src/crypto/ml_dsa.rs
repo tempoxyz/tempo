@@ -15,19 +15,26 @@ pub const ML_DSA_65_PUBLIC_KEY_LENGTH: usize = 1_952;
 /// Signature length of ML-DSA-65.
 pub const ML_DSA_65_SIGNATURE_LENGTH: usize = 3_309;
 
-/// Domain prefix of the ML-DSA-65 address derivation.
+/// Address-derivation domain string of ML-DSA-65 (TIP-1190 `ADDRESS_DOMAIN[0x0a]`). It is never
+/// used as a raw prefix; derivation uses its hash [`ML_DSA_65_ADDRESS_DOMAIN_TAG`].
 pub const ML_DSA_65_ADDRESS_DOMAIN: &[u8] = b"tempo:ml-dsa-65:address:v1";
+
+/// Fixed-length address-derivation prefix of ML-DSA-65 (TIP-1190 `DOMAIN_TAG[0x0a]`):
+/// `SHAKE256(ML_DSA_65_ADDRESS_DOMAIN, 256)`.
+pub const ML_DSA_65_ADDRESS_DOMAIN_TAG: B256 =
+    alloy_primitives::b256!("0x9dc50ce7e475164592a1588c60858851bbc9c67517ef0f38e8c4dc71e1fcf2cd");
 
 /// FIPS 204 context of every `0x0a` signature: empty, because the signed role digest is already
 /// domain separated.
 const CONTEXT: &[u8] = &[];
 
 /// Derives the 20-byte address of an ML-DSA-65 public key:
-/// `last20(SHAKE256("tempo:ml-dsa-65:address:v1" || public_key, 256))`.
+/// `last20(SHAKE256(DOMAIN_TAG[0x0a] || public_key, 256))`, where `DOMAIN_TAG[0x0a]` is
+/// [`ML_DSA_65_ADDRESS_DOMAIN_TAG`].
 pub fn derive_ml_dsa_65_address(public_key: &[u8]) -> Address {
     let mut digest = B256::ZERO;
     Shake256::default()
-        .chain(ML_DSA_65_ADDRESS_DOMAIN)
+        .chain(ML_DSA_65_ADDRESS_DOMAIN_TAG)
         .chain(public_key)
         .finalize_xof_into(digest.as_mut_slice());
     Address::from_word(digest)
@@ -244,6 +251,16 @@ mod tests {
         }
     }
 
+    /// The domain tag is the SHAKE256 hash of the domain string (TIP-1190 `DOMAIN_TAG[0x0a]`).
+    #[test]
+    fn domain_tag_is_hash_of_domain() {
+        let mut tag = B256::ZERO;
+        Shake256::default()
+            .chain(ML_DSA_65_ADDRESS_DOMAIN)
+            .finalize_xof_into(tag.as_mut_slice());
+        assert_eq!(ML_DSA_65_ADDRESS_DOMAIN_TAG, tag);
+    }
+
     /// TIP-1193 address of the ACVP tcId 32 key, computed independently with Python's hashlib.
     #[test]
     fn address_matches_independent_derivation() {
@@ -251,7 +268,7 @@ mod tests {
         let pk = alloy_primitives::hex::decode(line.split(' ').nth(2).unwrap()).unwrap();
         assert_eq!(
             derive_ml_dsa_65_address(&pk),
-            alloy_primitives::address!("0xc7be3c2ae40d479ca56960d6df896af7f0f1242f")
+            alloy_primitives::address!("0x34118f56494812e5f05c2684e6892d24ee73949f")
         );
     }
 }

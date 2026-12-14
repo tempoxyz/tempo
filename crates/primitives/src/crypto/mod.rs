@@ -13,8 +13,8 @@ pub use ed25519::verify_ed25519;
 #[cfg(any(test, feature = "test-utils"))]
 pub use ml_dsa::ml_dsa_test_utils;
 pub use ml_dsa::{
-    ML_DSA_65_ADDRESS_DOMAIN, ML_DSA_65_PUBLIC_KEY_LENGTH, ML_DSA_65_SIGNATURE_LENGTH,
-    derive_ml_dsa_65_address, verify_ml_dsa_65,
+    ML_DSA_65_ADDRESS_DOMAIN, ML_DSA_65_ADDRESS_DOMAIN_TAG, ML_DSA_65_PUBLIC_KEY_LENGTH,
+    ML_DSA_65_SIGNATURE_LENGTH, derive_ml_dsa_65_address, verify_ml_dsa_65,
 };
 pub use p256::{P256_ORDER, P256N_HALF, derive_p256_address, normalize_p256_s, verify_p256};
 #[cfg(feature = "std")]
@@ -22,8 +22,8 @@ pub use p384::{verify_p384_der, verify_p384_fixed};
 #[cfg(any(test, feature = "test-utils"))]
 pub use slh_dsa::slh_dsa_test_utils;
 pub use slh_dsa::{
-    SLH_DSA_128S_ADDRESS_DOMAIN, SLH_DSA_128S_PUBLIC_KEY_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH,
-    derive_slh_dsa_128s_address, verify_slh_dsa_128s,
+    SLH_DSA_128S_ADDRESS_DOMAIN, SLH_DSA_128S_ADDRESS_DOMAIN_TAG, SLH_DSA_128S_PUBLIC_KEY_LENGTH,
+    SLH_DSA_128S_SIGNATURE_LENGTH, derive_slh_dsa_128s_address, verify_slh_dsa_128s,
 };
 pub use webauthn::verify_webauthn;
 
