@@ -25,7 +25,7 @@ futures.workspace = true
 minicbor.workspace = true
 minicbor-serde.workspace = true
 rcgen.workspace = true
-rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 serde = { workspace = true, features = ["alloc"] }
 serde_json = { workspace = true, default-features = true }
 sha2 = { workspace = true, default-features = true }

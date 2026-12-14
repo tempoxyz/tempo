@@ -59,6 +59,13 @@ jobs:
     if: ${{ (github.event_name != 'schedule' || github.repository == 'tempoxyz/tempo') && !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository != 'tempoxyz/tempo') }}
     # Compilation runs on the Depot builders; this runner only waits on bake.
     runs-on: depot-ubuntu-latest-4
+    # Stay under the 55-minute Docker Hub token requested before the bake, so an
+    # overrun fails here rather than at the final push. Builds take under 15 minutes.
+    timeout-minutes: 50
+    env:
+      # Only docker.yml's own runs publish to Docker Hub. Reusable callers (Network E2E,
+      # the reth bump image) push per-build tags to GHCR only, which their consumers pull.
+      DOCKER_HUB: ${{ startsWith(github.workflow_ref, format('{0}/.github/workflows/docker.yml@', github.repository)) }}
     permissions:
       actions: read
       contents: read
@@ -67,7 +74,7 @@ jobs:
       id-token: write
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Resolve build source
         id: source
@@ -129,7 +136,7 @@ jobs:
           ref: ${{ steps.source.outputs.sha }}
           persist-credentials: false
 
-      - uses: tempoxyz/gh-actions/vendor/depot/setup-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+      - uses: tempoxyz/gh-actions/vendor/depot/setup-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Determine Docker labels
         id: docker-labels
@@ -163,11 +170,11 @@ jobs:
 
       - name: Docker metadata for tempo
         id: meta-tempo
-        uses: tempoxyz/gh-actions/vendor/docker/metadata-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/docker/metadata-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           images: |
             ${{ env.REGISTRY }}/tempo
-            docker.io/tempoxyz/tempo
+            ${{ env.DOCKER_HUB == 'true' && 'docker.io/tempoxyz/tempo' || '' }}
           bake-target: tempo
           labels: |
             ${{ steps.docker-labels.outputs.value }}
@@ -187,11 +194,11 @@ jobs:
 
       - name: Docker metadata for tempo-devnet
         id: meta-tempo-devnet
-        uses: tempoxyz/gh-actions/vendor/docker/metadata-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/docker/metadata-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           images: |
             ${{ env.REGISTRY }}/tempo-devnet
-            docker.io/tempoxyz/tempo-devnet
+            ${{ env.DOCKER_HUB == 'true' && 'docker.io/tempoxyz/tempo-devnet' || '' }}
           bake-target: tempo-devnet
           labels: |
             ${{ steps.docker-labels.outputs.value }}
@@ -211,11 +218,11 @@ jobs:
 
       - name: Docker metadata for tempo-localnet
         id: meta-tempo-localnet
-        uses: tempoxyz/gh-actions/vendor/docker/metadata-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/docker/metadata-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           images: |
             ${{ env.REGISTRY }}/tempo-localnet
-            docker.io/tempoxyz/tempo-localnet
+            ${{ env.DOCKER_HUB == 'true' && 'docker.io/tempoxyz/tempo-localnet' || '' }}
           bake-target: tempo-localnet
           labels: |
             ${{ steps.docker-labels.outputs.value }}
@@ -235,11 +242,11 @@ jobs:
 
       - name: Docker metadata for tempo-xtask
         id: meta-tempo-xtask
-        uses: tempoxyz/gh-actions/vendor/docker/metadata-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/docker/metadata-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           images: |
             ${{ env.REGISTRY }}/tempo-xtask
-            docker.io/tempoxyz/tempo-xtask
+            ${{ env.DOCKER_HUB == 'true' && 'docker.io/tempoxyz/tempo-xtask' || '' }}
           bake-target: tempo-xtask
           labels: |
             ${{ steps.docker-labels.outputs.value }}
@@ -259,7 +266,7 @@ jobs:
 
       - name: Docker metadata for tempo-fuzz
         id: meta-tempo-fuzz
-        uses: tempoxyz/gh-actions/vendor/docker/metadata-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/docker/metadata-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           images: |
             ${{ env.REGISTRY }}/tempo
@@ -274,17 +281,24 @@ jobs:
             type=raw,value=sha-${{ steps.source.outputs.short_sha }}-fuzz
 
       - name: Log in to Container Registry
-        uses: tempoxyz/gh-actions/vendor/docker/login-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Log in to Docker Hub
-        uses: tempoxyz/gh-actions/vendor/docker/login-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+      # Reusable callers get a pull-only token for the base images.
+      - name: Request Docker Hub token
+        id: docker-sts
+        uses: tempoxyz/gh-actions/actions/docker-sts@8efd99019fb561c683944543d254b30f9da07ca6 # 2026-11-30T06-59-06Z-8efd9901
         with:
-          username: ${{ vars.DOCKER_HUB_USER }}
-          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+          policy: ${{ env.DOCKER_HUB == 'true' && 'docker' || 'docker-pull' }}
+          ttl: 55m
+      - name: Log in to Docker Hub
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          username: tempoxyz
+          password: ${{ steps.docker-sts.outputs.token }}
 
       # Runs that attest publish under the per-commit sha- tags only; tag-images moves
       # the tags deployments follow (edge, latest, nightly, stable, semver) once the
@@ -336,7 +350,7 @@ jobs:
 
       - name: Build and push Docker images
         id: build-and-push
-        uses: tempoxyz/gh-actions/vendor/depot/bake-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/depot/bake-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           files: |
             docker-bake.hcl
@@ -550,10 +564,9 @@ jobs:
       packages: write
       id-token: write
       attestations: write
-    uses: ./.github/workflows/attest-images.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
-    secrets:
-      DOCKER_HUB_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
+    uses: $/.github/workflows/attest-images.yml
     with:
+      docker_sts_policy: docker
       image_refs: ${{ needs.build-and-push.outputs.image_refs }}
 
   # The mutable tags build-and-push held back reach the digests only once they are
@@ -571,7 +584,7 @@ jobs:
       id-token: write # secure-runner
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -579,17 +592,23 @@ jobs:
           persist-credentials: false
 
       - name: Log in to Container Registry
-        uses: tempoxyz/gh-actions/vendor/docker/login-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Log in to Docker Hub
-        uses: tempoxyz/gh-actions/vendor/docker/login-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+      - name: Request Docker Hub token
+        id: docker-sts
+        uses: tempoxyz/gh-actions/actions/docker-sts@8efd99019fb561c683944543d254b30f9da07ca6 # 2026-11-30T06-59-06Z-8efd9901
         with:
-          username: ${{ vars.DOCKER_HUB_USER }}
-          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+          policy: docker
+          ttl: 15m
+      - name: Log in to Docker Hub
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          username: tempoxyz
+          password: ${{ steps.docker-sts.outputs.token }}
 
       - name: Move held tags to the attested digests
         env:
@@ -608,7 +627,7 @@ jobs:
       id-token: write # secure-runner
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       # Network E2E dispatches its own suite; the generic event starts three others.
       - name: Publish event (sha tag)

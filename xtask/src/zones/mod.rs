@@ -15,7 +15,7 @@ use crate::{
     install_reference_zone_factory::InstallReferenceZoneFactory,
     portal_access::{
         EnableToken, SetAccessMode, SetAllowedAccount, SetGateway, SetGatewayMode,
-        SetTransfersEnabled,
+        SetIdentityConfig,
     },
     portal_pause::PausePortal,
     set_encryption_key::SetEncryptionKey,
@@ -100,10 +100,10 @@ async fn main() -> eyre::Result<()> {
         }
         Action::SetGateway(args) => args.run().await.wrap_err("failed to update gateway role"),
         Action::SetGatewayMode(args) => args.run().await.wrap_err("failed to set gateway mode"),
-        Action::SetTransfersEnabled(args) => args
+        Action::SetIdentityConfig(args) => args
             .run()
             .await
-            .wrap_err("failed to set zone transfer opt-in"),
+            .wrap_err("failed to set ZoneIdentity config"),
         Action::SetEncryptionKey(args) => args.run().await.wrap_err("failed to set encryption key"),
         Action::SpamDeposits(args) => args.run().await.wrap_err("failed to spam deposits"),
         Action::VerifyClosedLoop(args) => {
@@ -156,7 +156,7 @@ enum Action {
     SetAllowedAccount(SetAllowedAccount),
     SetGateway(SetGateway),
     SetGatewayMode(SetGatewayMode),
-    SetTransfersEnabled(SetTransfersEnabled),
+    SetIdentityConfig(SetIdentityConfig),
     SetEncryptionKey(SetEncryptionKey),
     SpamDeposits(SpamDeposits),
     VerifyClosedLoop(VerifyClosedLoop),

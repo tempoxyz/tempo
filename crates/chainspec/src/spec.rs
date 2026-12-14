@@ -3,6 +3,7 @@ pub use tempo_hardfork::constants::gas::*;
 use crate::{
     bootnodes::{moderato_nodes, presto_nodes},
     network_identity::NetworkIdentity,
+    zone_verifier::{self, APPROVED_PCRS, PcrPolicy, PolicyError},
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use alloy_eips::eip7840::BlobParams;
@@ -101,7 +102,7 @@ pub fn chain_value_parser(s: &str) -> eyre::Result<Arc<TempoChainSpec>> {
         "mainnet" => PRESTO.clone(),
         "testnet" | "moderato" => MODERATO.clone(),
         "dev" => DEV.clone(),
-        _ => TempoChainSpec::from_genesis(reth_cli::chainspec::parse_genesis(s)?).into(),
+        _ => TempoChainSpec::try_from_genesis(reth_cli::chainspec::parse_genesis(s)?)?.into(),
     })
 }
 
@@ -167,6 +168,8 @@ pub struct TempoChainSpec {
     pub network_identity: Option<NetworkIdentity>,
     /// Default RPC URL for following this chain.
     pub default_follow_url: Option<&'static str>,
+    /// Zone verifier PCRs from a custom chain's genesis config, or [`APPROVED_PCRS`] if it sets none.
+    pub zone_verifier_pcrs: Arc<PcrPolicy>,
 }
 
 impl TempoChainSpec {
@@ -197,9 +200,33 @@ impl TempoChainSpec {
     }
 
     /// Converts the given [`Genesis`] into a [`TempoChainSpec`].
+    ///
+    /// # Panics
+    ///
+    /// If the genesis config has an invalid [`zone_verifier::GENESIS_KEY`] field. Use
+    /// [`Self::try_from_genesis`] for genesis files read from input.
     pub fn from_genesis(genesis: Genesis) -> Self {
+        Self::try_from_genesis(genesis).expect("invalid zone verifier PCRs in genesis config")
+    }
+
+    /// Converts the given [`Genesis`] into a [`TempoChainSpec`], failing if its
+    /// [`zone_verifier::GENESIS_KEY`] field is invalid.
+    pub fn try_from_genesis(genesis: Genesis) -> Result<Self, PolicyError> {
         // Extract Tempo genesis info from extra_fields
         let info = TempoGenesisInfo::extract_from(&genesis);
+        let zone_verifier_pcrs = genesis
+            .config
+            .extra_fields
+            .get(zone_verifier::GENESIS_KEY)
+            .map_or_else(
+                || Ok(APPROVED_PCRS.clone()),
+                |value| {
+                    PcrPolicy::for_chain(value, genesis.config.chain_id, |fork| {
+                        info.fork_time(fork).is_some()
+                    })
+                    .map(Arc::new)
+                },
+            )?;
 
         // Create base chainspec from genesis (already has ordered Ethereum hardforks)
         let mut base_spec = ChainSpec::from_genesis(genesis);
@@ -224,12 +251,13 @@ impl TempoChainSpec {
         let network_identity =
             NetworkIdentity::from_extra_data(inner.genesis_header().inner.extra_data.as_ref()).ok();
 
-        Self {
+        Ok(Self {
             inner,
             info,
             network_identity,
             default_follow_url: None,
-        }
+            zone_verifier_pcrs,
+        })
     }
 
     /// Sets the compiled consensus network identity for this chain.
@@ -275,6 +303,7 @@ impl From<ChainSpec> for TempoChainSpec {
             info: TempoGenesisInfo::default(),
             network_identity,
             default_follow_url: None,
+            zone_verifier_pcrs: APPROVED_PCRS.clone(),
         }
     }
 }
@@ -958,6 +987,7 @@ mod tests {
             assert_eq!(cs.tempo_hardfork_at(1796742000), TempoHardfork::T14);
             assert_eq!(cs.tempo_hardfork_at(1796742001), TempoHardfork::T14);
             assert!(!cs.is_t15_active_at_timestamp(u64::MAX));
+            assert!(!cs.is_t16_active_at_timestamp(u64::MAX));
             assert_eq!(cs.tempo_hardfork_at(u64::MAX), TempoHardfork::T14);
         }
 
@@ -1095,6 +1125,7 @@ mod tests {
             assert_eq!(cs.tempo_hardfork_at(1795532400), TempoHardfork::T14);
             assert_eq!(cs.tempo_hardfork_at(1795532401), TempoHardfork::T14);
             assert!(!cs.is_t15_active_at_timestamp(u64::MAX));
+            assert!(!cs.is_t16_active_at_timestamp(u64::MAX));
             assert_eq!(cs.tempo_hardfork_at(u64::MAX), TempoHardfork::T14);
         }
 

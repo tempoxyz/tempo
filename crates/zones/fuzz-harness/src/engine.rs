@@ -7,15 +7,15 @@ use alloy_consensus::{Header, SignableTransaction as _, TxLegacy, transaction::R
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_sol_types::SolCall;
-use evm2::evm::{Cache, SystemTx};
-use reth_evm::{BlockExecutionError, BlockValidationError};
+use evm2::evm::{Cache, Db, DynDatabase, SystemTx};
+use reth_evm::{BlockExecutionError, BlockValidationError, Database};
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
 use tempo_contracts::{
     precompiles::{IAccountKeychain, INonce, IStorageCredits, ITIP20},
     zones::{IZoneInbox, IZoneOutbox, tempo_state::TempoState},
 };
 use tempo_evm::TempoEvm;
-use tempo_fuzz_engine::{Chain, Engine, Rejection, chain_spec_on, genesis_cache};
+use tempo_fuzz_engine::{Area, Chain, Engine, Rejection, chain_spec_on, genesis_cache};
 use tempo_fuzz_types::{ChainSpecInput, ErrorClass, HarnessInputKind};
 use tempo_precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, STORAGE_CREDITS_ADDRESS,
@@ -26,9 +26,10 @@ use tempo_primitives::{
     transaction::envelope::{TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE},
 };
 use zone_chainspec::ZoneChainSpec;
-use zone_evm::ZoneEvmConfig;
+use zone_evm::{L1OverlayDB, ZoneDbError, ZoneEvmConfig};
 use zone_precompiles::{
     L1StateError, L1StorageReader, ecies::AUTHENTICATED_WITHDRAWAL_ENCRYPTED_SIZE,
+    tempo_state::TEMPO_BLOCK_NUMBER_SLOT,
 };
 use zone_primitives::constants::{
     TEMPO_STATE_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, decode_zone_chain_id,
@@ -75,8 +76,6 @@ impl Engine for Zone {
         .1;
     const INPUTS: &'static [HarnessInputKind] =
         &[HarnessInputKind::State, HarnessInputKind::Blockchain];
-    const FEE_AMM: Option<Address> = None;
-    const DEX: Option<Address> = None;
 
     fn chain(&self, input: &ChainSpecInput) -> Result<Chain<Self>, Rejection> {
         let (_, zone_id) = decode_zone_chain_id(input.chain_id)
@@ -92,6 +91,19 @@ impl Engine for Zone {
             evm_config: ZoneEvmConfig::new(Arc::clone(&spec), self.l1.clone(), portal),
             consensus: ZoneConsensus::new(spec),
         })
+    }
+
+    /// A zone runs no fee AMM, stablecoin DEX, local TIP-403 registry (its TIP-403 storage is
+    /// mirrored read-only from Tempo L1), validator config, or L1 address registry.
+    fn runs(area: Area) -> bool {
+        !matches!(
+            area,
+            Area::FeeAmm
+                | Area::Dex
+                | Area::Tip403
+                | Area::ValidatorConfig
+                | Area::VirtualAddresses
+        )
     }
 
     fn genesis(&self) -> &Cache {
@@ -130,6 +142,35 @@ impl Engine for Zone {
                 })
             }
             _ => Address::ZERO,
+        }
+    }
+
+    /// Reads storage through `L1OverlayDB`, anchoring it lazily on `MissingAnchor` so L1-mirrored
+    /// slots resolve outside a zone transaction without duplicating mirroring rules.
+    fn sload(
+        &self,
+        db: impl Database,
+        spec: TempoHardfork,
+        address: Address,
+        slot: U256,
+    ) -> Option<U256> {
+        let mut overlay = L1OverlayDB::new(Db::new(db), self.l1.clone(), Address::ZERO, spec);
+        match overlay.get_storage(&address, &slot) {
+            Ok(word) => Some(word),
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<ZoneDbError>(),
+                    Some(ZoneDbError::MissingAnchor)
+                ) =>
+            {
+                let anchor = overlay
+                    .inner_mut()
+                    .get_storage(&TEMPO_STATE_ADDRESS, &TEMPO_BLOCK_NUMBER_SLOT)
+                    .ok()?;
+                overlay.l1_state().begin_transaction(anchor);
+                overlay.get_storage(&address, &slot).ok()
+            }
+            Err(_) => None,
         }
     }
 

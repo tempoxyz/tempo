@@ -550,6 +550,14 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                 "deprecated flag ignored; P2P queue capacities are derived from peer-set limits and channel quotas"
             );
         }
+        if let Some(value) = &args.consensus.verification_mode {
+            warn!(
+                flag = "--consensus.verification-mode",
+                value,
+                "deprecated flag ignored; the node always uses deferred verification. \
+                 The flag will be removed in a future release"
+            );
+        }
         if let Some(value) = args.consensus.inactive_views_until_leader_skip {
             warn!(
                 flag = "--consensus.inactive-views-until-leader-skip",
@@ -612,15 +620,6 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
             None
         };
         let chain_id = builder.config().chain.chain_id();
-
-        #[cfg(feature = "custom-pcrs")]
-        if let Some(policy) = args.custom_pcrs.clone() {
-            policy.validate(chain_id)?;
-            warn!(?policy, "replacing compiled-in zone verifier PCRs with a custom policy");
-            tempo_precompiles::zone_verifier::CUSTOM_PCRS
-                .set(policy)
-                .map_err(|_| eyre::eyre!("zone verifier PCRs were already set"))?;
-        }
 
         // Resolve the bootnodes endpoint:
         // --tempo.bootnodes-endpoint=none -> disabled

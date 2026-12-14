@@ -431,6 +431,7 @@ def main():
                 'evm2',
                 'eyre',
                 'tempo-dkg-onchain-artifacts',
+                'thiserror',
             ),
             removed,
         )

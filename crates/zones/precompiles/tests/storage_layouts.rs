@@ -4,7 +4,8 @@ use super::artifact;
 use tempo_precompiles::{
     test_util::storage_conformance::{
         RustStorageField, RustStorageSlot, assert_foundry_slots, compare_layouts,
-        compare_struct_members, load_solc_layout, panic_layout_mismatch,
+        compare_nested_struct_type, compare_struct_members, load_foundry_layout, load_solc_layout,
+        panic_layout_mismatch,
     },
     zone_factory::portal,
 };
@@ -43,14 +44,11 @@ fn zone_portal_slot_constants_match_solidity() {
             portal::slots::ABDICATION_EFFECTIVE_AT,
         ),
         ("depositBuckets", portal::slots::DEPOSIT_BUCKETS),
+        ("_withdrawalLimits", portal::slots::WITHDRAWAL_LIMITS),
+        ("_queuedWithdrawals", portal::slots::QUEUED_WITHDRAWALS),
     ]
     .map(|(name, slot)| RustStorageSlot::new(name, slot));
     let packed = [
-        (
-            "transfersEnabled",
-            portal::slots::TRANSFERS_ENABLED,
-            portal::slots::TRANSFERS_ENABLED_OFFSET,
-        ),
         (
             "depositBucketBase",
             portal::slots::DEPOSIT_BUCKET_BASE,
@@ -62,24 +60,14 @@ fn zone_portal_slot_constants_match_solidity() {
             portal::slots::NEXT_DEPOSIT_BUCKET_TO_PRUNE_OFFSET,
         ),
         (
-            "depositWeight",
-            portal::slots::DEPOSIT_WEIGHT,
-            portal::slots::DEPOSIT_WEIGHT_OFFSET,
+            "_identityRegistrar",
+            portal::slots::IDENTITY_REGISTRAR,
+            portal::slots::IDENTITY_REGISTRAR_OFFSET,
         ),
         (
-            "settledDepositWeight",
-            portal::slots::SETTLED_DEPOSIT_WEIGHT,
-            portal::slots::SETTLED_DEPOSIT_WEIGHT_OFFSET,
-        ),
-        (
-            "depositPriceBlock",
-            portal::slots::DEPOSIT_PRICE_BLOCK,
-            portal::slots::DEPOSIT_PRICE_BLOCK_OFFSET,
-        ),
-        (
-            "depositPriceTier",
-            portal::slots::DEPOSIT_PRICE_TIER,
-            portal::slots::DEPOSIT_PRICE_TIER_OFFSET,
+            "_identityEnforced",
+            portal::slots::IDENTITY_ENFORCED,
+            portal::slots::IDENTITY_ENFORCED_OFFSET,
         ),
     ]
     .map(|(name, slot, offset)| RustStorageSlot::new(name, slot).with_offset(offset));
@@ -87,6 +75,40 @@ fn zone_portal_slot_constants_match_solidity() {
         &artifact("ZonePortal"),
         &[&fields[..], &packed[..]].concat(),
     );
+}
+
+#[test]
+fn zone_portal_withdrawal_limit_structs_match_solidity() {
+    let path = artifact("ZonePortal");
+    let solidity = load_foundry_layout(&path).expect("ZonePortal artifact");
+    let limit = {
+        use portal::__packing_portal_withdrawal_limit::*;
+        struct_fields!(
+            portal::slots::WITHDRAWAL_LIMITS,
+            max_amount,
+            period,
+            available,
+            updated_at
+        )
+    };
+    if let Err(errors) = compare_struct_members(&solidity, "_withdrawalLimits", &limit) {
+        panic!("WithdrawalLimit layout mismatch:\n{}", errors.join("\n"));
+    }
+    let record = {
+        use portal::__packing_portal_queued_withdrawal::*;
+        struct_fields!(
+            alloy::primitives::U256::ZERO,
+            to,
+            fallback_nonce,
+            partly_paid,
+            sender_tag,
+            remaining,
+            memo
+        )
+    };
+    if let Err(errors) = compare_nested_struct_type(&solidity, "struct QueuedWithdrawal", &record) {
+        panic!("QueuedWithdrawal layout mismatch:\n{}", errors.join("\n"));
+    }
 }
 
 #[test]

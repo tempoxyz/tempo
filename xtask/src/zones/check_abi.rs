@@ -125,7 +125,10 @@ fn tempo_state_t13_surface() -> eyre::Result<AbiSurface> {
 
 fn zone_inbox_t13_surface() -> eyre::Result<AbiSurface> {
     let abi = AbiProjection {
-        retired: JsonAbi::from_iter([zones::LegacyTempoAdvanced::abi().into()]),
+        retired: JsonAbi::from_iter([
+            zones::LegacyTempoAdvanced::abi().into(),
+            zones::LegacyWithdrawalBounceBackProcessed::abi().into(),
+        ]),
     }
     .apply(IZoneInbox::abi::contract())?;
     Ok(AbiSurface::from_abi(&abi))

@@ -38,12 +38,14 @@ pub use token::{TempoToken, TempoTokenApiServer};
 
 use crate::rpc::error::TempoEthApiError;
 use alloy::primitives::{U256, uint};
+use evm2::registry::HandlerError;
 use reth_chainspec::{EthChainSpec, EthereumHardforks, Hardforks};
+use reth_errors::{BlockExecutionError, BlockValidationError};
 use reth_ethereum::tasks::{
     Runtime,
     pool::{BlockingTaskGuard, BlockingTaskPool},
 };
-use reth_evm::{BlockExecutorFactory, ConfigureEvm, Database, EvmEnvFor, TxEnvFor};
+use reth_evm::{BlockExecutorFactory, ConfigureEvm, Database, DynDatabase, EvmEnvFor, TxEnvFor};
 use reth_node_api::{FullNodeComponents, FullNodeTypes, NodeTypes};
 use reth_node_builder::rpc::{EthApiBuilder, EthApiCtx, RpcNodeCoreFor};
 use reth_provider::{
@@ -71,7 +73,8 @@ use reth_rpc_eth_types::{
 };
 use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt};
 use tempo_evm::{
-    FeeTokenResolver, TempoEvmEnv, TempoEvmTypes, TempoStateAccess, account_access_gas,
+    FeeTokenResolver, TempoEvmEnv, TempoEvmTypes, TempoInvalidTransaction, TempoStateAccess,
+    account_access_gas,
 };
 use tempo_primitives::{
     TEMPO_GAS_PRICE_SCALING_FACTOR, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope,
@@ -375,6 +378,16 @@ where
         self.inner.evm_memory_limit()
     }
 
+    fn simulate_call_nonce(
+        &self,
+        request: &TempoTransactionRequest,
+        db: &mut dyn DynDatabase,
+    ) -> Result<Option<u64>, EthApiError> {
+        Ok(nonce_key_nonce(request, |slot| {
+            db.get_storage(&NONCE_PRECOMPILE_ADDRESS, &slot)
+        })?)
+    }
+
     /// Returns the max gas limit that the caller can afford given a transaction environment.
     fn caller_gas_allowance(
         &self,
@@ -382,9 +395,12 @@ where
         evm_env: &EvmEnvFor<Self::Evm>,
         tx_env: &TxEnvFor<Self::Evm>,
     ) -> Result<u64, Self::Error> {
-        let fee_payer = tx_env
-            .fee_payer()
-            .map_err(|_| Self::Error::from_eth_err(EthApiError::InvalidTransactionSignature))?;
+        // A fee payer signature that does not recover is the sponsor's error, not the sender's.
+        let fee_payer = tx_env.fee_payer().map_err(|_| {
+            TempoEthApiError::from(BlockExecutionError::from(BlockValidationError::other(
+                HandlerError::external(TempoInvalidTransaction::InvalidFeePayerSignature),
+            )))
+        })?;
 
         let actions = StorageActions::disabled();
         let fee_token_balance = match self.evm_config().resolve_fee_token(
@@ -422,20 +438,12 @@ where
         mut request: TempoTransactionRequest,
         mut db: impl Database<Error: Into<EthApiError>>,
     ) -> Result<TxEnvFor<Self::Evm>, Self::Error> {
-        if let Some(nonce_key) = request.nonce_key
-            && !nonce_key.is_zero()
-            && request.nonce.is_none()
-        {
-            let nonce = if nonce_key == TEMPO_EXPIRING_NONCE_KEY {
-                0 // expiring nonce must be 0
-            } else {
-                // 2D nonce: fetch from storage
-                let slot =
-                    NonceManager::new().nonces[request.from.unwrap_or_default()][nonce_key].slot();
+        if request.nonce.is_none()
+            && let Some(nonce) = nonce_key_nonce(&request, |slot| {
                 db.get_storage(&NONCE_PRECOMPILE_ADDRESS, &slot)
-                    .map_err(Into::into)?
-                    .saturating_to()
-            };
+                    .map_err(Into::into)
+            })?
+        {
             request.nonce = Some(nonce);
         }
 
@@ -848,6 +856,23 @@ fn next_lane_nonce(
         }
         _ => Ok(on_chain_nonce),
     }
+}
+
+/// Returns the current nonce of the lane a request's `nonceKey` selects, reading `NonceManager`
+/// storage through `read_slot`, or `None` for the protocol nonce.
+fn nonce_key_nonce<E>(
+    request: &TempoTransactionRequest,
+    read_slot: impl FnOnce(U256) -> Result<U256, E>,
+) -> Result<Option<u64>, E> {
+    let Some(nonce_key) = request.nonce_key.filter(|key| !key.is_zero()) else {
+        return Ok(None);
+    };
+    if nonce_key == TEMPO_EXPIRING_NONCE_KEY {
+        // expiring nonce must be 0
+        return Ok(Some(0));
+    }
+    let slot = NonceManager::new().nonces[request.from.unwrap_or_default()][nonce_key].slot();
+    Ok(Some(read_slot(slot)?.saturating_to()))
 }
 
 #[cfg(test)]

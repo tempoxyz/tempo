@@ -66,6 +66,12 @@ impl<K, V: StorableType> Mapping<K, V> {
         self.base_slot
     }
 
+    /// Returns the address of the contract whose storage holds this mapping.
+    #[inline]
+    pub const fn address(&self) -> Address {
+        self.address
+    }
+
     /// Returns a `Handler` for the given key.
     ///
     /// This enables the composable pattern: `mapping.at(&key).read()`

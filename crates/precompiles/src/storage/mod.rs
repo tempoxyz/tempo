@@ -10,6 +10,7 @@ pub mod evm;
 pub use evm::SstoreTransitionFlags;
 pub mod hashmap;
 
+pub mod slot_keys;
 pub mod thread_local;
 use alloy::primitives::keccak256;
 pub use thread_local::{CheckpointGuard, StorageCtx};
@@ -26,7 +27,11 @@ use evm2::{
     evm::{AccountInfo, StateCheckpoint},
     version::{GasId, GasParams},
 };
-use tempo_chainspec::hardfork::TempoHardfork;
+use std::sync::Arc;
+use tempo_chainspec::{
+    hardfork::TempoHardfork,
+    zone_verifier::{APPROVED_PCRS, PcrPolicy},
+};
 use tempo_primitives::{
     TempoBlockEnv, TempoEvmKind, account::decode_config_commitment, gas::keccak_gas,
 };
@@ -188,6 +193,11 @@ pub trait PrecompileStorageProvider {
     /// Returns the shared storage-actions recorder for this provider.
     fn storage_actions(&self) -> StorageActions {
         StorageActions::disabled()
+    }
+
+    /// Returns the chain's zone verifier PCRs.
+    fn zone_verifier_pcrs(&self) -> Arc<PcrPolicy> {
+        APPROVED_PCRS.clone()
     }
 
     /// Mirrors `CfgEnv::enable_amsterdam_eip8037`. Used by precompiles to gate the TIP-1016

@@ -29,7 +29,7 @@ use reth_transaction_pool::{
     TransactionValidationTaskExecutor, TransactionValidator, ValidPoolTransaction,
     blobstore::InMemoryBlobStore,
     error::{PoolError, PoolErrorKind},
-    identifier::TransactionId,
+    identifier::{SenderId, TransactionId},
     pool::{AddedPendingTransaction, AddedTransaction, AddedTransactionState, QueuedReason},
     validate::TransactionValidatorError,
 };
@@ -612,23 +612,18 @@ where
         origin: TransactionOrigin,
         transaction: TempoPooledTransaction,
         propagate: bool,
-        authorities: Option<Vec<Address>>,
     ) -> PoolResult<AddedTransactionOutcome> {
         let hash = *transaction.hash();
         let reth_pool = self.reth_pool.inner();
-        let transaction_id = TransactionId::new(
-            reth_pool.get_sender_id(transaction.sender()),
-            transaction.nonce(),
-        );
+        // Reth's pool holds no transactions; Tempo indexes by Address and ignores Reth SenderIds.
+        let transaction_id = TransactionId::new(SenderId::from(0), transaction.nonce());
         let tx = Arc::new(ValidPoolTransaction {
             transaction,
             transaction_id,
             propagate,
             timestamp: Instant::now(),
             origin,
-            authority_ids: authorities
-                .as_ref()
-                .map(|auths| reth_pool.get_sender_ids(auths.iter().copied())),
+            authority_ids: None,
         });
         if self.aa_2d_pool.read().contains(&hash) {
             return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
@@ -675,7 +670,6 @@ where
                 state_nonce,
                 transaction,
                 propagate,
-                authorities,
                 ..
             } => {
                 let hash = *transaction.transaction().hash();
@@ -683,16 +677,15 @@ where
                     return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
                 }
                 let transaction = transaction.into_transaction();
-                let sender_id = self.reth_pool.inner().get_sender_id(transaction.sender());
-                let transaction_id = TransactionId::new(sender_id, transaction.nonce());
+                // Reth's pool holds no transactions; Tempo indexes by Address and ignores Reth SenderIds.
+                let transaction_id = TransactionId::new(SenderId::from(0), transaction.nonce());
                 let tx = ValidPoolTransaction {
                     transaction,
                     transaction_id,
                     propagate,
                     timestamp: Instant::now(),
                     origin,
-                    authority_ids: authorities
-                        .map(|auths| self.reth_pool.inner().get_sender_ids(auths)),
+                    authority_ids: None,
                 };
 
                 // Get the active Tempo hardfork for expiring nonce handling
@@ -975,7 +968,6 @@ where
                     TransactionValidationOutcome::Valid {
                         transaction,
                         propagate,
-                        authorities,
                         ..
                     } if delayed_pool::should_delay(
                         transaction.transaction(),
@@ -986,7 +978,6 @@ where
                             origins[index],
                             transaction.into_transaction(),
                             propagate,
-                            authorities,
                         )
                     }
                     // Only a valid transaction inserts: the rest is forwarded whatever the
@@ -1627,14 +1618,17 @@ where
         self.delayed_pool.write().set_base_fee(info.pending_basefee);
     }
 
-    fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, Self::Block>) {
+    fn on_canonical_state_change(&self, mut update: CanonicalStateUpdate<'_, Self::Block>) {
         // Keep the AA 2D and delayed pools' base fee in sync with the Reth pool's block info. Reth
         // only calls `set_block_info` at startup and after deep reorgs, so without this they
         // would keep ordering their eviction sets against a stale base fee once the fee starts
         // moving.
         let pending_basefee = update.pending_block_base_fee;
         // Reth refreshes the validator's head, which advances the admission epoch. The
-        // maintenance task moves the nonce lanes from the block's state changes.
+        // maintenance task moves the nonce lanes from the block's state changes. The Reth pool
+        // holds no transactions, so the changed accounts would only add entries to its sender
+        // bookkeeping that nothing removes.
+        update.changed_accounts.clear();
         self.reth_pool.on_canonical_state_change(update);
         self.aa_2d_pool.write().set_base_fee(pending_basefee);
         self.delayed_pool.write().set_base_fee(pending_basefee);
@@ -4323,5 +4317,33 @@ mod tests {
             next_event_for(&mut events, cheap_hash),
             Some(FullTransactionEvent::Discarded(_))
         ));
+    }
+
+    #[test]
+    fn pool_insert_does_not_register_reth_sender_ids() {
+        let pool = create_test_pool(create_provider_with_tip());
+        let sender = Address::random();
+        let authority = Address::random();
+
+        let live = TxBuilder::aa(sender).nonce(0).build();
+        let validated = TransactionValidationOutcome::Valid {
+            balance: U256::MAX,
+            state_nonce: 0,
+            bytecode_hash: None,
+            transaction: ValidTransaction::Valid(live),
+            propagate: true,
+            authorities: Some(vec![authority]),
+        };
+        pool.add_validated_transaction(TransactionOrigin::External, validated)
+            .expect("live transaction should be admitted");
+
+        let delayed_sender = Address::random();
+        let delayed = TxBuilder::aa(delayed_sender).valid_after(100).build();
+        pool.add_delayed_transaction(TransactionOrigin::External, delayed, true)
+            .expect("delayed transaction should be admitted");
+
+        assert_eq!(pool.reth_pool.inner().sender_id(&sender), None);
+        assert_eq!(pool.reth_pool.inner().sender_id(&authority), None);
+        assert_eq!(pool.reth_pool.inner().sender_id(&delayed_sender), None);
     }
 }

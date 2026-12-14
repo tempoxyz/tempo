@@ -19,7 +19,7 @@ pub const FUZZ_REJECT: FuzzStatus = 0;
 pub const FUZZ_ACCEPT: FuzzStatus = 1;
 
 /// The version of these types' encoding, reported in [`TempoHarnessCapabilities`].
-pub const TYPED_HARNESS_SCHEMA_VERSION: u32 = 6;
+pub const TYPED_HARNESS_SCHEMA_VERSION: u32 = 7;
 
 /// Why an input, or part of it, did not execute.
 #[repr(u8)]
@@ -208,7 +208,8 @@ pub struct TempoBlockchainInput {
     pub blocks: NonEmpty<TempoBlock>,
 }
 
-/// The state blocks execute on.
+/// The state blocks execute on, assumed to hold every protocol invariant: steps check only what
+/// they change.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum PreState {
     /// The dev genesis allocation plus these accounts. One at a genesis address replaces it whole: its
@@ -299,6 +300,8 @@ pub struct TempoExecutionOutcome {
     pub error: ErrorClass,
     /// Receipts of the blocks that applied, in order.
     pub receipts: Vec<TxReceiptOutput>,
+    /// What each block that applied commits to in its header, in order.
+    pub blocks: Vec<BlockOutput>,
     /// The state root of `final_state`. `None` for an exact pre-state, which holds only part of the
     /// state.
     pub state_root: Option<B256>,
@@ -420,6 +423,17 @@ impl ResultGas {
             self.floor_gas
         }
     }
+}
+
+/// The header commitments of a block that applied.
+#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct BlockOutput {
+    pub gas_used: u64,
+    /// The root of all the block's receipts, including those of transactions the chain's block
+    /// builder added.
+    pub receipts_root: B256,
+    /// The hash of the block access list execution built, if it built one.
+    pub bal_hash: Option<B256>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
