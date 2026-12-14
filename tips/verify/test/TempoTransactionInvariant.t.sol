@@ -4214,6 +4214,10 @@ contract TempoTransactionInvariantTest is InvariantChecker {
     )
         external
     {
+        // executeTransaction does not run block-level replay protection from T16.
+        // The T16 replay invariant is exercised by the Rust block executor tests.
+        if (_isTempoForkOrLater(16)) return;
+
         uint256 senderIdx = actorSeed % actors.length;
         uint256 recipientIdx = recipientSeed % actors.length;
         if (senderIdx == recipientIdx) {

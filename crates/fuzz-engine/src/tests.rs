@@ -267,8 +267,11 @@ fn exact_genesis(edits: StateInput, blocks: &[TempoBlock]) -> StateInput {
     let mut outcome = TempoExecutionOutcome::default();
     let (_, _, rejection) = execute::execute_blocks(
         &Tempo,
-        &TempoEvmConfig::new(Arc::clone(&spec)),
-        &TempoConsensus::new(spec),
+        &Chain {
+            evm_config: TempoEvmConfig::new(Arc::clone(&spec)),
+            consensus: TempoConsensus::new(Arc::clone(&spec)),
+            spec,
+        },
         &db,
         &blocks,
         &mut outcome,
@@ -1057,6 +1060,12 @@ impl Engine for Opening {
             evm_config,
             consensus,
         })
+    }
+
+    fn expiring_nonce_sets(
+        config: &Self::EvmConfig,
+    ) -> &tempo_evm::expiring_nonces::ExpiringNonceSets {
+        Tempo::expiring_nonce_sets(config)
     }
 
     fn genesis(&self) -> &Cache {

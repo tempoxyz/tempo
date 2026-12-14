@@ -459,6 +459,7 @@ fn validate_time_window(
     valid_after: Option<u64>,
     valid_before: Option<u64>,
     timestamp: u64,
+    max_expiring_nonce_expiry: Option<u64>,
 ) -> Result<(), TempoInvalidTransaction> {
     // Validate validAfter constraint
     if let Some(valid_after) = valid_after
@@ -471,13 +472,21 @@ fn validate_time_window(
     }
     // Validate validBefore constraint
     // Keep this aligned with transaction-pool expiry checks.
-    if let Some(valid_before) = valid_before
-        && timestamp >= valid_before
-    {
-        return Err(TempoInvalidTransaction::ValidBefore {
-            current: timestamp,
-            valid_before,
-        });
+    if let Some(valid_before) = valid_before {
+        if let Some(max_allowed) = max_expiring_nonce_expiry {
+            if valid_before <= timestamp || valid_before > max_allowed {
+                return Err(TempoInvalidTransaction::InvalidExpiringNonceExpiry {
+                    timestamp,
+                    valid_before,
+                    max_allowed,
+                });
+            }
+        } else if timestamp >= valid_before {
+            return Err(TempoInvalidTransaction::ValidBefore {
+                current: timestamp,
+                valid_before,
+            });
+        }
     }
     Ok(())
 }
@@ -1189,6 +1198,10 @@ fn apply_nonce(
             .valid_before
             .map(|value| value.get())
             .ok_or(TempoInvalidTransaction::ExpiringNonceMissingValidBefore)?;
+        if spec.is_t16() {
+            // TIP-1173: the time window was checked above and the block executor handles replays.
+            return Ok(protocol_nonce);
+        }
         let timestamp = host.block().timestamp.saturating_to::<u64>();
         let max_expiry_secs = spec.expiring_nonce_max_expiry_secs();
         let max_allowed = timestamp.saturating_add(max_expiry_secs);
@@ -1203,15 +1216,6 @@ fn apply_nonce(
                 )
             })
         };
-        if spec.is_t16() {
-            // TIP-1173: replay protection lives in the block executor's expiring nonce set, which
-            // rejects replays before execution. Only the expiry window is checked here, and no
-            // Nonce precompile storage is read or written.
-            if valid_before <= timestamp || valid_before > max_allowed {
-                return Err(expiry_error().into());
-            }
-            return Ok(protocol_nonce);
-        }
         let replay_hash = if spec.is_t1b() {
             envelope.unique_tx_identifier()
         } else {
@@ -1520,6 +1524,8 @@ fn prepare_aa(
             .filter(|_| !request.host.ext().skip_valid_after_check),
         tx.valid_before.map(|value| value.get()),
         timestamp,
+        (spec.is_t16() && tx.is_expiring_nonce_tx())
+            .then(|| timestamp.saturating_add(spec.expiring_nonce_max_expiry_secs())),
     )?;
 
     // From T14, configurable-account state checks load more accounts, so transaction warmth

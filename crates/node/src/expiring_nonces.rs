@@ -47,10 +47,7 @@ where
             // Only a canonical block's set can be rebuilt from the provider. Every unfinalized
             // block this node executed or built keeps its set until finality.
             let number = rebuild_provider.block_number(block_hash).ok()??;
-            if rebuild_provider.block_hash(number).ok()?? != block_hash {
-                return None;
-            }
-            rebuild_at(&rebuild_provider, empty.clone(), number)
+            rebuild_at(&rebuild_provider, empty.clone(), number, Some(block_hash))
                 .ok()?
                 .map(|(_, set)| (number, set))
         });
@@ -81,10 +78,15 @@ where
             .best_block_number()
             .and_then(|tip| self.rebuild(tip))
         {
-            Ok(()) => info!(
+            Ok(true) => info!(
                 target: "expiring_nonces",
                 elapsed = ?started.elapsed(),
                 "Seeded expiring nonce set"
+            ),
+            Ok(false) => error!(
+                target: "expiring_nonces",
+                elapsed = ?started.elapsed(),
+                "No verified expiring nonce set at the canonical tip"
             ),
             Err(err) => {
                 error!(target: "expiring_nonces", %err, "Failed to seed expiring nonce set")
@@ -154,18 +156,23 @@ where
             authoritative,
         ) {
             Some(set) => self.sets.insert(block.hash(), block.number(), set),
-            None => self.rebuild(block.number())?,
+            None => {
+                if !self.rebuild(block.number())? {
+                    error!(target: "expiring_nonces", number = block.number(), "No verified expiring nonce set");
+                }
+            }
         }
         Ok(())
     }
 
     /// Rebuilds and stores the set at canonical block `tip`.
-    fn rebuild(&self, tip: BlockNumber) -> ProviderResult<()> {
-        if let Some((hash, set)) = rebuild_at(&self.provider, self.sets.empty(), tip)? {
-            self.rebuilds.increment(1);
-            self.sets.insert(hash, tip, set);
-        }
-        Ok(())
+    fn rebuild(&self, tip: BlockNumber) -> ProviderResult<bool> {
+        let Some((hash, set)) = rebuild_at(&self.provider, self.sets.empty(), tip, None)? else {
+            return Ok(false);
+        };
+        self.rebuilds.increment(1);
+        self.sets.insert(hash, tip, set);
+        Ok(true)
     }
 
     fn entries(&self, block: &RecoveredBlock<Block>) -> Vec<ExpiringNonce> {
@@ -179,11 +186,13 @@ where
 
 /// Rebuilds the set at canonical block `tip` from the blocks that can still hold unexpired
 /// entries. Returns `tip`'s hash and set, or `None` when `tip` is unknown or the rebuilt set
-/// disagrees with `tip`'s header root.
+/// disagrees with `tip`'s header root. When `expected_hash` is set, only rebuild that block,
+/// even if canonicality changed after the caller looked up its height.
 fn rebuild_at<P>(
     provider: &P,
     empty: ExpiringNonceSet,
     tip: BlockNumber,
+    expected_hash: Option<B256>,
 ) -> ProviderResult<Option<(B256, ExpiringNonceSet)>>
 where
     P: BlockReader<Block = Block>
@@ -193,6 +202,10 @@ where
     let Some(tip_header) = provider.sealed_header(tip)? else {
         return Ok(None);
     };
+    let tip_hash = tip_header.hash();
+    if expected_hash.is_some_and(|expected| tip_hash != expected) {
+        return Ok(None);
+    }
     let tip_timestamp = tip_header.timestamp();
     // Forks only ever widen the window, so the tip's window covers every earlier block. A
     // block at `timestamp` only holds entries with `valid_before <= timestamp + window`.
@@ -246,5 +259,40 @@ where
         return Ok(None);
     }
     debug!(target: "expiring_nonces", tip, first, root = %set.root(), "Rebuilt expiring nonce set");
-    Ok(Some((tip_header.hash(), set)))
+    Ok(Some((tip_hash, set)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::consensus::Sealable;
+    use reth_provider::test_utils::MockEthProvider;
+    use tempo_chainspec::spec::DEV;
+
+    #[test]
+    fn rebuild_requires_the_requested_canonical_hash() -> ProviderResult<()> {
+        let provider =
+            MockEthProvider::<TempoPrimitives>::new().with_chain_spec(DEV.as_ref().clone());
+        let height = 42;
+        let empty = ExpiringNonceSet::default();
+        let original = TempoHeader {
+            inner: alloy::consensus::Header {
+                number: height,
+                ..Default::default()
+            },
+            expiring_nonce_root: Some(empty.root()),
+            ..Default::default()
+        };
+        let original_hash = original.hash_slow();
+        let mut replacement = original;
+        replacement.inner.timestamp += 1;
+        let replacement_hash = replacement.hash_slow();
+        provider.add_header(replacement_hash, replacement);
+
+        assert!(rebuild_at(&provider, empty.clone(), height, Some(original_hash))?.is_none());
+        let (hash, set) = rebuild_at(&provider, empty.clone(), height, Some(replacement_hash))?
+            .expect("rebuild the current canonical block");
+        assert_eq!((hash, set.root()), (replacement_hash, empty.root()));
+        Ok(())
+    }
 }

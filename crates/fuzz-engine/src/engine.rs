@@ -11,7 +11,10 @@ use evm2::evm::Cache;
 use reth_consensus::{Consensus, HeaderValidator};
 use reth_evm::{BlockExecutionError, BlockExecutorFactory, ConfigureEvm, Database};
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork, spec::TempoConsensusSpec};
-use tempo_evm::{TempoEvm, TempoEvmConfig, TempoEvmEnv, consensus::TempoConsensus};
+use tempo_evm::{
+    TempoEvm, TempoEvmConfig, TempoEvmEnv, consensus::TempoConsensus,
+    expiring_nonces::ExpiringNonceSets,
+};
 use tempo_fuzz_types::{ChainSpecInput, HarnessInputKind};
 use tempo_invariants::Area;
 use tempo_primitives::{Block, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope};
@@ -100,6 +103,9 @@ pub trait Engine {
     /// The chain `input` describes, or why it is not executable.
     fn chain(&self, input: &ChainSpecInput) -> Result<Chain<Self>, Rejection>;
 
+    /// Returns the store used by the executors to validate expiring nonce commitments.
+    fn expiring_nonce_sets(config: &Self::EvmConfig) -> &ExpiringNonceSets;
+
     /// Whether `area`'s checks apply to the chain, which runs its contracts. Every area by default.
     fn runs(_area: Area) -> bool {
         true
@@ -170,6 +176,10 @@ impl Engine for Tempo {
             consensus: TempoConsensus::new(Arc::clone(&spec)),
             spec,
         })
+    }
+
+    fn expiring_nonce_sets(config: &Self::EvmConfig) -> &ExpiringNonceSets {
+        config.expiring_nonce_sets()
     }
 
     fn genesis(&self) -> &Cache {

@@ -3222,7 +3222,7 @@ fn test_block_executor_expiring_nonce_replay_error() -> eyre::Result<()> {
 
 /// Builds a signed expiring nonce transaction and a database funding its sender.
 fn t16_expiring_nonce_fixture(
-    chainspec: &tempo_chainspec::TempoChainSpec,
+    chain_id: u64,
     valid_before: u64,
 ) -> eyre::Result<(TempoTxEnvelope, Address, InMemoryDB)> {
     let key_pair = P256KeyPair::random();
@@ -3233,7 +3233,7 @@ fn t16_expiring_nonce_fixture(
         .valid_before(Some(valid_before))
         .gas_limit(500_000)
         .build();
-    tx.chain_id = chainspec.chain().id();
+    tx.chain_id = chain_id;
     let tx = TempoTxEnvelope::AA(key_pair.sign_tx(tx)?);
 
     let mut db = InMemoryDB::default();
@@ -3251,6 +3251,27 @@ fn t16_expiring_nonce_fixture(
     Ok((tx, caller, db))
 }
 
+#[test_case::test_case(1_000; "at the block timestamp")]
+#[test_case::test_case(1_301; "after the last allowed second")]
+fn t16_expiring_nonce_rejects_expiry_outside_window(valid_before: u64) -> eyre::Result<()> {
+    let (tx, caller, _) = t16_expiring_nonce_fixture(1, valid_before)?;
+    let mut evm = funded_evm(TempoHardfork::T16, 1_000, caller);
+    let tx_env: TempoTxEnv = Recovered::new_unchecked(tx, caller).into();
+    let error = evm.transact_detach(tx_env).unwrap_err();
+    assert!(
+        matches!(
+            error.external_ref::<TempoInvalidTransaction>(),
+            Some(TempoInvalidTransaction::InvalidExpiringNonceExpiry {
+                timestamp: 1_000,
+                valid_before: expiry,
+                max_allowed: 1_300,
+            }) if *expiry == valid_before
+        ),
+        "{error:?}"
+    );
+    Ok(())
+}
+
 /// TIP-1173: from T16 the block executor rejects replays against the out-of-state set, within a
 /// block, and the Nonce precompile's ring storage is never written.
 #[test]
@@ -3259,7 +3280,7 @@ fn test_t16_expiring_nonce_set_rejects_replay_without_ring_writes() -> eyre::Res
 
     let timestamp = 1_000u64;
     let chainspec = test_chainspec();
-    let (tx, caller, mut db) = t16_expiring_nonce_fixture(&chainspec, timestamp + 30)?;
+    let (tx, caller, mut db) = t16_expiring_nonce_fixture(chainspec.chain().id(), timestamp + 30)?;
 
     let parent_hash = B256::repeat_byte(0x11);
     let sets = ExpiringNonceSets::default();
@@ -3308,7 +3329,7 @@ fn test_t16_expiring_nonce_set_rejects_cross_block_replay() -> eyre::Result<()> 
     let timestamp = 1_000u64;
     let valid_before = timestamp + 30;
     let chainspec = test_chainspec();
-    let (tx, caller, mut db) = t16_expiring_nonce_fixture(&chainspec, valid_before)?;
+    let (tx, caller, mut db) = t16_expiring_nonce_fixture(chainspec.chain().id(), valid_before)?;
     let entry = ExpiringNonce::from_tx(&tx, caller, TempoHardfork::T16).expect("expiring nonce");
 
     let parent_hash = B256::repeat_byte(0x22);
@@ -3355,7 +3376,7 @@ fn test_t16_first_block_ignores_shadow_set() -> eyre::Result<()> {
 
     let timestamp = 1_000u64;
     let chainspec = test_chainspec();
-    let (tx, caller, mut db) = t16_expiring_nonce_fixture(&chainspec, timestamp + 30)?;
+    let (tx, caller, mut db) = t16_expiring_nonce_fixture(chainspec.chain().id(), timestamp + 30)?;
     let entry = ExpiringNonce::from_tx(&tx, caller, TempoHardfork::T16).expect("expiring nonce");
 
     let parent_hash = B256::repeat_byte(0x33);

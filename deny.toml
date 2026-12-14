@@ -104,6 +104,8 @@ exceptions = [
   { allow = ["MPL-2.0"], name = "bitmaps" },
   { allow = ["MPL-2.0"], name = "imbl" },
   { allow = ["MPL-2.0"], name = "imbl-sized-chunks" },
+  # Reth uses this through dirs-sys for platform-specific data directories.
+  { allow = ["MPL-2.0"], name = "option-ext", version = "=0.2.0" },
   # Fuzzing only: libFuzzer is bundled under NCSA (crates/nitro-attestation/fuzz).
   { allow = ["NCSA"], name = "libfuzzer-sys" },
 ]
