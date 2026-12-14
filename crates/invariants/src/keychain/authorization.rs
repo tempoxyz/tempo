@@ -62,7 +62,7 @@ impl KeyAuthorizationTx {
                 .events::<SpendingLimitUpdated>(ACCOUNT_KEYCHAIN_ADDRESS)
                 .iter()
                 .any(|updated| names_key(updated.account, updated.publicKey));
-        let spends: Vec<_> = diff
+        let spent_tokens: Vec<_> = diff
             .events::<AccessKeySpend>(ACCOUNT_KEYCHAIN_ADDRESS)
             .into_iter()
             .filter(|spend| names_key(spend.account, spend.publicKey))
@@ -80,7 +80,7 @@ impl KeyAuthorizationTx {
             limits.push(AuthorizedLimit {
                 limit: limit.clone(),
                 state: limit_around(reader, diff, account, key_id, limit.token)?,
-                spent: spends.contains(&limit.token),
+                spent: spent_tokens.contains(&limit.token),
             });
         }
         Some(Self {

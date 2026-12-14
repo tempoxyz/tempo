@@ -63,8 +63,8 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
         judge: |k, token| {
             let tx = &k.tx;
             let (before, after) = (&token.limit.before, &token.limit.after);
-            let stored = |stored: U256| remaining(stored, after.period);
-            let fee = tx.fee_limit();
+            let remaining_after = |stored: U256| remaining(stored, after.period);
+            let fee_limit = tx.fee_limit();
             let pays_fee = tx.fee_payer == tx.signer() && k.fee_token? == Some(token.token);
             if token.written.is_none() && tx.success() {
                 return None;
@@ -72,23 +72,23 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
             let unwritten = remaining(before.remaining, before.period);
             let charged = if pays_fee {
                 let left = token.start(k);
-                let Some(charged) = left.checked_sub(fee) else {
-                    return ensure!(false, "fee of {fee} charged with {left} left");
+                let Some(charged) = left.checked_sub(fee_limit) else {
+                    return ensure!(false, "fee of {fee_limit} charged with {left} left");
                 };
                 if let Some(written) = &token.written {
                     // A transaction's own authorization writes the limit before the fee is charged,
                     // and a charge that leaves the remainder as it was writes nothing.
-                    let first = written.first().map(|&first| stored(first));
+                    let first = written.first().map(|&first| remaining_after(first));
                     if k.registered.is_none() && charged != unwritten && first != Some(charged) {
-                        return ensure!(false, "fee of {fee} charged with {left} left first wrote {first:?}");
+                        return ensure!(false, "fee of {fee_limit} charged with {left} left first wrote {first:?}");
                     }
                 }
                 charged
             } else {
                 unwritten
             };
-            let ran = token.written.as_ref().and_then(|written| written.last()).map_or(charged, |&last| stored(last));
-            let refund = fee.saturating_sub(tx.fee());
+            let ran = token.written.as_ref().and_then(|written| written.last()).map_or(charged, |&last| remaining_after(last));
+            let refund = fee_limit.saturating_sub(tx.fee());
             let live = !k.key.after.is_revoked && tx.block.timestamp < k.key.after.expiry && k.key.after.enforce_limits;
             let expected = if pays_fee && !refund.is_zero() && live {
                 let refunded = ran.saturating_add(refund);
@@ -96,7 +96,7 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
             } else {
                 ran
             };
-            let held = stored(after.remaining);
+            let held = remaining_after(after.remaining);
             ensure!(held == expected, "limit left at {held} once run at {ran} with a refund of {refund}, expected {expected}")
         },
     },

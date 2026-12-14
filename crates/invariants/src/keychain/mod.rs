@@ -186,13 +186,13 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         return;
     }
     let account = tx.signer();
-    let access_key = tx
+    let access_key_id = tx
         .authority
         .keys
         .iter()
         .find(|key| key.role == Role::AccessKey)
         .map(|key| key.account);
-    let access_key = match access_key {
+    let access_key = match access_key_id {
         Some(key_id) => {
             let Some(key) = key_around(reader, diff, account, key_id) else {
                 return;
