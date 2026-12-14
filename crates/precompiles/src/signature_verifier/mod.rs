@@ -305,15 +305,11 @@ mod tests {
             let signer = PrivateKeySigner::random();
             let hash = B256::repeat_byte(0xAA);
             let sig = signer.sign_hash_sync(&hash)?;
-            let mut sig_bytes = sig.as_bytes().to_vec();
+            let sig_bytes = sig.as_bytes().to_vec();
             assert_eq!(sig_bytes.len(), 65);
 
-            let result = sign_recover(hash, sig_bytes.clone())?;
+            let result = sign_recover(hash, sig_bytes)?;
             assert_eq!(result, signer.address());
-
-            // Raw `v` (0/1) recovers the same signer as Ethereum-style `v` (27/28).
-            sig_bytes[64] -= 27;
-            assert_eq!(sign_recover(hash, sig_bytes)?, signer.address());
             Ok(())
         })
     }

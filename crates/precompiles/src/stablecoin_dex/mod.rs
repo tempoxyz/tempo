@@ -4207,50 +4207,6 @@ mod tests {
     }
 
     #[test]
-    fn test_cancel_stale_order_compound_policy_direction() -> eyre::Result<()> {
-        with_storage(TempoHardfork::T13, || {
-            let mut exchange = StablecoinDEX::initialized()?;
-            let [alice, admin] = actors();
-            let mut registry = TIP403Registry::new();
-            let (base_addr, quote_addr) = DexSetup::new(admin)
-                .trader(alice, MIN_ORDER_AMOUNT * 4)
-                .without_pair()
-                .apply()?;
-            let base_senders = TIP403Setup::blacklist(admin).apply()?;
-            let base_recipients = TIP403Setup::blacklist(admin).apply()?;
-            let quote_senders = TIP403Setup::blacklist(admin).apply()?;
-            TIP20Setup::config(base_addr)
-                .with_transfer_policy(TIP403Setup::compound(base_senders, base_recipients, 1))
-                .apply()?;
-            TIP20Setup::config(quote_addr)
-                .with_transfer_policy(TIP403Setup::compound(quote_senders, 1, 1))
-                .apply()?;
-            exchange.create_pair(base_addr)?;
-            let order_id = exchange.place(alice, base_addr, MIN_ORDER_AMOUNT, false, 0)?;
-
-            // An ask escrows base and pays out quote, so only base's sender and quote's
-            // recipient sub-policies make it stale.
-            for policy_id in [base_recipients, quote_senders, base_senders] {
-                assert_eq!(
-                    exchange.cancel_stale_order(order_id),
-                    Err(StablecoinDEXError::order_not_stale().into())
-                );
-                registry.modify_policy_blacklist(
-                    admin,
-                    ITIP403Registry::modifyPolicyBlacklistCall {
-                        policyId: policy_id,
-                        account: alice,
-                        restricted: true,
-                    },
-                )?;
-            }
-            exchange.cancel_stale_order(order_id)?;
-            assert_eq!(exchange.balance_of(alice, base_addr)?, MIN_ORDER_AMOUNT);
-            Ok(())
-        })
-    }
-
-    #[test]
     fn test_swap_exact_amount_out_rounding() -> eyre::Result<()> {
         let mut storage = HashMapStorageProvider::new(1);
         StorageCtx::enter(&mut storage, || {

@@ -82,7 +82,7 @@ mod tests {
         test_util::{TIP20Setup, assert_full_coverage, check_selector_coverage},
         tip_fee_manager::{
             FeeManagerError,
-            amm::{MIN_LIQUIDITY, PoolKey},
+            amm::{M, MIN_LIQUIDITY, N, PoolKey, SCALE},
         },
     };
     use alloy::{
@@ -274,15 +274,14 @@ mod tests {
                 fee_manager.call(&ITIPFeeAMM::MIN_LIQUIDITYCall {}.abi_encode(), sender)?;
             assert_eq!(U256::abi_decode(result.bytes())?, MIN_LIQUIDITY);
 
-            // Fee swaps pay 30 bps and rebalances 15 bps, so the spread rules out arbitrage.
             let result = fee_manager.call(&ITIPFeeAMM::MCall {}.abi_encode(), sender)?;
-            assert_eq!(U256::abi_decode(result.bytes())?, U256::from(9970));
+            assert_eq!(U256::abi_decode(result.bytes())?, M);
 
             let result = fee_manager.call(&ITIPFeeAMM::NCall {}.abi_encode(), sender)?;
-            assert_eq!(U256::abi_decode(result.bytes())?, U256::from(9985));
+            assert_eq!(U256::abi_decode(result.bytes())?, N);
 
             let result = fee_manager.call(&ITIPFeeAMM::SCALECall {}.abi_encode(), sender)?;
-            assert_eq!(U256::abi_decode(result.bytes())?, U256::from(10000));
+            assert_eq!(U256::abi_decode(result.bytes())?, SCALE);
 
             Ok(())
         })

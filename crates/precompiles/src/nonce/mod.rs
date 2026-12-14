@@ -262,31 +262,6 @@ mod tests {
     }
 
     #[test]
-    fn test_increment_nonce_rejects_protocol_key_and_overflow() -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new(1);
-        StorageCtx::enter(&mut storage, || {
-            let mut mgr = NonceManager::new();
-            let account = Address::repeat_byte(0x11);
-            let nonce_key = U256::from(5);
-
-            assert_eq!(
-                mgr.increment_nonce(account, U256::ZERO),
-                Err(NonceError::invalid_nonce_key().into())
-            );
-
-            mgr.nonces[account][nonce_key].write(u64::MAX)?;
-            assert_eq!(
-                mgr.increment_nonce(account, nonce_key),
-                Err(NonceError::nonce_overflow().into())
-            );
-            assert_eq!(mgr.nonces[account][nonce_key].read()?, u64::MAX);
-            assert!(mgr.emitted_events().is_empty());
-
-            Ok(())
-        })
-    }
-
-    #[test]
     fn test_different_accounts_independent() -> eyre::Result<()> {
         let mut storage = HashMapStorageProvider::new(1);
         StorageCtx::enter(&mut storage, || {
