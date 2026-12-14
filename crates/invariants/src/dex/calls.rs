@@ -4,7 +4,7 @@
 use std::fmt;
 
 use alloy_primitives::{Address, Log, U256, U512};
-use alloy_sol_types::{SolCall, SolEventInterface};
+use alloy_sol_types::{SolEventInterface, SolInterface};
 use invariants_core::{CallKind, Frame};
 use tempo_primitives::is_tip20_prefix;
 
@@ -12,8 +12,8 @@ use super::{Flows, IStablecoinDEX, STABLECOIN_DEX_ADDRESS};
 use crate::{Verdict, storage::Diff, tip20};
 
 use IStablecoinDEX::{
-    IStablecoinDEXEvents, cancelCall, cancelStaleOrderCall, placeCall, placeFlipCall,
-    swapExactAmountInCall, swapExactAmountOutCall, withdrawCall,
+    IStablecoinDEXCalls, IStablecoinDEXEvents, placeCall, placeFlipCall, swapExactAmountInCall,
+    swapExactAmountOutCall,
 };
 
 /// A committed call into the DEX that places, cancels, swaps or withdraws, with what it emitted.
@@ -113,53 +113,41 @@ pub(super) fn direct_transfers(diff: &Diff) -> Option<U512> {
 }
 
 fn call(diff: &Diff, frame: &Frame, alone: bool) -> Option<DexCall> {
-    let selector: [u8; 4] = frame.input.get(..4)?.try_into().ok()?;
-    let called = match selector {
-        placeCall::SELECTOR => {
-            let c: placeCall = frame.decode()?;
-            Called::Place {
-                token: c.token,
-                amount: c.amount,
-                is_bid: c.isBid,
-                tick: c.tick,
-                flip_tick: None,
-                id: frame.outcome.returns::<placeCall>(),
-            }
-        }
-        placeFlipCall::SELECTOR => {
-            let c: placeFlipCall = frame.decode()?;
-            Called::Place {
-                token: c.token,
-                amount: c.amount,
-                is_bid: c.isBid,
-                tick: c.tick,
-                flip_tick: Some(c.flipTick),
-                id: frame.outcome.returns::<placeFlipCall>(),
-            }
-        }
-        cancelCall::SELECTOR => Called::Cancel {
-            id: frame.decode::<cancelCall>()?.orderId,
+    let called = match IStablecoinDEXCalls::abi_decode(&frame.input).ok()? {
+        IStablecoinDEXCalls::place(c) => Called::Place {
+            token: c.token,
+            amount: c.amount,
+            is_bid: c.isBid,
+            tick: c.tick,
+            flip_tick: None,
+            id: frame.outcome.returns::<placeCall>(),
+        },
+        IStablecoinDEXCalls::placeFlip(c) => Called::Place {
+            token: c.token,
+            amount: c.amount,
+            is_bid: c.isBid,
+            tick: c.tick,
+            flip_tick: Some(c.flipTick),
+            id: frame.outcome.returns::<placeFlipCall>(),
+        },
+        IStablecoinDEXCalls::cancel(c) => Called::Cancel {
+            id: c.orderId,
             stale: false,
         },
-        cancelStaleOrderCall::SELECTOR => Called::Cancel {
-            id: frame.decode::<cancelStaleOrderCall>()?.orderId,
+        IStablecoinDEXCalls::cancelStaleOrder(c) => Called::Cancel {
+            id: c.orderId,
             stale: true,
         },
-        swapExactAmountInCall::SELECTOR => Called::SwapIn(
-            frame.decode()?,
-            frame.outcome.returns::<swapExactAmountInCall>(),
-        ),
-        swapExactAmountOutCall::SELECTOR => Called::SwapOut(
-            frame.decode()?,
-            frame.outcome.returns::<swapExactAmountOutCall>(),
-        ),
-        withdrawCall::SELECTOR => {
-            let c: withdrawCall = frame.decode()?;
-            Called::Withdraw {
-                token: c.token,
-                amount: c.amount,
-            }
+        IStablecoinDEXCalls::swapExactAmountIn(c) => {
+            Called::SwapIn(c, frame.outcome.returns::<swapExactAmountInCall>())
         }
+        IStablecoinDEXCalls::swapExactAmountOut(c) => {
+            Called::SwapOut(c, frame.outcome.returns::<swapExactAmountOutCall>())
+        }
+        IStablecoinDEXCalls::withdraw(c) => Called::Withdraw {
+            token: c.token,
+            amount: c.amount,
+        },
         _ => return None,
     };
     let logs = diff

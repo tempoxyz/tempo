@@ -4,19 +4,23 @@
 use std::fmt;
 
 use alloy_primitives::Address;
-use alloy_sol_types::SolCall;
+use alloy_sol_types::{SolCall, SolInterface};
 use invariants_core::Frame;
 use tempo_precompiles::tip403_registry::TIP403Registry;
 
 use super::{
     ITIP403Registry::{
-        self, ITIP403RegistryEvents as Ev, PolicyType, createCompoundPolicyCall, createPolicyCall,
-        createPolicyWithAccountsCall, modifyPolicyBlacklistCall, modifyPolicyWhitelistCall,
-        setPolicyAdminCall,
+        self, ITIP403RegistryCalls, ITIP403RegistryEvents as Ev, PolicyType,
+        createCompoundPolicyCall, createPolicyCall, createPolicyWithAccountsCall,
+        modifyPolicyBlacklistCall, modifyPolicyWhitelistCall, setPolicyAdminCall,
     },
     TIP403_REGISTRY_ADDRESS, around, is_builtin, is_simple_type, policy_events, prior_events,
 };
-use crate::{Verdict, model::Reader, storage::Diff};
+use crate::{
+    Verdict,
+    model::{Reader, selector},
+    storage::Diff,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RegistryCall {
@@ -57,7 +61,7 @@ enum Called {
 
 pub(super) fn is_policy_call(frame: &Frame) -> bool {
     matches!(
-        frame.input.first_chunk::<4>().copied(),
+        selector(frame),
         Some(
             createPolicyCall::SELECTOR
                 | createPolicyWithAccountsCall::SELECTOR
@@ -279,39 +283,30 @@ fn stored_policy_type<R: Reader>(reader: &mut R, diff: &Diff, ret: Option<u64>) 
 }
 
 fn registry_call<R: Reader>(reader: &mut R, diff: &Diff, frame: &Frame) -> Option<RegistryCall> {
-    let &selector = frame.input.first_chunk::<4>()?;
-    let called = match selector {
-        createPolicyCall::SELECTOR => {
+    let called = match ITIP403RegistryCalls::abi_decode(&frame.input).ok()? {
+        ITIP403RegistryCalls::createPolicy(call) => {
             let ret = frame.outcome.returns::<createPolicyCall>();
             let stored_type = stored_policy_type(reader, diff, ret);
-            Called::CreatePolicy(frame.decode::<createPolicyCall>()?, ret, stored_type)
+            Called::CreatePolicy(call, ret, stored_type)
         }
-        createPolicyWithAccountsCall::SELECTOR => {
+        ITIP403RegistryCalls::createPolicyWithAccounts(call) => {
             let ret = frame.outcome.returns::<createPolicyWithAccountsCall>();
             let stored_type = stored_policy_type(reader, diff, ret);
-            Called::CreatePolicyWithAccounts(
-                frame.decode::<createPolicyWithAccountsCall>()?,
-                ret,
-                stored_type,
-            )
+            Called::CreatePolicyWithAccounts(call, ret, stored_type)
         }
-        setPolicyAdminCall::SELECTOR => {
-            let call = frame.decode::<setPolicyAdminCall>()?;
+        ITIP403RegistryCalls::setPolicyAdmin(call) => {
             let (admin, ty) = policy_state_at(reader, diff, frame, call.policyId);
             Called::SetPolicyAdmin(call, admin, ty)
         }
-        modifyPolicyWhitelistCall::SELECTOR => {
-            let call = frame.decode::<modifyPolicyWhitelistCall>()?;
+        ITIP403RegistryCalls::modifyPolicyWhitelist(call) => {
             let (admin, ty) = policy_state_at(reader, diff, frame, call.policyId);
             Called::ModifyWhitelist(call, admin, ty)
         }
-        modifyPolicyBlacklistCall::SELECTOR => {
-            let call = frame.decode::<modifyPolicyBlacklistCall>()?;
+        ITIP403RegistryCalls::modifyPolicyBlacklist(call) => {
             let (admin, ty) = policy_state_at(reader, diff, frame, call.policyId);
             Called::ModifyBlacklist(call, admin, ty)
         }
-        createCompoundPolicyCall::SELECTOR => {
-            let call = frame.decode::<createCompoundPolicyCall>()?;
+        ITIP403RegistryCalls::createCompoundPolicy(call) => {
             let ret = frame.outcome.returns::<createCompoundPolicyCall>();
             let stored_type = stored_policy_type(reader, diff, ret);
             let sub_types = [

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, Log, U256};
-use invariants_core::Probe;
+use invariants_core::{Frame, Probe};
 use tempo_contracts::precompiles::{STORAGE_CREDITS_ADDRESS, TIP403_REGISTRY_ADDRESS};
 use tempo_precompiles::{
     storage::{Slot, Storable},
@@ -153,6 +153,11 @@ pub fn logged_addresses<'a>(
         .flat_map(|log| log.topics())
         .filter(|topic| topic[..12] == [0; 12])
         .map(|topic| Address::from_word(*topic))
+}
+
+/// First 4 bytes of a call frame's calldata.
+pub(crate) fn selector(frame: &Frame) -> Option<[u8; 4]> {
+    frame.input.get(..4)?.try_into().ok()
 }
 
 /// `slot`'s value before and after the step, `None` when the state lacks it.

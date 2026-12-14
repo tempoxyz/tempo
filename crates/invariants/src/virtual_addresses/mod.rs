@@ -7,12 +7,12 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, FixedBytes, U256, keccak256};
-use alloy_sol_types::{SolCall, SolEvent, SolValue};
+use alloy_sol_types::{SolEvent, SolInterface, SolValue};
 use invariants_core::Frame;
 use tempo_contracts::precompiles::{
     IReceivePolicyGuard::{ClaimReceiptV1, TransferBlocked},
-    ITIP20::{self, Approval, Mint, Transfer, TransferWithMemo},
-    ITIP403Registry::{self, ReceivePolicyUpdated},
+    ITIP20::{self, Approval, ITIP20Calls, Mint, Transfer, TransferWithMemo},
+    ITIP403Registry::{ITIP403RegistryCalls, ReceivePolicyUpdated},
     RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS,
 };
 use tempo_precompiles::{
@@ -471,38 +471,30 @@ fn decode_forward_call<R: Reader>(
     reg_logs: &[(usize, MasterRegistered)],
     frame: &Frame,
 ) -> Option<ForwardCall> {
-    let mut call = match <[u8; 4]>::try_from(frame.input.get(..4)?).ok()? {
-        ITIP20::transferCall::SELECTOR => {
-            let c: ITIP20::transferCall = frame.decode()?;
-            ForwardCall::new(frame, frame.caller, c.to, c.amount, None)
-                .with_bool(frame.outcome.returns::<ITIP20::transferCall>())
-        }
-        ITIP20::transferWithMemoCall::SELECTOR => {
-            let c: ITIP20::transferWithMemoCall = frame.decode()?;
+    let mut call = match ITIP20Calls::abi_decode(&frame.input).ok()? {
+        ITIP20Calls::transfer(c) => ForwardCall::new(frame, frame.caller, c.to, c.amount, None)
+            .with_bool(frame.outcome.returns::<ITIP20::transferCall>()),
+        ITIP20Calls::transferWithMemo(c) => {
             ForwardCall::new(frame, frame.caller, c.to, c.amount, Some(c.memo))
         }
-        ITIP20::transferFromCall::SELECTOR => {
-            let c: ITIP20::transferFromCall = frame.decode()?;
+        ITIP20Calls::transferFrom(c) => {
             let mut fc = ForwardCall::new(frame, c.from, c.to, c.amount, None)
                 .with_bool(frame.outcome.returns::<ITIP20::transferFromCall>());
             fc.is_transfer_from = true;
             fc
         }
-        ITIP20::transferFromWithMemoCall::SELECTOR => {
-            let c: ITIP20::transferFromWithMemoCall = frame.decode()?;
+        ITIP20Calls::transferFromWithMemo(c) => {
             let mut fc = ForwardCall::new(frame, c.from, c.to, c.amount, Some(c.memo))
                 .with_bool(frame.outcome.returns::<ITIP20::transferFromWithMemoCall>());
             fc.is_transfer_from = true;
             fc
         }
-        ITIP20::mintCall::SELECTOR => {
-            let c: ITIP20::mintCall = frame.decode()?;
+        ITIP20Calls::mint(c) => {
             let mut fc = ForwardCall::new(frame, Address::ZERO, c.to, c.amount, None);
             fc.is_mint = true;
             fc
         }
-        ITIP20::mintWithMemoCall::SELECTOR => {
-            let c: ITIP20::mintWithMemoCall = frame.decode()?;
+        ITIP20Calls::mintWithMemo(c) => {
             let mut fc = ForwardCall::new(frame, Address::ZERO, c.to, c.amount, Some(c.memo));
             fc.is_mint = true;
             fc
@@ -621,17 +613,9 @@ fn read_allowances<R: Reader>(
             .iter()
             .filter(|f| f.committed && is_tip20_prefix(f.target) && f.enters(f.target))
         {
-            let decoded = match frame
-                .input
-                .get(..4)
-                .and_then(|s| <[u8; 4]>::try_from(s).ok())
-            {
-                Some(ITIP20::transferFromCall::SELECTOR) => frame
-                    .decode::<ITIP20::transferFromCall>()
-                    .map(|c| (c.from, c.amount)),
-                Some(ITIP20::transferFromWithMemoCall::SELECTOR) => frame
-                    .decode::<ITIP20::transferFromWithMemoCall>()
-                    .map(|c| (c.from, c.amount)),
+            let decoded = match ITIP20Calls::abi_decode(&frame.input) {
+                Ok(ITIP20Calls::transferFrom(c)) => Some((c.from, c.amount)),
+                Ok(ITIP20Calls::transferFromWithMemo(c)) => Some((c.from, c.amount)),
                 _ => None,
             };
             if let Some((owner, amount)) = decoded
@@ -699,37 +683,29 @@ fn read_policy_ops(diff: &Diff) -> Vec<PolicyOp> {
         .calls_to(TIP403_REGISTRY_ADDRESS)
         .filter(|f| f.committed)
     {
-        let op = match frame
-            .input
-            .get(..4)
-            .and_then(|s| <[u8; 4]>::try_from(s).ok())
-        {
-            Some(ITIP403Registry::createPolicyWithAccountsCall::SELECTOR) => frame
-                .decode::<ITIP403Registry::createPolicyWithAccountsCall>()
-                .map(|c| {
-                    let addr = c
-                        .accounts
-                        .into_iter()
-                        .find(Address::is_virtual)
-                        .unwrap_or(Address::ZERO);
-                    ("createPolicyWithAccounts", addr)
-                }),
-            Some(ITIP403Registry::modifyPolicyWhitelistCall::SELECTOR) => frame
-                .decode::<ITIP403Registry::modifyPolicyWhitelistCall>()
-                .map(|c| ("modifyPolicyWhitelist", c.account)),
-            Some(ITIP403Registry::modifyPolicyBlacklistCall::SELECTOR) => frame
-                .decode::<ITIP403Registry::modifyPolicyBlacklistCall>()
-                .map(|c| ("modifyPolicyBlacklist", c.account)),
-            Some(ITIP403Registry::setReceivePolicyCall::SELECTOR) => frame
-                .decode::<ITIP403Registry::setReceivePolicyCall>()
-                .map(|c| {
-                    let addr = if frame.caller.is_virtual() {
-                        frame.caller
-                    } else {
-                        c.recoveryAuthority
-                    };
-                    ("setReceivePolicy", addr)
-                }),
+        let op = match ITIP403RegistryCalls::abi_decode(&frame.input) {
+            Ok(ITIP403RegistryCalls::createPolicyWithAccounts(c)) => {
+                let addr = c
+                    .accounts
+                    .into_iter()
+                    .find(Address::is_virtual)
+                    .unwrap_or(Address::ZERO);
+                Some(("createPolicyWithAccounts", addr))
+            }
+            Ok(ITIP403RegistryCalls::modifyPolicyWhitelist(c)) => {
+                Some(("modifyPolicyWhitelist", c.account))
+            }
+            Ok(ITIP403RegistryCalls::modifyPolicyBlacklist(c)) => {
+                Some(("modifyPolicyBlacklist", c.account))
+            }
+            Ok(ITIP403RegistryCalls::setReceivePolicy(c)) => {
+                let addr = if frame.caller.is_virtual() {
+                    frame.caller
+                } else {
+                    c.recoveryAuthority
+                };
+                Some(("setReceivePolicy", addr))
+            }
             _ => None,
         };
         if let Some((op, addr)) = op {
