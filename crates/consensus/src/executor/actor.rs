@@ -1554,9 +1554,8 @@ where
         }
     }
 
-    /// Fetch the pending head independently of the engine slot. A build
-    /// may be working on an older parent; if both need the same body,
-    /// marshal shares the fetch between subscribers.
+    /// Keeps a fetch open for the pending head only while it needs delivery
+    /// and the convergence walk does not yet have its body.
     fn update_block_fetches(&mut self) {
         if !self.needs_head_delivery() {
             self.pending_head_fetch = OptionFuture::none();
