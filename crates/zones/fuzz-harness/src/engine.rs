@@ -38,10 +38,8 @@ use zone_primitives::constants::{
 use crate::{consensus::ZoneConsensus, types::L1StateInput};
 
 /// The zone genesis the node ships, which every zone input's chain starts from.
-const GENESIS_JSON: &str = include_str!("../../node/assets/zone-dev-genesis.json");
-
 pub(crate) static GENESIS: LazyLock<Genesis> =
-    LazyLock::new(|| serde_json::from_str(GENESIS_JSON).expect("the zone genesis parses"));
+    LazyLock::new(|| zone_chainspec::genesis_template().expect("the zone genesis parses"));
 
 /// The zone genesis allocation, seeded once per process, as the Tempo harness seeds its own.
 static GENESIS_STATE: LazyLock<Cache> = LazyLock::new(|| genesis_cache(&GENESIS));

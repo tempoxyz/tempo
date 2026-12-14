@@ -25,6 +25,14 @@ use zone_primitives::constants::{ZoneChainIdError, decode_l1_chain_id, decode_zo
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
 
+/// Bundled zone dev genesis artifact.
+pub const GENESIS_TEMPLATE_JSON: &str = include_str!("../assets/zone-dev-genesis.json");
+
+/// Parses the bundled zone genesis template.
+pub fn genesis_template() -> eyre::Result<Genesis> {
+    serde_json::from_str(GENESIS_TEMPLATE_JSON).map_err(Into::into)
+}
+
 /// Chain specification for a Tempo Zone.
 ///
 /// Zones use the underlying Tempo and Ethereum hardfork schedule, inheriting missing

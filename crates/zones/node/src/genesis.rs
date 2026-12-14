@@ -11,13 +11,7 @@ use tempo_primitives::TempoHeader;
 use zone_precompiles::{ZONE_FEE_MANAGER_ADDRESS, tempo_state, zone_fee_manager};
 use zone_primitives::constants::TEMPO_STATE_ADDRESS;
 
-/// Bundled zone dev genesis artifact.
-pub const GENESIS_TEMPLATE_JSON: &str = include_str!("../assets/zone-dev-genesis.json");
-
-/// Parses the bundled zone genesis template.
-pub fn genesis_template() -> eyre::Result<Genesis> {
-    serde_json::from_str(GENESIS_TEMPLATE_JSON).map_err(Into::into)
-}
+pub use zone_chainspec::{GENESIS_TEMPLATE_JSON, genesis_template};
 
 /// Builds a zone genesis anchored to a real L1 block.
 ///
