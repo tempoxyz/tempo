@@ -83,6 +83,10 @@ serves fetches and builds, and lets the actor settle for about a simulated minut
 
 ## Invariants
 
+The verification observer records response readiness when the sender wakes it, before the
+requester runs again. A failed fetch or ACCEPTED response excuses only the verification whose
+response channels close in that handler, never a concurrent convergence walk.
+
 | Signature | Guarantee | Motivated by |
 | --------- | --------- | ------------ |
 | `EXEC-FINALIZED-NOT-MONOTONIC` | finalized reports strictly increase in height | `Finalized` docs |
