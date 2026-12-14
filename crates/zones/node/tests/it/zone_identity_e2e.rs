@@ -911,14 +911,41 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
             "{method} historical delegated simulation as Alice: {historical_body}"
         );
     }
-    // eth_fillTransaction never simulates as another account.
-    let fill_body = rpc(
+    // eth_fillTransaction uses the same delegated simulation policy as eth_estimateGas.
+    for call in [&transfer_to_carol, &withdraw_to_offramp] {
+        for (index, code) in [(170, None), (161, None), (162, Some(-32004))] {
+            let body = rpc(
+                index,
+                "eth_fillTransaction",
+                serde_json::json!([{ "from": alice.address, "to": call.0, "input": call.1 }]),
+            )
+            .await?;
+            assert_eq!(
+                body["error"]["code"].as_i64(),
+                code,
+                "eth_fillTransaction as Alice by signer {index}: {body}"
+            );
+        }
+    }
+    let fill_identity = rpc(
         170,
         "eth_fillTransaction",
-        serde_json::json!([{ "from": alice.address, "to": PATH_USD_ADDRESS, "input": transfer_to_carol.1 }]),
+        serde_json::json!([{ "from": alice.address, "to": can_read.0, "input": can_read.1 }]),
     )
     .await?;
-    assert_eq!(fill_body["error"]["code"].as_i64(), Some(-32004));
+    assert_eq!(fill_identity["error"]["code"].as_i64(), Some(-32004));
+    let fill_sponsored = rpc(
+        170,
+        "eth_fillTransaction",
+        serde_json::json!([{
+            "from": alice.address,
+            "to": withdraw_to_offramp.0,
+            "input": withdraw_to_offramp.1,
+            "feePayerSignature": { "r": "0x1", "s": "0x1", "v": "0x1b" },
+        }]),
+    )
+    .await?;
+    assert_eq!(fill_sponsored["error"]["code"].as_i64(), Some(-32004));
 
     // Simulating as Bob, admin of org C, never grants transitive read access to org C's members.
     let erin = Party::new(&zone, 171);
@@ -975,6 +1002,21 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
             );
         }
     }
+    let fill_two_hop = rpc(
+        170,
+        "eth_fillTransaction",
+        serde_json::json!([{
+            "from": bob.address,
+            "to": balance_of_erin.0,
+            "input": balance_of_erin.1,
+        }]),
+    )
+    .await?;
+    assert_eq!(
+        fill_two_hop["error"]["data"].as_str(),
+        Some(unauthorized.as_str()),
+        "eth_fillTransaction 2-hop read as Bob: {fill_two_hop}"
+    );
 
     // Removing the reader revokes its reads of every block.
     let remove_reader = IZoneIdentity::setReaderCall {
@@ -987,6 +1029,13 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     assert_history(&before_reader, false).await?;
     let revoked = simulate_as("eth_call", 170, alice.address, &balance).await?;
     assert_eq!(revoked["error"]["code"].as_i64(), Some(-32004));
+    let revoked_fill = rpc(
+        170,
+        "eth_fillTransaction",
+        serde_json::json!([{ "from": alice.address, "to": transfer_to_carol.0, "input": transfer_to_carol.1 }]),
+    )
+    .await?;
+    assert_eq!(revoked_fill["error"]["code"].as_i64(), Some(-32004));
     assert_tx(before_reader_tx, 170, false).await?;
     assert_tx(before_reader_tx, 161, true).await?;
     assert_eq!(alice_logs(170).await?, []);

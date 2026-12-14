@@ -1134,11 +1134,11 @@ async fn prune_filter_owners<Api: EthApiTypes + 'static>(
 ///   lists on the redacted RPC.
 /// - **Account-scoped access** — `null`, `0x0` or no logs unless the authenticated caller may read
 ///   the account, or the org whose `ZoneIdentity` events it queries.
-/// - **`from`-enforcement** — `eth_call` / `eth_estimateGas` simulate from
-///   the authenticated account (auto-set when omitted), or from T15 a member
-///   readable via `ZoneIdentity.canRead` at the latest block for calls outside
-///   `ZoneIdentity` at `latest`/`pending` (`-32004` on mismatch); state
-///   overrides and historical delegated blocks are rejected (`-32602`).
+/// - **`from`-enforcement** — `eth_call` / `eth_estimateGas` / `eth_fillTransaction`
+///   simulate from the authenticated account (auto-set when omitted), or from T15 a
+///   member readable via `ZoneIdentity.canRead` at the latest block for calls outside
+///   `ZoneIdentity` at `latest`/`pending` (`-32004` on mismatch); state overrides
+///   and historical delegated blocks are rejected (`-32602`).
 /// - **Sender verification** — `eth_sendRawTransaction` checks that the
 ///   recovered transaction sender matches the authenticated account
 ///   (`-32003` on mismatch).
@@ -1295,8 +1295,8 @@ where
         ReadAccess::check(self.eth.api.provider(), reader, account).map_err(eyre_internal)
     }
 
-    /// Authorizes an `eth_call` or `eth_estimateGas` request, returning the block to simulate at
-    /// and how `ZoneIdentity` reads during execution should be audited.
+    /// Authorizes an `eth_call`, `eth_estimateGas`, or `eth_fillTransaction` request, returning
+    /// the block to simulate at and how `ZoneIdentity` reads during execution should be audited.
     fn authorize_simulation(
         &self,
         request: &mut TempoTransactionRequest,
@@ -1315,29 +1315,60 @@ where
                 auth.caller
             }
         };
-        let target = if from == auth.caller {
-            match filter_earlier_block(block) {
+        if from == auth.caller {
+            return Ok(match filter_earlier_block(block) {
                 Some(block) => (block, ReadAudit::Historical),
                 None => (block.unwrap_or_default(), ReadAudit::None),
-            }
-        } else {
-            if filter_earlier_block(block).is_some() {
-                return Err(JsonRpcError::invalid_params(
-                    "delegated simulations only support latest or pending block",
-                ));
-            }
-            if from.is_zero() || !zone_rpc::policy::is_delegated_simulation_request(request) {
-                return Err(JsonRpcError::account_mismatch());
-            }
-            let Some(ReadAccess::Delegated { latest }) = self.read_access(auth.caller, from)?
-            else {
-                return Err(JsonRpcError::account_mismatch());
-            };
-            (latest.into(), ReadAudit::Delegated(from))
+            });
+        }
+        if filter_earlier_block(block).is_some() {
+            return Err(JsonRpcError::invalid_params(
+                "delegated simulations only support latest or pending block",
+            ));
+        }
+        if from.is_zero() || !zone_rpc::policy::is_delegated_simulation_request(request) {
+            return Err(JsonRpcError::account_mismatch());
+        }
+        let Some(ReadAccess::Delegated { latest }) = self.read_access(auth.caller, from)? else {
+            return Err(JsonRpcError::account_mismatch());
         };
+        Ok((latest.into(), ReadAudit::Delegated(from)))
+    }
 
-        zone_rpc::policy::enforce_registration_party(request, auth.caller)?;
-        Ok(target)
+    async fn estimate_gas_with_audit(
+        &self,
+        mut request: TempoTransactionRequest,
+        block: BlockId,
+        audit: ReadAudit,
+    ) -> Result<U256, JsonRpcError>
+    where
+        Api::Evm: ConfigureEvm<BlockExecutorFactory: BlockExecutorFactory<EvmEnv = TempoEvmEnv>>,
+    {
+        let permit = self
+            .eth
+            .api
+            .acquire_owned_blocking_io()
+            .await
+            .map_err(internal)?;
+        let (evm_env, block) = self.eth.api.evm_env_at(block).await?;
+        let fee_payer_access = strip_fee_payer_marker(&mut request, &evm_env);
+        let result = self
+            .eth
+            .api
+            .spawn_blocking_io_with_state(block, move |api, state| {
+                let _permit = permit;
+                Ok(audit.run(api.provider(), || {
+                    api.estimate_gas_with(
+                        evm_env,
+                        request,
+                        state.into_evm_state_provider(),
+                        EvmOverrides::default(),
+                    )
+                }))
+            })
+            .await
+            .map_err(map_simulation_error)??;
+        Ok(result.saturating_add(U256::from(fee_payer_access)))
     }
 
     /// `scope`'s redacted logs from `query` if `reader` may read them, else none, unqueried.
@@ -1580,6 +1611,7 @@ where
         Box::pin(async move {
             let (block, audit) =
                 self.authorize_simulation(&mut request, block, state_override, &auth)?;
+            zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
             let api = self.eth.api.clone();
             let permit = api.acquire_owned_blocking_io().await.map_err(internal)?;
             let result = self
@@ -1615,31 +1647,9 @@ where
         Box::pin(async move {
             let (block, audit) =
                 self.authorize_simulation(&mut request, block, state_override, &auth)?;
-            let permit = self
-                .eth
-                .api
-                .acquire_owned_blocking_io()
-                .await
-                .map_err(internal)?;
-            let (evm_env, block) = self.eth.api.evm_env_at(block).await?;
-            let fee_payer_access = strip_fee_payer_marker(&mut request, &evm_env);
-            let result = self
-                .eth
-                .api
-                .spawn_blocking_io_with_state(block, move |api, state| {
-                    let _permit = permit;
-                    Ok(audit.run(api.provider(), || {
-                        api.estimate_gas_with(
-                            evm_env,
-                            request,
-                            state.into_evm_state_provider(),
-                            EvmOverrides::default(),
-                        )
-                    }))
-                })
-                .await
-                .map_err(map_simulation_error)??;
-            to_raw(&result.saturating_add(U256::from(fee_payer_access)))
+            zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
+            let gas = self.estimate_gas_with_audit(request, block, audit).await?;
+            to_raw(&gas)
         })
     }
 
@@ -1674,16 +1684,20 @@ where
         auth: AuthContext,
     ) -> BoxFut<'_> {
         Box::pin(async move {
-            // Filling estimates gas outside the read audit, so it never simulates another account.
-            zone_rpc::policy::enforce_from(&mut request, &auth)?;
-            // Filling without a gas limit estimates gas, which simulates the call.
-            if request.inner.gas.is_none() {
-                zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
-            }
+            let (block, audit) = self.authorize_simulation(&mut request, None, None, &auth)?;
 
-            // Prefill the users request so the `fill_transaction` doesnt leak dynamic fee estimates via
+            // Prefill the users request so `fill_transaction` doesn't leak dynamic fee estimates via
             // missing fee fields.
             apply_public_fee_policy(&mut request);
+
+            // Filling without a gas limit estimates gas, so run estimation under the read audit first.
+            if request.inner.gas.is_none() {
+                zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
+                let gas = self
+                    .estimate_gas_with_audit(request.clone(), block, audit)
+                    .await?;
+                request.inner.gas = Some(gas.saturating_to());
+            }
 
             let result = EthTransactions::fill_transaction(&self.eth.api, request)
                 .await
