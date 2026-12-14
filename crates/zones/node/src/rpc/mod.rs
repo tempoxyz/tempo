@@ -1545,12 +1545,19 @@ where
                 .map_err(internal)?;
                 return to_raw(&result);
             };
+            let permit = self
+                .eth
+                .api
+                .acquire_owned_blocking_io()
+                .await
+                .map_err(internal)?;
             let (evm_env, block) = self.eth.api.evm_env_at(block).await.map_err(internal)?;
             let fee_payer_access = strip_fee_payer_marker(&mut request, &evm_env);
             let result = self
                 .eth
                 .api
                 .spawn_blocking_io_with_state(block, move |api, state| {
+                    let _permit = permit;
                     let (result, reads) = audit_reads(|| {
                         api.estimate_gas_with(
                             evm_env,
@@ -2192,7 +2199,7 @@ mod tests {
     use alloy_provider::ProviderBuilder;
     use jsonrpsee::{
         Methods,
-        types::{Response, response::Success},
+        types::{ErrorCode, Response, response::Success},
     };
     use reth_provider::test_utils::MockEthProvider;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2601,7 +2608,7 @@ mod tests {
         )
         .await
         .expect_err("zone_setLeader no longer accepts runtime recovery options");
-        assert!(error.to_string().contains("Invalid params"));
+        assert_eq!(error.code(), ErrorCode::InvalidParams.code());
     }
 
     #[test]
