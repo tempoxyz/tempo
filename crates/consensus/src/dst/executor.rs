@@ -17,9 +17,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    future::poll_fn,
     num::NonZeroU64,
-    ops::Range,
     panic::{AssertUnwindSafe, catch_unwind},
+    pin::pin,
     sync::Arc,
     task::{Wake, Waker},
     time::{Duration, UNIX_EPOCH},
@@ -52,8 +53,8 @@ use crate::{
     executor::{
         DeferredCeremonyOutput, ExecutionLayer as _,
         harness::{
-            ElCall, FakeExecution, FakeMarshal, GENESIS, Harness, HarnessOptions, built_payload,
-            make_block_with_parent_view,
+            ElCall, FAILED_VERIFICATION, FakeExecution, FakeMarshal, GENESIS, Harness,
+            HarnessOptions, built_payload, make_block_with_parent_view,
         },
     },
 };
@@ -773,10 +774,37 @@ struct Verification {
     node: usize,
     /// Response observed by this requester, independent of other requests for the same block.
     outcome: RequestOutcome,
-    /// Finality, a restart or a failed ancestor fetch excused this request while it was outstanding.
+    /// Whether this request can close without a verdict.
     may_drop: bool,
-    /// ACCEPTED responses between submission and observation of a dropped channel.
-    unexecuted: Range<usize>,
+    /// Set by the response waker, not by the later poll of the requester.
+    ready: bool,
+}
+
+impl Verification {
+    fn pending(&self) -> bool {
+        !self.ready && self.outcome == RequestOutcome::Pending
+    }
+}
+
+struct VerificationWake {
+    records: Arc<Mutex<Records>>,
+    record: usize,
+    digest: Digest,
+    requester: Waker,
+}
+
+impl Wake for VerificationWake {
+    fn wake(self: Arc<Self>) {
+        {
+            let mut records = self.records.lock();
+            let request = &mut records.verifications[self.record];
+            request.ready = true;
+            request.may_drop |= FAILED_VERIFICATION
+                .try_with(|digest| *digest == self.digest)
+                .unwrap_or(false);
+        }
+        self.requester.wake_by_ref();
+    }
 }
 
 /// What the tasks awaiting the actor's answers observed.
@@ -1136,9 +1164,7 @@ impl Scenario {
                 let mut records = self.records.lock();
                 let pending: Vec<usize> = (0..self.requests.len())
                     .filter(|&index| match self.requests[index].1 {
-                        Request::Verification(record) => {
-                            records.verifications[record].outcome == RequestOutcome::Pending
-                        }
+                        Request::Verification(record) => records.verifications[record].pending(),
                         Request::Build(record) => {
                             records.builds[record].1 == RequestOutcome::Pending
                         }
@@ -1174,11 +1200,11 @@ impl Scenario {
                 let fetches = self.harness.marshal.open_subscriptions();
                 if which == u8::MAX {
                     for (digest, _) in fetches {
-                        self.drop_fetch(digest);
+                        self.harness.marshal.drop_subscription(digest);
                     }
                 } else if !fetches.is_empty() {
                     let (digest, _) = fetches[usize::from(which) % fetches.len()];
-                    self.drop_fetch(digest);
+                    self.harness.marshal.drop_subscription(digest);
                 }
             }
             Op::HoldEngine(hold) => execution.hold_engine(hold),
@@ -1292,7 +1318,7 @@ impl Scenario {
                         if let Some(&index) = self.tree.by_digest.get(&digest.0)
                             && index != head
                             && self.tree.descends_from(head, index)
-                            && self.drop_fetch(digest)
+                            && self.harness.marshal.drop_subscription(digest)
                         {
                             self.ancestor_drops += 1;
                         }
@@ -1351,8 +1377,7 @@ impl Scenario {
         self.network_tip = node.height;
         // Later finality must not excuse a drop we already observed.
         for request in &mut self.records.lock().verifications {
-            if request.outcome == RequestOutcome::Pending && !self.tree.needs_verdict(request.node)
-            {
+            if request.pending() && !self.tree.needs_verdict(request.node) {
                 request.may_drop = true;
             }
         }
@@ -1399,7 +1424,7 @@ impl Scenario {
             }
             self.first_ack = records.acknowledgements.len();
             for request in &mut records.verifications {
-                if request.outcome == RequestOutcome::Pending {
+                if request.pending() {
                     request.may_drop = true;
                 }
             }
@@ -1577,20 +1602,19 @@ impl Scenario {
     fn verify(&mut self, node: usize) {
         let candidate = &self.tree.nodes[node];
         let view = candidate.view;
+        let digest = candidate.digest;
         let parent = candidate.parent.expect("genesis is never verified");
         let verdict = self
             .harness
             .verify(self.tree.round(view), self.tree.block(node).clone());
         self.observe_context(view, parent);
-        let execution = self.harness.execution.clone();
-        let start = execution.unexecuted_payloads().len();
         let records = self.records.clone();
         let record = {
             let mut records = records.lock();
             records.verifications.push(Verification {
-                unexecuted: start..start,
                 node,
                 outcome: RequestOutcome::Pending,
+                ready: false,
                 may_drop: !self.tree.needs_verdict(node),
             });
             records.verifications.len() - 1
@@ -1600,17 +1624,26 @@ impl Scenario {
             .context
             .child("verification")
             .spawn(move |_| async move {
-                let outcome = match verdict.await {
+                // The oneshot wakes on send or close. Freeze eligibility at that
+                // point even if the scenario runs before this task is polled again.
+                let mut verdict = pin!(verdict);
+                let result = poll_fn(|cx| {
+                    let wake = Waker::from(Arc::new(VerificationWake {
+                        records: records.clone(),
+                        record,
+                        digest,
+                        requester: cx.waker().clone(),
+                    }));
+                    verdict
+                        .as_mut()
+                        .poll(&mut std::task::Context::from_waker(&wake))
+                })
+                .await;
+                records.lock().verifications[record].outcome = match result {
                     Ok(Some(_)) => RequestOutcome::Accepted,
                     Ok(None) => RequestOutcome::Rejected,
                     Err(_) => RequestOutcome::Dropped,
                 };
-                let mut records = records.lock();
-                let request = &mut records.verifications[record];
-                request.outcome = outcome;
-                if outcome == RequestOutcome::Dropped {
-                    request.unexecuted.end = execution.unexecuted_payloads().len();
-                }
             });
         self.requests.push((handle, Request::Verification(record)));
     }
@@ -1765,23 +1798,6 @@ impl Scenario {
                 None => self.harness.execution.abort_payload(job),
             }
         }
-    }
-
-    fn drop_fetch(&self, digest: Digest) -> bool {
-        if !self.harness.marshal.drop_subscription(digest) {
-            return false;
-        }
-        if let Some(&ancestor) = self.tree.by_digest.get(&digest.0) {
-            for request in &mut self.records.lock().verifications {
-                if request.outcome == RequestOutcome::Pending
-                    && request.node != ancestor
-                    && self.tree.descends_from(request.node, ancestor)
-                {
-                    request.may_drop = true;
-                }
-            }
-        }
-        true
     }
 
     /// Serves an open marshal fetch: every block of the scenario was broadcast, so peers have it.
@@ -2183,7 +2199,6 @@ impl Scenario {
                     });
                 }
             }
-            let unexecuted = self.harness.execution.unexecuted_payloads();
             for request in &records.verifications {
                 let candidate = &self.tree.nodes[request.node];
                 match request.outcome {
@@ -2207,15 +2222,7 @@ impl Scenario {
                     }
                     RequestOutcome::Dropped => {
                         features.dropped_verifications += 1;
-                        // ACCEPTED ends a walk without a validity verdict. Arming the
-                        // fault alone or consuming it on a different fork does not.
-                        let deferred =
-                            unexecuted[request.unexecuted.clone()].iter().any(|digest| {
-                                self.tree.by_digest.get(&digest.0).is_some_and(|&node| {
-                                    self.tree.descends_from(request.node, node)
-                                })
-                            });
-                        if !actor_exited && !request.may_drop && !deferred {
+                        if !actor_exited && !request.may_drop {
                             violations.push(Violation {
                                 signature: signature::VERIFY_DROPPED,
                                 details: format!(
