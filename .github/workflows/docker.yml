@@ -13,6 +13,10 @@ on:
   # Merge-group builds are orchestrated once by network-e2e.yml.
   workflow_dispatch:
     inputs:
+      fuzz_1194:
+        description: "Build only the v1.19.4 corpus replay image from the pinned candidate (main only)"
+        type: boolean
+        default: false
       request_id:
         description: "Source command comment ID for updating its receipt (optional)"
         type: string
@@ -81,6 +85,8 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           BUILD_TAG: ${{ (github.event_name == 'merge_group' || github.event_name == 'pull_request_target') && format('ci-{0}-{1}', github.run_id, github.run_attempt) || '' }}
+          FUZZ_1194: ${{ inputs.fuzz_1194 }}
+          NIGHTLY: ${{ inputs.nightly }}
           PR_NUMBER: ${{ inputs.pr_number }}
           BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
         with:
@@ -93,6 +99,14 @@ jobs:
               throw new Error('PR image publishing only supports branches in this repository, not forks');
             }
             let branch = process.env.BRANCH_NAME;
+            const fuzzOnly = process.env.FUZZ_1194 === 'true';
+            if (fuzzOnly) {
+              if (context.ref !== 'refs/heads/main' || number || process.env.NIGHTLY === 'true') {
+                throw new Error('Run the v1.19.4 replay build on main without PR or nightly inputs');
+              }
+              sha = '4483e2a3c7d87cc35847c39718f9dc3caab64337';
+              branch = 'pre-release/v1.19.4';
+            }
             if (number) {
               if (!/^[1-9][0-9]*$/.test(number) || !Number.isSafeInteger(Number(number))) {
                 throw new Error('pr_number must be a positive integer');
@@ -119,7 +133,7 @@ jobs:
             core.setOutput('sha', sha);
             core.setOutput('short_sha', sha.slice(0, 7));
             core.setOutput('branch', branch);
-            core.setOutput('revision_label', (number || pullRequest) ? `org.opencontainers.image.revision=${sha}` : '');
+            core.setOutput('revision_label', (fuzzOnly || number || pullRequest) ? `org.opencontainers.image.revision=${sha}` : '');
             await core.summary
               .addHeading('Docker build source')
               .addTable([
@@ -361,7 +375,7 @@ jobs:
             ${{ steps.meta-tempo-fuzz.outputs.bake-file }}
             ${{ steps.hold-tags.outputs.bake-file }}
           # pre-release/* candidates also build tempo-fuzz, which the release gate's corpus replay runs.
-          targets: ${{ ((inputs.pr_number == '' && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/heads/pre-release/'))) || github.event.inputs.nightly == 'true') && 'nightly' || 'default' }}
+          targets: ${{ inputs.fuzz_1194 && 'tempo-fuzz' || ((inputs.pr_number == '' && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/heads/pre-release/'))) || github.event.inputs.nightly == 'true') && 'nightly' || 'default' }}
           project: 0c6tg19qsp
           push: true
           no-cache: ${{ inputs.pr_number == '' && startsWith(github.ref, 'refs/tags/tempo/v') }}
@@ -422,12 +436,16 @@ jobs:
         run: |
           set -euo pipefail
           refs=()
-          for target in tempo tempo-devnet tempo-localnet tempo-xtask tempo-fuzz; do
+          targets=(tempo tempo-devnet tempo-localnet tempo-xtask tempo-fuzz)
+          if [[ "${{ inputs.fuzz_1194 }}" == true ]]; then
+            targets=(tempo-fuzz)
+          fi
+          for target in "${targets[@]}"; do
             tags_var="${target^^}_TAGS"
             tags_var="${tags_var//-/_}"
             digest="$(jq -r --arg target "$target" '.[$target]["containerimage.digest"] // empty' <<< "$BUILD_METADATA")"
             # tempo-fuzz is built only with the nightly and for pre-release/* candidates.
-            if [ "$target" = tempo-fuzz ] && [ -z "$digest" ]; then
+            if [[ "$target" == tempo-fuzz && -z "$digest" && "${{ inputs.fuzz_1194 }}" != true ]]; then
               continue
             fi
             if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
@@ -443,7 +461,7 @@ jobs:
 
       - name: Collect held tags
         id: held-tags
-        if: steps.hold-tags.outputs.hold == 'true'
+        if: steps.hold-tags.outputs.hold == 'true' && !inputs.fuzz_1194
         shell: bash
         env:
           TEMPO_TAGS: ${{ steps.meta-tempo.outputs.tags }}
@@ -471,7 +489,7 @@ jobs:
           echo "deferred_tags=$deferred" >> "$GITHUB_OUTPUT"
 
       - name: Summarize Docker build
-        if: ${{ always() }}
+        if: ${{ always() && !inputs.fuzz_1194 }}
         shell: bash
         env:
           TEMPO_TAGS: ${{ steps.meta-tempo.outputs.tags }}
@@ -621,7 +639,7 @@ jobs:
   publish-events:
     name: Publish build events
     needs: [build-and-push, attest, tag-images]
-    if: ${{ !cancelled() && needs.build-and-push.result == 'success' && (needs.attest.result == 'success' || needs.attest.result == 'skipped') && (needs.tag-images.result == 'success' || needs.tag-images.result == 'skipped') && github.repository == 'tempoxyz/tempo' }}
+    if: ${{ !inputs.fuzz_1194 && !cancelled() && needs.build-and-push.result == 'success' && (needs.attest.result == 'success' || needs.attest.result == 'skipped') && (needs.tag-images.result == 'success' || needs.tag-images.result == 'skipped') && github.repository == 'tempoxyz/tempo' }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write # secure-runner
