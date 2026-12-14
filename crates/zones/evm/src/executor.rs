@@ -283,28 +283,6 @@ impl<'a> ZoneBlockExecutor<'a> {
         self.inner.inner.blob_gas_used = state.blob_gas_used;
     }
 
-    /// Validate actual execution gas at commit, when the remaining capacity may have changed.
-    fn validate_execution_gas(&self, gas_used: u64) -> Result<(), BlockExecutionError> {
-        let block_gas_limit = self.inner.evm().block().gas_limit.to::<u64>();
-        let available = block_gas_limit
-            .checked_sub(self.inner.inner.block_regular_gas_used)
-            .ok_or_else(|| {
-                BlockValidationError::msg(
-                    "committed execution gas exceeds the zone block gas limit",
-                )
-            })?;
-        if gas_used > available {
-            return Err(
-                BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
-                    transaction_gas_limit: gas_used,
-                    block_available_gas: available,
-                }
-                .into(),
-            );
-        }
-        Ok(())
-    }
-
     /// Clears the code of [`T15_REMOVED_PREDEPLOYS`], keeping their balance, nonce, and storage.
     ///
     /// Runs before every T15 block and changes nothing once the code is gone, which also covers
@@ -407,15 +385,6 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
         &mut self,
         output: Self::TransactionResultWithState,
     ) -> Result<GasOutput, BlockExecutionError> {
-        if self.evm().version().feature(evm2::EvmFeatures::EIP8037) {
-            self.validate_execution_gas(
-                output
-                    .inner
-                    .result()
-                    .result
-                    .execution_gas_used_after_refund(),
-            )?;
-        }
         let gas_output = self.inner.commit_transaction(output.inner)?;
         self.phase.advance_to(output.next_phase);
         Ok(gas_output)
@@ -750,38 +719,6 @@ mod tests {
                 );
                 assert_eq!(slot.changes[0].new_value, U256::ONE);
             }
-        }
-    }
-
-    #[test_case(0)]
-    #[test_case(1)]
-    fn tip1016_detached_commit_revalidates_execution_capacity(excess: u64) {
-        let config = crate::zone_evm::tests::config(MockL1Reader::default());
-        let db = crate::zone_evm::tests::sender_db(Address::repeat_byte(0x77));
-        let mut executor = gas_executor(&config, db, true, 30_000_000);
-        let tx = gas_tx(
-            1,
-            Address::repeat_byte(0x33),
-            executor.evm().version().chain_id,
-            70_000_000,
-        );
-        let result = executor.execute_transaction_without_commit(tx).unwrap();
-        let gas_used = result.result().result.execution_gas_used_after_refund();
-        executor.inner.inner.block_regular_gas_used = 30_000_000 - gas_used + excess;
-        let committed = executor.commit_transaction(result);
-        if excess == 0 {
-            assert_eq!(committed.unwrap().regular_gas_used(), gas_used);
-            assert_eq!(executor.inner.inner.block_regular_gas_used, 30_000_000);
-            assert_eq!(executor.receipts().len(), 1);
-        } else {
-            assert!(
-                matches!(committed.unwrap_err(), BlockExecutionError::Validation(
-                BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
-                    transaction_gas_limit, block_available_gas,
-                }
-            ) if transaction_gas_limit == gas_used && block_available_gas == gas_used - 1)
-            );
-            assert_eq!(executor.receipts().len(), 0);
         }
     }
 
