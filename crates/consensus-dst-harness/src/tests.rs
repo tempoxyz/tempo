@@ -516,6 +516,7 @@ fn a_deferred_proposal_cannot_relay_after_executor_restart() {
     // The last byte schedules the deferred build after the old mailbox closes.
     let report = with_marshal(&[0, 0, 0, 0, 0, 0, 0, 2, 0xbf, 0x52, 0xbf, 0x38, 1]);
     assert_eq!(report.features.restarts, 1);
+    assert_eq!(report.features.closed_proposals, 1);
     assert_eq!(report.features.relayed, 0);
     assert_eq!(report.features.marshal_processed, 3);
 }
@@ -525,6 +526,7 @@ fn a_local_proposal_reaches_the_relay_and_certification_gate() {
     let report = with_marshal(&[
         4, 0, 0, 5, 0, 5, 1, 9, 0xbf, 82, 3, 44, 3, 0xbf, 83, 3, 0xbf, 81, 5, 0xbf, 97,
     ]);
+    assert_eq!(report.features.closed_proposals, 0);
     assert_eq!(report.features.relayed, 1);
     assert_eq!(report.features.notarizations, 1);
     assert_eq!(report.features.certifications, 2);

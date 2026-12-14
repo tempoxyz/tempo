@@ -312,6 +312,8 @@ pub struct Features {
     pub certifications: u64,
     /// Locally proposed blocks handed to the relay.
     pub relayed: u64,
+    /// Deferred proposals that reached a closed executor mailbox.
+    pub closed_proposals: u64,
     /// Signed notarizations reported through the adapter.
     pub notarizations: u64,
     /// Changes to the simulated validator network.

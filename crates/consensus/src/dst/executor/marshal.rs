@@ -303,7 +303,12 @@ impl Chain {
 /// Only the signing and payload policy is scripted. Commonware owns the vote,
 /// certification and relay gates; execution still goes through the real mailbox.
 #[derive(Clone)]
-struct Bridge(executor::Mailbox);
+struct Bridge {
+    /// The executor for the generation that received the request.
+    executor: executor::Mailbox,
+    /// Shared across generations, including late proposals after a restart.
+    outcomes: Arc<Mutex<Features>>,
+}
 
 impl Application<deterministic::Context> for Bridge {
     type SigningScheme = Scheme<PublicKey, MinSig>;
@@ -328,9 +333,10 @@ impl Application<deterministic::Context> for Bridge {
             TempoPayloadAttributes::new(None, 0, 0, Default::default(), expected.consensus_context);
         // A deferred proposal can race a restart and use the old mailbox.
         // Pair::processed separately checks that the current executor is alive.
-        let response = match self.0.build_proposal(context, attrs, None) {
+        let response = match self.executor.build_proposal(context, attrs, None) {
             Ok(response) => response,
             Err(error) => {
+                self.outcomes.lock().closed_proposals += 1;
                 tracing::trace!(%error, "skipping proposal on a closed executor mailbox");
                 return None;
             }
@@ -363,7 +369,7 @@ impl Application<deterministic::Context> for Bridge {
             context,
             "embedded context mismatch"
         );
-        match self.0.verify_block(context, block).await {
+        match self.executor.verify_block(context, block).await {
             Ok(duration) => duration.is_some(),
             // Tempo abstains rather than casting a negative vote after cancellation.
             Err(_) => std::future::pending().await,
@@ -392,6 +398,7 @@ impl Pair {
         mut context: deterministic::Context,
         network: &Network,
         execution: &FakeExecution,
+        outcomes: &Arc<Mutex<Features>>,
         max_acks: usize,
     ) -> eyre::Result<Self> {
         let pages = CacheRef::new(NZU16!(4096), NZUsize!(128));
@@ -516,7 +523,10 @@ impl Pair {
         );
         let adapter = Deferred::new(
             context.child("adapter"),
-            Bridge(executor.clone()),
+            Bridge {
+                executor: executor.clone(),
+                outcomes: outcomes.clone(),
+            },
             marshal.clone(),
             epocher,
         );
@@ -636,14 +646,21 @@ pub(super) async fn simulate(
     execution.set_manual_persistence(setup.manual_persistence);
     network.0.lock().available = !setup.pruned_marshal;
     let max_acks = 1 + usize::try_from(setup.floor % 4)?;
-    let mut pair = Pair::start(context.child("node"), &network, &execution, max_acks).await?;
+    let outcomes = Arc::new(Mutex::new(Features::default()));
+    let mut pair = Pair::start(
+        context.child("node"),
+        &network,
+        &execution,
+        &outcomes,
+        max_acks,
+    )
+    .await?;
     let mut tip = 0;
     let mut cached = 0;
     let mut restarts = 0;
     let mut prefix_repairs = 0;
     let mut probe = None;
     let mut requests: Vec<Handle<()>> = Vec::new();
-    let outcomes = Arc::new(Mutex::new(Features::default()));
     let mut reported = 0;
     let mut dispatched = 0;
     let mut replay_backlog = 0;
@@ -853,6 +870,7 @@ pub(super) async fn simulate(
                         .with_attribute("generation", restarts),
                     &network,
                     &execution,
+                    &outcomes,
                     max_acks,
                 )
                 .await?;
@@ -921,7 +939,10 @@ pub(super) async fn simulate(
         let proposal = block.context();
         let mut fresh = Deferred::<_, Scheme<PublicKey, MinSig>, _, Block, _>::new(
             context.child("recovery"),
-            Bridge(pair.executor.clone()),
+            Bridge {
+                executor: pair.executor.clone(),
+                outcomes: outcomes.clone(),
+            },
             pair.marshal.clone(),
             FixedEpocher::new(NZU64!(EPOCH_LENGTH)),
         );
