@@ -4,7 +4,6 @@
 
 use alloy_consensus::transaction::SignerRecoverable;
 use alloy_eips::eip2718::Decodable2718;
-use alloy_network::TransactionBuilder;
 use alloy_primitives::{Address, TxKind};
 use alloy_sol_types::SolCall;
 use tempo_alloy::rpc::TempoTransactionRequest;
@@ -78,24 +77,6 @@ pub fn is_delegated_simulation_request(request: &TempoTransactionRequest) -> boo
         request.inner.to.is_some_and(allowed)
     } else {
         request.inner.to.is_none_or(allowed) && request.calls.iter().all(|call| allowed(call.to))
-    }
-}
-
-/// Enforce that `from` matches the authenticated caller.
-///
-/// - If `from` is omitted, sets it to `auth.caller`.
-/// - If present and mismatched, returns `-32004 Account mismatch`.
-pub fn enforce_from(
-    request: &mut TempoTransactionRequest,
-    auth: &AuthContext,
-) -> Result<(), JsonRpcError> {
-    match TransactionBuilder::from(request as &TempoTransactionRequest) {
-        Some(from) if from != auth.caller => Err(JsonRpcError::account_mismatch()),
-        None => {
-            request.set_from(auth.caller);
-            Ok(())
-        }
-        _ => Ok(()),
     }
 }
 
