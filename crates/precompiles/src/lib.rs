@@ -484,7 +484,7 @@ mod tests {
                 AccountInfo::default().with_code(Bytecode::new_raw(bytes!("0xEF"))),
             );
         }
-        let version = tempo_chainspec::gas_params::version(SpecId::OSAKA, spec, false);
+        let version = tempo_chainspec::gas_params::version(SpecId::OSAKA, spec);
         Evm::new_with_execution_config(
             ExecutionConfig::for_spec_and_version(SpecId::OSAKA, version),
             SpecId::OSAKA,

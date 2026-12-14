@@ -37,11 +37,7 @@ use test_case::test_case;
 const SIGNER: Address = Address::new([0x11; 20]);
 
 fn test_evm(spec: TempoHardfork) -> crate::TempoEvm<'static> {
-    test_evm_with_amsterdam(spec, false)
-}
-
-fn test_evm_with_amsterdam(spec: TempoHardfork, amsterdam: bool) -> crate::TempoEvm<'static> {
-    let mut version = tempo_chainspec::gas_params::version(SpecId::OSAKA, spec, amsterdam);
+    let mut version = tempo_chainspec::gas_params::version(SpecId::OSAKA, spec);
     version.chain_id = 1;
     let config = ExecutionConfig::for_spec_and_version(spec, version);
     Evm::new_with_execution_config_and_ext(
@@ -72,16 +68,7 @@ fn intrinsic(
     transaction: TempoTransaction,
     signature: TempoSignature,
 ) -> HandlerResult<(u64, u64, u64)> {
-    intrinsic_with_amsterdam(spec, false, transaction, signature)
-}
-
-fn intrinsic_with_amsterdam(
-    spec: TempoHardfork,
-    amsterdam: bool,
-    transaction: TempoTransaction,
-    signature: TempoSignature,
-) -> HandlerResult<(u64, u64, u64)> {
-    let evm = test_evm_with_amsterdam(spec, amsterdam);
+    let evm = test_evm(spec);
     let env = aa_env(transaction, signature);
     let aa = env.as_aa().unwrap();
     let (regular, state, floor) = intrinsic_gas(&evm, aa)?;
@@ -654,7 +641,7 @@ fn key_authorization(num_limits: usize) -> SignedKeyAuthorization {
 const COLD_ACCOUNT_ACCESS_COST: u64 = 2_600;
 
 fn tempo_gas_params(spec: TempoHardfork) -> GasParams {
-    tempo_chainspec::gas_params::version(SpecId::OSAKA, spec, spec.is_t4()).gas_params
+    tempo_chainspec::gas_params::version(SpecId::OSAKA, spec).gas_params
 }
 
 #[test]
@@ -679,8 +666,7 @@ fn test_aa_gas_single_call_vs_normal_tx() {
     let aa_gas = intrinsic_gas(&test_evm(spec), aa_env.as_aa().unwrap()).unwrap();
 
     // Calculate expected gas using EVM2's function for equivalent normal tx
-    let version =
-        tempo_chainspec::gas_params::version(SpecId::CANCUN, TempoHardfork::Genesis, false);
+    let version = tempo_chainspec::gas_params::version(SpecId::CANCUN, TempoHardfork::Genesis);
     let normal_tx_gas = evm2::ethereum::intrinsic_and_floor_gas(
         &version,
         SIGNER,
@@ -721,8 +707,7 @@ fn test_aa_gas_multiple_calls_overhead() {
     let gas = intrinsic_gas(&test_evm(spec), aa_env.as_aa().unwrap()).unwrap();
 
     // Calculate base gas for a single normal tx
-    let version =
-        tempo_chainspec::gas_params::version(SpecId::CANCUN, TempoHardfork::Genesis, false);
+    let version = tempo_chainspec::gas_params::version(SpecId::CANCUN, TempoHardfork::Genesis);
     let base_tx_gas = evm2::ethereum::intrinsic_and_floor_gas(
         &version,
         SIGNER,
@@ -891,13 +876,13 @@ fn test_aa_gas_p256_signature() {
     );
 
     let gas = intrinsic_gas(
-        &test_evm_with_amsterdam(tempo_chainspec::hardfork::TempoHardfork::default(), false),
+        &test_evm(tempo_chainspec::hardfork::TempoHardfork::default()),
         aa_env.as_aa().unwrap(),
     )
     .unwrap();
 
     // Calculate base gas for normal tx
-    let version = tempo_chainspec::gas_params::version(spec, TempoHardfork::Genesis, false);
+    let version = tempo_chainspec::gas_params::version(spec, TempoHardfork::Genesis);
     let base_gas = evm2::ethereum::intrinsic_and_floor_gas(
         &version,
         SIGNER,
@@ -931,13 +916,13 @@ fn test_aa_gas_create_call() {
     );
 
     let gas = intrinsic_gas(
-        &test_evm_with_amsterdam(tempo_chainspec::hardfork::TempoHardfork::default(), false),
+        &test_evm(tempo_chainspec::hardfork::TempoHardfork::default()),
         aa_env.as_aa().unwrap(),
     )
     .unwrap();
 
     // Calculate expected using EVM2's function for CREATE tx
-    let version = tempo_chainspec::gas_params::version(spec, TempoHardfork::Genesis, false);
+    let version = tempo_chainspec::gas_params::version(spec, TempoHardfork::Genesis);
     let base_gas = evm2::ethereum::intrinsic_and_floor_gas(
         &version,
         SIGNER,
@@ -975,7 +960,7 @@ fn test_aa_gas_value_transfer() {
     );
 
     let res = intrinsic_gas(
-        &test_evm_with_amsterdam(tempo_chainspec::hardfork::TempoHardfork::default(), false),
+        &test_evm(tempo_chainspec::hardfork::TempoHardfork::default()),
         aa_env.as_aa().unwrap(),
     );
 
@@ -1003,13 +988,13 @@ fn test_aa_gas_access_list() {
 
     // Test without access list
     let gas = intrinsic_gas(
-        &test_evm_with_amsterdam(tempo_chainspec::hardfork::TempoHardfork::default(), false),
+        &test_evm(tempo_chainspec::hardfork::TempoHardfork::default()),
         aa_env.as_aa().unwrap(),
     )
     .unwrap();
 
     // Calculate expected using EVM2's function
-    let version = tempo_chainspec::gas_params::version(spec, TempoHardfork::Genesis, false);
+    let version = tempo_chainspec::gas_params::version(spec, TempoHardfork::Genesis);
     let base_gas = evm2::ethereum::intrinsic_and_floor_gas(
         &version,
         SIGNER,
@@ -1087,13 +1072,13 @@ fn test_aa_gas_floor_gas_prague() {
     );
 
     let gas = intrinsic_gas(
-        &test_evm_with_amsterdam(tempo_chainspec::hardfork::TempoHardfork::default(), false),
+        &test_evm(tempo_chainspec::hardfork::TempoHardfork::default()),
         aa_env.as_aa().unwrap(),
     )
     .unwrap();
 
     // Calculate expected floor gas using EVM2's function
-    let version = tempo_chainspec::gas_params::version(spec, TempoHardfork::Genesis, false);
+    let version = tempo_chainspec::gas_params::version(spec, TempoHardfork::Genesis);
     let base_gas = evm2::ethereum::intrinsic_and_floor_gas(
         &version,
         SIGNER,
@@ -1163,7 +1148,7 @@ fn test_key_authorization_gas_with_limits() {
 
     // Test 0 limits: base (27k) + ecrecover (3k) = 30,000
     let genesis_version =
-        tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::default(), false);
+        tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::default());
     let (gas_0, state_0) = calculate_key_authorization_gas(
         &create_key_auth(0),
         &genesis_version,
@@ -1214,8 +1199,7 @@ fn test_key_authorization_gas_with_limits() {
     );
 
     // T1B branch: gas = sig_gas + SLOAD + SSTORE * (1 + num_limits) + buffer
-    let t1b_version =
-        tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T1B, false);
+    let t1b_version = tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T1B);
     let t1b_gas_params = &t1b_version.gas_params;
     let sstore = t1b_gas_params.get(GasId::SstoreSetWithoutLoadCost);
     let sload = t1b_gas_params.get(GasId::WarmStorageReadCost)
@@ -1233,7 +1217,7 @@ fn test_key_authorization_gas_with_limits() {
         assert_eq!(state_gas, 0, "T1B has no state gas");
     }
 
-    let t3_version = tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T3, false);
+    let t3_version = tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T3);
     let t3_gas_params = &t3_version.gas_params;
     let t3_sstore = t3_gas_params.get(GasId::SstoreSetWithoutLoadCost);
     let t3_sload = t3_gas_params.get(GasId::WarmStorageReadCost)
@@ -1252,7 +1236,7 @@ fn test_key_authorization_gas_with_limits() {
     }
 
     // T4 retains execution-only SSTORE pricing before TIP-1016 activation.
-    let t4_version = tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T4, false);
+    let t4_version = tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T4);
     let t4_gas_params = &t4_version.gas_params;
     let t4_sstore = t4_gas_params.get(GasId::SstoreSetWithoutLoadCost);
     let t4_sload = t4_gas_params.get(GasId::WarmStorageReadCost)
@@ -1276,7 +1260,7 @@ fn test_key_authorization_gas_with_limits() {
         );
     }
 
-    let t5_version = tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T5, false);
+    let t5_version = tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T5);
     let t5_gas_params = &t5_version.gas_params;
     let t5_sload = t5_gas_params.get(GasId::WarmStorageReadCost)
         + t5_gas_params.get(GasId::ColdStorageAdditionalCost);
@@ -1304,7 +1288,7 @@ fn test_key_authorization_gas_with_limits() {
         "T5 witness authorization does not add state gas"
     );
 
-    let t6_version = tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T6, false);
+    let t6_version = tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T6);
     let base_t6_key_auth = create_key_auth(0);
     let account_bound_t6_key_auth = create_key_auth(0);
     let account_bound_t6_key_auth = account_bound_t6_key_auth
@@ -1480,7 +1464,8 @@ fn key_authorization_accounting_uses_eip8037_feature_not_state_price() {
         TempoHardfork::T16,
         TempoHardfork::T17,
     ] {
-        let mut version = tempo_chainspec::gas_params::version(SpecId::OSAKA, spec, true);
+        let mut version = tempo_chainspec::gas_params::version(SpecId::OSAKA, spec);
+        version.features.insert(EvmFeatures::EIP8037);
         let (execution, _) = calculate_key_authorization_gas(&authorization, &version, spec);
 
         for state_price in [0, 123_456] {
@@ -1532,13 +1517,14 @@ fn test_pre_t17_key_authorization_intrinsic_includes_storage_credit_value() {
 
 #[test]
 fn tip1016_key_authorization_moves_creditable_cost_to_state_gas() {
-    let old = test_evm(TempoHardfork::T7);
-    let enabled = test_evm_with_amsterdam(TempoHardfork::T7, true);
+    let old = test_evm(TempoHardfork::T16);
+    let enabled = test_evm(TempoHardfork::T17);
     for limits in [0, 1, 3] {
         let authorization = key_authorization(limits);
         let (old_execution, old_state) =
-            key_authorization_gas(&authorization, &old, TempoHardfork::T7);
-        let (execution, state) = key_authorization_gas(&authorization, &enabled, TempoHardfork::T7);
+            key_authorization_gas(&authorization, &old, TempoHardfork::T16);
+        let (execution, state) =
+            key_authorization_gas(&authorization, &enabled, TempoHardfork::T17);
         assert_eq!(old_state, 0);
         // Periodic limits use two slots each on T3+.
         assert_eq!(state, (1 + 2 * limits as u64) * STORAGE_CREDIT_VALUE);
@@ -2519,8 +2505,8 @@ proptest! {
 
         // Test both pre-T1B and T1B branches
         for (version, spec) in [
-            (tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::default(), false), TempoHardfork::default()),
-            (tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T1B, false), TempoHardfork::T1B),
+            (tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::default()), TempoHardfork::default()),
+            (tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T1B), TempoHardfork::T1B),
         ] {
             let (gas1, _) = calculate_key_authorization_gas(&make_key_auth(num_limits1), &version, spec);
             let (gas2, _) = calculate_key_authorization_gas(&make_key_auth(num_limits2), &version, spec);
@@ -2570,14 +2556,14 @@ proptest! {
         let key_auth = auth.into_signed(signature);
 
         // Pre-T1B: minimum is KEY_AUTH_BASE_GAS + ECRECOVER_GAS
-        let genesis_version = tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::default(), false);
+        let genesis_version = tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::default());
         let (gas, _) = calculate_key_authorization_gas(&key_auth, &genesis_version, TempoHardfork::default());
         let min_gas = KEY_AUTH_BASE_GAS + ECRECOVER_GAS;
         prop_assert!(gas >= min_gas,
             "Pre-T1B: Key auth gas should be at least {min_gas}, got {gas}");
 
         // T1B: minimum is ECRECOVER_GAS + sload + sstore (0 limits)
-        let t1b_version = tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T1B, false);
+        let t1b_version = tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T1B);
         let (gas_t1b, _) = calculate_key_authorization_gas(&key_auth, &t1b_version, TempoHardfork::T1B);
         let sstore = u64::from(t1b_version.gas_params[GasId::SstoreSetWithoutLoadCost]);
         let sload = u64::from(t1b_version.gas_params[GasId::WarmStorageReadCost]) + u64::from(t1b_version.gas_params[GasId::ColdStorageAdditionalCost]);
@@ -3923,7 +3909,7 @@ mod keychain {
 
 #[test]
 fn test_state_gas_standard_create_tx_populates_initial_state_gas() {
-    let mut version = tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T17, true);
+    let mut version = tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T17);
     version.chain_id = 1;
     version.features.remove(EvmFeatures::BALANCE_CHECK);
     version.features.remove(EvmFeatures::BALANCE_TOP_UP);
@@ -4235,9 +4221,8 @@ fn test_state_gas_aa_auth_list_nonce_zero() {
 #[test]
 fn test_state_gas_aa_nonce_zero_new_account() {
     let evm = test_evm(TempoHardfork::T17);
-    let (_, state, _) = intrinsic_with_amsterdam(
+    let (_, state, _) = intrinsic(
         TempoHardfork::T17,
-        true,
         TempoTransaction {
             nonce: 0,
             nonce_key: U256::ONE,
@@ -4281,11 +4266,7 @@ fn test_state_gas_auth_list_zero_on_t1() {
         secp256k1_signature(),
     );
 
-    let gas = intrinsic_gas(
-        &test_evm_with_amsterdam(TempoHardfork::T1, false),
-        aa_env.as_aa().unwrap(),
-    )
-    .unwrap();
+    let gas = intrinsic_gas(&test_evm(TempoHardfork::T1), aa_env.as_aa().unwrap()).unwrap();
 
     assert_eq!(
         gas.1, 0,

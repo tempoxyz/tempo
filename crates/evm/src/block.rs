@@ -3196,15 +3196,15 @@ mod tests {
         assert_eq!(executor.non_shared_gas_left, initial_non_shared - 50_000);
     }
 
-    /// T4: payment lane gas accounting must exclude state gas and use
+    /// T17: payment lane gas accounting must exclude state gas and use
     /// block_regular_gas_used semantics (no refunds, no state gas).
     #[test]
-    fn test_t4_non_shared_gas_excludes_state_gas() {
+    fn test_t17_non_shared_gas_excludes_state_gas() {
         let chainspec = Arc::new(TempoChainSpec::from_genesis(DEV.genesis().clone()));
         let mut db = InMemoryDB::default();
         let mut executor = TestExecutorBuilder::default()
             .with_parent_beacon_block_root(B256::ZERO)
-            .with_tip1016_enabled(true)
+            .with_spec(TempoHardfork::T17)
             .build(&mut db, &chainspec);
 
         executor.apply_pre_execution_changes().unwrap();
@@ -3242,12 +3242,12 @@ mod tests {
         assert_eq!(
             executor.non_shared_gas_left,
             initial_non_shared - 200_000,
-            "T4: non_shared_gas_left should exclude state gas"
+            "T17: non_shared_gas_left should exclude state gas"
         );
         assert_eq!(
             executor.non_payment_gas_left,
             initial_non_payment - 200_000,
-            "T4: non_payment_gas_left should exclude state gas"
+            "T17: non_payment_gas_left should exclude state gas"
         );
     }
 
@@ -3715,13 +3715,13 @@ mod tests {
     /// The difference between receipts total and header gas_used is the state gas
     /// exempted from block capacity.
     #[test]
-    fn test_t4_finish_exempts_state_gas_from_header() {
-        // DEV chainspec has T4 active at timestamp 0.
+    fn test_t17_finish_exempts_state_gas_from_header() {
         let chainspec = Arc::new(TempoChainSpec::from_genesis(DEV.genesis().clone()));
         let mut db = InMemoryDB::default();
         let mut executor = TestExecutorBuilder::default()
             .with_parent_beacon_block_root(B256::ZERO)
-            .with_tip1016_enabled(true)
+            .with_spec(TempoHardfork::T17)
+            .with_epoch_length(100)
             .build(&mut db, &chainspec);
 
         executor.apply_pre_execution_changes().unwrap();
@@ -3760,10 +3760,10 @@ mod tests {
 
         let result = executor.finish().expect("finish should succeed");
 
-        // T4: Block header gas_used must equal block_regular_gas_used
+        // T17: Block header gas_used must equal block_regular_gas_used
         assert_eq!(
             result.gas_used, regular_gas,
-            "T4 header gas_used ({}) must equal block_regular_gas_used ({})",
+            "T17 header gas_used ({}) must equal block_regular_gas_used ({})",
             result.gas_used, regular_gas
         );
 
@@ -3773,12 +3773,13 @@ mod tests {
     }
 
     #[test]
-    fn test_t4_finish_uses_regular_gas_when_state_gas_is_higher() {
+    fn test_t17_finish_uses_regular_gas_when_state_gas_is_higher() {
         let chainspec = Arc::new(TempoChainSpec::from_genesis(DEV.genesis().clone()));
         let mut db = InMemoryDB::default();
         let mut executor = TestExecutorBuilder::default()
             .with_parent_beacon_block_root(B256::ZERO)
-            .with_tip1016_enabled(true)
+            .with_spec(TempoHardfork::T17)
+            .with_epoch_length(100)
             .build(&mut db, &chainspec);
 
         executor.apply_pre_execution_changes().unwrap();

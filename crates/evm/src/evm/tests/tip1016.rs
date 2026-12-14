@@ -65,7 +65,7 @@ fn evm(cap: u64) -> TempoEvm<'static> {
 }
 
 fn evm_with_spec(spec: TempoHardfork, cap: u64) -> TempoEvm<'static> {
-    let mut version = tempo_chainspec::gas_params::version(SpecId::OSAKA, spec, false);
+    let mut version = tempo_chainspec::gas_params::version(SpecId::OSAKA, spec);
     version.chain_id = 1;
     version.tx_gas_limit_cap = cap;
     version

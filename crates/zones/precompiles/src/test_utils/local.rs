@@ -50,7 +50,7 @@ pub(crate) fn test_context() -> TestContext {
 
 /// Create a test EVM context with the specified hardfork.
 pub(crate) fn test_context_with_hardfork(hardfork: TempoHardfork) -> TestContext {
-    let version = tempo_chainspec::gas_params::version(SpecId::OSAKA, hardfork, false);
+    let version = tempo_chainspec::gas_params::version(SpecId::OSAKA, hardfork);
     let block = TempoBlockEnv::default();
     TestContext {
         cfg: TestCfg { spec: hardfork },
@@ -101,7 +101,7 @@ impl TestContext {
     }
 
     pub(crate) fn sync(&mut self) {
-        let version = tempo_chainspec::gas_params::version(SpecId::OSAKA, self.cfg.spec, false);
+        let version = tempo_chainspec::gas_params::version(SpecId::OSAKA, self.cfg.spec);
         self.evm.set_block_and_execution_config(
             self.block,
             ExecutionConfig::for_spec_and_version(self.cfg.spec, version),

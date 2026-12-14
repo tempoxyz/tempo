@@ -1149,7 +1149,7 @@ mod tests {
         }
 
         fn with_database(spec: TempoHardfork, database: InMemoryDB) -> Self {
-            let version = tempo_chainspec::gas_params::version(SpecId::OSAKA, spec, false);
+            let version = tempo_chainspec::gas_params::version(SpecId::OSAKA, spec);
             Self {
                 evm: Evm::new_with_execution_config(
                     ExecutionConfig::for_spec_and_version(SpecId::OSAKA, version),

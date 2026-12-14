@@ -169,7 +169,7 @@ pub fn tempo_execution_config(
     chain_id: u64,
 ) -> ExecutionConfig<TempoEvmTypes> {
     let spec_id = SpecId::from(tempo_spec);
-    let mut version = tempo_chainspec::gas_params::version(spec_id, tempo_spec, false);
+    let mut version = tempo_chainspec::gas_params::version(spec_id, tempo_spec);
     version.chain_id = chain_id;
     version.features.remove(EvmFeatures::BALANCE_CHECK);
     version.features.remove(EvmFeatures::BALANCE_TOP_UP);

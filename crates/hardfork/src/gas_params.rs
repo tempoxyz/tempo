@@ -31,18 +31,9 @@ const AMSTERDAM_CODE_DEPOSIT_STATE: u32 = 2_300;
 
 /// Applies Tempo's hardfork-specific features and gas parameters to an EVM2 version.
 ///
-/// `tip1016_enabled` gates the TIP-1016 regular/state gas split. When `false` on T1+,
-/// TIP-1000 (T1) costs are used, so TIP-1016 can be deferred independently of the T4 hardfork
-/// activation.
-pub fn configure_version(
-    mut version: Version,
-    spec: TempoHardfork,
-    tip1016_enabled: bool,
-) -> Version {
-    // T17 activates TIP-1016. The explicit switch also allows exercising the
-    // reservoir model on earlier forks in tests.
-    let tip1016_enabled = tip1016_enabled || spec.is_t17();
-    if tip1016_enabled {
+/// T17 activates the TIP-1016 execution/state gas split.
+pub fn configure_version(mut version: Version, spec: TempoHardfork) -> Version {
+    if spec.is_t17() {
         apply_t17(&mut version);
     } else {
         version.features.remove(EvmFeatures::EIP8037);
@@ -58,8 +49,8 @@ pub fn configure_version(
 }
 
 /// Creates an EVM2 version with Tempo's hardfork-specific gas schedule.
-pub fn version(spec_id: SpecId, spec: TempoHardfork, tip1016_enabled: bool) -> Version {
-    configure_version(Version::new(spec_id), spec, tip1016_enabled)
+pub fn version(spec_id: SpecId, spec: TempoHardfork) -> Version {
+    configure_version(Version::new(spec_id), spec)
 }
 
 /// Applies a zone's changes to `spec`'s gas schedule (TIP-1154).
@@ -153,9 +144,9 @@ mod tests {
 
     #[test]
     fn tip1016_preserves_t7_sstore_prices() {
-        let t7 = version(SpecId::OSAKA, TempoHardfork::T7, false).gas_params;
+        let t7 = version(SpecId::OSAKA, TempoHardfork::T7).gas_params;
         for &spec in TempoHardfork::VARIANTS.iter().filter(|spec| spec.is_t7()) {
-            let gas = version(SpecId::OSAKA, spec, false).gas_params;
+            let gas = version(SpecId::OSAKA, spec).gas_params;
             for id in [
                 GasId::SstoreStatic,
                 GasId::SstoreSetWithoutLoadCost,
@@ -177,7 +168,7 @@ mod tests {
     /// charges, and each restore pair must retain both warm accesses.
     #[test]
     fn test_t17_restore_refunds_net_warm_access_costs() {
-        let gas = version(SpecId::OSAKA, TempoHardfork::T17, false).gas_params;
+        let gas = version(SpecId::OSAKA, TempoHardfork::T17).gas_params;
         let warm = gas[GasId::SstoreStatic];
         for (write, refund) in [
             (GasId::SstoreSetWithoutLoadCost, GasId::SstoreSetRefund),
@@ -196,7 +187,7 @@ mod tests {
     #[test]
     fn tip1016_activates_at_t17() {
         for &spec in TempoHardfork::VARIANTS {
-            let version = version(SpecId::from(spec), spec, false);
+            let version = version(SpecId::from(spec), spec);
             assert!(!version.feature(EvmFeatures::EIP2780));
             assert_eq!(
                 version.feature(EvmFeatures::EIP8037),
@@ -214,14 +205,14 @@ mod tests {
     fn tip1016_caps_total_gas_separately_from_execution_gas() {
         let mut inherited = Version::new(SpecId::OSAKA);
         inherited.tx_total_gas_cap = 123_456_789;
-        let previous = configure_version(inherited, TempoHardfork::T16, false);
+        let previous = configure_version(inherited, TempoHardfork::T16);
         assert_eq!(previous.tx_total_gas_cap, inherited.tx_total_gas_cap);
         assert_eq!(
             previous.tx_gas_caps(),
             (inherited.tx_gas_limit_cap, u64::MAX)
         );
 
-        let enabled = configure_version(inherited, TempoHardfork::T17, false);
+        let enabled = configure_version(inherited, TempoHardfork::T17);
         assert_eq!(enabled.tx_total_gas_cap, u64::from(u32::MAX));
         assert_eq!(
             enabled.tx_gas_caps(),
@@ -238,7 +229,7 @@ mod tests {
 
     #[test]
     fn tip1016_preserves_tip1060_credits_and_execution_refunds() {
-        let version = version(SpecId::OSAKA, TempoHardfork::T17, false);
+        let version = version(SpecId::OSAKA, TempoHardfork::T17);
         let gas = version.gas_params;
         assert!(version.feature(EvmFeatures::EIP8037));
         // T17 retains Osaka's intrinsic EIP-7702 accounting, not EIP-2780 runtime charges.
@@ -264,8 +255,8 @@ mod tests {
 
     #[test]
     fn test_tempo_override_gas_params_match_across_forks() {
-        let t1 = version(SpecId::OSAKA, TempoHardfork::T1, false);
-        let t5 = version(SpecId::OSAKA, TempoHardfork::T5, false);
+        let t1 = version(SpecId::OSAKA, TempoHardfork::T1);
+        let t5 = version(SpecId::OSAKA, TempoHardfork::T5);
         assert_eq!(
             t1.gas_params, t5.gas_params,
             "T1+ TIP-1000 gas params should have equal values"
@@ -277,7 +268,7 @@ mod tests {
     /// no TIP-1016 state-gas split (production T7 runs with EIP-8037 disabled).
     #[test]
     fn test_t7_gas_params_sstore_residual() {
-        let t7 = version(SpecId::OSAKA, TempoHardfork::T7, false);
+        let t7 = version(SpecId::OSAKA, TempoHardfork::T7);
         let gas = t7.gas_params;
 
         // SSTORE creation cost drops to the 5k residual; the 245k creditable
@@ -316,14 +307,14 @@ mod tests {
         // T7+ has equal gas parameters.
         assert_eq!(
             gas,
-            version(SpecId::OSAKA, TempoHardfork::T8, false).gas_params,
+            version(SpecId::OSAKA, TempoHardfork::T8).gas_params,
             "T7+ TIP-1060 gas params should have equal values"
         );
     }
 
     #[test]
     fn test_t1_gas_params_no_state_gas_split() {
-        let version = version(SpecId::OSAKA, TempoHardfork::T1, false);
+        let version = version(SpecId::OSAKA, TempoHardfork::T1);
         let gas = version.gas_params;
 
         // T1 has full 250k costs in regular gas, no state gas split
@@ -349,7 +340,7 @@ mod tests {
     /// TIP-1016 production prices inherit TIP-1060's SSTORE decomposition.
     #[test]
     fn test_t17_gas_params_splits_storage_costs() {
-        let version = version(SpecId::OSAKA, TempoHardfork::T17, false);
+        let version = version(SpecId::OSAKA, TempoHardfork::T17);
         let gas = version.gas_params;
         assert!(version.feature(EvmFeatures::EIP8037));
 
@@ -430,7 +421,7 @@ mod tests {
     /// T17 cold SSTORE = warm path + cold_slot_access(2,100) = 252,200.
     #[test]
     fn test_t17_totals_match_spec() {
-        let gas = version(SpecId::OSAKA, TempoHardfork::T17, false).gas_params;
+        let gas = version(SpecId::OSAKA, TempoHardfork::T17).gas_params;
 
         // Warm SSTORE total: write component(5,000) + warm read(100) + state(245,000)
         let warm_sstore_regular = u64::from(gas[GasId::SstoreSetWithoutLoadCost])
@@ -483,7 +474,7 @@ mod tests {
     #[test]
     fn test_gas_params_per_hardfork() {
         for &spec in TempoHardfork::VARIANTS {
-            let gas = version(SpecId::OSAKA, spec, false).gas_params;
+            let gas = version(SpecId::OSAKA, spec).gas_params;
             let case = format!("{spec}");
 
             // Unchanged by Tempo.
