@@ -798,6 +798,35 @@ where
             }
         }
 
+        // A balance credited only by an orphaned block may have admitted a transaction, whatever
+        // kind of token pays for it, and the new segment has no debit to show the credit is gone.
+        if let Some(orphaned_state) = orphaned_state {
+            let hashes: Vec<TxHash> = {
+                let all_txs = all_txs.get_or_insert_with(|| pool.all_transactions());
+                all_txs
+                    .iter()
+                    .filter(|tx| !removed_this_iteration.contains(tx.hash()))
+                    .filter(|tx| {
+                        tx.transaction
+                            .fee_balance_slot()
+                            .is_some_and(|(token, slot)| {
+                                orphaned_state
+                                    .get(&token)
+                                    .is_some_and(|account| account.storage.contains_key(&slot))
+                            })
+                    })
+                    .map(|tx| *tx.hash())
+                    .collect()
+            };
+            if !hashes.is_empty() {
+                let transactions = pool.remove_transactions(hashes);
+                for tx in &transactions {
+                    removed_this_iteration.insert(*tx.hash());
+                }
+                revalidate_txs.extend(transactions);
+            }
+        }
+
         // Revalidate transactions whose authorities' configuration commitment changed,
         // including eventless first registration (TIP-1107), and transactions whose inline
         // configurable-account grant names an account whose code changed. On a

@@ -448,6 +448,18 @@ async fn test_fee_token_choice_follows_new_chain_after_reorg() -> eyre::Result<(
         .node
         .wait_for_pool(|_| fallback_token() == Some((DEFAULT_FEE_TOKEN, slot)))
         .await?;
+    // The orphaned credit also admits a transaction that pays in pathUSD explicitly.
+    let credited = signed_tx(
+        &payer,
+        101,
+        1_000_000,
+        Some(DEFAULT_FEE_TOKEN),
+        Address::repeat_byte(0x74),
+        Bytes::new(),
+    )?;
+    let credited_hash = *credited.tx_hash();
+    pool.add_consensus_transaction(credited, TransactionOrigin::Local)
+        .await?;
     // Only now does the pool validate against the orphaned user token.
     let user_token_queued = signed_tx(
         &user_token_payer,
@@ -480,6 +492,8 @@ async fn test_fee_token_choice_follows_new_chain_after_reorg() -> eyre::Result<(
         .node
         .wait_for_pool(|_| is_fallback() == Some(true))
         .await?;
+    // The new chain never mines the credit, so the payer cannot pay pathUSD.
+    setup.node.wait_for_pool_removal([credited_hash]).await?;
     Ok(())
 }
 
