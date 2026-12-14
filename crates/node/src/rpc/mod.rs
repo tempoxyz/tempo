@@ -8,13 +8,16 @@ pub mod simulate;
 pub mod token;
 
 pub use admin::{TempoAdminApi, TempoAdminApiServer};
-use alloy::consensus::Transaction;
+use alloy::{consensus::Transaction, sol_types::SolCall};
 use alloy_eips::BlockId;
 use alloy_primitives::{
     Address, B256,
     map::{HashMap, HashSet},
 };
-use alloy_rpc_types_eth::{Log, ReceiptWithBloom, state::EvmOverrides};
+use alloy_rpc_types_eth::{
+    Log, ReceiptWithBloom,
+    state::{AccountOverride, EvmOverrides},
+};
 pub use consensus::{TempoConsensusApiServer, TempoConsensusRpc};
 pub use eth_ext::{TempoEthExt, TempoEthExtApiServer};
 pub use fork_schedule::{TempoForkScheduleApiServer, TempoForkScheduleRpc};
@@ -30,8 +33,11 @@ use std::{borrow::Cow, fmt::Debug, marker::PhantomData, sync::Arc};
 pub use tempo_alloy::rpc::TempoTransactionRequest;
 use tempo_chainspec::TempoChainSpec;
 use tempo_precompiles::{
-    NONCE_PRECOMPILE_ADDRESS, error::TempoPrecompileError, nonce::NonceManager,
-    storage::StorageActions, tip20::TIP20Error,
+    NONCE_PRECOMPILE_ADDRESS,
+    error::TempoPrecompileError,
+    nonce::NonceManager,
+    storage::StorageActions,
+    tip20::{ITIP20, TIP20Error, TIP20Token},
 };
 use tempo_primitives::transaction::{FEE_PAYER_SIGNATURE_MARKER, TEMPO_EXPIRING_NONCE_KEY};
 pub use token::{TempoToken, TempoTokenApiServer};
@@ -471,13 +477,34 @@ where
         &self,
         mut request: RpcTxReq<Self::NetworkTypes>,
         at: BlockId,
-        overrides: EvmOverrides,
+        mut overrides: EvmOverrides,
     ) -> Result<U256, Self::Error> {
         let permit = self
             .acquire_owned_blocking_io()
             .await
             .map_err(|_| EthApiError::InternalEthError)?;
         let (evm_env, at) = self.evm_env_at(at).await?;
+        // Use the fork's normal storage pricing in the same simulation. Never replace
+        // caller-provided state or change the sender's balance for a self-transfer.
+        if request.estimate_empty_recipient
+            && overrides.state.is_none()
+            && let [call] = request.calls.as_slice()
+            && let Some(address) = call.to.to()
+            && let Ok(token) = TIP20Token::from_address(*address)
+            && let Ok(transfer) = ITIP20::transferCall::abi_decode_validate(&call.input)
+            && transfer.to != request.from.unwrap_or_default()
+            && !transfer.amount.is_zero()
+        {
+            let slot = token.balances[transfer.to].slot();
+            overrides.state = Some(
+                [(
+                    *address,
+                    AccountOverride::default().with_state_diff([(B256::from(slot), B256::ZERO)]),
+                )]
+                .into_iter()
+                .collect(),
+            );
+        }
         let fee_payer_access = strip_fee_payer_marker(&mut request, &evm_env);
         let estimate = self
             .spawn_blocking_io_with_state(at, move |this, state| {

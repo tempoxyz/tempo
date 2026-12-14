@@ -35,6 +35,11 @@ pub struct TempoTransactionRequest {
     #[deref_mut]
     pub inner: TransactionRequest,
 
+    /// Estimate a single TIP-20 transfer as if its recipient held no tokens.
+    /// Defaults to normal estimation. Not encoded in the signed transaction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub estimate_empty_recipient: bool,
+
     /// Optional fee token preference
     #[serde(default)]
     pub fee_token: Option<Address>,
@@ -441,6 +446,7 @@ impl<T: TransactionTrait + FeeToken> From<Signed<T>> for TempoTransactionRequest
 impl From<TempoTransaction> for TempoTransactionRequest {
     fn from(tx: TempoTransaction) -> Self {
         Self {
+            estimate_empty_recipient: false,
             fee_token: tx.fee_token,
             inner: TransactionRequest {
                 from: None,

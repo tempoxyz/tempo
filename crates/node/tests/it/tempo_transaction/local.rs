@@ -290,6 +290,55 @@ impl super::types::TestEnv for Localnet {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn fill_estimates_empty_recipient() -> eyre::Result<()> {
+    let mut env = Localnet::new().await?;
+    // Compare both recipients at the same head with identical calldata byte costs.
+    let recipient = Address::repeat_byte(0x11);
+    let funded = Address::repeat_byte(0x22);
+    env.fund_account(funded).await?;
+    let mut request = TempoTransactionRequest::default()
+        .with_fee_token(DEFAULT_FEE_TOKEN)
+        .call(create_transfer_call(
+            DEFAULT_FEE_TOKEN,
+            recipient,
+            U256::ONE,
+        ));
+    request.from = Some(env.funder_addr);
+    let empty = fill_request(env.provider(), &request).await?.gas_limit;
+    request.estimate_empty_recipient = true;
+    assert_eq!(
+        fill_request(env.provider(), &request).await?.gas_limit,
+        empty
+    );
+
+    request.calls = vec![create_transfer_call(DEFAULT_FEE_TOKEN, funded, U256::ONE)];
+    assert_eq!(
+        fill_request(env.provider(), &request).await?.gas_limit,
+        empty
+    );
+    request.estimate_empty_recipient = false;
+    assert!(fill_request(env.provider(), &request).await?.gas_limit < empty);
+
+    request.calls = vec![create_transfer_call(
+        DEFAULT_FEE_TOKEN,
+        env.funder_addr,
+        U256::ONE,
+    )];
+    let normal = fill_request(env.provider(), &request).await?.gas_limit;
+    request.estimate_empty_recipient = true;
+    assert_eq!(
+        fill_request(env.provider(), &request).await?.gas_limit,
+        normal
+    );
+    request.gas = Some(empty);
+    assert_eq!(
+        fill_request(env.provider(), &request).await?.gas_limit,
+        empty
+    );
+    Ok(())
+}
+
 /// From T14 a fee payer signature costs one cold account access, which the node's estimate includes
 /// only for a request marked as sponsored. `TempoGasFiller` estimates a sponsored request without
 /// the marker, so both providers must add that access when they fill: `TempoGasFiller` for a
