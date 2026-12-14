@@ -10,7 +10,7 @@ use evm2::{
     interpreter::{InstrStop, op},
 };
 use reth_evm::BlockExecutorFactory;
-use tempo_chainspec::{constants::gas::L1_COMMITMENT_READ_GAS, hardfork::TempoHardfork};
+use tempo_chainspec::{constants::gas::L1_READ_GAS, hardfork::TempoHardfork};
 use tempo_evm::TempoEvmTypes;
 use zone_precompiles::test_utils::MockL1Reader;
 
@@ -80,7 +80,7 @@ fn cold_loads_pay_a_tempo_read_from_t14() {
             assert_eq!(
                 load_gas(TempoHardfork::T14, opcode, targets)
                     - load_gas(TempoHardfork::T13, opcode, targets),
-                L1_COMMITMENT_READ_GAS,
+                L1_READ_GAS,
                 "{opcode} {targets:?}"
             );
         }

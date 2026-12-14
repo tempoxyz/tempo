@@ -864,7 +864,7 @@ mod tests {
         assert_eq!(
             zone.version.gas_params.cold_account_additional_cost(),
             tempo.version.gas_params.cold_account_additional_cost()
-                + tempo_chainspec::constants::gas::L1_COMMITMENT_READ_GAS
+                + tempo_chainspec::constants::gas::L1_READ_GAS
         );
     }
 

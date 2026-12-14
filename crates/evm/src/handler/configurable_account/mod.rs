@@ -13,7 +13,7 @@ use evm2::{
     registry::{HandlerError, HandlerResult},
     version::{GasId, GasParams},
 };
-use tempo_chainspec::{constants::gas::L1_COMMITMENT_READ_GAS, hardfork::TempoHardfork};
+use tempo_chainspec::{constants::gas::L1_READ_GAS, hardfork::TempoHardfork};
 use tempo_precompiles::{
     configurable_account::{
         ConfigurableAccount, UpgradeEligibility, registration_event, valid_account,
@@ -261,7 +261,7 @@ pub fn account_access_gas(gas: &GasParams, is_cold: bool) -> u64 {
 
 /// Intrinsic gas for the Tempo commitment reads (TIP-1154) of the accounts a zone transaction
 /// warms without paying a cold access: a full cold access for the sender, and
-/// [`L1_COMMITMENT_READ_GAS`] for the first call target unless it is the sender, a precompile or an
+/// [`L1_READ_GAS`] for the first call target unless it is the sender, a precompile or an
 /// address that can't be an account. Like every cold load, a target with zone code pays too, so
 /// the target isn't loaded here. A zone's gas schedule charges every other read through the cold
 /// access (see [`tempo_chainspec::gas_params::apply_zone`]). Zero on Tempo L1.
@@ -283,7 +283,7 @@ fn zone_commitment_reads_gas(
         return Ok(gas);
     };
     if to != envelope.caller() && valid_account(to, spec) && !host.precompiles().contains(&to) {
-        gas += L1_COMMITMENT_READ_GAS;
+        gas += L1_READ_GAS;
     }
     Ok(gas)
 }

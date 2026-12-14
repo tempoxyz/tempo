@@ -17,7 +17,7 @@ use evm2::{
     precompiles::PrecompileError,
 };
 use parking_lot::Mutex;
-use tempo_chainspec::constants::gas::L1_COMMITMENT_READ_GAS;
+use tempo_chainspec::constants::gas::L1_READ_GAS;
 use tempo_precompiles::{
     error::TempoPrecompileError, storage::vec::VecHandler,
     zone_factory::ZonePortalStorage as ZonePortal,
@@ -210,7 +210,7 @@ impl<P: L1StorageReader> L1State<P> {
         let gas_cost = if self.access_set.lock().contains(&key) {
             WARM_STORAGE_READ_COST
         } else if StorageCtx.spec().is_t16() {
-            COLD_SLOAD_COST + L1_COMMITMENT_READ_GAS
+            COLD_SLOAD_COST + L1_READ_GAS
         } else {
             COLD_SLOAD_COST
         };
@@ -430,7 +430,7 @@ mod tests {
     }
 
     #[test_case(TempoHardfork::T15, COLD_SLOAD_COST)]
-    #[test_case(TempoHardfork::T16, COLD_SLOAD_COST + L1_COMMITMENT_READ_GAS)]
+    #[test_case(TempoHardfork::T16, COLD_SLOAD_COST + L1_READ_GAS)]
     fn metered_l1_reads_are_cold_once_per_account_slot(
         spec: TempoHardfork,
         cold: u64,
@@ -458,7 +458,7 @@ mod tests {
     }
 
     #[test_case(TempoHardfork::T15, COLD_SLOAD_COST)]
-    #[test_case(TempoHardfork::T16, COLD_SLOAD_COST + L1_COMMITMENT_READ_GAS)]
+    #[test_case(TempoHardfork::T16, COLD_SLOAD_COST + L1_READ_GAS)]
     fn metered_l1_reads_charge_before_provider_fetch(
         spec: TempoHardfork,
         cold: u64,
