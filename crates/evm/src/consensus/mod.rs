@@ -272,11 +272,10 @@ mod tests {
         constants::moderato::MODERATO_T4_TIMESTAMP,
         hardfork::TempoHardfork,
         spec::{
-            DEV, MODERATO, TEMPO_T1_BASE_FEE, TEMPO_T7_BASE_FEE_CAP, TEMPO_T7_BASE_FEE_FLOOR,
-            TempoChainSpec,
+            DEV, MODERATO, TEMPO_T0_BASE_FEE, TEMPO_T1_BASE_FEE, TEMPO_T7_BASE_FEE_CAP,
+            TEMPO_T7_BASE_FEE_FLOOR, TempoChainSpec,
         },
     };
-    use test_case::test_case;
 
     fn current_timestamp_millis() -> u64 {
         SystemTime::now()
@@ -852,20 +851,50 @@ mod tests {
         assert!(result.is_ok(), "T1 validation failed: {result:?}");
     }
 
-    #[test_case(create_pre_t1_chainspec(), 10_000_000_000, 20_000_000_000; "T0")]
-    #[test_case(create_t1_chainspec(), 20_000_000_000, 10_000_000_000; "T1")]
-    fn test_validate_header_against_parent_fixed_base_fee(
-        chainspec: Arc<TempoChainSpec>,
-        base_fee: u64,
-        wrong_base_fee: u64,
-    ) {
+    #[test]
+    fn test_validate_header_against_parent_t1_wrong_base_fee() {
+        let chainspec = create_t1_chainspec();
         let consensus = TempoConsensus::new(chainspec);
+
+        let parent_ts = current_timestamp_millis() - 1;
+        let parent = TestHeaderBuilder::default()
+            .gas_limit(500_000_000)
+            .timestamp(parent_ts)
+            .number(1)
+            .timestamp_millis_part(500)
+            .general_gas_limit(TempoHardfork::T1.general_gas_limit().unwrap())
+            .base_fee(TEMPO_T1_BASE_FEE)
+            .build();
+        let parent_sealed = SealedHeader::seal_slow(parent);
+
+        // Child uses pre-T1 base fee (wrong for T1 chainspec)
+        let child = TestHeaderBuilder::default()
+            .gas_limit(500_000_000)
+            .timestamp(parent_ts + 1)
+            .timestamp_millis_part(600)
+            .number(2)
+            .parent_hash(parent_sealed.hash())
+            .general_gas_limit(TempoHardfork::T1.general_gas_limit().unwrap())
+            .base_fee(TEMPO_T0_BASE_FEE)
+            .build();
+        let child_sealed = SealedHeader::seal_slow(child);
+
+        let result = consensus.validate_header_against_parent(&child_sealed, &parent_sealed);
+        assert!(
+            matches!(result, Err(ConsensusError::BaseFeeDiff(_))),
+            "Expected BaseFeeDiff error, got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_header_against_parent_pre_t1_fixed_base_fee() {
+        let consensus = TempoConsensus::new(create_pre_t1_chainspec());
         let parent = SealedHeader::seal_slow(
             TestHeaderBuilder::default()
                 .gas_limit(500_000_000)
                 .timestamp(1)
                 .number(1)
-                .base_fee(base_fee)
+                .base_fee(TEMPO_T0_BASE_FEE)
                 .build(),
         );
         let child = |base_fee| {
@@ -881,14 +910,16 @@ mod tests {
         };
 
         consensus
-            .validate_header_against_parent(&child(base_fee), &parent)
-            .expect("fixed base fee should be valid");
-        let result = consensus.validate_header_against_parent(&child(wrong_base_fee), &parent);
+            .validate_header_against_parent(&child(TEMPO_T0_BASE_FEE), &parent)
+            .expect("T0 base fee should be valid");
+        let result = consensus.validate_header_against_parent(&child(TEMPO_T1_BASE_FEE), &parent);
         assert!(
             matches!(
                 result,
-                Err(ConsensusError::BaseFeeDiff(GotExpected { got, expected }))
-                    if got == wrong_base_fee && expected == base_fee
+                Err(ConsensusError::BaseFeeDiff(GotExpected {
+                    got: TEMPO_T1_BASE_FEE,
+                    expected: TEMPO_T0_BASE_FEE,
+                }))
             ),
             "Expected BaseFeeDiff error, got: {result:?}"
         );

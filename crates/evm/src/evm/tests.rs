@@ -3331,49 +3331,96 @@ fn test_block_executor_expiring_nonce_replay_error() -> eyre::Result<()> {
     Ok(())
 }
 
-/// 2D nonce and key authorization writes are already charged by intrinsic gas.
+/// 2D nonce writes are charged manually by intrinsic gas and must not use TIP-1060 accounting.
 #[test]
-fn test_intrinsic_gas_writes_do_not_settle_storage_credits() -> eyre::Result<()> {
+fn test_2d_nonce_preexecution_does_not_settle_nonce_storage_credits() -> eyre::Result<()> {
+    let key_pair = P256KeyPair::random();
+    let caller = key_pair.address;
+    let nonce_key = U256::from(42_u64);
+
+    let tx = TxBuilder::new()
+        .call_identity(&[])
+        .nonce_key(nonce_key)
+        .gas_limit(1_000_000)
+        .build();
+    let signed_tx = key_pair.sign_tx(tx)?;
+    let tx_env: TempoTxEnv =
+        Recovered::new_unchecked(TempoTxEnvelope::AA(signed_tx), caller).into();
+
+    let mut baseline_evm = funded_evm(TempoHardfork::T7, 0, caller);
+
+    create_storage_credits_account(&mut baseline_evm);
+    let baseline_result = baseline_evm.transact_commit(tx_env.clone())?;
+    assert!(
+        baseline_result.status,
+        "baseline 2D nonce tx should succeed"
+    );
+
+    let mut credited_evm = funded_evm(TempoHardfork::T7, 0, caller);
+
+    create_storage_credits_account(&mut credited_evm);
+    seed_storage_credit_balance(&mut credited_evm, NONCE_PRECOMPILE_ADDRESS, 1);
+    let credited_result = credited_evm.transact_commit(tx_env)?;
+    assert!(
+        credited_result.status,
+        "preseeded-credit 2D nonce tx should succeed"
+    );
+
+    assert_eq!(
+        credited_result.tx_gas_used(),
+        baseline_result.tx_gas_used(),
+        "2D nonce bookkeeping must not consume nonce storage credits for a gas discount"
+    );
+    assert_eq!(
+        storage_credit_balance(&mut credited_evm, NONCE_PRECOMPILE_ADDRESS),
+        1,
+        "2D nonce bookkeeping must not consume pre-existing nonce storage credits"
+    );
+
+    Ok(())
+}
+
+/// Key authorization writes are charged manually by intrinsic gas and must not use TIP-1060
+/// accounting.
+#[test]
+fn test_key_authorization_does_not_settle_keychain_storage_credits() -> eyre::Result<()> {
     let key_pair = P256KeyPair::random();
     let caller = key_pair.address;
     let key_auth =
         KeyAuthorization::unrestricted(1, SignatureType::Secp256k1, P256KeyPair::random().address);
     let key_auth_sig = key_pair.sign_webauthn(key_auth.signature_hash().as_slice())?;
 
-    for (tx, owner, expected_gas) in [
-        (
-            TxBuilder::new()
-                .nonce_key(U256::from(42_u64))
-                .gas_limit(1_000_000),
-            NONCE_PRECOMPILE_ADDRESS,
-            278_671,
-        ),
-        (
-            TxBuilder::new()
-                .key_authorization(key_auth.into_signed(PrimitiveSignature::WebAuthn(key_auth_sig)))
-                .gas_limit(2_000_000),
-            ACCOUNT_KEYCHAIN_ADDRESS,
-            548_427,
-        ),
-    ] {
-        let tx_env: TempoTxEnv = Recovered::new_unchecked(
-            TempoTxEnvelope::AA(key_pair.sign_tx(tx.call_identity(&[]).build())?),
-            caller,
-        )
-        .into();
-        let mut evm = funded_evm(TempoHardfork::T7, 0, caller);
-        seed_storage_credit_balance(&mut evm, owner, 1);
-        let result = evm.transact_commit(tx_env)?;
-        assert!(result.status, "{owner}: tx should succeed");
-        assert_eq!(
-            (
-                result.tx_gas_used(),
-                storage_credit_balance(&mut evm, owner)
-            ),
-            (expected_gas, 1),
-            "{owner}"
-        );
-    }
+    let tx = TxBuilder::new()
+        .call_identity(&[])
+        .key_authorization(key_auth.into_signed(PrimitiveSignature::WebAuthn(key_auth_sig)))
+        .gas_limit(2_000_000)
+        .build();
+    let signed_tx = key_pair.sign_tx(tx)?;
+    let tx_env: TempoTxEnv =
+        Recovered::new_unchecked(TempoTxEnvelope::AA(signed_tx), caller).into();
+
+    let mut baseline_evm = funded_evm(TempoHardfork::T7, 0, caller);
+    create_storage_credits_account(&mut baseline_evm);
+    let baseline_result = baseline_evm.transact_commit(tx_env.clone())?;
+    assert!(
+        baseline_result.status,
+        "baseline key authorization tx should succeed"
+    );
+
+    let mut credited_evm = funded_evm(TempoHardfork::T7, 0, caller);
+    create_storage_credits_account(&mut credited_evm);
+    seed_storage_credit_balance(&mut credited_evm, ACCOUNT_KEYCHAIN_ADDRESS, 1);
+    let credited_result = credited_evm.transact_commit(tx_env)?;
+    assert!(
+        credited_result.status,
+        "preseeded-credit key authorization tx should succeed"
+    );
+
+    assert_eq!(credited_result.tx_gas_used(), baseline_result.tx_gas_used());
+    assert_eq!(
+        storage_credit_balance(&mut credited_evm, ACCOUNT_KEYCHAIN_ADDRESS),
+        1
+    );
 
     Ok(())
 }
