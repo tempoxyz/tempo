@@ -330,11 +330,13 @@ fn rejecting_an_already_held_forkchoice_stops_the_actor() {
 }
 
 #[test]
-fn only_the_verification_waiting_on_a_failed_fetch_can_be_dropped() {
+fn a_failed_fetch_closes_both_joined_requests_but_not_a_later_retry() {
     // Drop the fetch for block one, then verify the same child again.
-    let report = executor::run(&[0, 0, 0, 0, 0, 5, 1, 7, 8, 8, 30, 1, 3, 51, 255, 3, 30, 1]);
+    let report = executor::run(&[
+        0, 0, 0, 0, 0, 5, 1, 8, 8, 8, 30, 1, 30, 1, 3, 51, 255, 3, 30, 1,
+    ]);
     assert_eq!(report.violations, vec![]);
-    assert_eq!(report.features.dropped_verifications, 1);
+    assert_eq!(report.features.dropped_verifications, 2);
     assert_eq!(report.features.accepted_verifications, 1);
 }
 
