@@ -43,10 +43,6 @@ pub fn configure_version(
     // reservoir model on earlier forks in tests.
     let tip1016_enabled = tip1016_enabled || spec.is_t17();
     if tip1016_enabled {
-        version.features.insert(EvmFeatures::EIP8037);
-        // TIP-1016 caps execution gas separately from the total transaction budget.
-        version.features.remove(EvmFeatures::BLOCK_GAS_LIMIT_CHECK);
-        version.tx_total_gas_cap = u64::from(u32::MAX);
         apply_t17(&mut version);
     } else {
         version.features.remove(EvmFeatures::EIP8037);
@@ -121,8 +117,13 @@ fn apply_t7(version: &mut Version) {
     gas[GasId::MaxRefundQuotient] = 1;
 }
 
-/// Applies the TIP-1016 regular/state split of the storage creation costs.
+/// Applies TIP-1016's feature flags, total transaction gas cap, and gas schedule.
 fn apply_t17(version: &mut Version) {
+    version.features.insert(EvmFeatures::EIP8037);
+    // TIP-1016 caps execution gas separately from the total transaction budget.
+    version.features.remove(EvmFeatures::BLOCK_GAS_LIMIT_CHECK);
+    version.tx_total_gas_cap = u64::from(u32::MAX);
+
     // TIP-1016 activates after TIP-1060 and inherits its storage-credit schedule.
     apply_t7(version);
     let gas = &mut version.gas_params;
