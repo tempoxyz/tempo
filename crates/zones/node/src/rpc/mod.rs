@@ -1593,12 +1593,19 @@ where
                 .map_err(map_simulation_error)?;
                 return to_raw(&result);
             };
+            let permit = self
+                .eth
+                .api
+                .acquire_owned_blocking_io()
+                .await
+                .map_err(internal)?;
             let (evm_env, block) = self.eth.api.evm_env_at(block).await?;
             let fee_payer_access = strip_fee_payer_marker(&mut request, &evm_env);
             let result = self
                 .eth
                 .api
                 .spawn_blocking_io_with_state(block, move |api, state| {
+                    let _permit = permit;
                     let (result, reads) = audit_reads(|| {
                         api.estimate_gas_with(
                             evm_env,
