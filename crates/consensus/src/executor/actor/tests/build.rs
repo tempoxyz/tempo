@@ -308,16 +308,24 @@ fn non_valid_parent_delivery_fails_the_build_without_walking_ancestors() {
             let parent = make_block(2, 2, ancestor.digest());
             let digest = parent.digest();
             h.execution.script_new_payload(digest, status);
+            // Hold the independent convergence probe open. The build must
+            // fail without waiting for that probe or fetching the ancestor.
+            let release = h
+                .execution
+                .script_delayed_new_payload(digest, Ok(PayloadStatusEnum::Syncing));
 
             let build = h.build(round(3), digest);
+            h.wait_until(|| h.marshal.waiters(digest) == 2).await;
             h.wait_until(|| h.marshal.fulfill_subscription(digest, parent.clone()))
                 .await;
             build
                 .await
                 .expect_err("only a VALID parent can start a build");
-            assert_eq!(h.execution.new_payloads(), vec![digest]);
+            h.wait_until(|| h.execution.new_payloads() == vec![digest, digest])
+                .await;
             assert_eq!(h.execution.fcus(), vec![STARTUP_FCU]);
-            assert!(h.marshal.subscribe_log().iter().all(|(d, _)| *d == digest));
+            assert_eq!(h.marshal.subscribe_log(), vec![(digest, round(2))]);
+            release.send(()).unwrap();
 
             // Failure releases the slot. The independent convergence target
             // can be superseded and subsequent consensus work still runs.
@@ -618,33 +626,28 @@ fn builds_at_or_below_finality_are_rejected_before_fetching() {
 }
 
 #[test_traced]
-fn canceling_a_queued_build_allows_head_fetch_while_the_slot_is_busy() {
+fn a_newer_head_is_fetched_while_a_build_waits_for_its_parent() {
     deterministic::Runner::default().start(|context| async move {
         let h = Harness::start_at_genesis(&context);
-        let block = make_block(1, 1, GENESIS);
-        let digest = block.digest();
-        let release = h
-            .execution
-            .script_delayed_new_payload(digest, Ok(PayloadStatusEnum::Valid));
-        let mut verify = Box::pin(h.verify(round(1), block));
-        assert!(futures::poll!(&mut verify).is_pending());
-        h.wait_until(|| h.execution.new_payloads() == vec![digest])
-            .await;
+        let parent = make_block(1, 1, GENESIS);
+        let digest = parent.digest();
+        let build = h.build(round(2), digest);
+        h.wait_until(|| h.marshal.waiters(digest) == 2).await;
+        assert_eq!(h.marshal.subscribe_log(), vec![(digest, round(1))]);
 
-        let parent = make_block(2, 2, digest).digest();
-        let build = h.build_on(round(3), 2, parent);
-        h.run_for(Duration::from_millis(10)).await;
-        assert!(h.marshal.subscribe_log().is_empty());
-
-        drop(build);
-        // Wake the actor without freeing the execution slot.
+        let head = make_block(3, 2, digest).digest();
         h.mailbox
-            .report_pending_head(round(4), (round(2).view(), parent))
+            .report_pending_head(round(4), (round(3).view(), head))
             .unwrap();
-        h.wait_until(|| h.marshal.open_subscriptions() == vec![(parent, round(2))])
-            .await;
-        release.send(()).unwrap();
-        verify.await.unwrap().unwrap();
+        h.wait_until(|| h.marshal.waiters(head) == 1).await;
+        assert_eq!(h.marshal.waiters(digest), 1);
+        assert!(h.execution.new_payloads().is_empty());
+
+        h.execution
+            .script_built_payload(built_payload(&make_block(2, 2, digest)));
+        assert!(h.marshal.fulfill_subscription(digest, parent));
+        build.await.expect("the build keeps its original parent");
+        assert_eq!(h.execution.new_payloads(), vec![digest]);
     });
 }
 
@@ -676,14 +679,13 @@ fn queued_build_is_checked_against_finality_when_scheduled() {
                 .is_none()
         );
 
-        // A newer head needs a fetch, but the queued build suppresses it
-        // until the build task aborts. No other event should be needed.
+        // The queued build must not delay fetching a newer head.
         let d2 = make_block(2, 2, d1).digest();
         h.mailbox
             .report_pending_head(round(3), (round(2).view(), d2))
             .unwrap();
-        h.run_for(Duration::from_millis(10)).await;
-        assert!(h.marshal.subscribe_log().is_empty());
+        h.wait_until(|| h.marshal.open_subscriptions() == vec![(d2, round(2))])
+            .await;
 
         release.send(()).unwrap();
         let _ = verify
@@ -695,8 +697,7 @@ fn queued_build_is_checked_against_finality_when_scheduled() {
         finalized
             .await
             .expect("rejecting the build should let finalization proceed");
-        h.wait_until(|| h.marshal.subscribe_log() == vec![(d2, round(2))])
-            .await;
+        assert_eq!(h.marshal.subscribe_log(), vec![(d2, round(2))]);
         assert!(h.execution.fcus().iter().all(|(_, _, attrs)| !attrs));
         assert_eq!(h.execution.new_payloads(), vec![d1, d1]);
     });

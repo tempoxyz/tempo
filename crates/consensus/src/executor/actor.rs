@@ -1554,22 +1554,11 @@ where
         }
     }
 
-    /// Keeps the pending head's body fetch and convergence walk in step with
-    /// the pending head. A running build or a queued build with a live
-    /// subscriber delivers the parent itself. Verifications are
-    /// not consulted here; they only take precedence at the engine slot, in
-    /// [`Self::start_next_execution_task`], and a body both walks need is
-    /// subscribed for once by the marshal actor.
+    /// Fetch the pending head independently of the engine slot. A build
+    /// may be working on an older parent; if both need the same body,
+    /// marshal shares the fetch between subscribers.
     fn update_block_fetches(&mut self) {
-        let building = self
-            .execution_task
-            .as_ref()
-            .is_some_and(|task| matches!(task.task_type, ExecutionTaskType::Build))
-            || self
-                .pending_build
-                .as_ref()
-                .is_some_and(|(_, _, build)| !build.response.is_canceled());
-        if building || !self.needs_head_delivery() {
+        if !self.needs_head_delivery() {
             self.pending_head_fetch = OptionFuture::none();
             return;
         }
@@ -2546,8 +2535,6 @@ async fn execute_build(
     let parent_digest = context.parent.1;
     let parent_round = Round::new(context.round.epoch(), context.parent.0);
     // A certified parent must be the finalized tip or come from a later round.
-    // Abort in the task so its completion wakes the actor to reconsider the
-    // pending head fetch that the queued build suppressed.
     if parent_digest != finalized_digest && parent_round <= finalized_round {
         warn!(
             %parent_round,
