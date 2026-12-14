@@ -519,8 +519,6 @@ where
             // State updates run first; the scheduler only fills the engine
             // slot, so it sees every walk or task they made ready.
             self.update_verifications();
-            self.pending_build
-                .take_if(|(_, _, build)| build.response.is_canceled());
             self.update_block_fetches();
             self.start_next_execution_task();
             self.update_fcu_heartbeat_timer();
@@ -1557,8 +1555,8 @@ where
     }
 
     /// Keeps the pending head's body fetch and convergence walk in step with
-    /// the pending head. Convergence does not run while a build is queued or
-    /// running: the build delivers the same parent itself. Verifications are
+    /// the pending head. A running build or a queued build with a live
+    /// subscriber delivers the parent itself. Verifications are
     /// not consulted here; they only take precedence at the engine slot, in
     /// [`Self::start_next_execution_task`], and a body both walks need is
     /// subscribed for once by the marshal actor.
@@ -1567,7 +1565,10 @@ where
             .execution_task
             .as_ref()
             .is_some_and(|task| matches!(task.task_type, ExecutionTaskType::Build))
-            || self.pending_build.is_some();
+            || self
+                .pending_build
+                .as_ref()
+                .is_some_and(|(_, _, build)| !build.response.is_canceled());
         if building || !self.needs_head_delivery() {
             self.pending_head_fetch = OptionFuture::none();
             return;
