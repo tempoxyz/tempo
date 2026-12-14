@@ -136,7 +136,8 @@ impl Diff {
         self.write(address, slot).map(|write| write.change.before)
     }
 
-    /// Storage writes on `contract` when it is running as a precompile.
+    /// `contract`'s changed slots, in slot order; empty unless the step changed a slot of it and
+    /// the diff traces it.
     pub(crate) fn contract_writes(&self, contract: Address) -> &[Write] {
         let start = self
             .writes

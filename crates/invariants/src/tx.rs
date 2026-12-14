@@ -333,7 +333,8 @@ impl Checked<TempoHardfork> for Tx {
     const CHECKS: &'static [Check<Self>] = CHECKS;
 }
 
-/// Sender state and creation counts observed around a committed non-system transaction.
+/// A committed non-system transaction with the state and effects around it that [`STATE_CHECKS`]
+/// judge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxState {
     /// The committed transaction.
