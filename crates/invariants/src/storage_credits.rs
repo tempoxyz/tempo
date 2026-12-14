@@ -149,10 +149,15 @@ impl<A> fmt::Display for CreditStep<A> {
 /// One non-exempt account's credit and storage-slot transition in a transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountCredits {
+    /// The account.
     pub owner: Address,
+    /// Its credit balance across the transaction, `None` when the state lacks it.
     pub credits: Option<Change<u64>>,
+    /// How many of its slots went from zero to non-zero.
     pub created: u64,
+    /// How many of its slots went from non-zero to zero.
     pub cleared: u64,
+    /// Whether the transaction created it and left it empty, as by self-destructing in creation.
     pub destroyed: bool,
 }
 
