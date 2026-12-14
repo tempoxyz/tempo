@@ -261,7 +261,7 @@ struct PendingWithdrawal {
     uint64 gasLimit; // max gas for IWithdrawalReceiver callback (0 = no callback)
     uint64 fallbackNonce; // resolves to the zone bounce-back recipient in ZoneOutbox
     bytes callbackData; // calldata for IWithdrawalReceiver (if gasLimit > 0)
-    bytes revealTo; // optional compressed secp256k1 pubkey for sender reveal encryption
+    bytes revealTo; // optional compressed secp256k1 pubkey for sender reveal encryption; empty from T15
 }
 
 /*//////////////////////////////////////////////////////////////

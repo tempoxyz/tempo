@@ -608,7 +608,7 @@ impl PaymentRules {
     }
 
     /// Returns `true` if `signature` is an allowed voucher signature encoding. Only the encoding
-    /// is checked. An SLH-DSA voucher (TIP-1190) never reaches this check: it exceeds the payment
+    /// is checked. A post-quantum voucher (TIP-1190, TIP-1193) never reaches this check: it exceeds the payment
     /// calldata bound, so its `settle` or `close` is a general transaction.
     fn is_valid_voucher_signature(self, signature: &[u8]) -> bool {
         super::tt_signature::PrimitiveSignature::from_bytes(signature).is_ok()

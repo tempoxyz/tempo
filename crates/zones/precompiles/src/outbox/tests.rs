@@ -926,3 +926,33 @@ fn withdrawals_to_deposit_addresses_are_rejected_from_t15() -> eyre::Result<()> 
     assert!(legacy.request_withdrawal(ALICE, call)?.is_success());
     Ok(())
 }
+
+/// From T15 (TIP-1202) a withdrawal cannot name a `revealTo` key, even a valid one.
+#[test]
+fn reveal_to_keys_are_rejected_from_t15() -> eyre::Result<()> {
+    let call = ZoneOutboxAbi::requestWithdrawal_0Call {
+        revealTo: alloy_primitives::bytes!(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        ),
+        ..withdrawal(1, BOB, 1)
+    };
+
+    let mut env = ZoneSpec {
+        hardfork: TempoHardfork::T15,
+        ..spec()
+    }
+    .apply()?;
+    assert_revert(
+        env.request_withdrawal(ALICE, call.clone()),
+        ZoneOutboxError::invalid_reveal_to(),
+    );
+    assert_revert(
+        env.request_withdrawal_revealing_org(ALICE, call.clone()),
+        ZoneOutboxError::invalid_reveal_to(),
+    );
+    assert!(env.pending_withdrawals().is_empty());
+
+    let mut legacy = spec().apply()?;
+    assert!(legacy.request_withdrawal(ALICE, call)?.is_success());
+    Ok(())
+}
