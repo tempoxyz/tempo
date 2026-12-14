@@ -42,7 +42,7 @@ const TIP20_APPROVE_SELECTOR: [u8; 4] = ITIP20::approveCall::SELECTOR;
 const TIP20_TRANSFER_WITH_MEMO_SELECTOR: [u8; 4] = ITIP20::transferWithMemoCall::SELECTOR;
 
 /// (T7+) Alias for zero remaining periodic spend, used to avoid clearing the storage slot.
-const ZERO_PERIODIC_REMAINING_SENTINEL: U256 = U256::MAX;
+pub const ZERO_PERIODIC_REMAINING_SENTINEL: U256 = U256::MAX;
 
 #[inline]
 pub fn is_constrained_tip20_selector(selector: [u8; 4]) -> bool {
