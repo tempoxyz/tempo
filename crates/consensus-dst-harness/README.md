@@ -139,6 +139,10 @@ start after the recovered floor. The runner checks reports and calls separately 
 lifetime, and still checks that execution finality never regresses across starts. A run permits up
 to four restarts. This is an executor crash, not a crash of the execution database.
 
+A restart may interrupt outstanding verifications. Before cleaning up the fake engine, the
+runner checks that every pending payload with a started resolver was canceled and removed
+(`EXEC-BUILD-NOT-CANCELED`). Jobs registered but never polled have no resolver to cancel.
+
 ### Epoch changes and boundary builds
 
 A trace with an epoch advance or boundary build uses a fixed epoch length of

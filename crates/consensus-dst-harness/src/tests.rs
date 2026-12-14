@@ -149,9 +149,19 @@ fn restart_cancels_inflight_work_before_reusing_the_engine() {
     ]);
     assert_eq!(report.violations, vec![]);
     assert_eq!(report.features.restarts, 1);
+    assert_eq!(report.features.restart_cancellations, 1);
     assert_eq!(report.features.failed_builds, 1);
     assert_eq!(report.features.delivered_builds, 1);
     assert_eq!(report.features.finalized_reports, 2);
+}
+
+#[test]
+fn a_completed_payload_is_not_a_restart_cancellation() {
+    let report = executor::run(&[0, 0, 0, 0, 0, 5, 1, 5, 41, 0, 3, 44, 3, 0xbf, 0x38]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.restarts, 1);
+    assert_eq!(report.features.delivered_builds, 1);
+    assert_eq!(report.features.restart_cancellations, 0);
 }
 
 #[test]

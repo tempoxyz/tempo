@@ -162,6 +162,8 @@ pub mod signature {
     pub const VERIFY_DROPPED: &str = "EXEC-VERIFY-DROPPED";
     /// A build delivered a payload on another parent than requested.
     pub const BUILD_WRONG_PARENT: &str = "EXEC-BUILD-WRONG-PARENT";
+    /// The old executor left an in-flight payload resolver alive across a restart.
+    pub const BUILD_NOT_CANCELED: &str = "EXEC-BUILD-NOT-CANCELED";
     /// The executor asked for a ceremony before validating its parent or used the wrong output.
     pub const BUILD_CEREMONY: &str = "EXEC-BUILD-CEREMONY";
     /// A proposal with an inconsistent body was retained for later delivery.
@@ -266,6 +268,8 @@ pub struct Features {
     pub malformed_builds: u64,
     /// Completed cold starts on the same engine and marshal, excluding the initial start.
     pub restarts: u64,
+    /// In-flight payload resolutions the old executor dropped during shutdown.
+    pub restart_cancellations: u64,
     /// Delivered blocks above the recovered marshal cursor at each interruption.
     pub replay_backlog: u64,
     /// Finalized epoch boundaries crossed.
@@ -1406,6 +1410,12 @@ impl Scenario {
         prior.finalized_reports += count(reports.iter());
         self.records.lock().violations.extend(violations);
 
+        // An FCU may have registered a job that the actor never polled. Only a
+        // resolver that took ownership of the receiver must cancel it on drop.
+        let resolving = self
+            .pending_payload_jobs()
+            .into_iter()
+            .filter(|job| calls[self.first_call..].contains(&ElCall::Resolve(*job)));
         self.harness.actor.abort();
         // Wait for the abort to actually drop the engine future and every outstanding
         // subscription before the new actor can race it. The runtime bounds all waits.
@@ -1415,6 +1425,18 @@ impl Scenario {
         ) {
             self.actor_exit = Some("unexpected completion while restarting".into());
             return;
+        }
+        let canceled = execution.canceled_payload_jobs();
+        let remaining = self.pending_payload_jobs();
+        for job in resolving {
+            if canceled.contains(&job) && !remaining.contains(&job) {
+                prior.restart_cancellations += 1;
+            } else {
+                self.records.lock().violations.push(Violation {
+                    signature: signature::BUILD_NOT_CANCELED,
+                    details: format!("payload resolver {job:?} survived executor shutdown"),
+                });
+            }
         }
         for (handle, _) in self.requests.drain(..) {
             match handle.await {
@@ -1427,7 +1449,7 @@ impl Scenario {
                 }
             }
         }
-        for job in self.pending_payload_jobs() {
+        for job in remaining {
             execution.abort_payload(job);
         }
         execution.fail_block_lookups(false);
