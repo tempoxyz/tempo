@@ -42,7 +42,7 @@ pub struct ZoneExecutionWitness {
     pub initial_tempo_header: TempoHeader,
     /// Deduplicated RLP-encoded account and storage proof nodes for all Tempo reads.
     pub tempo_state: Vec<Bytes>,
-    /// TIP-1173 expiring nonce set witness, present for T16 blocks.
+    /// TIP-1173 expiring nonce set witness, omitted when the block needs no proof nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expiring_nonce_witness: Option<ExpiringNonceWitness>,
 }

@@ -601,8 +601,8 @@ where
     }
 }
 
-/// Builds the TIP-1173 expiring nonce witness of a T16 `block` from its parent's set, which the
-/// node holds after executing the block. Returns `None` before T16.
+/// Builds the TIP-1173 witness from the parent set. Returns `None` if the block has no
+/// expiring nonce commitment or the transition needs no proof nodes.
 fn expiring_nonce_witness<P>(
     evm_config: &ZoneEvmConfig,
     provider: &P,
@@ -613,11 +613,11 @@ where
 {
     use tempo_evm::expiring_nonces::{BlockParams, ExpiringNonce};
 
-    let timestamp = block.header().timestamp();
-    let spec = evm_config.chain_spec().tempo_hardfork_at(timestamp);
-    if !spec.is_t16() {
+    if block.header().expiring_nonce_root.is_none() {
         return Ok(None);
     }
+    let timestamp = block.header().timestamp();
+    let spec = evm_config.chain_spec().tempo_hardfork_at(timestamp);
     let parent = provider
         .header(block.parent_hash())?
         .ok_or_eyre("parent header of the witnessed block not found")?;
@@ -632,10 +632,12 @@ where
         max_expiry_secs: spec.expiring_nonce_max_expiry_secs(),
     };
     let nodes = parent_set.witness(&params, &entries)?;
-    Ok(Some(zone_rpc::types::ExpiringNonceWitness {
-        parent_root: parent_set.root(),
-        nodes,
-    }))
+    Ok(
+        (!nodes.is_empty()).then(|| zone_rpc::types::ExpiringNonceWitness {
+            parent_root: parent_set.root(),
+            nodes,
+        }),
+    )
 }
 
 /// Fetch all L1 read proofs at the checkpoint selected by the opening advanceTempo transaction.

@@ -676,6 +676,16 @@ async fn test_batch_with_expiring_nonce_transactions_proves() -> eyre::Result<()
             .execute(tx.clone(), signature.clone())
             .await?;
         if i == 0 {
+            let witness: serde_json::Value = provider
+                .raw_request(
+                    "debug_zoneExecutionWitness".into(),
+                    (alloy::eips::BlockNumberOrTag::Number(block),),
+                )
+                .await?;
+            assert!(
+                witness.get("expiring_nonce_witness").is_none(),
+                "the first insertion into an empty set needs no proof nodes"
+            );
             assert!(
                 env.zone_chain.send(tx, signature).await.is_err(),
                 "the zone accepted a replay of an expiring nonce transaction"
