@@ -6,7 +6,9 @@ use alloy_consensus::transaction::SignerRecoverable;
 use alloy_eips::eip2718::Decodable2718;
 use alloy_network::TransactionBuilder;
 use alloy_primitives::Address;
+use alloy_sol_types::SolCall;
 use tempo_alloy::rpc::TempoTransactionRequest;
+use tempo_contracts::zones::{IZoneAddressRegistry, ZONE_ADDRESS_REGISTRY_ADDRESS};
 use tempo_primitives::TempoTxEnvelope;
 use zone_primitives::constants::CONTRACT_DEPLOYER_ALLOWLIST;
 
@@ -19,6 +21,49 @@ pub fn enforce_authorized(
 ) -> Result<(), JsonRpcError> {
     enforce_from(request, auth)?;
     enforce_contract_creation(request, auth.caller)
+}
+
+/// Whether `caller` may derive a TIP-1094 master ID's addresses and read its registration: it is
+/// the master ID's recipient or its nonzero creator. A zero caller never qualifies, so an
+/// unregistered ID (zero recipient and creator) matches no one.
+pub fn is_registration_party(caller: Address, recipient: Address, creator: Address) -> bool {
+    !caller.is_zero() && (caller == recipient || caller == creator)
+}
+
+/// Refuse simulations of TIP-1094 `registerMaster` unless the caller is its recipient or its
+/// named creator.
+///
+/// Its return value is the recipient's existing master ID, or the next sequential one, so a
+/// simulation for someone else reveals their registrations and the registration count. Submitting
+/// a registration on someone else's behalf is still allowed; only simulating one is refused.
+pub fn enforce_registration_party(
+    request: &TempoTransactionRequest,
+    caller: Address,
+) -> Result<(), JsonRpcError> {
+    let registers_other = |to: Option<Address>, input: &[u8]| {
+        to == Some(ZONE_ADDRESS_REGISTRY_ADDRESS)
+            && IZoneAddressRegistry::registerMasterCall::abi_decode(input)
+                .is_ok_and(|call| !is_registration_party(caller, call.recipient, call.creator))
+    };
+    let outer = registers_other(
+        request.inner.to.and_then(|to| to.to().copied()),
+        request
+            .inner
+            .input
+            .input()
+            .map(|input| input.as_ref())
+            .unwrap_or_default(),
+    );
+    let inner = request
+        .calls
+        .iter()
+        .any(|call| registers_other(call.to.to().copied(), &call.input));
+    if outer || inner {
+        return Err(JsonRpcError::invalid_params(
+            "registerMaster can only be simulated for the caller",
+        ));
+    }
+    Ok(())
 }
 
 /// Enforce that `from` matches the authenticated caller.
@@ -95,7 +140,10 @@ mod tests {
     use tempo_alloy::rpc::TempoTransactionRequest;
     use tempo_primitives::transaction::Call;
 
-    use super::{enforce_contract_creation, enforce_contract_creation_with_allowlist};
+    use super::{
+        IZoneAddressRegistry, SolCall, ZONE_ADDRESS_REGISTRY_ADDRESS, enforce_contract_creation,
+        enforce_contract_creation_with_allowlist, enforce_registration_party,
+    };
 
     fn call_target(byte: u8) -> TxKind {
         TxKind::Call(Address::repeat_byte(byte))
@@ -167,5 +215,42 @@ mod tests {
 
         assert!(enforce_contract_creation_with_allowlist(&request, caller, &[]).is_err());
         assert!(enforce_contract_creation_with_allowlist(&request, caller, &[caller]).is_ok());
+    }
+
+    #[test]
+    fn simulating_register_master_for_another_recipient_is_refused() {
+        let caller = Address::repeat_byte(0x11);
+        let call = |recipient: Address, creator: Address| {
+            let mut request = TempoTransactionRequest::default();
+            request.inner.to = Some(alloy_primitives::TxKind::Call(
+                ZONE_ADDRESS_REGISTRY_ADDRESS,
+            ));
+            request.inner.input = alloy_rpc_types_eth::TransactionInput::new(
+                IZoneAddressRegistry::registerMasterCall {
+                    recipient,
+                    creator,
+                    salt: alloy_primitives::B256::ZERO,
+                }
+                .abi_encode()
+                .into(),
+            );
+            request
+        };
+        const REFUSED: &str = "registerMaster can only be simulated for the caller";
+        let other = Address::repeat_byte(0x22);
+        assert!(enforce_registration_party(&call(caller, Address::ZERO), caller).is_ok());
+        assert!(enforce_registration_party(&call(other, caller), caller).is_ok());
+        assert_eq!(
+            enforce_registration_party(&call(other, Address::ZERO), caller)
+                .unwrap_err()
+                .message,
+            REFUSED
+        );
+        assert_eq!(
+            enforce_registration_party(&call(other, Address::repeat_byte(0x33)), caller)
+                .unwrap_err()
+                .message,
+            REFUSED
+        );
     }
 }

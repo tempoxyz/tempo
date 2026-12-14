@@ -2,8 +2,9 @@
 
 use std::{future::Future, pin::Pin};
 
-use alloy_primitives::{Address, B256, Bytes, U64, U256};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U256};
 use alloy_rpc_types_debug::ExecutionWitness;
+use jsonrpsee::types::ErrorObjectOwned;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, value::RawValue};
 use tempo_primitives::TempoHeader;
@@ -103,7 +104,21 @@ pub struct JsonRpcError {
     pub message: String,
     /// Optional additional data.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
+    pub data: Option<Box<RawValue>>,
+}
+
+/// Converts any error with a jsonrpsee conversion (such as reth's `EthApiError`) keeping its code,
+/// message and data, so `?` answers as Tempo's RPC does, for example code 3 and revert data for a
+/// revert.
+impl<E: Into<ErrorObjectOwned>> From<E> for JsonRpcError {
+    fn from(error: E) -> Self {
+        let error: ErrorObjectOwned = error.into();
+        Self {
+            code: error.code().into(),
+            message: error.message().to_owned(),
+            data: error.data().map(ToOwned::to_owned),
+        }
+    }
 }
 
 impl std::fmt::Display for JsonRpcError {
@@ -115,20 +130,22 @@ impl std::fmt::Display for JsonRpcError {
 impl JsonRpcError {
     /// Serialized response exceeded the configured response limit (-32008).
     pub fn response_too_large(limit: usize) -> Self {
-        Self {
-            code: -32008,
-            message: "Response is too big".to_string(),
-            data: Some(Value::String(format!("Exceeded max limit of {limit}"))),
-        }
+        ErrorObjectOwned::owned(
+            -32008,
+            "Response is too big",
+            Some(format!("Exceeded max limit of {limit}")),
+        )
+        .into()
     }
 
     /// Serialized batch response exceeded the configured response limit (-32011).
     pub fn batch_response_too_large(limit: usize) -> Self {
-        Self {
-            code: -32011,
-            message: "The batch response was too large".to_string(),
-            data: Some(Value::String(format!("Exceeded max limit of {limit}"))),
-        }
+        ErrorObjectOwned::owned(
+            -32011,
+            "The batch response was too large",
+            Some(format!("Exceeded max limit of {limit}")),
+        )
+        .into()
     }
 
     /// Method not found (-32601).
@@ -234,6 +251,38 @@ pub struct ZoneInfoResponse {
     pub tempo_block_number: U64,
 }
 
+/// Most user tags one `zone_deriveDepositAddresses` call accepts.
+pub const MAX_DERIVE_DEPOSIT_ADDRESSES: usize = 1024;
+
+/// Parameters of `zone_deriveDepositAddresses`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeriveDepositAddressesRequest {
+    /// A TIP-1094 master ID whose recipient or creator is the authenticated caller.
+    pub master_id: FixedBytes<4>,
+    /// User tags to derive addresses for, at most [`MAX_DERIVE_DEPOSIT_ADDRESSES`].
+    pub user_tags: Vec<u16>,
+    /// Address key version. Defaults to the highest settled version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u8>,
+}
+
+/// Result of `zone_deriveDepositAddresses`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeriveDepositAddressesResponse {
+    /// The settled zone block whose registry and keys the addresses were derived from.
+    pub zone_block_hash: B256,
+    /// Address key version used.
+    pub version: u8,
+    /// The recipient the master ID credits.
+    pub recipient: Address,
+    /// The creator named at registration, or zero when it has none.
+    pub creator: Address,
+    /// One deposit address per requested user tag, in request order.
+    pub addresses: Vec<Address>,
+}
+
 /// Local view of one sequencer node for `zone_getSequencerInfo`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -316,6 +365,12 @@ pub struct SequencerProgress {
     pub locally_applied_leadership_epoch: Option<U64>,
     /// Observed transitions whose activation boundary is still ahead of local consumption.
     pub pending_transitions: U64,
+    /// Finalized Tempo block of the latest Portal pause observation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finalized_tempo_block_number: Option<U64>,
+    /// Whether the Portal was paused at that observation.
+    #[serde(default)]
+    pub portal_paused: bool,
 }
 
 /// Promotion-readiness snapshot for `zone_getSequencerInfo`.
@@ -379,7 +434,9 @@ pub struct SequencerInfoResponse {
     /// Active finalized leader (multi-sequencer mode only, once observed).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_leader: Option<ActiveLeaderInfo>,
-    /// Exact local canonical tip usable as a forced-recovery point.
+    /// Highest locally persisted canonical block. Sequencers persist every block, so once the
+    /// leader stops the highest `local_tip` among the surviving quorum members is the
+    /// forced-recovery point.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_tip: Option<PeerTipInfo>,
     /// All configured manifest members with observed tip evidence.
@@ -405,6 +462,31 @@ pub struct SetLeaderResponse {
     pub relayer: Address,
     /// The requested leader's individual sequencer address.
     pub requested_leader: Address,
+}
+
+/// Response payload for `zone_forceRecovery`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForceRecoveryResponse {
+    /// What the node did with the directive.
+    pub status: ForceRecoveryStatus,
+    /// The recovery leader's individual sequencer address.
+    pub leader: Address,
+    /// Zone block the recovery leader builds on.
+    pub recovery_block_hash: B256,
+}
+
+/// Outcome of `zone_forceRecovery`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ForceRecoveryStatus {
+    /// The directive now governs the node's leadership schedule.
+    Installed,
+    /// The identical directive was already installed.
+    AlreadyInstalled,
+    /// A transition past the recovery epoch is already applied, so the directive no longer
+    /// applies.
+    Completed,
 }
 
 macro_rules! define_methods {
@@ -465,6 +547,7 @@ define_methods! {
     ZoneGetAuthorizationTokenInfo => "zone_getAuthorizationTokenInfo",
     ZoneGetZoneInfo => "zone_getZoneInfo",
     ZoneGetEncryptionKey => "zone_getEncryptionKey",
+    ZoneDeriveDepositAddresses => "zone_deriveDepositAddresses",
     EthGetTransactionByHash => "eth_getTransactionByHash",
     EthGetTransactionReceipt => "eth_getTransactionReceipt",
     EthGetLogs => "eth_getLogs",
@@ -509,5 +592,35 @@ fn deserialize_request_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<
         _ => Err(de::Error::custom(format_args!(
             "request id must be null, a number, or a string of at most {MAX_REQUEST_ID_LEN} bytes"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_error_object_keeps_code_message_and_data() {
+        let error = JsonRpcError::from(ErrorObjectOwned::owned(
+            3,
+            "execution reverted",
+            Some("0x82b42900"),
+        ));
+
+        assert_eq!(error.code, 3);
+        assert_eq!(error.message, "execution reverted");
+        assert_eq!(
+            error.data.as_deref().map(RawValue::get),
+            Some(r#""0x82b42900""#)
+        );
+    }
+
+    #[test]
+    fn from_error_object_without_data_has_none() {
+        let error =
+            JsonRpcError::from(ErrorObjectOwned::owned(-32000, "nonce too low", None::<()>));
+
+        assert_eq!(error.code, -32000);
+        assert!(error.data.is_none());
     }
 }

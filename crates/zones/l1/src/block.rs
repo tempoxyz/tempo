@@ -16,6 +16,16 @@ pub struct L1BlockDeposits {
 }
 
 impl L1BlockDeposits {
+    /// Number of entries the next full block executes across the supplied L1 range.
+    pub fn execution_len(blocks: &[Self]) -> usize {
+        zone_primitives::deposit_queue::execution_prefix(
+            blocks
+                .iter()
+                .flat_map(|block| &block.events.deposits)
+                .map(|entry| matches!(entry, L1Deposit::ForcedExit(_))),
+        )
+    }
+
     /// Prepare portal work accumulated across checkpoint-only blocks for one full import.
     pub async fn prepare_many(
         blocks: Vec<Self>,
@@ -23,6 +33,20 @@ impl L1BlockDeposits {
         portal_address: Address,
     ) -> eyre::Result<PreparedL1Block> {
         let follows_checkpoint_blocks = blocks.len() > 1;
+        let mut remaining = Self::execution_len(&blocks);
+        // The suffix authenticates the range but needs no keys or decryption proofs.
+        let mut suffix = Vec::new();
+        let mut blocks = blocks;
+        for block in &mut blocks {
+            let entries = &mut block.events.deposits;
+            let count = remaining.min(entries.len());
+            remaining -= count;
+            suffix.extend(
+                entries
+                    .drain(count..)
+                    .map(|entry| entry.to_abi_queued_deposit()),
+            );
+        }
         let mut blocks = blocks.into_iter();
         let first = blocks
             .next()
@@ -36,9 +60,10 @@ impl L1BlockDeposits {
             prepared.recipients.extend(next.recipients);
             prepared.enabled_tokens.extend(next.enabled_tokens);
         }
+        prepared.queued_deposits.extend(suffix);
         eyre::ensure!(
-            prepared.queued_deposits.len() <= zone_primitives::constants::MAX_UNPROCESSED_DEPOSITS,
-            "outstanding deposit suffix exceeds protocol capacity"
+            prepared.queued_deposits.len() <= zone_primitives::constants::DEPOSITS_PER_BUCKET,
+            "deposit range exceeds protocol capacity"
         );
         eyre::ensure!(
             prepared.enabled_tokens.len()
@@ -72,7 +97,7 @@ impl L1BlockDeposits {
             let key_index = match deposit {
                 L1Deposit::Deposit(d) => d.key_index,
                 L1Deposit::ForcedExit(d) => d.entry.keyIndex,
-                L1Deposit::WithdrawalBounceBack(_) => continue,
+                L1Deposit::WithdrawalBounceBack(_) | L1Deposit::ZoneVirtual(_) => continue,
             };
             encrypted_deposits += 1;
             if let Entry::Vacant(entry) = keys.entry(key_index) {
@@ -147,7 +172,7 @@ pub struct PreparedL1Block {
     /// ABI-encoded deposits, forced requests, and internal withdrawal bounce-backs.
     #[serde(skip)]
     pub queued_deposits: Vec<abi::QueuedDeposit>,
-    /// Decryption data for every encrypted queue entry, in order.
+    /// Decryption data for every executed encrypted queue entry, in order.
     #[serde(skip)]
     pub decryptions: Vec<abi::DecryptionData>,
     /// Decrypted zone recipient of each entry in `decryptions`, or `None` when decryption failed

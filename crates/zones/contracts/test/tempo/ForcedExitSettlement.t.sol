@@ -11,6 +11,7 @@ import {
 } from "../../src/runtime/interfaces/IZone.sol";
 import { getBlockHash } from "../../src/runtime/libraries/BlockHashHistory.sol";
 import { Verifier } from "../../src/runtime/tempo/Verifier.sol";
+import { WithdrawalHasher } from "../mocks/WithdrawalHasher.sol";
 import { ForcedExitTest } from "./ForcedExit.t.sol";
 import { Vm } from "forge-std/Vm.sol";
 
@@ -105,8 +106,7 @@ contract ForcedExitSettlementTest is ForcedExitTest {
     }
 
     function test_activated_forced_requests_use_existing_selector_statement_and_event() public {
-        uint64 count =
-            (portal.MAX_UNPROCESSED_DEPOSITS() - 20) / portal.FORCED_EXIT_ADMISSION_WEIGHT();
+        uint64 count = 16;
         for (uint64 i; i < count; ++i) {
             request(384);
         }
@@ -157,7 +157,8 @@ contract ForcedExitSettlementTest is ForcedExitTest {
             0,
             1,
             "",
-            ""
+            "",
+            0
         );
         withdrawals[1] = Withdrawal(
             address(pathUSD),
@@ -168,10 +169,12 @@ contract ForcedExitSettlementTest is ForcedExitTest {
             0,
             2,
             "",
-            ""
+            "",
+            0
         );
-        bytes32 queue = keccak256(abi.encode(withdrawals[1], bytes32(0)));
-        queue = keccak256(abi.encode(withdrawals[0], queue));
+        WithdrawalHasher hasher = new WithdrawalHasher();
+        bytes32 queue = hasher.hashWithTail(withdrawals[1], bytes32(0));
+        queue = hasher.hashWithTail(withdrawals[0], queue);
         uint64 tempo = uint64(vm.getBlockNumber());
         vm.roll(vm.getBlockNumber() + 1);
         this.submit(tempo, 2, queue, certificate(tempo, 2, queue));

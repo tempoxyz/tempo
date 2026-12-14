@@ -2,23 +2,16 @@
 pragma solidity ^0.8.13;
 
 import {
-    BlockTransition,
     Capability,
     DepositPayload,
-    DepositQueueTransition,
     DepositType,
     ENCRYPTION_KEY_GRACE_PERIOD,
     ForcedExit,
-    ForcedExitMetadata,
-    IVerifier,
     IZonePortal,
-    Withdrawal,
-    WithdrawalBounceBackDeposit,
     ZONE_FACTORY_ADDRESS,
     ZONE_MESSENGER_ADDRESS,
     ZONE_VERIFIER_ADDRESS
 } from "../../src/runtime/interfaces/IZone.sol";
-import { DepositQueueLib } from "../../src/runtime/libraries/DepositQueueLib.sol";
 import { ZonePortal } from "../../src/runtime/tempo/ZonePortal.sol";
 import { BaseTest } from "../BaseTest.t.sol";
 import { Vm } from "forge-std/Vm.sol";
@@ -26,32 +19,9 @@ import { StdPrecompiles } from "tempo-std/StdPrecompiles.sol";
 import { ITIP20 } from "tempo-std/interfaces/ITIP20.sol";
 import { ITIP403Registry } from "tempo-std/interfaces/ITIP403Registry.sol";
 
-/// Internal queue access exists only in the test fixture, never the portal ABI.
-contract ForcedExitPortalHarness is ZonePortal {
-
-    function seedTestLegacyQueue(uint64 count, uint64 processed) external {
-        depositCount = count;
-        lastProcessedDepositNumber = processed;
-    }
-
-    function confirmTestDeposits(uint64 number) external {
-        _confirmDeposits(number);
-    }
-
-    function enqueueTestBounceBack(address token) external {
-        _recordDeposit(
-            DepositQueueLib.enqueue(
-                currentDepositQueueHash, WithdrawalBounceBackDeposit(token, address(1), 1)
-            ),
-            MAX_UNPROCESSED_DEPOSITS
-        );
-    }
-
-}
-
 contract ForcedExitTest is BaseTest {
 
-    ForcedExitPortalHarness portal;
+    ZonePortal portal;
     bytes32 constant G_X = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798;
     uint128 constant FEE = 100_000;
     uint64 constant REJECT_ALL_POLICY_ID = 0;
@@ -70,7 +40,7 @@ contract ForcedExitTest is BaseTest {
     }
 
     function initializePortal() internal {
-        portal = new ForcedExitPortalHarness();
+        portal = new ZonePortal();
         address[] memory sequencers = new address[](1);
         sequencers[0] = sequencer;
         vm.prank(ZONE_FACTORY_ADDRESS);
@@ -119,9 +89,6 @@ contract ForcedExitTest is BaseTest {
         assertEq(portal.forcedExitCount(), 0);
         assertEq(portal.depositCount(), 0);
         assertEq(portal.currentDepositQueueHash(), bytes32(0));
-        (address token, uint64 number) = portal.forcedExitRequests(1);
-        assertEq(token, address(0));
-        assertEq(number, 0);
     }
 
     function test_activationDefaultsToZeroAndBlocksAdmission() public {
@@ -184,9 +151,6 @@ contract ForcedExitTest is BaseTest {
             portal.currentDepositQueueHash(),
             keccak256(abi.encode(DepositType.ForcedExit, entry, previous))
         );
-        (address token, uint64 storedNumber) = portal.forcedExitRequests(id);
-        assertEq(token, address(pathUSD));
-        assertEq(storedNumber, number);
         assertEq(pathUSD.balanceOf(alice), balance - 1e6 - FEE);
         assertEq(pathUSD.balanceOf(admin), adminBalance + FEE);
         assertEq(pathUSD.balanceOf(address(portal)), 1e6);
@@ -446,9 +410,6 @@ contract ForcedExitTest is BaseTest {
         assertEq(portal.depositCount(), depositCount);
         assertEq(portal.currentDepositQueueHash(), queueHash);
         assertEq(portal.forcedExitCount(), 0);
-        (address token, uint64 number) = portal.forcedExitRequests(1);
-        assertEq(token, address(0));
-        assertEq(number, 0);
 
         vm.prank(address(portal));
         registry.setReceivePolicy(ALLOW_ALL_POLICY_ID, ALLOW_ALL_POLICY_ID, address(0));
@@ -494,237 +455,22 @@ contract ForcedExitTest is BaseTest {
         request(384);
         assertEq(portal.lastProcessedEnabledTokenCount(), 7);
         assertTrue(portal.tokenEnablementCursorInitialized());
-        assertTrue(portal.transfersEnabled());
         assertEq(portal.forcedExitVersion(), 1);
         assertEq(portal.forcedExitCount(), 1);
-        assertEq(
-            uint256(vm.load(address(portal), bytes32(uint256(28)))),
-            cursor | (uint256(1) << 80) | (uint256(1) << 144)
-        );
-        bytes32 metadataSlot = keccak256(abi.encode(uint64(1), uint256(29)));
-        assertEq(
-            uint256(vm.load(address(portal), metadataSlot)),
-            uint256(uint160(address(pathUSD))) | (uint256(1) << 160)
-        );
+        assertEq(uint256(vm.load(address(portal), bytes32(uint256(28)))), cursor);
     }
 
-    function test_legacyOutstandingQueueNeedsNoWeightMigration() public {
-        // An upgraded portal has zero forced requests; existing deposits still cost one unit.
-        portal.seedTestLegacyQueue(300, 100);
-        uint64 maximum = portal.MAX_UNPROCESSED_DEPOSITS() - 20;
-        vm.expectRevert(
-            abi.encodeWithSelector(IZonePortal.DepositBlockCapacityExceeded.selector, maximum)
-        );
-        request(384);
-        portal.confirmTestDeposits(104);
-        (, uint64 number) = request(384);
-        assertEq(number, 301);
-        vm.expectRevert(
-            abi.encodeWithSelector(IZonePortal.DepositBlockCapacityExceeded.selector, maximum)
-        );
-        request(384);
-        portal.confirmTestDeposits(301);
-        request(384);
-    }
-
-    function test_sharedCapacityRetainsBounceBackReserve() public {
-        uint64 maximum = portal.MAX_UNPROCESSED_DEPOSITS() - 20;
-        vm.prank(alice);
-        portal.depositEncrypted(address(pathUSD), 1e6, 0, _depositPayload(alice, 0), alice);
-        uint64 weight = portal.FORCED_EXIT_ADMISSION_WEIGHT();
-        uint64 requests = (maximum - 1) / weight;
-        for (uint256 i; i < requests; ++i) {
+    function test_forcedExitsShareUnboundedCheckpointQueue() public {
+        uint64 count = portal.DEPOSITS_PER_BUCKET();
+        for (uint64 i; i < count; ++i) {
             request(384);
         }
-        // Fill the remaining shared units with ordinary deposits.
-        uint64 ordinary = maximum - requests * weight;
-        for (uint256 i = 1; i < ordinary; ++i) {
-            vm.prank(alice);
-            portal.depositEncrypted(address(pathUSD), 1e6, 0, _depositPayload(alice, 0), alice);
-        }
-        uint256 balance = pathUSD.balanceOf(alice);
-        bytes32 hash = portal.currentDepositQueueHash();
-        vm.expectRevert(
-            abi.encodeWithSelector(IZonePortal.DepositBlockCapacityExceeded.selector, maximum)
-        );
-        request(384);
-        vm.expectRevert(
-            abi.encodeWithSelector(IZonePortal.DepositBlockCapacityExceeded.selector, maximum)
-        );
-        vm.prank(alice);
-        portal.depositEncrypted(address(pathUSD), 1e6, 0, _depositPayload(alice, 0), alice);
-        assertEq(pathUSD.balanceOf(alice), balance);
-        assertEq(portal.currentDepositQueueHash(), hash);
-        assertEq(portal.forcedExitCount(), requests);
-        for (uint256 i = 0; i < 20; ++i) {
-            portal.enqueueTestBounceBack(address(pathUSD));
-        }
-        assertEq(portal.depositCount(), requests + ordinary + 20);
-        vm.roll(block.number + 1);
-        vm.expectRevert(
-            abi.encodeWithSelector(IZonePortal.DepositBlockCapacityExceeded.selector, maximum)
-        );
-        request(384);
-        // Processing one ordinary and one forced entry frees 15 units, but
-        // the 20 reserved units still prevent another public admission.
-        portal.confirmTestDeposits(2);
-        vm.expectRevert(
-            abi.encodeWithSelector(IZonePortal.DepositBlockCapacityExceeded.selector, maximum)
-        );
-        request(384);
-        portal.confirmTestDeposits(4);
-        request(384);
-        assertEq(portal.forcedExitCount(), requests + 1);
-        portal.confirmTestDeposits(portal.depositCount());
-        request(384);
-        assertEq(portal.forcedExitCount(), requests + 2);
-    }
-
-    function settle(uint64 number, bytes32 withdrawalHash) internal {
-        vm.mockCall(
-            ZONE_VERIFIER_ADDRESS,
-            abi.encodeWithSelector(IVerifier.verify.selector),
-            abi.encode(true)
-        );
-        vm.roll(block.number + 1);
-        vm.startPrank(sequencer);
-        _submitBatch(
-            portal,
-            uint64(block.number - 1),
-            0,
-            BlockTransition(portal.blockHash(), keccak256(abi.encode(block.number))),
-            DepositQueueTransition(
-                bytes32(0),
-                portal.currentDepositQueueHash(),
-                portal.lastProcessedDepositNumber(),
-                number
-            ),
-            withdrawalHash,
-            "",
-            ""
-        );
-        vm.stopPrank();
-    }
-
-    function test_weightedWithdrawalPreflightAndSettlementRecovery() public {
-        for (uint256 i; i < 15; ++i) {
-            request(384);
-        }
-        assertEq(portal.remainingDepositCapacity(), 20);
-        for (uint256 i; i < 19; ++i) {
-            portal.enqueueTestBounceBack(address(pathUSD));
-        }
-        assertEq(portal.depositCount(), 34);
-        assertEq(portal.remainingDepositCapacity(), 1);
-
-        // A revoked/unlisted recipient forces both withdrawals to bounce back.
-        Withdrawal memory withdrawal =
-            Withdrawal(address(pathUSD), bytes32(0), address(0xdead), 1, bytes32(0), 0, 1, "", "");
-        Withdrawal[] memory withdrawals = new Withdrawal[](2);
-        withdrawals[0] = withdrawal;
-        withdrawals[1] = withdrawal;
-        bytes32 suffix = keccak256(abi.encode(withdrawal, bytes32(0)));
-        bytes32 root = keccak256(abi.encode(withdrawal, suffix));
-        settle(0, root);
-        bytes32 depositsBefore = portal.currentDepositQueueHash();
-        // Previously passed the entry-count preflight and failed on the second bounce-back.
-        vm.expectRevert(
-            abi.encodeWithSelector(IZonePortal.DepositBlockCapacityExceeded.selector, uint64(230))
-        );
-        vm.prank(sequencer);
-        portal.processWithdrawals(withdrawals, bytes32(0));
-        assertEq(portal.withdrawalQueueSlot(0), root);
-        assertEq(portal.currentDepositQueueHash(), depositsBefore);
-        assertEq(portal.depositCount(), 34);
-
-        // Capacity must be rejected before queue validation or delivery starts.
-        Withdrawal[] memory invalidWithdrawals = new Withdrawal[](2);
-        vm.expectRevert(
-            abi.encodeWithSelector(IZonePortal.DepositBlockCapacityExceeded.selector, uint64(230))
-        );
-        vm.prank(sequencer);
-        portal.processWithdrawals(invalidWithdrawals, bytes32(0));
-
-        vm.prank(sequencer);
-        portal.processWithdrawals(_singleWithdrawal(withdrawal), suffix);
-        assertEq(portal.remainingDepositCapacity(), 0);
-        assertEq(portal.withdrawalQueueSlot(0), suffix);
-        vm.expectRevert(
-            abi.encodeWithSelector(IZonePortal.DepositBlockCapacityExceeded.selector, uint64(230))
-        );
-        vm.prank(sequencer);
-        portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
-
-        // Real submitBatch updates both cursors; processing a forced entry frees 14 units.
-        settle(1, bytes32(0));
-        assertEq(portal.remainingDepositCapacity(), 14);
-        assertEq(uint256(vm.load(address(portal), bytes32(uint256(30)))), 1);
-        vm.prank(sequencer);
-        portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
-        assertEq(portal.remainingDepositCapacity(), 13);
-        assertEq(portal.withdrawalQueueSlot(0), bytes32(0));
-        settle(portal.depositCount(), bytes32(0));
-        assertEq(portal.remainingDepositCapacity(), 230);
-        assertEq(uint256(vm.load(address(portal), bytes32(uint256(30)))), 15);
-        // Admission identity remains available for authenticated historical reads.
-        (, uint64 depositNumber) = portal.forcedExitRequests(15);
-        assertEq(depositNumber, 15);
-        request(384);
-        assertEq(portal.remainingDepositCapacity(), 216);
-    }
-
-    function testFuzz_mixedPrefixesReleaseExactlyTheirAdmissionWeight(uint8 rawForced) public {
-        uint64 forced = uint64(bound(rawForced, 0, 14));
-        for (uint64 i; i < forced; ++i) {
-            portal.enqueueTestBounceBack(address(pathUSD));
-            request(384);
-        }
-        uint64 used = forced * 15;
-        assertEq(portal.remainingDepositCapacity(), 230 - used);
-        for (uint64 number = 1; number <= forced * 2; ++number) {
-            portal.confirmTestDeposits(number);
-            used -= number % 2 == 0 ? 14 : 1;
-            assertEq(portal.remainingDepositCapacity(), 230 - used);
-            // A repeated cursor must not release the same forced request twice.
-            portal.confirmTestDeposits(number);
-            assertEq(portal.remainingDepositCapacity(), 230 - used);
-            assertEq(uint256(vm.load(address(portal), bytes32(uint256(30)))), number / 2);
-        }
-        request(384);
-        assertEq(portal.remainingDepositCapacity(), 216);
-    }
-
-    function test_ordinaryDepositsDoNotWriteForcedExitAccounting() public {
-        // Seed token backing and queue state so each measured deposit updates nonzero slots.
-        vm.prank(alice);
-        portal.depositEncrypted(address(pathUSD), 1e6, 0, _depositPayload(alice, 0), alice);
-        // Exercise no forced requests, a pending request, then a fully processed request.
-        string[3] memory labels = [
-            "deposit before forced exits",
-            "deposit with pending forced exit",
-            "deposit after settled forced exit"
-        ];
-        for (uint256 phase; phase < 3; ++phase) {
-            if (phase == 1) request(384);
-            if (phase == 2) settle(portal.depositCount(), bytes32(0));
-            vm.cool(address(portal));
-            vm.cool(address(pathUSD));
-            vm.record();
-            vm.prank(alice);
-            portal.depositEncrypted(address(pathUSD), 1e6, 0, _depositPayload(alice, 0), alice);
-            emit log_named_uint(labels[phase], vm.lastCallGas().gasTotalUsed);
-            (, bytes32[] memory writes) = vm.accesses(address(portal));
-            for (uint256 i; i < writes.length; ++i) {
-                // No counter at slot 30 and no per-entry checkpoint mapping writes.
-                assertLt(uint256(writes[i]), 30);
-            }
-            vm.record();
-            portal.enqueueTestBounceBack(address(pathUSD));
-            (, writes) = vm.accesses(address(portal));
-            for (uint256 i; i < writes.length; ++i) {
-                assertLt(uint256(writes[i]), 30);
-            }
-        }
+        bytes32 checkpoint = portal.currentDepositQueueHash();
+        (uint64 id, uint64 number) = request(384);
+        assertEq(number, count + 1);
+        assertEq(id, number);
+        assertEq(portal.depositBuckets(1), checkpoint);
+        assertEq(portal.lastProcessedDepositNumber(), 0);
     }
 
 }

@@ -110,7 +110,7 @@ export L1_RPC_URL="wss://rpc.moderato.tempo.xyz"
 
 **Devnet:**
 ```bash
-export L1_RPC_URL="wss://rpc.devnet.tempoxyz.dev"
+export L1_RPC_URL="wss://rpc.devnet.tempoxyz.net"
 ```
 
 ### 2. Generate Admin and Sequencer Keys
@@ -210,6 +210,9 @@ ZONE_FACTORY_OWNER_KEY="$SEQUENCER_KEY" cargo zone-xtask create-zone \
 `create-zone` requires the admin address explicitly. Keep the matching `ADMIN_KEY`
 available for admin-only portal calls such as changing either mode or account roles,
 enabling tokens, and pausing or resuming deposits.
+
+On an L1 whose genesis sets its own `zoneVerifier` PCRs, pass `--l1-genesis <PATH>` to copy them
+into the zone genesis, so the sequencer authenticates the provers the L1 accepts.
 
 #### Safe-owned ZoneFactory
 
@@ -462,22 +465,25 @@ check status first.
 ### Enabling zone transfers
 
 Zone-internal TIP-20 transfers (`transfer`, `transferFrom`, and their memo variants) are
-off by default. From T15, the portal admin can opt a zone in:
+off by default. From T15, a zone admits them once the portal admin turns on ZoneIdentity
+enforcement (TIP-1180), and then only the transfers its org rules allow:
 
 ```bash
 export L1_RPC_URL=https://...
 export L1_PORTAL_ADDRESS=0x<portal>
 export ADMIN_KEY=0x<portal-admin-private-key>
 
-just set-transfers-enabled true
+just set-identity-config 0x<registrar> true
 ```
 
-Pass `false` to disable transfers again. A Safe admin can use
-`cargo zone-xtask set-transfers-enabled --enabled --safe-address ... --safe-output ...`;
-omit `--enabled` to create a disable proposal. Transfers require T15 on both chains: on Tempo,
-T15 adds `setTransfersEnabled` to the portal, and the zone checks T15 against its own genesis
+Set up orgs, members and edges on the zone before turning enforcement on: with enforcement on,
+deposits to accounts in no org bounce. Pass `false` to stop enforcing and disable transfers
+again. A Safe admin can use
+`cargo zone-xtask set-identity-config <registrar> --enforced --safe-address ... --safe-output ...`;
+omit `--enforced` to create a disable proposal. Transfers require T15 on both chains: on Tempo,
+T15 adds `setIdentityConfig` to the portal, and the zone checks T15 against its own genesis
 fork schedule (`t15Time`). A zone whose genesis does not schedule T15 rejects transfers even
-after the opt-in. Zone transactions see the change once the zone has
+after enforcement is on. Zone transactions see the change once the zone has
 finalized the Tempo block that recorded it. Abdicating `AccessPolicy` freezes the current
 setting once the 30-day abdication delay has passed. Sequencers running the deposit allowlist
 also admit only transfers between listed accounts; see
@@ -914,6 +920,7 @@ Zones inherit the Tempo L1 EVM but replace, disable, or pass through each precom
 | Precompile | Address | Description |
 |------------|---------|-------------|
 | TempoStateReader | `0x1c00…0004` | Reads L1 contract storage from zone contracts via the L1 state cache. |
+| ZoneAddressRegistry | `0x1c00…0005` | TIP-1094 zone recipient registry from T15: maps zone master IDs to recipients for virtual deposits. Separate from the TIP-1022 `AddressRegistry` at `0xFDC0…0000`. |
 
 ## Configuration
 
@@ -952,8 +959,7 @@ cast code 0x5A4d000000000000000000000000000000000000 --rpc-url "$ETH_RPC_URL"
 | `--sequencer` | false | Enable sequencer mode for block production and withdrawal batch submission |
 | `--sequencer-key-file` | (required for sequencing) | Owner-readable file or FIFO containing the sequencer private key |
 | `--sequencer.enable-prover` | false | Require Nitro-attested SPF validation before settlement; requires a sequencer and is rejected on `rpc_only` P2P followers |
-| `--sequencer.prover-address` | (optional) | Repeatable `HARDFORK=HOST:PORT` assignment selected by the live L1 fork; missing forks stop proving and the readiness gauge flags current/next-72-hour gaps |
-| `--sequencer.prover-attestation-policy` | (optional) | JSON PCR0–2 allowlist shared by all endpoints, overriding the PCRs compiled into the binary for each assigned fork; authenticates the transport and controls evidence freshness without changing L1 verifier policy |
+| `--sequencer.prover-address` | (optional) | Repeatable `HARDFORK=HOST:PORT` assignment selected by the live L1 fork; missing forks stop proving and the readiness gauge flags current/next-72-hour gaps. Each endpoint is authenticated with its fork's PCRs from the Zone genesis `zoneVerifier` field, or the compiled-in ones if it sets none |
 | `--deposits.allowlist` | false | Bounce deposits whose L1 sender or zone recipient is missing from `<datadir>/deposit-allowlist.json`, and reject zone transfers unless both parties are listed; see [Sequencer deposit allowlist](#sequencer-deposit-allowlist) |
 | `--deposits.allowlist.admin` | (required with `--deposits.allowlist`) | Address whose EIP-712 signatures authorize `zoneAdmin` allowlist writes; on an `rpc_only` follower, enables relaying them to the sequencers |
 | `--deposit-decryption-keys-file` | (optional) | File containing additional historical or pre-provisioned deposit decryption keys, one hex key per line |
@@ -975,7 +981,6 @@ cast code 0x5A4d000000000000000000000000000000000000 --rpc-url "$ETH_RPC_URL"
 | `SEQUENCER_KEY_FILE` | For sequencing | Owner-readable file or FIFO containing the sequencer private key |
 | `SEQUENCER_ENABLE_PROVER` | No | Require Nitro-attested SPF validation before settlement; sequencers only |
 | `SEQUENCER_PROVER_ADDRESS` | No | Comma-separated `HARDFORK=HOST:PORT` assignments; see the [prover upgrade runbook](../bin/prover/enclave/README.md#upgrading-across-an-l1-hardfork) |
-| `SEQUENCER_PROVER_ATTESTATION_POLICY` | No | JSON PCR0–2 allowlist and evidence-freshness policy path overriding the compiled-in PCRs for the configured endpoints |
 | `DEPOSITS_ALLOWLIST` | No | Same as `--deposits.allowlist` |
 | `DEPOSITS_ALLOWLIST_ADMIN` | With `DEPOSITS_ALLOWLIST` | Same as `--deposits.allowlist.admin` |
 | `DEPOSIT_DECRYPTION_KEYS_FILE` | During encryption-key rotation | Additional historical or pre-provisioned deposit decryption keys, one hex key per line |

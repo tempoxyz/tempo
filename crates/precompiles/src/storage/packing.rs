@@ -75,6 +75,12 @@ pub fn create_element_mask(byte_count: usize) -> U256 {
     }
 }
 
+/// Create the bit mask of a packed value of `bytes` bytes at byte `offset` of a slot.
+#[inline]
+pub fn create_packed_element_mask(offset: usize, bytes: usize) -> U256 {
+    create_element_mask(bytes) << (offset * 8)
+}
+
 /// Extract a packed value from a storage slot at a given byte offset.
 #[inline]
 pub fn extract_from_word<T: FromWord + StorableType>(
@@ -160,9 +166,7 @@ pub fn delete_from_word(current: U256, offset: usize, bytes: usize) -> Result<U2
         )));
     }
 
-    let mask = create_element_mask(bytes);
-    let shifted_mask = mask << (offset * 8);
-    Ok(current & !shifted_mask)
+    Ok(current & !create_packed_element_mask(offset, bytes))
 }
 
 /// Calculate which slot an array element at index `idx` starts in.

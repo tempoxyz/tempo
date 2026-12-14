@@ -5,15 +5,13 @@ use exithatch::ForcedExitReason;
 use tempo_precompiles::{tip20::Recipient, tip403_registry::TIP403Registry};
 
 /// Upper bound on the gas of one forced-exit debit attempt (debit, token hooks, fallback mapping,
-/// and enqueue) that the weight-14 admission budget assumes.
+/// and enqueue) that the weight-14 execution budget assumes.
 ///
 /// The attempt runs only native code with no user-supplied logic, so its cost is bounded by the
 /// implementation, and tests enforce this bound at production gas. It is metered on the advance's
 /// gas, not a separate gas limit: an attempt that uses more is rolled back as `DebitFailed`.
 ///
-/// About 1.8x the costliest measured debit (2.81M at T15 gas). Even when every request spends the
-/// full bound, a forced exit stays cheaper than the 14 deposits its admission weight displaces, so
-/// the deposit-only queue remains the worst weight-14 mix.
+/// Even at the full bound, one forced exit costs less than the 14 deposits it displaces.
 pub(crate) const FORCED_EXIT_DEBIT_GAS: u64 = 5_000_000;
 
 /// Private authenticated input; never emitted as a public L1 attribution.
@@ -86,8 +84,19 @@ impl ZoneOutbox {
             return Ok(false);
         }
         // Admission already checked portal pause. Only recipient policy is checked again here.
+        if ZoneDepositAddress::is_reserved(&recipient) {
+            return Ok(false);
+        }
         self.validate_recipient_policy(l1, recipient, 0)?;
-        // L1 admission bounds this mandatory inbox workload. Do not apply or consume the
+        if ZoneIdentity::enforced(l1)? {
+            ZoneIdentity::new().ensure_transfer(
+                token,
+                account,
+                recipient,
+                TransferKind::Withdrawal,
+            )?;
+        }
+        // The execution weight budget bounds this mandatory inbox workload. Do not apply or consume the
         // ordinary user-withdrawal cap: it could prevent an admitted anchor from executing.
         // Enabled at the anchor implies initialized: the portal sets `enabled` with the
         // token-enablement hash, which `advance_tempo` matched before applying `enable_tokens`.

@@ -7,7 +7,7 @@ import {
     ForcedExit,
     ForcedExitAuthorization,
     ForcedExitReason,
-    Withdrawal
+    LegacyWithdrawal
 } from "../../src/runtime/interfaces/IZone.sol";
 import { DepositQueueLib } from "../../src/runtime/libraries/DepositQueueLib.sol";
 import { Test } from "forge-std/Test.sol";
@@ -82,7 +82,8 @@ contract ForcedExitVectorsTest is Test {
         assertEq(privateRequestHash, vm.parseJsonBytes32(fixture, ".privateRequestHash"));
         bytes32 tag = keccak256(abi.encodePacked(auth.account, privateRequestHash, uint64(9)));
         assertEq(tag, vm.parseJsonBytes32(fixture, ".senderTag"));
-        Withdrawal memory withdrawal = Withdrawal(token, tag, recipient, 123_456, 0, 0, 9, "", "");
+        LegacyWithdrawal memory withdrawal =
+            LegacyWithdrawal(token, tag, recipient, 123_456, 0, 0, 9, "", "");
         bytes32 withdrawalHash = keccak256(abi.encode(withdrawal));
         assertEq(withdrawalHash, vm.parseJsonBytes32(fixture, ".withdrawalHash"));
         assertEq(
@@ -91,7 +92,8 @@ contract ForcedExitVectorsTest is Test {
         );
         assertEq(uint8(DepositType.WithdrawalBounceBack), 0);
         assertEq(uint8(DepositType.Deposit), 1);
-        assertEq(uint8(DepositType.ForcedExit), 2);
+        assertEq(uint8(DepositType.ZoneVirtual), 2);
+        assertEq(uint8(DepositType.ForcedExit), 3);
         assertEq(uint8(ForcedExitReason.None), 0);
         assertEq(uint8(ForcedExitReason.InvalidPayload), 1);
         assertEq(uint8(ForcedExitReason.InvalidAuthorization), 2);

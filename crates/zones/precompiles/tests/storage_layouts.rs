@@ -4,7 +4,8 @@ use super::artifact;
 use tempo_precompiles::{
     test_util::storage_conformance::{
         RustStorageField, RustStorageSlot, assert_foundry_slots, compare_layouts,
-        compare_struct_members, load_solc_layout, panic_layout_mismatch,
+        compare_nested_struct_type, compare_struct_members, load_foundry_layout, load_solc_layout,
+        panic_layout_mismatch,
     },
     zone_factory::portal,
 };
@@ -42,27 +43,86 @@ fn zone_portal_slot_constants_match_solidity() {
             "abdicationEffectiveAt",
             portal::slots::ABDICATION_EFFECTIVE_AT,
         ),
+        ("depositBuckets", portal::slots::DEPOSIT_BUCKETS),
+        ("_withdrawalLimits", portal::slots::WITHDRAWAL_LIMITS),
+        ("_queuedWithdrawals", portal::slots::QUEUED_WITHDRAWALS),
+        (
+            "pendingForcedExitFees",
+            portal::slots::PENDING_FORCED_EXIT_FEES,
+        ),
     ]
     .map(|(name, slot)| RustStorageSlot::new(name, slot));
-    let transfers_enabled =
-        RustStorageSlot::new("transfersEnabled", portal::slots::TRANSFERS_ENABLED)
-            .with_offset(portal::slots::TRANSFERS_ENABLED_OFFSET);
+    let packed = [
+        (
+            "forcedExitVersion",
+            portal::slots::FORCED_EXIT_VERSION,
+            portal::slots::FORCED_EXIT_VERSION_OFFSET,
+        ),
+        (
+            "forcedExitCount",
+            portal::slots::FORCED_EXIT_COUNT,
+            portal::slots::FORCED_EXIT_COUNT_OFFSET,
+        ),
+        (
+            "depositBucketBase",
+            portal::slots::DEPOSIT_BUCKET_BASE,
+            portal::slots::DEPOSIT_BUCKET_BASE_OFFSET,
+        ),
+        (
+            "nextDepositBucketToPrune",
+            portal::slots::NEXT_DEPOSIT_BUCKET_TO_PRUNE,
+            portal::slots::NEXT_DEPOSIT_BUCKET_TO_PRUNE_OFFSET,
+        ),
+        (
+            "_identityRegistrar",
+            portal::slots::IDENTITY_REGISTRAR,
+            portal::slots::IDENTITY_REGISTRAR_OFFSET,
+        ),
+        (
+            "_identityEnforced",
+            portal::slots::IDENTITY_ENFORCED,
+            portal::slots::IDENTITY_ENFORCED_OFFSET,
+        ),
+    ]
+    .map(|(name, slot, offset)| RustStorageSlot::new(name, slot).with_offset(offset));
     assert_foundry_slots(
         &artifact("ZonePortal"),
-        &[&fields[..], &[transfers_enabled]].concat(),
+        &[&fields[..], &packed[..]].concat(),
     );
 }
 
 #[test]
-fn forced_exit_portal_extension_matches_solidity() {
-    use zone_precompiles::forced_exit_storage::slots;
-    let fields = [
-        ("forcedExitVersion", slots::FORCED_EXIT_VERSION),
-        ("forcedExitCount", slots::FORCED_EXIT_COUNT),
-        ("forcedExitRequests", slots::FORCED_EXIT_REQUESTS),
-    ]
-    .map(|(name, slot)| RustStorageSlot::new(name, slot));
-    assert_foundry_slots(&artifact("ZonePortal"), &fields);
+fn zone_portal_withdrawal_limit_structs_match_solidity() {
+    let path = artifact("ZonePortal");
+    let solidity = load_foundry_layout(&path).expect("ZonePortal artifact");
+    let limit = {
+        use portal::__packing_portal_withdrawal_limit::*;
+        struct_fields!(
+            portal::slots::WITHDRAWAL_LIMITS,
+            max_amount,
+            period,
+            available,
+            updated_at
+        )
+    };
+    if let Err(errors) = compare_struct_members(&solidity, "_withdrawalLimits", &limit) {
+        panic!("WithdrawalLimit layout mismatch:\n{}", errors.join("\n"));
+    }
+    let record = {
+        use portal::__packing_portal_queued_withdrawal::*;
+        struct_fields!(
+            alloy::primitives::U256::ZERO,
+            to,
+            fallback_nonce,
+            partly_paid,
+            sender_tag,
+            remaining,
+            memo
+        )
+    };
+    if let Err(errors) = compare_nested_struct_type(&solidity, "struct QueuedWithdrawal", &record) {
+        panic!("QueuedWithdrawal layout mismatch:\n{}", errors.join("\n"));
+    }
 }
 
 #[test]
@@ -81,6 +141,7 @@ fn zone_inbox_layout_matches_solidity() {
         withdrawal_bounce_backs,
         processed_token_enablement_hash,
         processed_enabled_token_count,
+        address_keys,
         forced_exit_nonces
     )
     .into_iter()
@@ -135,9 +196,12 @@ fn zone_outbox_layout_matches_solidity() {
         memo,
         gas_limit,
         fallback_nonce,
+        sender_org,
         callback_data,
         reveal_to
     );
+    // sender_org shares the gas_limit/fallback_nonce slot, so elements keep their pre-T15 size.
+    assert_eq!(SLOT_COUNT, 9, "PendingWithdrawal grew a slot");
     if let Err(errors) = compare_struct_members(&solidity, "_pendingWithdrawals", &pending) {
         panic_layout_mismatch("PendingWithdrawal layout", errors, &path);
     }

@@ -308,8 +308,13 @@ async fn withdrawal_liability<P: Provider<TempoNetwork>>(
         .select(ranges.l1_from..=ranges.l1_to)
         .chunked()
         .chunk_size(LOG_QUERY_BLOCK_CHUNK);
+    let legacy_reminted_filter = inbox
+        .WithdrawalBounceBackProcessed_0_filter()
+        .select(ranges.zone_from..=ranges.zone_to)
+        .chunked()
+        .chunk_size(LOG_QUERY_BLOCK_CHUNK);
     let reminted_filter = inbox
-        .WithdrawalBounceBackProcessed_filter()
+        .WithdrawalBounceBackProcessed_1_filter()
         .select(ranges.zone_from..=ranges.zone_to)
         .chunked()
         .chunk_size(LOG_QUERY_BLOCK_CHUNK);
@@ -334,6 +339,7 @@ async fn withdrawal_liability<P: Provider<TempoNetwork>>(
         paid,
         deposit_bounce_backs,
         portal_refunds,
+        legacy_reminted,
         reminted,
         refunded,
     ) = tokio::try_join!(
@@ -342,6 +348,7 @@ async fn withdrawal_liability<P: Provider<TempoNetwork>>(
         paid_filter.query(),
         deposit_bounce_back_filter.query(),
         portal_refund_filter.query(),
+        legacy_reminted_filter.query(),
         reminted_filter.query(),
         refunded_filter.query(),
     )
@@ -385,12 +392,18 @@ async fn withdrawal_liability<P: Provider<TempoNetwork>>(
     let paid = paid
         .checked_add(deposit_bounce_backs)
         .ok_or_else(|| eyre::eyre!("paid withdrawal total overflow"))?;
-    let reminted = reminted
+    let reminted = legacy_reminted
         .into_iter()
-        .filter(|(event, _)| event.token == token)
-        .try_fold(U256::ZERO, |total, (event, _)| {
+        .map(|(event, _)| (event.token, event.amount))
+        .chain(
+            reminted
+                .into_iter()
+                .map(|(event, _)| (event.token, event.amount)),
+        )
+        .filter(|(event_token, _)| *event_token == token)
+        .try_fold(U256::ZERO, |total, (_, amount)| {
             total
-                .checked_add(U256::from(event.amount))
+                .checked_add(U256::from(amount))
                 .ok_or_else(|| eyre::eyre!("re-minted withdrawal bounce-back total overflow"))
         })?;
     let portal_refunds = portal_refunds

@@ -10,14 +10,14 @@ use evm2::{
     version::GasParams,
 };
 use scoped_tls::scoped_thread_local;
-use std::cell::RefCell;
-use tempo_chainspec::hardfork::TempoHardfork;
+use std::{cell::RefCell, sync::Arc};
+use tempo_chainspec::{hardfork::TempoHardfork, zone_verifier::PcrPolicy};
 use tempo_primitives::{TempoBlockEnv, TempoBlockExt, TempoEvmKind};
 
 use crate::{
     error::{IntoPrecompileResult, Result, TempoPrecompileError},
     storage::{
-        ConfigCommitmentWriteGas, PrecompileStorageProvider, StorageActions,
+        CallOutcome, ConfigCommitmentWriteGas, PrecompileStorageProvider, StorageActions,
         evm::{EvmPrecompileStorageProvider, EvmStorageExt},
     },
 };
@@ -47,7 +47,8 @@ impl StorageCtx {
     /// # IMPORTANT
     ///
     /// The caller must ensure that:
-    /// 1. Only one `enter` call is active at a time, in the same thread.
+    /// 1. Only one `enter` call is active at a time, in the same thread. The exception is a
+    ///    callee of [`StorageCtx::call`], which enters its own context while the caller waits.
     /// 2. If multiple storage providers are instantiated in parallel threads,
     ///    they CANNOT point to the same storage addresses.
     pub fn enter<S, R>(storage: &mut S, f: impl FnOnce() -> R) -> R
@@ -220,8 +221,8 @@ impl StorageCtx {
         Self::with_storage(|s| s.gas_used())
     }
 
-    /// Returns the state-creating gas used so far (cold SSTORE zero->non-zero, code deposit).
-    pub fn state_gas_used(&self) -> u64 {
+    /// Returns the net state-creating gas used so far (cold SSTORE zero->non-zero, code deposit).
+    pub fn state_gas_used(&self) -> i64 {
         Self::with_storage(|s| s.state_gas_used())
     }
 
@@ -241,6 +242,21 @@ impl StorageCtx {
         Self::with_storage(|s| s.reservoir())
     }
 
+    /// Runs `f` with every SLOAD charged as cold, even for slots already warm, so the gas it uses
+    /// does not depend on which slots earlier code touched. With a fixed sequence of reads, the gas
+    /// then reveals nothing about which slots were read.
+    pub fn with_cold_pricing<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let previous = self.0;
+                StorageCtx::with_storage(|s| s.set_cold_pricing(previous));
+            }
+        }
+        let _restore = Restore(Self::with_storage(|s| s.set_cold_pricing(true)));
+        f()
+    }
+
     /// Returns the currently active hardfork.
     pub fn spec(&self) -> TempoHardfork {
         Self::with_storage(|s| s.spec())
@@ -249,6 +265,11 @@ impl StorageCtx {
     /// Returns the shared storage-actions recorder for the current storage context.
     pub fn actions(&self) -> StorageActions {
         Self::with_storage(|s| s.storage_actions())
+    }
+
+    /// Returns the chain's zone verifier PCRs.
+    pub fn zone_verifier_pcrs(&self) -> Arc<PcrPolicy> {
+        Self::with_storage(|s| s.zone_verifier_pcrs())
     }
 
     /// Mirrors `CfgEnv::enable_amsterdam_eip8037`. Used by precompiles to gate the TIP-1016
@@ -260,6 +281,25 @@ impl StorageCtx {
     /// Returns whether the current call context is static.
     pub fn is_static(&self) -> bool {
         Self::with_storage(|s| s.is_static())
+    }
+
+    /// The precompile this call frame runs, see [`PrecompileStorageProvider::call_frame_address`].
+    pub fn call_frame_address(&self) -> Option<Address> {
+        Self::with_storage(|s| s.call_frame_address())
+    }
+
+    /// Calls `target` from the running precompile, see [`PrecompileStorageProvider::call`].
+    ///
+    /// A callee that is a Tempo precompile, the caller included, runs in its own storage context
+    /// over the same state, so write state before the call and read it again afterwards.
+    pub fn call(
+        &mut self,
+        target: Address,
+        input: Bytes,
+        gas_limit: u64,
+        is_static: bool,
+    ) -> Result<CallOutcome> {
+        Self::try_with_storage(|s| s.call(target, input, gas_limit, is_static))
     }
 
     /// Enables or disables TIP-1060 storage-credit accounting for subsequent storage writes.

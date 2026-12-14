@@ -109,17 +109,6 @@ macro_rules! tempo_hardfork {
             use alloy_hardforks::Hardfork;
 
             #[test]
-            fn t15_is_unscheduled_on_public_networks() {
-                assert_eq!(T15.mainnet_activation_block(), None);
-                assert_eq!(T15.mainnet_activation_timestamp(), None);
-                assert_eq!(T15.moderato_activation_block(), None);
-                assert_eq!(T15.moderato_activation_timestamp(), None);
-                for chain in [4217, 42431] {
-                    assert_ne!(TempoHardfork::from_chain_and_timestamp(chain, u64::MAX), Some(T15));
-                }
-            }
-
-            #[test]
             fn test_hardfork_name() {
                 assert_eq!(Genesis.name(), "Genesis");
                 $(assert_eq!($variant.name(), stringify!($variant));)*
@@ -264,6 +253,10 @@ tempo_hardfork!(
         ///
         /// See <https://docs.tempo.xyz/docs/protocol/upgrades/t15>.
         T15,
+        /// T16 hardfork.
+        ///
+        /// See <https://docs.tempo.xyz/docs/protocol/upgrades/t16>.
+        T16,
     }
 );
 
@@ -422,6 +415,7 @@ impl TempoHardfork {
             Self::T13 => None,
             Self::T14 => None,
             Self::T15 => None,
+            Self::T16 => None,
         }
     }
 
@@ -447,8 +441,9 @@ impl TempoHardfork {
             Self::T11 => Some(MAINNET_T11_TIMESTAMP),
             Self::T12 => Some(MAINNET_T12_TIMESTAMP),
             Self::T13 => Some(MAINNET_T13_TIMESTAMP),
-            Self::T14 => None,
+            Self::T14 => Some(MAINNET_T14_TIMESTAMP),
             Self::T15 => None,
+            Self::T16 => None,
         }
     }
 
@@ -476,6 +471,7 @@ impl TempoHardfork {
             Self::T13 => None,
             Self::T14 => None,
             Self::T15 => None,
+            Self::T16 => None,
         }
     }
 
@@ -501,8 +497,9 @@ impl TempoHardfork {
             Self::T11 => Some(MODERATO_T11_TIMESTAMP),
             Self::T12 => Some(MODERATO_T12_TIMESTAMP),
             Self::T13 => Some(MODERATO_T13_TIMESTAMP),
-            Self::T14 => None,
+            Self::T14 => Some(MODERATO_T14_TIMESTAMP),
             Self::T15 => None,
+            Self::T16 => None,
         }
     }
 }

@@ -31,7 +31,9 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::{debug, error, info, warn};
 use zone_chainspec::ZoneChainSpec;
-use zone_l1::{DepositQueue, EncryptionKeyRing, L1BlockTracker, TempoStateExt as _};
+use zone_l1::{
+    DepositQueue, EncryptionKeyRing, L1BlockTracker, TempoStateExt as _, state::L1StateProvider,
+};
 use zone_p2p::{
     BackfillCommand, BackfillRequest, BackfillResponse, LeadershipSchedule, P2pCommand, P2pEvent,
     P2pPeerId,
@@ -86,6 +88,8 @@ pub(crate) struct RoleControllerContext<P, Pool> {
     pub attestation: AttestationContext,
     pub settlements: Option<SettlementManager>,
     pub portal_address: Address,
+    /// Cached L1 state shared with the EVM.
+    pub l1_state: L1StateProvider,
     /// Sequencer resources constructed unconditionally at startup; activation is gated by
     /// the leader generation. `None` means this node can never lead.
     pub sequencer: Option<LeaderSequencerDeps>,
@@ -481,22 +485,17 @@ impl RunningGeneration {
     }
 }
 
-/// Stop the active generation and keep the controller fenced if its teardown is unproven.
+/// Stop the active generation.
 ///
-/// Returns `false` when the controller must exit rather than allow a successor generation to
-/// start after a failed teardown.
-async fn stop_current_generation(
-    current: &mut Option<RunningGeneration>,
-    sinks: &EventSinks,
-) -> bool {
+/// Panics when its teardown is unproven, so no successor generation starts after a failed
+/// teardown. The role controller is a critical task: the panic shuts the node down for a restart
+/// instead of leaving it running without a controller.
+async fn stop_current_generation(current: &mut Option<RunningGeneration>, sinks: &EventSinks) {
     if let Some(generation) = current.take()
         && generation.stop(sinks).await == GenerationStopOutcome::Failed
     {
-        error!(target: "zone::role", "Role controller exiting after an unproven generation teardown");
-        return false;
+        panic!("role generation teardown was not proven safe; shutting down the node");
     }
-
-    true
 }
 
 /// Derive the desired role for the next anchor from local canonical state and the schedule.
@@ -691,9 +690,7 @@ pub(crate) async fn run_role_controller<P, Pool>(
             .as_ref()
             .is_some_and(|generation| generation.role.same_variant(desired))
         {
-            if !stop_current_generation(&mut current, &sinks).await {
-                return;
-            }
+            stop_current_generation(&mut current, &sinks).await;
             generation_id += 1;
             match start_generation(&context, &sinks, desired, generation_id).await {
                 Ok(generation) => {
@@ -791,9 +788,7 @@ pub(crate) async fn run_role_controller<P, Pool>(
                         // Stop here rather than letting the next iteration notice the role
                         // change, so the broadcaster drains this leader's final blocks before
                         // the successor starts producing.
-                        if !stop_current_generation(&mut current, &sinks).await {
-                            return;
-                        }
+                        stop_current_generation(&mut current, &sinks).await;
                         // The next loop iteration derives Follower from the same schedule.
                     }
                     Some(Ok(TaskEnd::Engine(EngineExit::Fenced { tempo_anchor }))) => {
@@ -802,9 +797,7 @@ pub(crate) async fn run_role_controller<P, Pool>(
                             tempo_anchor,
                             "Engine fenced on an ungoverned anchor"
                         );
-                        if !stop_current_generation(&mut current, &sinks).await {
-                            return;
-                        }
+                        stop_current_generation(&mut current, &sinks).await;
                         tokio::time::sleep(GENERATION_RESTART_BACKOFF).await;
                     }
                     Some(Ok(TaskEnd::Engine(EngineExit::Cancelled)))
@@ -813,16 +806,12 @@ pub(crate) async fn run_role_controller<P, Pool>(
                         // A generation task ended while its generation is still desired:
                         // restart the whole generation to keep the task graph coherent.
                         error!(target: "zone::role", task = name, "Generation task ended unexpectedly; restarting generation");
-                        if !stop_current_generation(&mut current, &sinks).await {
-                            return;
-                        }
+                        stop_current_generation(&mut current, &sinks).await;
                         tokio::time::sleep(GENERATION_RESTART_BACKOFF).await;
                     }
                     Some(Err(err)) => {
                         error!(target: "zone::role", %err, "Generation task panicked; restarting generation");
-                        if !stop_current_generation(&mut current, &sinks).await {
-                            return;
-                        }
+                        stop_current_generation(&mut current, &sinks).await;
                         tokio::time::sleep(GENERATION_RESTART_BACKOFF).await;
                     }
                     // Unreachable: join_next() is only polled while the set is non-empty.
@@ -1075,7 +1064,7 @@ fn build_engine<P, Pool>(
     last_header: SealedHeader<TempoHeader>,
 ) -> ZoneEngine
 where
-    P: Clone,
+    P: reth_storage_api::StateProviderFactory + Clone + Send + Sync + 'static,
 {
     ZoneEngine::new(
         context.chain_spec.clone(),
@@ -1087,6 +1076,7 @@ where
         sequencer.config.sequencer_signer.address(),
         context.encryption_keys.clone(),
         context.portal_address,
+        context.l1_state.clone(),
         sequencer.proof_collector.clone(),
     )
     .with_production_permit(ProductionPermit::new(
@@ -1094,6 +1084,7 @@ where
         context.local_ed25519_public_key.clone(),
     ))
     .with_deposit_allowlist(sequencer.config.deposit_allowlist.clone())
+    .with_zone_state(crate::engine::zone_state_reader(context.provider.clone()))
 }
 
 #[cfg(test)]

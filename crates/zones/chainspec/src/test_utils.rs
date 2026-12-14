@@ -1,7 +1,7 @@
 //! Explicit Tempo fork schedules for tests, independent of dev genesis defaults.
 
 use alloy_genesis::Genesis;
-use tempo_chainspec::hardfork::TempoHardfork;
+use tempo_chainspec::{hardfork::TempoHardfork, zone_verifier::PcrPolicy};
 
 /// Activates earlier Tempo forks at genesis, schedules `fork`, and disables all later forks.
 ///
@@ -26,6 +26,29 @@ pub fn set_tempo_fork(genesis: &mut Genesis, fork: TempoHardfork, activation: u6
     }
 }
 
+/// Builds `zoneVerifier` entries that give each of `forks` the PCRs `pcr` repeated 48 times.
+pub fn zone_verifier_entries(
+    forks: impl IntoIterator<Item = TempoHardfork>,
+    pcr: &str,
+) -> serde_json::Value {
+    let pcr = pcr.repeat(48);
+    forks
+        .into_iter()
+        .map(|fork| {
+            serde_json::json!({
+                "hardfork": fork,
+                "nitroV1": {"commit": "c", "image": "i", "pcrs": {"0": &pcr, "1": &pcr, "2": &pcr}},
+            })
+        })
+        .collect()
+}
+
+/// Builds a [`PcrPolicy`] from [`zone_verifier_entries`].
+pub fn pcr_policy(forks: impl IntoIterator<Item = TempoHardfork>, pcr: &str) -> PcrPolicy {
+    PcrPolicy::from_json(&zone_verifier_entries(forks, pcr).to_string())
+        .expect("valid zone verifier entries")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -38,7 +61,6 @@ mod tests {
         for (before, after) in [
             (TempoHardfork::T12, TempoHardfork::T13),
             (TempoHardfork::T13, TempoHardfork::T14),
-            (TempoHardfork::T14, TempoHardfork::T15),
         ] {
             let mut genesis = DEV.inner.genesis.clone();
             genesis.config.chain_id = zone_chain_id(1_337, 1).unwrap();

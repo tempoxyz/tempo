@@ -20,7 +20,7 @@ async fn forced_exit_uses_ordinary_delivery_failure_and_private_bounceback() -> 
 async fn forced_exit_flow(bounce: bool) -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let timeout = Duration::from_secs(90);
-    let l1 = L1TestNode::start().await?;
+    let l1 = L1TestNode::start_at_t16().await?;
     let factory = l1.native_zone_factory().await?;
     let portal_address = l1.create_zone(factory).await?;
     let portal_admin = ZonePortal::new(portal_address, l1.admin_provider());
@@ -34,12 +34,10 @@ async fn forced_exit_flow(bounce: bool) -> eyre::Result<()> {
     assert!(activation.status());
     assert_eq!(portal_admin.forcedExitVersion().call().await?, 1);
     // Empty/rejected entries settle through the existing empty-batch cadence.
-    let zone = ZoneTestNode::start_from_l1_with_forced_exits(
-        l1.http_url(),
-        l1.ws_url(),
-        portal_address,
-        10,
-    )
+    let zone = ZoneTestNode::launch(crate::utils::ZoneLaunch {
+        withdrawal_batch_interval_blocks: 10,
+        ..crate::utils::ZoneLaunch::from_l1(&l1, portal_address)
+    })
     .await?;
     let mut account = ZoneAccount::from_l1_and_zone(&l1, &zone, portal_address);
     l1.fund_user(account.address(), 50_000_000).await?;
@@ -149,9 +147,7 @@ async fn forced_exit_flow(bounce: bool) -> eyre::Result<()> {
     zone.wait_for_l2_tempo_finalized(empty.block_number.unwrap(), timeout)
         .await?;
     if bounce {
-        let revoked = l1
-            .set_allowed_account_on_portal(portal_address, auth.recipient, false)
-            .await?;
+        let revoked = zone.set_allowed_account(auth.recipient, false).await?;
         zone.wait_for_l2_tempo_finalized(revoked, timeout).await?;
     }
     let last_request = empty

@@ -3,8 +3,10 @@
 pub use IZoneInbox::{
     ChaumPedersenProof, DecryptionData, DepositType, EnabledToken, ForcedExitProcessed,
     IZoneInboxErrors as ZoneInboxError, IZoneInboxEvents as ZoneInboxEvent, QueuedDeposit,
-    TempoAdvanced_0 as LegacyTempoAdvanced, TempoAdvanced_1 as TempoAdvanced,
+    TempoAdvanced_0 as LegacyTempoAdvanced, TempoAdvanced_1 as TempoAdvanced, VirtualDeposit,
     WithdrawalBounceBackDeposit,
+    WithdrawalBounceBackProcessed_0 as LegacyWithdrawalBounceBackProcessed,
+    WithdrawalBounceBackProcessed_1 as WithdrawalBounceBackProcessed,
 };
 
 use alloy_primitives::{Address, B256, keccak256};
@@ -36,8 +38,24 @@ crate::sol! {
             WithdrawalBounceBack,
             /// User deposit with an encrypted recipient and memo.
             Deposit,
+            /// TIP-1094 transfer to a zone deposit address. Active from T15.
+            ZoneVirtual,
             /// Root-authorized full-balance withdrawal request.
             ForcedExit,
+        }
+
+        /// TIP-1094 queue payload for a TIP-20 transfer to a zone deposit address.
+        struct VirtualDeposit {
+            address token;
+            /// The Tempo account debited by the transfer; refunds go here.
+            address originator;
+            /// Net of the portal deposit fee.
+            uint128 amount;
+            /// The 20-byte zone deposit address the transfer was sent to.
+            address destination;
+            bool hasMemo;
+            /// Zero when `hasMemo` is false.
+            bytes32 memo;
         }
 
         /// A user deposit or internal withdrawal bounce-back passed to `advanceTempo`.
@@ -105,7 +123,45 @@ crate::sol! {
             address tempoRefundRecipient
         );
 
+        /// A virtual deposit credited its registered recipient. The redacted RPC serves it only to
+        /// `to`, the first indexed topic.
+        event VirtualDepositProcessed(
+            address indexed to,
+            address indexed originator,
+            bytes32 indexed depositHash,
+            address token,
+            uint128 amount,
+            uint8 version,
+            bytes4 masterId,
+            bytes2 userTag,
+            bytes32 memo
+        );
+
+        /// A virtual deposit reached its registered recipient `to` but the mint failed, so its net
+        /// amount was queued as a refund to `originator`. Deposits that fail earlier are refunded
+        /// without an event. The redacted RPC serves it only to `to`.
+        event VirtualDepositFailed(
+            address indexed to,
+            address indexed originator,
+            bytes32 indexed depositHash,
+            address token,
+            uint128 amount,
+            bytes4 masterId,
+            bytes2 userTag
+        );
+
+        /// Emitted when a TIP-1094 address key version is initialized. Carries no key material.
+        event VirtualAddressKeyInitialized(uint8 version);
+
         event WithdrawalBounceBackProcessed(address indexed zoneFallbackRecipient, address token, uint128 amount);
+
+        /// T15 bounce-back event with the withdrawal's `fallbackNonce`.
+        event WithdrawalBounceBackProcessed(
+            address indexed zoneFallbackRecipient,
+            uint64 indexed fallbackNonce,
+            address token,
+            uint128 amount
+        );
 
         event WithdrawalBounceBackPending(address indexed zoneFallbackRecipient, address token, uint128 amount);
 
@@ -133,6 +189,7 @@ crate::sol! {
         error InvalidSharedSecretProof();
         error Unauthorized();
         error NoRefund();
+        error InvalidAddressKeyVersion(uint8 version);
 
         function processedDepositQueueHash() external view returns (bytes32);
         function processedDepositNumber() external view returns (uint64);
@@ -153,6 +210,8 @@ crate::sol! {
         /// Advance only the authenticated Tempo checkpoint. A block opened by this call may not
         /// contain any other transaction.
         function advanceTempoHeaders(bytes[] calldata headers) external;
+        /// TIP-1094: initialize the next address key version. System-only, active from T15.
+        function initializeVirtualAddressKey(uint8 version, bytes32 key) external;
     }
 }
 
@@ -178,16 +237,38 @@ impl EnabledToken {
 }
 
 impl WithdrawalBounceBackDeposit {
+    /// The withdrawal's `fallbackNonce`, which the portal encodes in `to`.
+    pub fn fallback_nonce(&self) -> u64 {
+        u64::from_be_bytes(
+            self.to.as_slice()[12..]
+                .try_into()
+                .expect("address suffix is eight bytes"),
+        )
+    }
+
     /// Build the event emitted after processing a withdrawal bounce-back.
     pub fn withdrawal_bounce_back_processed_event(
         &self,
         fallback_recipient: Address,
-    ) -> ZoneInboxEvent {
-        ZoneInboxEvent::withdrawal_bounce_back_processed(
-            fallback_recipient,
-            self.token,
-            self.amount,
-        )
+    ) -> WithdrawalBounceBackProcessed {
+        WithdrawalBounceBackProcessed {
+            zoneFallbackRecipient: fallback_recipient,
+            fallbackNonce: self.fallback_nonce(),
+            token: self.token,
+            amount: self.amount,
+        }
+    }
+
+    /// Build the pre-T15 event emitted after processing a withdrawal bounce-back.
+    pub fn legacy_withdrawal_bounce_back_processed_event(
+        &self,
+        fallback_recipient: Address,
+    ) -> LegacyWithdrawalBounceBackProcessed {
+        LegacyWithdrawalBounceBackProcessed {
+            zoneFallbackRecipient: fallback_recipient,
+            token: self.token,
+            amount: self.amount,
+        }
     }
 
     /// Build the event emitted after parking a failed withdrawal bounce-back.

@@ -44,11 +44,19 @@
             "type": "t_uint64"
           },
           {
-            "astId": 22,
+            "astId": 20,
+            "contract": "tests/solidity/zone_inbox.sol:ZoneInboxStorage",
+            "label": "addressKeys",
+            "offset": 0,
+            "slot": "5",
+            "type": "t_mapping(t_uint8,t_bytes32)"
+          },
+          {
+            "astId": 26,
             "contract": "tests/solidity/zone_inbox.sol:ZoneInboxStorage",
             "label": "forcedExitNonces",
             "offset": 0,
-            "slot": "5",
+            "slot": "6",
             "type": "t_mapping(t_address,t_mapping(t_uint256,t_bool))"
           }
         ],
@@ -96,6 +104,13 @@
             "numberOfBytes": "32",
             "value": "t_bool"
           },
+          "t_mapping(t_uint8,t_bytes32)": {
+            "encoding": "mapping",
+            "key": "t_uint8",
+            "label": "mapping(uint8 => bytes32)",
+            "numberOfBytes": "32",
+            "value": "t_bytes32"
+          },
           "t_uint128": {
             "encoding": "inplace",
             "label": "uint128",
@@ -110,6 +125,11 @@
             "encoding": "inplace",
             "label": "uint64",
             "numberOfBytes": "8"
+          },
+          "t_uint8": {
+            "encoding": "inplace",
+            "label": "uint8",
+            "numberOfBytes": "1"
           }
         }
       }

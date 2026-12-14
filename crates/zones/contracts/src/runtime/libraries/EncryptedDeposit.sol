@@ -96,7 +96,7 @@ library EncryptedDepositLib {
                     UNIFIED DEPOSIT QUEUE PROCESSING
 //////////////////////////////////////////////////////////////*/
 
-/// @dev The deposit queue contains user deposits, internal withdrawal bounce-backs, and
+/// @dev The deposit queue contains user deposits, virtual deposits, internal withdrawal bounce-backs, and
 ///      forced-exit requests in a single ordered sequence. The sequencer must provide
 ///      decryption data for encrypted deposits and forced-exit requests when processing
 ///      the queue on the zone.
@@ -104,6 +104,7 @@ library EncryptedDepositLib {
 ///      Queue hash chain includes type discriminator:
 ///      - WithdrawalBounceBack: keccak256(abi.encode(DepositType.WithdrawalBounceBack, bounceBack, prevHash))
 ///      - Deposit:              keccak256(abi.encode(DepositType.Deposit, deposit, prevHash))
+///      - ZoneVirtual:        keccak256(abi.encode(DepositType.ZoneVirtual, deposit, prevHash))
 ///      - ForcedExit:           keccak256(abi.encode(DepositType.ForcedExit, forcedExit, prevHash))
 ///
 ///      The zone's advanceTempo() processes entries in order. For each encrypted entry,

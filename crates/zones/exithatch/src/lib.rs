@@ -8,9 +8,7 @@ use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_sol_types::{SolStruct, SolType, SolValue, eip712_domain, sol_data};
 type Plaintext = (sol_data::Uint<8>, ForcedExitAuthorization, sol_data::Bytes);
 use tempo_contracts::zones::DepositType;
-pub use tempo_contracts::zones::{
-    ForcedExit, ForcedExitAuthorization, ForcedExitMetadata, ForcedExitReason,
-};
+pub use tempo_contracts::zones::{ForcedExit, ForcedExitAuthorization, ForcedExitReason};
 use tempo_primitives::transaction::PrimitiveSignature;
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -328,7 +326,7 @@ mod tests {
             requestedAtBlock: 80,
             requestedAtTime: 90,
         };
-        let withdrawal = Withdrawal {
+        let withdrawal = tempo_contracts::zones::LegacyWithdrawal {
             token: TOKEN,
             senderTag: Withdrawal::sender_tag(a.account, private_request_hash(&a, &sign(&a)), 9),
             to: a.recipient,

@@ -14,8 +14,10 @@ use reth_network_peers::NodeRecord;
 use std::{fmt::Display, sync::Arc};
 use tempo_chainspec::{
     TempoChainSpec, TempoConsensusSpec,
+    constants::{mainnet::MAINNET_CHAIN_ID, moderato::MODERATO_CHAIN_ID},
     hardfork::TempoHardfork,
-    spec::{DEV, TempoHardforks, chainspec_from_chain_id, tempo_t7_next_block_base_fee},
+    spec::{DEV, TempoHardforks, chainspec_from_chain_id},
+    zone_verifier::{self, PolicyError},
 };
 use tempo_primitives::TempoHeader;
 use zone_primitives::constants::{ZoneChainIdError, decode_l1_chain_id, decode_zone_chain_id};
@@ -43,19 +45,29 @@ impl ZoneChainSpec {
         if let Some(parent) = tempo_chain_spec_for_l1(parent_chain_id) {
             return Self::from_genesis_with_l1(genesis, parent.as_ref());
         }
-        Ok(Self::from_explicit_genesis(genesis))
+        Self::from_explicit_genesis(genesis)
     }
 
     /// Converts a genesis configuration using an already-resolved L1 chain specification.
     ///
-    /// This supports custom L1 chains whose hardfork schedule is not globally registered.
+    /// This supports custom L1 chains whose hardfork schedule is not globally registered. A Zone
+    /// of mainnet or Moderato can't set its own zone verifier PCRs, since those chains use the
+    /// compiled-in ones.
     pub fn from_genesis_with_l1(
         mut genesis: Genesis,
         l1: &TempoChainSpec,
     ) -> Result<Self, ZoneChainSpecError> {
         decode_l1_chain_id(genesis.config.chain_id)?;
+        if matches!(l1.chain_id(), MAINNET_CHAIN_ID | MODERATO_CHAIN_ID)
+            && genesis
+                .config
+                .extra_fields
+                .contains_key(zone_verifier::GENESIS_KEY)
+        {
+            return Err(PolicyError::BuiltInChain(l1.chain_id()).into());
+        }
         inherit_parent_fork_activations(&mut genesis, l1)?;
-        Ok(Self::from_explicit_genesis(genesis))
+        Self::from_explicit_genesis(genesis)
     }
 
     /// Zone identifier encoded in the genesis chain ID.
@@ -65,11 +77,10 @@ impl ZoneChainSpec {
             .1
     }
 
-    fn from_explicit_genesis(genesis: Genesis) -> Self {
-        let zone = TempoChainSpec::from_genesis(genesis);
-        Self {
-            inner: Arc::new(zone),
-        }
+    fn from_explicit_genesis(genesis: Genesis) -> Result<Self, ZoneChainSpecError> {
+        Ok(Self {
+            inner: Arc::new(TempoChainSpec::try_from_genesis(genesis)?),
+        })
     }
 }
 
@@ -172,15 +183,8 @@ impl EthChainSpec for ZoneChainSpec {
         self.inner.final_paris_total_difficulty()
     }
 
-    fn next_block_base_fee(&self, parent: &TempoHeader, target_timestamp: u64) -> Option<u64> {
-        if !self.tempo_hardfork_at(target_timestamp).is_t15() {
-            return Some(0);
-        }
-        // A missing parent base fee is treated as zero, which the T7 floor clamps up.
-        Some(tempo_t7_next_block_base_fee(
-            parent.inner.base_fee_per_gas.unwrap_or_default(),
-            parent.inner.gas_used,
-        ))
+    fn next_block_base_fee(&self, _parent: &TempoHeader, _target_timestamp: u64) -> Option<u64> {
+        Some(0)
     }
 }
 
@@ -237,6 +241,9 @@ pub enum ZoneChainSpecError {
     /// The inherited parent fork activations could not be applied to the Zone genesis.
     #[error("failed to compose Zone genesis config: {0}")]
     InvalidGenesisConfig(#[from] serde_json::Error),
+    /// The genesis config has an invalid zone verifier PCR policy.
+    #[error(transparent)]
+    InvalidZoneVerifier(#[from] tempo_chainspec::zone_verifier::PolicyError),
 }
 
 /// Returns the Tempo chain specification whose hardfork schedule a parent uses.
@@ -255,35 +262,12 @@ mod tests {
     use super::*;
     #[cfg(feature = "cli")]
     use reth_cli::chainspec::ChainSpecParser;
-    use tempo_chainspec::spec::{
-        DEV, MODERATO, TEMPO_T7_BASE_FEE_CAP, TEMPO_T7_BASE_FEE_FLOOR, TEMPO_T7_BASE_FEE_GAS_TARGET,
-    };
+    use tempo_chainspec::spec::{DEV, MODERATO, PRESTO};
     use zone_primitives::constants::zone_chain_id;
 
     fn dev_zone_spec(zone_id: u32) -> ZoneChainSpec {
         let mut genesis = DEV.genesis().clone();
         genesis.config.chain_id = zone_chain_id(DEV.chain_id(), zone_id).unwrap();
-        ZoneChainSpec::from_genesis(genesis).unwrap()
-    }
-
-    fn header(timestamp: u64, base_fee: u64, gas_used: u64) -> TempoHeader {
-        let mut header = TempoHeader::default();
-        header.inner.timestamp = timestamp;
-        header.inner.base_fee_per_gas = Some(base_fee);
-        header.inner.gas_used = gas_used;
-        header
-    }
-
-    /// Activates T14 at genesis and schedules T15 at `timestamp`, or disables T15 if `None`.
-    fn dev_zone_spec_with_t15_at(zone_id: u32, timestamp: Option<u64>) -> ZoneChainSpec {
-        let mut genesis = DEV.genesis().clone();
-        genesis.config.chain_id = zone_chain_id(DEV.chain_id(), zone_id).unwrap();
-        match timestamp {
-            Some(timestamp) => {
-                test_utils::set_tempo_fork(&mut genesis, TempoHardfork::T15, timestamp)
-            }
-            None => test_utils::set_tempo_fork(&mut genesis, TempoHardfork::T14, 0),
-        }
         ZoneChainSpec::from_genesis(genesis).unwrap()
     }
 
@@ -400,75 +384,51 @@ mod tests {
         );
     }
 
+    fn with_zone_verifier(mut genesis: Genesis, pcr: &str) -> Genesis {
+        genesis.config.extra_fields.insert(
+            zone_verifier::GENESIS_KEY.to_string(),
+            test_utils::zone_verifier_entries(TempoHardfork::VARIANTS.iter().copied(), pcr),
+        );
+        genesis
+    }
+
     #[test]
-    fn next_block_base_fee_is_zero_without_t15() {
-        let zone = dev_zone_spec_with_t15_at(2, None);
+    fn custom_l1_zone_reads_zone_verifier_pcrs_from_genesis() {
+        let mut genesis = DEV.genesis().clone();
+        genesis.config.chain_id = zone_chain_id(31_318, 12).unwrap();
+        let zone = ZoneChainSpec::from_genesis(with_zone_verifier(genesis, "11")).unwrap();
+
+        assert_eq!(
+            zone.inner.zone_verifier_pcrs.at(TempoHardfork::T13),
+            Some([[0x11; 48]; 3])
+        );
+    }
+
+    #[test]
+    fn built_in_l1_zone_rejects_zone_verifier_pcrs() {
+        for parent in [&*PRESTO, &*MODERATO] {
+            let mut genesis = parent.genesis().clone();
+            genesis.config.chain_id = zone_chain_id(parent.chain_id(), 13).unwrap();
+            let error = ZoneChainSpec::from_genesis(with_zone_verifier(genesis, "11")).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ZoneChainSpecError::InvalidZoneVerifier(PolicyError::BuiltInChain(id))
+                        if id == parent.chain_id()
+                ),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn next_block_base_fee_is_zero() {
+        let zone = dev_zone_spec(2);
         let parent = zone.genesis_header();
         let timestamp = parent.inner.timestamp;
 
         assert_ne!(DEV.next_block_base_fee(parent, timestamp), Some(0));
         assert_eq!(zone.next_block_base_fee(parent, timestamp), Some(0));
-    }
-
-    #[test]
-    fn next_block_base_fee_is_zero_before_t15() {
-        let zone = dev_zone_spec_with_t15_at(2, Some(100));
-        let busy_parent = header(98, TEMPO_T7_BASE_FEE_CAP, TEMPO_T7_BASE_FEE_GAS_TARGET * 3);
-
-        assert_eq!(zone.tempo_hardfork_at(99), TempoHardfork::T14);
-        assert_eq!(zone.next_block_base_fee(&busy_parent, 99), Some(0));
-    }
-
-    #[test]
-    fn next_block_base_fee_starts_at_floor_on_t15_activation() {
-        let zone = dev_zone_spec_with_t15_at(2, Some(100));
-        let mut parent = header(99, 0, 0);
-
-        assert_eq!(
-            zone.next_block_base_fee(&parent, 100),
-            Some(TEMPO_T7_BASE_FEE_FLOOR)
-        );
-        parent.inner.base_fee_per_gas = None;
-        assert_eq!(
-            zone.next_block_base_fee(&parent, 100),
-            Some(TEMPO_T7_BASE_FEE_FLOOR)
-        );
-    }
-
-    #[test]
-    fn next_block_base_fee_follows_t7_controller_after_t15_activation() {
-        let zone = dev_zone_spec_with_t15_at(2, Some(100));
-        let busy_parent = header(
-            100,
-            TEMPO_T7_BASE_FEE_FLOOR,
-            TEMPO_T7_BASE_FEE_GAS_TARGET * 3,
-        );
-        let expected =
-            tempo_t7_next_block_base_fee(TEMPO_T7_BASE_FEE_FLOOR, TEMPO_T7_BASE_FEE_GAS_TARGET * 3);
-
-        assert!(expected > TEMPO_T7_BASE_FEE_FLOOR);
-        assert_eq!(zone.next_block_base_fee(&busy_parent, 101), Some(expected));
-    }
-
-    #[test]
-    fn dynamic_fees_follow_inherited_t15_activation() {
-        let mut l1_genesis = DEV.genesis().clone();
-        test_utils::set_tempo_fork(&mut l1_genesis, TempoHardfork::T15, 100);
-        let l1 = TempoChainSpec::from_genesis(l1_genesis);
-        let mut genesis = DEV.genesis().clone();
-        genesis.config.chain_id = zone_chain_id(DEV.chain_id(), 2).unwrap();
-        genesis.config.extra_fields.remove("t15Time");
-        let zone = ZoneChainSpec::from_genesis_with_l1(genesis, &l1).unwrap();
-
-        assert_eq!(
-            zone.tempo_fork_activation(TempoHardfork::T15),
-            ForkCondition::Timestamp(100)
-        );
-        assert_eq!(zone.next_block_base_fee(&header(98, 0, 0), 99), Some(0));
-        assert_eq!(
-            zone.next_block_base_fee(&header(99, 0, 0), 100),
-            Some(TEMPO_T7_BASE_FEE_FLOOR)
-        );
     }
 
     #[test]

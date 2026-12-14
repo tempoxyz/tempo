@@ -56,8 +56,8 @@ fn spec() -> ZoneSpec {
 }
 
 /// A pathUSD withdrawal with a zero memo and ALICE as the zone fallback recipient.
-fn withdrawal(amount: u128, to: Address, gas_limit: u64) -> ZoneOutboxAbi::requestWithdrawalCall {
-    ZoneOutboxAbi::requestWithdrawalCall {
+fn withdrawal(amount: u128, to: Address, gas_limit: u64) -> ZoneOutboxAbi::requestWithdrawal_0Call {
+    ZoneOutboxAbi::requestWithdrawal_0Call {
         token: PATH_USD_ADDRESS,
         to,
         amount,
@@ -143,6 +143,34 @@ fn pending_withdrawal_getters_require_sequencer_or_system(calldata: Vec<u8>) -> 
     Ok(())
 }
 
+#[test_case(TempoHardfork::T14, ZoneOutboxAbi::pendingWithdrawalsCountCall {}.abi_encode() => true)]
+#[test_case(TempoHardfork::T14, ZoneOutboxAbi::getPendingWithdrawalsCall {}.abi_encode() => true)]
+#[test_case(TempoHardfork::T15, ZoneOutboxAbi::pendingWithdrawalsCountCall {}.abi_encode() => false)]
+#[test_case(TempoHardfork::T15, ZoneOutboxAbi::getPendingWithdrawalsCall {}.abi_encode() => false)]
+fn pending_withdrawal_getters_require_zero_caller_from_t15(
+    hardfork: TempoHardfork,
+    calldata: Vec<u8>,
+) -> bool {
+    let mut env = ZoneSpec { hardfork, ..spec() }.apply().unwrap();
+    assert!(
+        env.call(Address::ZERO, ZONE_OUTBOX_ADDRESS, &calldata)
+            .unwrap()
+            .is_success()
+    );
+    assert_revert(
+        env.call(ALICE, ZONE_OUTBOX_ADDRESS, &calldata),
+        ZoneOutboxError::only_sequencer(),
+    );
+
+    let output = env.call(SEQUENCER, ZONE_OUTBOX_ADDRESS, calldata).unwrap();
+    if output.is_revert() {
+        assert_eq!(output.bytes, ZoneOutboxError::only_sequencer().abi_encode());
+        false
+    } else {
+        true
+    }
+}
+
 #[test]
 fn outbox_reads_injected_l1_state_at_tempo_checkpoint() -> eyre::Result<()> {
     let mut env = spec().apply()?;
@@ -188,7 +216,7 @@ fn request_withdrawal_rejects_unknown_token_before_portal_read() -> eyre::Result
     let mut env = spec().apply()?;
     let result = env.request_withdrawal(
         ALICE,
-        ZoneOutboxAbi::requestWithdrawalCall {
+        ZoneOutboxAbi::requestWithdrawal_0Call {
             token: address!("0x20c000000000000000000000000000000000ffff"),
             ..withdrawal(1, BOB, 0)
         },
@@ -342,7 +370,7 @@ fn withdrawals_queue_in_fifo_order_and_finalize_to_their_queue_hash() -> eyre::R
     for (memo, amount, to) in [(1, 500, ALICE), (2, 300, BOB)] {
         env.request_withdrawal(
             ALICE,
-            ZoneOutboxAbi::requestWithdrawalCall {
+            ZoneOutboxAbi::requestWithdrawal_0Call {
                 memo: B256::repeat_byte(memo),
                 ..withdrawal(amount, to, 0)
             },
@@ -374,6 +402,7 @@ fn withdrawals_queue_in_fifo_order_and_finalize_to_their_queue_hash() -> eyre::R
             fallbackNonce: pending.fallbackNonce,
             callbackData: pending.callbackData.clone(),
             encryptedSender: Bytes::new(),
+            senderOrg: 0,
         })
         .collect();
     let output = env.finalize_batch(2)?;
@@ -483,7 +512,7 @@ fn fee_rate_and_gas_limit_validation_match_reference() -> eyre::Result<()> {
 #[test]
 fn request_rejects_invalid_parameters_without_mutating_state() -> eyre::Result<()> {
     let mut env = spec().apply()?;
-    let base = |data: Bytes, reveal_to: Bytes| ZoneOutboxAbi::requestWithdrawalCall {
+    let base = |data: Bytes, reveal_to: Bytes| ZoneOutboxAbi::requestWithdrawal_0Call {
         data,
         revealTo: reveal_to,
         ..withdrawal(1, BOB, 0)
@@ -495,7 +524,7 @@ fn request_rejects_invalid_parameters_without_mutating_state() -> eyre::Result<(
             ZoneOutboxError::zero_amount_withdrawal(),
         ),
         (
-            ZoneOutboxAbi::requestWithdrawalCall {
+            ZoneOutboxAbi::requestWithdrawal_0Call {
                 zoneFallbackRecipient: Address::ZERO,
                 ..withdrawal(1, BOB, 0)
             },
@@ -707,10 +736,10 @@ fn fallback_recipient_nonce_is_private_and_consumed_once_by_inbox() -> eyre::Res
     Ok(())
 }
 
-/// A T15 Zone, where forced withdrawals are live.
+/// A T16 Zone, where forced withdrawals are live.
 fn forced_env() -> eyre::Result<ZoneEnv> {
     Ok(ZoneSpec {
-        hardfork: TempoHardfork::T15,
+        hardfork: TempoHardfork::T16,
         ..spec()
     }
     .apply()?)
@@ -793,7 +822,7 @@ fn forced_withdrawal_is_root_authorized_fee_free_and_finalizes_in_mixed_order() 
     assert!(
         !env.request_withdrawal(
             ALICE,
-            ZoneOutboxAbi::requestWithdrawalCall {
+            ZoneOutboxAbi::requestWithdrawal_0Call {
                 memo: B256::repeat_byte(3),
                 ..withdrawal(100, BOB, 0)
             }
@@ -811,6 +840,7 @@ fn forced_withdrawal_is_root_authorized_fee_free_and_finalizes_in_mixed_order() 
         fallbackNonce: ordinary.fallbackNonce,
         callbackData: Bytes::new(),
         encryptedSender: Bytes::new(),
+        senderOrg: 0,
     };
     assert!(!set_gas_rate(&mut env, 5)?.is_revert());
     // A portal pause after admission must not stop this helper.
@@ -925,6 +955,43 @@ fn forced_withdrawal_is_root_authorized_fee_free_and_finalizes_in_mixed_order() 
         env.call(ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, calldata),
         ZoneOutboxError::invalid_fallback_recipient(),
     );
+    Ok(())
+}
+
+#[test]
+fn forced_withdrawal_respects_reserved_addresses_and_org_targets() -> eyre::Result<()> {
+    let mut env = forced_env()?;
+    let deposit = ZoneDepositAddress {
+        zone_id: 1,
+        version: 1,
+        ciphertext: alloy_primitives::fixed_bytes!("010203040506"),
+    }
+    .encode();
+    let registrar = Address::with_last_byte(0xee);
+    env.with_storage(|| -> crate::ZoneResult<()> {
+        let mut identity = ZoneIdentity::new();
+        let org = identity.create_org(registrar, registrar, registrar)?;
+        identity.add_members(registrar, org, &[ALICE])
+    })?;
+    for recipient in [deposit, BOB] {
+        env.write_portal(ANCHOR, |portal| {
+            portal.identity_enforced.write(recipient == BOB)
+        });
+        let l1 = L1State::new(env.l1.clone(), PORTAL);
+        let mut storage = test_storage_provider(&mut env.ctx, u64::MAX, false);
+        let result = StorageCtx::enter(&mut storage, || {
+            ZoneOutbox::new().request_forced_withdrawal(
+                &l1,
+                ZONE_INBOX_ADDRESS,
+                ForcedWithdrawalRequest {
+                    recipient,
+                    ..forced_request(1_000_000)
+                },
+            )
+        })?;
+        assert_eq!(result, Err(ForcedExitReason::PolicyRejected));
+    }
+    assert!(env.pending_withdrawals().is_empty());
     Ok(())
 }
 
@@ -1147,11 +1214,11 @@ fn forced_withdrawal_aborts_when_advance_cannot_fund_debit_allotment() -> eyre::
     Ok(())
 }
 
-/// The costliest debit fits `FORCED_EXIT_DEBIT_GAS` at production T15 gas: the first forced
+/// The costliest debit fits `FORCED_EXIT_DEBIT_GAS` at production T16 gas: the first forced
 /// withdrawal (empty outbox queue and fallback map), cold storage, and a compound transfer policy.
 /// An attempt that needs one more unit of gas than its bound rolls back as `DebitFailed`.
 #[test]
-fn forced_debit_worst_case_fits_its_bound_at_t15() -> eyre::Result<()> {
+fn forced_debit_worst_case_fits_its_bound_at_t16() -> eyre::Result<()> {
     let mut env = forced_env()?;
     {
         let mut storage = test_storage_provider(&mut env.ctx, u64::MAX, false);
@@ -1191,7 +1258,7 @@ fn forced_debit_worst_case_fits_its_bound_at_t15() -> eyre::Result<()> {
     let checkpoint = env.ctx.checkpoint();
     let (result, needed) = try_debit(&mut env, FORCED_EXIT_DEBIT_GAS)?;
     assert_eq!(result, Ok(()));
-    eprintln!("worst-case forced debit at T15: {needed} gas");
+    eprintln!("worst-case forced debit at T16: {needed} gas");
     assert!(
         needed <= FORCED_EXIT_DEBIT_GAS,
         "debit needs {needed} gas, above FORCED_EXIT_DEBIT_GAS"
@@ -1205,5 +1272,236 @@ fn forced_debit_worst_case_fits_its_bound_at_t15() -> eyre::Result<()> {
     assert_eq!(try_debit(&mut env, needed)?.0, Ok(()));
     assert_eq!(env.balance(PATH_USD_ADDRESS, ALICE), U256::ZERO);
     assert_eq!(env.pending_withdrawals().len(), 1);
+    Ok(())
+}
+
+/// With org enforcement on, a withdrawal needs its org to list the destination as a Tempo target
+/// and, when the fallback recipient is someone else, a Zone edge to that recipient too.
+#[test]
+fn zone_identity_checks_the_withdrawal_fallback_recipient() -> eyre::Result<()> {
+    use crate::zone_identity::{L1Target, ZoneIdentity};
+    use tempo_contracts::zones::ZoneIdentityError;
+
+    let mut env = ZoneSpec {
+        hardfork: tempo_chainspec::hardfork::TempoHardfork::T15,
+        ..spec()
+    }
+    .apply()?;
+    let registrar = Address::with_last_byte(0xee);
+    env.with_storage(|| -> crate::ZoneResult<()> {
+        let mut identity = ZoneIdentity::new();
+        let org = identity.create_org(registrar, registrar, registrar)?;
+        identity.add_members(registrar, org, &[ALICE])?;
+        identity.set_l1_target(
+            registrar,
+            org,
+            BOB,
+            &[PATH_USD_ADDRESS],
+            L1Target {
+                deposit_from: false,
+                withdraw_to: true,
+            },
+        )
+    })?;
+    env.write_portal(ANCHOR, |portal| portal.identity_enforced.write(true));
+
+    let stranger = Address::with_last_byte(0xf6);
+    assert_revert(
+        env.request_withdrawal(
+            ALICE,
+            ZoneOutboxAbi::requestWithdrawal_0Call {
+                zoneFallbackRecipient: stranger,
+                ..withdrawal(1, BOB, 0)
+            },
+        ),
+        ZoneIdentityError::org_policy_forbids(PATH_USD_ADDRESS, ALICE, stranger),
+    );
+    assert!(
+        env.request_withdrawal(ALICE, withdrawal(1, BOB, 0))?
+            .is_success()
+    );
+    Ok(())
+}
+
+/// A callback withdrawal that reveals its sender's org commits it to the queue hash while
+/// ZoneIdentity is enforced; any other withdrawal stays in org 0 with the legacy hash.
+#[test_case(true, true, 1 ; "revealed callback")]
+#[test_case(true, false, 1 ; "unrevealed callback")]
+#[test_case(true, false, 0 ; "plain")]
+#[test_case(false, true, 1 ; "revealed callback not enforced")]
+fn withdrawal_commits_the_sender_org_only_when_revealed(
+    enforced: bool,
+    reveal: bool,
+    gas_limit: u64,
+) -> eyre::Result<()> {
+    use crate::zone_identity::{L1Target, ZoneIdentity};
+
+    let mut env = ZoneSpec {
+        hardfork: tempo_chainspec::hardfork::TempoHardfork::T15,
+        ..spec()
+    }
+    .apply()?;
+    let registrar = Address::with_last_byte(0xee);
+    let org = env.with_storage(|| -> crate::ZoneResult<u64> {
+        let mut identity = ZoneIdentity::new();
+        let org = identity.create_org(registrar, registrar, registrar)?;
+        identity.add_members(registrar, org, &[ALICE])?;
+        identity.set_l1_target(
+            registrar,
+            org,
+            BOB,
+            &[PATH_USD_ADDRESS],
+            L1Target {
+                deposit_from: false,
+                withdraw_to: true,
+            },
+        )?;
+        Ok(org)
+    })?;
+    env.write_portal(ANCHOR, |portal| portal.identity_enforced.write(enforced));
+
+    let call = withdrawal(1, BOB, gas_limit);
+    let result = if reveal {
+        env.request_withdrawal_revealing_org(ALICE, call)?
+    } else {
+        env.request_withdrawal(ALICE, call)?
+    };
+    assert!(result.is_success());
+    let expected_org = if enforced && reveal { org } else { 0 };
+    let pending = env.pending_withdrawals();
+    let expected = Withdrawal {
+        token: pending[0].token,
+        senderTag: Withdrawal::sender_tag(
+            pending[0].sender,
+            pending[0].txHash,
+            pending[0].fallbackNonce,
+        ),
+        to: pending[0].to,
+        amount: pending[0].amount,
+        memo: pending[0].memo,
+        gasLimit: pending[0].gasLimit,
+        fallbackNonce: pending[0].fallbackNonce,
+        callbackData: pending[0].callbackData.clone(),
+        encryptedSender: Bytes::new(),
+        senderOrg: expected_org,
+    };
+    let output = env.finalize_batch(1)?;
+    assert_eq!(
+        ZoneOutboxAbi::finalizeWithdrawalBatchCall::abi_decode_returns(&output.bytes)?,
+        Withdrawal::queue_hash(&[expected])
+    );
+    Ok(())
+}
+
+/// Only a callback receiver reads the sender's org, so a plain withdrawal cannot reveal it, and
+/// nothing can before T15.
+#[test]
+fn revealing_the_org_needs_a_callback_and_t15() -> eyre::Result<()> {
+    let mut env = ZoneSpec {
+        hardfork: tempo_chainspec::hardfork::TempoHardfork::T15,
+        ..spec()
+    }
+    .apply()?;
+    assert_revert(
+        env.request_withdrawal_revealing_org(ALICE, withdrawal(1, BOB, 0)),
+        ZoneOutboxError::org_reveal_requires_callback(),
+    );
+    assert!(env.pending_withdrawals().is_empty());
+
+    let mut legacy = spec().apply()?;
+    assert!(
+        !legacy
+            .request_withdrawal_revealing_org(ALICE, withdrawal(1, BOB, 1))?
+            .is_success()
+    );
+    assert!(legacy.pending_withdrawals().is_empty());
+    Ok(())
+}
+
+#[test]
+fn deposit_address_fallback_recipients_are_rejected_from_t15() -> eyre::Result<()> {
+    let deposit_address = tempo_contracts::zones::ZoneDepositAddress {
+        zone_id: 1,
+        version: 1,
+        ciphertext: alloy_primitives::fixed_bytes!("010203040506"),
+    }
+    .encode();
+    let call = ZoneOutboxAbi::requestWithdrawal_0Call {
+        zoneFallbackRecipient: deposit_address,
+        ..withdrawal(1, BOB, 0)
+    };
+
+    let mut env = ZoneSpec {
+        hardfork: tempo_chainspec::hardfork::TempoHardfork::T15,
+        ..spec()
+    }
+    .apply()?;
+    assert_revert(
+        env.request_withdrawal(ALICE, call.clone()),
+        ZoneOutboxError::invalid_fallback_recipient(),
+    );
+    assert!(env.pending_withdrawals().is_empty());
+
+    let mut legacy = spec().apply()?;
+    assert!(legacy.request_withdrawal(ALICE, call)?.is_success());
+    Ok(())
+}
+
+#[test]
+fn withdrawals_to_deposit_addresses_are_rejected_from_t15() -> eyre::Result<()> {
+    let deposit_address = tempo_contracts::zones::ZoneDepositAddress {
+        zone_id: 1,
+        version: 1,
+        ciphertext: alloy_primitives::fixed_bytes!("010203040506"),
+    }
+    .encode();
+    let call = ZoneOutboxAbi::requestWithdrawal_0Call {
+        to: deposit_address,
+        ..withdrawal(1, BOB, 0)
+    };
+
+    let mut env = ZoneSpec {
+        hardfork: tempo_chainspec::hardfork::TempoHardfork::T15,
+        ..spec()
+    }
+    .apply()?;
+    assert_revert(
+        env.request_withdrawal(ALICE, call.clone()),
+        ZoneOutboxError::invalid_withdrawal_recipient(),
+    );
+    assert!(env.pending_withdrawals().is_empty());
+
+    let mut legacy = spec().apply()?;
+    assert!(legacy.request_withdrawal(ALICE, call)?.is_success());
+    Ok(())
+}
+
+/// From T15 (TIP-1202) a withdrawal cannot name a `revealTo` key, even a valid one.
+#[test]
+fn reveal_to_keys_are_rejected_from_t15() -> eyre::Result<()> {
+    let call = ZoneOutboxAbi::requestWithdrawal_0Call {
+        revealTo: alloy_primitives::bytes!(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        ),
+        ..withdrawal(1, BOB, 1)
+    };
+
+    let mut env = ZoneSpec {
+        hardfork: TempoHardfork::T15,
+        ..spec()
+    }
+    .apply()?;
+    assert_revert(
+        env.request_withdrawal(ALICE, call.clone()),
+        ZoneOutboxError::invalid_reveal_to(),
+    );
+    assert_revert(
+        env.request_withdrawal_revealing_org(ALICE, call.clone()),
+        ZoneOutboxError::invalid_reveal_to(),
+    );
+    assert!(env.pending_withdrawals().is_empty());
+
+    let mut legacy = spec().apply()?;
+    assert!(legacy.request_withdrawal(ALICE, call)?.is_success());
     Ok(())
 }

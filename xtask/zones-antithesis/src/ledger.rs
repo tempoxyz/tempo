@@ -22,6 +22,17 @@ const TEST_MNEMONIC: &str = "test test test test test test test test test test t
 /// First index of workload-created accounts, above every funder index.
 const FIRST_WORKLOAD_INDEX: u32 = 1_000;
 
+/// How many workload accounts a run may create. `seed` puts all of them in the zone's one org, so
+/// the zone admits deposits to and transfers between them.
+pub(super) const WORKLOAD_ACCOUNTS: u32 = 10_000;
+
+/// The address of every workload account a run may create.
+pub(super) fn workload_addresses() -> eyre::Result<Vec<Address>> {
+    (FIRST_WORKLOAD_INDEX..FIRST_WORKLOAD_INDEX + WORKLOAD_ACCOUNTS)
+        .map(|index| Ok(Account::workload(index)?.address()))
+        .collect()
+}
+
 /// One confirmed workload fact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 // Externally tagged: serde buffers an internally tagged enum before picking the variant, and
@@ -89,21 +100,24 @@ impl Ledger {
             .wrap_err("failed appending ledger record")
     }
 
-    /// Derives a fresh workload account and records it before returning it.
-    pub(super) fn new_account(&self) -> eyre::Result<Account> {
+    /// Derives a fresh workload account and records it before returning it. Returns `None` once
+    /// all [`WORKLOAD_ACCOUNTS`] org members are in use, so callers fall back to existing accounts.
+    pub(super) fn new_account(&self) -> eyre::Result<Option<Account>> {
         let mut file = self.locked_file()?;
         let count = read_records(&file)?
             .iter()
             .filter(|record| matches!(record, Record::Account { .. }))
             .count();
-        let index = FIRST_WORKLOAD_INDEX
-            .checked_add(u32::try_from(count)?)
-            .ok_or_else(|| eyre::eyre!("workload account index overflow"))?;
+        let count = u32::try_from(count)?;
+        if count >= WORKLOAD_ACCOUNTS {
+            return Ok(None);
+        }
+        let index = FIRST_WORKLOAD_INDEX + count;
         let mut line = serde_json::to_vec(&Record::Account { index })?;
         line.push(b'\n');
         file.write_all(&line)
             .wrap_err("failed appending account record")?;
-        Account::workload(index)
+        Account::workload(index).map(Some)
     }
 
     /// Every workload account recorded so far.
@@ -225,7 +239,10 @@ mod tests {
     fn accounts_get_consecutive_indices_and_torn_lines_are_skipped() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::open(dir.path()).unwrap();
-        assert_eq!(ledger.new_account().unwrap().index, FIRST_WORKLOAD_INDEX);
+        assert_eq!(
+            ledger.new_account().unwrap().unwrap().index,
+            FIRST_WORKLOAD_INDEX
+        );
         std::fs::OpenOptions::new()
             .append(true)
             .open(dir.path().join("ledger.jsonl"))
@@ -233,7 +250,7 @@ mod tests {
             .write_all(b"{\"accou")
             .unwrap();
         assert_eq!(
-            ledger.new_account().unwrap().index,
+            ledger.new_account().unwrap().unwrap().index,
             FIRST_WORKLOAD_INDEX + 1
         );
         assert_eq!(ledger.accounts().unwrap().len(), 2);

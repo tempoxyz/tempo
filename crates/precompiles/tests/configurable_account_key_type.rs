@@ -32,16 +32,6 @@ use common::PrecompileOutput;
 const PARENT: Address = Address::repeat_byte(0x11);
 const DELEGATE: Address = Address::repeat_byte(0x22);
 
-fn restrictions(expiry: u64) -> KeyRestrictions {
-    KeyRestrictions {
-        expiry,
-        enforceLimits: false,
-        limits: vec![],
-        allowAnyCalls: true,
-        allowedCalls: vec![],
-    }
-}
-
 /// Runs `calldata` from `PARENT` as both the sender and the transaction origin, in the entered
 /// storage context.
 fn keychain_call_as_parent(calldata: &[u8]) -> PrecompileOutput {
@@ -94,7 +84,7 @@ fn authorization_calls(
             authorizeKey_1Call {
                 keyId: key_id,
                 signatureType: signature_type,
-                config: restrictions(expiry),
+                config: KeyRestrictions::unrestricted().expiry(expiry),
             }
             .abi_encode(),
         ),
@@ -103,7 +93,7 @@ fn authorization_calls(
             authorizeKey_2Call {
                 keyId: key_id,
                 signatureType: signature_type,
-                config: restrictions(expiry),
+                config: KeyRestrictions::unrestricted().expiry(expiry),
                 witness: B256::ZERO,
             }
             .abi_encode(),
@@ -160,6 +150,35 @@ fn key_type_reverts_like_an_unknown_type_before_t14() {
                     assert!(unknown.gas_used > 0, "{case}");
                     assert_eq!(configurable, unknown, "{case}");
                 }
+            }
+        }
+    }
+}
+
+/// Before T15, each post-quantum key type reverts exactly like an unknown key type (6) on every
+/// authorization entrypoint: same status, bytes and gas.
+#[test_case(SignatureType::SlhDsa128; "slh-dsa")]
+#[test_case(SignatureType::MlDsa65; "ml-dsa")]
+fn post_quantum_key_type_reverts_like_an_unknown_type_before_t15(key_type: SignatureType) {
+    let unknown_type = SignatureType::MlDsa65 as u8 + 1;
+    for spec in TempoHardfork::VARIANTS
+        .iter()
+        .copied()
+        .filter(|spec| !spec.is_t15())
+    {
+        for key_id in [Address::ZERO, PARENT, DELEGATE] {
+            let calls = authorization_calls(key_id, key_type, u64::MAX);
+            for (entrypoint, mut calldata) in calls {
+                let case = format!("{spec}, {entrypoint}, key {key_id}");
+                assert_eq!(calldata[67], key_type as u8, "{case}");
+                let mut run = |signature_type: u8| {
+                    calldata[67] = signature_type;
+                    call_as_parent_in_evm(spec, &calldata)
+                };
+                let post_quantum = run(key_type as u8);
+                let unknown = run(unknown_type);
+                assert!(unknown.is_revert(), "{case}");
+                assert_eq!(post_quantum, unknown, "{case}");
             }
         }
     }
@@ -290,7 +309,7 @@ fn stored_key_type_is_checked_on_use() {
     let grant = authorizeKey_1Call {
         keyId: DELEGATE,
         signatureType: SignatureType::ConfigurableAccount,
-        config: restrictions(u64::MAX),
+        config: KeyRestrictions::unrestricted(),
     }
     .abi_encode();
     assert!(!call_as_parent(&mut storage, &grant).is_revert());

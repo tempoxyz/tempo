@@ -4,9 +4,10 @@ use crate::{
     code,
     exec::{
         block::{Executed, execute_block, run_standalone, verify_changesets},
+        chain::{Chain, Source},
         db::{Keys, Recording, View},
     },
-    types::{Block as BlockInput, Case, ChangeSet, Info, Input},
+    types::{Block as BlockInput, Case, ChangeSet, Info, Input, StoredInput},
 };
 use alloy_consensus::BlockHeader;
 use alloy_primitives::{KECCAK256_EMPTY, U256};
@@ -15,7 +16,6 @@ use reth_consensus::FullConsensus;
 use reth_primitives_traits::{Account, RecoveredBlock};
 use reth_storage_api::{ChangeSetReader, StorageChangeSetReader};
 use std::{collections::BTreeMap, sync::Arc};
-use tempo_evm::TempoEvmConfig;
 use tempo_primitives::{Block, TempoPrimitives};
 
 /// A captured block: its stored input and verified per-transaction records.
@@ -39,12 +39,13 @@ impl Captured {
 /// Captures `block` from the archive.
 ///
 /// Executes it through a recording database over the parent state to learn exactly what it
-/// reads, then stores that pre-state, the block and its historical changesets. The capture is
-/// verified before it is returned: the block's reverts match the changesets, its post-state
-/// matches the canonical state after the block, it replays from the stored record alone with
-/// identical outputs, and every transaction replays standalone with identical outputs.
-pub fn capture<C, P, D>(
-    config: &TempoEvmConfig,
+/// reads, then stores that pre-state, the L1 state it reads, the block and its historical
+/// changesets. The capture is verified before it is returned: the block's reverts match the
+/// changesets, its post-state matches the canonical state after the block, it replays from the
+/// stored record alone with identical outputs, and every transaction replays standalone with
+/// identical outputs.
+pub fn capture<S, C, P, D>(
+    source: &S,
     consensus: &C,
     provider: &P,
     mut db_at: impl FnMut(u64) -> eyre::Result<D>,
@@ -52,6 +53,7 @@ pub fn capture<C, P, D>(
     first_tx: u64,
 ) -> eyre::Result<Captured>
 where
+    S: Source,
     C: FullConsensus<TempoPrimitives> + ?Sized,
     P: ChangeSetReader + StorageChangeSetReader,
     D: Database,
@@ -60,8 +62,9 @@ where
     let number = block.number();
     eyre::ensure!(number > 0, "genesis is context, not a captured block");
     let mut keys = Keys::default();
+    let (capturing, recorded) = source.capturing();
     let mut executed = execute_block(
-        config,
+        &capturing,
         consensus,
         Recording {
             inner: db_at(number - 1)?,
@@ -83,13 +86,8 @@ where
     let changeset = ChangeSet {
         accounts: accounts
             .iter()
-            .map(|a| {
-                Ok((
-                    a.address.into_array(),
-                    a.info.as_ref().map(Info::capture).transpose()?,
-                ))
-            })
-            .collect::<eyre::Result<_>>()?,
+            .map(|a| (a.address.into_array(), a.info.as_ref().map(Info::capture)))
+            .collect(),
         storage: storage
             .iter()
             .map(|(address, slot)| {
@@ -132,14 +130,17 @@ where
 
     let mut initial = db_at(number - 1)?;
     let mut input = Input {
-        number,
-        parent: block.parent_hash().0,
-        block: block_input,
-        accounts: BTreeMap::new(),
-        storage: BTreeMap::new(),
-        code: Default::default(),
-        hashes: BTreeMap::new(),
-        phases: Some(std::mem::take(&mut executed.phases)),
+        stored: StoredInput {
+            number,
+            parent: block.parent_hash().0,
+            block: block_input,
+            accounts: BTreeMap::new(),
+            storage: BTreeMap::new(),
+            code: Default::default(),
+            hashes: BTreeMap::new(),
+            phases: Some(std::mem::take(&mut executed.phases)),
+        },
+        l1: recorded(),
     };
     let mut code_hashes = keys.code;
     for address in &keys.accounts {
@@ -147,9 +148,7 @@ where
         if let Some(account) = &account {
             code_hashes.insert(account.code_hash);
         }
-        let info = account
-            .map(|a| Info::capture(&Account::from(&a)))
-            .transpose()?;
+        let info = account.map(|a| Info::capture(&Account::from(&a)));
         input.accounts.insert(address.into_array(), info);
     }
     for (address, key) in &keys.storage {
@@ -175,6 +174,44 @@ where
         input.changeset()? == changeset,
         "changeset bitmap round trip mismatch"
     );
+    // Every transaction also runs standalone, each from the state the earlier ones leave, as
+    // replay runs it. A standalone run can read L1 state the block did not: a pre-block system
+    // call, made before the block has an L1 anchor, can load an account the block then reuses,
+    // which a standalone run loads afresh at the anchor. Those reads come from the source too and
+    // are stored with the block's, so standalone replay finds them.
+    let input = {
+        let input = Arc::new(input);
+        let phases = input.phases.as_ref().expect("set above");
+        let (standalone, standalone_reads) = source.capturing();
+        let mut view = View::new(input.clone());
+        view.apply(&phases.pre)?;
+        for (index, expected) in executed.transactions.iter().enumerate() {
+            let actual = run_standalone(
+                &standalone,
+                block,
+                &view,
+                expected.ordinal,
+                index,
+                &expected.before,
+            )?;
+            eyre::ensure!(
+                actual == *expected,
+                "standalone transaction {} differs from block execution",
+                expected.ordinal
+            );
+            view.apply(&expected.delta)?;
+        }
+        drop(view);
+        let mut input = Arc::into_inner(input).expect("the views are dropped");
+        for (read, value) in standalone_reads().0 {
+            let recorded = *input.l1.0.entry(read).or_insert(value);
+            eyre::ensure!(
+                recorded == value,
+                "L1 read {read:?} changed between the block and its standalone runs"
+            );
+        }
+        input
+    };
     let captured = Captured {
         input: Arc::new(input),
         executed,
@@ -184,10 +221,11 @@ where
     let cases = captured.cases()?;
     let transactions = &captured.executed.transactions;
     let phases = captured.input.phases.as_ref().expect("set above");
+    let replaying = source.chain().replaying(&captured.input)?;
     let replayed = execute_block(
-        config,
+        &replaying,
         consensus,
-        View::new(captured.input.clone()),
+        &View::new(captured.input.clone()),
         block,
         first_tx,
         Some((&cases, phases)),
@@ -196,12 +234,12 @@ where
         replayed.transactions == *transactions,
         "replay differs from capture"
     );
-    // Every transaction also replays standalone, each from the state the earlier ones leave.
+    // Every transaction also replays standalone from the stored record alone.
     let mut view = View::new(captured.input.clone());
     view.apply(&phases.pre)?;
     for (index, expected) in transactions.iter().enumerate() {
         let actual = run_standalone(
-            config,
+            &replaying,
             block,
             &view,
             expected.ordinal,

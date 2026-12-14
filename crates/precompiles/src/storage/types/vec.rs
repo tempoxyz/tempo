@@ -15,13 +15,14 @@ use alloy::{
     primitives,
     primitives::{Address, U256},
 };
-use std::ops::{Index, IndexMut};
+use std::ops::{Index, IndexMut, Range};
 
 use crate::{
     error::{Result, TempoPrecompileError},
     storage::{
         Handler, Layout, LayoutCtx, Storable, StorableType, StorageCtx, StorageOps,
         packing::{PackedSlot, calc_element_loc, calc_packed_slot_count},
+        slot_keys::{self, Derivation},
         types::{HandlerCache, Slot},
     },
 };
@@ -224,6 +225,23 @@ where
         self.len_slot
     }
 
+    /// Returns the address of the contract whose storage holds this vector.
+    #[inline]
+    pub const fn address(&self) -> Address {
+        self.address
+    }
+
+    /// Returns the indices of the elements stored in the data slot `word` slots past the first.
+    #[inline]
+    pub const fn indices_at(word: usize) -> Range<usize> {
+        if T::BYTES <= 16 {
+            let per_slot = 32 / T::BYTES;
+            word * per_slot..(word + 1) * per_slot
+        } else {
+            word / T::SLOTS..word / T::SLOTS + 1
+        }
+    }
+
     /// Returns the base storage slot where this array's data is stored.
     ///
     /// Single-slot vectors pack all fields into this slot.
@@ -400,7 +418,9 @@ fn load_checked_len<S: StorageOps>(storage: &S, slot: U256) -> Result<usize> {
 /// For Solidity compatibility, dynamic array data is stored at `keccak256(len_slot)`.
 #[inline]
 pub(crate) fn calc_data_slot(len_slot: U256) -> U256 {
-    primitives::keccak256(len_slot.to_be_bytes::<32>()).into()
+    let data = primitives::keccak256(len_slot.to_be_bytes::<32>()).into();
+    slot_keys::track(data, Derivation::Dynamic { base: len_slot });
+    data
 }
 
 /// Clears storage occupied exclusively by `Vec` elements in the index range `[from, to)`.

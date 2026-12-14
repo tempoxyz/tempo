@@ -110,6 +110,11 @@ pub(crate) fn test_precompiles(
 }
 
 impl TestContext {
+    /// Logs emitted in this context so far.
+    pub(crate) fn logs(&self) -> &[alloy_primitives::Log] {
+        self.evm.logs()
+    }
+
     pub(crate) fn sync(&mut self) {
         self.evm.set_block_and_execution_config(
             self.block,
@@ -127,11 +132,6 @@ impl TestContext {
     pub(crate) fn checkpoint_revert(&mut self, checkpoint: StateCheckpoint) {
         let features = self.evm.version().features;
         self.evm.state_mut().rollback(checkpoint, features);
-    }
-
-    /// Logs emitted by the in-flight transaction.
-    pub(crate) fn logs(&self) -> &[alloy_primitives::Log] {
-        self.evm.logs()
     }
 
     /// Ends the in-flight transaction, so later accesses start cold.

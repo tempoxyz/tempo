@@ -11,6 +11,7 @@ use alloy_eips::{Typed2718, eip2930::AccessList, eip7702::SignedAuthorization};
 use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxKind, U256, keccak256};
 use alloy_rlp::{Buf, BufMut, Decodable, EMPTY_STRING_CODE, Encodable};
 use core::num::NonZeroU64;
+use tempo_hardfork::TempoHardfork;
 
 /// Tempo transaction type byte (0x76)
 pub const TEMPO_TX_TYPE_ID: u8 = 0x76;
@@ -42,6 +43,23 @@ pub enum SignatureType {
     WebAuthn = 2,
     /// A configurable delegate authenticated by its primitive owner quorum (T14).
     ConfigurableAccount = 3,
+    /// An SLH-DSA-SHAKE-128s key (TIP-1190): an owner approval or, from T15, an access key.
+    /// Also deserializes from TIP-1190's simulation name `slhDsa128`.
+    #[cfg_attr(feature = "serde", serde(alias = "slhDsa128"))]
+    SlhDsa128s = 4,
+    /// An ML-DSA-65 key (TIP-1193): an owner approval or an access key, from T15.
+    MlDsa65 = 5,
+}
+
+impl SignatureType {
+    /// Whether keys and signatures of this type are valid at `spec`.
+    pub const fn is_active_at(self, spec: TempoHardfork) -> bool {
+        match self {
+            Self::Secp256k1 | Self::P256 | Self::WebAuthn => true,
+            Self::ConfigurableAccount => spec.is_t14(),
+            Self::SlhDsa128s | Self::MlDsa65 => spec.is_t15(),
+        }
+    }
 }
 
 impl From<SignatureType> for u8 {
@@ -51,6 +69,8 @@ impl From<SignatureType> for u8 {
             SignatureType::P256 => 1,
             SignatureType::WebAuthn => 2,
             SignatureType::ConfigurableAccount => 3,
+            SignatureType::SlhDsa128s => 4,
+            SignatureType::MlDsa65 => 5,
         }
     }
 }
@@ -64,6 +84,8 @@ impl From<SignatureType> for AbiSignatureType {
             SignatureType::P256 => Self::P256,
             SignatureType::WebAuthn => Self::WebAuthn,
             SignatureType::ConfigurableAccount => Self::ConfigurableAccount,
+            SignatureType::SlhDsa128s => Self::SlhDsa128,
+            SignatureType::MlDsa65 => Self::MlDsa65,
         }
     }
 }
@@ -77,6 +99,8 @@ impl TryFrom<AbiSignatureType> for SignatureType {
             AbiSignatureType::P256 => Ok(Self::P256),
             AbiSignatureType::WebAuthn => Ok(Self::WebAuthn),
             AbiSignatureType::ConfigurableAccount => Ok(Self::ConfigurableAccount),
+            AbiSignatureType::SlhDsa128 => Ok(Self::SlhDsa128s),
+            AbiSignatureType::MlDsa65 => Ok(Self::MlDsa65),
             _ => Err(sig_type as u8),
         }
     }
@@ -100,6 +124,8 @@ impl alloy_rlp::Decodable for SignatureType {
             1 => Ok(Self::P256),
             2 => Ok(Self::WebAuthn),
             3 => Ok(Self::ConfigurableAccount),
+            4 => Ok(Self::SlhDsa128s),
+            5 => Ok(Self::MlDsa65),
             _ => Err(alloy_rlp::Error::Custom("Invalid signature type")),
         }
     }
@@ -261,6 +287,10 @@ pub struct TempoTransaction {
     pub tempo_authorization_list: Vec<TempoSignedAuthorization>,
 }
 
+/// Error message for a CREATE call that is not the first call of a transaction.
+const CREATE_NOT_FIRST: &str =
+    "only one CREATE call is allowed per transaction, and it must be the first call of the batch";
+
 /// Validates the calls list structure for Tempo transactions.
 ///
 /// This is a shared validation function used by both `TempoTransaction::validate()`
@@ -291,9 +321,7 @@ pub fn validate_calls(calls: &[Call], has_authorization_list: bool) -> Result<()
     // All subsequent calls must be CALL.
     for call in calls_iter {
         if call.to.is_create() {
-            return Err(
-                "only one CREATE call is allowed per transaction, and it must be the first call of the batch",
-            );
+            return Err(CREATE_NOT_FIRST);
         }
     }
 
@@ -578,7 +606,7 @@ impl TempoTransaction {
         let max_priority_fee_per_gas = Decodable::decode(buf)?;
         let max_fee_per_gas = Decodable::decode(buf)?;
         let gas_limit = Decodable::decode(buf)?;
-        let calls = Decodable::decode(buf)?;
+        let calls = decode_calls(buf)?;
         let access_list = Decodable::decode(buf)?;
         let nonce_key = Decodable::decode(buf)?;
         let nonce = Decodable::decode(buf)?;
@@ -668,6 +696,24 @@ impl TempoTransaction {
     pub fn has_sub_block_nonce_key_prefix(&self) -> bool {
         has_sub_block_nonce_key_prefix(&self.nonce_key)
     }
+}
+
+/// Decodes a calls list, rejecting a CREATE call after the first as soon as it is read.
+///
+/// [`validate_calls`] rejects such a list once the whole transaction is decoded, but a CREATE call
+/// encodes in 4 bytes, so a list of them would first decode to many times its size. Every call
+/// accepted after the first targets an address and encodes in at least 24 bytes.
+fn decode_calls(buf: &mut &[u8]) -> alloy_rlp::Result<Vec<Call>> {
+    let mut payload = alloy_rlp::Header::decode_bytes(buf, true)?;
+    let mut calls = Vec::new();
+    while !payload.is_empty() {
+        let call = Call::decode(&mut payload)?;
+        if !calls.is_empty() && call.to.is_create() {
+            return Err(alloy_rlp::Error::Custom(CREATE_NOT_FIRST));
+        }
+        calls.push(call);
+    }
+    Ok(calls)
 }
 
 impl Transaction for TempoTransaction {
@@ -1033,6 +1079,65 @@ mod tests {
 
     fn create_call(to: TxKind) -> Call {
         Call::new(to, Bytes::new())
+    }
+
+    /// Encodes `calls` as an RLP list followed by `trailing` bytes inside the list.
+    fn encoded_calls_list(calls: &[Call], trailing: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for call in calls {
+            call.encode(&mut payload);
+        }
+        payload.extend_from_slice(trailing);
+        let mut out = Vec::new();
+        RlpHeader {
+            list: true,
+            payload_length: payload.len(),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn slh_dsa_signature_type_accepts_tip_1190_simulation_name() {
+        for name in ["\"slhDsa128s\"", "\"slhDsa128\""] {
+            assert_eq!(
+                serde_json::from_str::<SignatureType>(name).unwrap(),
+                SignatureType::SlhDsa128s
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&SignatureType::SlhDsa128s).unwrap(),
+            "\"slhDsa128s\""
+        );
+    }
+
+    #[test]
+    fn decode_calls_reads_create_then_calls() {
+        let calls = vec![
+            create_call(TxKind::Create),
+            create_call(TxKind::Call(Address::ZERO)),
+            create_call(TxKind::Call(Address::ZERO)),
+        ];
+        let encoded = encoded_calls_list(&calls, &[]);
+
+        let mut buf = encoded.as_slice();
+        assert_eq!(decode_calls(&mut buf).unwrap(), calls);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn decode_calls_rejects_create_after_first_before_reading_on() {
+        // The malformed bytes after the second CREATE would fail decoding if they were read.
+        let encoded = encoded_calls_list(
+            &[create_call(TxKind::Create), create_call(TxKind::Create)],
+            &[0xff],
+        );
+
+        let err = decode_calls(&mut encoded.as_slice()).unwrap_err();
+
+        assert_eq!(err, alloy_rlp::Error::Custom(CREATE_NOT_FIRST));
     }
 
     #[test]

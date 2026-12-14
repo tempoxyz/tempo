@@ -1806,11 +1806,20 @@ enum WithdrawalRequest {
 }
 
 impl WithdrawalRequest {
-    fn into_withdrawal(self, encrypted_sender: Bytes) -> Result<abi::Withdrawal> {
+    fn into_withdrawal(
+        self,
+        encrypted_sender: Bytes,
+        sender_orgs: &mut std::collections::HashMap<u64, u64>,
+    ) -> Result<abi::Withdrawal> {
         Ok(match self {
-            Self::Ordinary(tx_hash, event) => {
-                abi::Withdrawal::from_requested_event(&event, tx_hash, encrypted_sender)
-            }
+            Self::Ordinary(tx_hash, event) => abi::Withdrawal::from_requested_event(
+                &event,
+                tx_hash,
+                encrypted_sender,
+                sender_orgs
+                    .remove(&event.withdrawalIndex)
+                    .unwrap_or_default(),
+            ),
             Self::Forced(event) => {
                 eyre::ensure!(
                     encrypted_sender.is_empty(),
@@ -1835,6 +1844,7 @@ pub(crate) async fn fetch_finalized_batch<P: ZoneSequencerProvider>(
 ) -> Result<FinalizedBatch> {
     let (block, receipts) = block_with_receipts(zone_provider, target.block_number)?;
     let mut requests = Vec::new();
+    let mut sender_orgs = std::collections::HashMap::new();
     for (tx, receipt) in block.body.transactions.iter().zip(&receipts) {
         for log in receipt.logs() {
             if log.address != outbox_address {
@@ -1851,6 +1861,18 @@ pub(crate) async fn fetch_finalized_batch<P: ZoneSequencerProvider>(
                     })?
                     .data;
                 requests.push(WithdrawalRequest::Forced(event));
+                continue;
+            }
+            if log.topics().first() == Some(&IZoneOutbox::WithdrawalSenderOrg::SIGNATURE_HASH) {
+                let event = IZoneOutbox::WithdrawalSenderOrg::decode_log(log)
+                    .map_err(|err| {
+                        eyre::eyre!(
+                            "invalid WithdrawalSenderOrg log in zone block {}: {err}",
+                            target.block_number
+                        )
+                    })?
+                    .data;
+                sender_orgs.insert(event.withdrawalIndex, event.senderOrg);
                 continue;
             }
             if log.topics().first() != Some(&IZoneOutbox::WithdrawalRequested::SIGNATURE_HASH) {
@@ -1902,8 +1924,17 @@ pub(crate) async fn fetch_finalized_batch<P: ZoneSequencerProvider>(
     let withdrawals = requests
         .into_iter()
         .zip(encrypted_senders)
-        .map(|(request, encrypted_sender)| request.into_withdrawal(encrypted_sender))
+        .map(|(request, encrypted_sender)| {
+            request.into_withdrawal(encrypted_sender, &mut sender_orgs)
+        })
         .collect::<Result<Vec<_>>>()?;
+
+    if !sender_orgs.is_empty() {
+        return Err(eyre::eyre!(
+            "WithdrawalSenderOrg without a matching WithdrawalRequested in zone block {}",
+            target.block_number
+        ));
+    }
 
     let recomputed_hash = abi::Withdrawal::queue_hash(&withdrawals);
     if recomputed_hash != target.withdrawal_queue_hash {
@@ -2017,7 +2048,7 @@ mod tests {
             fallbackNonce: 8,
         };
         let reconstructed = WithdrawalRequest::Forced(event.clone())
-            .into_withdrawal(Bytes::new())
+            .into_withdrawal(Bytes::new(), &mut Default::default())
             .unwrap();
         let expected = abi::Withdrawal {
             token: event.token,
@@ -2029,11 +2060,12 @@ mod tests {
             fallbackNonce: event.fallbackNonce,
             callbackData: Bytes::new(),
             encryptedSender: Bytes::new(),
+            senderOrg: 0,
         };
         assert_eq!(reconstructed, expected);
         assert!(
             WithdrawalRequest::Forced(event)
-                .into_withdrawal(Bytes::from_static(&[1]))
+                .into_withdrawal(Bytes::from_static(&[1]), &mut Default::default())
                 .is_err()
         );
     }
@@ -2524,6 +2556,7 @@ mod tests {
             fallbackNonce: 1,
             callbackData: Default::default(),
             encryptedSender: Default::default(),
+            senderOrg: 0,
         }
     }
 

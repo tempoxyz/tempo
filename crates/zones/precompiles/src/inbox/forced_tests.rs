@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
     ecies,
-    forced_exit_storage::ForcedExitPortalStorage,
     inbox::forced::{ForcedExitResult, OBSERVED},
     test_utils::{PrecompileOutput, PrecompileResult, test_precompiles, test_storage_provider},
 };
@@ -11,6 +10,7 @@ use exithatch::{
 };
 use proptest::{prelude::*, sample::Index};
 use tempo_primitives::TempoHeader;
+use test_case::test_case;
 
 const ROOT: Address = address!("7e5f4552091a69125d5dfcb7b8c2659029395bdf");
 const PARENT_CHAIN: u64 = 42431;
@@ -81,7 +81,7 @@ fn set_spec(h: &mut Harness, spec: TempoHardfork) {
 
 fn activate(h: &Harness, block: u64, version: u64) -> eyre::Result<()> {
     h.l1.with_storage(block, || {
-        ForcedExitPortalStorage::new(PORTAL)
+        ZonePortalStorage::new(PORTAL)
             .forced_exit_version
             .write(version)
     })?;
@@ -91,7 +91,7 @@ fn activate(h: &Harness, block: u64, version: u64) -> eyre::Result<()> {
 fn active_harness() -> eyre::Result<Harness> {
     let mut h = new_harness()?;
     h.ctx.cfg.chain_id = Some(zone_chain_id());
-    set_spec(&mut h, TempoHardfork::T15);
+    set_spec(&mut h, TempoHardfork::T16);
     activate(&h, 1, 1)?;
     Ok(h)
 }
@@ -340,7 +340,16 @@ fn execute_raw(
         },
         ..Default::default()
     };
-    let count = entries.len() as u64;
+    h.l1.with_storage(block, || {
+        ZonePortalStorage::new(PORTAL)
+            .deposit_count
+            .write(before + entries.len() as u64)
+    })?;
+    let count = zone_primitives::deposit_queue::execution_prefix(
+        entries
+            .iter()
+            .map(|(entry, _)| entry.depositType == DepositType::ForcedExit),
+    ) as u64;
     let (deposits, decryptions): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
     let call = IZoneInbox::advanceTempoCall {
         header: alloy_rlp::encode(&header).into(),
@@ -360,8 +369,36 @@ fn execute_raw(
         .map(|log| log.data)
         .collect::<Vec<_>>();
     let results = if output.is_success() {
-        let after = with_zone(h, || Ok(ZoneInbox::new().processed_deposit_number()?))?;
-        assert_eq!(after, before + count, "every entry advances the cursor");
+        let (after, hash) = with_zone(h, || {
+            let inbox = ZoneInbox::new();
+            Ok((
+                inbox.processed_deposit_number()?,
+                inbox.processed_deposit_queue_hash()?,
+            ))
+        })?;
+        assert_eq!(
+            after,
+            before + count,
+            "only the executed prefix advances the cursor"
+        );
+        // Settlement consumes the event while the prover reads the inbox state.
+        let log = h.ctx.logs()[logs_before..].last().unwrap();
+        let reported = if h.ctx.cfg.spec.is_t13() {
+            let event = TempoAdvanced::decode_log(log)?.data;
+            (
+                event.depositsProcessed,
+                event.lastProcessedDepositNumber,
+                event.newProcessedDepositQueueHash,
+            )
+        } else {
+            let event = LegacyTempoAdvanced::decode_log(log)?.data;
+            (
+                event.depositsProcessed,
+                event.lastProcessedDepositNumber,
+                event.newProcessedDepositQueueHash,
+            )
+        };
+        assert_eq!(reported, (U256::from(count), after, hash));
         assert_reported(&observed, &events);
         observed
     } else {
@@ -606,6 +643,7 @@ fn forced_full_balance_replay_and_empty_finalize_with_exact_commitment() -> eyre
         fallbackNonce: pending[0].fallbackNonce,
         callbackData: Bytes::new(),
         encryptedSender: Bytes::new(),
+        senderOrg: 0,
     };
     let finalized = finalize_withdrawals(&mut h, 1, GAS)?;
     assert!(finalized.is_success());
@@ -795,7 +833,8 @@ fn forced_balance_boundaries_and_classification_order() -> eyre::Result<()> {
 
 #[test]
 fn maximum_forced_exit_workload_fits_system_gas_budget() -> eyre::Result<()> {
-    const REQUESTS: u64 = 210 / 14; // ZonePortal.FORCED_EXIT_ADMISSION_WEIGHT
+    const REQUESTS: u64 =
+        (DEPOSITS_PER_BUCKET / zone_primitives::deposit_queue::FORCED_EXIT_WEIGHT) as u64;
     let mut h = active_harness()?;
     let enabled_tokens = (1..=8).map(maximum_metadata_token).collect::<Vec<_>>();
     for enabled in &enabled_tokens {
@@ -803,22 +842,41 @@ fn maximum_forced_exit_workload_fits_system_gas_budget() -> eyre::Result<()> {
     }
     // Maximum-size WebAuthn roots: the largest admitted ciphertext and the most expensive
     // supported signature, measured rather than estimated.
-    let (_, entries) = funded_requests(&mut h, REQUESTS, true)?;
-    let executed = execute_with(&mut h, entries, enabled_tokens, u64::MAX)?;
+    let (_, mut entries) = funded_requests(&mut h, REQUESTS, true)?;
+    const ORDINARY: usize =
+        DEPOSITS_PER_BUCKET % zone_primitives::deposit_queue::FORCED_EXIT_WEIGHT;
+    for _ in 0..ORDINARY {
+        entries.push(deposit(&mut h, BOB, 1)?);
+    }
+    let prefix_hash = queue_hash(&entries, B256::ZERO);
+    // Deferred entries authenticate maximum-size ciphertext without decryption witnesses.
+    let mut deferred = ForcedExit::abi_decode(&entries[0].0.depositData)?;
+    assert_eq!(
+        deferred.encrypted.ciphertext.len(),
+        exithatch::MAX_CIPHERTEXT_SIZE
+    );
+    for id in REQUESTS + 1..=(DEPOSITS_PER_BUCKET - ORDINARY) as u64 {
+        deferred.requestId = id;
+        let mut queued = entries[0].0.clone();
+        queued.depositData = deferred.abi_encode().into();
+        entries.push((queued, None));
+    }
+    assert_eq!(entries.len(), DEPOSITS_PER_BUCKET);
+    let executed = execute_with(&mut h, entries, enabled_tokens, 225_000_000)?;
+    assert!(executed.output.is_success());
+    assert_eq!(snapshot(&mut h)?.queue_hash, prefix_hash);
     assert_eq!(
         executed.results,
         vec![ForcedExitResult::Exited { amount: 1 }; REQUESTS as usize]
     );
     assert_eq!(h.pending_withdrawals().len(), REQUESTS as usize);
-    // Add a separate full transition for the 20 reserved refund entries, at the same gas
-    // schedule. This overcounts header/cursor work rather than hiding it. Also charge every
-    // request its full debit bound on top of the debit it actually ran.
+    // Conservatively charge failed deposits and the full debit bound on top of actual execution.
     let gas_bound = executed.output.gas_used
-        + failed_deposit_gas_at(TempoHardfork::T15, 20, 0)?
+        + failed_deposit_gas_at(TempoHardfork::T16, ORDINARY, 0)?
         + REQUESTS * crate::outbox::FORCED_EXIT_DEBIT_GAS;
     eprintln!(
-        "{REQUESTS} max-size WebAuthn forced exits + 8 token initializations + 20 refund bound: \
-         {gas_bound} gas (forced transition {})",
+        "{DEPOSITS_PER_BUCKET} entries with {REQUESTS} WebAuthn exits, {ORDINARY} deposits and \
+         8 token initializations: {} gas (bound {gas_bound})",
         executed.output.gas_used
     );
     assert!(
@@ -836,16 +894,16 @@ fn maximum_forced_exit_workload_fits_system_gas_budget() -> eyre::Result<()> {
 }
 
 /// Weight 14 holds because a forced exit charged its full debit bound costs less than the 14
-/// deposits its admission displaces, which keeps the deposit-only queue the worst mix.
+/// deposits its execution displaces, which keeps the deposit-only queue the worst mix.
 #[test]
 fn forced_exit_costs_less_than_the_deposits_it_displaces() -> eyre::Result<()> {
-    const DISPLACED_DEPOSITS: usize = 14; // ZonePortal.FORCED_EXIT_ADMISSION_WEIGHT
+    const DISPLACED_DEPOSITS: usize = zone_primitives::deposit_queue::FORCED_EXIT_WEIGHT;
     let mut h = active_harness()?;
     let (_, entries) = funded_requests(&mut h, 1, true)?;
     let executed = execute_with(&mut h, entries, Vec::new(), u64::MAX)?;
     assert_eq!(executed.results, [ForcedExitResult::Exited { amount: 1 }]);
     let forced = executed.output.gas_used + crate::outbox::FORCED_EXIT_DEBIT_GAS;
-    let displaced = failed_deposit_gas_at(TempoHardfork::T15, DISPLACED_DEPOSITS, 0)?;
+    let displaced = failed_deposit_gas_at(TempoHardfork::T16, DISPLACED_DEPOSITS, 0)?;
     eprintln!("1 max-size WebAuthn forced exit + debit bound: {forced} gas");
     eprintln!("{DISPLACED_DEPOSITS} failed deposits: {displaced} gas");
     assert!(
@@ -928,9 +986,71 @@ fn forced_authorization_nonce_is_shared_across_tokens() -> eyre::Result<()> {
     Ok(())
 }
 
+#[test_case(TempoHardfork::T12)]
+#[test_case(TempoHardfork::T14)]
+fn lagging_zone_reports_only_the_inactive_prefix(spec: TempoHardfork) -> eyre::Result<()> {
+    let mut h = active_harness()?;
+    let mut entries = (1..=17)
+        .map(|id| request(&mut h, id, &payload(&auth(id))))
+        .collect::<eyre::Result<Vec<_>>>()?;
+    entries[16].1 = None;
+    let prefix_hash = queue_hash(&entries[..16], B256::ZERO);
+    set_spec(&mut h, spec);
+    let executed = execute_with(&mut h, entries, Vec::new(), u64::MAX)?;
+    assert_eq!(
+        executed.results,
+        vec![ForcedExitResult::Rejected(Reason::NotActivated); 16]
+    );
+    assert_eq!(snapshot(&mut h)?.queue_hash, prefix_hash);
+    Ok(())
+}
+
+#[test]
+fn forced_exit_suffix_is_authenticated_and_resumes_without_replay() -> eyre::Result<()> {
+    let mut h = active_harness()?;
+    let mut entries = (1..=17)
+        .map(|id| request(&mut h, id, &payload(&auth(id))))
+        .collect::<eyre::Result<Vec<_>>>()?;
+    let prefix_hash = queue_hash(&entries[..16], B256::ZERO);
+    let head = queue_hash(&entries, B256::ZERO);
+    let deferred = entries[16].clone();
+    entries[16].1 = None;
+    let mut malformed = entries.clone();
+    malformed[16].0.depositData = Bytes::new();
+    assert!(
+        execute_raw(&mut h, malformed, head, Vec::new(), u64::MAX)?
+            .output
+            .is_revert()
+    );
+    let mut tampered = entries.clone();
+    set_entry(&mut tampered[16], |entry| entry.requestId += 1);
+    assert!(
+        execute_raw(&mut h, tampered, head, Vec::new(), u64::MAX)?
+            .output
+            .is_revert()
+    );
+    let first = execute_with(&mut h, entries, Vec::new(), u64::MAX)?;
+    assert_eq!(first.results, vec![ForcedExitResult::Empty; 16]);
+    assert_eq!(snapshot(&mut h)?.queue_hash, prefix_hash);
+    assert!(!consumed(&mut h, 17)?);
+    activate(&h, 2, 1)?;
+    let (_, x, parity) = zone_key();
+    h.l1.with_storage(2, || {
+        let mut portal = ZonePortalStorage::new(PORTAL);
+        portal.encryption_keys[0].x.write(x)?;
+        portal.encryption_keys[0].y_parity.write(parity)
+    })?;
+    let second = execute(&mut h, vec![deferred])?;
+    assert_eq!(second.results, [ForcedExitResult::Empty]);
+    assert_eq!(snapshot(&mut h)?.queue_hash, head);
+    assert!(consumed(&mut h, 17)?);
+    Ok(())
+}
+
 #[test]
 fn admitted_forced_workload_preserves_ordinary_capacity() -> eyre::Result<()> {
-    const REQUESTS: u64 = 15;
+    const REQUESTS: u64 =
+        (DEPOSITS_PER_BUCKET / zone_primitives::deposit_queue::FORCED_EXIT_WEIGHT) as u64;
     for used in [0, 1] {
         let mut h = active_harness()?;
         let (accounts, entries) = funded_requests(&mut h, REQUESTS, false)?;
@@ -1032,7 +1152,7 @@ fn reverting_debit_is_debit_failed_and_never_stalls_the_inbox() -> eyre::Result<
     Ok(())
 }
 
-/// Forced entries execute only under T15 rules with `forcedExitVersion == 1` at the imported
+/// Forced entries execute only under T16 rules with `forcedExitVersion == 1` at the imported
 /// anchor. Otherwise each is consumed as `NotActivated` without using its decryption data,
 /// whatever the request would have done, and the inbox advances past it.
 #[test]
@@ -1045,11 +1165,11 @@ fn inactive_forced_entries_are_not_activated_and_advance_the_inbox() -> eyre::Re
     for (spec, version) in [
         (TempoHardfork::T12, 1),
         (TempoHardfork::T13, 1),
-        (TempoHardfork::T14, 1),
-        (TempoHardfork::T15, 0),
-        (TempoHardfork::T15, 2),
-        (TempoHardfork::T15, u64::MAX),
         (TempoHardfork::T15, 1),
+        (TempoHardfork::T16, 0),
+        (TempoHardfork::T16, 2),
+        (TempoHardfork::T16, u64::MAX),
+        (TempoHardfork::T16, 1),
     ] {
         for (balance, result) in expected.clone() {
             let mut h = active_harness()?;
@@ -1068,17 +1188,17 @@ fn inactive_forced_entries_are_not_activated_and_advance_the_inbox() -> eyre::Re
             let before = snapshot(&mut h)?;
             let executed = execute(&mut h, vec![entry])?;
             let case = format!("{spec:?} version={version} {result:?}");
-            let portal = ForcedExitPortalStorage::new(PORTAL);
-            // Only T15 rules read the version, and only at the imported anchor.
-            let t15 = spec.is_t15();
+            let portal = ZonePortalStorage::new(PORTAL);
+            // Only T16 rules read the version, and only at the imported anchor.
+            let t16 = spec.is_t16();
             assert_eq!(
                 h.l1.requested(1, &portal.forced_exit_version),
-                t15,
+                t16,
                 "{case}"
             );
             assert!(!h.l1.requested(0, &portal.forced_exit_version), "{case}");
             assert!(!h.l1.requested(2, &portal.forced_exit_version), "{case}");
-            if t15 && version == 1 {
+            if t16 && version == 1 {
                 assert_eq!(executed.results, [result], "{case}");
                 continue;
             }

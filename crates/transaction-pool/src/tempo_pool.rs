@@ -1,14 +1,14 @@
 // Tempo transaction pool that implements Reth's TransactionPool trait
-// Routes protocol nonces (nonce_key=0) to Reth pool
-// Routes user nonces (nonce_key>0) to minimal 2D nonce pool
+// Keeps every transaction, AA or not, in the 2D nonce pool
+// The Reth pool holds none: it validates transactions and carries the listeners
 
 use crate::{
     amm::AmmLiquidityCache,
-    best::MergeBestTransactions,
+    delayed_pool::{self, DelayedPool, DelayedPoolConfig},
     metrics::AdmissionMetrics,
     ordering::TempoTipOrdering,
     transaction::{TempoPoolTransactionError, TempoPooledTransaction},
-    tt_2d_pool::AA2dPool,
+    tt_2d_pool::{AA2dPool, AASequenceId},
     validator::{ConfigureTempoPoolEvm, TempoTransactionValidator},
 };
 use alloy_consensus::Transaction;
@@ -24,13 +24,13 @@ use reth_storage_api::StateProvider;
 use reth_transaction_pool::{
     AddedTransactionOutcome, AllPoolTransactions, BestTransactions, BestTransactionsAttributes,
     BlockInfo, CanonicalStateUpdate, GetPooledTransactionLimit, NewBlobSidecar, Pool, PoolResult,
-    PoolSize, PoolTransaction, PropagatedTransactions, TransactionEvents, TransactionOrigin,
-    TransactionPool, TransactionPoolExt, TransactionValidationOutcome,
+    PoolSize, PoolTransaction, PropagatedTransactions, SubPool, TransactionEvents,
+    TransactionOrigin, TransactionPool, TransactionPoolExt, TransactionValidationOutcome,
     TransactionValidationTaskExecutor, TransactionValidator, ValidPoolTransaction,
     blobstore::InMemoryBlobStore,
     error::{PoolError, PoolErrorKind},
-    identifier::TransactionId,
-    pool::AddedTransaction,
+    identifier::{SenderId, TransactionId},
+    pool::{AddedPendingTransaction, AddedTransaction, AddedTransactionState, QueuedReason},
     validate::TransactionValidatorError,
 };
 use reth_trie_common::bundle_state::BundleAccount;
@@ -66,18 +66,25 @@ pub trait TempoTransactionPoolExt: TransactionPool {
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>>;
 }
 
-/// Tempo transaction pool that routes based on nonce_key
+/// Tempo transaction pool that keeps all transactions in the 2D nonce pool
 pub struct TempoTransactionPool<Client, EvmConfig = TempoEvmConfig> {
-    /// Vanilla pool for all standard transactions and AA transactions with regular nonce.
-    protocol_pool: Pool<
+    /// Reth pool that never holds a transaction: it runs validation, tracks the block info and
+    /// carries the transaction listeners, which this pool notifies.
+    reth_pool: Pool<
         TransactionValidationTaskExecutor<TempoTransactionValidator<Client, EvmConfig>>,
         TempoTipOrdering<TempoPooledTransaction>,
         InMemoryBlobStore,
     >,
-    /// Minimal pool for 2D nonces (nonce_key > 0)
+    /// Pool for all transactions: protocol nonces (non-AA transactions and nonce_key = 0), 2D
+    /// nonces and expiring nonces.
     aa_2d_pool: Arc<RwLock<AA2dPool>>,
     /// Admission metrics.
     admission_metrics: AdmissionMetrics,
+    /// Transactions that are not valid yet, kept out of the two pools above until the tip
+    /// reaches their `valid_after` and pool maintenance resubmits them.
+    ///
+    /// Never locked together with `aa_2d_pool`.
+    delayed_pool: Arc<RwLock<DelayedPool>>,
 }
 
 impl<Client, EvmConfig> TempoTransactionPool<Client, EvmConfig>
@@ -88,19 +95,30 @@ where
     EvmConfig: ConfigureTempoPoolEvm,
 {
     pub fn new(
-        protocol_pool: Pool<
+        reth_pool: Pool<
             TransactionValidationTaskExecutor<TempoTransactionValidator<Client, EvmConfig>>,
             TempoTipOrdering<TempoPooledTransaction>,
             InMemoryBlobStore,
         >,
         mut aa_2d_pool: AA2dPool,
     ) -> Self {
-        aa_2d_pool.set_base_fee(protocol_pool.inner().block_info().pending_basefee);
+        aa_2d_pool.set_base_fee(reth_pool.inner().block_info().pending_basefee);
         Self {
-            protocol_pool,
+            reth_pool,
             aa_2d_pool: Arc::new(RwLock::new(aa_2d_pool)),
             admission_metrics: AdmissionMetrics::default(),
+            delayed_pool: Default::default(),
         }
+        // Sets the delayed sub-pool's base fee as well.
+        .with_delayed_pool_config(DelayedPoolConfig::default())
+    }
+
+    /// Sets the limits of the delayed sub-pool, replacing it with an empty one.
+    pub fn with_delayed_pool_config(mut self, config: DelayedPoolConfig) -> Self {
+        let mut delayed_pool = DelayedPool::new(config);
+        delayed_pool.set_base_fee(self.reth_pool.inner().block_info().pending_basefee);
+        self.delayed_pool = Arc::new(RwLock::new(delayed_pool));
+        self
     }
 }
 impl<Client, EvmConfig> TempoTransactionPool<Client, EvmConfig>
@@ -118,7 +136,7 @@ where
     /// call: the validator advances the epoch when its head is refreshed.
     pub(crate) fn advance_admission_epoch(&self) {
         *self
-            .protocol_pool
+            .reth_pool
             .validator()
             .validator()
             .admission_epoch
@@ -127,10 +145,7 @@ where
 
     /// Obtains a clone of the shared [`AmmLiquidityCache`].
     pub fn amm_liquidity_cache(&self) -> AmmLiquidityCache {
-        self.protocol_pool
-            .validator()
-            .validator()
-            .amm_liquidity_cache()
+        self.reth_pool.validator().validator().amm_liquidity_cache()
     }
 
     /// Returns the best transactions whose time bounds and keychain key expiry permit inclusion
@@ -152,7 +167,29 @@ where
 
     /// Returns the configured client
     pub fn client(&self) -> &Client {
-        self.protocol_pool.validator().validator().client()
+        self.reth_pool.validator().validator().client()
+    }
+
+    /// Returns the timestamp of the tip the validator last saw.
+    fn tip_timestamp(&self) -> u64 {
+        self.reth_pool
+            .validator()
+            .validator()
+            .inner
+            .fork_tracker()
+            .tip_timestamp()
+    }
+
+    /// Takes the delayed transactions whose `valid_after` the tip has reached out of the
+    /// delayed sub-pool.
+    ///
+    /// Called by pool maintenance on each new block, which resubmits them so they are validated
+    /// against current state and added to the live sub-pools. Uses the same tip as admission, so
+    /// a resubmitted transaction is never delayed again.
+    pub(crate) fn take_due_delayed_transactions(
+        &self,
+    ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
+        self.delayed_pool.write().take_due(self.tip_timestamp())
     }
 
     /// Updates the 2d nonce pool with the given state changes.
@@ -163,11 +200,18 @@ where
         state: &AddressMap<BundleAccount>,
     ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
         let (promoted, mined, discarded) = self.aa_2d_pool.write().on_state_updates(state);
-        // Note: mined transactions are notified via the vanilla pool updates
-        self.protocol_pool
+        // Note: mined transactions are notified via the Reth pool's canonical state updates
+        self.reth_pool
             .inner()
             .notify_on_transaction_updates(promoted, discarded);
         mined
+    }
+
+    /// Reports removed transactions as discarded.
+    fn notify_discarded(&self, discarded: &[Arc<ValidPoolTransaction<TempoPooledTransaction>>]) {
+        self.reth_pool
+            .inner()
+            .notify_on_transaction_updates(Vec::new(), discarded.to_vec());
     }
 
     /// Evicts transactions that are no longer valid due to on-chain events.
@@ -229,14 +273,8 @@ where
         };
 
         // Resolve the active hardfork for storage context.
-        let tip_timestamp = self
-            .protocol_pool
-            .validator()
-            .validator()
-            .inner
-            .fork_tracker()
-            .tip_timestamp();
-        let spec = self.protocol_pool.validator().validator().active_hardfork();
+        let tip_timestamp = self.tip_timestamp();
+        let spec = self.reth_pool.validator().validator().active_hardfork();
 
         // Cache policy lookups per fee token to avoid redundant storage reads.
         // For compound policies (TIP-1015), the cache stores all sub-policy IDs
@@ -248,23 +286,13 @@ where
         // authorization.
         let is_t8 = spec.is_t8();
         // NOTE: We can remove this logic after T8 activation
-        let (fee_manager_blacklisted, fee_manager_unwhitelisted): (Vec<u64>, Vec<u64>) = if !is_t8 {
+        let (fee_manager_blacklisted, fee_manager_unwhitelisted) = if !is_t8 {
             (
-                updates
-                    .blacklist_additions
-                    .iter()
-                    .filter(|(_, account)| *account == TIP_FEE_MANAGER_ADDRESS)
-                    .map(|(policy_id, _)| *policy_id)
-                    .collect(),
-                updates
-                    .whitelist_removals
-                    .iter()
-                    .filter(|(_, account)| *account == TIP_FEE_MANAGER_ADDRESS)
-                    .map(|(policy_id, _)| *policy_id)
-                    .collect(),
+                updates.blacklist_additions.get(&TIP_FEE_MANAGER_ADDRESS),
+                updates.whitelist_removals.get(&TIP_FEE_MANAGER_ADDRESS),
             )
         } else {
-            (Vec::new(), Vec::new())
+            (None, None)
         };
 
         // Re-check liquidity for all pooled txs when an active validator changes token.
@@ -475,31 +503,23 @@ where
                     .unwrap_or_else(|_| tx.transaction.sender());
 
                 // Check if any blacklist addition applies to this transaction's fee payer
-                let mut sender_evicted = false;
-                for &(blacklist_policy_id, blacklisted_account) in &updates.blacklist_additions {
-                    if fee_payer != blacklisted_account {
-                        continue;
-                    }
-
-                    let token_policies =
-                        get_sender_policy_ids(provider, fee_token, spec, &mut policy_cache);
-
-                    if token_policies
-                        .as_ref()
-                        .is_some_and(|ids| ids.contains(&blacklist_policy_id))
-                    {
-                        sender_evicted = true;
-                        break;
-                    }
-                }
+                let sender_evicted =
+                    updates
+                        .blacklist_additions
+                        .get(&fee_payer)
+                        .is_some_and(|policy_ids| {
+                            get_sender_policy_ids(provider, fee_token, spec, &mut policy_cache)
+                                .is_some_and(|ids| ids.iter().any(|id| policy_ids.contains(id)))
+                        });
 
                 // Check if the fee manager (recipient) was blacklisted on this token's
                 // recipient policy — the tx would fail at execution since the fee
                 // transfer to TIP_FEE_MANAGER_ADDRESS would be rejected.
                 let recipient_evicted = !sender_evicted
-                    && !fee_manager_blacklisted.is_empty()
-                    && get_recipient_policy_ids(provider, fee_token, spec)
-                        .is_some_and(|ids| fee_manager_blacklisted.iter().any(|p| ids.contains(p)));
+                    && fee_manager_blacklisted.is_some_and(|policy_ids| {
+                        get_recipient_policy_ids(provider, fee_token, spec)
+                            .is_some_and(|ids| ids.iter().any(|id| policy_ids.contains(id)))
+                    });
 
                 if sender_evicted || recipient_evicted {
                     to_remove.push(*tx.hash());
@@ -519,30 +539,21 @@ where
                     .fee_payer()
                     .unwrap_or_else(|_| tx.transaction.sender());
 
-                let mut sender_evicted = false;
-                for &(whitelist_policy_id, unwhitelisted_account) in &updates.whitelist_removals {
-                    if fee_payer != unwhitelisted_account {
-                        continue;
-                    }
-
-                    let token_policies =
-                        get_sender_policy_ids(provider, fee_token, spec, &mut policy_cache);
-
-                    if token_policies
-                        .as_ref()
-                        .is_some_and(|ids| ids.contains(&whitelist_policy_id))
-                    {
-                        sender_evicted = true;
-                        break;
-                    }
-                }
+                let sender_evicted =
+                    updates
+                        .whitelist_removals
+                        .get(&fee_payer)
+                        .is_some_and(|policy_ids| {
+                            get_sender_policy_ids(provider, fee_token, spec, &mut policy_cache)
+                                .is_some_and(|ids| ids.iter().any(|id| policy_ids.contains(id)))
+                        });
 
                 // Check if the fee manager (recipient) was un-whitelisted on this
                 // token's recipient policy.
                 let recipient_evicted = !sender_evicted
-                    && !fee_manager_unwhitelisted.is_empty()
-                    && get_recipient_policy_ids(provider, fee_token, spec).is_some_and(|ids| {
-                        fee_manager_unwhitelisted.iter().any(|p| ids.contains(p))
+                    && fee_manager_unwhitelisted.is_some_and(|policy_ids| {
+                        get_recipient_policy_ids(provider, fee_token, spec)
+                            .is_some_and(|ids| ids.iter().any(|id| policy_ids.contains(id)))
                     });
 
                 if sender_evicted || recipient_evicted {
@@ -591,11 +602,64 @@ where
         self.remove_transactions(to_remove)
     }
 
-    /// Adds a validated transaction to the subpool derived from its type and nonce key.
+    /// Delays a validated transaction in the delayed sub-pool until `valid_after`.
     ///
-    /// [`TempoPooledTransaction::is_aa_2d`] routes AA transactions with non-zero
-    /// nonce keys, including expiring nonces, to the 2D nonce pool. Everything else
-    /// stays in the protocol pool.
+    /// Event listeners see it as queued. It still fires the pending transaction notification, which
+    /// is how reth's network learns to announce it to peers, so pending hash subscribers see it
+    /// before its `valid_after`.
+    fn add_delayed_transaction(
+        &self,
+        origin: TransactionOrigin,
+        transaction: TempoPooledTransaction,
+        propagate: bool,
+    ) -> PoolResult<AddedTransactionOutcome> {
+        let hash = *transaction.hash();
+        let reth_pool = self.reth_pool.inner();
+        // Reth's pool holds no transactions; Tempo indexes by Address and ignores Reth SenderIds.
+        let transaction_id = TransactionId::new(SenderId::from(0), transaction.nonce());
+        let tx = Arc::new(ValidPoolTransaction {
+            transaction,
+            transaction_id,
+            propagate,
+            timestamp: Instant::now(),
+            origin,
+            authority_ids: None,
+        });
+        if self.aa_2d_pool.read().contains(&hash) {
+            return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
+        }
+        let evicted = self.delayed_pool.write().insert(Arc::clone(&tx))?;
+
+        reth_pool.on_new_pending_transaction(&AddedPendingTransaction {
+            transaction: Arc::clone(&tx),
+            replaced: None,
+            promoted: Vec::new(),
+            discarded: Vec::new(),
+        });
+        let added = AddedTransaction::Parked {
+            transaction: tx,
+            replaced: None,
+            subpool: SubPool::Queued,
+            queued_reason: None,
+            promoted: Vec::new(),
+        };
+        reth_pool.notify_event_listeners(&added);
+        reth_pool.on_new_transaction(added.into_new_transaction_event());
+        if !evicted.is_empty() {
+            reth_pool.notify_on_transaction_updates(Vec::new(), evicted);
+        }
+
+        // Reth has no queued reason for a transaction that is not valid yet.
+        Ok(AddedTransactionOutcome {
+            hash,
+            state: AddedTransactionState::Queued(QueuedReason::ParkedAncestors),
+        })
+    }
+
+    /// Adds a validated transaction to the 2D nonce pool and notifies the listeners.
+    ///
+    /// Non-AA transactions and AA transactions with nonce key 0 share the sender's protocol
+    /// nonce lane.
     fn add_validated_transaction(
         &self,
         origin: TransactionOrigin,
@@ -603,98 +667,76 @@ where
     ) -> PoolResult<AddedTransactionOutcome> {
         match transaction {
             TransactionValidationOutcome::Valid {
-                balance,
                 state_nonce,
-                bytecode_hash,
                 transaction,
                 propagate,
-                authorities,
+                ..
             } => {
-                if transaction.transaction().is_aa_2d() {
-                    let transaction = transaction.into_transaction();
-                    let sender_id = self
-                        .protocol_pool
-                        .inner()
-                        .get_sender_id(transaction.sender());
-                    let transaction_id = TransactionId::new(sender_id, transaction.nonce());
-                    let tx = ValidPoolTransaction {
-                        transaction,
-                        transaction_id,
-                        propagate,
-                        timestamp: Instant::now(),
-                        origin,
-                        authority_ids: authorities
-                            .map(|auths| self.protocol_pool.inner().get_sender_ids(auths)),
-                    };
-
-                    // Get the active Tempo hardfork for expiring nonce handling
-                    let hardfork = self.protocol_pool.validator().validator().active_hardfork();
-
-                    let tx = Arc::new(tx);
-                    let (added, mut discarded) = {
-                        let mut aa_2d_pool = self.aa_2d_pool.write();
-                        let mut added = aa_2d_pool.add_transaction(tx, state_nonce, hardfork)?;
-                        // Taken so `notify_event_listeners` doesn't report them a second time.
-                        let discarded = match &mut added {
-                            AddedTransaction::Pending(pending) => {
-                                std::mem::take(&mut pending.discarded)
-                            }
-                            AddedTransaction::Parked { .. } => aa_2d_pool.discard(),
-                        };
-                        (added, discarded)
-                    };
-                    let hash = *added.hash();
-                    if discarded.iter().any(|tx| *tx.hash() == hash) {
-                        // The insert's own events are skipped, so the transaction it replaced is
-                        // reported as discarded instead.
-                        discarded.extend(added.replaced().cloned());
-                        self.protocol_pool
-                            .inner()
-                            .notify_on_transaction_updates(Vec::new(), discarded);
-                        return Err(PoolError::new(hash, PoolErrorKind::DiscardedOnInsert));
-                    }
-                    if let Some(pending) = added.as_pending() {
-                        self.protocol_pool
-                            .inner()
-                            .on_new_pending_transaction(pending);
-                    }
-
-                    let state = added.transaction_state();
-                    // notify regular event listeners from the protocol pool
-                    self.protocol_pool.inner().notify_event_listeners(&added);
-                    // Sent after the insert's events so a promoted transaction that was evicted
-                    // again ends as discarded.
-                    if !discarded.is_empty() {
-                        self.protocol_pool
-                            .inner()
-                            .notify_on_transaction_updates(Vec::new(), discarded);
-                    }
-                    self.protocol_pool
-                        .inner()
-                        .on_new_transaction(added.into_new_transaction_event());
-
-                    Ok(AddedTransactionOutcome { hash, state })
-                } else {
-                    self.protocol_pool
-                        .inner()
-                        .add_transactions(
-                            origin,
-                            std::iter::once(TransactionValidationOutcome::Valid {
-                                balance,
-                                state_nonce,
-                                bytecode_hash,
-                                transaction,
-                                propagate,
-                                authorities,
-                            }),
-                        )
-                        .pop()
-                        .unwrap()
+                let hash = *transaction.transaction().hash();
+                if self.delayed_pool.read().contains(&hash) {
+                    return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
                 }
+                let transaction = transaction.into_transaction();
+                // Reth's pool holds no transactions; Tempo indexes by Address and ignores Reth SenderIds.
+                let transaction_id = TransactionId::new(SenderId::from(0), transaction.nonce());
+                let tx = ValidPoolTransaction {
+                    transaction,
+                    transaction_id,
+                    propagate,
+                    timestamp: Instant::now(),
+                    origin,
+                    authority_ids: None,
+                };
+
+                // Get the active Tempo hardfork for expiring nonce handling
+                let hardfork = self.reth_pool.validator().validator().active_hardfork();
+
+                let tx = Arc::new(tx);
+                let (added, mut discarded) = {
+                    let mut aa_2d_pool = self.aa_2d_pool.write();
+                    let mut added = aa_2d_pool.add_transaction(tx, state_nonce, hardfork)?;
+                    // Taken so `notify_event_listeners` doesn't report them a second time.
+                    let discarded = match &mut added {
+                        AddedTransaction::Pending(pending) => {
+                            std::mem::take(&mut pending.discarded)
+                        }
+                        AddedTransaction::Parked { .. } => aa_2d_pool.discard(),
+                    };
+                    (added, discarded)
+                };
+                let hash = *added.hash();
+                if discarded.iter().any(|tx| *tx.hash() == hash) {
+                    // The insert's own events are skipped, so the transaction it replaced is
+                    // reported as discarded instead.
+                    discarded.extend(added.replaced().cloned());
+                    self.reth_pool
+                        .inner()
+                        .notify_on_transaction_updates(Vec::new(), discarded);
+                    return Err(PoolError::new(hash, PoolErrorKind::DiscardedOnInsert));
+                }
+                if let Some(pending) = added.as_pending() {
+                    self.reth_pool.inner().on_new_pending_transaction(pending);
+                }
+
+                let state = added.transaction_state();
+                // notify regular event listeners
+                self.reth_pool.inner().notify_event_listeners(&added);
+                // Sent after the insert's events so a promoted transaction that was evicted
+                // again ends as discarded.
+                if !discarded.is_empty() {
+                    self.reth_pool
+                        .inner()
+                        .notify_on_transaction_updates(Vec::new(), discarded);
+                }
+                self.reth_pool
+                    .inner()
+                    .on_new_transaction(added.into_new_transaction_event());
+
+                Ok(AddedTransactionOutcome { hash, state })
             }
             invalid => {
                 // this forwards for event listener updates
-                self.protocol_pool
+                self.reth_pool
                     .inner()
                     .add_transactions(origin, Some(invalid))
                     .pop()
@@ -708,9 +750,10 @@ where
 impl<Client, EvmConfig> Clone for TempoTransactionPool<Client, EvmConfig> {
     fn clone(&self) -> Self {
         Self {
-            protocol_pool: self.protocol_pool.clone(),
+            reth_pool: self.reth_pool.clone(),
             aa_2d_pool: Arc::clone(&self.aa_2d_pool),
             admission_metrics: self.admission_metrics.clone(),
+            delayed_pool: Arc::clone(&self.delayed_pool),
         }
     }
 }
@@ -719,7 +762,7 @@ impl<Client, EvmConfig> Clone for TempoTransactionPool<Client, EvmConfig> {
 impl<Client, EvmConfig> std::fmt::Debug for TempoTransactionPool<Client, EvmConfig> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TempoTransactionPool")
-            .field("protocol_pool", &"Pool<...>")
+            .field("reth_pool", &"Pool<...>")
             .field("aa_2d_nonce_pool", &"AA2dPool<...>")
             .finish_non_exhaustive()
     }
@@ -763,7 +806,7 @@ where
         let mut failed = 0;
         let mut invalid = Vec::new();
         for outcome in self
-            .protocol_pool
+            .reth_pool
             .validator()
             .validate_transactions(transactions)
             .await
@@ -801,20 +844,22 @@ where
     type Transaction = TempoPooledTransaction;
 
     fn pool_size(&self) -> PoolSize {
-        let mut size = self.protocol_pool.pool_size();
         let aa_2d_pool = self.aa_2d_pool.read();
         let (pending, queued) = aa_2d_pool.pending_and_queued_txn_count();
         let (pending_size, queued_size) = aa_2d_pool.pending_and_queued_txn_size();
-        size.pending += pending;
-        size.pending_size += pending_size;
-        size.queued += queued;
-        size.queued_size += queued_size;
-        size.total += pending + queued;
-        size
+        let delayed_pool = self.delayed_pool.read();
+        PoolSize {
+            pending,
+            pending_size,
+            queued: queued + delayed_pool.len(),
+            queued_size: queued_size + delayed_pool.size(),
+            total: pending + queued + delayed_pool.len(),
+            ..Default::default()
+        }
     }
 
     fn block_info(&self) -> BlockInfo {
-        self.protocol_pool.block_info()
+        self.reth_pool.block_info()
     }
 
     async fn add_transaction_and_subscribe(
@@ -860,7 +905,7 @@ where
         self.admission_metrics
             .batch_size
             .record(transactions.len() as f64);
-        let validator = self.protocol_pool.validator();
+        let validator = self.reth_pool.validator();
         let origins = transactions
             .iter()
             .map(|(origin, _)| *origin)
@@ -917,6 +962,24 @@ where
                             TempoPoolTransactionError::StateChangedDuringValidation,
                         ))
                     }
+                    // Routed by the tip at insert time: the validator moves the tip before it
+                    // advances the epoch, so a transaction due by the epoch it was validated in
+                    // enters the live pool rather than waiting a block in the delayed one.
+                    TransactionValidationOutcome::Valid {
+                        transaction,
+                        propagate,
+                        ..
+                    } if delayed_pool::should_delay(
+                        transaction.transaction(),
+                        self.tip_timestamp(),
+                    ) =>
+                    {
+                        self.add_delayed_transaction(
+                            origins[index],
+                            transaction.into_transaction(),
+                            propagate,
+                        )
+                    }
                     // Only a valid transaction inserts: the rest is forwarded whatever the
                     // epoch.
                     outcome => self.add_validated_transaction(origins[index], outcome),
@@ -940,24 +1003,39 @@ where
     }
 
     fn transaction_event_listener(&self, tx_hash: B256) -> Option<TransactionEvents> {
-        self.protocol_pool.transaction_event_listener(tx_hash)
+        // Subscribing under the lock orders it before a removal, whose discard is reported once
+        // the lock is released.
+        if let Some(events) = self
+            .aa_2d_pool
+            .read()
+            .contains(&tx_hash)
+            .then(|| self.reth_pool.inner().subscribe_transaction_events(tx_hash))
+        {
+            return Some(events);
+        }
+        // A delayed transaction keeps its listener when released, since admission reports the
+        // same hash.
+        self.delayed_pool
+            .read()
+            .contains(&tx_hash)
+            .then(|| self.reth_pool.inner().subscribe_transaction_events(tx_hash))
     }
 
     fn all_transactions_event_listener(
         &self,
     ) -> reth_transaction_pool::AllTransactionsEvents<Self::Transaction> {
-        self.protocol_pool.all_transactions_event_listener()
+        self.reth_pool.all_transactions_event_listener()
     }
 
     fn pending_transactions_listener_for(
         &self,
         kind: reth_transaction_pool::TransactionListenerKind,
     ) -> tokio::sync::mpsc::Receiver<B256> {
-        self.protocol_pool.pending_transactions_listener_for(kind)
+        self.reth_pool.pending_transactions_listener_for(kind)
     }
 
     fn blob_transaction_sidecars_listener(&self) -> tokio::sync::mpsc::Receiver<NewBlobSidecar> {
-        self.protocol_pool.blob_transaction_sidecars_listener()
+        self.reth_pool.blob_transaction_sidecars_listener()
     }
 
     fn new_transactions_listener_for(
@@ -965,34 +1043,45 @@ where
         kind: reth_transaction_pool::TransactionListenerKind,
     ) -> tokio::sync::mpsc::Receiver<reth_transaction_pool::NewTransactionEvent<Self::Transaction>>
     {
-        self.protocol_pool.new_transactions_listener_for(kind)
+        self.reth_pool.new_transactions_listener_for(kind)
     }
 
     fn pooled_transaction_hashes(&self) -> Vec<B256> {
-        let mut hashes = self.protocol_pool.pooled_transaction_hashes();
-        hashes.extend(self.aa_2d_pool.read().pooled_transactions_hashes_iter());
+        let mut hashes: Vec<_> = self
+            .aa_2d_pool
+            .read()
+            .pooled_transactions_hashes_iter()
+            .collect();
+        hashes.extend(
+            self.delayed_pool
+                .read()
+                .pooled_transactions()
+                .map(|tx| *tx.hash()),
+        );
         hashes
     }
 
     fn pooled_transaction_hashes_max(&self, max: usize) -> Vec<B256> {
-        let protocol_hashes = self.protocol_pool.pooled_transaction_hashes_max(max);
-        if protocol_hashes.len() >= max {
-            return protocol_hashes;
-        }
-        let remaining = max - protocol_hashes.len();
-        let mut hashes = protocol_hashes;
+        let mut hashes: Vec<_> = self
+            .aa_2d_pool
+            .read()
+            .pooled_transactions_hashes_iter()
+            .take(max)
+            .collect();
+        let remaining = max - hashes.len();
         hashes.extend(
-            self.aa_2d_pool
+            self.delayed_pool
                 .read()
-                .pooled_transactions_hashes_iter()
+                .pooled_transactions()
+                .map(|tx| *tx.hash())
                 .take(remaining),
         );
         hashes
     }
 
     fn pooled_transactions(&self) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self.protocol_pool.pooled_transactions();
-        txs.extend(self.aa_2d_pool.read().pooled_transactions_iter());
+        let mut txs: Vec<_> = self.aa_2d_pool.read().pooled_transactions_iter().collect();
+        txs.extend(self.delayed_pool.read().pooled_transactions().cloned());
         txs
     }
 
@@ -1000,17 +1089,19 @@ where
         &self,
         max: usize,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self.protocol_pool.pooled_transactions_max(max);
-        if txs.len() >= max {
-            return txs;
-        }
-
+        let mut txs: Vec<_> = self
+            .aa_2d_pool
+            .read()
+            .pooled_transactions_iter()
+            .take(max)
+            .collect();
         let remaining = max - txs.len();
         txs.extend(
-            self.aa_2d_pool
+            self.delayed_pool
                 .read()
-                .pooled_transactions_iter()
-                .take(remaining),
+                .pooled_transactions()
+                .take(remaining)
+                .cloned(),
         );
         txs
     }
@@ -1038,24 +1129,14 @@ where
             &mut accumulated_size,
             out,
         );
-
-        // If the limit is already exceeded, don't query the protocol pool
-        if limit.exceeds(accumulated_size) {
-            return;
+        if !limit.exceeds(accumulated_size) {
+            self.delayed_pool.read().append_pooled_transaction_elements(
+                tx_hashes,
+                limit,
+                &mut accumulated_size,
+                out,
+            );
         }
-
-        // Adjust the limit for the protocol pool based on what we've already collected
-        let remaining_limit = match limit {
-            GetPooledTransactionLimit::None => GetPooledTransactionLimit::None,
-            GetPooledTransactionLimit::ResponseSizeSoftLimit(max) => {
-                GetPooledTransactionLimit::ResponseSizeSoftLimit(
-                    max.saturating_sub(accumulated_size),
-                )
-            }
-        };
-
-        self.protocol_pool
-            .append_pooled_transaction_elements(tx_hashes, remaining_limit, out);
     }
 
     fn get_pooled_transaction_element(
@@ -1063,10 +1144,12 @@ where
         tx_hash: B256,
     ) -> Option<reth_primitives_traits::Recovered<<Self::Transaction as PoolTransaction>::Pooled>>
     {
-        self.protocol_pool
-            .get_pooled_transaction_element(tx_hash)
+        self.aa_2d_pool
+            .read()
+            .get(&tx_hash)
+            .and_then(|tx| tx.transaction.clone_into_pooled().ok())
             .or_else(|| {
-                self.aa_2d_pool
+                self.delayed_pool
                     .read()
                     .get(&tx_hash)
                     .and_then(|tx| tx.transaction.clone_into_pooled().ok())
@@ -1076,69 +1159,54 @@ where
     fn best_transactions(
         &self,
     ) -> Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<Self::Transaction>>>> {
-        let protocol_pool = self.protocol_pool.inner();
-        let base_fee = protocol_pool.block_info().pending_basefee;
-        let left = protocol_pool.best_transactions();
-        let right = self.aa_2d_pool.read().best_transactions();
-        Box::new(MergeBestTransactions::new(Box::new(left), right, base_fee))
+        Box::new(self.aa_2d_pool.read().best_transactions())
     }
 
     fn best_transactions_with_attributes(
         &self,
         attributes: BestTransactionsAttributes,
     ) -> Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<Self::Transaction>>>> {
-        let left = self
-            .protocol_pool
-            .best_transactions_with_attributes(attributes);
-        let right = self
-            .aa_2d_pool
-            .read()
-            .best_transactions_with_base_fee(attributes.basefee);
-        Box::new(MergeBestTransactions::new(left, right, attributes.basefee))
+        Box::new(
+            self.aa_2d_pool
+                .read()
+                .best_transactions_with_base_fee(attributes.basefee),
+        )
     }
 
     fn pending_transactions(&self) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut pending = self.protocol_pool.pending_transactions();
-        pending.extend(self.aa_2d_pool.read().pending_transactions());
-        pending
+        self.aa_2d_pool.read().pending_transactions().collect()
     }
 
     fn pending_transactions_max(
         &self,
         max: usize,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let protocol_txs = self.protocol_pool.pending_transactions_max(max);
-        if protocol_txs.len() >= max {
-            return protocol_txs;
-        }
-        let remaining = max - protocol_txs.len();
-        let mut txs = protocol_txs;
-        txs.extend(
-            self.aa_2d_pool
-                .read()
-                .pending_transactions()
-                .take(remaining),
-        );
-        txs
+        self.aa_2d_pool
+            .read()
+            .pending_transactions()
+            .take(max)
+            .collect()
     }
 
     fn queued_transactions(&self) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut queued = self.protocol_pool.queued_transactions();
-        queued.extend(self.aa_2d_pool.read().queued_transactions());
-        queued
+        // Delayed transactions are left out: they are not executable before their `valid_after`
+        // and pool maintenance releases them.
+        self.aa_2d_pool.read().queued_transactions().collect()
     }
 
     fn pending_and_queued_txn_count(&self) -> (usize, usize) {
-        let (protocol_pending, protocol_queued) = self.protocol_pool.pending_and_queued_txn_count();
-        let (aa_pending, aa_queued) = self.aa_2d_pool.read().pending_and_queued_txn_count();
-        (protocol_pending + aa_pending, protocol_queued + aa_queued)
+        let (pending, queued) = self.aa_2d_pool.read().pending_and_queued_txn_count();
+        (pending, queued + self.delayed_pool.read().len())
     }
 
     fn all_transactions(&self) -> AllPoolTransactions<Self::Transaction> {
-        let mut transactions = self.protocol_pool.all_transactions();
+        let mut transactions = AllPoolTransactions::default();
         self.aa_2d_pool
             .read()
             .append_all_transactions(&mut transactions);
+        transactions
+            .queued
+            .extend(self.delayed_pool.read().transactions().cloned());
         transactions
     }
 
@@ -1146,16 +1214,26 @@ where
         &self,
         sender: Address,
     ) -> AllPoolTransactions<Self::Transaction> {
-        let mut transactions = self.protocol_pool.all_transactions_by_sender(sender);
+        let mut transactions = AllPoolTransactions::default();
         self.aa_2d_pool
             .read()
             .append_all_transactions_by_sender(sender, &mut transactions);
+        transactions.queued.extend(
+            self.delayed_pool
+                .read()
+                .transactions_by_sender(sender)
+                .cloned(),
+        );
         transactions
     }
 
     fn all_transaction_hashes(&self) -> Vec<B256> {
-        let mut hashes = self.protocol_pool.all_transaction_hashes();
-        hashes.extend(self.aa_2d_pool.read().all_transaction_hashes_iter());
+        let mut hashes: Vec<_> = self
+            .aa_2d_pool
+            .read()
+            .all_transaction_hashes_iter()
+            .collect();
+        hashes.extend(self.delayed_pool.read().transactions().map(|tx| *tx.hash()));
         hashes
     }
 
@@ -1164,7 +1242,8 @@ where
         hashes: Vec<B256>,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
         let mut txs = self.aa_2d_pool.write().remove_transactions(hashes.iter());
-        txs.extend(self.protocol_pool.remove_transactions(hashes));
+        txs.extend(self.delayed_pool.write().remove_transactions(&hashes));
+        self.notify_discarded(&txs);
         txs
     }
 
@@ -1176,10 +1255,9 @@ where
             .aa_2d_pool
             .write()
             .remove_transactions_and_descendants(hashes.iter());
-        txs.extend(
-            self.protocol_pool
-                .remove_transactions_and_descendants(hashes),
-        );
+        // A delayed transaction's successors are queued in the 2D pool and are left there.
+        txs.extend(self.delayed_pool.write().remove_transactions(&hashes));
+        self.notify_discarded(&txs);
         txs
     }
 
@@ -1191,7 +1269,12 @@ where
             .aa_2d_pool
             .write()
             .remove_transactions_by_sender(sender);
-        txs.extend(self.protocol_pool.remove_transactions_by_sender(sender));
+        txs.extend(
+            self.delayed_pool
+                .write()
+                .remove_transactions_by_sender(sender),
+        );
+        self.notify_discarded(&txs);
         txs
     }
 
@@ -1200,17 +1283,14 @@ where
         hashes: Vec<TxHash>,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
         let mut txs = self.aa_2d_pool.write().remove_transactions(hashes.iter());
-        txs.extend(self.protocol_pool.prune_transactions(hashes));
+        txs.extend(self.delayed_pool.write().remove_transactions(&hashes));
         txs
     }
 
     fn retain_unknown<A: HandleMempoolData>(&self, announcement: &mut A) {
-        self.protocol_pool.retain_unknown(announcement);
-        if announcement.is_empty() {
-            return;
-        }
         let aa_pool = self.aa_2d_pool.read();
-        announcement.retain_by_hash(|tx| !aa_pool.contains(tx))
+        let delayed_pool = self.delayed_pool.read();
+        announcement.retain_by_hash(|tx| !aa_pool.contains(tx) && !delayed_pool.contains(tx))
     }
 
     fn retain_contains<A>(&self, announcement: &mut A)
@@ -1224,34 +1304,44 @@ where
     }
 
     fn contains(&self, tx_hash: &B256) -> bool {
-        self.protocol_pool.contains(tx_hash) || self.aa_2d_pool.read().contains(tx_hash)
+        self.aa_2d_pool.read().contains(tx_hash) || self.delayed_pool.read().contains(tx_hash)
     }
 
     fn get(&self, tx_hash: &B256) -> Option<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        self.protocol_pool
+        self.aa_2d_pool
+            .read()
             .get(tx_hash)
-            .or_else(|| self.aa_2d_pool.read().get(tx_hash))
+            .or_else(|| self.delayed_pool.read().get(tx_hash).cloned())
     }
 
     fn get_all(&self, txs: Vec<B256>) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
         let mut result = self.aa_2d_pool.read().get_all(txs.iter());
-        result.extend(self.protocol_pool.get_all(txs));
+        let delayed_pool = self.delayed_pool.read();
+        result.extend(
+            txs.iter()
+                .filter_map(|hash| delayed_pool.get(hash).cloned()),
+        );
         result
     }
 
     fn on_propagated(&self, txs: PropagatedTransactions) {
-        self.protocol_pool.on_propagated(txs);
+        self.reth_pool.on_propagated(txs);
     }
 
     fn get_transactions_by_sender(
         &self,
         sender: Address,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self.protocol_pool.get_transactions_by_sender(sender);
+        let mut txs: Vec<_> = self
+            .aa_2d_pool
+            .read()
+            .get_transactions_by_sender_iter(sender)
+            .collect();
         txs.extend(
-            self.aa_2d_pool
+            self.delayed_pool
                 .read()
-                .get_transactions_by_sender_iter(sender),
+                .transactions_by_sender(sender)
+                .cloned(),
         );
         txs
     }
@@ -1260,48 +1350,33 @@ where
         &self,
         mut predicate: impl FnMut(&ValidPoolTransaction<Self::Transaction>) -> bool,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self
-            .protocol_pool
-            .get_pending_transactions_with_predicate(&mut predicate);
-        txs.extend(
-            self.aa_2d_pool
-                .read()
-                .pending_transactions()
-                .filter(|tx| predicate(tx)),
-        );
-        txs
+        self.aa_2d_pool
+            .read()
+            .pending_transactions()
+            .filter(|tx| predicate(tx))
+            .collect()
     }
 
     fn get_pending_transactions_by_sender(
         &self,
         sender: Address,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self
-            .protocol_pool
-            .get_pending_transactions_by_sender(sender);
-        txs.extend(
-            self.aa_2d_pool
-                .read()
-                .pending_transactions()
-                .filter(|tx| tx.sender() == sender),
-        );
-
-        txs
+        self.aa_2d_pool
+            .read()
+            .pending_transactions()
+            .filter(|tx| tx.sender() == sender)
+            .collect()
     }
 
     fn get_queued_transactions_by_sender(
         &self,
         sender: Address,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self.protocol_pool.get_queued_transactions_by_sender(sender);
-        txs.extend(
-            self.aa_2d_pool
-                .read()
-                .queued_transactions()
-                .filter(|tx| tx.sender() == sender),
-        );
-
-        txs
+        self.aa_2d_pool
+            .read()
+            .queued_transactions()
+            .filter(|tx| tx.sender() == sender)
+            .collect()
     }
 
     fn get_highest_transaction_by_sender(
@@ -1310,7 +1385,11 @@ where
     ) -> Option<Arc<ValidPoolTransaction<Self::Transaction>>> {
         // With 2D nonces, there's no concept of a single "highest" nonce across all nonce_keys
         // Return the highest protocol nonce (nonce_key=0) only
-        self.protocol_pool.get_highest_transaction_by_sender(sender)
+        self.aa_2d_pool
+            .read()
+            .lane_transactions_from(AASequenceId::new(sender, U256::ZERO), 0)
+            .next_back()
+            .cloned()
     }
 
     fn get_highest_consecutive_transaction_by_sender(
@@ -1318,9 +1397,39 @@ where
         sender: Address,
         on_chain_nonce: u64,
     ) -> Option<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        // This is complex with 2D nonces - delegate to protocol pool
-        self.protocol_pool
-            .get_highest_consecutive_transaction_by_sender(sender, on_chain_nonce)
+        // Only the protocol nonce (nonce_key=0) is followed
+        let seq_id = AASequenceId::new(sender, U256::ZERO);
+        let pool = self.aa_2d_pool.read();
+        // The caller's state can be behind a block the pool applied. The walk then starts at
+        // the lane's executable head.
+        let on_chain_nonce = pool
+            .lane_head_nonce(&seq_id)
+            .map_or(on_chain_nonce, |head| head.max(on_chain_nonce));
+        let highest_in_lane = |from: u64| {
+            pool.lane_transactions_from(seq_id, from)
+                .zip(from..=u64::MAX)
+                .take_while(|(tx, nonce)| tx.nonce() == *nonce)
+                .last()
+                .map(|(tx, _)| tx.clone())
+        };
+
+        // A delayed transaction continues the sequence like a pooled one, so the pending nonce
+        // RPC reports doesn't hand its nonce out again.
+        let delayed: HashMap<_, _> = self
+            .delayed_pool
+            .read()
+            .transactions_by_sender(sender)
+            .filter(|tx| !tx.transaction.is_aa_2d())
+            .map(|tx| (tx.nonce(), Arc::clone(tx)))
+            .collect();
+        let mut highest = highest_in_lane(on_chain_nonce);
+        loop {
+            let next_nonce = highest.as_ref().map_or(on_chain_nonce, |tx| tx.nonce() + 1);
+            let Some(tx) = delayed.get(&next_nonce) else {
+                return highest;
+            };
+            highest = highest_in_lane(next_nonce + 1).or_else(|| Some(Arc::clone(tx)));
+        }
     }
 
     fn get_transaction_by_sender_and_nonce(
@@ -1328,20 +1437,37 @@ where
         sender: Address,
         nonce: u64,
     ) -> Option<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        // Only returns transactions from protocol pool (nonce_key=0)
-        self.protocol_pool
-            .get_transaction_by_sender_and_nonce(sender, nonce)
+        // Only returns transactions on the protocol nonce (nonce_key=0)
+        self.aa_2d_pool
+            .read()
+            .lane_transactions_from(AASequenceId::new(sender, U256::ZERO), nonce)
+            .next()
+            .filter(|tx| tx.nonce() == nonce)
+            .cloned()
+            .or_else(|| {
+                self.delayed_pool
+                    .read()
+                    .transactions_by_sender(sender)
+                    .find(|tx| !tx.transaction.is_aa_2d() && tx.nonce() == nonce)
+                    .cloned()
+            })
     }
 
     fn get_transactions_by_origin(
         &self,
         origin: TransactionOrigin,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self.protocol_pool.get_transactions_by_origin(origin);
+        let mut txs: Vec<_> = self
+            .aa_2d_pool
+            .read()
+            .get_transactions_by_origin_iter(origin)
+            .collect();
         txs.extend(
-            self.aa_2d_pool
+            self.delayed_pool
                 .read()
-                .get_transactions_by_origin_iter(origin),
+                .transactions()
+                .filter(|tx| tx.origin == origin)
+                .cloned(),
         );
         txs
     }
@@ -1350,20 +1476,20 @@ where
         &self,
         origin: TransactionOrigin,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self
-            .protocol_pool
-            .get_pending_transactions_by_origin(origin);
-        txs.extend(
-            self.aa_2d_pool
-                .read()
-                .get_pending_transactions_by_origin_iter(origin),
-        );
-        txs
+        self.aa_2d_pool
+            .read()
+            .get_pending_transactions_by_origin_iter(origin)
+            .collect()
     }
 
     fn unique_senders(&self) -> AddressSet {
-        let mut senders = self.protocol_pool.unique_senders();
-        senders.extend(self.aa_2d_pool.read().senders_iter().copied());
+        let mut senders: AddressSet = self.aa_2d_pool.read().senders_iter().copied().collect();
+        senders.extend(
+            self.delayed_pool
+                .read()
+                .transactions()
+                .map(|tx| tx.sender()),
+        );
         senders
     }
 
@@ -1374,7 +1500,7 @@ where
         Option<Arc<alloy_eips::eip7594::BlobTransactionSidecarVariant>>,
         reth_transaction_pool::blobstore::BlobStoreError,
     > {
-        self.protocol_pool.get_blob(tx_hash)
+        self.reth_pool.get_blob(tx_hash)
     }
 
     fn get_all_blobs(
@@ -1387,7 +1513,7 @@ where
         )>,
         reth_transaction_pool::blobstore::BlobStoreError,
     > {
-        self.protocol_pool.get_all_blobs(tx_hashes)
+        self.reth_pool.get_all_blobs(tx_hashes)
     }
 
     fn get_all_blobs_exact(
@@ -1397,14 +1523,14 @@ where
         Vec<Arc<alloy_eips::eip7594::BlobTransactionSidecarVariant>>,
         reth_transaction_pool::blobstore::BlobStoreError,
     > {
-        self.protocol_pool.get_all_blobs_exact(tx_hashes)
+        self.reth_pool.get_all_blobs_exact(tx_hashes)
     }
 
     fn has_blobs_for_versioned_hashes(
         &self,
         versioned_hashes: &[B256],
     ) -> Result<Vec<bool>, reth_transaction_pool::blobstore::BlobStoreError> {
-        self.protocol_pool
+        self.reth_pool
             .has_blobs_for_versioned_hashes(versioned_hashes)
     }
 
@@ -1415,7 +1541,7 @@ where
         Vec<Option<alloy_eips::eip4844::BlobAndProofV1>>,
         reth_transaction_pool::blobstore::BlobStoreError,
     > {
-        self.protocol_pool
+        self.reth_pool
             .get_blobs_for_versioned_hashes_v1(versioned_hashes)
     }
 
@@ -1426,7 +1552,7 @@ where
         Option<Vec<alloy_eips::eip4844::BlobAndProofV2>>,
         reth_transaction_pool::blobstore::BlobStoreError,
     > {
-        self.protocol_pool
+        self.reth_pool
             .get_blobs_for_versioned_hashes_v2(versioned_hashes)
     }
 
@@ -1437,7 +1563,7 @@ where
         Vec<Option<alloy_eips::eip4844::BlobAndProofV2>>,
         reth_transaction_pool::blobstore::BlobStoreError,
     > {
-        self.protocol_pool
+        self.reth_pool
             .get_blobs_for_versioned_hashes_v3(versioned_hashes)
     }
 
@@ -1449,12 +1575,12 @@ where
         Vec<Option<alloy_eips::eip4844::BlobCellsAndProofsV1>>,
         reth_transaction_pool::blobstore::BlobStoreError,
     > {
-        self.protocol_pool
+        self.reth_pool
             .get_blobs_for_versioned_hashes_v4(versioned_hashes, cell_mask)
     }
 
     fn blob_store(&self) -> Box<dyn reth_transaction_pool::BlobStore> {
-        TransactionPool::blob_store(&self.protocol_pool)
+        TransactionPool::blob_store(&self.reth_pool)
     }
 }
 
@@ -1487,37 +1613,42 @@ where
     type Block = Block;
 
     fn set_block_info(&self, info: BlockInfo) {
-        self.protocol_pool.set_block_info(info);
+        self.reth_pool.set_block_info(info);
         self.aa_2d_pool.write().set_base_fee(info.pending_basefee);
+        self.delayed_pool.write().set_base_fee(info.pending_basefee);
     }
 
-    fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, Self::Block>) {
-        // Keep the AA 2D pool's base fee in sync with the protocol pool. Reth only calls
-        // `set_block_info` at startup and after deep reorgs, so without this the 2D pool would
-        // keep ordering its eviction sets against a stale base fee once the fee starts moving.
+    fn on_canonical_state_change(&self, mut update: CanonicalStateUpdate<'_, Self::Block>) {
+        // Keep the AA 2D and delayed pools' base fee in sync with the Reth pool's block info. Reth
+        // only calls `set_block_info` at startup and after deep reorgs, so without this they
+        // would keep ordering their eviction sets against a stale base fee once the fee starts
+        // moving.
         let pending_basefee = update.pending_block_base_fee;
-        // Reth refreshes the validator's head, which advances the admission epoch, before it
-        // prunes mined transactions and moves sender nonces.
-        self.protocol_pool.on_canonical_state_change(update);
+        // Reth refreshes the validator's head, which advances the admission epoch. The
+        // maintenance task moves the nonce lanes from the block's state changes. The Reth pool
+        // holds no transactions, so the changed accounts would only add entries to its sender
+        // bookkeeping that nothing removes.
+        update.changed_accounts.clear();
+        self.reth_pool.on_canonical_state_change(update);
         self.aa_2d_pool.write().set_base_fee(pending_basefee);
+        self.delayed_pool.write().set_base_fee(pending_basefee);
     }
 
-    fn update_accounts(&self, accounts: Vec<ChangedAccount>) {
-        // Moves sender nonces as a canonical update does.
-        self.advance_admission_epoch();
-        self.protocol_pool.update_accounts(accounts)
+    fn update_accounts(&self, _accounts: Vec<ChangedAccount>) {
+        // Reth reloads the senders of its pool after it missed blocks. It holds none: the
+        // maintenance task moves the nonce lanes from each block's state changes.
     }
 
     fn delete_blob(&self, tx: B256) {
-        self.protocol_pool.delete_blob(tx)
+        self.reth_pool.delete_blob(tx)
     }
 
     fn delete_blobs(&self, txs: Vec<B256>) {
-        self.protocol_pool.delete_blobs(txs)
+        self.reth_pool.delete_blobs(txs)
     }
 
     fn cleanup_blobs(&self) {
-        self.protocol_pool.cleanup_blobs()
+        self.reth_pool.cleanup_blobs()
     }
 }
 
@@ -1656,6 +1787,7 @@ mod tests {
     use alloy_primitives::{Signature, U256, address, uint};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
+    use evm2::evm::AccountInfo;
     use futures::{FutureExt, StreamExt};
     use reth_primitives_traits::{
         InMemorySize, Recovered, SealedBlock, transaction::error::InvalidTransactionError,
@@ -1664,11 +1796,12 @@ mod tests {
     use reth_storage_api::StateProviderFactory;
     use reth_transaction_pool::{
         AllTransactionsEvents, FullTransactionEvent, PoolConfig, PoolUpdateKind, SubPoolLimit,
-        TransactionOrigin, TransactionPool, TransactionValidationTaskExecutor,
+        TransactionEvent, TransactionOrigin, TransactionPool, TransactionValidationTaskExecutor,
         blobstore::InMemoryBlobStore,
         error::InvalidPoolTransactionError,
         validate::{EthTransactionValidatorBuilder, ValidTransaction},
     };
+    use reth_trie_common::bundle_state::AccountStatus;
     use tempo_chainspec::{
         TempoChainSpec,
         hardfork::TempoHardfork,
@@ -1690,6 +1823,10 @@ mod tests {
             KeyAuthorization, PrimitiveSignature, SignatureType, tempo_transaction::Call,
         },
     };
+
+    use reth_transaction_pool::TransactionListenerKind;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tempo_chainspec::spec::TEMPO_T0_BASE_FEE;
 
     fn provider_with_spending_limit(
         account: Address,
@@ -1836,13 +1973,13 @@ mod tests {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(task.run());
         }
-        let protocol_pool = Pool::new(
+        let reth_pool = Pool::new(
             executor,
             TempoTipOrdering::default(),
             InMemoryBlobStore::default(),
             PoolConfig::default(),
         );
-        TempoTransactionPool::new(protocol_pool, AA2dPool::new(Default::default()))
+        TempoTransactionPool::new(reth_pool, AA2dPool::new(Default::default()))
     }
 
     fn add_validated(
@@ -2149,6 +2286,76 @@ mod tests {
     }
 
     #[test]
+    fn protocol_nonce_lookups_cover_aa_and_non_aa_transactions() {
+        let pool = create_test_pool(create_provider_with_tip());
+        let sender = Address::random();
+        // The sender's protocol nonce lane mixes transaction types and has a gap at 4.
+        let [aa0, aa1, aa3, aa5] =
+            [0, 1, 3, 5].map(|nonce| TxBuilder::aa(sender).nonce(nonce).build());
+        let eip1559 = TxBuilder::aa(sender).nonce(2).build_eip1559();
+        let by_nonce = [
+            Some(*aa0.hash()),
+            Some(*aa1.hash()),
+            Some(*eip1559.hash()),
+            Some(*aa3.hash()),
+            None,
+            Some(*aa5.hash()),
+        ];
+        for tx in [aa0, aa1, aa3, aa5, eip1559] {
+            let validated = TransactionValidationOutcome::Valid {
+                balance: U256::MAX,
+                state_nonce: 0,
+                bytecode_hash: None,
+                transaction: ValidTransaction::new(tx, None),
+                propagate: true,
+                authorities: None,
+            };
+            pool.add_validated_transaction(TransactionOrigin::External, validated)
+                .unwrap();
+        }
+
+        for (nonce, hash) in (0..).zip(by_nonce) {
+            assert_eq!(
+                pool.get_transaction_by_sender_and_nonce(sender, nonce)
+                    .map(|tx| *tx.hash()),
+                hash,
+                "nonce {nonce}"
+            );
+        }
+        // The Reth pool is left without transactions.
+        assert_eq!(pool.reth_pool.pool_size().total, 0);
+        assert_eq!(pool.pool_size().total, 5);
+        assert_eq!(
+            pool.get_highest_transaction_by_sender(sender)
+                .map(|tx| tx.nonce()),
+            Some(5)
+        );
+        for (on_chain_nonce, highest) in [(0, Some(3)), (2, Some(3)), (4, None), (5, Some(5))] {
+            assert_eq!(
+                pool.get_highest_consecutive_transaction_by_sender(sender, on_chain_nonce)
+                    .map(|tx| tx.nonce()),
+                highest,
+                "on-chain nonce {on_chain_nonce}"
+            );
+        }
+
+        // A caller whose state is behind a block the pool applied gets the lane's executable
+        // transactions.
+        let info = AccountInfo {
+            nonce: 2,
+            ..Default::default()
+        };
+        let account =
+            BundleAccount::new(None, Some(info), Default::default(), AccountStatus::Changed);
+        pool.notify_aa_pool_on_state_updates(&AddressMap::from_iter([(sender, account)]));
+        assert_eq!(
+            pool.get_highest_consecutive_transaction_by_sender(sender, 1)
+                .map(|tx| tx.nonce()),
+            Some(3)
+        );
+    }
+
+    #[test]
     fn pending_transactions_by_address_and_nonce_key() {
         let pool = create_test_pool(create_provider_with_tip());
         let sender = Address::random();
@@ -2192,6 +2399,52 @@ mod tests {
     }
 
     #[test]
+    fn state_updates_move_protocol_nonce_lanes() {
+        let pool = create_test_pool(create_provider_with_tip());
+        let sender = Address::random();
+        // Nonces 0 and 1 are below the account's new nonce, and nonce 3 waits behind a gap that
+        // the block closes.
+        let [below0, below1, promoted] = [
+            TxBuilder::aa(sender).build_eip1559(),
+            TxBuilder::aa(sender).nonce(1).build(),
+            TxBuilder::aa(sender).nonce(3).build(),
+        ]
+        .map(|tx| {
+            let (hash, result) = add_aa_2d(&pool, tx);
+            assert!(result.is_ok());
+            hash
+        });
+        let mut events = pool.transaction_event_listener(promoted).unwrap();
+        let mut pending = pool.pending_transactions_listener();
+
+        let info = AccountInfo {
+            nonce: 3,
+            ..Default::default()
+        };
+        let account =
+            BundleAccount::new(None, Some(info), Default::default(), AccountStatus::Changed);
+        let removed =
+            pool.notify_aa_pool_on_state_updates(&AddressMap::from_iter([(sender, account)]));
+
+        assert_eq!(tx_hashes(&removed), [below0, below1]);
+        assert_eq!(tx_hashes(&pool.pending_transactions()), [promoted]);
+        assert_eq!(pending.try_recv(), Ok(promoted));
+        assert_eq!(
+            events.next().now_or_never().flatten(),
+            Some(TransactionEvent::Pending)
+        );
+
+        // Reth's account reload after a drift leaves the lanes to the maintenance task.
+        pool.update_accounts(vec![ChangedAccount {
+            address: sender,
+            nonce: 4,
+            balance: U256::ZERO,
+        }]);
+        assert_eq!(tx_hashes(&pool.pending_transactions()), [promoted]);
+        assert_eq!(events.next().now_or_never(), None);
+    }
+
+    #[test]
     fn canonical_state_change_refreshes_aa_2d_base_fee() {
         let pool = create_test_pool(create_provider_with_tip());
         let initial_base_fee = pool.aa_2d_pool.read().base_fee();
@@ -2221,7 +2474,7 @@ mod tests {
 
         assert_eq!(pool.aa_2d_pool.read().base_fee(), pending_block_base_fee);
         assert_eq!(
-            pool.protocol_pool.block_info().pending_basefee,
+            pool.reth_pool.block_info().pending_basefee,
             pending_block_base_fee
         );
     }
@@ -2541,7 +2794,7 @@ mod tests {
     fn validation_opens_state_again_after_epoch_advances_within_batch() {
         let (provider, pool, pooled) = pool_with_valid_transaction();
         let mut outcomes = Vec::new();
-        pool.protocol_pool.validator().validator().validate_each(
+        pool.reth_pool.validator().validator().validate_each(
             (0..3).map(|position| {
                 if position == 1 {
                     mine_sender_nonce(&provider, &pooled);
@@ -2807,9 +3060,17 @@ mod tests {
 
         let policy_id = 7;
         let mut blacklist = crate::maintain::TempoPoolUpdates::new();
-        blacklist.blacklist_additions.push((policy_id, sender));
+        blacklist
+            .blacklist_additions
+            .entry(sender)
+            .or_default()
+            .insert(policy_id);
         let mut whitelist = crate::maintain::TempoPoolUpdates::new();
-        whitelist.whitelist_removals.push((policy_id, sender));
+        whitelist
+            .whitelist_removals
+            .entry(sender)
+            .or_default()
+            .insert(policy_id);
 
         for (case, updates) in [
             ("blacklist addition", blacklist),
@@ -2867,13 +3128,13 @@ mod tests {
         );
 
         let (executor, _task) = TransactionValidationTaskExecutor::new(validator);
-        let protocol_pool = Pool::new(
+        let reth_pool = Pool::new(
             executor,
             TempoTipOrdering::default(),
             InMemoryBlobStore::default(),
             PoolConfig::default(),
         );
-        let pool = TempoTransactionPool::new(protocol_pool, AA2dPool::new(Default::default()));
+        let pool = TempoTransactionPool::new(reth_pool, AA2dPool::new(Default::default()));
 
         let validated = TransactionValidationOutcome::Valid {
             balance: *pooled.cost(),
@@ -3439,6 +3700,36 @@ mod tests {
         ));
     }
 
+    #[test_case::test_case(U256::ZERO; "protocol")]
+    #[test_case::test_case(U256::ONE; "2d")]
+    fn aa_removals_report_discarded_to_transaction_listener(nonce_key: U256) {
+        type TestPool = TempoTransactionPool<MockEthProvider<TempoPrimitives, TempoChainSpec>>;
+        type Removed = Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>;
+        let removals: [fn(&TestPool, Address, TxHash) -> Removed; 3] = [
+            |pool, _, hash| pool.remove_transactions(vec![hash]),
+            |pool, _, hash| pool.remove_transactions_and_descendants(vec![hash]),
+            |pool, sender, _| pool.remove_transactions_by_sender(sender),
+        ];
+        let pool = create_test_pool(create_provider_with_tip());
+        for remove in removals {
+            let sender = Address::random();
+            let tx = TxBuilder::aa(sender).nonce_key(nonce_key).build();
+            let (hash, result) = add_aa_2d(&pool, tx);
+            assert!(result.is_ok());
+            let mut events = pool
+                .transaction_event_listener(hash)
+                .expect("a pooled transaction has a listener");
+
+            assert_eq!(tx_hashes(&remove(&pool, sender, hash)), [hash]);
+
+            assert_eq!(
+                events.next().now_or_never().flatten(),
+                Some(TransactionEvent::Discarded)
+            );
+            assert!(pool.transaction_event_listener(hash).is_none());
+        }
+    }
+
     #[test]
     fn aa_2d_queued_eviction_rejects_self_and_emits_discarded() {
         let pool = create_test_pool(create_provider_with_tip());
@@ -3573,6 +3864,24 @@ mod tests {
         )
     }
 
+    /// Returns the first lifecycle event received so far for `hash`, skipping other transactions'.
+    fn next_event_for(
+        events: &mut AllTransactionsEvents<TempoPooledTransaction>,
+        hash: TxHash,
+    ) -> Option<FullTransactionEvent<TempoPooledTransaction>> {
+        std::iter::from_fn(|| events.next().now_or_never().flatten()).find(|event| {
+            matches!(
+                event,
+                FullTransactionEvent::Pending(h)
+                    | FullTransactionEvent::Queued(h, _)
+                    | FullTransactionEvent::Discarded(h)
+                    | FullTransactionEvent::Invalid(h)
+                    | FullTransactionEvent::Mined { tx_hash: h, .. }
+                    if *h == hash
+            )
+        })
+    }
+
     /// Returns the hashes of the `Discarded` events received so far, in order.
     fn discarded_hashes(events: &mut AllTransactionsEvents<TempoPooledTransaction>) -> Vec<TxHash> {
         std::iter::from_fn(|| events.next().now_or_never().flatten())
@@ -3581,5 +3890,460 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    /// Moves the validator's tip to a block at `timestamp`.
+    fn set_tip(
+        pool: &TempoTransactionPool<MockEthProvider<TempoPrimitives, TempoChainSpec>>,
+        timestamp: u64,
+    ) {
+        pool.reth_pool
+            .validator()
+            .validator()
+            .on_new_head_block(&SealedBlock::seal_slow(Block {
+                header: TempoHeader {
+                    inner: Header {
+                        timestamp,
+                        gas_limit: TEMPO_T1_TX_GAS_LIMIT_CAP,
+                        excess_blob_gas: Some(0),
+                        base_fee_per_gas: Some(TEMPO_T0_BASE_FEE),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                body: Default::default(),
+            }));
+    }
+
+    /// Returns a pool that fully validates transactions, with `sender` funded in pathUSD and
+    /// the tip at `tip`. Must run inside a Tokio runtime, which drives validation.
+    fn create_validating_pool(
+        sender: Address,
+        tip: u64,
+        delayed_config: DelayedPoolConfig,
+    ) -> (
+        MockEthProvider<TempoPrimitives, TempoChainSpec>,
+        TempoTransactionPool<MockEthProvider<TempoPrimitives, TempoChainSpec>>,
+    ) {
+        let provider = create_provider_with_tip();
+        provider.add_account(sender, ExtendedAccount::new(0, U256::ZERO));
+        set_fee_token_balance(
+            &provider,
+            PATH_USD_ADDRESS,
+            sender,
+            U256::from(1_000_000_000_000u64),
+        );
+
+        let inner = EthTransactionValidatorBuilder::new(
+            provider.clone(),
+            TempoEvmConfig::new(provider.chain_spec()),
+        )
+        .with_custom_tx_type(TempoTxType::AA as u8)
+        .disable_balance_check()
+        .build(InMemoryBlobStore::default());
+        let amm_cache =
+            AmmLiquidityCache::new(provider.clone()).expect("failed to setup AmmLiquidityCache");
+        let validator = TempoTransactionValidator::new(
+            inner,
+            crate::validator::DEFAULT_AA_VALID_AFTER_MAX_SECS,
+            crate::validator::DEFAULT_MAX_TEMPO_AUTHORIZATIONS,
+            amm_cache,
+        );
+        let (executor, task) = TransactionValidationTaskExecutor::new(validator);
+        tokio::spawn(task.run());
+
+        let pool = TempoTransactionPool::new(
+            Pool::new(
+                executor,
+                TempoTipOrdering::default(),
+                InMemoryBlobStore::default(),
+                PoolConfig::default(),
+            ),
+            AA2dPool::new(Default::default()),
+        )
+        .with_delayed_pool_config(delayed_config);
+        set_tip(&pool, tip);
+        (provider, pool)
+    }
+
+    /// Takes the delayed transactions due at the tip and resubmits them, as pool maintenance does.
+    async fn release_due(
+        pool: &TempoTransactionPool<MockEthProvider<TempoPrimitives, TempoChainSpec>>,
+    ) {
+        let due = pool
+            .take_due_delayed_transactions()
+            .into_iter()
+            .map(|tx| (tx.origin, tx.transaction.with_discarded_caches()))
+            .collect();
+        pool.add_transactions_with_origins(due).await;
+    }
+
+    /// Returns a builder for an expiring nonce transaction from `sender` that the pool delays
+    /// while the tip is at `tip`. Released from a tip of `tip + 20`.
+    fn delayed_tx(sender: Address, tip: u64) -> TxBuilder {
+        TxBuilder::aa(sender)
+            .nonce_key(U256::MAX)
+            .valid_after(tip + 20)
+            .valid_before(tip + 28)
+    }
+
+    #[tokio::test]
+    async fn delayed_transaction_can_be_subscribed() {
+        let sender = Address::random();
+        let tip = now_secs();
+        let (_provider, pool) = create_validating_pool(sender, tip, Default::default());
+        let tx = delayed_tx(sender, tip).build();
+        let hash = *tx.hash();
+
+        let _events = pool
+            .add_transaction_and_subscribe(TransactionOrigin::External, tx)
+            .await
+            .expect("delayed transaction should be subscribable");
+        assert!(pool.delayed_pool.read().contains(&hash));
+    }
+
+    #[tokio::test]
+    async fn delayed_transaction_is_visible() {
+        let sender = Address::random();
+        let tip = now_secs();
+        let (_provider, pool) = create_validating_pool(sender, tip, Default::default());
+        let mut pending = pool.pending_transactions_listener_for(TransactionListenerKind::All);
+        let mut new_transactions = pool.new_transactions_listener_for(TransactionListenerKind::All);
+        let tx = delayed_tx(sender, tip).build();
+        let hash = *tx.hash();
+
+        let outcome = pool
+            .add_transaction(TransactionOrigin::External, tx.clone())
+            .await
+            .expect("transaction should be delayed");
+        assert!(outcome.is_queued());
+        assert!(pool.delayed_pool.read().contains(&hash));
+        assert!(!pool.aa_2d_pool.read().contains(&hash));
+        assert!(pool.pending_transactions().is_empty());
+
+        assert!(pool.contains(&hash));
+        assert!(pool.get(&hash).is_some());
+        assert_eq!(tx_hashes(&pool.get_all(vec![hash])), vec![hash]);
+        assert_eq!(pool.all_transaction_hashes(), vec![hash]);
+        assert_eq!(tx_hashes(&pool.all_transactions().queued), vec![hash]);
+        assert_eq!(
+            tx_hashes(&pool.all_transactions_by_sender(sender).queued),
+            vec![hash]
+        );
+        assert_eq!(
+            tx_hashes(&pool.get_transactions_by_sender(sender)),
+            vec![hash]
+        );
+        assert!(
+            pool.queued_transactions().is_empty()
+                && pool.get_queued_transactions_by_sender(sender).is_empty(),
+            "delayed transactions must stay out of reth's stale-queued eviction"
+        );
+        assert_eq!(pool.pending_and_queued_txn_count(), (0, 1));
+        assert_eq!(pool.pooled_transaction_hashes(), vec![hash]);
+        assert_eq!(pool.pooled_transaction_hashes_max(1), vec![hash]);
+        assert_eq!(
+            pool.get_pooled_transaction_elements(vec![hash], GetPooledTransactionLimit::None)
+                .len(),
+            1
+        );
+        assert!(pool.get_pooled_transaction_element(hash).is_some());
+        let size = pool.pool_size();
+        assert_eq!((size.pending, size.queued, size.total), (0, 1, 1));
+        assert_eq!(size.queued_size, InMemorySize::size(&tx));
+
+        assert!(pool.pending_transactions().is_empty());
+        assert!(pool.best_transactions().next().is_none());
+        assert_eq!(pending.try_recv(), Ok(hash));
+        let event = new_transactions.try_recv().expect("new transaction event");
+        assert_eq!(event.subpool, SubPool::Queued);
+        assert_eq!(*event.transaction.hash(), hash);
+
+        let err = pool
+            .add_transaction(TransactionOrigin::External, tx)
+            .await
+            .expect_err("delayed transaction is already imported");
+        assert!(matches!(err.kind, PoolErrorKind::AlreadyImported));
+    }
+
+    #[test_case::test_case(U256::ZERO; "protocol")]
+    #[test_case::test_case(U256::ONE; "2d")]
+    #[tokio::test]
+    async fn future_transaction_with_sequential_nonce_is_delayed(nonce_key: U256) {
+        let sender = Address::random();
+        let tip = now_secs();
+        let (_provider, pool) = create_validating_pool(sender, tip, Default::default());
+        let tx = TxBuilder::aa(sender)
+            .nonce_key(nonce_key)
+            .valid_after(tip + 60)
+            .build();
+        let hash = *tx.hash();
+
+        pool.add_transaction(TransactionOrigin::External, tx)
+            .await
+            .expect("transaction should be delayed");
+        assert!(pool.delayed_pool.read().contains(&hash));
+        assert!(!pool.aa_2d_pool.read().contains(&hash));
+
+        // Released through normal admission into the 2D pool, which holds every nonce key.
+        set_tip(&pool, tip + 60);
+        release_due(&pool).await;
+        assert!(!pool.delayed_pool.read().contains(&hash));
+        assert!(pool.aa_2d_pool.read().contains(&hash));
+    }
+
+    /// The pending nonce reth's RPC reports comes from the highest consecutive transaction. A
+    /// delayed transaction with a protocol nonce counts, so a wallet doesn't reuse its nonce.
+    #[tokio::test]
+    async fn delayed_protocol_nonce_transaction_counts_toward_pending_nonce() {
+        let sender = Address::random();
+        let tip = now_secs();
+        let (_provider, pool) = create_validating_pool(sender, tip, Default::default());
+        let nonces = |pool: &TempoTransactionPool<_>| {
+            (
+                pool.get_highest_consecutive_transaction_by_sender(sender, 0)
+                    .map(|tx| tx.nonce()),
+                pool.get_transaction_by_sender_and_nonce(sender, 0)
+                    .map(|tx| *tx.hash()),
+            )
+        };
+        assert_eq!(nonces(&pool), (None, None));
+
+        let delayed = TxBuilder::aa(sender).nonce(0).valid_after(tip + 60).build();
+        let delayed_hash = *delayed.hash();
+        pool.add_transaction(TransactionOrigin::External, delayed)
+            .await
+            .expect("transaction should be delayed");
+        assert!(pool.delayed_pool.read().contains(&delayed_hash));
+        assert_eq!(nonces(&pool), (Some(0), Some(delayed_hash)));
+
+        // Its successor waits in the protocol pool and extends the sequence.
+        pool.add_transaction(
+            TransactionOrigin::External,
+            TxBuilder::aa(sender).nonce(1).build(),
+        )
+        .await
+        .expect("transaction should be admitted");
+        assert_eq!(nonces(&pool), (Some(1), Some(delayed_hash)));
+    }
+
+    #[tokio::test]
+    async fn transaction_valid_at_the_tip_enters_live_pool() {
+        let sender = Address::random();
+        let tip = now_secs();
+        let (_provider, pool) = create_validating_pool(sender, tip, Default::default());
+        let tx = delayed_tx(sender, tip).valid_after(tip).build();
+        let hash = *tx.hash();
+
+        pool.add_transaction(TransactionOrigin::External, tx)
+            .await
+            .expect("transaction should be admitted");
+
+        assert_eq!(pool.delayed_pool.read().len(), 0);
+        assert_eq!(tx_hashes(&pool.pending_transactions()), vec![hash]);
+    }
+
+    #[tokio::test]
+    async fn release_moves_due_transaction_into_live_pool() {
+        let sender = Address::random();
+        let tip = now_secs();
+        let (_provider, pool) = create_validating_pool(sender, tip, Default::default());
+        let tx = delayed_tx(sender, tip).build();
+        let hash = *tx.hash();
+        pool.add_transaction(TransactionOrigin::External, tx)
+            .await
+            .expect("transaction should be delayed");
+        let mut events = pool.all_transactions_event_listener();
+
+        set_tip(&pool, tip + 19);
+        release_due(&pool).await;
+        assert!(pool.delayed_pool.read().contains(&hash));
+
+        set_tip(&pool, tip + 20);
+        release_due(&pool).await;
+        assert!(!pool.delayed_pool.read().contains(&hash));
+        assert_eq!(tx_hashes(&pool.pending_transactions()), vec![hash]);
+        assert!(matches!(
+            next_event_for(&mut events, hash),
+            Some(FullTransactionEvent::Pending(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn release_drops_transaction_failing_revalidation() {
+        let sender = Address::random();
+        let tip = now_secs();
+        let (provider, pool) = create_validating_pool(sender, tip, Default::default());
+        let tx = delayed_tx(sender, tip).build();
+        let hash = *tx.hash();
+        pool.add_transaction(TransactionOrigin::External, tx)
+            .await
+            .expect("transaction should be delayed");
+        let mut events = pool.all_transactions_event_listener();
+
+        // The sender can no longer pay its fee when the transaction is released.
+        set_fee_token_balance(&provider, PATH_USD_ADDRESS, sender, U256::ZERO);
+        set_tip(&pool, tip + 20);
+        release_due(&pool).await;
+
+        assert!(!pool.contains(&hash));
+        assert!(matches!(
+            next_event_for(&mut events, hash),
+            Some(FullTransactionEvent::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn removal_and_expiry_cover_delayed_transactions() {
+        let sender = Address::random();
+        let tip = now_secs();
+        let (_provider, pool) = create_validating_pool(sender, tip, Default::default());
+        let txs = [
+            delayed_tx(sender, tip).build(),
+            delayed_tx(sender, tip).valid_before(tip + 22).build(),
+            delayed_tx(sender, tip).build(),
+        ];
+        let [removed, expiring, by_sender] = [0, 1, 2].map(|i| *txs[i].hash());
+        for tx in txs {
+            pool.add_transaction(TransactionOrigin::External, tx)
+                .await
+                .expect("transaction should be delayed");
+        }
+        assert_eq!(pool.delayed_pool.read().len(), 3);
+
+        assert_eq!(
+            tx_hashes(&pool.remove_transactions(vec![removed])),
+            vec![removed]
+        );
+
+        let all = pool.all_transactions();
+        assert_eq!(
+            tx_hashes(&pool.evict_invalidated_transactions_from(
+                &crate::TempoPoolUpdates::new(),
+                all.iter(),
+                Some(tip + 22),
+            )),
+            vec![expiring]
+        );
+
+        assert_eq!(
+            tx_hashes(&pool.remove_transactions_by_sender(sender)),
+            vec![by_sender]
+        );
+        assert_eq!(pool.delayed_pool.read().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn delayed_transactions_take_no_sequential_nonce() {
+        let sender = Address::random();
+        let tip = now_secs();
+        let (_provider, pool) = create_validating_pool(sender, tip, Default::default());
+        let delayed = delayed_tx(sender, tip).build();
+        let delayed_hash = *delayed.hash();
+        pool.add_transaction(TransactionOrigin::External, delayed)
+            .await
+            .expect("transaction should be delayed");
+
+        assert!(
+            pool.get_transaction_by_sender_and_nonce(sender, 0)
+                .is_none()
+        );
+        assert!(pool.get_highest_transaction_by_sender(sender).is_none());
+
+        let live = TxBuilder::aa(sender).build();
+        let live_hash = *live.hash();
+        pool.add_transaction(TransactionOrigin::External, live)
+            .await
+            .expect("protocol nonce 0 is free");
+        assert_eq!(
+            pool.get_transaction_by_sender_and_nonce(sender, 0)
+                .map(|tx| *tx.hash()),
+            Some(live_hash)
+        );
+
+        // Removing the delayed transaction leaves the sender's live transaction alone.
+        assert_eq!(
+            tx_hashes(&pool.remove_transactions_and_descendants(vec![delayed_hash])),
+            vec![delayed_hash]
+        );
+        assert!(pool.contains(&live_hash));
+    }
+
+    #[tokio::test]
+    async fn full_delayed_pool_evicts_lower_fee_transaction() {
+        let sender = Address::random();
+        let tip = now_secs();
+        let (provider, pool) = create_validating_pool(
+            sender,
+            tip,
+            DelayedPoolConfig {
+                max_count: std::num::NonZeroUsize::MIN,
+                ..Default::default()
+            },
+        );
+        let cheap = delayed_tx(sender, tip).build();
+        let cheap_hash = *cheap.hash();
+        pool.add_transaction(TransactionOrigin::External, cheap)
+            .await
+            .expect("transaction should be delayed");
+        let mut events = pool.all_transactions_event_listener();
+
+        let other = Address::random();
+        provider.add_account(other, ExtendedAccount::new(0, U256::ZERO));
+        set_fee_token_balance(
+            &provider,
+            PATH_USD_ADDRESS,
+            other,
+            U256::from(1_000_000_000_000u64),
+        );
+        let expensive = delayed_tx(other, tip)
+            .max_priority_fee(2_000_000_000)
+            .build();
+        let expensive_hash = *expensive.hash();
+        pool.add_transaction(TransactionOrigin::External, expensive)
+            .await
+            .expect("a higher fee evicts the cheaper delayed transaction");
+
+        assert!(!pool.contains(&cheap_hash));
+        assert!(pool.delayed_pool.read().contains(&expensive_hash));
+        assert!(matches!(
+            next_event_for(&mut events, cheap_hash),
+            Some(FullTransactionEvent::Discarded(_))
+        ));
+    }
+
+    #[test]
+    fn pool_insert_does_not_register_reth_sender_ids() {
+        let pool = create_test_pool(create_provider_with_tip());
+        let sender = Address::random();
+        let authority = Address::random();
+
+        let live = TxBuilder::aa(sender).nonce(0).build();
+        let validated = TransactionValidationOutcome::Valid {
+            balance: U256::MAX,
+            state_nonce: 0,
+            bytecode_hash: None,
+            transaction: ValidTransaction::Valid(live),
+            propagate: true,
+            authorities: Some(vec![authority]),
+        };
+        pool.add_validated_transaction(TransactionOrigin::External, validated)
+            .expect("live transaction should be admitted");
+
+        let delayed_sender = Address::random();
+        let delayed = TxBuilder::aa(delayed_sender).valid_after(100).build();
+        pool.add_delayed_transaction(TransactionOrigin::External, delayed, true)
+            .expect("delayed transaction should be admitted");
+
+        assert_eq!(pool.reth_pool.inner().sender_id(&sender), None);
+        assert_eq!(pool.reth_pool.inner().sender_id(&authority), None);
+        assert_eq!(pool.reth_pool.inner().sender_id(&delayed_sender), None);
     }
 }

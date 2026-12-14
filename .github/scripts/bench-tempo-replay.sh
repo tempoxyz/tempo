@@ -76,7 +76,7 @@ CARGO_BIN_DIR="${CARGO_HOME:-$HOME/.cargo}/bin"
 export PATH="$CARGO_BIN_DIR:$PATH"
 TXGEN_TEMPO_BIN="${TXGEN_TEMPO_BIN:-txgen-tempo}"
 TXGEN_BENCH_BIN="${TXGEN_BENCH_BIN:-bench}"
-BENCH_FEATURES="${BENCH_FEATURES:-jemalloc,asm-keccak,keccak-cache-global}"
+BENCH_FEATURES="${BENCH_FEATURES:-jemalloc,asm-keccak,keccak-cache-global,min-debug-logs}"
 BENCH_BASELINE_FEATURES="${BENCH_BASELINE_FEATURES:-$BENCH_FEATURES}"
 BENCH_FEATURE_FEATURES="${BENCH_FEATURE_FEATURES:-$BENCH_FEATURES}"
 if [ -z "${BENCHMARK_ID:-}" ]; then
@@ -201,7 +201,7 @@ if [ "$REMOTE_HASH" != "$LOCAL_HASH" ] || [ ! -d "$DATADIR/db" ]; then
     echo "Snapshot needs update (local: <none>, remote: ${REMOTE_HASH:0:16}…)"
   fi
 
-  MANIFEST_URL="https://tempo-node-snapshots.tempoxyz.dev/${SNAPSHOT_NAME}/manifest.json"
+  MANIFEST_URL="https://tempo-node-snapshots.tempoxyz.net/${SNAPSHOT_NAME}/manifest.json"
 
   # Prepare schelk volume for fresh download
   bench_schelk mark-dirty "$SCHELK_STATE_PATH"
