@@ -458,6 +458,7 @@ where
             .saturating_mul(code_len as u64);
         let state_gas = self.state_gas_enabled();
         let execution_gas = if state_gas {
+            // Charge the Keccak hash as execution gas before installing the code.
             code_deposit_gas.saturating_add(self.version.gas_params.keccak256_word_cost(code_len))
         } else {
             code_deposit_gas
