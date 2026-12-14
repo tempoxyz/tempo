@@ -131,7 +131,7 @@ Invariants judge only blocks from T13 (`MIN_INV_HARDFORK`) on; corpus replay cov
 | `TEMPO-RECEIVE-POLICY-CLAIM-AUTHORITY` |  |  |  |  |  | Blocked value claimed to a third party is claimed under a recovery authority the receiver's root or an admin key set. |
 | `TEMPO-SV-VERIFY` |  |  |  | TIP-1020 | SV1 | A valid Tempo signature recovers to the same signer as transaction validation, and `verify` returns whether that signer matches. |
 | `TEMPO-SV-LOW-S` |  |  |  | TIP-1020 | SV2 | Signatures with high `s` (`s > n/2`) for secp256k1, P256 or WebAuthn revert on both `recover` and `verify`. |
-| `TEMPO-SV-SIZE` |  |  |  | TIP-1020 | SV3 | Wrong-sized signatures, empty signatures and oversized calldata revert with `InvalidFormat`. |
+| `TEMPO-SV-SIZE` |  |  |  | TIP-1020 | SV3 | Wrong-sized signatures (including SLH-DSA and ML-DSA), empty signatures and, before T15, oversized calldata revert with `InvalidFormat`. |
 | `TEMPO-SV-REVERT` |  |  |  | TIP-1020 | SV4 | Invalid signatures revert with `InvalidFormat` or `InvalidSignature`, never returning a signer or an unknown error. |
 | `TEMPO-SV-TYPE` |  |  |  | TIP-1020 | SV6 | Non-65-byte signatures with an unknown type prefix revert with `InvalidFormat`. |
 | `TEMPO-SV-KEYCHAIN-REJECT` |  |  |  | TIP-1020 | SV7 | Non-65-byte signatures with a keychain prefix (`0x03` or `0x04`) revert with `InvalidFormat` on `recover` and `verify`. |

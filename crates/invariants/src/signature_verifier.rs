@@ -16,8 +16,10 @@ use tempo_precompiles::{
 use tempo_primitives::{
     MAX_WEBAUTHN_SIGNATURE_LENGTH, P256_SIGNATURE_LENGTH, SECP256K1_SIGNATURE_LENGTH,
     transaction::tt_signature::{
-        P256N_HALF, PrimitiveSignature, SIGNATURE_TYPE_KEYCHAIN, SIGNATURE_TYPE_KEYCHAIN_V2,
-        SIGNATURE_TYPE_P256, SIGNATURE_TYPE_WEBAUTHN,
+        ML_DSA_65_SIGNATURE_ENCODED_LENGTH, P256N_HALF, PrimitiveSignature,
+        SIGNATURE_TYPE_KEYCHAIN, SIGNATURE_TYPE_KEYCHAIN_V2, SIGNATURE_TYPE_ML_DSA_65,
+        SIGNATURE_TYPE_P256, SIGNATURE_TYPE_SLH_DSA_128S, SIGNATURE_TYPE_WEBAUTHN,
+        SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH,
     },
 };
 
@@ -60,7 +62,8 @@ impl Calls {
             .calls_to(SIGNATURE_VERIFIER_ADDRESS)
             .filter(|frame| !matches!(frame.outcome, Outcome::Halt))
             .filter_map(|frame| {
-                let in_bounds = frame.input.len() <= MAX_CALLDATA_LEN;
+                // T15 removes the WebAuthn-sized calldata cap for recover and verify.
+                let in_bounds = spec.is_t15() || frame.input.len() <= MAX_CALLDATA_LEN;
                 let (method, decoded) = match *frame.input.first_chunk::<4>()? {
                     recoverCall::SELECTOR => (
                         "recover",
@@ -88,6 +91,9 @@ impl Calls {
                         expected: PrimitiveSignature::from_bytes(&signature)
                             .map_err(|_| SignatureVerifierError::invalid_format())
                             .and_then(|sig| {
+                                if !sig.signature_type().is_active_at(spec) {
+                                    return Err(SignatureVerifierError::invalid_format());
+                                }
                                 sig.recover_signer(&hash)
                                     .map_err(|_| SignatureVerifierError::invalid_signature())
                             }),
@@ -199,7 +205,7 @@ pub const CHECKS: &[Check<Calls>] = &[
     },
     check! {
         id: SIZE,
-        doc: "Wrong-sized signatures, empty signatures and oversized calldata revert with `InvalidFormat`.",
+        doc: "Wrong-sized signatures (including SLH-DSA and ML-DSA), empty signatures and, before T15, oversized calldata revert with `InvalidFormat`.",
         tip: "TIP-1020",
         covers: ["SV3"],
         over: |calls: &Calls| calls.0.iter(),
@@ -210,6 +216,8 @@ pub const CHECKS: &[Check<Calls>] = &[
                 Call::Decoded { signature, .. } => match signature.as_ref() {
                     [] | [_] => true,
                     sig if sig.len() == SECP256K1_SIGNATURE_LENGTH => false,
+                    [SIGNATURE_TYPE_SLH_DSA_128S, ..] => signature.len() != SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH,
+                    [SIGNATURE_TYPE_ML_DSA_65, ..] => signature.len() != ML_DSA_65_SIGNATURE_ENCODED_LENGTH,
                     [SIGNATURE_TYPE_P256, rest @ ..] => rest.len() != P256_SIGNATURE_LENGTH,
                     [SIGNATURE_TYPE_WEBAUTHN, rest @ ..] => {
                         !(128..=MAX_WEBAUTHN_SIGNATURE_LENGTH).contains(&rest.len())
@@ -257,6 +265,8 @@ pub const CHECKS: &[Check<Calls>] = &[
                             t,
                             SIGNATURE_TYPE_P256
                                 | SIGNATURE_TYPE_WEBAUTHN
+                                | SIGNATURE_TYPE_SLH_DSA_128S
+                                | SIGNATURE_TYPE_ML_DSA_65
                                 | SIGNATURE_TYPE_KEYCHAIN
                                 | SIGNATURE_TYPE_KEYCHAIN_V2
                         )
