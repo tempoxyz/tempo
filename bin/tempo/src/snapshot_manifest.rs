@@ -22,7 +22,9 @@ use reth_node_builder::NodeTypesWithDBAdapter;
 use reth_provider::providers::{BlockchainProvider, ReadOnlyConfig};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
-use tempo_chainspec::spec::{TempoChainSpec, chain_value_parser, chainspec_from_chain_id};
+use tempo_chainspec::spec::{
+    SUPPORTED_CHAINS, TempoChainSpec, chain_value_parser, chainspec_from_chain_id,
+};
 use tempo_node::node::TempoNode;
 use tempo_telemetry_util::display_duration;
 
@@ -46,12 +48,13 @@ pub(crate) struct TempoConsensusManifest {
 #[command(
     name = "snapshot-manifest",
     about = "Generate snapshot archives and a manifest for the EL plus consensus storage.",
-    // Reth's `--chain-id` defaults to 1, so derive it from a known `--chain` instead.
-    mut_arg("chain_id", |arg| arg.default_value_ifs([
-        ("chain", "mainnet", Some("4217")),
-        ("chain", "moderato", Some("42431")),
-        ("chain", "testnet", Some("42431")),
-    ]))
+    // Defer loading built-in specs until snapshot-manifest is selected.
+    defer(|cmd| cmd.mut_arg("chain_id", |arg| {
+        arg.default_value_ifs(SUPPORTED_CHAINS.iter().map(|&name| {
+            let spec = chain_value_parser(name).expect("supported chain must parse");
+            ("chain", name, spec.chain_id().to_string())
+        }))
+    }))
 )]
 pub(crate) struct Args {
     #[command(flatten)]
@@ -546,7 +549,7 @@ mod tests {
 
     #[test]
     fn known_chain_sets_chain_id() {
-        for &name in tempo_chainspec::spec::SUPPORTED_CHAINS {
+        for &name in SUPPORTED_CHAINS {
             let matches = Args::command()
                 .try_get_matches_from([
                     "tempo",
