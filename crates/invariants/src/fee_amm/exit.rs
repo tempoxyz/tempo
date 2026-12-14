@@ -747,22 +747,33 @@ mod tests {
         );
     }
 
+    /// Alice's 100 collected fees, cleared and credited to her in full.
+    fn payout(access: Option<Access>, outcome: Option<Outcome>) -> Payout {
+        Payout {
+            validator: ALICE,
+            token: Address::ZERO,
+            amount: U256::from(100),
+            access,
+            outcome,
+            left: Some(U256::ZERO),
+            credited: Some(U256::from(100)),
+        }
+    }
+
+    fn judge_payout(payout: &Payout) -> (u64, u64, u64) {
+        let mut report = Report::default();
+        report.run(PAYOUT_CHECKS, payout, None);
+        let counts = report.counts[PAYOUT];
+        (counts.evaluated, counts.armed, counts.fired)
+    }
+
     #[test]
     fn a_payout_succeeds_exactly_when_the_token_lets_it() {
-        let judge = |access: Option<(bool, bool)>, outcome: Option<Outcome>| {
-            let payout = Payout {
-                validator: ALICE,
-                token: Address::ZERO,
-                amount: U256::from(100),
-                access: access.map(|(free, forbidden)| Access { free, forbidden }),
+        let judge = |access: Option<(bool, bool)>, outcome| {
+            judge_payout(&payout(
+                access.map(|(free, forbidden)| Access { free, forbidden }),
                 outcome,
-                left: Some(U256::ZERO),
-                credited: Some(U256::from(100)),
-            };
-            let mut report = Report::default();
-            report.run(PAYOUT_CHECKS, &payout, None);
-            let counts = report.counts[PAYOUT];
-            (counts.evaluated, counts.armed, counts.fired)
+            ))
         };
         let returned = || Some(Outcome::Return(Bytes::new()));
         let reverted = || Some(Outcome::Revert(Bytes::from_static(&[1, 2, 3, 4])));
@@ -786,17 +797,11 @@ mod tests {
     fn a_payout_clears_the_collected_fees_and_credits_exactly_them() {
         let judge = |left: Option<u64>, credited: Option<u64>| {
             let payout = Payout {
-                validator: ALICE,
-                token: Address::ZERO,
-                amount: U256::from(100),
-                access: None,
-                outcome: Some(Outcome::Return(Bytes::new())),
                 left: left.map(U256::from),
                 credited: credited.map(U256::from),
+                ..payout(None, Some(Outcome::Return(Bytes::new())))
             };
-            let mut report = Report::default();
-            report.run(PAYOUT_CHECKS, &payout, None);
-            report.counts[PAYOUT].fired
+            judge_payout(&payout).2
         };
         assert_eq!(judge(Some(0), Some(100)), 0);
         assert_eq!(judge(None, None), 0);
