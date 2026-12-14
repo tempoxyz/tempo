@@ -394,10 +394,22 @@ impl Probe for Payout {
             token,
             amount,
         } = at;
+        let balances = |batch: &mut Batch| {
+            [validator, RECEIVE_POLICY_GUARD_ADDRESS]
+                .map(|account| batch.push(None, token, &ITIP20::balanceOfCall { account }))
+        };
         let mut batch = Batch::default();
         let policy = batch.push(None, token, &ITIP20::transferPolicyIdCall {});
         let paused = batch.push(None, token, &ITIP20::pausedCall {});
+        // Read apart from the simulation, so a balance missing from a partial state leaves only
+        // the credit unknown rather than every call simulated after it.
+        let before = balances(&mut batch);
         let answers = batch.run(views)?;
+        let before = before.map(|read| {
+            answers
+                .outcome(&read)
+                .and_then(|o| o.returns::<ITIP20::balanceOfCall>())
+        });
         let policy_id = answers
             .outcome(&policy)
             .and_then(|o| o.returns::<ITIP20::transferPolicyIdCall>());
@@ -430,11 +442,6 @@ impl Probe for Payout {
         );
 
         let mut batch = Batch::default();
-        let balances = |batch: &mut Batch| {
-            [validator, RECEIVE_POLICY_GUARD_ADDRESS]
-                .map(|account| batch.push(None, token, &ITIP20::balanceOfCall { account }))
-        };
-        let before = balances(&mut batch);
         let distribute = batch.push(
             Some(validator),
             fee_manager,
@@ -447,18 +454,16 @@ impl Probe for Payout {
         );
         let after = balances(&mut batch);
         let answers = batch.simulate(views)?;
-        let balance = |handle| {
-            answers
-                .outcome(handle)
-                .and_then(|o| o.returns::<ITIP20::balanceOfCall>())
-        };
         let credited = (validator != fee_manager && !paid_elsewhere(validator))
             .then(|| {
                 before
-                    .iter()
-                    .zip(&after)
-                    .try_fold(U256::ZERO, |sum, (b, a)| {
-                        Some(sum.saturating_add(balance(a)?.saturating_sub(balance(b)?)))
+                    .into_iter()
+                    .zip(after)
+                    .try_fold(U256::ZERO, |sum, (before, after)| {
+                        let after = answers
+                            .outcome(&after)?
+                            .returns::<ITIP20::balanceOfCall>()?;
+                        Some(sum.saturating_add(after.saturating_sub(before?)))
                     })
             })
             .flatten();

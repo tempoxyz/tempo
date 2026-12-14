@@ -4276,6 +4276,32 @@ fn fees_distributed_to_a_validator_whose_receive_policy_blocks_them_reach_the_gu
     assert_eq!(counts(&outcome, fee_amm::exit::PAYOUT), (1, 1, 0));
 }
 
+#[test]
+fn a_payout_is_judged_on_an_exact_pre_state_lacking_the_guards_balance() {
+    let header = BlockContextInput {
+        basefee: 10_000_000_000,
+        beneficiary: SENDER,
+        ..context(MIN_INV_HARDFORK, JUDGED_NOW)
+    };
+    // Receiving reads what paying the validator does, except the guard's balance.
+    let receive = encode_aa(TempoTransaction {
+        calls: vec![Call::new(
+            PATH_USD_ADDRESS,
+            ITIP20::transferCall {
+                to: SENDER,
+                amount: U256::from(1),
+            }
+            .abi_encode(),
+        )],
+        gas_limit: 5_000_000,
+        ..paying_aa(0)
+    });
+    let block = block_at(header, vec![receive]);
+    let state = exact_genesis(StateInput::default(), std::slice::from_ref(&block));
+    let outcome = run_clean(exact(state), vec![block]);
+    assert_eq!(counts(&outcome, fee_amm::exit::PAYOUT), (1, 1, 0));
+}
+
 #[test_case(None ; "the fee manager pays itself")]
 #[test_case(Some(UserTag::repeat_byte(1)) ; "a virtual validator is paid at its master")]
 fn fees_distributed_to_a_validator_paid_elsewhere_are_not_credited_to_it(tag: Option<UserTag>) {
