@@ -572,12 +572,9 @@ mod serde_impl {
         where
             D: Deserializer<'de>,
         {
+            // The supplied hash is unsigned and keys the sender recovery cache, so recompute it.
             AASignedHelper::deserialize(deserializer).map(|value| {
-                Self::new_unchecked(
-                    value.tx.into_owned(),
-                    value.signature.into_owned(),
-                    value.hash.into_owned(),
-                )
+                Self::new_unhashed(value.tx.into_owned(), value.signature.into_owned())
             })
         }
     }
@@ -624,6 +621,17 @@ mod serde_impl {
             let deserialized: super::super::AASigned = serde_json::from_str(&json).unwrap();
             assert_eq!(aa_signed.tx(), deserialized.tx());
             assert_eq!(aa_signed.signature_hash(), deserialized.signature_hash());
+        }
+
+        #[test]
+        fn deserialize_ignores_supplied_hash() {
+            let aa_signed =
+                TempoTransaction::default().into_signed(Signature::test_signature().into());
+            let mut json = serde_json::to_value(&aa_signed).unwrap();
+            json["hash"] = serde_json::json!(alloy_primitives::B256::repeat_byte(0x11));
+
+            let deserialized: super::super::AASigned = serde_json::from_value(json).unwrap();
+            assert_eq!(deserialized.hash(), aa_signed.hash());
         }
 
         /// An SLH-DSA keychain signature serializes the key ID it names without verifying it, and
