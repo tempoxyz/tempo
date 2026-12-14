@@ -36,7 +36,8 @@
 //! # Who sends what
 //!
 //! Each side of a connection can be a pusher, a puller, or both. The rules
-//! below rely on messages arriving in the order they were sent.
+//! below rely on messages arriving in the order they were sent, and on none
+//! being lost: a node that cannot deliver a message closes the connection.
 //!
 //! - A pusher sends `Announce` for a round it holds to a peer it does not
 //!   push to.
@@ -82,7 +83,7 @@ const GRAFT: u8 = 0x03;
 /// Message ID of [`Message::Prune`].
 const PRUNE: u8 = 0x04;
 /// Message ID of [`Message::Choke`].
-pub(in crate::gossip) const CHOKE: u8 = 0x05;
+const CHOKE: u8 = 0x05;
 
 /// Largest frame carrying a [`Scheme::Bls12381Threshold`] certificate.
 ///
@@ -161,11 +162,7 @@ pub fn decode(frame: &Bytes) -> Result<Message, FrameError> {
         FINALIZATION => {
             let (&scheme, _) = payload.split_first().ok_or(FrameError::MissingScheme)?;
             let scheme = Scheme::from_byte(scheme).ok_or(FrameError::UnknownScheme(scheme))?;
-            let limit = match scheme {
-                Scheme::Bls12381Threshold => MAX_BLS_FRAME_BYTES,
-                Scheme::MlDsa65 => MAX_FRAME_BYTES,
-            };
-            if frame.len() > limit {
+            if frame.len() > max_frame_bytes(frame) {
                 return Err(FrameError::Oversized { size: frame.len() });
             }
             Certificate::decode(scheme, frame.slice(2..)).map(Message::Finalization)
@@ -180,9 +177,22 @@ pub fn decode(frame: &Bytes) -> Result<Message, FrameError> {
     }
 }
 
+/// Largest frame that can carry the message `frame` starts as.
+///
+/// Only an ML-DSA-65 certificate needs [`MAX_FRAME_BYTES`]. The transport
+/// closes a connection that sends a longer frame than its message allows,
+/// before the frame takes room that peers share.
+pub(in crate::gossip) fn max_frame_bytes(frame: &[u8]) -> usize {
+    match frame {
+        [FINALIZATION, scheme, ..] if *scheme == Scheme::MlDsa65 as u8 => MAX_FRAME_BYTES,
+        [FINALIZATION, ..] => MAX_BLS_FRAME_BYTES,
+        _ => MAX_CONTROL_FRAME_BYTES,
+    }
+}
+
 /// Decodes a frame whose payload is exactly one round.
 fn decode_round(frame: &Bytes) -> Result<Round, FrameError> {
-    if frame.len() > MAX_CONTROL_FRAME_BYTES {
+    if frame.len() > max_frame_bytes(frame) {
         return Err(FrameError::Oversized { size: frame.len() });
     }
     Round::decode(commonware_codec::Copying(&frame[1..])).map_err(FrameError::InvalidRound)

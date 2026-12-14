@@ -5,8 +5,12 @@
 //! and does no I/O: the actor tells it which messages it sent and received, and
 //! follows its answers.
 //!
-//! The rules assume that messages arrive in the order they were sent, which a
-//! connection guarantees. They are:
+//! The rules assume that messages arrive in the order they were sent and that
+//! none is lost. A connection guarantees the order. The transport loses none:
+//! a frame that finds no room waits, and a peer too slow to read its frames is
+//! disconnected. The one thing it leaves out is a certificate that a newer
+//! certificate replaced before it was sent, which the rules allow for. They
+//! are:
 //!
 //! - The puller sends `Graft` or `Get` only while it is not grafted, and
 //!   `Prune` only while it is.
@@ -148,7 +152,13 @@ mod tests {
         Graft,
         /// The puller prunes, if the rules allow it.
         Prune,
-        /// The puller asks for one certificate, if the rules allow it.
+        /// The puller asks for one certificate, if the rules allow it and its
+        /// last request was answered.
+        ///
+        /// The actor may ask again once a request is a second overdue, which
+        /// this model leaves out. Two answers that wait in the transport
+        /// together would then leave as one, and the puller would count a
+        /// request as unanswered.
         Get,
         /// The pusher has a new certificate.
         Publish,
@@ -176,13 +186,58 @@ mod tests {
         ]
     }
 
-    /// Two nodes that follow the rules, joined by one queue in each direction.
+    /// What waits to be sent to the puller, kept as the transport keeps it: a
+    /// newer certificate replaces one that has not left, and everything leaves
+    /// in the order it was queued.
+    #[derive(Default)]
+    struct Outbound {
+        queued: u64,
+        chokes: VecDeque<u64>,
+        certificate: Option<u64>,
+    }
+
+    impl Outbound {
+        fn push_back(&mut self, message: Message) {
+            self.queued += 1;
+            match message {
+                Message::Certificate => self.certificate = Some(self.queued),
+                Message::Choke => self.chokes.push_back(self.queued),
+                Message::Graft | Message::Prune | Message::Get => {
+                    unreachable!("a pusher sends certificates and chokes")
+                }
+            }
+        }
+
+        fn pop_front(&mut self) -> Option<Message> {
+            match (self.chokes.front(), self.certificate) {
+                (Some(choke), Some(certificate)) if *choke > certificate => {
+                    self.certificate = None;
+                    Some(Message::Certificate)
+                }
+                (Some(_), _) => {
+                    self.chokes.pop_front();
+                    Some(Message::Choke)
+                }
+                (None, certificate) => {
+                    self.certificate = None;
+                    certificate.map(|_| Message::Certificate)
+                }
+            }
+        }
+
+        fn is_empty(&self) -> bool {
+            self.chokes.is_empty() && self.certificate.is_none()
+        }
+    }
+
+    /// Two nodes that follow the rules. The puller's messages reach the pusher
+    /// through a queue, and the pusher's through the transport's buffer.
     #[derive(Default)]
     struct Pair {
         puller: Link,
         pusher: Link,
         to_pusher: VecDeque<Message>,
-        to_puller: VecDeque<Message>,
+        to_puller: Outbound,
         /// Certificates the puller judged unsolicited.
         unsolicited: usize,
         /// Certificates the puller accepted.
@@ -200,7 +255,7 @@ mod tests {
                     self.puller.prune();
                     self.to_pusher.push_back(Message::Prune);
                 }
-                Step::Get if self.puller.is_idle() => {
+                Step::Get if self.puller.is_idle() && self.puller.asked == 0 => {
                     self.puller.get();
                     self.to_pusher.push_back(Message::Get);
                 }

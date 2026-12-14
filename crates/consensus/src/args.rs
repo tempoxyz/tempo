@@ -23,9 +23,10 @@ const PASSPHRASE_SECRET_WAIT_WARNING_INTERVAL: Duration = Duration::from_secs(5)
 
 /// Capacity of the shared queue carrying gossiped frames into consensus.
 ///
-/// The transport drops overflow. A later certificate can replace a dropped one
-/// because it finalizes its ancestry. The bound also prevents peer traffic from
-/// creating unlimited pending work.
+/// The transport drops the overflow of `tempo/1`. A later certificate can
+/// replace a dropped one because it finalizes its ancestry. A `tempo/2` frame
+/// waits for room instead, because its peers count requests and answers. The
+/// bound also prevents peer traffic from creating unlimited pending work.
 const GOSSIP_FRAME_QUEUE: usize = 256;
 
 /// Capacity of the queue carrying outbound frames to the transport coordinator.

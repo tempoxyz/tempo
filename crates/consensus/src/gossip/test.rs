@@ -1841,6 +1841,82 @@ fn forged_certificate_does_not_cancel_a_request() {
     });
 }
 
+/// A node with no room answers a request and then refuses a graft from the same
+/// peer. Both answers are queued, in that order, which is the order the peer
+/// counts them in.
+#[test_traced]
+fn full_node_queues_its_answer_before_its_refusal() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        for id in 1..=9 {
+            rig.connect(peer(id), Version::V2);
+        }
+        for id in 1..=8 {
+            say(&rig, peer(id), v2::Message::Graft).await;
+        }
+        wait_until(&context, || metric(&context, "gossip_pushing") == 8).await;
+        rig.publish(5);
+        wait_until(&context, || !rig.relayed(peer(9)).is_empty()).await;
+
+        say(&rig, peer(9), v2::Message::Get { after: round(4) }).await;
+        say(&rig, peer(9), v2::Message::Graft).await;
+        wait_until(&context, || rig.relayed(peer(9)).len() == 3).await;
+
+        assert_eq!(
+            heard(&mut rig, peer(9)),
+            [
+                v2::Message::Announce(round(5)),
+                v2::Message::Finalization(rig.certificate(5)),
+                v2::Message::Choke,
+            ]
+        );
+    });
+}
+
+/// A follower with a request and a graft on the way to one peer takes the
+/// certificate for the answer and the `Choke` for the refusal. The peer stays
+/// connected and is asked again.
+#[test_traced]
+fn answer_and_refusal_of_one_peer_are_told_apart() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        rig.sink.always(Ok(()));
+        rig.connect(peer(1), Version::V2);
+
+        // A refused graft, so that the peer is asked for single certificates.
+        say(&rig, peer(1), v2::Message::Announce(round(5))).await;
+        say(&rig, peer(1), v2::Message::Choke).await;
+        context.sleep(Duration::from_millis(9_800)).await;
+        // The request leaves 300 ms later, just after the peer may be grafted again.
+        say(&rig, peer(1), v2::Message::Announce(round(6))).await;
+        context.sleep(Duration::from_millis(310)).await;
+        say(&rig, peer(1), v2::Message::Announce(round(7))).await;
+        wait_until(&context, || rig.relayed(peer(1)).len() == 3).await;
+        assert_eq!(
+            heard(&mut rig, peer(1)),
+            [
+                v2::Message::Graft,
+                v2::Message::Get { after: round(0) },
+                v2::Message::Graft,
+            ]
+        );
+
+        say(&rig, peer(1), v2::Message::Finalization(rig.certificate(7))).await;
+        say(&rig, peer(1), v2::Message::Choke).await;
+        wait_until(&context, || rig.sink.requests() == [round(7)]).await;
+
+        // The peer refused the graft, so it announces and is asked.
+        say(&rig, peer(1), v2::Message::Announce(round(8))).await;
+        context.sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            heard(&mut rig, peer(1)).last(),
+            Some(&v2::Message::Get { after: round(7) })
+        );
+        context.sleep(Duration::from_secs(3)).await;
+        assert!(rig.peer_control.disconnected().is_empty());
+    });
+}
+
 /// A certificate for a round the driver already passed is not checked. Its
 /// round is final, but its sender has shown nothing, so it earns no credit
 /// against a parent that never delivers.

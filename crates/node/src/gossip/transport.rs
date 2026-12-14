@@ -21,6 +21,13 @@
 //! Outbound buffering keeps the latest certificate and the latest announcement
 //! for a logical peer, because a newer one supersedes an older one. The
 //! requests of `tempo/2` are not superseded, so they wait in a short queue.
+//!
+//! The two sides of a `tempo/2` connection count each other's requests and
+//! answers, so the transport loses none of them without closing the
+//! connection. Outbound, frames leave in the order they were queued, and a
+//! peer that leaves requests unread is disconnected. Inbound, a frame that
+//! finds no room waits and holds back the frames behind it. The frames of
+//! `tempo/1` do not depend on each other and are dropped instead.
 
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
@@ -41,7 +48,7 @@ use alloy_primitives::{
     bytes::{BufMut as _, BytesMut},
 };
 use futures::{Stream, StreamExt as _};
-use governor::{DefaultDirectRateLimiter, Quota};
+use governor::{DefaultDirectRateLimiter, Quota, clock::Clock as _};
 use reth_ethereum::{
     network::{
         api::{Direction, PeerId},
@@ -160,7 +167,7 @@ impl TransportSender {
     /// Success means the coordinator queue accepted the frame. It does not
     /// acknowledge delivery because the peer may disconnect before the frame is
     /// routed. Once routed, a certificate or announcement waits until a newer
-    /// one replaces it, and a `tempo/2` `Choke` withdraws a waiting certificate.
+    /// one replaces it.
     pub fn try_send(&self, peer: PeerId, frame: Bytes) -> SendResult {
         (self.send)(peer, frame)
     }
@@ -315,9 +322,10 @@ impl Shared {
             version,
             id,
             state: ConnectionState::Registering(registration_rx),
-            admission: DefaultDirectRateLimiter::direct(Quota::per_second(
+            admission: Arc::new(DefaultDirectRateLimiter::direct(Quota::per_second(
                 self.config.peer_frame_rate,
-            )),
+            ))),
+            waiting: None,
             shared: Arc::clone(self),
             conn,
             outbound: None,
@@ -492,6 +500,10 @@ impl PeerConnections {
 ///
 /// Every physical connection of the peer reads the same value and remembers
 /// the last frame it sent, so each sends every frame once and in order.
+///
+/// A waiting frame is removed only by a newer frame of its kind. A request or
+/// a `Choke` queued after a certificate never removes it, because the peer
+/// counts the certificate as the answer to what it asked.
 #[derive(Clone, Debug, Default)]
 struct Outbound {
     /// Number of frames queued so far. A frame is identified by this count
@@ -518,10 +530,6 @@ impl Outbound {
             }
             (Version::V2, Some(v2::ANNOUNCE)) => self.announce = Some(frame),
             (Version::V2, _) => {
-                // A choke tells the peer that no certificate follows.
-                if id == Some(v2::CHOKE) {
-                    self.certificate = None;
-                }
                 if self.control.len() == CONTROL_QUEUE
                     && let Some((evicted, _)) = self.control.pop_front()
                 {
@@ -647,7 +655,10 @@ pub struct Connection<S = ProtocolConnection> {
     pending: Outbound,
     /// The last frame of `pending` this connection sent or skipped.
     sent: u64,
-    admission: DefaultDirectRateLimiter,
+    admission: Arc<DefaultDirectRateLimiter>,
+    /// Delivers a `tempo/2` frame that found no room. No further inbound frame
+    /// is read until it completes.
+    waiting: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl<S> Connection<S> {
@@ -705,10 +716,24 @@ impl<S> Connection<S> {
         // Reth applies the local ingress limit before decompression allocation
         // and satellite handoff. Keep this downstream check as defense in depth
         // for a missing or broken transport limit.
-        if frame.len() > self.version.max_frame_bytes(self.shared.config.ingest) {
+        //
+        // Reth's limit is the size of the largest message. A `tempo/2` frame
+        // must also fit the message it starts as, or one peer could fill the
+        // room that all peers share with frames that no node accepts.
+        let limit = self.version.max_frame_bytes(self.shared.config.ingest);
+        let limit = match self.version {
+            Version::V1 => limit,
+            Version::V2 => limit.min(v2::max_frame_bytes(&frame)),
+        };
+        if frame.len() > limit {
             self.shared.metrics.dropped_oversized.increment(1);
             self.state = ConnectionState::Rejected;
             return InboundAction::Close;
+        }
+
+        if self.version == Version::V2 {
+            self.admit(frame.freeze().into());
+            return InboundAction::Continue;
         }
 
         if self.admission.check().is_err() {
@@ -716,17 +741,15 @@ impl<S> Connection<S> {
             return InboundAction::Continue;
         }
 
-        // Every `tempo/1` frame is a certificate. A `tempo/2` frame that passed the
-        // size limit of a node that does not ingest is a request.
-        if !self.shared.config.ingest && self.version == Version::V1 {
+        // Every `tempo/1` frame is a certificate.
+        if !self.shared.config.ingest {
             self.shared.metrics.dropped_not_ingesting.increment(1);
             return InboundAction::Continue;
         }
 
-        // This queue is lossy. A newer certificate also proves finality for
-        // earlier blocks, so dropping one frame does not block progress. A peer
-        // whose request is dropped sees no answer and asks another peer.
-        // The size limit above keeps the length within `u32`.
+        // This queue is lossy for `tempo/1`. A newer certificate also proves
+        // finality for earlier blocks, so dropping one frame does not block
+        // progress. The size limit above keeps the length within `u32`.
         let Ok(budget) =
             Arc::clone(&self.shared.frame_budget).try_acquire_many_owned(frame.len() as u32)
         else {
@@ -747,6 +770,53 @@ impl<S> Connection<S> {
         }
 
         InboundAction::Continue
+    }
+
+    /// Hands a `tempo/2` frame to the consensus layer, at once if there is room.
+    ///
+    /// A frame that exceeds the rate limit or finds the queue full waits in
+    /// [`Self::waiting`]. Until it is delivered the connection reads nothing
+    /// more, so the peer's frames stay in order and reth buffers what follows.
+    /// Reth closes a connection whose buffer overflows, so a peer either has
+    /// every frame delivered or is disconnected and starts over.
+    fn admit(&mut self, frame: Bytes) {
+        let admitted = self.admission.check().is_ok();
+        // The size limit keeps the length within `u32`.
+        if admitted
+            && let Ok(budget) =
+                Arc::clone(&self.shared.frame_budget).try_acquire_many_owned(frame.len() as u32)
+        {
+            let frame = Frame {
+                peer: self.peer,
+                frame,
+                _budget: Some(budget),
+            };
+            match self.shared.frames.try_send(frame) {
+                // A closed queue means that the consensus layer has stopped.
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                Err(mpsc::error::TrySendError::Full(frame)) => {
+                    self.shared.metrics.waited_channel_full.increment(1);
+                    let frames = self.shared.frames.clone();
+                    self.waiting = Some(Box::pin(async move {
+                        let _ = frames.send(frame).await;
+                    }));
+                }
+            }
+            return;
+        }
+
+        if admitted {
+            self.shared.metrics.waited_channel_full.increment(1);
+        } else {
+            self.shared.metrics.waited_admission.increment(1);
+        }
+        self.waiting = Some(Box::pin(deliver(
+            Arc::clone(&self.shared),
+            Arc::clone(&self.admission),
+            self.peer,
+            frame,
+            admitted,
+        )));
     }
 
     fn poll_active(&mut self, cx: &mut Context<'_>) -> Poll<Option<BytesMut>>
@@ -783,6 +853,12 @@ impl<S> Connection<S> {
                 }
             }
 
+            // A frame that waits for room keeps its place ahead of later ones.
+            if let Some(waiting) = self.waiting.as_mut() {
+                ready!(waiting.as_mut().poll(cx));
+                self.waiting = None;
+            }
+
             let Some(frame) = ready!(self.conn.poll_next_unpin(cx)) else {
                 return Poll::Ready(None);
             };
@@ -796,6 +872,41 @@ impl<S> Connection<S> {
         cx.waker().wake_by_ref();
         Poll::Pending
     }
+}
+
+/// Delivers a `tempo/2` frame to the consensus layer once the connection's rate
+/// limit and the shared queue have room for it.
+async fn deliver(
+    shared: Arc<Shared>,
+    admission: Arc<DefaultDirectRateLimiter>,
+    peer: PeerId,
+    frame: Bytes,
+    mut admitted: bool,
+) {
+    while !admitted {
+        match admission.check() {
+            Ok(()) => admitted = true,
+            Err(not_until) => {
+                tokio::time::sleep(not_until.wait_time_from(admission.clock().now())).await;
+            }
+        }
+    }
+
+    // The budget is never closed. The size limit keeps the length within `u32`.
+    let Ok(budget) = Arc::clone(&shared.frame_budget)
+        .acquire_many_owned(frame.len() as u32)
+        .await
+    else {
+        return;
+    };
+    let _ = shared
+        .frames
+        .send(Frame {
+            peer,
+            frame,
+            _budget: Some(budget),
+        })
+        .await;
 }
 
 impl<S> Stream for Connection<S>
@@ -842,10 +953,14 @@ struct GossipMetrics {
     dropped_not_ingesting: Counter,
     /// Frames dropped for exceeding the maximum frame size.
     dropped_oversized: Counter,
-    /// Frames dropped by the per-connection rate limit.
+    /// tempo/1 frames dropped by the per-connection rate limit.
     dropped_admission: Counter,
-    /// Frames dropped because the queue to the consensus layer was full.
+    /// tempo/1 frames dropped because the queue to the consensus layer was full.
     dropped_channel_full: Counter,
+    /// tempo/2 frames that waited for the per-connection rate limit.
+    waited_admission: Counter,
+    /// tempo/2 frames that waited for room in the queue to the consensus layer.
+    waited_channel_full: Counter,
     /// RLPx connections rejected after a peer reached its connection cap or
     /// negotiated two versions.
     rejected_excess_connections: Counter,
@@ -913,6 +1028,14 @@ mod tests {
             Poll::Ready(matches!(connection.state, ConnectionState::Active))
         })
         .await
+    }
+
+    /// Delivers the frame a connection holds back, as polling the connection
+    /// does.
+    async fn deliver_waiting<S>(connection: &mut Connection<S>) {
+        if let Some(waiting) = connection.waiting.take() {
+            waiting.await;
+        }
     }
 
     async fn next_outbound<S>(connection: &mut Connection<S>) -> Bytes
@@ -1285,8 +1408,11 @@ mod tests {
         assert!(futures::poll!(connection.next()).is_pending());
     }
 
+    /// A peer counts a certificate as the answer to its request. A `Choke`
+    /// queued after the certificate does not remove it, or the peer would take
+    /// that `Choke` for the answer.
     #[tokio::test]
-    async fn choke_withdraws_a_waiting_certificate() {
+    async fn certificate_is_sent_before_a_later_choke() {
         let (handler, mut coordinator, transport) = build_protocol(test_config(), Version::V2);
         let peer = PeerId::with_last_byte(6);
         let mut connection = connection(&handler, peer, stream::pending::<BytesMut>());
@@ -1294,13 +1420,15 @@ mod tests {
         coordinator.on_command(command);
         assert!(register(&mut connection).await);
 
+        let answer = certificate(1, 64);
         let choke = v2::encode(&v2::Message::Choke);
-        for queued in [certificate(1, 64), choke.clone()] {
+        for queued in [answer.clone(), choke.clone()] {
             transport.sender.try_send(peer, queued).unwrap();
             let outbound = coordinator.outbound.recv().await.unwrap();
             coordinator.on_outbound(outbound);
         }
 
+        assert_eq!(next_outbound(&mut connection).await, answer);
         assert_eq!(next_outbound(&mut connection).await, choke);
         assert!(futures::poll!(connection.next()).is_pending());
     }
@@ -1431,8 +1559,10 @@ mod tests {
         (open, forwarded)
     }
 
-    #[test]
-    fn inbound_frames_are_bounded_by_bytes() {
+    /// The frames that wait for the consensus layer are bounded by bytes. A
+    /// `tempo/2` frame that does not fit waits for room.
+    #[tokio::test]
+    async fn inbound_frames_are_bounded_by_bytes() {
         let mut config = test_config();
         config.frame_queue = 32;
         let (handler, _coordinator, mut transport) = build_protocol(config, Version::V2);
@@ -1462,6 +1592,7 @@ mod tests {
             held.push(received);
         }
         assert_eq!(held.len(), fit);
+        assert!(connections[fit].waiting.is_some());
 
         // A request does not fit either while the certificates are held.
         let graft = BytesMut::from(&v2::encode(&v2::Message::Graft)[..]);
@@ -1471,12 +1602,10 @@ mod tests {
         ));
         assert!(transport.frames.try_recv().is_err());
 
-        // Dropping a frame returns its bytes.
+        // Dropping a frame returns its bytes, and the request that waited
+        // arrives.
         held.pop();
-        assert!(matches!(
-            connections[0].on_inbound(graft.clone()),
-            InboundAction::Continue
-        ));
+        deliver_waiting(&mut connections[0]).await;
         assert_eq!(
             transport.frames.try_recv().unwrap().frame.as_ref(),
             graft.as_ref()
@@ -1531,5 +1660,116 @@ mod tests {
         assert!(admission.check().is_ok());
         assert!(admission.check().is_ok());
         assert!(admission.check().is_err());
+    }
+
+    /// The two sides of `tempo/2` count requests and answers, so a frame over
+    /// the rate limit is delivered late instead of dropped, and stays ahead of
+    /// the frames behind it.
+    #[tokio::test]
+    async fn tempo_2_frame_over_the_rate_limit_waits_its_turn() {
+        let mut config = test_config();
+        config.frame_queue = 32;
+        let (handler, mut coordinator, mut transport) = build_protocol(config, Version::V2);
+        let peer = PeerId::with_last_byte(11);
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let mut connection = connection(&handler, peer, UnboundedReceiverStream::new(inbound_rx));
+        let command = coordinator.commands.recv().await.unwrap();
+        coordinator.on_command(command);
+        assert!(register(&mut connection).await);
+
+        // The rate limit admits a burst of 8.
+        let burst = (1..=8)
+            .map(|view| v2::encode(&v2::Message::Announce(round(view))))
+            .collect::<Vec<_>>();
+        let late = [
+            v2::encode(&v2::Message::Choke),
+            v2::encode(&v2::Message::Graft),
+        ];
+        for frame in burst.iter().chain(&late) {
+            inbound_tx.send(BytesMut::from(&frame[..])).unwrap();
+        }
+
+        assert!(futures::poll!(connection.next()).is_pending());
+        for expected in &burst {
+            assert_eq!(&transport.frames.try_recv().unwrap().frame, expected);
+        }
+        assert!(transport.frames.try_recv().is_err());
+        assert!(connection.waiting.is_some());
+
+        for expected in &late {
+            let received = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    ended = connection.next() => panic!("the connection yielded {ended:?}"),
+                    Some(received) = transport.frames.recv() => received,
+                }
+            })
+            .await
+            .expect("a frame over the rate limit is delivered");
+            assert_eq!(&received.frame, expected);
+        }
+    }
+
+    /// A `tempo/2` frame that finds the queue to the consensus layer full waits
+    /// for room.
+    #[tokio::test]
+    async fn tempo_2_frame_waits_for_room_in_the_queue() {
+        let mut config = test_config();
+        config.frame_queue = 2;
+        let (handler, _coordinator, mut transport) = build_protocol(config, Version::V2);
+        let mut connections = (0..3u8)
+            .map(|peer| {
+                connection(
+                    &handler,
+                    PeerId::with_last_byte(peer),
+                    stream::pending::<BytesMut>(),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let choke = v2::encode(&v2::Message::Choke);
+        for connection in &mut connections {
+            assert!(matches!(
+                connection.on_inbound(BytesMut::from(&choke[..])),
+                InboundAction::Continue
+            ));
+        }
+        assert!(connections[2].waiting.is_some());
+
+        for peer in 0..3u8 {
+            if peer == 2 {
+                deliver_waiting(&mut connections[2]).await;
+            }
+            let received = transport.frames.try_recv().unwrap();
+            assert_eq!(received.peer, PeerId::with_last_byte(peer));
+            assert_eq!(received.frame, choke);
+        }
+    }
+
+    /// Only an ML-DSA-65 certificate may be as large as the largest frame. Any
+    /// other frame of that size closes the connection before it takes room in
+    /// the queue that peers share.
+    #[test_case(v2::FINALIZATION, Scheme::Bls12381Threshold as u8, 1024 => true ; "threshold certificate at its limit")]
+    #[test_case(v2::FINALIZATION, Scheme::Bls12381Threshold as u8, 1025 => false ; "threshold certificate over its limit")]
+    #[test_case(v2::FINALIZATION, Scheme::MlDsa65 as u8, v2::MAX_FRAME_BYTES => true ; "ML-DSA-65 certificate at its limit")]
+    #[test_case(v2::FINALIZATION, 0x7f, 1025 => false ; "certificate of an unknown scheme")]
+    #[test_case(v2::ANNOUNCE, 0, v2::MAX_CONTROL_FRAME_BYTES => true ; "announcement at its limit")]
+    #[test_case(v2::ANNOUNCE, 0, v2::MAX_CONTROL_FRAME_BYTES + 1 => false ; "announcement over its limit")]
+    fn tempo_2_frame_must_fit_its_message(id: u8, scheme: u8, len: usize) -> bool {
+        let (handler, _coordinator, mut transport) = build_protocol(test_config(), Version::V2);
+        let mut connection = connection(
+            &handler,
+            PeerId::with_last_byte(12),
+            stream::pending::<BytesMut>(),
+        );
+        let mut frame = vec![0u8; len];
+        frame[0] = id;
+        frame[1] = scheme;
+
+        let open = matches!(
+            connection.on_inbound(BytesMut::from(&frame[..])),
+            InboundAction::Continue
+        );
+        assert_eq!(transport.frames.try_recv().is_ok(), open);
+        open
     }
 }
