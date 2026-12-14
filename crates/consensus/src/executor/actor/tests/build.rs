@@ -618,7 +618,7 @@ fn builds_at_or_below_finality_are_rejected_before_fetching() {
 }
 
 #[test_traced]
-fn queued_build_is_checked_against_finality_when_scheduled() {
+fn queued_build_is_dropped_once_finality_makes_its_parent_stale() {
     deterministic::Runner::default().start(|context| async move {
         let mut h = Harness::start_at_genesis(&context);
         let b1 = make_block(1, 1, GENESIS);
@@ -638,20 +638,14 @@ fn queued_build_is_checked_against_finality_when_scheduled() {
         h.deliver_tip(round(1), 1, d1);
         let finalized = h.deliver_finalized(b1);
         h.run_for(Duration::from_millis(10)).await;
-        assert!(
-            build
-                .try_recv()
-                .expect("the build remains queued")
-                .is_none()
-        );
+        build
+            .try_recv()
+            .expect_err("finality made the queued parent stale while the slot was busy");
 
         release.send(()).unwrap();
         let _ = verify
             .await
             .expect_err("finality passed the verification's round, so it is dropped");
-        build
-            .await
-            .expect_err("finality made the queued parent stale");
         finalized
             .await
             .expect("rejecting the build should let finalization proceed");
