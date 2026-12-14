@@ -36,11 +36,10 @@ pub mod probe;
 
 pub use checks::{
     ALLOWANCE, CHECKS, FORWARD_CALL, MASTER_IMMUTABLE, MASTER_ZONE_DEPOSIT, POLICY_REJECT,
-    REGISTER, REWARD_REJECT, REWARD_STORAGE, VIEW, ZERO_BALANCE,
+    REGISTER, REWARD_STORAGE, VIEW, ZERO_BALANCE,
 };
 pub use probe::{
     BLOCKED_MASTER, DECODE, POLICY_ON_MASTER, POLICY_PROBE, Probes, RESOLVE, REWARD_NOOP_PROBE,
-    REWARD_REJECT_PROBE,
 };
 
 /// Sample user tag used to build a virtual address for a registered master in view probes.
@@ -287,7 +286,6 @@ impl Flows {
                 } else if let Some(call) = frame.decode::<ITIP20::setRewardRecipientCall>() {
                     reward_calls.push(RewardCall {
                         token: frame.target,
-                        caller: frame.caller,
                         recipient: call.recipient,
                         logs: diff.logs_of(frame).len(),
                     });
@@ -461,19 +459,8 @@ pub(super) struct RewardWrite {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RewardCall {
     pub(super) token: Address,
-    pub(super) caller: Address,
     pub(super) recipient: Address,
     pub(super) logs: usize,
-}
-
-impl fmt::Display for RewardCall {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} setRewardRecipient({}) on {}",
-            self.caller, self.recipient, self.token
-        )
-    }
 }
 
 /// Decodes a committed TIP-20 frame targeting a virtual recipient, if any.
@@ -761,7 +748,7 @@ mod tests {
     use tempo_contracts::zones::ZoneDepositAddress;
     use test_case::test_case;
 
-    use crate::TempoHardfork;
+    use crate::{MIN_INV_HARDFORK, TempoHardfork};
 
     const TOKEN: Address = address!("0x20C0000000000000000000000000000000000001");
     const MASTER: Address = address!("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
@@ -802,7 +789,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        run_checks(CHECKS, &flows, MASTER_IMMUTABLE, TempoHardfork::T3)
+        run_checks(CHECKS, &flows, MASTER_IMMUTABLE, MIN_INV_HARDFORK)
     }
 
     #[test]
@@ -870,7 +857,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        run_checks(CHECKS, &flows, REGISTER, TempoHardfork::T3)
+        run_checks(CHECKS, &flows, REGISTER, MIN_INV_HARDFORK)
     }
 
     #[test]
@@ -939,38 +926,29 @@ mod tests {
             ],
             reward_calls: vec![RewardCall {
                 token: TOKEN,
-                caller: SENDER,
                 recipient: v,
                 logs: 0,
             }],
             ..Default::default()
         };
         assert_eq!(
-            run_checks(CHECKS, &flows, ZERO_BALANCE, TempoHardfork::T3),
+            run_checks(CHECKS, &flows, ZERO_BALANCE, MIN_INV_HARDFORK),
             (1, 1)
         );
         assert_eq!(
-            run_checks(CHECKS, &flows, FORWARD_CALL, TempoHardfork::T3),
+            run_checks(CHECKS, &flows, FORWARD_CALL, MIN_INV_HARDFORK),
             (2, 2)
         );
         assert_eq!(
-            run_checks(CHECKS, &flows, ALLOWANCE, TempoHardfork::T3),
+            run_checks(CHECKS, &flows, ALLOWANCE, MIN_INV_HARDFORK),
             (2, 2)
         );
         assert_eq!(
-            run_checks(CHECKS, &flows, POLICY_REJECT, TempoHardfork::T3),
+            run_checks(CHECKS, &flows, POLICY_REJECT, MIN_INV_HARDFORK),
             (2, 1)
         );
         assert_eq!(
-            run_checks(CHECKS, &flows, REWARD_REJECT, TempoHardfork::T3),
-            (1, 1)
-        );
-        assert_eq!(
-            run_checks(CHECKS, &flows, REWARD_REJECT, TempoHardfork::T7),
-            (0, 0)
-        );
-        assert_eq!(
-            run_checks(CHECKS, &flows, REWARD_STORAGE, TempoHardfork::T7),
+            run_checks(CHECKS, &flows, REWARD_STORAGE, MIN_INV_HARDFORK),
             (1, 0)
         );
 
@@ -990,7 +968,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            run_checks(probe::CHECKS, &probes, POLICY_ON_MASTER, TempoHardfork::T3),
+            run_checks(probe::CHECKS, &probes, POLICY_ON_MASTER, MIN_INV_HARDFORK),
             (2, 1)
         );
     }

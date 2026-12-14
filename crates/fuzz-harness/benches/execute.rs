@@ -6,7 +6,6 @@ use alloy_eips::Encodable2718 as _;
 use alloy_primitives::{Address, Bytes, Signature, TxKind, U256, address};
 use alloy_sol_types::SolCall as _;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::precompiles::{ITIP20, PATH_USD_ADDRESS};
 use tempo_fuzz_harness::tempo_fuzz_execute_with_result_v1;
 use tempo_fuzz_types::{
@@ -14,12 +13,13 @@ use tempo_fuzz_types::{
     StateInput, TempoBlock, TempoBlockchainInput, TempoHarnessInput, TempoHarnessOutcome,
     TxOutcome,
 };
+use tempo_invariants::MIN_INV_HARDFORK;
 use tempo_primitives::TempoTxEnvelope;
 
 /// Dev account 0, funded with pathUSD in the dev genesis.
 const SENDER: Address = address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
 
-/// A bincode-encoded input of one T4 block holding `count` pathUSD transfers from [`SENDER`], with
+/// A bincode-encoded input of one T13 block holding `count` pathUSD transfers from [`SENDER`], with
 /// placeholder signatures: the input gives the senders.
 fn transfers(count: u64) -> Vec<u8> {
     let chain_spec = ChainSpecInput::default();
@@ -42,7 +42,7 @@ fn transfers(count: u64) -> Vec<u8> {
     let txs: Vec<_> = (0..count).map(transfer).collect();
     let block = TempoBlock {
         header: BlockHeaderInput::Context(BlockContextInput {
-            hardfork: TempoHardfork::T4,
+            hardfork: MIN_INV_HARDFORK,
             ..Default::default()
         }),
         senders: vec![SENDER; txs.len()],
