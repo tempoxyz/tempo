@@ -310,6 +310,10 @@ impl ExpiringNonceSet {
                         .collect()
                 }
             };
+            if leaves.is_empty() {
+                // The empty root needs no proof node.
+                continue;
+            }
             let retainer = match trie {
                 WitnessTrie::Set => ProofRetainer::from_iter(leaves.iter().map(|(path, _)| *path)),
                 WitnessTrie::Bucket(_) => {
@@ -607,8 +611,11 @@ mod tests {
     #[test]
     fn witness_verifies_single_bucket_and_empty_set() {
         let mut set = ExpiringNonceSet::default().retain_witness_keys();
-        verify(&set, &params(99, 100), &[entry(1, 150)]);
-        set.apply(100, &[entry(1, 150)]).unwrap();
+        let block = params(99, 100);
+        let entries = [entry(1, 150)];
+        assert!(set.witness(&block, &entries).unwrap().is_empty());
+        verify(&set, &block, &entries);
+        set.apply(100, &entries).unwrap();
         // Deleting the only bucket empties the set.
         verify(&set, &params(100, 150), &[]);
         verify(&set, &params(100, 101), &[entry(2, 150), entry(3, 151)]);
