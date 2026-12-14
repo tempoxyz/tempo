@@ -203,10 +203,6 @@ impl Clone for TempoTxResult {
 
 impl TempoTxResult {
     /// Creates a new [`TempoTxResult`] from a precomputed result and state.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors the result fields replay synthesizes"
-    )]
     pub(crate) fn new_precomputed(
         tx: &TempoTxEnvelope,
         result: TxResult<TempoEvmTypes>,
