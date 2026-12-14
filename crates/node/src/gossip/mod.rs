@@ -7,7 +7,7 @@
 //! follower can receive a certified tip from a peer, verify it with the scheme
 //! of that epoch, and update its execution layer.
 //!
-//! A node announces two versions. In `tempo/1` every node pushes every
+//! By default a node announces both versions. In `tempo/1` every node pushes every
 //! certificate to every peer. In `tempo/2` a node announces the round it holds
 //! and sends the certificate only to the peers that asked for it, so a follower
 //! receives about one copy however many peers it has.
@@ -27,5 +27,5 @@ pub mod wire;
 
 pub use peer_control::{NoPeerControl, PeerControl};
 pub use transport::{
-    Config, Frame, GossipProtocol, PeerEvent, TransportHandle, TransportSender, init,
+    Config, Frame, GossipProtocol, PeerEvent, TransportHandle, TransportSender, Versions, init,
 };

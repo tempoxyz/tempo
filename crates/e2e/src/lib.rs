@@ -147,9 +147,8 @@ pub struct Setup {
     /// The fee recipient written into the V2 contract for each validator.
     pub fee_recipient: Address,
 
-    /// Whether validators announce the gossip subprotocol and publish finalization
-    /// certificates over it.
-    pub with_gossip: bool,
+    /// Gossip versions validators advertise, or `None` to disable certificate gossip.
+    pub gossip_versions: Option<tempo_node::gossip::Versions>,
 }
 
 impl Setup {
@@ -168,7 +167,7 @@ impl Setup {
             epoch_length: 20,
             proposal_return_budget: Duration::from_millis(100),
             fee_recipient: Address::ZERO,
-            with_gossip: false,
+            gossip_versions: None,
         }
     }
 
@@ -232,9 +231,9 @@ impl Setup {
 
     /// Announces the gossip subprotocol on every validator so they publish finalization
     /// certificates to their devp2p peers.
-    pub fn gossip(self, with_gossip: bool) -> Self {
+    pub fn gossip(self, versions: tempo_node::gossip::Versions) -> Self {
         Self {
-            with_gossip,
+            gossip_versions: Some(versions),
             ..self
         }
     }
@@ -263,7 +262,7 @@ pub async fn setup_validators(
         linkage,
         proposal_return_budget,
         fee_recipient,
-        with_gossip,
+        gossip_versions,
         ..
     }: Setup,
 ) -> (Vec<TestingNode<Context>>, ExecutionRuntime) {
@@ -328,7 +327,8 @@ pub async fn setup_validators(
         execution_config.feed_state = Some(feed_state.clone());
         // Validators publish but never ingest; they already receive certificates
         // over their authenticated consensus network.
-        execution_config.gossip = with_gossip.then(|| execution_runtime::gossip_config(false));
+        execution_config.gossip =
+            gossip_versions.map(|versions| execution_runtime::gossip_config(false, versions));
 
         nodes.push(TestingNode::new(
             uid,

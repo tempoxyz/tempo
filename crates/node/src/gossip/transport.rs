@@ -179,9 +179,25 @@ impl fmt::Debug for TransportSender {
     }
 }
 
+/// Finalization gossip versions to advertise in the RLPx handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Versions {
+    /// Advertise only the original broadcast protocol.
+    #[value(name = "1")]
+    V1,
+    /// Advertise only the request-based protocol.
+    #[value(name = "2")]
+    V2,
+    /// Negotiate the highest version supported by both peers.
+    #[value(name = "1,2", alias = "2,1")]
+    Both,
+}
+
 /// Transport configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
+    /// Versions advertised to every peer.
+    pub versions: Versions,
     /// Whether inbound certificates are sent to consensus.
     ///
     /// Validators publish but do not ingest. They already receive certificates
@@ -281,11 +297,16 @@ pub struct GossipProtocol {
 }
 
 impl GossipProtocol {
-    /// Returns one subprotocol per version. Reth keeps the highest version a
-    /// peer also announces and drops the handler of the other.
-    pub(crate) fn install(self) -> [RlpxSubProtocol; 2] {
-        [Version::V2, Version::V1]
-            .map(|version| self.clone().into_handler(version).into_rlpx_sub_protocol())
+    /// Reth keeps the highest advertised version the peer also announces.
+    pub(crate) fn install(self) -> impl ExactSizeIterator<Item = RlpxSubProtocol> {
+        let versions: &[Version] = match self.shared.config.versions {
+            Versions::V1 => &[Version::V1],
+            Versions::V2 => &[Version::V2],
+            Versions::Both => &[Version::V2, Version::V1],
+        };
+        versions
+            .iter()
+            .map(move |&version| self.clone().into_handler(version).into_rlpx_sub_protocol())
     }
 
     fn into_handler(self, version: Version) -> GossipProtocolHandler {
@@ -987,6 +1008,7 @@ mod tests {
 
     fn test_config() -> Config {
         Config {
+            versions: Versions::Both,
             ingest: true,
             peer_frame_rate: NonZeroU32::new(8).expect("rate is non-zero"),
             frame_queue: 8,

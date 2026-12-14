@@ -313,8 +313,12 @@ impl ExecutionNodeConfig {
 ///
 /// Validators publish only. A follower ingests so gossiped certificates reach
 /// its driver, which is the only component able to verify them.
-pub fn gossip_config(ingest: bool) -> tempo_node::gossip::Config {
+pub fn gossip_config(
+    ingest: bool,
+    versions: tempo_node::gossip::Versions,
+) -> tempo_node::gossip::Config {
     tempo_node::gossip::Config {
+        versions,
         ingest,
         peer_frame_rate: commonware_utils::NZU32!(8),
         frame_queue: 256,

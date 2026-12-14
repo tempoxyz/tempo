@@ -204,7 +204,7 @@ impl TempoNodeArgs {
     }
 }
 
-/// Builds the node's network and announces `tempo/1` and `tempo/2`.
+/// Builds the node's network and announces the configured gossip versions.
 ///
 /// The protocol must be registered before the network starts. `RLPx`
 /// capabilities are negotiated when a session opens, so existing sessions do
@@ -221,7 +221,7 @@ pub struct TempoNetworkBuilder {
 }
 
 impl TempoNetworkBuilder {
-    /// Announces `tempo/1` and `tempo/2` on every session this node establishes.
+    /// Announces the configured gossip versions on every new session.
     pub fn with_finalization_cert_gossip(gossip: GossipProtocol) -> Self {
         Self {
             gossip: Some(gossip),
@@ -300,8 +300,7 @@ impl TempoNode {
         self.executed_state.clone()
     }
 
-    /// Announces `tempo/1` and `tempo/2` for finalization certificate gossip on every
-    /// session.
+    /// Announces the configured finalization gossip versions on every session.
     ///
     /// Call this before the node starts. `RLPx` capabilities are negotiated
     /// during the handshake, so existing sessions do not learn about protocols

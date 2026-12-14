@@ -14713,6 +14713,7 @@ dependencies = [
  "tempo-node-launcher",
  "tempo-precompiles",
  "tempo-primitives",
+ "test-case",
  "tokio",
  "tracing",
  "tracing-subscriber",

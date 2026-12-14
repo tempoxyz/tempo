@@ -29,7 +29,11 @@ use tempo_e2e::{
     metrics::{MetricScope, MetricsExt, wait_for_height},
     setup_validators,
 };
-use tempo_node::rpc::consensus::{ConsensusFeed as _, Event, Query, types::Response};
+use tempo_node::{
+    gossip::Versions,
+    rpc::consensus::{ConsensusFeed as _, Event, Query, types::Response},
+};
+use test_case::test_case;
 
 static EPOCH_LENGTH: u64 = 10;
 
@@ -166,7 +170,7 @@ struct FollowerBuilder {
     partition_prefix: Option<String>,
     runtime: Option<ExecutionRuntimeHandle>,
     donor: Option<TestingNode<Context>>,
-    with_gossip: bool,
+    gossip_versions: Option<Versions>,
     silent_upstream: bool,
 }
 
@@ -184,9 +188,9 @@ impl FollowerBuilder {
 
     /// Announces the gossip subprotocol with ingest enabled, so gossiped certificates reach
     /// the follower's driver.
-    fn gossip(self) -> Self {
+    fn gossip(self, versions: Versions) -> Self {
         Self {
-            with_gossip: true,
+            gossip_versions: Some(versions),
             ..self
         }
     }
@@ -235,7 +239,7 @@ impl FollowerBuilder {
             partition_prefix,
             runtime,
             donor,
-            with_gossip,
+            gossip_versions,
             silent_upstream,
         } = self;
         let runtime = runtime.expect("must pass a runtime handle to start a follower");
@@ -257,7 +261,8 @@ impl FollowerBuilder {
             share_sparse_trie_with_payload_builder: false,
             // A follower is the only mode with a driver that can verify an
             // inbound certificate, so it is also the only one that ingests.
-            gossip: with_gossip.then(|| tempo_e2e::execution_runtime::gossip_config(true)),
+            gossip: gossip_versions
+                .map(|versions| tempo_e2e::execution_runtime::gossip_config(true, versions)),
             estimator: None,
         };
 
@@ -415,8 +420,16 @@ fn follower_bootstraps_from_validator() {
 /// Certificates arrive over gossip and carry only a digest, so every
 /// block body has to come down over devp2p. The upstream answers nothing, which
 /// leaves those two devp2p paths as the only source of progress.
-#[test_traced]
-fn follower_progresses_over_devp2p_without_upstream() {
+#[test_case(Versions::V1, Versions::Both, 0)]
+#[test_case(Versions::Both, Versions::V1, 0)]
+#[test_case(Versions::V2, Versions::Both, 1)]
+#[test_case(Versions::Both, Versions::V2, 1)]
+#[test_case(Versions::Both, Versions::Both, 1)]
+fn follower_progresses_over_devp2p_without_upstream(
+    validator_versions: Versions,
+    follower_versions: Versions,
+    expected_grafts: u64,
+) {
     let _ = tempo_eyre::install();
 
     let warmup_height = 5;
@@ -424,7 +437,7 @@ fn follower_progresses_over_devp2p_without_upstream() {
     let setup = Setup::new()
         .how_many_signers(1)
         .epoch_length(EPOCH_LENGTH)
-        .gossip(true);
+        .gossip(validator_versions);
 
     let cfg = deterministic::Config::default().with_seed(setup.seed);
 
@@ -437,7 +450,7 @@ fn follower_progresses_over_devp2p_without_upstream() {
         // heights it missed, and only the upstream serves those by height.
         let follower = Follower::builder()
             .runtime(execution_runtime.handle())
-            .gossip()
+            .gossip(follower_versions)
             .silent_upstream()
             .follow(&mut context, &validators[0])
             .await;
@@ -459,6 +472,15 @@ fn follower_progresses_over_devp2p_without_upstream() {
 
         let finalization = follower.feed.get_finalization(Query::Latest).await.unwrap();
         assert!(finalization.block.number() >= baseline + 10);
+
+        // Only tempo/2 subscribes to the validator's certificate stream.
+        assert_eq!(
+            context
+                .to_metrics()
+                .for_scope(&follower)
+                .value::<u64>("gossip_grafts_total"),
+            Some(expected_grafts)
+        );
     });
 }
 
@@ -474,7 +496,7 @@ fn follower_progresses_through_another_follower_without_upstream() {
     let setup = Setup::new()
         .how_many_signers(1)
         .epoch_length(EPOCH_LENGTH)
-        .gossip(true);
+        .gossip(Versions::Both);
 
     let cfg = deterministic::Config::default().with_seed(setup.seed);
 
@@ -487,7 +509,7 @@ fn follower_progresses_through_another_follower_without_upstream() {
         // `follower_progresses_over_devp2p_without_upstream`.
         let relay = Follower::builder()
             .runtime(execution_runtime.handle())
-            .gossip()
+            .gossip(Versions::Both)
             .silent_upstream()
             .follow(&mut context, &validators[0])
             .await;
@@ -495,7 +517,7 @@ fn follower_progresses_through_another_follower_without_upstream() {
 
         let leaf = Follower::builder()
             .runtime(execution_runtime.handle())
-            .gossip()
+            .gossip(Versions::Both)
             .silent_upstream()
             .follow(&mut context, &validators[0])
             .await;

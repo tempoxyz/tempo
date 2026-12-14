@@ -395,8 +395,7 @@ pub struct Args {
     #[arg(long = "consensus.fcu-heartbeat-interval", default_value = "5m")]
     pub fcu_heartbeat_interval: PositiveDuration,
 
-    /// Offer the `tempo/1` and `tempo/2` subprotocols, which gossip finalization
-    /// certificates between nodes. On by default; set to `false` to disable.
+    /// Gossip finalization certificates over devp2p. On by default; set to `false` to disable.
     #[arg(
         long = "consensus.devp2p.finalizations",
         default_value_t = true,
@@ -405,6 +404,15 @@ pub struct Args {
         require_equals = true
     )]
     pub gossip_enabled: bool,
+
+    /// Versions to advertise when finalization gossip is enabled. Peers with
+    /// no common version cannot exchange certificates over devp2p.
+    #[arg(
+        long = "consensus.devp2p.finalizations.versions",
+        value_enum,
+        default_value = "1,2"
+    )]
+    pub gossip_versions: tempo_node::gossip::Versions,
 
     /// Gossiped certificates verified per second, across all peers.
     ///
@@ -550,6 +558,7 @@ impl Args {
     /// no driver that can verify a certificate.
     pub fn gossip_transport(&self, following: bool) -> tempo_node::gossip::Config {
         tempo_node::gossip::Config {
+            versions: self.gossip_versions,
             ingest: following,
             peer_frame_rate: self.gossip_peer_frame_rate,
             frame_queue: GOSSIP_FRAME_QUEUE,
@@ -682,6 +691,7 @@ mod tests {
     use commonware_codec::Encode as _;
 
     use super::*;
+    use tempo_node::gossip::Versions;
     use test_case::test_case;
 
     const SIGNING_KEY_HEX: &str =
@@ -718,6 +728,26 @@ mod tests {
 
     fn parse(args: &[&str]) -> TestCli {
         TestCli::try_parse_from(std::iter::once("test").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test_case(&["--dev"] => Versions::Both)]
+    #[test_case(&["--dev", "--consensus.devp2p.finalizations.versions=1"] => Versions::V1)]
+    #[test_case(&["--dev", "--consensus.devp2p.finalizations.versions=2"] => Versions::V2)]
+    #[test_case(&["--dev", "--consensus.devp2p.finalizations.versions=1,2"] => Versions::Both)]
+    #[test_case(&["--dev", "--consensus.devp2p.finalizations.versions=2,1"] => Versions::Both)]
+    fn gossip_versions(args: &[&str]) -> Versions {
+        parse(args).consensus.gossip_transport(true).versions
+    }
+
+    #[test]
+    fn gossip_versions_reject_unknown_version() {
+        let error = TestCli::try_parse_from([
+            "test",
+            "--dev",
+            "--consensus.devp2p.finalizations.versions=3",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
     }
 
     #[test_case("--consensus.time-to-prepare-proposal-transactions")]
