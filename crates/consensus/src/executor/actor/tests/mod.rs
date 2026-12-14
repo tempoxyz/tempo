@@ -12,9 +12,7 @@ use super::{
     ExecutionTask, ExecutionTaskOutcome, ExecutionTaskType, Verification, VerificationKey,
     WalkOwner,
 };
-use crate::consensus::Digest;
-
-mod harness;
+use crate::{consensus::Digest, executor::harness};
 
 mod arbitration;
 mod backfill;

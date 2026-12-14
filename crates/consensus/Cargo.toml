@@ -93,6 +93,9 @@ url = { workspace = true, optional = true }
 antithesis_sdk = { workspace = true, optional = true }
 serde_json = { workspace = true, default-features = true, optional = true }
 
+# Constructing `TempoBuiltPayload` values in the executor harness.
+reth-ethereum-engine-primitives = { workspace = true, optional = true }
+
 [dev-dependencies]
 # Tests compile the follow engine, which needs `Pacer`, and drive execution nodes on tokio
 # from the deterministic runtime.
@@ -136,3 +139,6 @@ follow = [
     "dep:url",
 ]
 fuzz = ["dep:antithesis_sdk", "antithesis_sdk/full", "dep:serde_json"]
+# The deterministic simulation runner (`dst` module) over the executor test harness. Leaves the
+# runtime's `external` feature off so the simulation skips idle time.
+dst = ["dep:reth-ethereum-engine-primitives", "tempo-primitives/test-utils"]

@@ -248,6 +248,10 @@ jobs:
         run: cargo nextest run --profile ci --workspace --exclude tempo-nitro-attestation-fuzz --lib --bins --tests -E 'not (package(tempo-e2e) | (package(tempo-node) & binary(it) & test(/test_matrices_(testnet|devnet)/)))' --partition count:${{ matrix.partition }}/2 --no-run
       - name: Run tests
         run: cargo nextest run --profile ci --workspace --exclude tempo-nitro-attestation-fuzz --lib --bins --tests -E 'not (package(tempo-e2e) | (package(tempo-node) & binary(it) & test(/test_matrices_(testnet|devnet)/)))' --partition count:${{ matrix.partition }}/2
+      # The node's commonware-runtime/external would pace simulation in real time.
+      - name: Run isolated executor simulations
+        if: matrix.partition == 1
+        run: cargo test --locked -p tempo-consensus-dst-harness --features dst
 
   e2e:
     name: e2e (${{ matrix.partition }}/4)
