@@ -3765,6 +3765,243 @@ fn an_aa_transaction_advances_only_the_2d_nonce_key_it_signs() {
     );
 }
 
+#[test_case(MIN_INV_HARDFORK)]
+#[test_case(TempoHardfork::T14)]
+fn nonce_2d_and_expiring_flows_hold_every_check_they_arm(hardfork: TempoHardfork) {
+    let spec = chain::chain_spec(&ChainSpecInput::default()).unwrap();
+    let header_input = BlockHeaderInput::Context(context(hardfork, 0));
+    let timestamp = chain::header(&spec, &header_input).unwrap().inner.timestamp;
+    let aa_tx = |nonce_key: U256, nonce: u64, valid_before: Option<u64>, call: Call| -> Bytes {
+        encode_aa(TempoTransaction {
+            fee_token: Some(PATH_USD_ADDRESS),
+            nonce_key,
+            nonce,
+            valid_before: valid_before.and_then(NonZeroU64::new),
+            calls: vec![call],
+            ..aa_base()
+        })
+    };
+    let transfer_call = transfer_call(U256::ONE);
+    // Calling getNonce(SENDER, 0) reverts inside user execution while keeping the 2D nonce bump.
+    let revert_call = Call::new(
+        NONCE_PRECOMPILE_ADDRESS,
+        INonce::getNonceCall {
+            account: SENDER,
+            nonceKey: U256::ZERO,
+        }
+        .abi_encode(),
+    );
+
+    let txs = vec![
+        aa_tx(U256::from(1u64), 0, None, transfer_call.clone()),
+        aa_tx(U256::from(1u64), 1, None, transfer_call.clone()),
+        aa_tx(U256::from(2u64), 0, None, transfer_call.clone()),
+        aa_tx(U256::MAX - U256::ONE, 0, None, transfer_call.clone()),
+        aa_tx(U256::from(3u64), 0, None, revert_call),
+        aa_tx(
+            TEMPO_EXPIRING_NONCE_KEY,
+            0,
+            Some(timestamp + 20),
+            transfer_call,
+        ),
+    ];
+
+    let outcome = run_clean(genesis(), vec![block(header_input, txs)]);
+    assert_eq!(
+        outcome
+            .receipts
+            .iter()
+            .map(|receipt| receipt.outcome.clone())
+            .collect::<Vec<_>>(),
+        [
+            TxOutcome::Success,
+            TxOutcome::Success,
+            TxOutcome::Success,
+            TxOutcome::Success,
+            TxOutcome::Revert,
+            TxOutcome::Success
+        ]
+    );
+    for check in Area::Nonce.checks() {
+        if check.meta().applies(&hardfork) {
+            assert!(
+                counts(&outcome, check.id()).1 > 0,
+                "{} is not armed at {hardfork:?}",
+                check.id()
+            );
+        }
+    }
+}
+
+#[test_case(MIN_INV_HARDFORK)]
+#[test_case(TempoHardfork::T14)]
+fn keychain_lifecycle_spend_and_views_hold_every_check_they_arm(hardfork: TempoHardfork) {
+    let spec = chain::chain_spec(&ChainSpecInput::default()).unwrap();
+    let header_input = BlockHeaderInput::Context(context(hardfork, 0));
+    let timestamp = chain::header(&spec, &header_input).unwrap().inner.timestamp;
+    let expiry = timestamp + 3_600;
+    let unlimited_key = address!("000000000000000000000000000000000000aa01");
+    let witness_key = address!("000000000000000000000000000000000000aa02");
+    let admin_key = address!("000000000000000000000000000000000000aa03");
+    let witness_a = B256::repeat_byte(0x41);
+    let witness_b = B256::repeat_byte(0x42);
+    let witness_burn = B256::repeat_byte(0x43);
+
+    let [spend_key, _, _] = actors();
+    let spend_tx = access_key_signed(
+        spend_key,
+        TempoTransaction {
+            fee_token: Some(PATH_USD_ADDRESS),
+            nonce_key: U256::from(11),
+            calls: vec![transfer_call(U256::from(50))],
+            ..aa_base()
+        },
+    );
+
+    let mut txs = Vec::new();
+    let mut n = 0u64;
+    let mut push = |input: Vec<u8>| {
+        txs.push(call(n, ACCOUNT_KEYCHAIN_ADDRESS, input.into(), 3_000_000));
+        n += 1;
+    };
+
+    push(
+        IAccountKeychain::authorizeKey_1Call {
+            keyId: spend_key,
+            signatureType: IAccountKeychain::SignatureType::Secp256k1,
+            config: IAccountKeychain::KeyRestrictions {
+                expiry,
+                enforceLimits: true,
+                limits: vec![IAccountKeychain::TokenLimit {
+                    token: PATH_USD_ADDRESS,
+                    amount: U256::from(1_000_000u64),
+                    period: 300,
+                }],
+                allowAnyCalls: true,
+                allowedCalls: Vec::new(),
+            },
+        }
+        .abi_encode(),
+    );
+    push(
+        IAccountKeychain::authorizeKey_1Call {
+            keyId: unlimited_key,
+            signatureType: IAccountKeychain::SignatureType::P256,
+            config: IAccountKeychain::KeyRestrictions {
+                expiry,
+                enforceLimits: false,
+                limits: Vec::new(),
+                allowAnyCalls: true,
+                allowedCalls: Vec::new(),
+            },
+        }
+        .abi_encode(),
+    );
+    push(
+        IAccountKeychain::setAllowedCallsCall {
+            keyId: unlimited_key,
+            scopes: vec![IAccountKeychain::CallScope {
+                target: PATH_USD_ADDRESS,
+                selectorRules: Vec::new(),
+            }],
+        }
+        .abi_encode(),
+    );
+    push(
+        IAccountKeychain::removeAllowedCallsCall {
+            keyId: unlimited_key,
+            target: PATH_USD_ADDRESS,
+        }
+        .abi_encode(),
+    );
+
+    push(
+        IAccountKeychain::authorizeKey_2Call {
+            keyId: witness_key,
+            signatureType: IAccountKeychain::SignatureType::WebAuthn,
+            config: IAccountKeychain::KeyRestrictions {
+                expiry,
+                enforceLimits: false,
+                limits: Vec::new(),
+                allowAnyCalls: true,
+                allowedCalls: Vec::new(),
+            },
+            witness: witness_a,
+        }
+        .abi_encode(),
+    );
+    push(
+        IAccountKeychain::burnKeyAuthorizationWitnessCall {
+            witness: witness_burn,
+        }
+        .abi_encode(),
+    );
+
+    if !hardfork.is_t14() {
+        push(
+            IAccountKeychain::authorizeAdminKeyCall {
+                keyId: admin_key,
+                signatureType: IAccountKeychain::SignatureType::P256,
+                witness: witness_b,
+            }
+            .abi_encode(),
+        );
+        push(IAccountKeychain::revokeKeyCall { keyId: admin_key }.abi_encode());
+    }
+
+    // Update spending limit on an unlimited key (turns enforce_limits on) and on the spend key.
+    push(
+        IAccountKeychain::updateSpendingLimitCall {
+            keyId: unlimited_key,
+            token: PATH_USD_ADDRESS,
+            newLimit: U256::from(500u64),
+        }
+        .abi_encode(),
+    );
+    push(
+        IAccountKeychain::updateSpendingLimitCall {
+            keyId: spend_key,
+            token: PATH_USD_ADDRESS,
+            newLimit: U256::from(2_000_000u64),
+        }
+        .abi_encode(),
+    );
+
+    // Revoke the unlimited key.
+    push(
+        IAccountKeychain::revokeKeyCall {
+            keyId: unlimited_key,
+        }
+        .abi_encode(),
+    );
+
+    txs.push(spend_tx);
+
+    let outcome = run_clean(genesis(), vec![block(header_input, txs)]);
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success),
+        "{:?}",
+        outcome.receipts
+    );
+
+    let checks = keychain::CHECKS
+        .iter()
+        .map(|c| (c.id, &c.meta))
+        .chain(keychain::FLOW_CHECKS.iter().map(|c| (c.id, &c.meta)))
+        .chain(keychain::probe::CHECKS.iter().map(|c| (c.id, &c.meta)));
+    for (id, meta) in checks {
+        if meta.applies(&hardfork) {
+            assert!(
+                counts(&outcome, id).1 > 0,
+                "{id} is not armed at {hardfork:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn an_access_key_revoking_itself_is_judged_by_the_row_its_authorization_registers() {
     let [admin_key] = actors();
@@ -3817,6 +4054,57 @@ fn storage_credit_checks_run_on_transient_only_credit_writes() {
     for id in [storage_credits::MODEL, storage_credits::TRANSIENT_RESET] {
         assert_eq!(counts(&outcome, id).0, 2, "{id}");
     }
+}
+
+#[test]
+fn keychain_management_signed_by_a_regular_access_key_never_commits() {
+    let [admin_key, regular_key, granted_key] = actors();
+    let admin_authorization =
+        KeyAuthorization::unrestricted(CHAIN_ID, SignatureType::Secp256k1, admin_key)
+            .into_admin(SENDER);
+    let hash = admin_authorization.signature_hash();
+    let grant = IAccountKeychain::authorizeKey_1Call {
+        keyId: granted_key,
+        signatureType: IAccountKeychain::SignatureType::Secp256k1,
+        config: IAccountKeychain::KeyRestrictions {
+            expiry: u64::MAX,
+            enforceLimits: false,
+            limits: Vec::new(),
+            allowAnyCalls: true,
+            allowedCalls: Vec::new(),
+        },
+    };
+    let by_admin = access_key_signed(
+        admin_key,
+        TempoTransaction {
+            gas_limit: 3_000_000,
+            key_authorization: Some(
+                admin_authorization.into_signed(mock::secp256k1(SENDER, &hash)),
+            ),
+            calls: vec![Call::new(ACCOUNT_KEYCHAIN_ADDRESS, grant.abi_encode())],
+            ..paying_aa(0)
+        },
+    );
+    let revoke = IAccountKeychain::revokeKeyCall { keyId: granted_key };
+    let by_regular = access_key_signed(
+        regular_key,
+        TempoTransaction {
+            gas_limit: 3_000_000,
+            key_authorization: Some(authorize(regular_key, None)),
+            calls: vec![Call::new(ACCOUNT_KEYCHAIN_ADDRESS, revoke.abi_encode())],
+            ..paying_aa(1)
+        },
+    );
+    let outcome = run_clean(
+        genesis(),
+        vec![block_at(
+            context(MIN_INV_HARDFORK, JUDGED_NOW),
+            vec![by_admin, by_regular],
+        )],
+    );
+    let tx_outcomes: Vec<_> = outcome.receipts.iter().map(|r| &r.outcome).collect();
+    assert_eq!(tx_outcomes, [&TxOutcome::Success, &TxOutcome::Revert]);
+    assert_eq!(counts(&outcome, keychain::CALL), (1, 1, 0));
 }
 
 #[test_case(MIN_INV_HARDFORK)]

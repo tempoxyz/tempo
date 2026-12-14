@@ -42,7 +42,7 @@ const TIP20_APPROVE_SELECTOR: [u8; 4] = ITIP20::approveCall::SELECTOR;
 const TIP20_TRANSFER_WITH_MEMO_SELECTOR: [u8; 4] = ITIP20::transferWithMemoCall::SELECTOR;
 
 /// (T7+) Alias for zero remaining periodic spend, used to avoid clearing the storage slot.
-const ZERO_PERIODIC_REMAINING_SENTINEL: U256 = U256::MAX;
+pub const ZERO_PERIODIC_REMAINING_SENTINEL: U256 = U256::MAX;
 
 #[inline]
 pub fn is_constrained_tip20_selector(selector: [u8; 4]) -> bool {
@@ -2937,6 +2937,53 @@ mod tests {
                 }
                 e => panic!("Expected AccountKeychainError, got: {e:?}"),
             }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_zero_key_and_expiry_boundary_rejections() -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new(1);
+        let account = Address::random();
+        let key_id = Address::random();
+        let token = Address::random();
+        storage.set_timestamp(U256::from(100u64));
+        StorageCtx::enter(&mut storage, || {
+            let mut keychain = AccountKeychain::initialized()?;
+            keychain.set_transaction_key(Address::ZERO)?;
+
+            let zero_key = authorizeKeyCall {
+                keyId: Address::ZERO,
+                signatureType: SignatureType::Secp256k1,
+                config: KeyRestrictions::unrestricted(),
+            };
+            assert_eq!(
+                authorize_key(&mut keychain, account, zero_key),
+                Err(AccountKeychainError::zero_public_key().into())
+            );
+
+            let auth_call = authorizeKeyCall {
+                keyId: key_id,
+                signatureType: SignatureType::Secp256k1,
+                config: KeyRestrictions::unrestricted().expiry(200),
+            };
+            authorize_key(&mut keychain, account, auth_call)?;
+            Ok::<_, eyre::Report>(())
+        })?;
+
+        storage.set_timestamp(U256::from(200u64));
+        StorageCtx::enter(&mut storage, || {
+            let mut keychain = AccountKeychain::new();
+            keychain.set_transaction_key(Address::ZERO)?;
+            let update = updateSpendingLimitCall {
+                keyId: key_id,
+                token,
+                newLimit: U256::from(1),
+            };
+            assert_eq!(
+                keychain.update_spending_limit(account, update),
+                Err(AccountKeychainError::key_expired().into())
+            );
             Ok(())
         })
     }
