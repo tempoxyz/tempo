@@ -234,3 +234,71 @@ head and finalized markers the engine actually exposes. An acknowledgment still 
 matching durable block and accepted finality. The next actor starts from the real markers,
 not the accepted target. The report's `execution_finalized` can therefore lag `last_reported`
 until the next update at the current head or a new block.
+
+### Deferred verification
+
+In the marshal lane, `0xbf 0x50–0x5f` drives Commonware's standard deferred adapter. The low
+two bits choose optimistic verification, certification, proposal plus relay, or a signed
+notarization. Each group of four targets the next block, its child, and so on within the
+current epoch. A small application bridge passes proposals and verification to the executor.
+Simplex voting, Tempo's transaction/header policy and transport are not under test.
+
+Certification with no local vote exercises recovery from a block's embedded context.
+Certification while verification waits for the body exercises the adapter's notarized fetch.
+A proposal goes through the build job; use command 44 to deliver it. Once finalized, a round
+is retired by the same adapter that saw the votes.
+
+`0xbf 0x60–0x63` adds a liveness check after restoring engine and peer availability, before
+sending more finalizations. A fresh adapter must certify the next block (or the last block
+of the current epoch for 0x62/0x63) within five simulated seconds. Odd values also require a
+positive optimistic vote. The check only runs when an unfinalized fixture block remains.
+
+### Four validators
+
+Prefix a tape with `SMPL\0` instead of `MRSH\0`. This starts four Simplex engines with
+threshold signatures on Commonware's simulated network. Each validator runs its own
+buffered broadcast, P2P resolver, marshal, hybrid store, executor and Tempo DKG manager.
+The DKG managers exchange dealings, publish signed dealer logs and supply the boundary
+output. They decide when to exit and enter each epoch. Epoch channels are multiplexed:
+a vote for a later epoch tells a lagging node where to request its boundary certificate.
+
+The execution layer is still in memory. A small application bridge builds empty blocks,
+checks the embedded consensus context and DKG data, and keeps the committee fixed. It does
+not execute the EVM, run Tempo's proposal estimator or model changes to validator membership.
+A journal restart stops only the selected Simplex engine. Its application adapter is new;
+marshal, DKG, execution and their stores remain running.
+
+The setup reuses the eight-byte prefix. Byte 0 picks `6 + b % 25` heights per epoch.
+Bytes 1 and 2 independently select latency (`1 + b % 5` ms) and jitter (`b % 2` ms).
+Byte 5 selects the executor heartbeat.
+Byte 6 bit 0 selects two epochs instead of one, bit 2 preserves the engine's canonical
+head on ancestor updates, and bit 3 enables leader skipping. Only the first 20 commands
+run. The scheduler seed still begins after all the encoded commands.
+
+| Command | Effect |
+| --- | --- |
+| 0–7 | Advance time by the normal sleep, capped at 500 ms |
+| 38–40 | Select validator `argument % 4`, initially zero |
+| 46 | Abort pending payload builds on the selected validator |
+| 48–50 | Repair the links of validator `argument % 4` |
+| 51 | Select validator `argument % 4` and change its links. `(argument / 4) % 5` chooses isolation, outbound cut, inbound cut, 50% loss or added latency and jitter |
+| 52–56 | Toggle holding the engine, suppressing payload IDs, omitting jobs or manual persistence |
+| `0xbf 0x38–0x3f` | Reopen the selected Simplex journal, up to three times |
+| `0xbf 0x40–0x43` | Wait for the selected validator to finalize the boundary (even) or its parent (odd) |
+| `0xbf 0x44–0x45` | Pause the next leader’s ceremony request until the following command |
+| `0xbf 0x46–0x49` | Resolve promptly (even) or late (odd). Apply to the intercepted request, otherwise to the selected validator’s future builds |
+
+An intercepted request resumes with its local setting if the next command is not a
+timing change. A milestone waits at most 1.2 simulated seconds. Other commands advance the schedule without
+changing a fault. After healing, the next epoch continues voting without proposing past
+the target. This lets laggards observe future votes even after three peers finish first.
+
+The witness compares votes and certificates by round across all peers and journal lifetimes.
+It permits duplicate broadcasts and a notarize followed by a nullify. It also checks the
+marshal cursors against the height and hash of the durable block, agreement at every reported height, and that all four
+validators finish on the same block. At every epoch entry it compares the installed
+polynomial and signers with the finalized boundary outcome, including the last epoch
+that does not propose any blocks. Every member of the fixed committee must enter with
+its own signing share, even when a failed ceremony carries the old polynomial forward.
+Feature counts
+sum events across validators and can include repeated certificates; heights are per chain.
