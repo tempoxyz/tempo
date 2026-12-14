@@ -326,10 +326,15 @@ impl Application<deterministic::Context> for Bridge {
         );
         let attrs =
             TempoPayloadAttributes::new(None, 0, 0, Default::default(), expected.consensus_context);
-        let response = self
-            .0
-            .build_proposal(context, attrs, None)
-            .expect("live executor");
+        // A deferred proposal can race a restart and use the old mailbox.
+        // Pair::processed separately checks that the current executor is alive.
+        let response = match self.0.build_proposal(context, attrs, None) {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::trace!(%error, "skipping proposal on a closed executor mailbox");
+                return None;
+            }
+        };
         // A newer proposal can cancel an outstanding payload job.
         let Ok(payload) = response.await else {
             return None;
