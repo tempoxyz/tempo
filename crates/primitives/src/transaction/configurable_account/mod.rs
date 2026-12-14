@@ -40,6 +40,58 @@ pub const CONFIGURABLE_ACCOUNT_UPGRADE_DOMAIN: &[u8] = b"tempo:configurable-acco
 /// Domain prefix for configurable account configuration commitments.
 pub const CONFIGURABLE_ACCOUNT_CONFIG_DOMAIN: &[u8] = b"tempo:configurable-account:config";
 
+/// TIP-1191 address domain, distinct from V0 before the caller-provided salt.
+pub const CONFIGURABLE_ACCOUNT_V1_DOMAIN: &[u8] = b"tempo:configurable-account:v1:account";
+
+/// TIP-1191 commitment domain, distinct from V0 before the caller-provided salt.
+pub const CONFIGURABLE_ACCOUNT_CONFIG_V1_DOMAIN: &[u8] = b"tempo:configurable-account:v1:config";
+
+/// Derives the TIP-1191 address from a validated initial owner set in canonical order.
+/// The caller must check self-ownership and reserved addresses.
+pub fn configurable_account_address_v1(
+    salt: B256,
+    threshold: u8,
+    owners: &[(B256, u8)],
+) -> Result<Address, ConfigurableAccountConfigError> {
+    hash_config_v1(salt, None, threshold, owners).map(Address::from_word)
+}
+
+/// Hashes a validated TIP-1191 configuration with owners in canonical order.
+pub fn configurable_account_commitment_v1(
+    salt: B256,
+    version: u64,
+    threshold: u8,
+    owners: &[(B256, u8)],
+) -> Result<B256, ConfigurableAccountConfigError> {
+    hash_config_v1(salt, Some(version), threshold, owners)
+}
+
+fn hash_config_v1(
+    salt: B256,
+    version: Option<u64>,
+    threshold: u8,
+    owners: &[(B256, u8)],
+) -> Result<B256, ConfigurableAccountConfigError> {
+    if owners.len() > MAX_CONFIGURABLE_ACCOUNT_OWNERS {
+        return Err(ConfigurableAccountConfigError::TooManyOwners);
+    }
+    let mut hasher = Keccak256::new();
+    hasher.update(match version {
+        None => CONFIGURABLE_ACCOUNT_V1_DOMAIN,
+        Some(_) => CONFIGURABLE_ACCOUNT_CONFIG_V1_DOMAIN,
+    });
+    hasher.update(salt);
+    if let Some(version) = version {
+        hasher.update(version.to_be_bytes());
+    }
+    hasher.update([threshold, owners.len() as u8]);
+    for &(id, weight) in owners {
+        hasher.update(id);
+        hasher.update([weight]);
+    }
+    Ok(hasher.finalize())
+}
+
 /// Configurable account owner entry.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, alloy_rlp::RlpEncodable, alloy_rlp::RlpDecodable)]
 #[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
