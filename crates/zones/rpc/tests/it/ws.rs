@@ -39,6 +39,8 @@ struct MockZoneRpcApi {
     key_infos: Mutex<HashMap<(Address, Address), KeyInfo>>,
     key_lookup_error: Option<&'static str>,
     ws_subscriptions_enabled: bool,
+    /// Log subscriptions fail after their first log, as when the reader's access is revoked.
+    log_subscriptions_fail: bool,
     blocking_rpc_started: Option<Arc<Notify>>,
     commitments: Mutex<HashMap<Address, B256>>,
 }
@@ -60,6 +62,7 @@ impl MockZoneRpcApi {
             key_infos: Mutex::new(key_infos),
             key_lookup_error: None,
             ws_subscriptions_enabled: false,
+            log_subscriptions_fail: false,
             blocking_rpc_started: None,
             commitments: Mutex::default(),
         }
@@ -81,6 +84,7 @@ impl MockZoneRpcApi {
             key_infos: Mutex::new(HashMap::new()),
             key_lookup_error: Some(message),
             ws_subscriptions_enabled: false,
+            log_subscriptions_fail: false,
             blocking_rpc_started: None,
             commitments: Mutex::default(),
         }
@@ -91,6 +95,7 @@ impl MockZoneRpcApi {
             key_infos: Mutex::new(HashMap::new()),
             key_lookup_error: None,
             ws_subscriptions_enabled: true,
+            log_subscriptions_fail: false,
             blocking_rpc_started: None,
             commitments: Mutex::default(),
         }
@@ -221,12 +226,13 @@ impl ZoneRpcApi for MockZoneRpcApi {
         _auth: zone_rpc::auth::AuthContext,
     ) -> BoxWsSubscriptionFut<'_> {
         let enabled = self.ws_subscriptions_enabled;
+        let fail = self.log_subscriptions_fail;
         Box::pin(async move {
             if !enabled {
                 return Err(JsonRpcError::method_disabled());
             }
 
-            let stream = stream::iter(vec![zone_rpc::types::to_raw(&json!({
+            let mut items = vec![zone_rpc::types::to_raw(&json!({
                 "address": format!("{:#x}", Address::ZERO),
                 "topics": [
                     B256::repeat_byte(0x11)
@@ -241,8 +247,11 @@ impl ZoneRpcApi for MockZoneRpcApi {
                 "transactionIndex": "0x0",
                 "logIndex": "0x0",
                 "removed": false
-            }))]);
-            let stream: WsSubscriptionStream = Box::pin(stream);
+            }))];
+            if fail {
+                items.push(Err(JsonRpcError::internal("log read access revoked")));
+            }
+            let stream: WsSubscriptionStream = Box::pin(stream::iter(items));
             Ok(stream)
         })
     }
@@ -678,6 +687,43 @@ async fn ws_subscribe_logs_emits_notifications() {
     assert_eq!(notification["method"], "eth_subscription");
     assert_eq!(notification["params"]["subscription"], subscription_id);
     assert_eq!(notification["params"]["result"]["blockNumber"], "0x42");
+}
+
+/// A failed subscription closes the session rather than going silent.
+#[tokio::test]
+async fn ws_closes_when_a_subscription_fails() {
+    let ctx = TestContext::start(MockZoneRpcApi {
+        log_subscriptions_fail: true,
+        ..MockZoneRpcApi::with_ws_subscriptions()
+    })
+    .await;
+    let mut ws = connect_with_header(&ctx).await;
+
+    ws.send(tungstenite::Message::Text(
+        jsonrpc_with_params("eth_subscribe", json!(["logs", {}]), 1).into(),
+    ))
+    .await
+    .unwrap();
+    let resp = parse_response(ws.next().await.unwrap().unwrap());
+    assert_eq!(resp["id"], 1);
+
+    let notification = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("timed out waiting for log notification")
+        .unwrap()
+        .unwrap();
+    assert_eq!(parse_response(notification)["method"], "eth_subscription");
+
+    let closed = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("timed out waiting for the session to close");
+    assert!(
+        matches!(
+            closed,
+            None | Some(Ok(tungstenite::Message::Close(_))) | Some(Err(_))
+        ),
+        "expected the session to close, got {closed:?}"
+    );
 }
 
 #[tokio::test]

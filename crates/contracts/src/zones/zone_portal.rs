@@ -68,6 +68,16 @@ crate::sol! {
             uint64 senderOrg;
         }
 
+        /// TIP-1150 token-queue entry: what its payout reads.
+        struct QueuedWithdrawal {
+            address to;
+            uint64 fallbackNonce;
+            bool partlyPaid;
+            bytes32 senderTag;
+            uint128 remaining;
+            bytes32 memo;
+        }
+
         /// Deposit payload (ECIES-encrypted recipient and memo).
         struct DepositPayload {
             bytes32 ephemeralPubkeyX;
@@ -237,8 +247,22 @@ crate::sol! {
 
         event RoleUpdated(address indexed account, Role prev, Role next);
         event EnforcementModesUpdated(bool accessMode, bool gatewayMode);
-        event TransfersEnabledUpdated(bool enabled);
         event IdentityConfigUpdated(address registrar, bool enforced);
+        event WithdrawalLimitSet(address indexed token, uint128 maxAmount, uint64 period);
+        event WithdrawalQueued(
+            address indexed token,
+            uint256 indexed queueIndex,
+            address to,
+            uint128 amount,
+            bytes32 senderTag,
+            uint64 fallbackNonce
+        );
+        event QueuedWithdrawalPaid(
+            address indexed token,
+            uint256 indexed queueIndex,
+            uint128 paid,
+            uint128 remaining
+        );
         event SequencerSetUpdated(uint64 indexed nonce, uint8 threshold, address[] sequencers);
 
         /// Emitted when block-production leadership transitions to a new sequencer.
@@ -276,7 +300,7 @@ crate::sol! {
         error InvalidCiphertextLength(uint256 actual, uint256 expected);
         error InvalidProofOfPossession();
         error DepositTooSmall();
-        error FeeTooHigh(uint128 fee, uint128 maxFee);
+        error DepositGasFloorNotMet();
         error TokenEnablementBlockCapacityExceeded(uint64 maximum);
         error TokenMetadataTooLong();
         error GasFeeRateTooHigh();
@@ -298,6 +322,8 @@ crate::sol! {
         error DepositBlockCapacityExceeded(uint64 maximum);
         error InvalidCallbackTarget();
         error AccountNotAllowed(address account);
+        error WithdrawalLimitTightened();
+        error InvalidWithdrawalLimit();
         error InvalidLeader();
         error ActiveLeaderRemoved();
         error LeaderAlreadyUpdatedThisBlock();
@@ -313,8 +339,7 @@ crate::sol! {
         function setAccessMode(bool enforced) external;
         function isGatewayOpen() external view returns (bool);
         function setGatewayMode(bool enforced) external;
-        function transfersEnabled() external view returns (bool);
-        function setTransfersEnabled(bool enabled) external;
+        function isIdentityEnforced() external view returns (bool);
         function setIdentityConfig(address registrar, bool enforced) external;
         /// TIP-1094: called by native TIP-20 routing after crediting the portal. Active from T15.
         function depositVirtual(
@@ -366,16 +391,25 @@ crate::sol! {
         function MAX_UNPROCESSED_DEPOSITS() external view returns (uint64);
         function DEPOSITS_PER_BUCKET() external view returns (uint64);
         function DEPOSIT_BUCKETS_PRUNED_PER_CALL() external view returns (uint64);
-        function DEPOSITS_PER_CONGESTION_TIER() external view returns (uint64);
-        function CONGESTION_MAX_TIER() external view returns (uint64);
-        function CONGESTION_MAX_FEE() external view returns (uint128);
+        function DEPOSIT_GAS_FLOOR() external view returns (uint256);
         function depositBucketBase() external view returns (uint64);
         function nextDepositBucketToPrune() external view returns (uint64);
-        function depositPriceBlock() external view returns (uint64);
-        function depositPriceTier() external view returns (uint64);
-        function depositBuckets(uint256 index) external view returns (bytes32 hash, uint64 cumulativeWeight);
+        function depositBuckets(uint256 index) external view returns (bytes32 hash);
         function MAX_UNPROCESSED_TOKEN_ENABLEMENTS() external view returns (uint64);
         function MAX_WITHDRAWAL_GAS_LIMIT() external view returns (uint64);
+        function setWithdrawalLimit(address token, uint128 maxAmount, uint64 period) external;
+        function withdrawalLimit(address token)
+            external
+            view
+            returns (uint128 maxAmount, uint64 period, uint128 available);
+        function queuedWithdrawals(address token) external view returns (uint64 head, uint64 tail);
+        function queuedWithdrawalAt(address token, uint256 index)
+            external
+            view
+            returns (QueuedWithdrawal memory);
+        function processQueuedWithdrawals(address token, uint256 maxEntries)
+            external
+            returns (uint256 completed);
         function paused() external view returns (bool);
         function pauseExpiry() external view returns (uint64);
         function abdicationEffectiveAt(Capability capability) external view returns (uint64);
@@ -435,30 +469,12 @@ crate::sol! {
             address tempoRefundRecipient
         ) external returns (bytes32 newCurrentDepositQueueHash);
 
-        function deposit(
-            address token,
-            uint128 amount,
-            uint256 keyIndex,
-            DepositPayload calldata encrypted,
-            address tempoRefundRecipient,
-            uint128 maxFee
-        ) external returns (bytes32 newCurrentDepositQueueHash);
-
         function depositEncrypted(
             address token,
             uint128 amount,
             uint256 keyIndex,
             DepositPayload calldata encrypted,
             address tempoRefundRecipient
-        ) external returns (bytes32 newCurrentDepositQueueHash);
-
-        function depositEncrypted(
-            address token,
-            uint128 amount,
-            uint256 keyIndex,
-            DepositPayload calldata encrypted,
-            address tempoRefundRecipient,
-            uint128 maxFee
         ) external returns (bytes32 newCurrentDepositQueueHash);
 
         function setSequencerEncryptionKey(

@@ -16,8 +16,8 @@ pub use allowlist::{
 };
 pub use backfill::{BackfillCommand, BackfillPorts, BackfillRequest, BackfillResponse};
 pub use manifest::{
-    ForcedRecoveryConfig, ForcedRecoveryState, LeadershipSchedule, LeadershipState,
-    ManifestAddress, ManifestError, ManifestNode, Role, ZoneManifest,
+    ForcedRecoveryState, LeadershipSchedule, LeadershipState, ManifestAddress, ManifestError,
+    ManifestNode, Role, ZoneManifest,
 };
 pub use network::{MAX_ALLOWLIST_PAYLOAD_SIZE, MAX_TRANSACTION_MESSAGE_SIZE, P2pNetworkId};
 pub use protocol::{EncodedBlock, PeerTip};

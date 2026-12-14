@@ -1,9 +1,9 @@
 //! Privacy-enforced log filtering for the zone's redacted RPC.
 //!
 //! Each query returns one scope the caller may read: an account's whitelisted TIP-20,
-//! receipt-recovery and TIP-1094 virtual deposit result logs, where it is in an eligible indexed
-//! topic or, for `TransferBlocked`, a stakeholder in the claim receipt, or an org's `ZoneIdentity`
-//! events. This prevents users from observing other users' activity.
+//! receipt-recovery, TIP-1094 virtual deposit result and withdrawal request logs, where it is in an
+//! eligible indexed topic or, for `TransferBlocked`, a stakeholder in the claim receipt, or an
+//! org's `ZoneIdentity` events. This prevents users from observing other users' activity.
 
 use alloy_consensus::TxReceipt;
 use alloy_network::ReceiptResponse;
@@ -14,8 +14,9 @@ use tempo_alloy::rpc::TempoTransactionReceipt;
 use tempo_contracts::{
     precompiles::{IReceivePolicyGuard, ITIP20, RECEIVE_POLICY_GUARD_ADDRESS},
     zones::{
-        IZoneAddressRegistry, IZoneIdentity, IZoneInbox, ZONE_ADDRESS_REGISTRY_ADDRESS,
-        ZONE_IDENTITY_ADDRESS, ZONE_INBOX_ADDRESS,
+        IZoneAddressRegistry, IZoneIdentity, IZoneInbox, IZoneOutbox,
+        ZONE_ADDRESS_REGISTRY_ADDRESS, ZONE_IDENTITY_ADDRESS, ZONE_INBOX_ADDRESS,
+        ZONE_OUTBOX_ADDRESS,
     },
 };
 
@@ -46,11 +47,14 @@ pub const VIRTUAL_DEPOSIT_PROCESSED_TOPIC: B256 =
 /// TIP-1094 `VirtualDepositFailed`, served to its resolved recipient.
 pub const VIRTUAL_DEPOSIT_FAILED_TOPIC: B256 = IZoneInbox::VirtualDepositFailed::SIGNATURE_HASH;
 
-/// TIP-1094 `MasterRegistered`, served to its recipient.
+/// TIP-1094 `MasterRegistered`, served to its recipient (topic1) and its creator (topic3).
 pub const MASTER_REGISTERED_TOPIC: B256 = IZoneAddressRegistry::MasterRegistered::SIGNATURE_HASH;
 
+/// `ZoneOutbox.WithdrawalRequested`, served to its sender.
+pub const WITHDRAWAL_REQUESTED_TOPIC: B256 = IZoneOutbox::WithdrawalRequested::SIGNATURE_HASH;
+
 /// All event topic hashes exposed by the redacted RPC.
-pub const WHITELISTED_TOPICS: [B256; 9] = [
+pub const WHITELISTED_TOPICS: [B256; 10] = [
     TRANSFER_TOPIC,
     APPROVAL_TOPIC,
     TRANSFER_WITH_MEMO_TOPIC,
@@ -60,6 +64,7 @@ pub const WHITELISTED_TOPICS: [B256; 9] = [
     VIRTUAL_DEPOSIT_PROCESSED_TOPIC,
     VIRTUAL_DEPOSIT_FAILED_TOPIC,
     MASTER_REGISTERED_TOPIC,
+    WITHDRAWAL_REQUESTED_TOPIC,
 ];
 
 const VIRTUAL_DEPOSIT_TOPICS: [B256; 2] = [
@@ -67,14 +72,18 @@ const VIRTUAL_DEPOSIT_TOPICS: [B256; 2] = [
     VIRTUAL_DEPOSIT_FAILED_TOPIC,
 ];
 
-const TWO_PARTY_TOPICS: [B256; 4] = [
+/// Events whose topic2 can name the account: two-party events and `WithdrawalRequested`'s sender.
+const ACCOUNT_IN_TOPIC2: [B256; 5] = [
     TRANSFER_TOPIC,
     APPROVAL_TOPIC,
     TRANSFER_WITH_MEMO_TOPIC,
     TRANSFER_BLOCKED_TOPIC,
+    WITHDRAWAL_REQUESTED_TOPIC,
 ];
-const ACCOUNT_SCOPED_FILTER_ERROR: &str =
-    "private log filter must name the caller, or one other account, in topic1 or topic2";
+
+/// Events whose topic1 never names the account.
+const NO_ACCOUNT_IN_TOPIC1: [B256; 2] = [TRANSFER_BLOCKED_TOPIC, WITHDRAWAL_REQUESTED_TOPIC];
+const ACCOUNT_SCOPED_FILTER_ERROR: &str = "private log filter must name the caller, or one other account, in topic1 or topic2, or in topic3 for MasterRegistered";
 
 /// `ZoneIdentity` events that name an org in topic1.
 const ORG_IN_TOPIC1: [B256; 6] = [
@@ -135,6 +144,9 @@ impl LogScope {
 /// - **VirtualDepositProcessed / VirtualDepositFailed**: topic1 (recipient), only when emitted by
 ///   the zone inbox. The originator is not eligible: the event names the recipient behind the
 ///   deposit address it paid.
+/// - **MasterRegistered**: topic1 (recipient) or topic3 (creator), only when emitted by the zone
+///   address registry. A zero creator matches no caller.
+/// - **WithdrawalRequested**: topic2 (sender), only when emitted by the zone outbox.
 pub fn is_caller_eligible(log: &Log, caller: &Address) -> bool {
     let topics = log.topics();
     let Some(topic0) = log.topic0() else {
@@ -151,9 +163,15 @@ pub fn is_caller_eligible(log: &Log, caller: &Address) -> bool {
         return log.address() == ZONE_INBOX_ADDRESS && topics.get(1) == Some(&caller_word);
     }
 
+    if *topic0 == WITHDRAWAL_REQUESTED_TOPIC {
+        return log.address() == ZONE_OUTBOX_ADDRESS && topics.get(2) == Some(&caller_word);
+    }
+
     if *topic0 == MASTER_REGISTERED_TOPIC {
         return log.address() == ZONE_ADDRESS_REGISTRY_ADDRESS
-            && topics.get(1) == Some(&caller_word);
+            && IZoneAddressRegistry::MasterRegistered::decode_log(&log.inner).is_ok_and(|event| {
+                crate::policy::is_registration_party(*caller, event.recipient, event.creator)
+            });
     }
 
     if *topic0 == TRANSFER_TOPIC || *topic0 == APPROVAL_TOPIC || *topic0 == TRANSFER_WITH_MEMO_TOPIC
@@ -244,8 +262,8 @@ pub fn filter_receipt_logs(mut receipt: TempoTransactionReceipt) -> TempoTransac
     receipt
 }
 
-/// Scopes a user-supplied filter to enabled zone tokens, the receive-policy guard and the zone
-/// inbox.
+/// Scopes a user-supplied filter to enabled zone tokens, the receive-policy guard, the zone inbox,
+/// the zone outbox and the address registry.
 pub fn scope_filter_addresses(
     filter: &mut Filter,
     zone_tokens: &[Address],
@@ -256,6 +274,7 @@ pub fn scope_filter_addresses(
         let mut allowed_addresses = zone_tokens.to_vec();
         allowed_addresses.push(RECEIVE_POLICY_GUARD_ADDRESS);
         allowed_addresses.push(ZONE_INBOX_ADDRESS);
+        allowed_addresses.push(ZONE_OUTBOX_ADDRESS);
         allowed_addresses.push(ZONE_ADDRESS_REGISTRY_ADDRESS);
         filter.address = FilterSet::from(allowed_addresses);
         return Ok(());
@@ -265,6 +284,7 @@ pub fn scope_filter_addresses(
         zone_tokens.contains(address)
             || *address == RECEIVE_POLICY_GUARD_ADDRESS
             || *address == ZONE_INBOX_ADDRESS
+            || *address == ZONE_OUTBOX_ADDRESS
             || *address == ZONE_ADDRESS_REGISTRY_ADDRESS
     }) {
         Ok(())
@@ -304,8 +324,17 @@ pub fn scope_filter(filter: &mut Filter) {
     }
 }
 
-/// Scopes a filter to one account: `caller` if topic1 or topic2 names it, else their only address.
+/// Scopes a filter to one account: `caller` if topic1, topic2 or (for `MasterRegistered`) topic3
+/// names it, else their only address.
 fn scope_filter_to_account(filter: &mut Filter, caller: &Address) -> Result<Address, JsonRpcError> {
+    // The address registry emits only `MasterRegistered`, so a registry-only query without topic0
+    // asks for it, and its creator topic3 scopes like a recipient topic1.
+    if filter.topics[0].is_empty()
+        && filter.address.len() == 1
+        && filter.address.contains(&ZONE_ADDRESS_REGISTRY_ADDRESS)
+    {
+        filter.topics[0] = FilterSet::from(MASTER_REGISTERED_TOPIC);
+    }
     scope_filter(filter);
     if filter.topics[0].len() == 1 && filter.topics[0].contains(&B256::ZERO) {
         return Ok(*caller);
@@ -321,19 +350,25 @@ fn scope_filter_to_account(filter: &mut Filter, caller: &Address) -> Result<Addr
         let account = Address::from_word(*word);
         (account.into_word() == *word).then_some(account)
     };
-    let mut candidates = [(1, named(1)), (2, named(2))];
+    // topic3 names a creator only in `MasterRegistered`; in other events it is data such as a memo,
+    // so it scopes only a filter that asks for `MasterRegistered` alone.
+    let master_registered_only =
+        filter.topics[0].len() == 1 && filter.topics[0].contains(&MASTER_REGISTERED_TOPIC);
+    let mut candidates = [
+        (1, named(1)),
+        (2, named(2)),
+        (3, named(3).filter(|_| master_registered_only)),
+    ];
     // Positions naming the caller come first, so the caller's own filters keep their meaning.
     candidates.sort_by_key(|(_, account)| *account != Some(*caller));
     for (position, account) in candidates.into_iter().filter_map(|(p, a)| Some((p, a?))) {
         let topic0 = filter.topics[0]
             .iter()
             .copied()
-            .filter(|topic| {
-                if position == 1 {
-                    *topic != TRANSFER_BLOCKED_TOPIC
-                } else {
-                    TWO_PARTY_TOPICS.contains(topic)
-                }
+            .filter(|topic| match position {
+                1 => !NO_ACCOUNT_IN_TOPIC1.contains(topic),
+                2 => ACCOUNT_IN_TOPIC2.contains(topic),
+                _ => *topic == MASTER_REGISTERED_TOPIC,
             })
             .collect::<Vec<_>>();
         if !topic0.is_empty() {
@@ -935,7 +970,8 @@ mod tests {
         );
 
         assert!(!filter.topics[0].contains(&TRANSFER_BLOCKED_TOPIC));
-        assert_eq!(filter.topics[0].len(), WHITELISTED_TOPICS.len() - 1);
+        assert!(!filter.topics[0].contains(&WITHDRAWAL_REQUESTED_TOPIC));
+        assert_eq!(filter.topics[0].len(), WHITELISTED_TOPICS.len() - 2);
         assert_eq!(filter.topics[1], FilterSet::from(caller_topic));
         assert_eq!(filter.topics[2], FilterSet::from(other_topic));
     }
@@ -1023,8 +1059,9 @@ mod tests {
         assert!(filter.address.contains(&token_b));
         assert!(filter.address.contains(&RECEIVE_POLICY_GUARD_ADDRESS));
         assert!(filter.address.contains(&ZONE_INBOX_ADDRESS));
+        assert!(filter.address.contains(&ZONE_OUTBOX_ADDRESS));
         assert!(filter.address.contains(&ZONE_ADDRESS_REGISTRY_ADDRESS));
-        assert_eq!(filter.address.len(), 5);
+        assert_eq!(filter.address.len(), 6);
     }
 
     #[test]
@@ -1034,6 +1071,7 @@ mod tests {
             token,
             RECEIVE_POLICY_GUARD_ADDRESS,
             ZONE_INBOX_ADDRESS,
+            ZONE_OUTBOX_ADDRESS,
             ZONE_ADDRESS_REGISTRY_ADDRESS,
         ] {
             let mut filter = Filter {
@@ -1111,21 +1149,84 @@ mod tests {
     }
 
     #[test]
-    fn master_registrations_are_visible_only_to_their_recipient() {
+    fn master_registrations_are_visible_only_to_their_recipient_and_creator() {
         let recipient = Address::with_last_byte(1);
+        let creator = Address::with_last_byte(2);
         let other = Address::with_last_byte(3);
-        let data = IZoneAddressRegistry::MasterRegistered {
-            recipient,
-            masterId: Default::default(),
-        }
-        .encode_log_data();
-        let mut log = make_log(ZONE_ADDRESS_REGISTRY_ADDRESS, Vec::new());
-        log.inner.data = data.clone();
+        let registered = |creator: Address| {
+            let mut log = make_log(ZONE_ADDRESS_REGISTRY_ADDRESS, Vec::new());
+            log.inner.data = IZoneAddressRegistry::MasterRegistered {
+                recipient,
+                masterId: Default::default(),
+                creator,
+                requestHash: B256::repeat_byte(0x11),
+            }
+            .encode_log_data();
+            log
+        };
+
+        let log = registered(creator);
         assert!(is_log_visible(&log, &recipient));
+        assert!(is_log_visible(&log, &creator));
         assert!(!is_log_visible(&log, &other));
+
+        let log = registered(Address::ZERO);
+        assert!(is_log_visible(&log, &recipient));
+        assert!(!is_log_visible(&log, &Address::ZERO));
+        assert!(!is_log_visible(&log, &other));
+
         let mut spoofed = make_log(Address::with_last_byte(0xee), Vec::new());
-        spoofed.inner.data = data;
+        spoofed.inner.data = registered(creator).inner.data;
         assert!(!is_log_visible(&spoofed, &recipient));
+        assert!(!is_log_visible(&spoofed, &creator));
+    }
+
+    #[test]
+    fn scope_filter_to_account_scopes_master_registered_creator_to_topic3() {
+        let caller = Address::with_last_byte(1);
+        let mut filter = Filter::default().event_signature(MASTER_REGISTERED_TOPIC);
+        filter.topics[3] = FilterSet::from(caller.into_word());
+        assert_eq!(
+            scope_filter_to_account(&mut filter, &caller).unwrap(),
+            caller
+        );
+        assert_eq!(filter.topics[0], FilterSet::from(MASTER_REGISTERED_TOPIC));
+        assert_eq!(filter.topics[3], FilterSet::from(caller.into_word()));
+
+        // A registry-only query without topic0 asks for MasterRegistered.
+        let mut registry_only = Filter {
+            address: FilterSet::from(ZONE_ADDRESS_REGISTRY_ADDRESS),
+            ..Default::default()
+        };
+        registry_only.topics[3] = FilterSet::from(caller.into_word());
+        assert_eq!(
+            scope_filter_to_account(&mut registry_only, &caller).unwrap(),
+            caller
+        );
+        assert_eq!(
+            registry_only.topics[0],
+            FilterSet::from(MASTER_REGISTERED_TOPIC)
+        );
+        assert_eq!(registry_only.topics[3], FilterSet::from(caller.into_word()));
+
+        // A memo in topic3 that encodes the caller doesn't narrow a delegated memo-transfer filter.
+        let sender = Address::with_last_byte(2);
+        let mut memo = Filter::default().topic1(sender.into_word());
+        memo.topics[3] = FilterSet::from(caller.into_word());
+        assert_eq!(scope_filter_to_account(&mut memo, &caller).unwrap(), sender);
+        assert!(memo.topics[0].contains(&TRANSFER_WITH_MEMO_TOPIC));
+        assert_eq!(memo.topics[1], FilterSet::from(sender.into_word()));
+        assert_eq!(memo.topics[3], FilterSet::from(caller.into_word()));
+
+        // topic3 scopes only MasterRegistered.
+        let mut transfers = Filter::default().event_signature(TRANSFER_TOPIC);
+        transfers.topics[3] = FilterSet::from(caller.into_word());
+        assert_eq!(
+            scope_filter_to_account(&mut transfers, &caller)
+                .unwrap_err()
+                .message,
+            ACCOUNT_SCOPED_FILTER_ERROR
+        );
     }
 
     #[test]
@@ -1144,6 +1245,60 @@ mod tests {
             .event_signature(VIRTUAL_DEPOSIT_PROCESSED_TOPIC)
             .topic2(caller.into_word());
         assert!(scope_filter_to_account(&mut by_topic2, &caller).is_err());
+    }
+
+    // ---------------------------------------------------------------
+    // Withdrawal requests
+    // ---------------------------------------------------------------
+
+    fn withdrawal_requested_log(emitter: Address, sender: Address, to: Address) -> Log {
+        let event = IZoneOutbox::WithdrawalRequested {
+            withdrawalIndex: 7,
+            sender,
+            token: address!("0x20c0000000000000000000000000000000000001"),
+            to,
+            amount: 500,
+            fee: 1,
+            memo: B256::ZERO,
+            gasLimit: 0,
+            fallbackNonce: 1,
+            data: Bytes::new(),
+            revealTo: Bytes::new(),
+        };
+        let mut log = make_log(emitter, Vec::new());
+        log.inner.data = event.encode_log_data();
+        log
+    }
+
+    #[test]
+    fn withdrawal_requests_are_visible_only_to_their_sender() {
+        let sender = Address::with_last_byte(1);
+        let to = Address::with_last_byte(2);
+        let log = withdrawal_requested_log(ZONE_OUTBOX_ADDRESS, sender, to);
+        assert!(is_log_visible(&log, &sender));
+        assert!(!is_log_visible(&log, &to));
+        assert!(!is_log_visible(&log, &Address::with_last_byte(3)));
+        let spoofed = withdrawal_requested_log(Address::with_last_byte(0xee), sender, to);
+        assert!(!is_log_visible(&spoofed, &sender), "only outbox logs count");
+    }
+
+    #[test]
+    fn scope_filter_to_account_scopes_withdrawal_requests_to_topic2() {
+        let caller = Address::with_last_byte(1);
+        let member = Address::with_last_byte(2);
+        let mut filter = Filter::default()
+            .event_signature(WITHDRAWAL_REQUESTED_TOPIC)
+            .topic2(member.into_word());
+        assert_eq!(
+            scope_filter_to_account(&mut filter, &caller).unwrap(),
+            member
+        );
+        assert_eq!(filter.topics[2], FilterSet::from(member.into_word()));
+
+        let mut by_topic1 = Filter::default()
+            .event_signature(WITHDRAWAL_REQUESTED_TOPIC)
+            .topic1(caller.into_word());
+        assert!(scope_filter_to_account(&mut by_topic1, &caller).is_err());
     }
 
     fn org_word(org: u64) -> B256 {

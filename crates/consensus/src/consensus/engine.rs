@@ -31,8 +31,8 @@ use tempo_node::TempoFullNode;
 use tracing::info;
 
 use crate::{
-    VerificationMode, alias,
-    consensus::application,
+    alias,
+    consensus::{application, estimator},
     dkg,
     epoch::{self, SchemeProvider},
     peer_manager, storage,
@@ -71,7 +71,6 @@ pub struct Builder<TBlocker, TPeerManager> {
     pub mailbox_size: NonZeroUsize,
     pub max_peers: NonZeroU32,
     pub deque_size: usize,
-    pub verification_mode: VerificationMode,
 
     /// Maximum time to wait for the leader's proposal before timing out a view.
     ///
@@ -152,24 +151,7 @@ where
 
         let scheme_provider = SchemeProvider::new();
 
-        // The executor acknowledges finalized blocks only once the execution
-        // layer durably persisted them, which reth does in batches. Reth holds
-        // up to `persistence_backpressure_threshold + memory_block_buffer_target`
-        // unpersisted canonical blocks in memory before it stops processing
-        // engine requests, so marshal may dispatch as many unacknowledged
-        // blocks. Acknowledgements cannot stall with the queue full: reth's
-        // config validation requires this depth to exceed
-        // `persistence_threshold`, which must be crossed for reth to persist
-        // at all, and that in turn to exceed
-        // `memory_block_buffer_target + num_state_masking_blocks`, by which
-        // the durable frontier trails the head after a persistence run.
-        let engine_args = &execution_node.config.engine;
-        let max_pending_acks = engine_args
-            .persistence_backpressure_threshold()
-            .checked_add(engine_args.memory_block_buffer_target())
-            .and_then(|acks| usize::try_from(acks).ok())
-            .and_then(NonZeroUsize::new)
-            .ok_or_eyre("execution layer persistence settings yield no valid marshal ack depth")?;
+        let max_pending_acks = alias::marshal::max_pending_acks(&execution_node)?;
 
         // Boxed because marshal's init future is deeply nested: inlining it into
         // callers such as tempo-e2e's `TestingNode::start_inner` makes computing
@@ -301,7 +283,14 @@ where
         .await
         .wrap_err("failed initializing dkg manager")?;
 
-        let application = application::Inner::new(application::Config {
+        // Registered under the application's context to keep the metric names.
+        let estimator_metrics = estimator::Metrics::init(&context.child("application"));
+        let estimator_reporter = estimator::Reporter::new(
+            self.estimator.clone(),
+            epoch_strategy.clone(),
+            estimator_metrics.clone(),
+        );
+        let inner = application::Inner::new(application::Config {
             context: context.child("application"),
             public_key: self.signer.public_key(),
             executor: executor_mailbox.clone(),
@@ -311,15 +300,14 @@ where
                 executed_state: self.executed_state.clone(),
             },
             estimator: self.estimator.clone(),
+            estimator_metrics,
             epoch_strategy: epoch_strategy.clone(),
         });
-        let application = application::Factory::new(
-            &context,
-            application,
+        let application = application::Application::new(
+            context.child("application"),
+            inner,
             marshal_mailbox.clone(),
             epoch_strategy.clone(),
-            execution_node.chain_spec(),
-            self.verification_mode,
         );
 
         let epoch_manager_config = epoch::manager::Config {
@@ -355,6 +343,7 @@ where
             resolver_config,
             marshal,
 
+            estimator_reporter,
             epoch_manager_config,
 
             peer_manager,
@@ -401,6 +390,9 @@ where
     /// Listens to consensus events and syncs blocks from the network to the
     /// local node.
     marshal: crate::alias::marshal::Actor<TContext>,
+
+    /// Feeds finalized blocks from marshal into the proposal estimator.
+    estimator_reporter: estimator::Reporter,
 
     epoch_manager_config: epoch::manager::Config<TContext, TBlocker>,
 
@@ -516,7 +508,7 @@ where
         ));
 
         let marshal = self.marshal.start(
-            Reporters::from((self.epoch_manager_config.application.clone(), reporters)),
+            Reporters::from((self.estimator_reporter, reporters)),
             self.broadcast_mailbox,
             resolver,
         );

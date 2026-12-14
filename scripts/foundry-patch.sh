@@ -45,6 +45,25 @@ if grep -q '^\[patch\."https://github.com/tempoxyz/tempo"\]' "$FOUNDRY_CARGO"; t
   has_tempo_git_patch=true
 fi
 
+# ── Apply Tempo-side source patches to Foundry ─────────────────────────────
+# Foundry changes Tempo needs before they land upstream (each patch names its
+# upstream PR). A patch already in the checkout is skipped, so this keeps
+# working once Foundry merges it; drop the patch file then.
+# Absolute path: `git -C` resolves relative patch paths inside Foundry.
+FOUNDRY_PATCHES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/foundry-patches"
+for patch in "$FOUNDRY_PATCHES_DIR"/*.patch; do
+  [[ -e "$patch" ]] || continue
+  if git -C "$FOUNDRY_ROOT" apply --check "$patch" 2>/dev/null; then
+    git -C "$FOUNDRY_ROOT" apply "$patch"
+    echo "Applied Foundry patch $(basename "$patch")"
+  elif git -C "$FOUNDRY_ROOT" apply --reverse --check "$patch" 2>/dev/null; then
+    echo "Foundry already contains $(basename "$patch"), skipping"
+  else
+    echo "ERROR: Foundry patch $(basename "$patch") does not apply to $FOUNDRY_ROOT" >&2
+    exit 1
+  fi
+done
+
 # ── 0. Align Foundry's commonware with Tempo's ──────────────────────────────
 # Foundry pins commonware-* crates exactly (`=X`) in its workspace and in test
 # fixtures. Tempo's crates need its own commonware release, so rewrite those
@@ -148,13 +167,21 @@ else
 fi
 
 # ── 4. Patch [patch.crates-io] ──────────────────────────────────────────────
-# Upstream foundry pins some tempo crates to git revisions in [patch.crates-io].
-# Replace those with local paths so Cargo doesn't conflict. Tempo's own git
-# patches for other crates (e.g. reth-core) only apply inside the Tempo
-# workspace, so carry them over too.
+# Upstream foundry may pin some tempo crates to git revisions in
+# [patch.crates-io]. Replace only those with local paths so Cargo doesn't
+# conflict: patching the others would move the older crates.io tempo-* releases
+# that Foundry's other dependencies (such as mpp) use onto the local crates,
+# which they don't build against. Tempo's own git patches for other crates (e.g.
+# reth-core) only apply inside the Tempo workspace, so carry them over too.
+FOUNDRY_CRATES_IO_PATCHED="$(awk '
+  /^\[patch\.crates-io\]/ { in_section = 1; next }
+  in_section && /^\[/ { exit }
+  in_section && $1 ~ /^tempo-/ { print $1 }
+' "$FOUNDRY_CARGO")"
 CRATES_IO_PATCHES="$({
   while IFS=$'\t' read -r crate path; do
     [[ -n "$crate" ]] || continue
+    grep -qxF "$crate" <<< "$FOUNDRY_CRATES_IO_PATCHED" || continue
     printf '%s\t%s = { path = "%s/%s" }\n' "$crate" "$crate" "$TEMPO_ROOT" "$path"
   done <<< "$PATCHES"
   awk '
@@ -204,16 +231,14 @@ done <<< "$CRATES_IO_PATCHES"
 
 # ── 5. Patch evm2 ────────────────────────────────────────────────────────────
 # Tempo's reth crates and Foundry must share one evm2, and Foundry may depend on
-# a fork or another revision of it. Redirect every evm2 source in the graph to
-# Tempo's pinned revision. The redirect goes through evm2's pre-transfer URL,
-# which Cargo treats as another source, because it rejects a patch from the same
-# source.
+# a fork or another revision of it from git. Redirect every git evm2 source in
+# the graph to the crates.io release Tempo pins.
 EVM2_PATCH_URL="https://github.com/alloy-rs/evm2"
-EVM2_REV="$(sed -nE 's/^evm2 = \{.*rev = "([0-9a-f]+)".*/\1/p' "$TEMPO_CARGO" | head -n1)"
+EVM2_VERSION="$(sed -nE 's/^evm2 = \{.*version = "([^"]+)".*/\1/p' "$TEMPO_CARGO" | head -n1)"
 EVM2_PATCHES=""
-if [[ -n "$EVM2_REV" ]]; then
+if [[ -n "$EVM2_VERSION" ]]; then
   for crate in evm2 evm2-inspectors evm2-jit evm2-macros; do
-    EVM2_PATCHES+="$crate = { git = \"https://github.com/DaniPopes/evm2\", rev = \"$EVM2_REV\" }"$'\n'
+    EVM2_PATCHES+="$crate = \"$EVM2_VERSION\""$'\n'
   done
 fi
 
@@ -278,6 +303,12 @@ if [[ -f "$FOUNDRY_ROOT/crates/evm/evm/src/inspectors/stack.rs" ]]; then
     -e 's/(0\.\.=u8::MAX).filter(|\&op| filter.is_enabled(OpCode::new_or_unknown(op))).collect()/*filter/' \
     -e 's/, opcode::OpCode//' \
     "$FOUNDRY_ROOT/crates/evm/evm/src/inspectors/stack.rs"
+fi
+
+# alloy-eip7928 made CodeChange's new_code private behind an accessor.
+if [[ -f "$FOUNDRY_ROOT/crates/evm/core/src/fork/bal.rs" ]]; then
+  sed -i -E 's/\b(change|code)\.new_code\b([^(]|$)/\1.new_code()\2/g' \
+    "$FOUNDRY_ROOT/crates/evm/core/src/fork/bal.rs"
 fi
 
 # The interpreter no longer tracks step costs; match the tracer's gas accounting.

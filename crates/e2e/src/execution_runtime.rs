@@ -69,7 +69,6 @@ pub const TEST_MNEMONIC: &str = "test test test test test test test test test te
 #[derive(Default, Debug)]
 pub struct Builder {
     t12_time: Option<u64>,
-    t14_time: Option<u64>,
     t15_time: Option<u64>,
     epoch_length: Option<u64>,
     initial_dkg_outcome: Option<OnchainDkgOutcome>,
@@ -80,7 +79,6 @@ impl Builder {
     pub fn new() -> Self {
         Self {
             t12_time: None,
-            t14_time: None,
             t15_time: None,
             epoch_length: None,
             initial_dkg_outcome: None,
@@ -113,11 +111,6 @@ impl Builder {
         }
     }
 
-    /// Overrides T14 activation; `None` preserves the fixture schedule.
-    pub fn with_t14_time(self, t14_time: Option<u64>) -> Self {
-        Self { t14_time, ..self }
-    }
-
     pub fn with_t15_time(self, t15_time: Option<u64>) -> Self {
         Self { t15_time, ..self }
     }
@@ -125,7 +118,6 @@ impl Builder {
     pub fn launch(self) -> eyre::Result<ExecutionRuntime> {
         let Self {
             t12_time,
-            t14_time,
             t15_time,
             epoch_length,
             initial_dkg_outcome,
@@ -171,20 +163,17 @@ impl Builder {
             }
         }
 
-        if let Some(t14_time) = t14_time {
-            genesis
-                .config
-                .extra_fields
-                .insert_value("t14Time".to_string(), t14_time)
-                .unwrap();
-        }
-
         if let Some(t15_time) = t15_time {
             genesis
                 .config
                 .extra_fields
                 .insert_value("t15Time".to_string(), t15_time)
                 .unwrap();
+            // Keep T16 from activating before the overridden T15.
+            genesis
+                .config
+                .extra_fields
+                .insert("t16Time".to_string(), serde_json::Value::Null);
         }
 
         genesis.extra_data = initial_dkg_outcome.encode().into();
@@ -603,6 +592,10 @@ impl ExecutionRuntime {
                                 .extra_fields
                                 .insert_value("t15Time".to_string(), t15_time)
                                 .unwrap();
+                            genesis
+                                .config
+                                .extra_fields
+                                .insert("t16Time".to_string(), serde_json::Value::Null);
                             chain_spec = TempoChainSpec::from_genesis(genesis);
                         }
                         Message::RunAsync(fut) => {

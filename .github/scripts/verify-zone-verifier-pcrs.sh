@@ -1,30 +1,36 @@
 #!/usr/bin/env bash
-# Verify every zone verifier PCR entry against the prover image it names.
+# Verify each zone verifier PCR entry against its prover image.
 # Usage: verify-zone-verifier-pcrs.sh [path/to/pcrs.json]
 # Requires docker, jq and GH_TOKEN with read access to tempoxyz/tempo. For each entry:
+# - the image is a pinned prover digest and the commit a full tempoxyz/tempo commit URL;
 # - the commit exists on tempoxyz/tempo main and is the image's OCI revision;
-# - the image's own nitro-cli measures its EIF with the entry's PCRs;
-# - the image's Nitro PCR labels match both the entry and the measured EIF.
-# Field formats are enforced at compile time by crates/precompiles/build.rs.
+# - the image's own nitro-cli measures its EIF with its listed PCRs;
+# - the image's Nitro PCR labels match both its listed PCRs and the measured EIF.
+# PCR formats are enforced by the parser in crates/chainspec/src/zone_verifier.rs.
 set -euo pipefail
 
-pcrs=${1:-crates/precompiles/src/zone_verifier/pcrs.json}
+pcrs=${1:-crates/chainspec/src/zone_verifier/pcrs.json}
 eif_path=/opt/tempo-zone-prover/tempo-zone-prover.eif
 
 count=$(jq -er 'length' "$pcrs")
-echo "Verifying $count PCR entries from $pcrs"
+echo "Verifying $count entries from $pcrs"
 failed=0
 
-while read -r -u 3 fork; do
-  entry=$(jq -c --arg fork "$fork" '.[$fork]' "$pcrs")
+while read -r -u 3 entry; do
   field() { jq -er --arg key "$1" '.[$key]' <<<"$entry"; }
+  fork=$(field fork)
   image=$(field image)
-  sha=$(field commit)
-  sha=${sha##*/}
+  commit=$(field commit)
+  sha=${commit##*/}
   expected=$(jq -cS '.pcrs' <<<"$entry")
   indexes=$(jq -c '.pcrs | keys' <<<"$entry")
   fail() { echo "::error title=$fork PCRs::$*"; failed=1; }
   echo "::group::$fork: $image"
+
+  [[ "$image" =~ ^ghcr\.io/tempoxyz/tempo-zone-prover@sha256:[0-9a-f]{64}$ ]] ||
+    fail "image '$image' is not a ghcr.io/tempoxyz/tempo-zone-prover digest"
+  [[ "$commit" =~ ^https://github\.com/tempoxyz/tempo/commit/[0-9a-f]{40}$ ]] ||
+    fail "commit '$commit' is not a full tempoxyz/tempo commit URL"
 
   # `behind` or `identical` means the commit is an ancestor of main.
   status=$(gh api "repos/tempoxyz/tempo/compare/main...$sha" --jq .status 2>/dev/null || echo missing)
@@ -53,6 +59,6 @@ while read -r -u 3 fork; do
   [[ "$label_pcrs" == "$measured" ]] || fail "image PCR labels $label_pcrs differ from EIF measurements $measured"
 
   echo "::endgroup::"
-done 3< <(jq -r 'keys_unsorted[]' "$pcrs")
+done 3< <(jq -c '.[] | {fork: .hardfork} + .nitroV1' "$pcrs")
 
 exit "$failed"

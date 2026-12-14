@@ -194,9 +194,11 @@ fn spawn_subscription(
                         target: "zone::rpc",
                         subscription = ?subscription_id,
                         err = %err,
-                        "ws subscription stream failed"
+                        "ws subscription stream failed, closing session"
                     );
-                    break;
+                    // Closing tells the client, which would otherwise wait on a silent subscription.
+                    request_session_close(&close_session);
+                    return;
                 }
             };
 

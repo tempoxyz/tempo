@@ -13,12 +13,10 @@ pub(crate) fn check_caller(caller: Address, accounts: &[Address]) -> CallCheck {
         return CallCheck::Continue;
     }
     if StorageCtx::default().spec().is_t15() {
-        for &account in accounts {
-            match ZoneIdentity::new().can_read(caller, account) {
-                Ok(true) => return CallCheck::Continue,
-                Ok(false) => {}
-                Err(error) => return CallCheck::Error(error),
-            }
+        match ZoneIdentity::new().can_read_any(caller, accounts) {
+            Ok(true) => return CallCheck::Continue,
+            Ok(false) => {}
+            Err(error) => return CallCheck::Error(error),
         }
     }
     CallCheck::Revert(Unauthorized {}.abi_encode().into())

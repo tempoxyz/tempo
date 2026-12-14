@@ -2214,11 +2214,17 @@ fn l1_block_tracker_applies_only_newer_portal_pause_observations() {
     let tracker = L1BlockTracker::default();
     let block = |number: u64| NumHash::new(number, B256::with_last_byte(number as u8));
     assert!(!tracker.portal_paused());
-    assert_eq!(tracker.portal_pause_block(), None);
+    assert_eq!(
+        tracker.latest_portal_pause_state().map(|(block, _)| block),
+        None
+    );
 
     assert!(tracker.observe_portal_pause(block(11), true).unwrap());
     assert!(tracker.portal_paused());
-    assert_eq!(tracker.portal_pause_block(), Some(block(11)));
+    assert_eq!(
+        tracker.latest_portal_pause_state().map(|(block, _)| block),
+        Some(block(11))
+    );
 
     // Replayed older events cannot regress the finalized state.
     assert!(!tracker.observe_portal_pause(block(10), false).unwrap());
@@ -2226,7 +2232,10 @@ fn l1_block_tracker_applies_only_newer_portal_pause_observations() {
     // A repeated observation is idempotent and reports no change.
     assert!(!tracker.observe_portal_pause(block(11), true).unwrap());
     assert!(!tracker.observe_portal_pause(block(12), true).unwrap());
-    assert_eq!(tracker.portal_pause_block(), Some(block(12)));
+    assert_eq!(
+        tracker.latest_portal_pause_state().map(|(block, _)| block),
+        Some(block(12))
+    );
 
     assert!(tracker.observe_portal_pause(block(13), false).unwrap());
     assert!(!tracker.portal_paused());
@@ -2245,7 +2254,10 @@ fn l1_block_tracker_rejects_conflicting_portal_pause_observations() {
             .is_err()
     );
     assert!(tracker.portal_paused());
-    assert_eq!(tracker.portal_pause_block(), Some(block));
+    assert_eq!(
+        tracker.latest_portal_pause_state().map(|(block, _)| block),
+        Some(block)
+    );
 }
 
 #[tokio::test]
@@ -2286,7 +2298,10 @@ async fn sync_applies_portal_pause_before_enqueueing_the_pause_block() {
         11
     );
     assert!(tracker.portal_paused());
-    assert_eq!(tracker.portal_pause_block(), Some(anchor));
+    assert_eq!(
+        tracker.latest_portal_pause_state().map(|(block, _)| block),
+        Some(anchor)
+    );
     assert_eq!(queue.last_enqueued(), Some(anchor));
 }
 

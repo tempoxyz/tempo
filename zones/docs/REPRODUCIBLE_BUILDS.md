@@ -91,7 +91,7 @@ Dockerfile, `zones/scripts/reproducible-eif-build.sh`, genesis input and Nitro t
 Pin the exact Tempo genesis bytes before dispatching. For example:
 
 ```sh
-genesis_url=https://devnet-assets.tempoxyz.dev/tempo-devnet-nextfork.json
+genesis_url=https://devnet-assets.tempoxyz.net/tempo-devnet-nextfork.json
 curl --proto '=https' --proto-redir '=https' --fail --location \
   "$genesis_url" -o /tmp/prover-genesis.json
 genesis_sha256=$(sha256sum /tmp/prover-genesis.json | cut -d' ' -f1)

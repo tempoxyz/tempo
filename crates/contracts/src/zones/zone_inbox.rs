@@ -5,6 +5,8 @@ pub use IZoneInbox::{
     IZoneInboxErrors as ZoneInboxError, IZoneInboxEvents as ZoneInboxEvent, QueuedDeposit,
     TempoAdvanced_0 as LegacyTempoAdvanced, TempoAdvanced_1 as TempoAdvanced, VirtualDeposit,
     WithdrawalBounceBackDeposit,
+    WithdrawalBounceBackProcessed_0 as LegacyWithdrawalBounceBackProcessed,
+    WithdrawalBounceBackProcessed_1 as WithdrawalBounceBackProcessed,
 };
 
 use alloy_primitives::{Address, B256, keccak256};
@@ -151,6 +153,14 @@ crate::sol! {
 
         event WithdrawalBounceBackProcessed(address indexed zoneFallbackRecipient, address token, uint128 amount);
 
+        /// T15 bounce-back event with the withdrawal's `fallbackNonce`.
+        event WithdrawalBounceBackProcessed(
+            address indexed zoneFallbackRecipient,
+            uint64 indexed fallbackNonce,
+            address token,
+            uint128 amount
+        );
+
         event WithdrawalBounceBackPending(address indexed zoneFallbackRecipient, address token, uint128 amount);
 
         event RefundClaimed(address indexed recipient, address indexed token, uint128 amount);
@@ -215,16 +225,38 @@ impl EnabledToken {
 }
 
 impl WithdrawalBounceBackDeposit {
+    /// The withdrawal's `fallbackNonce`, which the portal encodes in `to`.
+    pub fn fallback_nonce(&self) -> u64 {
+        u64::from_be_bytes(
+            self.to.as_slice()[12..]
+                .try_into()
+                .expect("address suffix is eight bytes"),
+        )
+    }
+
     /// Build the event emitted after processing a withdrawal bounce-back.
     pub fn withdrawal_bounce_back_processed_event(
         &self,
         fallback_recipient: Address,
-    ) -> ZoneInboxEvent {
-        ZoneInboxEvent::withdrawal_bounce_back_processed(
-            fallback_recipient,
-            self.token,
-            self.amount,
-        )
+    ) -> WithdrawalBounceBackProcessed {
+        WithdrawalBounceBackProcessed {
+            zoneFallbackRecipient: fallback_recipient,
+            fallbackNonce: self.fallback_nonce(),
+            token: self.token,
+            amount: self.amount,
+        }
+    }
+
+    /// Build the pre-T15 event emitted after processing a withdrawal bounce-back.
+    pub fn legacy_withdrawal_bounce_back_processed_event(
+        &self,
+        fallback_recipient: Address,
+    ) -> LegacyWithdrawalBounceBackProcessed {
+        LegacyWithdrawalBounceBackProcessed {
+            zoneFallbackRecipient: fallback_recipient,
+            token: self.token,
+            amount: self.amount,
+        }
     }
 
     /// Build the event emitted after parking a failed withdrawal bounce-back.

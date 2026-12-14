@@ -11,14 +11,6 @@ on:
     - cron: "0 2 * * *"
   workflow_dispatch:
     inputs:
-      cloud:
-        description: Cloud provider used for disposable benchmark infrastructure.
-        type: choice
-        required: true
-        default: gcp
-        options:
-          - aws
-          - gcp
       force:
         description: Force a run when Tempo main has not changed.
         type: boolean
@@ -45,7 +37,7 @@ on:
         required: true
         default: "10"
       regions:
-        description: Comma-separated cloud regions. Empty uses the selected cloud's defaults.
+        description: Comma-separated GCP regions. Empty uses the default regions.
         type: string
         required: false
         default: ""
@@ -88,7 +80,7 @@ jobs:
       should-run: ${{ steps.refs.outputs.should-run }}
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Checkout Tempo main
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -153,14 +145,13 @@ jobs:
     needs: resolve-refs
     if: needs.resolve-refs.outputs.should-run == 'true'
     name: bench-e2e-multi-region-scheduled
-    uses: ./.github/workflows/bench-e2e-multi-region.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/bench-e2e-multi-region.yml
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
     with:
-      cloud: ${{ inputs.cloud || 'gcp' }}
       baseline: ${{ needs.resolve-refs.outputs.baseline-ref }}
       baseline-name: ${{ needs.resolve-refs.outputs.baseline-name }}
       feature: ${{ needs.resolve-refs.outputs.feature-ref }}
@@ -203,7 +194,7 @@ jobs:
       contents: read
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Write successful Tempo main ref
         env:
@@ -229,15 +220,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       id-token: write
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
 
       - name: Alert reth on-call
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          SLACK_BENCH_BOT_TOKEN: ${{ secrets.SLACK_BENCH_BOT_TOKEN }}
           BENCH_JOB_RESULTS: ${{ toJSON(needs) }}
         with:
           retries: 0
@@ -248,8 +244,6 @@ jobs:
               .filter(([, job]) => job.result === 'failure').map(([name]) => name);
             if (!failedJobs.length) return;
 
-            const token = process.env.SLACK_BENCH_BOT_TOKEN;
-            if (!token) throw new Error('SLACK_BENCH_BOT_TOKEN is required for nightly failure alerts');
             const attempt = process.env.GITHUB_RUN_ATTEMPT;
             const url = `https://github.com/tempoxyz/tempo/actions/runs/${context.runId}/attempts/${attempt}`;
             const text = [
@@ -257,19 +251,11 @@ jobs:
               `*Failed jobs:* ${failedJobs.join(', ')} · *Attempt:* ${attempt}`,
               `<${url}|View failed benchmark run>`,
             ].join('\n');
-            // Do not automatically retry an ambiguous POST: it may already have delivered.
-            const response = await fetch('https://slack.com/api/chat.postMessage', {
-              method: 'POST',
-              headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                channel: 'C0AGD5Z83T6', // #eng-bench-alerts
-                text,
-                unfurl_links: false,
-                unfurl_media: false,
-              }),
-              signal: AbortSignal.timeout(15000),
+            const { postMessage } = require('./.github/scripts/bench-slack-post.js');
+            const result = await postMessage(core, 'tempo-bench-alerts', {
+              channel: 'C0AGD5Z83T6', // #eng-bench-alerts
+              text,
+              unfurl_links: false,
+              unfurl_media: false,
             });
-            if (!response.ok) throw new Error(`Slack alert failed: HTTP ${response.status}`);
-            const result = await response.json();
-            if (!result.ok) throw new Error(`Slack alert failed: ${result.error || 'unknown error'}`);
-            core.info(`Nightly failure alert posted to ${result.channel} at ${result.ts}`);
+            core.info('Nightly failure alert posted to ' + result.channel + ' at ' + result.ts);
