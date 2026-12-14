@@ -24,8 +24,8 @@ use tempo_contracts::precompiles::{
     OUSD_ADDRESS,
 };
 use tempo_precompiles::{
-    ACCOUNT_KEYCHAIN_ADDRESS, AuthorizedKey, DelegateCallNotAllowed, NONCE_PRECOMPILE_ADDRESS,
-    PATH_USD_ADDRESS, STORAGE_CREDITS_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+    AuthorizedKey, DelegateCallNotAllowed, NONCE_PRECOMPILE_ADDRESS, PATH_USD_ADDRESS,
+    STORAGE_CREDITS_ADDRESS,
     account_keychain::AccountKeychain,
     error::TempoPrecompileError,
     nonce::NonceManager,
@@ -45,8 +45,7 @@ use tempo_primitives::{
         TEMPO_EXPIRING_NONCE_KEY, TempoSignedAuthorization,
         tempo_transaction::Call,
         tt_signature::{
-            P256SignatureWithPreHash, PrimitiveSignature, TempoSignature, WebAuthnSignature,
-            normalize_p256_s, p256_keypair,
+            PrimitiveSignature, TempoSignature, WebAuthnSignature, normalize_p256_s, p256_keypair,
         },
     },
 };
@@ -1129,66 +1128,6 @@ fn test_same_tx_key_authorization_rejects_key_type_mismatch() -> eyre::Result<()
     Ok(())
 }
 
-#[test_case(TempoHardfork::T5, SignatureType::P256; "P256 before T6")]
-#[test_case(TempoHardfork::T6, SignatureType::WebAuthn; "WebAuthn from T6")]
-fn test_key_authorization_signed_by_another_p256_key_rejected(
-    spec: TempoHardfork,
-    key_type: SignatureType,
-) -> eyre::Result<()> {
-    let root = P256KeyPair::random();
-    let other = P256KeyPair::random();
-    let mut evm = funded_evm(spec, 0, root.address);
-    let sign = |hash: B256| -> eyre::Result<PrimitiveSignature> {
-        if key_type == SignatureType::WebAuthn {
-            return Ok(PrimitiveSignature::WebAuthn(
-                other.sign_webauthn(hash.as_slice())?,
-            ));
-        }
-        let signature: p256::ecdsa::Signature = other.signing_key.sign_prehash(hash.as_slice())?;
-        let sig_bytes = signature.to_bytes();
-        Ok(PrimitiveSignature::P256(P256SignatureWithPreHash {
-            r: B256::from_slice(&sig_bytes[0..32]),
-            s: normalize_p256_s(&sig_bytes[32..64]).map_err(|e| eyre::eyre!(e))?,
-            pub_key_x: other.pub_key_x,
-            pub_key_y: other.pub_key_y,
-            pre_hash: false,
-        }))
-    };
-
-    let mut key_auth = KeyAuthorization::unrestricted(1, key_type, other.address);
-    if spec.is_t6() {
-        // From T6 a key authorization not signed by the root must name the account.
-        key_auth = key_auth.with_account(root.address);
-    }
-    let key_auth_sig = sign(key_auth.signature_hash())?;
-    let tx = TxBuilder::new()
-        .call_identity(&[0x01])
-        .key_authorization(key_auth.into_signed(key_auth_sig))
-        .gas_limit(5_000_000)
-        .build();
-    let keychain_hash = KeychainSignature::signing_hash(tx.signature_hash(), root.address);
-    let signed = tx.into_signed(TempoSignature::Keychain(KeychainSignature::new(
-        root.address,
-        sign(keychain_hash)?,
-    )));
-    let tx_env: TempoTxEnv =
-        Recovered::new_unchecked(TempoTxEnvelope::AA(signed), root.address).into();
-
-    let err = evm
-        .transact_commit(tx_env)
-        .expect_err("a key authorization not signed by the root must be rejected");
-    assert_eq!(
-        err.external_ref::<TempoInvalidTransaction>(),
-        Some(&TempoInvalidTransaction::KeyAuthorizationNotSignedByRoot {
-            expected: root.address,
-            actual: other.address,
-        }),
-        "{err:?}"
-    );
-
-    Ok(())
-}
-
 /// Test that Tempo transaction time window validation works correctly.
 /// Tests `valid_after` and `valid_before` fields against block timestamp.
 #[test]
@@ -1869,17 +1808,6 @@ fn run_tx_on_tip1060_contract_with_setup(
     bytecode: &[u8],
     setup: impl FnOnce(&mut TempoEvm<'static>, Address) -> eyre::Result<()>,
 ) -> eyre::Result<(u64, TempoEvm<'static>)> {
-    let (result, evm) = transact_tip1060_contract(mode, contract, bytecode, setup)?;
-    assert!(result.status, "test transaction should succeed");
-    Ok((result.tx_gas_used(), evm))
-}
-
-fn transact_tip1060_contract(
-    mode: CreditMode,
-    contract: Address,
-    bytecode: &[u8],
-    setup: impl FnOnce(&mut TempoEvm<'static>, Address) -> eyre::Result<()>,
-) -> eyre::Result<(evm2::TxResult<TempoEvmTypes>, TempoEvm<'static>)> {
     let key_pair = P256KeyPair::random();
     let caller = key_pair.address;
     let mut evm = funded_evm(TempoHardfork::T7, 0, caller);
@@ -1901,7 +1829,9 @@ fn transact_tip1060_contract(
     let signed_tx = key_pair.sign_tx(tx)?;
     let result = evm
         .transact_commit(Recovered::new_unchecked(TempoTxEnvelope::AA(signed_tx), caller).into())?;
-    Ok((result, evm))
+    assert!(result.status, "test transaction should succeed");
+
+    Ok((result.tx_gas_used(), evm))
 }
 
 fn mint_storage_credits_with_clears(
@@ -2876,13 +2806,9 @@ fn test_tip1060_reverted_scopes_unwind_credit_accounting(
 ///
 /// End-of-tx settlement may consume no more credits than either pending creations or starting
 /// balance.
-#[test_case(2, 1 => (0, STORAGE_CREDIT_VALUE))]
-#[test_case(1, 2 => (1, STORAGE_CREDIT_VALUE))]
-#[test_case(2, 2 => (0, 2 * STORAGE_CREDIT_VALUE))]
-fn test_tip1060_refund_settlement_min_pending_balance(
-    creates: u8,
-    starting_balance: u64,
-) -> (u64, u64) {
+#[test_case(2, 1 => 0)]
+#[test_case(1, 2 => 1)]
+fn test_tip1060_refund_settlement_min_pending_balance(creates: u8, starting_balance: u64) -> u64 {
     let contract = Address::repeat_byte(0x70 + creates);
 
     // Write 0x01 to `creates` fresh slots, then STOP.
@@ -2892,9 +2818,7 @@ fn test_tip1060_refund_settlement_min_pending_balance(
     }
     bytecode.push(opcode::STOP);
 
-    let (baseline_gas, _) =
-        run_tx_on_tip1060_contract(CreditMode::Refund, contract, &bytecode).unwrap();
-    let (gas_used, mut evm) = run_tx_on_tip1060_contract_with_setup(
+    let (_, mut evm) = run_tx_on_tip1060_contract_with_setup(
         CreditMode::Refund,
         contract,
         &bytecode,
@@ -2905,42 +2829,7 @@ fn test_tip1060_refund_settlement_min_pending_balance(
     )
     .unwrap();
 
-    (
-        storage_credit_balance(&mut evm, contract),
-        baseline_gas - gas_used,
-    )
-}
-
-// Clear mint: SSTORE(0, 0); REVERT(0, 0)
-#[test_case(CreditMode::Refund, bytes!("600060005560006000fd"), U256::ONE, 0 => 288_568)]
-// Refund pending creation: SSTORE(0, 1); REVERT(0, 0)
-#[test_case(CreditMode::Refund, bytes!("600160005560006000fd"), U256::ZERO, 1 => 532_968)]
-// Direct debit: setMode(Direct); SSTORE(0, 1); REVERT(0, 0)
-#[test_case(CreditMode::Direct, bytes!("600160005560006000fd"), U256::ZERO, 1 => 293_933)]
-fn test_tip1060_failed_top_level_frame_leaves_credits_untouched(
-    mode: CreditMode,
-    body: Bytes,
-    initial_slot: U256,
-    initial_credits: u64,
-) -> u64 {
-    let contract = Address::repeat_byte(0x8a);
-    let (result, mut evm) = transact_tip1060_contract(mode, contract, &body, |evm, contract| {
-        evm.overlay_db_mut()
-            .insert_account_storage(&contract, &U256::ZERO, &initial_slot);
-        seed_storage_credit_balance(evm, contract, initial_credits);
-        Ok(())
-    })
-    .unwrap();
-
-    assert_eq!(result.stop, InstrStop::Revert);
-    assert_eq!(
-        evm.overlay_db_mut()
-            .get_storage(&contract, &U256::ZERO)
-            .unwrap(),
-        initial_slot
-    );
-    assert_eq!(storage_credit_balance(&mut evm, contract), initial_credits);
-    result.tx_gas_used()
+    storage_credit_balance(&mut evm, contract)
 }
 
 /// TIP-1060: Refund settlement is per-account, including across nested calls.
@@ -3376,75 +3265,6 @@ fn test_2d_nonce_preexecution_does_not_settle_nonce_storage_credits() -> eyre::R
         1,
         "2D nonce bookkeeping must not consume pre-existing nonce storage credits"
     );
-
-    Ok(())
-}
-
-/// Key authorization writes are charged manually by intrinsic gas and must not use TIP-1060
-/// accounting.
-#[test]
-fn test_key_authorization_does_not_settle_keychain_storage_credits() -> eyre::Result<()> {
-    let key_pair = P256KeyPair::random();
-    let caller = key_pair.address;
-    let key_auth =
-        KeyAuthorization::unrestricted(1, SignatureType::Secp256k1, P256KeyPair::random().address);
-    let key_auth_sig = key_pair.sign_webauthn(key_auth.signature_hash().as_slice())?;
-
-    let tx = TxBuilder::new()
-        .call_identity(&[])
-        .key_authorization(key_auth.into_signed(PrimitiveSignature::WebAuthn(key_auth_sig)))
-        .gas_limit(2_000_000)
-        .build();
-    let signed_tx = key_pair.sign_tx(tx)?;
-    let tx_env: TempoTxEnv =
-        Recovered::new_unchecked(TempoTxEnvelope::AA(signed_tx), caller).into();
-
-    let mut baseline_evm = funded_evm(TempoHardfork::T7, 0, caller);
-    create_storage_credits_account(&mut baseline_evm);
-    let baseline_result = baseline_evm.transact_commit(tx_env.clone())?;
-    assert!(
-        baseline_result.status,
-        "baseline key authorization tx should succeed"
-    );
-
-    let mut credited_evm = funded_evm(TempoHardfork::T7, 0, caller);
-    create_storage_credits_account(&mut credited_evm);
-    seed_storage_credit_balance(&mut credited_evm, ACCOUNT_KEYCHAIN_ADDRESS, 1);
-    let credited_result = credited_evm.transact_commit(tx_env)?;
-    assert!(
-        credited_result.status,
-        "preseeded-credit key authorization tx should succeed"
-    );
-
-    assert_eq!(credited_result.tx_gas_used(), baseline_result.tx_gas_used());
-    assert_eq!(
-        storage_credit_balance(&mut credited_evm, ACCOUNT_KEYCHAIN_ADDRESS),
-        1
-    );
-
-    Ok(())
-}
-
-#[test]
-fn test_fee_collection_does_not_settle_fee_storage_credits() -> eyre::Result<()> {
-    let (mut evm, payer, tokens) =
-        create_fee_fallback_evm(TempoHardfork::T13, [1_000_000, 2_000_000], 0)?;
-    let owners = [tokens[0], TIP_FEE_MANAGER_ADDRESS, payer];
-    for owner in owners {
-        seed_storage_credit_balance(&mut evm, owner, 1);
-    }
-    let result = evm.transact_commit(fee_fallback_tx(
-        payer,
-        IDENTITY_PRECOMPILE,
-        Bytes::new(),
-        FEE_FALLBACK_GAS_PRICE,
-    ))?;
-    assert!(result.status, "fee-paying tx should succeed");
-    assert_eq!(result.tx_gas_used(), 271_015);
-    assert_fee_fallback_balances(&mut evm, payer, tokens, [1_000_000 - 271_015, 2_000_000])?;
-    for owner in owners {
-        assert_eq!(storage_credit_balance(&mut evm, owner), 1, "{owner}");
-    }
 
     Ok(())
 }

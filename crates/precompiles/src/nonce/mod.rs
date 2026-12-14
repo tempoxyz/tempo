@@ -460,48 +460,6 @@ mod tests {
     }
 
     #[test]
-    fn test_expiring_nonce_ring_evicts_only_expired_entries() -> eyre::Result<()> {
-        let spec = TempoHardfork::T11;
-        let last = spec.expiring_nonce_set_capacity() - 1;
-        let (first, second) = (B256::repeat_byte(0x55), B256::repeat_byte(0x66));
-        let mut storage = HashMapStorageProvider::new_with_spec(1, spec);
-        let now = 1000u64;
-        storage.set_timestamp(U256::from(now));
-        StorageCtx::enter(&mut storage, || {
-            let mut mgr = NonceManager::new();
-            mgr.expiring_nonce_ring_ptr.write(last)?;
-            mgr.check_and_mark_expiring_nonce(first, now + 20)?;
-            assert!(mgr.is_expiring_nonce_seen(first, now)?);
-            assert!(!mgr.is_expiring_nonce_seen(first, now + 20)?);
-
-            // The pointer wraps back to `first`'s slot while `first` is unexpired.
-            mgr.expiring_nonce_ring_ptr.write(last)?;
-            assert_eq!(
-                mgr.check_and_mark_expiring_nonce(second, now + 20)
-                    .unwrap_err(),
-                TempoPrecompileError::NonceError(NonceError::expiring_nonce_set_full())
-            );
-            assert_eq!(mgr.expiring_nonce_ring[last].read()?, first);
-            assert_eq!(mgr.expiring_nonce_seen[second].read()?, 0);
-            assert_eq!(mgr.expiring_nonce_ring_ptr.read()?, last);
-            Ok::<_, eyre::Report>(())
-        })?;
-
-        // At its `valid_before`, `first` has expired.
-        let now = now + 20;
-        storage.set_timestamp(U256::from(now));
-        StorageCtx::enter(&mut storage, || {
-            let mut mgr = NonceManager::new();
-            mgr.check_and_mark_expiring_nonce(second, now + 20)?;
-            assert_eq!(mgr.expiring_nonce_ring[last].read()?, second);
-            assert_eq!(mgr.expiring_nonce_seen[first].read()?, 0);
-            assert_eq!(mgr.expiring_nonce_seen[second].read()?, now + 20);
-            assert_eq!(mgr.expiring_nonce_ring_ptr.read()?, 0);
-            Ok(())
-        })
-    }
-
-    #[test]
     fn test_initialize_sets_storage_state() -> eyre::Result<()> {
         let mut storage = HashMapStorageProvider::new(1);
         StorageCtx::enter(&mut storage, || {

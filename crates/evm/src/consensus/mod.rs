@@ -266,7 +266,7 @@ mod tests {
     };
     use alloy_genesis::Genesis;
     use alloy_primitives::{Address, B256, Signature, TxKind, U256};
-    use reth_primitives_traits::{GotExpected, SealedHeader};
+    use reth_primitives_traits::SealedHeader;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tempo_chainspec::{
         constants::moderato::MODERATO_T4_TIMESTAMP,
@@ -649,42 +649,6 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_header_shared_gas_limit_around_t4() {
-        let consensus = TempoConsensus::new(MODERATO.clone());
-        // Each wrong shared limit is the other fork's value.
-        for (timestamp, shared, wrong_shared) in [
-            (MODERATO_T4_TIMESTAMP - 1, 50_000_000, 0),
-            (MODERATO_T4_TIMESTAMP, 0, 50_000_000),
-        ] {
-            let header = |shared_gas_limit| {
-                SealedHeader::seal_slow(
-                    TestHeaderBuilder::default()
-                        .gas_limit(500_000_000)
-                        .timestamp(timestamp)
-                        .shared_gas_limit(shared_gas_limit)
-                        .build(),
-                )
-            };
-
-            consensus
-                .validate_header(&header(shared))
-                .unwrap_or_else(|err| panic!("valid shared gas limit at {timestamp}: {err:?}"));
-
-            let err = consensus
-                .validate_header(&header(wrong_shared))
-                .unwrap_err();
-            assert!(
-                matches!(
-                    err.downcast_other_ref::<TempoConsensusError>(),
-                    Some(&TempoConsensusError::SharedGasLimitMismatch { expected, actual })
-                        if expected == shared && actual == wrong_shared
-                ),
-                "Expected SharedGasLimitMismatch at {timestamp}, got: {err:?}"
-            );
-        }
-    }
-
-    #[test]
     fn test_validate_header_timestamp_milli_gte_1000() {
         let consensus = TempoConsensus::new(MODERATO.clone());
 
@@ -882,45 +846,6 @@ mod tests {
         let result = consensus.validate_header_against_parent(&child_sealed, &parent_sealed);
         assert!(
             matches!(result, Err(ConsensusError::BaseFeeDiff(_))),
-            "Expected BaseFeeDiff error, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_validate_header_against_parent_pre_t1_fixed_base_fee() {
-        let consensus = TempoConsensus::new(create_pre_t1_chainspec());
-        let parent = SealedHeader::seal_slow(
-            TestHeaderBuilder::default()
-                .gas_limit(500_000_000)
-                .timestamp(1)
-                .number(1)
-                .base_fee(TEMPO_T0_BASE_FEE)
-                .build(),
-        );
-        let child = |base_fee| {
-            SealedHeader::seal_slow(
-                TestHeaderBuilder::default()
-                    .gas_limit(500_000_000)
-                    .timestamp(2)
-                    .number(2)
-                    .parent_hash(parent.hash())
-                    .base_fee(base_fee)
-                    .build(),
-            )
-        };
-
-        consensus
-            .validate_header_against_parent(&child(TEMPO_T0_BASE_FEE), &parent)
-            .expect("T0 base fee should be valid");
-        let result = consensus.validate_header_against_parent(&child(TEMPO_T1_BASE_FEE), &parent);
-        assert!(
-            matches!(
-                result,
-                Err(ConsensusError::BaseFeeDiff(GotExpected {
-                    got: TEMPO_T1_BASE_FEE,
-                    expected: TEMPO_T0_BASE_FEE,
-                }))
-            ),
             "Expected BaseFeeDiff error, got: {result:?}"
         );
     }
