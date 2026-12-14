@@ -518,7 +518,10 @@ where
 
             self.update_verifications();
             self.start_next_execution_task();
+            // A build can suppress the fetch, and a retained body can make
+            // a convergence probe ready without another wakeup.
             self.update_block_fetches();
+            self.start_convergence_probe_if_idle();
             self.update_fcu_heartbeat_timer();
 
             select! {
@@ -1320,6 +1323,7 @@ where
         }
 
         self.start_next_execution_task();
+        self.start_convergence_probe_if_idle();
         if !self.execution_task.is_none() {
             return;
         }
@@ -1714,9 +1718,8 @@ where
         }
     }
 
-    /// Schedules forkchoice updates, finalized deliveries, consensus work,
-    /// then pending-head convergence. One FCU may commit several finalized
-    /// deliveries.
+    /// Schedules forkchoice updates, finalized deliveries, and consensus work.
+    /// One FCU may commit several finalized deliveries.
     #[instrument(
         skip_all,
         fields(
@@ -1791,10 +1794,12 @@ where
                 block,
             );
             self.set_execution_task(ExecutionTask::new(ExecutionTaskType::Verify, fut));
-            return;
         }
+    }
 
-        if let Some(walk) = &mut self.convergence
+    fn start_convergence_probe_if_idle(&mut self) {
+        if self.execution_task.is_none()
+            && let Some(walk) = &mut self.convergence
             && matches!(walk.step, WalkStep::Probe)
         {
             let block = walk.probe();
