@@ -722,14 +722,21 @@ pub(in crate::dst::executor) async fn simulate(
                     Transition::Enter(epoch, scheme) => {
                         let scheme = *scheme;
                         ensure!(node.active.is_none(), "overlapping epochs on {i}");
+                        // Scheme::signer checks the polynomial at the supplied index.
+                        // This fixed committee also requires the share to belong to this peer.
+                        ensure!(
+                            scheme.share().is_some_and(|share| {
+                                scheme.participants().get(usize::from(share.index))
+                                    == Some(&validators[i])
+                            }),
+                            "peer {i} entered epoch {epoch} without its own signing share"
+                        );
                         events.lock().dkg_enters += 1;
                         if !epoch.is_zero() {
                             if node.scheme.polynomial() != scheme.polynomial() {
                                 events.lock().reshared += 1;
                             }
-                            if scheme.share().is_some() {
-                                events.lock().next_signers += 1;
-                            }
+                            events.lock().next_signers += 1;
                             ensure!(epoch == node.epoch.next(), "skipped epoch");
                             node.provider.register(epoch, scheme.clone());
                             let h = epoch.get() * epoch_len - 1;

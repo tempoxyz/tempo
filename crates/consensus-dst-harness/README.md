@@ -294,5 +294,7 @@ It permits duplicate broadcasts and a notarize followed by a nullify. It also ch
 marshal cursors against the height and hash of the durable block, agreement at every reported height, and that all four
 validators finish on the same block. At every epoch entry it compares the installed
 polynomial and signers with the finalized boundary outcome, including the last epoch
-that does not propose any blocks. Feature counts
+that does not propose any blocks. Every member of the fixed committee must enter with
+its own signing share, even when a failed ceremony carries the old polynomial forward.
+Feature counts
 sum events across validators and can include repeated certificates; heights are per chain.

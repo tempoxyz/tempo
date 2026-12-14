@@ -549,6 +549,7 @@ fn validators(tape: &[u8]) -> executor::Report {
         4 * (report.heights.network_tip + 1)
     );
     assert_eq!(report.features.dkg_enters, 4 * (report.features.epochs + 1));
+    assert_eq!(report.features.next_signers, 4 * report.features.epochs);
     report
 }
 
@@ -568,7 +569,6 @@ fn simplex_journals_replay_across_a_real_dkg_transition() {
     );
     assert_eq!(report.heights.network_tip, 31);
     assert_eq!(report.features.simplex_restarts, 2);
-    assert_eq!(report.features.next_signers, 8);
     assert_eq!(report.features.checked_votes, 259);
     assert_eq!(report.features.quorum_reports, 130);
     assert_eq!(report.features.reshared, 8);
