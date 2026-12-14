@@ -214,6 +214,16 @@ fn blockchain(fork: TempoHardfork, blocks: Vec<Vec<Bytes>>) -> TempoBlockchainIn
     }
 }
 
+/// A T15 chain of one block of `txs` whose fees go to [`RECIPIENT`].
+fn t15_block_paying_recipient(txs: Vec<Bytes>) -> TempoBlockchainInput {
+    let mut input = blockchain(TempoHardfork::T15, vec![txs]);
+    input.blocks.as_mut_slice()[0].header = BlockHeaderInput::Context(BlockContextInput {
+        beneficiary: RECIPIENT,
+        ..context(TempoHardfork::T15, 0)
+    });
+    input
+}
+
 fn execute(l1: L1StateInput, input: TempoBlockchainInput) -> TempoExecutionOutcome {
     let input = TempoHarnessInput::Blockchain(input);
     let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(ZoneHarnessInput { l1, input })
@@ -316,12 +326,7 @@ fn a_reverted_zone_tx_keeps_only_its_fee_settlement() {
     )
     .encoded_2718()
     .into();
-    let mut input = blockchain(TempoHardfork::T15, vec![vec![overspend]]);
-    input.blocks.as_mut_slice()[0].header = BlockHeaderInput::Context(BlockContextInput {
-        beneficiary: RECIPIENT,
-        ..context(TempoHardfork::T15, 0)
-    });
-    let outcome = execute(l1(true), input);
+    let outcome = execute(l1(true), t15_block_paying_recipient(vec![overspend]));
     assert_eq!(
         receipts(&outcome),
         [ADVANCED, (TxIndex::Input(0), TxOutcome::Revert)]
@@ -364,18 +369,13 @@ fn an_access_key_pays_its_zone_fee_from_its_limit() {
     )))
     .encoded_2718()
     .into();
-    let mut input = blockchain(
-        TempoHardfork::T15,
-        vec![vec![
+    let outcome = execute(
+        l1(true),
+        t15_block_paying_recipient(vec![
             call(0, ACCOUNT_KEYCHAIN_ADDRESS, authorize.abi_encode()),
             spend,
-        ]],
+        ]),
     );
-    input.blocks.as_mut_slice()[0].header = BlockHeaderInput::Context(BlockContextInput {
-        beneficiary: RECIPIENT,
-        ..context(TempoHardfork::T15, 0)
-    });
-    let outcome = execute(l1(true), input);
     assert_eq!(
         receipts(&outcome),
         [
