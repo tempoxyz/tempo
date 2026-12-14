@@ -1265,9 +1265,10 @@ fn graft_beyond_capacity_is_refused_and_rotates() {
 }
 
 /// A request is answered with the latest certificate, at most once a second
-/// per peer. A refused request is answered too, so the peer does not wait.
+/// per peer and once per certificate. A refused request is answered too, so
+/// the peer does not wait.
 #[test_traced]
-fn request_is_answered_once_a_second_per_peer() {
+fn request_is_answered_once_a_second_and_once_per_certificate() {
     deterministic::Runner::default().start(|mut context| async move {
         let mut rig = start(&mut context);
         rig.publish(5);
@@ -1278,8 +1279,13 @@ fn request_is_answered_once_a_second_per_peer() {
         say(&rig, peer(1), v2::Message::Get { after: round(4) }).await;
         wait_until(&context, || rig.relayed(peer(1)).len() == 3).await;
         context.sleep(Duration::from_secs(1)).await;
+        // The peer was sent this certificate.
         say(&rig, peer(1), v2::Message::Get { after: round(4) }).await;
         wait_until(&context, || rig.relayed(peer(1)).len() == 4).await;
+        rig.publish(6);
+        wait_until(&context, || rig.relayed(peer(1)).len() == 5).await;
+        say(&rig, peer(1), v2::Message::Get { after: round(4) }).await;
+        wait_until(&context, || rig.relayed(peer(1)).len() == 6).await;
 
         assert_eq!(
             heard(&mut rig, peer(1)),
@@ -1287,7 +1293,9 @@ fn request_is_answered_once_a_second_per_peer() {
                 v2::Message::Announce(round(5)),
                 v2::Message::Finalization(rig.certificate(5)),
                 v2::Message::Choke,
-                v2::Message::Finalization(rig.certificate(5)),
+                v2::Message::Choke,
+                v2::Message::Announce(round(6)),
+                v2::Message::Finalization(rig.certificate(6)),
             ]
         );
     });
@@ -1914,6 +1922,55 @@ fn answer_and_refusal_of_one_peer_are_told_apart() {
         );
         context.sleep(Duration::from_secs(3)).await;
         assert!(rig.peer_control.disconnected().is_empty());
+    });
+}
+
+/// The answers are shared between the peers that ask. Two peers that ask for
+/// every round as soon as it exists do not keep a third from being answered.
+#[test_traced]
+fn peers_that_ask_most_do_not_take_every_answer() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        for id in 1..=3 {
+            rig.connect(peer(id), Version::V2);
+        }
+
+        // 18 rounds in 9 seconds.
+        for view in 5..=22 {
+            rig.publish(view);
+            context.sleep(Duration::from_millis(10)).await;
+            for id in 1..=2 {
+                say(&rig, peer(id), v2::Message::Get { after: round(0) }).await;
+            }
+            context.sleep(Duration::from_millis(240)).await;
+            say(
+                &rig,
+                peer(3),
+                v2::Message::Get {
+                    after: round(view - 1),
+                },
+            )
+            .await;
+            context.sleep(Duration::from_millis(250)).await;
+            // Read the answers so the peers' queues do not fill.
+            for id in 1..=3 {
+                let _ = rig.relayed(peer(id));
+            }
+        }
+
+        let answers = |rig: &mut Rig, id| {
+            heard(rig, peer(id))
+                .iter()
+                .filter(|message| matches!(message, v2::Message::Finalization(_)))
+                .count()
+        };
+        let answered = [1, 2, 3].map(|id| answers(&mut rig, id));
+        // Three peers share two answers a second, so each is answered about
+        // every 1.5 seconds.
+        assert!(
+            answered.iter().all(|answers| (5..=6).contains(answers)),
+            "answers per peer: {answered:?}",
+        );
     });
 }
 

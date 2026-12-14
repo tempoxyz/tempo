@@ -224,6 +224,8 @@ enum Adversary {
     /// Announces a round far ahead, accepts every graft, and sends no
     /// certificate.
     Squatter,
+    /// Asks every peer for a certificate ten times a second.
+    Hog,
     /// Announces every round and answers grafts and requests with certificates
     /// that do not verify.
     Forger,
@@ -520,7 +522,7 @@ impl Simulation {
             let mut views = views;
             move |context| async move {
                 loop {
-                    if behavior == Adversary::Flooder {
+                    if matches!(behavior, Adversary::Flooder | Adversary::Hog) {
                         context.sleep(Duration::from_millis(100)).await;
                     } else if views.changed().await.is_err() {
                         break;
@@ -537,6 +539,7 @@ impl Simulation {
                                 true,
                             )),
                             Adversary::Liar => v2::Message::Announce(round(view + 5)),
+                            Adversary::Hog => v2::Message::Get { after: round(0) },
                             Adversary::Silent | Adversary::Squatter if pushed => continue,
                             Adversary::Squatter => v2::Message::Announce(round(u64::MAX)),
                             Adversary::Forger if pushed => {
@@ -1015,5 +1018,40 @@ fn silent_parent_is_rescued_then_replaced(behavior: Adversary) {
         // With an honest parent it does not.
         assert!(observations.lag(follower, REPLACED_BY..=ROUNDS) < Duration::from_millis(300));
         assert_eq!(observations.grafted[&follower], 2);
+    }
+}
+
+/// A validator pushes to eight of its nine followers, so one of them at a time
+/// depends on its answers to requests. Two peers that ask ten times a second
+/// do not take those answers from it.
+#[test]
+fn followers_are_answered_while_other_peers_ask_all_the_time() {
+    const ROUNDS: u64 = 24;
+    let observations = deterministic::Runner::seeded(7).start(|context| async move {
+        let mut simulation = Simulation::new(context, 12, ML_DSA_20).await;
+        simulation.validator().await;
+        for _ in 1..10 {
+            simulation.follower().await;
+        }
+        for _ in 10..12 {
+            simulation.adversary(Adversary::Hog).await;
+        }
+        for peer in 1..12 {
+            simulation
+                .connect(0, peer, Duration::from_millis(40), Version::V2)
+                .await;
+        }
+
+        simulation.produce(1..=ROUNDS).await;
+        simulation.context.sleep(Duration::from_secs(1)).await;
+        simulation.finish().0
+    });
+
+    assert_eq!(observations.penalized, []);
+    assert_eq!(observations.disconnected, []);
+    for follower in 1..10 {
+        // Four peers share two answers a second, so each waits up to two
+        // seconds for one.
+        assert!(observations.lag(follower, 2..=ROUNDS - 4) < Duration::from_secs(3));
     }
 }

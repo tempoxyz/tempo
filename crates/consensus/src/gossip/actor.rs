@@ -102,6 +102,13 @@ const ANSWER_EVERY: Duration = Duration::from_secs(1);
 /// Requests answered per second across all peers.
 const ANSWERS_PER_SECOND: usize = 2;
 
+/// How long after its last request a peer counts among the peers that share
+/// [`ANSWERS_PER_SECOND`].
+///
+/// A follower that depends on requests sends one per round, so a few rounds
+/// keep it counted.
+const ASKING_FOR: Duration = Duration::from_secs(2);
+
 /// Hash of the scheme and the exact certificate bytes, used to match duplicate
 /// peer slots.
 ///
@@ -148,6 +155,8 @@ struct Peer {
     link: Link,
     /// Orders the peers this node pushes to by when it began.
     pushed_ticket: u64,
+    /// When the peer last sent a request that a certificate could answer.
+    asked_at: Option<SystemTime>,
     /// When this node last answered a request of the peer.
     answered_at: Option<SystemTime>,
     /// When the peer must have answered this node's request.
@@ -175,6 +184,7 @@ impl Peer {
             slot: None,
             link: Link::default(),
             pushed_ticket: 0,
+            asked_at: None,
             answered_at: None,
             answer_due: None,
             choke_due: None,
@@ -805,6 +815,16 @@ where
             return;
         }
 
+        // A certificate the peer holds, or was already sent, answers nothing.
+        let newer = self
+            .latest
+            .as_ref()
+            .filter(|latest| latest.round > after && !state.has_seen(latest.round));
+        if newer.is_some() {
+            state.asked_at = Some(now);
+        }
+        let answered_at = state.answered_at;
+
         while self
             .answers
             .front()
@@ -812,11 +832,18 @@ where
         {
             self.answers.pop_front();
         }
+        // The answers are shared equally between the peers that ask. First
+        // come, first served would let the peers that ask most often take
+        // every answer.
+        let asking = self
+            .peers
+            .values()
+            .filter(|state| state.asked_at.is_some_and(|asked| asked + ASKING_FOR > now))
+            .count();
+        let every =
+            ANSWER_EVERY.max(Duration::from_secs(asking as u64) / ANSWERS_PER_SECOND as u32);
         let allowed = self.answers.len() < ANSWERS_PER_SECOND
-            && state
-                .answered_at
-                .is_none_or(|answered| answered + ANSWER_EVERY <= now);
-        let newer = self.latest.as_ref().filter(|latest| latest.round > after);
+            && answered_at.is_none_or(|answered| answered + every <= now);
 
         if let Some(latest) = newer.filter(|_| allowed)
             && self
@@ -826,6 +853,7 @@ where
                 .try_send(peer, latest.v2.clone())
                 .is_ok()
         {
+            let state = self.peers.get_mut(&peer).expect("peer was checked above");
             state.seen_round = state.seen_round.max(Some(latest.round));
             state.answered_at = Some(now);
             self.answers.push_back(now);
