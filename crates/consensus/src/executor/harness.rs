@@ -310,6 +310,8 @@ struct FakeExecutionInner {
     failed_block_lookups: AtomicU64,
     /// Give a single unexecuted proposal an ACCEPTED response, without caching it as invalid.
     accept_once: Mutex<Option<Digest>>,
+    /// Deliveries actually answered ACCEPTED, in response order.
+    unexecuted: Mutex<Vec<Digest>>,
     /// Readiness checks still to answer "not ready" without asking the engine.
     not_ready: Mutex<u64>,
 }
@@ -387,6 +389,7 @@ impl FakeExecution {
                 fail_block_lookups: AtomicBool::new(false),
                 failed_block_lookups: AtomicU64::new(0),
                 accept_once: Mutex::new(None),
+                unexecuted: Mutex::default(),
                 not_ready: Mutex::new(0),
             }),
         }
@@ -751,6 +754,11 @@ impl FakeExecution {
         self.inner.payload_parents.lock().get(&job)?.1
     }
 
+    /// Payloads accepted without execution by the one-shot fault, excluding unused faults.
+    pub(crate) fn unexecuted_payloads(&self) -> Vec<Digest> {
+        self.inner.unexecuted.lock().clone()
+    }
+
     /// Answer ACCEPTED the next time this digest is delivered. None disarms the fault.
     pub(crate) fn accept_once(&self, digest: Option<Digest>) {
         *self.inner.accept_once.lock() = digest;
@@ -876,6 +884,7 @@ impl ExecutionLayer for FakeExecution {
                 .take_if(|target| target.0 == digest)
                 .is_some()
             {
+                inner.unexecuted.lock().push(Digest(digest));
                 return Ok(PayloadStatus::from_status(PayloadStatusEnum::Accepted));
             }
             let outcome = match scripted_result {

@@ -18,6 +18,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     num::NonZeroU64,
+    ops::Range,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     task::{Wake, Waker},
@@ -158,7 +159,7 @@ pub mod signature {
     pub const VERIFY_ACCEPTED_INVALID: &str = "EXEC-VERIFY-ACCEPTED-INVALID";
     /// A verification rejected a valid candidate.
     pub const VERIFY_REJECTED_VALID: &str = "EXEC-VERIFY-REJECTED-VALID";
-    /// A live verification lost its response without a failed ancestor fetch.
+    /// A live verification lost its response without a fetch or execution failure.
     pub const VERIFY_DROPPED: &str = "EXEC-VERIFY-DROPPED";
     /// A build delivered a payload on another parent than requested.
     pub const BUILD_WRONG_PARENT: &str = "EXEC-BUILD-WRONG-PARENT";
@@ -774,6 +775,8 @@ struct Verification {
     outcome: RequestOutcome,
     /// Finality, a restart or a failed ancestor fetch excused this request while it was outstanding.
     may_drop: bool,
+    /// ACCEPTED responses between submission and observation of a dropped channel.
+    unexecuted: Range<usize>,
 }
 
 /// What the tasks awaiting the actor's answers observed.
@@ -1579,10 +1582,13 @@ impl Scenario {
             .harness
             .verify(self.tree.round(view), self.tree.block(node).clone());
         self.observe_context(view, parent);
+        let execution = self.harness.execution.clone();
+        let start = execution.unexecuted_payloads().len();
         let records = self.records.clone();
         let record = {
             let mut records = records.lock();
             records.verifications.push(Verification {
+                unexecuted: start..start,
                 node,
                 outcome: RequestOutcome::Pending,
                 may_drop: !self.tree.needs_verdict(node),
@@ -1599,7 +1605,12 @@ impl Scenario {
                     Ok(None) => RequestOutcome::Rejected,
                     Err(_) => RequestOutcome::Dropped,
                 };
-                records.lock().verifications[record].outcome = outcome;
+                let mut records = records.lock();
+                let request = &mut records.verifications[record];
+                request.outcome = outcome;
+                if outcome == RequestOutcome::Dropped {
+                    request.unexecuted.end = execution.unexecuted_payloads().len();
+                }
             });
         self.requests.push((handle, Request::Verification(record)));
     }
@@ -2172,6 +2183,7 @@ impl Scenario {
                     });
                 }
             }
+            let unexecuted = self.harness.execution.unexecuted_payloads();
             for request in &records.verifications {
                 let candidate = &self.tree.nodes[request.node];
                 match request.outcome {
@@ -2195,7 +2207,15 @@ impl Scenario {
                     }
                     RequestOutcome::Dropped => {
                         features.dropped_verifications += 1;
-                        if !actor_exited && !request.may_drop {
+                        // ACCEPTED ends a walk without a validity verdict. Arming the
+                        // fault alone or consuming it on a different fork does not.
+                        let deferred =
+                            unexecuted[request.unexecuted.clone()].iter().any(|digest| {
+                                self.tree.by_digest.get(&digest.0).is_some_and(|&node| {
+                                    self.tree.descends_from(request.node, node)
+                                })
+                            });
+                        if !actor_exited && !request.may_drop && !deferred {
                             violations.push(Violation {
                                 signature: signature::VERIFY_DROPPED,
                                 details: format!(

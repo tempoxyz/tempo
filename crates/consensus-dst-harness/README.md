@@ -97,7 +97,7 @@ serves fetches and builds, and lets the actor settle for about a simulated minut
 | `EXEC-FCU-INVALID-HEAD` | an invalid block never becomes head | `rejected_pending_head_delivery_waits_for_a_newer_context` |
 | `EXEC-FCU-UNREQUESTED-BUILD-HEAD` | an update with payload attributes builds on a requested parent | `build_converges_onto_its_verified_parent` |
 | `EXEC-VERIFY-ACCEPTED-INVALID`, `EXEC-VERIFY-REJECTED-VALID` | verdicts match the candidate's validity | `verify.rs`, `walk.rs` |
-| `EXEC-VERIFY-DROPPED` | a running actor must answer a live verification unless its ancestor fetch failed or its requester canceled | `verify.rs`, `walk.rs` |
+| `EXEC-VERIFY-DROPPED` | a running actor must answer a live verification unless its requester canceled, an ancestor fetch failed, or the engine returned ACCEPTED on the walk | `verify.rs`, `walk.rs` |
 | `EXEC-BUILD-WRONG-PARENT` | a build delivers the payload built on its parent | `build.rs` |
 | `EXEC-ACK-BEFORE-FINALIZED`, `EXEC-ACK-NOT-DURABLE` | acknowledgements wait for the finalizing update and persistence | `finalized_blocks_are_acknowledged_once_durable` |
 | `EXEC-ACK-DROPPED` | a running actor never drops a finalized block | `syncing_finalized_block_is_fatal` |

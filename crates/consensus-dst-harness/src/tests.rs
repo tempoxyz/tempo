@@ -67,6 +67,14 @@ fn stopped_head_is_reprobed_when_selected_again() {
 }
 
 #[test]
+fn accepted_without_execution_ends_only_the_current_verification() {
+    let report = executor::run(&[0, 0, 0, 0, 0, 5, 0, 5, 8, 0xbf, 0x30, 31, 0, 3, 31, 0]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.dropped_verifications, 1);
+    assert_eq!(report.features.accepted_verifications, 1);
+}
+
+#[test]
 fn convergence_retries_the_dropped_parent_subscription() {
     // Restart before healing can reselect the target and retry on the actor's behalf.
     let report = executor::run(&[
