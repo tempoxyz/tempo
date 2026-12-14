@@ -449,9 +449,7 @@ mod tests {
     use tempo_contracts::precompiles::account_keychain::IAccountKeychain::{
         KeyInfo, SignatureType as KeyInfoSignatureType,
     };
-    use tempo_primitives::transaction::tt_signature::{
-        KeychainSignature, PrimitiveSignature, TempoSignature,
-    };
+    use tempo_primitives::transaction::tt_signature::{KeychainSignature, TempoSignature};
 
     #[allow(dead_code)]
     mod auth_tokens {
@@ -820,66 +818,59 @@ mod tests {
         assert_eq!(auth.caller, root_account);
     }
 
-    /// Zone tokens accept SLH-DSA (TIP-1190): an SLH-DSA root authenticates as its derived
-    /// address, and an SLH-DSA access key registered on the zone authenticates as its root
-    /// account when it signs the Keychain V2 digest.
+    /// Zone tokens accept SLH-DSA and ML-DSA-65 (TIP-1190, TIP-1193): a post-quantum root
+    /// authenticates as its derived address, and a post-quantum access key registered on the zone
+    /// authenticates as its root account when it signs the Keychain V2 digest.
     #[tokio::test]
-    async fn slh_dsa_tokens_authenticate() {
-        use tempo_primitives::{
-            crypto::slh_dsa_test_utils,
-            transaction::{SlhDsa128sSignature, derive_slh_dsa_128s_address},
-        };
+    async fn post_quantum_tokens_authenticate() {
+        use tempo_primitives::{SignatureType, crypto::post_quantum_test_utils};
 
-        let key = slh_dsa_test_utils::signing_key(7);
-        let public_key = slh_dsa_test_utils::public_key(&key);
-        let key_id = derive_slh_dsa_128s_address(&public_key);
-        let sign = |digest: B256| {
-            PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
-                public_key,
-                signature: slh_dsa_test_utils::sign(&key, &digest).into(),
-            })
-        };
         let root = Address::repeat_byte(0x55);
         let now = now_secs();
         let (fields, digest) = build_token_fields(ZONE_ID, CHAIN_ID, now, now + 600);
-        let api = TestApi::with_key_info(
-            root,
-            key_id,
-            KeyInfo {
-                signatureType: KeyInfoSignatureType::SlhDsa128,
-                keyId: key_id,
-                expiry: u64::MAX,
-                enforceLimits: false,
-                isRevoked: false,
-            },
-        );
-        let keychain =
-            |digest| TempoSignature::Keychain(KeychainSignature::new(root, sign(digest)));
+        for signature_type in [SignatureType::SlhDsa128s, SignatureType::MlDsa65] {
+            let key_id = post_quantum_test_utils::address(signature_type, 7);
+            let sign = |digest: B256| post_quantum_test_utils::sign(signature_type, 7, &digest);
+            let api = TestApi::with_key_info(
+                root,
+                key_id,
+                KeyInfo {
+                    signatureType: signature_type.into(),
+                    keyId: key_id,
+                    expiry: u64::MAX,
+                    enforceLimits: false,
+                    isRevoked: false,
+                },
+            );
+            let keychain =
+                |digest| TempoSignature::Keychain(KeychainSignature::new(root, sign(digest)));
 
-        let token = build_token_with_signature(TempoSignature::Primitive(sign(digest)), &fields);
-        let auth = authenticate_token(&token, &test_config(), &api)
-            .await
-            .expect("an SLH-DSA root token authenticates");
-        assert_eq!(auth.caller, key_id);
+            let token =
+                build_token_with_signature(TempoSignature::Primitive(sign(digest)), &fields);
+            let auth = authenticate_token(&token, &test_config(), &api)
+                .await
+                .expect("a post-quantum root token authenticates");
+            assert_eq!(auth.caller, key_id);
 
-        let token = build_token_with_signature(
-            keychain(KeychainSignature::signing_hash(digest, root)),
-            &fields,
-        );
-        let auth = authenticate_token(&token, &test_config(), &api)
-            .await
-            .expect("an SLH-DSA access key token authenticates");
-        assert_eq!(auth.caller, root);
+            let token = build_token_with_signature(
+                keychain(KeychainSignature::signing_hash(digest, root)),
+                &fields,
+            );
+            let auth = authenticate_token(&token, &test_config(), &api)
+                .await
+                .expect("a post-quantum access key token authenticates");
+            assert_eq!(auth.caller, root);
 
-        // An access key that signs the raw digest instead of the V2 signing hash still fails.
-        let token = build_token_with_signature(keychain(digest), &fields);
-        let err = authenticate_token(&token, &test_config(), &api)
-            .await
-            .expect_err("a keychain token over the wrong digest must be rejected");
-        assert!(matches!(
-            err,
-            AuthenticateError::Invalid(AuthError::InvalidSignature)
-        ));
+            // An access key that signs the raw digest instead of the V2 signing hash still fails.
+            let token = build_token_with_signature(keychain(digest), &fields);
+            let err = authenticate_token(&token, &test_config(), &api)
+                .await
+                .expect_err("a keychain token over the wrong digest must be rejected");
+            assert!(matches!(
+                err,
+                AuthenticateError::Invalid(AuthError::InvalidSignature)
+            ));
+        }
     }
 
     #[tokio::test]

@@ -1,7 +1,4 @@
-use super::{
-    tempo_transaction::MAX_WEBAUTHN_SIGNATURE_LENGTH,
-    tt_signature::{PrimitiveSignature, SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH},
-};
+use super::{tempo_transaction::MAX_WEBAUTHN_SIGNATURE_LENGTH, tt_signature::PrimitiveSignature};
 use crate::gas::{SECP256K1_VERIFY_GAS, keccak_gas};
 use alloc::vec::Vec;
 use alloy_consensus::crypto::RecoveryError;
@@ -31,8 +28,7 @@ pub const MAX_CONFIGURABLE_ACCOUNT_OWNERS: usize = 48;
 /// Maximum number of owner approvals allowed in one configurable account signature.
 pub const MAX_CONFIGURABLE_ACCOUNT_SIGNATURES: usize = 8;
 
-/// Maximum encoded byte length for one primitive owner approval other than SLH-DSA, which must be
-/// exactly [`SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH`].
+/// Maximum encoded length of a classical owner approval (TIP-1107), bounded by WebAuthn decoding.
 pub const MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES: usize = 1 + MAX_WEBAUTHN_SIGNATURE_LENGTH;
 
 /// Domain prefix for configurable account address derivation.
@@ -323,11 +319,6 @@ impl ConfigurableAccountSignature {
         &self.signatures
     }
 
-    /// Whether any owner approval is an SLH-DSA signature (TIP-1190).
-    pub fn has_slh_dsa_approval(&self) -> bool {
-        self.signatures.iter().any(PrimitiveSignature::is_slh_dsa)
-    }
-
     /// Returns the configurable account owner-approval digest for this signature.
     pub fn digest(&self, inner_digest: B256) -> B256 {
         configurable_account_digest(inner_digest, self.account(), self.config.version)
@@ -348,15 +339,6 @@ impl ConfigurableAccountSignature {
         }
         if self.signatures.len() > MAX_CONFIGURABLE_ACCOUNT_SIGNATURES {
             return Err(ConfigurableAccountSignatureError::TooManySignatures);
-        }
-        for signature in &self.signatures {
-            if signature.is_slh_dsa() {
-                if signature.encoded_length() != SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH {
-                    return Err(ConfigurableAccountSignatureError::InvalidSlhDsaSignatureLength);
-                }
-            } else if signature.encoded_length() > MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES {
-                return Err(ConfigurableAccountSignatureError::OwnerSignatureTooLarge);
-            }
         }
         Ok(())
     }
@@ -585,11 +567,6 @@ pub enum ConfigurableAccountSignatureError {
     EmptySignatures,
     /// The owner approval list exceeds [`MAX_CONFIGURABLE_ACCOUNT_SIGNATURES`].
     TooManySignatures,
-    /// An encoded primitive owner approval exceeds
-    /// [`MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES`].
-    OwnerSignatureTooLarge,
-    /// An SLH-DSA owner approval is not exactly [`SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH`] bytes.
-    InvalidSlhDsaSignatureLength,
 }
 
 impl ConfigurableAccountSignatureError {
@@ -600,10 +577,6 @@ impl ConfigurableAccountSignatureError {
             Self::ZeroAccount => "configurable account cannot be zero",
             Self::EmptySignatures => "configurable account signatures cannot be empty",
             Self::TooManySignatures => "too many configurable account signatures",
-            Self::OwnerSignatureTooLarge => "configurable account owner signature too large",
-            Self::InvalidSlhDsaSignatureLength => {
-                "configurable account SLH-DSA owner signature has the wrong length"
-            }
         }
     }
 }

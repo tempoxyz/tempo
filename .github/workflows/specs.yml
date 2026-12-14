@@ -38,7 +38,8 @@ env:
   CARGO_TERM_COLOR: always
   RUSTC_WRAPPER: "sccache"
   # Foundry master at the evm2 1.0.0 bump (foundry-rs/foundry#18991). scripts/foundry-patch.sh
-  # applies scripts/foundry-patches/ on top (SLH-DSA support until foundry-rs/foundry#19023 merges).
+  # applies scripts/foundry-patches/ on top (SLH-DSA support until foundry-rs/foundry#19023 merges,
+  # ML-DSA-65 on top of it).
   FOUNDRY_REF: 5b6b0d7d07c3515a5bfe3b64d8a62456e7cba73e
 
 jobs:

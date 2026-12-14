@@ -123,9 +123,9 @@ pub(crate) fn check<R: Reader>(reader: &mut R, diff: &Diff) {
                     } else if let Some(&(_, created_end)) = created_in_step.get(&c.token) {
                         Some(frame.logs.start >= created_end)
                     } else {
-                        reader.leaf(c.token).and_then(|leaf| {
-                            let before = leaf.before.code_hash != KECCAK256_EMPTY;
-                            let after = leaf.after.code_hash != KECCAK256_EMPTY;
+                        reader.account(c.token).and_then(|account| {
+                            let before = account.before.code_hash != KECCAK256_EMPTY;
+                            let after = account.after.code_hash != KECCAK256_EMPTY;
                             (before == after).then_some(after)
                         })
                     };
@@ -291,11 +291,11 @@ fn validate_create<R: Reader>(
     if created_in_step.contains_key(&expected) {
         return Err(format!("duplicate createToken deployment at {expected}"));
     }
-    if let Some(leaf) = reader.leaf(expected) {
-        if leaf.before.code_hash != KECCAK256_EMPTY {
+    if let Some(account) = reader.account(expected) {
+        if account.before.code_hash != KECCAK256_EMPTY {
             return Err(format!("createToken overwrote existing token {expected}"));
         }
-        if leaf.after.code_hash == KECCAK256_EMPTY {
+        if account.after.code_hash == KECCAK256_EMPTY {
             return Err(format!("created token {expected} has empty code hash"));
         }
     }
@@ -303,8 +303,8 @@ fn validate_create<R: Reader>(
         return Err(format!("quoteToken {} is not a TIP-20", args.quote_token));
     }
     if !created_in_step.contains_key(&args.quote_token)
-        && let Some(quote_leaf) = reader.leaf(args.quote_token)
-        && quote_leaf.before.code_hash == KECCAK256_EMPTY
+        && let Some(quote_account) = reader.account(args.quote_token)
+        && quote_account.before.code_hash == KECCAK256_EMPTY
     {
         return Err(format!("quoteToken {} was not deployed", args.quote_token));
     }

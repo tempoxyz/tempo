@@ -417,7 +417,7 @@ fn build_permits<R: Reader>(
                     EIP712_DOMAIN_TYPEHASH,
                     keccak256(name.as_bytes()),
                     VERSION_HASH,
-                    U256::from(scope.chain_id),
+                    U256::from(scope.block.chain_id),
                     token,
                 )
                     .abi_encode(),
@@ -434,7 +434,12 @@ fn build_permits<R: Reader>(
             if change.is_none() && owner_permits.is_empty() {
                 return None;
             }
-            let result = replay_permits(scope.timestamp, domain_separator, change, &owner_permits);
+            let result = replay_permits(
+                U256::from(scope.block.timestamp),
+                domain_separator,
+                change,
+                &owner_permits,
+            );
             Some(PermitReplay { owner, result })
         })
         .collect()
@@ -1150,7 +1155,7 @@ mod tests {
     use test_case::test_case;
 
     use crate::{
-        MIN_INV_HARDFORK, Ran,
+        BlockEnv, MIN_INV_HARDFORK, Ran,
         tip20::tests::{MemReader, insert_string},
         tx,
     };
@@ -1191,10 +1196,11 @@ mod tests {
         let scope = Scope {
             tokens: &[TOKEN],
             holders: &[],
-            beneficiary: Address::ZERO,
-            timestamp: U256::from(timestamp),
-            chain_id: 42431,
-            block_number: 0,
+            block: BlockEnv {
+                chain_id: 42431,
+                timestamp,
+                ..Default::default()
+            },
             changed: &[],
             diff: Some(&diff),
             selected: &|_| true,

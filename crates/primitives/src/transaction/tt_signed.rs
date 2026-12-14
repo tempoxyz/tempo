@@ -88,7 +88,8 @@ impl AASigned {
     }
 
     /// Number of SLH-DSA signatures (TIP-1190) verifying this transaction takes: those of its
-    /// signature and of its inline key authorization.
+    /// signature, its inline key authorization and the authorization-list entries execution
+    /// verifies (keychain-wrapped entries are skipped).
     pub fn slh_dsa_verification_count(&self) -> usize {
         let count = |signatures: &[PrimitiveSignature]| {
             signatures
@@ -104,6 +105,13 @@ impl AASigned {
                 .map_or(0, |authorization| {
                     count(authorization.signature().primitive_signatures())
                 })
+            + self
+                .tx
+                .tempo_authorization_list
+                .iter()
+                .filter(|authorization| !authorization.signature().is_keychain())
+                .map(|authorization| count(authorization.signature().primitive_signatures()))
+                .sum::<usize>()
     }
 
     /// Returns the transaction without signature.
@@ -536,21 +544,20 @@ mod serde_impl {
         where
             S: Serializer,
         {
-            // An SLH-DSA verification is too slow to run on every RPC read, so an unverified
-            // SLH-DSA keychain signature serializes the key ID it names from a copy, leaving this
+            // A post-quantum verification is too slow to run on every RPC read, so an unverified
+            // post-quantum keychain signature serializes the key ID it names from a copy, leaving this
             // signature's verified cache empty. Other keychain signatures recover and cache theirs.
-            let signature =
-                match self.signature.as_keychain().and_then(|keychain_signature| {
-                    keychain_signature.with_unverified_slh_dsa_key_id()
-                }) {
-                    Some(keychain_signature) => {
-                        Cow::Owned(TempoSignature::Keychain(keychain_signature))
-                    }
-                    None => {
-                        self.populate_key_id();
-                        Cow::Borrowed(&self.signature)
-                    }
-                };
+            let signature = match self.signature.as_keychain().and_then(|keychain_signature| {
+                keychain_signature.with_unverified_post_quantum_key_id()
+            }) {
+                Some(keychain_signature) => {
+                    Cow::Owned(TempoSignature::Keychain(keychain_signature))
+                }
+                None => {
+                    self.populate_key_id();
+                    Cow::Borrowed(&self.signature)
+                }
+            };
             AASignedHelper {
                 tx: Cow::Borrowed(&self.tx),
                 signature,
@@ -635,10 +642,13 @@ mod serde_impl {
             let key = slh_dsa_test_utils::signing_key(3);
             let public_key = slh_dsa_test_utils::public_key(&key);
             // Signs a different digest, so the signature does not verify.
-            let signature = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+            let signature = PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
                 public_key,
-                signature: slh_dsa_test_utils::sign(&key, &B256::ZERO).into(),
-            });
+                signature: alloy_primitives::FixedBytes::from_slice(&slh_dsa_test_utils::sign(
+                    &key,
+                    &B256::ZERO,
+                )),
+            }));
             let aa_signed = TempoTransaction::default().into_signed(TempoSignature::Keychain(
                 KeychainSignature::new(Address::repeat_byte(0x55), signature),
             ));
@@ -888,10 +898,10 @@ pub(crate) mod tests {
         use crate::transaction::{
             KeyAuthorization, SignatureType, SlhDsa128sSignature, TempoSignature,
         };
-        let slh = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+        let slh = PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
             public_key: B256::repeat_byte(0x11),
-            signature: Bytes::from(vec![0x22; crate::crypto::SLH_DSA_128S_SIGNATURE_LENGTH]),
-        });
+            signature: alloy_primitives::FixedBytes::repeat_byte(0x22),
+        }));
         let secp = PrimitiveSignature::Secp256k1(Signature::test_signature());
         let count = |signature: &PrimitiveSignature,
                      key_authorization: Option<&PrimitiveSignature>| {
@@ -914,6 +924,32 @@ pub(crate) mod tests {
         assert_eq!(count(&slh, None), 1);
         assert_eq!(count(&secp, Some(&slh)), 1);
         assert_eq!(count(&slh, Some(&slh)), 2);
+        let with_authorizations = TempoTransaction {
+            // Execution skips keychain-wrapped entries, so their SLH-DSA signature isn't counted.
+            tempo_authorization_list: [
+                TempoSignature::Primitive(slh.clone()),
+                TempoSignature::Primitive(secp),
+                TempoSignature::Primitive(slh.clone()),
+                TempoSignature::Keychain(crate::transaction::KeychainSignature::new(
+                    Address::repeat_byte(0x55),
+                    slh.clone(),
+                )),
+            ]
+            .map(|signature| {
+                crate::transaction::TempoSignedAuthorization::new_unchecked(
+                    alloy_eips::eip7702::Authorization {
+                        chain_id: U256::ZERO,
+                        address: Address::repeat_byte(0x44),
+                        nonce: 0,
+                    },
+                    signature,
+                )
+            })
+            .to_vec(),
+            ..make_tx()
+        }
+        .into_signed(TempoSignature::Primitive(slh));
+        assert_eq!(with_authorizations.slh_dsa_verification_count(), 3);
     }
 
     #[test]
