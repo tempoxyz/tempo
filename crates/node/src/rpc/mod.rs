@@ -38,7 +38,9 @@ pub use token::{TempoToken, TempoTokenApiServer};
 
 use crate::rpc::error::TempoEthApiError;
 use alloy::primitives::{U256, uint};
+use evm2::registry::HandlerError;
 use reth_chainspec::{EthChainSpec, EthereumHardforks, Hardforks};
+use reth_errors::{BlockExecutionError, BlockValidationError};
 use reth_ethereum::tasks::{
     Runtime,
     pool::{BlockingTaskGuard, BlockingTaskPool},
@@ -71,7 +73,8 @@ use reth_rpc_eth_types::{
 };
 use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt};
 use tempo_evm::{
-    FeeTokenResolver, TempoEvmEnv, TempoEvmTypes, TempoStateAccess, account_access_gas,
+    FeeTokenResolver, TempoEvmEnv, TempoEvmTypes, TempoInvalidTransaction, TempoStateAccess,
+    account_access_gas,
 };
 use tempo_primitives::{
     TEMPO_GAS_PRICE_SCALING_FACTOR, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope,
@@ -295,7 +298,12 @@ where
                     return Err(SignError::NoAccount.into_eth_err());
                 };
                 let slot = NonceManager::new().nonces[from][nonce_key].slot();
+                let permit = self
+                    .acquire_owned_blocking_io()
+                    .await
+                    .map_err(|_| EthApiError::InternalEthError)?;
                 self.spawn_blocking_io(move |this| {
+                    let _permit = permit;
                     let on_chain_nonce: u64 = this
                         .latest_state()?
                         .storage(NONCE_PRECOMPILE_ADDRESS, slot.into())
@@ -392,9 +400,12 @@ where
         evm_env: &EvmEnvFor<Self::Evm>,
         tx_env: &TxEnvFor<Self::Evm>,
     ) -> Result<u64, Self::Error> {
-        let fee_payer = tx_env
-            .fee_payer()
-            .map_err(|_| Self::Error::from_eth_err(EthApiError::InvalidTransactionSignature))?;
+        // A fee payer signature that does not recover is the sponsor's error, not the sender's.
+        let fee_payer = tx_env.fee_payer().map_err(|_| {
+            TempoEthApiError::from(BlockExecutionError::from(BlockValidationError::other(
+                HandlerError::external(TempoInvalidTransaction::InvalidFeePayerSignature),
+            )))
+        })?;
 
         let actions = StorageActions::disabled();
         let fee_token_balance = match self.evm_config().resolve_fee_token(
@@ -462,10 +473,15 @@ where
         at: BlockId,
         overrides: EvmOverrides,
     ) -> Result<U256, Self::Error> {
+        let permit = self
+            .acquire_owned_blocking_io()
+            .await
+            .map_err(|_| EthApiError::InternalEthError)?;
         let (evm_env, at) = self.evm_env_at(at).await?;
         let fee_payer_access = strip_fee_payer_marker(&mut request, &evm_env);
         let estimate = self
             .spawn_blocking_io_with_state(at, move |this, state| {
+                let _permit = permit;
                 this.estimate_gas_with(evm_env, request, state.into_evm_state_provider(), overrides)
             })
             .await?;

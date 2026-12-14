@@ -236,8 +236,12 @@ impl ZoneOutbox {
         };
         self.enforce_withdrawal_block_cap()?;
 
-        // If necessary, validate reveal
-        if !call.revealTo.is_empty() && decode_compressed_public_key(&call.revealTo).is_none() {
+        // +T15 (TIP-1202): `revealTo` must be empty. Its ECIES reveal is not post-quantum, and the
+        // ciphertext stays on Tempo for good.
+        if !call.revealTo.is_empty()
+            && (self.storage.spec().is_t15()
+                || decode_compressed_public_key(&call.revealTo).is_none())
+        {
             return Err(ZoneOutboxError::invalid_reveal_to().into());
         }
 

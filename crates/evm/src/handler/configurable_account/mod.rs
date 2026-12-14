@@ -322,10 +322,6 @@ fn validate_configurable_roles(
     let caller = aa.signer();
     let tx = aa.tx();
     let roles = aa.configurable_roles();
-    // Context rejection must not depend on account reads.
-    if roles.iter().any(Option::is_some) && !spec.is_t14() {
-        return Err(ConfigurableAccountError::UnsupportedContext.into());
-    }
     if spec.is_t14() && aa.signature().is_keychain() {
         let account = load_account(host, caller, spec)?;
         if !account.commitment.is_zero() && account.invalid_code {
