@@ -850,7 +850,6 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         ZONE_OUTBOX_ADDRESS,
         Bytes::from(IZoneOutbox::getPendingWithdrawalsCall {}.abi_encode()),
     );
-    let arbitrary_target = (carol.address, Bytes::new());
     let simulate_as =
         async |method: &str, index: u32, from: Address, (to, input): &(Address, Bytes)| {
             let call = serde_json::json!({ "from": from, "to": to, "input": input });
@@ -891,15 +890,13 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
                 );
             }
         }
-        // Disallowed targets stay bound to the authenticated caller.
-        for call in [&can_read, &arbitrary_target] {
-            let body = simulate_as(method, 170, alice.address, call).await?;
-            assert_eq!(
-                body["error"]["code"].as_i64(),
-                Some(-32004),
-                "{method} disallowed target as Alice: {body}"
-            );
-        }
+        // ZoneIdentity stays bound to the authenticated caller.
+        let body = simulate_as(method, 170, alice.address, &can_read).await?;
+        assert_eq!(
+            body["error"]["code"].as_i64(),
+            Some(-32004),
+            "{method} ZoneIdentity as Alice: {body}"
+        );
         // System-only outbox views revert inside the precompile without RPC selector matching.
         let only_sequencer = Bytes::from(IZoneOutbox::OnlySequencer::SELECTOR).to_string();
         let body = simulate_as(method, 170, alice.address, &pending_withdrawals).await?;

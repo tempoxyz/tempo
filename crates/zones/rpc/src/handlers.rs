@@ -111,7 +111,7 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     /// creating a transaction.
     ///
     /// Enforces that `from` equals the authenticated account (sets it if omitted),
-    /// or from T16 a readable member targeting allowlisted account-scoped precompiles
+    /// or from T16 a readable member for calls outside `ZoneIdentity`
     /// (rejects with `-32004` otherwise). State/block overrides are rejected
     /// with `-32602`.
     fn call(

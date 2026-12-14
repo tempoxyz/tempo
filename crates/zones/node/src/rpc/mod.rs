@@ -1136,9 +1136,8 @@ async fn prune_filter_owners<Api: EthApiTypes + 'static>(
 ///   the account, or the org whose `ZoneIdentity` events it queries.
 /// - **`from`-enforcement** — `eth_call` / `eth_estimateGas` simulate from
 ///   the authenticated account (auto-set when omitted), or from T16 a member
-///   readable via `ZoneIdentity.canRead` at the latest block when targeting
-///   allowlisted account-scoped precompiles (`-32004` on mismatch); state
-///   overrides are rejected (`-32602`).
+///   readable via `ZoneIdentity.canRead` at the latest block for calls outside
+///   `ZoneIdentity` (`-32004` on mismatch); state overrides are rejected (`-32602`).
 /// - **Sender verification** — `eth_sendRawTransaction` checks that the
 ///   recovered transaction sender matches the authenticated account
 ///   (`-32003` on mismatch).

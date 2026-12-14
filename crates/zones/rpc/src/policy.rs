@@ -8,17 +8,10 @@ use alloy_network::TransactionBuilder;
 use alloy_primitives::{Address, TxKind};
 use alloy_sol_types::SolCall;
 use tempo_alloy::rpc::TempoTransactionRequest;
-use tempo_contracts::{
-    precompiles::{
-        ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS,
-        STORAGE_CREDITS_ADDRESS,
-    },
-    zones::{
-        IZoneAddressRegistry, ZONE_ADDRESS_REGISTRY_ADDRESS, ZONE_INBOX_ADDRESS,
-        ZONE_OUTBOX_ADDRESS,
-    },
+use tempo_contracts::zones::{
+    IZoneAddressRegistry, ZONE_ADDRESS_REGISTRY_ADDRESS, ZONE_IDENTITY_ADDRESS,
 };
-use tempo_primitives::{TempoTxEnvelope, is_tip20_prefix, transaction::FEE_PAYER_SIGNATURE_MARKER};
+use tempo_primitives::{TempoTxEnvelope, transaction::FEE_PAYER_SIGNATURE_MARKER};
 
 use crate::{auth::AuthContext, types::JsonRpcError};
 
@@ -65,11 +58,11 @@ pub fn enforce_registration_party(
     Ok(())
 }
 
-/// Whether every target of `request` is allowed when simulating as another readable account.
+/// Whether `request` may simulate as another readable account.
 ///
-/// Limits delegated simulations to account-scoped precompiles so `ZoneIdentity`,
-/// `ZoneAddressRegistry`, and deployed contracts stay bound to the authenticated caller. Rejects
-/// non-marker `fee_payer_signature` values so delegated simulations cannot debit another sponsor.
+/// All contracts are safe except `ZoneIdentity`, which can be abused to impersonate org admins
+/// and learn about other orgs. Also rejects non-marker `fee_payer_signature` values so delegated
+/// simulations cannot debit another sponsor.
 pub fn is_delegated_simulation_request(request: &TempoTransactionRequest) -> bool {
     if !matches!(
         request.fee_payer_signature,
@@ -78,19 +71,8 @@ pub fn is_delegated_simulation_request(request: &TempoTransactionRequest) -> boo
         return false;
     }
     let allowed = |to: TxKind| {
-        let Some(target) = to.to().copied() else {
-            return false;
-        };
-        is_tip20_prefix(target)
-            || matches!(
-                target,
-                NONCE_PRECOMPILE_ADDRESS
-                    | ACCOUNT_KEYCHAIN_ADDRESS
-                    | STORAGE_CREDITS_ADDRESS
-                    | RECEIVE_POLICY_GUARD_ADDRESS
-                    | ZONE_OUTBOX_ADDRESS
-                    | ZONE_INBOX_ADDRESS
-            )
+        to.to()
+            .is_some_and(|&target| target != ZONE_IDENTITY_ADDRESS)
     };
     if request.calls.is_empty() {
         request.inner.to.is_some_and(allowed)
@@ -139,10 +121,7 @@ mod tests {
     use super::*;
     use alloy_primitives::{Bytes, U256};
     use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-    use tempo_contracts::{
-        precompiles::{PATH_USD_ADDRESS, TIP403_REGISTRY_ADDRESS},
-        zones::ZONE_IDENTITY_ADDRESS,
-    };
+    use tempo_contracts::{precompiles::PATH_USD_ADDRESS, zones::ZONE_OUTBOX_ADDRESS};
     use tempo_primitives::transaction::Call;
     use test_case::test_case;
 
@@ -199,16 +178,9 @@ mod tests {
     }
 
     #[test_case(Some(TxKind::Call(PATH_USD_ADDRESS)) => true)]
-    #[test_case(Some(TxKind::Call(NONCE_PRECOMPILE_ADDRESS)) => true)]
-    #[test_case(Some(TxKind::Call(ACCOUNT_KEYCHAIN_ADDRESS)) => true)]
-    #[test_case(Some(TxKind::Call(STORAGE_CREDITS_ADDRESS)) => true)]
-    #[test_case(Some(TxKind::Call(RECEIVE_POLICY_GUARD_ADDRESS)) => true)]
     #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)) => true)]
-    #[test_case(Some(TxKind::Call(ZONE_INBOX_ADDRESS)) => true)]
+    #[test_case(Some(call_target(0x42)) => true)]
     #[test_case(Some(TxKind::Call(ZONE_IDENTITY_ADDRESS)) => false)]
-    #[test_case(Some(TxKind::Call(ZONE_ADDRESS_REGISTRY_ADDRESS)) => false)]
-    #[test_case(Some(TxKind::Call(TIP403_REGISTRY_ADDRESS)) => false)]
-    #[test_case(Some(call_target(0x42)) => false)]
     #[test_case(Some(TxKind::Create) => false)]
     #[test_case(None => false)]
     fn delegated_simulation_request_single_target(to: Option<TxKind>) -> bool {
