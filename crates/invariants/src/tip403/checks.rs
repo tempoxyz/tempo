@@ -120,7 +120,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         doc: "Every compound policy references only existing built-in (0 or 1) or simple (whitelist or blacklist) sub-policies, never a compound or uncreated policy.",
         tip: "TIP-1015",
         covers: ["TEMPO-1015-1", "TEMPO-1015-3", "TEMPO-1015-6"],
-        since: TempoHardfork::T2,
         over: |f: &Flows| {
             f.records
                 .iter()
