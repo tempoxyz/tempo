@@ -9,9 +9,12 @@ use std::{collections::BTreeMap, fmt};
 
 use alloy_primitives::{Address, B256, U256};
 use tempo_contracts::zones::{
+    IZoneAddressRegistry::MasterRegistered,
     IZoneIdentity::{IZoneIdentityCalls, IZoneIdentityEvents},
     IZoneOutbox::WithdrawalRequested,
 };
+
+use crate::TempoHardfork;
 
 mod checks;
 
@@ -76,6 +79,40 @@ pub struct Executed {
     /// The outbox's sequencer-set parameters around a user step, beside the portal's at the
     /// anchor; `None` for any other step, or when calls were not traced.
     pub outbox_config: Option<OutboxConfig>,
+    /// What the step did to the TIP-1094 zone address registry; `None` when it changed none of
+    /// its slots and emitted no event, or when its next master ID is unread.
+    pub registry: Option<MasterRegistry>,
+}
+
+/// What one step did to the zone address registry's master bindings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MasterRegistry {
+    /// The next master ID to assign, before and after the step.
+    pub next: (u64, u64),
+    /// Each `MasterRegistered` the registry emitted, in order.
+    pub registered: Vec<Registered>,
+    /// Each registry slot the step changed that no registration it announced accounts for: not
+    /// the next master ID, nor the recipient, creator or request record of a master an event
+    /// names.
+    pub unexplained: Vec<U256>,
+}
+
+impl fmt::Display for MasterRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the zone address registry")
+    }
+}
+
+/// A `MasterRegistered` event, beside what the registry holds for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registered {
+    pub event: MasterRegistered,
+    /// The recipient and creator stored under the event's master ID after the step; `None` when
+    /// unread.
+    pub stored: Option<(Address, Address)>,
+    /// The record of the event's request hash, its master ID plus one or zero when unrecorded,
+    /// before and after the step; `None` when unread.
+    pub record: Option<(u64, u64)>,
 }
 
 /// The outbox's `tempoGasRate` and `maxWithdrawalsPerBlock` around a user step, the portal's
@@ -181,7 +218,9 @@ pub struct Forged {
     /// the deposits it cannot decrypt rather than by rejecting the call.
     pub refunds: bool,
     pub end: CallEnd,
-    /// The `DepositProcessed` events the call emitted, each crediting a deposit's recipient.
+    /// The credits the call made that rest on a decryption: one per `DepositProcessed` it
+    /// emitted, or each TIP-20 mint no `VirtualDepositProcessed` or bounce-back credit announces,
+    /// if more.
     pub credited: usize,
 }
 
@@ -261,7 +300,8 @@ pub struct ScopedRead {
     pub accounts: Vec<Address>,
     pub end: CallEnd,
     /// Whether ZoneIdentity lets the caller read any of the accounts, as it stood before the
-    /// step: always false before T15; `None` when unread or when the step changed the registry.
+    /// step, or from T15 the caller is zero and the target the inbox or outbox: always false
+    /// before T15; `None` when unread or when the step changed the registry.
     pub delegated: Option<bool>,
 }
 
@@ -458,6 +498,17 @@ pub struct Settlement {
     /// The inbox's held bounce-back balance, as the raw storage word, before and after the step
     /// for each token and recipient a parked bounce-back names; unread ones are left out.
     pub parked: BTreeMap<(Address, Address), (U256, U256)>,
+    /// The hardforks the call ran across; `None` when its header does not decode.
+    pub forks: Option<Forks>,
+}
+
+/// The hardforks around one `advanceTempo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Forks {
+    /// Tempo's at the header the call imported.
+    pub tempo: TempoHardfork,
+    /// The zone block's.
+    pub zone: TempoHardfork,
 }
 
 /// The TIP-1171 deposit-queue positions one `advanceTempo` ran against.

@@ -12,8 +12,8 @@ use tempo_contracts::{
 use tempo_primitives::TempoAddressExt as _;
 
 use super::{
-    CallEnd, Checkpoint, EntryKind, Executed, Identity, Movement, OutboxSetting, QueuePositions,
-    RefusedIdentityCall, Settled,
+    CallEnd, Checkpoint, EntryKind, Executed, Forks, Identity, Movement, OutboxSetting,
+    QueuePositions, RefusedIdentityCall, Settled,
 };
 use crate::{Check, TempoHardfork, Verdict};
 use tempo_contracts::zones::IZoneIdentity::IZoneIdentityCalls as IdentityCalls;
@@ -842,11 +842,13 @@ pub const CHECKS: &[Check<Executed>] = &[
         },
     },
     // A getter that reads accounts the zone keeps private returns only to one of them or, from
-    // T15, to a reader ZoneIdentity lets read them, and refuses no such caller.
+    // T15, to a reader ZoneIdentity lets read them, and refuses no such caller. From T15 the
+    // inbox's refund and the outbox's pending-withdrawal views also answer the zero caller, which
+    // an input may name as a transaction's sender; the producer counts it as allowed there.
     // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/crates/zones/precompiles/src/privacy.rs#L10-L23>
     check! {
         id: "TEMPO-ZONE-READ-SCOPE",
-        doc: "An account-scoped getter returns to a caller exactly when it is one of the accounts it reads or, from T15, ZoneIdentity lets it read one of them.",
+        doc: "An account-scoped getter returns to a caller exactly when it is one of the accounts it reads or, from T15, ZoneIdentity lets it read one of them, or it is the zero caller of an inbox or outbox view.",
         tip: "TIP-1180",
         over: |m: &Executed| {
             m.reads
@@ -1035,6 +1037,88 @@ pub const CHECKS: &[Check<Executed>] = &[
             )
         },
     },
+    // A master's binding is immutable: the inbox credits a virtual deposit to the recipient the
+    // registry holds, and TEMPO-ZONE-DEPOSIT-SETTLEMENT judges it against that same binding as the
+    // step found it, so a rebinding would be followed there, not caught.
+    // <https://github.com/tempoxyz/tempo/blob/7587e586b0bd22341b9ef7b1409e34cca6d210d3/crates/zones/precompiles/src/address_registry.rs#L69-L120>
+    check! {
+        id: "TEMPO-ZONE-MASTER-REGISTRY",
+        doc: "The zone address registry assigns master IDs in order with one MasterRegistered each, stores each master's recipient and creator once and never rewrites them, writes and emits nothing for a request it already recorded, and stores a creator equal to the recipient as none.",
+        tip: "TIP-1094",
+        over: |m: &Executed| m.registry.iter(),
+        judge: |_, registry| {
+            if let Some(slot) = registry.unexplained.first() {
+                return Some(Verdict::Broken(format!(
+                    "wrote slot {slot:#x}, which no registration it announced accounts for"
+                )));
+            }
+            let (before, after) = registry.next;
+            for (index, registered) in registry.registered.iter().enumerate() {
+                let event = &registered.event;
+                let id = u64::from(u32::from_be_bytes(event.masterId.0));
+                let expected = u64::try_from(index).ok().and_then(|index| before.checked_add(index));
+                if expected != Some(id) {
+                    return Some(Verdict::Broken(format!(
+                        "registered master {id} where the next ID was {expected:?}"
+                    )));
+                }
+                if event.creator == event.recipient {
+                    return Some(Verdict::Broken(format!(
+                        "registered master {id} naming its recipient {} as its creator",
+                        event.recipient
+                    )));
+                }
+                if registered.stored.is_some_and(|stored| stored != (event.recipient, event.creator)) {
+                    return Some(Verdict::Broken(format!(
+                        "registered master {id} to {} with creator {} while storing {:?}",
+                        event.recipient, event.creator, registered.stored
+                    )));
+                }
+                let repeated = registry.registered[..index]
+                    .iter()
+                    .any(|earlier| earlier.event.requestHash == event.requestHash);
+                if repeated || registered.record.is_some_and(|(was, now)| was != 0 || now != id + 1) {
+                    return Some(Verdict::Broken(format!(
+                        "registered master {id} for request {}, recorded {:?}",
+                        event.requestHash, registered.record
+                    )));
+                }
+            }
+            let count = u64::try_from(registry.registered.len()).ok();
+            ensure!(
+                count.and_then(|count| before.checked_add(count)) == Some(after),
+                "moved the next master ID {before} -> {after} with {} registrations",
+                registry.registered.len()
+            )
+        },
+    },
+    // A zone follows Tempo's hardfork schedule and its block's timestamp is at least the last
+    // imported header's, so it imports a header at T15 only at T15; Tempo queues virtual deposits
+    // only from T15, so a header before it carries none.
+    // <https://github.com/tempoxyz/tempo/blob/7587e586b0bd22341b9ef7b1409e34cca6d210d3/crates/zones/precompiles/src/tempo_state.rs#L119-L121>
+    check! {
+        id: "TEMPO-ZONE-T15-FORK-ORDER",
+        doc: "An advanceTempo importing a Tempo header at T15 runs in a zone block at T15, and one importing a header before T15 imports no virtual deposit.",
+        tip: "TIP-1094",
+        over: |m: &Executed| m.settlement.iter(),
+        judge: |_, settlement| {
+            let Forks { tempo, zone } = settlement.forks?;
+            if tempo.is_t15() && !zone.is_t15() {
+                return Some(Verdict::Broken(format!(
+                    "ran at {zone:?} importing a Tempo header at {tempo:?}"
+                )));
+            }
+            let virtuals = settlement
+                .entries
+                .iter()
+                .filter(|entry| matches!(entry.kind, EntryKind::Virtual { .. }))
+                .count();
+            ensure!(
+                tempo.is_t15() || virtuals == 0,
+                "imported {virtuals} virtual deposits from a Tempo header at {tempo:?}"
+            )
+        },
+    },
 ];
 
 /// The fixed Tempo gas every withdrawal pays for, beside its own `gasLimit`.
@@ -1096,11 +1180,15 @@ mod tests {
 
     use super::*;
     use crate::zone_protocol::{
-        AddressKeys, CreditEvent, IdentityCall, MirroredWrite, OutboxConfig, OutboxSetter,
-        PausedRead, QueueEntry, Route, ScopedRead, Settlement, TransferCall, Withdrawal,
-        WithdrawalCap, WithdrawalIdentity,
+        AddressKeys, CreditEvent, Forged, IdentityCall, MasterRegistry, MirroredWrite,
+        OutboxConfig, OutboxSetter, PausedRead, QueueEntry, Registered, Route, ScopedRead,
+        Settlement, TransferCall, Withdrawal, WithdrawalCap, WithdrawalIdentity,
     };
-    use tempo_contracts::zones::IZoneOutbox::WithdrawalRequested;
+    use alloy_primitives::FixedBytes;
+    use tempo_contracts::zones::{
+        IZoneAddressRegistry::MasterRegistered, IZoneOutbox::WithdrawalRequested,
+    };
+    use test_case::test_case;
 
     const INBOX: Address = address!("0x1c00000000000000000000000000000000000001");
     const OUTBOX: Address = address!("0x1c00000000000000000000000000000000000002");
@@ -1256,6 +1344,7 @@ mod tests {
             checkpoint: None,
             boundary: Vec::new(),
             outbox_config: None,
+            registry: None,
         }
     }
 
@@ -1327,6 +1416,10 @@ mod tests {
                     count: 12,
                 }),
                 parked: BTreeMap::from([((TOKEN, BOB), (U256::ZERO, U256::from(20)))]),
+                forks: Some(Forks {
+                    tempo: TempoHardfork::T15,
+                    zone: TempoHardfork::T15,
+                }),
             }),
             reads: None,
             ..executed()
@@ -2347,6 +2440,137 @@ mod tests {
             events: vec![edge(true, true)],
         });
         assert_eq!(broken(&m), Vec::<String>::new());
+    }
+    /// Whether a forged `advanceTempo` that ended `end` with `credited` decrypted credits breaks
+    /// the forged-advance check, when its fault is to decryption proofs alone (`refunds`) or not.
+    #[test_case(false, CallEnd::Failed, 0 => false)]
+    #[test_case(false, CallEnd::Returned, 0 => true)]
+    #[test_case(true, CallEnd::Returned, 0 => false)]
+    #[test_case(true, CallEnd::Returned, 1 => true)]
+    #[test_case(true, CallEnd::Failed, 1 => false)]
+    fn a_forged_advance_reverts_or_credits_no_decryption(
+        refunds: bool,
+        end: CallEnd,
+        credited: usize,
+    ) -> bool {
+        let m = Executed {
+            forged: vec![Forged {
+                fault: "a test fault",
+                refunds,
+                end,
+                credited,
+            }],
+            ..advanced()
+        };
+        broke(&m, "TEMPO-ZONE-FORGED-ADVANCE")
+    }
+
+    /// A `MasterRegistered` for master `id` of `recipient` with `creator`, under request `request`.
+    fn registered(id: u32, recipient: Address, creator: Address, request: u8) -> Registered {
+        Registered {
+            event: MasterRegistered {
+                recipient,
+                masterId: FixedBytes::from(id.to_be_bytes()),
+                creator,
+                requestHash: B256::repeat_byte(request),
+            },
+            stored: Some((recipient, creator)),
+            record: Some((0, u64::from(id) + 1)),
+        }
+    }
+
+    /// A step registering master 5 to Alice with no creator and master 6 to Bob created by Alice.
+    fn registering() -> Executed {
+        Executed {
+            registry: Some(MasterRegistry {
+                next: (5, 7),
+                registered: vec![
+                    registered(5, ALICE, Address::ZERO, 1),
+                    registered(6, BOB, ALICE, 2),
+                ],
+                unexplained: Vec::new(),
+            }),
+            ..executed()
+        }
+    }
+
+    #[test]
+    fn master_registrations_follow_the_registry_rules() {
+        const ID: &str = "TEMPO-ZONE-MASTER-REGISTRY";
+        assert_eq!(broken(&registering()), Vec::<String>::new());
+        fn registry(m: &mut Executed) -> &mut MasterRegistry {
+            m.registry.as_mut().unwrap()
+        }
+
+        // A write no registration accounts for, such as rebinding an earlier master.
+        let mut m = registering();
+        registry(&mut m).unexplained.push(U256::from(9));
+        assert!(broke(&m, ID));
+
+        // An ID out of order.
+        let mut m = registering();
+        registry(&mut m).registered.swap(0, 1);
+        assert!(broke(&m, ID));
+
+        // The next ID not moved by the registrations.
+        let mut m = registering();
+        registry(&mut m).next.1 = 8;
+        assert!(broke(&m, ID));
+
+        // A recipient bound as its own creator.
+        let mut m = registering();
+        registry(&mut m).registered[1] = registered(6, BOB, BOB, 2);
+        assert!(broke(&m, ID));
+
+        // A binding stored other than announced.
+        let mut m = registering();
+        registry(&mut m).registered[1].stored = Some((ALICE, ALICE));
+        assert!(broke(&m, ID));
+
+        // A request already recorded registered again.
+        let mut m = registering();
+        registry(&mut m).registered[1].record = Some((4, 7));
+        assert!(broke(&m, ID));
+
+        // One request registered twice in a step.
+        let mut m = registering();
+        registry(&mut m).registered[1].event.requestHash = B256::repeat_byte(1);
+        assert!(broke(&m, ID));
+
+        // Unread bindings and records are not judged.
+        let mut m = registering();
+        registry(&mut m).registered[1].stored = None;
+        registry(&mut m).registered[1].record = None;
+        assert_eq!(broken(&m), Vec::<String>::new());
+    }
+
+    /// Whether `advanced`, which imports a virtual deposit, breaks the fork-order check when its
+    /// header is at `tempo` and its zone block at `zone`.
+    #[test_case(TempoHardfork::T15, TempoHardfork::T15 => false)]
+    #[test_case(TempoHardfork::T15, TempoHardfork::T14 => true)]
+    #[test_case(TempoHardfork::T14, TempoHardfork::T15 => true)]
+    #[test_case(TempoHardfork::T14, TempoHardfork::T14 => true)]
+    fn virtual_deposits_and_the_zone_fork_follow_tempo_t15(
+        tempo: TempoHardfork,
+        zone: TempoHardfork,
+    ) -> bool {
+        let mut m = advanced();
+        m.settlement.as_mut().unwrap().forks = Some(Forks { tempo, zone });
+        broke(&m, "TEMPO-ZONE-T15-FORK-ORDER")
+    }
+
+    #[test]
+    fn an_import_before_tempo_t15_without_virtual_deposits_keeps_fork_order() {
+        let mut m = advanced();
+        let settlement = m.settlement.as_mut().unwrap();
+        settlement
+            .entries
+            .retain(|entry| entry.kind != EntryKind::Virtual { rejected: false });
+        settlement.forks = Some(Forks {
+            tempo: TempoHardfork::T14,
+            zone: TempoHardfork::T14,
+        });
+        assert!(!broke(&m, "TEMPO-ZONE-T15-FORK-ORDER"));
     }
 }
 
