@@ -47,6 +47,10 @@ impl Observe for Quote {
     }
 }
 
+impl Checked<TempoHardfork> for Quote {
+    const CHECKS: &'static [Check<Self>] = &[];
+}
+
 /// A swap's call into the DEX.
 enum Swap {
     In(IStablecoinDEX::swapExactAmountInCall),
@@ -76,10 +80,6 @@ impl Swap {
 pub(crate) fn opening_swap(effects: &Effects<Ran>) -> Option<&Frame> {
     let frame = effects.calls.as_ref()?.first()?;
     (frame.enters(STABLECOIN_DEX_ADDRESS) && Swap::of(frame).is_some()).then_some(frame)
-}
-
-impl Checked<TempoHardfork> for Quote {
-    const CHECKS: &'static [Check<Self>] = &[];
 }
 
 pub const STEP_CHECKS: &[Check<Step<Quote, Ran>>] = &[check! {

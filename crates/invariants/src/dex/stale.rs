@@ -43,14 +43,14 @@ impl Probe for Stale {
     /// cancels each order whose maker a policy blocks. A policy nothing answers blocks no one.
     fn probe<V: Simulate>(views: &mut V, at: At<'_>) -> Result<Self, ObserveError<V::Error>> {
         // The canceller's own orders would be cancelled by their maker.
-        let live = live(views, at.orders, |order| order.maker != CANCELLER)?;
-        if live.is_empty() {
+        let live_orders = live(views, at.orders, |order| order.maker != CANCELLER)?;
+        if live_orders.is_empty() {
             return Ok(Self::default());
         }
 
-        let tokens: BTreeSet<Address> = live
+        let tokens: BTreeSet<Address> = live_orders
             .iter()
-            .flat_map(|l| [l.escrow.token, l.payout])
+            .flat_map(|live| [live.escrow.token, live.payout])
             .collect();
         let mut batch = Batch::default();
         let reads: Vec<_> = tokens
@@ -74,8 +74,8 @@ impl Probe for Stale {
         // The maker's authorization on each order's escrow and payout token.
         let mut batch = Batch::default();
         let mut asks = Vec::new();
-        for l in &live {
-            let Some(&escrow_policy) = policies.get(&l.escrow.token) else {
+        for live in &live_orders {
+            let Some(&escrow_policy) = policies.get(&live.escrow.token) else {
                 continue;
             };
             let sender = batch.push(
@@ -83,40 +83,40 @@ impl Probe for Stale {
                 TIP403_REGISTRY_ADDRESS,
                 &ITIP403Registry::isAuthorizedSenderCall {
                     policyId: escrow_policy,
-                    user: l.order.maker,
+                    user: live.order.maker,
                 },
             );
             // The DEX asks the payout token only once the sender passes, so an unread payout
             // policy leaves only the payout half unprobed.
-            let recipient = policies.get(&l.payout).map(|&payout_policy| {
+            let recipient = policies.get(&live.payout).map(|&payout_policy| {
                 batch.push(
                     None,
                     TIP403_REGISTRY_ADDRESS,
                     &ITIP403Registry::isAuthorizedRecipientCall {
                         policyId: payout_policy,
-                        user: l.order.maker,
+                        user: live.order.maker,
                     },
                 )
             });
-            asks.push((l, sender, recipient));
+            asks.push((live, sender, recipient));
         }
         let answers = batch.run(views)?;
 
         let (blocked, flags): (Vec<_>, Vec<_>) = asks
             .into_iter()
-            .filter_map(|(l, sender, recipient)| {
+            .filter_map(|(live, sender, recipient)| {
                 let sender_blocked =
                     denied::<ITIP403Registry::isAuthorizedSenderCall>(answers.outcome(&sender));
                 let recipient_blocked = denied::<ITIP403Registry::isAuthorizedRecipientCall>(
                     recipient.as_ref().and_then(|r| answers.outcome(r)),
                 );
                 (sender_blocked || recipient_blocked)
-                    .then_some((l, (sender_blocked, recipient_blocked)))
+                    .then_some((live, (sender_blocked, recipient_blocked)))
             })
             .unzip();
-        let cancels = cancel_each(views, &blocked, |l| {
+        let cancels = cancel_each(views, &blocked, |live| {
             let call = IStablecoinDEX::cancelStaleOrderCall {
-                orderId: l.order.orderId,
+                orderId: live.order.orderId,
             };
             (CANCELLER, call)
         })?;

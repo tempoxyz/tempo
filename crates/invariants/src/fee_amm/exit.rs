@@ -492,11 +492,8 @@ impl fmt::Display for Payout {
 }
 
 /// The verdict on a burn, mint or payout that panicked.
-fn panicked(panic: &Panic) -> Option<Verdict> {
-    Some(Verdict::Broken(format!(
-        "panicked with code {}",
-        panic.code
-    )))
+fn panicked(panic: &Panic) -> Verdict {
+    Verdict::Broken(format!("panicked with code {}", panic.code))
 }
 
 /// A burn with the pool as the burns before it left it.
@@ -580,7 +577,7 @@ pub const CHECKS: &[Check<Exit>] = &[
             Outcome::Halt => Some(Verdict::Broken("halted".to_string())),
             Outcome::Return(_) => Some(Verdict::Holds),
             outcome => match outcome.revert::<GenericContractError>() {
-                Some(ContractError::Panic(panic)) => panicked(&panic),
+                Some(ContractError::Panic(panic)) => Some(panicked(&panic)),
                 _ => ensure!(
                     !turn.burn.access.is_some_and(|a| a.free),
                     "reverted with {outcome:?} with nothing in its way"
@@ -615,7 +612,7 @@ pub const CHECKS: &[Check<Exit>] = &[
                     Some(Verdict::Broken("reverted without an error".to_string()))
                 }
                 Outcome::Revert(_) => match outcome.revert::<GenericContractError>() {
-                    Some(ContractError::Panic(panic)) => panicked(&panic),
+                    Some(ContractError::Panic(panic)) => Some(panicked(&panic)),
                     _ => Some(Verdict::Holds),
                 },
             }
@@ -644,7 +641,7 @@ pub const PAYOUT_CHECKS: &[Check<Payout>] = &[check! {
             _ => Some(Verdict::Holds),
         },
         outcome => match outcome.revert::<GenericContractError>() {
-            Some(ContractError::Panic(panic)) => panicked(&panic),
+            Some(ContractError::Panic(panic)) => Some(panicked(&panic)),
             _ => ensure!(
                 !payout.access.is_some_and(|a| a.free),
                 "reverted with {outcome:?} with nothing in its way"
