@@ -254,8 +254,7 @@ mod tests {
     };
 
     use crate::{
-        Check, Checked, Ran, StepChecked, TempoHardfork,
-        configurable_account::LeafChange,
+        AccountState, Check, Checked, Ran, StepChecked, TempoHardfork,
         storage::{Change, Diff},
     };
 
@@ -317,7 +316,7 @@ mod tests {
             })
         }
 
-        fn leaf(&mut self, _: Address) -> Option<LeafChange> {
+        fn account(&mut self, _: Address) -> Option<Change<AccountState>> {
             None
         }
 
