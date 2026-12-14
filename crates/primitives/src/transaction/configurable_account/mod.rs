@@ -158,61 +158,14 @@ impl ConfigurableAccountConfig {
         &self,
         account: Option<Address>,
     ) -> Result<u8, ConfigurableAccountConfigError> {
-        if self.owners.is_empty() {
-            return Err(ConfigurableAccountConfigError::EmptyOwners);
-        }
-        if self.owners.len() > MAX_CONFIGURABLE_ACCOUNT_OWNERS {
-            return Err(ConfigurableAccountConfigError::TooManyOwners);
-        }
-        if self.threshold == 0 {
-            return Err(ConfigurableAccountConfigError::ZeroThreshold);
-        }
-        // TIP-1109 orders errors across the entire owner list, not within each owner.
-        for owner in &self.owners {
-            if owner.owner.is_zero() {
-                return Err(ConfigurableAccountConfigError::ZeroOwner);
-            }
-            if self.version == 0 && account == Some(owner.owner) {
-                return Err(ConfigurableAccountConfigError::AccountIsOwner);
-            }
-        }
-        if self.owners.iter().any(|owner| owner.weight == 0) {
-            return Err(ConfigurableAccountConfigError::ZeroWeight);
-        }
-        if self
-            .owners
-            .windows(2)
-            .any(|pair| pair[0].owner >= pair[1].owner)
-        {
-            // Only invalid ordering needs this bounded scan for nonadjacent duplicates.
-            // Valid sorted configurations retain linear, allocation-free validation.
-            if self.owners.iter().enumerate().any(|(index, owner)| {
-                self.owners[..index]
-                    .iter()
-                    .any(|previous| previous.owner == owner.owner)
-            }) {
-                return Err(ConfigurableAccountConfigError::DuplicateOwner);
-            }
-            return Err(ConfigurableAccountConfigError::OwnersNotAscending);
-        }
-        let total_weight = self
-            .owners
-            .iter()
-            .try_fold(0u8, |total, owner| total.checked_add(owner.weight))
-            .ok_or(ConfigurableAccountConfigError::TotalWeightExceedsMax)?;
-        let mut largest_weights = [0u8; MAX_CONFIGURABLE_ACCOUNT_SIGNATURES];
-        for owner in &self.owners {
-            if owner.weight > largest_weights[0] {
-                largest_weights[0] = owner.weight;
-                largest_weights.sort_unstable();
-            }
-        }
-        let reachable_weight: u16 = largest_weights.into_iter().map(u16::from).sum();
-        if u16::from(self.threshold) > reachable_weight {
-            return Err(ConfigurableAccountConfigError::ThresholdExceedsWeight);
-        }
-
-        Ok(total_weight)
+        validate_owner_set(
+            &self.owners,
+            self.threshold,
+            self.version,
+            account,
+            |o| o.owner,
+            |o| o.weight,
+        )
     }
 
     fn commitment_validated(&self) -> B256 {
@@ -240,6 +193,149 @@ impl ConfigurableAccountConfig {
 
     fn account_address(&self) -> Result<Address, ConfigurableAccountConfigError> {
         Ok(Address::from_word(keccak256(self.account_preimage()?)))
+    }
+}
+
+fn validate_owner_set<Owner, Id: Ord + Default>(
+    owners: &[Owner],
+    threshold: u8,
+    version: u64,
+    account: Option<Id>,
+    id: impl Fn(&Owner) -> Id,
+    weight: impl Fn(&Owner) -> u8,
+) -> Result<u8, ConfigurableAccountConfigError> {
+    if owners.is_empty() {
+        return Err(ConfigurableAccountConfigError::EmptyOwners);
+    }
+    if owners.len() > MAX_CONFIGURABLE_ACCOUNT_OWNERS {
+        return Err(ConfigurableAccountConfigError::TooManyOwners);
+    }
+    if threshold == 0 {
+        return Err(ConfigurableAccountConfigError::ZeroThreshold);
+    }
+    // TIP-1109 orders errors across the entire owner list, not within each owner.
+    for owner in owners {
+        if id(owner) == Id::default() {
+            return Err(ConfigurableAccountConfigError::ZeroOwner);
+        }
+        if version == 0 && account == Some(id(owner)) {
+            return Err(ConfigurableAccountConfigError::AccountIsOwner);
+        }
+    }
+    if owners.iter().any(|owner| weight(owner) == 0) {
+        return Err(ConfigurableAccountConfigError::ZeroWeight);
+    }
+    if owners.windows(2).any(|pair| id(&pair[0]) >= id(&pair[1])) {
+        // Only invalid ordering needs this bounded scan for nonadjacent duplicates.
+        // Valid sorted configurations retain linear, allocation-free validation.
+        if owners.iter().enumerate().any(|(index, owner)| {
+            owners[..index]
+                .iter()
+                .any(|previous| id(previous) == id(owner))
+        }) {
+            return Err(ConfigurableAccountConfigError::DuplicateOwner);
+        }
+        return Err(ConfigurableAccountConfigError::OwnersNotAscending);
+    }
+    let total_weight = owners
+        .iter()
+        .try_fold(0u8, |total, owner| total.checked_add(weight(owner)))
+        .ok_or(ConfigurableAccountConfigError::TotalWeightExceedsMax)?;
+    let mut largest_weights = [0u8; MAX_CONFIGURABLE_ACCOUNT_SIGNATURES];
+    for owner in owners {
+        if weight(owner) > largest_weights[0] {
+            largest_weights[0] = weight(owner);
+            largest_weights.sort_unstable();
+        }
+    }
+    let reachable_weight: u16 = largest_weights.into_iter().map(u16::from).sum();
+    if u16::from(threshold) > reachable_weight {
+        return Err(ConfigurableAccountConfigError::ThresholdExceedsWeight);
+    }
+
+    Ok(total_weight)
+}
+
+/// TIP-1191 domain for V1 account address derivation.
+pub const CONFIGURABLE_ACCOUNT_V1_DOMAIN: &[u8] = b"tempo:configurable-account:v1:account";
+
+/// TIP-1191 domain for V1 configuration commitments.
+pub const CONFIGURABLE_ACCOUNT_CONFIG_V1_DOMAIN: &[u8] = b"tempo:configurable-account:v1:config";
+
+/// `configV1` owner entry: a 32-byte owner ID and its weight (TIP-1191).
+///
+/// A 20-byte address `addr` is the owner ID `0x00 * 12 || addr`; an SLH-DSA-SHAKE-256s key's owner
+/// ID never starts with 12 zero bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ConfigurableAccountOwnerV1 {
+    /// 32-byte owner ID.
+    pub owner_id: B256,
+    /// Nonzero owner weight.
+    pub weight: u8,
+}
+
+/// `configV1` configuration: `[salt, version, threshold, owners32, 1]` (TIP-1191).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ConfigurableAccountConfigV1 {
+    /// Caller-chosen salt that establishes the account identity.
+    pub salt: B256,
+    /// Configuration version. Zero identifies the initial configuration.
+    pub version: u64,
+    /// Minimum total owner weight required to authorize a transaction.
+    pub threshold: u8,
+    /// Owner list in strictly ascending owner ID order.
+    pub owners: Vec<ConfigurableAccountOwnerV1>,
+}
+
+impl ConfigurableAccountConfigV1 {
+    /// Derives the initial address. Reserved namespace checks belong to the caller.
+    pub fn derive_account(&self) -> Result<Address, ConfigurableAccountConfigError> {
+        let account = Address::from_word(self.hash_config(None)?);
+        if account.is_zero() {
+            return Err(ConfigurableAccountConfigError::DerivedAccountZero);
+        }
+        if self
+            .owners
+            .iter()
+            .any(|owner| owner.owner_id == account.into_word())
+        {
+            return Err(ConfigurableAccountConfigError::AccountIsOwner);
+        }
+        Ok(account)
+    }
+
+    /// Computes the configuration commitment including the big-endian rotation counter.
+    pub fn commitment(&self) -> Result<B256, ConfigurableAccountConfigError> {
+        self.hash_config(Some(self.version))
+    }
+
+    fn hash_config(&self, version: Option<u64>) -> Result<B256, ConfigurableAccountConfigError> {
+        validate_owner_set(
+            &self.owners,
+            self.threshold,
+            self.version,
+            None,
+            |o| o.owner_id,
+            |o| o.weight,
+        )?;
+        let count = u8::try_from(self.owners.len())
+            .map_err(|_| ConfigurableAccountConfigError::TooManyOwners)?;
+        let mut hasher = Keccak256::new();
+        hasher.update(if version.is_some() {
+            CONFIGURABLE_ACCOUNT_CONFIG_V1_DOMAIN
+        } else {
+            CONFIGURABLE_ACCOUNT_V1_DOMAIN
+        });
+        hasher.update(self.salt);
+        if let Some(version) = version {
+            hasher.update(version.to_be_bytes());
+        }
+        hasher.update([self.threshold, count]);
+        for owner in &self.owners {
+            hasher.update(owner.owner_id);
+            hasher.update([owner.weight]);
+        }
+        Ok(hasher.finalize())
     }
 }
 
@@ -855,5 +951,49 @@ mod arbitrary_impl {
             Ok(Self::try_new(account, config, signatures)
                 .expect("generated configurable account signature satisfies its shape limits"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use alloy_primitives::{address, b256};
+
+    #[test]
+    fn config_v1_hash_domains() {
+        let mut config = ConfigurableAccountConfigV1 {
+            salt: B256::ZERO,
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwnerV1 {
+                owner_id: B256::repeat_byte(0x11),
+                weight: 1,
+            }],
+        };
+        assert_eq!(
+            config.derive_account().unwrap(),
+            address!("e6091e72b53b08537c3668bfa1c023f4bb9c80e6")
+        );
+        assert_eq!(
+            config.commitment().unwrap(),
+            b256!("a2c3502b76a66ccfa36acd7c2373991775b1500f11e6a0dbdd8ee87aa7a387e3")
+        );
+        assert!(!CONFIGURABLE_ACCOUNT_V1_DOMAIN.starts_with(CONFIGURABLE_ACCOUNT_DOMAIN));
+        assert!(
+            !CONFIGURABLE_ACCOUNT_CONFIG_V1_DOMAIN.starts_with(CONFIGURABLE_ACCOUNT_CONFIG_DOMAIN)
+        );
+        let address = config.derive_account().unwrap();
+        config.version = 0x0102030405060708;
+        assert_eq!(config.derive_account().unwrap(), address);
+        assert_eq!(
+            config.commitment().unwrap(),
+            b256!("1c64d7542c55cdbe83c5a4a5564a39c5a7e1178909cca2171810f305ad3b397c")
+        );
+        config.owners[0].owner_id = B256::ZERO;
+        assert_eq!(
+            config.commitment(),
+            Err(ConfigurableAccountConfigError::ZeroOwner)
+        );
     }
 }
