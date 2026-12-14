@@ -49,9 +49,8 @@ pub struct ZoneExecutionWitness {
 
 /// Proof material for replaying one block's expiring nonce set transition (TIP-1173).
 ///
-/// The nodes cover every path the block expires, checks or inserts in the parent's set. A batch
-/// merges its blocks' nodes by hash: paths a block creates are computed by the verifier, and
-/// subtrees earlier blocks left untouched keep their hashes.
+/// The nodes reveal the parent's outer trie in full and the bucket paths the block needs.
+/// A batch merges its blocks' nodes by hash.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpiringNonceWitness {
     /// Root of the parent's set: the parent header's `expiring_nonce_root`, or the empty root

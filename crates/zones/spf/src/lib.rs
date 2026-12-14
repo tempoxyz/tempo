@@ -200,6 +200,11 @@ pub fn prove_zone_batch(config: &SpfConfig, witness: BatchWitness) -> Result<Bat
         // header carries the result, so the next block's parent hash binds it.
         let spec = executed_block.evm_env.spec;
         if spec.is_t16() {
+            let params = BlockParams {
+                parent_timestamp: previous_header.timestamp(),
+                timestamp: block.timestamp,
+                max_expiry_secs: spec.expiring_nonce_max_expiry_secs(),
+            };
             let set = match expiring_nonces.as_mut() {
                 Some(set) => set,
                 None => expiring_nonces.insert(
@@ -208,6 +213,7 @@ pub fn prove_zone_batch(config: &SpfConfig, witness: BatchWitness) -> Result<Bat
                             .expiring_nonce_root
                             .unwrap_or(alloy_consensus::EMPTY_ROOT_HASH),
                         witness.expiring_nonce_witness.iter().cloned(),
+                        &params,
                     )
                     .map_err(|error| Error::ExpiringNonceWitness { block_index, error })?,
                 ),
@@ -215,11 +221,6 @@ pub fn prove_zone_batch(config: &SpfConfig, witness: BatchWitness) -> Result<Bat
             let entries =
                 execution::evm::expiring_nonce_entries(&executed_block.transactions, spec)
                     .map_err(|_| Error::BlockAssembly { block_index })?;
-            let params = BlockParams {
-                parent_timestamp: previous_header.timestamp(),
-                timestamp: block.timestamp,
-                max_expiry_secs: spec.expiring_nonce_max_expiry_secs(),
-            };
             let root = set
                 .apply(&params, &entries)
                 .map_err(|error| Error::ExpiringNonceWitness { block_index, error })?;

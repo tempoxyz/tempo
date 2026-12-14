@@ -95,9 +95,8 @@ pub struct BatchWitness {
     /// RLP-encoded headers ordered from `tempo_block_number + 1` through the
     /// anchor block when ancestry verification is needed.
     pub tempo_ancestry_headers: Vec<Bytes>,
-    /// TIP-1173: deduplicated RLP-encoded nodes of the expiring nonce set trie and bucket tries,
-    /// covering every path the batch's T16 blocks expire, check or insert, against the set
-    /// committed by the parent header (empty before T16).
+    /// TIP-1173: deduplicated RLP nodes for the outer trie committed by the parent header
+    /// and the bucket paths needed by the batch's T16 blocks.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Vec::is_empty")

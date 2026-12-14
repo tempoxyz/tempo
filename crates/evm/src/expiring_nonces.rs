@@ -2,7 +2,7 @@
 //!
 //! Replay hashes are grouped into buckets by the transaction's `valid_before` second. Each bucket
 //! is a Merkle Patricia Trie keyed by replay hash, and the set root is a Merkle Patricia Trie keyed
-//! by `valid_before` (as a big-endian 32-byte word) whose values are the RLP-encoded bucket roots.
+//! by `valid_before` (as eight big-endian bytes) whose values are the RLP-encoded bucket roots.
 //!
 //! A replay hash commits to its transaction's `valid_before`, so a replay always lands in the
 //! bucket of the original, and a whole bucket expires at once when the block timestamp reaches its
@@ -608,10 +608,9 @@ impl Default for Bucket {
     }
 }
 
-/// Returns the set-trie key of bucket `valid_before`: the 32-byte big-endian word, which keeps
-/// ascending `valid_before` in ascending path order.
-pub fn bucket_key(valid_before: u64) -> B256 {
-    B256::from(U256::from(valid_before))
+/// Returns the 16-nibble set-trie path for an 8-byte big-endian timestamp.
+fn bucket_key(valid_before: u64) -> Nibbles {
+    Nibbles::unpack(valid_before.to_be_bytes())
 }
 
 /// Returns whether a T16 block at `timestamp` still reads the frozen pre-T16 `expiringNonceSeen`
@@ -881,10 +880,7 @@ impl BlockExpiringNonces {
 fn root_of(buckets: impl IntoIterator<Item = (u64, B256)>) -> B256 {
     let mut builder = HashBuilder::default();
     for (valid_before, bucket_root) in buckets {
-        builder.add_leaf(
-            Nibbles::unpack(bucket_key(valid_before)),
-            &alloy_rlp::encode(bucket_root),
-        );
+        builder.add_leaf(bucket_key(valid_before), &alloy_rlp::encode(bucket_root));
     }
     builder.root()
 }

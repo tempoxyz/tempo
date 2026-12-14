@@ -2,7 +2,7 @@
 //!
 //! A verifier that does not hold the set, such as the zone prover, starts from a committed root
 //! and a pool of RLP-encoded trie nodes indexed by hash. [`PartialExpiringNonceSet`] reveals the
-//! set trie and bucket tries from that pool and applies each block's transition: it drops expired
+//! bounded outer trie in full and opens bucket tries only where needed: it drops expired
 //! buckets, proves every entry absent, inserts it, and recomputes the root. A path the pool does
 //! not reveal fails with [`WitnessError::MissingNode`], so a witness can omit nodes but cannot fake
 //! an absence.
@@ -11,7 +11,7 @@
 //! same transition against it and proving every path the transition asks for, so the node and the
 //! verifier agree on what a witness must contain.
 
-use super::{ExpiringNonce, ExpiringNonceSet, PRESENT, bucket_key};
+use super::{ExpiringNonce, ExpiringNonceSet, PRESENT, bucket_key, root_of};
 use alloy_primitives::{B256, Bytes, keccak256, map::B256Map};
 use alloy_rlp::Decodable;
 use reth_trie_common::{
@@ -87,15 +87,6 @@ pub struct BlockParams {
 }
 
 impl BlockParams {
-    /// Buckets this block can expire: `(parent_timestamp, timestamp]`, capped at the parent's
-    /// window, beyond which the parent set holds no bucket.
-    fn expiring(&self) -> std::ops::RangeInclusive<u64> {
-        let last = self
-            .timestamp
-            .min(self.parent_timestamp.saturating_add(self.max_expiry_secs));
-        self.parent_timestamp.saturating_add(1)..=last
-    }
-
     fn check_window(&self, entry: &ExpiringNonce) -> Result<(), WitnessError> {
         let v = entry.valid_before;
         if v <= self.timestamp || v > self.timestamp.saturating_add(self.max_expiry_secs) {
@@ -109,7 +100,7 @@ impl BlockParams {
 #[derive(Debug)]
 pub struct PartialExpiringNonceSet {
     pool: B256Map<Bytes>,
-    set: RevealableSparseTrie,
+    set: BTreeMap<u64, B256>,
     /// Buckets loaded or changed so far, by `valid_before`.
     buckets: BTreeMap<u64, RevealableSparseTrie>,
 }
@@ -118,12 +109,52 @@ impl PartialExpiringNonceSet {
     /// Starts from the set committed by `root`, revealed from `nodes`.
     ///
     /// Pass [`EMPTY_ROOT_HASH`] for an empty set, such as the parent of the first T16 block.
-    pub fn new(root: B256, nodes: impl IntoIterator<Item = Bytes>) -> Result<Self, WitnessError> {
+    pub fn new(
+        root: B256,
+        nodes: impl IntoIterator<Item = Bytes>,
+        params: &BlockParams,
+    ) -> Result<Self, WitnessError> {
         let pool: B256Map<Bytes> = nodes
             .into_iter()
             .map(|node| (keccak256(&node), node))
             .collect();
-        let set = reveal_root(root, &pool, WitnessTrie::Set)?;
+        // The outer trie has at most one leaf per second of the expiry window. Rebuild it
+        // from the authenticated bucket roots; only the large bucket tries need sparse updates.
+        let mut set = BTreeMap::new();
+        if root != EMPTY_ROOT_HASH {
+            let node = pool.get(&root).ok_or(WitnessError::MissingNode {
+                trie: WitnessTrie::Set,
+                key: B256::ZERO,
+            })?;
+            // A canonical MPT has fewer branches than leaves and at most one extension per
+            // branch. Bound traversal even if an input repeats the same child hash widely.
+            let max_nodes = usize::try_from(params.max_expiry_secs)
+                .ok()
+                .and_then(|max_buckets| max_buckets.checked_mul(3))
+                .ok_or(WitnessError::InvalidNode)?;
+            for proof in decode_subtree(Nibbles::default(), node, &pool, Some(max_nodes))? {
+                if let TrieNode::Leaf(leaf) = proof.node {
+                    let mut timestamp = [0; size_of::<u64>()];
+                    proof.path.join(&leaf.key).pack_to(&mut timestamp);
+                    let bucket_root = alloy_rlp::decode_exact::<B256>(&leaf.value)
+                        .map_err(|_| WitnessError::InvalidNode)?;
+                    let timestamp = u64::from_be_bytes(timestamp);
+                    if bucket_root == EMPTY_ROOT_HASH
+                        || timestamp <= params.parent_timestamp
+                        || timestamp
+                            > params
+                                .parent_timestamp
+                                .saturating_add(params.max_expiry_secs)
+                    {
+                        return Err(WitnessError::InvalidNode);
+                    }
+                    set.insert(timestamp, bucket_root);
+                }
+            }
+            if root_of(set.iter().map(|(&timestamp, &root)| (timestamp, root))) != root {
+                return Err(WitnessError::InvalidNode);
+            }
+        }
         Ok(Self {
             pool,
             set,
@@ -138,10 +169,8 @@ impl PartialExpiringNonceSet {
     }
 
     /// Returns the current set root.
-    pub fn root(&mut self) -> Result<B256, WitnessError> {
-        self.set
-            .root(TrieNodeEpoch::UNMODIFIED)
-            .ok_or(WitnessError::Trie)
+    pub fn root(&self) -> B256 {
+        root_of(self.set.iter().map(|(&timestamp, &root)| (timestamp, root)))
     }
 
     /// Applies one block's transition and returns the new set root.
@@ -153,15 +182,10 @@ impl PartialExpiringNonceSet {
         entries: &[ExpiringNonce],
     ) -> Result<B256, WitnessError> {
         // Expire: drop every bucket of the parent set with valid_before <= timestamp.
-        let mut removals = B256Map::default();
-        for valid_before in params.expiring() {
-            let key = bucket_key(valid_before);
-            if lookup(&mut self.set, &self.pool, WitnessTrie::Set, key)? == LeafLookup::Exists {
-                removals.insert(key, LeafUpdate::Changed(Vec::new()));
-            }
-            self.buckets.remove(&valid_before);
-        }
-        update(&mut self.set, &self.pool, WitnessTrie::Set, removals)?;
+        self.set
+            .retain(|&valid_before, _| valid_before > params.timestamp);
+        self.buckets
+            .retain(|&valid_before, _| valid_before > params.timestamp);
 
         // Check and insert each entry, in body order.
         let mut touched = BTreeSet::new();
@@ -186,19 +210,14 @@ impl PartialExpiringNonceSet {
         }
 
         // Commit: write the touched buckets' roots into the set trie.
-        let mut roots = B256Map::default();
         for valid_before in touched {
             let bucket = self.buckets.get_mut(&valid_before).expect("touched");
             let root = bucket
                 .root(TrieNodeEpoch::UNMODIFIED)
                 .ok_or(WitnessError::Trie)?;
-            roots.insert(
-                bucket_key(valid_before),
-                LeafUpdate::Changed(alloy_rlp::encode(root)),
-            );
+            self.set.insert(valid_before, root);
         }
-        update(&mut self.set, &self.pool, WitnessTrie::Set, roots)?;
-        self.root()
+        Ok(self.root())
     }
 
     /// Loads bucket `valid_before` from the set trie, unless already loaded.
@@ -206,19 +225,9 @@ impl PartialExpiringNonceSet {
         if self.buckets.contains_key(&valid_before) {
             return Ok(());
         }
-        let key = bucket_key(valid_before);
-        let bucket = match lookup(&mut self.set, &self.pool, WitnessTrie::Set, key)? {
-            LeafLookup::NonExistent => RevealableSparseTrie::revealed_empty(),
-            LeafLookup::Exists => {
-                let value = self
-                    .set
-                    .as_revealed_ref()
-                    .and_then(|set| set.get_leaf_value(&Nibbles::unpack(key)))
-                    .ok_or(WitnessError::Trie)?;
-                let root =
-                    B256::decode(&mut value.as_slice()).map_err(|_| WitnessError::InvalidNode)?;
-                reveal_root(root, &self.pool, WitnessTrie::Bucket(valid_before))?
-            }
+        let bucket = match self.set.get(&valid_before) {
+            Some(&root) => reveal_root(root, &self.pool, WitnessTrie::Bucket(valid_before))?,
+            None => RevealableSparseTrie::revealed_empty(),
         };
         self.buckets.insert(valid_before, bucket);
         Ok(())
@@ -239,12 +248,10 @@ impl ExpiringNonceSet {
         if !self.witness_keys && !self.buckets.is_empty() {
             return Err(WitnessError::NoWitnessKeys);
         }
-        // Start from the paths every block needs, then add the ones the transition asks for,
-        // mostly the siblings that collapse when a bucket is deleted.
+        // Always reveal the outer trie. For existing buckets, start with the touched replay
+        // paths and add any paths the sparse transition still needs.
         let mut targets = BTreeMap::<WitnessTrie, BTreeSet<B256>>::new();
-        let set_targets = targets.entry(WitnessTrie::Set).or_default();
-        set_targets.extend(params.expiring().map(bucket_key));
-        set_targets.extend(entries.iter().map(|entry| bucket_key(entry.valid_before)));
+        targets.entry(WitnessTrie::Set).or_default();
         for entry in entries {
             if self.buckets.contains_key(&entry.valid_before) {
                 targets
@@ -259,13 +266,14 @@ impl ExpiringNonceSet {
             + MAX_REVEAL_ROUNDS;
         for _ in 0..max_rounds {
             let nodes = self.proof_nodes(&targets);
-            // Revealing the root can itself need more nodes: a root extension whose subtree no
-            // target enters is proven without the branch below it.
-            let result = PartialExpiringNonceSet::new(self.root, nodes.iter().cloned())
+            let result = PartialExpiringNonceSet::new(self.root, nodes.iter().cloned(), params)
                 .and_then(|mut partial| partial.apply(params, entries));
             match result {
                 Ok(_) => return Ok(nodes),
-                Err(WitnessError::MissingNode { trie, key }) => {
+                Err(WitnessError::MissingNode {
+                    trie: trie @ WitnessTrie::Bucket(_),
+                    key,
+                }) => {
                     if !targets.entry(trie).or_default().insert(key) {
                         return Err(WitnessError::Generation);
                     }
@@ -276,12 +284,12 @@ impl ExpiringNonceSet {
         Err(WitnessError::Generation)
     }
 
-    /// Returns the nodes proving every target key in its trie, deduplicated.
+    /// Returns all outer trie nodes and the proofs for the targeted bucket paths, deduplicated.
     fn proof_nodes(&self, targets: &BTreeMap<WitnessTrie, BTreeSet<B256>>) -> Vec<Bytes> {
         let mut seen = HashSet::new();
         let mut nodes = Vec::new();
         for (trie, keys) in targets {
-            let leaves: Vec<(B256, Vec<u8>)> = match trie {
+            let leaves: Vec<(Nibbles, Vec<u8>)> = match trie {
                 WitnessTrie::Set => self
                     .buckets
                     .iter()
@@ -297,13 +305,20 @@ impl ExpiringNonceSet {
                         .flat_map(|chunk| chunk.iter().copied())
                         .collect();
                     keys.sort_unstable();
-                    keys.into_iter().map(|k| (k, PRESENT.to_vec())).collect()
+                    keys.into_iter()
+                        .map(|k| (Nibbles::unpack(k), PRESENT.to_vec()))
+                        .collect()
                 }
             };
-            let retainer = ProofRetainer::from_iter(keys.iter().map(|k| Nibbles::unpack(*k)));
+            let retainer = match trie {
+                WitnessTrie::Set => ProofRetainer::from_iter(leaves.iter().map(|(path, _)| *path)),
+                WitnessTrie::Bucket(_) => {
+                    ProofRetainer::from_iter(keys.iter().map(|k| Nibbles::unpack(*k)))
+                }
+            };
             let mut builder = HashBuilder::default().with_proof_retainer(retainer);
             for (key, value) in &leaves {
-                builder.add_leaf(Nibbles::unpack(*key), value);
+                builder.add_leaf(*key, value);
             }
             builder.root();
             for (_, node) in builder.take_proof_nodes().into_inner() {
@@ -329,7 +344,7 @@ fn reveal_root(
         trie: which,
         key: B256::ZERO,
     })?;
-    let mut nodes = decode_subtree(Nibbles::default(), node, pool)?;
+    let mut nodes = decode_subtree(Nibbles::default(), node, pool, None)?;
     if !nodes.iter().any(|node| node.path.is_empty()) {
         return Err(WitnessError::MissingNode {
             trie: which,
@@ -348,16 +363,27 @@ fn decode(bytes: &[u8]) -> Result<TrieNode, WitnessError> {
 
 /// Decodes the proof nodes reachable from `node` at `path` through `pool`.
 ///
-/// Leave an extension blinded until its child is available so a retry can reveal both together.
+/// The outer trie must be fully revealed. For a sparse bucket trie, leave an extension blinded
+/// until its child is available so a retry can reveal both together.
 fn decode_subtree(
     path: Nibbles,
     node: &Bytes,
     pool: &B256Map<Bytes>,
+    max_set_nodes: Option<usize>,
 ) -> Result<Vec<ProofTrieNode>, WitnessError> {
-    let resolve = |child: &reth_trie_common::RlpNode| -> Result<Option<TrieNode>, WitnessError> {
-        match child.as_hash() {
-            Some(hash) => pool.get(&hash).map(|bytes| decode(bytes)).transpose(),
-            None => decode(child.as_slice()).map(Some),
+    let key_len = if max_set_nodes.is_some() { 16 } else { 64 };
+    let resolve = |child: &reth_trie_common::RlpNode, path: &Nibbles| {
+        if let Some(hash) = child.as_hash() {
+            match pool.get(&hash) {
+                Some(bytes) => decode(bytes).map(Some),
+                None if max_set_nodes.is_some() => Err(WitnessError::MissingNode {
+                    trie: WitnessTrie::Set,
+                    key: padded_key(path),
+                }),
+                None => Ok(None),
+            }
+        } else {
+            decode(child.as_slice()).map(Some)
         }
     };
     let mut out = Vec::new();
@@ -365,33 +391,37 @@ fn decode_subtree(
     while let Some((node, path)) = queue.pop_front() {
         match &node {
             TrieNode::Branch(branch) => {
-                if path.len() >= 64 {
+                if path.len() >= key_len {
                     return Err(WitnessError::InvalidNode);
                 }
                 for (idx, child) in branch.as_ref().children() {
                     let Some(child) = child else { continue };
-                    if let Some(child) = resolve(child)? {
-                        let mut child_path = path;
-                        child_path.push_unchecked(idx);
+                    let mut child_path = path;
+                    child_path.push_unchecked(idx);
+                    if let Some(child) = resolve(child, &child_path)? {
                         queue.push_back((child, child_path));
                     }
                 }
             }
             TrieNode::Extension(ext) => {
-                if path.len() + ext.key.len() > 64 {
+                if ext.key.is_empty() || path.len() + ext.key.len() >= key_len {
                     return Err(WitnessError::InvalidNode);
                 }
-                let Some(child) = resolve(&ext.child)? else {
+                let child_path = path.join(&ext.key);
+                let Some(child) = resolve(&ext.child, &child_path)? else {
                     continue;
                 };
-                queue.push_back((child, path.join(&ext.key)));
+                queue.push_back((child, child_path));
             }
             TrieNode::Leaf(leaf) => {
-                if path.len() + leaf.key.len() != 64 {
+                if path.len() + leaf.key.len() != key_len {
                     return Err(WitnessError::InvalidNode);
                 }
             }
             TrieNode::EmptyRoot => {}
+        }
+        if max_set_nodes.is_some_and(|limit| out.len() + queue.len() >= limit) {
+            return Err(WitnessError::InvalidNode);
         }
         out.push(ProofTrieNode {
             path,
@@ -441,7 +471,7 @@ fn lookup(
                     trie: which,
                     key: padded_key(&blinded),
                 })?;
-                let mut nodes = decode_subtree(blinded, node, pool)?;
+                let mut nodes = decode_subtree(blinded, node, pool, None)?;
                 if !nodes.iter().any(|node| node.path == blinded) {
                     return Err(WitnessError::MissingNode {
                         trie: which,
@@ -523,7 +553,7 @@ mod tests {
 
     fn verify(set: &ExpiringNonceSet, block: &BlockParams, entries: &[ExpiringNonce]) -> B256 {
         let nodes = set.witness(block, entries).unwrap();
-        let root = PartialExpiringNonceSet::new(set.root(), nodes)
+        let root = PartialExpiringNonceSet::new(set.root(), nodes, block)
             .unwrap()
             .apply(block, entries)
             .unwrap();
@@ -548,6 +578,30 @@ mod tests {
         for gap in [1, 7, 29, 31, 1_000] {
             verify(&set, &params(parent, parent + gap), &[]);
         }
+    }
+
+    #[test]
+    fn set_root_commits_to_an_eight_byte_timestamp() {
+        let mut set = ExpiringNonceSet::default().retain_witness_keys();
+        let timestamp = 0x0102_0304_0506_0708;
+        set.apply(timestamp - 1, &[entry(1, timestamp)]).unwrap();
+        let block = params(timestamp - 1, timestamp);
+        let nodes = set.witness(&block, &[]).unwrap();
+        let [node] = nodes.as_slice() else {
+            panic!("expiring a single bucket requires only the outer leaf");
+        };
+        let TrieNode::Leaf(leaf) = decode(node).unwrap() else {
+            panic!("one bucket must give an outer leaf");
+        };
+        assert_eq!(leaf.key.pack().as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(keccak256(node), set.root());
+        assert_eq!(
+            PartialExpiringNonceSet::new(set.root(), nodes, &block)
+                .unwrap()
+                .apply(&block, &[])
+                .unwrap(),
+            EMPTY_ROOT_HASH,
+        );
     }
 
     #[test]
@@ -581,7 +635,7 @@ mod tests {
         for i in 0..nodes.len() {
             let mut partial_nodes = nodes.clone();
             partial_nodes.remove(i);
-            let result = PartialExpiringNonceSet::new(set.root(), partial_nodes)
+            let result = PartialExpiringNonceSet::new(set.root(), partial_nodes, &block)
                 .and_then(|mut partial| partial.apply(&block, &entries));
             assert!(
                 matches!(result, Err(WitnessError::MissingNode { .. })),
@@ -596,19 +650,16 @@ mod tests {
         // The 6th entry of the last block: still live.
         let live = entry(19 * 40 + 6, parent + 1 + 5);
         assert!(set.contains(&live));
-        // A block that expires nothing, so the proof needs only the entry's paths.
+        // A block that expires nothing, with only one bucket path revealed.
         let block = params(parent, parent);
         let nodes = set.proof_nodes(&BTreeMap::from([
-            (
-                WitnessTrie::Set,
-                BTreeSet::from([bucket_key(live.valid_before)]),
-            ),
+            (WitnessTrie::Set, BTreeSet::new()),
             (
                 WitnessTrie::Bucket(live.valid_before),
                 BTreeSet::from([live.hash]),
             ),
         ]));
-        let result = PartialExpiringNonceSet::new(set.root(), nodes)
+        let result = PartialExpiringNonceSet::new(set.root(), nodes, &block)
             .unwrap()
             .apply(&block, &[live]);
         assert!(
@@ -627,7 +678,7 @@ mod tests {
         let (mut set, mut parent) = populated();
         // A non-empty root needs its root node.
         assert!(matches!(
-            PartialExpiringNonceSet::new(set.root(), []),
+            PartialExpiringNonceSet::new(set.root(), [], &params(parent, parent)),
             Err(WitnessError::MissingNode { .. })
         ));
         let mut partial: Option<PartialExpiringNonceSet> = None;
@@ -646,7 +697,9 @@ mod tests {
                     partial.extend_pool(nodes);
                     partial
                 }
-                None => partial.insert(PartialExpiringNonceSet::new(set.root(), nodes).unwrap()),
+                None => {
+                    partial.insert(PartialExpiringNonceSet::new(set.root(), nodes, &block).unwrap())
+                }
             };
             let root = partial.apply(&block, &entries).unwrap();
             assert!(set.apply(block.timestamp, &entries).unwrap().is_empty());
@@ -660,7 +713,7 @@ mod tests {
         let set = ExpiringNonceSet::default().retain_witness_keys();
         let block = params(99, 100);
         for valid_before in [100, 401] {
-            let result = PartialExpiringNonceSet::new(set.root(), [])
+            let result = PartialExpiringNonceSet::new(set.root(), [], &block)
                 .unwrap()
                 .apply(&block, &[entry(1, valid_before)]);
             assert!(matches!(result, Err(WitnessError::Expiry { .. })));
