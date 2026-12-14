@@ -376,9 +376,10 @@ fn move_consensus_directory(source: &Path, target: &Path, force: bool) -> eyre::
 /// Verify the staged consensus archive before installing it.
 ///
 /// Every top-level entry must be a snapshot storage partition directory holding
-/// only regular files, every file must be listed in the manifest with a matching
-/// size and checksum, and every listed file must be present. Structural checks
-/// run before a file is hashed, and nothing here follows symlinks.
+/// only regular files with no other hard links, every file must be listed in the
+/// manifest with a matching size and checksum, and every listed file must be
+/// present. Structural checks run before a file is hashed, and nothing here
+/// follows symlinks.
 #[tracing::instrument(skip_all, fields(path = %root.display()), err)]
 fn verify_consensus_directory(
     root: &Path,
@@ -443,8 +444,9 @@ fn verify_consensus_directory(
     Ok(())
 }
 
-/// Verify one staged partition file: it must be a regular file listed in the
-/// manifest with the listed size and checksum. Removes its manifest entry.
+/// Verify one staged partition file: it must be a regular file with no other hard
+/// links, checked on unix only, listed in the manifest with the listed size and
+/// checksum. Removes its manifest entry.
 fn verify_consensus_output_file(
     root: &Path,
     file: &fs::DirEntry,
@@ -456,7 +458,14 @@ fn verify_consensus_output_file(
         .remove(path.strip_prefix(root)?)
         .ok_or_eyre("not listed in the manifest")?;
 
-    let size = file.metadata()?.len();
+    let metadata = file.metadata()?;
+    // A hard-linked file would share writes with its alias after install.
+    #[cfg(unix)]
+    ensure!(
+        std::os::unix::fs::MetadataExt::nlink(&metadata) <= 1,
+        "hard links are not supported"
+    );
+    let size = metadata.len();
     ensure!(
         size == expected.size,
         "size mismatch: expected {}, got {size}",
@@ -1146,8 +1155,9 @@ mod tests {
         assert!(!outside.path().join("00").exists());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn install_consensus_archive_preserves_hard_links() {
+    async fn install_consensus_archive_rejects_hard_links() {
         let target = tempfile::tempdir().unwrap();
         let original = "engine-finalizations-by-height-metadata/00";
         let alias = "engine-finalizations-by-height-metadata/01";
@@ -1166,19 +1176,15 @@ mod tests {
         let archive = write_test_archive(&bytes);
         let loaded = loaded_test_archive(&archive, &[(original, b"abc"), (alias, b"abc")]);
 
-        install_consensus_archive(target.path(), &loaded, false)
+        let error = install_consensus_archive(target.path(), &loaded, false)
             .await
-            .unwrap();
-
-        assert_eq!(fs::read(target.path().join(original)).unwrap(), b"abc");
-        assert_eq!(fs::read(target.path().join(alias)).unwrap(), b"abc");
-        #[cfg(unix)]
+            .unwrap_err();
         assert_eq!(
-            std::os::unix::fs::MetadataExt::ino(
-                &fs::metadata(target.path().join(original)).unwrap()
-            ),
-            std::os::unix::fs::MetadataExt::ino(&fs::metadata(target.path().join(alias)).unwrap()),
+            error.root_cause().to_string(),
+            "hard links are not supported"
         );
+        assert!(!target.path().join(original).exists());
+        assert!(!target.path().join(alias).exists());
     }
 
     #[tokio::test]
