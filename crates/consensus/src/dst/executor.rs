@@ -122,6 +122,8 @@ pub mod signature {
     pub const RUNTIME_STALLED: &str = "EXEC-RUNTIME-STALLED";
     /// The actor exited without a fatal fault being injected.
     pub const ACTOR_EXITED: &str = "EXEC-ACTOR-EXITED";
+    /// Rejection was armed, but the running actor never sent another forkchoice update.
+    pub const FATAL_NO_FORKCHOICE: &str = "EXEC-FATAL-NO-FORKCHOICE";
     /// The actor kept running after the execution layer rejected one of its forkchoice updates,
     /// or after an engine call failed with a transport error.
     pub const FATAL_NO_SHUTDOWN: &str = "EXEC-FATAL-NO-SHUTDOWN";
@@ -156,6 +158,8 @@ pub mod signature {
     pub const VERIFY_ACCEPTED_INVALID: &str = "EXEC-VERIFY-ACCEPTED-INVALID";
     /// A verification rejected a valid candidate.
     pub const VERIFY_REJECTED_VALID: &str = "EXEC-VERIFY-REJECTED-VALID";
+    /// A live verification lost its response without a failed ancestor fetch.
+    pub const VERIFY_DROPPED: &str = "EXEC-VERIFY-DROPPED";
     /// A build delivered a payload on another parent than requested.
     pub const BUILD_WRONG_PARENT: &str = "EXEC-BUILD-WRONG-PARENT";
     /// The executor asked for a ceremony before validating its parent or used the wrong output.
@@ -735,6 +739,12 @@ impl Tree {
         self.nodes[a].height
     }
 
+    /// Even an invalid candidate needs a verdict while it extends the announced chain.
+    fn needs_verdict(&self, node: usize) -> bool {
+        let tip = self.finalized_tip();
+        node != tip && self.descends_from(node, tip)
+    }
+
     /// Blocks consensus can still build on: valid descendants of the announced tip.
     fn live(&self) -> Vec<usize> {
         let tip = self.finalized_tip();
@@ -753,11 +763,20 @@ enum RequestOutcome {
     Canceled,
 }
 
+struct Verification {
+    /// Candidate in the scenario tree.
+    node: usize,
+    /// Response observed by this requester, independent of other requests for the same block.
+    outcome: RequestOutcome,
+    /// Finality, a restart or a failed ancestor fetch excused this request while it was outstanding.
+    may_drop: bool,
+}
+
 /// What the tasks awaiting the actor's answers observed.
 #[derive(Default)]
 struct Records {
     /// Verified block and outcome.
-    verifications: Vec<(usize, RequestOutcome)>,
+    verifications: Vec<Verification>,
     /// Requested parent and outcome; `Accepted` is a delivered payload, `Rejected` a failed build.
     builds: Vec<(Digest, RequestOutcome)>,
     /// Delivered height and outcome; `Accepted` is an acknowledgement.
@@ -1111,7 +1130,7 @@ impl Scenario {
                 let pending: Vec<usize> = (0..self.requests.len())
                     .filter(|&index| match self.requests[index].1 {
                         Request::Verification(record) => {
-                            records.verifications[record].1 == RequestOutcome::Pending
+                            records.verifications[record].outcome == RequestOutcome::Pending
                         }
                         Request::Build(record) => {
                             records.builds[record].1 == RequestOutcome::Pending
@@ -1126,7 +1145,7 @@ impl Scenario {
                 handle.abort();
                 match *request {
                     Request::Verification(record) => {
-                        records.verifications[record].1 = RequestOutcome::Canceled;
+                        records.verifications[record].outcome = RequestOutcome::Canceled;
                     }
                     Request::Build(record) => records.builds[record].1 = RequestOutcome::Canceled,
                 }
@@ -1148,11 +1167,11 @@ impl Scenario {
                 let fetches = self.harness.marshal.open_subscriptions();
                 if which == u8::MAX {
                     for (digest, _) in fetches {
-                        self.harness.marshal.drop_subscription(digest);
+                        self.drop_fetch(digest);
                     }
                 } else if !fetches.is_empty() {
                     let (digest, _) = fetches[usize::from(which) % fetches.len()];
-                    self.harness.marshal.drop_subscription(digest);
+                    self.drop_fetch(digest);
                 }
             }
             Op::HoldEngine(hold) => execution.hold_engine(hold),
@@ -1266,7 +1285,7 @@ impl Scenario {
                         if let Some(&index) = self.tree.by_digest.get(&digest.0)
                             && index != head
                             && self.tree.descends_from(head, index)
-                            && self.harness.marshal.drop_subscription(digest)
+                            && self.drop_fetch(digest)
                         {
                             self.ancestor_drops += 1;
                         }
@@ -1323,6 +1342,13 @@ impl Scenario {
         }
         let node = &self.tree.nodes[tip];
         self.network_tip = node.height;
+        // Later finality must not excuse a drop we already observed.
+        for request in &mut self.records.lock().verifications {
+            if request.outcome == RequestOutcome::Pending && !self.tree.needs_verdict(request.node)
+            {
+                request.may_drop = true;
+            }
+        }
         self.harness.execution.accept_once(None);
         self.harness
             .deliver_tip(self.tree.round(node.view), node.height, node.digest);
@@ -1365,6 +1391,11 @@ impl Scenario {
                 }
             }
             self.first_ack = records.acknowledgements.len();
+            for request in &mut records.verifications {
+                if request.outcome == RequestOutcome::Pending {
+                    request.may_drop = true;
+                }
+            }
         }
         let calls = execution.calls();
         let reports = self.harness.finalized_reports.reports();
@@ -1529,7 +1560,11 @@ impl Scenario {
         let records = self.records.clone();
         let record = {
             let mut records = records.lock();
-            records.verifications.push((node, RequestOutcome::Pending));
+            records.verifications.push(Verification {
+                node,
+                outcome: RequestOutcome::Pending,
+                may_drop: !self.tree.needs_verdict(node),
+            });
             records.verifications.len() - 1
         };
         let handle = self
@@ -1542,7 +1577,7 @@ impl Scenario {
                     Ok(None) => RequestOutcome::Rejected,
                     Err(_) => RequestOutcome::Dropped,
                 };
-                records.lock().verifications[record].1 = outcome;
+                records.lock().verifications[record].outcome = outcome;
             });
         self.requests.push((handle, Request::Verification(record)));
     }
@@ -1699,6 +1734,23 @@ impl Scenario {
         }
     }
 
+    fn drop_fetch(&self, digest: Digest) -> bool {
+        if !self.harness.marshal.drop_subscription(digest) {
+            return false;
+        }
+        if let Some(&ancestor) = self.tree.by_digest.get(&digest.0) {
+            for request in &mut self.records.lock().verifications {
+                if request.outcome == RequestOutcome::Pending
+                    && request.node != ancestor
+                    && self.tree.descends_from(request.node, ancestor)
+                {
+                    request.may_drop = true;
+                }
+            }
+        }
+        true
+    }
+
     /// Serves an open marshal fetch: every block of the scenario was broadcast, so peers have it.
     fn fulfil_fetch(&self, digest: Digest) {
         if let Some(block) = self
@@ -1763,6 +1815,19 @@ impl Scenario {
                 .context
                 .sleep(SETTLE_SLOW_STEP.min(self.heartbeat))
                 .await;
+        }
+
+        // Arming rejection ends the input, but only a recorded failure
+        // can justify the actor exiting. An idle actor must hit a heartbeat.
+        self.rejecting_fcus = false;
+        if !self.actor_exited() && !self.fatal_fault() {
+            self.records.lock().violations.push(Violation {
+                signature: signature::FATAL_NO_FORKCHOICE,
+                details: format!(
+                    "no rejected call within two {:?} heartbeats plus {FATAL_GRACE:?}",
+                    self.heartbeat
+                ),
+            });
         }
     }
 
@@ -2085,9 +2150,9 @@ impl Scenario {
                     });
                 }
             }
-            for &(node, outcome) in &records.verifications {
-                let candidate = &self.tree.nodes[node];
-                match outcome {
+            for request in &records.verifications {
+                let candidate = &self.tree.nodes[request.node];
+                match request.outcome {
                     RequestOutcome::Accepted => {
                         features.accepted_verifications += 1;
                         if candidate.invalid {
@@ -2106,7 +2171,18 @@ impl Scenario {
                             });
                         }
                     }
-                    RequestOutcome::Dropped => features.dropped_verifications += 1,
+                    RequestOutcome::Dropped => {
+                        features.dropped_verifications += 1;
+                        if !actor_exited && !request.may_drop {
+                            violations.push(Violation {
+                                signature: signature::VERIFY_DROPPED,
+                                details: format!(
+                                    "candidate {} in view {}",
+                                    candidate.digest, candidate.view
+                                ),
+                            });
+                        }
+                    }
                     RequestOutcome::Pending if self.liveness_checked => {
                         violations.push(Violation {
                             signature: signature::LIVENESS_VERIFY_PENDING,

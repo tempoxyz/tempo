@@ -58,7 +58,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
                     || diff.logs_from(VALIDATOR_CONFIG_V2_ADDRESS).next().is_some()
             }))
     {
-        let flows = v2::Flows::read(reader, scope.diff, scope.block_number);
+        let flows = v2::Flows::read(reader, scope.diff, scope.block.number);
         if !flows.migrating {
             reader.run(v2::CHECKS, &flows);
         }
@@ -351,7 +351,7 @@ pub(crate) mod test_util {
     };
 
     use crate::{
-        Check, Checked, Observe, Ran, StepChecked, TempoHardfork, configurable_account::LeafChange,
+        AccountState, Change, Check, Checked, Observe, Ran, StepChecked, TempoHardfork,
         model::Reader, storage::Diff, tx,
     };
 
@@ -423,7 +423,7 @@ pub(crate) mod test_util {
             })
         }
 
-        fn leaf(&mut self, _: Address) -> Option<LeafChange> {
+        fn account(&mut self, _: Address) -> Option<Change<AccountState>> {
             None
         }
 
@@ -509,8 +509,7 @@ mod tests {
         *,
     };
     use crate::{
-        Check, Checked, Observe, Ran, StepChecked, TempoHardfork,
-        configurable_account::LeafChange,
+        AccountState, BlockEnv, Change, Check, Checked, Observe, Ran, StepChecked, TempoHardfork,
         model::{Reader, Scope},
     };
 
@@ -577,7 +576,7 @@ mod tests {
             self.inner.sload(address, slot)
         }
 
-        fn leaf(&mut self, _: Address) -> Option<LeafChange> {
+        fn account(&mut self, _: Address) -> Option<Change<AccountState>> {
             None
         }
 
@@ -631,11 +630,11 @@ mod tests {
         let scope = Scope {
             tokens: &[],
             holders: &[],
+            block: BlockEnv {
+                number: 10,
+                ..Default::default()
+            },
             changed: &[],
-            beneficiary: Address::ZERO,
-            timestamp: U256::ZERO,
-            chain_id: 0,
-            block_number: 10,
             diff: Some(&diff),
             selected: &|_| false,
         };

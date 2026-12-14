@@ -38,10 +38,12 @@ impl SlhDsaOwner {
     /// Deterministic pure-mode SLH-DSA signature over a TIP-1190 role `digest`.
     fn sign(&self, digest: &B256) -> PrimitiveSignature {
         let key = slh_dsa_test_utils::signing_key(self.seed);
-        PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+        PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
             public_key: self.public_key,
-            signature: slh_dsa_test_utils::sign(&key, digest).into(),
-        })
+            signature: alloy::primitives::FixedBytes::from_slice(&slh_dsa_test_utils::sign(
+                &key, digest,
+            )),
+        }))
     }
 }
 
@@ -367,7 +369,9 @@ async fn slh_dsa_owner_rejected_when_inactive() -> eyre::Result<()> {
             &tx,
             |target| Ok(slh.sign(&target.digest)),
         )?,
-        TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::SlhDsaInactive),
+        TempoInvalidTransaction::ConfigurableAccount(
+            ConfigurableAccountError::InactiveSignatureType,
+        ),
     )
     .await?;
     let signature = signed_by(account, &initial, &tx, |target| passkey.sign(target.digest))?;
@@ -536,7 +540,9 @@ async fn standalone_slh_dsa_rejected_when_inactive() -> eyre::Result<()> {
         &env,
         tx.clone(),
         standalone(&slh, &tx),
-        TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::SlhDsaInactive),
+        TempoInvalidTransaction::ConfigurableAccount(
+            ConfigurableAccountError::InactiveSignatureType,
+        ),
     )
     .await?;
 
@@ -877,8 +883,11 @@ async fn slh_dsa_access_keys_rejected_when_inactive() -> eyre::Result<()> {
     let slh = SlhDsaOwner::new(0xab);
     env.fund_account(root.address()).await?;
     env.fund_account(slh.address()).await?;
-    let inactive =
-        || TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::SlhDsaInactive);
+    let inactive = || {
+        TempoInvalidTransaction::ConfigurableAccount(
+            ConfigurableAccountError::InactiveSignatureType,
+        )
+    };
 
     let mut tx = create_basic_aa_tx(chain_id, 0, vec![noop()], GAS_LIMIT);
     tx.key_authorization = Some(slh_grant(chain_id, &slh, &root)?);

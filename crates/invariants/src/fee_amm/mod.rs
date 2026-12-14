@@ -48,7 +48,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let Some(diff) = scope.diff.filter(|_| (scope.selected)(&fee_manager)) else {
         return;
     };
-    let flows = Flows::read(reader, diff, scope.beneficiary, scope.tokens);
+    let flows = Flows::read(reader, diff, scope.block.beneficiary, scope.tokens);
     reader.run(CHECKS, &flows);
     // Pauses decide whether LP can exit.
     let paused: Vec<Address> = diff
@@ -552,7 +552,7 @@ impl Planned {
             Some(model::around(reader, diff, &pool.reserve_validator_token)?.before)
         };
         Some(Self {
-            out: checks::swap_out(diff.ran.tx()?.fee_limit)?,
+            out: checks::swap_out(diff.ran.tx()?.fee_limit())?,
             direct: reserve((token, validator_token))?,
             hops: match *route {
                 [_] => None,

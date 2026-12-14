@@ -97,10 +97,12 @@ serves fetches and builds, and lets the actor settle for about a simulated minut
 | `EXEC-FCU-INVALID-HEAD` | an invalid block never becomes head | `rejected_pending_head_delivery_waits_for_a_newer_context` |
 | `EXEC-FCU-UNREQUESTED-BUILD-HEAD` | an update with payload attributes builds on a requested parent | `build_converges_onto_its_verified_parent` |
 | `EXEC-VERIFY-ACCEPTED-INVALID`, `EXEC-VERIFY-REJECTED-VALID` | verdicts match the candidate's validity | `verify.rs`, `walk.rs` |
+| `EXEC-VERIFY-DROPPED` | a running actor must answer a live verification unless its ancestor fetch failed or its requester canceled | `verify.rs`, `walk.rs` |
 | `EXEC-BUILD-WRONG-PARENT` | a build delivers the payload built on its parent | `build.rs` |
 | `EXEC-ACK-BEFORE-FINALIZED`, `EXEC-ACK-NOT-DURABLE` | acknowledgements wait for the finalizing update and persistence | `finalized_blocks_are_acknowledged_once_durable` |
 | `EXEC-ACK-DROPPED` | a running actor never drops a finalized block | `syncing_finalized_block_is_fatal` |
 | `EXEC-ACTOR-EXITED` | the actor survives every non-fatal scenario | fatal-error docs in `actor.rs` |
+| `EXEC-FATAL-NO-FORKCHOICE` | when rejection is armed, an idle actor still sends an update within two heartbeats and a grace period | forkchoice heartbeat |
 | `EXEC-FATAL-NO-SHUTDOWN` | a rejected forkchoice update shuts the actor down | `rejected_heartbeat_is_fatal`, `rejected_notarized_fcu_is_fatal` |
 | `EXEC-FATAL-CALLS-AFTER-REJECTION` | no engine call follows a rejected update | `invalid_finalized_block_is_fatal` |
 | `EXEC-LIVENESS-NOT-FINALIZED` | after healing, the execution layer is finalized at the tip | `finalization.rs` |

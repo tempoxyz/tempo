@@ -48,6 +48,9 @@ pub enum PrimitiveSignatureType {
     /// byte nonzero, so the estimate is an upper bound on its calldata gas.
     #[serde(alias = "slhDsa", alias = "slhDsa128s")]
     SlhDsa128,
+    /// An ML-DSA-65 signature (TIP-1193), modeled at its fixed 5,262 bytes with every byte
+    /// nonzero, so the estimate is an upper bound on its calldata gas.
+    MlDsa65,
 }
 
 mod serde_configurable_account_config {

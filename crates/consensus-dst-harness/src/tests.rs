@@ -294,10 +294,39 @@ fn readiness_retries_reaffirm_execution_finality_above_the_floor() {
 }
 
 #[test]
+fn idle_actor_reaches_the_rejecting_forkchoice_on_its_heartbeat() {
+    // Let readiness succeed first so the rejection requires a new call.
+    let report = executor::run(&[0, 0, 0, 0, 0, 1, 0, 2, 2, 63, 0xfa]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.forkchoice_updates, 2);
+    assert!(report.features.actor_exited);
+}
+
+#[test]
 fn rejecting_an_already_held_forkchoice_stops_the_actor() {
     let report = executor::run(&[0, 0, 0, 0, 0, 5, 0, 3, 52, 1, 3, 63, 0xfa]);
     assert_eq!(report.violations, vec![]);
     assert!(report.features.actor_exited);
     assert!(report.features.fatal_fault_injected);
     assert_eq!(report.features.forkchoice_updates, 1);
+}
+
+#[test]
+fn only_the_verification_waiting_on_a_failed_fetch_can_be_dropped() {
+    // Drop the fetch for block one, then verify the same child again.
+    let report = executor::run(&[0, 0, 0, 0, 0, 5, 1, 7, 8, 8, 30, 1, 3, 51, 255, 3, 30, 1]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.dropped_verifications, 1);
+    assert_eq!(report.features.accepted_verifications, 1);
+}
+
+#[test]
+fn finality_releases_a_held_verification_but_not_its_child() {
+    // Finish the startup forkchoice before holding the engine.
+    let report = executor::run(&[
+        0, 0, 0, 0, 0, 5, 1, 9, 3, 8, 8, 52, 1, 30, 0, 30, 1, 3, 20, 0, 3,
+    ]);
+    assert_eq!(report.violations, vec![]);
+    assert_eq!(report.features.dropped_verifications, 1);
+    assert_eq!(report.features.accepted_verifications, 1);
 }
