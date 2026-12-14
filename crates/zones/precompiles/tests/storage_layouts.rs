@@ -60,21 +60,6 @@ fn zone_portal_slot_constants_match_solidity() {
             portal::slots::NEXT_DEPOSIT_BUCKET_TO_PRUNE_OFFSET,
         ),
         (
-            "depositWeight",
-            portal::slots::DEPOSIT_WEIGHT,
-            portal::slots::DEPOSIT_WEIGHT_OFFSET,
-        ),
-        (
-            "settledDepositWeight",
-            portal::slots::SETTLED_DEPOSIT_WEIGHT,
-            portal::slots::SETTLED_DEPOSIT_WEIGHT_OFFSET,
-        ),
-        (
-            "depositPriceBlock",
-            portal::slots::DEPOSIT_PRICE_BLOCK,
-            portal::slots::DEPOSIT_PRICE_BLOCK_OFFSET,
-        ),
-        (
             "_identityRegistrar",
             portal::slots::IDENTITY_REGISTRAR,
             portal::slots::IDENTITY_REGISTRAR_OFFSET,
@@ -83,11 +68,6 @@ fn zone_portal_slot_constants_match_solidity() {
             "_identityEnforced",
             portal::slots::IDENTITY_ENFORCED,
             portal::slots::IDENTITY_ENFORCED_OFFSET,
-        ),
-        (
-            "depositPriceTier",
-            portal::slots::DEPOSIT_PRICE_TIER,
-            portal::slots::DEPOSIT_PRICE_TIER_OFFSET,
         ),
     ]
     .map(|(name, slot, offset)| RustStorageSlot::new(name, slot).with_offset(offset));

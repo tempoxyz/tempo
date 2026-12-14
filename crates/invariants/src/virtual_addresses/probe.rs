@@ -32,9 +32,7 @@ pub const POLICY_ON_MASTER: &str = "TEMPO-VA-POLICY-ON-MASTER";
 pub const POLICY_PROBE: &str = "TEMPO-VA-POLICY-PROBE";
 /// Policy-blocked master virtual-transfer rejection probe check ID.
 pub const BLOCKED_MASTER: &str = "TEMPO-VA-BLOCKED-MASTER";
-/// Pre-T7 virtual reward-recipient rejection probe check ID.
-pub const REWARD_REJECT_PROBE: &str = "TEMPO-VA-REWARD-REJECT-PROBE";
-/// T7+ virtual reward-recipient no-op probe check ID.
+/// Virtual reward-recipient no-op probe check ID.
 pub const REWARD_NOOP_PROBE: &str = "TEMPO-VA-REWARD-NOOP-PROBE";
 
 /// Actor used for throwaway probes that need no pre-existing state.
@@ -213,7 +211,7 @@ impl Probe for Probes {
             .collect();
 
         let answers = batch.run(views)?;
-        // Bail cleanly as NotAnswered when the address registry is inactive (pre-T3 or zones).
+        // Bail cleanly as NotAnswered when the address registry is inactive (on zones).
         if virtual_handles
             .first()
             .is_some_and(|h| answers.outcome(&h.4.0).is_none())
@@ -268,7 +266,11 @@ impl Probe for Probes {
             .iter()
             .find_map(|(&token, &(_, paused))| (!paused).then_some(token))
         {
-            Some(token) => vec![probe_reward_rejection(views, token, sample_virtual)?],
+            Some(token) => vec![probe_virtual_reward_recipient(
+                views,
+                token,
+                sample_virtual,
+            )?],
             None => Vec::new(),
         };
 
@@ -485,7 +487,7 @@ fn probe_policy_rejection<V: Simulate>(
 }
 
 /// Probes `setRewardRecipient(virtual)` on an unpaused token.
-fn probe_reward_rejection<V: Simulate>(
+fn probe_virtual_reward_recipient<V: Simulate>(
     views: &mut V,
     token: Address,
     virtual_addr: Address,
@@ -691,7 +693,6 @@ pub const CHECKS: &[Check<Probes>] = &[
         doc: "`isVirtualAddress` and `decodeVirtualAddress` round-trip every virtual address and return false/zero with passthrough `resolveRecipient` for non-virtual addresses.",
         tip: "TIP-1022",
         covers: ["TEMPO-VA3", "TEMPO-VA5"],
-        since: TempoHardfork::T3,
         judge: |p: &Probes| judge_decode(p),
     },
     check! {
@@ -699,7 +700,6 @@ pub const CHECKS: &[Check<Probes>] = &[
         doc: "`getMaster`, `resolveVirtualAddress` and `resolveRecipient` agree with registry storage, resolving registered virtual aliases to their master and reverting with `VirtualAddressUnregistered` on unregistered ones.",
         tip: "TIP-1022",
         covers: ["TEMPO-VA4", "TEMPO-VA6"],
-        since: TempoHardfork::T3,
         over: |p: &Probes| &p.virtuals,
         judge: |_, v| {
             let gm = match &v.get_master {
@@ -759,7 +759,6 @@ pub const CHECKS: &[Check<Probes>] = &[
         doc: "A committed TIP-20 transfer or mint to a virtual address is authorized under the token's transfer policy for the resolved master.",
         tip: "TIP-1022",
         covers: ["TEMPO-VA14"],
-        since: TempoHardfork::T3,
         over: |p: &Probes| &p.forward_auth,
         judge: |_, auth| ensure!(
             auth.authorized?,
@@ -773,7 +772,6 @@ pub const CHECKS: &[Check<Probes>] = &[
         doc: "`createPolicyWithAccounts` reverts with `VirtualAddressNotAllowed` and leaves `policyIdCounter` unchanged when given a virtual address.",
         tip: "TIP-1022",
         covers: ["TEMPO-VA15"],
-        since: TempoHardfork::T3,
         over: |p: &Probes| &p.policy_probes,
         judge: |_, probe| {
             let outcome = probe.outcome.as_ref()?;
@@ -800,7 +798,6 @@ pub const CHECKS: &[Check<Probes>] = &[
         doc: "A transfer to a virtual address whose resolved master is forbidden by the token's transfer policy reverts with `PolicyForbids`.",
         tip: "TIP-1022",
         covers: ["TEMPO-VA14"],
-        since: TempoHardfork::T3,
         over: |p: &Probes| &p.blocked_transfers,
         judge: |_, probe| {
             let outcome = probe.outcome.as_ref()?;
@@ -814,38 +811,16 @@ pub const CHECKS: &[Check<Probes>] = &[
         },
     },
     check! {
-        id: REWARD_REJECT_PROBE,
-        doc: "Before T7, `setRewardRecipient` reverts with `InvalidRecipient` when passed a virtual address.",
-        tip: "TIP-1022",
-        covers: ["TEMPO-VA16"],
-        since: TempoHardfork::T3,
-        until: TempoHardfork::T7,
-        over: |p: &Probes| &p.reward_probes,
-        judge: |_, probe| {
-            let outcome = probe.outcome.as_ref()?;
-            if !matches!(
-                outcome.revert::<ITIP20Errors>(),
-                Some(ITIP20Errors::InvalidRecipient(_))
-            ) {
-                return Some(Verdict::Broken(format!(
-                    "expected InvalidRecipient, got {outcome}"
-                )));
-            }
-            Some(reward_unchanged(probe))
-        },
-    },
-    check! {
         id: REWARD_NOOP_PROBE,
-        doc: "From T7, `setRewardRecipient` with a virtual address leaves `rewardRecipient` and `optedInSupply` unchanged.",
+        doc: "`setRewardRecipient` with a virtual address leaves `rewardRecipient` and `optedInSupply` unchanged.",
         tip: "TIP-1022",
         covers: ["TEMPO-VA16"],
-        since: TempoHardfork::T7,
         over: |p: &Probes| &p.reward_probes,
         judge: |_, probe| {
             let outcome = probe.outcome.as_ref()?;
             if !outcome.succeeded() {
                 return Some(Verdict::Broken(format!(
-                    "expected T7 no-op return, got {outcome}"
+                    "expected a no-op return, got {outcome}"
                 )));
             }
             Some(reward_unchanged(probe))

@@ -11,6 +11,7 @@ use tempo_fuzz_types::{
     PreState, StateInput, TYPED_HARNESS_SCHEMA_VERSION, TempoBlock, TempoBlockchainInput,
     TempoHarnessCapabilities, TempoHarnessInput, TempoHarnessOutcome,
 };
+use tempo_invariants::MIN_INV_HARDFORK;
 use tempo_primitives::TempoTxEnvelope;
 
 /// Dev account 0, funded with pathUSD in the dev genesis.
@@ -33,7 +34,7 @@ fn transfer_block(chain_id: u64) -> TempoBlock {
     let tx = TempoTxEnvelope::Legacy(tx.into_signed(Signature::test_signature()));
     TempoBlock {
         header: BlockHeaderInput::Context(BlockContextInput {
-            hardfork: TempoHardfork::T4,
+            hardfork: MIN_INV_HARDFORK,
             ..Default::default()
         }),
         txs: vec![tx.encoded_2718().into()],
