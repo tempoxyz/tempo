@@ -53,6 +53,37 @@ pub(crate) const MAX_REPAIR: std::num::NonZeroUsize = NZUsize!(20);
 pub(crate) const BUFFER_POOL_PAGE_SIZE: std::num::NonZeroU16 = NZU16!(4_096); // 4KB
 pub(crate) const BUFFER_POOL_CAPACITY: std::num::NonZeroUsize = NZUsize!(8_192); // 32MB (8k page slots)
 
+/// Partition layout and buffers for a finalization archive. A simulation can use a
+/// small initial table without changing the table size of a full node built with DST.
+pub(crate) fn finalizations_config(
+    partition_prefix: &str,
+    page_cache: CacheRef,
+) -> immutable::Config<<crate::gossip::Certificate as commonware_codec::Read>::Cfg> {
+    immutable::Config {
+        metadata_partition: format!("{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-metadata"),
+        freezer_table_partition: format!(
+            "{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-freezer-table"
+        ),
+        freezer_table_initial_size: BLOCKS_FREEZER_TABLE_INITIAL_SIZE_BYTES,
+        freezer_table_resize_frequency: FREEZER_TABLE_RESIZE_FREQUENCY,
+        freezer_table_resize_chunk_size: FREEZER_TABLE_RESIZE_CHUNK_SIZE,
+        freezer_key_partition: format!("{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-freezer-key"),
+        freezer_key_page_cache: page_cache,
+        freezer_value_partition: format!(
+            "{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-freezer-value"
+        ),
+        freezer_value_target_size: FREEZER_VALUE_TARGET_SIZE,
+        freezer_value_compression: FREEZER_VALUE_COMPRESSION,
+        ordinal_partition: format!("{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-ordinal"),
+        items_per_section: IMMUTABLE_ITEMS_PER_SECTION,
+        codec_config: Scheme::<PublicKey, MinSig>::certificate_codec_config_unbounded(),
+        replay_buffer: REPLAY_BUFFER,
+        freezer_key_write_buffer: WRITE_BUFFER,
+        freezer_value_write_buffer: WRITE_BUFFER,
+        ordinal_write_buffer: WRITE_BUFFER,
+    }
+}
+
 /// Open the finalization archive and ensure its tip certificate's epoch matches its stored height.
 pub(crate) async fn init_finalizations_archive<TContext>(
     context: &TContext,
@@ -68,31 +99,7 @@ where
     let start = Instant::now();
     let archive = immutable::Archive::init(
         context.child("finalizations_by_height"),
-        immutable::Config {
-            metadata_partition: format!("{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-metadata"),
-            freezer_table_partition: format!(
-                "{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-freezer-table"
-            ),
-            freezer_table_initial_size: BLOCKS_FREEZER_TABLE_INITIAL_SIZE_BYTES,
-            freezer_table_resize_frequency: FREEZER_TABLE_RESIZE_FREQUENCY,
-            freezer_table_resize_chunk_size: FREEZER_TABLE_RESIZE_CHUNK_SIZE,
-            freezer_key_partition: format!(
-                "{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-freezer-key"
-            ),
-            freezer_key_page_cache: page_cache.clone(),
-            freezer_value_partition: format!(
-                "{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-freezer-value"
-            ),
-            freezer_value_target_size: FREEZER_VALUE_TARGET_SIZE,
-            freezer_value_compression: FREEZER_VALUE_COMPRESSION,
-            ordinal_partition: format!("{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-ordinal"),
-            items_per_section: IMMUTABLE_ITEMS_PER_SECTION,
-            codec_config: Scheme::<PublicKey, MinSig>::certificate_codec_config_unbounded(),
-            replay_buffer: REPLAY_BUFFER,
-            freezer_key_write_buffer: WRITE_BUFFER,
-            freezer_value_write_buffer: WRITE_BUFFER,
-            ordinal_write_buffer: WRITE_BUFFER,
-        },
+        finalizations_config(partition_prefix, page_cache),
     )
     .await?;
 

@@ -11,7 +11,7 @@ use commonware_consensus::{
         scheme::bls12381_threshold::vrf::Scheme,
         types::{Finalization, Finalize, Proposal},
     },
-    types::{Epoch, Round, View},
+    types::Epoch,
 };
 use commonware_cryptography::{
     Signer as _,
@@ -73,13 +73,28 @@ pub(crate) fn dkg_fixture(rng: &mut impl CryptoRng, epoch: Epoch) -> DkgFixture 
 }
 
 /// Builds a finalization certificate over an arbitrary payload.
+#[cfg(test)]
 pub(crate) fn make_certificate(
     payload: Digest,
     epoch: Epoch,
     view: u64,
     schemes: &[Scheme<PublicKey, MinSig>],
 ) -> Finalization<Scheme<PublicKey, MinSig>, Digest> {
-    let proposal = Proposal::new(Round::new(epoch, View::new(view)), View::zero(), payload);
+    sign_finalization(
+        Proposal::new(
+            (epoch, commonware_consensus::types::View::new(view)).into(),
+            commonware_consensus::types::View::zero(),
+            payload,
+        ),
+        schemes,
+    )
+}
+
+/// Sign a proposal including its actual parent view, as required for a marshal backfill.
+pub(crate) fn sign_finalization(
+    proposal: Proposal<Digest>,
+    schemes: &[Scheme<PublicKey, MinSig>],
+) -> Finalization<Scheme<PublicKey, MinSig>, Digest> {
     let votes = schemes
         .iter()
         .map(|scheme| Finalize::sign(scheme, proposal.clone()).expect("signer should sign"))

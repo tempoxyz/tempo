@@ -7,8 +7,12 @@
 //! heals every injected fault, lets the actor settle, and checks the guarantees documented on the
 //! actor and on `crate::executor::Finalized`.
 //!
+//! An input beginning with [`MARSHAL_PREFIX`] runs with the Commonware marshal, archive,
+//! resolver, and signed certificates instead of the scripted marshal.
+//!
 //! Except for explicit negative controls (conflicting snapshot, historical head or malformed
-//! build), inputs stay within what marshal, simplex consensus and an execution layer can produce: finalized blocks extend one chain and arrive in height order no further than the
+//! build), inputs model what marshal, simplex consensus and an execution layer can produce:
+//! finalized blocks extend one chain and arrive in height order no further than the
 //! announced tip; blocks and consensus contexts only build on descendants of the announced
 //! finalized tip; a block or context in view `v` on a parent from view `p` nullifies every view
 //! between them, and a block in a nullified view is never finalized; an invalid block is only
@@ -27,7 +31,6 @@ use std::{
 };
 
 use alloy_primitives::{B256, Bytes};
-use alloy_rpc_types_engine::PayloadId;
 use commonware_consensus::{
     simplex::types::Context,
     types::{Epoch, Epocher as _, FixedEpocher, Height, Round, View},
@@ -58,6 +61,11 @@ use crate::{
         },
     },
 };
+
+mod marshal;
+
+/// Prefix a normal input with these bytes to run the integration lane instead of the fake marshal.
+pub const MARSHAL_PREFIX: &[u8] = b"MRSH\0";
 
 /// The most operations a scenario runs.
 pub const MAX_OPS: usize = 128;
@@ -114,6 +122,8 @@ const OTHER_PROPOSER_SEED: u64 = 7;
 
 /// Stable violation signatures.
 pub mod signature {
+    /// The real marshal or its integration with the executor failed.
+    pub const MARSHAL: &str = "EXEC-MARSHAL";
     /// The actor failed to initialize from a generated configuration.
     pub const INIT_FAILED: &str = "EXEC-INIT-FAILED";
     /// A panic inside the simulation, other than the runtime's own aborts.
@@ -282,6 +292,14 @@ pub struct Features {
     pub ceremonies: u64,
     /// Deferred requests answered with an error.
     pub ceremony_failures: u64,
+    /// Finalized blocks dispatched by the real marshal.
+    pub marshal_blocks: u64,
+    /// Last height the real marshal recorded as processed.
+    pub marshal_processed: u64,
+    /// Truncated replies sent by the simulated peer to the real resolver.
+    pub truncated_replies: u64,
+    /// Restarts where the first archived certificate lacked a contiguous local prefix.
+    pub prefix_repairs: u64,
     /// Whether a fatal fault was injected.
     pub fatal_fault_injected: bool,
     /// Whether the actor exited.
@@ -291,6 +309,8 @@ pub struct Features {
 /// Runs the scenario that `input` describes. Every byte string is a valid input; the same input
 /// always yields the same report.
 pub fn run(input: &[u8]) -> Report {
+    let integration = input.strip_prefix(MARSHAL_PREFIX);
+    let input = integration.unwrap_or(input);
     let mut cursor = Cursor {
         bytes: input,
         position: 0,
@@ -306,8 +326,24 @@ pub fn run(input: &[u8]) -> Report {
 
     let ops_executed = Arc::new(Mutex::new(0));
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        deterministic::Runner::new(config)
-            .start(|context| simulate(context, setup, ops, ops_executed.clone()))
+        let progress = ops_executed.clone();
+        deterministic::Runner::new(config).start(|context| async move {
+            if integration.is_some() {
+                match marshal::simulate(context, setup, ops, progress.clone()).await {
+                    Ok(report) => report,
+                    Err(error) => Report {
+                        ops_executed: *progress.lock(),
+                        violations: vec![Violation {
+                            signature: signature::MARSHAL,
+                            details: format!("{error:#}"),
+                        }],
+                        ..Report::default()
+                    },
+                }
+            } else {
+                simulate(context, setup, ops, progress).await
+            }
+        })
     }));
     match outcome {
         Ok(report) => Report {
@@ -1155,7 +1191,7 @@ impl Scenario {
             }
             Op::DeliverBuilds => self.deliver_builds(),
             Op::AbortBuild { job } => {
-                let jobs = self.pending_payload_jobs();
+                let jobs = self.harness.execution.pending_payload_jobs();
                 if !jobs.is_empty() {
                     execution.abort_payload(jobs[usize::from(job) % jobs.len()]);
                 }
@@ -1270,7 +1306,12 @@ impl Scenario {
                 }
             }
             Op::MalformedBuild => {
-                if let Some(job) = self.pending_payload_jobs().first().copied()
+                if let Some(job) = self
+                    .harness
+                    .execution
+                    .pending_payload_jobs()
+                    .first()
+                    .copied()
                     && let Some(parent) = execution.payload_parent(job)
                     && let Some(&index) = self.tree.by_digest.get(&parent.0)
                 {
@@ -1440,7 +1481,7 @@ impl Scenario {
 
         // An FCU may have registered a job that the actor never polled. Only a
         // resolver that took ownership of the receiver must cancel it on drop.
-        let resolving = self
+        let resolving = execution
             .pending_payload_jobs()
             .into_iter()
             .filter(|job| calls[self.first_call..].contains(&ElCall::Resolve(*job)));
@@ -1455,7 +1496,7 @@ impl Scenario {
             return;
         }
         let canceled = execution.canceled_payload_jobs();
-        let remaining = self.pending_payload_jobs();
+        let remaining = execution.pending_payload_jobs();
         for job in resolving {
             if canceled.contains(&job) && !remaining.contains(&job) {
                 prior.restart_cancellations += 1;
@@ -1765,16 +1806,9 @@ impl Scenario {
         self.requests.push((handle, Request::Build(record)));
     }
 
-    /// Pending payload builds in a stable order.
-    fn pending_payload_jobs(&self) -> Vec<PayloadId> {
-        let mut jobs = self.harness.execution.pending_payload_jobs();
-        jobs.sort_unstable_by_key(|job| job.0);
-        jobs
-    }
-
     /// Completes every pending build with a new block on the parent it was registered for.
     fn deliver_builds(&mut self) {
-        for job in self.pending_payload_jobs() {
+        for job in self.harness.execution.pending_payload_jobs() {
             let parent = self
                 .harness
                 .execution

@@ -8,7 +8,7 @@ pub(crate) mod marshal {
     use commonware_codec::ReadExt as _;
     use commonware_consensus::{
         Epochable as _,
-        marshal::{self, core, standard::Standard},
+        marshal::{self, core, standard::Standard, store::Blocks},
         simplex::scheme::bls12381_threshold::vrf::Scheme,
         types::{Epoch, Epocher as _, FixedEpocher, Height, Round, ViewDelta},
     };
@@ -196,20 +196,43 @@ pub(crate) mod marshal {
             "selected finalized startup range"
         );
 
-        let start =
-            start_from_finalized_floor(&finalizations_by_height, &execution_node, finalized_floor)
-                .await?;
-
-        if let marshal::Start::Floor(finalization) = &start {
+        let genesis_hash = execution_node.chain_spec().genesis_hash();
+        let (startup_floor_height, start) = if finalized_floor.0.is_zero() {
+            let genesis = execution_node
+                .provider
+                .find_sealed_or_recovered_block(genesis_hash, reth_provider::BlockSource::Any)
+                .wrap_err("failed querying execution layer for genesis block")?
+                .ok_or_eyre("execution layer did not contain the genesis block")?;
+            let genesis =
+                Block::try_from_execution_block(genesis).wrap_err("genesis block is invalid")?;
+            let digest = genesis.digest();
+            (
+                Height::zero(),
+                marshal::Start::Genesis(Digested::precomputed(genesis, digest)),
+            )
+        } else {
+            let certificate = finalizations_by_height
+                .get(Identifier::Index(finalized_floor.0.get()))
+                .await
+                .wrap_err("failed reading finalization")?
+                .ok_or_eyre("finalized range floor missing from archive")?;
             register_scheme(
                 &mut context,
                 &config.epoch_strategy,
                 &config.scheme_provider,
                 &finalized_blocks,
-                finalization,
+                &certificate,
             )
             .await?;
-        }
+            start_from_certificate(
+                &finalized_blocks,
+                Digest(genesis_hash),
+                tip_round.epoch(),
+                finalized_floor.0,
+                certificate,
+            )
+            .await?
+        };
 
         let (actor, mailbox, marshal_floor) = core::Actor::init(
             context,
@@ -249,7 +272,6 @@ pub(crate) mod marshal {
             );
         }
 
-        let startup_floor_height = finalized_floor.0;
         let last_finalized_height = marshal_floor
             .processed()
             .map(|processed| processed.height())
@@ -364,50 +386,54 @@ pub(crate) mod marshal {
         Ok(())
     }
 
-    async fn start_from_finalized_floor<TContext>(
-        archive: &immutable::Archive<TContext, Digest, Certificate>,
-        execution_node: &TempoFullNode,
-        finalized_floor: (Height, Digest),
-    ) -> eyre::Result<marshal::Start<Scheme<PublicKey, MinSig>, Digest, Digested<Block>>>
-    where
-        TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
-    {
-        if !finalized_floor.0.is_zero() {
-            match archive
-                .get(Identifier::Index(finalized_floor.0.get()))
+    /// Select both the marshal anchor and the executor backfill height after
+    /// verifying the first certificate. A certified block can be durable before
+    /// its ancestors; a floor would skip those ancestors in marshal while making
+    /// the executor and DKG manager require them locally.
+    ///
+    /// Repair from genesis only in the first epoch and only with its body in
+    /// hand. Hybrid returns `None` for expired bodies; a snapshot without genesis
+    /// must keep its verified anchor. Other storage errors are not misses.
+    pub(crate) async fn start_from_certificate(
+        blocks: &impl Blocks<Block = Arc<Block>>,
+        genesis: Digest,
+        tip_epoch: Epoch,
+        floor: Height,
+        certificate: Certificate,
+    ) -> eyre::Result<(
+        Height,
+        marshal::Start<Scheme<PublicKey, MinSig>, Digest, Digested<Block>>,
+    )> {
+        if tip_epoch == Epoch::zero()
+            && blocks
+                .next_gap(Height::zero())
+                .0
+                .is_none_or(|end| end < floor)
+            && let Some(block) = blocks
+                .get(Identifier::Index(0))
                 .await
-                .wrap_err("failed reading finalization")?
-            {
-                Some(finalization) => return Ok(marshal::Start::Floor(finalization)),
-                None => {
-                    bail!("finalized range floor missing from archive");
-                }
-            }
+                .wrap_err("failed reading the genesis block for initial gap repair")?
+        {
+            ensure!(
+                block.digest() == genesis,
+                "stored genesis block does not match the configured genesis"
+            );
+            info!(%floor, "repairing incomplete initial epoch from genesis");
+            return Ok((
+                Height::zero(),
+                marshal::Start::Genesis(Digested::precomputed(block.as_ref().clone(), genesis)),
+            ));
         }
-
-        let genesis_hash = execution_node.chain_spec().genesis_hash();
-        let genesis = execution_node
-            .provider
-            .find_sealed_or_recovered_block(genesis_hash, reth_provider::BlockSource::Any)
-            .wrap_err("failed querying execution layer for genesis block")?
-            .ok_or_eyre("execution layer did not contain the genesis block")?;
-        let genesis =
-            Block::try_from_execution_block(genesis).wrap_err("genesis block is invalid")?;
-        let digest = genesis.digest();
-        Ok(marshal::Start::Genesis(Digested::precomputed(
-            genesis, digest,
-        )))
+        Ok((floor, marshal::Start::Floor(certificate)))
     }
 
+    /// Check the floor certificate against the epoch boundary and register its verifier.
     #[instrument(skip_all, fields(epoch = %finalization.epoch()), err)]
-    async fn register_scheme<TContext>(
+    pub(crate) async fn register_scheme<TContext>(
         context: &mut TContext,
         epoch_strategy: &FixedEpocher,
         scheme_provider: &SchemeProvider,
-        finalized_blocks: &Hybrid<
-            TContext,
-            BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, DatabaseEnv>>,
-        >,
+        finalized_blocks: &Hybrid<TContext, impl storage::FinalizedBlocksProvider + 'static>,
         finalization: &Certificate,
     ) -> eyre::Result<()>
     where
