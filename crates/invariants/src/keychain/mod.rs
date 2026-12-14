@@ -48,6 +48,28 @@ pub struct AccessKeyTx {
     pub tokens: Vec<TokenSpends>,
 }
 
+impl AccessKeyTx {
+    /// The key's row its spends are judged by: as the transaction's own authorization registered
+    /// it, else as it stood before the transaction.
+    pub fn spending_key(&self) -> &AuthorizedKey {
+        self.registered.as_ref().unwrap_or(&self.key.before)
+    }
+
+    /// The tokens whose limits the spend checks judge: none unless the key enforces limits, and
+    /// not those whose limit the transaction also sets.
+    fn limited_tokens(&self) -> impl Iterator<Item = &TokenSpends> {
+        self.tokens
+            .iter()
+            .filter(|token| self.spending_key().enforce_limits && !token.limit_updated)
+    }
+}
+
+impl fmt::Display for AccessKeyTx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} signed by access key {}", self.tx, self.key_id)
+    }
+}
+
 /// An access key's limit in one token around its transaction, and the spends it logged in it.
 #[derive(Debug, Clone)]
 pub struct TokenSpends {
@@ -82,28 +104,6 @@ impl TokenSpends {
 impl fmt::Display for TokenSpends {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "token {}", self.token)
-    }
-}
-
-impl AccessKeyTx {
-    /// The key's row its spends are judged by: as the transaction's own authorization registered
-    /// it, else as it stood before the transaction.
-    pub fn spending_key(&self) -> &AuthorizedKey {
-        self.registered.as_ref().unwrap_or(&self.key.before)
-    }
-
-    /// The tokens whose limits the spend checks judge: none unless the key enforces limits, and
-    /// not those whose limit the transaction also sets.
-    fn limited_tokens(&self) -> impl Iterator<Item = &TokenSpends> {
-        self.tokens
-            .iter()
-            .filter(|token| self.spending_key().enforce_limits && !token.limit_updated)
-    }
-}
-
-impl fmt::Display for AccessKeyTx {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} signed by access key {}", self.tx, self.key_id)
     }
 }
 
