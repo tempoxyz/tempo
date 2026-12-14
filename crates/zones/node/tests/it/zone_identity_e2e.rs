@@ -892,7 +892,7 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
             }
         }
         // Disallowed targets stay bound to the authenticated caller.
-        for call in [&can_read, &pending_withdrawals, &arbitrary_target] {
+        for call in [&can_read, &arbitrary_target] {
             let body = simulate_as(method, 170, alice.address, call).await?;
             assert_eq!(
                 body["error"]["code"].as_i64(),
@@ -900,6 +900,14 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
                 "{method} disallowed target as Alice: {body}"
             );
         }
+        // System-only outbox views revert inside the precompile without RPC selector matching.
+        let only_sequencer = Bytes::from(IZoneOutbox::OnlySequencer::SELECTOR).to_string();
+        let body = simulate_as(method, 170, alice.address, &pending_withdrawals).await?;
+        assert_eq!(
+            body["error"]["data"].as_str(),
+            Some(only_sequencer.as_str()),
+            "{method} system-only outbox view as Alice: {body}"
+        );
         // A real feePayerSignature on a delegated simulation is rejected with -32004.
         let sponsored = serde_json::json!({
             "from": alice.address,

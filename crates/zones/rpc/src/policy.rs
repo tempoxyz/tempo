@@ -14,8 +14,8 @@ use tempo_contracts::{
         STORAGE_CREDITS_ADDRESS,
     },
     zones::{
-        IZoneAddressRegistry, IZoneInbox, IZoneOutbox, ZONE_ADDRESS_REGISTRY_ADDRESS,
-        ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS,
+        IZoneAddressRegistry, ZONE_ADDRESS_REGISTRY_ADDRESS, ZONE_INBOX_ADDRESS,
+        ZONE_OUTBOX_ADDRESS,
     },
 };
 use tempo_primitives::{TempoTxEnvelope, is_tip20_prefix, transaction::FEE_PAYER_SIGNATURE_MARKER};
@@ -67,10 +67,9 @@ pub fn enforce_registration_party(
 
 /// Whether every target of `request` is allowed when simulating as another readable account.
 ///
-/// Limits delegated simulations to account-scoped precompiles and user-initiated withdrawal/refund
-/// calls so `ZoneIdentity`, `ZoneAddressRegistry`, sequencer-only views, and deployed contracts
-/// stay bound to the authenticated caller. Rejects non-marker `fee_payer_signature` values so
-/// delegated simulations cannot debit another sponsor.
+/// Limits delegated simulations to account-scoped precompiles so `ZoneIdentity`,
+/// `ZoneAddressRegistry`, and deployed contracts stay bound to the authenticated caller. Rejects
+/// non-marker `fee_payer_signature` values so delegated simulations cannot debit another sponsor.
 pub fn is_delegated_simulation_request(request: &TempoTransactionRequest) -> bool {
     if !matches!(
         request.fee_payer_signature,
@@ -78,11 +77,10 @@ pub fn is_delegated_simulation_request(request: &TempoTransactionRequest) -> boo
     ) {
         return false;
     }
-    let allowed = |to: TxKind, input: &[u8]| {
+    let allowed = |to: TxKind| {
         let Some(target) = to.to().copied() else {
             return false;
         };
-        let selector = input.get(..4);
         is_tip20_prefix(target)
             || matches!(
                 target,
@@ -90,27 +88,14 @@ pub fn is_delegated_simulation_request(request: &TempoTransactionRequest) -> boo
                     | ACCOUNT_KEYCHAIN_ADDRESS
                     | STORAGE_CREDITS_ADDRESS
                     | RECEIVE_POLICY_GUARD_ADDRESS
+                    | ZONE_OUTBOX_ADDRESS
+                    | ZONE_INBOX_ADDRESS
             )
-            || (target == ZONE_OUTBOX_ADDRESS
-                && (selector == Some(IZoneOutbox::requestWithdrawal_0Call::SELECTOR.as_slice())
-                    || selector == Some(IZoneOutbox::requestWithdrawal_1Call::SELECTOR.as_slice())))
-            || (target == ZONE_INBOX_ADDRESS
-                && selector == Some(IZoneInbox::claimRefundCall::SELECTOR.as_slice()))
     };
-    let outer_input = request
-        .inner
-        .input
-        .input()
-        .map(|input| input.as_ref())
-        .unwrap_or_default();
     if request.calls.is_empty() {
-        request.inner.to.is_some_and(|to| allowed(to, outer_input))
+        request.inner.to.is_some_and(allowed)
     } else {
-        request.inner.to.is_none_or(|to| allowed(to, outer_input))
-            && request
-                .calls
-                .iter()
-                .all(|call| allowed(call.to, &call.input))
+        request.inner.to.is_none_or(allowed) && request.calls.iter().all(|call| allowed(call.to))
     }
 }
 
@@ -213,27 +198,21 @@ mod tests {
         );
     }
 
-    #[test_case(Some(TxKind::Call(PATH_USD_ADDRESS)), &[] => true)]
-    #[test_case(Some(TxKind::Call(NONCE_PRECOMPILE_ADDRESS)), &[] => true)]
-    #[test_case(Some(TxKind::Call(ACCOUNT_KEYCHAIN_ADDRESS)), &[] => true)]
-    #[test_case(Some(TxKind::Call(STORAGE_CREDITS_ADDRESS)), &[] => true)]
-    #[test_case(Some(TxKind::Call(RECEIVE_POLICY_GUARD_ADDRESS)), &[] => true)]
-    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &IZoneOutbox::requestWithdrawal_0Call::SELECTOR => true)]
-    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &IZoneOutbox::requestWithdrawal_1Call::SELECTOR => true)]
-    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &IZoneOutbox::getPendingWithdrawalsCall::SELECTOR => false)]
-    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &[] => false)]
-    #[test_case(Some(TxKind::Call(ZONE_INBOX_ADDRESS)), &IZoneInbox::claimRefundCall::SELECTOR => true)]
-    #[test_case(Some(TxKind::Call(ZONE_INBOX_ADDRESS)), &IZoneInbox::refundsCall::SELECTOR => false)]
-    #[test_case(Some(TxKind::Call(ZONE_IDENTITY_ADDRESS)), &[] => false)]
-    #[test_case(Some(TxKind::Call(ZONE_ADDRESS_REGISTRY_ADDRESS)), &[] => false)]
-    #[test_case(Some(TxKind::Call(TIP403_REGISTRY_ADDRESS)), &[] => false)]
-    #[test_case(Some(call_target(0x42)), &[] => false)]
-    #[test_case(Some(TxKind::Create), &[] => false)]
-    #[test_case(None, &[] => false)]
-    fn delegated_simulation_request_single_target(to: Option<TxKind>, input: &[u8]) -> bool {
-        let mut request = call_request(to);
-        request.inner.input = TransactionInput::new(Bytes::copy_from_slice(input));
-        is_delegated_simulation_request(&request)
+    #[test_case(Some(TxKind::Call(PATH_USD_ADDRESS)) => true)]
+    #[test_case(Some(TxKind::Call(NONCE_PRECOMPILE_ADDRESS)) => true)]
+    #[test_case(Some(TxKind::Call(ACCOUNT_KEYCHAIN_ADDRESS)) => true)]
+    #[test_case(Some(TxKind::Call(STORAGE_CREDITS_ADDRESS)) => true)]
+    #[test_case(Some(TxKind::Call(RECEIVE_POLICY_GUARD_ADDRESS)) => true)]
+    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)) => true)]
+    #[test_case(Some(TxKind::Call(ZONE_INBOX_ADDRESS)) => true)]
+    #[test_case(Some(TxKind::Call(ZONE_IDENTITY_ADDRESS)) => false)]
+    #[test_case(Some(TxKind::Call(ZONE_ADDRESS_REGISTRY_ADDRESS)) => false)]
+    #[test_case(Some(TxKind::Call(TIP403_REGISTRY_ADDRESS)) => false)]
+    #[test_case(Some(call_target(0x42)) => false)]
+    #[test_case(Some(TxKind::Create) => false)]
+    #[test_case(None => false)]
+    fn delegated_simulation_request_single_target(to: Option<TxKind>) -> bool {
+        is_delegated_simulation_request(&call_request(to))
     }
 
     #[test]
@@ -248,7 +227,7 @@ mod tests {
             Call {
                 to: TxKind::Call(ZONE_OUTBOX_ADDRESS),
                 value: U256::ZERO,
-                input: Bytes::copy_from_slice(&IZoneOutbox::requestWithdrawal_1Call::SELECTOR),
+                input: Bytes::default(),
             },
         ];
         assert!(is_delegated_simulation_request(&request));
@@ -265,9 +244,6 @@ mod tests {
     #[test]
     fn delegated_simulation_request_fee_payer_signature() {
         let mut request = call_request(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)));
-        request.inner.input = TransactionInput::new(Bytes::copy_from_slice(
-            &IZoneOutbox::requestWithdrawal_0Call::SELECTOR,
-        ));
         assert!(is_delegated_simulation_request(&request));
 
         // The sponsor gas-estimation marker carries no sponsor and is stripped before execution.
