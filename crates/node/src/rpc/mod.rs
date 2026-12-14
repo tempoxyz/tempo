@@ -287,7 +287,12 @@ where
                     return Err(SignError::NoAccount.into_eth_err());
                 };
                 let slot = NonceManager::new().nonces[from][nonce_key].slot();
+                let permit = self
+                    .acquire_owned_blocking_io()
+                    .await
+                    .map_err(|_| EthApiError::InternalEthError)?;
                 self.spawn_blocking_io(move |this| {
+                    let _permit = permit;
                     let on_chain_nonce: u64 = this
                         .latest_state()?
                         .storage(NONCE_PRECOMPILE_ADDRESS, slot.into())
