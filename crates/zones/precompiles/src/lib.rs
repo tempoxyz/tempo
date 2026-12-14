@@ -56,7 +56,7 @@ pub use error::{Result, ZonePrecompileError, ZoneResult};
 
 pub mod address_registry;
 mod aes_gcm;
-mod chaum_pedersen;
+pub mod chaum_pedersen;
 pub mod ecies;
 pub mod ff1;
 pub mod outbox;

@@ -1,3 +1,5 @@
+//! Zone block validation.
+
 use alloy_primitives::B256;
 use reth_chainspec::EthereumHardforks;
 use reth_consensus::{
@@ -155,7 +157,8 @@ mod tests {
     use zone_primitives::constants::zone_chain_id;
 
     fn fixture() -> (ZoneConsensus, SealedHeader<TempoHeader>, TempoHeader) {
-        let mut genesis = crate::genesis::genesis_template().unwrap();
+        let mut genesis: alloy_genesis::Genesis =
+            serde_json::from_str(include_str!("../../node/assets/zone-dev-genesis.json")).unwrap();
         genesis.config.chain_id = zone_chain_id(1_337, 1).unwrap();
         let chain_spec = Arc::new(ZoneChainSpec::from_genesis(genesis).unwrap());
         let consensus = ZoneConsensus::new(chain_spec.clone());
