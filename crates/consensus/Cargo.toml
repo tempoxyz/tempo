@@ -141,4 +141,8 @@ follow = [
 fuzz = ["dep:antithesis_sdk", "antithesis_sdk/full", "dep:serde_json"]
 # The deterministic simulation runner (`dst` module) over the executor test harness. Leaves the
 # runtime's `external` feature off so the simulation skips idle time.
-dst = ["dep:reth-ethereum-engine-primitives", "tempo-primitives/test-utils"]
+dst = [
+    "dep:reth-ethereum-engine-primitives",
+    "tempo-dkg-onchain-artifacts/test-utils",
+    "tempo-primitives/test-utils",
+]

@@ -92,6 +92,7 @@ response channels close in that handler, never a concurrent convergence walk.
 | `EXEC-FINALIZED-NOT-MONOTONIC` | finalized reports strictly increase in height | `Finalized` docs |
 | `EXEC-FINALIZED-WRONG-BLOCK` | each report is the delivered finalized block at its height | `Finalized` docs, `finalized_blocks_are_reported_once_finalized_before_they_are_durable` |
 | `EXEC-FINALIZED-FIRST-NOT-STARTUP` | the first report is the floor block the actor started from | `reports_the_finalized_floor_once_after_startup_backfill`, `reports_the_floor_below_execution_finality_after_snapshot_restore` |
+| `EXEC-FCU-HISTORICAL-HEAD` | no update selects an injected sibling of an announced finalized block, even before delivery | historical head control |
 | `EXEC-FCU-UNKNOWN-BLOCK` | forkchoice updates only name blocks that exist | stateful fake contract |
 | `EXEC-FCU-FINALIZED-NOT-FINAL` | an update only finalizes blocks of the finalized chain | `finalizing_a_conflicting_branch_moves_the_head` |
 | `EXEC-FCU-FINALIZED-UNDELIVERED` | an update only finalizes blocks marshal already delivered | `finalized_blocks_are_forwarded_in_order` |
@@ -100,7 +101,7 @@ response channels close in that handler, never a concurrent convergence walk.
 | `EXEC-FCU-INVALID-HEAD` | an invalid block never becomes head | `rejected_pending_head_delivery_waits_for_a_newer_context` |
 | `EXEC-FCU-UNREQUESTED-BUILD-HEAD` | an update with payload attributes builds on a requested parent | `build_converges_onto_its_verified_parent` |
 | `EXEC-VERIFY-ACCEPTED-INVALID`, `EXEC-VERIFY-REJECTED-VALID` | verdicts match the candidate's validity | `verify.rs`, `walk.rs` |
-| `EXEC-VERIFY-DROPPED` | a running actor must answer a live verification unless its ancestor fetch failed or its requester canceled | `verify.rs`, `walk.rs` |
+| `EXEC-VERIFY-DROPPED` | a running actor must answer a live verification unless its requester canceled, an ancestor fetch failed, or the engine returned ACCEPTED on the walk | `verify.rs`, `walk.rs` |
 | `EXEC-BUILD-WRONG-PARENT` | a build delivers the payload built on its parent | `build.rs` |
 | `EXEC-ACK-BEFORE-FINALIZED`, `EXEC-ACK-NOT-DURABLE` | acknowledgements wait for the finalizing update and persistence | `finalized_blocks_are_acknowledged_once_durable` |
 | `EXEC-ACK-DROPPED` | a running actor never drops a finalized block | `syncing_finalized_block_is_fatal` |
@@ -114,3 +115,55 @@ response channels close in that handler, never a concurrent convergence walk.
 | `EXEC-LIVENESS-HEAD-NOT-CONVERGED` | after healing, the head is the selected block (or, if that is the finalized tip, a descendant) | `convergence.rs` |
 | `EXEC-LIVENESS-VERIFY-PENDING`, `EXEC-LIVENESS-BUILD-PENDING` | after healing, every request has an answer | `verify.rs`, `build.rs` |
 | `EXEC-PANIC`, `EXEC-RUNTIME-TIMEOUT`, `EXEC-RUNTIME-STALLED`, `EXEC-INIT-FAILED` | the simulation itself completes | runtime |
+
+## Directed operations
+
+The raw tag `0xbf` uses the same two bytes as a parameterized sleep. The following parameters
+drive sequences that are unlikely under byte-wise mutation:
+
+| Parameter | Effect |
+| --- | --- |
+| `0x30` | Have the engine answer ACCEPTED once for the newest unexecuted live block. Select the block, serve it, then reselect to restart the stopped walk. |
+| `0x31` | Supply a conflicting sibling in a later round at the finalized height. The executor must not move its head there. |
+| `0x32` | Return a built payload with a mismatched transactions root. Selecting its digest must not deliver the malformed body from the actor's retained builds. |
+| `0x33` | Replay the already-finalized floor before delivering the next height. |
+| `0x34` | Drop open fetches for ancestors of the selected head; the convergence walk should retry. |
+| `0x35–0x37` | As the first operation of a restore below execution finality, return a conflicting canonical hash, no hash, or an error for the floor. Only the readiness probe may reach the engine. |
+
+The conflicting sibling, malformed build and canonicality faults are negative controls, not
+ordinary histories. The simulation never finalizes the sibling or broadcasts the malformed body.
+
+### Executor restart
+
+`0xbf 0x38–0x3f` interrupts the actor, including in-flight engine, verification, build and
+fetch work. Even parameters resume at the highest contiguous acknowledgment observed by marshal;
+odd ones restore the previous checkpoint. The same execution layer, durable frontier, block
+archives and network tip survive. The mailbox and actor-local state do not. Subsequent deliveries
+start after the recovered floor. The runner checks reports and calls separately for each actor
+lifetime, and still checks that execution finality never regresses across starts. A run permits up
+to four restarts. This is an executor crash, not a crash of the execution database.
+
+A restart may interrupt outstanding verifications. Before cleaning up the fake engine, the
+runner checks that every pending payload with a started resolver was canceled and removed
+(`EXEC-BUILD-NOT-CANCELED`). Jobs registered but never polled have no resolver to cancel.
+
+### Epoch changes and boundary builds
+
+A trace with an epoch advance or boundary build uses a fixed epoch length of
+`max(4, prehistory + 2)`. The last block must finalize before the next epoch can build on it.
+The runner keeps a logical view order for its tree, but uses real epoch/view pairs on the
+mailbox and blocks. View zero is the boundary **parent**; the first proposal has view one.
+Delayed payload jobs keep the context from their request, rather than getting a new view on
+completion.
+
+| Parameter after `0xbf` | Effect |
+| --- | --- |
+| `0x40`, `0x42` | Extend and finalize through the epoch boundary, without forcing delivery. |
+| `0x41`, `0x43` | Stop one height earlier for a boundary build. |
+| `0x44–0x45` | Request a boundary build if the tip is its parent. |
+| `0x46`, `0x48` | Release deferred ceremony outputs. |
+| `0x47`, `0x49` | Fail outstanding ceremony requests. |
+
+Ordinary builds at the boundary also defer their output. Check that parent validation precedes
+the request and that the build FCU carries the right ceremony output, never a failed or unresolved
+one. The DKG result is a seeded fixture, not a simulation of the DKG protocol.

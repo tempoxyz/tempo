@@ -14651,6 +14651,7 @@ name = "tempo-consensus-dst-harness"
 version = "1.19.3"
 dependencies = [
  "tempo-consensus",
+ "test-case",
 ]
 
 [[package]]
