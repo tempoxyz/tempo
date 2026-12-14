@@ -13,12 +13,13 @@ use crate::{
 };
 use alloy_consensus::Transaction;
 use alloy_primitives::{
-    Address, B256, TxHash, U256,
+    Address, B256, Bytes, TxHash, U256,
     map::{AddressMap, AddressSet, Entry, HashMap},
 };
 use parking_lot::RwLock;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_eth_wire_types::HandleMempoolData;
+use reth_primitives_traits::SealedOrRecoveredBlock;
 use reth_provider::{ChangedAccount, StateProviderFactory};
 use reth_storage_api::StateProvider;
 use reth_transaction_pool::{
@@ -46,7 +47,7 @@ use tempo_precompiles::{
     tip403_registry::{REJECT_ALL_POLICY_ID, TIP403Registry},
 };
 use tempo_primitives::{Block, TempoHeader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Validations of a transaction before admission rejects it because the admission epoch advanced
 /// during each of them.
@@ -64,6 +65,20 @@ pub trait TempoTransactionPoolExt: TransactionPool {
         address: Address,
         nonce_key: U256,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>>;
+}
+
+/// A proposed parent to speculate on, not a forkchoice update. Only the exact same sealed
+/// parent can consume the work, after validation. No transaction is removed on this signal.
+#[derive(Clone, Debug)]
+pub struct SpeculationParent {
+    /// Proposed execution block, including the transactions to skip in its child.
+    pub block: SealedOrRecoveredBlock<Block>,
+    /// RLP access list bound to the proposed header, if available.
+    pub access_list: Option<Bytes>,
+    /// Local validator key, used to predict the child's fee recipient.
+    pub proposer: B256,
+    /// The local consensus clock when the proposal arrived.
+    pub observed_millis: u64,
 }
 
 /// Tempo transaction pool that keeps all transactions in the 2D nonce pool
@@ -85,6 +100,8 @@ pub struct TempoTransactionPool<Client, EvmConfig = TempoEvmConfig> {
     ///
     /// Never locked together with `aa_2d_pool`.
     delayed_pool: Arc<RwLock<DelayedPool>>,
+    /// Single-slot mailbox. Superseded parents never queue behind one another.
+    speculation: watch::Sender<Option<SpeculationParent>>,
 }
 
 impl<Client, EvmConfig> TempoTransactionPool<Client, EvmConfig>
@@ -108,6 +125,7 @@ where
             aa_2d_pool: Arc::new(RwLock::new(aa_2d_pool)),
             admission_metrics: AdmissionMetrics::default(),
             delayed_pool: Default::default(),
+            speculation: watch::Sender::new(None),
         }
         // Sets the delayed sub-pool's base fee as well.
         .with_delayed_pool_config(DelayedPoolConfig::default())
@@ -141,6 +159,27 @@ where
             .validator()
             .admission_epoch
             .write() += 1;
+    }
+
+    /// Notifies the local builder before verification, without changing the canonical pool.
+    pub fn speculate_on(&self, parent: SpeculationParent) {
+        if self.speculation.receiver_count() != 0 {
+            self.speculation.send_if_modified(|current| {
+                if current
+                    .as_ref()
+                    .is_some_and(|old| old.block.hash() == parent.block.hash())
+                {
+                    return false;
+                }
+                *current = Some(parent);
+                true
+            });
+        }
+    }
+
+    /// Subscribes to candidate parents; the builder must check the hash again at proposal time.
+    pub fn speculation_parents(&self) -> watch::Receiver<Option<SpeculationParent>> {
+        self.speculation.subscribe()
     }
 
     /// Obtains a clone of the shared [`AmmLiquidityCache`].
@@ -754,6 +793,7 @@ impl<Client, EvmConfig> Clone for TempoTransactionPool<Client, EvmConfig> {
             aa_2d_pool: Arc::clone(&self.aa_2d_pool),
             admission_metrics: self.admission_metrics.clone(),
             delayed_pool: Arc::clone(&self.delayed_pool),
+            speculation: self.speculation.clone(),
         }
     }
 }

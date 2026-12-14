@@ -1189,6 +1189,7 @@ fn apply_nonce(
         let timestamp = host.block().timestamp.saturating_to::<u64>();
         let max_expiry_secs = spec.expiring_nonce_max_expiry_secs();
         let capacity = spec.expiring_nonce_set_capacity();
+        let defer_ring = host.ext().defer_nonce_ring && aa.expiring_nonce_idx().is_none();
         return StorageCtx::enter_evm_without_tip1060_accounting(host, || {
             let mut nonces = NonceManager::new();
             let previous_pointer = if let Some(index) = aa.expiring_nonce_idx() {
@@ -1201,8 +1202,11 @@ fn apply_nonce(
             } else {
                 None
             };
-            nonces
-                .check_and_mark_expiring_nonce(replay_hash, valid_before)
+            if defer_ring {
+                nonces.speculate_expiring_nonce(replay_hash, valid_before)
+            } else {
+                nonces.check_and_mark_expiring_nonce(replay_hash, valid_before)
+            }
                 .map_err(|error| match error {
                     TempoPrecompileError::Database(_) | TempoPrecompileError::Fatal(_) => error.into(),
                     TempoPrecompileError::NonceError(NonceError::InvalidExpiringNonceExpiry(_)) => {

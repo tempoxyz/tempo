@@ -45,6 +45,7 @@ alloy-eip7928.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
+alloy-trie = { workspace = true, optional = true }
 alloy-sol-types.workspace = true
 alloy-rpc-types-eth = { workspace = true, optional = true }
 auto_impl.workspace = true
@@ -96,7 +97,7 @@ tikv-jemallocator = "0.6.1"
 [features]
 default = ["rpc", "engine"]
 rpc = ["dep:alloy-rpc-types-eth", "dep:reth-rpc-eth-api", "tempo-primitives/serde", "tempo-primitives/reth-codec"]
-engine = ["dep:tempo-payload-types", "dep:rayon"]
+engine = ["dep:tempo-payload-types", "dep:rayon", "dep:alloy-trie"]
 # Shared genesis state initialization helpers for genesis generators.
 genesis = ["dep:alloy-genesis", "dep:eyre"]
 # Native EVM2 JIT compilation; building requires LLVM.

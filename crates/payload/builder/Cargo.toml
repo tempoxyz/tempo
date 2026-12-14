@@ -18,6 +18,7 @@ workspace = true
 [dependencies]
 tempo-chainspec = { workspace = true, features = ["reth"] }
 tempo-evm.workspace = true
+tempo-precompiles.workspace = true
 tempo-primitives = { workspace = true, features = ["reth"] }
 tempo-transaction-pool.workspace = true
 tempo-payload-types.workspace = true
@@ -41,11 +42,15 @@ reth-transaction-pool.workspace = true
 reth-trie-common.workspace = true
 
 alloy-consensus.workspace = true
+alloy-eip7928 = { workspace = true, features = ["rlp"] }
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
 
+evm2 = { workspace = true, features = ["std"] }
 metrics.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
 serde_json = { workspace = true, default-features = true, optional = true }
 tracing.workspace = true
 crossbeam-channel.workspace = true
@@ -55,7 +60,6 @@ antithesis_sdk = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
-tempo-precompiles.workspace = true
 test-case.workspace = true
 
 [features]

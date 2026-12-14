@@ -24,7 +24,7 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
         &self,
         payload: &'a TempoExecutionData,
     ) -> Result<ExecutionCtxFor<'a, Self>, Self::Error> {
-        let TempoExecutionData { block } = payload;
+        let TempoExecutionData { block, .. } = payload;
         self.context_for_block(block)
     }
 
@@ -226,6 +226,7 @@ mod tests {
         let block = create_test_block(vec![tx1, tx2, system_tx]);
 
         let payload = TempoExecutionData {
+            block_access_list: None,
             block: block.into(),
         };
 
@@ -262,6 +263,7 @@ mod tests {
         let system_tx = create_subblock_metadata_tx(chainspec.chain_id(), 1);
         let block = create_test_block(vec![system_tx]);
         let payload = TempoExecutionData {
+            block_access_list: None,
             block: block.into(),
         };
 
@@ -284,6 +286,7 @@ mod tests {
         let block = create_test_block(vec![system_tx]);
 
         let payload = TempoExecutionData {
+            block_access_list: None,
             block: block.clone().into(),
         };
 

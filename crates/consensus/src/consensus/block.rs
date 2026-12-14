@@ -18,14 +18,19 @@ use commonware_cryptography::{
 use reth_consensus::ConsensusError;
 use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_primitives_traits::{SealedBlock, SealedOrRecoveredBlock};
-use std::fmt::Display;
-use tempo_payload_types::EncodedBlock;
+use std::{
+    fmt::Display,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
+use tempo_payload_types::{EncodedBlock, TempoExecutionData};
 use tempo_primitives::TempoConsensusContext;
 use tracing::warn;
 
 use crate::consensus::Digest;
 use tempo_evm::consensus::{
-    MAX_BLOCK_TRANSACTIONS, TempoConsensusError, validate_body_against_header,
+    MAX_BAL_BYTES, MAX_BLOCK_TRANSACTIONS, TempoConsensusError, validate_body_against_header,
+    validate_sidecar,
 };
 
 /// Error message for a block with more than [`MAX_BLOCK_TRANSACTIONS`] transactions.
@@ -47,30 +52,74 @@ pub(crate) struct Block {
     /// Cached execution-layer RLP bytes when already encoded by the caller or a payload clone.
     #[eq(skip)]
     execution_block_encoded: EncodedBlock,
+    /// The header commits to these RLP bytes. Historical blocks can omit them for serial rebuild.
+    #[eq(skip)]
+    block_access_list: Option<Bytes>,
 }
 
 impl Block {
-    /// Creates a block after validating its body, rejecting BAL header commitments, and rejecting
-    /// blocks with more than [`MAX_BLOCK_TRANSACTIONS`] transactions or whose RLP encoding exceeds
-    /// [`MAX_RLP_BLOCK_SIZE`].
+    /// Validates an execution block whose sidecar, if any, must be reconstructed by execution.
     pub(crate) fn try_from_execution_block<T>(execution_block: T) -> Result<Self, Error>
     where
         T: Into<SealedOrRecoveredBlock<tempo_primitives::Block>>,
     {
-        Self::try_from_execution_block_with_encoded_cache(execution_block, EncodedBlock::default())
+        Self::try_from_execution_block_with_encoded_cache(
+            TempoExecutionData {
+                block: execution_block.into(),
+                block_access_list: None,
+            },
+            EncodedBlock::default(),
+        )
     }
 
     /// Creates a validated block with a shared execution-layer RLP byte cache, encoding the block
     /// into the cache if it is empty.
-    pub(crate) fn try_from_execution_block_with_encoded_cache<T>(
-        execution_block: T,
+    pub(crate) fn try_from_execution_block_with_encoded_cache(
+        data: TempoExecutionData,
         execution_block_encoded: EncodedBlock,
-    ) -> Result<Self, Error>
-    where
-        T: Into<SealedOrRecoveredBlock<tempo_primitives::Block>>,
-    {
-        let execution_block = execution_block.into();
-        validate_body_against_header(execution_block.body(), execution_block.header())?;
+    ) -> Result<Self, Error> {
+        let TempoExecutionData {
+            block: execution_block,
+            block_access_list,
+        } = data;
+        let check_body =
+            || validate_body_against_header(execution_block.body(), execution_block.header());
+        let check_sidecar = || {
+            validate_sidecar(
+                execution_block.header(),
+                block_access_list.as_ref().map(AsRef::as_ref),
+            )
+        };
+        // Only a received block pays for a cold sidecar hash. Bound parallelism
+        // across concurrent archive and network readers, and keep the original
+        // serial path when another reader has the slot.
+        static HASHING: AtomicBool = AtomicBool::new(false);
+        let sidecar_check = if matches!(&execution_block, SealedOrRecoveredBlock::Sealed(_))
+            && block_access_list
+                .as_ref()
+                .is_some_and(|bytes| (262_144..=MAX_BAL_BYTES).contains(&bytes.len()))
+            && !HASHING.swap(true, Ordering::Relaxed)
+        {
+            let start = Instant::now();
+            let (body, elapsed, sidecar) = std::thread::scope(|scope| {
+                let hash = std::thread::Builder::new()
+                    .name("bal-hash".into())
+                    .spawn_scoped(scope, check_sidecar);
+                let body = check_body();
+                let elapsed = start.elapsed();
+                let sidecar = hash.ok().and_then(|task| task.join().ok());
+                (body, elapsed, sidecar)
+            });
+            HASHING.store(false, Ordering::Relaxed);
+            tracing::debug!(target: "tempo_consensus::admission", hash=?execution_block.hash(),
+                body_us=elapsed.as_micros(), admission_us=start.elapsed().as_micros(),
+                parallel=sidecar.is_some(), "checked block commitments");
+            body?;
+            sidecar
+        } else {
+            check_body()?;
+            None
+        };
         let transaction_count = execution_block.body().transactions.len();
         if transaction_count > MAX_BLOCK_TRANSACTIONS {
             return Err(
@@ -81,14 +130,11 @@ impl Block {
                 .into(),
             );
         }
-        if execution_block.block_access_list_hash().is_some() {
-            return Err(ConsensusError::BlockAccessListHashUnexpected.into());
-        }
-
-        let block = Self::from_execution_block_unchecked_with_encoded_cache(
+        let block = Self {
             execution_block,
             execution_block_encoded,
-        );
+            block_access_list,
+        };
         let rlp_length = block.encoded_execution_block().len();
         if rlp_length > MAX_RLP_BLOCK_SIZE {
             return Err(ConsensusError::BlockTooLarge {
@@ -97,14 +143,18 @@ impl Block {
             }
             .into());
         }
+        // A missing worker result is not validation. Keep body and size
+        // errors ahead of the sidecar error, as in serial admission.
+        sidecar_check.unwrap_or_else(|| {
+            validate_sidecar(
+                block.header(),
+                block.block_access_list.as_ref().map(AsRef::as_ref),
+            )
+        })?;
         Ok(block)
     }
 
-    /// Creates a block without validating its body, rejecting BAL header commitments, or enforcing
-    /// [`MAX_RLP_BLOCK_SIZE`], which [`commonware_consensus::BoundedBlock`] promises.
-    ///
-    /// This is for reconstructing trusted blocks from persisted execution-layer data.
-    /// Callers must not encode or broadcast a block whose header commits to a BAL.
+    /// Reconstructs trusted blocks from persisted execution data without checking body or size.
     pub(crate) fn from_execution_block_unchecked<T>(execution_block: T) -> Self
     where
         T: Into<SealedOrRecoveredBlock<tempo_primitives::Block>>,
@@ -127,6 +177,20 @@ impl Block {
         Self {
             execution_block: execution_block.into(),
             execution_block_encoded,
+            block_access_list: None,
+        }
+    }
+
+    /// Whether child speculation can start from the preceding state before verification.
+    pub(crate) fn has_access_list(&self) -> bool {
+        self.block_access_list.is_some()
+    }
+
+    /// Forwards the verified sidecar to the engine together with the shared execution block.
+    pub(crate) fn execution_data(&self) -> TempoExecutionData {
+        TempoExecutionData {
+            block: self.execution_block(),
+            block_access_list: self.block_access_list.clone(),
         }
     }
 
@@ -183,7 +247,95 @@ impl std::ops::Deref for Block {
 impl Write for Block {
     fn write(&self, buf: &mut impl BufMut) {
         buf.put_slice(self.encoded_execution_block());
+        // Legacy blocks remain byte-identical. Zero length is the serial reconstruction marker;
+        // even an empty EIP-7928 list takes one RLP byte (0xc0).
+        if self.block_access_list_hash().is_some() {
+            self.block_access_list
+                .as_ref()
+                .map_or(0, |bytes| bytes.len())
+                .write(buf);
+            if let Some(bytes) = &self.block_access_list {
+                buf.put_slice(bytes);
+            }
+        }
     }
+}
+
+/// Decode independent ranges from the already bounded transaction walk.
+/// Keep the original header bytes, ommers and withdrawals on Alloy's sealed
+/// decoder. Only the transaction list is temporarily replaced by an empty one.
+/// A failed split or a busy reader falls back to the normal decoder.
+fn decode_ranges(
+    header: &[u8],
+    tail: &[u8],
+    transactions: &[u8],
+    ends: &[usize],
+) -> Option<SealedBlock<tempo_primitives::Block>> {
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    if ends.len() < 4096 || ACTIVE.swap(true, Ordering::Relaxed) {
+        return None;
+    }
+    let result = decode_partitioned(header, tail, transactions, ends);
+    ACTIVE.store(false, Ordering::Relaxed);
+    result
+}
+
+fn decode_partitioned(
+    header: &[u8],
+    tail: &[u8],
+    transactions: &[u8],
+    ends: &[usize],
+) -> Option<SealedBlock<tempo_primitives::Block>> {
+    use alloy_rlp::Decodable;
+    use tempo_primitives::TempoTxEnvelope;
+
+    if ends.last().copied() != Some(transactions.len()) {
+        return None;
+    }
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::with_capacity(4);
+        let mut start = 0;
+        for range in ends.chunks(ends.len().div_ceil(4)) {
+            let end = *range.last()?;
+            let mut input = transactions.get(start..end)?;
+            let count = range.len();
+            start = end;
+            jobs.push(
+                std::thread::Builder::new()
+                    .name("block-decode".into())
+                    .spawn_scoped(scope, move || {
+                        let mut decoded = Vec::with_capacity(count);
+                        for &boundary in range {
+                            decoded.push(TempoTxEnvelope::decode(&mut input).ok()?);
+                            if input.len() != end.checked_sub(boundary)? {
+                                return None;
+                            }
+                        }
+                        input.is_empty().then_some(decoded)
+                    })
+                    .ok()?,
+            );
+        }
+        let mut shell = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: header.len() + 1 + tail.len(),
+        }
+        .encode(&mut shell);
+        shell.extend_from_slice(header);
+        shell.push(alloy_rlp::EMPTY_LIST_CODE);
+        shell.extend_from_slice(tail);
+        let block = <tempo_primitives::Block as reth_primitives_traits::Block>::decode_sealed(
+            &mut shell.as_slice(),
+        )
+        .ok()?;
+        let (sealed, mut body) = block.split_sealed_header_body();
+        body.transactions.reserve(ends.len());
+        for job in jobs {
+            body.transactions.append(&mut job.join().ok()??);
+        }
+        Some(SealedBlock::from_sealed_parts(sealed, body))
+    })
 }
 
 impl Read for Block {
@@ -210,6 +362,12 @@ impl Read for Block {
             return Err(commonware_codec::Error::EndOfBuffer);
         }
         let execution_block_encoded_size = header.length_with_payload();
+        if execution_block_encoded_size > MAX_RLP_BLOCK_SIZE {
+            return Err(commonware_codec::Error::Invalid(
+                "Block",
+                "oversized execution block",
+            ));
+        }
         let bytes = buf.copy_to_bytes(execution_block_encoded_size);
 
         // Count transactions before decoding them, since decoding expands small transactions about
@@ -225,11 +383,15 @@ impl Read for Block {
         let mut block = bytes.as_ref();
         // Step into the block list: header, transactions, ommers, withdrawals.
         let mut fields = alloy_rlp::Header::decode_bytes(&mut block, true).map_err(rlp_error)?;
+        let payload = fields;
         // Skip the block header.
         alloy_rlp::Header::decode_bytes(&mut fields, true).map_err(rlp_error)?;
+        let raw_header = &payload[..payload.len() - fields.len()];
         // Step into the transaction list.
         let mut transactions =
             alloy_rlp::Header::decode_bytes(&mut fields, true).map_err(rlp_error)?;
+        let raw_transactions = transactions;
+        let mut ends = Vec::new();
         let mut transaction_count = 0;
         while !transactions.is_empty() {
             transaction_count += 1;
@@ -252,17 +414,39 @@ impl Read for Block {
                 // Skip the typed transaction's list.
                 alloy_rlp::Header::decode_bytes(&mut transactions, true).map_err(rlp_error)?;
             }
+            if raw_transactions.len() >= 262_144 {
+                ends.push(raw_transactions.len() - transactions.len());
+            }
         }
 
-        let inner = <tempo_primitives::Block as reth_primitives_traits::Block>::decode_sealed(
-            &mut bytes.as_ref(),
-        )
-        .map_err(|rlp_err| {
-            commonware_codec::Error::Wrapped("reading RLP encoded block", rlp_err.into())
-        })?;
-
+        let started = Instant::now();
+        let partitioned = decode_ranges(raw_header, fields, raw_transactions, &ends);
+        let parallel = partitioned.is_some();
+        let inner = if let Some(block) = partitioned {
+            block
+        } else {
+            <tempo_primitives::Block as reth_primitives_traits::Block>::decode_sealed(
+                &mut bytes.as_ref(),
+            )
+            .map_err(|rlp_err| {
+                commonware_codec::Error::Wrapped("reading RLP encoded block", rlp_err.into())
+            })?
+        };
+        if transaction_count >= 4096 {
+            tracing::debug!(target: "tempo_consensus::admission", hash=?inner.hash(), transactions=transaction_count, decode_us=started.elapsed().as_micros(), parallel, "decoded transaction ranges");
+        }
+        let block_access_list = if inner.block_access_list_hash().is_some() {
+            let sidecar = bytes::Bytes::read_cfg(buf, &(0..=MAX_BAL_BYTES).into())?;
+            (!sidecar.is_empty()).then(|| sidecar.into())
+        } else {
+            None
+        };
         let execution_block_encoded = EncodedBlock::new(bytes.into());
-        Self::try_from_execution_block_with_encoded_cache(inner, execution_block_encoded).map_err(
+        let data = TempoExecutionData {
+            block: inner.into(),
+            block_access_list,
+        };
+        Self::try_from_execution_block_with_encoded_cache(data, execution_block_encoded).map_err(
             |error| commonware_codec::Error::Wrapped("validating execution block", error.into()),
         )
     }
@@ -270,13 +454,18 @@ impl Read for Block {
 
 impl commonware_consensus::BoundedBlock for Block {
     fn max_encode_size(_cfg: &Self::Cfg) -> usize {
-        MAX_RLP_BLOCK_SIZE
+        MAX_RLP_BLOCK_SIZE + MAX_BAL_BYTES.encode_size() + MAX_BAL_BYTES
     }
 }
 
 impl EncodeSize for Block {
     fn encode_size(&self) -> usize {
-        self.encoded_execution_block().len()
+        let mut size = self.encoded_execution_block().len();
+        if self.block_access_list_hash().is_some() {
+            let len = self.block_access_list.as_ref().map_or(0, |bal| bal.len());
+            size += len.encode_size() + len;
+        }
+        size
     }
 }
 
@@ -567,6 +756,33 @@ mod tests {
     }
 
     #[test]
+    fn large_typed_block_matches_serial_decoder() {
+        let txs = vec![eip1559_transaction(); 8195];
+        let encoded = encoded_block_with_transactions(txs);
+        let serial = <tempo_primitives::Block as reth_primitives_traits::Block>::decode_sealed(
+            &mut encoded.as_slice(),
+        )
+        .unwrap();
+        let mut rest = alloy_rlp::Header::decode_bytes(&mut encoded.as_slice(), true).unwrap();
+        let payload = rest;
+        alloy_rlp::Header::decode_bytes(&mut rest, true).unwrap();
+        let header = &payload[..payload.len() - rest.len()];
+        let raw = alloy_rlp::Header::decode_bytes(&mut rest, true).unwrap();
+        let width = raw.len() / 8195;
+        let mut ends: Vec<_> = (1..=8195).map(|n| n * width).collect();
+        let parallel = super::decode_partitioned(header, rest, raw, &ends).unwrap();
+        assert_eq!(parallel.body(), serial.body());
+        assert_eq!(parallel.hash(), serial.hash());
+        ends[1] -= 1;
+        assert!(super::decode_partitioned(header, rest, raw, &ends).is_none());
+        let decoded =
+            Block::read_cfg(&mut commonware_codec::Copying(encoded.as_slice()), &()).unwrap();
+        assert_eq!(decoded.body(), serial.body());
+        assert_eq!(decoded.block().hash(), serial.hash());
+        assert_eq!(decoded.encode().as_ref(), encoded.as_slice());
+    }
+
+    #[test]
     fn reads_block_with_typed_transactions() {
         let transactions = vec![eip1559_transaction(), eip1559_transaction()];
         let encoded = encoded_block_with_transactions(transactions.clone());
@@ -786,35 +1002,89 @@ mod tests {
     }
 
     #[test]
-    fn read_rejects_block_access_list_hash() {
-        let block_access_list = bytes!("0xc0");
-        let execution_block =
-            execution_block_with_block_access_list_hash(keccak256(block_access_list.as_ref()));
-        let mut encoded = Vec::new();
-        alloy_rlp::Encodable::encode(&execution_block, &mut encoded);
-        block_access_list.write(&mut encoded);
+    fn roundtrip_access_list_and_reject_corruption() {
+        let sidecar = bytes!("0xc0");
+        let block = execution_block_with_block_access_list_hash(keccak256(&sidecar));
+        let mut encoded = alloy_rlp::encode(&block);
+        let block_end = encoded.len();
+        sidecar.write(&mut encoded);
+        let decoded =
+            Block::read_cfg(&mut commonware_codec::Copying(encoded.as_slice()), &()).unwrap();
+        assert_eq!(decoded.encode_size(), encoded.len());
+        assert_eq!(decoded.encode().as_ref(), encoded);
+        assert!(decoded.has_access_list());
+        assert_eq!(decoded.execution_data().block_access_list, Some(sidecar));
+        assert_eq!(decoded.digest().0, block.hash());
+        assert!(matches!(
+            Block::read_cfg(&mut commonware_codec::Copying(&encoded[..block_end]), &()),
+            Err(commonware_codec::Error::EndOfBuffer)
+        ));
 
+        *encoded.last_mut().unwrap() = 0xc1;
         let err =
-            Block::read_cfg(&mut commonware_codec::Copying(encoded.as_ref()), &()).unwrap_err();
-
+            Block::read_cfg(&mut commonware_codec::Copying(encoded.as_slice()), &()).unwrap_err();
         let commonware_codec::Error::Wrapped("validating execution block", error) = err else {
             panic!("unexpected error: {err:?}");
         };
         assert!(matches!(
             error.downcast_ref::<Error>(),
-            Some(Error(ConsensusError::BlockAccessListHashUnexpected))
+            Some(Error(ConsensusError::BlockAccessListHashMismatch(_)))
         ));
     }
 
     #[test]
-    fn constructor_rejects_block_access_list_hash() {
-        let execution_block = execution_block_with_block_access_list_hash(B256::ZERO);
-        let err = Block::try_from_execution_block(execution_block).unwrap_err();
-
+    fn large_sidecar_rejects_a_mutated_commitment() {
+        let sidecar = bytes::Bytes::from(vec![1; 262_144]);
+        let block = execution_block_with_block_access_list_hash(keccak256(&sidecar));
+        let mut encoded = alloy_rlp::encode(&block);
+        sidecar.write(&mut encoded);
+        assert!(Block::read_cfg(&mut commonware_codec::Copying(encoded.as_slice()), &()).is_ok());
+        *encoded.last_mut().unwrap() ^= 1;
+        let err =
+            Block::read_cfg(&mut commonware_codec::Copying(encoded.as_slice()), &()).unwrap_err();
+        let commonware_codec::Error::Wrapped("validating execution block", error) = err else {
+            panic!("unexpected error: {err:?}");
+        };
         assert!(matches!(
-            err,
-            Error(ConsensusError::BlockAccessListHashUnexpected)
+            error.downcast_ref::<Error>(),
+            Some(Error(ConsensusError::BlockAccessListHashMismatch(_)))
         ));
+    }
+
+    #[test]
+    fn sidecar_does_not_consume_the_execution_block_budget() {
+        // Only the transport limit and commitment are checked here; execution
+        // also verifies RLP, structure, gas and the rebuilt list.
+        let bytes = vec![0u8; MAX_BAL_BYTES];
+        let block = execution_block_with_block_access_list_hash(keccak256(&bytes));
+        let mut encoded = alloy_rlp::encode(&block);
+        let end = encoded.len();
+        MAX_BAL_BYTES.write(&mut encoded);
+        encoded.extend_from_slice(&bytes);
+        let decoded =
+            Block::read_cfg(&mut commonware_codec::Copying(encoded.as_slice()), &()).unwrap();
+        assert_eq!(decoded.encode_size(), encoded.len());
+        assert!(encoded.len() > MAX_RLP_BLOCK_SIZE);
+        encoded.truncate(end);
+        (MAX_BAL_BYTES + 1).write(&mut encoded);
+        let error =
+            Block::read_cfg(&mut commonware_codec::Copying(encoded.as_slice()), &()).unwrap_err();
+        assert!(
+            matches!(error, commonware_codec::Error::InvalidLength(_)),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn archived_block_keeps_commitment_and_requests_rebuild() {
+        let block = execution_block_with_block_access_list_hash(keccak256([0xc0]));
+        let archived = Block::try_from_execution_block(block.clone()).unwrap();
+        let encoded = archived.encode();
+        let decoded =
+            Block::read_cfg(&mut commonware_codec::Copying(encoded.as_ref()), &()).unwrap();
+        assert_eq!(decoded.digest().0, block.hash());
+        assert!(!decoded.has_access_list());
+        assert!(decoded.execution_data().block_access_list.is_none());
     }
 
     #[test]

@@ -4,15 +4,208 @@
 //! block encoder so payload construction can reuse already encoded transactions while preserving
 //! byte-for-byte compatibility with regular RLP block encoding.
 
-use alloy_consensus::BlockHeader as _;
+use alloy_consensus::{BlockHeader as _, transaction::TxHashRef};
+use alloy_eip7928::AccountChanges;
 use alloy_eips::eip2718::Typed2718;
-use alloy_primitives::Bytes;
-use alloy_rlp::{Buf, Encodable};
+use alloy_primitives::{Bytes, map::B256Set};
+use alloy_rlp::{Buf, Decodable, Encodable};
 use reth_primitives_traits::{RecoveredBlock, SealedBlock};
+use reth_tasks::TaskExecutor;
 use std::sync::Arc;
 use tempo_payload_types::EncodedBlock;
 use tempo_primitives::TempoTxEnvelope;
 use tracing::warn;
+
+/// Received envelopes may still have cold hash cells. Fill them concurrently
+/// with BAL decoding, then construct the exact exclusion set without a shared lock.
+pub(super) fn mined_hashes(runtime: &TaskExecutor, transactions: &[TempoTxEnvelope]) -> B256Set {
+    if transactions.len() >= 2048 {
+        runtime.cpu_pool().scope(|scope| {
+            for chunk in transactions.chunks(transactions.len().div_ceil(8)) {
+                scope.spawn(move |_| {
+                    for tx in chunk {
+                        let _ = tx.tx_hash();
+                    }
+                });
+            }
+        });
+    }
+    transactions.iter().map(|tx| *tx.tx_hash()).collect()
+}
+
+/// Split only between complete RLP lists. Keeping each group in input order lets
+/// the normal BAL validator check uniqueness and ordering across group boundaries.
+fn decode_groups<T: Send>(
+    runtime: &TaskExecutor,
+    mut payload: &[u8],
+    decode: impl Fn(&mut &[u8]) -> alloy_rlp::Result<T> + Sync,
+) -> alloy_rlp::Result<Vec<T>> {
+    let target = payload.len().div_ceil(16).max(64 * 1024);
+    let mut groups = Vec::new();
+    while !payload.is_empty() {
+        let start = payload;
+        while !payload.is_empty() && start.len() - payload.len() < target {
+            alloy_rlp::Header::decode_bytes(&mut payload, true)?;
+        }
+        groups.push((&start[..start.len() - payload.len()], Ok(Vec::new())));
+    }
+    let decode = &decode;
+    runtime.cpu_pool().scope(|scope| {
+        for (bytes, result) in &mut groups {
+            scope.spawn(move |_| {
+                let mut values = Vec::new();
+                while !bytes.is_empty() {
+                    match decode(bytes) {
+                        Ok(value) => values.push(value),
+                        Err(error) => {
+                            *result = Err(error);
+                            return;
+                        }
+                    }
+                }
+                *result = Ok(values);
+            });
+        }
+    });
+    let mut all = Vec::new();
+    for (_, values) in groups {
+        all.extend(values?);
+    }
+    Ok(all)
+}
+
+/// Decode a prospective parent, including its full slot histories and read sets.
+/// This is not the verifier: the caller still validates structure and gas before use.
+pub(super) fn decode_access_list(
+    runtime: &TaskExecutor,
+    mut bytes: &[u8],
+) -> alloy_rlp::Result<alloy_eip7928::bal::Bal> {
+    if bytes.len() < 128 * 1024 {
+        return alloy_rlp::decode_exact(bytes);
+    }
+    let payload = alloy_rlp::Header::decode_bytes(&mut bytes, true)?;
+    if !bytes.is_empty() {
+        return Err(alloy_rlp::Error::UnexpectedLength);
+    }
+    let accounts = decode_groups(runtime, payload, |input| {
+        let mut fields = alloy_rlp::Header::decode_bytes(input, true)?;
+        let address = Decodable::decode(&mut fields)?;
+        // A single account can contain most of the slot writes in a block.
+        let storage_changes = if fields.len() >= 128 * 1024 {
+            let slots = alloy_rlp::Header::decode_bytes(&mut fields, true)?;
+            decode_groups(runtime, slots, alloy_eip7928::SlotChanges::decode)?
+        } else {
+            Decodable::decode(&mut fields)?
+        };
+        let account = AccountChanges {
+            address,
+            storage_changes,
+            storage_reads: Decodable::decode(&mut fields)?,
+            balance_changes: Decodable::decode(&mut fields)?,
+            nonce_changes: Decodable::decode(&mut fields)?,
+            code_changes: Decodable::decode(&mut fields)?,
+        };
+        if !fields.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength);
+        }
+        Ok(account)
+    })?;
+    Ok(alloy_eip7928::bal::Bal::new(accounts))
+}
+
+/// Encode independent, contiguous groups of accounts on the shared CPU pool. Each
+/// account retains Alloy's canonical encoding. The outer header uses actual byte counts
+/// so it does not require another length traversal through every slot and change.
+pub(super) fn encode_access_list(runtime: &TaskExecutor, accounts: &[AccountChanges]) -> Vec<u8> {
+    // The nonce manager alone can own more slots than every user combined.
+    // Split by work, rather than assigning equal numbers of accounts to each task.
+    let weight = |a: &AccountChanges| 1 + a.storage_changes.len() + a.storage_reads.len();
+    let items = accounts.iter().map(weight).sum::<usize>();
+    if items < 1024 {
+        let mut raw = Vec::new();
+        alloy_rlp::encode_list(accounts, &mut raw);
+        return raw;
+    }
+    let target = items.div_ceil(16);
+    let mut groups = Vec::with_capacity(16);
+    let mut remaining = accounts;
+    while !remaining.is_empty() {
+        let mut cost = 0;
+        let mut count = 0;
+        for account in remaining {
+            cost += weight(account);
+            count += 1;
+            if cost >= target {
+                break;
+            }
+        }
+        let (group, rest) = remaining.split_at(count);
+        groups.push((group, Vec::with_capacity(cost * 40)));
+        remaining = rest;
+    }
+    runtime.cpu_pool().scope(|scope| {
+        for (group, bytes) in &mut groups {
+            scope.spawn(move |_| {
+                for account in *group {
+                    if account.storage_changes.len() <= target {
+                        account.encode(bytes);
+                        continue;
+                    }
+                    // One nonce manager can dominate the entire block. Split its
+                    // sorted slots without ever splitting a slot's index history.
+                    let mut chunks: Vec<_> = account
+                        .storage_changes
+                        .chunks(target)
+                        .map(|slots| (slots, Vec::with_capacity(slots.len() * 56)))
+                        .collect();
+                    runtime.cpu_pool().scope(|tasks| {
+                        for (slots, encoded) in &mut chunks {
+                            tasks.spawn(move |_| {
+                                for slot in *slots {
+                                    slot.encode(encoded);
+                                }
+                            });
+                        }
+                    });
+                    let storage = alloy_rlp::Header {
+                        list: true,
+                        payload_length: chunks.iter().map(|(_, buf)| buf.len()).sum(),
+                    };
+                    let mut tail = Vec::with_capacity(account.storage_reads.len() * 33 + 4);
+                    account.storage_reads.encode(&mut tail);
+                    account.balance_changes.encode(&mut tail);
+                    account.nonce_changes.encode(&mut tail);
+                    account.code_changes.encode(&mut tail);
+                    let header = alloy_rlp::Header {
+                        list: true,
+                        payload_length: account.address.length()
+                            + storage.length()
+                            + storage.payload_length
+                            + tail.len(),
+                    };
+                    bytes.reserve(header.length() + header.payload_length);
+                    header.encode(bytes);
+                    account.address.encode(bytes);
+                    storage.encode(bytes);
+                    for (_, encoded) in chunks {
+                        bytes.extend_from_slice(&encoded);
+                    }
+                    bytes.extend_from_slice(&tail);
+                }
+            });
+        }
+    });
+    let header = alloy_rlp::Header {
+        list: true,
+        payload_length: groups.iter().map(|(_, bytes)| bytes.len()).sum(),
+    };
+    let mut raw = Vec::with_capacity(header.length() + header.payload_length);
+    header.encode(&mut raw);
+    for (_, bytes) in groups {
+        raw.extend_from_slice(&bytes);
+    }
+    raw
+}
 
 /// RLP transaction-list bytes for the execution block.
 ///
@@ -239,6 +432,7 @@ mod tests {
     use alloy_consensus::{
         BlockBody, SignableTransaction, TxEip1559, TxEip2930, TxEip7702, TxLegacy,
     };
+    use alloy_eip7928::{BlockAccessIndex, SlotChanges, StorageChange};
     use alloy_eips::{
         eip2718::Encodable2718,
         eip4895::{Withdrawal, Withdrawals},
@@ -250,6 +444,72 @@ mod tests {
     use std::sync::Arc;
     use tempo_primitives::{Block, Header, TempoHeader, TempoTransaction, transaction::Call};
     use test_case::test_case;
+
+    #[tokio::test]
+    async fn grouped_access_list_matches_alloy_across_uneven_accounts() {
+        let runtime = TaskExecutor::test();
+        let mut accounts = Vec::new();
+        for n in [0u64, 1, 2, 15, 128, 1024, 2048] {
+            let mut expected = Vec::new();
+            alloy_rlp::encode_list(&accounts, &mut expected);
+            assert_eq!(encode_access_list(&runtime, &accounts), expected);
+            let mut account = AccountChanges::new(Address::from_word(U256::from(n).into()));
+            account.storage_reads = (0..n).map(U256::from).collect();
+            account.storage_changes.push(SlotChanges::new(
+                U256::from(n),
+                vec![
+                    StorageChange::new(BlockAccessIndex::new(1), U256::MAX),
+                    StorageChange::new(BlockAccessIndex::new(257), U256::ZERO),
+                ],
+            ));
+            accounts.push(account);
+        }
+        let mut expected = Vec::new();
+        alloy_rlp::encode_list(&accounts, &mut expected);
+        assert_eq!(encode_access_list(&runtime, &accounts), expected);
+    }
+
+    #[tokio::test]
+    async fn split_hot_account_preserves_slot_histories_and_tail() {
+        let runtime = TaskExecutor::test();
+        let mut hot = AccountChanges::new(Address::repeat_byte(17));
+        hot.storage_changes = (0..4097u64)
+            .map(|i| {
+                SlotChanges::new(
+                    U256::from(i),
+                    vec![
+                        StorageChange::new(BlockAccessIndex::new(1), U256::from(i)),
+                        StorageChange::new(BlockAccessIndex::new(256), U256::MAX),
+                    ],
+                )
+            })
+            .collect();
+        hot.storage_reads.push(U256::MAX);
+        hot.nonce_changes.push(alloy_eip7928::NonceChange::new(
+            BlockAccessIndex::new(13),
+            7,
+        ));
+        for accounts in [
+            vec![hot.clone()],
+            vec![
+                AccountChanges::new(Address::ZERO),
+                hot,
+                AccountChanges::new(Address::repeat_byte(33)),
+            ],
+        ] {
+            let mut expected = Vec::new();
+            alloy_rlp::encode_list(&accounts, &mut expected);
+            assert_eq!(encode_access_list(&runtime, &accounts), expected);
+            assert!(expected.len() > 128 * 1024);
+            assert_eq!(
+                decode_access_list(&runtime, &expected).unwrap().as_slice(),
+                accounts
+            );
+            assert!(decode_access_list(&runtime, &expected[1..]).is_err());
+            expected.push(0x80);
+            assert!(decode_access_list(&runtime, &expected).is_err());
+        }
+    }
 
     fn arb_address() -> impl Strategy<Value = Address> {
         any::<[u8; 20]>().prop_map(Address::from)
@@ -525,6 +785,21 @@ mod tests {
         let mut expected = Vec::new();
         block.encode(&mut expected);
         expected
+    }
+
+    #[tokio::test]
+    async fn mined_hashes_match_serial_across_chunks_and_duplicates() {
+        let runtime = TaskExecutor::test();
+        let mut txs = Vec::new();
+        for i in 0..480u64 {
+            txs.extend(all_transaction_types(i.to_be_bytes().to_vec().into()));
+        }
+        txs.push(txs[0].clone());
+        let expected: B256Set = txs.iter().map(|tx| *tx.tx_hash()).collect();
+        let cold: Vec<TempoTxEnvelope> = alloy_rlp::decode_exact(&alloy_rlp::encode(&txs)).unwrap();
+        assert!(cold.len() > 2048);
+        assert_eq!(mined_hashes(&runtime, &cold), expected);
+        assert_eq!(mined_hashes(&runtime, &cold[..1]).len(), 1);
     }
 
     #[test]

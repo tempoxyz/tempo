@@ -20,6 +20,7 @@ use reth_primitives_traits::{AlloyBlockHeader as _, SealedBlock, SealedHeader};
 use reth_storage_api::HeaderProvider;
 use reth_storage_overlay::OverlayManager;
 use std::sync::Arc;
+use tempo_evm::consensus::validate_sidecar;
 use tempo_payload_types::TempoPayloadAttributes;
 use tempo_primitives::{Block, TempoHeader, TempoPrimitives};
 
@@ -42,7 +43,7 @@ impl PayloadValidator<TempoPayloadTypes> for TempoEngineValidator {
         &self,
         payload: TempoExecutionData,
     ) -> Result<Arc<SealedBlock<Self::Block>>, NewPayloadError> {
-        let TempoExecutionData { block } = payload;
+        let TempoExecutionData { block, .. } = payload;
         Ok(Arc::new(block.into_sealed_block()))
     }
 
@@ -141,6 +142,19 @@ where
             let block = self.inner.convert_payload_to_block(payload)?;
             return Err(InsertBlockError::new(block, kind).into());
         }
+        if let Err(error) = validate_sidecar(
+            header,
+            payload.block_access_list.as_ref().map(AsRef::as_ref),
+        ) {
+            let block = self.inner.convert_payload_to_block(payload)?;
+            return Err(InsertBlockError::new(block, error.into()).into());
+        }
+        if header.block_access_list_hash().is_some() && payload.block_access_list.is_none() {
+            // The EL block path rebuilds a committed list even without a sidecar; the
+            // payload path only builds one if the payload supplies the bytes.
+            let block = self.inner.convert_payload_to_block(payload)?;
+            return self.inner.validate_block(block.into(), ctx);
+        }
         self.inner.validate_payload(payload, ctx)
     }
 
@@ -151,6 +165,12 @@ where
     ) -> ValidationOutcome<TempoPrimitives> {
         if let Err(kind) = self.validate_header(block.block().sealed_header(), ctx.state()) {
             return Err(InsertBlockError::new(block.split().0, kind).into());
+        }
+        if let Err(error) = validate_sidecar(
+            block.header(),
+            block.data().as_ref().map(|bal| bal.as_raw().as_ref()),
+        ) {
+            return Err(InsertBlockError::new(block.split().0, error.into()).into());
         }
         self.inner.validate_block(block, ctx)
     }

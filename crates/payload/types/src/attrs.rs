@@ -137,6 +137,13 @@ impl TempoPayloadAttributes {
             .map(|(budget, observed)| budget.saturating_sub(observed.elapsed()))
     }
 
+    /// Stamp a consensus proposal within the second used for speculative execution.
+    /// Callers must keep the timestamp after the parent and no later than the local clock.
+    pub fn set_timestamp_millis(&mut self, millis: u64) {
+        self.inner.timestamp = millis / 1000;
+        self.timestamp_millis_part = millis % 1000;
+    }
+
     /// Returns the milliseconds portion of the timestamp.
     pub fn timestamp_millis_part(&self) -> u64 {
         self.timestamp_millis_part

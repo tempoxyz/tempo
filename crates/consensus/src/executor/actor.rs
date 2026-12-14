@@ -114,7 +114,6 @@ use futures::{
 };
 use prometheus_client::metrics::{counter::Counter, gauge::Gauge};
 use reth_ethereum::rpc::eth::primitives::BlockNumHash;
-use tempo_node::TempoExecutionData;
 use tempo_payload_types::{TempoBuiltPayload, TempoPayloadAttributes};
 use tokio::{select, sync::watch};
 use tracing::{
@@ -2684,9 +2683,8 @@ async fn deliver_block(
     execution_node: &impl ExecutionLayer,
     block: Digested<Block>,
 ) -> eyre::Result<PayloadStatusEnum> {
-    let block = block.inner().execution_block();
     let payload_status = execution_node
-        .new_payload(TempoExecutionData { block })
+        .new_payload(block.inner().execution_data())
         .await
         .wrap_err("failed sending new-payload request to execution layer")?;
     if payload_status.is_valid() {

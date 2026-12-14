@@ -128,6 +128,6 @@ mod tests {
     /// reviewed: all peers must agree on it.
     #[test]
     fn max_message_size_for_20_validators_is_pinned() {
-        assert_eq!(max_message_size(commonware_utils::NZU32!(20)), 8_388_780);
+        assert_eq!(max_message_size(commonware_utils::NZU32!(20)), 16_777_392);
     }
 }

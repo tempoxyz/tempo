@@ -34,6 +34,7 @@ use tempo_payload_types::{
 };
 use tempo_primitives::{TempoConsensusContext, TempoHeader};
 use tempo_telemetry_util::display_duration;
+use tempo_transaction_pool::SpeculationParent;
 use tracing::{Level, debug, info, instrument, warn};
 
 use super::parent_state::TempoParentState;
@@ -234,6 +235,7 @@ impl Inner {
         let proposal =
             Block::try_from_execution_block_with_encoded_cache(block, execution_block_encoded)
                 .wrap_err("built an invalid proposal")?;
+        self.speculate_on(&proposal, runtime.current().epoch_millis());
         let proposal_elapsed = window_opened.elapsed();
         // Reserve the full validation estimate when pacing an early-finished proposal.
         let return_after = return_budget.saturating_sub(validation_latency_elapsed);
@@ -296,6 +298,17 @@ impl Inner {
         );
 
         Ok(proposal)
+    }
+
+    /// Start preparing a child while this proposal is being broadcast or verified.
+    fn speculate_on(&self, block: &Block, observed_millis: u64) {
+        let data = block.execution_data();
+        self.parent_state.node.pool.speculate_on(SpeculationParent {
+            block: data.block,
+            access_list: data.block_access_list,
+            proposer: crate::utils::public_key_to_b256(&self.public_key),
+            observed_millis,
+        });
     }
 
     /// Returns whether T15 is active at `timestamp`, in seconds. From T15,
@@ -550,8 +563,17 @@ where
             }
         };
 
+        // Without the sidecar the proposed post-state only exists once execution
+        // completes. Announcing it before then loses a round on StateForHashNotFound.
+        let early = block.inner().has_access_list();
+        if early {
+            self.speculate_on(block.inner(), runtime.current().epoch_millis());
+        }
         match self.executor.verify_block(context, block.clone()).await {
             Ok(Some(duration)) => {
+                if !early {
+                    self.speculate_on(block.inner(), runtime.current().epoch_millis());
+                }
                 self.estimator.on_block_verified(
                     block.height().get(),
                     ValidationLatencyWorkload::new(

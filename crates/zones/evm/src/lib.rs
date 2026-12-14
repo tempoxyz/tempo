@@ -847,6 +847,7 @@ mod tests {
         let tempo = config.inner.evm_env(&header).unwrap();
         assert!(zone.spec.is_t14());
         let payload = tempo_payload_types::TempoExecutionData {
+            block_access_list: None,
             block: reth_primitives_traits::SealedBlock::seal_slow(Block {
                 header,
                 body: Default::default(),

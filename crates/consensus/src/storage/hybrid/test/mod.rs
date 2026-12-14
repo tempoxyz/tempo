@@ -16,7 +16,7 @@ use commonware_runtime::{Runner as _, Spawner, deterministic};
 use commonware_utils::NZU64;
 
 use super::*;
-use crate::{consensus::block::Error as BlockError, storage::PRUNABLE_ITEMS_PER_SECTION};
+use crate::storage::PRUNABLE_ITEMS_PER_SECTION;
 use utils::{StubProvider, fresh_prunable_with_section_size, make_block, make_chain};
 
 /// Force every height into its own section so the prunable archive's
@@ -31,7 +31,7 @@ const PER_HEIGHT_SECTION: std::num::NonZeroU64 = NZU64!(1);
 const RETENTION: u64 = 4;
 
 #[test]
-fn execution_fallback_rejects_bal() {
+fn execution_fallback_keeps_bal_commitment_for_serial_rebuild() {
     let block = SealedBlock::seal_slow(tempo_primitives::Block {
         header: TempoHeader {
             inner: alloy_consensus::Header {
@@ -43,16 +43,12 @@ fn execution_fallback_rejects_bal() {
         body: Default::default(),
     });
 
-    let error = validate_execution_block(block.into())
-        .expect_err("a stored BAL block is unsupported, not a miss");
-    let error = error
-        .as_other()
-        .and_then(|error| error.downcast_ref::<BlockError>())
-        .expect("stored block should fail consensus block validation");
+    let restored = validate_execution_block(block.into()).unwrap();
     assert_eq!(
-        error.to_string(),
-        reth_consensus::ConsensusError::BlockAccessListHashUnexpected.to_string()
+        restored.header().inner.block_access_list_hash,
+        Some(B256::repeat_byte(42))
     );
+    assert!(restored.execution_data().block_access_list.is_none());
 }
 
 #[test]

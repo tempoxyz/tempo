@@ -1,8 +1,11 @@
 //! Tempo consensus implementation.
 
 mod error;
+#[cfg(feature = "engine")]
+mod parallel_root;
 
 use alloy_consensus::{BlockHeader, Transaction, transaction::TxHashRef};
+use alloy_primitives::{B256, keccak256};
 pub use error::TempoConsensusError;
 use reth_chainspec::EthChainSpec;
 use reth_consensus::{Consensus, ConsensusError, FullConsensus, HeaderValidator, ReceiptRootBloom};
@@ -12,7 +15,7 @@ use reth_consensus_common::validation::{
 };
 use reth_ethereum_consensus::EthBeaconConsensus;
 use reth_execution_types::BlockExecutionResult;
-use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeader};
+use reth_primitives_traits::{GotExpected, RecoveredBlock, SealedBlock, SealedHeader};
 use std::sync::Arc;
 use tempo_chainspec::{
     TempoChainSpec, TempoConsensusSpec,
@@ -31,6 +34,10 @@ use tempo_primitives::{
 /// only limits blocks whose gas limit exceeds about 1.37 billion.
 pub const MAX_BLOCK_TRANSACTIONS: usize = 65_536;
 
+/// Limit the T16 sidecar separately. The Osaka RLP limit still applies to the execution
+/// block; a full block must not lose its BAL merely because both share a transport frame.
+pub const MAX_BAL_BYTES: usize = reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
+
 /// Maximum extra data size for Tempo blocks.
 pub const TEMPO_MAXIMUM_EXTRA_DATA_SIZE: usize = 10 * 1_024; // 10KiB
 
@@ -39,7 +46,57 @@ pub fn validate_body_against_header(
     body: &BlockBody,
     header: &TempoHeader,
 ) -> Result<(), ConsensusError> {
+    #[cfg(feature = "engine")]
+    if (2048..=MAX_BLOCK_TRANSACTIONS).contains(&body.transactions.len()) {
+        return parallel_root::validate(body, header);
+    }
     reth_consensus_common::validation::validate_body_against_header(body, header)
+}
+
+/// Hash encoded BAL bytes once across proposal, consensus and engine admission.
+/// A hit requires equality of the entire encoding, not just a claimed commitment
+/// or a buffer address. Keep at most one block and never wait for another caller.
+pub fn sidecar_hash(bytes: &[u8]) -> B256 {
+    static LAST: std::sync::Mutex<Option<(B256, Box<[u8]>)>> = std::sync::Mutex::new(None);
+    if !(65536..=MAX_BAL_BYTES).contains(&bytes.len()) {
+        return keccak256(bytes);
+    }
+    if let Ok(last) = LAST.try_lock()
+        && let Some((hash, previous)) = last.as_ref()
+        && previous.as_ref() == bytes
+    {
+        return *hash;
+    }
+    let hash = keccak256(bytes);
+    if let Ok(mut last) = LAST.try_lock() {
+        *last = Some((hash, bytes.into()));
+    }
+    hash
+}
+
+/// Checks the commitment before using a sidecar to supply intermediate state to workers.
+/// An archived block without its sidecar must instead rebuild and check the list by execution.
+pub fn validate_sidecar(
+    header: &TempoHeader,
+    sidecar: Option<&[u8]>,
+) -> Result<(), ConsensusError> {
+    let Some(bytes) = sidecar else { return Ok(()) };
+    let expected = header
+        .block_access_list_hash()
+        .ok_or(ConsensusError::BlockAccessListHashUnexpected)?;
+    if bytes.len() > MAX_BAL_BYTES {
+        return Err(ConsensusError::BlockTooLarge {
+            rlp_length: bytes.len(),
+            max_rlp_length: MAX_BAL_BYTES,
+        });
+    }
+    let actual = sidecar_hash(bytes);
+    if actual != expected {
+        return Err(ConsensusError::BlockAccessListHashMismatch(
+            GotExpected::new(actual, expected).into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Tempo consensus implementation.
@@ -59,6 +116,7 @@ where
     pub fn new(chain_spec: Arc<C>) -> Self {
         Self {
             inner: EthBeaconConsensus::new(chain_spec)
+                .with_allow_bal_hashes(true)
                 .with_max_extra_data_size(TEMPO_MAXIMUM_EXTRA_DATA_SIZE),
             allow_equal_timestamps: false,
         }
@@ -78,6 +136,14 @@ where
     C: TempoConsensusSpec,
 {
     fn validate_header(&self, header: &SealedHeader<TempoHeader>) -> Result<(), ConsensusError> {
+        if header.block_access_list_hash().is_some()
+            && !self
+                .inner
+                .chain_spec()
+                .is_t16_active_at_timestamp(header.timestamp())
+        {
+            return Err(ConsensusError::BlockAccessListHashUnexpected);
+        }
         self.inner.validate_header(header)?;
 
         // Validate the timestamp milliseconds part
@@ -247,6 +313,9 @@ where
         receipt_root_bloom: Option<ReceiptRootBloom>,
         block_access_list_hash: Option<alloy_primitives::B256>,
     ) -> Result<(), ConsensusError> {
+        if block.block_access_list_hash().is_some() && block_access_list_hash.is_none() {
+            return Err(ConsensusError::BlockAccessListHashMissing);
+        }
         FullConsensus::<TempoPrimitives>::validate_block_post_execution(
             &self.inner,
             block,
@@ -422,6 +491,42 @@ mod tests {
             input: Default::default(),
         };
         TempoTxEnvelope::Legacy(tx.into_signed(Signature::test_signature()))
+    }
+
+    #[test]
+    fn sidecar_hash_checks_contents_even_when_input_allocation_is_reused() {
+        let mut header = TestHeaderBuilder::default().gas_limit(30_000_000).build();
+        let mut bytes = vec![42; 65536];
+        header.inner.block_access_list_hash = Some(alloy_primitives::keccak256(&bytes));
+        validate_sidecar(&header, Some(&bytes)).unwrap();
+        validate_sidecar(&header, Some(&bytes.clone())).unwrap();
+        bytes[65535] ^= 1;
+        assert!(matches!(
+            validate_sidecar(&header, Some(&bytes)),
+            Err(ConsensusError::BlockAccessListHashMismatch(_))
+        ));
+        bytes[65535] ^= 1;
+        validate_sidecar(&header, Some(&bytes)).unwrap();
+    }
+
+    #[test]
+    fn bal_requires_t16_and_matching_commitment() {
+        let mut header = TestHeaderBuilder::default().gas_limit(30_000_000).build();
+        let sidecar = [0xc0];
+        assert!(matches!(
+            validate_sidecar(&header, Some(&sidecar)),
+            Err(ConsensusError::BlockAccessListHashUnexpected)
+        ));
+        header.inner.block_access_list_hash = Some(alloy_primitives::keccak256(sidecar));
+        validate_sidecar(&header, Some(&sidecar)).unwrap();
+        let sealed = SealedHeader::seal_slow(header);
+        assert!(matches!(
+            TempoConsensus::new(MODERATO.clone()).validate_header(&sealed),
+            Err(ConsensusError::BlockAccessListHashUnexpected)
+        ));
+        TempoConsensus::new(DEV.clone())
+            .validate_header(&sealed)
+            .unwrap();
     }
 
     #[test]

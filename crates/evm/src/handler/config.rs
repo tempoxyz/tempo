@@ -106,6 +106,8 @@ pub struct TempoEvmExt {
     pub actions: StorageActions,
     /// Transaction-local slots whose clears must not create storage credits.
     pub non_creditable_slots: Rc<RefCell<NonCreditableSlots>>,
+    /// Only for uncommitted worker results requiring ordered ring insertion.
+    pub defer_nonce_ring: bool,
     /// Whether transaction-pool execution may skip the lower validity bound.
     pub skip_valid_after_check: bool,
     /// Whether transaction-pool execution may skip the fee AMM liquidity check.
@@ -133,6 +135,7 @@ impl TempoEvmExt {
             fee_manager: Arc::new(fee_manager),
             actions: StorageActions::disabled(),
             non_creditable_slots: Rc::new(RefCell::new(NonCreditableSlots::empty())),
+            defer_nonce_ring: false,
             skip_valid_after_check: false,
             skip_liquidity_check: false,
             resolved_fee_token: None,

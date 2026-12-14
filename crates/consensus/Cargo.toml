@@ -26,6 +26,7 @@ tempo-primitives = { workspace = true, features = ["reth"] }
 tempo-payload-types.workspace = true
 tempo-precompiles.workspace = true
 tempo-telemetry-util.workspace = true
+tempo-transaction-pool.workspace = true
 
 alloy-consensus.workspace = true
 alloy-primitives.workspace = true

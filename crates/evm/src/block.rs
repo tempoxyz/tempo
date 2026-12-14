@@ -11,7 +11,7 @@ use commonware_codec::{DecodeExt as _, ReadExt};
 use evm2::{
     EvmTypes, TxResult, TxResultWithState, TxStateChanges,
     bytecode::Bytecode,
-    evm::{Bal, PendingState, SystemTx},
+    evm::{Bal, BalContext, Cache, PendingState, SystemTx},
 };
 use reth_chainspec::{EthChainSpec as _, EthereumHardforks as _};
 use reth_evm::{
@@ -22,7 +22,7 @@ use reth_evm::{
 };
 use reth_evm_ethereum::{EthBlockExecutor, EthTransactionResultWithState};
 use reth_execution_types::StateUpdate;
-use std::sync::Arc;
+use std::{mem, sync::Arc};
 use tempo_chainspec::{
     TempoChainSpec,
     hardfork::{TempoHardfork, TempoHardforks},
@@ -165,6 +165,8 @@ impl ReceiptBuilder for TempoReceiptBuilder {
 /// This is an extension of [`TxResultWithState`] with context necessary for committing a Tempo transaction.
 #[derive(Debug)]
 pub struct TempoTxResult {
+    /// Index read by an independent validator worker, never supplied by the peer.
+    worker_index: Option<BlockAccessIndex>,
     /// Inner transaction execution result.
     inner: EthTransactionResultWithState<TempoEvmTypes, TempoTxType>,
     /// Transaction type retained separately because Reth's detached result metadata is private.
@@ -186,6 +188,7 @@ pub struct TempoTxResult {
 impl Clone for TempoTxResult {
     fn clone(&self) -> Self {
         Self {
+            worker_index: self.worker_index,
             inner: EthTransactionResultWithState::new(self.inner.result().clone(), self.tx_type, 0),
             tx_type: self.tx_type,
             tx_hash: self.tx_hash,
@@ -207,6 +210,7 @@ impl TempoTxResult {
         block_gas_used: u64,
     ) -> Self {
         Self {
+            worker_index: None,
             inner: EthTransactionResultWithState::new(
                 TxResultWithState {
                     result,
@@ -242,6 +246,24 @@ impl TempoTxResult {
     /// Returns the validator-credited fee amount (post-feeAMM haircut) for this transaction.
     pub fn validator_fee(&self) -> U256 {
         self.result().ext.validator_fee
+    }
+
+    /// Transfers a worker's detached state into the ordered builder for dependency checking.
+    /// The closure must preserve execution, receipt and gas semantics or return `None` to
+    /// discard the speculative result. No state is committed by this method.
+    pub fn try_rebase(
+        mut self,
+        adjust: impl FnOnce(&mut PendingState) -> Option<()>,
+    ) -> Option<Self> {
+        let (mut output, tx_type, blob_gas_used) = self.inner.into_parts();
+        adjust(&mut output.pending_state)?;
+        self.inner = EthTransactionResultWithState::new(output, tx_type, blob_gas_used);
+        Some(self)
+    }
+
+    /// Whether EIP-7928 can faithfully convey this transaction's changes to later workers.
+    pub fn changes_account_extension(&self) -> bool {
+        changes_account_extension(self.pending_state().changes())
     }
 
     /// Returns the transaction's pending EVM2 state.
@@ -310,6 +332,34 @@ pub fn deploy_precompile_at_boundary(
     Ok(())
 }
 
+/// A move-only proposal prefix. Contains neither a backing database nor a state hook:
+/// both belong to the receiving executor. The cache retains only the prefix's writes
+/// and the initial system calls, not the speculative workers' read sets.
+#[derive(Debug)]
+pub struct PreparedExecution {
+    counters: ExecutorState,
+    regular_gas: u64,
+    state_gas: u64,
+    receipts: Vec<TempoReceipt>,
+    state: reth_execution_types::BlockState,
+    cache: Cache,
+    bal: BalContext,
+}
+
+impl PreparedExecution {
+    /// A full lane ends the prepared prefix before committing an independent result.
+    pub const fn fits_lane(&self, result: &TempoTxResult) -> bool {
+        result.block_gas_used <= self.counters.non_shared_gas_left
+            && (result.is_payment || result.block_gas_used <= self.counters.non_payment_gas_left)
+    }
+
+    /// Ordered overlay for background retries. Reads taken at different prefix lengths
+    /// are predictions and must all be checked again at the same commit boundary.
+    pub const fn overlay(&self) -> &Cache {
+        &self.cache
+    }
+}
+
 /// Block executor for Tempo.
 ///
 /// Wraps an inner [`EthBlockExecutor`] and layers Tempo-specific block execution
@@ -317,6 +367,14 @@ pub fn deploy_precompile_at_boundary(
 /// validation, shared/non-shared gas accounting, and gas incentive tracking.
 #[expect(missing_debug_implementations)]
 pub struct TempoBlockExecutor<'a> {
+    /// Ordered access-list reconstruction for independently executed transactions.
+    recorder: Option<Recorder>,
+    /// Streaming hooks require the normal synchronous commit path.
+    streams_state: bool,
+    /// Diagnostic: canonical commit time separate from waiting for BAL workers.
+    commit_time: std::time::Duration,
+    /// Diagnostic: start of execution after input conversion.
+    opened: std::time::Instant,
     pub(crate) inner: EthBlockExecutor<'a, TempoEvmTypes, TempoReceiptBuilder>,
 
     chain_spec: &'a TempoChainSpec,
@@ -329,6 +387,17 @@ pub struct TempoBlockExecutor<'a> {
     non_shared_gas_left: u64,
     non_payment_gas_left: u64,
     block_gas_used: u64,
+}
+
+/// The canonical committer owns the live overlay, gas and receipts. Two bounded
+/// stages consume its committed states in order, without cloning transaction data.
+struct Recorder {
+    /// Closing the producer drains every preceding transaction.
+    send: std::sync::mpsc::SyncSender<(BlockAccessIndex, PendingState)>,
+    /// Pre-execution through the final transaction, never the received list.
+    task: std::thread::JoinHandle<BalContext>,
+    /// Accumulate the canonical state transitions after recording each transaction.
+    transitions: std::thread::JoinHandle<reth_execution_types::BlockState>,
 }
 
 impl<'a> TempoBlockExecutor<'a> {
@@ -352,6 +421,10 @@ impl<'a> TempoBlockExecutor<'a> {
         let mut inner = EthBlockExecutor::new(evm, ctx.inner, chain_spec, TempoReceiptBuilder);
         inner.set_spec_id(spec_id);
         Self {
+            recorder: None,
+            streams_state: false,
+            commit_time: Default::default(),
+            opened: std::time::Instant::now(),
             chain_spec,
             prague_active,
             block_gas_used: 0,
@@ -362,6 +435,62 @@ impl<'a> TempoBlockExecutor<'a> {
             section: BlockSection::StartOfBlock,
             replay_state: StorageActionReplayState::default(),
         }
+    }
+
+    fn drain_recorder(&mut self) -> Result<(), BlockExecutionError> {
+        if let Some(Recorder {
+            send,
+            task,
+            transitions,
+        }) = self.recorder.take()
+        {
+            drop(send);
+            let context = task.join();
+            let state = transitions.join();
+            self.inner.inner.block_state = state.map_err(|_| {
+                BlockExecutionError::other(std::io::Error::other("transition worker panicked"))
+            })?;
+            self.evm_mut().overlay_db_mut().bal_context = context.map_err(|_| {
+                BlockExecutionError::other(std::io::Error::other("BAL recorder panicked"))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Starts a movable accumulator immediately after pre-execution. The scratch executor
+    /// keeps the small system-call overlay for checking reads and trying deferred work.
+    pub fn prepare_execution(&mut self) -> PreparedExecution {
+        let mut prefix = PreparedExecution {
+            counters: self.executor_state(),
+            regular_gas: 0,
+            state_gas: 0,
+            receipts: Vec::new(),
+            state: Default::default(),
+            cache: self.evm().overlay_db().cache.clone(),
+            bal: Default::default(),
+        };
+        self.swap_execution(&mut prefix);
+        prefix
+    }
+
+    /// Swaps the accumulated execution output, gas admission state, write overlay and BAL.
+    /// The caller must use the identical parent and environment. This is only for local
+    /// payload construction; the receiving proposer runs its own pre-execution checks.
+    pub fn swap_execution(&mut self, prefix: &mut PreparedExecution) {
+        assert!(
+            self.recorder.is_none(),
+            "only a local builder may swap prefixes"
+        );
+        let counters = self.executor_state();
+        self.with_executor_state(mem::replace(&mut prefix.counters, counters));
+        let inner = &mut self.inner.inner;
+        mem::swap(&mut prefix.regular_gas, &mut inner.block_regular_gas_used);
+        mem::swap(&mut prefix.state_gas, &mut inner.block_state_gas_used);
+        mem::swap(&mut prefix.receipts, &mut inner.receipts);
+        mem::swap(&mut prefix.state, &mut inner.block_state);
+        let db = inner.evm.overlay_db_mut();
+        mem::swap(&mut prefix.cache, &mut db.cache);
+        mem::swap(&mut prefix.bal, &mut db.bal_context);
     }
 
     /// Block-level counters after all prior transactions were committed.
@@ -923,6 +1052,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         &mut self,
         tx: impl ExecutorTx<Self>,
     ) -> Result<Self::TransactionResultWithState, BlockExecutionError> {
+        self.drain_recorder()?;
         let (mut tx_env, recovered) = tx.into_parts();
         // Remove any prewarming-specific context that was added to the tx env.
         tx_env.inner_mut().set_expiring_nonce_idx(None);
@@ -947,6 +1077,12 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         // from the committing executor's state.
         self.validate_tx(tx_hash, is_system_tx, is_payment, block_gas_used)?;
         Ok(TempoTxResult {
+            worker_index: self
+                .evm()
+                .overlay_db()
+                .bal_context
+                .bal()
+                .map(|_| self.evm().state().bal_index()),
             inner,
             tx_type,
             tx_hash,
@@ -960,7 +1096,26 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         &mut self,
         output: Self::TransactionResultWithState,
     ) -> Result<GasOutput, BlockExecutionError> {
+        let start = std::time::Instant::now();
+        // EIP-7928 has no account-extension field. Never let a worker read an outdated
+        // configurable-account commitment or send such a post-state to the trie.
+        let pipelined = !self.streams_state
+            && self.evm().config_spec_id().is_t16()
+            && output.worker_index
+                == Some(BlockAccessIndex::from_tx_index(self.receipts().len() as u64))
+            && self.evm().overlay_db().bal_context.bal().is_none();
+        if !pipelined {
+            self.drain_recorder()?;
+        }
+        if (self.recorder.is_some() || self.evm().state().bal_builder().is_some())
+            && output.changes_account_extension()
+        {
+            return Err(
+                BlockValidationError::msg("account extension changed in a BAL block").into(),
+            );
+        }
         let TempoTxResult {
+            worker_index,
             inner,
             tx_type: _,
             tx_hash,
@@ -973,9 +1128,67 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         // section and lane budgets do not reflect the transactions committed before it.
         let next_section = self.validate_tx(tx_hash, is_system_tx, is_payment, block_gas_used)?;
 
+        let inner = if pipelined
+            && let Some(index) = worker_index
+            && (self.recorder.is_some() || self.evm().state().bal_builder().is_some())
+        {
+            if self.recorder.is_none() {
+                let mut context = mem::take(&mut self.evm_mut().overlay_db_mut().bal_context);
+                let (send, recv) =
+                    std::sync::mpsc::sync_channel::<(BlockAccessIndex, PendingState)>(32);
+                let mut block_state = mem::take(&mut self.inner.inner.block_state);
+                let (forward, states) = std::sync::mpsc::sync_channel::<PendingState>(32);
+                let transitions = std::thread::Builder::new()
+                    .name("bal-transitions".into())
+                    .spawn(move || {
+                        for state in states {
+                            for changes in state.account_changes() {
+                                block_state.commit_account_changes(changes, None);
+                            }
+                        }
+                        block_state
+                    })
+                    .map_err(BlockExecutionError::other)?;
+                let task = std::thread::Builder::new()
+                    .name("bal-recorder".into())
+                    .spawn(move || {
+                        for (index, state) in recv {
+                            context.set_bal_index(index);
+                            context.commit_pending(&state);
+                            if forward.send(state).is_err() {
+                                // The failed transition worker is joined in drain_recorder.
+                                break;
+                            }
+                        }
+                        context
+                    })
+                    .map_err(BlockExecutionError::other)?;
+                self.recorder = Some(Recorder {
+                    send,
+                    task,
+                    transitions,
+                });
+            }
+            let (mut tx, ty, blob) = inner.into_parts();
+            let state = mem::take(&mut tx.pending_state);
+            // Keep every write visible to subsequent reads. Only the derived
+            // block transitions and access list may trail the live overlay.
+            self.evm_mut().overlay_db_mut().commit_pending(&state);
+            self.recorder
+                .as_ref()
+                .expect("recorder started above")
+                .send
+                .send((index, state))
+                .map_err(|_| {
+                    BlockExecutionError::other(std::io::Error::other("BAL recorder closed"))
+                })?;
+            EthTransactionResultWithState::new(tx, ty, blob)
+        } else {
+            inner
+        };
         let gas_output = self.inner.commit_transaction(inner)?;
         self.record_committed_tx(next_section, block_gas_used, is_payment);
-
+        self.commit_time += start.elapsed();
         Ok(gas_output)
     }
 
@@ -984,6 +1197,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         tx: impl ExecutorTx<Self>,
         f: impl FnOnce(&TxResult<TempoEvmTypes>, TxStateChanges<'_>) -> CommitChanges,
     ) -> Result<Option<GasOutput>, BlockExecutionError> {
+        self.drain_recorder()?;
         let (mut tx_env, recovered) = tx.into_parts();
         // Remove any prewarming-specific context that was added to the tx env.
         tx_env.inner_mut().set_expiring_nonce_idx(None);
@@ -1000,10 +1214,17 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
 
         // Validate the section inside the commit condition so the transaction commits in place
         // instead of detaching its state and reattaching it in `commit_transaction`.
+        let building_bal = self.evm().state().bal_builder().is_some();
         let mut validated = None;
         let gas_output = self.inner.execute_transaction_with_commit_condition(
             (tx_env, recovered),
             |result, state_changes| {
+                if building_bal && changes_account_extension(state_changes) {
+                    validated = Some(Err(BlockValidationError::msg(
+                        "account extension changed in a BAL block",
+                    )));
+                    return CommitChanges::No;
+                }
                 let block_gas_used = if use_regular_gas {
                     result.execution_gas_spent()
                 } else {
@@ -1044,11 +1265,22 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         mut self,
     ) -> Result<(BlockExecutionOutput<TempoReceipt>, Option<BlockAccessList>), BlockExecutionError>
     {
+        self.drain_recorder()?;
         self.set_post_execution_block_access_index();
         self.apply_current_committee_system_call()?;
 
         if self.evm().config_spec_id().is_t13() {
-            return Ok(SealedBlock::seal(self).into_output());
+            let elapsed = self.opened.elapsed();
+            let commit = self.commit_time;
+            let start = std::time::Instant::now();
+            let sealed = SealedBlock::seal(self);
+            let seal = start.elapsed();
+            let start = std::time::Instant::now();
+            let out = sealed.into_output();
+            if out.1.is_some() && out.0.result.receipts.len() >= 100 {
+                tracing::debug!(target:"engine::tree::bal_execution_path", count=out.0.result.receipts.len(), wall_us=elapsed.as_micros() as u64,commit_us=commit.as_micros() as u64,seal_us=seal.as_micros() as u64,bundle_us=start.elapsed().as_micros() as u64, "BAL phase sample");
+            }
+            return Ok(out);
         }
 
         let block_gas_used = self.block_gas_used;
@@ -1069,7 +1301,9 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         Ok((output, block_access_list))
     }
 
-    fn into_state(self) -> reth_evm::BundleState {
+    fn into_state(mut self) -> reth_evm::BundleState {
+        self.drain_recorder()
+            .expect("cannot return incomplete block transitions");
         self.inner.into_state()
     }
 
@@ -1082,6 +1316,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
     }
 
     fn set_state_hook(&mut self, hook: impl FnMut(StateUpdate) + Send + 'static) -> bool {
+        self.streams_state = true;
         self.inner.set_state_hook(hook);
         true
     }
@@ -1096,7 +1331,11 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
     fn convert_block_access_list(
         block_access_list: &BlockAccessList,
     ) -> Result<Self::BlockAccessList, BlockExecutionError> {
-        Bal::try_from(block_access_list.as_slice()).map_err(BlockExecutionError::other)
+        let start = std::time::Instant::now();
+        let result =
+            Bal::try_from(block_access_list.as_slice()).map_err(BlockExecutionError::other);
+        tracing::debug!(target:"engine::tree::bal_execution_path",convert_us=start.elapsed().as_micros() as u64,"BAL conversion sample");
+        result
     }
 
     fn set_block_access_list(&mut self, block_access_list: Arc<Self::BlockAccessList>) {
@@ -1112,8 +1351,25 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
     }
 
     fn take_block_access_list(&mut self) -> Option<BlockAccessList> {
+        if let Err(error) = self.drain_recorder() {
+            tracing::error!(%error,"failed to finish BAL");
+            return None;
+        }
         self.inner.take_block_access_list()
     }
+}
+
+fn changes_account_extension(state: TxStateChanges<'_>) -> bool {
+    state.account_changes().any(|change| {
+        change
+            .original
+            .map(|info| &info.extension)
+            .filter(|ext| !ext.is_empty())
+            != change
+                .current
+                .map(|info| &info.extension)
+                .filter(|ext| !ext.is_empty())
+    })
 }
 
 /// Returns the fork whose shared Zone runtimes are live under `spec`, or `None` before T13.
@@ -1990,6 +2246,7 @@ mod tests {
     /// Creates a non-payment transaction result as produced by a speculative executor.
     fn create_precomputed_result(is_system_tx: bool, block_gas_used: u64) -> TempoTxResult {
         TempoTxResult {
+            worker_index: None,
             tx_type: TempoTxType::Legacy,
             tx_hash: B256::ZERO,
             inner: EthTransactionResultWithState::new(
@@ -2236,6 +2493,126 @@ mod tests {
     }
 
     #[test]
+    fn worker_commit_rebuilds_the_same_bal_across_a_serial_tail() {
+        let spec = chainspec_with_general_gas_limit(&test_chainspec(), 5_000_000);
+        let execute = |parallel: bool| {
+            let mut db = InMemoryDB::default();
+            let mut executor = TestExecutorBuilder::default()
+                .with_spec(TempoHardfork::T16)
+                .with_parent_beacon_block_root(B256::ZERO)
+                .build(&mut db, &spec);
+            executor.enable_block_access_list_builder();
+            executor.apply_pre_execution_changes().unwrap();
+            for i in 0..65u64 {
+                let mut result = create_precomputed_result(false, 21000)
+                    .try_rebase(|pending| {
+                        pending.insert_account(
+                            Address::ZERO,
+                            Some(Default::default()),
+                            Some(Default::default()),
+                        );
+                        pending.insert_storage(
+                            Address::ZERO,
+                            U256::ONE,
+                            U256::from(i),
+                            U256::from(i + 1),
+                        );
+                        pending.insert_storage(
+                            Address::ZERO,
+                            U256::from(i + 10),
+                            U256::ZERO,
+                            U256::ZERO,
+                        );
+                        Some(())
+                    })
+                    .unwrap();
+                if parallel && i < 64 {
+                    result.worker_index = Some(BlockAccessIndex::from_tx_index(i));
+                }
+                executor.commit_transaction(result).unwrap();
+                assert_eq!(executor.recorder.is_some(), parallel && i < 64);
+                assert_eq!(
+                    executor.evm().overlay_db().cache.storage[&Address::ZERO].slots[&U256::ONE],
+                    U256::from(i + 1)
+                );
+            }
+            let bal = executor.take_block_access_list().unwrap();
+            (
+                executor.receipts().to_vec(),
+                executor.executor_state(),
+                bal,
+                executor.into_state(),
+            )
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
+    fn moving_a_prepared_prefix_preserves_receipts_lane_limits_and_bal() {
+        let spec = chainspec_with_general_gas_limit(&test_chainspec(), 50_000);
+        let mut db = InMemoryDB::default();
+        let mut scratch = TestExecutorBuilder::default()
+            .with_parent_beacon_block_root(B256::ZERO)
+            .build(&mut db, &spec);
+        scratch.enable_block_access_list_builder();
+        scratch.apply_pre_execution_changes().unwrap();
+        let start = scratch.executor_state();
+        let mut prefix = scratch.prepare_execution();
+        for i in 0..2 {
+            let result = create_precomputed_result(false, 21_000)
+                .try_rebase(|pending| {
+                    pending.insert_account(
+                        Address::ZERO,
+                        Some(Default::default()),
+                        Some(Default::default()),
+                    );
+                    pending.insert_storage(
+                        Address::ZERO,
+                        U256::ONE,
+                        U256::from(i),
+                        U256::from(i + 1),
+                    );
+                    Some(())
+                })
+                .unwrap();
+            scratch.swap_execution(&mut prefix);
+            scratch.commit_transaction(result).unwrap();
+            scratch.swap_execution(&mut prefix);
+            assert!(scratch.receipts().is_empty());
+            assert_eq!(scratch.executor_state(), start);
+        }
+        let mut db = InMemoryDB::default();
+        let mut proposer = TestExecutorBuilder::default()
+            .with_parent_beacon_block_root(B256::ZERO)
+            .build(&mut db, &spec);
+        proposer.enable_block_access_list_builder();
+        proposer.apply_pre_execution_changes().unwrap();
+        proposer.swap_execution(&mut prefix);
+        assert_eq!(proposer.receipts().len(), 2);
+        assert_eq!(proposer.receipts()[1].cumulative_gas_used, 42_000);
+        assert_eq!(proposer.non_payment_gas_left, 8_000);
+        assert_eq!(
+            proposer.evm().overlay_db().cache.storage[&Address::ZERO].slots[&U256::ONE],
+            U256::from(2)
+        );
+        let bal = proposer.evm().state().bal_builder().unwrap();
+        assert_eq!(
+            bal.accounts[&Address::ZERO].storage.storage[&U256::ONE]
+                .changes
+                .len(),
+            2
+        );
+        assert_eq!(
+            proposer
+                .commit_transaction(create_precomputed_result(false, 21_000))
+                .unwrap_err()
+                .to_string(),
+            "transaction exceeds its gas lane"
+        );
+        assert_eq!(proposer.receipts().len(), 2);
+    }
+
+    #[test]
     fn test_executor_state_serde_rejects_unknown_section() {
         let state = ExecutorState {
             section: BlockSection::System {
@@ -2465,6 +2842,7 @@ mod tests {
 
         let tx = create_legacy_tx();
         let output = TempoTxResult {
+            worker_index: None,
             tx_type: TempoTxType::Legacy,
             tx_hash: B256::ZERO,
             inner: EthTransactionResultWithState::new(
@@ -2607,6 +2985,7 @@ mod tests {
 
         executor
             .commit_transaction(TempoTxResult {
+                worker_index: None,
                 inner: EthTransactionResultWithState::new(
                     TxResultWithState {
                         result: TxResult::<TempoEvmTypes> {
@@ -2777,6 +3156,7 @@ mod tests {
 
         let tx = create_legacy_tx();
         let output = TempoTxResult {
+            worker_index: None,
             tx_type: TempoTxType::Legacy,
             tx_hash: B256::ZERO,
             inner: EthTransactionResultWithState::new(
@@ -2815,6 +3195,7 @@ mod tests {
         // Commit first transaction (21000 gas)
         let tx1 = create_legacy_tx();
         let output1 = TempoTxResult {
+            worker_index: None,
             tx_type: TempoTxType::Legacy,
             tx_hash: B256::ZERO,
             inner: EthTransactionResultWithState::new(
@@ -2838,6 +3219,7 @@ mod tests {
         // Commit second transaction (50000 gas)
         let tx2 = create_legacy_tx();
         let output2 = TempoTxResult {
+            worker_index: None,
             tx_type: TempoTxType::Legacy,
             tx_hash: B256::ZERO,
             inner: EthTransactionResultWithState::new(
@@ -2878,6 +3260,7 @@ mod tests {
         // Manually set state to simulate a committed transaction (no state gas)
         executor
             .commit_transaction(TempoTxResult {
+                worker_index: None,
                 tx_type: TempoTxType::Legacy,
                 tx_hash: B256::ZERO,
                 inner: EthTransactionResultWithState::new(
@@ -2917,6 +3300,7 @@ mod tests {
 
         let tx = create_legacy_tx();
         let output = TempoTxResult {
+            worker_index: None,
             tx_type: TempoTxType::Legacy,
             tx_hash: B256::ZERO,
             inner: EthTransactionResultWithState::new(
@@ -2961,6 +3345,7 @@ mod tests {
         // tx_gas_used = max(300k - 0_refund, 0) = 300k
         let tx = create_legacy_tx();
         let output = TempoTxResult {
+            worker_index: None,
             tx_type: TempoTxType::Legacy,
             tx_hash: B256::ZERO,
             inner: EthTransactionResultWithState::new(
@@ -3474,6 +3859,7 @@ mod tests {
 
         executor
             .commit_transaction(TempoTxResult {
+                worker_index: None,
                 tx_type: TempoTxType::Legacy,
                 tx_hash: B256::ZERO,
                 inner: EthTransactionResultWithState::new(
@@ -3522,6 +3908,7 @@ mod tests {
         executor.apply_pre_execution_changes().unwrap();
         executor
             .commit_transaction(TempoTxResult {
+                worker_index: None,
                 tx_type: TempoTxType::Legacy,
                 tx_hash: B256::ZERO,
                 inner: EthTransactionResultWithState::new(
@@ -3570,6 +3957,7 @@ mod tests {
 
         executor
             .commit_transaction(TempoTxResult {
+                worker_index: None,
                 tx_type: TempoTxType::Legacy,
                 tx_hash: B256::ZERO,
                 inner: EthTransactionResultWithState::new(

@@ -139,6 +139,19 @@ pub struct TempoNodeArgs {
     #[arg(long = "builder.parallel", default_value_t = false, hide = true)]
     pub builder_parallel: bool,
 
+    /// Attach an EIP-7928 block access list to T16 proposals.
+    #[arg(long = "builder.bal", conflicts_with = "builder_parallel")]
+    pub builder_bal: bool,
+
+    /// Assemble T16 consensus proposals only from transactions pre-executed in the pool.
+    /// Implies --builder.bal. Requires a network whose validators understand BAL proposals.
+    #[arg(long = "builder.quitter", conflicts_with = "builder_parallel")]
+    pub builder_quitter: bool,
+
+    /// Freeze the ready prefix when proposal starts, without adding work during pacing.
+    #[arg(long = "builder.quitter-immediate", requires = "builder_quitter")]
+    pub builder_quitter_immediate: bool,
+
     /// Disable sharing the execution cache with the payload builder.
     #[arg(
         long = "engine.disable-execution-cache-sharing-with-builder",
@@ -169,6 +182,9 @@ impl Default for TempoNodeArgs {
             builder_disable_prewarming: false,
             builder_enable_prewarming: true,
             builder_parallel: false,
+            builder_bal: false,
+            builder_quitter: false,
+            builder_quitter_immediate: false,
             engine_disable_execution_cache_sharing_with_builder: false,
             builder_build_time_multiplier: BuildTimeMultiplier::default(),
         }
@@ -198,6 +214,9 @@ impl TempoNodeArgs {
             state_provider_metrics: self.builder_state_provider_metrics,
             enable_prewarming: !self.builder_disable_prewarming,
             enable_parallel: self.builder_parallel,
+            enable_bal: self.builder_bal || self.builder_quitter,
+            quitter: self.builder_quitter,
+            quitter_immediate: self.builder_quitter_immediate,
             build_time_multiplier: self.builder_build_time_multiplier,
             estimator: None,
         }
@@ -1067,6 +1086,12 @@ pub struct TempoPayloadBuilderBuilder {
     pub enable_prewarming: bool,
     /// Enable speculative parallel payload-builder planning.
     pub enable_parallel: bool,
+    /// Commit to the EIP-7928 list on T16 and later.
+    pub enable_bal: bool,
+    /// Pre-execute transactions before a consensus build instead of filling on demand.
+    pub quitter: bool,
+    /// Stop collecting prepared transactions at the proposal request.
+    pub quitter_immediate: bool,
     /// Initial estimate of total replayable payload build work divided by work
     /// at transaction cutoff.
     ///
@@ -1084,6 +1109,9 @@ impl Default for TempoPayloadBuilderBuilder {
             state_provider_metrics: false,
             enable_prewarming: true,
             enable_parallel: false,
+            enable_bal: false,
+            quitter: false,
+            quitter_immediate: false,
             build_time_multiplier: BuildTimeMultiplier::default(),
             estimator: None,
         }
@@ -1148,6 +1176,9 @@ where
                 enable_prewarming: self.enable_prewarming,
                 skip_state_root: ctx.config().tree_config().skip_state_root(),
                 enable_parallel: self.enable_parallel,
+                enable_bal: self.enable_bal,
+                quitter: self.quitter,
+                quitter_immediate: self.quitter_immediate,
             },
             estimator,
         ))
@@ -1211,6 +1242,29 @@ mod tests {
         assert!(!cache.is_empty());
 
         Ok(())
+    }
+
+    #[test]
+    fn immediate_freeze_requires_quitter_and_preserves_bal() {
+        #[derive(Parser)]
+        struct Args {
+            #[command(flatten)]
+            node: TempoNodeArgs,
+        }
+        let missing = Args::try_parse_from(["tempo", "--builder.quitter-immediate"])
+            .err()
+            .expect("immediate mode requires pool speculation");
+        assert_eq!(
+            missing.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        let paced = Args::try_parse_from(["tempo", "--builder.quitter"]).unwrap();
+        assert!(!paced.node.payload_builder_builder().quitter_immediate);
+        let immediate =
+            Args::try_parse_from(["tempo", "--builder.quitter", "--builder.quitter-immediate"])
+                .unwrap();
+        let config = immediate.node.payload_builder_builder();
+        assert!(config.quitter_immediate && config.quitter && config.enable_bal);
     }
 
     #[test]

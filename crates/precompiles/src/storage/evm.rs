@@ -525,9 +525,11 @@ where
         self.ensure_not_static()?;
 
         let current = self.sload_inner(address, key, false)?;
-        let value = current
-            .checked_add(delta)
-            .ok_or_else(TempoPrecompileError::under_overflow)?;
+        let value = current.checked_add(delta).ok_or_else(|| {
+            // A caller can catch arithmetic failure and branch on the value.
+            self.actions.mark_unreplayable();
+            TempoPrecompileError::under_overflow()
+        })?;
 
         // If the value goes from zero to non-zero, do not record it as `Sinc`,
         // because it requires special TIP-1060 gas credits accounting.
@@ -540,6 +542,7 @@ where
         };
 
         self.sstore_inner(address, key, value, |_| sstore_action)
+            .inspect_err(|_| self.actions.mark_unreplayable())
     }
 
     #[inline]
@@ -552,9 +555,10 @@ where
         self.ensure_not_static()?;
 
         let current = self.sload_inner(address, key, false)?;
-        let value = current
-            .checked_sub(delta)
-            .ok_or_else(|| TempoPrecompileError::storage_delta_underflow(current))?;
+        let value = current.checked_sub(delta).ok_or_else(|| {
+            self.actions.mark_unreplayable();
+            TempoPrecompileError::storage_delta_underflow(current)
+        })?;
 
         // If the value goes from non-zero to zero, do not record it as `Sdec`,
         // because it requires special TIP-1060 gas credits accounting.
@@ -567,6 +571,7 @@ where
         };
 
         self.sstore_inner(address, key, value, |_| sstore_action)
+            .inspect_err(|_| self.actions.mark_unreplayable())
     }
 
     #[inline]

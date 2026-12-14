@@ -100,6 +100,33 @@ impl NonceManager {
         Ok(expiry != 0 && expiry > now)
     }
 
+    fn check_expiring_nonce(&self, expiring_nonce_hash: B256, valid_before: u64) -> Result<u64> {
+        let now: u64 = self.storage.timestamp().saturating_to();
+        let spec = self.storage.spec();
+        let max_expiry_secs = spec.expiring_nonce_max_expiry_secs();
+
+        // 1. Validate expiry window for the active fork.
+        if valid_before <= now || valid_before > now.saturating_add(max_expiry_secs) {
+            return Err(NonceError::invalid_expiring_nonce_expiry().into());
+        }
+
+        // 2. Replay check: reject if hash is already seen and not expired
+        let seen_expiry = self.expiring_nonce_seen[expiring_nonce_hash].read()?;
+        if seen_expiry != 0 && seen_expiry > now {
+            return Err(NonceError::expiring_nonce_replay().into());
+        }
+
+        Ok(now)
+    }
+
+    /// Marks only the sender-scoped seen key for a speculative worker. The result
+    /// cannot be committed until ordered import checks the victim and fills the ring.
+    pub fn speculate_expiring_nonce(&mut self, hash: B256, valid_before: u64) -> Result<()> {
+        self.check_expiring_nonce(hash, valid_before)?;
+        self.expiring_nonce_seen[hash].write(valid_before)?;
+        Ok(())
+    }
+
     /// Validates and records an expiring nonce transaction. Uses a
     /// circular buffer that overwrites expired entries as the pointer
     /// advances. The hash is `keccak256(encode_for_signing || sender)`,
@@ -125,21 +152,8 @@ impl NonceManager {
         expiring_nonce_hash: B256,
         valid_before: u64,
     ) -> Result<()> {
-        let now: u64 = self.storage.timestamp().saturating_to();
-        let spec = self.storage.spec();
-        let max_expiry_secs = spec.expiring_nonce_max_expiry_secs();
-        let capacity = spec.expiring_nonce_set_capacity();
-
-        // 1. Validate expiry window for the active fork.
-        if valid_before <= now || valid_before > now.saturating_add(max_expiry_secs) {
-            return Err(NonceError::invalid_expiring_nonce_expiry().into());
-        }
-
-        // 2. Replay check: reject if hash is already seen and not expired
-        let seen_expiry = self.expiring_nonce_seen[expiring_nonce_hash].read()?;
-        if seen_expiry != 0 && seen_expiry > now {
-            return Err(NonceError::expiring_nonce_replay().into());
-        }
+        let now = self.check_expiring_nonce(expiring_nonce_hash, valid_before)?;
+        let capacity = self.storage.spec().expiring_nonce_set_capacity();
 
         // 3. Get current pointer (bounded in [0, CAPACITY)) and use directly as index
         let ptr = self.expiring_nonce_ring_ptr.read()?;
@@ -294,6 +308,23 @@ mod tests {
     }
 
     // ========== Expiring Nonce Tests ==========
+
+    #[test]
+    fn speculative_nonce_checks_expiry_and_replay_without_advancing_ring() -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new(1);
+        storage.set_timestamp(U256::from(1000));
+        StorageCtx::enter(&mut storage, || {
+            let mut mgr = NonceManager::new();
+            let hash = B256::repeat_byte(17);
+            assert!(mgr.speculate_expiring_nonce(hash, 1000).is_err());
+            mgr.speculate_expiring_nonce(hash, 1020)?;
+            assert!(mgr.speculate_expiring_nonce(hash, 1020).is_err());
+            assert_eq!(mgr.expiring_nonce_seen[hash].read()?, 1020);
+            assert_eq!(mgr.expiring_nonce_ring_ptr.read()?, 0);
+            assert_eq!(mgr.expiring_nonce_ring[0].read()?, B256::ZERO);
+            Ok(())
+        })
+    }
 
     #[test]
     fn test_expiring_nonce_basic_flow() -> eyre::Result<()> {
