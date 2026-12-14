@@ -465,14 +465,14 @@ mod tests {
     use alloy_primitives::address;
     use test_case::test_case;
 
-    use crate::{Report, TempoHardfork};
+    use crate::{MIN_INV_HARDFORK, Report};
 
     const ALICE: Address = address!("0x000000000000000000000000000000000000a11c");
     const BOB: Address = address!("0x0000000000000000000000000000000000000b0b");
 
     fn judged(id: &str, flows: &Flows) -> (u64, u64) {
         let mut report = Report::default();
-        report.run(CHECKS, flows, Some(&TempoHardfork::T2));
+        report.run(CHECKS, flows, Some(&MIN_INV_HARDFORK));
         let counts = report.counts[id];
         (counts.armed, counts.fired)
     }

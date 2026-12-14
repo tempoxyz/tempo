@@ -1629,12 +1629,19 @@ where
         Box::pin(async move {
             let (block, audit) =
                 self.authorize_simulation(&mut request, block, state_override, &auth)?;
+            let permit = self
+                .eth
+                .api
+                .acquire_owned_blocking_io()
+                .await
+                .map_err(internal)?;
             let (evm_env, block) = self.eth.api.evm_env_at(block).await?;
             let fee_payer_access = strip_fee_payer_marker(&mut request, &evm_env);
             let result = self
                 .eth
                 .api
                 .spawn_blocking_io_with_state(block, move |api, state| {
+                    let _permit = permit;
                     Ok(audit.run(api.provider(), || {
                         api.estimate_gas_with(
                             evm_env,

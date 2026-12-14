@@ -49,8 +49,8 @@ const TXGEN_HELPER_PUBLIC_MIX_PRESETS = ["public-mix" "public-mix-gas" "vault-th
 const TXGEN_HELPER_PRESET_ZONE_COUNTS = {"zone-earn-hot": 1, "zone-portal-hot": 1}
 # Zone -> zone presets (presets/zone-to-zone.yml); the hot variant pins one source and one target portal.
 const TXGEN_HELPER_ZONE_TO_ZONE_PRESETS = ["zone-to-zone" "zone-to-zone-hot"]
-const TXGEN_HELPER_ZONE_TO_ZONE_CALLBACK_GAS = 1500000
-const TXGEN_HELPER_ZONE_TO_ZONE_GAS_LIMIT = 2500000
+const TXGEN_HELPER_ZONE_TO_ZONE_CALLBACK_GAS = 2500000
+const TXGEN_HELPER_ZONE_TO_ZONE_GAS_LIMIT = 3500000
 # Like the public-mix workloads: expiring nonces let transfers the saturated general lane
 # cannot include expire instead of holding the sender's pending window past its timeout.
 # A random TIP-1106 nonce keeps a sender's otherwise identical transfers distinct.

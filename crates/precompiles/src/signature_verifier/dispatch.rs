@@ -17,10 +17,13 @@ impl Precompile for SignatureVerifier {
             return err;
         }
 
-        // `verifyConfigurableAccount` and `verifyKeychain` input, which can carry a configurable
-        // account signature, is bounded by its decoder and already charged.
+        // Input is charged per word (`charge_input_cost`) and bounded by its decoder, so the size
+        // guard only applies before T15. From T14 `verifyConfigurableAccount` and `verifyKeychain`
+        // input, which can carry a configurable account signature, already skips it.
+        let spec = self.storage.spec();
         if calldata.len() > MAX_CALLDATA_LEN
-            && !(self.storage.spec().is_t14()
+            && !spec.is_t15()
+            && !(spec.is_t14()
                 && [
                     ISignatureVerifier::verifyConfigurableAccountCall::SELECTOR,
                     ISignatureVerifier::verifyKeychainCall::SELECTOR,
@@ -82,9 +85,14 @@ mod tests {
         ISignatureVerifier, ISignatureVerifier::ISignatureVerifierCalls as ISVCalls,
         UnknownFunctionSelector,
     };
-    use tempo_primitives::transaction::tt_signature::{
-        KeychainSignature, PrimitiveSignature, TempoSignature,
+    use tempo_primitives::{
+        crypto::post_quantum_test_utils,
+        transaction::{
+            SignatureType as PqType,
+            tt_signature::{KeychainSignature, PrimitiveSignature, TempoSignature},
+        },
     };
+    use test_case::test_case;
 
     fn call_verify_keychain(
         account: Address,
@@ -457,6 +465,186 @@ mod tests {
                 SignatureVerifierError::abi_decode(revert_bytes(&result)).is_err(),
                 "should not be an InvalidFormat revert"
             );
+            Ok(())
+        })
+    }
+    /// The `signature_type` post-quantum signer from `seed` and its encoded signature of `digest`.
+    fn pq_signature(
+        signature_type: PqType,
+        seed: u8,
+        digest: &B256,
+    ) -> (Address, alloy::primitives::Bytes) {
+        (
+            post_quantum_test_utils::address(signature_type, seed),
+            post_quantum_test_utils::sign(signature_type, seed, digest).to_bytes(),
+        )
+    }
+
+    #[test_case(PqType::SlhDsa128s; "slh-dsa")]
+    #[test_case(PqType::MlDsa65; "ml-dsa")]
+    fn test_post_quantum_recover_and_verify_from_t15(signature_type: PqType) -> eyre::Result<()> {
+        with_storage(TempoHardfork::T15, || {
+            let hash = B256::repeat_byte(0xA5);
+            let (owner, signature) = pq_signature(signature_type, 7, &hash);
+
+            let calldata = ISignatureVerifier::recoverCall {
+                hash,
+                signature: signature.clone(),
+            }
+            .abi_encode();
+            assert!(calldata.len() > MAX_CALLDATA_LEN);
+            let output = SignatureVerifier::new().call(&calldata, Address::ZERO)?;
+            assert_eq!(
+                ISignatureVerifier::recoverCall::abi_decode_returns(output.bytes())?,
+                owner
+            );
+
+            for (signer, expected) in [(owner, true), (Address::random(), false)] {
+                let calldata = ISignatureVerifier::verifyCall {
+                    signer,
+                    hash,
+                    signature: signature.clone(),
+                }
+                .abi_encode();
+                let output = SignatureVerifier::new().call(&calldata, Address::ZERO)?;
+                assert_eq!(
+                    ISignatureVerifier::verifyCall::abi_decode_returns(output.bytes())?,
+                    expected
+                );
+            }
+
+            // A different hash, or a signature over the hash's hash, does not recover.
+            for (hash, signature) in [
+                (B256::ZERO, signature),
+                (
+                    hash,
+                    pq_signature(signature_type, 7, &alloy::primitives::keccak256(hash)).1,
+                ),
+            ] {
+                let calldata = ISignatureVerifier::recoverCall { hash, signature }.abi_encode();
+                let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
+                expect_precompile_revert(&result, SignatureVerifierError::invalid_signature());
+            }
+            Ok(())
+        })
+    }
+
+    /// A post-quantum access key's `verifyKeychain` signature for `account`, signing `digest`
+    /// (normally `KeychainSignature::signing_hash(hash, account)`).
+    fn pq_keychain_signature(
+        signature_type: PqType,
+        seed: u8,
+        account: Address,
+        digest: &B256,
+    ) -> (Address, Vec<u8>) {
+        let inner = post_quantum_test_utils::sign(signature_type, seed, digest);
+        (
+            post_quantum_test_utils::address(signature_type, seed),
+            TempoSignature::Keychain(KeychainSignature::new(account, inner))
+                .to_bytes()
+                .to_vec(),
+        )
+    }
+
+    #[test_case(PqType::SlhDsa128s; "slh-dsa")]
+    #[test_case(PqType::MlDsa65; "ml-dsa")]
+    fn test_post_quantum_access_key_verifies_keychain_from_t15(
+        signature_type: PqType,
+    ) -> eyre::Result<()> {
+        with_storage(TempoHardfork::T15, || {
+            let account = Address::random();
+            let hash = B256::repeat_byte(0x5A);
+            let (key_id, signature) = pq_keychain_signature(
+                signature_type,
+                11,
+                account,
+                &KeychainSignature::signing_hash(hash, account),
+            );
+
+            let mut keychain = AccountKeychain::initialized()?;
+            keychain.set_transaction_key(Address::ZERO)?;
+            keychain.set_tx_origin(account)?;
+            keychain.authorize_key(
+                account,
+                key_id,
+                signature_type.into(),
+                KeyRestrictions::unrestricted(),
+                None,
+            )?;
+
+            assert!(call_verify_keychain(account, hash, signature.clone())?);
+            // From T14 every access key is a regular key, never an admin key.
+            assert!(!call_verify_keychain_admin(account, hash, signature)?);
+
+            // The same key signing another digest, such as the bare hash or another account's
+            // keychain signing hash, does not verify.
+            for digest in [
+                hash,
+                KeychainSignature::signing_hash(hash, Address::random()),
+            ] {
+                let (_, wrong) = pq_keychain_signature(signature_type, 11, account, &digest);
+                assert!(call_verify_keychain(account, hash, wrong).is_err());
+            }
+            Ok(())
+        })
+    }
+
+    #[test_case(PqType::SlhDsa128s; "slh-dsa")]
+    #[test_case(PqType::MlDsa65; "ml-dsa")]
+    fn test_post_quantum_keychain_rejected_before_t15(signature_type: PqType) -> eyre::Result<()> {
+        use tempo_contracts::precompiles::AccountKeychainError;
+        with_storage(TempoHardfork::T14, || {
+            let account = Address::random();
+            let hash = B256::repeat_byte(0x7C);
+            let (key_id, signature) = pq_keychain_signature(
+                signature_type,
+                13,
+                account,
+                &KeychainSignature::signing_hash(hash, account),
+            );
+
+            let mut keychain = AccountKeychain::initialized()?;
+            keychain.set_transaction_key(Address::ZERO)?;
+            keychain.set_tx_origin(account)?;
+            assert_eq!(
+                keychain.authorize_key(
+                    account,
+                    key_id,
+                    signature_type.into(),
+                    KeyRestrictions::unrestricted(),
+                    None,
+                ),
+                Err(AccountKeychainError::invalid_signature_type().into())
+            );
+
+            let calldata = ISignatureVerifier::verifyKeychainCall {
+                account,
+                hash,
+                signature: signature.into(),
+            }
+            .abi_encode();
+            let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
+            expect_precompile_revert(&result, SignatureVerifierError::invalid_format());
+            Ok(())
+        })
+    }
+
+    #[test_case(PqType::SlhDsa128s; "slh-dsa")]
+    #[test_case(PqType::MlDsa65; "ml-dsa")]
+    fn test_post_quantum_recover_rejected_before_t15(signature_type: PqType) -> eyre::Result<()> {
+        with_storage(TempoHardfork::T14, || {
+            let hash = B256::repeat_byte(0xA5);
+            let (_, signature) = pq_signature(signature_type, 7, &hash);
+            let calldata = ISignatureVerifier::recoverCall {
+                hash,
+                signature: signature.clone(),
+            }
+            .abi_encode();
+            let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
+            expect_precompile_revert(&result, SignatureVerifierError::invalid_format());
+
+            // Decoding alone also rejects it before T15.
+            assert!(SignatureVerifier::new().recover(hash, &signature).is_err());
             Ok(())
         })
     }

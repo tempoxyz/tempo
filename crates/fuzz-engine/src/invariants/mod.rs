@@ -11,10 +11,9 @@ use std::{
     ops::Deref,
     sync::{Arc, LazyLock},
 };
-use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_evm::TempoEvmEnv;
-use tempo_fuzz_types::{InvariantFailure, InvariantInfo, InvariantScope, TxReceiptOutput};
-use tempo_invariants::{Area, Ran, block, model, storage::Diff};
+use tempo_fuzz_types::{InvariantFailure, InvariantInfo, InvariantScope};
+use tempo_invariants::{Area, BlockEnv, MIN_INV_HARDFORK, Ran, block, model, storage::Diff};
 use tempo_primitives::is_tip20_prefix;
 
 use crate::{
@@ -94,24 +93,20 @@ impl Deref for StepEffects<'_> {
     }
 }
 
-/// Appends to `failures`, at `scope`, each invariant of `E`'s harness the block's `receipts` break
-/// at `spec`, and adds the counts to `report`.
+/// Appends to `failures`, at `scope`, each invariant of `E`'s harness `block` breaks, and adds
+/// the counts to `report`, unless the block is before [`MIN_INV_HARDFORK`].
 pub(crate) fn check_block<E: Engine>(
-    receipts: &[TxReceiptOutput],
-    spec: TempoHardfork,
+    block: &block::Block,
     scope: &InvariantScope,
     failures: &mut Vec<InvariantFailure>,
     report: &mut Report,
 ) {
-    if !*ENABLED {
+    if !*ENABLED || block.env.spec < MIN_INV_HARDFORK {
         return;
     }
     let start = report.violations.len();
-    let receipts = block::Receipts {
-        cumulative_gas_used: receipts.iter().map(|r| r.cumulative_gas_used).collect(),
-    };
     for &checks in areas::<E>().flat_map(Area::block_checks) {
-        report.run(checks, &receipts, Some(&spec));
+        report.run(checks, block, Some(&block.env.spec));
     }
     take_failures(report, start, scope, failures);
 }
@@ -146,7 +141,10 @@ pub(crate) fn catalog<E: Engine>() -> Vec<InvariantInfo> {
         InvariantInfo {
             tip: meta.tip.map(String::from),
             covers: meta.covers.iter().map(|&id| id.to_string()).collect(),
-            since: meta.since,
+            since: Some(
+                meta.since
+                    .map_or(MIN_INV_HARDFORK, |since| since.max(MIN_INV_HARDFORK)),
+            ),
             until: meta.until,
             ..info(check.id(), meta.doc)
         }
@@ -165,12 +163,13 @@ pub(crate) fn catalog<E: Engine>() -> Vec<InvariantInfo> {
 /// views in `env`, run as `engine` calls them and answered from `view_cache` where the step left
 /// their reads as they were, over the accounts `db` holds and `holders`. Only contracts for which
 /// `selected` holds are read, and after a step only those it touched, as no other contract's
-/// invariants can have broken.
+/// invariants can have broken. Nothing is judged before [`MIN_INV_HARDFORK`].
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn check<E: Engine>(
     engine: &E,
     db: &Db,
     evm_config: &E::EvmConfig,
+    block_env: BlockEnv,
     env: TempoEvmEnv,
     scope: &InvariantScope,
     selected: impl Fn(&Address) -> bool,
@@ -183,14 +182,17 @@ pub(crate) fn check<E: Engine>(
     if !*ENABLED {
         return;
     }
+    if let Some(effects) = &effects {
+        view_cache.advance(effects.net);
+    }
+    if env.spec < MIN_INV_HARDFORK {
+        return;
+    }
     // A step's own logs name holders its transitions touched only through a token's storage,
     // such as a transfer's recipient.
     let logged: Vec<Address> =
         model::logged_addresses(effects.iter().flat_map(|effects| &effects.logs)).collect();
     let missed = db.pre.missed();
-    if let Some(effects) = &effects {
-        view_cache.advance(effects.net);
-    }
     let start = report.violations.len();
     let mut reader = EvmReader::new(
         engine,
@@ -249,11 +251,8 @@ pub(crate) fn check<E: Engine>(
     let model_scope = model::Scope {
         tokens: &tokens,
         holders: &all_holders,
+        block: block_env,
         changed: &changed,
-        beneficiary: env.block.beneficiary,
-        timestamp: env.block.timestamp,
-        chain_id: env.version.chain_id,
-        block_number: env.block.number.saturating_to(),
         diff: diff.as_ref(),
         selected: &selected,
     };
