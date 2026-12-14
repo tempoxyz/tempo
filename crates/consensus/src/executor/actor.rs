@@ -754,7 +754,7 @@ where
                 return Ok(());
             }
             PayloadStatusEnum::Accepted => {
-                self.remove_verification(key);
+                self.fail_verification(key);
                 bail!("payload was accepted without execution while verifying block");
             }
         };
@@ -1683,7 +1683,7 @@ where
         match owner {
             WalkOwner::Verification(key @ VerificationKey { round, .. }) => {
                 warn!(%round, "marshal gave up on the verification's ancestor; failing the request");
-                self.remove_verification(key);
+                self.fail_verification(key);
             }
             WalkOwner::Convergence => {
                 warn!("marshal gave up on the ancestor; retrying the fetch");
@@ -1697,6 +1697,17 @@ where
         self.active_verification
             .iter_mut()
             .chain(self.queued_verifications.values_mut())
+    }
+
+    /// A failed probe or ancestor fetch closes this verification without a verdict.
+    fn fail_verification(&mut self, key: VerificationKey) {
+        let request = self.remove_verification(key);
+        // The simulation observes the channel closing synchronously, before another
+        // walk can consume the same fault or finality can overtake the request.
+        #[cfg(feature = "dst")]
+        super::harness::FAILED_VERIFICATION.sync_scope(key.digest, || drop(request));
+        #[cfg(not(feature = "dst"))]
+        drop(request);
     }
 
     /// Drops the verification, wherever it sits; its channels close.
