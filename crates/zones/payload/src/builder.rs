@@ -8,7 +8,6 @@ use crate::{
     abi::{self, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS},
     validate_transfer_calls,
 };
-use alloy_consensus::{SignableTransaction, TxLegacy};
 use alloy_eips::eip4895::Withdrawals;
 use alloy_primitives::{B256, Bytes, TxHash, U256};
 use alloy_sol_types::SolCall;
@@ -40,15 +39,14 @@ use std::{error::Error, sync::Arc, time::Instant};
 use tempo_evm::{TempoNextBlockEnvAttributes, TempoTxEnv};
 use tempo_payload_types::{EncodedBlock, TempoBuiltPayload};
 use tempo_primitives::{
-    TempoHeader, TempoTxEnvelope,
-    transaction::envelope::{TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE},
+    TempoHeader, TempoTxEnvelope, transaction::envelope::TEMPO_SYSTEM_TX_SENDER,
 };
 use tempo_transaction_pool::{
     StateAwareBestTransactions, TempoTransactionPool, transaction::TempoPooledTransaction,
 };
 use tracing::{error, info, warn};
 use zone_chainspec::ZoneChainSpec;
-use zone_evm::{ZoneEvm, ZoneEvmConfig, build_advance_tempo_tx_from_parts};
+use zone_evm::{ZoneEvm, ZoneEvmConfig, advance_tempo_tx, system_tx};
 use zone_l1::{PreparedL1Block, TempoStateExt};
 use zone_precompiles::L1StateError;
 use zone_primitives::constants::MAX_RLP_BLOCK_SIZE;
@@ -832,26 +830,14 @@ pub(crate) fn build_finalize_withdrawal_batch_tx(
     encrypted_senders: Vec<Bytes>,
     chain_id: u64,
 ) -> Recovered<TempoTxEnvelope> {
-    let calldata = abi::IZoneOutbox::finalizeWithdrawalBatchCall {
-        count,
-        blockNumber: block_number,
-        encryptedSenders: encrypted_senders,
-    }
-    .abi_encode();
-
-    let tx = TxLegacy {
-        chain_id: Some(chain_id),
-        nonce: 0,
-        gas_price: 0,
-        gas_limit: 0,
-        to: ZONE_OUTBOX_ADDRESS.into(),
-        value: U256::ZERO,
-        input: calldata.into(),
-    };
-
-    Recovered::new_unchecked(
-        TempoTxEnvelope::Legacy(tx.into_signed(TEMPO_SYSTEM_TX_SIGNATURE)),
-        TEMPO_SYSTEM_TX_SENDER,
+    system_tx(
+        chain_id,
+        ZONE_OUTBOX_ADDRESS,
+        abi::IZoneOutbox::finalizeWithdrawalBatchCall {
+            count,
+            blockNumber: block_number,
+            encryptedSenders: encrypted_senders,
+        },
     )
 }
 
@@ -910,7 +896,7 @@ pub fn build_advance_tempo_tx(
     prepared: &PreparedL1Block,
     chain_id: u64,
 ) -> Recovered<TempoTxEnvelope> {
-    build_advance_tempo_tx_from_parts(
+    advance_tempo_tx(
         prepared.header.header(),
         prepared.queued_deposits.clone(),
         prepared.decryptions.clone(),
@@ -924,7 +910,7 @@ pub(crate) fn build_advance_tempo_tx_owned(
     prepared: PreparedL1Block,
     chain_id: u64,
 ) -> Recovered<TempoTxEnvelope> {
-    build_advance_tempo_tx_from_parts(
+    advance_tempo_tx(
         prepared.header.header(),
         prepared.queued_deposits,
         prepared.decryptions,
@@ -950,20 +936,10 @@ fn build_initialize_virtual_address_key_tx(
     key: B256,
     chain_id: u64,
 ) -> Recovered<TempoTxEnvelope> {
-    let tx = TxLegacy {
-        chain_id: Some(chain_id),
-        nonce: 0,
-        gas_price: 0,
-        gas_limit: 0,
-        to: ZONE_INBOX_ADDRESS.into(),
-        value: U256::ZERO,
-        input: abi::IZoneInbox::initializeVirtualAddressKeyCall { version, key }
-            .abi_encode()
-            .into(),
-    };
-    Recovered::new_unchecked(
-        TempoTxEnvelope::Legacy(tx.into_signed(TEMPO_SYSTEM_TX_SIGNATURE)),
-        TEMPO_SYSTEM_TX_SENDER,
+    system_tx(
+        chain_id,
+        ZONE_INBOX_ADDRESS,
+        abi::IZoneInbox::initializeVirtualAddressKeyCall { version, key },
     )
 }
 
@@ -986,19 +962,10 @@ pub fn build_advance_tempo_headers_tx(
         .iter()
         .map(|header| alloy_rlp::encode(header.header()).into())
         .collect();
-    let calldata = abi::IZoneInbox::advanceTempoHeadersCall { headers }.abi_encode();
-    let tx = TxLegacy {
-        chain_id: Some(chain_id),
-        nonce: 0,
-        gas_price: 0,
-        gas_limit: 0,
-        to: ZONE_INBOX_ADDRESS.into(),
-        value: U256::ZERO,
-        input: calldata.into(),
-    };
-    Ok(Recovered::new_unchecked(
-        TempoTxEnvelope::Legacy(tx.into_signed(TEMPO_SYSTEM_TX_SIGNATURE)),
-        TEMPO_SYSTEM_TX_SENDER,
+    Ok(system_tx(
+        chain_id,
+        ZONE_INBOX_ADDRESS,
+        abi::IZoneInbox::advanceTempoHeadersCall { headers },
     ))
 }
 

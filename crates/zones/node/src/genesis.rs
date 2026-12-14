@@ -8,10 +8,9 @@ use alloy_consensus::Sealable;
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, U256};
 use tempo_primitives::TempoHeader;
+use zone_chainspec::genesis_template;
 use zone_precompiles::{ZONE_FEE_MANAGER_ADDRESS, tempo_state, zone_fee_manager};
 use zone_primitives::constants::TEMPO_STATE_ADDRESS;
-
-pub use zone_chainspec::{GENESIS_TEMPLATE_JSON, genesis_template};
 
 /// Builds a zone genesis anchored to a real L1 block.
 ///

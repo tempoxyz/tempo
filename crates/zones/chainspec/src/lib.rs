@@ -29,8 +29,8 @@ pub mod test_utils;
 pub const GENESIS_TEMPLATE_JSON: &str = include_str!("../assets/zone-dev-genesis.json");
 
 /// Parses the bundled zone genesis template.
-pub fn genesis_template() -> eyre::Result<Genesis> {
-    serde_json::from_str(GENESIS_TEMPLATE_JSON).map_err(Into::into)
+pub fn genesis_template() -> serde_json::Result<Genesis> {
+    serde_json::from_str(GENESIS_TEMPLATE_JSON)
 }
 
 /// Chain specification for a Tempo Zone.

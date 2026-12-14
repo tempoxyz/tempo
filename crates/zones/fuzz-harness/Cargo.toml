@@ -30,15 +30,9 @@ zone-primitives = { workspace = true, features = ["std"] }
 alloy-consensus.workspace = true
 alloy-genesis.workspace = true
 alloy-primitives.workspace = true
-alloy-rlp.workspace = true
 alloy-sol-types.workspace = true
 evm2.workspace = true
-reth-chainspec.workspace = true
-reth-consensus.workspace = true
 reth-evm.workspace = true
-reth-primitives-traits.workspace = true
-serde.workspace = true
-thiserror.workspace = true
 
 [dev-dependencies]
 alloy-eips.workspace = true

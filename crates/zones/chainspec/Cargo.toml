@@ -29,13 +29,13 @@ alloy-genesis.workspace = true
 alloy-primitives.workspace = true
 
 # misc
-eyre.workspace = true
+eyre = { workspace = true, optional = true }
 serde_json = { workspace = true, default-features = true }
 thiserror = { version = "2", default-features = false }
 
 [features]
 default = []
-cli = ["dep:reth-cli", "tempo-primitives/reth-codec"]
+cli = ["dep:eyre", "dep:reth-cli", "tempo-primitives/reth-codec"]
 test-utils = [
     "reth-chainspec/test-utils",
     "tempo-primitives/test-utils",

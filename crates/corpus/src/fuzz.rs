@@ -21,7 +21,8 @@ use tempo_chainspec::{
 };
 use tempo_fuzz_types::{
     AccountInput, BlockHeaderInput, ChainSpecInput, NonEmpty, PreState, StateInput, TempoBlock,
-    TempoBlockchainInput, TempoHarnessInput, zone::L1RecordedInput,
+    TempoBlockchainInput, TempoHarnessInput,
+    zone::{L1RecordedInput, ZoneHarnessInput},
 };
 use tempo_primitives::Block;
 use tokio::{runtime::Runtime, sync::mpsc};
@@ -108,35 +109,21 @@ impl Corpus {
         self.catalog.context.portal.is_some()
     }
 
-    /// `block`'s harness input.
-    pub fn input(&self, block: u64) -> eyre::Result<TempoHarnessInput> {
-        Ok(self.input_with_l1(block)?.0)
-    }
-
-    /// `block`'s harness input, with the Tempo L1 state it read if it is a zone block.
-    pub fn input_with_l1(
-        &self,
-        block: u64,
-    ) -> eyre::Result<(TempoHarnessInput, Option<L1RecordedInput>)> {
+    /// Read a block with its harness input and any recorded L1 state.
+    pub fn input(&self, block: u64) -> eyre::Result<BlockInput> {
         self.ensure_leased()?;
-        let stored = self
+        let (record, stored) = self
             .runtime
-            .block_on(store::published(&self.reader, block))?
-            .1;
-        Ok((
-            harness_input(&stored, self.chain_spec.clone())?,
-            recorded_l1(&stored),
-        ))
+            .block_on(store::published(&self.reader, block))?;
+        BlockInput::new(&record, &stored, self.chain_spec.clone(), self.is_zone())
     }
 
-    /// Each of `blocks` with its harness input, in the order given.
+    /// Read each block in the order given.
     pub fn inputs(
         &self,
         blocks: impl IntoIterator<Item = u64>,
-    ) -> impl Iterator<Item = eyre::Result<(u64, TempoHarnessInput)>> {
-        blocks
-            .into_iter()
-            .map(|block| Ok((block, self.input(block)?)))
+    ) -> impl Iterator<Item = eyre::Result<BlockInput>> {
+        blocks.into_iter().map(|block| self.input(block))
     }
 
     /// Each of `blocks` once, in block order, with its stored size and harness input, in windows
@@ -147,6 +134,7 @@ impl Corpus {
         blocks.dedup();
         let (sender, receiver) = mpsc::channel(1);
         let (reader, chain_spec) = (self.reader.clone(), self.chain_spec.clone());
+        let is_zone = self.is_zone();
         let task = AbortOnDropHandle::new(self.runtime.spawn(async move {
             // Each window is sized from the stored bytes per block of the one before, starting
             // from one block, so heavy blocks come in fewer at a time.
@@ -178,12 +166,7 @@ impl Corpus {
                                 };
                                 let stored = store::decode(&bytes, &record)?;
                                 store::resolve_code(&reader, &stored).await?;
-                                eyre::Ok(BlockInput {
-                                    block,
-                                    size: record.block_bytes,
-                                    input: harness_input(&stored, chain_spec)?,
-                                    l1: recorded_l1(&stored),
-                                })
+                                BlockInput::new(&record, &stored, chain_spec, is_zone)
                             }))
                         })
                         .buffered(CONCURRENT_BLOCKS)
@@ -225,7 +208,7 @@ impl Drop for Corpus {
     }
 }
 
-/// A corpus block read by [Corpus::windows].
+/// A corpus block and its replay inputs.
 pub struct BlockInput {
     /// The block's number.
     pub block: u64,
@@ -233,8 +216,34 @@ pub struct BlockInput {
     pub size: usize,
     /// Its harness input.
     pub input: TempoHarnessInput,
-    /// The Tempo L1 state it read, for a zone block.
+    /// Present for every zone block, even if it made no L1 reads.
     pub l1: Option<L1RecordedInput>,
+}
+
+impl BlockInput {
+    /// Convert a captured zone block for replay against its recorded L1 reads.
+    pub fn into_zone(self) -> eyre::Result<ZoneHarnessInput<L1RecordedInput>> {
+        Ok(ZoneHarnessInput {
+            input: self.input,
+            l1: self
+                .l1
+                .ok_or_else(|| eyre::eyre!("block {} is not from a zone corpus", self.block))?,
+        })
+    }
+
+    fn new(
+        record: &store::Record,
+        stored: &Input,
+        chain_spec: ChainSpecInput,
+        is_zone: bool,
+    ) -> eyre::Result<Self> {
+        Ok(Self {
+            block: record.number,
+            size: record.block_bytes,
+            input: harness_input(stored, chain_spec)?,
+            l1: is_zone.then(|| recorded_l1(stored)),
+        })
+    }
 }
 
 /// Windows of a [Corpus]'s blocks, from [Corpus::windows]. Dropping it stops the reads running.
@@ -288,14 +297,15 @@ fn window_len(blocks: &[u64], target_len: usize, window: u64) -> usize {
 
 /// The harness chain of `catalog`'s corpus, taken from the known chain whose forks agree with it
 /// up to its `tip` timestamp ([`store::forks_agree`]). Forks that never activate get `u64::MAX`.
-/// A zone corpus's chain comes from its own genesis, which no known chain describes, so its forks
-/// are read from the listing it was captured with ([`listed_hardforks`]).
+/// A zone catalog stores only its genesis hash, not the config needed to rebuild a ZoneChainSpec.
+/// There is no local schedule to compare with `forks_agree`, so require every activation through
+/// the tip to be understood by this binary.
 fn chain_spec_input(catalog: &Catalog, tip: u64) -> eyre::Result<ChainSpecInput> {
     let context = &catalog.context;
     if context.portal.is_some() {
         return Ok(ChainSpecInput {
             chain_id: context.chain_id,
-            hardforks: listed_hardforks(&context.forks)?,
+            hardforks: listed_hardforks(&context.forks, tip)?,
         });
     }
     let spec: &TempoChainSpec = [&**PRESTO, &**MODERATO]
@@ -321,38 +331,30 @@ fn chain_spec_input(catalog: &Catalog, tip: u64) -> eyre::Result<ChainSpecInput>
 }
 
 /// The Tempo hardfork activations a [`display_hardforks`] listing schedules by timestamp. Forks
-/// it does not list get `u64::MAX`; one it lists without a timestamp fails.
+/// it does not list get `u64::MAX`. Unknown forks are safe only beyond the corpus tip.
 ///
 /// [`display_hardforks`]: reth_chainspec::EthChainSpec::display_hardforks
-pub fn listed_hardforks(listing: &str) -> eyre::Result<BTreeMap<TempoHardfork, u64>> {
+fn listed_hardforks(listing: &str, tip: u64) -> eyre::Result<BTreeMap<TempoHardfork, u64>> {
     let mut hardforks: BTreeMap<_, _> = TempoHardfork::VARIANTS
         .iter()
         .map(|&fork| (fork, u64::MAX))
         .collect();
-    for fork in listing
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("- "))
-    {
-        let (name, at) = fork.rsplit_once('@').map_or((fork, None), |(name, at)| {
-            (name, at.trim().parse::<u64>().ok())
-        });
-        let Ok(fork) = name.trim().parse::<TempoHardfork>() else {
-            // Ethereum's forks, which every Tempo chain activates at genesis.
+    for entry in store::listing_entries(listing) {
+        let (name, at) = entry.map_err(|raw| eyre::eyre!("unsupported zone fork entry: {raw}"))?;
+        let Ok(fork) = name.parse::<TempoHardfork>() else {
+            eyre::ensure!(
+                at > tip,
+                "unknown Tempo fork {name} active at {at} (corpus tip {tip})"
+            );
             continue;
         };
-        let at = at
-            .ok_or_else(|| eyre::eyre!("{fork:?} activates by something other than a timestamp"))?;
         hardforks.insert(fork, at);
     }
     Ok(hardforks)
 }
 
-/// The Tempo L1 state `stored`'s zone block read, at each L1 block it read; `None` for a Tempo L1
-/// block, which reads none.
-pub fn recorded_l1(stored: &Input) -> Option<L1RecordedInput> {
-    if stored.l1.0.is_empty() {
-        return None;
-    }
+/// Group a zone block's reads by their L1 anchor.
+fn recorded_l1(stored: &Input) -> L1RecordedInput {
     let mut l1 = L1RecordedInput::default();
     for (read, value) in &stored.l1.0 {
         let state = l1.blocks.entry(read.block).or_default();
@@ -363,22 +365,19 @@ pub fn recorded_l1(stored: &Input) -> Option<L1RecordedInput> {
                     .storage
                     .entry(account)
                     .or_default()
-                    .insert(U256::from_be_bytes(slot), U256::from_be_bytes(*value));
+                    .insert(B256::from(slot), B256::from(*value));
             }
             None => {
                 state.commitments.insert(account, B256::from(*value));
             }
         }
     }
-    Some(l1)
+    l1
 }
 
 /// `stored`'s block on the exact pre-state it read. Its code must be resolved
 /// ([`store::resolve_code`]).
-pub fn harness_input(
-    stored: &Input,
-    chain_spec: ChainSpecInput,
-) -> eyre::Result<TempoHarnessInput> {
+fn harness_input(stored: &Input, chain_spec: ChainSpecInput) -> eyre::Result<TempoHarnessInput> {
     let mut accounts = stored
         .accounts
         .iter()
