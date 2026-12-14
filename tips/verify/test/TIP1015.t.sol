@@ -11,7 +11,6 @@ import { ITIP403Registry } from "tempo-std/interfaces/ITIP403Registry.sol";
 /// @dev Tests both TIP403Registry compound policy functions and TIP-20 integration
 /// forge-config: default.hardfork = "tempo:T2"
 /// forge-config: next.hardfork = "tempo:T2"
-/// forge-config: fuzz500.hardfork = "tempo:T2"
 contract TIP1015Test is TempoTest {
 
     /*//////////////////////////////////////////////////////////////
