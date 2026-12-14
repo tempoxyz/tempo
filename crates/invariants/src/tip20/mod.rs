@@ -23,7 +23,7 @@ use tempo_primitives::{TempoAddressExt, is_tip20_prefix};
 
 use crate::{
     TempoHardfork, Verdict,
-    model::{Reader, Scope},
+    model::{Reader, Scope, selector},
     storage::{Change, Changed, Diff},
 };
 
@@ -149,11 +149,6 @@ pub(crate) fn around<R: Reader, T: Storable + Copy>(
             after: value,
         })
     })
-}
-
-/// First 4 bytes of a call frame's calldata.
-pub(crate) fn selector(frame: &Frame) -> Option<[u8; 4]> {
-    frame.input.get(..4)?.try_into().ok()
 }
 
 /// Slice of step logs emitted within `frame`.

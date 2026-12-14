@@ -24,7 +24,7 @@ use tempo_primitives::{
 
 use crate::{
     Check, Ran, TempoHardfork, Verdict,
-    model::{Reader, Scope},
+    model::{Reader, Scope, selector},
 };
 
 pub const VERIFY: &str = "TEMPO-SV-VERIFY";
@@ -64,7 +64,7 @@ impl Calls {
                 // Before T15 the precompile rejects calldata over the cap, which also keeps out
                 // post-quantum signatures until they activate.
                 let in_bounds = spec.is_t15() || frame.input.len() <= MAX_CALLDATA_LEN;
-                let (method, decoded) = match *frame.input.first_chunk::<4>()? {
+                let (method, decoded) = match selector(frame)? {
                     recoverCall::SELECTOR => (
                         "recover",
                         in_bounds.then(|| {

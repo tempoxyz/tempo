@@ -4,18 +4,20 @@
 use std::{collections::BTreeMap, fmt};
 
 use alloy_primitives::{Address, B256, Log, Signature, U256, keccak256};
-use alloy_sol_types::{SolCall, SolEvent, SolValue};
+use alloy_sol_types::{SolCall, SolEvent, SolInterface, SolValue};
 use invariants_core::{Frame, check, ensure};
 use tempo_contracts::{
     precompiles::{
         IReceivePolicyGuard::TransferBlocked,
         ITIP20::{
-            self, Approval, Burn, BurnAt, BurnBlocked, LogoURIUpdated, Mint, NextQuoteTokenSet,
-            PauseStateUpdate, QuoteTokenUpdate, SupplyCapUpdate, TransferPolicyUpdate,
-            TransferWithMemo,
+            self, Approval, Burn, BurnAt, BurnBlocked, ITIP20Calls, LogoURIUpdated, Mint,
+            NextQuoteTokenSet, PauseStateUpdate, QuoteTokenUpdate, SupplyCapUpdate,
+            TransferPolicyUpdate, TransferWithMemo,
         },
+        ITIP20Factory::TokenCreated,
         ITIP403Registry::{BlacklistUpdated, WhitelistUpdated},
-        PATH_USD_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS,
+        PATH_USD_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, TIP20_FACTORY_ADDRESS,
+        TIP403_REGISTRY_ADDRESS,
     },
     zones::{ZONE_OUTBOX_ADDRESS, ZoneDepositAddress},
 };
@@ -26,7 +28,7 @@ use tempo_precompiles::{
 use tempo_primitives::{TempoAddressExt, is_tip20_prefix, transaction::PrimitiveSignature};
 
 use super::{
-    CallCheck, MAX_METADATA_BYTES, PolicyRole, ReadString, around, frame_logs, has_event,
+    CallCheck, MAX_METADATA_BYTES, PolicyRole, ReadString, around, events, frame_logs, has_event,
     is_protected_burn_address, is_valid_logo_uri, policy_authorized, read_string, selector,
     token_policy_id, transfer, verdict, watched_policy_ids,
 };
@@ -242,15 +244,12 @@ fn build_allowances<R: Reader>(
         }
     }
     for &frame in frames {
-        let Some(sel) = selector(frame) else {
+        let Ok(call) = ITIP20Calls::abi_decode(&frame.input) else {
             continue;
         };
         let logs = frame_logs(diff, frame);
-        let (pair, op) = match sel {
-            ITIP20::approveCall::SELECTOR => {
-                let Some(c) = frame.decode::<ITIP20::approveCall>() else {
-                    continue;
-                };
+        let (pair, op) = match call {
+            ITIP20Calls::approve(c) => {
                 let pair = (frame.caller, c.spender);
                 (
                     pair,
@@ -261,10 +260,7 @@ fn build_allowances<R: Reader>(
                     },
                 )
             }
-            ITIP20::permitCall::SELECTOR => {
-                let Some(c) = frame.decode::<ITIP20::permitCall>() else {
-                    continue;
-                };
+            ITIP20Calls::permit(c) => {
                 let pair = (c.owner, c.spender);
                 (
                     pair,
@@ -274,32 +270,22 @@ fn build_allowances<R: Reader>(
                     },
                 )
             }
-            ITIP20::transferFromCall::SELECTOR => {
-                let Some(c) = frame.decode::<ITIP20::transferFromCall>() else {
-                    continue;
-                };
-                (
-                    (c.from, frame.caller),
-                    AllowanceOp::Spend {
-                        function: "transferFrom",
-                        amount: c.amount,
-                        returned: frame.outcome.returns::<ITIP20::transferFromCall>(),
-                    },
-                )
-            }
-            ITIP20::transferFromWithMemoCall::SELECTOR => {
-                let Some(c) = frame.decode::<ITIP20::transferFromWithMemoCall>() else {
-                    continue;
-                };
-                (
-                    (c.from, frame.caller),
-                    AllowanceOp::Spend {
-                        function: "transferFromWithMemo",
-                        amount: c.amount,
-                        returned: frame.outcome.returns::<ITIP20::transferFromWithMemoCall>(),
-                    },
-                )
-            }
+            ITIP20Calls::transferFrom(c) => (
+                (c.from, frame.caller),
+                AllowanceOp::Spend {
+                    function: "transferFrom",
+                    amount: c.amount,
+                    returned: frame.outcome.returns::<ITIP20::transferFromCall>(),
+                },
+            ),
+            ITIP20Calls::transferFromWithMemo(c) => (
+                (c.from, frame.caller),
+                AllowanceOp::Spend {
+                    function: "transferFromWithMemo",
+                    amount: c.amount,
+                    returned: frame.outcome.returns::<ITIP20::transferFromWithMemoCall>(),
+                },
+            ),
             _ => continue,
         };
         ops_by_pair.entry(pair).or_default().push(op);
@@ -397,9 +383,7 @@ fn build_permits<R: Reader>(
     }
     let mut has_permits = false;
     for &frame in frames {
-        if selector(frame) == Some(ITIP20::permitCall::SELECTOR)
-            && let Some(call) = frame.decode::<ITIP20::permitCall>()
-        {
+        if let Some(call) = frame.decode::<ITIP20::permitCall>() {
             has_permits = true;
             by_owner.entry(call.owner).or_default().push(call);
         }
@@ -851,14 +835,9 @@ fn build_protected_burns(
     frames
         .iter()
         .filter_map(|frame| {
-            let (function, from) = match selector(frame)? {
-                ITIP20::burnBlockedCall::SELECTOR => (
-                    "burnBlocked",
-                    frame.decode::<ITIP20::burnBlockedCall>()?.from,
-                ),
-                ITIP20::burnAtCall::SELECTOR => {
-                    ("burnAt", frame.decode::<ITIP20::burnAtCall>()?.from)
-                }
+            let (function, from) = match ITIP20Calls::abi_decode(&frame.input).ok()? {
+                ITIP20Calls::burnBlocked(c) => ("burnBlocked", c.from),
+                ITIP20Calls::burnAt(c) => ("burnAt", c.from),
                 _ => return None,
             };
             Some(ProtectedBurn {
@@ -1146,7 +1125,8 @@ fn check_call<R: Reader>(
             ("setNextQuoteToken", res)
         }
         ITIP20::completeQuoteTokenUpdateCall::SELECTOR => {
-            // The quote token staged by the step's latest earlier `setNextQuoteToken`, else before it.
+            // The quote token staged by the step's latest earlier `setNextQuoteToken`, else by its
+            // earlier creation of the token, else before it.
             let staged = frames[..idx]
                 .iter()
                 .rev()
@@ -1155,6 +1135,12 @@ fn check_call<R: Reader>(
                 })
                 .find_map(|earlier| earlier.decode::<ITIP20::setNextQuoteTokenCall>())
                 .map(|c| c.newQuoteToken)
+                .or_else(|| {
+                    let earlier = diff.logs.get(..frame.logs.start).unwrap_or_default();
+                    events::<TokenCreated>(earlier, TIP20_FACTORY_ADDRESS)
+                        .find(|e| e.token == token)
+                        .map(|e| e.quoteToken)
+                })
                 .or_else(|| around(reader, diff, &handler.next_quote_token).map(|c| c.before));
             let res = if !has_event::<QuoteTokenUpdate>(logs, token, |e| {
                 e.updater == frame.caller && staged.is_none_or(|next| e.newQuoteToken == next)
@@ -1690,6 +1676,68 @@ mod tests {
             &SlotKeys::default(),
         );
         assert_eq!(report.counts[CALL].armed, 1 + u64::from(set_next.is_some()));
+        report.counts[CALL].fired
+    }
+
+    #[test_case(QUOTE_A, QUOTE_A => 0 ; "installs the quote token it was created with")]
+    #[test_case(QUOTE_B, QUOTE_B => 1 ; "installs other than the quote token it was created with")]
+    fn quote_token_update_after_creation_stages_the_created_quote_token(
+        announced: Address,
+        stored_quote: Address,
+    ) -> u64 {
+        let handler = TIP20Token::from_address_unchecked(TOKEN);
+        let next_slot = handler.next_quote_token.slot();
+        let storage = written_storage(
+            || {
+                let mut token = TIP20Token::from_address_unchecked(TOKEN);
+                token.next_quote_token.write(QUOTE_A)?;
+                token.quote_token.write(stored_quote)
+            },
+            &[(TOKEN, next_slot), (TOKEN, handler.quote_token.slot())],
+        );
+        let mut effects = empty_tx();
+        effects.changes.push(SlotChange {
+            address: TOKEN,
+            slot: next_slot,
+            before: U256::ZERO,
+            after: storage[&(TOKEN, next_slot)],
+        });
+        effects = effects
+            .event(
+                TIP20_FACTORY_ADDRESS,
+                &TokenCreated {
+                    token: TOKEN,
+                    name: "Token".into(),
+                    symbol: "TKN".into(),
+                    currency: "USD".into(),
+                    quoteToken: QUOTE_A,
+                    admin: ALICE,
+                    salt: B256::ZERO,
+                },
+            )
+            .call(
+                ALICE,
+                TOKEN,
+                &ITIP20::completeQuoteTokenUpdateCall {},
+                Outcome::Return(Bytes::new()),
+            )
+            .event(
+                TOKEN,
+                &QuoteTokenUpdate {
+                    updater: ALICE,
+                    newQuoteToken: announced,
+                },
+            );
+        effects.calls.as_mut().unwrap()[0].logs = 1..2;
+        let report = run_calls(
+            MIN_INV_HARDFORK,
+            false,
+            0,
+            storage,
+            effects,
+            &SlotKeys::default(),
+        );
+        assert_eq!(report.counts[CALL].armed, 1);
         report.counts[CALL].fired
     }
 

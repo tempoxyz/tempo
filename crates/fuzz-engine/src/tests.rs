@@ -59,7 +59,7 @@ use tempo_precompiles::{
     storage_credits::StorageCredits,
     storage_layout,
     tip_fee_manager::{
-        amm::{Pool, PoolKey},
+        amm::{M, Pool, PoolKey, SCALE},
         slots as fee_manager_slots,
     },
     tip20::{
@@ -68,6 +68,7 @@ use tempo_precompiles::{
         tip20_slots,
     },
     tip20_factory::compute_tip20_address,
+    tip403_registry::{ALLOW_ALL_POLICY_ID, REJECT_ALL_POLICY_ID},
     validator_config_v2::{VALIDATOR_NS_ADD, VALIDATOR_NS_ROTATE},
 };
 use tempo_primitives::{
@@ -143,6 +144,15 @@ fn call(nonce: u64, to: Address, input: Bytes, gas_limit: u64) -> Bytes {
         .into_signed(Signature::test_signature()),
     );
     tx.encoded_2718().into()
+}
+
+/// A [`call`] of each `(to, input)` in `inputs`, at consecutive nonces from 0.
+fn sequential_calls(inputs: impl IntoIterator<Item = (Address, Vec<u8>)>) -> Vec<Bytes> {
+    inputs
+        .into_iter()
+        .enumerate()
+        .map(|(nonce, (to, input))| call(nonce as u64, to, input.into(), 5_000_000))
+        .collect()
 }
 
 fn context(hardfork: TempoHardfork, timestamp: u64) -> BlockContextInput {
@@ -2512,25 +2522,28 @@ fn sponsored_p256(mut tx: TempoTransaction, webauthn: bool) -> (Bytes, Address) 
         SENDER,
         &tx.fee_payer_signature_hash(sender),
     ));
-    let hash = tx.signature_hash();
-    let signature = if webauthn {
-        PrimitiveSignature::WebAuthn(
-            mock::webauthn(x, y, mock::webauthn_data(&hash), &hash).unwrap(),
-        )
-    } else {
-        let (r, s) = mock::p256(&x, &y, &hash);
-        PrimitiveSignature::P256(P256SignatureWithPreHash {
-            r,
-            s,
-            pub_key_x: x,
-            pub_key_y: y,
-            pre_hash: false,
-        })
-    };
+    let signature = mock_p256_signature(x, y, &tx.signature_hash(), webauthn);
     (
         encode_signed_aa(tx, TempoSignature::Primitive(signature)),
         sender,
     )
+}
+
+/// A mock signature of `hash` by the P256 key `(x, y)`, wrapped as WebAuthn when `webauthn`.
+fn mock_p256_signature(x: B256, y: B256, hash: &B256, webauthn: bool) -> PrimitiveSignature {
+    if webauthn {
+        return PrimitiveSignature::WebAuthn(
+            mock::webauthn(x, y, mock::webauthn_data(hash), hash).unwrap(),
+        );
+    }
+    let (r, s) = mock::p256(&x, &y, hash);
+    PrimitiveSignature::P256(P256SignatureWithPreHash {
+        r,
+        s,
+        pub_key_x: x,
+        pub_key_y: y,
+        pre_hash: false,
+    })
 }
 
 fn authorize(key: Address, limit: Option<U256>) -> SignedKeyAuthorization {
@@ -3443,7 +3456,7 @@ fn fees_are_charged_to_the_fee_payer_by_the_gas_used(hardfork: TempoHardfork) {
     );
     assert_eq!(
         U256::from(before.reserve_validator_token - after.reserve_validator_token),
-        fee(3) * U256::from(9970) / U256::from(10000)
+        fee(3) * M / SCALE
     );
 }
 
@@ -4173,17 +4186,15 @@ fn a_dex_swap_a_transaction_opens_with_pays_what_quoting_it_returned() {
         // More than the asks left hold.
         swap_in(PATH_USD_ADDRESS, base, 100_000_000).abi_encode(),
     ];
-    let txs = [
-        (base, approve.abi_encode()),
-        (PATH_USD_ADDRESS, approve.abi_encode()),
-    ]
-    .into_iter()
-    .chain(dex_calls.map(|input| (STABLECOIN_DEX_ADDRESS, input)))
-    .enumerate()
-    .map(|(nonce, (to, input))| call(nonce as u64, to, input.into(), 5_000_000))
-    .collect();
-    let header = BlockHeaderInput::Context(context(MIN_INV_HARDFORK, 0));
-    let outcome = run(genesis(), vec![block(header, txs)]);
+    let txs = sequential_calls(
+        [
+            (base, approve.abi_encode()),
+            (PATH_USD_ADDRESS, approve.abi_encode()),
+        ]
+        .into_iter()
+        .chain(dex_calls.map(|input| (STABLECOIN_DEX_ADDRESS, input))),
+    );
+    let outcome = run(genesis(), vec![judged_block(txs)]);
     let reverted: Vec<_> = outcome
         .receipts
         .iter()
@@ -4224,17 +4235,15 @@ fn a_dex_maker_can_cancel_every_live_order_a_step_wrote() {
         .abi_encode(),
         IStablecoinDEX::cancelCall { orderId: 2 }.abi_encode(),
     ];
-    let txs = [
-        (base, approve.abi_encode()),
-        (PATH_USD_ADDRESS, approve.abi_encode()),
-    ]
-    .into_iter()
-    .chain(dex_calls.map(|input| (STABLECOIN_DEX_ADDRESS, input)))
-    .enumerate()
-    .map(|(nonce, (to, input))| call(nonce as u64, to, input.into(), 5_000_000))
-    .collect();
-    let header = BlockHeaderInput::Context(context(MIN_INV_HARDFORK, 0));
-    let outcome = run(genesis(), vec![block(header, txs)]);
+    let txs = sequential_calls(
+        [
+            (base, approve.abi_encode()),
+            (PATH_USD_ADDRESS, approve.abi_encode()),
+        ]
+        .into_iter()
+        .chain(dex_calls.map(|input| (STABLECOIN_DEX_ADDRESS, input))),
+    );
+    let outcome = run(genesis(), vec![judged_block(txs)]);
     assert!(
         outcome
             .receipts
@@ -4288,12 +4297,7 @@ fn tip20_admin_setters_leave_the_values_they_set_stored() {
         ),
         (token, ITIP20::completeQuoteTokenUpdateCall {}.abi_encode()),
     ];
-    let txs = inputs
-        .into_iter()
-        .enumerate()
-        .map(|(nonce, (to, input))| call(nonce as u64, to, input.into(), 5_000_000))
-        .collect();
-    let outcome = run(genesis(), vec![judged_block(txs)]);
+    let outcome = run(genesis(), vec![judged_block(sequential_calls(inputs))]);
     assert!(
         outcome
             .receipts
@@ -4310,17 +4314,8 @@ fn tip20_admin_setters_leave_the_values_they_set_stored() {
 fn signature_verifier_recovers_every_active_signature_type() {
     let hash = B256::repeat_byte(0xA5);
     let (_, x, y, p256_signer) = p256_keypair();
-    let (r, s) = mock::p256(&x, &y, &hash);
-    let p256 = PrimitiveSignature::P256(P256SignatureWithPreHash {
-        r,
-        s,
-        pub_key_x: x,
-        pub_key_y: y,
-        pre_hash: false,
-    });
-    let webauthn = PrimitiveSignature::WebAuthn(
-        mock::webauthn(x, y, mock::webauthn_data(&hash), &hash).unwrap(),
-    );
+    let p256 = mock_p256_signature(x, y, &hash, false);
+    let webauthn = mock_p256_signature(x, y, &hash, true);
     let post_quantum = [SignatureType::SlhDsa128s, SignatureType::MlDsa65].map(|signature_type| {
         (
             post_quantum_test_utils::address(signature_type, 7),
@@ -4361,10 +4356,7 @@ fn signature_verifier_recovers_every_active_signature_type() {
                 ));
             }
         }
-        let outcome = run(
-            genesis(),
-            vec![block(BlockHeaderInput::Context(context(spec, 0)), txs)],
-        );
+        let outcome = run(genesis(), vec![block_at(context(spec, 0), txs)]);
         for receipt in &outcome.receipts {
             assert_eq!(receipt.outcome, TxOutcome::Success, "{spec:?}");
         }
@@ -4377,59 +4369,59 @@ fn signature_verifier_recovers_every_active_signature_type() {
     }
 }
 
-#[test]
-fn validator_config_v2_migration_calls_revert_once_initialized() {
-    let mut nonce = 0;
-    let mut mk = |to: Address, input: Vec<u8>| {
-        nonce += 1;
-        call(nonce - 1, to, input.into(), 5_000_000)
+/// The validator config call adding a fixed validator.
+fn add_v1_validator() -> (Address, Vec<u8>) {
+    let add = IValidatorConfig::addValidatorCall {
+        newValidatorAddress: Address::repeat_byte(0x11),
+        publicKey: B256::from(PublicKey::from_seed(1)),
+        active: true,
+        inboundAddress: "10.0.0.1:8000".into(),
+        outboundAddress: "10.0.0.1:9000".into(),
     };
-    let txs = vec![
-        mk(
-            VALIDATOR_CONFIG_ADDRESS,
-            IValidatorConfig::addValidatorCall {
-                newValidatorAddress: Address::repeat_byte(0x11),
-                publicKey: B256::from(PublicKey::from_seed(1)),
-                active: true,
-                inboundAddress: "10.0.0.1:8000".into(),
-                outboundAddress: "10.0.0.1:9000".into(),
-            }
-            .abi_encode(),
-        ),
-        mk(
-            VALIDATOR_CONFIG_V2_ADDRESS,
-            IValidatorConfigV2::migrateValidatorCall { idx: 0 }.abi_encode(),
-        ),
-        mk(
-            VALIDATOR_CONFIG_V2_ADDRESS,
-            IValidatorConfigV2::initializeIfMigratedCall {}.abi_encode(),
-        ),
-        mk(
-            VALIDATOR_CONFIG_V2_ADDRESS,
-            IValidatorConfigV2::initializeIfMigratedCall {}.abi_encode(),
-        ),
-        mk(
-            VALIDATOR_CONFIG_V2_ADDRESS,
-            IValidatorConfigV2::migrateValidatorCall { idx: 0 }.abi_encode(),
-        ),
-    ];
-    let blk = TempoBlock {
-        header: BlockHeaderInput::Context(BlockContextInput {
-            block_number: 10,
-            ..context(MIN_INV_HARDFORK, 0)
-        }),
-        senders: vec![SENDER; txs.len()],
-        txs,
-    };
+    (VALIDATOR_CONFIG_ADDRESS, add.abi_encode())
+}
+
+/// The outcome of [`sequential_calls`] of `inputs` in one judged block, on the dev genesis with
+/// validator config V2 deployed but not initialized.
+fn run_on_uninitialized_v2(
+    inputs: impl IntoIterator<Item = (Address, Vec<u8>)>,
+) -> TempoExecutionOutcome {
     let v2_uninit = AccountInput {
         code: Bytes::from_static(&[0xef]),
         storage: BTreeMap::from([(U256::ZERO, U256::ZERO)]),
         ..Default::default()
     };
-    let outcome = run(
+    let header = BlockContextInput {
+        block_number: 10,
+        ..context(MIN_INV_HARDFORK, 0)
+    };
+    run(
         PreState::Genesis(one_account(VALIDATOR_CONFIG_V2_ADDRESS, v2_uninit)),
-        vec![blk],
-    );
+        vec![block_at(header, sequential_calls(inputs))],
+    )
+}
+
+#[test]
+fn validator_config_v2_migration_calls_revert_once_initialized() {
+    let outcome = run_on_uninitialized_v2([
+        add_v1_validator(),
+        (
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::migrateValidatorCall { idx: 0 }.abi_encode(),
+        ),
+        (
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::initializeIfMigratedCall {}.abi_encode(),
+        ),
+        (
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::initializeIfMigratedCall {}.abi_encode(),
+        ),
+        (
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::migrateValidatorCall { idx: 0 }.abi_encode(),
+        ),
+    ]);
     assert_eq!(outcome.invariant_failures, []);
     let outcomes: Vec<_> = outcome.receipts.iter().map(|r| r.outcome.clone()).collect();
     assert_eq!(
@@ -4446,56 +4438,18 @@ fn validator_config_v2_migration_calls_revert_once_initialized() {
 
 #[test]
 fn validator_config_reverts_carry_declared_errors() {
-    let add_validator = IValidatorConfig::addValidatorCall {
-        newValidatorAddress: Address::repeat_byte(0x11),
-        publicKey: B256::from(PublicKey::from_seed(1)),
-        active: true,
-        inboundAddress: "10.0.0.1:8000".into(),
-        outboundAddress: "10.0.0.1:9000".into(),
-    }
-    .abi_encode();
-    let txs = vec![
-        call(
-            0,
-            VALIDATOR_CONFIG_ADDRESS,
-            add_validator.clone().into(),
-            5_000_000,
-        ),
-        call(1, VALIDATOR_CONFIG_ADDRESS, add_validator.into(), 5_000_000),
-        call(
-            2,
+    let outcome = run_on_uninitialized_v2([
+        add_v1_validator(),
+        add_v1_validator(),
+        (
             VALIDATOR_CONFIG_V2_ADDRESS,
             IValidatorConfigV2::transferOwnershipCall {
                 newOwner: Address::repeat_byte(0x22),
             }
-            .abi_encode()
-            .into(),
-            5_000_000,
+            .abi_encode(),
         ),
-        call(
-            3,
-            VALIDATOR_CONFIG_V2_ADDRESS,
-            Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
-            5_000_000,
-        ),
-    ];
-    let blk = TempoBlock {
-        header: BlockHeaderInput::Context(BlockContextInput {
-            block_number: 10,
-            ..context(MIN_INV_HARDFORK, 0)
-        }),
-        senders: vec![SENDER; txs.len()],
-        txs,
-    };
-    let v2_uninit = AccountInput {
-        code: Bytes::from_static(&[0xef]),
-        storage: BTreeMap::from([(U256::ZERO, U256::ZERO)]),
-        ..Default::default()
-    };
-    let outcome = run(
-        PreState::Genesis(one_account(VALIDATOR_CONFIG_V2_ADDRESS, v2_uninit)),
-        vec![blk],
-    );
+        (VALIDATOR_CONFIG_V2_ADDRESS, vec![0xde, 0xad, 0xbe, 0xef]),
+    ]);
     assert_eq!(outcome.invariant_failures, []);
     let outcomes: Vec<_> = outcome.receipts.iter().map(|r| r.outcome.clone()).collect();
     assert_eq!(
@@ -4508,4 +4462,109 @@ fn validator_config_reverts_carry_declared_errors() {
         ]
     );
     assert_eq!(counts(&outcome, validator_config::ERRORS), (4, 3, 0));
+}
+
+#[test]
+fn a_token_created_earlier_in_a_batch_completes_its_quote_token_update() {
+    let salt = B256::repeat_byte(0x43);
+    let (token, _) = compute_tip20_address(SENDER, salt);
+    let batch = TempoTransaction {
+        calls: vec![
+            Call::new(
+                TIP20_FACTORY_ADDRESS,
+                createTokenCall {
+                    name: "Token".into(),
+                    symbol: "TKN".into(),
+                    currency: "USD".into(),
+                    quoteToken: PATH_USD_ADDRESS,
+                    admin: SENDER,
+                    salt,
+                }
+                .abi_encode(),
+            ),
+            Call::new(token, ITIP20::completeQuoteTokenUpdateCall {}.abi_encode()),
+        ],
+        gas_limit: 5_000_000,
+        ..aa_base()
+    };
+    let outcome = run_clean(genesis(), vec![judged_block(vec![encode_aa(batch)])]);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(counts(&outcome, tip20::calls::CALL), (1, 1, 0));
+}
+
+#[test]
+fn fees_distributed_to_a_validator_whose_receive_policy_blocks_them_reach_the_guard() {
+    let header = BlockContextInput {
+        basefee: 10_000_000_000,
+        beneficiary: SENDER,
+        ..context(MIN_INV_HARDFORK, JUDGED_NOW)
+    };
+    let block_all = encode_aa(TempoTransaction {
+        calls: vec![Call::new(
+            TIP403_REGISTRY_ADDRESS,
+            ITIP403Registry::setReceivePolicyCall {
+                senderPolicyId: REJECT_ALL_POLICY_ID,
+                tokenFilterId: ALLOW_ALL_POLICY_ID,
+                recoveryAuthority: SENDER,
+            }
+            .abi_encode(),
+        )],
+        gas_limit: 5_000_000,
+        ..paying_aa(0)
+    });
+    let outcome = run_clean(genesis(), vec![block_at(header, vec![block_all])]);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(counts(&outcome, fee_amm::exit::PAYOUT), (1, 1, 0));
+}
+
+#[test]
+fn a_payout_is_judged_on_an_exact_pre_state_lacking_the_guards_balance() {
+    let header = BlockContextInput {
+        basefee: 10_000_000_000,
+        beneficiary: SENDER,
+        ..context(MIN_INV_HARDFORK, JUDGED_NOW)
+    };
+    // Receiving reads what paying the validator does, except the guard's balance.
+    let receive = encode_aa(TempoTransaction {
+        calls: vec![Call::new(
+            PATH_USD_ADDRESS,
+            ITIP20::transferCall {
+                to: SENDER,
+                amount: U256::from(1),
+            }
+            .abi_encode(),
+        )],
+        gas_limit: 5_000_000,
+        ..paying_aa(0)
+    });
+    let block = block_at(header, vec![receive]);
+    let state = exact_genesis(StateInput::default(), std::slice::from_ref(&block));
+    let outcome = run_clean(exact(state), vec![block]);
+    assert_eq!(counts(&outcome, fee_amm::exit::PAYOUT), (1, 1, 0));
+}
+
+#[test_case(None ; "the fee manager pays itself")]
+#[test_case(Some(UserTag::repeat_byte(1)) ; "a virtual validator is paid at its master")]
+fn fees_distributed_to_a_validator_paid_elsewhere_are_not_credited_to_it(tag: Option<UserTag>) {
+    let salt = B256::from(U256::from(0xabf52bafu64));
+    let hash = keccak256((SENDER, salt).abi_encode_packed());
+    let beneficiary = tag.map_or(TIP_FEE_MANAGER_ADDRESS, |tag| {
+        Address::new_virtual(MasterId::from_slice(&hash[4..8]), tag)
+    });
+    let header = BlockContextInput {
+        basefee: 10_000_000_000,
+        beneficiary,
+        ..context(MIN_INV_HARDFORK, JUDGED_NOW)
+    };
+    let register = encode_aa(TempoTransaction {
+        calls: vec![Call::new(
+            ADDRESS_REGISTRY_ADDRESS,
+            IAddressRegistry::registerVirtualMasterCall { salt }.abi_encode(),
+        )],
+        gas_limit: 5_000_000,
+        ..paying_aa(0)
+    });
+    let outcome = run_clean(genesis(), vec![block_at(header, vec![register])]);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(counts(&outcome, fee_amm::exit::PAYOUT), (1, 1, 0));
 }

@@ -100,7 +100,7 @@ pub(super) fn read<R: Reader>(reader: &mut R, diff: &Diff) -> Option<Vec<FeeCall
 }
 
 fn fee_call<R: Reader>(reader: &mut R, diff: &Diff, frame: &Frame) -> Option<FeeCall> {
-    let selector: [u8; 4] = frame.input.get(..4)?.try_into().ok()?;
+    let selector = model::selector(frame)?;
     let logs = diff.logs.get(frame.logs.clone()).unwrap_or_default();
     let fee_events_before = || {
         diff.logs

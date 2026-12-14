@@ -15,7 +15,11 @@ use tempo_precompiles::{
 use tempo_primitives::is_tip20_prefix;
 
 use super::{ITIP403RegistryEvents, PolicyType, around, prior_events};
-use crate::{Check, Checked, TempoHardfork, Verdict, model::Reader, storage::Diff};
+use crate::{
+    Check, Checked, TempoHardfork, Verdict,
+    model::{Reader, selector},
+    storage::Diff,
+};
 
 pub const REWARD_CLAIM: &str = "TEMPO-TIP403-REWARD-CLAIM";
 
@@ -30,7 +34,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, diff: &Diff) {
         if !frame.committed || !is_tip20_prefix(frame.target) {
             continue;
         }
-        if frame.input.first_chunk::<4>() != Some(&ITIP20::claimRewardsCall::SELECTOR) {
+        if selector(frame) != Some(ITIP20::claimRewardsCall::SELECTOR) {
             continue;
         }
         let (sender, recipient) = (frame.target, frame.caller);

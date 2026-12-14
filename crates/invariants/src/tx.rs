@@ -8,7 +8,7 @@ use evm2::{
     EvmFeatures, SpecId,
     constants::MAX_INITCODE_SIZE,
     ethereum::{access_list_counts, eip7702::eip7702_authorization_gas, intrinsic_and_floor_gas},
-    version::GasId,
+    version::{GasId, Version},
 };
 use invariants_core::{CallKind, Frame, Outcome, SlotChange, check, ensure, ensure_le};
 use tempo_contracts::{
@@ -277,7 +277,7 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
             if state.created_slots == 0 && state.created_contracts == 0 && state.created_code_bytes == 0 {
                 return None;
             }
-            let version = tempo_hardfork::gas_params::version(SpecId::from(state.tx.block.spec), state.tx.block.spec, false);
+            let version = gas_version(state.tx.block.spec);
             let slot_gas = u128::from(state.created_slots) * u128::from(version.gas_params.get(GasId::SstoreSetWithoutLoadCost));
             let create_gas = u128::from(state.created_contracts) * u128::from(version.gas_params.get(GasId::Create));
             let deposit_gas = u128::from(state.created_code_bytes) * u128::from(version.gas_params.get(GasId::CodeDepositCost));
@@ -333,7 +333,8 @@ impl Checked<TempoHardfork> for Tx {
     const CHECKS: &'static [Check<Self>] = CHECKS;
 }
 
-/// Sender state and creation counts observed around a committed non-system transaction.
+/// A committed non-system transaction with the state and effects around it that [`STATE_CHECKS`]
+/// judge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxState {
     /// The committed transaction.
@@ -451,14 +452,14 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             }
             let payer = &handler.user_reward_info[tx.fee_payer];
             // A recipient the state lacks reads as unset, which accrues to no one.
-            let delegate = reader.read(&payer.reward_recipient).unwrap_or_default();
+            let recipient = reader.read(&payer.reward_recipient).unwrap_or_default();
             let token_slots = [
                 handler.balances[tx.fee_payer].slot(),
                 handler.balances[TIP_FEE_MANAGER_ADDRESS].slot(),
                 handler.opted_in_supply.slot(),
                 payer.reward_per_token.slot(),
                 payer.reward_balance.slot(),
-                handler.user_reward_info[delegate].reward_balance.slot(),
+                handler.user_reward_info[recipient].reward_balance.slot(),
             ]
             .map(|slot| (fee_token, slot));
             let validator_token = reader
@@ -466,13 +467,13 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
                 .filter(|token| !token.is_zero())
                 .unwrap_or(DEFAULT_FEE_TOKEN);
             let mut pools = vec![manager.pool_id(fee_token, validator_token)];
-            if let Some(mid) = reader
+            if let Some(quote_token) = reader
                 .read(&handler.quote_token)
-                .filter(|mid| !mid.is_zero())
+                .filter(|quote_token| !quote_token.is_zero())
             {
                 pools.extend([
-                    manager.pool_id(fee_token, mid),
-                    manager.pool_id(mid, validator_token),
+                    manager.pool_id(fee_token, quote_token),
+                    manager.pool_id(quote_token, validator_token),
                 ]);
             }
             pools
@@ -594,9 +595,13 @@ where
     slots
 }
 
+/// `spec`'s gas schedule, without EIP-8037 state gas.
+fn gas_version(spec: TempoHardfork) -> Version {
+    tempo_hardfork::gas_params::version(SpecId::from(spec), spec, false)
+}
+
 fn expected_floor(tx: &Tx) -> Option<u64> {
-    let version =
-        tempo_hardfork::gas_params::version(SpecId::from(tx.block.spec), tx.block.spec, false);
+    let version = gas_version(tx.block.spec);
     if !version.feature(EvmFeatures::EIP7623) {
         return None;
     }
@@ -611,7 +616,7 @@ fn expected_floor(tx: &Tx) -> Option<u64> {
 /// The intrinsic gas `tx`'s envelope implies under its hardfork, less what [`INTRINSIC_GAS`] excludes.
 fn min_intrinsic_gas(tx: &Tx) -> u64 {
     let spec = tx.block.spec;
-    let version = tempo_hardfork::gas_params::version(SpecId::from(spec), spec, false);
+    let version = gas_version(spec);
     let params = &version.gas_params;
     let (accounts, storage_keys) = tx.access_list().map_or((0, 0), access_list_counts);
     let TempoTxEnvelope::AA(aa) = tx.inner() else {
@@ -871,7 +876,7 @@ pub(crate) mod tests {
             pub_key_y: B256::ZERO,
             webauthn_data: Bytes::from_static(&[1, 0]),
         }));
-        let keychain = TempoSignature::Keychain(KeychainSignature::new(
+        let keychain_sig = TempoSignature::Keychain(KeychainSignature::new(
             SENDER,
             PrimitiveSignature::Secp256k1(Signature::test_signature()),
         ));
@@ -945,7 +950,7 @@ pub(crate) mod tests {
                 21_000 + 5_000 + 16 + 4,
             ),
             (
-                aa(MIN_INV_HARDFORK, existing(vec![call()]), keychain),
+                aa(MIN_INV_HARDFORK, existing(vec![call()]), keychain_sig),
                 21_000 + 3_000,
             ),
             // ML-DSA-65, active from T15: 37k plus the calldata of its 5,262-byte encoding, all
@@ -1011,8 +1016,8 @@ pub(crate) mod tests {
 
     #[test]
     fn rollback_allows_only_protocol_bookkeeping_after_a_failed_tx() {
-        let [validator, delegate, other, access_key] = actors();
-        let [other_token, validator_token, mid] = tokens();
+        let [validator, recipient, other, access_key] = actors();
+        let [other_token, validator_token, quote_token] = tokens();
         let token = TIP20Token::from_address_unchecked(PATH_USD_ADDRESS);
         let manager = TipFeeManager::new();
         let keychain = AccountKeychain::new();
@@ -1032,7 +1037,7 @@ pub(crate) mod tests {
             opted_in_supply,
             payer_reward_per_token,
             payer_reward_balance,
-            delegate_reward_balance,
+            recipient_reward_balance,
             pool,
             collected_fees,
             spending_limit,
@@ -1062,7 +1067,7 @@ pub(crate) mod tests {
                 ),
                 (
                     PATH_USD_ADDRESS,
-                    token.user_reward_info[delegate].reward_balance.slot(),
+                    token.user_reward_info[recipient].reward_balance.slot(),
                 ),
                 reserves(PATH_USD_ADDRESS, validator_token),
                 (
@@ -1089,8 +1094,8 @@ pub(crate) mod tests {
                     keychain.keys[SENDER][access_key].expiry.slot(),
                 ),
                 reserves(other_token, validator_token),
-                reserves(PATH_USD_ADDRESS, mid),
-                reserves(mid, validator_token),
+                reserves(PATH_USD_ADDRESS, quote_token),
+                reserves(quote_token, validator_token),
                 (
                     TIP_FEE_MANAGER_ADDRESS,
                     manager.collected_fees[validator][PATH_USD_ADDRESS].slot(),
@@ -1104,7 +1109,7 @@ pub(crate) mod tests {
             opted_in_supply,
             payer_reward_per_token,
             payer_reward_balance,
-            delegate_reward_balance,
+            recipient_reward_balance,
             pool,
             collected_fees,
             spending_limit,
@@ -1156,7 +1161,7 @@ pub(crate) mod tests {
                             PATH_USD_ADDRESS,
                             token.user_reward_info[SENDER].reward_recipient.slot(),
                         ),
-                        delegate.into_word().into(),
+                        recipient.into_word().into(),
                     ),
                     (
                         (
@@ -1167,7 +1172,7 @@ pub(crate) mod tests {
                     ),
                     (
                         (PATH_USD_ADDRESS, token.quote_token.slot()),
-                        mid.into_word().into(),
+                        quote_token.into_word().into(),
                     ),
                 ]),
                 report: Report::default(),

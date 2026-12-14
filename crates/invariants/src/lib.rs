@@ -153,15 +153,6 @@ pub struct Tx {
     pub writes: Option<Vec<TxWrite>>,
 }
 
-/// A storage write a transaction made and kept, with the value it replaced and the one it wrote.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TxWrite {
-    /// A persistent storage slot changed.
-    Persistent(SlotChange),
-    /// A transient (EIP-1153) storage slot changed.
-    Transient(SlotChange),
-}
-
 impl Tx {
     /// Maximum gas the transaction may spend.
     pub fn gas_limit(&self) -> u64 {
@@ -218,6 +209,15 @@ impl fmt::Display for Tx {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "tx {}", self.tx.tx_hash())
     }
+}
+
+/// A storage write a transaction made and kept, with the value it replaced and the one it wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxWrite {
+    /// A persistent storage slot changed.
+    Persistent(SlotChange),
+    /// A transient (EIP-1153) storage slot changed.
+    Transient(SlotChange),
 }
 
 /// Gas breakdown recorded from executing a transaction.

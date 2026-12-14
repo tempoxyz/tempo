@@ -109,62 +109,6 @@ pub struct Cancel {
     pub after: Option<Outcome>,
 }
 
-/// Cancels each of `orders` with the call `cancel` names for it, made from the address it names.
-pub(super) fn cancel_each<V: Simulate, C: SolCall>(
-    views: &mut V,
-    orders: &[&Live],
-    cancel: impl Fn(&Live) -> (Address, C),
-) -> Result<Vec<Cancel>, ObserveError<V::Error>> {
-    let dex = STABLECOIN_DEX_ADDRESS;
-    // Each maker's balance before, read apart so a miss on it never stops its cancel.
-    let mut batch = Batch::default();
-    let balances: Vec<_> = orders
-        .iter()
-        .map(|live| {
-            batch.push(
-                None,
-                dex,
-                &IStablecoinDEX::balanceOfCall {
-                    user: live.order.maker,
-                    token: live.escrow.token,
-                },
-            )
-        })
-        .collect();
-    let answers = batch.run(views)?;
-
-    // Each order cancelled on its own copy of the state, so one an exact pre-state cannot answer
-    // leaves the others judged.
-    let mut cancels = Vec::new();
-    for (live, before) in orders.iter().zip(balances) {
-        let (maker, order) = (live.order.maker, live.escrow.order);
-        let mut batch = Batch::default();
-        let (from, call) = cancel(live);
-        let cancelled = batch.push(Some(from), dex, &call);
-        // The balance after, read before the read back, whose miss on slots a deleted order never
-        // wrote would leave it unanswered.
-        let after = batch.push(
-            None,
-            dex,
-            &IStablecoinDEX::balanceOfCall {
-                user: maker,
-                token: live.escrow.token,
-            },
-        );
-        let read = batch.push(None, dex, &IStablecoinDEX::getOrderCall { orderId: order });
-        let ran = batch.simulate(views)?;
-        cancels.push(Cancel {
-            maker,
-            escrow: live.escrow.clone(),
-            before: answers.outcome(&before).cloned(),
-            outcome: ran.outcome(&cancelled).cloned(),
-            read: ran.outcome(&read).cloned(),
-            after: ran.outcome(&after).cloned(),
-        });
-    }
-    Ok(cancels)
-}
-
 impl Cancel {
     /// Whether the cancel returned, deleted the order and refunded its escrow to its maker's
     /// internal balance, `None` when nothing answered the cancel or, once it returned, a balance
@@ -208,6 +152,62 @@ impl fmt::Display for Cancel {
     }
 }
 
+/// Cancels each of `orders` with the call `cancel` names for it, made from the address it names.
+pub(super) fn cancel_each<V: Simulate, C: SolCall>(
+    views: &mut V,
+    orders: &[&Live],
+    cancel: impl Fn(&Live) -> (Address, C),
+) -> Result<Vec<Cancel>, ObserveError<V::Error>> {
+    let dex = STABLECOIN_DEX_ADDRESS;
+    // Each maker's balance before, read apart so a miss on it never stops its cancel.
+    let mut batch = Batch::default();
+    let balances: Vec<_> = orders
+        .iter()
+        .map(|live| {
+            batch.push(
+                None,
+                dex,
+                &IStablecoinDEX::balanceOfCall {
+                    user: live.order.maker,
+                    token: live.escrow.token,
+                },
+            )
+        })
+        .collect();
+    let answers = batch.run(views)?;
+
+    // Each order cancelled on its own copy of the state, so one an exact pre-state cannot answer
+    // leaves the others judged.
+    let mut cancels = Vec::new();
+    for (live, before) in orders.iter().zip(balances) {
+        let (maker, id) = (live.order.maker, live.escrow.order);
+        let mut batch = Batch::default();
+        let (from, call) = cancel(live);
+        let cancelled = batch.push(Some(from), dex, &call);
+        // The balance after, read before the read back, whose miss on slots a deleted order never
+        // wrote would leave it unanswered.
+        let after = batch.push(
+            None,
+            dex,
+            &IStablecoinDEX::balanceOfCall {
+                user: maker,
+                token: live.escrow.token,
+            },
+        );
+        let read = batch.push(None, dex, &IStablecoinDEX::getOrderCall { orderId: id });
+        let ran = batch.simulate(views)?;
+        cancels.push(Cancel {
+            maker,
+            escrow: live.escrow.clone(),
+            before: answers.outcome(&before).cloned(),
+            outcome: ran.outcome(&cancelled).cloned(),
+            read: ran.outcome(&read).cloned(),
+            after: ran.outcome(&after).cloned(),
+        });
+    }
+    Ok(cancels)
+}
+
 /// The live orders a step wrote, each cancelled by its maker.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MakerCancels {
@@ -220,12 +220,12 @@ impl Probe for MakerCancels {
 
     /// Reads the live orders among `orders` and their books, then has each order's maker cancel it.
     fn probe<V: Simulate>(views: &mut V, orders: &[u128]) -> Result<Self, ObserveError<V::Error>> {
-        let live = live(views, orders, |_| true)?;
-        let cancels = cancel_each(views, &live.iter().collect::<Vec<_>>(), |l| {
+        let live_orders = live(views, orders, |_| true)?;
+        let cancels = cancel_each(views, &live_orders.iter().collect::<Vec<_>>(), |live| {
             let call = IStablecoinDEX::cancelCall {
-                orderId: l.order.orderId,
+                orderId: live.order.orderId,
             };
-            (l.order.maker, call)
+            (live.order.maker, call)
         })?;
         Ok(Self { cancels })
     }

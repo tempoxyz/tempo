@@ -102,7 +102,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         .chain(
             paused
                 .iter()
-                .flat_map(|&paused| scope.holders.iter().map(move |&holder| (holder, paused))),
+                .flat_map(|&token| scope.holders.iter().map(move |&holder| (holder, token))),
         )
         .collect();
     payouts.sort_unstable();

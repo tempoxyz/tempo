@@ -119,7 +119,7 @@ fn the_c_abi_round_trips_and_rejects_what_does_not_decode() {
             .find(|info| info.id == id)
             .unwrap_or_else(|| panic!("{id} is in the catalog"))
     };
-    // The receive-policy checks are not run here, so they are not listed.
+    // The receive-policy checks are not run here, so unlike the keychain ones they are not listed.
     assert!(
         capabilities
             .invariants

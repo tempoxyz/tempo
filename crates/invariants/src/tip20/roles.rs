@@ -11,7 +11,7 @@ use tempo_precompiles::tip20::{
     roles::DEFAULT_ADMIN_ROLE,
 };
 
-use super::ITIP20;
+use super::{ITIP20, selector};
 use crate::{
     Check, Checked, TempoHardfork,
     model::Reader,
@@ -70,7 +70,7 @@ impl fmt::Display for RoleCall {
 /// The role a call to `frame` requires, from the TIP-20 spec, which names each role by the hash
 /// of its name.
 fn required_role(frame: &Frame) -> Option<(&'static str, B256)> {
-    let selector: [u8; 4] = frame.input.get(..4)?.try_into().ok()?;
+    let selector = selector(frame)?;
     Some(match selector {
         ITIP20::mintCall::SELECTOR => ("mint", ISSUER_ROLE),
         ITIP20::mintWithMemoCall::SELECTOR => ("mintWithMemo", ISSUER_ROLE),

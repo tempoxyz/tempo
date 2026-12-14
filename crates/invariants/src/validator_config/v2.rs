@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     Check, Verdict,
-    model::Reader,
+    model::{Reader, selector},
     storage::{Change, Changed, Diff},
 };
 
@@ -567,7 +567,7 @@ fn load_record(words: &Words<'_>, idx: usize) -> Record {
 }
 
 pub(super) fn decode_call(diff: &Diff, frame: &Frame) -> Option<V2Call> {
-    let selector: [u8; 4] = frame.input.get(..4)?.try_into().ok()?;
+    let selector = selector(frame)?;
     let called = match selector {
         ownerCall::SELECTOR
         | getActiveValidatorsCall::SELECTOR

@@ -535,7 +535,7 @@ pub(crate) mod test_util {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{Address, Bytes, U256};
-    use alloy_sol_types::SolCall;
+    use alloy_sol_types::{PanicKind, SolCall};
     use invariants_core::{CallKind, Frame, Outcome, Report};
     use test_case::test_case;
 
@@ -687,7 +687,7 @@ mod tests {
     #[test_case(VALIDATOR_CONFIG_V2_ADDRESS, Vec::new() => Vec::<String>::new() ; "empty revert")]
     #[test_case(VALIDATOR_CONFIG_V2_ADDRESS, UnknownFunctionSelector { selector: [1; 4].into() }.abi_encode() => Vec::<String>::new() ; "unknown selector")]
     #[test_case(VALIDATOR_CONFIG_ADDRESS, ValidatorConfigV2Error::not_initialized().abi_encode() => vec![ERRORS.to_string()] ; "v1 reverts with v2 error")]
-    #[test_case(VALIDATOR_CONFIG_V2_ADDRESS, alloy_sol_types::Panic::from(0x11).abi_encode() => vec![ERRORS.to_string()] ; "v2 panics")]
+    #[test_case(VALIDATOR_CONFIG_V2_ADDRESS, alloy_sol_types::Panic::from(PanicKind::UnderOverflow).abi_encode() => vec![ERRORS.to_string()] ; "v2 panics")]
     fn errors_flags_undeclared_reverts(target: Address, data: Vec<u8>) -> Vec<String> {
         let input = if target == VALIDATOR_CONFIG_ADDRESS {
             IValidatorConfig::changeOwnerCall {

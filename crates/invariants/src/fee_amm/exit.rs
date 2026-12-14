@@ -271,10 +271,7 @@ impl Access {
         sends: Option<bool>,
         receives: Option<bool>,
     ) -> Option<Self> {
-        if recipient.is_virtual()
-            || ZoneDepositAddress::is_reserved(&recipient)
-            || recipient == RECEIVE_POLICY_GUARD_ADDRESS
-        {
+        if paid_elsewhere(recipient) {
             return None;
         }
         let (unpaused, manager_sends, sends, receives) =
@@ -290,6 +287,14 @@ impl Access {
             forbidden: !manager_sends || !receives,
         })
     }
+}
+
+/// Whether TIP-20 resolves or reserves `recipient`, so what is paid to it is credited elsewhere if
+/// at all.
+fn paid_elsewhere(recipient: Address) -> bool {
+    recipient.is_virtual()
+        || ZoneDepositAddress::is_reserved(&recipient)
+        || recipient == RECEIVE_POLICY_GUARD_ADDRESS
 }
 
 /// A mint with the whole validator token balance of an account its policy forbids sending.
@@ -357,6 +362,12 @@ pub struct Payout {
     pub access: Option<Access>,
     /// `None` when nothing answered it.
     pub outcome: Option<Outcome>,
+    /// The validator's collected fees in the token after the distribution, `None` when unanswered.
+    pub left: Option<U256>,
+    /// What the distribution credited the validator, counting what the receive policy guard holds
+    /// for it. `None` when a balance went unanswered, or the validator is the fee manager or an
+    /// address TIP-20 pays elsewhere.
+    pub credited: Option<U256>,
 }
 
 /// The fee manager, and the validator's collected fees in a token to distribute.
@@ -383,10 +394,22 @@ impl Probe for Payout {
             token,
             amount,
         } = at;
+        let balances = |batch: &mut Batch| {
+            [validator, RECEIVE_POLICY_GUARD_ADDRESS]
+                .map(|account| batch.push(None, token, &ITIP20::balanceOfCall { account }))
+        };
         let mut batch = Batch::default();
         let policy = batch.push(None, token, &ITIP20::transferPolicyIdCall {});
         let paused = batch.push(None, token, &ITIP20::pausedCall {});
+        // Read apart from the simulation, so a balance missing from a partial state leaves only
+        // the credit unknown rather than every call simulated after it.
+        let before = balances(&mut batch);
         let answers = batch.run(views)?;
+        let before = before.map(|read| {
+            answers
+                .outcome(&read)
+                .and_then(|o| o.returns::<ITIP20::balanceOfCall>())
+        });
         let policy_id = answers
             .outcome(&policy)
             .and_then(|o| o.returns::<ITIP20::transferPolicyIdCall>());
@@ -424,13 +447,36 @@ impl Probe for Payout {
             fee_manager,
             &IFeeManager::distributeFeesCall { validator, token },
         );
-        let outcome = batch.simulate(views)?.outcome(&distribute).cloned();
+        let left = batch.push(
+            None,
+            fee_manager,
+            &IFeeManager::collectedFeesCall { validator, token },
+        );
+        let after = balances(&mut batch);
+        let answers = batch.simulate(views)?;
+        let credited = (validator != fee_manager && !paid_elsewhere(validator))
+            .then(|| {
+                before
+                    .into_iter()
+                    .zip(after)
+                    .try_fold(U256::ZERO, |sum, (before, after)| {
+                        let after = answers
+                            .outcome(&after)?
+                            .returns::<ITIP20::balanceOfCall>()?;
+                        Some(sum.saturating_add(after.saturating_sub(before?)))
+                    })
+            })
+            .flatten();
         Ok(Self {
             validator,
             token,
             amount,
             access,
-            outcome,
+            outcome: answers.outcome(&distribute).cloned(),
+            left: answers
+                .outcome(&left)
+                .and_then(|o| o.returns::<IFeeManager::collectedFeesCall>()),
+            credited,
         })
     }
 }
@@ -446,11 +492,8 @@ impl fmt::Display for Payout {
 }
 
 /// The verdict on a burn, mint or payout that panicked.
-fn panicked(panic: &Panic) -> Option<Verdict> {
-    Some(Verdict::Broken(format!(
-        "panicked with code {}",
-        panic.code
-    )))
+fn panicked(panic: &Panic) -> Verdict {
+    Verdict::Broken(format!("panicked with code {}", panic.code))
 }
 
 /// A burn with the pool as the burns before it left it.
@@ -534,7 +577,7 @@ pub const CHECKS: &[Check<Exit>] = &[
             Outcome::Halt => Some(Verdict::Broken("halted".to_string())),
             Outcome::Return(_) => Some(Verdict::Holds),
             outcome => match outcome.revert::<GenericContractError>() {
-                Some(ContractError::Panic(panic)) => panicked(&panic),
+                Some(ContractError::Panic(panic)) => Some(panicked(&panic)),
                 _ => ensure!(
                     !turn.burn.access.is_some_and(|a| a.free),
                     "reverted with {outcome:?} with nothing in its way"
@@ -569,7 +612,7 @@ pub const CHECKS: &[Check<Exit>] = &[
                     Some(Verdict::Broken("reverted without an error".to_string()))
                 }
                 Outcome::Revert(_) => match outcome.revert::<GenericContractError>() {
-                    Some(ContractError::Panic(panic)) => panicked(&panic),
+                    Some(ContractError::Panic(panic)) => Some(panicked(&panic)),
                     _ => Some(Verdict::Holds),
                 },
             }
@@ -583,16 +626,22 @@ impl Checked<TempoHardfork> for Exit {
 
 pub const PAYOUT_CHECKS: &[Check<Payout>] = &[check! {
     id: PAYOUT,
-    doc: "Distributing a validator's collected fees in a token never halts or panics, never succeeds while the token's transfer policy forbids the fee manager sending it or the validator receiving it, and succeeds whenever the token is not paused and its policy lets both through.",
+    doc: "Distributing a validator's collected fees in a token never halts or panics, never succeeds while the token's transfer policy forbids the fee manager sending it or the validator receiving it, and succeeds whenever the token is not paused and its policy lets both through. A distribution that succeeds clears the validator's collected fees in the token and credits the validator, or the receive policy guard for it, exactly them.",
     covers: ["TEMPO-AMM24", "TEMPO-AMM34"],
     judge: |payout: &Payout| match payout.outcome.as_ref()? {
         Outcome::Halt => Some(Verdict::Broken("halted".to_string())),
-        Outcome::Return(_) => ensure!(
-            !payout.access.is_some_and(|a| a.forbidden),
-            "paid out though the policy forbids it"
+        Outcome::Return(_) if payout.access.is_some_and(|a| a.forbidden) => Some(
+            Verdict::Broken("paid out though the policy forbids it".to_string()),
         ),
+        Outcome::Return(_) => match (payout.left, payout.credited) {
+            (Some(left), _) if !left.is_zero() => {
+                Some(Verdict::Broken(format!("left {left} collected")))
+            }
+            (_, Some(credited)) => ensure_eq!(credited, payout.amount),
+            _ => Some(Verdict::Holds),
+        },
         outcome => match outcome.revert::<GenericContractError>() {
-            Some(ContractError::Panic(panic)) => panicked(&panic),
+            Some(ContractError::Panic(panic)) => Some(panicked(&panic)),
             _ => ensure!(
                 !payout.access.is_some_and(|a| a.free),
                 "reverted with {outcome:?} with nothing in its way"
@@ -698,20 +747,33 @@ mod tests {
         );
     }
 
+    /// Alice's 100 collected fees, cleared and credited to her in full.
+    fn payout(access: Option<Access>, outcome: Option<Outcome>) -> Payout {
+        Payout {
+            validator: ALICE,
+            token: Address::ZERO,
+            amount: U256::from(100),
+            access,
+            outcome,
+            left: Some(U256::ZERO),
+            credited: Some(U256::from(100)),
+        }
+    }
+
+    fn judge_payout(payout: &Payout) -> (u64, u64, u64) {
+        let mut report = Report::default();
+        report.run(PAYOUT_CHECKS, payout, None);
+        let counts = report.counts[PAYOUT];
+        (counts.evaluated, counts.armed, counts.fired)
+    }
+
     #[test]
     fn a_payout_succeeds_exactly_when_the_token_lets_it() {
-        let judge = |access: Option<(bool, bool)>, outcome: Option<Outcome>| {
-            let payout = Payout {
-                validator: ALICE,
-                token: Address::ZERO,
-                amount: U256::from(100),
-                access: access.map(|(free, forbidden)| Access { free, forbidden }),
+        let judge = |access: Option<(bool, bool)>, outcome| {
+            judge_payout(&payout(
+                access.map(|(free, forbidden)| Access { free, forbidden }),
                 outcome,
-            };
-            let mut report = Report::default();
-            report.run(PAYOUT_CHECKS, &payout, None);
-            let counts = report.counts[PAYOUT];
-            (counts.evaluated, counts.armed, counts.fired)
+            ))
         };
         let returned = || Some(Outcome::Return(Bytes::new()));
         let reverted = || Some(Outcome::Revert(Bytes::from_static(&[1, 2, 3, 4])));
@@ -729,5 +791,22 @@ mod tests {
         assert_eq!(judge(Some((true, false)), reverted()), (1, 1, 1));
         assert_eq!(judge(None, panicked), (1, 1, 1));
         assert_eq!(judge(None, Some(Outcome::Halt)), (1, 1, 1));
+    }
+
+    #[test]
+    fn a_payout_clears_the_collected_fees_and_credits_exactly_them() {
+        let judge = |left: Option<u64>, credited: Option<u64>| {
+            let payout = Payout {
+                left: left.map(U256::from),
+                credited: credited.map(U256::from),
+                ..payout(None, Some(Outcome::Return(Bytes::new())))
+            };
+            judge_payout(&payout).2
+        };
+        assert_eq!(judge(Some(0), Some(100)), 0);
+        assert_eq!(judge(None, None), 0);
+        assert_eq!(judge(Some(100), Some(100)), 1);
+        assert_eq!(judge(Some(0), Some(99)), 1);
+        assert_eq!(judge(Some(0), Some(0)), 1);
     }
 }
