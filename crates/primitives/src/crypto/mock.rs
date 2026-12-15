@@ -5,8 +5,8 @@
 //! |---|---|
 //! | secp256k1 | `r` = tag of digest and signer, `s` = the signer's address (never zero) |
 //! | P256, WebAuthn | `r` = tag of digest and public key, `s` = 1 |
-//! | SLH-DSA-128s | tag of public key and digest, then 0xff with every 256th byte zero |
-//! | ML-DSA-65 | same padding, plus 17 zero bytes before the six hint counters |
+//! | SLH-DSA-128s | tag of public key and digest, then 0xff and 30 trailing zero bytes |
+//! | ML-DSA-65 | tag of public key and digest, then 0xff and 29 trailing zero bytes |
 //! | Ed25519 | tag of key, namespace and message, then 32 zero bytes |
 //! | P-384, COSE | tag of key and digest, then 64 zero bytes |
 //! | P-384, X.509 | DER `SEQUENCE { INTEGER tag, INTEGER 1 }` of the same tag |
@@ -139,23 +139,13 @@ pub fn webauthn_data(hash: &B256) -> Bytes {
     data.into()
 }
 
-// Calldata gas counts zero bytes. Approximate a real signature's zero density
-// without performing a hash for every 32 bytes of padding.
-fn pq_padded<const N: usize>(tag: B256) -> [u8; N] {
-    let mut out = [0xff; N];
-    out[..32].copy_from_slice(tag.as_slice());
-    for chunk in out.chunks_exact_mut(256) {
-        chunk[255] = 0;
-    }
-    out
-}
-
 /// SLH-DSA-SHAKE-128s mock over the same digest and public key as the real signature.
 pub fn slh_dsa_128s(key: &B256, digest: &B256) -> [u8; SLH_DSA_128S_SIGNATURE_LENGTH] {
-    pq_padded(tag(
-        Scheme::SlhDsa128s,
-        &[key.as_slice(), digest.as_slice()],
-    ))
+    // Roughly one zero per 256 bytes of a real SLH-DSA signature.
+    padded(
+        tag(Scheme::SlhDsa128s, &[key.as_slice(), digest.as_slice()]),
+        30,
+    )
 }
 
 /// ML-DSA-65 mock over the full raw public key and digest.
@@ -163,23 +153,18 @@ pub fn ml_dsa_65(
     key: &[u8; ML_DSA_65_PUBLIC_KEY_LENGTH],
     digest: &B256,
 ) -> [u8; ML_DSA_65_SIGNATURE_LENGTH] {
-    let mut sig =
-        pq_padded::<ML_DSA_65_SIGNATURE_LENGTH>(tag(Scheme::MlDsa65, &[key, digest.as_slice()]));
     // Real ML-DSA-65 signatures averaged 29 zeros, including unused hint slots.
-    // The uniform padding supplies 12. Leave the six trailing counters untouched.
-    let end = sig.len() - 6;
-    sig[end - 17..end].fill(0);
-    sig
+    padded(tag(Scheme::MlDsa65, &[key, digest.as_slice()]), 29)
 }
 
 /// The Ed25519 mock by `key` over `message` in `namespace`.
 pub fn ed25519(key: &[u8], namespace: &[u8], message: &[u8]) -> [u8; 64] {
-    padded(tag(Scheme::Ed25519, &[key, namespace, message]))
+    padded(tag(Scheme::Ed25519, &[key, namespace, message]), 32)
 }
 
 /// The P-384 mock by `key` over `digest` in COSE's `r || s` form.
 pub fn p384_fixed(key: &[u8], digest: &[u8]) -> [u8; FIXED_SIGNATURE_SIZE] {
-    padded(tag(Scheme::P384, &[key, digest]))
+    padded(tag(Scheme::P384, &[key, digest]), 64)
 }
 
 /// The P-384 mock by `key` over `digest` in X.509's DER form.
@@ -257,10 +242,11 @@ fn tag(scheme: Scheme, parts: &[&[u8]]) -> B256 {
     hasher.finalize()
 }
 
-/// `tag` followed by zero bytes, `N` bytes wide.
-fn padded<const N: usize>(tag: B256) -> [u8; N] {
+/// Calldata gas depends on the number of zero bytes, not their positions.
+fn padded<const N: usize>(tag: B256, trailing_zeros: usize) -> [u8; N] {
     let mut out = [0; N];
     out[..32].copy_from_slice(tag.as_slice());
+    out[32..N - trailing_zeros].fill(0xff);
     out
 }
 
