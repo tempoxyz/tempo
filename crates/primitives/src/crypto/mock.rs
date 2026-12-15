@@ -242,7 +242,7 @@ fn tag(scheme: Scheme, parts: &[&[u8]]) -> B256 {
     hasher.finalize()
 }
 
-/// Calldata gas depends on the number of zero bytes, not their positions.
+/// Pads `tag` to `N` bytes with `0xff`, leaving `trailing_zeros` zero bytes at the end.
 fn padded<const N: usize>(tag: B256, trailing_zeros: usize) -> [u8; N] {
     let mut out = [0; N];
     out[..32].copy_from_slice(tag.as_slice());
