@@ -1,5 +1,10 @@
-//! Gas-metered AWS Nitro attestation verification for the Zone verifier.
+//! Gas-metered AWS Nitro and Google Confidential Space attestation verification for the Zone
+//! verifier.
 
+use tempo_confidential_space_attestation::{
+    AwsLcRsa, ConfidentialSpaceAttestation, MAX_TOKEN_SIZE, parse_token,
+    verify_parsed as verify_parsed_token,
+};
 use tempo_nitro_attestation::{
     AwsLcP384, MAX_DOCUMENT_SIZE, NitroAttestation, P384_FIXED_SIGNATURE_SIZE,
     P384_PUBLIC_KEY_SIZE, P384Verifier, SHA384_SIZE, Sha384Hasher, parse_attestation,
@@ -36,6 +41,32 @@ pub(super) fn verify_attestation_with_root(
     StorageCtx.deduct_gas(verification_gas)?;
 
     Ok(verify_parsed(parsed, block_timestamp, root_der, &Verifier).ok())
+}
+
+/// Parses and verifies a Confidential Space token against `root_der` at the given block timestamp.
+/// Base gas is charged before parsing, and signature gas before cryptographic verification.
+///
+/// Returns `Ok(Some(_))` for a valid token, `Ok(None)` for validation failure.
+pub(super) fn verify_confidential_space_with_root(
+    token: &[u8],
+    block_timestamp: u64,
+    root_der: &[u8],
+) -> crate::error::Result<Option<ConfidentialSpaceAttestation>> {
+    if token.len() > MAX_TOKEN_SIZE {
+        return Ok(None);
+    }
+
+    StorageCtx.deduct_gas(BASE_GAS)?;
+    let Ok(parsed) = parse_token(token) else {
+        return Ok(None);
+    };
+
+    let verification_gas = u64::try_from(parsed.signature_count())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(SIGNATURE_GAS);
+    StorageCtx.deduct_gas(verification_gas)?;
+
+    Ok(verify_parsed_token(parsed, block_timestamp, root_der, &AwsLcRsa).ok())
 }
 
 /// The Nitro crate's P-384 verifier, through [`crypto`] so it also accepts mocks.
@@ -257,6 +288,66 @@ pub(super) mod tests {
         cose.bytes(&payload).unwrap();
         cose.bytes(signature.to_bytes().as_slice()).unwrap();
         (cose.into_writer(), root, pcrs)
+    }
+
+    pub(in crate::zone_verifier) const CONFIDENTIAL_SPACE_TEST_ROOT: &[u8] =
+        include_bytes!("../../../confidential-space-attestation/testdata/root.der");
+
+    /// A Confidential Space token from the attestation crate's test PKI, valid at BLOCK_TIMESTAMP.
+    pub(in crate::zone_verifier) fn confidential_space_token(
+        nonce: serde_json::Value,
+        image_digest: &[u8; 32],
+    ) -> Vec<u8> {
+        use aws_lc_rs::{
+            rand::SystemRandom,
+            signature::{RSA_PKCS1_SHA256, RsaKeyPair},
+        };
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+
+        let chain: [&[u8]; 3] = [
+            include_bytes!("../../../confidential-space-attestation/testdata/leaf.der"),
+            include_bytes!("../../../confidential-space-attestation/testdata/intermediate.der"),
+            CONFIDENTIAL_SPACE_TEST_ROOT,
+        ];
+        let header = serde_json::json!({
+            "alg": "RS256",
+            "typ": "JWT",
+            "x5c": chain.iter().map(|der| STANDARD.encode(der)).collect::<Vec<_>>(),
+        });
+        let claims = serde_json::json!({
+            "iss": "https://confidentialcomputing.googleapis.com",
+            "nbf": BLOCK_TIMESTAMP,
+            "exp": BLOCK_TIMESTAMP + 3_600,
+            "eat_nonce": nonce,
+            "secboot": true,
+            "hwmodel": "GCP_INTEL_TDX",
+            "swname": "CONFIDENTIAL_SPACE",
+            "dbgstat": "disabled-since-boot",
+            "submods": {
+                "confidential_space": {"support_attributes": ["STABLE"]},
+                "container": {
+                    "image_digest": format!("sha256:{}", alloy::primitives::hex::encode(image_digest)),
+                },
+            },
+        });
+        let signing_input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header.to_string()),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let key = RsaKeyPair::from_pkcs8(include_bytes!(
+            "../../../confidential-space-attestation/testdata/leaf_key.pk8"
+        ))
+        .unwrap();
+        let mut signature = vec![0; key.public_modulus_len()];
+        key.sign(
+            &RSA_PKCS1_SHA256,
+            &SystemRandom::new(),
+            signing_input.as_bytes(),
+            &mut signature,
+        )
+        .unwrap();
+        format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(signature)).into_bytes()
     }
 
     #[test]

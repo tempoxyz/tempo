@@ -30,6 +30,7 @@ evm2 = { workspace = true, features = ["std", "account-ext"] }
 paste.workspace = true
 bitflags.workspace = true
 tempo-nitro-attestation = { workspace = true, features = ["aws-lc"] }
+tempo-confidential-space-attestation = { workspace = true, features = ["aws-lc"] }
 
 commonware-cryptography.workspace = true
 commonware-codec.workspace = true
@@ -45,6 +46,7 @@ eyre = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 
 [dev-dependencies]
+aws-lc-rs = { workspace = true, features = ["alloc"] }
 criterion.workspace = true
 base64.workspace = true
 alloy-signer.workspace = true
