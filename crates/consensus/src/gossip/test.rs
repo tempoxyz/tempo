@@ -22,7 +22,7 @@ use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic
 use commonware_utils::{Acknowledgement as _, acknowledgement::Exact};
 use parking_lot::Mutex;
 use tempo_node::gossip::{
-    self, Frame, PeerControl, PeerEvent, TransportSender,
+    self, Frame, PeerControl, PeerEvent, Session, TransportSender,
     wire::{self, Version, v1, v2},
 };
 use test_case::{test_case, test_matrix};
@@ -206,8 +206,9 @@ struct Rig {
     marshal: StubMarshal,
     sink: StubSink,
     peer_control: StubPeerControl,
-    routes: Arc<Mutex<HashMap<B512, mpsc::Sender<Bytes>>>>,
-    outbound: HashMap<B512, mpsc::Receiver<Bytes>>,
+    routes: Arc<Mutex<HashMap<Session, mpsc::Sender<Bytes>>>>,
+    /// Keep the last session after disconnect so tests can inject delayed frames.
+    outbound: HashMap<B512, (Session, mpsc::Receiver<Bytes>)>,
     seen: HashMap<B512, Vec<Bytes>>,
     fixture: DkgFixture,
 }
@@ -215,17 +216,30 @@ struct Rig {
 impl Rig {
     fn connect(&mut self, peer: B512, version: Version) {
         let (outbound, receiver) = mpsc::channel(8);
-        self.routes.lock().insert(peer, outbound);
-        self.outbound.insert(peer, receiver);
+        let generation = self
+            .outbound
+            .get(&peer)
+            .map_or(0, |(last, _)| last.generation + 1);
+        let session = Session {
+            peer_id: peer,
+            generation,
+        };
+        self.routes.lock().insert(session, outbound);
+        self.outbound.insert(peer, (session, receiver));
         self.control
-            .send(PeerEvent::Up(peer, version))
+            .send(PeerEvent::Up(session, version))
             .expect("actor is running");
     }
 
+    fn session(&self, peer: B512) -> Session {
+        self.outbound[&peer].0
+    }
+
     fn disconnect(&self, peer: B512) {
-        self.routes.lock().remove(&peer);
+        let session = self.session(peer);
+        self.routes.lock().remove(&session);
         self.control
-            .send(PeerEvent::Down(peer))
+            .send(PeerEvent::Down(session))
             .expect("actor is running");
     }
 
@@ -273,7 +287,7 @@ impl Rig {
 
     async fn send(&self, peer: B512, frame: Bytes) {
         self.frames
-            .send(Frame::new(peer, frame))
+            .send(Frame::new(self.session(peer), frame))
             .await
             .expect("actor is running");
     }
@@ -283,7 +297,7 @@ impl Rig {
     /// Results are kept after each read so a wait loop cannot consume frames
     /// before an assertion checks them.
     fn relayed(&mut self, peer: B512) -> Vec<Bytes> {
-        let receiver = self.outbound.get_mut(&peer).expect("connected peer");
+        let (_, receiver) = self.outbound.get_mut(&peer).expect("connected peer");
         let seen = self.seen.entry(peer).or_default();
         while let Ok(frame) = receiver.try_recv() {
             seen.push(frame);
@@ -312,7 +326,7 @@ fn start_with(context: &mut deterministic::Context, verify_rate: NonZeroU32, ing
 
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     let (frames_tx, frames_rx) = mpsc::channel(64);
-    let routes = Arc::new(Mutex::new(HashMap::<B512, mpsc::Sender<Bytes>>::new()));
+    let routes = Arc::new(Mutex::new(HashMap::<Session, mpsc::Sender<Bytes>>::new()));
     let sender = TransportSender::new({
         let routes = Arc::clone(&routes);
         move |peer, frame| {
@@ -1016,7 +1030,7 @@ fn local_publication_takes_priority_over_peer_traffic() {
 
         let frame = rig.frame(51);
         rig.frames
-            .try_send(Frame::new(peer(1), frame.clone()))
+            .try_send(Frame::new(rig.session(peer(1)), frame.clone()))
             .expect("frame queue has capacity");
         rig.publish(51);
 
@@ -1444,6 +1458,49 @@ fn unsolicited_certificate_ends_the_connection() {
     });
 }
 
+/// Lifecycle events can overtake a requested certificate still in the frame queue.
+#[test_case(Version::V1)]
+#[test_case(Version::V2)]
+fn queued_certificate_never_belongs_to_a_reconnected_peer(version: Version) {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        let source = peer(1);
+        rig.connect(source, Version::V2);
+        say(&rig, source, v2::Message::Announce(round(5))).await;
+        wait_until(&context, || heard(&mut rig, source) == [v2::Message::Graft]).await;
+
+        // Queue all three events without yielding to the actor.
+        let old = v2::encode(&v2::Message::Finalization(rig.certificate(5)));
+        rig.frames
+            .try_send(Frame::new(rig.session(source), old))
+            .unwrap();
+        rig.disconnect(source);
+        rig.connect(source, version);
+
+        // A fresh frame behind the stale one proves the actor processed both.
+        rig.sink.answer(Ok(()));
+        match version {
+            Version::V1 => rig.send(source, rig.frame(6)).await,
+            Version::V2 => {
+                say(&rig, source, v2::Message::Announce(round(6))).await;
+                wait_until(&context, || metric(&context, "gossip_grafts_total") == 2).await;
+                say(&rig, source, v2::Message::Finalization(rig.certificate(6))).await;
+            }
+        }
+        wait_until(&context, || {
+            metric(&context, "gossip_latest_verified_view") == 6
+        })
+        .await;
+        assert!(rig.peer_control.penalized().is_empty());
+        assert!(rig.peer_control.disconnected().is_empty());
+        assert_eq!(rig.sink.requests(), [round(6)]);
+        assert_eq!(
+            metric(&context, "gossip_dropped_disconnected_peer_total"),
+            1
+        );
+    });
+}
+
 /// A healthy v1 fallback must not look like a working push path.
 #[test_traced]
 fn mixed_versions_attribute_only_verified_deliveries_to_their_source() {
@@ -1517,11 +1574,47 @@ fn verification_from_a_previous_graft_does_not_refresh_the_new_parent() {
         wait_until(&context, || metric(&context, "gossip_grafts_total") == 2).await;
         rig.sink.release(Ok(()));
         wait_until(&context, || metric(&context, "gossip_settled_total") == 1).await;
+        assert_eq!(metric(&context, "gossip_latest_verified_view"), 5);
         assert_eq!(metric(&context, "gossip_parent_present"), 1);
         assert_eq!(
             metric(&context, "gossip_parent_last_verified_timestamp_seconds"),
             0
         );
+    });
+}
+
+/// The original sender remains accountable, but disconnect the replacement
+/// only if it independently sent the same bad certificate.
+#[test_case(false)]
+#[test_case(true)]
+fn invalid_judgement_after_reconnect(resent: bool) {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        let source = peer(1);
+        let bad = v2::Message::Finalization(rig.certificate(5));
+        rig.connect(source, Version::V2);
+        say(&rig, source, v2::Message::Announce(round(5))).await;
+        wait_until(&context, || metric(&context, "gossip_grafts_total") == 1).await;
+        say(&rig, source, bad.clone()).await;
+        wait_until(&context, || rig.sink.requests().len() == 1).await;
+
+        rig.disconnect(source);
+        rig.connect(source, Version::V2);
+        say(&rig, source, v2::Message::Announce(round(5))).await;
+        wait_until(&context, || metric(&context, "gossip_grafts_total") == 2).await;
+        if resent {
+            say(&rig, source, bad).await;
+            wait_until(&context, || metric(&context, "gossip_slots") == 1).await;
+        }
+
+        rig.sink.release(Err(CertificateError::Invalid));
+        wait_until(&context, || !rig.peer_control.penalized().is_empty()).await;
+        assert_eq!(rig.peer_control.penalized(), [source]);
+        assert_eq!(
+            rig.peer_control.disconnected(),
+            if resent { vec![source] } else { vec![] }
+        );
+        assert_eq!(rig.sink.requests(), [round(5)]);
     });
 }
 

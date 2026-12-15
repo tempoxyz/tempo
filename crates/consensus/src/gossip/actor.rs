@@ -37,7 +37,7 @@ use commonware_runtime::{
 };
 use futures::{FutureExt as _, future::BoxFuture};
 use tempo_node::gossip::{
-    Frame, PeerControl, PeerEvent, TransportHandle, TransportSender,
+    Frame, PeerControl, PeerEvent, Session, TransportHandle, TransportSender,
     wire::{self, Version, v1, v2},
 };
 use tokio::{select, sync::mpsc};
@@ -220,7 +220,7 @@ impl Peer {
     fn offer(
         &mut self,
         sender: &TransportSender,
-        peer: PeerKey,
+        peer: Session,
         round: Round,
         frame: &Bytes,
     ) -> Result<bool, mpsc::error::TrySendError<Bytes>> {
@@ -240,7 +240,7 @@ impl Peer {
     fn tell(
         &mut self,
         sender: &TransportSender,
-        peer: PeerKey,
+        peer: Session,
         round: Round,
         frame: &Bytes,
     ) -> Result<bool, mpsc::error::TrySendError<Bytes>> {
@@ -267,7 +267,7 @@ struct Published {
 
 /// The peer a follower asked to push every certificate.
 struct Parent {
-    peer: PeerKey,
+    peer: Session,
     since: SystemTime,
     /// One bit per round whose certificate the driver verified while this peer
     /// was the parent, newest lowest. A set bit is a round another peer
@@ -281,21 +281,19 @@ struct Parent {
 /// The first announcement of a round whose certificate has not arrived.
 struct Awaited {
     round: Round,
-    announcer: PeerKey,
+    announcer: Session,
     due: SystemTime,
 }
 
 /// A certificate the driver is judging.
 struct Pending {
-    peer: PeerKey,
+    peer: Session,
     round: Round,
     id: CertificateId,
     receipt: Receipt,
 }
 
 type PendingJudgement = (Pending, Option<eyre::Result<(), CertificateError>>);
-
-type PeerKey = alloy_primitives::B512;
 
 /// Inputs and limits for the gossip actor.
 pub(crate) struct Config<K, P, M = crate::alias::marshal::Mailbox> {
@@ -374,12 +372,13 @@ pub(crate) struct Actor<TContext: Clock, K, P, M = crate::alias::marshal::Mailbo
     config: Config<K, P, M>,
     mailbox: mpsc::UnboundedReceiver<Message>,
 
-    /// Active logical peers and their certificate slots.
+    /// Keying peer state by session keeps queued frames and pending judgements
+    /// from being attributed to a reconnect with the same peer ID.
     ///
     /// Publication and scheduling scan every entry, so the actor relies on the
     /// RLPx network's peer limit to keep this map small. The map is ordered so
     /// that a run repeats exactly under the deterministic runtime.
-    peers: BTreeMap<PeerKey, Peer>,
+    peers: BTreeMap<Session, Peer>,
     latest: Option<Published>,
 
     pending: OptionFuture<BoxFuture<'static, PendingJudgement>>,
@@ -507,7 +506,11 @@ where
     }
 
     fn on_frame(&mut self, frame: Frame) {
-        let Frame { peer, frame, .. } = frame;
+        let Frame {
+            session: peer,
+            frame,
+            ..
+        } = frame;
 
         let Some(state) = self.peers.get(&peer) else {
             self.metrics.dropped_disconnected_peer.inc();
@@ -535,7 +538,7 @@ where
         }
     }
 
-    fn on_certificate(&mut self, peer: PeerKey, certificate: wire::Certificate) {
+    fn on_certificate(&mut self, peer: Session, certificate: wire::Certificate) {
         let round = certificate.round();
         let state = self.peers.get_mut(&peer).expect("peer was checked above");
 
@@ -619,7 +622,7 @@ where
 
     /// Records that the driver verified a certificate for `round` that `peer`
     /// delivered, and judges the parent by it.
-    fn on_delivered(&mut self, peer: PeerKey, round: Round) {
+    fn on_delivered(&mut self, peer: Session, round: Round) {
         if round <= self.delivered_round {
             return;
         }
@@ -640,7 +643,7 @@ where
         self.replace_slow_parent();
     }
 
-    fn on_announce(&mut self, peer: PeerKey, round: Round) {
+    fn on_announce(&mut self, peer: Session, round: Round) {
         if !self.config.ingest {
             return;
         }
@@ -689,7 +692,7 @@ where
     }
 
     /// Asks `peer` to push every certificate and makes it the parent.
-    fn graft(&mut self, peer: PeerKey, now: SystemTime) {
+    fn graft(&mut self, peer: Session, now: SystemTime) {
         if !self.send(peer, &v2::Message::Graft) {
             return;
         }
@@ -728,7 +731,7 @@ where
         self.metrics.prunes.inc();
     }
 
-    fn on_choke(&mut self, peer: PeerKey) {
+    fn on_choke(&mut self, peer: Session) {
         if !self.config.ingest {
             return;
         }
@@ -749,7 +752,7 @@ where
         }
     }
 
-    fn on_graft(&mut self, peer: PeerKey) {
+    fn on_graft(&mut self, peer: Session) {
         let pushed = self
             .peers
             .values()
@@ -812,12 +815,12 @@ where
         self.stop_pushing(oldest);
     }
 
-    fn on_prune(&mut self, peer: PeerKey) {
+    fn on_prune(&mut self, peer: Session) {
         self.stop_pushing(peer);
     }
 
     /// Stops pushing to `peer` and tells it so, unless it was already told.
-    fn stop_pushing(&mut self, peer: PeerKey) {
+    fn stop_pushing(&mut self, peer: Session) {
         let state = self.peers.get_mut(&peer).expect("peer is connected");
         if state.link.stop() {
             self.send(peer, &v2::Message::Choke);
@@ -825,7 +828,7 @@ where
         }
     }
 
-    fn on_get(&mut self, peer: PeerKey, after: Round) {
+    fn on_get(&mut self, peer: Session, after: Round) {
         let now = self.context.current();
         let state = self.peers.get_mut(&peer).expect("peer was checked above");
         // The peer receives every certificate anyway.
@@ -888,7 +891,7 @@ where
     ///
     /// A request that cannot be queued leaves the two sides with different
     /// views of the link, so the connection is closed and both start over.
-    fn send(&mut self, peer: PeerKey, message: &v2::Message) -> bool {
+    fn send(&mut self, peer: Session, message: &v2::Message) -> bool {
         let frame = v2::encode(message);
         let sent = self.config.transport.sender.try_send(peer, frame).is_ok();
         if !sent {
@@ -1088,7 +1091,7 @@ where
 
     /// Releases live quarantines covered by a processed epoch boundary.
     fn release_quarantines(&mut self, available: Epoch) {
-        let mut releasable: Vec<(ReadyTicket, PeerKey, Epoch)> = self
+        let mut releasable: Vec<(ReadyTicket, Session, Epoch)> = self
             .peers
             .iter()
             .filter_map(|(peer, state)| {
@@ -1113,7 +1116,7 @@ where
                 .expect("selected quarantine has a slot");
 
             debug!(
-                %peer,
+                peer = %peer.peer_id,
                 %epoch,
                 %available,
                 round = %slot.certificate.round(),
@@ -1211,7 +1214,7 @@ where
     ///
     /// The actor does not select the highest round because the value is not yet
     /// verified. A peer could claim a large round and starve all other peers.
-    fn next_candidate(&self) -> Option<PeerKey> {
+    fn next_candidate(&self) -> Option<Session> {
         self.peers
             .iter()
             .filter_map(|(peer, state)| {
@@ -1248,15 +1251,23 @@ where
                         .is_some_and(|parent| parent.peer == pending.peer),
                     self.context.current(),
                 );
-                self.on_delivered(pending.peer, pending.round);
+                // A result from a retired session advances finality but doesn't
+                // count for or against the current parent.
+                if self.peers.contains_key(&pending.peer) {
+                    self.on_delivered(pending.peer, pending.round);
+                }
                 self.advance_latest_verified_round(pending.round);
                 self.metrics.settled.inc();
             }
             Err(CertificateError::Invalid) => {
                 self.metrics.invalid.inc();
                 let mut peers = self.remove_certificate_slots(pending.id);
-                // The source may have disconnected, which already dropped its slot.
-                if !peers.contains(&pending.peer) {
+                // Reputation belongs to the peer. If a new session submitted
+                // the same invalid certificate, penalize the sender only once.
+                if !peers
+                    .iter()
+                    .any(|peer| peer.peer_id == pending.peer.peer_id)
+                {
                     peers.push(pending.peer);
                 }
                 for peer in peers {
@@ -1325,7 +1336,7 @@ where
     ///
     /// A terminal judgement settles all identical copies. A missing scheme is
     /// not terminal, so that outcome does not call this method.
-    fn remove_certificate_slots(&mut self, id: CertificateId) -> Vec<PeerKey> {
+    fn remove_certificate_slots(&mut self, id: CertificateId) -> Vec<Session> {
         let mut removed = Vec::new();
         for (peer, state) in &mut self.peers {
             if state.slot.as_ref().is_some_and(|slot| slot.id == id) {
@@ -1350,7 +1361,7 @@ where
         }
 
         debug!(
-            peer = %pending.peer,
+            peer = %pending.peer.peer_id,
             %required,
             round = %pending.round,
             "quarantining certificate until marshal processes its epoch boundary",
@@ -1382,13 +1393,13 @@ where
         self.metrics.pushing.set(pushing as i64);
     }
 
-    fn penalize(&mut self, peer: PeerKey) {
-        self.config.peer_control.penalize(peer);
+    fn penalize(&mut self, peer: Session) {
+        self.config.peer_control.penalize(peer.peer_id);
         self.metrics.penalties.inc();
     }
 
-    fn disconnect(&mut self, peer: PeerKey) {
-        self.config.peer_control.disconnect(peer);
+    fn disconnect(&mut self, peer: Session) {
+        self.config.peer_control.disconnect(peer.peer_id);
         self.metrics.disconnects.inc();
     }
 }

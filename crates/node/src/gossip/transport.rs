@@ -1,14 +1,14 @@
-//! Peer-keyed transport for the `tempo` subprotocol.
+//! Session-keyed transport for the `tempo` subprotocol.
 //!
-//! Consensus sees one logical connection per [`PeerId`]. It receives lifecycle
-//! events and inbound frames keyed only by the peer, and sends outbound frames
-//! the same way. Physical connection identities are not part of this interface.
+//! Consensus sees one [`Session`] per connected [`PeerId`]. Both directions
+//! carry the session so that a frame queued before a disconnect cannot affect
+//! a new subscription or be decoded with a newly negotiated version.
 //!
 //! Normally, that logical connection is backed by one RLPx connection. As a
 //! short-lived edge case, reth can expose both sides of a duplicate-connection
 //! race before it selects the survivor. The coordinator hides this window by
 //! accepting at most two equivalent physical connections: inbound frames from
-//! either use the same peer ID, while outbound frames are offered to both. Reth
+//! either use the same session, while outbound frames are offered to both. Reth
 //! remains responsible for selecting and closing the duplicate.
 //!
 //! Reth polls each physical [`Connection`] from its RLPx session task. The
@@ -102,6 +102,16 @@ const CONTROL_QUEUE: usize = 16;
 /// Bytes of inbound frames that may wait for the consensus layer.
 const FRAME_QUEUE_BYTES: usize = 8 * v2::MAX_FRAME_BYTES;
 
+/// One logical connection, from [`PeerEvent::Up`] to [`PeerEvent::Down`].
+/// Local to this transport; never sent on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Session {
+    /// The peer whose reputation persists across reconnects.
+    pub peer_id: PeerId,
+    /// Shared by overlapping connections, replaced on reconnect.
+    pub generation: u64,
+}
+
 /// Events for the consensus-facing logical peer.
 ///
 /// The coordinator emits [`PeerEvent::Up`] when it accepts the first physical
@@ -115,16 +125,16 @@ const FRAME_QUEUE_BYTES: usize = 8 * v2::MAX_FRAME_BYTES;
 pub enum PeerEvent {
     /// The logical peer became available for inbound and outbound traffic,
     /// speaking the given version.
-    Up(PeerId, Version),
+    Up(Session, Version),
     /// The logical peer no longer has an accepted physical connection.
-    Down(PeerId),
+    Down(Session),
 }
 
 /// An inbound frame that passed the transport's guards.
 #[derive(Debug)]
 pub struct Frame {
-    /// Peer that sent it.
-    pub peer: PeerId,
+    /// Session on which this frame arrived.
+    pub session: Session,
     /// Original frame bytes.
     pub frame: Bytes,
     /// The frame's share of [`FRAME_QUEUE_BYTES`], returned when the frame is dropped.
@@ -133,9 +143,9 @@ pub struct Frame {
 
 impl Frame {
     /// Creates a frame that does not count toward the transport's byte budget.
-    pub const fn new(peer: PeerId, frame: Bytes) -> Self {
+    pub const fn new(session: Session, frame: Bytes) -> Self {
         Self {
-            peer,
+            session,
             frame,
             _budget: None,
         }
@@ -143,7 +153,7 @@ impl Frame {
 }
 
 type SendResult = Result<(), mpsc::error::TrySendError<Bytes>>;
-type SendFrame = dyn Fn(PeerId, Bytes) -> SendResult + Send + Sync;
+type SendFrame = dyn Fn(Session, Bytes) -> SendResult + Send + Sync;
 
 /// Allows sending frames to the specified peers.
 #[derive(Clone)]
@@ -152,24 +162,24 @@ pub struct TransportSender {
 }
 
 impl TransportSender {
-    /// Creates a sender backed by a peer-routing function.
+    /// Creates a sender backed by a session-routing function.
     pub fn new<F>(send: F) -> Self
     where
-        F: Fn(PeerId, Bytes) -> SendResult + Send + Sync + 'static,
+        F: Fn(Session, Bytes) -> SendResult + Send + Sync + 'static,
     {
         Self {
             send: Arc::new(send),
         }
     }
 
-    /// Queues a frame for `peer`, encoded for the version the peer speaks.
+    /// Queues a frame encoded for the version negotiated by `session`.
     ///
     /// Success means the coordinator queue accepted the frame. It does not
     /// acknowledge delivery because the peer may disconnect before the frame is
     /// routed. Once routed, a certificate or announcement waits until a newer
     /// one replaces it.
-    pub fn try_send(&self, peer: PeerId, frame: Bytes) -> SendResult {
-        (self.send)(peer, frame)
+    pub fn try_send(&self, session: Session, frame: Bytes) -> SendResult {
+        (self.send)(session, frame)
     }
 }
 
@@ -214,7 +224,7 @@ pub struct Config {
     pub route_queue: usize,
 }
 
-/// The consensus-facing, peer-keyed view of the transport.
+/// The consensus-facing, session-keyed view of the transport.
 ///
 /// This interface intentionally exposes no physical connection identity.
 #[derive(Debug)]
@@ -223,7 +233,7 @@ pub struct TransportHandle {
     pub control: mpsc::UnboundedReceiver<PeerEvent>,
     /// Inbound frames.
     pub frames: mpsc::Receiver<Frame>,
-    /// Peer-keyed outbound routing.
+    /// Session-keyed outbound routing.
     pub sender: TransportSender,
 }
 
@@ -252,7 +262,7 @@ fn build(config: Config) -> (GossipProtocol, TransportCoordinator, TransportHand
         sent: FrameBytes::new("sent"),
     });
     let sender = TransportSender::new({
-        move |peer, frame| match outbound_tx.try_send((peer, frame)) {
+        move |session, frame| match outbound_tx.try_send((session, frame)) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full((_, frame))) => {
                 Err(mpsc::error::TrySendError::Full(frame))
@@ -343,7 +353,10 @@ impl Shared {
         });
 
         Connection {
-            peer,
+            session: Session {
+                peer_id: peer,
+                generation: id.0,
+            },
             version,
             id,
             state: ConnectionState::Registering(registration_rx),
@@ -374,7 +387,7 @@ impl Shared {
 #[derive(Debug)]
 struct TransportCoordinator {
     commands: mpsc::UnboundedReceiver<ConnectionCommand>,
-    outbound: mpsc::Receiver<(PeerId, Bytes)>,
+    outbound: mpsc::Receiver<(Session, Bytes)>,
     peers: HashMap<PeerId, PeerConnections>,
     peer_events: mpsc::UnboundedSender<PeerEvent>,
     metrics: Arc<GossipMetrics>,
@@ -419,20 +432,23 @@ impl TransportCoordinator {
         id: ConnectionId,
         registration: oneshot::Sender<Registration>,
     ) {
-        let accepted = match self.peers.entry(peer) {
+        let (connections, sent) = match self.peers.entry(peer) {
             Entry::Vacant(entry) => {
                 let connections = entry.insert(PeerConnections::new(id, version));
-                let outbound = connections.outbound.subscribe();
+                let session = Session {
+                    peer_id: peer,
+                    generation: connections.generation,
+                };
 
                 // The actor prioritizes lifecycle events over frames. Enqueueing `Up`
                 // before accepting registration ensures it creates peer state before
                 // this connection can forward inbound bytes.
-                let _ = self.peer_events.send(PeerEvent::Up(peer, version));
+                let _ = self.peer_events.send(PeerEvent::Up(session, version));
 
-                Registration::Accepted { outbound, sent: 0 }
+                (connections, 0)
             }
-            Entry::Occupied(mut entry) => {
-                let connections = entry.get_mut();
+            Entry::Occupied(entry) => {
+                let connections = entry.into_mut();
                 if connections.ids.len() >= MAX_CONNECTIONS_PER_PEER
                     || connections.version != version
                 {
@@ -450,38 +466,45 @@ impl TransportCoordinator {
                     Version::V1 => 0,
                     Version::V2 => connections.outbound.borrow().queued,
                 };
-                Registration::Accepted {
-                    outbound: connections.outbound.subscribe(),
-                    sent,
-                }
+                (connections, sent)
             }
         };
 
+        let accepted = Registration::Accepted {
+            generation: connections.generation,
+            outbound: connections.outbound.subscribe(),
+            sent,
+        };
         if registration.send(accepted).is_err() {
             self.unregister(peer, id);
         }
     }
 
     fn unregister(&mut self, peer: PeerId, id: ConnectionId) {
-        let empty = {
-            let Some(known) = self.peers.get_mut(&peer) else {
-                return;
-            };
-            let Some(index) = known.ids.iter().position(|known| *known == id) else {
-                return;
-            };
-            known.ids.swap_remove(index);
-            known.ids.is_empty()
+        let Entry::Occupied(mut entry) = self.peers.entry(peer) else {
+            return;
         };
-
-        if empty {
-            self.peers.remove(&peer);
-            let _ = self.peer_events.send(PeerEvent::Down(peer));
+        let known = entry.get_mut();
+        let Some(index) = known.ids.iter().position(|known| *known == id) else {
+            return;
+        };
+        known.ids.swap_remove(index);
+        if known.ids.is_empty() {
+            let session = Session {
+                peer_id: peer,
+                generation: entry.remove().generation,
+            };
+            let _ = self.peer_events.send(PeerEvent::Down(session));
         }
     }
 
-    fn on_outbound(&mut self, (peer, frame): (PeerId, Bytes)) {
-        let Some(peer) = self.peers.get(&peer) else {
+    fn on_outbound(&mut self, (session, frame): (Session, Bytes)) {
+        let Some(peer) = self
+            .peers
+            .get(&session.peer_id)
+            .filter(|peer| peer.generation == session.generation)
+        else {
+            self.metrics.dropped_stale_route.increment(1);
             return;
         };
         let version = peer.version;
@@ -505,6 +528,8 @@ enum ConnectionCommand {
 
 #[derive(Debug)]
 struct PeerConnections {
+    /// The first connection can leave while another still owns this session.
+    generation: u64,
     ids: Vec<ConnectionId>,
     version: Version,
     outbound: watch::Sender<Outbound>,
@@ -514,6 +539,7 @@ impl PeerConnections {
     fn new(id: ConnectionId, version: Version) -> Self {
         let (outbound, _) = watch::channel(Outbound::default());
         Self {
+            generation: id.0,
             ids: vec![id],
             version,
             outbound,
@@ -589,6 +615,8 @@ enum ConnectionState {
 #[derive(Debug)]
 enum Registration {
     Accepted {
+        /// The generation of the logical session this connection joined.
+        generation: u64,
         outbound: watch::Receiver<Outbound>,
         /// The last queued frame this connection does not send.
         sent: u64,
@@ -668,7 +696,8 @@ impl ConnectionHandler for GossipProtocolHandler {
 /// registration. Registration rejection or an invalid frame ends this satellite
 /// stream and therefore the containing RLPx connection.
 pub struct Connection<S = ProtocolConnection> {
-    peer: PeerId,
+    /// Starts with this connection's ID; registration adopts the existing generation for a duplicate.
+    session: Session,
     version: Version,
     id: ConnectionId,
     state: ConnectionState,
@@ -696,7 +725,12 @@ impl<S> Connection<S> {
         };
 
         match Pin::new(registration).poll(cx) {
-            Poll::Ready(Ok(Registration::Accepted { outbound, sent })) => {
+            Poll::Ready(Ok(Registration::Accepted {
+                generation,
+                outbound,
+                sent,
+            })) => {
+                self.session.generation = generation;
                 self.outbound = Some(WatchStream::new(outbound));
                 self.sent = sent;
                 self.state = ConnectionState::Active;
@@ -787,7 +821,7 @@ impl<S> Connection<S> {
             .shared
             .frames
             .try_send(Frame {
-                peer: self.peer,
+                session: self.session,
                 frame: frame.freeze().into(),
                 _budget: Some(budget),
             })
@@ -814,7 +848,7 @@ impl<S> Connection<S> {
                 Arc::clone(&self.shared.frame_budget).try_acquire_many_owned(frame.len() as u32)
         {
             let frame = Frame {
-                peer: self.peer,
+                session: self.session,
                 frame,
                 _budget: Some(budget),
             };
@@ -840,7 +874,7 @@ impl<S> Connection<S> {
         self.waiting = Some(Box::pin(deliver(
             Arc::clone(&self.shared),
             Arc::clone(&self.admission),
-            self.peer,
+            self.session,
             frame,
             admitted,
         )));
@@ -907,7 +941,7 @@ impl<S> Connection<S> {
 async fn deliver(
     shared: Arc<Shared>,
     admission: Arc<DefaultDirectRateLimiter>,
-    peer: PeerId,
+    session: Session,
     frame: Bytes,
     mut admitted: bool,
 ) {
@@ -930,7 +964,7 @@ async fn deliver(
     let _ = shared
         .frames
         .send(Frame {
-            peer,
+            session,
             frame,
             _budget: Some(budget),
         })
@@ -964,7 +998,7 @@ where
 impl<S> Drop for Connection<S> {
     fn drop(&mut self) {
         let _ = self.shared.commands.send(ConnectionCommand::Unregister {
-            peer: self.peer,
+            peer: self.session.peer_id,
             id: self.id,
         });
     }
@@ -1018,6 +1052,8 @@ struct GossipMetrics {
     frames_received: Counter,
     /// Frames dropped while their physical connection is registering.
     dropped_registering: Counter,
+    /// Outbound frames whose session ended before the coordinator routed them.
+    dropped_stale_route: Counter,
     /// tempo/1 frames dropped because this node does not ingest gossip.
     dropped_not_ingesting: Counter,
     /// Frames dropped for exceeding the maximum frame size.
@@ -1048,7 +1084,7 @@ mod tests {
     use commonware_consensus::types::{Epoch, Round, View};
     use futures::{future::poll_fn, stream};
     use governor::{RateLimiter, clock::FakeRelativeClock};
-    use test_case::test_case;
+    use test_case::{test_case, test_matrix};
     use tokio_stream::wrappers::UnboundedReceiverStream;
 
     use super::*;
@@ -1082,6 +1118,15 @@ mod tests {
 
     fn connection<S>(handler: &GossipProtocolHandler, peer: PeerId, conn: S) -> Connection<S> {
         handler.shared.on_connection(peer, handler.version, conn)
+    }
+
+    fn take_up(transport: &mut TransportHandle, peer: PeerId, version: Version) -> Session {
+        let PeerEvent::Up(session, negotiated) = transport.control.try_recv().unwrap() else {
+            panic!("expected a new session");
+        };
+        assert_eq!(session.peer_id, peer);
+        assert_eq!(negotiated, version);
+        session
     }
 
     async fn register<S>(connection: &mut Connection<S>) -> bool
@@ -1165,15 +1210,13 @@ mod tests {
 
         let command = coordinator.commands.recv().await.unwrap();
         coordinator.on_command(command);
-        assert!(
-            matches!(transport.control.recv().await, Some(PeerEvent::Up(known, Version::V1)) if known == peer)
-        );
+        let session = take_up(&mut transport, peer, Version::V1);
 
         inbound_tx.send(after_registration.clone()).unwrap();
         assert!(futures::poll!(connection.next()).is_pending());
         assert!(matches!(connection.state, ConnectionState::Active));
         let received = transport.frames.recv().await.unwrap();
-        assert_eq!(received.peer, peer);
+        assert_eq!(received.session, session);
         assert_eq!(received.frame.as_ref(), after_registration.as_ref());
         assert!(matches!(
             transport.frames.try_recv(),
@@ -1231,9 +1274,7 @@ mod tests {
 
         let mut first = connection(&handler, peer, stream::pending::<BytesMut>());
         assert!(register(&mut first).await);
-        assert!(
-            matches!(transport.control.recv().await, Some(PeerEvent::Up(known, Version::V1)) if known == peer)
-        );
+        let session = take_up(&mut transport, peer, Version::V1);
 
         let mut second = connection(&handler, peer, stream::pending::<BytesMut>());
         assert!(register(&mut second).await);
@@ -1257,7 +1298,7 @@ mod tests {
 
         drop(first);
         assert!(
-            matches!(transport.control.recv().await, Some(PeerEvent::Down(known)) if known == peer)
+            matches!(transport.control.recv().await, Some(PeerEvent::Down(known)) if known == session)
         );
         assert!(matches!(
             transport.control.try_recv(),
@@ -1274,12 +1315,13 @@ mod tests {
         let mut second = connection(&handler, peer, stream::pending::<BytesMut>());
         assert!(register(&mut first).await);
         assert!(register(&mut second).await);
-        assert!(
-            matches!(transport.control.recv().await, Some(PeerEvent::Up(known, Version::V1)) if known == peer)
-        );
+        let session = take_up(&mut transport, peer, Version::V1);
 
         let outbound = Bytes::from_static(b"outbound");
-        transport.sender.try_send(peer, outbound.clone()).unwrap();
+        transport
+            .sender
+            .try_send(session, outbound.clone())
+            .unwrap();
         assert_eq!(next_outbound(&mut first).await, outbound);
         assert_eq!(next_outbound(&mut second).await, outbound);
 
@@ -1293,14 +1335,11 @@ mod tests {
             second.on_inbound(from_second.clone()),
             InboundAction::Continue
         ));
-        assert_eq!(
-            transport.frames.try_recv().unwrap().frame.as_ref(),
-            from_first.as_ref()
-        );
-        assert_eq!(
-            transport.frames.try_recv().unwrap().frame.as_ref(),
-            from_second.as_ref()
-        );
+        for expected in [from_first, from_second] {
+            let received = transport.frames.try_recv().unwrap();
+            assert_eq!(received.session, session);
+            assert_eq!(received.frame.as_ref(), expected.as_ref());
+        }
 
         drop(first);
         assert!(matches!(
@@ -1309,12 +1348,15 @@ mod tests {
         ));
 
         let remaining = Bytes::from_static(b"remaining");
-        transport.sender.try_send(peer, remaining.clone()).unwrap();
+        transport
+            .sender
+            .try_send(session, remaining.clone())
+            .unwrap();
         assert_eq!(next_outbound(&mut second).await, remaining);
 
         drop(second);
         assert!(
-            matches!(transport.control.recv().await, Some(PeerEvent::Down(known)) if known == peer)
+            matches!(transport.control.recv().await, Some(PeerEvent::Down(known)) if known == session)
         );
         assert!(matches!(
             transport.control.try_recv(),
@@ -1330,19 +1372,17 @@ mod tests {
         let command = coordinator.commands.recv().await.unwrap();
         coordinator.on_command(command);
         assert!(register(&mut first).await);
-        assert!(
-            matches!(transport.control.recv().await, Some(PeerEvent::Up(known, Version::V1)) if known == peer)
-        );
+        let session = take_up(&mut transport, peer, Version::V1);
 
         transport
             .sender
-            .try_send(peer, Bytes::from_static(b"stale"))
+            .try_send(session, Bytes::from_static(b"stale"))
             .unwrap();
         let outbound = coordinator.outbound.recv().await.unwrap();
         coordinator.on_outbound(outbound);
 
         let latest = Bytes::from_static(b"latest");
-        transport.sender.try_send(peer, latest.clone()).unwrap();
+        transport.sender.try_send(session, latest.clone()).unwrap();
         let outbound = coordinator.outbound.recv().await.unwrap();
         coordinator.on_outbound(outbound);
 
@@ -1364,7 +1404,7 @@ mod tests {
             coordinator.on_command(command);
         }
         assert!(
-            matches!(transport.control.recv().await, Some(PeerEvent::Down(known)) if known == peer)
+            matches!(transport.control.recv().await, Some(PeerEvent::Down(known)) if known == session)
         );
     }
 
@@ -1379,14 +1419,14 @@ mod tests {
         let mut connection = connection(&handler, peer, stream::iter([oversized]));
 
         assert!(
-            matches!(transport.control.recv().await, Some(PeerEvent::Up(known, Version::V1)) if known == peer)
+            matches!(transport.control.recv().await, Some(PeerEvent::Up(known, Version::V1)) if known.peer_id == peer)
         );
 
         assert!(connection.next().await.is_none());
         assert!(matches!(connection.state, ConnectionState::Rejected));
         drop(connection);
         assert!(
-            matches!(transport.control.recv().await, Some(PeerEvent::Down(known)) if known == peer)
+            matches!(transport.control.recv().await, Some(PeerEvent::Down(known)) if known.peer_id == peer)
         );
         assert!(matches!(
             transport.frames.try_recv(),
@@ -1471,10 +1511,7 @@ mod tests {
         let command = coordinator.commands.recv().await.unwrap();
         coordinator.on_command(command);
         assert!(register(&mut connection).await);
-        assert!(matches!(
-            transport.control.recv().await,
-            Some(PeerEvent::Up(known, Version::V2)) if known == peer
-        ));
+        let session = take_up(&mut transport, peer, Version::V2);
 
         let stale_announce = v2::encode(&v2::Message::Announce(round(1)));
         let stale_certificate = certificate(1, 64);
@@ -1492,7 +1529,7 @@ mod tests {
             sent[2].clone(),
             sent[3].clone(),
         ] {
-            transport.sender.try_send(peer, queued).unwrap();
+            transport.sender.try_send(session, queued).unwrap();
             let outbound = coordinator.outbound.recv().await.unwrap();
             coordinator.on_outbound(outbound);
         }
@@ -1516,17 +1553,18 @@ mod tests {
     /// that `Choke` for the answer.
     #[tokio::test]
     async fn certificate_is_sent_before_a_later_choke() {
-        let (handler, mut coordinator, transport) = build_protocol(test_config(), Version::V2);
+        let (handler, mut coordinator, mut transport) = build_protocol(test_config(), Version::V2);
         let peer = PeerId::with_last_byte(6);
         let mut connection = connection(&handler, peer, stream::pending::<BytesMut>());
         let command = coordinator.commands.recv().await.unwrap();
         coordinator.on_command(command);
         assert!(register(&mut connection).await);
+        let session = take_up(&mut transport, peer, Version::V2);
 
         let answer = certificate(1, 64);
         let choke = v2::encode(&v2::Message::Choke);
         for queued in [answer.clone(), choke.clone()] {
-            transport.sender.try_send(peer, queued).unwrap();
+            transport.sender.try_send(session, queued).unwrap();
             let outbound = coordinator.outbound.recv().await.unwrap();
             coordinator.on_outbound(outbound);
         }
@@ -1540,18 +1578,19 @@ mod tests {
     async fn connection_that_leaves_requests_unread_is_closed() {
         let mut config = test_config();
         config.route_queue = CONTROL_QUEUE + 1;
-        let (handler, mut coordinator, transport) = build_protocol(config, Version::V2);
+        let (handler, mut coordinator, mut transport) = build_protocol(config, Version::V2);
         let peer = PeerId::with_last_byte(7);
         let mut connection = connection(&handler, peer, stream::pending::<BytesMut>());
         let command = coordinator.commands.recv().await.unwrap();
         coordinator.on_command(command);
         assert!(register(&mut connection).await);
+        let session = take_up(&mut transport, peer, Version::V2);
 
         for queued in 0..CONTROL_QUEUE {
             transport
                 .sender
                 .try_send(
-                    peer,
+                    session,
                     v2::encode(&v2::Message::Get {
                         after: round(queued as u64),
                     }),
@@ -1570,7 +1609,7 @@ mod tests {
             transport
                 .sender
                 .try_send(
-                    peer,
+                    session,
                     v2::encode(&v2::Message::Get {
                         after: round(queued),
                     }),
@@ -1585,15 +1624,16 @@ mod tests {
 
     #[tokio::test]
     async fn tempo_2_duplicate_connection_sends_only_later_frames() {
-        let (handler, mut coordinator, transport) = build_protocol(test_config(), Version::V2);
+        let (handler, mut coordinator, mut transport) = build_protocol(test_config(), Version::V2);
         let peer = PeerId::with_last_byte(8);
         let mut first = connection(&handler, peer, stream::pending::<BytesMut>());
         let command = coordinator.commands.recv().await.unwrap();
         coordinator.on_command(command);
         assert!(register(&mut first).await);
+        let session = take_up(&mut transport, peer, Version::V2);
 
         let before = v2::encode(&v2::Message::Graft);
-        transport.sender.try_send(peer, before.clone()).unwrap();
+        transport.sender.try_send(session, before.clone()).unwrap();
         let outbound = coordinator.outbound.recv().await.unwrap();
         coordinator.on_outbound(outbound);
 
@@ -1604,13 +1644,63 @@ mod tests {
         assert!(futures::poll!(second.next()).is_pending());
 
         let after = v2::encode(&v2::Message::Prune);
-        transport.sender.try_send(peer, after.clone()).unwrap();
+        transport.sender.try_send(session, after.clone()).unwrap();
         let outbound = coordinator.outbound.recv().await.unwrap();
         coordinator.on_outbound(outbound);
 
         assert_eq!(next_outbound(&mut first).await, before);
         assert_eq!(next_outbound(&mut first).await, after);
         assert_eq!(next_outbound(&mut second).await, after);
+    }
+
+    /// The route may run before, between, or after unregister and register.
+    #[test_matrix([Version::V1, Version::V2], [0, 1, 2])]
+    #[tokio::test]
+    async fn queued_graft_never_reaches_a_replacement_session(version: Version, route_at: usize) {
+        let (protocol, mut coordinator, mut transport) = build(test_config());
+        let peer = PeerId::with_last_byte(1);
+        let first = protocol
+            .shared
+            .on_connection(peer, Version::V2, stream::pending::<BytesMut>());
+        let command = coordinator.commands.try_recv().unwrap();
+        coordinator.on_command(command);
+        let old = take_up(&mut transport, peer, Version::V2);
+        transport
+            .sender
+            .try_send(old, v2::encode(&v2::Message::Graft))
+            .unwrap();
+        drop(first);
+        let mut next = protocol
+            .shared
+            .on_connection(peer, version, stream::pending::<BytesMut>());
+        for step in 0..3 {
+            if step == route_at {
+                let outbound = coordinator.outbound.try_recv().unwrap();
+                coordinator.on_outbound(outbound);
+            } else {
+                let command = coordinator.commands.try_recv().unwrap();
+                coordinator.on_command(command);
+            }
+        }
+
+        assert!(
+            matches!(transport.control.try_recv(), Ok(PeerEvent::Down(session)) if session == old)
+        );
+        let current = take_up(&mut transport, peer, version);
+        assert_ne!(current, old);
+        assert!(futures::poll!(next.next()).is_pending());
+
+        let fresh = match version {
+            Version::V1 => Bytes::from_static(b"fresh"),
+            Version::V2 => v2::encode(&v2::Message::Announce(round(2))),
+        };
+        transport.sender.try_send(current, fresh.clone()).unwrap();
+        let outbound = coordinator.outbound.try_recv().unwrap();
+        coordinator.on_outbound(outbound);
+        assert_eq!(
+            futures::poll!(next.next()),
+            Poll::Ready(Some(BytesMut::from(fresh.as_ref())))
+        );
     }
 
     #[tokio::test]
@@ -1623,10 +1713,7 @@ mod tests {
 
         let mut first = connection(&v2, peer, stream::pending::<BytesMut>());
         assert!(register(&mut first).await);
-        assert!(matches!(
-            transport.control.recv().await,
-            Some(PeerEvent::Up(known, Version::V2)) if known == peer
-        ));
+        assert_eq!(take_up(&mut transport, peer, Version::V2), first.session);
 
         let mut second = connection(&v1, peer, stream::pending::<BytesMut>());
         assert!(!register(&mut second).await);
@@ -1843,7 +1930,7 @@ mod tests {
                 deliver_waiting(&mut connections[2]).await;
             }
             let received = transport.frames.try_recv().unwrap();
-            assert_eq!(received.peer, PeerId::with_last_byte(peer));
+            assert_eq!(received.session.peer_id, PeerId::with_last_byte(peer));
             assert_eq!(received.frame, choke);
         }
     }

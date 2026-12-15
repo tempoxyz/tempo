@@ -42,7 +42,7 @@ use commonware_utils::{NZU32, NZUsize, probability};
 use parking_lot::Mutex;
 use rand::Rng as _;
 use tempo_node::gossip::{
-    Frame, PeerControl, PeerEvent, TransportHandle, TransportSender,
+    Frame, PeerControl, PeerEvent, Session, TransportHandle, TransportSender,
     wire::{self, Version, v2},
 };
 use test_case::test_case;
@@ -72,10 +72,14 @@ fn identity(node: usize) -> Identity {
     ed25519::PrivateKey::from_seed(node as u64).public_key()
 }
 
-fn key(node: usize) -> B512 {
+/// These scenarios open each link only once.
+fn session(node: usize) -> Session {
     let mut key = B512::ZERO;
     key[56..].copy_from_slice(&(node as u64).to_be_bytes());
-    key
+    Session {
+        peer_id: key,
+        generation: 0,
+    }
 }
 
 fn node_of(key: B512) -> usize {
@@ -318,7 +322,7 @@ impl Simulation {
                     *bytes += frame.len() as u64;
                 }
                 if inbound
-                    .send(Frame::new(key(identities[&from]), frame))
+                    .send(Frame::new(session(identities[&from]), frame))
                     .await
                     .is_err()
                 {
@@ -343,9 +347,11 @@ impl Simulation {
                     _ => {}
                 }
             }
-            sender
-                .lock()
-                .send(Recipients::One(identity(node_of(peer))), frame.0, false);
+            sender.lock().send(
+                Recipients::One(identity(node_of(peer.peer_id))),
+                frame.0,
+                false,
+            );
             Ok(())
         });
 
@@ -587,7 +593,7 @@ impl Simulation {
             self.nodes[from].neighbors.lock().insert(to);
             if let Some(events) = &self.nodes[from].events {
                 events
-                    .send(PeerEvent::Up(key(to), version))
+                    .send(PeerEvent::Up(session(to), version))
                     .expect("the actor is running");
             }
         }
@@ -663,7 +669,7 @@ impl Simulation {
                 self.nodes[from].neighbors.lock().remove(&to);
                 if let Some(events) = &self.nodes[from].events {
                     events
-                        .send(PeerEvent::Down(key(to)))
+                        .send(PeerEvent::Down(session(to)))
                         .expect("the actor is running");
                 }
             }
