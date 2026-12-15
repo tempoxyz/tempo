@@ -3559,10 +3559,6 @@ mod tests {
                 .insert_value(fork.into(), activation)
                 .unwrap();
         }
-        genesis
-            .config
-            .extra_fields
-            .insert("t16Time".into(), serde_json::Value::Null);
         let chainspec = Arc::new(TempoChainSpec::from_genesis(genesis));
         let mut db = InMemoryDB::default();
         let mut executor = TestExecutorBuilder::default()
