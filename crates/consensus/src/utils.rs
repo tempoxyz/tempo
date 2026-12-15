@@ -43,6 +43,10 @@ impl<F> OptionFuture<F> {
         Self::new(None)
     }
 
+    #[cfg_attr(
+        not(feature = "follow"),
+        allow(dead_code, reason = "only the follow engine uses this")
+    )]
     pub(crate) fn some(fut: F) -> Self {
         Self::new(Some(fut))
     }

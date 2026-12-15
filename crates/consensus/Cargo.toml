@@ -30,8 +30,8 @@ tempo-telemetry-util.workspace = true
 alloy-consensus.workspace = true
 alloy-primitives.workspace = true
 alloy-provider.workspace = true
-alloy-pubsub.workspace = true
-alloy-rpc-client = { workspace = true, features = ["ws-base"] }
+alloy-pubsub = { workspace = true, optional = true }
+alloy-rpc-client = { workspace = true, features = ["ws-base"], optional = true }
 alloy-rpc-types-engine.workspace = true
 alloy-rpc-types-eth.workspace = true
 alloy-rlp.workspace = true
@@ -52,7 +52,7 @@ commonware-math.workspace = true
 commonware-p2p.workspace = true
 commonware-parallel.workspace = true
 commonware-resolver.workspace = true
-commonware-runtime = { workspace = true, features = ["external"] }
+commonware-runtime.workspace = true
 commonware-stream.workspace = true
 commonware-storage.workspace = true
 commonware-utils.workspace = true
@@ -77,7 +77,7 @@ reth-ethereum.workspace = true
 reth-node-builder.workspace = true
 reth-node-core.workspace = true
 reth-network-api.workspace = true
-reth-network-p2p.workspace = true
+reth-network-p2p = { workspace = true, optional = true }
 reth-primitives-traits.workspace = true
 reth-provider.workspace = true
 reth-stages-types.workspace = true
@@ -85,18 +85,29 @@ reth-stages-types.workspace = true
 thiserror.workspace = true
 
 tokio = { workspace = true, features = ["macros", "sync", "net", "rt", "time"] }
-tokio-stream = { workspace = true, features = ["sync"] }
-tower.workspace = true
+tokio-stream = { workspace = true, features = ["sync"], optional = true }
+tower = { workspace = true, optional = true }
 tracing.workspace = true
-url.workspace = true
+url = { workspace = true, optional = true }
 
 antithesis_sdk = { workspace = true, optional = true }
 serde_json = { workspace = true, default-features = true, optional = true }
 
 [dev-dependencies]
+# Tests compile the follow engine, which needs `Pacer`, and drive execution nodes on tokio
+# from the deterministic runtime.
+commonware-runtime = { workspace = true, features = ["external"] }
 tempo-dkg-onchain-artifacts = { workspace = true, features = ["test-utils"] }
 tempo-precompiles = { workspace = true, features = ["test-utils"] }
 tempo-primitives = { workspace = true, features = ["arbitrary", "test-utils"] }
+
+# The follow engine's own dependencies, which `follow` turns on outside tests.
+alloy-pubsub.workspace = true
+alloy-rpc-client = { workspace = true, features = ["ws-base"] }
+reth-network-p2p.workspace = true
+tokio-stream = { workspace = true, features = ["sync"] }
+tower.workspace = true
+url.workspace = true
 
 # Constructing `TempoBuiltPayload` values in the executor test harness.
 reth-ethereum-engine-primitives.workspace = true
@@ -112,4 +123,16 @@ tracing-subscriber.workspace = true
 
 [features]
 default = []
+# The follow engine, which paces engine-API calls through `commonware_runtime::Pacer`. It turns
+# on the runtime's `external` feature, under which the deterministic runtime sleeps for real
+# every cycle; builds that drive the actors in pure simulation leave it off.
+follow = [
+    "commonware-runtime/external",
+    "dep:alloy-pubsub",
+    "dep:alloy-rpc-client",
+    "dep:reth-network-p2p",
+    "dep:tokio-stream",
+    "dep:tower",
+    "dep:url",
+]
 fuzz = ["dep:antithesis_sdk", "antithesis_sdk/full", "dep:serde_json"]

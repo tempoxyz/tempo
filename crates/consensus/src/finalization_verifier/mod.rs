@@ -53,6 +53,10 @@ impl FinalizationVerifier {
         }
     }
 
+    #[cfg_attr(
+        not(feature = "follow"),
+        allow(dead_code, reason = "only the follow engine uses this")
+    )]
     pub(crate) fn with_scheme_provider(self, scheme_provider: SchemeProvider) -> Self {
         Self {
             scheme_provider,
