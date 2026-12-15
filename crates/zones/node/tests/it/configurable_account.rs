@@ -364,7 +364,7 @@ pub(crate) fn approve_outbox() -> Call {
 /// A zone whose dev account holds pathUSD, with its chain and the dev address.
 async fn funded_zone() -> eyre::Result<(ZoneTestNode, L1Fixture, Chain, Address)> {
     reth_tracing::init_test_tracing();
-    let genesis = zone_node::genesis::genesis_template()?;
+    let genesis = zone_chainspec::genesis_template()?;
     let (zone, mut fixture) =
         start_local_zone_with_fixture_and_withdrawal_batch_interval(1114, 10, 8, genesis).await?;
     let chain = Chain::connect(zone.provider(), TEMPO_T0_BASE_FEE).await?;

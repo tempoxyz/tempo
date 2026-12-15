@@ -3427,7 +3427,7 @@ dependencies = [
  "crc-fast",
  "ctutils",
  "curve25519-dalek 5.1.0",
- "ecdsa 0.17.0",
+ "ecdsa 0.17.1",
  "fixedbitset",
  "getrandom 0.2.17",
  "getrandom 0.4.3",
@@ -4105,9 +4105,9 @@ dependencies = [
 
 [[package]]
 name = "crypto-bigint"
-version = "0.7.6"
+version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bb08299a6046833a879ace115697f12fd2bd6c8d3e93c909ffc9e0738e7cae0"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
 dependencies = [
  "cpubits",
  "ctutils",
@@ -4325,7 +4325,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.6",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -4695,13 +4695,13 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der 0.8.2",
  "digest 0.11.3",
- "elliptic-curve 0.14.1",
+ "elliptic-curve 0.14.3",
  "rfc6979 0.6.0",
  "serdect 0.4.3",
  "signature 3.0.0",
@@ -4778,12 +4778,12 @@ dependencies = [
 
 [[package]]
 name = "elliptic-curve"
-version = "0.14.1"
+version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d65aa39b3a5c1c9c1b745c9a019234bb7a21b77abcb4f4d266d706e2d577d65"
+checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
 dependencies = [
  "base16ct 1.0.0",
- "crypto-bigint 0.7.6",
+ "crypto-bigint 0.7.12",
  "crypto-common 0.2.2",
  "digest 0.11.3",
  "ff 0.14.0",
@@ -7041,8 +7041,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
 dependencies = [
  "cpubits",
- "ecdsa 0.17.0",
- "elliptic-curve 0.14.1",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
  "primeorder 0.14.0",
  "serdect 0.4.3",
  "sha2 0.11.0",
@@ -8405,8 +8405,8 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
 dependencies = [
- "ecdsa 0.17.0",
- "elliptic-curve 0.14.1",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
  "primefield",
  "primeorder 0.14.0",
  "serdect 0.4.3",
@@ -8920,7 +8920,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c555a6e4eb7d4e158fcb028c835c3b8642206ddc279b5c6b202ef9a8bdb592f4"
 dependencies = [
- "crypto-bigint 0.7.6",
+ "crypto-bigint 0.7.12",
  "crypto-common 0.2.2",
  "ff 0.14.0",
  "rand_core 0.10.1",
@@ -8944,7 +8944,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
 dependencies = [
- "elliptic-curve 0.14.1",
+ "elliptic-curve 0.14.3",
  "once_cell",
  "primefield",
  "serdect 0.4.3",
@@ -12681,7 +12681,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
 dependencies = [
- "crypto-bigint 0.7.6",
+ "crypto-bigint 0.7.12",
  "hmac 0.13.0",
 ]
 
@@ -14359,7 +14359,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.59.0",
@@ -14367,7 +14367,7 @@ dependencies = [
 
 [[package]]
 name = "tempo"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy",
  "alloy-consensus",
@@ -14551,7 +14551,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-consensus"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "age",
  "alloy-consensus",
@@ -14631,7 +14631,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-consensus-config"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "age",
  "commonware-codec",
@@ -14667,7 +14667,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-corpus"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -14716,7 +14716,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-dkg-onchain-artifacts"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "bytes",
  "commonware-codec",
@@ -14730,7 +14730,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-e2e"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy",
  "alloy-genesis",
@@ -14786,7 +14786,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-evm"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -14849,7 +14849,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-ext"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "clap",
  "dirs-next",
@@ -14868,7 +14868,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-eyre"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "eyre",
  "indenter",
@@ -14876,7 +14876,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-faucet"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy",
  "clap",
@@ -14888,7 +14888,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-fuzz-engine"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -14922,7 +14922,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-fuzz-harness"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -14940,7 +14940,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-fuzz-types"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy-primitives",
  "evm2",
@@ -14964,7 +14964,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-invariants"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -14980,7 +14980,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-nitro-attestation"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "arrayvec",
  "aws-lc-rs",
@@ -15006,7 +15006,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-node"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy",
  "alloy-eips",
@@ -15092,7 +15092,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-node-launcher"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "eyre",
  "futures",
@@ -15103,7 +15103,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-payload-builder"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -15143,7 +15143,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-payload-types"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -15167,7 +15167,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-precompiles"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy",
  "alloy-json-abi",
@@ -15210,7 +15210,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-precompiles-macros"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy",
  "proc-macro2",
@@ -15265,7 +15265,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-state-bloat"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -15296,7 +15296,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-telemetry-util"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "eyre",
  "jiff",
@@ -15305,7 +15305,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-transaction-pool"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -15348,7 +15348,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-validator-config"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy-primitives",
  "commonware-codec",
@@ -15378,7 +15378,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-xtask"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy",
  "alloy-consensus",
@@ -15520,7 +15520,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-zones-antithesis"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy",
  "antithesis_sdk",
@@ -17715,7 +17715,6 @@ dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
  "alloy-eips",
- "alloy-genesis",
  "alloy-primitives",
  "alloy-provider",
  "alloy-rlp",
@@ -17725,13 +17724,13 @@ dependencies = [
  "evm2",
  "eyre",
  "reth-chainspec",
+ "reth-consensus",
  "reth-evm",
  "reth-evm-ethereum",
  "reth-execution-types",
  "reth-primitives-traits",
  "reth-trie-common",
  "serde",
- "serde_json",
  "tempo-alloy",
  "tempo-chainspec",
  "tempo-contracts",
@@ -17750,22 +17749,16 @@ dependencies = [
 
 [[package]]
 name = "zone-fuzz-harness"
-version = "1.19.3"
+version = "1.19.4"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
  "alloy-genesis",
  "alloy-primitives",
- "alloy-rlp",
  "alloy-sol-types",
  "bincode",
  "evm2",
- "reth-chainspec",
- "reth-consensus",
  "reth-evm",
- "reth-primitives-traits",
- "serde",
- "serde_json",
  "tempo-chainspec",
  "tempo-contracts",
  "tempo-evm",
@@ -17774,7 +17767,6 @@ dependencies = [
  "tempo-precompiles",
  "tempo-primitives",
  "test-case",
- "thiserror 2.0.21",
  "zone-chainspec",
  "zone-evm",
  "zone-precompiles",
@@ -17869,7 +17861,6 @@ dependencies = [
  "reth-cli-commands",
  "reth-cli-runner",
  "reth-cli-util",
- "reth-consensus",
  "reth-db-api",
  "reth-eth-wire-types",
  "reth-ethereum",

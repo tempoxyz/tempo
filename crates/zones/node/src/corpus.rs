@@ -426,8 +426,7 @@ mod tests {
         state.insert_account_storage(&TEMPO_STATE_ADDRESS, &TEMPO_BLOCK_NUMBER_SLOT, &U256::ZERO);
         // A regular transaction pays its fee in the token the zone genesis deploys.
         if call.is_some() {
-            let genesis: alloy_genesis::Genesis =
-                serde_json::from_str(include_str!("../assets/zone-dev-genesis.json")).unwrap();
+            let genesis = zone_chainspec::genesis_template().unwrap();
             for (address, account) in &genesis.alloc {
                 state.insert_account_info(
                     address,
