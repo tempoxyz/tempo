@@ -898,7 +898,7 @@ fn generate_consensus_config(
         _ => {}
     }
 
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed.unwrap_or_else(rand_08::random::<u64>));
+    let mut rng = seed.map_or_else(rand::make_rng, rand::rngs::StdRng::seed_from_u64);
 
     let mut signer_keys = repeat_with(|| PrivateKey::random(&mut rng))
         .take(validators.len())
