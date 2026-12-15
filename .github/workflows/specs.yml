@@ -9,11 +9,7 @@ on:
       - "Cargo.lock"
       - "**/Cargo.toml"
       - "!crates/corpus/Cargo.toml"
-      - "!crates/fuzz-engine/Cargo.toml"
-      - "!crates/zones/fuzz-harness/Cargo.toml"
-      - "!crates/fuzz-harness/Cargo.toml"
       - "!crates/fuzz-types/Cargo.toml"
-      - "!crates/invariants/Cargo.toml"
       - "!crates/nitro-attestation/fuzz/Cargo.toml"
       - "tips/verify/**"
       - "crates/alloy/**"
@@ -70,11 +66,7 @@ jobs:
               - 'Cargo.lock'
               - '**/Cargo.toml'
               - '!crates/corpus/Cargo.toml'
-              - '!crates/fuzz-engine/Cargo.toml'
-              - '!crates/zones/fuzz-harness/Cargo.toml'
-              - '!crates/fuzz-harness/Cargo.toml'
               - '!crates/fuzz-types/Cargo.toml'
-              - '!crates/invariants/Cargo.toml'
               - '!crates/nitro-attestation/fuzz/Cargo.toml'
               - 'tips/verify/**'
               - 'crates/alloy/**'
@@ -93,11 +85,7 @@ jobs:
               - 'Cargo.lock'
               - '**/Cargo.toml'
               - '!crates/corpus/Cargo.toml'
-              - '!crates/fuzz-engine/Cargo.toml'
-              - '!crates/zones/fuzz-harness/Cargo.toml'
-              - '!crates/fuzz-harness/Cargo.toml'
               - '!crates/fuzz-types/Cargo.toml'
-              - '!crates/invariants/Cargo.toml'
               - '!crates/nitro-attestation/fuzz/Cargo.toml'
               - 'scripts/foundry-patch.sh'
               - 'scripts/foundry-patches/**'
@@ -126,9 +114,6 @@ jobs:
         with:
           path: tempo
           persist-credentials: false
-      - name: Private git dependencies
-        if: needs.check-specs-changes.outputs.foundry_smoke == 'true'
-        uses: $/.github/actions/private-git-deps
 
       - name: Checkout foundry
         if: needs.check-specs-changes.outputs.foundry_smoke == 'true'
@@ -193,8 +178,6 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
-      - name: Private git dependencies
-        uses: $/.github/actions/private-git-deps
 
       - name: Setup Rust
         uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
@@ -259,8 +242,6 @@ jobs:
           submodules: recursive
           path: tempo
           persist-credentials: false
-      - name: Private git dependencies
-        uses: $/.github/actions/private-git-deps
 
       - name: Checkout foundry
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
