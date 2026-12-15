@@ -8,16 +8,9 @@ use alloy_consensus::Sealable;
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, U256};
 use tempo_primitives::TempoHeader;
+use zone_chainspec::genesis_template;
 use zone_precompiles::{ZONE_FEE_MANAGER_ADDRESS, tempo_state, zone_fee_manager};
 use zone_primitives::constants::TEMPO_STATE_ADDRESS;
-
-/// Bundled zone dev genesis artifact.
-pub const GENESIS_TEMPLATE_JSON: &str = include_str!("../assets/zone-dev-genesis.json");
-
-/// Parses the bundled zone genesis template.
-pub fn genesis_template() -> eyre::Result<Genesis> {
-    serde_json::from_str(GENESIS_TEMPLATE_JSON).map_err(Into::into)
-}
 
 /// Builds a zone genesis anchored to a real L1 block.
 ///

@@ -141,7 +141,10 @@ fn l1(enforced: bool) -> L1StateInput {
     .unwrap();
     let mut l1 = L1StateInput::default();
     for (account, slot, value) in storage.into_storage() {
-        l1.storage.entry(account).or_default().insert(slot, value);
+        l1.storage
+            .entry(account)
+            .or_default()
+            .insert(slot.into(), value.into());
     }
     l1
 }
@@ -463,7 +466,7 @@ fn l1_mirrored_policy_and_finite_outbox_allowance_hold_on_zones() {
             .storage
             .entry(account)
             .or_default()
-            .insert(slot, value);
+            .insert(slot.into(), value.into());
     }
 
     let mut input = blockchain(

@@ -196,7 +196,7 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     // A zone block takes the later of its L1 header's timestamp and the wall clock, so an L1 header
     // stamped at activation moves the zone to T15 without waiting for the wall clock.
     let activation = now_secs() + 3600;
-    let mut genesis = zone_node::genesis::genesis_template()?;
+    let mut genesis = zone_chainspec::genesis_template()?;
     set_tempo_fork(&mut genesis, TempoHardfork::T15, activation);
     genesis.config.chain_id = zone_primitives::constants::zone_chain_id(1_337, 1515)?;
     let spec = ZoneChainSpec::from_genesis(genesis.clone())?;

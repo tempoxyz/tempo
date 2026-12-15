@@ -17,6 +17,10 @@ node's `ZoneEvmConfig` and block executor, after its consensus checks, from the
 zone dev genesis, on hardforks T13 and later; `Transaction` inputs are not
 supported.
 
+The C ABI takes a fixed L1 state, with missing values defaulting to zero.
+For recorded blocks, pass `block.into_zone()?` to the Rust `run` function.
+It looks up each read at its L1 block and fails on missing data.
+
 A block whose header the harness builds opens with the `advanceTempo` system
 transaction the sequencer adds, and closes with `finalizeWithdrawalBatch` when
 it left withdrawals pending; their receipts are `TxIndex::Synthesized`. A block

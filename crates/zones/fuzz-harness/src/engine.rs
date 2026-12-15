@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use alloy_consensus::{Header, SignableTransaction as _, TxLegacy, transaction::Recovered};
+use alloy_consensus::{Header, transaction::Recovered};
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_sol_types::SolCall;
@@ -12,7 +12,7 @@ use reth_evm::{BlockExecutionError, BlockValidationError, Database};
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
 use tempo_contracts::{
     precompiles::{IAccountKeychain, INonce, IStorageCredits, ITIP20},
-    zones::{IZoneInbox, IZoneOutbox, tempo_state::TempoState},
+    zones::{IZoneOutbox, tempo_state::TempoState},
 };
 use tempo_evm::TempoEvm;
 use tempo_fuzz_engine::{Area, Chain, Engine, Rejection, chain_spec_on, genesis_cache};
@@ -22,26 +22,23 @@ use tempo_precompiles::{
     tip20::is_tip20_prefix,
 };
 use tempo_primitives::{
-    TempoHeader, TempoTxEnvelope,
-    transaction::envelope::{TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE},
+    TempoHeader, TempoTxEnvelope, transaction::envelope::TEMPO_SYSTEM_TX_SENDER,
 };
 use zone_chainspec::ZoneChainSpec;
-use zone_evm::{L1OverlayDB, ZoneDbError, ZoneEvmConfig};
+use zone_evm::{
+    L1OverlayDB, ZoneConsensus, ZoneDbError, ZoneEvmConfig, advance_tempo_tx, system_tx,
+};
 use zone_precompiles::{
     L1StateError, L1StorageReader, ecies::AUTHENTICATED_WITHDRAWAL_ENCRYPTED_SIZE,
     tempo_state::TEMPO_BLOCK_NUMBER_SLOT,
 };
-use zone_primitives::constants::{
-    TEMPO_STATE_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, decode_zone_chain_id,
-};
+use zone_primitives::constants::{TEMPO_STATE_ADDRESS, ZONE_OUTBOX_ADDRESS, decode_zone_chain_id};
 
-use crate::{consensus::ZoneConsensus, types::L1StateInput};
+use crate::{L1RecordedInput, L1StateInput};
 
-/// The zone genesis the node ships, which every zone input's chain starts from.
-const GENESIS_JSON: &str = include_str!("../../node/assets/zone-dev-genesis.json");
-
+/// The bundled zone genesis from `zone-chainspec`.
 pub(crate) static GENESIS: LazyLock<Genesis> =
-    LazyLock::new(|| serde_json::from_str(GENESIS_JSON).expect("the zone genesis parses"));
+    LazyLock::new(|| zone_chainspec::genesis_template().expect("the zone genesis parses"));
 
 /// The zone genesis allocation, seeded once per process, as the Tempo harness seeds its own.
 static GENESIS_STATE: LazyLock<Cache> = LazyLock::new(|| genesis_cache(&GENESIS));
@@ -58,10 +55,8 @@ pub struct Zone {
 
 impl Zone {
     /// A zone that reads `l1` at every anchor.
-    pub fn new(l1: L1StateInput) -> Self {
-        Self {
-            l1: L1(Arc::new(l1)),
-        }
+    pub fn new(l1: impl Into<L1>) -> Self {
+        Self { l1: l1.into() }
     }
 }
 
@@ -199,7 +194,13 @@ impl Engine for Zone {
             timestamp_millis_part: header.timestamp_millis_part,
             ..Default::default()
         };
-        Ok(vec![advance_tempo_tx(&tempo, evm.version().chain_id)])
+        Ok(vec![advance_tempo_tx(
+            &tempo,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            evm.version().chain_id,
+        )])
     }
 
     /// `finalizeWithdrawalBatch` over the withdrawals the block left pending, as the sequencer
@@ -234,41 +235,66 @@ impl Engine for Zone {
         Ok(vec![system_tx(
             evm.version().chain_id,
             ZONE_OUTBOX_ADDRESS,
-            call.abi_encode(),
+            call,
         )])
     }
 }
 
-/// Tempo L1 as an input describes it: the same storage at every block.
+/// Generated inputs use one sparse state at every anchor. Replay requires the exact read.
 #[derive(Debug, Clone)]
-pub struct L1(Arc<L1StateInput>);
+pub enum L1 {
+    Fixed(Arc<L1StateInput>),
+    Recorded(Arc<L1RecordedInput>),
+}
+
+impl From<L1StateInput> for L1 {
+    fn from(state: L1StateInput) -> Self {
+        Self::Fixed(Arc::new(state))
+    }
+}
+
+impl From<L1RecordedInput> for L1 {
+    fn from(recorded: L1RecordedInput) -> Self {
+        Self::Recorded(Arc::new(recorded))
+    }
+}
+
+impl L1 {
+    fn read(&self, block: u64, get: impl FnOnce(&L1StateInput) -> Option<B256>) -> Option<B256> {
+        match self {
+            Self::Fixed(state) => Some(get(state).unwrap_or_default()),
+            Self::Recorded(recorded) => get(recorded.at(block)?),
+        }
+    }
+}
 
 impl L1StorageReader for L1 {
     fn read_l1_storage(
         &self,
         account: Address,
         slot: B256,
-        _block_number: u64,
+        block_number: u64,
     ) -> Result<B256, L1StateError> {
-        let value = self
-            .0
-            .storage
-            .get(&account)
-            .and_then(|slots| slots.get(&U256::from_be_bytes(slot.0)));
-        Ok(value.copied().map(B256::from).unwrap_or_default())
+        self.read(block_number, |state| state.storage(&account, slot))
+            .ok_or_else(|| L1StateError::StorageUnavailable {
+                account,
+                slot,
+                block_number,
+                reason: "unrecorded L1 storage read".into(),
+            })
     }
 
     fn read_l1_commitment(
         &self,
         account: Address,
-        _block_number: u64,
+        block_number: u64,
     ) -> Result<B256, L1StateError> {
-        Ok(self
-            .0
-            .commitments
-            .get(&account)
-            .copied()
-            .unwrap_or_default())
+        self.read(block_number, |state| state.commitment(&account))
+            .ok_or_else(|| L1StateError::AccountUnavailable {
+                account,
+                block_number,
+                reason: "unrecorded L1 commitment read".into(),
+            })
     }
 }
 
@@ -289,35 +315,6 @@ fn view<C: SolCall>(
     }
     C::abi_decode_returns(&result.discard().output)
         .map_err(|err| fail(format!("{} view returned garbage: {err}", C::SIGNATURE)))
-}
-
-/// The `advanceTempo` system transaction importing `tempo` with no deposits, decryptions or newly
-/// enabled tokens, as the sequencer builds it.
-fn advance_tempo_tx(tempo: &TempoHeader, chain_id: u64) -> Recovered<TempoTxEnvelope> {
-    let call = IZoneInbox::advanceTempoCall {
-        header: alloy_rlp::encode(tempo).into(),
-        deposits: Vec::new(),
-        decryptions: Vec::new(),
-        enabledTokens: Vec::new(),
-    };
-    system_tx(chain_id, ZONE_INBOX_ADDRESS, call.abi_encode())
-}
-
-/// A system transaction calling `to` with `input`, as the sequencer builds them.
-fn system_tx(chain_id: u64, to: Address, input: Vec<u8>) -> Recovered<TempoTxEnvelope> {
-    let tx = TxLegacy {
-        chain_id: Some(chain_id),
-        nonce: 0,
-        gas_price: 0,
-        gas_limit: 0,
-        to: to.into(),
-        value: U256::ZERO,
-        input: input.into(),
-    };
-    Recovered::new_unchecked(
-        TempoTxEnvelope::Legacy(tx.into_signed(TEMPO_SYSTEM_TX_SIGNATURE)),
-        TEMPO_SYSTEM_TX_SENDER,
-    )
 }
 
 #[cfg(test)]
