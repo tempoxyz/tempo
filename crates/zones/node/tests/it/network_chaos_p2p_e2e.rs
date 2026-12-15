@@ -759,6 +759,10 @@ async fn test_leadership_fault(
             // the activation block observable to B and C but impossible for A to consume before
             // its L1 and P2P links are cut.
             l1_proxies[OUTGOING_LEADER].pause_upstream_to_client(true);
+            // A may still hold its last Zone block open for a Tempo block it will now never see.
+            // That block seals once the hold cap passes; freeze A's anchor only after it does.
+            tokio::time::sleep(zone_node::engine::MAX_OPEN_BLOCK_HOLD + Duration::from_millis(500))
+                .await;
             let a_tempo_block = poll_until(
                 NETWORK_TIMEOUT,
                 POLL_INTERVAL,

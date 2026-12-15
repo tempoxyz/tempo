@@ -28,7 +28,7 @@ benchmark host, which the colocated topology otherwise answers over loopback. `r
 so from T14 each one is a cold Tempo commitment read. Raise `tps` and `accounts` to put
 many of them in one block. The summary reports the mean Zone block build time from
 `tempo_zone_payload_build_duration_seconds`, for example with
-`derek bench zones prover=false tempo-hardfork=t14 tps=50 accounts=500 recipient-mode=random l1-latency-ms=40`.
+`derek bench zones prover=false tps=50 accounts=500 recipient-mode=random l1-latency-ms=40`.
 
 `preset=cold-accounts` measures the builder under uncached commitment reads alone: each
 instance is one sponsored Zone transaction with 32 zero-value calls to fresh random

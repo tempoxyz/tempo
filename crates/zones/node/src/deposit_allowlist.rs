@@ -28,7 +28,7 @@ use alloy_sol_types::{Eip712Domain, SolStruct as _, eip712_domain, sol};
 use eyre::{WrapErr as _, ensure};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc, types::ErrorObjectOwned};
 use parking_lot::{Mutex, RwLock};
-use reth_transaction_pool::TransactionPool;
+use reth_transaction_pool::{PoolTransaction as _, TransactionPool};
 use serde::{Deserialize, Serialize};
 use tempo_transaction_pool::transaction::TempoPooledTransaction;
 use tokio::sync::Notify;
@@ -40,6 +40,7 @@ mod relay;
 pub(crate) use relay::{AllowlistRelay, apply_relayed_requests, mirror_leader};
 
 /// File name of the persisted allowlist inside the node data directory.
+#[cfg(any(test, feature = "cli"))]
 pub(crate) const DEPOSIT_ALLOWLIST_FILE_NAME: &str = "deposit-allowlist.json";
 
 /// Longest time a signed write stays valid, bounding how long it can wait before it is applied.
@@ -590,7 +591,14 @@ where
     let unlisted = pool
         .all_transactions()
         .iter()
-        .filter(|tx| validate_transfer_calls(allowlist, &tx.transaction).is_err())
+        .filter(|tx| {
+            validate_transfer_calls(
+                allowlist,
+                *tx.transaction.sender_ref(),
+                tx.transaction.inner().inner(),
+            )
+            .is_err()
+        })
         .map(|tx| *tx.hash())
         .collect::<Vec<_>>();
     let count = unlisted.len();

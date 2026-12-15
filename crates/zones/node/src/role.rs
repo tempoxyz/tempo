@@ -1085,6 +1085,7 @@ where
     ))
     .with_deposit_allowlist(sequencer.config.deposit_allowlist.clone())
     .with_zone_state(crate::engine::zone_state_reader(context.provider.clone()))
+    .with_open_block()
 }
 
 #[cfg(test)]

@@ -16,8 +16,10 @@
 //!    [`WithdrawalStore`].
 //! 3. At batch finalization, the sequencer calls `finalizeWithdrawalBatch` on L2, which builds a
 //!    hash chain. The proof then enqueues this hash chain into the portal's withdrawal queue on L1.
-//! 4. The [`WithdrawalProcessor`] polls the portal queue on L1 and processes each withdrawal by
-//!    providing the original data and the remaining queue hash.
+//! 4. Batch settlement processes the eligible prefix of a slot in its own L1 transaction (see
+//!    `BatchSubmitter::submit_batch`).
+//! 5. The [`WithdrawalProcessor`] polls the portal queue on L1 and processes each
+//!    withdrawal by providing the original data and the remaining queue hash.
 //!
 //! ## Batch-to-slot mapping
 //!
@@ -33,7 +35,7 @@ use std::{
 
 use alloy_eips::eip1559::Eip1559Estimation;
 use alloy_network::{ReceiptResponse, TransactionBuilder as _};
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_provider::{DynProvider, Provider};
 use alloy_sol_types::SolCall as _;
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -59,8 +61,8 @@ use zone_chainspec::ZoneChainSpec;
 
 const PROCESS_WITHDRAWAL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 
-const PRE_T15_MAX_UNPROCESSED_DEPOSITS: u64 = 230;
-const PRE_T15_WITHDRAWAL_BOUNCEBACK_RESERVE: usize = 20;
+pub(crate) const PRE_T15_MAX_UNPROCESSED_DEPOSITS: u64 = 230;
+pub(crate) const PRE_T15_WITHDRAWAL_BOUNCEBACK_RESERVE: usize = 20;
 
 fn bound_l1_fees(fees: Eip1559Estimation) -> Eip1559Estimation {
     let max_fee_per_gas = fees.max_fee_per_gas.min(crate::TEMPO_L1_MAX_FEE_PER_GAS);
@@ -999,7 +1001,7 @@ impl WithdrawalProcessor {
 
 // TODO: remove after T15
 /// Return the number of withdrawals that can each append one deposit without exceeding the cap.
-fn withdrawal_deposit_headroom(
+pub(crate) fn withdrawal_deposit_headroom(
     deposit_count: u64,
     last_processed_deposit_number: u64,
 ) -> eyre::Result<usize> {
@@ -1081,24 +1083,53 @@ const fn process_withdrawal_item_gas(
     PROCESS_CALLBACK_WITHDRAWAL_ITEM_OVERHEAD_GAS + bounded_callback_gas
 }
 
+/// Encode `processWithdrawals` for the portal's ABI: before T15 it takes withdrawals without
+/// `senderOrg`.
+pub(crate) fn process_withdrawals_input(
+    withdrawals: &[abi::Withdrawal],
+    remaining_queue: B256,
+    legacy_portal: bool,
+) -> Bytes {
+    if legacy_portal {
+        LegacyZonePortal::processWithdrawalsCall {
+            withdrawals: withdrawals.iter().map(abi::Withdrawal::to_legacy).collect(),
+            remainingQueue: remaining_queue,
+        }
+        .abi_encode()
+        .into()
+    } else {
+        ZonePortal::processWithdrawalsCall {
+            withdrawals: withdrawals.to_vec(),
+            remainingQueue: remaining_queue,
+        }
+        .abi_encode()
+        .into()
+    }
+}
+
 /// A contiguous, gas-bounded transaction within one withdrawal queue slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WithdrawalBatch {
+pub(crate) struct WithdrawalBatch {
     start: usize,
     end: usize,
     gas_limit: u64,
 }
 
 impl WithdrawalBatch {
-    fn len(self) -> usize {
+    pub(crate) const fn len(self) -> usize {
         self.end - self.start
+    }
+
+    /// Planned gas limit for this transaction.
+    pub(crate) const fn gas_limit(self) -> u64 {
+        self.gas_limit
     }
 }
 
 /// Split FIFO withdrawals by the configured per-transaction gas limit.
 ///
 /// A withdrawal that exceeds the limit is kept as a singleton so it cannot block the queue.
-fn build_withdrawal_batches(
+pub(crate) fn build_withdrawal_batches(
     withdrawals: &[abi::Withdrawal],
     max_batch_gas: u64,
     is_t15: bool,

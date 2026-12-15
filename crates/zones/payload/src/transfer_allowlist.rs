@@ -16,11 +16,11 @@
 use alloy_primitives::{Address, TxKind};
 use alloy_sol_types::SolCall as _;
 use evm2::registry::HandlerError;
-use reth_transaction_pool::{PoolTransaction as _, error::InvalidPoolTransactionError};
+use reth_transaction_pool::error::InvalidPoolTransactionError;
 use std::fmt;
 use tempo_contracts::precompiles::ITIP20;
-use tempo_primitives::TempoAddressExt as _;
-use tempo_transaction_pool::transaction::{TempoPoolTransactionError, TempoPooledTransaction};
+use tempo_primitives::{TempoAddressExt as _, TempoTxEnvelope};
+use tempo_transaction_pool::transaction::TempoPoolTransactionError;
 
 use crate::abi::{IZoneOutbox, ZONE_OUTBOX_ADDRESS};
 
@@ -40,11 +40,11 @@ pub trait TransferAllowlist: fmt::Debug + Send + Sync + 'static {
 /// executing each pool transaction.
 pub fn validate_transfer_calls(
     allowlist: &dyn TransferAllowlist,
-    tx: &TempoPooledTransaction,
+    sender: Address,
+    tx: &TempoTxEnvelope,
 ) -> Result<(), InvalidPoolTransactionError> {
-    let sender = *tx.sender_ref();
     let mut parties = Vec::new();
-    for (kind, input) in tx.inner().calls() {
+    for (kind, input) in tx.calls() {
         if let TxKind::Call(target) = kind {
             push_parties(sender, target, input, &mut parties)?;
         }
@@ -131,10 +131,7 @@ mod tests {
     use alloy_primitives::{Bytes, Signature, U256, address};
     use reth_primitives_traits::Recovered;
     use std::collections::BTreeSet;
-    use tempo_primitives::{
-        TempoTxEnvelope,
-        transaction::{Call, TempoTransaction},
-    };
+    use tempo_primitives::transaction::{Call, TempoTransaction};
 
     const ALICE: Address = address!("0x00000000000000000000000000000000000a11ce");
     const BOB: Address = address!("0x0000000000000000000000000000000000000b0b");
@@ -199,16 +196,12 @@ mod tests {
         )
     }
 
-    fn pooled_transaction(envelope: TempoTxEnvelope, sender: Address) -> TempoPooledTransaction {
-        TempoPooledTransaction::new(Recovered::new_unchecked(envelope, sender))
-    }
-
-    fn aa_transaction(sender: Address, calls: Vec<Call>) -> TempoPooledTransaction {
+    fn aa_transaction(sender: Address, calls: Vec<Call>) -> Recovered<TempoTxEnvelope> {
         let transaction = TempoTransaction {
             calls,
             ..Default::default()
         };
-        pooled_transaction(
+        Recovered::new_unchecked(
             transaction
                 .into_signed(Signature::test_signature().into())
                 .into(),
@@ -219,7 +212,11 @@ mod tests {
     /// Checks an AA transaction from `sender` against a list holding ALICE and BOB.
     fn admits_calls(sender: Address, calls: Vec<Call>) -> bool {
         let transaction = aa_transaction(sender, calls);
-        match validate_transfer_calls(&Listed(BTreeSet::from([ALICE, BOB])), &transaction) {
+        match validate_transfer_calls(
+            &Listed(BTreeSet::from([ALICE, BOB])),
+            transaction.signer(),
+            transaction.inner(),
+        ) {
             Ok(()) => true,
             Err(err) => {
                 assert_eq!(
@@ -327,8 +324,12 @@ mod tests {
         ];
         for call in screened {
             let transaction = aa_transaction(ALICE, vec![truncated(call)]);
-            let err = validate_transfer_calls(&Listed(BTreeSet::from([ALICE, BOB])), &transaction)
-                .unwrap_err();
+            let err = validate_transfer_calls(
+                &Listed(BTreeSet::from([ALICE, BOB])),
+                transaction.signer(),
+                transaction.inner(),
+            )
+            .unwrap_err();
             assert_eq!(
                 err.to_string(),
                 transfer_error("malformed transfer calldata").to_string()
@@ -363,10 +364,12 @@ mod tests {
             },
             Signature::test_signature(),
         ));
-        let transaction = pooled_transaction(envelope, ALICE);
-        assert!(validate_transfer_calls(&Listed(BTreeSet::from([ALICE])), &transaction).is_err());
         assert!(
-            validate_transfer_calls(&Listed(BTreeSet::from([ALICE, BOB])), &transaction).is_ok()
+            validate_transfer_calls(&Listed(BTreeSet::from([ALICE])), ALICE, &envelope).is_err()
+        );
+        assert!(
+            validate_transfer_calls(&Listed(BTreeSet::from([ALICE, BOB])), ALICE, &envelope)
+                .is_ok()
         );
     }
 }

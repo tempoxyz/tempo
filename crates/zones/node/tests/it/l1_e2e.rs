@@ -22,7 +22,10 @@ use alloy_consensus::Transaction;
 use eyre::WrapErr as _;
 use futures::future::try_join_all;
 use k256::{AffinePoint, ProjectivePoint, Scalar};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tempo_alloy::test_utils::CallBuilderExt;
 use tempo_contracts::{
     precompiles::{ITIP20, ITIP403Registry, ITIP403Registry::PolicyType},
@@ -661,16 +664,61 @@ async fn test_many_concurrent_withdrawals_are_batched() -> eyre::Result<()> {
             .await?
             .ok_or_else(|| eyre::eyre!("finalizeWithdrawalBatch tx {tx_hash} not found"))?;
         let call = IZoneOutbox::finalizeWithdrawalBatchCall::abi_decode(tx.input().as_ref())?;
-        slot_sizes.push(call.count.to::<usize>());
+        let count = call.count.to::<usize>();
+        if count > 0 {
+            slot_sizes.push(count);
+        }
     }
     assert_eq!(
         slot_sizes.iter().sum::<usize>(),
         WITHDRAWAL_COUNT,
         "finalized slots should contain every requested withdrawal"
     );
-    let largest_slot = slot_sizes.iter().copied().max().unwrap_or_default();
+    // A batch submitted against an empty portal queue also processes a budget-bounded prefix of
+    // the slot it enqueued. Any rest of that slot spills to the standalone processor.
+    let mut settlement_txs = HashSet::new();
+    let mut atomic_per_slot = HashMap::new();
+    for (event, log) in portal
+        .BatchSubmitted_1_filter()
+        .from_block(withdrawal_start_block)
+        .query()
+        .await?
+    {
+        let Some(tx_hash) = log.transaction_hash else {
+            continue;
+        };
+        settlement_txs.insert(tx_hash);
+        // Batches without withdrawals report the out-of-range NO_QUEUE_INDEX.
+        if let (Ok(slot), Some(count)) = (
+            usize::try_from(event.withdrawalQueueIndex),
+            withdrawals_per_transaction.get(&tx_hash),
+        ) {
+            atomic_per_slot.insert(slot, *count);
+        }
+    }
+    let head_call = portal.withdrawalQueueHead();
+    let tail_call = portal.withdrawalQueueTail();
+    let (head, tail) = tokio::try_join!(head_call.call(), tail_call.call())?;
+    assert_eq!(head, tail, "withdrawal queue should be fully drained");
+    assert_eq!(
+        tail.to::<usize>(),
+        slot_sizes.len(),
+        "each non-empty finalized slot should take the next portal queue index"
+    );
+
+    // Only standalone transactions occupy the in-flight window, so leave out what the settlement
+    // transaction processed.
+    let most_standalone_txs_in_a_slot = slot_sizes
+        .iter()
+        .enumerate()
+        .map(|(slot, size)| {
+            let atomic = atomic_per_slot.get(&slot).copied().unwrap_or_default();
+            (size - atomic).div_ceil(MAX_WITHDRAWALS_PER_BATCH)
+        })
+        .max()
+        .unwrap_or_default();
     assert!(
-        largest_slot.div_ceil(MAX_WITHDRAWALS_PER_BATCH) > TEST_MAX_IN_FLIGHT_BATCHES,
+        most_standalone_txs_in_a_slot > TEST_MAX_IN_FLIGHT_BATCHES,
         "at least one queue slot must require refilling the in-flight window"
     );
 
@@ -693,10 +741,14 @@ async fn test_many_concurrent_withdrawals_are_batched() -> eyre::Result<()> {
         expected_transaction_count,
         "every finalized slot should be split into gas-bounded transactions"
     );
-    let head_call = portal.withdrawalQueueHead();
-    let tail_call = portal.withdrawalQueueTail();
-    let (head, tail) = tokio::try_join!(head_call.call(), tail_call.call())?;
-    assert_eq!(head, tail, "withdrawal queue should be fully drained");
+    // The first slot lands on an empty portal queue, so its batch submission processes a prefix.
+    assert!(
+        !atomic_per_slot.is_empty()
+            && withdrawals_per_transaction
+                .keys()
+                .any(|tx_hash| settlement_txs.contains(tx_hash)),
+        "a withdrawal should be processed in the transaction that settled its batch"
+    );
 
     Ok(())
 }
@@ -1892,13 +1944,38 @@ async fn test_multiasset_deposit_withdrawal() -> eyre::Result<()> {
 async fn test_deposit_and_withdrawal() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let (_, [zone], [depositor, recipient]) = &Network::default().fund(2_000_000).start().await?;
+    let (l1, [zone], [depositor, recipient]) = &Network::default().fund(2_000_000).start().await?;
 
     zone.deposit_to(depositor, recipient.address(), 1_000_000)
         .await?;
 
     let _sequencer = zone.spawn_sequencer().await;
-    zone.withdraw(recipient, PATH_USD_ADDRESS, 500_000).await?;
+    let withdrawal_amount: u128 = 500_000;
+    zone.withdraw(recipient, PATH_USD_ADDRESS, withdrawal_amount)
+        .await?;
+
+    // An eligible slot is processed by the same L1 transaction that submits its batch.
+    let portal = ZonePortal::new(zone.portal_address(), l1.provider());
+    let processed_tx = portal
+        .WithdrawalProcessed_filter()
+        .from_block(0)
+        .query()
+        .await?
+        .into_iter()
+        .find(|(event, _)| event.to == recipient.address() && event.amount == withdrawal_amount)
+        .and_then(|(_, log)| log.transaction_hash)
+        .ok_or_else(|| eyre::eyre!("missing WithdrawalProcessed transaction"))?;
+    let batch_in_same_transaction = portal
+        .BatchSubmitted_1_filter()
+        .from_block(0)
+        .query()
+        .await?
+        .iter()
+        .any(|(_, log)| log.transaction_hash == Some(processed_tx));
+    assert!(
+        batch_in_same_transaction,
+        "withdrawal was not processed in the transaction that submitted its batch"
+    );
 
     Ok(())
 }

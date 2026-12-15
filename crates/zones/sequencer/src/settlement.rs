@@ -27,6 +27,7 @@
 use std::{
     collections::BTreeMap,
     fmt,
+    num::NonZeroU64,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -42,12 +43,17 @@ use crate::{
         AttestationDomain, SettlementAttestation, SettlementCertificate,
         SignedSettlementAttestation,
     },
+    nonce_keys::SUBMIT_BATCH_NONCE_KEY,
     prover::SettlementProof,
     prover_config::active_l1_hardfork,
+    withdrawals::{
+        PRE_T15_WITHDRAWAL_BOUNCEBACK_RESERVE, build_withdrawal_batches, process_withdrawals_input,
+        withdrawal_deposit_headroom,
+    },
 };
 use alloy_consensus::{Transaction, TxReceipt as _, transaction::TxHashRef as _};
-use alloy_eips::{BlockHashOrNumber, eip2935::HISTORY_SERVE_WINDOW};
-use alloy_network::ReceiptResponse;
+use alloy_eips::{BlockHashOrNumber, BlockId, eip2935::HISTORY_SERVE_WINDOW};
+use alloy_network::{ReceiptResponse, TransactionBuilder as _};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_provider::{DynProvider, Provider};
 use alloy_rlp::Encodable;
@@ -59,15 +65,21 @@ use futures::{StreamExt, TryStreamExt, stream};
 use parking_lot::RwLock;
 use reth_storage_api::BlockNumReader;
 use schnellru::{ByLength, LruMap};
-use tempo_alloy::{TempoNetwork, provider::ext::TempoProviderExt, rpc::TempoCallBuilderExt};
+use tempo_alloy::{
+    TempoNetwork,
+    provider::ext::TempoProviderExt,
+    rpc::{TempoCallBuilderExt, TempoTransactionRequest},
+};
 use tempo_chainspec::hardfork::TempoHardfork;
-use tempo_primitives::{Block, TempoReceipt};
+use tempo_contracts::precompiles::{ITIP20, PATH_USD_ADDRESS};
+use tempo_primitives::{
+    Block, TempoReceipt,
+    transaction::{Call, calc_gas_balance_spending},
+};
 use tokio::time::{Instant, sleep};
 use tracing::{info, instrument, warn};
 use zone_chainspec::ZoneChainSpec;
 use zone_prover::{ProofBundle, VerifierMode};
-
-use crate::nonce_keys::SUBMIT_BATCH_NONCE_KEY;
 
 #[derive(Debug)]
 pub enum BatchSubmitError {
@@ -128,7 +140,46 @@ const DEFAULT_ANCESTRY_HEADER_CACHE_CAPACITY: u32 = 262_144;
 /// Estimation against state N cannot see hash(N) in EIP-2935, but a transaction submitted after
 /// observing N can only execute in N+1 or later, where that hash is available. Eight certificate
 /// signatures still fit comfortably within this limit.
+///
+/// A combined settlement transaction gives `processWithdrawals` exactly its planner gas on top of
+/// this limit, so `submitBatch` and the shared intrinsic gas must fit within it. Otherwise
+/// withdrawal callbacks would receive less than their gas limit and bounce back while the
+/// transaction still succeeds. When settlement can be estimated, the combined path checks
+/// `submitBatch` alone against this limit; tip-anchored settlement relies on it as is.
 const SUBMIT_BATCH_GAS_LIMIT: u64 = 2_000_000;
+
+/// Withdrawal gas a settlement transaction may reserve on top of [`SUBMIT_BATCH_GAS_LIMIT`].
+///
+/// The settlement budget is the smaller of the planner budget and this ceiling, so a combined
+/// transaction is never larger than a `processWithdrawals` the standalone processor could
+/// already submit: settlement plus withdrawals fill at most
+/// [`MAX_WITHDRAWAL_BATCH_GAS`](crate::withdrawals::MAX_WITHDRAWAL_BATCH_GAS). A slot that does
+/// not fit leaves its rest queued for the standalone processor. Settlement liveness does not rest
+/// on this size: a combined transaction expires after [`ATOMIC_SETTLEMENT_VALIDITY_SECS`], and
+/// retries then submit the batch alone.
+const MAX_ATOMIC_WITHDRAWAL_GAS: u64 =
+    crate::withdrawals::MAX_WITHDRAWAL_BATCH_GAS - SUBMIT_BATCH_GAS_LIMIT;
+const _: () = assert!(
+    MAX_ATOMIC_WITHDRAWAL_GAS + SUBMIT_BATCH_GAS_LIMIT
+        <= crate::withdrawals::MAX_WITHDRAWAL_BATCH_GAS
+);
+
+/// Seconds of L1 time a combined settlement transaction stays valid (`valid_before`).
+///
+/// A combined transaction declares more gas than settlement alone and can wait in the L1 pool
+/// while blocks fill. Retries reuse its nonce at the same fees, so they could not replace it.
+/// Once this window passes, no block can include it and the pool evicts it, so the next attempt
+/// can settle alone on that nonce. The window stays well above the pool's admission buffer and
+/// below the receipt timeout.
+const ATOMIC_SETTLEMENT_VALIDITY_SECS: u64 = 15;
+
+/// Longest a failed combined submission waits for L1 time to pass its `valid_before`.
+const ATOMIC_SETTLEMENT_EXPIRY_WAIT: Duration =
+    Duration::from_secs(ATOMIC_SETTLEMENT_VALIDITY_SECS + 15);
+
+/// Receipt timeout for one batch submission.
+const SUBMIT_BATCH_RECEIPT_TIMEOUT: Duration = Duration::from_secs(30);
+const _: () = assert!(ATOMIC_SETTLEMENT_VALIDITY_SECS < SUBMIT_BATCH_RECEIPT_TIMEOUT.as_secs());
 
 /// Maximum number of pending withdrawal slots reconstructed in one recovery page.
 /// Bounds L1 topic filters and temporary withdrawal data without limiting the on-chain FIFO.
@@ -385,7 +436,9 @@ impl BatchSubmitter {
     /// `verifier_mode` sets `verifierConfig`, which the certificate must commit to. A supplied
     /// proof must match the mode's shape; without one, an empty proof is left to the verifier.
     ///
-    /// Returns the `BatchSubmitted` event decoded from the confirmed receipt.
+    /// An eligible prefix of the `atomic_slot` withdrawals is processed in the same transaction as
+    /// settlement. The rest of the slot, or an ineligible slot, remains queued for the standalone
+    /// processor. Returns the confirmed event and how many withdrawals the transaction processed.
     #[instrument(skip_all, fields(
         portal = %self.portal_address,
         tempo_block = prepared.batch.tempo_block_number,
@@ -402,7 +455,8 @@ impl BatchSubmitter {
         proof_bundle: Option<&SettlementProof>,
         certificate: Option<&SettlementCertificate>,
         verifier_mode: VerifierMode,
-    ) -> std::result::Result<BatchSubmitted, BatchSubmitError> {
+        atomic_slot: Option<AtomicWithdrawalSlot<'_>>,
+    ) -> std::result::Result<BatchSubmission, BatchSubmitError> {
         let active = active_l1_hardfork(&self.l1_provider, self.chain_spec.as_ref()).await?;
         if let Some(proved) = proof_bundle.map(|proof| proof.hardfork)
             && proved != active
@@ -508,7 +562,7 @@ impl BatchSubmitter {
             "Submitting batch to ZonePortal on L1"
         );
 
-        let receipt = match settlement_abi {
+        let request = match settlement_abi {
             SettlementAbi::Legacy => {
                 let mut submission = self
                     .portal
@@ -530,10 +584,7 @@ impl BatchSubmitter {
                 if anchors_to_current_tip {
                     submission = submission.gas(SUBMIT_BATCH_GAS_LIMIT);
                 }
-                submission
-                    .send_sync()
-                    .timeout(Duration::from_secs(30))
-                    .await
+                submission.into_transaction_request()
             }
             SettlementAbi::T13 => {
                 let mut submission = self
@@ -557,14 +608,57 @@ impl BatchSubmitter {
                 if anchors_to_current_tip {
                     submission = submission.gas(SUBMIT_BATCH_GAS_LIMIT);
                 }
-                submission
-                    .send_sync()
-                    .timeout(Duration::from_secs(30))
-                    .await
+                submission.into_transaction_request()
             }
-        }
-        .map_err(|_| eyre::eyre!("submitBatch sync submission timed out after 30 seconds"))?
-        .map_err(|error| BatchSubmitError::Other(error.into()))?;
+        };
+        let request = request.with_from(submission_address);
+        let combined = match atomic_slot {
+            Some(slot) => {
+                self.try_build_combined_submission_request(
+                    request.clone(),
+                    batch.withdrawal_queue_hash,
+                    slot,
+                    CombinedSubmissionContext {
+                        anchors_to_current_tip,
+                        legacy_withdrawal_abi: active < TempoHardfork::T15,
+                    },
+                )
+                .await
+            }
+            None => None,
+        };
+        let (request, withdrawals_processed, combined_valid_before) = match combined {
+            Some(combined) => (
+                combined.request,
+                combined.processed,
+                Some(combined.valid_before),
+            ),
+            None => (request, 0, None),
+        };
+        let sent = tokio::time::timeout(
+            SUBMIT_BATCH_RECEIPT_TIMEOUT,
+            self.l1_provider.send_transaction_sync(request),
+        )
+        .await;
+        let receipt = match sent {
+            Ok(Ok(receipt)) => receipt,
+            failed => {
+                // A combined transaction the pool accepted would block a submit-only retry on
+                // the same nonce until it expires, so let it expire before reporting the failure.
+                if let Some(valid_before) = combined_valid_before {
+                    self.wait_for_l1_timestamp(valid_before).await;
+                }
+                return Err(match failed {
+                    Err(_) => eyre::eyre!(
+                        "submitBatch sync submission timed out after {} seconds",
+                        SUBMIT_BATCH_RECEIPT_TIMEOUT.as_secs()
+                    )
+                    .into(),
+                    Ok(Err(error)) => BatchSubmitError::Other(error.into()),
+                    Ok(Ok(_)) => unreachable!("successful submissions are handled above"),
+                });
+            }
+        };
 
         let tx_hash = receipt.transaction_hash();
         if !receipt.status() {
@@ -579,10 +673,299 @@ impl BatchSubmitter {
             %tx_hash,
             withdrawal_batch_index = event.withdrawalBatchIndex,
             withdrawal_queue_index = %event.withdrawalQueueIndex,
+            withdrawals_processed,
             "Batch submitted to L1"
         );
 
-        Ok(event)
+        Ok(BatchSubmission {
+            event,
+            withdrawals_processed,
+        })
+    }
+
+    /// Build the two-call transaction that settles the batch and processes the longest FIFO prefix
+    /// of its withdrawal slot that fits the atomic gas budget, together with that prefix's length.
+    /// Returns `None` to submit the batch alone and leave the whole slot to the standalone
+    /// processor. A partly processed slot keeps its remaining withdrawals queued on the portal, and
+    /// the standalone processor trims the consumed prefix against the slot's on-chain hash.
+    ///
+    /// Tip-anchored submissions cannot be estimated (EIP-2935 stores the tip's hash only in its
+    /// successor block), so they rely on the portal-state checks alone. `submitBatch` must stay
+    /// the first call so the second call observes the slot it drains.
+    ///
+    /// The combined transaction is only valid for [`ATOMIC_SETTLEMENT_VALIDITY_SECS`] of L1 time,
+    /// so one that stays unmined cannot hold the settlement nonce past that window.
+    async fn try_build_combined_submission_request(
+        &self,
+        mut request: TempoTransactionRequest,
+        withdrawal_queue_hash: B256,
+        slot: AtomicWithdrawalSlot<'_>,
+        context: CombinedSubmissionContext,
+    ) -> Option<CombinedSubmission> {
+        let settle_only = request.clone();
+        let CombinedSubmissionContext {
+            anchors_to_current_tip,
+            legacy_withdrawal_abi,
+        } = context;
+        let AtomicWithdrawalSlot {
+            withdrawals,
+            max_batch_gas,
+        } = slot;
+        if withdrawals.is_empty() {
+            return None;
+        }
+        if abi::Withdrawal::queue_hash(withdrawals) != withdrawal_queue_hash {
+            warn!(
+                withdrawal_count = withdrawals.len(),
+                withdrawal_queue_hash = %withdrawal_queue_hash,
+                "Withdrawal slot does not match the batch's withdrawal queue hash; submitting batch alone"
+            );
+            return None;
+        }
+        let budget = max_batch_gas.min(MAX_ATOMIC_WITHDRAWAL_GAS);
+        // The first planner batch is the longest prefix within the budget. An oversized head
+        // singleton exceeds it and leaves the slot to the standalone path, which deliberately
+        // submits such withdrawals on their own.
+        let prefix = build_withdrawal_batches(withdrawals, budget, !legacy_withdrawal_abi)
+            .first()
+            .copied()
+            .filter(|batch| batch.gas_limit() <= budget)?;
+
+        let state = match tokio::time::timeout(
+            Duration::from_secs(10),
+            self.read_atomic_slot_state(request.inner.from?),
+        )
+        .await
+        {
+            Ok(Ok(state)) => state,
+            Ok(Err(error)) => {
+                info!(%error, "Failed reading atomic withdrawal state; submitting batch alone");
+                return None;
+            }
+            Err(_) => {
+                warn!("Atomic withdrawal state read timed out; submitting batch alone");
+                return None;
+            }
+        };
+        if state.queue_head != state.queue_tail {
+            info!(
+                withdrawal_count = withdrawals.len(),
+                queue_head = %state.queue_head,
+                queue_tail = %state.queue_tail,
+                "Portal withdrawal queue has a backlog; submitting batch alone"
+            );
+            return None;
+        }
+        if state.paused {
+            info!(
+                withdrawal_count = withdrawals.len(),
+                "Portal is paused; submitting batch alone"
+            );
+            return None;
+        }
+        // TODO: remove after T15
+        // Same bound as the standalone processor: pre-T15 portals cap unprocessed deposits,
+        // including bounce-backs, so public deposits landing after this read cannot consume the
+        // bounce-back reserve.
+        let mut processed = prefix.len();
+        let mut gas_limit = prefix.gas_limit();
+        if legacy_withdrawal_abi {
+            let admitted = processed
+                .min(state.deposit_headroom)
+                .min(PRE_T15_WITHDRAWAL_BOUNCEBACK_RESERVE);
+            if admitted == 0 {
+                info!(
+                    withdrawal_count = withdrawals.len(),
+                    deposit_headroom = state.deposit_headroom,
+                    "Portal deposit backlog leaves no bounce-back capacity; submitting batch alone"
+                );
+                return None;
+            }
+            if admitted < processed {
+                let batch = build_withdrawal_batches(&withdrawals[..admitted], budget, false)[0];
+                processed = batch.len();
+                gas_limit = batch.gas_limit();
+            }
+        }
+        let gas_limit = gas_limit + SUBMIT_BATCH_GAS_LIMIT;
+        let max_fee_cost = calc_gas_balance_spending(gas_limit, crate::TEMPO_L1_MAX_FEE_PER_GAS);
+        if state.fee_token_balance < max_fee_cost {
+            warn!(
+                withdrawal_count = withdrawals.len(),
+                gas_limit,
+                %max_fee_cost,
+                fee_token_balance = %state.fee_token_balance,
+                "Sequencer cannot fund the combined settlement transaction; submitting batch alone"
+            );
+            return None;
+        }
+
+        // Contract call builders keep their single call in `inner`; Tempo appends it after
+        // `calls` when encoding. Move it first so withdrawal processing follows settlement.
+        if let Some(to) = request.inner.to.take() {
+            request.calls.push(Call {
+                to,
+                value: request.inner.value.take().unwrap_or_default(),
+                input: std::mem::take(&mut request.inner.input)
+                    .into_input()
+                    .unwrap_or_default(),
+            });
+        }
+        request.calls.push(Call {
+            to: self.portal_address.into(),
+            value: U256::ZERO,
+            input: process_withdrawals_input(
+                &withdrawals[..processed],
+                abi::Withdrawal::queue_hash(&withdrawals[processed..]),
+                legacy_withdrawal_abi,
+            ),
+        });
+        request.set_gas_limit(gas_limit);
+        let valid_before = state
+            .l1_timestamp
+            .saturating_add(ATOMIC_SETTLEMENT_VALIDITY_SECS);
+        request.valid_before = NonZeroU64::new(valid_before);
+        let combined = CombinedSubmission {
+            request,
+            processed,
+            valid_before,
+        };
+
+        // Estimation against state N cannot see hash(N), although execution in N+1 can, so
+        // optimistically use the computed gas limit; a revert rolls the whole transaction back
+        // into the retry loop, which submits the batch alone.
+        if anchors_to_current_tip {
+            return Some(combined);
+        }
+
+        // Callbacks only get their full gas limit if settlement itself fits its reserve.
+        let estimate = self
+            .l1_provider
+            .estimate_gas(settle_only)
+            .block(BlockId::latest());
+        match tokio::time::timeout(Duration::from_secs(10), async { estimate.await }).await {
+            Ok(Ok(estimated)) if estimated <= SUBMIT_BATCH_GAS_LIMIT => {}
+            Ok(Ok(estimated)) => {
+                warn!(
+                    withdrawal_count = withdrawals.len(),
+                    estimated,
+                    reserved = SUBMIT_BATCH_GAS_LIMIT,
+                    "Settlement estimate exceeds its reserved gas; submitting batch alone"
+                );
+                return None;
+            }
+            Ok(Err(error)) => {
+                info!(%error, "Settlement preflight failed; submitting batch alone");
+                return None;
+            }
+            Err(_) => {
+                warn!("Settlement estimate timed out; submitting batch alone");
+                return None;
+            }
+        }
+
+        // The estimate is only a go/no-go preflight against canonical state; `latest` is pinned
+        // so unmined lane-2 transactions in a pending view cannot mask a backlog. The planner
+        // limit remains the transaction's gas limit because callbacks may burn their full
+        // reserve on-chain even when simulation is cheap.
+        let estimate = self
+            .l1_provider
+            .estimate_gas(combined.request.clone())
+            .block(BlockId::latest());
+        match tokio::time::timeout(Duration::from_secs(10), async { estimate.await }).await {
+            Ok(Ok(estimated)) if estimated <= gas_limit => Some(combined),
+            Ok(Ok(estimated)) => {
+                warn!(
+                    withdrawal_count = withdrawals.len(),
+                    gas_limit,
+                    estimated,
+                    "Combined settlement estimate exceeds its budget; submitting batch alone"
+                );
+                None
+            }
+            Ok(Err(error)) => {
+                info!(
+                    withdrawal_count = withdrawals.len(),
+                    %error,
+                    "Combined settlement preflight failed; submitting batch alone"
+                );
+                None
+            }
+            Err(_) => {
+                warn!("Combined settlement estimate timed out; submitting batch alone");
+                None
+            }
+        }
+    }
+
+    /// Wait, up to [`ATOMIC_SETTLEMENT_EXPIRY_WAIT`], until the latest L1 block's timestamp reaches
+    /// `valid_before`. From then on no block can include a transaction with that `valid_before`,
+    /// and the pool evicts it.
+    async fn wait_for_l1_timestamp(&self, valid_before: u64) {
+        use alloy_consensus::BlockHeader as _;
+
+        let wait = async {
+            loop {
+                match self
+                    .l1_provider
+                    .get_header_by_number(alloy_eips::BlockNumberOrTag::Latest)
+                    .await
+                {
+                    Ok(Some(header)) if header.timestamp() >= valid_before => return,
+                    Ok(_) => {}
+                    Err(error) => info!(%error, "Failed reading the latest L1 header"),
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+        };
+        if tokio::time::timeout(ATOMIC_SETTLEMENT_EXPIRY_WAIT, wait)
+            .await
+            .is_err()
+        {
+            warn!(
+                valid_before,
+                "L1 did not pass the combined settlement transaction's expiry"
+            );
+        }
+    }
+
+    /// Read the portal state that gates atomic withdrawal processing in one `latest` multicall.
+    /// Deposit headroom, which only gates pre-T15 portals, predates this batch's deposit
+    /// processing, so it can only understate capacity. The balance assumes PathUSD fees; another fee token fails safe to submit-only
+    /// or to pool admission.
+    async fn read_atomic_slot_state(&self, sequencer: Address) -> Result<AtomicSlotState> {
+        let fee_token = ITIP20::new(PATH_USD_ADDRESS, self.l1_provider.clone());
+        let (
+            queue_head,
+            queue_tail,
+            paused,
+            fee_token_balance,
+            deposit_count,
+            last_processed_deposit_number,
+            l1_timestamp,
+        ): (U256, U256, bool, U256, u64, u64, U256) = self
+            .l1_provider
+            .multicall()
+            .add(self.portal.withdrawalQueueHead())
+            .add(self.portal.withdrawalQueueTail())
+            .add(self.portal.paused())
+            .add(fee_token.balanceOf(sequencer))
+            .add(self.portal.depositCount())
+            .add(self.portal.lastProcessedDepositNumber())
+            .get_current_block_timestamp()
+            .aggregate()
+            .await?;
+        Ok(AtomicSlotState {
+            queue_head,
+            queue_tail,
+            paused,
+            fee_token_balance,
+            l1_timestamp: l1_timestamp.saturating_to(),
+            deposit_headroom: withdrawal_deposit_headroom(
+                deposit_count,
+                last_processed_deposit_number,
+            )?,
+        })
     }
 
     fn sign_settlement_attestation(
@@ -1423,6 +1806,59 @@ impl PreparedBatch {
     }
 }
 
+/// Withdrawal slot a batch submission may drain in the same L1 transaction as `submitBatch`.
+#[derive(Debug, Clone, Copy)]
+pub struct AtomicWithdrawalSlot<'a> {
+    /// Withdrawals enqueued by the batch, in FIFO order.
+    pub withdrawals: &'a [abi::Withdrawal],
+    /// Planner gas budget for `processWithdrawals`, capped at `MAX_ATOMIC_WITHDRAWAL_GAS`. Only
+    /// the FIFO prefix that fits it is processed with settlement.
+    pub max_batch_gas: u64,
+}
+
+/// Canonical portal state that decides whether a withdrawal slot may be drained atomically.
+#[derive(Debug, Clone, Copy)]
+struct AtomicSlotState {
+    queue_head: U256,
+    queue_tail: U256,
+    paused: bool,
+    fee_token_balance: U256,
+    /// Timestamp of the L1 block the state was read at, which anchors `valid_before`.
+    l1_timestamp: u64,
+    /// Withdrawals that can each bounce back without exceeding a pre-T15 portal's unprocessed
+    /// deposit cap.
+    deposit_headroom: usize,
+}
+
+/// How a combined settlement transaction is built.
+#[derive(Debug, Clone, Copy)]
+struct CombinedSubmissionContext {
+    /// Whether settlement anchors to the current L1 tip, which cannot be estimated.
+    anchors_to_current_tip: bool,
+    /// Whether the portal still takes withdrawals without `senderOrg` (before T15).
+    legacy_withdrawal_abi: bool,
+}
+
+/// A settlement transaction that also processes a prefix of its withdrawal slot.
+#[derive(Debug)]
+struct CombinedSubmission {
+    request: TempoTransactionRequest,
+    /// Withdrawals from the front of the slot the transaction processes.
+    processed: usize,
+    /// L1 timestamp from which no block can include the transaction.
+    valid_before: u64,
+}
+
+/// A confirmed L1 batch submission.
+#[derive(Debug, Clone)]
+pub struct BatchSubmission {
+    /// `BatchSubmitted` event decoded from the confirmed receipt.
+    pub event: BatchSubmitted,
+    /// Number of withdrawals from the front of the batch's slot processed in the same
+    /// transaction. The rest of the slot stays queued for the standalone processor.
+    pub withdrawals_processed: usize,
+}
+
 /// One L2 withdrawal batch finalized by `ZoneOutbox`.
 #[derive(Debug, Clone)]
 pub(crate) struct FinalizedBatch {
@@ -1983,7 +2419,10 @@ fn backward_log_query_start(hi: u64, floor: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::abi::{self, legacySubmitBatchCall, submitBatchCall};
+    use crate::{
+        abi::{self, LegacyZonePortal, legacySubmitBatchCall, submitBatchCall},
+        withdrawals::{MAX_WITHDRAWAL_BATCH_GAS, PRE_T15_MAX_UNPROCESSED_DEPOSITS},
+    };
     use alloy_consensus::{Header as ConsensusHeader, Sealable as _};
     use alloy_primitives::{B256, address};
     use alloy_provider::ProviderBuilder;
@@ -2092,6 +2531,7 @@ mod tests {
                     Some(&proof),
                     None,
                     VerifierMode::NitroV1,
+                    None,
                 )
                 .await
                 .unwrap_err();
@@ -2496,6 +2936,417 @@ mod tests {
         assert!(BatchAnchorConfig::new(0, 0).is_err());
         assert!(BatchAnchorConfig::new(10, 10).is_err());
         assert!(BatchAnchorConfig::new(10, 11).is_err());
+    }
+
+    /// `try_build_combined_submission_request` only embeds this call's encoding, so only the
+    /// withdrawal queue hash it commits to matters for fast-path eligibility.
+    fn test_submit_batch_call(withdrawals: &[abi::Withdrawal]) -> legacySubmitBatchCall {
+        legacySubmitBatchCall {
+            tempoBlockNumber: 0,
+            recentTempoBlockNumber: 0,
+            blockTransition: BlockTransition {
+                prevBlockHash: B256::ZERO,
+                nextBlockHash: B256::ZERO,
+            },
+            depositQueueTransition: DepositQueueTransition {
+                prevProcessedHash: B256::ZERO,
+                nextProcessedHash: B256::ZERO,
+                prevDepositNumber: 0,
+                nextDepositNumber: 0,
+            },
+            withdrawalQueueHash: abi::Withdrawal::queue_hash(withdrawals),
+            verifierConfig: Bytes::new(),
+            proof: Bytes::new(),
+            nextZoneHeight: U256::ZERO,
+            signatures: vec![],
+        }
+    }
+
+    fn simple_withdrawals(count: usize) -> Vec<abi::Withdrawal> {
+        (0..count)
+            .map(|i| test_withdrawal(Address::with_last_byte((i + 1) as u8), (i + 1) as u128))
+            .collect()
+    }
+
+    /// L1 timestamp `atomic_slot_state` reports.
+    const TEST_L1_TIMESTAMP: u64 = 1_000;
+
+    /// Multicall response for `read_atomic_slot_state`.
+    fn atomic_slot_state(
+        head: u64,
+        tail: u64,
+        paused: bool,
+        fee_token_balance: U256,
+        outstanding_deposits: u64,
+    ) -> Bytes {
+        abi_encode_multicall(vec![
+            abi_word(U256::from(head)),
+            abi_word(U256::from(tail)),
+            abi_word(paused),
+            abi_word(fee_token_balance),
+            abi_word(outstanding_deposits),
+            abi_word(0u64),
+            abi_word(U256::from(TEST_L1_TIMESTAMP)),
+        ])
+    }
+
+    /// Gas limit of a combined transaction processing `withdrawals` in one call.
+    fn combined_gas_limit(withdrawals: &[abi::Withdrawal]) -> u64 {
+        let batches = build_withdrawal_batches(withdrawals, u64::MAX, true);
+        assert_eq!(batches.len(), 1);
+        batches[0].gas_limit() + SUBMIT_BATCH_GAS_LIMIT
+    }
+
+    const T15_PORTAL: CombinedSubmissionContext = CombinedSubmissionContext {
+        anchors_to_current_tip: false,
+        legacy_withdrawal_abi: false,
+    };
+
+    const PRE_T15_PORTAL: CombinedSubmissionContext = CombinedSubmissionContext {
+        anchors_to_current_tip: false,
+        legacy_withdrawal_abi: true,
+    };
+
+    fn atomic_slot(
+        withdrawals: &[abi::Withdrawal],
+        max_batch_gas: u64,
+    ) -> AtomicWithdrawalSlot<'_> {
+        AtomicWithdrawalSlot {
+            withdrawals,
+            max_batch_gas,
+        }
+    }
+
+    #[test]
+    fn atomic_withdrawal_budget_holds_sixteen_simple_withdrawals() {
+        assert_eq!(
+            build_withdrawal_batches(&simple_withdrawals(17), MAX_ATOMIC_WITHDRAWAL_GAS, false)[0]
+                .len(),
+            16
+        );
+        assert_eq!(
+            build_withdrawal_batches(
+                &simple_withdrawals(9),
+                crate::withdrawals::DEFAULT_MAX_WITHDRAWAL_BATCH_GAS,
+                false,
+            )[0]
+            .len(),
+            8
+        );
+    }
+
+    #[tokio::test]
+    async fn combined_submission_drains_whole_slot_on_settlement_nonce_lane() {
+        let asserter = Asserter::new();
+        let portal_address = address!("0x7069DeC4E64Fd07334A0933eDe836C17259c9B23");
+        let submitter =
+            BatchSubmitter::new(portal_address, mock_l1(asserter.clone()), test_chain_spec());
+        let withdrawals = simple_withdrawals(2);
+        let submit_call = test_submit_batch_call(&withdrawals);
+        let sender = Address::repeat_byte(0x22);
+        let slot = atomic_slot(&withdrawals, MAX_WITHDRAWAL_BATCH_GAS);
+        let gas_limit = combined_gas_limit(&withdrawals);
+        // A balance covering exactly the combined gas limit at the fixed max fee is sufficient.
+        let exact_fee_balance =
+            calc_gas_balance_spending(gas_limit, crate::TEMPO_L1_MAX_FEE_PER_GAS);
+
+        // Empty unpaused queue and an affordable balance, then the settlement-only and combined
+        // eth_estimateGas preflights.
+        asserter.push_success(&atomic_slot_state(5, 5, false, exact_fee_balance, 0));
+        asserter.push_success(&alloy_primitives::U64::from(SUBMIT_BATCH_GAS_LIMIT));
+        asserter.push_success(&alloy_primitives::U64::from(1_000_000u64));
+        let CombinedSubmission {
+            request,
+            processed,
+            valid_before,
+        } = submitter
+            .try_build_combined_submission_request(
+                test_submission_request(portal_address, &submit_call, sender, 9),
+                submit_call.withdrawalQueueHash,
+                slot,
+                T15_PORTAL,
+            )
+            .await
+            .expect("a whole slot within the settlement ceiling is eligible");
+
+        assert_eq!(processed, withdrawals.len());
+        assert_eq!(request.calls.len(), 2);
+        assert_eq!(request.inner.to, None);
+        assert!(request.inner.input.input().is_none());
+        assert_eq!(request.calls[0].to, portal_address.into());
+        assert_eq!(
+            request.calls[0].input,
+            Bytes::from(submit_call.abi_encode())
+        );
+        assert_eq!(request.calls[1].to, portal_address.into());
+        let process =
+            ZonePortal::processWithdrawalsCall::abi_decode(&request.calls[1].input).unwrap();
+        assert_eq!(process.withdrawals, withdrawals);
+        assert_eq!(process.remainingQueue, B256::ZERO);
+        assert_eq!(request.nonce_key, Some(SUBMIT_BATCH_NONCE_KEY));
+        assert_eq!(request.inner.gas, Some(gas_limit));
+        // The combined transaction expires a fixed window after the L1 block it was gated on.
+        assert_eq!(
+            valid_before,
+            TEST_L1_TIMESTAMP + ATOMIC_SETTLEMENT_VALIDITY_SECS
+        );
+        assert_eq!(request.valid_before, NonZeroU64::new(valid_before));
+        assert!(
+            asserter.read_q().is_empty(),
+            "portal state read and preflight estimates consumed"
+        );
+
+        // A tip-anchored submission cannot be estimated, so it relies on the canonical portal
+        // state gate alone and sends optimistically.
+        let tip_anchored = async |context: CombinedSubmissionContext| {
+            submitter
+                .try_build_combined_submission_request(
+                    test_submission_request(portal_address, &submit_call, sender, 9),
+                    submit_call.withdrawalQueueHash,
+                    slot,
+                    CombinedSubmissionContext {
+                        anchors_to_current_tip: true,
+                        ..context
+                    },
+                )
+                .await
+                .map(|combined| combined.processed)
+        };
+        asserter.push_success(&atomic_slot_state(5, 5, false, exact_fee_balance, 0));
+        assert_eq!(tip_anchored(T15_PORTAL).await, Some(withdrawals.len()));
+        // A T15 portal has no deposit cap, so a large deposit backlog does not gate the slot.
+        let full_backlog = PRE_T15_MAX_UNPROCESSED_DEPOSITS;
+        asserter.push_success(&atomic_slot_state(5, 5, false, U256::MAX, full_backlog));
+        assert_eq!(tip_anchored(T15_PORTAL).await, Some(withdrawals.len()));
+        // A pre-T15 portal with a full deposit backlog leaves no bounce-back capacity.
+        asserter.push_success(&atomic_slot_state(5, 5, false, U256::MAX, full_backlog));
+        assert_eq!(tip_anchored(PRE_T15_PORTAL).await, None);
+        // A pre-T15 portal with headroom for one bounce-back processes only the head.
+        asserter.push_success(&atomic_slot_state(5, 5, false, U256::MAX, full_backlog - 1));
+        assert_eq!(tip_anchored(PRE_T15_PORTAL).await, Some(1));
+        assert!(
+            asserter.read_q().is_empty(),
+            "tip-anchored path must not estimate"
+        );
+    }
+
+    #[tokio::test]
+    async fn combined_submission_encodes_pre_t15_withdrawals_without_sender_org() {
+        let asserter = Asserter::new();
+        let portal_address = address!("0x7069DeC4E64Fd07334A0933eDe836C17259c9B23");
+        let submitter =
+            BatchSubmitter::new(portal_address, mock_l1(asserter.clone()), test_chain_spec());
+        let withdrawals = simple_withdrawals(1);
+        let submit_call = test_submit_batch_call(&withdrawals);
+
+        asserter.push_success(&atomic_slot_state(0, 0, false, U256::MAX, 0));
+        asserter.push_success(&alloy_primitives::U64::from(500_000u64));
+        asserter.push_success(&alloy_primitives::U64::from(1_000_000u64));
+        let CombinedSubmission {
+            request, processed, ..
+        } = submitter
+            .try_build_combined_submission_request(
+                test_submission_request(
+                    portal_address,
+                    &submit_call,
+                    Address::repeat_byte(0x22),
+                    0,
+                ),
+                submit_call.withdrawalQueueHash,
+                atomic_slot(&withdrawals, MAX_WITHDRAWAL_BATCH_GAS),
+                PRE_T15_PORTAL,
+            )
+            .await
+            .expect("pre-T15 slot with headroom is eligible");
+
+        assert_eq!(processed, 1);
+        let process =
+            LegacyZonePortal::processWithdrawalsCall::abi_decode(&request.calls[1].input).unwrap();
+        assert_eq!(process.withdrawals, vec![withdrawals[0].to_legacy()]);
+        assert_eq!(process.remainingQueue, B256::ZERO);
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn combined_submission_processes_budget_prefix_and_leaves_rest_queued() {
+        let asserter = Asserter::new();
+        let submitter =
+            BatchSubmitter::new(Address::ZERO, mock_l1(asserter.clone()), test_chain_spec());
+        let withdrawals = simple_withdrawals(17);
+        let submit_call = test_submit_batch_call(&withdrawals);
+        let build = async |budget: u64| {
+            submitter
+                .try_build_combined_submission_request(
+                    test_submission_request(
+                        Address::ZERO,
+                        &submit_call,
+                        Address::repeat_byte(0x22),
+                        0,
+                    ),
+                    submit_call.withdrawalQueueHash,
+                    atomic_slot(&withdrawals, budget),
+                    CombinedSubmissionContext {
+                        anchors_to_current_tip: true,
+                        legacy_withdrawal_abi: false,
+                    },
+                )
+                .await
+        };
+
+        // The settlement ceiling bounds even the largest planner budget: only the prefix that
+        // fits is processed, and the rest of the slot stays committed as the remaining queue.
+        asserter.push_success(&atomic_slot_state(0, 0, false, U256::MAX, 0));
+        let CombinedSubmission {
+            request, processed, ..
+        } = build(MAX_WITHDRAWAL_BATCH_GAS).await.unwrap();
+        let prefix = build_withdrawal_batches(&withdrawals, MAX_ATOMIC_WITHDRAWAL_GAS, true)[0];
+        assert_eq!(processed, prefix.len());
+        assert!(processed < withdrawals.len());
+        assert_eq!(
+            request.inner.gas,
+            Some(prefix.gas_limit() + SUBMIT_BATCH_GAS_LIMIT)
+        );
+        assert!(request.inner.gas.unwrap() <= MAX_ATOMIC_WITHDRAWAL_GAS + SUBMIT_BATCH_GAS_LIMIT);
+        let process =
+            ZonePortal::processWithdrawalsCall::abi_decode(&request.calls[1].input).unwrap();
+        assert_eq!(process.withdrawals, withdrawals[..processed]);
+        assert_eq!(
+            process.remainingQueue,
+            abi::Withdrawal::queue_hash(&withdrawals[processed..])
+        );
+
+        // A smaller planner budget shrinks the prefix to one withdrawal.
+        let one_item_budget =
+            build_withdrawal_batches(&withdrawals[..1], u64::MAX, true)[0].gas_limit();
+        asserter.push_success(&atomic_slot_state(0, 0, false, U256::MAX, 0));
+        let processed = build(one_item_budget).await.unwrap().processed;
+        assert_eq!(processed, 1);
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn combined_submission_falls_back_to_submit_only() {
+        let asserter = Asserter::new();
+        let submitter =
+            BatchSubmitter::new(Address::ZERO, mock_l1(asserter.clone()), test_chain_spec());
+        let withdrawals = simple_withdrawals(2);
+        let submit_call = test_submit_batch_call(&withdrawals);
+        let eligible =
+            async |submit_call: &legacySubmitBatchCall, slot: &[abi::Withdrawal], budget: u64| {
+                submitter
+                    .try_build_combined_submission_request(
+                        test_submission_request(
+                            Address::ZERO,
+                            submit_call,
+                            Address::repeat_byte(0x22),
+                            0,
+                        ),
+                        submit_call.withdrawalQueueHash,
+                        atomic_slot(slot, budget),
+                        T15_PORTAL,
+                    )
+                    .await
+                    .is_some()
+            };
+        let ready = atomic_slot_state(5, 5, false, U256::MAX, 0);
+
+        // No withdrawals to process.
+        assert!(!eligible(&test_submit_batch_call(&[]), &[], MAX_WITHDRAWAL_BATCH_GAS).await);
+        // The slot does not hash to the withdrawal queue the batch commits to.
+        assert!(
+            !eligible(
+                &test_submit_batch_call(&withdrawals[..1]),
+                &withdrawals,
+                MAX_WITHDRAWAL_BATCH_GAS
+            )
+            .await
+        );
+        // An oversized head singleton exceeds the budget.
+        assert!(
+            !eligible(
+                &test_submit_batch_call(&withdrawals[..1]),
+                &withdrawals[..1],
+                1
+            )
+            .await
+        );
+        // A callback reserve that fits the planner budget still exceeds the settlement ceiling.
+        let mut callback = test_withdrawal(Address::repeat_byte(0x33), 7);
+        callback.gasLimit = MAX_ATOMIC_WITHDRAWAL_GAS;
+        let callback_slot = vec![callback, withdrawals[0].clone()];
+        assert!(
+            !eligible(
+                &test_submit_batch_call(&callback_slot),
+                &callback_slot,
+                MAX_WITHDRAWAL_BATCH_GAS
+            )
+            .await
+        );
+        assert!(
+            asserter.read_q().is_empty(),
+            "local eligibility checks must not touch L1"
+        );
+
+        // The portal queue still has a pending head slot.
+        asserter.push_success(&atomic_slot_state(4, 5, false, U256::MAX, 0));
+        assert!(!eligible(&submit_call, &withdrawals, MAX_WITHDRAWAL_BATCH_GAS).await);
+        // The portal is paused.
+        asserter.push_success(&atomic_slot_state(5, 5, true, U256::MAX, 0));
+        assert!(!eligible(&submit_call, &withdrawals, MAX_WITHDRAWAL_BATCH_GAS).await);
+        // The sequencer cannot fund the combined gas limit at the max fee.
+        let short_balance = calc_gas_balance_spending(
+            combined_gas_limit(&withdrawals),
+            crate::TEMPO_L1_MAX_FEE_PER_GAS,
+        ) - U256::from(1);
+        asserter.push_success(&atomic_slot_state(5, 5, false, short_balance, 0));
+        assert!(!eligible(&submit_call, &withdrawals, MAX_WITHDRAWAL_BATCH_GAS).await);
+        // The portal state read fails.
+        asserter.push_failure_msg("portal state read failed");
+        assert!(!eligible(&submit_call, &withdrawals, MAX_WITHDRAWAL_BATCH_GAS).await);
+        assert!(
+            asserter.read_q().is_empty(),
+            "a failed portal state gate must not estimate"
+        );
+
+        // Settlement alone needs more than its reserve, so callbacks could be short of gas.
+        asserter.push_success(&ready);
+        asserter.push_success(&alloy_primitives::U64::from(SUBMIT_BATCH_GAS_LIMIT + 1));
+        assert!(!eligible(&submit_call, &withdrawals, MAX_WITHDRAWAL_BATCH_GAS).await);
+        assert!(
+            asserter.read_q().is_empty(),
+            "an oversized settlement must not estimate the combined transaction"
+        );
+        // The settlement-only estimate fails.
+        asserter.push_success(&ready);
+        asserter.push_failure_msg("settlement estimate failed");
+        assert!(!eligible(&submit_call, &withdrawals, MAX_WITHDRAWAL_BATCH_GAS).await);
+        // The combined estimate exceeds the reserved combined budget.
+        let settle_estimate = alloy_primitives::U64::from(SUBMIT_BATCH_GAS_LIMIT);
+        asserter.push_success(&ready);
+        asserter.push_success(&settle_estimate);
+        asserter.push_success(&alloy_primitives::U64::from(u64::MAX));
+        assert!(!eligible(&submit_call, &withdrawals, MAX_WITHDRAWAL_BATCH_GAS).await);
+        // The combined estimate call itself fails (empty mock queue).
+        asserter.push_success(&ready);
+        asserter.push_success(&settle_estimate);
+        assert!(!eligible(&submit_call, &withdrawals, MAX_WITHDRAWAL_BATCH_GAS).await);
+        assert!(asserter.read_q().is_empty());
+    }
+
+    fn test_submission_request(
+        portal: Address,
+        call: &impl SolCall,
+        from: Address,
+        nonce: u64,
+    ) -> TempoTransactionRequest {
+        TempoTransactionRequest::default()
+            .with_to(portal)
+            .with_input(call.abi_encode())
+            .with_from(from)
+            .with_nonce(nonce)
+            .with_nonce_key(SUBMIT_BATCH_NONCE_KEY)
+            .with_max_fee_per_gas(crate::TEMPO_L1_MAX_FEE_PER_GAS)
+            .with_max_priority_fee_per_gas(0)
     }
 
     #[tokio::test]

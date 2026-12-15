@@ -37,6 +37,12 @@
 //!
 //! The zone assumes **instant finality** — head, safe, and finalized all point
 //! to the same block.
+//!
+//! With [`ZoneEngine::with_open_block`], the engine holds a live block open between steps 3 and 5:
+//! the payload service rebuilds it on its interval with newly arrived pool transactions, each
+//! rebuild re-executing the previous one first. Blocks with deposits or user transactions in the
+//! first build seal immediately. Otherwise, the engine seals when a later Tempo block is queued
+//! or after [`MAX_OPEN_BLOCK_HOLD`].
 
 use alloy_consensus::BlockHeader as _;
 use alloy_primitives::{Address, B256};
@@ -49,10 +55,11 @@ use reth_payload_primitives::{BuiltPayload, PayloadKind};
 use reth_primitives_traits::SealedHeader;
 use std::{
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tempo_chainspec::spec::TempoHardforks as _;
 use tempo_primitives::TempoHeader;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
@@ -111,8 +118,35 @@ use zone_l1::{
     fetch_range_len, state::L1StateProvider,
 };
 use zone_p2p::{LeadershipSchedule, P2pPeerId};
-use zone_payload::{TempoImport, ZonePayloadAttributes, ZonePayloadTypes};
+use zone_payload::{
+    TempoImport, ZonePayloadAttributes, ZonePayloadBuildState, ZonePayloadTypes,
+    validate_transfer_calls,
+};
 use zone_sequencer::ProofCollectorHandle;
+
+/// Longest the engine holds a live Zone block open for pool transactions.
+///
+/// The block normally seals as soon as the next Tempo block is queued. This cap keeps a stalled
+/// Tempo chain from holding the block's transactions unsealed indefinitely.
+pub const MAX_OPEN_BLOCK_HOLD: Duration = Duration::from_secs(1);
+
+/// Interval on which the sequencer's payload job rebuilds the open Zone block with newly arrived
+/// pool transactions.
+///
+/// Sealing takes the last completed rebuild, so a transaction that reaches the pool after it waits
+/// for the next Zone block. A short interval keeps that cutoff close to the seal. A rebuild with no
+/// new pool transaction is skipped before it executes anything.
+pub const OPEN_BLOCK_REBUILD_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Check that Reth will keep a sequencer's payload job alive beyond the engine's hold.
+pub(crate) fn validate_open_block_deadline(deadline: Duration) -> eyre::Result<()> {
+    eyre::ensure!(
+        deadline > MAX_OPEN_BLOCK_HOLD,
+        "--builder.deadline must be greater than {}s for Zone sequencing",
+        MAX_OPEN_BLOCK_HOLD.as_secs()
+    );
+    Ok(())
+}
 
 /// Local block production permit backed by the effective leadership schedule.
 ///
@@ -267,6 +301,9 @@ pub struct ZoneEngine {
     deposit_allowlist: Option<DepositAllowlist>,
     /// Committed zone state, read to resolve virtual deposit recipients for the allowlist.
     zone_state: Option<ZoneStateReader>,
+    /// Holds each live Zone block open for pool transactions. When false, every block is sealed as
+    /// soon as its first build finishes.
+    hold_open: bool,
 }
 
 impl ZoneEngine {
@@ -298,10 +335,18 @@ impl ZoneEngine {
             proof_collector,
             deposit_allowlist: None,
             zone_state: None,
+            hold_open: false,
         }
     }
 
-    /// Bounce deposits whose L1 sender is not on `allowlist`. `None` credits every deposit.
+    /// Keep live Zone blocks without deposits or first-build user transactions open until a later
+    /// Tempo block is queued or [`MAX_OPEN_BLOCK_HOLD`] passes.
+    pub fn with_open_block(mut self) -> Self {
+        self.hold_open = true;
+        self
+    }
+
+    /// Bounce unlisted deposits and recheck pool transfers before submitting the block.
     pub fn with_deposit_allowlist(mut self, allowlist: Option<DepositAllowlist>) -> Self {
         self.deposit_allowlist = allowlist;
         self
@@ -323,7 +368,7 @@ impl ZoneEngine {
     ///
     /// Without a permit this method only returns on cancellation. It:
     /// 1. Waits for L1 blocks to arrive in the deposit queue
-    /// 2. Advances the zone chain for each available L1 block (no delay between blocks)
+    /// 2. Drains queued Tempo imports and optionally holds live blocks open for user transactions
     /// 3. Sends periodic FCU heartbeats
     pub async fn run_until(mut self, stop: CancellationToken) -> EngineExit {
         let mut fcu_interval = tokio::time::interval(Duration::from_secs(1));
@@ -427,10 +472,9 @@ impl ZoneEngine {
 
     /// Advance the chain by one block.
     ///
-    /// Wraps the given L1 block into [`ZonePayloadAttributes`], sends FCU
-    /// with those attributes, waits for the payload to be built, then submits
-    /// via `newPayload`. Only confirms (removes) the L1 block from the
-    /// deposit queue after witness persistence and canonicalization succeed.
+    /// Starts the payload job via forkchoice, optionally holds the block open, and submits the
+    /// resolved payload via `newPayload`. Only consumes the Tempo input after proof persistence
+    /// and canonicalization succeed.
     async fn advance(
         &mut self,
         available: AvailableTempoImport,
@@ -501,6 +545,7 @@ impl ZoneEngine {
             (TempoImport::Full(Box::new(prepared)), range_len)
         };
 
+        let build_state = ZonePayloadBuildState::default();
         let attributes = ZonePayloadAttributes {
             inner: EthPayloadAttributes {
                 timestamp: timestamp_secs,
@@ -519,6 +564,7 @@ impl ZoneEngine {
             },
             timestamp_millis_part,
             tempo_import,
+            build_state: build_state.clone(),
         };
 
         // Send FCU with payload attributes through the engine API to trigger
@@ -535,6 +581,39 @@ impl ZoneEngine {
 
         let payload_id = res.payload_id.ok_or_eyre("No payload id")?;
 
+        if self.hold_open {
+            // Only blocks without Tempo-side work wait for user transactions. If the first
+            // build already includes some, seal it rather than adding another Tempo interval.
+            if !checkpoint_only && consumed == 0 {
+                let opened = Instant::now();
+                match hold_open(
+                    &self.deposit_queue,
+                    &build_state.first_build_with_users,
+                    MAX_OPEN_BLOCK_HOLD,
+                    stop,
+                )
+                .await
+                {
+                    SealReason::FirstBuildWithUsers => {
+                        metrics::counter!("zone_engine_open_block_sealed_for_users_total")
+                            .increment(1);
+                    }
+                    SealReason::AlreadyQueued => {
+                        metrics::counter!("zone_engine_open_block_skipped_total").increment(1);
+                    }
+                    reason => {
+                        if reason == SealReason::MaxHold {
+                            metrics::counter!("zone_engine_open_block_max_hold_total").increment(1);
+                        }
+                        metrics::histogram!("zone_engine_open_block_duration_seconds")
+                            .record(opened.elapsed());
+                    }
+                }
+            } else if consumed > 0 {
+                metrics::counter!("zone_engine_open_block_sealed_for_deposits_total").increment(1);
+            }
+        }
+
         let Some(Ok(payload)) = self
             .payload_builder
             .resolve_kind(payload_id, PayloadKind::WaitForPending)
@@ -542,6 +621,20 @@ impl ZoneEngine {
         else {
             eyre::bail!("No payload");
         };
+
+        if let Some(allowlist) = &self.deposit_allowlist {
+            // Reth may resolve the last completed build, not an in-flight replay. If it has
+            // become stale since that build, leave the Tempo input queued for a fresh job.
+            let executed = payload
+                .executed_block()
+                .ok_or_eyre("Missing executed Zone payload")?;
+            for (sender, tx) in executed.recovered_block.transactions_with_sender() {
+                if !tx.is_system_tx() {
+                    validate_transfer_calls(allowlist, *sender, tx)
+                        .wrap_err("Transfer allowlist changed before Zone payload submission")?;
+                }
+            }
+        }
 
         let header = payload.block().sealed_header().clone();
         let block_number = header.number();
@@ -582,6 +675,51 @@ impl ZoneEngine {
         }
 
         Ok(())
+    }
+}
+
+/// Why [`hold_open`] stopped holding a Zone block open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SealReason {
+    /// The first build already included user transactions.
+    FirstBuildWithUsers,
+    /// A later Tempo block was already queued, so the block was not held.
+    AlreadyQueued,
+    /// A later Tempo block was queued while the block was held.
+    NextTempoBlock,
+    /// No later Tempo block arrived within the maximum hold.
+    MaxHold,
+    /// The engine is stopping.
+    Stopped,
+}
+
+/// Waits for a nonempty first build, a later Tempo block, the hold deadline, or cancellation.
+async fn hold_open(
+    queue: &DepositQueue,
+    first_build_with_users: &Notify,
+    max_hold: Duration,
+    stop: &CancellationToken,
+) -> SealReason {
+    // The queue still holds the block being built until it is canonical.
+    let later_queued = || queue.peek_headers(2).len() > 1;
+    if later_queued() {
+        return SealReason::AlreadyQueued;
+    }
+    let max_hold = tokio::time::sleep(max_hold);
+    tokio::pin!(max_hold);
+    loop {
+        tokio::select! {
+            () = queue.notified() => {
+                // The queue also wakes its consumer for other reasons, and may hold a permit
+                // from the block being built.
+                if later_queued() {
+                    return SealReason::NextTempoBlock;
+                }
+            }
+            () = first_build_with_users.notified() => return SealReason::FirstBuildWithUsers,
+            () = &mut max_hold => return SealReason::MaxHold,
+            () = stop.cancelled() => return SealReason::Stopped,
+        }
     }
 }
 
@@ -952,6 +1090,124 @@ mod tests {
     #[test]
     fn zone_timestamp_allows_parent_timestamp_when_catching_up_in_same_millisecond() {
         assert_eq!(zone_timestamp_millis(1_000, 2_000, 2_000), 2_000);
+    }
+
+    /// Queue holding Tempo block 100, the one the open Zone block imports.
+    fn queue_with_anchor() -> (DepositQueue, SealedHeader<TempoHeader>) {
+        let anchor = SealedHeader::seal_slow(TempoHeader {
+            inner: alloy_consensus::Header {
+                number: 100,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let queue = DepositQueue::default();
+        assert!(queue.enqueue_sealed(anchor.clone(), Default::default()));
+        (queue, anchor)
+    }
+
+    /// Tempo block 101, following `anchor`.
+    fn next_tempo_block(anchor: &SealedHeader<TempoHeader>) -> SealedHeader<TempoHeader> {
+        SealedHeader::seal_slow(TempoHeader {
+            inner: alloy_consensus::Header {
+                parent_hash: anchor.hash(),
+                number: anchor.number() + 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    /// The open block seals once a later Tempo block is queued, not on the wakeup its own Tempo
+    /// block left in the queue.
+    #[tokio::test]
+    async fn hold_open_seals_when_the_next_tempo_block_is_queued() {
+        let (queue, anchor) = queue_with_anchor();
+        let stop = CancellationToken::new();
+        let first_build_with_users = Notify::new();
+        let hold = hold_open(
+            &queue,
+            &first_build_with_users,
+            Duration::from_secs(30),
+            &stop,
+        );
+        let enqueue = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(queue.enqueue_sealed(next_tempo_block(&anchor), Default::default()));
+        };
+        let (reason, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(hold, enqueue)
+        })
+        .await
+        .expect("the next Tempo block must seal the open block");
+        assert_eq!(reason, SealReason::NextTempoBlock);
+    }
+
+    #[test]
+    fn sequencing_requires_a_builder_deadline_longer_than_the_hold() {
+        assert_eq!(
+            validate_open_block_deadline(MAX_OPEN_BLOCK_HOLD)
+                .unwrap_err()
+                .to_string(),
+            "--builder.deadline must be greater than 1s for Zone sequencing"
+        );
+        assert!(validate_open_block_deadline(MAX_OPEN_BLOCK_HOLD + Duration::from_secs(1)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn hold_open_seals_a_first_build_with_users_without_waiting_for_tempo() {
+        let (queue, _) = queue_with_anchor();
+        let first_build_with_users = Notify::new();
+        first_build_with_users.notify_one();
+
+        let reason = tokio::time::timeout(
+            Duration::from_secs(1),
+            hold_open(
+                &queue,
+                &first_build_with_users,
+                Duration::from_secs(30),
+                &CancellationToken::new(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reason, SealReason::FirstBuildWithUsers);
+    }
+
+    #[tokio::test]
+    async fn hold_open_returns_at_once_while_a_later_tempo_block_is_queued() {
+        let (queue, anchor) = queue_with_anchor();
+        assert!(queue.enqueue_sealed(next_tempo_block(&anchor), Default::default()));
+        let reason = hold_open(
+            &queue,
+            &Notify::new(),
+            Duration::from_secs(30),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(reason, SealReason::AlreadyQueued);
+    }
+
+    #[tokio::test]
+    async fn hold_open_seals_after_the_max_hold_without_a_tempo_block() {
+        let (queue, _) = queue_with_anchor();
+        let reason = hold_open(
+            &queue,
+            &Notify::new(),
+            Duration::from_millis(50),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(reason, SealReason::MaxHold);
+    }
+
+    #[tokio::test]
+    async fn hold_open_seals_when_the_engine_stops() {
+        let (queue, _) = queue_with_anchor();
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let reason = hold_open(&queue, &Notify::new(), Duration::from_secs(30), &stop).await;
+        assert_eq!(reason, SealReason::Stopped);
     }
 
     fn t13_spec(activation: u64) -> ZoneChainSpec {

@@ -112,6 +112,23 @@ templates:
         - "0x"
         - "0x"
 
+  # A private Zone payment between benchmark accounts; the scenario supplies the
+  # recipient and amount.
+  zone_transfer:
+    type: tempo
+    sponsor: { pool: sponsor, select: { index: 0 } }
+    expiring_nonce: true
+    valid_for_secs: 25
+    gas_limit: 500000
+    fee_token: "${ZONES_BENCH_TOKEN}"
+    call:
+      to: "${ZONES_BENCH_TOKEN}"
+      abi: TIP20
+      function: "transfer(address,uint256)"
+      args:
+        - "${ZONES_BENCH_SEQUENCER_ADDRESS}"
+        - ${ZONES_BENCH_ACTIVITY_AMOUNT}
+
   # Thirty-two zero-value calls to fresh random addresses. From T14 every account
   # without code a Zone transaction loads reads its Tempo commitment, so each call
   # is one uncached L1 commitment read for the builder.

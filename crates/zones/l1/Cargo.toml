@@ -61,3 +61,4 @@ const-hex.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
 serde_json = { workspace = true, default-features = true }
 test-case.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
