@@ -385,9 +385,8 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
         &mut self,
         output: Self::TransactionResultWithState,
     ) -> Result<GasOutput, BlockExecutionError> {
-        let gas_output = self.inner.commit_transaction(output.inner)?;
         self.phase.advance_to(output.next_phase);
-        Ok(gas_output)
+        self.inner.commit_transaction(output.inner)
     }
 
     fn finish_with_block_access_list(
