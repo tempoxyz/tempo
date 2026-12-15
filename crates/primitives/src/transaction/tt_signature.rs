@@ -21,7 +21,7 @@ use alloy_eips::eip7623::{STANDARD_TOKEN_COST, tokens_in_calldata};
 use alloy_primitives::{Address, B256, Bytes, FixedBytes, Signature, keccak256};
 use alloy_rlp::{BufMut, Decodable, Encodable, Error as RlpError, Header, decode_exact};
 use sha2::{Digest, Sha256};
-use tempo_hardfork::TempoHardfork;
+use tempo_hardfork::{TempoHardfork, constants::gas::KEYCHAIN_VALIDATION_GAS};
 
 // Always mark `p256` as used to avoid `unused_crate_dependencies` warnings in `std` builds.
 use p256 as _;
@@ -1021,6 +1021,26 @@ pub enum TempoSignature {
 }
 
 impl TempoSignature {
+    /// Verification gas this signature adds to the base 21k, which covers one secp256k1
+    /// verification; a keychain signature also pays [`KEYCHAIN_VALIDATION_GAS`].
+    #[inline]
+    pub fn intrinsic_verification_gas(&self) -> u64 {
+        match self {
+            Self::Primitive(signature) => signature.intrinsic_verification_gas(),
+            Self::Keychain(signature) => match &signature.signature {
+                AccountSignature::Primitive(signature) => signature.intrinsic_verification_gas(),
+                // Only a `u64` overflow fails; saturating keeps such a transaction unaffordable.
+                AccountSignature::ConfigurableAccount(signature) => {
+                    signature.intrinsic_verification_gas().unwrap_or(u64::MAX)
+                }
+            }
+            .saturating_add(KEYCHAIN_VALIDATION_GAS),
+            Self::ConfigurableAccount(signature) => {
+                signature.intrinsic_verification_gas().unwrap_or(u64::MAX)
+            }
+        }
+    }
+
     /// Returns the primitive signatures this signature carries, including the approvals inside
     /// a keychain or configurable account signature.
     pub fn primitive_signatures(&self) -> &[PrimitiveSignature] {
