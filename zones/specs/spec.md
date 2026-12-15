@@ -1155,8 +1155,7 @@ Zone to process the corresponding Tempo block.
 call on the latest Tempo block, with a nonzero placeholder sender tag and the caller's org only when `revealOrg` is
 set and ZoneIdentity is enforced, as the outbox does. If `eth_estimateGas` of that call fails, it returns Tempo's error,
 such as code 3 with the revert data. Otherwise it searches below that estimate for the least callback
-gas limit that succeeds, stopping within 1.5% above it. The Tempo reads and simulations time out after
-10 seconds. Its response is:
+gas limit that succeeds, stopping within 1.5% above it. Its response is:
 
 ```ts
 {
