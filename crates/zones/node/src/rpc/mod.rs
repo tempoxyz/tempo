@@ -1321,17 +1321,17 @@ where
                 None => (block.unwrap_or_default(), ReadAudit::None),
             });
         }
-        if filter_earlier_block(block).is_some() {
-            return Err(JsonRpcError::invalid_params(
-                "delegated simulations only support latest or pending block",
-            ));
-        }
         if from.is_zero() || !zone_rpc::policy::is_delegated_simulation_request(request) {
             return Err(JsonRpcError::account_mismatch());
         }
         let Some(ReadAccess::Delegated { latest }) = self.read_access(auth.caller, from)? else {
             return Err(JsonRpcError::account_mismatch());
         };
+        if filter_earlier_block(block).is_some() {
+            return Err(JsonRpcError::invalid_params(
+                "delegated simulations only support latest or pending block",
+            ));
+        }
         Ok((latest.into(), ReadAudit::Delegated(from)))
     }
 

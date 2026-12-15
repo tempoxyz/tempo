@@ -910,6 +910,18 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
             Some(-32602),
             "{method} historical delegated simulation as Alice: {historical_body}"
         );
+        // Unauthorized callers still get -32004 Account mismatch at historical blocks.
+        let unauth_historical = rpc(
+            162,
+            method,
+            serde_json::json!([delegated_balance, &before_reader]),
+        )
+        .await?;
+        assert_eq!(
+            unauth_historical["error"]["code"].as_i64(),
+            Some(-32004),
+            "{method} unauthorized historical simulation as Alice: {unauth_historical}"
+        );
     }
     // eth_fillTransaction uses the same delegated simulation policy as eth_estimateGas.
     for call in [&transfer_to_carol, &withdraw_to_offramp] {
