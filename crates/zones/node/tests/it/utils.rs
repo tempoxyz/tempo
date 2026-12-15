@@ -952,7 +952,10 @@ impl ZoneTestNode {
     }
 
     /// Sends `call` to the portal as its admin and returns the L1 block once the zone imports it.
-    async fn portal_admin_call<C: SolCall + Send + Sync>(&self, call: C) -> eyre::Result<u64> {
+    pub(crate) async fn portal_admin_call<C: SolCall + Send + Sync>(
+        &self,
+        call: C,
+    ) -> eyre::Result<u64> {
         let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
             .wallet(portal_admin_signer())
             .connect_provider(self.l1_provider.clone());
