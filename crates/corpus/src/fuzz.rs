@@ -330,15 +330,14 @@ fn chain_spec_input(catalog: &Catalog, tip: u64) -> eyre::Result<ChainSpecInput>
     })
 }
 
-/// The Tempo hardfork activations a [`display_hardforks`] listing schedules by timestamp. Forks
-/// it does not list get `u64::MAX`. Unknown forks are safe only beyond the corpus tip.
+/// The Tempo hardfork activations a [`display_hardforks`] listing schedules by timestamp. A fork
+/// it does not list takes the next listed fork's activation, or `u64::MAX` if none follows. The
+/// node never activates an unlisted fork, so it must stay inactive through the corpus tip, as must
+/// unknown forks.
 ///
 /// [`display_hardforks`]: reth_chainspec::EthChainSpec::display_hardforks
 fn listed_hardforks(listing: &str, tip: u64) -> eyre::Result<BTreeMap<TempoHardfork, u64>> {
-    let mut hardforks: BTreeMap<_, _> = TempoHardfork::VARIANTS
-        .iter()
-        .map(|&fork| (fork, u64::MAX))
-        .collect();
+    let mut hardforks = BTreeMap::new();
     for entry in store::listing_entries(listing) {
         let (name, at) = entry.map_err(|raw| eyre::eyre!("unsupported zone fork entry: {raw}"))?;
         let Ok(fork) = name.parse::<TempoHardfork>() else {
@@ -349,6 +348,19 @@ fn listed_hardforks(listing: &str, tip: u64) -> eyre::Result<BTreeMap<TempoHardf
             continue;
         };
         hardforks.insert(fork, at);
+    }
+    let mut next = u64::MAX;
+    for &fork in TempoHardfork::VARIANTS.iter().rev() {
+        match hardforks.get(&fork) {
+            Some(&at) => next = at,
+            None => {
+                eyre::ensure!(
+                    next > tip,
+                    "{fork:?} is not scheduled but a later fork activates at {next} (corpus tip {tip})"
+                );
+                hardforks.insert(fork, next);
+            }
+        }
     }
     Ok(hardforks)
 }
@@ -484,6 +496,30 @@ pub fn read_blocks(path: &Path, catalog: &Catalog) -> eyre::Result<Vec<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_case::test_case;
+
+    /// DEV's schedule with T12 unscheduled and the forks after it at 100, as the node lists it.
+    #[test_case(99 => Ok(100))]
+    #[test_case(100 => Err("T12 is not scheduled but a later fork activates at 100 (corpus tip 100)".into()))]
+    fn an_unlisted_fork_takes_the_next_activation_if_past_the_tip(tip: u64) -> Result<u64, String> {
+        let mut genesis = tempo_chainspec::spec::DEV.genesis().clone();
+        for &fork in TempoHardfork::VARIANTS
+            .iter()
+            .filter(|&&fork| fork >= TempoHardfork::T12)
+        {
+            let at = (fork > TempoHardfork::T12).then_some(100);
+            genesis.config.extra_fields.insert(
+                format!("{}Time", fork.name().to_lowercase()),
+                serde_json::json!(at),
+            );
+        }
+        let listing = TempoChainSpec::from_genesis(genesis)
+            .display_hardforks()
+            .to_string();
+        listed_hardforks(&listing, tip)
+            .map(|hardforks| hardforks[&TempoHardfork::T12])
+            .map_err(|error| error.to_string())
+    }
 
     #[test]
     fn window_len_cuts() {
