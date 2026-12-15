@@ -1947,7 +1947,8 @@ where
                 };
 
                 // The portal delivers a callback by calling itself, so simulate that call. The
-                // real sender tag commits to a zone transaction that doesn't exist yet.
+                // real sender tag commits to a zone transaction that doesn't exist yet and is never
+                // zero, so a nonzero placeholder prices a receiver that stores it.
                 let deliver = |gas_limit: u64| {
                     TempoTransactionRequest::default()
                         .with_from(self.config.zone_portal)
@@ -1956,7 +1957,7 @@ where
                             token: request.token,
                             target: request.to,
                             amount: request.amount.to(),
-                            senderTag: B256::ZERO,
+                            senderTag: B256::repeat_byte(0xff),
                             senderOrg: sender_org,
                             gasLimit: gas_limit,
                             data: data.clone(),

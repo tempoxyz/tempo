@@ -1152,7 +1152,7 @@ Zone to process the corresponding Tempo block.
 `zone_estimateWithdrawalFee({ token, to, amount, data?, revealOrg? })` takes the fields of a
 `requestWithdrawal` that its callback depends on, and doesn't check what the outbox checks. Without
 `data` it estimates a plain withdrawal. With `data` it simulates the portal's `deliverWithdrawal`
-call on the latest Tempo block, with a zero sender tag and the caller's org only when `revealOrg` is
+call on the latest Tempo block, with a nonzero placeholder sender tag and the caller's org only when `revealOrg` is
 set and ZoneIdentity is enforced, as the outbox does. If `eth_estimateGas` of that call fails, it returns Tempo's error,
 such as code 3 with the revert data. Otherwise it searches below that estimate for the least callback
 gas limit that succeeds, stopping within 1.5% above it. The Tempo reads and simulations time out after
