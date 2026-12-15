@@ -4,7 +4,6 @@ out = "out"
 libs = ["lib"]
 remappings = [
     "tempo-std/=lib/tempo-std/src/",
-    "forge-std/=lib/forge-std/src/",
 ]
 
 # optimizer

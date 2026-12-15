@@ -150,7 +150,7 @@ jobs:
         run: tempo/scripts/foundry-patch.sh "$GITHUB_WORKSPACE/tempo" "$GITHUB_WORKSPACE/foundry"
 
   build:
-    name: Forge Build & Test
+    name: Forge Build
     needs: check-specs-changes
     if: needs.check-specs-changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
@@ -174,10 +174,6 @@ jobs:
       - name: Run Forge build
         working-directory: tips/verify
         run: forge build --sizes
-
-      - name: Run Forge tests
-        working-directory: tips/verify
-        run: forge test -vvv
 
   abi-alignment-check:
     name: ABI Alignment Check

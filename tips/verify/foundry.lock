@@ -1,7 +1,4 @@
 {
-  "lib/forge-std": {
-    "rev": "e72518ef87be67df939a70b0ff1cb349e92b6dde"
-  },
   "lib/tempo-std": {
     "rev": "c6c89f5aaf17ff9fabc3e76d05a8e5ebc1e05318"
   }
