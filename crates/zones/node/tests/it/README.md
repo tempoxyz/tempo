@@ -90,7 +90,7 @@ Other tests continue creating their zones through real factory transactions.
 
 The zone's `TempoState` genesis must be anchored to the L1's current state.
 `start_from_l1()` fetches the L1's latest header and patches the bundled genesis
-template (`crates/node/assets/zone-dev-genesis.json`, via `zone_node::genesis`):
+template (`crates/zones/chainspec/assets/zone-dev-genesis.json`, via `zone_chainspec::genesis_template`):
 
 1. **Slot 0** (`tempoBlockHash`): Set to `keccak256(rlp(l1_header))`
 2. **Slot 7** (packed `uint64` fields): Low 64 bits set to `l1_header.number`
@@ -129,18 +129,22 @@ template (`crates/node/assets/zone-dev-genesis.json`, via `zone_node::genesis`):
 
 - **`ZoneTestNode`** — In-process zone L2 node with RPC endpoint. Fields are
   private; use `http_url()`, `deposit_queue()`, `l1_state_cache()` getters.
-  Constructed via `start_local()`, `start_from_l1()`, or `start()`.
+  Constructed via `start_local()`, `start_from_l1()`, or `launch(ZoneLaunch { .. })`.
 - **`L1TestNode`** — In-process Tempo L1 dev node. Fields are private; use
   `http_url()` and `ws_url()` getters. Constructed via `start()`.
+- **`Network`** — A dev L1 with zones and funded accounts:
+  `let (l1, [zone], [alice, bob]) = &Network::default().fund(amount).start().await?`,
+  with one closed zone unless `zone(config)` is called and as many accounts as the
+  pattern binds.
+  Each `Zone` derefs to its `ZoneTestNode`, settles with its own sequencer key,
+  and exposes `deposit` and `withdraw` (which wait for the resulting balance),
+  `account()` and `spawn_sequencer()`.
 - **`L1Fixture`** — Synthetic L1 block builder maintaining hash chain continuity.
 - **`FixtureBlock`** — Clonable L1 block for multi-zone broadcast.
 - **`poll_until`** — Generic async condition poller with timeout.
 
 ## Known Issues / Improvements
 
-- **Chain ID collisions:** `start_local()` hardcodes `chain_id = 1337`. Tests
-  running in parallel can collide. Use `start_local_with_chain_id()` with unique
-  IDs, or switch `start_local()` to pick random chain IDs.
 - **Slot 7 partial patch:** `start_from_l1()` only patches `tempoBlockNumber` in
   the packed slot 7. Should also patch `tempoGasLimit`, `tempoGasUsed`, and
   `tempoTimestamp` from the anchor header for full consistency.

@@ -22,6 +22,7 @@ use tempo_precompiles_macros::{Storable, contract};
 
 use crate::{
     RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS,
+    account_keychain::AccountKeychain,
     error::{Result, TempoPrecompileError},
     storage::{Handler, Mapping},
     tip20::TIP20Token,
@@ -280,12 +281,8 @@ impl TIP403Registry {
         Ok(binding.is_set.then_some(binding.policy_id))
     }
 
-    /// Writes the active registry binding for a TIP-20 token.
-    pub(crate) fn set_token_transfer_policy(
-        &mut self,
-        token: Address,
-        policy_id: u64,
-    ) -> Result<()> {
+    /// Writes the active registry binding for a TIP-20 token, without checking the token or policy.
+    pub fn set_token_transfer_policy(&mut self, token: Address, policy_id: u64) -> Result<()> {
         self.token_transfer_policies[token].write(TokenTransferPolicy {
             policy_id,
             is_set: true,
@@ -512,6 +509,10 @@ impl TIP403Registry {
     ) -> Result<()> {
         if msg_sender.is_virtual() {
             return Err(TIP403RegistryError::virtual_address_not_allowed().into());
+        }
+
+        if self.storage.spec().is_t16() && AccountKeychain::new().is_access_key_call(msg_sender)? {
+            return Err(TIP403RegistryError::unauthorized().into());
         }
 
         let recovery_address = call.recoveryAuthority;
@@ -1053,6 +1054,7 @@ mod tests {
         PATH_USD_ADDRESS, SYSTEM_PRECOMPILES, TIP403_REGISTRY_ADDRESS,
     };
     use tempo_primitives::{MasterId, TempoAddressExt, UserTag, test_utils::actors};
+    use test_case::test_case;
 
     #[test]
     fn test_create_policy() -> eyre::Result<()> {
@@ -1208,35 +1210,33 @@ mod tests {
         })
     }
 
-    #[test]
-    fn test_policy_data_builtin_policies_boundary() -> eyre::Result<()> {
-        for (hardfork, expect_allow_all_type) in [
-            // Pre-T2: reads uninitialized storage → both builtins decode as WHITELIST
-            (TempoHardfork::T1C, ITIP403Registry::PolicyType::WHITELIST),
-            // T2: virtual builtins return correct types
-            (TempoHardfork::T2, ITIP403Registry::PolicyType::BLACKLIST),
-        ] {
-            with_storage(hardfork, || {
-                let registry = TIP403Registry::new();
+    // Pre-T2: reads uninitialized storage → both builtins decode as WHITELIST
+    #[test_case(TempoHardfork::T1C, ITIP403Registry::PolicyType::WHITELIST)]
+    // T2: virtual builtins return correct types
+    #[test_case(TempoHardfork::T2, ITIP403Registry::PolicyType::BLACKLIST)]
+    fn test_policy_data_builtin_policies_boundary(
+        hardfork: TempoHardfork,
+        expect_allow_all_type: ITIP403Registry::PolicyType,
+    ) -> Result<()> {
+        with_storage(hardfork, || {
+            let registry = TIP403Registry::new();
 
-                // reject-all → WHITELIST on every fork (coincides with default storage)
-                let reject = registry.policy_data(ITIP403Registry::policyDataCall {
-                    policyId: REJECT_ALL_POLICY_ID,
-                })?;
-                assert_eq!(reject.policyType, ITIP403Registry::PolicyType::WHITELIST);
-                assert_eq!(reject.admin, Address::ZERO);
-
-                // allow-all → WHITELIST pre-T2 (wrong), BLACKLIST from T2 (correct)
-                let allow = registry.policy_data(ITIP403Registry::policyDataCall {
-                    policyId: ALLOW_ALL_POLICY_ID,
-                })?;
-                assert_eq!(allow.policyType, expect_allow_all_type);
-                assert_eq!(allow.admin, Address::ZERO);
-
-                Ok::<_, TempoPrecompileError>(())
+            // reject-all → WHITELIST on every fork (coincides with default storage)
+            let reject = registry.policy_data(ITIP403Registry::policyDataCall {
+                policyId: REJECT_ALL_POLICY_ID,
             })?;
-        }
-        Ok(())
+            assert_eq!(reject.policyType, ITIP403Registry::PolicyType::WHITELIST);
+            assert_eq!(reject.admin, Address::ZERO);
+
+            // allow-all → WHITELIST pre-T2 (wrong), BLACKLIST from T2 (correct)
+            let allow = registry.policy_data(ITIP403Registry::policyDataCall {
+                policyId: ALLOW_ALL_POLICY_ID,
+            })?;
+            assert_eq!(allow.policyType, expect_allow_all_type);
+            assert_eq!(allow.admin, Address::ZERO);
+
+            Ok::<_, TempoPrecompileError>(())
+        })
     }
 
     #[test]
@@ -1315,6 +1315,44 @@ mod tests {
                     recoveryAuthority: recovery,
                 },
             )]);
+
+            Ok(())
+        })
+    }
+
+    #[test_case(TempoHardfork::T15, Address::random(), true, true ; "pre_t16_access_key")]
+    #[test_case(TempoHardfork::T16, Address::random(), true, false ; "t16_access_key")]
+    #[test_case(TempoHardfork::T16, Address::ZERO, true, true ; "t16_root_key")]
+    #[test_case(TempoHardfork::T16, Address::random(), false, true ; "t16_contract_caller")]
+    fn test_set_receive_policy_access_key(
+        spec: TempoHardfork,
+        transaction_key: Address,
+        caller_is_origin: bool,
+        allowed: bool,
+    ) -> eyre::Result<()> {
+        let [account, recovery] = actors();
+        with_storage(spec, || {
+            let mut keychain = AccountKeychain::new();
+            keychain.set_tx_origin(if caller_is_origin {
+                account
+            } else {
+                Address::random()
+            })?;
+            keychain.set_transaction_key(transaction_key)?;
+
+            let result = TIP403Registry::new().set_receive_policy(
+                account,
+                ITIP403Registry::setReceivePolicyCall {
+                    senderPolicyId: REJECT_ALL_POLICY_ID,
+                    tokenFilterId: ALLOW_ALL_POLICY_ID,
+                    recoveryAuthority: recovery,
+                },
+            );
+            if allowed {
+                result?;
+            } else {
+                assert_eq!(result, Err(TIP403RegistryError::unauthorized().into()));
+            }
 
             Ok(())
         })

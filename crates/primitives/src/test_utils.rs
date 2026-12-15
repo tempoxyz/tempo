@@ -4,6 +4,7 @@
 //! otherwise. A panic on a thread that used it prints the seed, so the failure can be replayed.
 //! The seed covers only values drawn through these fixtures, not `Address::random()` and the like.
 
+use crate::TempoAddressExt;
 use alloc::vec::Vec;
 use alloy_primitives::{Address, B256, U256};
 use alloy_signer_local::PrivateKeySigner;
@@ -53,6 +54,16 @@ pub fn actors_vec(n: usize) -> Vec<Address> {
             .map(|_| Address::from(rng.random::<[u8; 20]>()))
             .collect()
     })
+}
+
+/// Returns `N` random TIP-20 token addresses from the test RNG, none of them pathUSD.
+pub fn tokens<const N: usize>() -> [Address; N] {
+    with_rng(|rng| core::array::from_fn(|_| Address::new_tip20(rng.random_range(1..=u64::MAX))))
+}
+
+/// Returns `N` random salts from the test RNG.
+pub fn salts<const N: usize>() -> [B256; N] {
+    with_rng(|rng| core::array::from_fn(|_| B256::from(rng.random::<[u8; 32]>())))
 }
 
 /// Returns `N` random amounts, each at least 1, sorted largest first, whose total stays below

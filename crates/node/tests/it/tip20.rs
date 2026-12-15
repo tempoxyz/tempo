@@ -1,8 +1,9 @@
 use alloy::{
     primitives::{Address, FixedBytes, U256},
     providers::{Provider, ProviderBuilder},
+    rpc::types::TransactionReceipt,
+    signers::local::PrivateKeySigner,
     sol_types::SolEvent,
-    transports::http::reqwest::Url,
 };
 use eyre::WrapErr;
 use futures::future::try_join_all;
@@ -23,6 +24,9 @@ use tempo_primitives::TempoAddressExt;
 
 use crate::utils::{TestNodeBuilder, setup_test_token};
 
+// Genesis-funded signer indices and token amounts, including an amount above u32::MAX.
+const BALANCE_CASES: [(u32, u64); 3] = [(1, 1), (2, 1_000), (3, 1 << 32)];
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tip20_transfer() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -37,16 +41,10 @@ async fn test_tip20_transfer() -> eyre::Result<()> {
         .connect_http(http_url.clone());
     let token = setup_test_token(provider.clone(), caller).await?;
 
-    // Create accounts with random balances
-    // NOTE: The tests-genesis.json pre allocates feeToken balances for gas fees
-    let account_data: Vec<_> = (1..100)
-        .map(|i| {
-            let signer = test_signer(i as u32);
-            let account = signer.address();
-            let balance = U256::from(rand_09::random::<u32>());
-            (account, signer, balance)
-        })
-        .collect();
+    let account_data = BALANCE_CASES.map(|(index, amount)| {
+        let signer = test_signer(index);
+        (signer.address(), signer, U256::from(amount))
+    });
 
     // Mint tokens to each account
     let mut pending_txs = vec![];
@@ -163,14 +161,7 @@ async fn test_tip20_mint() -> eyre::Result<()> {
     // Deploy and setup token
     let token = setup_test_token(provider.clone(), caller).await?;
 
-    // Create accounts with random balances
-    let account_data: Vec<_> = (1..100)
-        .map(|_| {
-            let account = Address::random();
-            let balance = U256::from(rand_09::random::<u32>());
-            (account, balance)
-        })
-        .collect();
+    let account_data = BALANCE_CASES.map(|(_, amount)| (Address::random(), U256::from(amount)));
 
     // Mint tokens to each account
     let mut pending_txs = vec![];
@@ -244,13 +235,8 @@ async fn test_tip20_transfer_from() -> eyre::Result<()> {
 
     // Deploy and setup token
     let token = setup_test_token(provider.clone(), caller).await?;
-    let account_data: Vec<_> = (1..20)
-        .map(|i| {
-            let signer = test_signer(i as u32);
-            let balance = U256::from(rand_09::random::<u32>());
-            (signer, balance)
-        })
-        .collect();
+    let account_data =
+        BALANCE_CASES.map(|(index, amount)| (test_signer(index), U256::from(amount)));
 
     // Mint the total balance for the caller
     let total_balance: U256 = account_data.iter().map(|(_, balance)| *balance).sum();
@@ -389,6 +375,26 @@ async fn test_tip20_transfer_with_memo() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Fund both policy groups before activating a policy that also restricts mint recipients.
+async fn funded_policy_accounts(
+    token: &ITIP20::ITIP20Instance<impl Provider + Clone>,
+) -> eyre::Result<[PrivateKeySigner; 4]> {
+    let accounts = [1, 2, 3, 4].map(test_signer);
+    let mut pending = Vec::new();
+    for account in &accounts {
+        pending.push(
+            token
+                .mint(account.address(), U256::from(1_000))
+                .gas_price(TEMPO_T1_BASE_FEE as u128)
+                .gas(1_000_000)
+                .send()
+                .await?,
+        );
+    }
+    await_successful_receipts(pending).await?;
+    Ok(accounts)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tip20_blacklist() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -423,6 +429,8 @@ async fn test_tip20_blacklist() -> eyre::Result<()> {
         .expect("PolicyCreated event should be emitted")
         .policyId;
 
+    let accounts = funded_policy_accounts(&token).await?;
+
     // Update the token policy to the blacklist
     token
         .changeTransferPolicyId(policy_id)
@@ -430,10 +438,8 @@ async fn test_tip20_blacklist() -> eyre::Result<()> {
         .gas(1_000_000)
         .send()
         .await?
-        .get_receipt()
+        .successful_receipt()
         .await?;
-
-    let accounts: Vec<_> = (1..100).map(test_signer).collect();
 
     let (allowed_accounts, blacklisted_accounts) = accounts.split_at(accounts.len() / 2);
 
@@ -449,19 +455,7 @@ async fn test_tip20_blacklist() -> eyre::Result<()> {
         pending.push(pending_tx);
     }
 
-    // Mint tokens to all accounts
-    try_join_all(accounts.iter().map(|account| async {
-        token
-            .mint(account.address(), U256::from(1000))
-            .gas_price(TEMPO_T1_BASE_FEE as u128)
-            .gas(1_000_000)
-            .send()
-            .await
-            .expect("Could not send tx")
-            .get_receipt()
-            .await
-    }))
-    .await?;
+    await_successful_receipts(pending).await?;
 
     // Ensure blacklisted accounts can't send tokens
     for account in blacklisted_accounts {
@@ -498,7 +492,7 @@ async fn test_tip20_blacklist() -> eyre::Result<()> {
                 .send()
                 .await
                 .expect("Could not send tx")
-                .get_receipt()
+                .successful_receipt()
                 .await
         },
     ))
@@ -541,6 +535,8 @@ async fn test_tip20_whitelist() -> eyre::Result<()> {
         .expect("PolicyCreated event should be emitted")
         .policyId;
 
+    let accounts = funded_policy_accounts(&token).await?;
+
     // Update the token policy to the whitelist
     token
         .changeTransferPolicyId(policy_id)
@@ -548,10 +544,8 @@ async fn test_tip20_whitelist() -> eyre::Result<()> {
         .gas(1_000_000)
         .send()
         .await?
-        .get_receipt()
+        .successful_receipt()
         .await?;
-
-    let accounts: Vec<_> = (1..100).map(test_signer).collect();
 
     let (whitelisted_senders, non_whitelisted_accounts) = accounts.split_at(accounts.len() / 2);
     let whitelisted_receivers: Vec<Address> = (0..whitelisted_senders.len())
@@ -577,21 +571,7 @@ async fn test_tip20_whitelist() -> eyre::Result<()> {
         pending.push(pending_tx);
     }
 
-    try_join_all(pending.into_iter().map(|tx| tx.get_receipt())).await?;
-
-    // Mint tokens to all accounts
-    try_join_all(accounts.iter().map(|account| async {
-        token
-            .mint(account.address(), U256::from(1000))
-            .gas_price(TEMPO_T1_BASE_FEE as u128)
-            .gas(1_000_000)
-            .send()
-            .await
-            .expect("Could not send tx")
-            .get_receipt()
-            .await
-    }))
-    .await?;
+    await_successful_receipts(pending).await?;
 
     // Create providers and tokens for whitelisted senders
     let whitelisted_senders: Vec<_> = whitelisted_senders
@@ -611,7 +591,10 @@ async fn test_tip20_whitelist() -> eyre::Result<()> {
             .connect_http(http_url.clone());
         let token = ITIP20::new(*token.address(), provider);
 
-        let transfer_result = token.transfer(Address::random(), U256::ONE).call().await;
+        let transfer_result = token
+            .transfer(whitelisted_receivers[0], U256::ONE)
+            .call()
+            .await;
         assert!(transfer_result.is_err());
     }
 
@@ -634,7 +617,7 @@ async fn test_tip20_whitelist() -> eyre::Result<()> {
                     .send()
                     .await
                     .expect("Could not send tx")
-                    .get_receipt()
+                    .successful_receipt()
                     .await
             }),
     )
@@ -902,26 +885,24 @@ async fn test_tip20_pause_blocks_fee_collection() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Deploys a token, registers a virtual master, and returns all handles.
-async fn setup_virtual_test() -> eyre::Result<(
-    crate::utils::HttpOnlySetup,
-    Url,
-    Address,
-    ITIP20::ITIP20Instance<impl Provider + Clone>,
-    Address,
-)> {
+/// Mints and transfers to a virtual address on one node: each case forwards the amount to the
+/// registered master with two `Transfer` events. The cases run sequentially because they share
+/// the master's and sender's balances, which their assertions check exactly.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tip20_virtual_address() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
     let setup = TestNodeBuilder::new().build_http_only().await?;
-    let http_url = setup.http_url.clone();
 
     let admin_wallet = test_signer(0);
-    let admin = admin_wallet.address();
-    assert_eq!(admin, VIRTUAL_MASTER);
+    let master = admin_wallet.address();
+    assert_eq!(master, VIRTUAL_MASTER);
 
     let admin_provider = ProviderBuilder::new()
         .wallet(admin_wallet)
-        .connect_http(http_url.clone());
+        .connect_http(setup.http_url.clone());
 
-    let token = setup_test_token(admin_provider.clone(), admin).await?;
+    let token = setup_test_token(admin_provider.clone(), master).await?;
     let registry = IAddressRegistry::new(ADDRESS_REGISTRY_ADDRESS, admin_provider);
 
     let register_receipt = registry
@@ -940,15 +921,18 @@ async fn setup_virtual_test() -> eyre::Result<(
     assert_eq!(master_event.masterAddress, VIRTUAL_MASTER);
 
     let virtual_addr = Address::new_virtual(master_event.masterId, FixedBytes::random());
+    let token_addr = *token.address();
+    let transfers = |receipt: &TransactionReceipt| -> Vec<ITIP20::Transfer> {
+        receipt
+            .logs()
+            .iter()
+            .filter(|log| log.address() == token_addr)
+            .filter_map(|log| ITIP20::Transfer::decode_log(&log.inner).ok())
+            .map(|log| log.data)
+            .collect()
+    };
 
-    Ok((setup, http_url, admin, token, virtual_addr))
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_tip20_virtual_mint() -> eyre::Result<()> {
-    reth_tracing::init_test_tracing();
-    let (_setup, _http_url, admin, token, virtual_addr) = setup_virtual_test().await?;
-
+    // Runs first: it asserts the master's absolute balance on the fresh token.
     let mint_amount = U256::from(5000);
     let mint_receipt = token
         .mint(virtual_addr, mint_amount)
@@ -957,338 +941,146 @@ async fn test_tip20_virtual_mint() -> eyre::Result<()> {
         .successful_receipt()
         .await?;
 
-    assert_eq!(token.balanceOf(admin).call().await?, mint_amount);
+    assert_eq!(token.balanceOf(master).call().await?, mint_amount);
     assert_eq!(token.balanceOf(virtual_addr).call().await?, U256::ZERO);
-
-    // Verify two-hop Transfer events: (0→virtual) then (virtual→master)
-    let token_addr = *token.address();
-    let transfers: Vec<_> = mint_receipt
-        .logs()
-        .iter()
-        .filter(|log| log.address() == token_addr)
-        .filter_map(|log| ITIP20::Transfer::decode_log(&log.inner).ok())
-        .collect();
-    assert_eq!(transfers.len(), 2);
+    // Two-hop Transfer events: (0→virtual) then (virtual→master)
     assert_eq!(
-        transfers[0].data,
-        ITIP20::Transfer {
-            from: Address::ZERO,
-            to: virtual_addr,
-            amount: mint_amount
-        }
+        transfers(&mint_receipt),
+        [
+            ITIP20::Transfer {
+                from: Address::ZERO,
+                to: virtual_addr,
+                amount: mint_amount
+            },
+            ITIP20::Transfer {
+                from: virtual_addr,
+                to: master,
+                amount: mint_amount
+            },
+        ]
     );
-    assert_eq!(
-        transfers[1].data,
-        ITIP20::Transfer {
-            from: virtual_addr,
-            to: admin,
-            amount: mint_amount
-        }
-    );
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_tip20_virtual_transfer() -> eyre::Result<()> {
-    reth_tracing::init_test_tracing();
-    let (_setup, http_url, master, token, virtual_addr) = setup_virtual_test().await?;
 
     let sender_wallet = test_signer(1);
     let sender = sender_wallet.address();
-    let sender_provider = ProviderBuilder::new()
-        .wallet(sender_wallet)
-        .connect_http(http_url);
-
-    let amount = U256::from(1000);
-    token
-        .mint(sender, amount)
-        .send()
-        .await?
-        .get_receipt()
-        .await?;
-
-    let master_balance_before = token.balanceOf(master).call().await?;
-    let sender_token = ITIP20::new(*token.address(), sender_provider);
-    let receipt = sender_token
-        .transfer(virtual_addr, amount)
-        .send()
-        .await?
-        .successful_receipt()
-        .await?;
-
-    assert_eq!(token.balanceOf(sender).call().await?, U256::ZERO);
-    assert_eq!(
-        token.balanceOf(master).call().await?,
-        master_balance_before + amount
+    let sender_token = ITIP20::new(
+        token_addr,
+        ProviderBuilder::new()
+            .wallet(sender_wallet)
+            .connect_http(setup.http_url.clone()),
     );
-    assert_eq!(token.balanceOf(virtual_addr).call().await?, U256::ZERO);
 
-    let token_addr = *token.address();
-    let transfers: Vec<_> = receipt
-        .logs()
-        .iter()
-        .filter(|log| log.address() == token_addr)
-        .filter_map(|log| ITIP20::Transfer::decode_log(&log.inner).ok())
-        .collect();
-    assert_eq!(transfers.len(), 2);
-    assert_eq!(
-        transfers[0].data,
-        ITIP20::Transfer {
-            from: sender,
-            to: virtual_addr,
-            amount
+    // Each case mints `amount` to the sender and moves all of it, so the sender starts at zero.
+    for (case, amount, memo, transfer_from) in [
+        ("transfer", 1000, None, false),
+        ("transferFrom", 500, None, true),
+        (
+            "transferWithMemo",
+            750,
+            Some(FixedBytes::from([7; 32])),
+            false,
+        ),
+        (
+            "transferFromWithMemo",
+            375,
+            Some(FixedBytes::from([9; 32])),
+            true,
+        ),
+    ] {
+        let amount = U256::from(amount);
+        token
+            .mint(sender, amount)
+            .send()
+            .await?
+            .get_receipt()
+            .await?;
+        if transfer_from {
+            sender_token
+                .approve(master, amount)
+                .send()
+                .await?
+                .get_receipt()
+                .await?;
         }
-    );
-    assert_eq!(
-        transfers[1].data,
-        ITIP20::Transfer {
-            from: virtual_addr,
-            to: master,
-            amount
+
+        let master_balance_before = token.balanceOf(master).call().await?;
+        let pending = match (memo, transfer_from) {
+            (None, false) => sender_token.transfer(virtual_addr, amount).send().await?,
+            (None, true) => {
+                token
+                    .transferFrom(sender, virtual_addr, amount)
+                    .send()
+                    .await?
+            }
+            (Some(memo), false) => {
+                sender_token
+                    .transferWithMemo(virtual_addr, amount, memo)
+                    .send()
+                    .await?
+            }
+            (Some(memo), true) => {
+                token
+                    .transferFromWithMemo(sender, virtual_addr, amount, memo)
+                    .send()
+                    .await?
+            }
+        };
+        let receipt = pending.successful_receipt().await?;
+
+        assert_eq!(token.balanceOf(sender).call().await?, U256::ZERO, "{case}");
+        assert_eq!(
+            token.balanceOf(master).call().await?,
+            master_balance_before + amount,
+            "{case}"
+        );
+        assert_eq!(
+            token.balanceOf(virtual_addr).call().await?,
+            U256::ZERO,
+            "{case}"
+        );
+        if transfer_from {
+            assert_eq!(
+                token.allowance(sender, master).call().await?,
+                U256::ZERO,
+                "{case}"
+            );
         }
-    );
+        assert_eq!(
+            transfers(&receipt),
+            [
+                ITIP20::Transfer {
+                    from: sender,
+                    to: virtual_addr,
+                    amount
+                },
+                ITIP20::Transfer {
+                    from: virtual_addr,
+                    to: master,
+                    amount
+                },
+            ],
+            "{case}"
+        );
 
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_tip20_virtual_transfer_from() -> eyre::Result<()> {
-    reth_tracing::init_test_tracing();
-    let (_setup, http_url, master, token, virtual_addr) = setup_virtual_test().await?;
-
-    let sender_wallet = test_signer(1);
-    let sender = sender_wallet.address();
-    let sender_provider = ProviderBuilder::new()
-        .wallet(sender_wallet)
-        .connect_http(http_url);
-
-    let amount = U256::from(500);
-    token
-        .mint(sender, amount)
-        .send()
-        .await?
-        .get_receipt()
-        .await?;
-
-    let sender_token = ITIP20::new(*token.address(), sender_provider);
-    sender_token
-        .approve(master, amount)
-        .send()
-        .await?
-        .get_receipt()
-        .await?;
-
-    let master_balance_before = token.balanceOf(master).call().await?;
-    let receipt = token
-        .transferFrom(sender, virtual_addr, amount)
-        .send()
-        .await?
-        .successful_receipt()
-        .await?;
-
-    assert_eq!(token.balanceOf(sender).call().await?, U256::ZERO);
-    assert_eq!(
-        token.balanceOf(master).call().await?,
-        master_balance_before + amount
-    );
-    assert_eq!(token.balanceOf(virtual_addr).call().await?, U256::ZERO);
-    assert_eq!(token.allowance(sender, master).call().await?, U256::ZERO);
-
-    let token_addr = *token.address();
-    let transfers: Vec<_> = receipt
-        .logs()
-        .iter()
-        .filter(|log| log.address() == token_addr)
-        .filter_map(|log| ITIP20::Transfer::decode_log(&log.inner).ok())
-        .collect();
-    assert_eq!(transfers.len(), 2);
-    assert_eq!(
-        transfers[0].data,
-        ITIP20::Transfer {
-            from: sender,
-            to: virtual_addr,
-            amount
+        if let Some(memo) = memo {
+            let memo_event = receipt
+                .logs()
+                .iter()
+                .filter(|log| log.address() == token_addr)
+                .filter_map(|log| ITIP20::TransferWithMemo::decode_log(&log.inner).ok())
+                .next()
+                .expect("TransferWithMemo event should be emitted");
+            assert_eq!(
+                memo_event.data,
+                ITIP20::TransferWithMemo {
+                    from: sender,
+                    to: virtual_addr,
+                    amount,
+                    memo,
+                },
+                "{case}"
+            );
         }
-    );
-    assert_eq!(
-        transfers[1].data,
-        ITIP20::Transfer {
-            from: virtual_addr,
-            to: master,
-            amount
-        }
-    );
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_tip20_virtual_transfer_with_memo() -> eyre::Result<()> {
-    reth_tracing::init_test_tracing();
-    let (_setup, http_url, master, token, virtual_addr) = setup_virtual_test().await?;
-
-    let sender_wallet = test_signer(1);
-    let sender = sender_wallet.address();
-    let sender_provider = ProviderBuilder::new()
-        .wallet(sender_wallet)
-        .connect_http(http_url);
-
-    let amount = U256::from(750);
-    let memo = FixedBytes::from([7; 32]);
-    token
-        .mint(sender, amount)
-        .send()
-        .await?
-        .get_receipt()
-        .await?;
-
-    let master_balance_before = token.balanceOf(master).call().await?;
-    let sender_token = ITIP20::new(*token.address(), sender_provider);
-    let receipt = sender_token
-        .transferWithMemo(virtual_addr, amount, memo)
-        .send()
-        .await?
-        .successful_receipt()
-        .await?;
-
-    assert_eq!(token.balanceOf(sender).call().await?, U256::ZERO);
-    assert_eq!(
-        token.balanceOf(master).call().await?,
-        master_balance_before + amount
-    );
-    assert_eq!(token.balanceOf(virtual_addr).call().await?, U256::ZERO);
-
-    let token_addr = *token.address();
-    let transfers: Vec<_> = receipt
-        .logs()
-        .iter()
-        .filter(|log| log.address() == token_addr)
-        .filter_map(|log| ITIP20::Transfer::decode_log(&log.inner).ok())
-        .collect();
-    assert_eq!(transfers.len(), 2);
-    assert_eq!(
-        transfers[0].data,
-        ITIP20::Transfer {
-            from: sender,
-            to: virtual_addr,
-            amount
-        }
-    );
-    assert_eq!(
-        transfers[1].data,
-        ITIP20::Transfer {
-            from: virtual_addr,
-            to: master,
-            amount
-        }
-    );
-
-    let memo_event = receipt
-        .logs()
-        .iter()
-        .filter(|log| log.address() == token_addr)
-        .filter_map(|log| ITIP20::TransferWithMemo::decode_log(&log.inner).ok())
-        .next()
-        .expect("TransferWithMemo event should be emitted");
-    assert_eq!(
-        memo_event.data,
-        ITIP20::TransferWithMemo {
-            from: sender,
-            to: virtual_addr,
-            amount,
-            memo,
-        }
-    );
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_tip20_virtual_transfer_from_with_memo() -> eyre::Result<()> {
-    reth_tracing::init_test_tracing();
-    let (_setup, http_url, master, token, virtual_addr) = setup_virtual_test().await?;
-
-    let sender_wallet = test_signer(1);
-    let sender = sender_wallet.address();
-    let sender_provider = ProviderBuilder::new()
-        .wallet(sender_wallet)
-        .connect_http(http_url);
-
-    let amount = U256::from(375);
-    let memo = FixedBytes::from([9; 32]);
-    token
-        .mint(sender, amount)
-        .send()
-        .await?
-        .get_receipt()
-        .await?;
-
-    let sender_token = ITIP20::new(*token.address(), sender_provider);
-    sender_token
-        .approve(master, amount)
-        .send()
-        .await?
-        .get_receipt()
-        .await?;
-
-    let master_balance_before = token.balanceOf(master).call().await?;
-    let receipt = token
-        .transferFromWithMemo(sender, virtual_addr, amount, memo)
-        .send()
-        .await?
-        .successful_receipt()
-        .await?;
-
-    assert_eq!(token.balanceOf(sender).call().await?, U256::ZERO);
-    assert_eq!(
-        token.balanceOf(master).call().await?,
-        master_balance_before + amount
-    );
-    assert_eq!(token.balanceOf(virtual_addr).call().await?, U256::ZERO);
-    assert_eq!(token.allowance(sender, master).call().await?, U256::ZERO);
-
-    let token_addr = *token.address();
-    let transfers: Vec<_> = receipt
-        .logs()
-        .iter()
-        .filter(|log| log.address() == token_addr)
-        .filter_map(|log| ITIP20::Transfer::decode_log(&log.inner).ok())
-        .collect();
-    assert_eq!(transfers.len(), 2);
-    assert_eq!(
-        transfers[0].data,
-        ITIP20::Transfer {
-            from: sender,
-            to: virtual_addr,
-            amount
-        }
-    );
-    assert_eq!(
-        transfers[1].data,
-        ITIP20::Transfer {
-            from: virtual_addr,
-            to: master,
-            amount
-        }
-    );
-
-    let memo_event = receipt
-        .logs()
-        .iter()
-        .filter(|log| log.address() == token_addr)
-        .filter_map(|log| ITIP20::TransferWithMemo::decode_log(&log.inner).ok())
-        .next()
-        .expect("TransferWithMemo event should be emitted");
-    assert_eq!(
-        memo_event.data,
-        ITIP20::TransferWithMemo {
-            from: sender,
-            to: virtual_addr,
-            amount,
-            memo,
-        }
-    );
+    }
 
     Ok(())
 }

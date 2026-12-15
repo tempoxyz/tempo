@@ -10,11 +10,12 @@ use crate::{
         mirror_leader,
     },
     follower::PeerTipRegistry,
+    forced_recovery::{self, FORCED_RECOVERY_FILE_NAME},
     replication::{BACKFILL_SERVE_QUEUE_CAPACITY, serve_backfill_requests},
     role::{
         EventSinks, LeaderSequencerDeps, RoleControllerContext, SharedRoleStatus,
-        canonical_recovery_height, route_backfill_requests, route_backfill_responses,
-        route_events_to_generations, run_role_controller,
+        route_backfill_requests, route_backfill_responses, route_events_to_generations,
+        run_role_controller,
     },
     rpc::{
         NodeZoneDebugApi, OperatorWeb3Api, OperatorZoneApi, SequencerRpcContext,
@@ -22,16 +23,16 @@ use crate::{
         operator_zone_rpc_module, rpc_connection_config, start_redacted_rpc,
     },
     settlement_attestation::AttestationContext,
-    shadow_prover::RpcFollowerShadowProver,
 };
 use alloy_chains::Chain;
 use alloy_consensus::{BlockHeader as _, TxReceipt as _};
-use alloy_eips::{BlockHashOrNumber, BlockNumberOrTag};
+use alloy_eips::{BlockNumberOrTag, NumHash};
 use alloy_primitives::{Address, U256};
 use alloy_provider::{DynProvider, Provider as _};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolEvent as _;
 use evm2::registry::HandlerError;
+use eyre::WrapErr as _;
 use k256::SecretKey;
 use reth_chainspec::EthChainSpec;
 use reth_eth_wire_types::primitives::BasicNetworkPrimitives;
@@ -65,16 +66,20 @@ use reth_transaction_pool::{
 };
 use std::{
     num::NonZeroU32,
+    path::PathBuf,
     sync::{Arc, OnceLock},
     time::Duration,
 };
 use tempo_alloy::{TempoNetwork, provider::ext::TempoProviderBuilderExt as _};
+use tempo_chainspec::spec::TempoHardforks as _;
 use tempo_contracts::zones::{
     LegacyTempoAdvanced, TempoAdvanced, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS,
     ZonePortal::{self},
 };
 use tempo_node::{
-    DEFAULT_AA_VALID_AFTER_MAX_SECS, engine::TempoEngineValidator, rpc::TempoEthApiBuilder,
+    DEFAULT_AA_VALID_AFTER_MAX_SECS,
+    engine::{EagerHeaderValidatorBuilder, TempoEngineValidator},
+    rpc::TempoEthApiBuilder,
 };
 use tempo_precompiles::tip20::TIP20Token;
 use tempo_primitives::{
@@ -83,6 +88,7 @@ use tempo_primitives::{
 use tempo_transaction_pool::{
     AA2dPool, AA2dPoolConfig, TempoTransactionPool, TempoTransactionPoolExt,
     amm::AmmLiquidityCache,
+    delayed_pool::DelayedPoolConfig,
     ordering::TempoTipOrdering,
     transaction::{TempoPoolTransactionError, TempoPooledTransaction},
     validator::{DEFAULT_MAX_TEMPO_AUTHORIZATIONS, TempoTransactionValidator},
@@ -92,9 +98,9 @@ use tracing::{debug, info, warn};
 use zone_chainspec::ZoneChainSpec;
 use zone_evm::ZoneEvmConfig;
 use zone_l1::{
-    DepositQueue, EncryptionKeyRing, EncryptionKeyRotation, L1BlockTracker, L1Subscriber,
-    L1SubscriberConfig, LeaderTransition, LeadershipSink, TempoStateExt, encryption_key_address,
-    initialize_portal_pause,
+    DeferredWorkRecovery, DepositQueue, DepositQueuePosition, EncryptionKeyRing,
+    EncryptionKeyRotation, L1BlockTracker, L1Subscriber, L1SubscriberConfig, LeaderTransition,
+    LeadershipSink, TempoStateExt, encryption_key_address, initialize_portal_pause,
     state::{EnabledTokenRegistry, L1StateCache, L1StateProvider, L1StateProviderConfig},
     watch_portal_pause,
 };
@@ -112,7 +118,7 @@ use zone_sequencer::{
     BatchAnchorConfig, ProofCollectorConfig, ProofCollectorHandle, ProverAddresses,
     SettlementManager, SettlementProver, SettlementProverConfig, WithdrawalBatchLimits,
     ZoneSequencerConfig, attestation::AttestationDomain, create_proof_collector,
-    spawn_settlement_prover, spawn_shadow_prover, spawn_zone_sequencer,
+    spawn_settlement_prover, spawn_zone_sequencer,
 };
 
 fn validate_zone_chain_id(parent_chain_id: u64, zone_id: u32, chain_id: u64) -> eyre::Result<()> {
@@ -210,35 +216,6 @@ pub struct ZoneSequencerAddOnsConfig {
     pub deposit_allowlist: Option<DepositAllowlist>,
 }
 
-/// How this node validates Zone batches with the SPF.
-#[derive(Debug, Clone)]
-pub enum ZoneProverConfig {
-    /// Require SPF validation and a Nitro NSM attestation from the prover assigned to the live
-    /// L1 hardfork before settlement. Requires a sequencer and implies proof persistence.
-    Settlement(ProverAddresses),
-    /// Observationally validate finalized L1 submissions. Requires an rpc_only P2P follower.
-    Shadow {
-        /// Remote provers routed by the live L1 hardfork. When absent, execute the SPF in
-        /// this process.
-        prover_addresses: Option<ProverAddresses>,
-    },
-}
-
-impl ZoneProverConfig {
-    const fn is_shadow(&self) -> bool {
-        matches!(self, Self::Shadow { .. })
-    }
-
-    const fn prover_addresses(&self) -> Option<&ProverAddresses> {
-        match self {
-            Self::Settlement(addresses) => Some(addresses),
-            Self::Shadow {
-                prover_addresses, ..
-            } => prover_addresses.as_ref(),
-        }
-    }
-}
-
 /// Configuration for the Zone redacted RPC server extension.
 #[derive(Debug, Clone, Default)]
 pub struct ZoneRedactedRpcConfig {
@@ -274,12 +251,14 @@ pub struct ZoneNode {
     withdrawal_batch_interval_blocks: u64,
     /// Encrypts authenticated-withdrawal sender reveal data during payload construction.
     withdrawal_reveal_encryptor: Option<Arc<dyn WithdrawalRevealEncryptor>>,
+    /// TIP-1094 address keys in version order, which this node initializes when it builds blocks.
+    virtual_address_keys: Vec<(u8, zone_payload::VirtualAddressKey)>,
     /// Redacted RPC config.
     redacted_rpc_config: ZoneRedactedRpcConfig,
     /// Optional sequencer config. When set, sequencer tasks are spawned.
     sequencer_config: Option<ZoneSequencerAddOnsConfig>,
-    /// Optional SPF validation config.
-    prover_config: Option<ZoneProverConfig>,
+    /// Remote provers whose attested proofs gate settlement. `None` disables SPF validation.
+    prover_addresses: Option<ProverAddresses>,
     /// Optional static Zone P2P networking config.
     p2p_config: Option<P2pConfig>,
     /// Admin whose signed allowlist writes an RPC-only node relays to the sequencers.
@@ -288,6 +267,8 @@ pub struct ZoneNode {
     allowlist_mirror: AllowlistMirror,
     /// Whether a consumer outside this builder drains the deposit queue.
     external_deposit_consumer: bool,
+    /// Whether pool admission requires the sender or fee payer to hold an enabled zone token.
+    require_enabled_token_balance: bool,
 }
 
 impl ZoneNode {
@@ -309,7 +290,7 @@ impl ZoneNode {
             l1_fetch_concurrency,
             retry_connection_interval,
             retain_portal_evidence: false,
-            deferred_work_start: None,
+            deferred_work: None,
         };
 
         let l1_state_provider_config = L1StateProviderConfig {
@@ -330,14 +311,22 @@ impl ZoneNode {
             portal_address,
             withdrawal_batch_interval_blocks: DEFAULT_WITHDRAWAL_BATCH_INTERVAL_BLOCKS,
             withdrawal_reveal_encryptor: None,
+            virtual_address_keys: Vec::new(),
             redacted_rpc_config: ZoneRedactedRpcConfig::default(),
             sequencer_config: None,
-            prover_config: None,
+            prover_addresses: None,
             p2p_config: None,
             deposit_allowlist_admin: None,
             allowlist_mirror: AllowlistMirror::default(),
             external_deposit_consumer: false,
+            require_enabled_token_balance: false,
         }
+    }
+
+    /// Reject pool transactions whose sender and fee payer hold no token enabled for the zone.
+    pub fn with_enabled_token_balance_admission(mut self) -> Self {
+        self.require_enabled_token_balance = true;
+        self
     }
 
     /// On an RPC-only node, serve the `zoneAdmin` allowlist methods and relay writes signed by
@@ -372,9 +361,10 @@ impl ZoneNode {
         self
     }
 
-    /// Enable SPF validation, either gating settlement or shadowing finalized submissions.
-    pub fn with_prover(mut self, config: ZoneProverConfig) -> Self {
-        self.prover_config = Some(config);
+    /// Require SPF validation and a Nitro NSM attestation from the prover assigned to the live
+    /// L1 hardfork before settlement. Requires a sequencer and implies proof persistence.
+    pub fn with_prover(mut self, prover_addresses: ProverAddresses) -> Self {
+        self.prover_addresses = Some(prover_addresses);
         self
     }
 
@@ -404,6 +394,25 @@ impl ZoneNode {
     /// Enable static Zone P2P networking for this node.
     pub fn with_p2p(mut self, config: P2pConfig) -> Self {
         self.p2p_config = Some(config);
+        self
+    }
+
+    /// Initialize `key` as TIP-1094 address key version 1 once T15 is active.
+    ///
+    /// The key is written to zone state in a block's calldata, so every replica, prover and RPC
+    /// node of the zone is inside its confidentiality boundary.
+    pub fn with_virtual_address_key(self, key: zone_payload::VirtualAddressKey) -> Self {
+        self.with_virtual_address_keys(vec![(1, key)])
+    }
+
+    /// TIP-1094 address keys to initialize, each with its version. Once T15 is active, each built
+    /// block initializes the lowest listed version not yet in state. Initialized keys are read
+    /// from state, so only keys not yet rotated in need to be configured.
+    pub fn with_virtual_address_keys(
+        mut self,
+        keys: Vec<(u8, zone_payload::VirtualAddressKey)>,
+    ) -> Self {
+        self.virtual_address_keys = keys;
         self
     }
 
@@ -484,7 +493,7 @@ where
         TempoEthApiBuilder<N>,
         ZoneEngineValidatorBuilder,
         NoopEngineApiBuilder,
-        BasicEngineValidatorBuilder<ZoneEngineValidatorBuilder>,
+        EagerHeaderValidatorBuilder<BasicEngineValidatorBuilder<ZoneEngineValidatorBuilder>>,
         Identity,
     >,
     /// Queue of L1 deposit messages to be included in the next zone block.
@@ -505,8 +514,8 @@ where
     redacted_rpc_config: ZoneRedactedRpcConfig,
     /// Sequencer configuration.
     sequencer_config: Option<ZoneSequencerAddOnsConfig>,
-    /// SPF validation configuration.
-    prover_config: Option<ZoneProverConfig>,
+    /// Remote provers whose attested proofs gate settlement.
+    prover_addresses: Option<ProverAddresses>,
     /// Static Zone P2P networking configuration.
     p2p_config: Option<P2pConfig>,
     /// Admin whose signed allowlist writes an RPC-only node relays to the sequencers.
@@ -542,7 +551,7 @@ where
         portal_address: Address,
         redacted_rpc_config: ZoneRedactedRpcConfig,
         sequencer_config: Option<ZoneSequencerAddOnsConfig>,
-        prover_config: Option<ZoneProverConfig>,
+        prover_addresses: Option<ProverAddresses>,
         p2p_config: Option<P2pConfig>,
         deposit_allowlist_admin: Option<DepositAllowlistAdmin>,
         allowlist_mirror: AllowlistMirror,
@@ -553,7 +562,7 @@ where
                 TempoEthApiBuilder::default(),
                 ZoneEngineValidatorBuilder,
                 NoopEngineApiBuilder::default(),
-                BasicEngineValidatorBuilder::default(),
+                EagerHeaderValidatorBuilder::default(),
                 Identity::default(),
                 Default::default(),
             ),
@@ -566,7 +575,7 @@ where
             portal_address,
             redacted_rpc_config,
             sequencer_config,
-            prover_config,
+            prover_addresses,
             p2p_config,
             deposit_allowlist_admin,
             allowlist_mirror,
@@ -603,7 +612,7 @@ where
         TempoEthApiBuilder<N>,
         ZoneEngineValidatorBuilder,
         NoopEngineApiBuilder,
-        BasicEngineValidatorBuilder<ZoneEngineValidatorBuilder>,
+        EagerHeaderValidatorBuilder<BasicEngineValidatorBuilder<ZoneEngineValidatorBuilder>>,
         Identity,
     > as NodeAddOns<N>>::Handle;
 
@@ -616,11 +625,8 @@ where
         );
 
         let tempo_block_number = ctx.node.provider().latest()?.tempo_block_number()?;
-        let last_operational_tempo_block = latest_operational_tempo_block(ctx.node.provider())?;
-        if last_operational_tempo_block < tempo_block_number {
-            self.l1_config.deferred_work_start =
-                Some(last_operational_tempo_block.saturating_add(1));
-        }
+        let latest_import =
+            LatestImport::find(ctx.node.provider(), &ctx.node.provider().chain_spec())?;
         let l1_provider = alloy_provider::ProviderBuilder::new_with_network::<TempoNetwork>()
             .connect_with_config(
                 &self.l1_config.l1_rpc_url,
@@ -670,17 +676,23 @@ where
             validate_zone_chain_id(l1_chain_id, portal_zone_id, chain_id)?;
         }
 
-        let mut finalized_batch_submission_sender = None;
-        let mut finalized_batch_submissions = None;
-        if self
-            .prover_config
-            .as_ref()
-            .is_some_and(ZoneProverConfig::is_shadow)
-        {
-            let (sender, receiver) =
-                tokio::sync::mpsc::channel(zone_sequencer::SHADOW_PROVER_QUEUE_CAPACITY);
-            finalized_batch_submission_sender = Some(sender);
-            finalized_batch_submissions = Some(receiver);
+        let last_operational = latest_import.l1_num_hash;
+        let start = DepositQueuePosition::find(
+            &l1_provider,
+            self.portal_address,
+            last_operational.number,
+            // Synthetic-L1 nodes use the zero address to mean that no Portal is configured.
+            latest_import
+                .last_processed_deposit
+                .filter(|_| !self.portal_address.is_zero()),
+        )
+        .await
+        .wrap_err("failed to locate the first owed deposit queue entry on L1")?;
+        if start.block_number <= tempo_block_number {
+            self.l1_config.deferred_work = Some(DeferredWorkRecovery {
+                last_operational,
+                start,
+            });
         }
 
         self.resolve_and_seed_tokens(&l1_provider, tempo_block_number)
@@ -724,15 +736,14 @@ where
                 // Seed the applied anchor from the persisted checkpoint so it targets the leader
                 // of the next anchor from the very start (and not after the first post-restart block)
                 schedule.record_applied_anchor(snapshot_anchor);
-                install_manifest_forced_recovery(
-                    ctx.node.provider(),
-                    &l1_provider,
-                    self.portal_address,
-                    snapshot_anchor,
+                forced_recovery::restore(
+                    &ctx.config
+                        .datadir()
+                        .data_dir()
+                        .join(FORCED_RECOVERY_FILE_NAME),
                     p2p.manifest(),
                     &schedule,
-                )
-                .await?;
+                )?;
                 Some(Arc::new(ScheduleLeadershipSink {
                     schedule,
                     manifest: p2p.manifest().clone(),
@@ -766,7 +777,6 @@ where
             self.l1_state_cache.clone(),
             self.l1_block_tracker.clone(),
             leadership_sink,
-            finalized_batch_submission_sender,
             self.encryption_keys.clone(),
         );
         task_executor.spawn_critical_task("l1-block-subscriber", Box::pin(l1_subscriber.run()));
@@ -792,6 +802,11 @@ where
                     self.encryption_keys.clone().unwrap_or_default(),
                     &task_executor,
                     &sequencer_rpc_slot,
+                    ctx.config
+                        .datadir()
+                        .data_dir()
+                        .join(FORCED_RECOVERY_FILE_NAME),
+                    self.l1_block_tracker.clone(),
                 )
                 .await?,
             )
@@ -827,6 +842,7 @@ where
             l1_provider.clone(),
             tokio::runtime::Handle::current(),
         );
+        let l1_state = get_code_l1_state.clone();
         let debug_l1_provider = l1_provider.clone();
         let evm_chain_spec = ctx.node.evm_config().chain_spec().clone();
         let datadir = ctx.config.datadir().data_dir().to_path_buf();
@@ -903,70 +919,41 @@ where
         // One proof collector and prover per node, shared by every leader generation.
         let mut proof_collector = None;
         let mut settlement_prover = None;
-        if let Some(prover_config) = self.prover_config.as_ref() {
+        if let Some(prover_addresses) = self.prover_addresses.clone() {
             let debug_api = Arc::new(NodeZoneDebugApi::new(
                 handle.eth_handlers().api.clone(),
                 l1_provider.clone(),
             ));
             let proof_collector_config = ProofCollectorConfig {
                 directory: datadir.join("proofs"),
-                debug_api: debug_api.clone(),
+                debug_api,
                 portal_address: self.portal_address,
                 l1_provider: l1_provider.clone(),
-                retain_for_shadow_proving: matches!(prover_config, ZoneProverConfig::Shadow { .. }),
             };
             let (collector, collector_task) =
                 create_proof_collector(proof_collector_config, provider.clone()).await?;
             task_executor.spawn_critical_task("zone-proof-collector", collector_task);
 
-            if let Some(addresses) = prover_config.prover_addresses().cloned() {
-                let chain_spec = evm_chain_spec.clone();
-                task_executor.spawn_critical_task("prover-upgrade-readiness", async move {
-                    addresses.monitor_upgrade_readiness(chain_spec).await;
-                });
-            }
+            let addresses = prover_addresses.clone();
+            let chain_spec = evm_chain_spec.clone();
+            task_executor.spawn_critical_task("prover-upgrade-readiness", async move {
+                addresses.monitor_upgrade_readiness(chain_spec).await;
+            });
             let spf_config = SettlementProverConfig {
                 parent_chain_id: l1_chain_id,
                 zone_id: genesis_zone_id,
                 chain_spec: evm_chain_spec,
-                debug_api,
-                prover_addresses: prover_config.prover_addresses().cloned(),
+                prover_addresses,
             };
-            match prover_config {
-                ZoneProverConfig::Settlement(_) => {
-                    // Repair a pre-existing canonical tail before admitting new blocks or
-                    // starting settlement.
-                    collector.collect_canonical_tail(&provider).await?;
-                    settlement_prover = Some(spawn_settlement_prover(
-                        spf_config,
-                        collector.clone(),
-                        provider.clone(),
-                        l1_provider.clone(),
-                    ));
-                }
-                ZoneProverConfig::Shadow { .. } => {
-                    let prover = spawn_shadow_prover(
-                        spf_config,
-                        Some(collector.clone()),
-                        provider.clone(),
-                        l1_provider.clone(),
-                    );
-                    task_executor.spawn_critical_task(
-                        "rpc-follower-shadow-prover",
-                        RpcFollowerShadowProver::new(
-                            self.portal_address,
-                            provider.clone(),
-                            l1_provider.clone(),
-                            prover,
-                        )
-                        .run(
-                            finalized_batch_submissions
-                                .take()
-                                .expect("shadow proving wires finalized submissions"),
-                        ),
-                    );
-                }
-            }
+            // Repair a pre-existing canonical tail before admitting new blocks or starting
+            // settlement.
+            collector.collect_canonical_tail(&provider).await?;
+            settlement_prover = Some(spawn_settlement_prover(
+                spf_config,
+                collector.clone(),
+                provider.clone(),
+                l1_provider.clone(),
+            ));
             proof_collector = Some(collector);
         }
 
@@ -1038,6 +1025,7 @@ where
                 attestation,
                 settlements,
                 portal_address: self.portal_address,
+                l1_state: l1_state.clone(),
                 sequencer,
                 peer_tips,
                 status: role_status,
@@ -1074,9 +1062,11 @@ where
                     .clone()
                     .expect("sequencer mode configures deposit decryption keys"),
                 self.portal_address,
+                l1_state.clone(),
                 proof_collector.clone(),
             )
-            .with_deposit_allowlist(config.deposit_allowlist.clone());
+            .with_deposit_allowlist(config.deposit_allowlist.clone())
+            .with_zone_state(crate::engine::zone_state_reader(provider.clone()));
             task_executor.spawn_critical_task("zone-engine", engine.run());
 
             Self::launch_sequencer_tasks(
@@ -1146,95 +1136,6 @@ impl LeadershipSink for ScheduleLeadershipSink {
         );
         Ok(())
     }
-}
-
-/// Install the manifest's temporary runtime authority before any role-dependent task starts.
-///
-/// The selected block must remain in the persisted canonical chain. Its historical state restores
-/// the original Tempo anchor and portal epoch, while the current portal snapshot distinguishes an
-/// in-progress recovery from a completed directive left in the manifest after restart.
-///
-/// Canonical ancestry is intentionally a local restart check. Cross-node convergence still relies
-/// on the operational invariant that every descendant was produced on the same chain by the
-/// selected, non-equivocating recovery leader.
-async fn install_manifest_forced_recovery<P>(
-    provider: &P,
-    l1_provider: &alloy_provider::DynProvider<TempoNetwork>,
-    portal_address: Address,
-    snapshot_anchor: u64,
-    manifest: &ZoneManifest,
-    schedule: &LeadershipSchedule,
-) -> eyre::Result<()>
-where
-    P: HeaderProvider<Header = TempoHeader> + StateProviderFactory,
-{
-    let Some(recovery) = manifest.forced_recovery() else {
-        return Ok(());
-    };
-    let portal_leadership = schedule.latest().ok_or_else(|| {
-        eyre::eyre!(
-            "forced recovery requires a portal leadership snapshot at the local Tempo checkpoint"
-        )
-    })?;
-    let recovery_zone_height = canonical_recovery_height(provider, recovery.recovery_block_hash())?;
-    let recovery_anchor = provider
-        .history_by_block_number(recovery_zone_height)?
-        .tempo_block_number()?;
-    let recovery_start_tempo_block = recovery_anchor
-        .checked_add(1)
-        .ok_or_else(|| eyre::eyre!("forced recovery Tempo anchor overflow"))?;
-
-    let recovery_portal_epoch = if recovery_anchor == snapshot_anchor {
-        portal_leadership.epoch
-    } else {
-        ZonePortal::new(portal_address, l1_provider)
-            .leaderEpoch()
-            .block(alloy_rpc_types_eth::BlockId::number(recovery_anchor))
-            .call()
-            .await
-            .map_err(|err| {
-                eyre::eyre!(
-                    "failed to read portal epoch at recovery Tempo block {recovery_anchor}: {err}"
-                )
-            })?
-    };
-    let recovery_epoch = recovery_portal_epoch
-        .checked_add(1)
-        .ok_or_else(|| eyre::eyre!("forced recovery epoch overflow"))?;
-
-    if portal_leadership.epoch >= recovery_epoch {
-        warn!(
-            target: "reth::cli",
-            leader = %recovery.leader(),
-            recovery_epoch,
-            recovery_zone_height,
-            recovery_zone_hash = %recovery.recovery_block_hash(),
-            snapshot_anchor,
-            portal_epoch = portal_leadership.epoch,
-            portal_activation_tempo_block = portal_leadership.activation_tempo_block,
-            "Skipping completed manifest forced recovery; remove the stale directive"
-        );
-        metrics::counter!("zone_forced_recovery_directives_total", "result" => "completed")
-            .increment(1);
-        return Ok(());
-    }
-    schedule.install_forced_recovery(
-        recovery_epoch,
-        recovery.leader().clone(),
-        recovery.recovery_block_hash(),
-        recovery_start_tempo_block,
-    )?;
-    info!(
-        target: "reth::cli",
-        leader = %recovery.leader(),
-        recovery_portal_epoch,
-        recovery_zone_height,
-        recovery_zone_hash = %recovery.recovery_block_hash(),
-        recovery_start_tempo_block,
-        resumed = snapshot_anchor >= recovery_start_tempo_block,
-        "Installed manifest forced recovery"
-    );
-    Ok(())
 }
 
 /// Seed the leadership schedule from the portal snapshot at the local Tempo anchor.
@@ -1326,6 +1227,8 @@ where
         encryption_keys: EncryptionKeyRing,
         task_executor: &TaskExecutor,
         sequencer_rpc_slot: &Arc<OnceLock<SequencerRpcContext>>,
+        forced_recovery_path: PathBuf,
+        l1_block_tracker: L1BlockTracker,
     ) -> eyre::Result<P2PRuntime> {
         let network_id = P2pNetworkId::new(l1_chain_id, portal_address);
         let attestation_domain = AttestationDomain {
@@ -1408,7 +1311,10 @@ where
                 local_secp256k1_address,
                 local_ed25519_public_key.clone(),
                 relayer,
+                l1_provider.clone(),
+                forced_recovery::Store::new(forced_recovery_path),
                 encryption_keys,
+                l1_block_tracker,
             ))
             .expect("the sequencer RPC context is installed exactly once");
 
@@ -1638,11 +1544,14 @@ where
                 // deferred Portal-work range.
                     && self
                         .l1_config
-                        .deferred_work_start.is_none_or(|from| validity.expiresAtBlock <= from),
+                        .deferred_work
+                        .is_none_or(|work| validity.expiresAtBlock <= work.start.block_number),
                 "missing private decryption key for Portal key index {key_index} required at L1 \
                  checkpoint {block_number} or by deferred work starting at {:?} (expires at L1 \
                  block {})",
-                self.l1_config.deferred_work_start,
+                self.l1_config
+                    .deferred_work
+                    .map(|work| work.start.block_number),
                 validity.expiresAtBlock,
             );
         }
@@ -1778,7 +1687,8 @@ where
     N: FullNodeComponents<Types = ZoneNode, Evm = ZoneEvmConfig>,
     N::Pool: TempoTransactionPoolExt<Transaction = TempoPooledTransaction>,
 {
-    type ValidatorBuilder = BasicEngineValidatorBuilder<ZoneEngineValidatorBuilder>;
+    type ValidatorBuilder =
+        EagerHeaderValidatorBuilder<BasicEngineValidatorBuilder<ZoneEngineValidatorBuilder>>;
 
     fn engine_validator_builder(&self) -> Self::ValidatorBuilder {
         self.inner.engine_validator_builder()
@@ -1813,6 +1723,9 @@ where
             executor_builder.enabled_tokens.clone(),
             self.l1_state_cache.clone(),
         );
+        if self.require_enabled_token_balance {
+            pool_builder = pool_builder.with_enabled_token_balance_check();
+        }
         if let Some(allowlist) = self
             .sequencer_config
             .as_ref()
@@ -1824,6 +1737,10 @@ where
         } else if self.p2p_config.as_ref().is_some_and(P2pConfig::is_rpc_only) {
             pool_builder =
                 pool_builder.with_transfer_allowlist(Arc::new(self.allowlist_mirror.clone()));
+        }
+        if !self.virtual_address_keys.is_empty() {
+            payload_factory =
+                payload_factory.with_virtual_address_keys(self.virtual_address_keys.clone());
         }
         ComponentsBuilder::default()
             .node_types::<N>()
@@ -1845,7 +1762,7 @@ where
             self.portal_address,
             self.redacted_rpc_config.clone(),
             self.sequencer_config.clone(),
-            self.prover_config.clone(),
+            self.prover_addresses.clone(),
             self.p2p_config.clone(),
             self.deposit_allowlist_admin,
             self.allowlist_mirror.clone(),
@@ -1992,6 +1909,8 @@ pub struct ZonePoolBuilder {
     l1_state_cache: L1StateCache,
     /// Allowlist that transfer calls must satisfy. `None` admits every transfer.
     transfer_allowlist: Option<Arc<dyn TransferAllowlist>>,
+    /// Whether the sender or fee payer must hold a nonzero balance of an enabled zone token.
+    require_enabled_token_balance: bool,
 }
 
 impl ZonePoolBuilder {
@@ -2002,7 +1921,14 @@ impl ZonePoolBuilder {
             enabled_tokens,
             l1_state_cache,
             transfer_allowlist: None,
+            require_enabled_token_balance: false,
         }
+    }
+
+    /// Reject transactions whose sender and fee payer hold no token enabled for the zone.
+    pub(crate) fn with_enabled_token_balance_check(mut self) -> Self {
+        self.require_enabled_token_balance = true;
+        self
     }
 
     /// Reject transactions whose calls move funds to or from accounts `allowlist` does not
@@ -2013,11 +1939,20 @@ impl ZonePoolBuilder {
     }
 }
 
+/// Accepts the transaction when its sender or its fee payer holds a nonzero balance of an
+/// enabled zone token, so a funded sponsor can submit for an account that holds none yet.
 fn validate_has_enabled_token_balance(
     provider: &impl StateProviderFactory,
     enabled_tokens: &EnabledTokenRegistry,
-    sender: Address,
+    tx: &TempoPooledTransaction,
 ) -> Result<(), InvalidPoolTransactionError> {
+    let sender = *tx.sender_ref();
+    let fee_payer = tx.fee_payer().map_err(|_| {
+        InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(HandlerError::External(
+            "could not recover the transaction fee payer".into(),
+        )))
+    })?;
+
     let state = provider.latest().map_err(|err| {
         warn!(%err, "Failed to read latest state for zone token-balance admission check");
         InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(HandlerError::External(
@@ -2025,22 +1960,31 @@ fn validate_has_enabled_token_balance(
         )))
     })?;
 
+    let accounts: &[Address] = if fee_payer == sender {
+        &[sender]
+    } else {
+        &[sender, fee_payer]
+    };
     for token in enabled_tokens.read().iter().copied() {
-        let slot = TIP20Token::from_address_unchecked(token).balances[sender].slot();
-        let balance = state.storage(token, slot.into()).map_err(|err| {
-            warn!(%err, %sender, "Failed to read zone token balance during pool admission");
-            InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(
-                HandlerError::External("could not verify balance of an enabled zone token".into()),
-            ))
-        })?;
-        if balance.is_some_and(|balance| !balance.is_zero()) {
-            return Ok(());
+        for &account in accounts {
+            let slot = TIP20Token::from_address_unchecked(token).balances[account].slot();
+            let balance = state.storage(token, slot.into()).map_err(|err| {
+                warn!(%err, %account, "Failed to read zone token balance during pool admission");
+                InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(
+                    HandlerError::External(
+                        "could not verify balance of an enabled zone token".into(),
+                    ),
+                ))
+            })?;
+            if balance.is_some_and(|balance| !balance.is_zero()) {
+                return Ok(());
+            }
         }
     }
 
     Err(InvalidPoolTransactionError::other(
         TempoPoolTransactionError::Evm(HandlerError::External(
-            "sender must hold a nonzero balance of an enabled zone token".into(),
+            "sender or fee payer must hold a nonzero balance of an enabled zone token".into(),
         )),
     ))
 }
@@ -2056,9 +2000,7 @@ where
         ctx: &BuilderContext<Node>,
         evm_config: ZoneEvmConfig,
     ) -> eyre::Result<Self::Pool> {
-        // Zone blocks have no protocol base fee, so allow zero-fee transactions into the pool.
-        let mut pool_config = ctx.pool_config().with_disabled_protocol_base_fee();
-        pool_config.max_inflight_delegated_slot_limit = pool_config.max_account_slots;
+        let pool_config = ctx.pool_config();
 
         // this store is effectively a noop
         let blob_store = InMemoryBlobStore::default();
@@ -2080,12 +2022,16 @@ where
         let provider = ctx.provider().clone();
         let enabled_tokens = self.enabled_tokens;
         let transfer_allowlist = self.transfer_allowlist;
+        let require_enabled_token_balance = self.require_enabled_token_balance;
         validator.set_additional_stateful_validation(move |_origin, tx, _account_state| {
             // The in-memory allowlist check runs before the balance check, which reads state.
             if let Some(allowlist) = &transfer_allowlist {
                 validate_transfer_calls(allowlist.as_ref(), tx)?;
             }
-            validate_has_enabled_token_balance(&provider, &enabled_tokens, *tx.sender_ref())
+            if require_enabled_token_balance {
+                validate_has_enabled_token_balance(&provider, &enabled_tokens, tx)?;
+            }
+            Ok(())
         });
 
         let validator =
@@ -2112,14 +2058,18 @@ where
             // Zones collect the selected fee token directly and never route through FeeAMM.
             .with_disable_fee_amm_check(true)
         });
-        let protocol_pool = Pool::new(
+        let reth_pool = Pool::new(
             validator,
             TempoTipOrdering::default(),
             blob_store,
             pool_config.clone(),
         );
 
-        let transaction_pool = TempoTransactionPool::new(protocol_pool, aa_2d_pool);
+        let transaction_pool = TempoTransactionPool::new(reth_pool, aa_2d_pool)
+            .with_delayed_pool_config(DelayedPoolConfig {
+                max_txs_per_authority: pool_config.max_account_slots,
+                ..Default::default()
+            });
 
         spawn_maintenance_tasks(ctx, transaction_pool.clone(), &pool_config)?;
 
@@ -2144,47 +2094,68 @@ where
     }
 }
 
-/// Returns the latest Tempo block whose portal work was processed by a full `advanceTempo` import.
-///
-/// Checkpoint-only `advanceTempoHeaders` imports move the Zone's Tempo checkpoint without consuming
-/// their deposits, withdrawals, token updates, key rotations, or leader transitions. On restart,
-/// the caller uses the block after this operational boundary as the beginning of the deferred-work
-/// recovery range. If no operational import exists after genesis, the genesis Tempo anchor is the
-/// boundary.
-fn latest_operational_tempo_block<P>(provider: &P) -> eyre::Result<u64>
-where
-    P: ReceiptProvider + StateProviderFactory,
-{
-    let best = provider.best_block_number()?;
-    for number in (1..=best).rev() {
-        let Some(receipts) = provider.receipts_by_block(BlockHashOrNumber::Number(number))? else {
-            continue;
-        };
-        for receipt in receipts {
-            for log in receipt.logs() {
+/// The latest full `advanceTempo` import.
+struct LatestImport {
+    /// L1 block it imported.
+    l1_num_hash: NumHash,
+    /// Number of its last executed entry, if it may have left entries owed.
+    last_processed_deposit: Option<u64>,
+}
+
+impl LatestImport {
+    /// Returns the latest full import, or the genesis anchor if there is none.
+    fn find<P>(provider: &P, chain_spec: &ZoneChainSpec) -> eyre::Result<Self>
+    where
+        P: HeaderProvider<Header = TempoHeader> + ReceiptProvider + StateProviderFactory,
+    {
+        for number in (1..=provider.best_block_number()?).rev() {
+            let receipts = provider
+                .receipts_by_block(number.into())?
+                .unwrap_or_default();
+            for log in receipts.iter().flat_map(|receipt| receipt.logs()) {
                 if log.address != ZONE_INBOX_ADDRESS {
                     continue;
                 }
                 match log.topics().first() {
                     Some(topic) if topic == &TempoAdvanced::SIGNATURE_HASH => {
-                        return Ok(TempoAdvanced::decode_log(log)?.tempoBlockNumber);
+                        let event = TempoAdvanced::decode_log(log)?.data;
+                        let timestamp = provider
+                            .header_by_number(number)?
+                            .ok_or_else(|| {
+                                eyre::eyre!("zone block {number} header is unavailable")
+                            })?
+                            .timestamp();
+                        // Before T15, a full import executes every owed entry.
+                        let may_leave_entries_owed = !event.depositsProcessed.is_zero()
+                            && chain_spec.tempo_hardfork_at(timestamp).is_t15();
+                        return Ok(Self {
+                            l1_num_hash: NumHash::new(event.tempoBlockNumber, event.tempoBlockHash),
+                            last_processed_deposit: may_leave_entries_owed
+                                .then_some(event.lastProcessedDepositNumber),
+                        });
                     }
                     Some(topic) if topic == &LegacyTempoAdvanced::SIGNATURE_HASH => {
-                        return Ok(LegacyTempoAdvanced::decode_log(log)?.tempoBlockNumber);
+                        let event = LegacyTempoAdvanced::decode_log(log)?.data;
+                        return Ok(Self {
+                            l1_num_hash: NumHash::new(event.tempoBlockNumber, event.tempoBlockHash),
+                            last_processed_deposit: None,
+                        });
                     }
                     _ => {}
                 }
             }
         }
-    }
 
-    let genesis_hash = provider
-        .block_hash(0)?
-        .ok_or_else(|| eyre::eyre!("zone genesis block hash is unavailable"))?;
-    Ok(provider
-        .state_by_block_hash(genesis_hash)?
-        .tempo_num_hash()?
-        .number)
+        let genesis_hash = provider
+            .block_hash(0)?
+            .ok_or_else(|| eyre::eyre!("zone genesis block hash is unavailable"))?;
+        Ok(Self {
+            l1_num_hash: provider
+                .state_by_block_hash(genesis_hash)?
+                .tempo_num_hash()?,
+            last_processed_deposit: None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -2192,7 +2163,7 @@ mod tests {
 
     use super::*;
     use alloy_consensus::{SignableTransaction, TxEip1559};
-    use alloy_primitives::{Bytes, Signature, TxKind, U256};
+    use alloy_primitives::{B256, Bytes, Signature, TxKind, U256};
     use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
     use reth_chainspec::EthChainSpec;
     use reth_primitives_traits::Recovered;
@@ -2318,14 +2289,12 @@ mod tests {
                 portal.activation_tempo_block,
             ));
             schedule.record_applied_anchor(snapshot_anchor);
-            schedule
-                .install_forced_recovery(
-                    recovery_epoch,
-                    recovery_leader.clone(),
-                    recovery_hash,
-                    recovery_start,
-                )
-                .unwrap();
+            assert!(schedule.install_forced_recovery(
+                recovery_epoch,
+                recovery_leader.clone(),
+                recovery_hash,
+                recovery_start,
+            ));
             schedule
         };
 
@@ -2383,5 +2352,53 @@ mod tests {
         );
 
         assert!(zone_evm::validate_transaction(transaction.tx_env(), &[]).is_err());
+    }
+
+    #[test_case::test_case(0, 0 => None)]
+    #[test_case::test_case(2, 999 => None)]
+    #[test_case::test_case(2, 1_000 => Some(5))]
+    fn latest_import_reports_the_last_executed_entry(
+        deposits_processed: u64,
+        timestamp: u64,
+    ) -> Option<u64> {
+        let mut genesis = tempo_chainspec::spec::DEV.genesis().clone();
+        zone_chainspec::test_utils::set_tempo_fork(
+            &mut genesis,
+            tempo_chainspec::hardfork::TempoHardfork::T15,
+            1_000,
+        );
+        let chain_spec = ZoneChainSpec {
+            inner: Arc::new(tempo_chainspec::TempoChainSpec::from_genesis(genesis)),
+        };
+        let provider = reth_provider::test_utils::MockEthProvider::<TempoPrimitives>::new();
+        let mut header = TempoHeader::default();
+        header.inner.number = 3;
+        header.inner.timestamp = timestamp;
+        provider.add_header(alloy_consensus::Sealable::hash_slow(&header), header);
+        let event = TempoAdvanced {
+            tempoBlockHash: B256::repeat_byte(1),
+            tempoBlockNumber: 9,
+            depositsProcessed: U256::from(deposits_processed),
+            newProcessedDepositQueueHash: B256::repeat_byte(5),
+            lastProcessedDepositNumber: 5,
+            lastProcessedEnabledTokenCount: 0,
+        };
+        provider.add_receipts(
+            3,
+            vec![tempo_primitives::TempoReceipt {
+                tx_type: TempoTxType::Legacy,
+                success: true,
+                cumulative_gas_used: 0,
+                logs: vec![alloy_primitives::Log {
+                    address: ZONE_INBOX_ADDRESS,
+                    data: event.encode_log_data(),
+                }],
+            }],
+        );
+
+        let import = LatestImport::find(&provider, &chain_spec).unwrap();
+
+        assert_eq!(import.l1_num_hash, NumHash::new(9, B256::repeat_byte(1)));
+        import.last_processed_deposit
     }
 }

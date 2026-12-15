@@ -74,16 +74,21 @@ pub(crate) enum Message {
     Ack(PlayerAck<PublicKey>),
 }
 
+impl Message {
+    const DEALER_TAG: u8 = 0;
+    const ACK_TAG: u8 = 1;
+}
+
 impl Write for Message {
     fn write(&self, writer: &mut impl BufMut) {
         match self {
             Self::Dealer(pub_msg, priv_msg) => {
-                0u8.write(writer);
+                Self::DEALER_TAG.write(writer);
                 pub_msg.write(writer);
                 priv_msg.write(writer);
             }
             Self::Ack(ack) => {
-                1u8.write(writer);
+                Self::ACK_TAG.write(writer);
                 ack.write(writer);
             }
         }
@@ -108,12 +113,12 @@ impl Read for Message {
     ) -> Result<Self, commonware_codec::Error> {
         let tag = u8::read(reader)?;
         match tag {
-            0 => {
+            Self::DEALER_TAG => {
                 let pub_msg = DealerPubMsg::read_cfg(reader, cfg)?;
                 let priv_msg = DealerPrivMsg::read(reader)?;
                 Ok(Self::Dealer(pub_msg, priv_msg))
             }
-            1 => {
+            Self::ACK_TAG => {
                 let ack = PlayerAck::read(reader)?;
                 Ok(Self::Ack(ack))
             }
@@ -861,6 +866,13 @@ where
         let onchain_outcome =
             OnchainDkgOutcome::read(&mut commonware_codec::Copying(header.extra_data().as_ref()))
                 .expect("the last block of an epoch must contain the DKG outcome");
+        ensure!(
+            onchain_outcome.epoch() == state.epoch.next(),
+            "boundary outcome at height `{height}` is for epoch `{}`, expected the next \
+             epoch `{}`",
+            onchain_outcome.epoch,
+            state.epoch.next(),
+        );
 
         info!("reading validator from contract");
 
@@ -875,12 +887,6 @@ where
                 self.conclude_ceremony(round, state, player_state.take(), logs)
             };
 
-        #[cfg(feature = "fuzz")]
-        antithesis_sdk::assert_always!(
-            local_output == onchain_outcome.output,
-            "Local DKG ceremony output matches the finalized boundary outcome",
-            &serde_json::json!({ "epoch": state.epoch.get(), "height": height.get() })
-        );
         if local_output != onchain_outcome.output {
             let am_player = onchain_outcome
                 .next_players
@@ -901,18 +907,8 @@ where
         // if the on-chain output is the same as the input into the loop (which
         // is just state.output), then we know the DKG failed.
         if onchain_outcome.output == state.output {
-            #[cfg(feature = "fuzz")]
-            antithesis_sdk::assert_reachable!(
-                "DKG ceremony failed and the previous epoch's output carried forward",
-                &serde_json::json!({ "epoch": state.epoch.get(), "is_full_dkg": state.is_full_dkg })
-            );
             self.metrics.failures.metric().inc();
         } else {
-            #[cfg(feature = "fuzz")]
-            antithesis_sdk::assert_reachable!(
-                "DKG ceremony produced a new output at the epoch boundary",
-                &serde_json::json!({ "epoch": state.epoch.get(), "is_full_dkg": state.is_full_dkg })
-            );
             self.metrics.successes.metric().inc();
         }
 
@@ -1002,6 +998,27 @@ where
     where
         TStorageContext: commonware_runtime::Metrics + Clock + Storage,
     {
+        // Reading a dealing decompresses BLS points, so check the sender first.
+        match message.as_ref().first().copied() {
+            Some(Message::DEALER_TAG) if round.dealers().position(&from).is_none() => {
+                commonware_p2p::block!(
+                    self.config.blocker,
+                    from.clone(),
+                    "DKG dealing from a non-dealer"
+                );
+                bail!("received a dealing from a non-dealer");
+            }
+            Some(Message::ACK_TAG) if round.players().position(&from).is_none() => {
+                commonware_p2p::block!(
+                    self.config.blocker,
+                    from.clone(),
+                    "DKG ACK from a non-player"
+                );
+                bail!("received an ACK from a non-player");
+            }
+            _ => {}
+        }
+
         let msg = Message::decode_cfg(message, &NZU32!(round.players().len() as u32))
             .inspect_err(|error| {
                 commonware_p2p::block!(self.config.blocker, from.clone(), %error, "failed decoding DKG message");
@@ -1432,6 +1449,12 @@ where
             outcome_epoch,
         )
         .await?;
+
+        crate::startup::ensure_outcome_within_tip_epoch(
+            onchain_outcome.epoch(),
+            self.config.finalized_tip.as_ref().map(|(_, tip)| tip),
+        )
+        .wrap_err_with(|| format!("boundary outcome at height `{latest_boundary}`"))?;
 
         // The configured initial share takes precedence over the candidate
         // salvaged from a stale state. Either is only usable if it matches

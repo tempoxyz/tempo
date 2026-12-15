@@ -1,4 +1,6 @@
-use crate::utils::{ForkSchedule, TestNodeBuilder, run_schedule_cases, setup_test_token};
+use crate::utils::{
+    ForkSchedule, TestNodeBuilder, make_genesis_at, run_schedule_cases, setup_test_token,
+};
 use alloy::{
     primitives::{Address, B256, Bytes, U256},
     providers::{Provider, ProviderBuilder, ext::TraceApi},
@@ -666,7 +668,11 @@ async fn test_unknown_selector_error_via_rpc(schedule: ForkSchedule) -> eyre::Re
 async fn test_get_validators_state_override_no_oom() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let setup = TestNodeBuilder::new().build_http_only().await?;
+    // V1 dispatch is disabled from T15.
+    let setup = TestNodeBuilder::new()
+        .with_genesis(make_genesis_at(TempoHardfork::T14))
+        .build_http_only()
+        .await?;
     let provider = ProviderBuilder::new().connect_http(setup.http_url);
     let val_config = ValidatorConfig::new();
     let tx = TransactionRequest::default()
@@ -743,5 +749,49 @@ async fn test_tip20_name_state_override_no_oom() -> eyre::Result<()> {
 
     // Verify the node is still alive (didn't OOM)
     provider.get_block_number().await?;
+    Ok(())
+}
+
+/// A fee payer signature that does not recover gets the handler's fee payer error, whether or not
+/// the request pays a fee.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_eth_estimate_gas_invalid_fee_payer_signature() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let setup = TestNodeBuilder::new().build_http_only().await?;
+    let provider = ProviderBuilder::new().connect_http(setup.http_url);
+
+    // secp256k1 recovery rejects an `s` above n/2.
+    let signature = alloy::primitives::Signature::new(U256::from(1), U256::MAX, false);
+    let estimate = |max_fee_per_gas: u128| {
+        let request = tempo_alloy::rpc::TempoTransactionRequest {
+            inner: TransactionRequest {
+                from: Some(Address::repeat_byte(0xaa)),
+                to: Some(alloy::primitives::TxKind::Call(Address::repeat_byte(0x22))),
+                max_fee_per_gas: Some(max_fee_per_gas),
+                max_priority_fee_per_gas: Some(max_fee_per_gas.min(1)),
+                ..Default::default()
+            },
+            fee_payer_signature: Some(signature),
+            ..Default::default()
+        };
+        let provider = provider.clone();
+        async move {
+            let err = provider
+                .raw_request::<_, U256>("eth_estimateGas".into(), (request,))
+                .await
+                .unwrap_err();
+            let response = err.as_error_resp().unwrap();
+            (response.code, response.message.to_string())
+        }
+    };
+
+    let paid = estimate(100_000_000_000).await;
+    assert_eq!(
+        paid,
+        (-32003, "fee payer signature recovery failed".to_string())
+    );
+    assert_eq!(estimate(0).await, paid);
+
     Ok(())
 }

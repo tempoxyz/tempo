@@ -8,9 +8,10 @@
 
 pub mod dispatch;
 
-use std::collections::HashSet;
-
-use alloy::sol_types::SolCall;
+use alloy::{
+    primitives::map::{AddressSet, SelectorSet},
+    sol_types::SolCall,
+};
 use tempo_contracts::precompiles::{AccountKeychainError, AccountKeychainEvent, ITIP20};
 pub use tempo_contracts::precompiles::{
     IAccountKeychain,
@@ -23,7 +24,7 @@ pub use tempo_contracts::precompiles::{
     },
     authorizeKeyCall, authorizeKeyWithWitnessCall, getAllowedCallsReturn, getRemainingLimitReturn,
 };
-use tempo_primitives::TempoAddressExt;
+use tempo_primitives::{TempoAddressExt, transaction::SignatureType as PrimitiveSignatureType};
 
 use crate::{
     ACCOUNT_KEYCHAIN_ADDRESS,
@@ -42,7 +43,7 @@ const TIP20_APPROVE_SELECTOR: [u8; 4] = ITIP20::approveCall::SELECTOR;
 const TIP20_TRANSFER_WITH_MEMO_SELECTOR: [u8; 4] = ITIP20::transferWithMemoCall::SELECTOR;
 
 /// (T7+) Alias for zero remaining periodic spend, used to avoid clearing the storage slot.
-const ZERO_PERIODIC_REMAINING_SENTINEL: U256 = U256::MAX;
+pub const ZERO_PERIODIC_REMAINING_SENTINEL: U256 = U256::MAX;
 
 #[inline]
 pub fn is_constrained_tip20_selector(selector: [u8; 4]) -> bool {
@@ -83,6 +84,8 @@ pub enum StoredSignatureType {
     P256,
     WebAuthn,
     ConfigurableAccount,
+    SlhDsa128,
+    MlDsa65,
 }
 
 impl TryFrom<SignatureType> for StoredSignatureType {
@@ -94,6 +97,8 @@ impl TryFrom<SignatureType> for StoredSignatureType {
             SignatureType::P256 => Ok(Self::P256),
             SignatureType::WebAuthn => Ok(Self::WebAuthn),
             SignatureType::ConfigurableAccount => Ok(Self::ConfigurableAccount),
+            SignatureType::SlhDsa128 => Ok(Self::SlhDsa128),
+            SignatureType::MlDsa65 => Ok(Self::MlDsa65),
             _ => Err(AccountKeychainError::invalid_signature_type().into()),
         }
     }
@@ -106,6 +111,21 @@ impl From<StoredSignatureType> for SignatureType {
             StoredSignatureType::P256 => Self::P256,
             StoredSignatureType::WebAuthn => Self::WebAuthn,
             StoredSignatureType::ConfigurableAccount => Self::ConfigurableAccount,
+            StoredSignatureType::SlhDsa128 => Self::SlhDsa128,
+            StoredSignatureType::MlDsa65 => Self::MlDsa65,
+        }
+    }
+}
+
+impl From<StoredSignatureType> for PrimitiveSignatureType {
+    fn from(value: StoredSignatureType) -> Self {
+        match value {
+            StoredSignatureType::Secp256k1 => Self::Secp256k1,
+            StoredSignatureType::P256 => Self::P256,
+            StoredSignatureType::WebAuthn => Self::WebAuthn,
+            StoredSignatureType::ConfigurableAccount => Self::ConfigurableAccount,
+            StoredSignatureType::SlhDsa128 => Self::SlhDsa128s,
+            StoredSignatureType::MlDsa65 => Self::MlDsa65,
         }
     }
 }
@@ -345,7 +365,8 @@ impl AccountKeychain {
         // TIP-1011 fields are hardfork-gated at T3, so reject them before mutating state.
         let allowed_call_configs = if is_t3 {
             if config.enforceLimits {
-                let mut seen_tokens = HashSet::with_capacity(config.limits.len());
+                let mut seen_tokens =
+                    AddressSet::with_capacity_and_hasher(config.limits.len(), Default::default());
                 for limit in &config.limits {
                     if !seen_tokens.insert(limit.token) {
                         return Err(AccountKeychainError::invalid_spending_limit().into());
@@ -445,13 +466,7 @@ impl AccountKeychain {
             msg_sender,
             key_id,
             signature_type,
-            KeyRestrictions {
-                expiry: u64::MAX,
-                enforceLimits: false,
-                limits: Vec::new(),
-                allowAnyCalls: true,
-                allowedCalls: Vec::new(),
-            },
+            KeyRestrictions::unrestricted(),
             witness,
             true,
         )?;
@@ -926,6 +941,41 @@ impl AccountKeychain {
         }
     }
 
+    /// Returns `KeyAlreadyExists` if any call-scope set `authorize_key` would replace is non-empty.
+    ///
+    /// A key that was never authorized has no call-scope rows.
+    pub fn ensure_no_stale_call_scopes(
+        &self,
+        account: Address,
+        key_id: Address,
+        allowed_calls: &[CallScope],
+    ) -> Result<()> {
+        let spec = self.storage.spec();
+        if !spec.is_t3() {
+            return Ok(());
+        }
+
+        let key_scope = &self.key_scopes[Self::spending_limit_key(account, key_id)];
+        let mut stale = !key_scope.targets.is_empty()?;
+        for scope in allowed_calls {
+            let target_scope = &key_scope.target_scopes[scope.target];
+            stale |= !target_scope.selectors.is_empty()?;
+            for rule in &scope.selectorRules {
+                // T4+ doesn't touch an unrestricted selector's recipients.
+                if !spec.is_t4() || !rule.recipients.is_empty() {
+                    stale |= !target_scope.selector_scopes[rule.selector]
+                        .recipients
+                        .is_empty()?;
+                }
+            }
+        }
+
+        if stale {
+            return Err(AccountKeychainError::key_already_exists().into());
+        }
+        Ok(())
+    }
+
     /// Replaces the full call-scope tree for an account key.
     ///
     /// `None` switches the key back to unrestricted mode, while `Some([])` preserves scoped mode
@@ -1060,7 +1110,7 @@ impl AccountKeychain {
             return Ok(());
         }
 
-        let mut seen_targets = HashSet::new();
+        let mut seen_targets = AddressSet::default();
         for scope in scopes {
             if !seen_targets.insert(scope.target) {
                 return Err(AccountKeychainError::invalid_call_scope().into());
@@ -1120,7 +1170,7 @@ impl AccountKeychain {
             return Err(AccountKeychainError::invalid_call_scope().into());
         }
 
-        let mut selectors = HashSet::new();
+        let mut selectors = SelectorSet::default();
         for rule in rules {
             if !sort_selectors && !selectors.insert(rule.selector) {
                 return Err(AccountKeychainError::invalid_call_scope().into());
@@ -1177,6 +1227,11 @@ impl AccountKeychain {
         }
 
         Ok(())
+    }
+
+    /// Returns true when `account` is the tx origin and signed with an access key.
+    pub fn is_access_key_call(&self, account: Address) -> Result<bool> {
+        Ok(!self.transaction_key.t_read()?.is_zero() && self.tx_origin.t_read()? == account)
     }
 
     /// Internal predicate for root/admin status.
@@ -1639,18 +1694,16 @@ impl AccountKeychain {
         self.verify_and_update_spending(account, transaction_key, token, approval_increase)
     }
 
-    /// Rejects the ConfigurableAccount signature type before T14.
+    /// Rejects a signature type not active at this fork ([`PrimitiveSignatureType::is_active_at`]).
     fn ensure_signature_type_active(&self, signature_type: StoredSignatureType) -> Result<()> {
-        if signature_type == StoredSignatureType::ConfigurableAccount
-            && !self.storage.spec().is_t14()
-        {
+        if !PrimitiveSignatureType::from(signature_type).is_active_at(self.storage.spec()) {
             return Err(AccountKeychainError::invalid_signature_type().into());
         }
         Ok(())
     }
 
     /// Returns whether `key` accepts a signature of `signature_type`
-    /// (0=Secp256k1, 1=P256, 2=WebAuthn, 3=ConfigurableAccount).
+    /// (0=Secp256k1, 1=P256, 2=WebAuthn, 3=ConfigurableAccount, 4=SlhDsa128, 5=MlDsa65).
     ///
     /// A signature must have the key's stored type. From T14, a primitive key also accepts a
     /// configurable account signature when its key ID has a nonzero configuration commitment: the
@@ -1682,12 +1735,13 @@ mod tests {
     use crate::{
         Precompile,
         error::TempoPrecompileError,
-        storage::{ConfigCommitmentWriteGas, StorageCtx, hashmap::HashMapStorageProvider},
+        storage::{ConfigCommitmentWriteGas, Slot, StorageCtx, hashmap::HashMapStorageProvider},
         test_util::{TIP20Setup, with_storage},
     };
     use alloy::primitives::{Address, B256, Bytes, TxKind, U256};
     use tempo_chainspec::hardfork::TempoHardfork;
     use tempo_contracts::precompiles::{DEFAULT_FEE_TOKEN, IAccountKeychain::SignatureType};
+    use test_case::test_case;
 
     fn authorize_key(
         keychain: &mut AccountKeychain,
@@ -1832,10 +1886,6 @@ mod tests {
         })
     }
 
-    fn unrestricted_restrictions() -> KeyRestrictions {
-        tempo_alloy::provider::keychain::KeyRestrictions::default().into()
-    }
-
     #[test]
     fn test_t6_root_authorizes_admin_key() -> eyre::Result<()> {
         let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T6);
@@ -1975,7 +2025,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: child_key,
                     signatureType: SignatureType::WebAuthn,
-                    config: unrestricted_restrictions(),
+                    config: KeyRestrictions::unrestricted(),
                 },
             )?;
             assert!(keychain.keys[account][child_key].read()?.expiry > 0);
@@ -2029,7 +2079,7 @@ mod tests {
             let new_key = authorizeKeyCall {
                 keyId: Address::random(),
                 signatureType: SignatureType::Secp256k1,
-                config: unrestricted_restrictions(),
+                config: KeyRestrictions::unrestricted(),
             };
             assert_unauthorized_error(authorize_key(&mut keychain, account, new_key).unwrap_err());
 
@@ -2070,7 +2120,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: delegate,
                     signatureType: SignatureType::Secp256k1,
-                    config: unrestricted_restrictions(),
+                    config: KeyRestrictions::unrestricted(),
                 },
             )
             .unwrap_err();
@@ -2096,7 +2146,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: access_key,
                     signatureType: SignatureType::Secp256k1,
-                    config: unrestricted_restrictions(),
+                    config: KeyRestrictions::unrestricted(),
                 },
             )?;
 
@@ -2107,7 +2157,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: child_key,
                     signatureType: SignatureType::Secp256k1,
-                    config: unrestricted_restrictions(),
+                    config: KeyRestrictions::unrestricted(),
                 },
             );
 
@@ -2288,7 +2338,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: access_key,
                     signatureType: SignatureType::Secp256k1,
-                    config: unrestricted_restrictions(),
+                    config: KeyRestrictions::unrestricted(),
                 },
             )?;
 
@@ -2321,7 +2371,7 @@ mod tests {
                 authorizeKeyWithWitnessCall {
                     keyId: first_key,
                     signatureType: SignatureType::Secp256k1,
-                    config: unrestricted_restrictions(),
+                    config: KeyRestrictions::unrestricted(),
                     witness,
                 },
             )?;
@@ -2336,7 +2386,7 @@ mod tests {
                 authorizeKeyWithWitnessCall {
                     keyId: second_key,
                     signatureType: SignatureType::Secp256k1,
-                    config: unrestricted_restrictions(),
+                    config: KeyRestrictions::unrestricted(),
                     witness,
                 },
             )?;
@@ -2371,7 +2421,7 @@ mod tests {
                 authorizeKeyWithWitnessCall {
                     keyId: Address::random(),
                     signatureType: SignatureType::Secp256k1,
-                    config: unrestricted_restrictions(),
+                    config: KeyRestrictions::unrestricted(),
                     witness,
                 },
             );
@@ -2401,7 +2451,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: access_key,
                     signatureType: SignatureType::Secp256k1,
-                    config: unrestricted_restrictions(),
+                    config: KeyRestrictions::unrestricted(),
                 },
             )?;
 
@@ -2482,13 +2532,7 @@ mod tests {
             let setup_call = authorizeKeyCall {
                 keyId: existing_key,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: true,
-                    limits: vec![],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted().enforce_limits(),
             };
             authorize_key(&mut keychain, msg_sender, setup_call)?;
 
@@ -2499,13 +2543,7 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: other,
                 signatureType: SignatureType::P256,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: true,
-                    limits: vec![],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted().enforce_limits(),
             };
             let auth_result = authorize_key(&mut keychain, msg_sender, auth_call);
             assert!(
@@ -2568,13 +2606,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: existing_key,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: true,
-                        limits: vec![],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted().enforce_limits(),
                 },
             )?;
 
@@ -2587,13 +2619,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: other,
                     signatureType: SignatureType::P256,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: true,
-                        limits: vec![],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted().enforce_limits(),
                 },
             );
             assert!(auth_result.is_err());
@@ -2648,17 +2674,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: true,
-                        limits: vec![TokenLimit {
-                            token,
-                            amount: U256::from(100),
-                            period: 0,
-                        }],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted().limit(token, U256::from(100), 0),
                 },
             )?;
 
@@ -2713,17 +2729,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: true,
-                        limits: vec![TokenLimit {
-                            token,
-                            amount: U256::from(100),
-                            period: 0,
-                        }],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted().limit(token, U256::from(100), 0),
                 },
             )?;
 
@@ -2768,17 +2774,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: true,
-                        limits: vec![TokenLimit {
-                            token,
-                            amount: U256::from(100),
-                            period: 0,
-                        }],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted().limit(token, U256::from(100), 0),
                 },
             )?;
 
@@ -2822,17 +2818,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: true,
-                        limits: vec![TokenLimit {
-                            token,
-                            amount: U256::from(100),
-                            period: 0,
-                        }],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted().limit(token, U256::from(100), 0),
                 },
             )?;
 
@@ -2847,13 +2833,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: other_key,
                     signatureType: SignatureType::P256,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: false,
-                        limits: vec![],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted(),
                 },
             );
             assert!(
@@ -2906,17 +2886,7 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: key_id,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: true,
-                    limits: vec![TokenLimit {
-                        token,
-                        amount: U256::from(100),
-                        period: 0,
-                    }],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted().limit(token, U256::from(100), 0),
             };
             authorize_key(&mut keychain, account, auth_call.clone())?;
 
@@ -2994,13 +2964,8 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: key_id,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: 0, // Zero expiry is in the past - should fail
-                    enforceLimits: false,
-                    limits: vec![],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                // Zero expiry is in the past - should fail
+                config: KeyRestrictions::unrestricted().expiry(0),
             };
             let result = authorize_key(&mut keychain, account, auth_call);
             assert!(
@@ -3023,13 +2988,8 @@ mod tests {
             let auth_call_past = authorizeKeyCall {
                 keyId: key_id,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: 1, // Very old timestamp - should fail
-                    enforceLimits: false,
-                    limits: vec![],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                // Very old timestamp - should fail
+                config: KeyRestrictions::unrestricted().expiry(1),
             };
             let result_past = authorize_key(&mut keychain, account, auth_call_past);
             assert_eq!(
@@ -3058,17 +3018,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: true,
-                        limits: vec![TokenLimit {
-                            token,
-                            amount: U256::from(100u64),
-                            period: 60,
-                        }],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted().limit(token, U256::from(100u64), 60),
                 },
             );
 
@@ -3110,13 +3060,7 @@ mod tests {
             let auth_call_1 = authorizeKeyCall {
                 keyId: key_id_1,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: false,
-                    limits: vec![],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted(),
             };
             authorize_key(&mut keychain, account, auth_call_1)?;
 
@@ -3127,13 +3071,7 @@ mod tests {
             let auth_call_2 = authorizeKeyCall {
                 keyId: key_id_2,
                 signatureType: SignatureType::P256,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: true,
-                    limits: vec![],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted().enforce_limits(),
             };
             authorize_key(&mut keychain, account, auth_call_2)?;
 
@@ -3168,17 +3106,7 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: access_key,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: true,
-                    limits: vec![TokenLimit {
-                        token,
-                        amount: U256::from(100),
-                        period: 0,
-                    }],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted().limit(token, U256::from(100), 0),
             };
             authorize_key(&mut keychain, eoa, auth_call)?;
 
@@ -3282,17 +3210,7 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: access_key,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: true,
-                    limits: vec![TokenLimit {
-                        token,
-                        amount: U256::from(100),
-                        period: 0,
-                    }],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted().limit(token, U256::from(100), 0),
             };
             authorize_key(&mut keychain, eoa_alice, auth_call)?;
 
@@ -3389,13 +3307,8 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: key_id,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: 1, // Minimal positive expiry
-                    enforceLimits: false,
-                    limits: vec![],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                // Minimal positive expiry
+                config: KeyRestrictions::unrestricted().expiry(1),
             };
             authorize_key(&mut keychain, account, auth_call.clone())?;
 
@@ -3420,6 +3333,65 @@ mod tests {
             }
 
             Ok(())
+        })
+    }
+
+    #[test_case(1, 0, 0, true => Some(true))]
+    #[test_case(0, 1, 0, true => Some(true))]
+    #[test_case(0, 0, 1, true => Some(true))]
+    #[test_case(0, 0, 1, false => None)]
+    #[test_case(0, 0, 0, true => None)]
+    fn test_ensure_no_stale_call_scopes(
+        targets_len: u64,
+        selectors_len: u64,
+        recipients_len: u64,
+        rule_has_recipients: bool,
+    ) -> Option<bool> {
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T13);
+        let (account, key_id, target) = (Address::random(), Address::random(), Address::random());
+        let selector = FixedBytes::<4>::from([1, 2, 3, 4]);
+        StorageCtx::enter(&mut storage, || {
+            let keychain = AccountKeychain::initialized().unwrap();
+            let key_scope =
+                &keychain.key_scopes[AccountKeychain::spending_limit_key(account, key_id)];
+            let target_scope = &key_scope.target_scopes[target];
+            // Set the lengths directly, without writing any rows.
+            for (slot, len) in [
+                (key_scope.targets.base_slot(), targets_len),
+                (target_scope.selectors.base_slot(), selectors_len),
+                (
+                    target_scope.selector_scopes[selector]
+                        .recipients
+                        .base_slot(),
+                    recipients_len,
+                ),
+            ] {
+                Slot::<U256>::new(slot, ACCOUNT_KEYCHAIN_ADDRESS)
+                    .write(U256::from(len))
+                    .unwrap();
+            }
+            let scope = CallScope {
+                target,
+                selectorRules: vec![SelectorRule {
+                    selector,
+                    recipients: if rule_has_recipients {
+                        vec![Address::random()]
+                    } else {
+                        vec![]
+                    },
+                }],
+            };
+            keychain
+                .ensure_no_stale_call_scopes(account, key_id, &[scope])
+                .err()
+                .map(|e| {
+                    matches!(
+                        e,
+                        TempoPrecompileError::AccountKeychainError(
+                            AccountKeychainError::KeyAlreadyExists(_)
+                        )
+                    )
+                })
         })
     }
 
@@ -3478,13 +3450,7 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: key_id,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: false,
-                    limits: vec![],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted(),
             };
             // This would fail if initialize didn't set up storage properly
             authorize_key(&mut keychain, account, auth_call)?;
@@ -3513,13 +3479,7 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: key_id,
                 signatureType: SignatureType::WebAuthn,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: false,
-                    limits: vec![],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted(),
             };
             authorize_key(&mut keychain, account, auth_call)?;
 
@@ -3563,17 +3523,7 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: key_id,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: true,
-                    limits: vec![TokenLimit {
-                        token,
-                        amount: U256::from(100),
-                        period: 0,
-                    }],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted().limit(token, U256::from(100), 0),
             };
             authorize_key(&mut keychain, account, auth_call)?;
 
@@ -3615,13 +3565,8 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: key_id,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: false, // Initially no limits
-                    limits: vec![],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                // Initially no limits
+                config: KeyRestrictions::unrestricted(),
             };
             authorize_key(&mut keychain, account, auth_call)?;
 
@@ -3680,13 +3625,7 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: key_id_revoked,
                 signatureType: SignatureType::P256,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: false,
-                    limits: vec![],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted(),
             };
             authorize_key(&mut keychain, account, auth_call)?;
             keychain.revoke_key(
@@ -3700,13 +3639,7 @@ mod tests {
             let auth_valid = authorizeKeyCall {
                 keyId: key_id_valid,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: false,
-                    limits: vec![],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted(),
             };
             authorize_key(&mut keychain, account, auth_valid)?;
 
@@ -3778,13 +3711,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_secp,
                     signatureType: SignatureType::Secp256k1, // type 0
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: false,
-                        limits: vec![],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted(),
                 },
             )?;
 
@@ -3794,13 +3721,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_p256,
                     signatureType: SignatureType::P256, // type 1
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: false,
-                        limits: vec![],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted(),
                 },
             )?;
 
@@ -3810,13 +3731,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_webauthn,
                     signatureType: SignatureType::WebAuthn, // type 2
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: false,
-                        limits: vec![],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted(),
                 },
             )?;
 
@@ -3875,13 +3790,7 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: key_id,
                 signatureType: SignatureType::P256,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: false,
-                    limits: vec![],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted(),
             };
             authorize_key(&mut keychain, account, auth_call)?;
 
@@ -3943,17 +3852,7 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: access_key,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: true,
-                    limits: vec![TokenLimit {
-                        token,
-                        amount: U256::from(100),
-                        period: 0,
-                    }],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted().limit(token, U256::from(100), 0),
             };
             authorize_key(&mut keychain, eoa, auth_call)?;
 
@@ -4016,17 +3915,7 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: access_key,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: true,
-                    limits: vec![TokenLimit {
-                        token,
-                        amount: U256::from(100),
-                        period: 0,
-                    }],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted().limit(token, U256::from(100), 0),
             };
             authorize_key(&mut keychain, eoa, auth_call)?;
 
@@ -4081,17 +3970,11 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: access_key,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: 200,
-                    enforceLimits: true,
-                    limits: vec![TokenLimit {
-                        token,
-                        amount: U256::from(100),
-                        period: 0,
-                    }],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted().expiry(200).limit(
+                    token,
+                    U256::from(100),
+                    0,
+                ),
             };
             authorize_key(&mut keychain, eoa, auth_call)?;
 
@@ -4141,17 +4024,7 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: access_key,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: true,
-                    limits: vec![TokenLimit {
-                        token,
-                        amount: U256::from(100),
-                        period: 0,
-                    }],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted().limit(token, U256::from(100), 0),
             };
             authorize_key(&mut keychain, eoa, auth_call)?;
 
@@ -4195,17 +4068,7 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: access_key,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: true,
-                    limits: vec![TokenLimit {
-                        token,
-                        amount: original_limit,
-                        period: 0,
-                    }],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted().limit(token, original_limit, 0),
             };
             authorize_key(&mut keychain, eoa, auth_call)?;
 
@@ -4255,17 +4118,7 @@ mod tests {
             let auth_call = authorizeKeyCall {
                 keyId: access_key,
                 signatureType: SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: true,
-                    limits: vec![TokenLimit {
-                        token,
-                        amount: original_limit,
-                        period: 0,
-                    }],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted().limit(token, original_limit, 0),
             };
             authorize_key(&mut keychain, eoa, auth_call)?;
 
@@ -4417,17 +4270,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: invalid_key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: true,
-                        limits: vec![TokenLimit {
-                            token,
-                            amount: oversized_limit,
-                            period: 60,
-                        }],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted().limit(token, oversized_limit, 60),
                 },
             );
 
@@ -4442,17 +4285,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: valid_key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: true,
-                        limits: vec![TokenLimit {
-                            token,
-                            amount: U256::from(100u64),
-                            period: 60,
-                        }],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted().limit(token, U256::from(100u64), 60),
                 },
             )?;
 
@@ -4492,24 +4325,9 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: true,
-                        limits: vec![
-                            TokenLimit {
-                                token,
-                                amount: U256::from(100_u64),
-                                period: 0,
-                            },
-                            TokenLimit {
-                                token,
-                                amount: U256::from(200_u64),
-                                period: 60,
-                            },
-                        ],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted()
+                        .limit(token, U256::from(100_u64), 0)
+                        .limit(token, U256::from(200_u64), 60),
                 },
             );
 
@@ -4669,13 +4487,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: false,
-                        limits: vec![],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted(),
                 },
             )?;
 
@@ -4726,17 +4538,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: true,
-                        limits: vec![TokenLimit {
-                            token,
-                            amount: U256::from(100),
-                            period: 0,
-                        }],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted().limit(token, U256::from(100), 0),
                 },
             )?;
 
@@ -4802,17 +4604,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: true,
-                        limits: vec![TokenLimit {
-                            token,
-                            amount: U256::from(100),
-                            period: 60,
-                        }],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted().limit(token, U256::from(100), 60),
                 },
             )?;
 
@@ -4852,17 +4644,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: true,
-                        limits: vec![TokenLimit {
-                            token,
-                            amount: U256::from(100),
-                            period: 60,
-                        }],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted().limit(token, U256::from(100), 60),
                 },
             )?;
             keychain.clear_emitted_events();
@@ -4932,13 +4714,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: false,
-                        limits: vec![],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted(),
                 },
             )?;
 
@@ -4983,16 +4759,12 @@ mod tests {
                     authorizeKeyCall {
                         keyId: key_id,
                         signatureType: SignatureType::Secp256k1,
-                        config: KeyRestrictions {
-                            expiry,
-                            enforceLimits: false,
-                            limits: vec![],
-                            allowAnyCalls: false,
-                            allowedCalls: vec![CallScope {
+                        config: KeyRestrictions::unrestricted()
+                            .expiry(expiry)
+                            .allowed_calls(vec![CallScope {
                                 target,
                                 selectorRules: vec![],
-                            }],
-                        },
+                            }]),
                     },
                 )?;
             }
@@ -5051,17 +4823,11 @@ mod tests {
                     authorizeKeyCall {
                         keyId: key_id,
                         signatureType: SignatureType::Secp256k1,
-                        config: KeyRestrictions {
-                            expiry: 1_005,
-                            enforceLimits: true,
-                            limits: vec![TokenLimit {
-                                token,
-                                amount: U256::from(100u64),
-                                period: 0,
-                            }],
-                            allowAnyCalls: true,
-                            allowedCalls: vec![],
-                        },
+                        config: KeyRestrictions::unrestricted().expiry(1_005).limit(
+                            token,
+                            U256::from(100u64),
+                            0,
+                        ),
                     },
                 )?;
 
@@ -5129,17 +4895,7 @@ mod tests {
                     authorizeKeyCall {
                         keyId: key_id,
                         signatureType: SignatureType::Secp256k1,
-                        config: KeyRestrictions {
-                            expiry: u64::MAX,
-                            enforceLimits: true,
-                            limits: vec![TokenLimit {
-                                token,
-                                amount: U256::from(100u64),
-                                period: 0,
-                            }],
-                            allowAnyCalls: true,
-                            allowedCalls: vec![],
-                        },
+                        config: KeyRestrictions::unrestricted().limit(token, U256::from(100u64), 0),
                     },
                 )?;
 
@@ -5181,36 +4937,32 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_zero_key_remaining_limit_reads_storage_on_t2_but_not_t3() -> eyre::Result<()> {
+    #[test_case(TempoHardfork::T2, 1)]
+    #[test_case(TempoHardfork::T3, 0)]
+    fn test_zero_key_remaining_limit_reads_storage_on_t2_but_not_t3(
+        hardfork: TempoHardfork,
+        expected_sloads: u64,
+    ) -> eyre::Result<()> {
         let (account, token) = (Address::random(), Address::random());
 
-        for (hardfork, expected_sloads) in [(TempoHardfork::T2, 1_u64), (TempoHardfork::T3, 0)] {
-            with_storage(hardfork, || {
-                let mut keychain = AccountKeychain::new();
-                let _ = keychain.initialize();
+        with_storage(hardfork, || {
+            let mut keychain = AccountKeychain::new();
+            let _ = keychain.initialize();
 
-                let sloads_before = StorageCtx.counter_sload();
-                assert_eq!(
-                    keychain.get_remaining_limit(getRemainingLimitCall {
-                        account,
-                        keyId: Address::ZERO,
-                        token,
-                    })?,
-                    U256::ZERO
-                );
+            let sloads_before = StorageCtx.counter_sload();
+            assert_eq!(
+                keychain.get_remaining_limit(getRemainingLimitCall {
+                    account,
+                    keyId: Address::ZERO,
+                    token,
+                })?,
+                U256::ZERO
+            );
 
-                assert_eq!(
-                    StorageCtx.counter_sload() - sloads_before,
-                    expected_sloads,
-                    "{hardfork:?} should perform the expected number of storage reads for zero key_id"
-                );
+            assert_eq!(StorageCtx.counter_sload() - sloads_before, expected_sloads);
 
-                Ok::<_, eyre::Report>(())
-            })?;
-        }
-
-        Ok(())
+            Ok(())
+        })
     }
 
     #[test]
@@ -5230,13 +4982,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: false,
-                        limits: vec![],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted(),
                 },
             )?;
 
@@ -5275,13 +5021,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: false,
-                        limits: vec![],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted(),
                 },
             )?;
 
@@ -5325,13 +5065,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: false,
-                        limits: vec![],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted(),
                 },
             )?;
 
@@ -5418,13 +5152,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: false,
-                        limits: vec![],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted(),
                 },
             )?;
 
@@ -5484,13 +5212,7 @@ mod tests {
                     authorizeKeyCall {
                         keyId: key_id,
                         signatureType: SignatureType::Secp256k1,
-                        config: KeyRestrictions {
-                            expiry: u64::MAX,
-                            enforceLimits: false,
-                            limits: vec![],
-                            allowAnyCalls: true,
-                            allowedCalls: vec![],
-                        },
+                        config: KeyRestrictions::unrestricted(),
                     },
                 )?;
 
@@ -5552,13 +5274,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: false,
-                        limits: vec![],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted(),
                 },
             )?;
 
@@ -5632,13 +5348,7 @@ mod tests {
                 authorizeKeyCall {
                     keyId: key_id,
                     signatureType: SignatureType::Secp256k1,
-                    config: KeyRestrictions {
-                        expiry: u64::MAX,
-                        enforceLimits: false,
-                        limits: vec![],
-                        allowAnyCalls: true,
-                        allowedCalls: vec![],
-                    },
+                    config: KeyRestrictions::unrestricted(),
                 },
             )?;
 

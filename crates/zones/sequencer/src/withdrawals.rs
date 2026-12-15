@@ -32,27 +32,35 @@ use std::{
 };
 
 use alloy_eips::eip1559::Eip1559Estimation;
-use alloy_network::ReceiptResponse;
+use alloy_network::{ReceiptResponse, TransactionBuilder as _};
 use alloy_primitives::{Address, U256};
 use alloy_provider::{DynProvider, Provider};
+use alloy_sol_types::SolCall as _;
 use futures::{StreamExt, stream::FuturesUnordered};
 use parking_lot::Mutex;
 use tempo_alloy::{TempoNetwork, provider::ext::TempoProviderExt};
 use tempo_contracts::precompiles::{ITIP20, OUSD_ADDRESS, PATH_USD_ADDRESS};
 use tokio::sync::Notify;
 use tokio_util::sync;
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{Instrument as _, debug, error, info, instrument, warn};
+
+mod token_queues;
 
 use crate::{
-    abi::{self, MAX_WITHDRAWAL_GAS_LIMIT, ZonePortal},
-    metrics::{SequencerMetrics, WithdrawalProcessorMetrics},
+    abi::{self, LegacyZonePortal, MAX_WITHDRAWAL_GAS_LIMIT, ZonePortal},
+    metrics::{QueuedWithdrawalDrainMetrics, SequencerMetrics, WithdrawalProcessorMetrics},
     nonce_keys::PROCESS_WITHDRAWAL_NONCE_KEY,
+    prover_config::active_l1_hardfork,
     settlement::{WithdrawalPage, find_processed_offset},
 };
 use tempo_alloy::rpc::TempoCallBuilderExt;
-use zone_primitives::constants::{MAX_UNPROCESSED_DEPOSITS, WITHDRAWAL_BOUNCEBACK_RESERVE};
+use tempo_chainspec::{hardfork::TempoHardfork, spec::TempoHardforks as _};
+use zone_chainspec::ZoneChainSpec;
 
 const PROCESS_WITHDRAWAL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
+
+const PRE_T15_MAX_UNPROCESSED_DEPOSITS: u64 = 230;
+const PRE_T15_WITHDRAWAL_BOUNCEBACK_RESERVE: usize = 20;
 
 fn bound_l1_fees(fees: Eip1559Estimation) -> Eip1559Estimation {
     let max_fee_per_gas = fees.max_fee_per_gas.min(crate::TEMPO_L1_MAX_FEE_PER_GAS);
@@ -70,10 +78,26 @@ fn bound_l1_fees(fees: Eip1559Estimation) -> Eip1559Estimation {
 
 /// Planner-only gas reserved once per `processWithdrawals` transaction for batch-level portal
 /// work.
-const PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS: u64 = 500_000;
+/// Covers three uncredited slot creations: one bounce-back that bootstraps or stores a checkpoint.
+const PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS: u64 = 1_250_000;
 
 /// Planner-only gas reserved for a simple withdrawal.
+// TODO: remove after T15
 const PROCESS_SIMPLE_WITHDRAWAL_ITEM_OVERHEAD_GAS: u64 = 1_000_000;
+
+/// Planner-only gas reserved for a simple withdrawal from T15, when it may enter its TIP-1150
+/// token queue.
+///
+/// Foundry traces of the T15 portal, with cold accounts and no TIP-1060 storage credits, used
+/// 1,292,178 gas for a queued plain withdrawal with a memo that also creates its token queue's
+/// bounds slot (five slots created in `Refund` mode, charged upfront whatever credits the portal
+/// holds), plus about 2,800 calldata gas. A queued deposit bounce-back used at most 788,147, within
+/// [`PROCESS_DEPOSIT_BOUNCEBACK_ITEM_OVERHEAD_GAS`]. A one-record batch, in a portal that had
+/// processed no withdrawal before, used 1,846,808 in all, within
+/// [`PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS`] plus this allowance.
+/// `test_gas_queuedEntriesFitProcessWithdrawalsReservations` in `crates/zones/contracts` checks
+/// these allowances.
+const T15_PROCESS_SIMPLE_WITHDRAWAL_ITEM_OVERHEAD_GAS: u64 = 1_400_000;
 
 /// Planner-only fixed allowance for a callback withdrawal, excluding its forwarded callback gas.
 const PROCESS_CALLBACK_WITHDRAWAL_ITEM_OVERHEAD_GAS: u64 = 1_750_000;
@@ -137,6 +161,8 @@ pub struct WithdrawalProcessorConfig {
     pub sequencer_address: Address,
     /// Gas and concurrency limits for withdrawal transactions.
     pub batch_limits: WithdrawalBatchLimits,
+    /// Zone chainspec, for the L1 hardfork schedule.
+    pub chain_spec: Arc<ZoneChainSpec>,
 }
 
 /// Limits applied while packing and submitting `processWithdrawals` transactions.
@@ -322,6 +348,9 @@ struct StoreSnapshot {
 /// Withdrawals are first split by the configured per-transaction gas limit, then submitted through
 /// a bounded queue of consecutive-nonce transactions. On any failure, the next cycle reconciles
 /// the portal queue and retries its unfinished suffix.
+///
+/// The same wakes, each confirmed `processWithdrawals` transaction and a timer of its own also
+/// start a drain of the TIP-1150 token queues, which runs in its own task.
 pub struct WithdrawalProcessor {
     config: WithdrawalProcessorConfig,
     provider: DynProvider<TempoNetwork>,
@@ -329,7 +358,13 @@ pub struct WithdrawalProcessor {
     store: SharedWithdrawalStore,
     notify: Arc<Notify>,
     repair_notify: Arc<Notify>,
+    /// Wakes the token-queue drain task. Notified on every processor wake and after every
+    /// confirmed `processWithdrawals` transaction.
+    drain_notify: Notify,
     metrics: WithdrawalProcessorMetrics,
+    drain_metrics: QueuedWithdrawalDrainMetrics,
+    /// Last value set on the drain's `pending_entries` gauge.
+    pending_entries: std::sync::atomic::AtomicU64,
     sequencer_metrics: SequencerMetrics,
 }
 
@@ -354,7 +389,10 @@ impl WithdrawalProcessor {
             store,
             notify,
             repair_notify,
+            drain_notify: Notify::new(),
             metrics: WithdrawalProcessorMetrics::default(),
+            drain_metrics: QueuedWithdrawalDrainMetrics::default(),
+            pending_entries: Default::default(),
             sequencer_metrics: SequencerMetrics::default(),
         }
     }
@@ -381,19 +419,33 @@ impl WithdrawalProcessor {
     /// Run the processor loop. This method never returns under normal operation.
     ///
     /// Waits for a notification from the batch submitter (or a fallback timeout) before
-    /// checking the L1 withdrawal queue. Returns only when `shutdown` fires; the
-    /// token is observed at the wait boundary so an in-flight processing cycle completes
-    /// first.
+    /// checking the L1 withdrawal queue. Each wake also wakes the token-queue drain task, which
+    /// this spawns: drains wait on their own receipts, so a slow drain never holds up
+    /// `processWithdrawals`. Returns only when `shutdown` fires; the token is observed at the wait
+    /// boundary so an in-flight processing cycle completes first, while a drain in progress is
+    /// abandoned.
     #[instrument(skip_all, fields(portal = %self.config.portal_address))]
-    pub async fn run(&self, shutdown: &sync::CancellationToken) {
+    pub async fn run(self: Arc<Self>, shutdown: &sync::CancellationToken) {
         info!("Withdrawal processor started");
+
+        // Aborted when dropped, so aborting this task never leaves the drain loop signing on its
+        // own. Respawned if it ends before shutdown, so a panic never silently stops draining.
+        let mut drains = self.spawn_drains(shutdown, Duration::ZERO);
 
         loop {
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => {
                     debug!("Withdrawal processor observed shutdown at the poll boundary");
-                    return;
+                    break;
+                }
+                result = &mut drains => {
+                    match result {
+                        Err(error) => error!(%error, "Token queue drain task failed; restarting it"),
+                        Ok(()) => error!("Token queue drain task stopped before shutdown; restarting it"),
+                    }
+                    drains = self.spawn_drains(shutdown, self.config.fallback_poll_interval);
+                    continue;
                 }
                 _ = self.notify.notified() => {
                     debug!("Woken by batch submission notification");
@@ -403,17 +455,43 @@ impl WithdrawalProcessor {
                 }
             }
 
+            self.drain_notify.notify_one();
             if let Err(e) = self.process_queue(shutdown).await {
                 error!(error = %e, "Withdrawal processing cycle failed");
             }
 
             if shutdown.is_cancelled() {
                 debug!("Withdrawal processor stopped after draining submitted transactions");
-                return;
+                break;
             }
 
             self.update_sequencer_metrics().await;
         }
+
+        if let Err(error) = drains.await {
+            error!(%error, "Token queue drain task failed");
+        }
+    }
+
+    /// Spawns [`Self::drain_token_queues`] after `delay`, aborted when the returned handle drops.
+    /// A restart waits one poll interval so a drain loop that keeps failing never spins.
+    fn spawn_drains(
+        self: &Arc<Self>,
+        shutdown: &sync::CancellationToken,
+        delay: Duration,
+    ) -> tokio_util::task::AbortOnDropHandle<()> {
+        let processor = Arc::clone(self);
+        let shutdown = shutdown.clone();
+        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            async move {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
+                processor.drain_token_queues(&shutdown).await
+            }
+            .in_current_span(),
+        ))
     }
 
     /// Update sequencer metrics from Tempo L1 state.
@@ -603,34 +681,40 @@ impl WithdrawalProcessor {
                 return Ok(());
             }
 
-            let (deposit_count, last_processed_deposit_number): (u64, u64) = self
-                .provider
-                .multicall()
-                .add(self.portal.depositCount())
-                .add(self.portal.lastProcessedDepositNumber())
-                .aggregate()
-                .await?;
-            let headroom =
-                withdrawal_deposit_headroom(deposit_count, last_processed_deposit_number)?;
-            if headroom == 0 {
-                debug!(
-                    deposit_count,
-                    last_processed_deposit_number,
-                    "Portal deposit backlog leaves no withdrawal bounce-back headroom"
-                );
-                return Ok(());
-            }
-            // Public deposits cannot consume the reserved suffix. Restricting each submission to
-            // that reserve prevents a public deposit landing after this read from racing the
-            // portal's withdrawal-capacity preflight.
-            let admitted = remaining
-                .len()
-                .min(headroom)
-                .min(WITHDRAWAL_BOUNCEBACK_RESERVE);
+            let is_t15 = active_l1_hardfork(&self.provider, self.config.chain_spec.as_ref())
+                .await?
+                .is_t15();
+            // TODO: remove after T15
+            // Pre-T15 Portals cap unprocessed deposits, including bounce-backs.
+            let admitted = if is_t15 {
+                remaining.len()
+            } else {
+                let (deposit_count, last_processed_deposit_number): (u64, u64) = self
+                    .provider
+                    .multicall()
+                    .add(self.portal.depositCount())
+                    .add(self.portal.lastProcessedDepositNumber())
+                    .aggregate()
+                    .await?;
+                let headroom =
+                    withdrawal_deposit_headroom(deposit_count, last_processed_deposit_number)?;
+                if headroom == 0 {
+                    debug!(
+                        last_processed_deposit_number,
+                        "Portal deposit backlog leaves no withdrawal bounce-back headroom"
+                    );
+                    return Ok(());
+                }
+                remaining
+                    .len()
+                    .min(headroom)
+                    .min(PRE_T15_WITHDRAWAL_BOUNCEBACK_RESERVE)
+            };
             let fully_admitted = admitted == remaining.len();
             let batches = build_withdrawal_batches(
                 &remaining[..admitted],
                 self.config.batch_limits.max_batch_gas,
+                is_t15,
             );
             let total_gas = batches
                 .iter()
@@ -639,7 +723,6 @@ impl WithdrawalProcessor {
                 slot = head_val,
                 withdrawals = remaining.len(),
                 admitted,
-                deposit_headroom = headroom,
                 transactions = batches.len(),
                 total_gas,
                 "Processing withdrawal batches"
@@ -691,6 +774,16 @@ impl WithdrawalProcessor {
         }
     }
 
+    /// Whether the L1 portal still runs a runtime from before T15, which takes withdrawals without
+    /// `senderOrg`. Skips the L1 header read when T15 is active from genesis.
+    async fn l1_portal_is_pre_t15(&self) -> eyre::Result<bool> {
+        let chain_spec = self.config.chain_spec.as_ref();
+        if chain_spec.is_t15_active_at_timestamp(0) {
+            return Ok(false);
+        }
+        Ok(active_l1_hardfork(&self.provider, chain_spec).await? < TempoHardfork::T15)
+    }
+
     /// Run all batches through a bounded queue of consecutive-nonce transactions.
     ///
     /// A failure stops new submissions. Already submitted transactions are still drained because
@@ -722,6 +815,7 @@ impl WithdrawalProcessor {
         let mut submitted = 0usize;
         let mut retry = false;
         let fees = bound_l1_fees(self.provider.estimate_eip1559_fees().await?);
+        let legacy_portal = self.l1_portal_is_pre_t15().await?;
 
         loop {
             while !retry
@@ -760,9 +854,20 @@ impl WithdrawalProcessor {
                     "📤 Broadcasting withdrawal batch to L1"
                 );
 
+                let legacy_input = legacy_portal.then(|| {
+                    LegacyZonePortal::processWithdrawalsCall {
+                        withdrawals: batch_withdrawals.iter().map(|w| w.to_legacy()).collect(),
+                        remainingQueue: remaining_queue,
+                    }
+                    .abi_encode()
+                });
                 let call = self
                     .portal
                     .processWithdrawals(batch_withdrawals, remaining_queue)
+                    .map(|request| match legacy_input {
+                        Some(input) => request.with_input(input),
+                        None => request,
+                    })
                     .from(self.config.sequencer_address)
                     .nonce_key(PROCESS_WITHDRAWAL_NONCE_KEY)
                     .nonce(nonce)
@@ -805,6 +910,8 @@ impl WithdrawalProcessor {
                             .withdrawals_confirmed_total
                             .increment(batch.len() as u64);
                         self.metrics.batches_confirmed_total.increment(1);
+                        // The batch may have queued records, which capacity may already cover.
+                        self.drain_notify.notify_one();
                         info!(
                             slot,
                             nonce,
@@ -890,9 +997,8 @@ impl WithdrawalProcessor {
     }
 }
 
-/// Return the number of withdrawals that can each append one deposit without exceeding the
-/// portal's unprocessed-deposit cap. This mirrors the `processWithdrawals` preflight using a live
-/// portal snapshot; the portal revalidates the bound when the transaction executes.
+// TODO: remove after T15
+/// Return the number of withdrawals that can each append one deposit without exceeding the cap.
 fn withdrawal_deposit_headroom(
     deposit_count: u64,
     last_processed_deposit_number: u64,
@@ -902,10 +1008,10 @@ fn withdrawal_deposit_headroom(
             "portal lastProcessedDepositNumber {last_processed_deposit_number} exceeds depositCount {deposit_count}"
         )
     })?;
-    let maximum =
-        u64::try_from(MAX_UNPROCESSED_DEPOSITS).expect("MAX_UNPROCESSED_DEPOSITS fits in u64");
-    Ok(usize::try_from(maximum.saturating_sub(outstanding))
-        .expect("withdrawal headroom fits in usize"))
+    Ok(
+        usize::try_from(PRE_T15_MAX_UNPROCESSED_DEPOSITS.saturating_sub(outstanding))
+            .expect("withdrawal headroom fits in usize"),
+    )
 }
 
 struct SubmitBatches<'a> {
@@ -931,7 +1037,13 @@ pub fn spawn_withdrawal_processor(
     shutdown: sync::CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let processor = WithdrawalProcessor::new(config, provider, store, notify, repair_notify);
+        let processor = Arc::new(WithdrawalProcessor::new(
+            config,
+            provider,
+            store,
+            notify,
+            repair_notify,
+        ));
         processor.run(&shutdown).await;
         info!("Withdrawal processor stopped");
     })
@@ -939,17 +1051,25 @@ pub fn spawn_withdrawal_processor(
 
 /// Return the gas reserved for one withdrawal inside a `processWithdrawals` transaction.
 ///
-/// Deposit bouncebacks and simple withdrawals use separate fixed allowances. Callback withdrawals
-/// add their requested callback gas directly. The callback portion is capped at
-/// [`MAX_WITHDRAWAL_GAS_LIMIT`], keeping legacy over-cap withdrawals submit-able while bounding
-/// the batcher's gas accounting.
-const fn process_withdrawal_item_gas(callback_gas_limit: u64, fallback_nonce: u64) -> u64 {
+/// Deposit bouncebacks and simple withdrawals use separate fixed allowances, the latter raised
+/// from T15 (`is_t15`) for token queues. Callback withdrawals add their requested callback gas
+/// directly. The callback portion is capped at [`MAX_WITHDRAWAL_GAS_LIMIT`], keeping legacy
+/// over-cap withdrawals submit-able while bounding the batcher's gas accounting.
+const fn process_withdrawal_item_gas(
+    callback_gas_limit: u64,
+    fallback_nonce: u64,
+    is_t15: bool,
+) -> u64 {
     if fallback_nonce == 0 {
         return PROCESS_DEPOSIT_BOUNCEBACK_ITEM_OVERHEAD_GAS;
     }
 
     if callback_gas_limit == 0 {
-        return PROCESS_SIMPLE_WITHDRAWAL_ITEM_OVERHEAD_GAS;
+        return if is_t15 {
+            T15_PROCESS_SIMPLE_WITHDRAWAL_ITEM_OVERHEAD_GAS
+        } else {
+            PROCESS_SIMPLE_WITHDRAWAL_ITEM_OVERHEAD_GAS
+        };
     }
 
     let bounded_callback_gas = if callback_gas_limit > MAX_WITHDRAWAL_GAS_LIMIT {
@@ -981,6 +1101,7 @@ impl WithdrawalBatch {
 fn build_withdrawal_batches(
     withdrawals: &[abi::Withdrawal],
     max_batch_gas: u64,
+    is_t15: bool,
 ) -> Vec<WithdrawalBatch> {
     let mut batches = Vec::new();
     let mut start = 0;
@@ -994,6 +1115,7 @@ fn build_withdrawal_batches(
             let next_gas = gas_limit.saturating_add(process_withdrawal_item_gas(
                 withdrawal.gasLimit,
                 withdrawal.fallbackNonce,
+                is_t15,
             ));
             if end > start && next_gas > max_batch_gas {
                 break;
@@ -1047,7 +1169,7 @@ mod tests {
         value.abi_encode().into()
     }
 
-    fn abi_encode_multicall(values: Vec<Bytes>) -> Bytes {
+    pub(super) fn abi_encode_multicall(values: Vec<Bytes>) -> Bytes {
         (U256::ZERO, values).abi_encode_params().into()
     }
 
@@ -1091,6 +1213,7 @@ mod tests {
             fallbackNonce: 1,
             callbackData: Default::default(),
             encryptedSender: Default::default(),
+            senderOrg: 0,
         }
     }
 
@@ -1118,8 +1241,23 @@ mod tests {
         let w = test_withdrawal(Address::with_last_byte(0x42), 1000);
         let hash = abi::Withdrawal::queue_hash(std::slice::from_ref(&w));
 
-        let expected = keccak256((w, B256::ZERO).abi_encode_params());
+        let expected = keccak256((w.to_legacy(), B256::ZERO).abi_encode_params());
         assert_eq!(hash, expected);
+    }
+
+    #[test]
+    fn org_withdrawal_hash_commits_sender_org() {
+        let mut w = test_withdrawal(Address::with_last_byte(0x42), 1000);
+        w.senderOrg = 7;
+        let hash = abi::Withdrawal::queue_hash(std::slice::from_ref(&w));
+
+        assert_eq!(hash, keccak256((w.clone(), B256::ZERO).abi_encode_params()));
+        assert_ne!(
+            hash,
+            keccak256((w.to_legacy(), B256::ZERO).abi_encode_params())
+        );
+        w.senderOrg = 8;
+        assert_ne!(hash, abi::Withdrawal::queue_hash(std::slice::from_ref(&w)));
     }
 
     #[test]
@@ -1129,8 +1267,8 @@ mod tests {
 
         let hash = abi::Withdrawal::queue_hash(&[w0.clone(), w1.clone()]);
 
-        let inner = keccak256((w1, B256::ZERO).abi_encode_params());
-        let expected = keccak256((w0, inner).abi_encode_params());
+        let inner = keccak256((w1.to_legacy(), B256::ZERO).abi_encode_params());
+        let expected = keccak256((w0.to_legacy(), inner).abi_encode_params());
         assert_eq!(hash, expected);
     }
 
@@ -1146,6 +1284,7 @@ mod tests {
             fallbackNonce: 1,
             callbackData: Default::default(),
             encryptedSender: Default::default(),
+            senderOrg: 0,
         };
 
         let tuple_value_hash = keccak256((w.clone(), B256::ZERO).abi_encode());
@@ -1160,21 +1299,25 @@ mod tests {
     #[test]
     fn withdrawal_gas_limits_are_classified_and_bounded() {
         let at_cap = PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS
-            + process_withdrawal_item_gas(MAX_WITHDRAWAL_GAS_LIMIT, 1);
+            + process_withdrawal_item_gas(MAX_WITHDRAWAL_GAS_LIMIT, 1, true);
         let over_cap = PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS
-            + process_withdrawal_item_gas(MAX_WITHDRAWAL_GAS_LIMIT + 1, 1);
+            + process_withdrawal_item_gas(MAX_WITHDRAWAL_GAS_LIMIT + 1, 1, true);
 
         assert_eq!(over_cap, at_cap);
         assert_eq!(
-            process_withdrawal_item_gas(0, 1),
+            process_withdrawal_item_gas(0, 1, false),
             PROCESS_SIMPLE_WITHDRAWAL_ITEM_OVERHEAD_GAS
         );
         assert_eq!(
-            process_withdrawal_item_gas(0, 0),
+            process_withdrawal_item_gas(0, 1, true),
+            T15_PROCESS_SIMPLE_WITHDRAWAL_ITEM_OVERHEAD_GAS
+        );
+        assert_eq!(
+            process_withdrawal_item_gas(0, 0, true),
             PROCESS_DEPOSIT_BOUNCEBACK_ITEM_OVERHEAD_GAS
         );
         assert_eq!(
-            process_withdrawal_item_gas(3_000_000, 1),
+            process_withdrawal_item_gas(3_000_000, 1, true),
             PROCESS_CALLBACK_WITHDRAWAL_ITEM_OVERHEAD_GAS + 3_000_000
         );
         assert_eq!(
@@ -1196,8 +1339,11 @@ mod tests {
     fn batches_withdrawals_by_transaction_gas() {
         let withdrawals = simple_withdrawals(3);
         let one = PROCESS_SIMPLE_WITHDRAWAL_ITEM_OVERHEAD_GAS;
-        let batches =
-            build_withdrawal_batches(&withdrawals, PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS + 2 * one);
+        let batches = build_withdrawal_batches(
+            &withdrawals,
+            PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS + 2 * one,
+            false,
+        );
 
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].start, 0);
@@ -1207,39 +1353,58 @@ mod tests {
     }
 
     #[test]
-    fn maximum_batch_fits_portal_bounceback_reserve() {
-        let withdrawals = simple_withdrawals(WITHDRAWAL_BOUNCEBACK_RESERVE);
-        let batches = build_withdrawal_batches(&withdrawals, MAX_WITHDRAWAL_BATCH_GAS);
-
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].len(), 19);
-        assert_eq!(batches[1].len(), 1);
-        assert!(
-            batches
-                .iter()
-                .all(|batch| batch.len() <= WITHDRAWAL_BOUNCEBACK_RESERVE)
-        );
-    }
-
-    #[test]
-    fn withdrawal_admission_respects_global_deposit_headroom() {
-        assert_eq!(withdrawal_deposit_headroom(0, 0).unwrap(), 230);
-        assert_eq!(withdrawal_deposit_headroom(229, 0).unwrap(), 1);
-        assert_eq!(withdrawal_deposit_headroom(230, 0).unwrap(), 0);
-        assert_eq!(withdrawal_deposit_headroom(300, 100).unwrap(), 30);
-        assert!(withdrawal_deposit_headroom(9, 10).is_err());
-    }
-
-    #[test]
     fn oversized_withdrawal_is_a_singleton() {
         let mut withdrawals = simple_withdrawals(2);
         withdrawals[0].gasLimit = MAX_WITHDRAWAL_GAS_LIMIT;
-        let batches = build_withdrawal_batches(&withdrawals, 1_000_000);
+        let batches = build_withdrawal_batches(&withdrawals, 1_000_000, true);
 
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].start, 0);
         assert_eq!(batches[0].end, 1);
         assert!(batches[0].gas_limit > 1_000_000);
+    }
+
+    /// Every batch of queued TIP-1150 records fits the gas the planner reserves for it, using the
+    /// worst case measured on the T15 portal with no storage credits.
+    #[test]
+    fn t15_batches_fit_worst_case_queued_records() {
+        // A one-record batch, and each later record that also creates its token's queue slot.
+        const FIRST_PLAIN: u64 = 1_846_808;
+        const NEXT_PLAIN: u64 = 1_292_178;
+        const FIRST_BOUNCEBACK: u64 = 1_343_371;
+        const NEXT_BOUNCEBACK: u64 = 788_147;
+        const INTRINSIC: u64 = 21_000;
+        const CALLDATA_PER_ITEM: u64 = 2_800;
+
+        for max_batch_gas in [DEFAULT_MAX_WITHDRAWAL_BATCH_GAS, MAX_WITHDRAWAL_BATCH_GAS] {
+            for count in 1..=32 {
+                let mut withdrawals = simple_withdrawals(count);
+                for (i, withdrawal) in withdrawals.iter_mut().enumerate() {
+                    if i % 3 == 2 {
+                        withdrawal.fallbackNonce = 0;
+                    }
+                }
+                for batch in build_withdrawal_batches(&withdrawals, max_batch_gas, true) {
+                    let worst = withdrawals[batch.start..batch.end].iter().enumerate().fold(
+                        INTRINSIC,
+                        |total, (i, withdrawal)| {
+                            let (first, next) = if withdrawal.fallbackNonce == 0 {
+                                (FIRST_BOUNCEBACK, NEXT_BOUNCEBACK)
+                            } else {
+                                (FIRST_PLAIN, NEXT_PLAIN)
+                            };
+                            total + CALLDATA_PER_ITEM + if i == 0 { first } else { next }
+                        },
+                    );
+                    assert!(
+                        worst <= batch.gas_limit,
+                        "{} records need {worst} gas, planned {}",
+                        batch.len(),
+                        batch.gas_limit
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1395,11 +1560,69 @@ mod tests {
         assert!(!store.has_batch(MAX_CACHED_WITHDRAWAL_SLOTS as u64));
     }
 
+    const T15_ACTIVATION: u64 = 1_000;
+
+    fn chain_spec_with_t15(activation: u64) -> Arc<ZoneChainSpec> {
+        let mut genesis = tempo_chainspec::spec::DEV.inner.genesis.clone();
+        zone_chainspec::test_utils::set_tempo_fork(
+            &mut genesis,
+            tempo_chainspec::hardfork::TempoHardfork::T15,
+            activation,
+        );
+        Arc::new(ZoneChainSpec {
+            inner: Arc::new(tempo_chainspec::TempoChainSpec::from_genesis(genesis)),
+        })
+    }
+
+    #[tokio::test]
+    async fn pre_t15_portal_without_deposit_headroom_leaves_withdrawals_queued() {
+        let l1 = Asserter::new();
+        let withdrawals = simple_withdrawals(1);
+        l1.push_success(&abi_encode_u64(0));
+        l1.push_success(&abi_encode_multicall(vec![
+            abi_encode_u64(5),
+            abi_encode_u64(6),
+        ]));
+        l1.push_success(&abi_encode_u64(0));
+        l1.push_success(&abi_encode_b256(abi::Withdrawal::queue_hash(&withdrawals)));
+        l1.push_success(&tempo_alloy::rpc::TempoHeaderResponse {
+            inner: alloy_rpc_types_eth::Header::new(tempo_primitives::TempoHeader::default()),
+            timestamp_millis: 0,
+        });
+        l1.push_success(&abi_encode_multicall(vec![
+            abi_encode_u64(230),
+            abi_encode_u64(0),
+        ]));
+        let store = SharedWithdrawalStore::new();
+        store.lock().add_batch(5, withdrawals);
+        let processor = test_processor(l1.clone(), store.clone(), Arc::new(Notify::new()));
+
+        processor
+            .process_queue(&sync::CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(store.lock().has_batch(5));
+        assert!(l1.read_q().is_empty());
+    }
+
+    #[test_case::test_case(0, 0 => Some(230))]
+    #[test_case::test_case(229, 0 => Some(1))]
+    #[test_case::test_case(230, 0 => Some(0))]
+    #[test_case::test_case(300, 100 => Some(30))]
+    #[test_case::test_case(9, 10 => None)]
+    fn withdrawal_deposit_headroom_is_the_remaining_pre_t15_capacity(
+        deposit_count: u64,
+        last_processed: u64,
+    ) -> Option<usize> {
+        withdrawal_deposit_headroom(deposit_count, last_processed).ok()
+    }
+
     fn abi_encode_b256(value: B256) -> Bytes {
         value.into()
     }
 
-    fn test_processor(
+    pub(super) fn test_processor(
         l1: Asserter,
         store: SharedWithdrawalStore,
         repair_notify: Arc<Notify>,
@@ -1409,6 +1632,7 @@ mod tests {
             fallback_poll_interval: Duration::from_secs(1),
             sequencer_address: Address::repeat_byte(0x77),
             batch_limits: WithdrawalBatchLimits::default(),
+            chain_spec: chain_spec_with_t15(T15_ACTIVATION),
         };
         WithdrawalProcessor::new(
             config,
@@ -1472,6 +1696,8 @@ mod tests {
             SharedWithdrawalStore::new(),
             Arc::new(Notify::new()),
         );
+        // T15 from genesis, so encoding withdrawals reads no L1 header.
+        processor.config.chain_spec = chain_spec_with_t15(0);
         processor.config.batch_limits = WithdrawalBatchLimits {
             max_batch_gas: PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS
                 + PROCESS_SIMPLE_WITHDRAWAL_ITEM_OVERHEAD_GAS,
@@ -1482,8 +1708,11 @@ mod tests {
         l1.push_success(&successful_receipt(3));
 
         let withdrawals = simple_withdrawals(3);
-        let batches =
-            build_withdrawal_batches(&withdrawals, processor.config.batch_limits.max_batch_gas);
+        let batches = build_withdrawal_batches(
+            &withdrawals,
+            processor.config.batch_limits.max_batch_gas,
+            false,
+        );
         assert_eq!(batches.len(), 3);
 
         let shutdown = sync::CancellationToken::new();
@@ -1522,6 +1751,93 @@ mod tests {
             1,
             "the third response must remain unused because cancellation prevented a refill"
         );
+    }
+
+    #[tokio::test]
+    async fn confirmed_batch_wakes_the_token_queue_drain() {
+        let l1 = Asserter::new();
+        l1.push_success(&fee_history());
+        l1.push_success(&successful_receipt(1));
+        let mut processor = test_processor(
+            l1.clone(),
+            SharedWithdrawalStore::new(),
+            Arc::new(Notify::new()),
+        );
+        // T15 from genesis, so encoding withdrawals reads no L1 header.
+        processor.config.chain_spec = chain_spec_with_t15(0);
+        let withdrawals = simple_withdrawals(1);
+        let batches = build_withdrawal_batches(
+            &withdrawals,
+            processor.config.batch_limits.max_batch_gas,
+            true,
+        );
+
+        let outcome = processor
+            .submit_and_confirm_batches(
+                SubmitBatches {
+                    slot: 7,
+                    offset: 0,
+                    first_nonce: 10,
+                    withdrawals: &withdrawals,
+                    batches,
+                },
+                &sync::CancellationToken::new(),
+                || {},
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(outcome, SubmitOutcome::Confirmed));
+        timeout(Duration::from_millis(50), processor.drain_notify.notified())
+            .await
+            .expect("a confirmed batch should wake the token queue drain");
+        assert!(l1.read_q().is_empty());
+    }
+
+    /// The drain task runs a pass at start, on each wake and after each fallback interval
+    /// without one, here 1 second.
+    #[tokio::test]
+    async fn drain_passes_run_at_start_on_wakes_and_on_a_timer() {
+        let l1 = Asserter::new();
+        // Before T15 a pass reads only the latest L1 header.
+        for _ in 0..3 {
+            l1.push_success(&tempo_alloy::rpc::TempoHeaderResponse {
+                inner: alloy_rpc_types_eth::Header::new(tempo_primitives::TempoHeader::default()),
+                timestamp_millis: 0,
+            });
+        }
+        let processor = test_processor(
+            l1.clone(),
+            SharedWithdrawalStore::new(),
+            Arc::new(Notify::new()),
+        );
+        let shutdown = sync::CancellationToken::new();
+        let passes_reach = |unread: usize, within: Duration| {
+            let l1 = l1.clone();
+            async move {
+                timeout(within, async {
+                    while l1.read_q().len() != unread {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+            }
+        };
+
+        let checks = async {
+            passes_reach(2, Duration::from_millis(300))
+                .await
+                .expect("a pass should run at start");
+            processor.drain_notify.notify_one();
+            passes_reach(1, Duration::from_millis(300))
+                .await
+                .expect("a wake should run a pass");
+            passes_reach(0, Duration::from_secs(3))
+                .await
+                .expect("the timer should run a pass");
+            shutdown.cancel();
+        };
+        tokio::join!(processor.drain_token_queues(&shutdown), checks);
     }
 
     #[tokio::test]

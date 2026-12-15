@@ -10,6 +10,10 @@ use eyre::{WrapErr as _, ensure};
 use std::path::PathBuf;
 use tempo_alloy::{TempoNetwork, provider::ext::TempoProviderExt, rpc::TempoCallBuilderExt};
 use tempo_contracts::zones::{ZonePortal, ZonePortal::Role};
+use tempo_precompiles::{
+    storage::{StorableType as _, packing::extract_from_word},
+    zone_factory::portal::slots,
+};
 use zone_sequencer::nonce_keys::ADMIN_OPS_NONCE_KEY;
 
 use crate::{
@@ -69,13 +73,17 @@ pub(crate) struct SetAccessMode {
 }
 
 #[derive(Debug, clap::Parser)]
-pub(crate) struct SetTransfersEnabled {
+pub(crate) struct SetIdentityConfig {
     #[command(flatten)]
     args: PortalAccessArgs,
 
-    /// Allow zone-internal TIP-20 transfers from T15. Omit to disable them.
+    /// ZoneIdentity registrar: the Zone account that creates orgs and assigns their admins.
+    registrar: Address,
+
+    /// Enforce ZoneIdentity org rules from T15, which also admits the zone-internal TIP-20
+    /// transfers those rules allow. Omit to stop enforcing them and reject every transfer.
     #[arg(long)]
-    enabled: bool,
+    enforced: bool,
 }
 
 #[derive(Debug, clap::Parser)]
@@ -150,19 +158,28 @@ impl SetAccessMode {
     }
 }
 
-impl SetTransfersEnabled {
+impl SetIdentityConfig {
     pub(crate) async fn run(self) -> eyre::Result<()> {
-        let call = ZonePortal::setTransfersEnabledCall {
-            enabled: self.enabled,
+        let call = ZonePortal::setIdentityConfigCall {
+            registrar: self.registrar,
+            enforced: self.enforced,
         };
         let Some((portal, tx_hash)) = update_portal(self.args, call).await? else {
             return Ok(());
         };
+        // The portal has no getters for the identity config, so read its packed slot.
+        let word = portal
+            .provider()
+            .get_storage_at(*portal.address(), slots::IDENTITY_REGISTRAR)
+            .await?;
+        let registrar: Address =
+            extract_from_word(word, slots::IDENTITY_REGISTRAR_OFFSET, Address::BYTES)?;
+        let enforced: bool = extract_from_word(word, slots::IDENTITY_ENFORCED_OFFSET, bool::BYTES)?;
         ensure!(
-            portal.transfersEnabled().call().await? == self.enabled,
-            "portal transfer opt-in did not update"
+            registrar == self.registrar && enforced == self.enforced,
+            "portal ZoneIdentity config did not update"
         );
-        print_success("zone transfer opt-in", &tx_hash);
+        print_success("ZoneIdentity config", &tx_hash);
         Ok(())
     }
 }

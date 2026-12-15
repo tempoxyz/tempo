@@ -6,15 +6,11 @@ use alloy_primitives::B256;
 use alloy_rlp::Decodable as _;
 use alloy_rpc_types_engine::ForkchoiceState;
 use alloy_sol_types::SolCall as _;
-#[cfg(feature = "fuzz")]
-use antithesis_sdk::assert_always;
 use eyre::{OptionExt as _, WrapErr as _};
 use reth_node_api::{ConsensusEngineHandle, PayloadTypes as _};
 use reth_primitives_traits::{SealedBlock, SealedHeader};
 use reth_provider::HeaderProvider;
 use reth_storage_api::{BlockReader, StateProviderFactory};
-#[cfg(feature = "fuzz")]
-use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -38,7 +34,10 @@ use zone_payload::{
 };
 use zone_primitives::constants::MAX_TEMPO_HEADERS_PER_ZONE_BLOCK;
 use zone_prover::VerifierMode;
-use zone_sequencer::attestation::{SettlementAttestation, SignedSettlementAttestation};
+use zone_sequencer::{
+    DurableBlockReader,
+    attestation::{SettlementAttestation, SignedSettlementAttestation},
+};
 
 use crate::{
     replication::{PeerBlock, decode_peer_block},
@@ -230,6 +229,7 @@ impl<P> FollowerBlockSync<P>
 where
     P: BlockReader<Block = Block>
         + HeaderProvider<Header = TempoHeader>
+        + DurableBlockReader
         + StateProviderFactory
         + Clone
         + 'static,
@@ -417,15 +417,31 @@ where
             .zoneHeight
             .try_into()
             .wrap_err("settlement height does not fit in u64")?;
-        let persisted_head = self
+        let durable = self
             .context
             .provider
-            .last_block_number()
+            .last_durable_block_num_hash()
             .wrap_err("failed reading persisted zone head")?;
+        let persisted_head = durable.number;
         eyre::ensure!(
             height <= persisted_head,
             "settlement proposal at height {height} is not durable; persisted head is {persisted_head}"
         );
+        if height == persisted_head {
+            // The attestation is rebuilt from the canonical header, which may be served from
+            // memory. At the durable tip it must be the block a restart keeps.
+            let canonical = self
+                .context
+                .provider
+                .sealed_header(height)?
+                .ok_or_eyre("durable zone header is missing")?
+                .hash();
+            eyre::ensure!(
+                canonical == durable.hash,
+                "canonical block {canonical} at durable height {height} is not the committed block {}",
+                durable.hash
+            );
+        }
         let verifier_mode = VerifierMode::try_from(proposal.verifierConfigHash)?;
         let expected = build_settlement_attestation(
             &self.context.provider,
@@ -685,12 +701,6 @@ where
         let timestamp = block.header().timestamp();
         let payload = ZonePayloadTypes::block_to_payload(block, None);
         let status = self.context.engine.new_payload(payload).await?;
-        #[cfg(feature = "fuzz")]
-        assert_always!(
-            !status.is_invalid(),
-            "Follower execution accepts leader blocks",
-            &json!({ "block_number": block_number, "block_hash": hash, "status": status })
-        );
         if !status.is_valid() {
             eyre::bail!("execution engine rejected peer block {block_number} ({hash}): {status:?}");
         }
@@ -725,12 +735,6 @@ where
             .engine
             .fork_choice_updated(forkchoice, None)
             .await?;
-        #[cfg(feature = "fuzz")]
-        assert_always!(
-            !result.is_invalid(),
-            "Follower forkchoice accepts leader blocks",
-            &json!({ "block_number": block_number, "block_hash": hash, "result": result })
-        );
         if !result.is_valid() {
             eyre::bail!(
                 "execution engine rejected forkchoice for block {block_number} ({hash}): {result:?}"
@@ -750,10 +754,10 @@ where
                 .wrap_err_with(|| {
                     format!("cannot defer checkpoint work from block {block_number}")
                 })?,
-            DecodedTempoImport::Full { .. } => self
+            DecodedTempoImport::Full { deposits, .. } => self
                 .context
                 .deposit_queue
-                .confirm_operational_through(anchor)
+                .confirm_operational_through(anchor, deposits.len())
                 .wrap_err_with(|| {
                     format!("cannot advance the deposit queue past block {block_number}")
                 })?,
@@ -804,7 +808,9 @@ fn reconcile_canonical_import(
         .num_hash();
     match tempo_import {
         DecodedTempoImport::CheckpointOnly { .. } => deposit_queue.defer_through(anchor),
-        DecodedTempoImport::Full { .. } => deposit_queue.confirm_operational_through(anchor),
+        DecodedTempoImport::Full { deposits, .. } => {
+            deposit_queue.confirm_operational_through(anchor, deposits.len())
+        }
     }
 }
 
@@ -814,7 +820,8 @@ fn validate_full_portal_inputs(
     deposits: &[zone_payload::abi::QueuedDeposit],
     enabled_tokens: &[zone_payload::abi::EnabledToken],
 ) -> eyre::Result<()> {
-    let work = deposit_queue.operational_work(anchor)?;
+    // A full import's range is a prefix of the owed entries. Longer calldata fails the count check.
+    let work = deposit_queue.operational_work(anchor, deposits.len())?;
     let mut deposit_offset = 0usize;
     let mut token_offset = 0usize;
     for block in work {
@@ -1483,9 +1490,7 @@ mod tests {
         let outgoing = PrivateKey::from_seed(1).public_key();
         let incoming = PrivateKey::from_seed(2).public_key();
         let schedule = LeadershipSchedule::seeded(LeadershipState::new(7, outgoing.clone(), 0));
-        schedule
-            .install_forced_recovery(8, incoming.clone(), B256::repeat_byte(0x11), 51)
-            .unwrap();
+        assert!(schedule.install_forced_recovery(8, incoming.clone(), B256::repeat_byte(0x11), 51));
         schedule
             .publish(LeadershipState::new(8, incoming.clone(), 60))
             .unwrap();
@@ -1769,9 +1774,7 @@ mod tests {
         let recovery = PrivateKey::from_seed(2).public_key();
         let successor = PrivateKey::from_seed(3).public_key();
         let schedule = LeadershipSchedule::seeded(LeadershipState::new(1, historical.clone(), 0));
-        schedule
-            .install_forced_recovery(2, recovery.clone(), B256::repeat_byte(0x11), 90)
-            .unwrap();
+        assert!(schedule.install_forced_recovery(2, recovery.clone(), B256::repeat_byte(0x11), 90));
         schedule
             .publish(LeadershipState::new(2, successor.clone(), 100))
             .unwrap();

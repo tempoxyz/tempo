@@ -18,7 +18,6 @@ mod handler;
 mod instructions;
 #[cfg(feature = "jit")]
 pub mod jit;
-mod signature_gas;
 #[cfg(test)]
 mod test_utils;
 mod transaction;
@@ -29,13 +28,17 @@ pub use action_replay::{
     StorageActionReplayOutcome, StorageActionReplayState,
 };
 pub use assemble::TempoBlockAssembler;
-pub use block::{ExecutorState, TempoBlockExecutor, TempoReceiptBuilder, TempoTxResult};
+pub use block::{
+    ExecutorState, TempoBlockExecutor, TempoReceiptBuilder, TempoTxResult,
+    deploy_precompile_at_boundary,
+};
 pub use common::{DkgCeremonyConfig, TempoStateAccess, TempoTx};
 pub use context::{TempoBlockExecutionCtx, TempoNextBlockEnvAttributes};
 pub use error::TempoEvmError;
 pub use evm::{PrecompilesBuilder, SYSTEM_CALL_GAS_LIMIT, TempoEvm, TempoEvmFactory};
 pub use fee_manager::{
     FeeTokenResolver, ProtocolFeeContext, ProtocolFeeManager, ResolvedFeeToken, TempoFeeManager,
+    fee_token_inference_target,
 };
 pub use handler::{
     TempoBlockEnv, TempoBlockExt, TempoConfig, TempoConfigSelector, TempoEvmExt, TempoEvmTypes,
@@ -44,6 +47,22 @@ pub use handler::{
 };
 pub use transaction::{ExecutionContext, RecoveredTxEnvelope, TempoAaTx, TempoEvmTx, TempoTxEnv};
 pub use transaction_error::{FeePaymentError, TempoInvalidTransaction};
+
+// Re-export execution dependencies so callers use the same types and traits as the executor.
+pub use alloy_consensus;
+pub use alloy_eip7928;
+pub use alloy_eips;
+pub use alloy_primitives;
+pub use alloy_rlp;
+pub use alloy_sol_types;
+pub use evm2;
+pub use reth_chainspec;
+pub use reth_consensus;
+pub use reth_evm;
+pub use reth_execution_types;
+pub use reth_primitives_traits;
+pub use reth_trie_common;
+
 #[cfg(feature = "genesis")]
 pub mod genesis;
 use core::num::NonZeroU64;
@@ -52,9 +71,16 @@ use std::{borrow::Cow, sync::Arc};
 use alloy_consensus::BlockHeader as _;
 use alloy_eips::eip7840::BlobParams;
 use alloy_primitives::{Address, U256};
-use evm2::{ExecutionConfig, env::BlockEnv, evm::DynDatabase};
+use evm2::{
+    ExecutionConfig,
+    env::BlockEnv,
+    evm::{Database, Db, DynDatabase, precompile::PrecompileProvider},
+};
 use reth_chainspec::EthChainSpec;
-use reth_evm::{BlockExecutorFactory, ConfigureEvm, EvmEnvFor, SenderRecoveryCache};
+use reth_evm::{
+    BlockExecutorFactory, ConfigureEvm, EvmEnvFor, EvmFor, SenderRecoveryCache, SpecFor,
+    precompile_cache::PrecompileCacheMap,
+};
 use reth_evm_ethereum::{EthBlockExecutionCtx, EthEvmEnv};
 use reth_primitives_traits::{SealedBlock, SealedHeader};
 use tempo_chainspec::{
@@ -124,6 +150,19 @@ impl TempoEvmConfig {
         &self.chain_spec
     }
 
+    fn evm_ext(&self) -> TempoEvmExt {
+        let mut ext = self.evm_factory.evm_ext(TempoEvmExt::default());
+        ext.zone_verifier_pcrs = self.chain_spec.zone_verifier_pcrs.clone();
+        ext
+    }
+
+    /// Starts recording `evm`'s storage actions, including its native precompiles'.
+    pub fn record_storage_actions(&self, evm: &mut TempoEvm<'_>) {
+        evm.ext_mut().actions.enable();
+        // Enabling replaces the disabled recorder, so reconnect native precompiles to the new buffer.
+        reth_evm_ethereum::EvmFactory::configure_evm(&self.evm_factory, evm);
+    }
+
     /// Returns the moderato EVM config.
     pub fn moderato() -> Self {
         Self::new(Arc::new(TempoChainSpec::moderato()))
@@ -147,6 +186,31 @@ impl TempoEvmConfig {
             version.max_blobs_per_tx = blob_params.max_blobs_per_tx as usize;
         }
         TempoEvmEnv::new_with_version(tempo_spec, block, version)
+    }
+
+    fn build_evm<'a, DB>(
+        &self,
+        db: DB,
+        env: TempoEvmEnv,
+        ext: TempoEvmExt,
+        precompiles: Box<dyn PrecompileProvider<TempoEvmTypes>>,
+    ) -> TempoEvm<'a>
+    where
+        DB: DynDatabase + 'a,
+    {
+        #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
+        let mut evm = evm2::Evm::new_with_execution_config_and_ext(
+            ExecutionConfig::for_spec_and_version(env.spec, env.version),
+            env.spec,
+            env.block,
+            tempo_tx_registry(env.spec.into()),
+            db,
+            precompiles,
+            ext,
+        );
+        #[cfg(feature = "jit")]
+        self.evm_factory.configure_jit(&mut evm);
+        evm
     }
 }
 
@@ -179,21 +243,9 @@ impl BlockExecutorFactory for TempoEvmConfig {
     where
         DB: DynDatabase + 'a,
     {
-        let ext = self.evm_factory.evm_ext(TempoEvmExt::default());
+        let ext = self.evm_ext();
         let precompiles = self.evm_factory.precompiles(&env, &ext);
-        #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
-        let mut evm = evm2::Evm::new_with_execution_config_and_ext(
-            ExecutionConfig::for_spec_and_version(env.spec, env.version),
-            env.spec,
-            env.block,
-            tempo_tx_registry(env.spec.into()),
-            db,
-            precompiles,
-            ext,
-        );
-        #[cfg(feature = "jit")]
-        self.evm_factory.configure_jit(&mut evm);
-        evm
+        self.build_evm(db, env, ext, precompiles)
     }
 }
 
@@ -216,6 +268,23 @@ impl ConfigureEvm for TempoEvmConfig {
     fn with_jit_support_enabled(mut self, enabled: bool) -> Self {
         self.evm_factory.set_jit_support(enabled);
         self
+    }
+
+    fn evm_with_precompile_cache<'a, DB>(
+        &self,
+        db: DB,
+        evm_env: EvmEnvFor<Self>,
+        cache_map: PrecompileCacheMap<SpecFor<Self>>,
+        metrics_enabled: bool,
+    ) -> EvmFor<'a, Self>
+    where
+        DB: Database + 'a,
+    {
+        let ext = self.evm_ext();
+        let precompiles =
+            self.evm_factory
+                .cached_precompiles(&evm_env, &ext, cache_map, metrics_enabled);
+        self.build_evm(Db::new(db), evm_env, ext, precompiles)
     }
 
     #[cfg(feature = "jit")]
@@ -363,8 +432,12 @@ mod tests {
     use alloy_consensus::{BlockHeader, SignableTransaction, TxLegacy};
     use alloy_primitives::{Address, B256, Bytes, TxKind};
     use alloy_rlp::{Encodable, bytes::BytesMut};
-    use reth_evm::{ConfigureEvm, NextBlockEnvAttributes};
+    use evm2::evm::{EmptyDB, precompile::NoPrecompiles};
+    use reth_evm::{
+        ConfigureEvm, NextBlockEnvAttributes, precompile_cache::CachedPrecompileProvider,
+    };
     use tempo_chainspec::{hardfork::TempoHardfork, spec::DEV};
+    use tempo_precompiles::TempoPrecompiles;
     use tempo_primitives::{
         BlockBody, SubBlockMetadata, TempoConsensusContext, TempoTxEnvelope, ed25519::PublicKey,
         subblock::SubBlockVersion, transaction::envelope::TEMPO_SYSTEM_TX_SIGNATURE,
@@ -680,5 +753,37 @@ mod tests {
             context.inner.parent_beacon_block_root,
             Some(B256::repeat_byte(0x05))
         );
+    }
+
+    #[test]
+    fn test_engine_evm_caches_only_ethereum_precompiles() {
+        let evm_config = TempoEvmConfig::new(test_chainspec());
+        let evm_env = evm_config.evm_env(&TempoHeader::default()).unwrap();
+
+        let evm = evm_config.evm_with_precompile_cache(
+            EmptyDB::default(),
+            evm_env.clone(),
+            PrecompileCacheMap::default(),
+            false,
+        );
+        assert!(
+            evm.precompiles_as::<TempoPrecompiles<
+                TempoEvmTypes,
+                CachedPrecompileProvider<TempoEvmTypes, TempoHardfork>,
+            >>()
+            .is_some()
+        );
+
+        let evm_config =
+            evm_config.with_evm_factory(TempoEvmFactory::new_with_precompiles(|_, _| {
+                Box::new(NoPrecompiles::default())
+            }));
+        let evm = evm_config.evm_with_precompile_cache(
+            EmptyDB::default(),
+            evm_env,
+            PrecompileCacheMap::default(),
+            false,
+        );
+        assert!(evm.precompiles_as::<NoPrecompiles>().is_some());
     }
 }

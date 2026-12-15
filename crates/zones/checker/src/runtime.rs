@@ -6,16 +6,12 @@ use alloy_consensus::BlockHeader as _;
 use alloy_eips::BlockNumHash;
 use alloy_provider::{DynProvider, Provider as _, ProviderBuilder};
 use alloy_rpc_client::{ConnectionConfig, RpcClient, WebSocketConfig};
-#[cfg(feature = "fuzz")]
-use antithesis_sdk::{assert_always, assert_unreachable};
 use futures::{StreamExt as _, TryStreamExt as _, future};
 use reth_chainspec::ChainSpecProvider;
 use reth_exex::{ExExContext, ExExHead, ExExNotification};
 use reth_node_api::{FullNodeComponents, NodePrimitives, NodeTypes};
 use reth_primitives_traits::RecoveredBlock;
 use reth_storage_api::{BlockHashReader as _, StateProviderFactory};
-#[cfg(feature = "fuzz")]
-use serde_json::json;
 use tempo_alloy::TempoNetwork;
 use tempo_chainspec::spec::TempoHardforks;
 use tempo_primitives::{TempoPrimitives, TempoReceipt};
@@ -105,13 +101,14 @@ where
         .then(|| Store::inspect_identity(&config.database_path))
         .transpose()?;
     let l1 = connect(&config.l1_rpc_url).await?;
+    // Borrow only the provider: `ExExContext` is not `Sync`, so the retried future must not
+    // capture it.
+    let provider = ctx.provider();
     let bootstrap = retry_transient(
         || async {
             match persisted_identity {
-                Some(identity) => {
-                    bootstrap::authenticate(ctx.provider(), &l1, &config, identity).await
-                }
-                None => bootstrap::discover(ctx.provider(), &l1, &config).await,
+                Some(identity) => bootstrap::authenticate(provider, &l1, &config, identity).await,
+                None => bootstrap::discover(provider, &l1, &config).await,
             }
         },
         "checker bootstrap",
@@ -190,15 +187,6 @@ where
             Err(BlockError::Finding { zone, error }) => {
                 snapshot = store.load()?;
                 tracing::error!(target: "zone::checker", %error, zone_block = zone.number, zone_hash = %zone.hash, "checker divergence");
-                #[cfg(feature = "fuzz")]
-                assert_unreachable!(
-                    "Zone checker records a divergence",
-                    &json!({
-                        "zone_block": zone.number,
-                        "zone_hash": zone.hash,
-                        "error": format!("{error:#}"),
-                    })
-                );
                 snapshot = store.record_finding(
                     &snapshot,
                     Finding {
@@ -479,15 +467,6 @@ where
             .into_iter()
             .map(|evidence| (evidence.token, evidence.total_supply, evidence.balances)),
     );
-    #[cfg(feature = "fuzz")]
-    assert_always!(
-        zone_state.is_ok(),
-        "Zone balances and supply match bridge accounting",
-        &json!({
-            "zone_block": zone.number,
-            "error": zone_state.as_ref().err().map(ToString::to_string),
-        })
-    );
     zone_state.map_err(|error| fail(error.into()))?;
 
     let balances = loop {
@@ -513,15 +492,6 @@ where
         }
     };
     let custody = state.verify_portal_balances(balances);
-    #[cfg(feature = "fuzz")]
-    assert_always!(
-        custody.is_ok(),
-        "Portal custody covers zone liabilities",
-        &json!({
-            "zone_block": zone.number,
-            "error": custody.as_ref().err().map(ToString::to_string),
-        })
-    );
     custody.map_err(|error| fail(error.into()))?;
 
     let next = store

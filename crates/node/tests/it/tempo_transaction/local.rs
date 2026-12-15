@@ -392,7 +392,7 @@ async fn test_aa_2d_nonce_pool_comprehensive() -> eyre::Result<()> {
             TEMPO_T1_BASE_FEE as u128,
         )
         .await?,
-    ); // Protocol pool
+    ); // Protocol nonce lane
     sent.push(
         send_tx(
             &mut setup,
@@ -404,7 +404,7 @@ async fn test_aa_2d_nonce_pool_comprehensive() -> eyre::Result<()> {
             TEMPO_T1_BASE_FEE as u128,
         )
         .await?,
-    ); // 2D pool
+    ); // 2D nonce lane
     sent.push(
         send_tx(
             &mut setup,
@@ -416,7 +416,7 @@ async fn test_aa_2d_nonce_pool_comprehensive() -> eyre::Result<()> {
             TEMPO_T1_BASE_FEE as u128,
         )
         .await?,
-    ); // 2D pool
+    ); // 2D nonce lane
 
     for tx_hash in &sent {
         // Assert that transactions are in the pool
@@ -449,7 +449,7 @@ async fn test_aa_2d_nonce_pool_comprehensive() -> eyre::Result<()> {
         .wait_for_pool_removal(sent.iter().copied())
         .await
         .wrap_err("scenario 1 transactions did not leave the pool")?;
-    println!("  ✓ All 3 transactions from different pools included in block");
+    println!("  ✓ All 3 transactions from different nonce lanes included in block");
 
     // ===========================================================================
     // Scenario 2: Priority Fee Ordering (with subsequent nonces)
@@ -473,7 +473,7 @@ async fn test_aa_2d_nonce_pool_comprehensive() -> eyre::Result<()> {
             low_fee,
         )
         .await?,
-    ); // Protocol pool, low fee
+    ); // Protocol nonce lane, low fee
     sent.push(
         send_tx(
             &mut setup,
@@ -485,7 +485,7 @@ async fn test_aa_2d_nonce_pool_comprehensive() -> eyre::Result<()> {
             high_fee,
         )
         .await?,
-    ); // 2D pool, highest fee
+    ); // 2D nonce lane, highest fee
     sent.push(
         send_tx(
             &mut setup,
@@ -497,7 +497,7 @@ async fn test_aa_2d_nonce_pool_comprehensive() -> eyre::Result<()> {
             mid_fee,
         )
         .await?,
-    ); // 2D pool, medium fee
+    ); // 2D nonce lane, medium fee
 
     for tx_hash in &sent {
         // Assert that transactions are in the pool
@@ -1321,6 +1321,59 @@ async fn test_propagate_2d_transactions() -> eyre::Result<()> {
         .get_transaction_by_hash(pending_hash2)
         .await
         .unwrap();
+
+    Ok(())
+}
+
+/// Test that a transaction delayed in the delayed sub-pool is announced to peers before it is valid.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_propagate_delayed_transactions() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let wallet = test_signer(0);
+
+    let mut setup = crate::utils::TestNodeBuilder::new()
+        .with_node_count(2)
+        .build_multi_node()
+        .await?;
+
+    let node1 = setup.nodes.remove(0);
+    let node2 = setup.nodes.remove(0);
+
+    node1.inner.network.update_sync_state(SyncState::Idle);
+    node2.inner.network.update_sync_state(SyncState::Idle);
+
+    let mut tx_listener2 = node2.inner.pool.pending_transactions_listener();
+
+    let provider1 = node1.rpc_provider_for::<TempoNetwork>();
+    let chain_id = provider1.get_chain_id().await?;
+    let tip_timestamp = provider1
+        .get_block_by_number(Default::default())
+        .await?
+        .ok_or_eyre("missing tip")?
+        .header
+        .timestamp();
+
+    // Not valid until well past the tip, so both nodes delay it.
+    let mut tx = create_expiring_nonce_tx(chain_id, tip_timestamp + 25, Address::random());
+    tx.valid_after = Some(nonzero_timestamp(tip_timestamp + 15));
+    let signature = sign_aa_tx_secp256k1(&tx, &wallet)?;
+    let envelope: TempoTxEnvelope = tx.into_signed(signature).into();
+    let hash = *envelope.tx_hash();
+
+    let _ = provider1
+        .send_raw_transaction(&envelope.encoded_2718())
+        .await?;
+    assert!(node1.inner.pool.contains(&hash));
+    assert!(node1.inner.pool.pending_transactions().is_empty());
+
+    let received = tokio::time::timeout(std::time::Duration::from_secs(30), tx_listener2.recv())
+        .await
+        .expect("timed out waiting for the delayed tx on node2")
+        .expect("tx listener2 channel closed");
+    assert_eq!(received, hash);
+    assert!(node2.inner.pool.contains(&hash));
+    assert!(node2.inner.pool.pending_transactions().is_empty());
 
     Ok(())
 }

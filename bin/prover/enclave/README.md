@@ -190,11 +190,12 @@ not require a wall clock: certificate validity spans 2024–9999 and the client 
 timestamps and fresh nonces. Clients require an accurate wall clock. The default maximum evidence
 age is 300 seconds, with at most 300 seconds of future clock skew.
 
-Remote node proving authenticates each endpoint with the PCR0–2 measurements compiled into the
-binary for its hardfork (`crates/precompiles/src/zone_verifier/pcrs.json`), and the node refuses to
-start with an assignment for a fork that has none. `--sequencer.prover-attestation-policy`
-overrides them with an explicit allowlist for all endpoints; pin those measurements independently
-from the trusted EIF build, never from a prover response. The prover utils require
+Remote node proving authenticates each endpoint with the PCR0–2 measurements for its hardfork,
+and the node refuses to start with an assignment for a fork that has none. A Zone of a custom L1
+takes them from its genesis `zoneVerifier` field, which must match the L1 genesis's
+(`generate-zone-genesis` and `create-zone` copy it with `--l1-genesis <PATH>`); otherwise
+they are the ones compiled into the binary (`crates/chainspec/src/zone_verifier/pcrs.json`). Pin
+those measurements independently from the trusted EIF build, never from a prover response. The prover utils require
 `--attestation-policy`; see the [policy example](../utils/README.md).
 Debug-mode zero PCRs are rejected. Rebuild the EIF and distribute its trusted measurements when
 deploying this change; coordinate client/server upgrades because plaintext clients are no longer
@@ -232,10 +233,8 @@ For example, after both forks' measurements have been approved in Tempo, a T13/T
 
 The equivalent address setting is
 `SEQUENCER_PROVER_ADDRESS=T13=prover-t13:5000,T14=prover-t14:5000`. Each endpoint is
-authenticated with its fork's compiled-in measurements. An optional
-`SEQUENCER_PROVER_ATTESTATION_POLICY` file replaces them for all endpoints, so it must include both
-deployments' independently approved measurements during an upgrade. Neither changes what the L1
-verifier accepts for settlement.
+authenticated with its fork's measurements, which doesn't change what the L1 verifier accepts for
+settlement.
 Use the actual forks supported by the node binary; a future fork assignment requires a binary
 whose Tempo dependency recognizes it.
 Assign the same endpoint explicitly to adjacent forks when the accepted prover image is unchanged.
@@ -253,8 +252,7 @@ exercises SPF recovery across the T12/T13 transition; repeat that validation for
 The sequencer selects an endpoint using the live L1 hardfork when it sends a proving request,
 not the hardfork of the batch's imported L1 block. It rechecks the selected fork before
 settlement, during quorum waits, and before broadcast. A fork change rebuilds the attempt with
-a fresh proof; retries reconcile portal progress before deciding to submit again. Remote shadow
-proving also uses the live fork's endpoint to validate historical submissions.
+a fresh proof; retries reconcile portal progress before deciding to submit again.
 
 When colocating releases, use distinct `ENCLAVE_NAME`, `ENCLAVE_CID`, and `PROVER_TCP_PORT`
 settings and reserve enough Nitro CPU and memory for both. Use distinct `PROVER_METRICS_ADDR`

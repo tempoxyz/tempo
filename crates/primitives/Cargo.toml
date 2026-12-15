@@ -18,6 +18,7 @@ workspace = true
 
 [dependencies]
 tempo-contracts.workspace = true
+tempo-hardfork.workspace = true
 
 # Reth
 reth-db-api = { workspace = true, optional = true }
@@ -31,6 +32,8 @@ reth-evm = { workspace = true, optional = true }
 # Alloy
 alloy-consensus = { workspace = true, features = ["k256"] }
 evm2 = { workspace = true, optional = true }
+# Real secp256k1 checks behind `crypto::mock`, the version alloy's backend uses.
+secp256k1 = { version = "0.30", features = ["global-context"], optional = true }
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
@@ -54,12 +57,16 @@ aws-lc-rs = { workspace = true, optional = true }
 base64.workspace = true
 commonware-cryptography.workspace = true
 p256 = { workspace = true, features = ["ecdsa"] }
+ml-dsa.workspace = true
 sha2.workspace = true
+sha3.workspace = true
+slh-dsa.workspace = true
 
 [dev-dependencies]
 arbitrary.workspace = true
 reth-codecs.workspace = true
 proptest.workspace = true
+test-case.workspace = true
 proptest-arbitrary-interop.workspace = true
 alloy-consensus = { workspace = true, features = ["arbitrary"] }
 alloy-primitives = { workspace = true, features = [
@@ -78,6 +85,8 @@ rand = "0.9"
 
 [features]
 default = ["std", "evm", "reth", "serde", "reth-codec", "serde-bincode-compat", "rpc"]
+# Mock signatures for fuzzing harnesses.
+mock-crypto = ["std", "alloy-consensus/crypto-backend", "dep:secp256k1"]
 test-utils = [
 	"std",
 	"dep:rand",
@@ -109,6 +118,7 @@ std = [
 	"sha2/std",
 	"alloy-sol-types/std",
 	"tempo-contracts/std",
+	"tempo-hardfork/std",
 	"reth-codecs?/std"
 ]
 reth = ["dep:reth-ethereum-primitives", "dep:reth-primitives-traits", "serde"]
@@ -125,6 +135,8 @@ serde = [
 	"rand?/serde",
 	"tracing-subscriber/serde",
 	"tempo-contracts/serde",
+	"tempo-hardfork/serde",
+	"secp256k1?/serde",
 ]
 evm = ["dep:evm2"]
 reth-codec = [

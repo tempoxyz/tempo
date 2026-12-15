@@ -1,0 +1,157 @@
+name: Zones Docker Build (Fuzz)
+
+# tempo-zone with the corpus and fuzz features, for corpus capture and replay jobs
+# (tempoxyz/workflows corpus-fill and corpus-replay). Not reproducible and never a
+# production image, so it is built here rather than in zones-docker.yml. Tagged as
+# docker.yml tags tempo-fuzz: every build gets sha-<short>-fuzz, and the floating fuzz
+# tag moves only with the nightly, once its digest is attested. Prepare Zones Release
+# dispatches this on each zone release candidate (pre-release/zones-v*) for the release
+# gate's corpus replay.
+on:
+  schedule:
+    - cron: "5 9 * * *"
+  workflow_dispatch:
+    inputs:
+      nightly:
+        description: "Tag fuzz, as the nightly does (main only: the tag follows attested digests)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io/tempoxyz
+
+jobs:
+  build-and-push:
+    name: Build and Push Fuzz Docker Image
+    if: github.repository == 'tempoxyz/tempo'
+    runs-on: depot-ubuntu-latest-16
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      image_refs: ${{ steps.refs.outputs.image_refs }}
+      deferred_tags: ${{ steps.refs.outputs.deferred_tags }}
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: tempoxyz/gh-actions/vendor/depot/setup-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+
+      - id: shortsha
+        run: echo "shortsha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      # Only the per-commit tag is pushed here; the fuzz tag is moved to the digest once it is
+      # attested (tag-images), so nothing that follows fuzz can pull an unattested image.
+      - name: Docker metadata for tempo-zone-fuzz
+        id: meta-tempo-zone-fuzz
+        uses: tempoxyz/gh-actions/vendor/docker/metadata-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        with:
+          images: ${{ env.REGISTRY }}/tempo-zone
+          bake-target: tempo-zone-fuzz
+          tags: |
+            type=raw,value=sha-${{ steps.shortsha.outputs.shortsha }}-fuzz
+
+      - name: Log in to Container Registry
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Published images start from empty cache mounts that no earlier build wrote to, as the
+      # other zones image workflows do.
+      - name: Choose a fresh cache-mount scope
+        run: |
+          set -euo pipefail
+          nonce=$(openssl rand -hex 16)
+          [[ ${#nonce} -eq 32 ]]
+          echo "CACHE_SCOPE=-run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${nonce}" >> "$GITHUB_ENV"
+
+      - name: Build and push Docker image
+        id: build-and-push
+        uses: tempoxyz/gh-actions/vendor/depot/bake-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        with:
+          files: |
+            zones/docker/docker-bake.hcl
+            ${{ steps.meta-tempo-zone-fuzz.outputs.bake-file }}
+          targets: tempo-zone-fuzz
+          project: 0c6tg19qsp
+          push: true
+          no-cache: true
+          pull: true
+        env:
+          VERGEN_GIT_SHA: ${{ github.sha }}
+          VERGEN_GIT_SHA_SHORT: ${{ steps.shortsha.outputs.shortsha }}
+
+      - name: Record the pushed digest and the held fuzz tag
+        id: refs
+        env:
+          BUILD_METADATA: ${{ steps.build-and-push.outputs.metadata }}
+          NIGHTLY: ${{ github.event_name == 'schedule' || inputs.nightly == true }}
+        run: |
+          set -euo pipefail
+          digest="$(jq -r '.["tempo-zone-fuzz"]["containerimage.digest"] // empty' <<< "$BUILD_METADATA")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "No image digest in build metadata" >&2; exit 1; }
+          ref="$REGISTRY/tempo-zone@$digest"
+          echo "image_refs=$(jq -cn --arg ref "$ref" '[$ref]')" >> "$GITHUB_OUTPUT"
+          if [ "$NIGHTLY" = true ]; then
+            deferred="$(jq -cn --arg ref "$ref" --arg tag "$REGISTRY/tempo-zone:fuzz" '[{ref: $ref, tags: [$tag]}]')"
+          else
+            deferred='[]'
+          fi
+          echo "deferred_tags=$deferred" >> "$GITHUB_OUTPUT"
+
+  # Only reviewed main code is vouched for: attest-images.yml refuses any other run, and the
+  # fuzz tag moves only after attestation, so a dispatch from another ref publishes only its
+  # unattested sha-<short>-fuzz tag.
+  attest:
+    name: Attest the fuzz image
+    needs: build-and-push
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      packages: write
+      id-token: write
+      attestations: write
+    # The image is on ghcr.io only, so attestation needs no Docker STS policy.
+    uses: $/.github/workflows/attest-images.yml
+    with:
+      image_refs: ${{ needs.build-and-push.outputs.image_refs }}
+
+  # If attestation fails, fuzz stays where it was.
+  tag-images:
+    name: Move the fuzz tag
+    needs: [build-and-push, attest]
+    if: needs.attest.result == 'success' && needs.build-and-push.outputs.deferred_tags != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # secure-runner
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Log in to Container Registry
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Move the fuzz tag to the attested digest
+        env:
+          DEFERRED_TAGS: ${{ needs.build-and-push.outputs.deferred_tags }}
+        run: bash .github/scripts/move-image-tags.sh
