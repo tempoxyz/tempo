@@ -3032,9 +3032,9 @@ mod tests {
         let provider = MockEthProvider::<TempoPrimitives>::new()
             .with_chain_spec(ZoneChainSpec::from_genesis(genesis)?);
 
-        // No headers yet -> explicit error.
+        // Empty provider propagates best-block-not-found from latest_header().
         let error = zone_head(&provider).unwrap_err();
-        assert_eq!(error.to_string(), "zone has no latest header");
+        assert_eq!(error.to_string(), "best block does not exist");
 
         let anchor = 42u64;
         provider.add_account(
@@ -3052,7 +3052,18 @@ mod tests {
             ..Default::default()
         };
         let pre_t14_hash = pre_t14.hash_slow();
-        provider.add_header(pre_t14_hash, pre_t14);
+        // Header without block makes MockEthProvider::latest_header() return Ok(None).
+        provider.add_header(pre_t14_hash, pre_t14.clone());
+        let error = zone_head(&provider).unwrap_err();
+        assert_eq!(error.to_string(), "zone has no latest header");
+
+        provider.add_block(
+            pre_t14_hash,
+            tempo_primitives::Block {
+                header: pre_t14,
+                body: Default::default(),
+            },
+        );
         assert_eq!(zone_head(&provider)?, (pre_t14_hash, 999));
 
         let t14 = TempoHeader {
@@ -3064,7 +3075,13 @@ mod tests {
             ..Default::default()
         };
         let t14_hash = t14.hash_slow();
-        provider.add_header(t14_hash, t14);
+        provider.add_block(
+            t14_hash,
+            tempo_primitives::Block {
+                header: t14,
+                body: Default::default(),
+            },
+        );
         assert_eq!(zone_head(&provider)?, (t14_hash, 1_000));
 
         let account = Address::repeat_byte(0xaa);
