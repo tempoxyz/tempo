@@ -36,6 +36,10 @@ pub fn derive_ml_dsa_65_address(public_key: &[u8]) -> Address {
 /// Whether `signature` is a pure-mode ML-DSA-65 signature (FIPS 204 Algorithm 3, empty context)
 /// by `public_key` over `digest`.
 pub fn verify_ml_dsa_65(public_key: &[u8], signature: &[u8], digest: &B256) -> bool {
+    #[cfg(feature = "mock-crypto")]
+    if super::mock::verify_ml_dsa_65(public_key, signature, digest) {
+        return true;
+    }
     #[cfg(feature = "std")]
     return verify_with_aws_lc(public_key, signature, digest);
     #[cfg(not(feature = "std"))]

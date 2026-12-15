@@ -5,6 +5,7 @@
 //! |---|---|
 //! | secp256k1 | `r` = tag of digest and signer, `s` = the signer's address (never zero) |
 //! | P256, WebAuthn | `r` = tag of digest and public key, `s` = 1 |
+//! | SLH-DSA-128s, ML-DSA-65 | tag of public key and digest, zero-padded to the scheme’s signature length |
 //! | Ed25519 | tag of key, namespace and message, then 32 zero bytes |
 //! | P-384, COSE | tag of key and digest, then 64 zero bytes |
 //! | P-384, X.509 | DER `SEQUENCE { INTEGER tag, INTEGER 1 }` of the same tag |
@@ -12,6 +13,7 @@
 //! tag = `keccak256("tempo-mock-crypto" || scheme || (u64_be(len) || part)...)`.
 
 use super::{
+    ML_DSA_65_PUBLIC_KEY_LENGTH, ML_DSA_65_SIGNATURE_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH,
     p384::FIXED_SIGNATURE_SIZE,
     webauthn::{MIN_AUTH_DATA_LEN, UP, webauthn_digest},
 };
@@ -28,8 +30,8 @@ use secp256k1::{
     ecdsa::{RecoverableSignature, RecoveryId, Signature as SecpSignature},
 };
 
-/// Mock format version, reported to fuzzers.
-pub const VERSION: u32 = 1;
+/// Version 2 adds SLH-DSA and ML-DSA without changing version 1 signatures.
+pub const VERSION: u32 = 2;
 
 /// Whether [`install`] ran and installed the provider.
 static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -40,6 +42,8 @@ enum Scheme {
     P256 = 2,
     Ed25519 = 3,
     P384 = 4,
+    SlhDsa128s = 5,
+    MlDsa65 = 6,
 }
 
 /// Installs the mock-aware secp256k1 provider into alloy and turns mocks on, process-wide.
@@ -134,6 +138,22 @@ pub fn webauthn_data(hash: &B256) -> Bytes {
     data.into()
 }
 
+/// SLH-DSA-SHAKE-128s mock over the same digest and public key as the real signature.
+pub fn slh_dsa_128s(key: &B256, digest: &B256) -> [u8; SLH_DSA_128S_SIGNATURE_LENGTH] {
+    padded(tag(
+        Scheme::SlhDsa128s,
+        &[key.as_slice(), digest.as_slice()],
+    ))
+}
+
+/// ML-DSA-65 mock over the full raw public key and digest.
+pub fn ml_dsa_65(
+    key: &[u8; ML_DSA_65_PUBLIC_KEY_LENGTH],
+    digest: &B256,
+) -> [u8; ML_DSA_65_SIGNATURE_LENGTH] {
+    padded(tag(Scheme::MlDsa65, &[key, digest.as_slice()]))
+}
+
 /// The Ed25519 mock by `key` over `message` in `namespace`.
 pub fn ed25519(key: &[u8], namespace: &[u8], message: &[u8]) -> [u8; 64] {
     padded(tag(Scheme::Ed25519, &[key, namespace, message]))
@@ -173,6 +193,19 @@ pub fn verify_p256(r: &B256, s: &B256, x: &B256, y: &B256, digest: &B256) -> boo
     point[1..33].copy_from_slice(x.as_slice());
     point[33..].copy_from_slice(y.as_slice());
     p256::PublicKey::from_sec1_bytes(&point).is_ok()
+}
+
+/// Whether the installed provider accepts this SLH-DSA-SHAKE-128s mock.
+pub(super) fn verify_slh_dsa_128s(key: &B256, signature: &[u8], digest: &B256) -> bool {
+    enabled() && signature == slh_dsa_128s(key, digest)
+}
+
+/// Whether the installed provider accepts this raw-key ML-DSA-65 mock.
+pub(super) fn verify_ml_dsa_65(key: &[u8], signature: &[u8], digest: &B256) -> bool {
+    enabled()
+        && key
+            .try_into()
+            .is_ok_and(|key| signature == ml_dsa_65(key, digest))
 }
 
 /// Whether `signature` is the Ed25519 mock by `key` over `message` in `namespace`.
