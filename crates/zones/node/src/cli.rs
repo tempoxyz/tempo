@@ -25,7 +25,8 @@ use zone_p2p::{MAX_TRANSACTION_MESSAGE_SIZE, P2pConfig, Role};
 use zone_payload::DEFAULT_WITHDRAWAL_BATCH_INTERVAL_BLOCKS;
 
 use crate::{
-    DepositAllowlist, ZoneConsensus, ZoneNode, ZoneRedactedRpcConfig, ZoneSequencerAddOnsConfig,
+    ConsensusTimeouts, DepositAllowlist, ZoneConsensus, ZoneNode, ZoneRedactedRpcConfig,
+    ZoneSequencerAddOnsConfig,
     deposit_allowlist::{DEPOSIT_ALLOWLIST_FILE_NAME, DepositAllowlistAdmin},
     dev::DevCommand,
     rpc::auth::DEFAULT_MAX_AUTH_TOKEN_VALIDITY_SECS,
@@ -480,7 +481,13 @@ async fn configure_sequencing(
         node = node.with_prover(prover_addresses);
     }
     if let Some(config) = p2p_config {
-        node = node.with_p2p(config);
+        node = node
+            .with_p2p(config)
+            .with_consensus_timeouts(ConsensusTimeouts::new(
+                Duration::from_millis(args.consensus_leader_timeout_ms),
+                Duration::from_millis(args.consensus_certification_timeout_ms),
+                Duration::from_millis(args.consensus_stall_timeout_ms),
+            )?);
     }
     Ok(node)
 }
@@ -700,6 +707,35 @@ pub struct ZoneArgs {
         requires = "sequencer_manifest"
     )]
     pub p2p_bypass_ip_check: bool,
+
+    /// Milliseconds to wait for the consensus leader's proposal before voting to skip its view.
+    ///
+    /// Used when the manifest enables `[consensus]`. Must cover a Tempo block interval.
+    #[arg(
+        long = "consensus.leader-timeout-ms",
+        env = "CONSENSUS_LEADER_TIMEOUT_MS",
+        default_value_t = 5_000
+    )]
+    pub consensus_leader_timeout_ms: u64,
+
+    /// Milliseconds to wait for a consensus proposal to certify before voting to skip its view.
+    ///
+    /// Must exceed `--consensus.leader-timeout-ms`.
+    #[arg(
+        long = "consensus.certification-timeout-ms",
+        env = "CONSENSUS_CERTIFICATION_TIMEOUT_MS",
+        default_value_t = 10_000
+    )]
+    pub consensus_certification_timeout_ms: u64,
+
+    /// Milliseconds a consensus view may stay unfinalized before this node abandons the
+    /// leader's term, handing leadership to the next member.
+    #[arg(
+        long = "consensus.stall-timeout-ms",
+        env = "CONSENSUS_STALL_TIMEOUT_MS",
+        default_value_t = 30_000
+    )]
+    pub consensus_stall_timeout_ms: u64,
 
     /// (Optional) Checked against the role derived from the manifest.
     ///

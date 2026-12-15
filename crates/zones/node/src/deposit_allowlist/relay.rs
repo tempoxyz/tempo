@@ -27,9 +27,7 @@ use serde::{Deserialize, Serialize};
 use tempo_transaction_pool::transaction::TempoPooledTransaction;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{Instrument, debug, info, warn};
-use zone_p2p::{
-    AllowlistClient, AllowlistRequest, AllowlistResponses, LeadershipSchedule, P2pPeerId,
-};
+use zone_p2p::{AllowlistClient, AllowlistRequest, AllowlistResponses, Leadership, P2pPeerId};
 
 use super::{
     AllowlistMirror, DepositAllowlist, DepositAllowlistAdmin, DepositAllowlistApiServer,
@@ -397,7 +395,7 @@ async fn answers(
 /// until the node shuts down.
 pub(crate) async fn mirror_leader<P>(
     client: AllowlistClient,
-    leadership: LeadershipSchedule,
+    leadership: Leadership,
     mirror: AllowlistMirror,
     pool: P,
 ) where
@@ -459,10 +457,10 @@ enum Refreshed {
 /// enforces it, into `mirror`, asking only the leader.
 async fn refresh_mirror(
     client: &AllowlistClient,
-    leadership: &LeadershipSchedule,
+    leadership: &Leadership,
     mirror: &AllowlistMirror,
 ) -> RpcResult<Refreshed> {
-    let Some(leader) = leadership.next_anchor_record().map(|record| record.leader) else {
+    let Some(leader) = leadership.next_leader() else {
         return Ok(Refreshed::Unanswered);
     };
     let status = match answers(client, Some(&leader), &Request::Status)
@@ -513,7 +511,8 @@ mod tests {
     use commonware_codec::Encode as _;
     use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
     use zone_p2p::{
-        MAX_ALLOWLIST_PAYLOAD_SIZE, P2pConfig, P2pHandleParts, P2pNetworkId, spawn_p2p,
+        LeadershipSchedule, MAX_ALLOWLIST_PAYLOAD_SIZE, P2pConfig, P2pHandleParts, P2pNetworkId,
+        spawn_p2p,
     };
 
     use zone_payload::TransferAllowlist as _;
@@ -573,12 +572,12 @@ mod tests {
                         None,
                     )
                     .unwrap();
-                    config
-                        .leadership()
+                    let schedule = config.leadership().schedule().cloned().unwrap();
+                    schedule
                         .publish(config.manifest().bootstrap_leadership())
                         .unwrap();
                     if index == 3 {
-                        leadership = Some(config.leadership());
+                        leadership = Some(schedule);
                     }
                     spawn_p2p(config, P2pNetworkId::new(1, Address::repeat_byte(1)))
                         .unwrap()
@@ -605,7 +604,7 @@ mod tests {
         fn refresh_mirror(&self) -> tokio::task::JoinHandle<RpcResult<Refreshed>> {
             let (client, leadership, mirror) = (
                 self.relay.client.clone(),
-                self.leadership.clone(),
+                Leadership::Schedule(self.leadership.clone()),
                 self.relay.mirror.clone(),
             );
             tokio::spawn(async move { refresh_mirror(&client, &leadership, &mirror).await })

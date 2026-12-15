@@ -4,7 +4,7 @@
 //! It reuses Tempo's EVM, primitives, and pool, but with noop consensus/network/payload.
 
 use crate::{
-    DepositAllowlist, DepositAllowlistAdmin, ZoneConsensus, ZoneEngine,
+    ConsensusTimeouts, DepositAllowlist, DepositAllowlistAdmin, ZoneConsensus, ZoneEngine, bft,
     deposit_allowlist::{
         AllowlistMirror, AllowlistRelay, DepositAllowlistApiServer as _, apply_relayed_requests,
         mirror_leader,
@@ -32,7 +32,7 @@ use alloy_provider::{DynProvider, Provider as _};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolEvent as _;
 use evm2::registry::HandlerError;
-use eyre::WrapErr as _;
+use eyre::{OptionExt as _, WrapErr as _};
 use k256::SecretKey;
 use reth_chainspec::EthChainSpec;
 use reth_eth_wire_types::primitives::BasicNetworkPrimitives;
@@ -105,8 +105,9 @@ use zone_l1::{
     watch_portal_pause,
 };
 use zone_p2p::{
-    AllowlistPorts, BackfillCommand, BackfillRequest, LeadershipSchedule, LeadershipState,
-    P2pCommand, P2pConfig, P2pNetworkId, P2pPeerId, ZoneManifest, spawn_p2p,
+    AllowlistPorts, BackfillCommand, BackfillRequest, ConsensusNetwork, Leadership,
+    LeadershipSchedule, LeadershipState, P2pCommand, P2pConfig, P2pNetworkId, P2pPeerId,
+    ZoneManifest, spawn_p2p,
 };
 use zone_payload::{
     DEFAULT_WITHDRAWAL_BATCH_INTERVAL_BLOCKS, TransferAllowlist, WithdrawalRevealEncryptor,
@@ -261,6 +262,8 @@ pub struct ZoneNode {
     prover_addresses: Option<ProverAddresses>,
     /// Optional static Zone P2P networking config.
     p2p_config: Option<P2pConfig>,
+    /// Local timeouts used when the manifest enables `[consensus]`.
+    consensus_timeouts: ConsensusTimeouts,
     /// Admin whose signed allowlist writes an RPC-only node relays to the sequencers.
     deposit_allowlist_admin: Option<DepositAllowlistAdmin>,
     /// Copy of the sequencers' allowlist that an RPC-only node checks transfers against.
@@ -316,6 +319,7 @@ impl ZoneNode {
             sequencer_config: None,
             prover_addresses: None,
             p2p_config: None,
+            consensus_timeouts: ConsensusTimeouts::default(),
             deposit_allowlist_admin: None,
             allowlist_mirror: AllowlistMirror::default(),
             external_deposit_consumer: false,
@@ -394,6 +398,12 @@ impl ZoneNode {
     /// Enable static Zone P2P networking for this node.
     pub fn with_p2p(mut self, config: P2pConfig) -> Self {
         self.p2p_config = Some(config);
+        self
+    }
+
+    /// Set the local timeouts used when the manifest enables `[consensus]`.
+    pub fn with_consensus_timeouts(mut self, timeouts: ConsensusTimeouts) -> Self {
+        self.consensus_timeouts = timeouts;
         self
     }
 
@@ -518,6 +528,8 @@ where
     prover_addresses: Option<ProverAddresses>,
     /// Static Zone P2P networking configuration.
     p2p_config: Option<P2pConfig>,
+    /// Local timeouts used when the manifest enables `[consensus]`.
+    consensus_timeouts: ConsensusTimeouts,
     /// Admin whose signed allowlist writes an RPC-only node relays to the sequencers.
     deposit_allowlist_admin: Option<DepositAllowlistAdmin>,
     /// Copy of the sequencers' allowlist that an RPC-only node keeps current.
@@ -553,6 +565,7 @@ where
         sequencer_config: Option<ZoneSequencerAddOnsConfig>,
         prover_addresses: Option<ProverAddresses>,
         p2p_config: Option<P2pConfig>,
+        consensus_timeouts: ConsensusTimeouts,
         deposit_allowlist_admin: Option<DepositAllowlistAdmin>,
         allowlist_mirror: AllowlistMirror,
         external_deposit_consumer: bool,
@@ -577,12 +590,22 @@ where
             sequencer_config,
             prover_addresses,
             p2p_config,
+            consensus_timeouts,
             deposit_allowlist_admin,
             allowlist_mirror,
             external_deposit_consumer,
         }
     }
 }
+
+/// Event router, command senders, allowlist ports, and consensus channels of a started network.
+type P2pNetworkParts = (
+    EventSinks,
+    Sender<P2pCommand>,
+    Sender<BackfillCommand>,
+    AllowlistPorts,
+    Option<tokio::sync::oneshot::Receiver<ConsensusNetwork>>,
+);
 
 /// P2P services that continue running after the network is initialized.
 struct P2PRuntime {
@@ -591,7 +614,7 @@ struct P2PRuntime {
     backfill_commands: Sender<BackfillCommand>,
     attestation: AttestationContext,
     settlements: Option<SettlementManager>,
-    schedule: LeadershipSchedule,
+    leadership: Leadership,
     local_ed25519_public_key: P2pPeerId,
     role_status: SharedRoleStatus,
     peer_tips: PeerTipRegistry,
@@ -600,6 +623,8 @@ struct P2PRuntime {
     allowlist: Option<AllowlistPorts>,
     /// RPC-only nodes relay allowlist requests; quorum members answer them.
     is_rpc_only: bool,
+    /// Consensus setup, when the manifest enables `[consensus]`.
+    consensus: Option<bft::Pending>,
 }
 
 impl<N> NodeAddOns<N> for ZoneAddOns<N>
@@ -705,53 +730,54 @@ where
         // Multi-sequencer mode: bootstrap the leadership schedule from the portal
         // snapshot at the local Tempo anchor, and install the transition sink before
         // the subscriber starts so no block is ever consumed ahead of its
-        // leadership transition.
-        let leadership_sink: Option<Arc<dyn LeadershipSink>> =
-            if let Some(p2p) = self.p2p_config.as_ref() {
-                let schedule = p2p.leadership();
-                let snapshot_anchor = tempo_block_number;
-                // Freeze the replay/live boundary before the subscriber starts. Historical identities
-                // may authenticate transitions that were already finalized when this process began,
-                // but must never authorize a leader selected later.
-                let finalized_replay_boundary = async {
-                    l1_provider
-                        .get_header_by_number(BlockNumberOrTag::Finalized)
-                        .await
-                        .map_err(|err| {
-                            eyre::eyre!("failed reading finalized L1 replay boundary: {err}")
-                        })?
-                        .map(|header| header.number())
-                        .ok_or_else(|| eyre::eyre!("L1 finalized block is not available"))
-                };
-                let (historical_replay_through, ()) = tokio::try_join!(
-                    finalized_replay_boundary,
-                    seed_leadership_schedule(
-                        &l1_provider,
-                        self.portal_address,
-                        snapshot_anchor,
-                        p2p.manifest(),
-                        &schedule,
-                    ),
-                )?;
-                // Seed the applied anchor from the persisted checkpoint so it targets the leader
-                // of the next anchor from the very start (and not after the first post-restart block)
-                schedule.record_applied_anchor(snapshot_anchor);
-                forced_recovery::restore(
-                    &ctx.config
-                        .datadir()
-                        .data_dir()
-                        .join(FORCED_RECOVERY_FILE_NAME),
+        // leadership transition. Under `[consensus]` the voter publishes leaders instead.
+        let leadership_sink: Option<Arc<dyn LeadershipSink>> = if let Some(p2p) =
+            self.p2p_config.as_ref()
+            && let Leadership::Schedule(schedule) = p2p.leadership()
+        {
+            let snapshot_anchor = tempo_block_number;
+            // Freeze the replay/live boundary before the subscriber starts. Historical identities
+            // may authenticate transitions that were already finalized when this process began,
+            // but must never authorize a leader selected later.
+            let finalized_replay_boundary = async {
+                l1_provider
+                    .get_header_by_number(BlockNumberOrTag::Finalized)
+                    .await
+                    .map_err(|err| {
+                        eyre::eyre!("failed reading finalized L1 replay boundary: {err}")
+                    })?
+                    .map(|header| header.number())
+                    .ok_or_else(|| eyre::eyre!("L1 finalized block is not available"))
+            };
+            let (historical_replay_through, ()) = tokio::try_join!(
+                finalized_replay_boundary,
+                seed_leadership_schedule(
+                    &l1_provider,
+                    self.portal_address,
+                    snapshot_anchor,
                     p2p.manifest(),
                     &schedule,
-                )?;
-                Some(Arc::new(ScheduleLeadershipSink {
-                    schedule,
-                    manifest: p2p.manifest().clone(),
-                    historical_replay_through,
-                }))
-            } else {
-                None
-            };
+                ),
+            )?;
+            // Seed the applied anchor from the persisted checkpoint so it targets the leader
+            // of the next anchor from the very start (and not after the first post-restart block)
+            schedule.record_applied_anchor(snapshot_anchor);
+            forced_recovery::restore(
+                &ctx.config
+                    .datadir()
+                    .data_dir()
+                    .join(FORCED_RECOVERY_FILE_NAME),
+                p2p.manifest(),
+                &schedule,
+            )?;
+            Some(Arc::new(ScheduleLeadershipSink {
+                schedule,
+                manifest: p2p.manifest().clone(),
+                historical_replay_through,
+            }))
+        } else {
+            None
+        };
 
         let task_executor = ctx.node.task_executor().clone();
         if !self.portal_address.is_zero() {
@@ -866,7 +892,7 @@ where
             } else {
                 task_executor.spawn_task(mirror_leader(
                     ports.client.clone(),
-                    runtime.schedule.clone(),
+                    runtime.leadership.clone(),
                     self.allowlist_mirror.clone(),
                     pool.clone(),
                 ));
@@ -976,11 +1002,12 @@ where
             backfill_commands,
             attestation,
             settlements,
-            schedule,
+            leadership,
             local_ed25519_public_key,
             role_status,
             peer_tips,
             backfill_requests_rx,
+            consensus,
             ..
         }) = p2p_runtime
         {
@@ -1008,9 +1035,38 @@ where
                 )?),
                 None => None,
             };
+            if let Some(pending) = consensus {
+                let sequencer = sequencer
+                    .as_ref()
+                    .ok_or_eyre("consensus requires a sequencer configuration")?;
+                let application = bft::ApplicationConfig {
+                    provider: provider.clone(),
+                    chain_spec: provider.chain_spec(),
+                    engine: engine_handle.clone(),
+                    payload_builder: payload_builder.clone(),
+                    deposit_queue: self.deposit_queue.clone(),
+                    l1_block_tracker: self.l1_block_tracker.clone(),
+                    encryption_keys: self
+                        .encryption_keys
+                        .clone()
+                        .ok_or_eyre("consensus requires deposit decryption keys")?,
+                    portal_address: self.portal_address,
+                    l1_state: l1_state.clone(),
+                    fee_recipient: sequencer.config.sequencer_signer.address(),
+                    deposit_allowlist: sequencer.config.deposit_allowlist.clone(),
+                    zone_state: crate::engine::zone_state_reader(provider.clone()),
+                    proof_collector: proof_collector.clone(),
+                };
+                let timeouts = self.consensus_timeouts;
+                task_executor.spawn_critical_task("zone-consensus", async move {
+                    if let Err(err) = bft::run(pending, application, timeouts).await {
+                        panic!("zone consensus failed: {err:#}");
+                    }
+                });
+            }
             let context = RoleControllerContext {
                 local_ed25519_public_key,
-                schedule,
+                leadership,
                 provider: provider.clone(),
                 pool,
                 engine_handle,
@@ -1252,7 +1308,7 @@ where
             chain_spec,
             anchor_config,
         );
-        let schedule = config.leadership();
+        let leadership = config.leadership();
         let local_ed25519_public_key = config.ed25519_public_key();
         let manifest = config.manifest().clone();
         let is_rpc_only = config.is_rpc_only();
@@ -1260,8 +1316,9 @@ where
         let individual_signer = config.block_attestation_signer();
         let (backfill_requests_tx, backfill_requests_rx) =
             tokio::sync::mpsc::channel(BACKFILL_SERVE_QUEUE_CAPACITY);
-        let (sinks, commands, backfill_commands, allowlist) =
+        let (sinks, commands, backfill_commands, allowlist, consensus) =
             Self::launch_p2p_network(config, network_id, task_executor, backfill_requests_tx)?;
+        let consensus = bft::Pending::new(consensus, &manifest, &leadership);
 
         let settlements = attestation.signer.clone().map(|signer| {
             SettlementManager::new(
@@ -1303,7 +1360,7 @@ where
         };
         sequencer_rpc_slot
             .set(SequencerRpcContext::new(
-                schedule.clone(),
+                leadership.clone(),
                 role_status.clone(),
                 peer_tips.clone(),
                 manifest,
@@ -1324,13 +1381,14 @@ where
             backfill_commands,
             attestation,
             settlements,
-            schedule,
+            leadership,
             local_ed25519_public_key,
             role_status,
             peer_tips,
             backfill_requests_rx,
             allowlist: Some(allowlist),
             is_rpc_only,
+            consensus,
         })
     }
 
@@ -1343,12 +1401,7 @@ where
         network_id: P2pNetworkId,
         task_executor: &reth_tasks::TaskExecutor,
         backfill_requests: tokio::sync::mpsc::Sender<BackfillRequest>,
-    ) -> eyre::Result<(
-        EventSinks,
-        tokio::sync::mpsc::Sender<zone_p2p::P2pCommand>,
-        tokio::sync::mpsc::Sender<BackfillCommand>,
-        AllowlistPorts,
-    )> {
+    ) -> eyre::Result<P2pNetworkParts> {
         let handle = spawn_p2p(config, network_id)?;
         let zone_p2p::P2pHandleParts {
             shutdown: shutdown_token,
@@ -1358,6 +1411,7 @@ where
             events,
             backfill,
             allowlist,
+            consensus,
         } = handle.into_parts();
 
         let sinks = EventSinks::default();
@@ -1404,7 +1458,7 @@ where
                 }
             },
         );
-        Ok((sinks, commands, backfill.commands, allowlist))
+        Ok((sinks, commands, backfill.commands, allowlist, consensus))
     }
 
     /// Build the leader-generation sequencer dependencies (activated only while leader).
@@ -1764,6 +1818,7 @@ where
             self.sequencer_config.clone(),
             self.prover_addresses.clone(),
             self.p2p_config.clone(),
+            self.consensus_timeouts,
             self.deposit_allowlist_admin,
             self.allowlist_mirror.clone(),
             self.external_deposit_consumer,

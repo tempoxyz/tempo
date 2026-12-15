@@ -31,6 +31,16 @@ pub(crate) const SETTLEMENT_PROPOSAL_CHANNEL: u64 = 4;
 pub(crate) const SETTLEMENT_SIGNATURE_CHANNEL: u64 = 5;
 /// Deposit allowlist requests relayed to the quorum, and their responses.
 pub(crate) const ALLOWLIST_CHANNEL: u64 = 6;
+/// Simplex votes, registered only when the manifest enables `[consensus]`.
+pub(crate) const CONSENSUS_VOTES_CHANNEL: u64 = 7;
+/// Simplex notarization, nullification, and finalization certificates.
+pub(crate) const CONSENSUS_CERTIFICATES_CHANNEL: u64 = 8;
+/// Simplex certificate fetches for missed views.
+pub(crate) const CONSENSUS_RESOLVER_CHANNEL: u64 = 9;
+/// Marshal's buffered broadcast of proposed blocks.
+pub(crate) const CONSENSUS_BROADCAST_CHANNEL: u64 = 10;
+/// Marshal's backfill of finalized and notarized blocks.
+pub(crate) const CONSENSUS_MARSHAL_CHANNEL: u64 = 11;
 /// Commonware derives receive capacity from this burst size and the retained peer count.
 /// Forwarded transactions are retried from the sender's pool, so a small per-peer burst bounds
 /// memory before the transaction-specific wire limit can run without sacrificing eventual relay.
@@ -207,7 +217,7 @@ fn peer_sets(
     Ok(AddressableTrackedPeers::new(primary, secondary))
 }
 
-fn namespace(zone_id: u32, network_id: P2pNetworkId) -> Vec<u8> {
+pub(crate) fn namespace(zone_id: u32, network_id: P2pNetworkId) -> Vec<u8> {
     // The protocol version and immutable L1 deployment identity keep keys or endpoints
     // accidentally reused across local, test, and production environments from authenticating
     // into one another's network.
@@ -252,6 +262,17 @@ pub(crate) fn allowlist_quota() -> Quota {
 /// ACKs are small fixed-shape EIP-712 statements plus one secp256k1 signature.
 pub(crate) fn settlement_quota() -> Quota {
     Quota::per_second(NZU32!(8))
+}
+
+/// Votes, certificates, and certificate fetches, matching Tempo L1's simplex limits.
+pub(crate) fn consensus_quota() -> Quota {
+    Quota::per_second(NZU32!(128))
+}
+
+/// Proposed blocks and marshal backfill. Zone blocks follow Tempo L1 blocks, which a catching-up
+/// leader imports back to back, so this matches the live block channel rather than L1's limit.
+pub(crate) fn consensus_block_quota() -> Quota {
+    block_quota()
 }
 
 #[cfg(test)]

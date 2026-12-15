@@ -33,7 +33,7 @@ impl DeferredPortalWork {
 /// Tempo finality is deterministic, so this queue is append-only. Conflicting,
 /// skipped, or disconnected finalized blocks are errors rather than forks to
 /// reconcile locally.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct PendingDeposits {
     /// Pending L1 blocks with their portal events, not yet processed by the Zone.
     pending: VecDeque<L1BlockDeposits>,
@@ -416,6 +416,17 @@ impl DepositQueue {
             self.notify.notify_one();
         }
         appended
+    }
+
+    /// Returns an independent copy of the queue's current contents with its own notifier.
+    ///
+    /// Consensus applies the imports of unfinalized ancestors to a copy before building or
+    /// validating a block on them, leaving this queue to follow finalized blocks only.
+    pub fn snapshot(&self) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(self.inner.lock().clone())),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
     }
 
     /// Peek at the next L1 block without removing it.
