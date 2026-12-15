@@ -272,9 +272,13 @@ fn der(tag: B256) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transaction::tt_signature::{
-        KeychainSignature, P256SignatureWithPreHash, PrimitiveSignature, TempoSignature,
-        p256_keypair,
+    use crate::{
+        SignatureType,
+        crypto::post_quantum_test_utils::sign,
+        transaction::tt_signature::{
+            KeychainSignature, P256SignatureWithPreHash, PrimitiveSignature, TempoSignature,
+            p256_keypair,
+        },
     };
     use alloy_consensus::crypto::secp256k1::{recover_signer, sign_message};
     use secp256k1::SecretKey;
@@ -301,6 +305,32 @@ mod tests {
         assert!(install());
         let sig = ml_dsa_65(&[1; ML_DSA_65_PUBLIC_KEY_LENGTH], &B256::repeat_byte(2));
         crate::crypto::verify_ml_dsa_65(&vec![key; len], &sig, &B256::repeat_byte(digest))
+    }
+
+    #[test_case::test_case(SignatureType::SlhDsa128s)]
+    #[test_case::test_case(SignatureType::MlDsa65)]
+    fn pq_mock_tracks_real_verification_gas(kind: SignatureType) {
+        let digest = B256::repeat_byte(0x11);
+        let real = sign(kind, 7, &digest);
+        let mut mock = real.clone();
+        match &mut mock {
+            PrimitiveSignature::SlhDsa128s(sig) => {
+                sig.signature = slh_dsa_128s(&sig.public_key, &digest).into();
+            }
+            PrimitiveSignature::MlDsa65(sig) => {
+                sig.signature = ml_dsa_65(&sig.public_key.0, &digest).into();
+            }
+            _ => unreachable!(),
+        }
+
+        assert_eq!(mock.base_verification_gas(), real.base_verification_gas());
+        // Each zero byte saves 12 gas. Allow up to 32 bytes of variation
+        // between these fixed real signatures and the synthetic padding.
+        let delta = mock.verification_gas().abs_diff(real.verification_gas());
+        assert!(
+            delta <= 32 * 12,
+            "{kind:?} verification gas differs by {delta}"
+        );
     }
 
     #[test]
