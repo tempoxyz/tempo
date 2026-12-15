@@ -18,13 +18,9 @@ use alloy_eips::eip2718::Encodable2718 as _;
 use alloy_primitives::{B256, Bytes, keccak256};
 use alloy_provider::DynProvider;
 use alloy_sol_types::{SolCall as _, SolInterface as _};
-#[cfg(feature = "fuzz")]
-use antithesis_sdk::assert_always;
 use eyre::{Context as _, OptionExt as _, Result, bail, ensure};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use reth_primitives_traits::RecoveredBlock;
-#[cfg(feature = "fuzz")]
-use serde_json::json;
 use tempo_alloy::TempoNetwork;
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::zones::{
@@ -346,16 +342,6 @@ async fn validate_candidate<P: ZoneSequencerProvider>(
 
     let started = Instant::now();
     let comparison = compare_output(&output, batch, batch.prev_block_hash);
-    #[cfg(feature = "fuzz")]
-    assert_always!(
-        comparison.is_ok(),
-        "Prover output matches the sequencer batch",
-        &json!({
-            "zone_from": job.from,
-            "zone_to": job.to,
-            "error": comparison.as_ref().err().map(|error| format!("{error:#}")),
-        })
-    );
     comparison?;
     metrics
         .output_validation_duration_seconds

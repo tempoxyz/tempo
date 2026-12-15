@@ -40,7 +40,6 @@ derive_more = { workspace = true, features = ["from", "try_into"] }
 scoped-tls = "1.0"
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
-antithesis_sdk = { workspace = true, optional = true }
 eyre = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 
@@ -66,7 +65,7 @@ tempo-primitives = { workspace = true, features = ["test-utils", "mock-crypto"] 
 
 [features]
 default = ["rpc"]
-fuzz = ["dep:antithesis_sdk", "antithesis_sdk/full", "dep:serde_json"]
+fuzz = []
 # Records how hashed storage slots were derived, inside `storage::slot_keys::record`.
 slot-keys = []
 test-utils = [
