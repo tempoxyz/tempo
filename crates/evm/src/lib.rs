@@ -47,6 +47,15 @@ pub use handler::{
 };
 pub use transaction::{ExecutionContext, RecoveredTxEnvelope, TempoAaTx, TempoEvmTx, TempoTxEnv};
 pub use transaction_error::{FeePaymentError, TempoInvalidTransaction};
+
+// Reth crates whose types appear in this crate's API, so dependents use the same reth revision.
+pub use reth_chainspec;
+pub use reth_consensus;
+pub use reth_evm;
+pub use reth_execution_types;
+pub use reth_primitives_traits;
+pub use reth_trie_common;
+
 #[cfg(feature = "genesis")]
 pub mod genesis;
 use core::num::NonZeroU64;
