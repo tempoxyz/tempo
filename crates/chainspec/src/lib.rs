@@ -15,6 +15,10 @@ pub mod cli;
 mod network_identity;
 #[cfg(feature = "reth")]
 pub mod spec;
+
+/// The genesis types used by the chain spec.
+pub use alloy_genesis;
+
 #[cfg(feature = "reth")]
 pub use network_identity::NetworkIdentity;
 #[cfg(feature = "reth")]
