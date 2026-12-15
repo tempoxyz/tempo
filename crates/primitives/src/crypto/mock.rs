@@ -5,7 +5,7 @@
 //! |---|---|
 //! | secp256k1 | `r` = tag of digest and signer, `s` = the signer's address (never zero) |
 //! | P256, WebAuthn | `r` = tag of digest and public key, `s` = 1 |
-//! | SLH-DSA-128s, ML-DSA-65 | tag of public key and digest, zero-padded to the scheme’s signature length |
+//! | SLH-DSA-128s, ML-DSA-65 | tag of public key and digest, then 0xff with every 256th byte zero |
 //! | Ed25519 | tag of key, namespace and message, then 32 zero bytes |
 //! | P-384, COSE | tag of key and digest, then 64 zero bytes |
 //! | P-384, X.509 | DER `SEQUENCE { INTEGER tag, INTEGER 1 }` of the same tag |
@@ -138,9 +138,20 @@ pub fn webauthn_data(hash: &B256) -> Bytes {
     data.into()
 }
 
+// Calldata gas counts zero bytes. Approximate a real signature's zero density
+// without performing a hash for every 32 bytes of padding.
+fn pq_padded<const N: usize>(tag: B256) -> [u8; N] {
+    let mut out = [0xff; N];
+    out[..32].copy_from_slice(tag.as_slice());
+    for chunk in out.chunks_exact_mut(256) {
+        chunk[255] = 0;
+    }
+    out
+}
+
 /// SLH-DSA-SHAKE-128s mock over the same digest and public key as the real signature.
 pub fn slh_dsa_128s(key: &B256, digest: &B256) -> [u8; SLH_DSA_128S_SIGNATURE_LENGTH] {
-    padded(tag(
+    pq_padded(tag(
         Scheme::SlhDsa128s,
         &[key.as_slice(), digest.as_slice()],
     ))
@@ -151,7 +162,7 @@ pub fn ml_dsa_65(
     key: &[u8; ML_DSA_65_PUBLIC_KEY_LENGTH],
     digest: &B256,
 ) -> [u8; ML_DSA_65_SIGNATURE_LENGTH] {
-    padded(tag(Scheme::MlDsa65, &[key, digest.as_slice()]))
+    pq_padded(tag(Scheme::MlDsa65, &[key, digest.as_slice()]))
 }
 
 /// The Ed25519 mock by `key` over `message` in `namespace`.
@@ -267,6 +278,62 @@ mod tests {
     };
     use alloy_consensus::crypto::secp256k1::{recover_signer, sign_message};
     use secp256k1::SecretKey;
+
+    #[test_case::test_case(1, 2 => true)]
+    #[test_case::test_case(3, 2 => false)]
+    #[test_case::test_case(1, 3 => false)]
+    fn slh_dsa_mock(key: u8, digest: u8) -> bool {
+        assert!(install());
+        let sig = slh_dsa_128s(&B256::repeat_byte(1), &B256::repeat_byte(2));
+        crate::crypto::verify_slh_dsa_128s(
+            &B256::repeat_byte(key),
+            &sig,
+            &B256::repeat_byte(digest),
+        )
+    }
+
+    #[test_case::test_case(1, 2, ML_DSA_65_PUBLIC_KEY_LENGTH => true)]
+    #[test_case::test_case(3, 2, ML_DSA_65_PUBLIC_KEY_LENGTH => false)]
+    #[test_case::test_case(1, 3, ML_DSA_65_PUBLIC_KEY_LENGTH => false)]
+    #[test_case::test_case(1, 2, ML_DSA_65_PUBLIC_KEY_LENGTH - 1 => false)]
+    #[test_case::test_case(1, 2, ML_DSA_65_PUBLIC_KEY_LENGTH + 1 => false)]
+    fn ml_dsa_mock(key: u8, digest: u8, len: usize) -> bool {
+        assert!(install());
+        let sig = ml_dsa_65(&[1; ML_DSA_65_PUBLIC_KEY_LENGTH], &B256::repeat_byte(2));
+        crate::crypto::verify_ml_dsa_65(&vec![key; len], &sig, &B256::repeat_byte(digest))
+    }
+
+    #[test]
+    fn pq_mock_padding_counts_toward_calldata_gas() {
+        assert!(install());
+        let digest = B256::repeat_byte(2);
+        let slh_key = B256::repeat_byte(1);
+        let ml_key = [1; ML_DSA_65_PUBLIC_KEY_LENGTH];
+        let mut slh = slh_dsa_128s(&slh_key, &digest);
+        let mut ml = ml_dsa_65(&ml_key, &digest);
+        assert_eq!(
+            slh[32..].iter().filter(|&&b| b == 0).count(),
+            SLH_DSA_128S_SIGNATURE_LENGTH / 256
+        );
+        assert_eq!(
+            ml[32..].iter().filter(|&&b| b == 0).count(),
+            ML_DSA_65_SIGNATURE_LENGTH / 256
+        );
+        assert!(!crate::crypto::verify_slh_dsa_128s(
+            &slh_key,
+            &slh[..slh.len() - 1],
+            &digest
+        ));
+        assert!(!crate::crypto::verify_ml_dsa_65(
+            &ml_key,
+            &ml[..ml.len() - 1],
+            &digest
+        ));
+        slh[32] ^= 1;
+        ml[32] ^= 1;
+        assert!(!crate::crypto::verify_slh_dsa_128s(&slh_key, &slh, &digest));
+        assert!(!crate::crypto::verify_ml_dsa_65(&ml_key, &ml, &digest));
+    }
 
     /// Mocks reject malformed, ambiguous or foreign inputs. Valid ones are tested end to end.
     #[test]
