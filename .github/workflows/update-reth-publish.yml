@@ -75,7 +75,7 @@ jobs:
               raise SystemExit("Update does not change the root Cargo manifest")
           for path, entry in changes.items():
               allowed = path in {b"Cargo.toml", b"Cargo.lock"} or re.fullmatch(
-                  rb"(?:bin|crates|examples|xtask|contrib/antithesis)/(?:.*/)?(?:[^/]+\.rs|Cargo\.toml)", path
+                  rb"(?:bin|crates|examples|xtask)/(?:.*/)?(?:[^/]+\.rs|Cargo\.toml)", path
               )
               if not allowed or entry.split()[1] not in {b"000000", b"100644", b"100755"}:
                   raise SystemExit(f"Unexpected path or file mode: {path!r}")

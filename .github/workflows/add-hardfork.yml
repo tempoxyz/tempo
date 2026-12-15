@@ -54,6 +54,8 @@ jobs:
           fetch-depth: 0
           token: ${{ steps.tempo-token.outputs.token }}
           persist-credentials: false
+      - name: Private git dependencies
+        uses: $/.github/actions/private-git-deps
 
       - name: Checkout workflows
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2

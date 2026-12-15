@@ -1,5 +1,5 @@
 [profile.default]
-hardfork = "tempo:T14"
+hardfork = "tempo:T15"
 
 # layout and file system
 src = "src"
@@ -13,16 +13,12 @@ remappings = [
     "solady/=lib/solady/src/"
 ]
 
-# optimizer and invariants
+# optimizer
 via-ir = true
 optimizer = true
-invariant = { runs = 10, depth = 50, fail_on_revert = true, show_solidity = true }
 
 [profile.next]
-hardfork = "tempo:T15"
-
-[profile.fuzz500]
-invariant = { runs = 500, depth = 500, fail_on_revert = true, show_solidity = true }
+hardfork = "tempo:T16"
 
 [fmt]
 line_length = 100

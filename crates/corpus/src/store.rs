@@ -795,6 +795,32 @@ impl Cursor {
     }
 }
 
+/// Timestamp activations in reth's display format. Preserve any other entry verbatim so
+/// comparisons never discard it and zone replay can reject it.
+pub(crate) fn listing_entries(listing: &str) -> impl Iterator<Item = Result<(&str, u64), &str>> {
+    let mut timestamps = false;
+    listing.lines().map(str::trim).filter_map(move |line| {
+        if line.is_empty() {
+            return None;
+        }
+        let Some(entry) = line.strip_prefix("- ") else {
+            timestamps = line.ends_with("(timestamp based):");
+            return None;
+        };
+        if !timestamps {
+            return Some(Err(entry));
+        }
+        // Metadata may follow the activation, separated by whitespace.
+        let activation = entry.split_once('@').and_then(|(name, at)| {
+            Some((
+                name.trim(),
+                at.split_whitespace().next()?.parse::<u64>().ok()?,
+            ))
+        });
+        Some(activation.ok_or(entry))
+    })
+}
+
 /// Whether two [`display_hardforks`] listings activate the same forks at the same times, up to
 /// and including `timestamp`. Forks activating later cannot affect a corpus whose last block is
 /// at `timestamp`, so a binary that schedules a later fork still reads and resumes the corpus.
@@ -802,18 +828,10 @@ impl Cursor {
 /// [`display_hardforks`]: reth_chainspec::EthChainSpec::display_hardforks
 pub fn forks_agree(stored: &str, current: &str, timestamp: u64) -> bool {
     let active = |listing: &str| {
-        let mut forks = listing
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("- "))
-            .filter_map(|fork| {
-                // A fork line without a timestamp activation is always compared.
-                let Some((name, at)) = fork
-                    .rsplit_once('@')
-                    .and_then(|(name, at)| Some((name.trim(), at.trim().parse::<u64>().ok()?)))
-                else {
-                    return Some((fork.trim().to_owned(), 0));
-                };
-                (at <= timestamp).then(|| (name.to_owned(), at))
+        let mut forks = listing_entries(listing)
+            .filter_map(|entry| match entry {
+                Ok((name, at)) => (at <= timestamp).then(|| (name.to_owned(), Some(at))),
+                Err(raw) => Some((raw.to_owned(), None)),
             })
             .collect::<Vec<_>>();
         forks.sort();

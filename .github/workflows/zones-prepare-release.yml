@@ -73,6 +73,8 @@ jobs:
           ref: ${{ inputs.source_sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Private git dependencies
+        uses: $/.github/actions/private-git-deps
 
       - name: Resolve release branch
         id: branch
@@ -106,7 +108,7 @@ jobs:
           fi
           echo "pr_base=${pr_base}" >> "$GITHUB_OUTPUT"
 
-          # Every Zones crate shares one version, read from the tempo-zone binary.
+          # Explicit Zones versions must match the tempo-zone binary.
           current_version="$(
             sed -n -E '/^\[package\]$/,/^\[/ s/^version = "([^"]+)"$/\1/p' \
               bin/tempo-zone/Cargo.toml
@@ -116,6 +118,10 @@ jobs:
             exit 1
           fi
           for manifest in bin/tempo-zone/Cargo.toml crates/zones/*/Cargo.toml; do
+            # Workspace-versioned crates follow Tempo, not the Zones release.
+            if sed -n '/^\[package\]$/,/^\[/p' "$manifest" | grep -Eq '^version\.workspace[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?$'; then
+              continue
+            fi
             manifest_version="$(
               sed -n -E '/^\[package\]$/,/^\[/ s/^version = "([^"]+)"$/\1/p' "$manifest"
             )"
@@ -390,6 +396,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: write
+      id-token: write
 
     steps:
       - name: Secure runner

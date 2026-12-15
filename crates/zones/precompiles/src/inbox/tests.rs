@@ -667,7 +667,6 @@ fn queue_checkpointed_deposits(
         for position in (base..=pending).step_by(DEPOSITS_PER_BUCKET) {
             portal.deposit_buckets.push(PortalDepositBucket {
                 hash: hashes[position as usize],
-                cumulative_weight: 0,
             })?;
         }
         Ok(())
