@@ -921,66 +921,6 @@ pub(crate) fn build_advance_tempo_tx_owned(
     )
 }
 
-fn build_advance_tempo_tx_from_parts(
-    header: &TempoHeader,
-    deposits: Vec<abi::QueuedDeposit>,
-    decryptions: Vec<abi::DecryptionData>,
-    symmetric_openings: Vec<abi::SymmetricOpening>,
-    enabled_tokens: Vec<abi::EnabledToken>,
-    chain_id: u64,
-) -> Recovered<TempoTxEnvelope> {
-    // TIP-1196: a queue holding symmetric deposits needs one opening per entry, in deposit order,
-    // which only the T15 overload carries. Entries the sequencer did not open stay unopened and
-    // are bounced to their refund recipients.
-    let symmetric_count = deposits
-        .iter()
-        .filter(|deposit| deposit.depositType == abi::DepositType::SymmetricDeposit)
-        .count();
-    let calldata = if symmetric_count == 0 {
-        abi::IZoneInbox::advanceTempo_0Call {
-            header: alloy_rlp::encode(header).into(),
-            deposits,
-            decryptions,
-            enabledTokens: enabled_tokens,
-        }
-        .abi_encode()
-    } else {
-        abi::IZoneInbox::advanceTempo_1Call {
-            header: alloy_rlp::encode(header).into(),
-            deposits,
-            decryptions,
-            symmetricOpenings: if symmetric_openings.len() == symmetric_count {
-                symmetric_openings
-            } else {
-                error!(
-                    target: "payload_builder",
-                    symmetric_count,
-                    openings = symmetric_openings.len(),
-                    "Symmetric opening count does not match the queue; bouncing every symmetric deposit"
-                );
-                vec![abi::SymmetricOpening::default(); symmetric_count]
-            },
-            enabledTokens: enabled_tokens,
-        }
-        .abi_encode()
-    };
-
-    let tx = TxLegacy {
-        chain_id: Some(chain_id),
-        nonce: 0,
-        gas_price: 0,
-        gas_limit: 0,
-        to: ZONE_INBOX_ADDRESS.into(),
-        value: U256::ZERO,
-        input: calldata.into(),
-    };
-
-    Recovered::new_unchecked(
-        TempoTxEnvelope::Legacy(tx.into_signed(TEMPO_SYSTEM_TX_SIGNATURE)),
-        TEMPO_SYSTEM_TX_SENDER,
-    )
-}
-
 /// Runs `f` against the parent block's state in a read-only storage context.
 fn read_parent_state<R>(state: &dyn reth_storage_api::StateProvider, f: impl FnOnce() -> R) -> R {
     use tempo_evm::TempoStateAccess as _;

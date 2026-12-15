@@ -1354,15 +1354,15 @@ contract ZonePortal is IZonePortal {
         address _token,
         uint128 amount,
         SymmetricPayload calldata payload,
-        address tempoRefundRecipient,
-        uint128 maxFee
+        address tempoRefundRecipient
     )
         external
+        depositGasFloor
         whenNotPaused
         returns (bytes32 newCurrentDepositQueueHash)
     {
         _validateDeposit(_token, tempoRefundRecipient);
-        (uint128 fee, uint128 netAmount) = _collectDepositFunds(_token, amount, maxFee);
+        (uint128 fee, uint128 netAmount) = _collectDepositFunds(_token, amount);
 
         SymmetricDeposit memory depositData = SymmetricDeposit({
             token: _token,
@@ -1417,8 +1417,7 @@ contract ZonePortal is IZonePortal {
         uint128 amount,
         uint256 keyIndex,
         DepositPayload calldata encrypted,
-        address tempoRefundRecipient,
-        uint128 maxFee
+        address tempoRefundRecipient
     )
         internal
         returns (bytes32 newCurrentDepositQueueHash)

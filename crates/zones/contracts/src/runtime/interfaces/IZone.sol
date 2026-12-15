@@ -828,13 +828,12 @@ interface IZonePortal {
 
     /// @notice TIP-1196: deposit with a symmetric encrypted payload (T15+).
     /// @dev Same access, fee, pause, enablement and refund-recipient checks as `deposit`. The
-    ///      payload is not checked. Reverts with FeeTooHigh if the total fee exceeds maxFee.
+    ///      payload is not checked. Consumes at least DEPOSIT_GAS_FLOOR gas, as `deposit` does.
     function depositSymmetric(
         address token,
         uint128 amount,
         SymmetricPayload calldata payload,
-        address tempoRefundRecipient,
-        uint128 maxFee
+        address tempoRefundRecipient
     )
         external
         returns (bytes32 newCurrentDepositQueueHash);

@@ -6386,7 +6386,7 @@ contract ZonePortalTest is BaseTest {
             bob,
             portal.depositCount() + 1
         );
-        bytes32 hash = portal.depositSymmetric(address(pathUSD), depositAmount, payload, bob, fee);
+        bytes32 hash = portal.depositSymmetric(address(pathUSD), depositAmount, payload, bob);
         vm.stopPrank();
 
         assertEq(hash, expectedHash);
@@ -6402,8 +6402,7 @@ contract ZonePortalTest is BaseTest {
             address(pathUSD),
             1000e6,
             SymmetricPayload({ c0: bytes32(0), c1: bytes32(0), tag: bytes32(0) }),
-            alice,
-            portal.calculateDepositFee()
+            alice
         );
         vm.stopPrank();
         assertEq(portal.currentDepositQueueHash(), hash);
@@ -6414,23 +6413,31 @@ contract ZonePortalTest is BaseTest {
         vm.startPrank(alice);
         pathUSD.approve(address(portal), 2000e6);
         bytes32 h1 = portal.deposit(address(pathUSD), 1000e6, 0, _makeDepositPayload(), alice);
-        bytes32 h2 = portal.depositSymmetric(
-            address(pathUSD), 1000e6, _makeSymmetricPayload(), alice, portal.calculateDepositFee()
-        );
+        bytes32 h2 =
+            portal.depositSymmetric(address(pathUSD), 1000e6, _makeSymmetricPayload(), alice);
         vm.stopPrank();
         assertTrue(h1 != h2);
         assertEq(portal.currentDepositQueueHash(), h2);
     }
 
-    function test_depositSymmetric_revertsWhenFeeAboveMax() public {
-        _setZoneGasRate(1);
-        uint128 fee = portal.calculateDepositFee();
+    function test_depositSymmetric_consumesGasFloor() public {
         SymmetricPayload memory payload = _makeSymmetricPayload();
         vm.startPrank(alice);
-        pathUSD.approve(address(portal), 1000e6);
-        vm.expectRevert(abi.encodeWithSelector(IZonePortal.FeeTooHigh.selector, fee, fee - 1));
-        portal.depositSymmetric(address(pathUSD), 1000e6, payload, alice, fee - 1);
+        pathUSD.approve(address(portal), 3000e6);
+        // The first append bootstraps checkpoints.
+        portal.depositSymmetric(address(pathUSD), 1000e6, payload, alice);
+
+        uint256 gasBefore = gasleft();
+        portal.depositSymmetric(address(pathUSD), 1000e6, payload, alice);
+        uint256 used = gasBefore - gasleft();
+        assertGe(used, portal.DEPOSIT_GAS_FLOOR());
+        assertLt(used, portal.DEPOSIT_GAS_FLOOR() + 40_000);
+
+        uint64 countBefore = portal.depositCount();
+        vm.expectRevert(IZonePortal.DepositGasFloorNotMet.selector);
+        portal.depositSymmetric{ gas: 600_000 }(address(pathUSD), 1000e6, payload, alice);
         vm.stopPrank();
+        assertEq(portal.depositCount(), countBefore);
     }
 
     function test_depositSymmetric_revertsForZeroRefundRecipient() public {
@@ -6438,7 +6445,7 @@ contract ZonePortalTest is BaseTest {
         vm.startPrank(alice);
         pathUSD.approve(address(portal), 1000e6);
         vm.expectRevert(IZonePortal.InvalidBouncebackRecipient.selector);
-        portal.depositSymmetric(address(pathUSD), 1000e6, payload, address(0), 0);
+        portal.depositSymmetric(address(pathUSD), 1000e6, payload, address(0));
         vm.stopPrank();
     }
 
@@ -6448,7 +6455,7 @@ contract ZonePortalTest is BaseTest {
         SymmetricPayload memory payload = _makeSymmetricPayload();
         vm.prank(alice);
         vm.expectRevert(IZonePortal.PortalIsPaused.selector);
-        portal.depositSymmetric(address(pathUSD), 1000e6, payload, alice, 0);
+        portal.depositSymmetric(address(pathUSD), 1000e6, payload, alice);
     }
 
     /// @notice A withdrawal backlog cannot prevent a batch from being submitted.

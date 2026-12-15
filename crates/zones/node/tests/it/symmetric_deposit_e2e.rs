@@ -78,7 +78,6 @@ async fn test_symmetric_deposit_is_opened_minted_and_proven() -> eyre::Result<()
                 tag: code.tag,
             },
             sender.address(),
-            fee,
         )
         .mined()
         .await?;

@@ -491,22 +491,12 @@ crate::sol! {
             address tempoRefundRecipient
         ) external returns (bytes32 newCurrentDepositQueueHash);
 
-        function deposit(
-            address token,
-            uint128 amount,
-            uint256 keyIndex,
-            DepositPayload calldata encrypted,
-            address tempoRefundRecipient,
-            uint128 maxFee
-        ) external returns (bytes32 newCurrentDepositQueueHash);
-
         /// TIP-1196: deposit with a symmetric encrypted payload. Active from T15.
         function depositSymmetric(
             address token,
             uint128 amount,
             SymmetricPayload calldata payload,
-            address tempoRefundRecipient,
-            uint128 maxFee
+            address tempoRefundRecipient
         ) external returns (bytes32 newCurrentDepositQueueHash);
 
         function depositEncrypted(
