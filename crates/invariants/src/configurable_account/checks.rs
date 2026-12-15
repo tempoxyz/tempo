@@ -559,17 +559,7 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
             if change.kind == GrantKind::Admin {
                 return Some(Verdict::Broken("authorized an admin key".to_string()));
             }
-            // An access key with the sender's own address signs as the root key, unless the sender
-            // had a configuration commitment, which retires its root key (TIP-1137).
-            let root = |k: &Key| {
-                k.account == tx.signer()
-                    && s.pre.of.get(&k.account).is_some_and(|commitment| commitment.is_zero())
-            };
-            let by_access_key = tx
-                .authority
-                .keys
-                .iter()
-                .any(|k| k.role == Role::AccessKey && !root(k))
+            let by_access_key = tx.authority.keys.iter().any(|k| k.role == Role::AccessKey)
                 || tx.authority.quorums.iter().any(|q| q.role == Role::AccessKey);
             // Only the one event recording the inline grant itself is exempt.
             let events = grant_changes(s)
