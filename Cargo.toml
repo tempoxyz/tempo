@@ -327,9 +327,9 @@ reth-trie = { git = "https://github.com/paradigmxyz/reth", rev = "94cda3c9c35369
 reth-trie-common = { git = "https://github.com/paradigmxyz/reth", rev = "94cda3c9c353696cee0f924874681818088a494b" }
 reth-trie-db = { git = "https://github.com/paradigmxyz/reth", rev = "94cda3c9c353696cee0f924874681818088a494b", features = ["account-ext"] }
 
-alloy-json-abi = { version = "1.7.3", default-features = false }
-alloy-primitives = { version = "1.7.3", default-features = false }
-alloy-sol-types = { version = "1.7.3", default-features = false }
+alloy-json-abi = { version = "1.8.1", default-features = false }
+alloy-primitives = { version = "1.8.1", default-features = false }
+alloy-sol-types = { version = "1.8.1", default-features = false }
 
 alloy = { version = "2.5.0", default-features = false }
 alloy-consensus = { version = "2.5.0", default-features = false }
