@@ -372,29 +372,40 @@ where
     }
 }
 
-/// Asserts that `result` is a reverted output whose bytes decode to `expected_error`.
-/// The storage layout of the Tempo precompile at `address`, `None` for any other address and for
-/// storage credits, which keys its slots by account rather than by field.
-pub fn storage_layout(address: Address) -> Option<&'static [FieldLayout]> {
+/// How a Tempo precompile lays out its persistent storage slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageLayout {
+    /// Solidity-compatible fields at fixed slots and hashed mappings or dynamic arrays.
+    Fields(&'static [FieldLayout]),
+    /// Slots keyed directly by left-padded account address holding a low-order `value_bytes` value.
+    AddressKeyed { value_bytes: usize },
+}
+
+/// The storage layout of the Tempo precompile at `address`, or `None` for any other address.
+pub fn storage_layout(address: Address) -> Option<StorageLayout> {
+    use StorageLayout::{AddressKeyed, Fields};
+
     Some(match address {
-        TIP20_FACTORY_ADDRESS => tip20_factory::slots::FIELDS,
-        TIP20_CHANNEL_RESERVE_ADDRESS => tip20_channel_reserve::slots::FIELDS,
-        ADDRESS_REGISTRY_ADDRESS => address_registry::slots::FIELDS,
-        TIP403_REGISTRY_ADDRESS => tip403_registry::slots::FIELDS,
-        TIP_FEE_MANAGER_ADDRESS => tip_fee_manager::slots::FIELDS,
-        STABLECOIN_DEX_ADDRESS => stablecoin_dex::slots::FIELDS,
-        NONCE_PRECOMPILE_ADDRESS => nonce::slots::FIELDS,
-        CONFIGURABLE_ACCOUNT_ADDRESS => configurable_account::slots::FIELDS,
-        VALIDATOR_CONFIG_ADDRESS => validator_config::slots::FIELDS,
-        ACCOUNT_KEYCHAIN_ADDRESS => account_keychain::slots::FIELDS,
-        VALIDATOR_CONFIG_V2_ADDRESS => validator_config_v2::slots::FIELDS,
-        SIGNATURE_VERIFIER_ADDRESS => signature_verifier::slots::FIELDS,
-        RECEIVE_POLICY_GUARD_ADDRESS => receive_policy_guard::slots::FIELDS,
-        STORAGE_CREDITS_ADDRESS => return None,
-        CURRENT_COMMITTEE_ADDRESS => current_committee::slots::FIELDS,
-        ZONE_FACTORY_ADDRESS => zone_factory::slots::FIELDS,
-        ZONE_VERIFIER_ADDRESS => zone_verifier::slots::FIELDS,
-        _ if address.is_tip20() => tip20::slots::FIELDS,
+        TIP20_FACTORY_ADDRESS => Fields(tip20_factory::slots::FIELDS),
+        TIP20_CHANNEL_RESERVE_ADDRESS => Fields(tip20_channel_reserve::slots::FIELDS),
+        ADDRESS_REGISTRY_ADDRESS => Fields(address_registry::slots::FIELDS),
+        TIP403_REGISTRY_ADDRESS => Fields(tip403_registry::slots::FIELDS),
+        TIP_FEE_MANAGER_ADDRESS => Fields(tip_fee_manager::slots::FIELDS),
+        STABLECOIN_DEX_ADDRESS => Fields(stablecoin_dex::slots::FIELDS),
+        NONCE_PRECOMPILE_ADDRESS => Fields(nonce::slots::FIELDS),
+        CONFIGURABLE_ACCOUNT_ADDRESS => Fields(configurable_account::slots::FIELDS),
+        VALIDATOR_CONFIG_ADDRESS => Fields(validator_config::slots::FIELDS),
+        ACCOUNT_KEYCHAIN_ADDRESS => Fields(account_keychain::slots::FIELDS),
+        VALIDATOR_CONFIG_V2_ADDRESS => Fields(validator_config_v2::slots::FIELDS),
+        SIGNATURE_VERIFIER_ADDRESS => Fields(signature_verifier::slots::FIELDS),
+        RECEIVE_POLICY_GUARD_ADDRESS => Fields(receive_policy_guard::slots::FIELDS),
+        STORAGE_CREDITS_ADDRESS => AddressKeyed {
+            value_bytes: size_of::<u64>(),
+        },
+        CURRENT_COMMITTEE_ADDRESS => Fields(current_committee::slots::FIELDS),
+        ZONE_FACTORY_ADDRESS => Fields(zone_factory::slots::FIELDS),
+        ZONE_VERIFIER_ADDRESS => Fields(zone_verifier::slots::FIELDS),
+        _ if address.is_tip20() => Fields(tip20::slots::FIELDS),
         _ => return None,
     })
 }
@@ -541,16 +552,18 @@ mod tests {
     }
 
     #[test]
-    fn test_every_system_precompile_but_storage_credits_has_a_storage_layout() {
+    fn test_every_system_precompile_has_a_storage_layout() {
         for (address, _) in SYSTEM_PRECOMPILES {
-            let layout = storage_layout(*address);
-            assert_eq!(
-                layout.is_some(),
-                *address != STORAGE_CREDITS_ADDRESS,
-                "{address}"
-            );
+            assert!(storage_layout(*address).is_some(), "{address}");
         }
-        assert_eq!(storage_layout(PATH_USD_ADDRESS), Some(tip20::slots::FIELDS));
+        assert_eq!(
+            storage_layout(STORAGE_CREDITS_ADDRESS),
+            Some(StorageLayout::AddressKeyed { value_bytes: 8 })
+        );
+        assert_eq!(
+            storage_layout(PATH_USD_ADDRESS),
+            Some(StorageLayout::Fields(tip20::slots::FIELDS))
+        );
         assert_eq!(storage_layout(Address::ZERO), None);
     }
 

@@ -8,22 +8,20 @@
 //! invariants checked after every step. It exports the Tempo harness's C ABI, so the same loader
 //! runs either.
 
-mod consensus;
 mod engine;
-mod types;
 
 use core::ffi::c_int;
 
 use tempo_fuzz_engine::{Rejection, ffi};
 use tempo_fuzz_types::TempoHarnessOutcome;
 
-pub use consensus::ZoneConsensus;
 pub use engine::{L1, Zone};
-pub use types::{L1StateInput, ZoneHarnessInput};
+pub use tempo_fuzz_types::zone::{L1RecordedInput, L1StateInput, ZoneHarnessInput};
+pub use zone_evm::ZoneConsensus;
 
 /// Executes `input` on a zone that reads its L1 state. Returns the outcome and, unless its error
 /// is `None`, why it stopped short.
-pub fn run(input: ZoneHarnessInput) -> (TempoHarnessOutcome, Option<Rejection>) {
+pub fn run<T: Into<L1>>(input: ZoneHarnessInput<T>) -> (TempoHarnessOutcome, Option<Rejection>) {
     tempo_fuzz_engine::run(&Zone::new(input.l1), input.input)
 }
 
@@ -46,7 +44,7 @@ pub unsafe extern "C" fn tempo_fuzz_execute_with_result_v1(
         return ffi::reject_null();
     }
     let input = unsafe { core::slice::from_raw_parts(in_ptr, in_len) };
-    unsafe { ffi::execute(out_ptr, out_len, out_written, input, run) }
+    unsafe { ffi::execute(out_ptr, out_len, out_written, input, run::<L1StateInput>) }
 }
 
 /// Writes the bincode-encoded [`tempo_fuzz_types::TempoHarnessCapabilities`] to `out_ptr`.

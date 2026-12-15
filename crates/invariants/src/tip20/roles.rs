@@ -2,11 +2,14 @@
 
 use std::fmt;
 
-use alloy_primitives::{Address, B256, keccak256};
+use alloy_primitives::{Address, B256};
 use alloy_sol_types::{SolCall, SolEvent};
 use invariants_core::{Effects, Frame, check, ensure};
 use tempo_contracts::precompiles::IRolesAuth::RoleMembershipUpdated;
-use tempo_precompiles::tip20::TIP20Token;
+use tempo_precompiles::tip20::{
+    BURN_AT_ROLE, BURN_BLOCKED_ROLE, ISSUER_ROLE, PAUSE_ROLE, TIP20Token, UNPAUSE_ROLE,
+    roles::DEFAULT_ADMIN_ROLE,
+};
 
 use super::ITIP20;
 use crate::{
@@ -69,12 +72,23 @@ impl fmt::Display for RoleCall {
 fn required_role(frame: &Frame) -> Option<(&'static str, B256)> {
     let selector: [u8; 4] = frame.input.get(..4)?.try_into().ok()?;
     Some(match selector {
-        ITIP20::mintCall::SELECTOR => ("mint", keccak256("ISSUER_ROLE")),
-        ITIP20::mintWithMemoCall::SELECTOR => ("mintWithMemo", keccak256("ISSUER_ROLE")),
-        ITIP20::pauseCall::SELECTOR => ("pause", keccak256("PAUSE_ROLE")),
-        ITIP20::unpauseCall::SELECTOR => ("unpause", keccak256("UNPAUSE_ROLE")),
-        ITIP20::burnBlockedCall::SELECTOR => ("burnBlocked", keccak256("BURN_BLOCKED_ROLE")),
-        ITIP20::burnAtCall::SELECTOR => ("burnAt", keccak256("BURN_AT_ROLE")),
+        ITIP20::mintCall::SELECTOR => ("mint", ISSUER_ROLE),
+        ITIP20::mintWithMemoCall::SELECTOR => ("mintWithMemo", ISSUER_ROLE),
+        ITIP20::burnCall::SELECTOR => ("burn", ISSUER_ROLE),
+        ITIP20::burnWithMemoCall::SELECTOR => ("burnWithMemo", ISSUER_ROLE),
+        ITIP20::pauseCall::SELECTOR => ("pause", PAUSE_ROLE),
+        ITIP20::unpauseCall::SELECTOR => ("unpause", UNPAUSE_ROLE),
+        ITIP20::burnBlockedCall::SELECTOR => ("burnBlocked", BURN_BLOCKED_ROLE),
+        ITIP20::burnAtCall::SELECTOR => ("burnAt", BURN_AT_ROLE),
+        ITIP20::changeTransferPolicyIdCall::SELECTOR => {
+            ("changeTransferPolicyId", DEFAULT_ADMIN_ROLE)
+        }
+        ITIP20::setSupplyCapCall::SELECTOR => ("setSupplyCap", DEFAULT_ADMIN_ROLE),
+        ITIP20::setNextQuoteTokenCall::SELECTOR => ("setNextQuoteToken", DEFAULT_ADMIN_ROLE),
+        ITIP20::completeQuoteTokenUpdateCall::SELECTOR => {
+            ("completeQuoteTokenUpdate", DEFAULT_ADMIN_ROLE)
+        }
+        ITIP20::setLogoURICall::SELECTOR => ("setLogoURI", DEFAULT_ADMIN_ROLE),
         _ => return None,
     })
 }
@@ -115,7 +129,8 @@ fn role_calls<T>(
 /// A token's role-gated calls.
 pub const CHECKS: &[Check<Roles>] = &[check! {
     id: ROLE_AUTHZ,
-    doc: "Only an account holding a token's role calls the token directly for what the role gates: mint, pause, unpause, burnBlocked and burnAt.",
+    doc: "Only an account holding a token's role calls the token directly for what the role gates: mint, burn, pause, unpause, burnBlocked, burnAt, setSupplyCap, setLogoURI, changeTransferPolicyId and quote token updates.",
+    covers: ["TEMPO-TIP26", "TEMPO-TIP27", "TEMPO-TIP28", "TEMPO-TIP29"],
     over: |roles: &Roles| &roles.calls,
     judge: |_, call| ensure!(call.held?, "without the role {}", call.role),
 }];
@@ -137,7 +152,7 @@ mod tests {
     const MINTER: Address = address!("0x0000000000000000000000000000000000000a11");
 
     fn issuer() -> B256 {
-        keccak256("ISSUER_ROLE")
+        ISSUER_ROLE
     }
 
     fn mint(effects: Effects<Ran>, outcome: Outcome) -> Effects<Ran> {

@@ -40,9 +40,6 @@ pub struct PortalEncryptionKeyEntry {
 pub struct PortalDepositBucket {
     /// Queue hash through the checkpoint entry.
     pub hash: B256,
-    /// Reserved for the entry weight appended since bootstrap, through the checkpoint entry. Zero
-    /// while every entry weighs one unit.
-    pub cumulative_weight: u64,
 }
 
 /// Withdrawal queue stored by ZonePortal.
@@ -52,6 +49,35 @@ pub struct PortalWithdrawalQueue {
     tail: U256,
     #[expect(dead_code)]
     slots: Mapping<U256, B256>,
+}
+
+/// TIP-1150 `WithdrawalLimit` stored per token by ZonePortal, two slots.
+#[derive(Debug, Clone, Copy, Storable)]
+pub struct PortalWithdrawalLimit {
+    max_amount: u128,
+    period: u64,
+    available: u128,
+    updated_at: u64,
+}
+
+/// TIP-1150 queued withdrawal record, four slots per entry.
+#[derive(Debug, Clone, Copy, Storable)]
+pub struct PortalQueuedWithdrawal {
+    to: Address,
+    fallback_nonce: u64,
+    partly_paid: bool,
+    sender_tag: B256,
+    remaining: u128,
+    memo: B256,
+}
+
+/// TIP-1150 token queue stored per token by ZonePortal.
+#[derive(Debug, Clone, Storable)]
+pub struct PortalQueuedWithdrawals {
+    head: u64,
+    tail: u64,
+    #[expect(dead_code)]
+    entries: Mapping<U256, PortalQueuedWithdrawal>,
 }
 
 /// Canonical Solidity storage layout of the ZonePortal runtime installed at T10.
@@ -122,20 +148,14 @@ pub struct ZonePortalStorage {
     identity_enforced: bool,
     /// Deposit-queue checkpoints, stored in slot 29. Empty before bootstrap.
     deposit_buckets: Vec<PortalDepositBucket>,
-    /// Reserved for the cumulative entry weight appended since bootstrap, in slot 30. Zero while
-    /// every entry weighs one unit.
-    deposit_weight: u64,
-    /// Reserved for the lower bound on the entry weight settled since bootstrap, in slot 30. Zero
-    /// while every entry weighs one unit.
-    settled_deposit_weight: u64,
-    /// Tempo block whose first append or settlement fixed `deposit_price_tier`, in slot 30.
-    deposit_price_block: u64,
-    /// Congestion tier charged to deposits in `deposit_price_block`, in slot 30.
-    deposit_price_tier: u64,
-    /// `deposit_count` when checkpoints bootstrapped, stored in slot 31.
+    /// `deposit_count` when checkpoints bootstrapped, stored in slot 30.
     deposit_bucket_base: u64,
-    /// First checkpoint index not yet pruned, packed into slot 31.
+    /// First checkpoint index not yet pruned, packed into slot 30.
     next_deposit_bucket_to_prune: u64,
+    /// TIP-1150 per-token withdrawal limits, stored as a Solidity mapping in slot 31.
+    withdrawal_limits: Mapping<Address, PortalWithdrawalLimit>,
+    /// TIP-1150 per-token withdrawal queues, stored as a Solidity mapping in slot 32.
+    queued_withdrawals: Mapping<Address, PortalQueuedWithdrawals>,
 }
 
 impl ZonePortalStorage {

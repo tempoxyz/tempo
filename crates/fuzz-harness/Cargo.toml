@@ -29,6 +29,7 @@ bincode.workspace = true
 criterion.workspace = true
 tempo-chainspec.workspace = true
 tempo-contracts.workspace = true
+tempo-invariants.workspace = true
 tempo-primitives.workspace = true
 
 [[bench]]

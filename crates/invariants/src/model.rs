@@ -12,11 +12,11 @@ use tempo_precompiles::{
 use tempo_primitives::is_tip20_prefix;
 
 use crate::{
-    Check, Checked, Observe, Ran, StepChecked, TempoHardfork, Views,
-    configurable_account::LeafChange,
+    AccountState, BlockEnv, Change, Check, Checked, Observe, Ran, StepChecked, TempoHardfork,
+    Views,
     dex::STABLECOIN_DEX_ADDRESS,
     fee_amm::TIP_FEE_MANAGER_ADDRESS,
-    storage::{self, Change, Changed, Diff},
+    storage::{self, Changed, Diff},
 };
 
 /// What a runner checks: the accounts its state holds, and the step that led to it.
@@ -25,8 +25,8 @@ pub struct Scope<'a> {
     pub tokens: &'a [Address],
     /// The accounts whose balances to read, sorted.
     pub holders: &'a [Address],
-    /// The block's fee recipient.
-    pub beneficiary: Address,
+    /// Pre-execution block context.
+    pub block: BlockEnv,
     /// The accounts the step changed, sorted.
     pub changed: &'a [Address],
     /// What the step did and wrote to the protocol contracts, `None` for a state checked on its
@@ -51,6 +51,12 @@ pub trait Reader {
     /// Views of the state after the step, for reads that choose which models to check.
     fn after(&mut self) -> &mut Self::Views;
 
+    /// The hardfork at which the step ran.
+    fn spec(&self) -> TempoHardfork;
+
+    /// Whether the chain runs `address` as a precompile.
+    fn is_precompile(&self, address: &Address) -> bool;
+
     /// Reads the model `at` names at `contract` after the step and, with a step, before it, and
     /// runs its checks and step checks. A read that fails breaks `view`.
     fn check<M>(&mut self, at: M::At<'_>, contract: Address, view: &'static str)
@@ -58,19 +64,19 @@ pub trait Reader {
         M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>;
 
     /// The word at `address`'s `slot` after the step, `None` when the state lacks it.
-    fn sload(&self, address: Address, slot: U256) -> Option<U256>;
+    fn sload(&mut self, address: Address, slot: U256) -> Option<U256>;
 
     /// The value `slot` holds after the step, `None` when the state lacks it.
-    fn read<T: Storable>(&self, slot: &Slot<T>) -> Option<T> {
+    fn read<T: Storable>(&mut self, slot: &Slot<T>) -> Option<T> {
         Some(storage::value(
             self.sload(slot.address(), slot.slot())?,
             slot.ctx(),
         ))
     }
 
-    /// An account's leaf before and after the step, `None` for a state checked on its own or one
-    /// that lacks the account.
-    fn leaf(&mut self, account: Address) -> Option<LeafChange>;
+    /// An account's state before and after the step, `None` for a state checked on its own or
+    /// one that lacks the account.
+    fn account(&mut self, account: Address) -> Option<Change<AccountState>>;
 
     /// Runs `checks` on `ctx`, a model the area built itself.
     fn run<C>(&mut self, checks: &[Check<C>], ctx: &C);
@@ -135,7 +141,7 @@ pub fn logged_addresses<'a>(
 
 /// `slot`'s value before and after the step, `None` when the state lacks it.
 pub(crate) fn around<R: Reader, T: Storable + Copy>(
-    reader: &R,
+    reader: &mut R,
     diff: &Diff,
     slot: &Slot<T>,
 ) -> Option<Change<T>> {

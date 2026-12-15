@@ -108,6 +108,17 @@ pub async fn fetch_range_len(
         read(slots::DEPOSIT_BUCKETS),
         read(slots::DEPOSIT_BUCKET_BASE),
     )?;
+    range_len(count_word, buckets_word, base_word, owed)
+}
+
+/// Returns how many of the `owed` entries fall in the range of a full Zone import, from the
+/// Portal's deposit count, deposit-bucket length and deposit-bucket base slots at its anchor.
+pub fn range_len(
+    count_word: U256,
+    buckets_word: U256,
+    base_word: U256,
+    owed: usize,
+) -> eyre::Result<usize> {
     let head: u64 = extract_from_word(count_word, slots::DEPOSIT_COUNT_OFFSET, u64::BYTES)?;
     let checkpoint_base = (!buckets_word.is_zero())
         .then(|| extract_from_word(base_word, slots::DEPOSIT_BUCKET_BASE_OFFSET, u64::BYTES))

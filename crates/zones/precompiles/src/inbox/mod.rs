@@ -653,13 +653,17 @@ impl ZoneInbox {
         token: Address,
         owner: Address,
     ) -> ZoneResult<u128> {
-        if msg_sender != owner
-            && !l1.has_portal_role(
+        let authorized = if msg_sender == owner {
+            true
+        } else if self.storage.spec().is_t15() {
+            msg_sender.is_zero() || ZoneIdentity::new().can_read(msg_sender, owner)?
+        } else {
+            l1.has_portal_role(
                 msg_sender,
                 tempo_contracts::zones::ZonePortal::Role::Sequencer,
             )?
-            && !(self.storage.spec().is_t15() && ZoneIdentity::new().can_read(msg_sender, owner)?)
-        {
+        };
+        if !authorized {
             return Err(ZonePrecompileError::Inbox(ZoneInboxError::Unauthorized(
                 IZoneInbox::Unauthorized {},
             )));
