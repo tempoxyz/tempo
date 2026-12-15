@@ -5,7 +5,8 @@
 //! |---|---|
 //! | secp256k1 | `r` = tag of digest and signer, `s` = the signer's address (never zero) |
 //! | P256, WebAuthn | `r` = tag of digest and public key, `s` = 1 |
-//! | SLH-DSA-128s, ML-DSA-65 | tag of public key and digest, then 0xff with every 256th byte zero |
+//! | SLH-DSA-128s | tag of public key and digest, then 0xff with every 256th byte zero |
+//! | ML-DSA-65 | same padding, plus 17 zero bytes before the six hint counters |
 //! | Ed25519 | tag of key, namespace and message, then 32 zero bytes |
 //! | P-384, COSE | tag of key and digest, then 64 zero bytes |
 //! | P-384, X.509 | DER `SEQUENCE { INTEGER tag, INTEGER 1 }` of the same tag |
@@ -162,7 +163,13 @@ pub fn ml_dsa_65(
     key: &[u8; ML_DSA_65_PUBLIC_KEY_LENGTH],
     digest: &B256,
 ) -> [u8; ML_DSA_65_SIGNATURE_LENGTH] {
-    pq_padded(tag(Scheme::MlDsa65, &[key, digest.as_slice()]))
+    let mut sig =
+        pq_padded::<ML_DSA_65_SIGNATURE_LENGTH>(tag(Scheme::MlDsa65, &[key, digest.as_slice()]));
+    // Real ML-DSA-65 signatures averaged 29 zeros, including unused hint slots.
+    // The uniform padding supplies 12. Leave the six trailing counters untouched.
+    let end = sig.len() - 6;
+    sig[end - 17..end].fill(0);
+    sig
 }
 
 /// The Ed25519 mock by `key` over `message` in `namespace`.
@@ -345,10 +352,7 @@ mod tests {
             slh[32..].iter().filter(|&&b| b == 0).count(),
             SLH_DSA_128S_SIGNATURE_LENGTH / 256
         );
-        assert_eq!(
-            ml[32..].iter().filter(|&&b| b == 0).count(),
-            ML_DSA_65_SIGNATURE_LENGTH / 256
-        );
+        assert_eq!(ml[32..].iter().filter(|&&b| b == 0).count(), 29);
         assert!(!crate::crypto::verify_slh_dsa_128s(
             &slh_key,
             &slh[..slh.len() - 1],
