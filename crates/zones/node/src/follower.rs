@@ -44,7 +44,7 @@ use zone_sequencer::{
 };
 
 use crate::{
-    replication::{decode_peer_block, decode_peer_block_number},
+    replication::{PeerBlock, decode_peer_block, decode_peer_block_number},
     settlement_attestation::{AttestationContext, build_settlement_attestation},
 };
 
@@ -498,12 +498,15 @@ where
                 return true;
             }
         };
-        let peer_block = PendingPeerBlock {
-            encoded: encoded.into_boxed_slice(),
-            live_sender,
-        };
         if number <= best {
-            match self.import_peer_block(peer_block).await {
+            let decoded = match decode_peer_block(&encoded) {
+                Ok(decoded) => decoded,
+                Err(err) => {
+                    tracing::error!(target: "zone::p2p", %err, "Rejected malformed peer block");
+                    return true;
+                }
+            };
+            match self.import_peer_block(decoded, live_sender).await {
                 Ok(PeerBlockImportOutcome::Cancelled) => return false,
                 Ok(PeerBlockImportOutcome::TimedOut { .. }) => {
                     tracing::warn!(target: "zone::p2p", "Dropping peer block whose L1 anchor was not observed before the import deadline");
@@ -516,6 +519,10 @@ where
             }
             return true;
         }
+        let peer_block = PendingPeerBlock {
+            encoded: encoded.into_boxed_slice(),
+            live_sender,
+        };
         self.backfill.observe_block(number, best);
         let dropped = self.pending.insert(number, peer_block);
         if !dropped.is_empty() {
@@ -558,15 +565,16 @@ where
             let Some(block) = self.pending.take_next_after(head) else {
                 return Ok(PeerBlockImportOutcome::Imported);
             };
-            self.import_peer_block(block).await?;
+            let decoded = decode_peer_block(&block.encoded)?;
+            self.import_peer_block(decoded, block.live_sender).await?;
         }
     }
 
     async fn import_peer_block(
         &self,
-        peer_block: PendingPeerBlock,
+        decoded: PeerBlock,
+        live_sender: Option<P2pPeerId>,
     ) -> eyre::Result<PeerBlockImportOutcome> {
-        let decoded = decode_peer_block(&peer_block.encoded)?;
         let block = SealedBlock::seal_slow(decoded.block);
         let block_number = block.number();
         let hash = block.hash();
@@ -584,7 +592,7 @@ where
             if existing.hash() == hash {
                 // Live duplicates cannot advance local state. Ignore them before doing body-root
                 // work; backfill responses still reconcile a raced canonical import below.
-                if peer_block.live_sender.is_some() {
+                if live_sender.is_some() {
                     debug!(target: "zone::p2p", block_number, ?hash, "Ignoring duplicate live block");
                     return Ok(PeerBlockImportOutcome::Imported);
                 }
@@ -672,7 +680,7 @@ where
         // recovery overrides. Backfilled blocks carry no producer claim.
         validate_live_block_sender(
             &self.context.schedule,
-            peer_block.live_sender.as_ref(),
+            live_sender.as_ref(),
             leader_anchor,
             block_number,
         )?;
