@@ -331,11 +331,7 @@ where
         let has_paused_tokens = !updates.paused_tokens.is_empty();
         let has_quote_token_updates = !updates.quote_token_updates.is_empty();
         // Liquidity is only re-checked when admission checks it.
-        let check_liquidity = !self
-            .reth_pool
-            .validator()
-            .validator()
-            .disable_fee_amm_check;
+        let check_liquidity = !self.reth_pool.validator().validator().disable_fee_amm_check;
         let has_transfer_policy_updates = !updates.transfer_policy_updates.is_empty();
         let mut fee_payer_authorized_cache: HashMap<(Address, Address), bool> = HashMap::default();
         let has_keychain_subject_updates = updates.has_keychain_subject_updates();
