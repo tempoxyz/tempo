@@ -8,9 +8,10 @@
 
 pub mod dispatch;
 
-use std::collections::HashSet;
-
-use alloy::sol_types::SolCall;
+use alloy::{
+    primitives::map::{AddressSet, SelectorSet},
+    sol_types::SolCall,
+};
 use tempo_contracts::precompiles::{AccountKeychainError, AccountKeychainEvent, ITIP20};
 pub use tempo_contracts::precompiles::{
     IAccountKeychain,
@@ -364,7 +365,8 @@ impl AccountKeychain {
         // TIP-1011 fields are hardfork-gated at T3, so reject them before mutating state.
         let allowed_call_configs = if is_t3 {
             if config.enforceLimits {
-                let mut seen_tokens = HashSet::with_capacity(config.limits.len());
+                let mut seen_tokens =
+                    AddressSet::with_capacity_and_hasher(config.limits.len(), Default::default());
                 for limit in &config.limits {
                     if !seen_tokens.insert(limit.token) {
                         return Err(AccountKeychainError::invalid_spending_limit().into());
@@ -1108,7 +1110,7 @@ impl AccountKeychain {
             return Ok(());
         }
 
-        let mut seen_targets = HashSet::new();
+        let mut seen_targets = AddressSet::default();
         for scope in scopes {
             if !seen_targets.insert(scope.target) {
                 return Err(AccountKeychainError::invalid_call_scope().into());
@@ -1168,7 +1170,7 @@ impl AccountKeychain {
             return Err(AccountKeychainError::invalid_call_scope().into());
         }
 
-        let mut selectors = HashSet::new();
+        let mut selectors = SelectorSet::default();
         for rule in rules {
             if !sort_selectors && !selectors.insert(rule.selector) {
                 return Err(AccountKeychainError::invalid_call_scope().into());
