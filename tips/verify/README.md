@@ -8,8 +8,8 @@ This directory contains Solidity spec verification tests and fuzz harnesses for 
 
 The checked-in `foundry.toml` uses two profiles, which default to the Tempo T6 hardfork and run against a Tempo-native EVM with enabled Rust precompiles:
 
-- `default`: config for standard Foundry build/fmt/ABI tasks. Lighter optimizer and fuzz/invariant settings, for quicker output.
-- `fuzz500`: config for extended invariant runs.
+- `default`: config for standard Foundry build/fmt/ABI tasks. Lighter optimizer and fuzz settings, for quicker output.
+- `next`: runs the suite against the next Tempo hardfork.
 
 ## Running Tests
 
@@ -34,16 +34,9 @@ Run a specific test:
 forge test --match-test test_mint
 ```
 
-Use the lighter CI profile when you want to match CI settings locally:
+Run against the next hardfork, as CI does:
 
 ```bash
 cd tips/verify
-FOUNDRY_PROFILE=fuzz500 forge test -vvv
-```
-
-If you frequently want the extended invariant profile by default, set it in your shell:
-
-```bash
-export FOUNDRY_PROFILE=fuzz500
-forge test
+FOUNDRY_PROFILE=next forge test -vvv
 ```
