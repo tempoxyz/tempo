@@ -1047,7 +1047,7 @@ Keychain keys allow session keys and scoped access keys to authenticate to the R
 
 The RPC uses a default-deny model. Any method not explicitly listed returns `-32601` (method not found). Exposed methods fall into two categories:
 
-**Allowed.** `eth_chainId`, `eth_blockNumber`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_getBlockByNumber` and `eth_getBlockByHash` (without full transactions), `eth_syncing`, `eth_coinbase`, `net_version`, `net_listening`, `web3_clientVersion`, `web3_sha3`, `zone_getAuthorizationTokenInfo`, `zone_getZoneInfo`, and `zone_getEncryptionKey`.
+**Allowed.** `eth_chainId`, `eth_blockNumber`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_syncing`, `eth_coinbase`, `net_version`, `net_listening`, `web3_clientVersion`, `web3_sha3`, `zone_getAuthorizationTokenInfo`, `zone_getZoneInfo`, and `zone_getEncryptionKey`.
 
 **Recipient- or creator-scoped.** `zone_deriveDepositAddresses` derives TIP-1094 deposit addresses only for a master ID whose recipient or registration-named creator is the authenticated account, from the last settled zone block. The response names the master ID's recipient and creator.
 
@@ -1062,10 +1062,11 @@ Fee quotes are caller-independent: `eth_gasPrice` returns the fixed T1 gas price
 - `eth_sendRawTransaction`, `eth_sendRawTransactionSync`: reject if the transaction sender does not match the authenticated account.
 - `eth_fillTransaction`: fills but does not sign an unsigned transaction, with the same authenticated `from` enforcement as simulation methods.
 - `eth_call`, `eth_estimateGas`: `from` must equal the authenticated account. Account-indexed reads are then protected by the execution-level access controls described in [Privacy Modifications](#privacy-modifications), including for nested calls. At a block other than `latest` or `pending`, the call fails with `Unauthorized()` if it makes a read through `ZoneIdentity.canRead` that the latest block denies, like the methods above, even a read that would not revert, such as `canRead` itself. State override sets and block override objects are rejected.
+- `eth_getBlockByNumber`, `eth_getBlockByHash`: the block as the caller sees it, with or without full transactions (see [Block Responses](#block-responses)).
 - `eth_getLogs`, `eth_getFilterLogs`, `eth_getFilterChanges`: filtered to TIP-20 and withdrawal request events where one account the caller may read is a relevant party, or to the `ZoneIdentity` events of one org the caller may read (see [Event Filtering](#event-filtering)).
 - `eth_newFilter`, `eth_newBlockFilter`, `eth_uninstallFilter`: allowed. Only the account that created a filter can poll or uninstall it. A log filter is scoped to one account or org like `eth_getLogs`, and read access is rechecked on every poll.
 
-Methods outside this allowlist are not classified separately as restricted or disabled. Raw state and full block endpoints, mining and mempool methods, and all `debug_*`, `admin_*`, and `txpool_*` methods return `-32601`. Sequencers and operators use the unrestricted RPC on port 8545 instead of receiving elevated access through an authorization token. Requests for full transactions through the otherwise-allowed `eth_getBlockByNumber` and `eth_getBlockByHash` methods return `-32005` and must likewise use the unrestricted endpoint.
+Methods outside this allowlist are not classified separately as restricted or disabled. Raw state and full block endpoints, mining and mempool methods, and all `debug_*`, `admin_*`, and `txpool_*` methods return `-32601`. Sequencers and operators use the unrestricted RPC on port 8545 instead of receiving elevated access through an authorization token.
 
 **Note on timing side channel attacks:** Scoped methods returning empty values could technically be timed to estimate if the values exist. However, (1) Benchmarked timing differences are very small and (2) The values like `transactionHash` etc... can't be correlated to actual user data, so any leaked signal is not material.
 
@@ -1073,8 +1074,8 @@ Methods outside this allowlist are not classified separately as restricted or di
 
 Block responses from the redacted RPC are modified:
 
-- The `transactions` field is always an empty array, regardless of the `include_transactions` parameter.
-- Header fields that reveal aggregate execution activity are zeroed or emptied: `gasUsed`, `transactionsRoot`, `receiptsRoot`, `stateRoot`, `extraData`, `logsBloom`, `size`, optional blob gas fields (`blobGasUsed`, `excessBlobGas`), and optional withdrawal fields (`withdrawals`, `withdrawalsRoot`). The Bloom filter summarizes all log topics and emitting addresses in the block, and the other redacted fields reveal transaction count, payload size, state changes, receipt/log activity, blob usage, or withdrawal activity.
+- `transactions` holds only the transactions whose sender the caller may read (its own, or those `ZoneIdentity.canRead` allows at the latest block), in block order, as hashes or, when full transactions are requested, as objects. Each object has `transactionIndex` `0`, as `eth_getTransactionByHash` returns it, so neither the list nor its indices reveal other transactions in the block. Their receipts and logs come from `eth_getTransactionReceipt` and `eth_getLogs`.
+- Header fields that reveal aggregate execution activity are zeroed or emptied: `gasUsed`, `transactionsRoot`, `receiptsRoot`, `stateRoot`, `extraData`, `logsBloom`, `size`, optional blob gas fields (`blobGasUsed`, `excessBlobGas`), optional withdrawal fields (`withdrawals`, `withdrawalsRoot`), and the optional `requestsHash` and `blockAccessListHash` commitments. The Bloom filter summarizes all log topics and emitting addresses in the block, and the other redacted fields reveal transaction count, payload size, state changes, receipt/log activity, blob usage, or withdrawal activity.
 - Public block identity and timing fields such as `number`, `hash`, `parentHash`, `timestamp`, and fee metadata remain visible.
 
 Sequencers and operators retrieve full block data from the unrestricted RPC on port 8545.
@@ -1117,7 +1118,7 @@ To avoid leaking how much activity occurred in a block, some fields of returned 
 
 WebSocket connections follow the same authorization model. The authorization token is provided during the handshake and scopes all subscriptions for that connection.
 
-- `eth_subscribe("newHeads")`: allowed, pushes block headers with the same header redaction as HTTP block responses.
+- `eth_subscribe("newHeads")`: allowed, pushes each new block as the subscriber sees it, the same as `eth_getBlockByHash` without full transactions (see [Block Responses](#block-responses)): the redacted header with `transactions` listing the hashes of the transactions the subscriber may read.
 - `eth_subscribe("logs")`: scoped to one account or org using the same event filtering rules, with read access rechecked for every new block.
 - `eth_subscribe("newPendingTransactions")`: disabled.
 
@@ -1160,7 +1161,6 @@ Authentication failures are HTTP errors with an empty body, not JSON-RPC errors:
 |------|---------|------|
 | `-32003` | Transaction rejected | Sender mismatch on `eth_sendRawTransaction` |
 | `-32004` | Account mismatch | `from` mismatch on `eth_call` / `eth_estimateGas` |
-| `-32005` | Sequencer only | Full block transactions require the unrestricted operator RPC |
 | `-32006` | Method disabled | WebSocket subscription kind is not available on zones |
 | `-32601` | Method not found | Method is not exposed by the redacted RPC allowlist |
 

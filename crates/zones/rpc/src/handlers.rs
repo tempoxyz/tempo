@@ -86,7 +86,8 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
         auth: AuthContext,
     ) -> BoxFut<'_>;
 
-    /// `eth_getBlockByNumber(number, full)` — returns a block by number.
+    /// `eth_getBlockByNumber(number, full)` — returns a block by number as `auth.caller` sees
+    /// it: see [`crate::block_view::filter_block`].
     fn block_by_number(
         &self,
         number: BlockNumberOrTag,
@@ -94,7 +95,8 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
         auth: AuthContext,
     ) -> BoxFut<'_>;
 
-    /// `eth_getBlockByHash(hash, full)` — returns a block by hash.
+    /// `eth_getBlockByHash(hash, full)` — returns a block by hash as `auth.caller` sees it: see
+    /// [`crate::block_view::filter_block`].
     fn block_by_hash(&self, hash: B256, full: bool, auth: AuthContext) -> BoxFut<'_>;
 
     /// `eth_getTransactionByHash(hash)` — returns a transaction by hash.
@@ -373,7 +375,7 @@ async fn handle_web3_sha3(id: Value, raw: &str) -> JsonRpcResponse {
     api_result(id, Method::Web3Sha3, crate::types::to_raw(&keccak256(data)))
 }
 
-/// Handle `eth_getBlockByNumber`. Rejects `full=true` on the redacted RPC.
+/// Handle `eth_getBlockByNumber`.
 async fn handle_get_block_by_number(
     id: Value,
     raw: &str,
@@ -390,10 +392,6 @@ async fn handle_get_block_by_number(
     };
     let number = normalize_block_number(number);
 
-    if full {
-        return JsonRpcResponse::error(id, JsonRpcError::sequencer_only());
-    }
-
     api_result(
         id,
         Method::EthGetBlockByNumber,
@@ -401,7 +399,7 @@ async fn handle_get_block_by_number(
     )
 }
 
-/// Handle `eth_getBlockByHash`. Rejects `full=true`.
+/// Handle `eth_getBlockByHash`.
 async fn handle_get_block_by_hash(
     id: Value,
     raw: &str,
@@ -412,10 +410,6 @@ async fn handle_get_block_by_hash(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-
-    if full {
-        return JsonRpcResponse::error(id, JsonRpcError::sequencer_only());
-    }
 
     api_result(
         id,
@@ -1112,7 +1106,7 @@ mod tests {
                 .error
             {
                 assert!(
-                    ![-32601, -32005, -32006].contains(&error.code),
+                    ![-32601, -32006].contains(&error.code),
                     "registered method {name} was rejected by dispatch policy: {error}"
                 );
             }

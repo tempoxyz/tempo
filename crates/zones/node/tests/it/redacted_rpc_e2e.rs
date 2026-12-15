@@ -17,7 +17,7 @@ use alloy::{
     signers::local::PrivateKeySigner,
 };
 use alloy_eips::eip2718::Encodable2718;
-use alloy_provider::ProviderBuilder;
+use alloy_provider::{Provider as _, ProviderBuilder};
 use alloy_signer::SignerSync;
 use alloy_sol_types::{SolCall, SolError};
 use futures::{SinkExt, StreamExt};
@@ -1386,8 +1386,7 @@ async fn test_simulation_validation_rejects_create_and_overrides() -> eyre::Resu
     Ok(())
 }
 
-/// Block access control: full=true is rejected for all callers;
-/// full=false returns redacted blocks without activity-derived commitments.
+/// A caller with no transactions in a block gets it redacted, with or without full transactions.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_block_access_control() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -1397,22 +1396,17 @@ async fn test_block_access_control() -> eyre::Result<()> {
 
     let user_signer = PrivateKeySigner::random();
 
-    // full=true → rejected with -32005
-    let resp = ctx
-        .call_as_user(
-            "eth_getBlockByNumber",
-            serde_json::json!(["latest", true]),
-            &user_signer,
-        )
-        .await?;
-    let error = resp.get("error").expect("full=true should be rejected");
-    assert_eq!(
-        error["code"].as_i64().unwrap(),
-        -32005,
-        "full=true should return -32005"
-    );
+    for full in [true, false] {
+        let resp = ctx
+            .call_as_user(
+                "eth_getBlockByNumber",
+                serde_json::json!(["latest", full]),
+                &user_signer,
+            )
+            .await?;
+        assert_redacted_block(resp.get("result").expect("should have result"));
+    }
 
-    // full=false → redacted block (empty txs, zeroed logsBloom)
     let resp = ctx
         .call_as_user(
             "eth_getBlockByNumber",
@@ -1421,7 +1415,6 @@ async fn test_block_access_control() -> eyre::Result<()> {
         )
         .await?;
     let block = resp.get("result").expect("should have result");
-    assert_redacted_block(block);
 
     let block_hash = block["hash"].as_str().expect("block should have hash");
     let resp = ctx
@@ -1432,6 +1425,95 @@ async fn test_block_access_control() -> eyre::Result<()> {
         )
         .await?;
     assert_redacted_block(resp.get("result").expect("should have result"));
+
+    Ok(())
+}
+
+/// `eth_getBlockByHash` and `eth_subscribe("newHeads")` return exactly the caller's view of the
+/// full block: only the transactions it sent, in either transaction form.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_block_lists_only_the_callers_transactions() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let owner_signer = l1_dev_signer();
+    let owner = owner_signer.address();
+    let outsider_signer = PrivateKeySigner::random();
+    let spender = PrivateKeySigner::random().address();
+
+    for signer in [&owner_signer, &outsider_signer] {
+        ctx.inject_deposit(
+            PATH_USD_ADDRESS,
+            signer.address(),
+            signer.address(),
+            1_000_000,
+        )
+        .await?;
+    }
+
+    let mut owner_ws =
+        connect_redacted_rpc_ws(&ctx.redacted_rpc_url, &ctx.user_token(&owner_signer)).await?;
+    let subscription = ws_subscribe(&mut owner_ws, json!(["newHeads"])).await?;
+
+    let mut pending = Vec::new();
+    for (signer, amount) in [(&owner_signer, 111u64), (&outsider_signer, 222u64)] {
+        let provider = ProviderBuilder::new()
+            .wallet(signer.clone())
+            .connect_http(ctx.zone.http_url().clone());
+        pending.push(
+            ContractTip20::new(PATH_USD_ADDRESS, &provider)
+                .approve(spender, U256::from(amount))
+                .gas_price(u128::from(TEMPO_T0_BASE_FEE))
+                .gas(TIP20_TX_GAS)
+                .send()
+                .await?,
+        );
+    }
+    let owner_hash = *pending[0].tx_hash();
+    ctx.fixture.inject_empty_block(ctx.zone.deposit_queue());
+    let mut receipts = Vec::new();
+    for pending in pending {
+        receipts.push(pending.get_receipt().await?);
+    }
+    let block_hash = receipts[0]
+        .block_hash
+        .expect("owner receipt should name its block");
+    assert_eq!(
+        receipts[1].block_hash,
+        Some(block_hash),
+        "both approvals should share a block"
+    );
+
+    let source: zone_rpc::block_view::RpcBlock = ProviderBuilder::new()
+        .connect_http(ctx.zone.http_url().clone())
+        .raw_request("eth_getBlockByHash".into(), (block_hash, true))
+        .await?;
+
+    for full in [true, false] {
+        let resp = ctx
+            .call_as_user(
+                "eth_getBlockByHash",
+                json!([block_hash, full]),
+                &owner_signer,
+            )
+            .await?;
+        let view: zone_rpc::block_view::RpcBlock = serde_json::from_value(resp["result"].clone())?;
+        zone_rpc::block_view::verify(&source, |sender| sender == owner, full, &view)?;
+        let hashes = view.transactions.hashes().collect::<Vec<_>>();
+        assert_eq!(hashes, [owner_hash], "full={full}");
+    }
+
+    let notification = loop {
+        let notification = ws_next_json(&mut owner_ws).await?;
+        assert_eq!(notification["params"]["subscription"], subscription);
+        if notification["params"]["result"]["hash"] == block_hash.to_string() {
+            break notification;
+        }
+    };
+    let view: zone_rpc::block_view::RpcBlock =
+        serde_json::from_value(notification["params"]["result"].clone())?;
+    zone_rpc::block_view::verify(&source, |sender| sender == owner, false, &view)?;
+    assert_eq!(view.transactions.hashes().collect::<Vec<_>>(), [owner_hash]);
 
     Ok(())
 }

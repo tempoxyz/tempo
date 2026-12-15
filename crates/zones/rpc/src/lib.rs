@@ -7,6 +7,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod auth;
+pub mod block_view;
 pub mod config;
 pub mod debug;
 pub mod error;
