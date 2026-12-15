@@ -688,7 +688,6 @@ mod tests {
 
     use alloy_sol_types::{SolEvent, SolValue};
     use alloy_transport::mock::Asserter;
-    use std::cell::RefCell;
     use tokio::sync::Notify;
 
     const TOKEN: Address = address!("0x20c0000000000000000000000000000000000001");
