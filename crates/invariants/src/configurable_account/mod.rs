@@ -1,8 +1,8 @@
 //! Configurable accounts (TIP-1107, TIP-1111, TIP-1113).
 
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
-use alloy_primitives::{Address, B256, KECCAK256_EMPTY, Log};
+use alloy_primitives::{Address, B256, Log};
 use alloy_sol_types::SolEvent;
 use tempo_contracts::precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS,
@@ -10,7 +10,7 @@ use tempo_contracts::precompiles::{
 };
 
 use crate::{
-    Checked as _, Observe, ObserveError, Tx, Views,
+    AccountState, Change, Checked as _, Observe, ObserveError, Tx, Views,
     model::{Reader, Scope},
     optional, view_many,
 };
@@ -33,21 +33,22 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         return;
     };
     let delegates = delegate_grants(ACCOUNT_KEYCHAIN_ADDRESS, scope.logs(), tx);
+    let sender = tx.signer();
     let mut accounts: Vec<Address> = scope
         .changed
         .iter()
         .copied()
-        .chain([tx.sender])
+        .chain([sender])
         .chain(tx.authority.accounts())
         .chain(delegates.iter().map(|g| g.delegate))
         .collect();
     accounts.sort_unstable();
     accounts.dedup();
-    let admins = tx.authority.admin_queries(tx.sender);
+    let admins = tx.authority.admin_queries(sender);
     let keys: Vec<_> = tx
         .authority
         .access_keys()
-        .map(|(key, _)| (tx.sender, key))
+        .map(|(key, _)| (sender, key))
         .collect();
     let at = At {
         precompile: CONFIGURABLE_ACCOUNT_ADDRESS,
@@ -60,9 +61,9 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let leaves = Leaves {
         of: accounts
             .iter()
-            .filter_map(|&account| Some((account, reader.leaf(account)?)))
+            .filter_map(|&account| Some((account, reader.account(account)?)))
             .collect(),
-        tx: tx.clone(),
+        tx: Arc::clone(tx),
         delegates,
     };
     reader.run(Leaves::CHECKS, &leaves);
@@ -236,6 +237,14 @@ impl Authority {
             .map(|k| (sender, k.account))
             .collect()
     }
+
+    /// The resolved fee payer: the fee-payer signature's signer if present, otherwise `sender`.
+    pub fn fee_payer(&self, sender: Address) -> Address {
+        self.keys
+            .iter()
+            .find(|k| k.role == Role::FeePayer)
+            .map_or(sender, |k| k.account)
+    }
 }
 
 /// What a signature authorizes.
@@ -313,35 +322,11 @@ pub struct Grant {
     pub key_id: Address,
 }
 
-/// One account's leaf fields the configurable-account checks read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Leaf {
-    /// Zero without a configuration.
-    pub commitment: B256,
-    /// `keccak256("")` for an account without code, or one that does not exist.
-    pub code_hash: B256,
-}
-
-impl Leaf {
-    /// The leaf of an account that does not exist.
-    pub const EMPTY: Self = Self {
-        commitment: B256::ZERO,
-        code_hash: KECCAK256_EMPTY,
-    };
-}
-
-/// One account's leaf before and after a transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LeafChange {
-    pub before: Leaf,
-    pub after: Leaf,
-}
-
 /// Each changed or signing account's leaf before and after a transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Leaves {
-    pub of: BTreeMap<Address, LeafChange>,
-    pub tx: Tx,
+    pub of: BTreeMap<Address, Change<AccountState>>,
+    pub tx: Arc<Tx>,
     /// The grants to configurable delegates the transaction made.
     pub delegates: Vec<DelegateGrant>,
 }
@@ -380,7 +365,7 @@ pub fn delegate_grants<'a>(
                 .grant
                 .filter(|g| g.key_type == spec::CONFIGURABLE_KEY_TYPE)
                 .map(|g| DelegateGrant {
-                    parent: tx.sender,
+                    parent: tx.signer(),
                     delegate: g.key_id,
                 }),
         )

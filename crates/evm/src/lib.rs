@@ -19,7 +19,6 @@ mod handler;
 mod instructions;
 #[cfg(feature = "jit")]
 pub mod jit;
-mod signature_gas;
 #[cfg(test)]
 mod test_utils;
 mod transaction;
@@ -75,9 +74,6 @@ use tempo_chainspec::{
 };
 use tempo_precompiles::{error::Result as TempoResult, storage::StorageActions};
 use tempo_primitives::{Block, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope};
-
-#[cfg(feature = "engine")]
-use rayon as _;
 
 /// Fully resolved Tempo execution environment.
 pub type TempoEvmEnv = EthEvmEnv<TempoEvmTypes>;

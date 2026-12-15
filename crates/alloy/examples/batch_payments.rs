@@ -3,12 +3,14 @@
 //! Run with: `cargo run --example batch_payments`
 
 use alloy::{
-    primitives::{Address, U256, address},
+    primitives::{U256, address},
     providers::{Provider, ProviderBuilder},
     sol_types::SolCall,
 };
 use tempo_alloy::{
-    TempoNetwork, contracts::precompiles::ITIP20, primitives::transaction::Call,
+    TempoNetwork,
+    contracts::precompiles::{ITIP20, PATH_USD_ADDRESS},
+    primitives::transaction::Call,
     rpc::TempoTransactionRequest,
 };
 
@@ -20,7 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let recipient1 = address!("0x742d35Cc6634C0532925a3b844Bc9e7595f0bEbb");
     let recipient2 = address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
-    let token_address: Address = address!("0x20c0000000000000000000000000000000000001");
+    let token_address = PATH_USD_ADDRESS; // pathUSD
 
     let pending = provider
         .send_transaction(TempoTransactionRequest {

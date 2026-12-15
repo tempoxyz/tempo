@@ -31,7 +31,9 @@ use std::{
 
 use alloy_consensus::transaction::TxHashRef;
 use alloy_primitives::{Address, B256, Keccak256, U256, map::B256Map};
+use imbl::OrdMap;
 use parking_lot::{Mutex, RwLock};
+use rayon::prelude::{IntoParallelRefMutIterator, ParallelIterator};
 use reth_evm::{BlockExecutionError, BlockValidationError};
 use reth_trie_common::{EMPTY_ROOT_HASH, HashBuilder, Nibbles};
 use reth_trie_sparse::{
@@ -109,10 +111,10 @@ pub enum Error {
 
 /// The set of unexpired replay hashes at one block, with its root.
 ///
-/// Cloning is cheap: buckets are shared and copied on write.
+/// Snapshots share the ordered bucket map and bucket tries; updates copy only touched paths.
 #[derive(Debug, Clone)]
 pub struct ExpiringNonceSet {
-    buckets: BTreeMap<u64, Arc<Bucket>>,
+    buckets: OrdMap<u64, Arc<Bucket>>,
     root: B256,
     /// Whether the set was derived under T16 rules. A pre-T16 (shadow) set is not the parent set
     /// of the first T16 block, which starts empty.
@@ -125,7 +127,7 @@ pub struct ExpiringNonceSet {
 impl Default for ExpiringNonceSet {
     fn default() -> Self {
         Self {
-            buckets: BTreeMap::new(),
+            buckets: OrdMap::new(),
             root: EMPTY_ROOT_HASH,
             authoritative: false,
             witness_keys: false,
@@ -202,10 +204,27 @@ impl ExpiringNonceSet {
     }
 
     fn drop_expired(&mut self, timestamp: u64) {
-        self.buckets = match timestamp.checked_add(1) {
-            Some(first_live) => self.buckets.split_off(&first_live),
-            None => BTreeMap::new(),
-        };
+        if self
+            .buckets
+            .get_min()
+            .is_none_or(|(expiry, _)| *expiry > timestamp)
+        {
+            return;
+        }
+        if self
+            .buckets
+            .get_max()
+            .is_some_and(|(expiry, _)| *expiry <= timestamp)
+        {
+            self.buckets = OrdMap::new();
+            return;
+        }
+        // Removing the expired prefix preserves sharing of the live part of the map.
+        while let Some(expiry) = self.buckets.get_min().map(|(expiry, _)| *expiry)
+            && expiry <= timestamp
+        {
+            self.buckets.remove(&expiry);
+        }
     }
 
     fn refresh_root(&mut self) {
@@ -268,22 +287,56 @@ impl ExpiringNonceSet {
             pending.insert(entry.hash, LeafUpdate::Changed(PRESENT.to_vec()));
         }
 
-        for (valid_before, mut leaves) in updates {
-            if leaves.is_empty() {
-                continue;
+        updates.retain(|_, leaves| !leaves.is_empty());
+        let witness_keys = self.witness_keys;
+        let update_bucket =
+            |valid_before: u64, bucket: &mut Arc<Bucket>, leaves: &mut B256Map<LeafUpdate>| {
+                let bucket = Arc::make_mut(bucket);
+                bucket.len += leaves.len();
+                if witness_keys {
+                    bucket.keys.push(leaves.keys().copied().collect());
+                }
+                let mut blinded = false;
+                let trie = bucket.trie.get_mut();
+                trie.update_leaves(leaves, |_, _| blinded = true)?;
+                if blinded || !leaves.is_empty() {
+                    return Err(Error::BlindedBucket { valid_before });
+                }
+                bucket.root = trie.root(TrieNodeEpoch::UNMODIFIED);
+                Ok(())
+            };
+
+        if updates.len() <= 1 {
+            for (valid_before, mut leaves) in updates {
+                update_bucket(
+                    valid_before,
+                    self.buckets.entry(valid_before).or_default(),
+                    &mut leaves,
+                )?;
             }
-            let bucket = Arc::make_mut(self.buckets.entry(valid_before).or_default());
-            bucket.len += leaves.len();
-            if self.witness_keys {
-                bucket.keys.push(leaves.keys().copied().collect());
+        } else {
+            // Take the handles so reconstructing an owned set does not force trie snapshots.
+            let mut jobs = updates
+                .into_iter()
+                .map(|(valid_before, leaves)| {
+                    (
+                        valid_before,
+                        self.buckets.remove(&valid_before).unwrap_or_default(),
+                        leaves,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let results = jobs
+                .par_iter_mut()
+                .map(|(valid_before, bucket, leaves)| update_bucket(*valid_before, bucket, leaves))
+                .collect::<Vec<_>>();
+            for (valid_before, bucket, _) in jobs {
+                self.buckets.insert(valid_before, bucket);
             }
-            let mut blinded = false;
-            let trie = bucket.trie.get_mut();
-            trie.update_leaves(&mut leaves, |_, _| blinded = true)?;
-            if blinded || !leaves.is_empty() {
-                return Err(Error::BlindedBucket { valid_before });
+            // Report an invariant error in timestamp order, regardless of worker ordering.
+            for result in results {
+                result?;
             }
-            bucket.root = trie.root(TrieNodeEpoch::UNMODIFIED);
         }
 
         self.refresh_root();
@@ -768,7 +821,7 @@ impl BlockExpiringNonces {
     ///
     /// A parent set derived before T16 is replaced by an empty set: the first T16 block starts
     /// from empty. An unknown parent set fails the block.
-    fn base(&mut self) -> Result<&ExpiringNonceSet, BlockExecutionError> {
+    fn base(&mut self) -> Result<&mut ExpiringNonceSet, BlockExecutionError> {
         if self.base.is_none() {
             let sets = self
                 .sets
@@ -780,10 +833,11 @@ impl BlockExpiringNonces {
                     self.parent_hash
                 ))
             })?;
-            set.expire(self.timestamp);
+            // The replay check only queries membership; finish computes the new commitment.
+            set.drop_expired(self.timestamp);
             self.base = Some(set);
         }
-        Ok(self.base.as_ref().expect("loaded above"))
+        Ok(self.base.as_mut().expect("loaded above"))
     }
 
     /// T16+: rejects `entry` of transaction `tx_hash` if the set already holds it, or, in the
@@ -842,7 +896,7 @@ impl BlockExpiringNonces {
             return Ok(None);
         }
 
-        let mut set = self.base()?.clone();
+        let mut set = std::mem::take(self.base()?);
         // Every entry was checked against the set and the block before its transaction executed.
         set.apply_checked(self.timestamp, &self.entries)
             .map_err(BlockExecutionError::other)?;
@@ -1128,6 +1182,25 @@ mod tests {
         assert!(!set.contains(&early));
         assert!(set.contains(&late));
         assert_eq!(set.root(), reference_root(&[late]));
+        Ok(())
+    }
+
+    #[test]
+    fn updating_owned_buckets_keeps_their_allocations() -> Result<(), Error> {
+        let initial = [entry(1, 110), entry(2, 111)];
+        let next = [entry(3, 110), entry(4, 111)];
+        let mut set = ExpiringNonceSet::default();
+        assert!(set.apply(100, &initial)?.is_empty());
+        let first = Arc::as_ptr(&set.buckets[&110]);
+        let second = Arc::as_ptr(&set.buckets[&111]);
+
+        assert!(set.apply(101, &next)?.is_empty());
+        assert_eq!(Arc::as_ptr(&set.buckets[&110]), first);
+        assert_eq!(Arc::as_ptr(&set.buckets[&111]), second);
+        assert_eq!(
+            set.root(),
+            reference_root(&[initial[0], initial[1], next[0], next[1]])
+        );
         Ok(())
     }
 
