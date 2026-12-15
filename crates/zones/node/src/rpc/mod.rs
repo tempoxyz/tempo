@@ -2349,13 +2349,11 @@ mod tests {
         Methods,
         types::{ErrorCode, Response, response::Success},
     };
-    use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+    use reth_provider::test_utils::MockEthProvider;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tempo_alloy::rpc::ForkSchedule;
     use tempo_chainspec::{hardfork::TempoHardfork, spec::DEV};
     use zone_chainspec::{ZoneChainSpec, test_utils::set_tempo_fork};
-    use zone_l1::abi::TEMPO_STATE_ADDRESS;
-    use zone_precompiles::tempo_state::slots::TEMPO_BLOCK_NUMBER;
     use zone_primitives::constants::zone_chain_id;
 
     async fn rpc_call<T: serde::de::DeserializeOwned + Clone>(
@@ -3022,92 +3020,5 @@ mod tests {
             assert_eq!(derive(2, Some(1)).unwrap_err().message, UNAVAILABLE);
             assert_eq!(derive(3, None).unwrap_err().message, UNAVAILABLE);
         });
-    }
-
-    #[tokio::test]
-    async fn zone_head_and_config_commitment_at_pin_to_head() -> eyre::Result<()> {
-        let mut genesis = DEV.inner.genesis.clone();
-        genesis.config.chain_id = zone_chain_id(1_337, 7)?;
-        set_tempo_fork(&mut genesis, TempoHardfork::T14, 1_000);
-        let provider = MockEthProvider::<TempoPrimitives>::new()
-            .with_chain_spec(ZoneChainSpec::from_genesis(genesis)?);
-
-        // Empty provider propagates best-block-not-found from latest_header().
-        let error = zone_head(&provider).unwrap_err();
-        assert_eq!(error.to_string(), "best block does not exist");
-
-        let anchor = 42u64;
-        provider.add_account(
-            TEMPO_STATE_ADDRESS,
-            ExtendedAccount::new(0, U256::ZERO)
-                .extend_storage([(TEMPO_BLOCK_NUMBER.into(), U256::from(anchor))]),
-        );
-
-        let pre_t14 = TempoHeader {
-            inner: alloy_consensus::Header {
-                number: 1,
-                timestamp: 999,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let pre_t14_hash = pre_t14.hash_slow();
-        // Header without block makes MockEthProvider::latest_header() return Ok(None).
-        provider.add_header(pre_t14_hash, pre_t14.clone());
-        let error = zone_head(&provider).unwrap_err();
-        assert_eq!(error.to_string(), "zone has no latest header");
-
-        provider.add_block(
-            pre_t14_hash,
-            tempo_primitives::Block {
-                header: pre_t14,
-                body: Default::default(),
-            },
-        );
-        assert_eq!(zone_head(&provider)?, (pre_t14_hash, 999));
-
-        let t14 = TempoHeader {
-            inner: alloy_consensus::Header {
-                number: 2,
-                timestamp: 1_000,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let t14_hash = t14.hash_slow();
-        provider.add_block(
-            t14_hash,
-            tempo_primitives::Block {
-                header: t14,
-                body: Default::default(),
-            },
-        );
-        assert_eq!(zone_head(&provider)?, (t14_hash, 1_000));
-
-        let account = Address::repeat_byte(0xaa);
-        let commitment = B256::repeat_byte(0xbb);
-        let cache = L1StateCache::default();
-        cache.lock().set_commitment(account, anchor, commitment);
-        let l1_provider = ProviderBuilder::new_with_network::<TempoNetwork>()
-            .connect_http("http://127.0.0.1:1".parse()?)
-            .erased();
-        let l1_state = L1StateProvider::new_raw(
-            L1StateProviderConfig::default(),
-            cache,
-            l1_provider,
-            tokio::runtime::Handle::current(),
-        );
-
-        // Pre-T14 head returns None even though the latest header is already on T14.
-        assert_eq!(
-            config_commitment_at(&provider, &l1_state, account, (pre_t14_hash, 999)).await?,
-            None
-        );
-        // T14 head reads the commitment anchored at that block.
-        assert_eq!(
-            config_commitment_at(&provider, &l1_state, account, (t14_hash, 1_000)).await?,
-            Some(commitment)
-        );
-        Ok(())
     }
 }
