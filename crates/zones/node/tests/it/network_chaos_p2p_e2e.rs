@@ -1321,14 +1321,42 @@ async fn test_pending_batch_settles_via_ancestry_after_quorum_outage() -> eyre::
 /// `setLeader` to B then ends the recovery window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_force_recovery_rpc_resumes_after_leader_crash() -> eyre::Result<()> {
+    check_force_recovery(false).await
+}
+
+/// A handoff at the first missing anchor must use the incoming epoch, not the tip's epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_force_recovery_rpc_zero_blocks() -> eyre::Result<()> {
+    check_force_recovery(true).await
+}
+
+async fn check_force_recovery(handoff: bool) -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
     let (cluster, _network, _l1_proxies) = start_cluster(4, L1_BLOCK_TIME).await?;
     let portal = ZonePortal::new(cluster.portal_address, cluster.l1.provider());
     synchronized_head(&cluster).await?;
-    cluster.nodes[OUTGOING_LEADER].crash();
-
-    let survivors = [INCOMING_LEADER, FOLLOWER];
+    let other = if handoff {
+        cluster.nodes[FOLLOWER].crash();
+        let (epoch, activation) = submit_leadership_rotation_direct(&cluster, FOLLOWER).await?;
+        wait_for_leadership_epoch(
+            &cluster,
+            &[OUTGOING_LEADER, INCOMING_LEADER],
+            epoch,
+            "failed handoff",
+        )
+        .await?;
+        for index in [OUTGOING_LEADER, INCOMING_LEADER] {
+            cluster.nodes[index]
+                .wait_for_tempo_block_number(activation - 1, NETWORK_TIMEOUT)
+                .await?;
+        }
+        OUTGOING_LEADER
+    } else {
+        cluster.nodes[OUTGOING_LEADER].crash();
+        FOLLOWER
+    };
+    let survivors = [INCOMING_LEADER, other];
     let tip = poll_until(
         NETWORK_TIMEOUT,
         POLL_INTERVAL,
@@ -1394,7 +1422,7 @@ async fn test_force_recovery_rpc_resumes_after_leader_crash() -> eyre::Result<()
         "B to produce under forced recovery",
     )
     .await?;
-    cluster.nodes[FOLLOWER]
+    cluster.nodes[other]
         .wait_for_block_number(recovered, NETWORK_TIMEOUT)
         .await?;
     wait_for_settlement_after(&portal, tip).await?;
@@ -1430,7 +1458,20 @@ async fn test_force_recovery_rpc_resumes_after_leader_crash() -> eyre::Result<()
             .wait_for_tempo_block_number(activation_tempo_block, NETWORK_TIMEOUT)
             .await?;
     }
-    assert_eq!(force_recovery(FOLLOWER).await?, "completed");
+    let stale = serde_json::json!({
+        "leader": cluster.attestation_signers[other].address(),
+        "recoveryBlockHash": recovery_block_hash,
+    });
+    let rejected: Result<serde_json::Value, _> = cluster.nodes[other]
+        .provider()
+        .raw_request("zone_forceRecovery".into(), [stale])
+        .await;
+    let error = rejected.unwrap_err();
+    assert!(
+        error.to_string().contains("not the canonical head"),
+        "{error}"
+    );
+    assert_eq!(force_recovery(other).await?, "completed");
 
     let after_recovery = cluster.nodes[INCOMING_LEADER]
         .provider()

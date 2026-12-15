@@ -17,8 +17,10 @@ use std::{
     time::Duration,
 };
 
+use alloy_consensus::BlockHeader as _;
+use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256};
-use alloy_provider::DynProvider;
+use alloy_provider::{DynProvider, Provider as _};
 use alloy_rpc_types_eth::BlockId;
 use eyre::{OptionExt as _, WrapErr as _};
 use reth_provider::ProviderError;
@@ -118,6 +120,28 @@ impl Store {
         let leader = recovery_leader(manifest, directive.leader).map_err(Error::Rejected)?;
         let persisted = validate(provider, l1_provider, portal_address, directive).await?;
         let _guard = self.write_lock.lock().expect("poisoned");
+        // Recheck after the L1 reads. A retry may name an ancestor, but a fresh
+        // directive must not replace a handoff already applied locally.
+        let head = provider
+            .best_block_number()
+            .map_err(|err| Error::Unavailable(err.into()))?;
+        let hash = provider
+            .sealed_header(head)
+            .map_err(|err| Error::Unavailable(err.into()))?
+            .ok_or_else(|| Error::Unavailable(eyre::eyre!("canonical head unavailable")))?
+            .hash();
+        if hash != persisted.recovery_block_hash {
+            if read_persisted(&self.path).map_err(Error::Unavailable)? == Some(persisted) {
+                return Ok(if schedule.forced_recovery().is_some() {
+                    ForceRecoveryStatus::AlreadyInstalled
+                } else {
+                    ForceRecoveryStatus::Completed
+                });
+            }
+            return Err(Error::Rejected(eyre::eyre!(
+                "recovery block is not the canonical head"
+            )));
+        }
         persist_json(&self.path, &persisted).map_err(Error::Unavailable)?;
         if schedule.install_forced_recovery(
             persisted.recovery_epoch,
@@ -226,8 +250,8 @@ fn recovery_leader(manifest: &ZoneManifest, leader: Address) -> eyre::Result<P2p
 ///
 /// The recovery block must be in the local canonical chain and already persisted, so the
 /// directive file never names a block a crash could drop before it reaches the database. Its
-/// embedded Tempo anchor and the portal epoch at the first missing anchor fix the recovery window, so every node
-/// derives the same window from the same hash. Whether a transition already completed it is
+/// embedded Tempo anchor and the finalized portal epoch at the first missing anchor fix the
+/// recovery window. Whether a transition already completed it is
 /// decided by the schedule when installing.
 async fn validate<P>(
     provider: &P,
@@ -263,20 +287,29 @@ where
         .history_by_block_number(recovery_zone_height)
         .and_then(|state| state.tempo_block_number())
         .map_err(|err| Error::Unavailable(err.into()))?;
-    recovery_window(l1_provider, portal_address, directive, recovery_anchor).await
-}
-
-async fn recovery_window(
-    l1_provider: &DynProvider<TempoNetwork>,
-    portal_address: Address,
-    directive: Directive,
-    recovery_anchor: u64,
-) -> Result<Persisted, Error> {
     // A handoff at the first missing anchor may have produced no blocks.
     let recovery_start_tempo_block = recovery_anchor
         .checked_add(1)
         .ok_or_eyre("forced recovery Tempo anchor overflow")
         .map_err(Error::Rejected)?;
+    // The durable checkpoint only establishes finality through the preceding anchor.
+    let finalized = tokio::time::timeout(
+        L1_READ_TIMEOUT,
+        l1_provider
+            .get_block_by_number(BlockNumberOrTag::Finalized)
+            .into_future(),
+    )
+    .await
+    .map_err(|_| Error::Unavailable(eyre::eyre!("timed out reading finalized Tempo block")))?
+    .map_err(|err| Error::Unavailable(err.into()))?
+    .ok_or_else(|| Error::Unavailable(eyre::eyre!("no finalized Tempo block")))?
+    .header
+    .number();
+    if finalized < recovery_start_tempo_block {
+        return Err(Error::Unavailable(eyre::eyre!(
+            "Tempo block {recovery_start_tempo_block} is not finalized yet; retry"
+        )));
+    }
     let portal = ZonePortal::new(portal_address, l1_provider);
     let call = portal
         .leaderEpoch()
@@ -305,34 +338,6 @@ mod tests {
     use super::*;
     use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
     use zone_p2p::LeadershipState;
-
-    #[tokio::test]
-    async fn recovery_window_at_handoff() {
-        use alloy_provider::{Provider as _, ProviderBuilder, mock::Asserter};
-        let rpc = Asserter::new();
-        let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
-            .connect_mocked_client(rpc.clone())
-            .erased();
-        let window = |anchor| {
-            recovery_window(
-                &provider,
-                Address::ZERO,
-                Directive {
-                    leader: Address::with_last_byte(2),
-                    recovery_block_hash: B256::repeat_byte(1),
-                },
-                anchor,
-            )
-        };
-        assert!(matches!(window(u64::MAX).await, Err(Error::Rejected(_))));
-        assert!(matches!(window(119).await, Err(Error::Unavailable(_))));
-        for tip in [119, 120, 125] {
-            rpc.push_success(&B256::with_last_byte(2));
-            let result = window(tip).await.unwrap();
-            assert_eq!(result.recovery_start_tempo_block, tip + 1);
-            assert_eq!(result.recovery_epoch, 3);
-        }
-    }
 
     #[test]
     fn recovery_spans_only_one_portal_epoch() {
