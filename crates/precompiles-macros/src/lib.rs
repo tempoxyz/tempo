@@ -55,7 +55,7 @@ impl Parse for ContractConfig {
     }
 }
 
-const RESERVED: &[&str] = &["address", "storage", "msg_sender"];
+const RESERVED: &[&str] = &["address", "storage", "msg_sender", "fields"];
 
 /// Transforms a struct that represents a storage layout into a contract with helper methods to
 /// easily interact with the EVM storage.

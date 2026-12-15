@@ -4,21 +4,69 @@ use std::{collections::BTreeMap, fmt};
 
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, Log};
 use alloy_sol_types::SolEvent;
-use tempo_contracts::precompiles::IAccountKeychain::{
-    KeyAuthorized, KeyInfo, getKeyCall, isAdminKeyCall,
+use tempo_contracts::precompiles::{
+    ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS,
+    IAccountKeychain::{KeyAuthorized, KeyInfo, getKeyCall, isAdminKeyCall},
 };
 
-use crate::{Observe, ObserveError, Tx, Views, optional, view_many};
+use crate::{
+    Checked as _, Observe, ObserveError, Tx, Views,
+    model::{Reader, Scope},
+    optional, view_many,
+};
 
 pub use tempo_contracts::precompiles::IConfigurableAccount::{
     self, AccountUpgraded, ConfigurableAccountConfig, ConfigurableAccountConfigUpdated,
     ConfigurableAccountOwner,
 };
 
+mod authority;
 mod checks;
 pub mod spec;
 
+pub use authority::authority;
 pub use checks::{LEAF_CHECKS, STEP_CHECKS, VIEW};
+
+/// Checks the commitments and leaves of the accounts a transaction changed or its signatures name.
+pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
+    let Some(tx) = scope.diff.and_then(|diff| diff.ran.tx()) else {
+        return;
+    };
+    let delegates = delegate_grants(ACCOUNT_KEYCHAIN_ADDRESS, scope.logs(), tx);
+    let mut accounts: Vec<Address> = scope
+        .changed
+        .iter()
+        .copied()
+        .chain([tx.sender])
+        .chain(tx.authority.accounts())
+        .chain(delegates.iter().map(|g| g.delegate))
+        .collect();
+    accounts.sort_unstable();
+    accounts.dedup();
+    let admins = tx.authority.admin_queries(tx.sender);
+    let keys: Vec<_> = tx
+        .authority
+        .access_keys()
+        .map(|(key, _)| (tx.sender, key))
+        .collect();
+    let at = At {
+        precompile: CONFIGURABLE_ACCOUNT_ADDRESS,
+        accounts: &accounts,
+        keychain: ACCOUNT_KEYCHAIN_ADDRESS,
+        admins: &admins,
+        keys: &keys,
+    };
+    reader.check::<Commitments>(at, CONFIGURABLE_ACCOUNT_ADDRESS, VIEW);
+    let leaves = Leaves {
+        of: accounts
+            .iter()
+            .filter_map(|&account| Some((account, reader.leaf(account)?)))
+            .collect(),
+        tx: tx.clone(),
+        delegates,
+    };
+    reader.run(Leaves::CHECKS, &leaves);
+}
 
 /// The configuration commitments of the observed accounts.
 #[derive(Debug, Clone, PartialEq, Eq)]

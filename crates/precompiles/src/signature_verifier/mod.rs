@@ -16,6 +16,8 @@ use tempo_primitives::transaction::{
 };
 use tracing::trace;
 
+pub use dispatch::MAX_CALLDATA_LEN;
+
 #[contract(addr = SIGNATURE_VERIFIER_ADDRESS)]
 pub struct SignatureVerifier {}
 

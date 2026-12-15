@@ -10,6 +10,7 @@ pub mod evm;
 pub use evm::SstoreTransitionFlags;
 pub mod hashmap;
 
+pub mod slot_keys;
 pub mod thread_local;
 use alloy::primitives::keccak256;
 pub use thread_local::{CheckpointGuard, StorageCtx};
