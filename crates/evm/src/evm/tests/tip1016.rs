@@ -5,7 +5,7 @@ use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use evm2::TxResult;
 use reth_evm::BlockExecutorFactory;
-use test_case::test_matrix;
+use test_case::{test_case, test_matrix};
 
 const CALLER: Address = Address::repeat_byte(0x71);
 const CONTRACT: Address = Address::repeat_byte(0x72);
@@ -218,6 +218,33 @@ fn gas_opcode_only_sees_the_execution_budget() -> eyre::Result<()> {
         U256::from_be_slice(&result.output),
         U256::from(100_000 - 21_000 - 2)
     );
+    assert_eq!(result.state_gas_spent, 0);
+    Ok(())
+}
+
+#[test_case(0, InstrStop::Stop)]
+#[test_case(1, InstrStop::OutOfGas)]
+fn execution_gas_cap_boundary(
+    extra_jumpdests: usize,
+    expected_stop: InstrStop,
+) -> eyre::Result<()> {
+    let cap = TempoHardfork::T17.tx_gas_limit_cap().unwrap();
+    let mut evm = evm(cap);
+    // PUSH1, PUSH3 and MSTORE expand memory to 91,859 words for 16,756,202 gas.
+    // After the 21,000 intrinsic gas, 14 one-gas JUMPDESTs reach the cap exactly.
+    let mut code = hex!("6000622cda4052").to_vec();
+    code.resize(code.len() + 14 + extra_jumpdests, 0x5b);
+    code.push(0x00);
+    install(&mut evm, CONTRACT, Bytecode::new_raw(code.into()));
+    let result = evm.transact_commit(legacy_tx_env(
+        CALLER,
+        1,
+        CONTRACT.into(),
+        Bytes::new(),
+        40_000_000,
+    ))?;
+    assert_eq!(result.stop, expected_stop);
+    assert_eq!(result.execution_gas_used_after_refund(), cap);
     assert_eq!(result.state_gas_spent, 0);
     Ok(())
 }
