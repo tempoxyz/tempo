@@ -1458,19 +1458,6 @@ async fn check_force_recovery(handoff: bool) -> eyre::Result<()> {
             .wait_for_tempo_block_number(activation_tempo_block, NETWORK_TIMEOUT)
             .await?;
     }
-    let stale = serde_json::json!({
-        "leader": cluster.attestation_signers[other].address(),
-        "recoveryBlockHash": recovery_block_hash,
-    });
-    let rejected: Result<serde_json::Value, _> = cluster.nodes[other]
-        .provider()
-        .raw_request("zone_forceRecovery".into(), [stale])
-        .await;
-    let error = rejected.unwrap_err();
-    assert!(
-        error.to_string().contains("not the canonical head"),
-        "{error}"
-    );
     assert_eq!(force_recovery(other).await?, "completed");
 
     let after_recovery = cluster.nodes[INCOMING_LEADER]

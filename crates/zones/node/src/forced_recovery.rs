@@ -8,6 +8,8 @@
 //! before any role-dependent task starts. A later directive replaces the outstanding one. The next
 //! applied portal transition completes it, and the first startup after that removes the file.
 //!
+//! The operator selects the shared checkpoint before starting recovery. A follower may already
+//! have backfilled past it by the time the directive arrives.
 //! The operator is trusted to send one correct directive to every node: replacement is
 //! unconditional, and a node that was down during recovery gets the survivors' file copied in.
 
@@ -120,28 +122,6 @@ impl Store {
         let leader = recovery_leader(manifest, directive.leader).map_err(Error::Rejected)?;
         let persisted = validate(provider, l1_provider, portal_address, directive).await?;
         let _guard = self.write_lock.lock().expect("poisoned");
-        // Recheck after the L1 reads. A retry may name an ancestor, but a fresh
-        // directive must not replace a handoff already applied locally.
-        let head = provider
-            .best_block_number()
-            .map_err(|err| Error::Unavailable(err.into()))?;
-        let hash = provider
-            .sealed_header(head)
-            .map_err(|err| Error::Unavailable(err.into()))?
-            .ok_or_else(|| Error::Unavailable(eyre::eyre!("canonical head unavailable")))?
-            .hash();
-        if hash != persisted.recovery_block_hash {
-            if read_persisted(&self.path).map_err(Error::Unavailable)? == Some(persisted) {
-                return Ok(if schedule.forced_recovery().is_some() {
-                    ForceRecoveryStatus::AlreadyInstalled
-                } else {
-                    ForceRecoveryStatus::Completed
-                });
-            }
-            return Err(Error::Rejected(eyre::eyre!(
-                "recovery block is not the canonical head"
-            )));
-        }
         persist_json(&self.path, &persisted).map_err(Error::Unavailable)?;
         if schedule.install_forced_recovery(
             persisted.recovery_epoch,
