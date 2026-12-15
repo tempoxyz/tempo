@@ -37,6 +37,8 @@ use tempo_contracts::precompiles::{
 use tempo_primitives::{SubBlockMetadata, TempoReceipt, TempoTxEnvelope, TempoTxType};
 use tracing::trace;
 
+use crate::expiring_nonces::{BlockExpiringNonces, ExpiringNonce, ExpiringNonceSets};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum BlockSection {
     /// Start of block system transactions.
@@ -181,6 +183,8 @@ pub struct TempoTxResult {
     is_payment: bool,
     /// Block gas consumed by this transaction. The block `gas_used` field will be incremented by this value.
     block_gas_used: u64,
+    /// Replay-protection entry recorded in the expiring nonce set once the transaction commits.
+    expiring_nonce: Option<ExpiringNonce>,
 }
 
 impl Clone for TempoTxResult {
@@ -192,6 +196,7 @@ impl Clone for TempoTxResult {
             is_system_tx: self.is_system_tx,
             is_payment: self.is_payment,
             block_gas_used: self.block_gas_used,
+            expiring_nonce: self.expiring_nonce,
         }
     }
 }
@@ -205,6 +210,7 @@ impl TempoTxResult {
         is_system_tx: bool,
         is_payment: bool,
         block_gas_used: u64,
+        expiring_nonce: Option<ExpiringNonce>,
     ) -> Self {
         Self {
             inner: EthTransactionResultWithState::new(
@@ -221,6 +227,7 @@ impl TempoTxResult {
             is_system_tx,
             is_payment,
             block_gas_used,
+            expiring_nonce,
         }
     }
 
@@ -329,6 +336,9 @@ pub struct TempoBlockExecutor<'a> {
     non_shared_gas_left: u64,
     non_payment_gas_left: u64,
     block_gas_used: u64,
+
+    /// The block's expiring nonce bookkeeping (TIP-1173).
+    pub(crate) expiring_nonces: BlockExpiringNonces,
 }
 
 impl<'a> TempoBlockExecutor<'a> {
@@ -336,6 +346,7 @@ impl<'a> TempoBlockExecutor<'a> {
         evm: TempoEvm<'a>,
         ctx: TempoBlockExecutionCtx<'a>,
         chain_spec: &'a TempoChainSpec,
+        expiring_nonce_sets: ExpiringNonceSets,
     ) -> Self {
         let block_gas_limit = evm.block().gas_limit.saturating_to::<u64>();
         let timestamp = evm.block().timestamp.saturating_to::<u64>();
@@ -349,6 +360,15 @@ impl<'a> TempoBlockExecutor<'a> {
             evm.block().number.saturating_to::<u64>(),
         );
         let extra_data = ctx.inner.extra_data.clone();
+        let spec = evm.config_spec_id();
+        let expiring_nonces = BlockExpiringNonces::new(
+            Some(expiring_nonce_sets),
+            &ctx,
+            evm.block().number.saturating_to::<u64>(),
+            timestamp,
+            spec,
+            crate::expiring_nonces::t16_activation_window(chain_spec, timestamp, spec),
+        );
         let mut inner = EthBlockExecutor::new(evm, ctx.inner, chain_spec, TempoReceiptBuilder);
         inner.set_spec_id(spec_id);
         Self {
@@ -361,6 +381,7 @@ impl<'a> TempoBlockExecutor<'a> {
             inner,
             section: BlockSection::StartOfBlock,
             replay_state: StorageActionReplayState::default(),
+            expiring_nonces,
         }
     }
 
@@ -780,8 +801,13 @@ impl<'a> TempoBlockExecutor<'a> {
         next_section: BlockSection,
         block_gas_used: u64,
         is_payment: bool,
+        tx_hash: B256,
+        expiring_nonce: Option<ExpiringNonce>,
     ) {
         self.block_gas_used = self.block_gas_used.saturating_add(block_gas_used);
+        if let Some(expiring_nonce) = expiring_nonce {
+            self.expiring_nonces.record(tx_hash, expiring_nonce);
+        }
 
         self.section = next_section;
 
@@ -931,6 +957,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         let tx_hash = *original.tx_hash();
         let tx_type = original.tx_type();
         let is_payment = self.is_payment(original);
+        let expiring_nonce = self.expiring_nonces.entry(original, *recovered.signer());
         let inner = self
             .inner
             .execute_transaction_without_commit((tx_env, recovered))?;
@@ -953,6 +980,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
             is_system_tx,
             is_payment,
             block_gas_used,
+            expiring_nonce,
         })
     }
 
@@ -967,14 +995,32 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
             is_system_tx,
             is_payment,
             block_gas_used,
+            expiring_nonce,
         } = output;
 
         // The result may have been produced by another executor (e.g. a BAL worker) whose
         // section and lane budgets do not reflect the transactions committed before it.
         let next_section = self.validate_tx(tx_hash, is_system_tx, is_payment, block_gas_used)?;
+        if let Some(entry) = expiring_nonce.as_ref() {
+            let state = self.inner.evm_mut().state_mut();
+            self.expiring_nonces.check(tx_hash, entry, |slot| {
+                state
+                    .storage_slot_untracked(
+                        &tempo_contracts::precompiles::NONCE_PRECOMPILE_ADDRESS,
+                        &slot,
+                    )
+                    .map_err(BlockExecutionError::other)
+            })?;
+        }
 
         let gas_output = self.inner.commit_transaction(inner)?;
-        self.record_committed_tx(next_section, block_gas_used, is_payment);
+        self.record_committed_tx(
+            next_section,
+            block_gas_used,
+            is_payment,
+            tx_hash,
+            expiring_nonce,
+        );
 
         Ok(gas_output)
     }
@@ -991,6 +1037,18 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         let is_system_tx = self.validate_tx_pre_execution(original)?;
         let tx_hash = *original.tx_hash();
         let is_payment = self.is_payment(original);
+        let expiring_nonce = self.expiring_nonces.entry(original, *recovered.signer());
+        if let Some(entry) = expiring_nonce.as_ref() {
+            let state = self.inner.evm_mut().state_mut();
+            self.expiring_nonces.check(tx_hash, entry, |slot| {
+                state
+                    .storage_slot_untracked(
+                        &tempo_contracts::precompiles::NONCE_PRECOMPILE_ADDRESS,
+                        &slot,
+                    )
+                    .map_err(BlockExecutionError::other)
+            })?;
+        }
         let use_regular_gas = self.evm().version().feature(evm2::EvmFeatures::EIP8037);
         let (section, non_shared_gas_left, non_payment_gas_left) = (
             self.section,
@@ -1035,7 +1093,13 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
             };
         };
         if let Some(Ok((next_section, block_gas_used))) = validated {
-            self.record_committed_tx(next_section, block_gas_used, is_payment);
+            self.record_committed_tx(
+                next_section,
+                block_gas_used,
+                is_payment,
+                tx_hash,
+                expiring_nonce,
+            );
         }
         Ok(Some(gas_output))
     }
@@ -1047,8 +1111,12 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         self.set_post_execution_block_access_index();
         self.apply_current_committee_system_call()?;
 
+        let expiring_nonces = std::mem::take(&mut self.expiring_nonces);
+
         if self.evm().config_spec_id().is_t13() {
-            return Ok(SealedBlock::seal(self).into_output());
+            let sealed = SealedBlock::seal(self);
+            expiring_nonces.finish()?;
+            return Ok(sealed.into_output());
         }
 
         let block_gas_used = self.block_gas_used;
@@ -1066,6 +1134,11 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         if use_regular_gas {
             output.result.gas_used = block_gas_used;
         }
+
+        // Before T16 the set runs in shadow mode next to the ring. From T16 it is authoritative:
+        // a sealed block's header root must match, and a payload's set is staged until
+        // `TempoBlockAssembler` assembles it and writes its root into the header.
+        expiring_nonces.finish()?;
         Ok((output, block_access_list))
     }
 
@@ -2007,6 +2080,7 @@ mod tests {
             is_system_tx,
             is_payment: false,
             block_gas_used,
+            expiring_nonce: None,
         }
     }
 
@@ -2482,6 +2556,7 @@ mod tests {
             is_system_tx: false,
             is_payment: false,
             block_gas_used: 21000,
+            expiring_nonce: None,
         };
 
         let gas_output = executor.commit_transaction(output).unwrap();
@@ -2624,6 +2699,7 @@ mod tests {
                 is_system_tx: false,
                 is_payment: false,
                 block_gas_used: 21_000,
+                expiring_nonce: None,
             })
             .unwrap();
 
@@ -2794,6 +2870,7 @@ mod tests {
             is_system_tx: false,
             is_payment: false,
             block_gas_used: 21000,
+            expiring_nonce: None,
         };
 
         let gas_output = executor.commit_transaction(output).unwrap();
@@ -2832,6 +2909,7 @@ mod tests {
             is_system_tx: false,
             is_payment: false,
             block_gas_used: 21000,
+            expiring_nonce: None,
         };
         executor.commit_transaction(output1).unwrap();
 
@@ -2855,6 +2933,7 @@ mod tests {
             is_system_tx: false,
             is_payment: false,
             block_gas_used: 50000,
+            expiring_nonce: None,
         };
         executor.commit_transaction(output2).unwrap();
 
@@ -2895,6 +2974,7 @@ mod tests {
                 is_system_tx: false,
                 is_payment: false,
                 block_gas_used: 21000,
+                expiring_nonce: None,
             })
             .unwrap();
 
@@ -2934,6 +3014,7 @@ mod tests {
             is_system_tx: false,
             is_payment: false,
             block_gas_used: 50_000,
+            expiring_nonce: None,
         };
         executor.commit_transaction(output).unwrap();
 
@@ -2979,6 +3060,7 @@ mod tests {
             is_system_tx: false,
             is_payment: false,
             block_gas_used: 200_000,
+            expiring_nonce: None,
         };
         executor.commit_transaction(output).unwrap();
 
@@ -3493,6 +3575,7 @@ mod tests {
                 is_system_tx: false,
                 is_payment: false,
                 block_gas_used: regular_gas,
+                expiring_nonce: None,
             })
             .unwrap();
 
@@ -3540,6 +3623,7 @@ mod tests {
                 is_system_tx: false,
                 is_payment: false,
                 block_gas_used: 100_000,
+                expiring_nonce: None,
             })
             .unwrap();
 
@@ -3588,6 +3672,7 @@ mod tests {
                 is_system_tx: false,
                 is_payment: false,
                 block_gas_used: cumulative,
+                expiring_nonce: None,
             })
             .unwrap();
 

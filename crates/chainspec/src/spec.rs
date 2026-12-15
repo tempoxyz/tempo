@@ -243,6 +243,7 @@ impl TempoChainSpec {
             timestamp_millis_part: inner.timestamp % 1000,
             shared_gas_limit: 0,
             consensus_context: None,
+            expiring_nonce_root: None,
             inner,
         });
 
@@ -292,6 +293,7 @@ impl From<ChainSpec> for TempoChainSpec {
             timestamp_millis_part: inner.timestamp % 1000,
             shared_gas_limit: 0,
             consensus_context: None,
+            expiring_nonce_root: None,
             inner,
         });
 

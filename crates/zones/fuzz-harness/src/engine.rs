@@ -14,7 +14,7 @@ use tempo_contracts::{
     precompiles::{IAccountKeychain, INonce, IStorageCredits, ITIP20},
     zones::{IZoneOutbox, tempo_state::TempoState},
 };
-use tempo_evm::TempoEvm;
+use tempo_evm::{TempoEvm, expiring_nonces::ExpiringNonceSets};
 use tempo_fuzz_engine::{Area, Chain, Engine, Rejection, chain_spec_on, genesis_cache};
 use tempo_fuzz_types::{ChainSpecInput, ErrorClass, HarnessInputKind};
 use tempo_precompiles::{
@@ -99,6 +99,10 @@ impl Engine for Zone {
                 | Area::ValidatorConfig
                 | Area::VirtualAddresses
         )
+    }
+
+    fn expiring_nonce_sets(config: &Self::EvmConfig) -> &ExpiringNonceSets {
+        config.expiring_nonce_sets()
     }
 
     fn genesis(&self) -> &Cache {

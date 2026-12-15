@@ -2207,7 +2207,7 @@ proptest! {
         valid_before in arb_opt_timestamp(),
         block_timestamp in any::<u64>(),
     ) {
-        let result = validate_time_window(valid_after, valid_before, block_timestamp);
+        let result = validate_time_window(valid_after, valid_before, block_timestamp, None);
 
         let after_ok = valid_after.is_none_or(|after| block_timestamp >= after);
         let before_ok = valid_before.is_none_or(|before| block_timestamp < before);
@@ -2221,7 +2221,7 @@ proptest! {
     /// Property: validate_time_window with None constraints always succeeds
     #[test]
     fn proptest_validate_time_window_none_always_valid(block_timestamp in any::<u64>()) {
-        prop_assert!(validate_time_window(None, None, block_timestamp).is_ok());
+        prop_assert!(validate_time_window(None, None, block_timestamp, None).is_ok());
     }
 
     /// Property: validate_time_window with valid_after=0 is equivalent to None
@@ -2235,8 +2235,8 @@ proptest! {
         valid_before in arb_opt_timestamp(),
         block_timestamp in any::<u64>(),
     ) {
-        let with_zero = validate_time_window(Some(0), valid_before, block_timestamp);
-        let with_none = validate_time_window(None, valid_before, block_timestamp);
+        let with_zero = validate_time_window(Some(0), valid_before, block_timestamp, None);
+        let with_none = validate_time_window(None, valid_before, block_timestamp, None);
         prop_assert_eq!(with_zero.is_ok(), with_none.is_ok());
     }
 
@@ -2247,7 +2247,7 @@ proptest! {
         offset in 0u64..1000u64,
     ) {
         let valid_before = valid_after.saturating_sub(offset);
-        let result = validate_time_window(Some(valid_after), Some(valid_before), valid_after);
+        let result = validate_time_window(Some(valid_after), Some(valid_before), valid_after, None);
         prop_assert!(result.is_err(), "Empty window should reject all timestamps");
     }
 

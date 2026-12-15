@@ -13,7 +13,7 @@ use alloy_consensus::{
 };
 use alloy_eip7928::bal::Bal;
 use alloy_eips::Decodable2718 as _;
-use alloy_primitives::{Address, Log};
+use alloy_primitives::{Address, B256, Log};
 use evm2::{block::BlockTransactionResult as _, bytecode::Bytecode};
 use invariants_core::{Frame, Report};
 use reth_consensus::{Consensus as _, HeaderValidator as _};
@@ -24,7 +24,7 @@ use reth_evm::{
 use reth_execution_types::StateUpdate;
 use reth_primitives_traits::{RecoveredBlock, transaction::signed::SignedTransaction as _};
 use tempo_chainspec::{hardfork::TempoHardforks as _, spec::TempoConsensusSpec};
-use tempo_evm::{TempoEvm, TempoEvmEnv, TempoInvalidTransaction};
+use tempo_evm::{TempoEvm, TempoEvmEnv, TempoInvalidTransaction, expiring_nonces::ExpiringNonce};
 use tempo_fuzz_types::{
     BlockChanges, BlockHeaderInput, BlockOutput, ChainSpecInput, ErrorClass, HarnessInputKind,
     InvariantFailure, InvariantScope, PreState, ResultGas, StateChanges, TempoBlock,
@@ -169,16 +169,7 @@ fn execute<E: Engine>(
 
     let pre = db.cache.borrow().clone();
     let mut outcome = TempoExecutionOutcome::default();
-    let mut run_blocks = || {
-        execute_blocks(
-            engine,
-            &chain.evm_config,
-            &chain.consensus,
-            &db,
-            &blocks,
-            &mut outcome,
-        )
-    };
+    let mut run_blocks = || execute_blocks(engine, &chain, &db, &blocks, &mut outcome);
     // Only invariant checks trace changed slots to the fields holding them.
     let (applied, failed_logs, rejection) = if *invariants::ENABLED {
         slot_keys::record(&db.slot_keys, run_blocks)
@@ -365,16 +356,49 @@ pub(crate) fn recover_block(
 /// of the failed block's transactions before it failed, and why it failed.
 pub(crate) fn execute_blocks<E: Engine>(
     engine: &E,
-    evm_config: &E::EvmConfig,
-    consensus: &E::Consensus,
+    chain: &Chain<E>,
     db: &Db,
     blocks: &[PreparedBlock],
     outcome: &mut TempoExecutionOutcome,
 ) -> (Net, Vec<Log>, Option<Rejection>) {
+    let sets = E::expiring_nonce_sets(&chain.evm_config);
+    if blocks.first().is_some_and(|block| block.built_header) {
+        // A context-only chain starts without any expiring nonce history.
+        sets.insert(B256::ZERO, 0, sets.empty());
+    }
+    let mut previous_hash = B256::ZERO;
     let mut applied = Net::default();
     let mut failed_logs = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
-        let mut executed = execute_block(engine, evm_config, consensus, db, block, index as u64);
+        let mut built = None;
+        if block.built_header && block.recovered.header().expiring_nonce_root.is_some() {
+            let mut header = block.recovered.header().clone();
+            header.inner.parent_hash = previous_hash;
+            let timestamp = header.timestamp();
+            let spec = chain.spec.tempo_hardfork_at(timestamp);
+            let entries = ExpiringNonce::from_block(&block.recovered, spec);
+            if let Some(mut set) = sets.parent(previous_hash, true)
+                && set.apply(timestamp, &entries).is_ok()
+            {
+                header.expiring_nonce_root = Some(set.root());
+            }
+            built = Some(PreparedBlock {
+                recovered: RecoveredBlock::new_unhashed(
+                    Block::new(header, block.recovered.body().clone()),
+                    block.recovered.senders().to_vec(),
+                ),
+                built_header: true,
+            });
+        }
+        let block = built.as_ref().unwrap_or(block);
+        let mut executed = execute_block(
+            engine,
+            &chain.evm_config,
+            &chain.consensus,
+            db,
+            block,
+            index as u64,
+        );
         // A read the pre-state could not answer makes the result meaningless,
         // even when the error was swallowed on its way up.
         if db.pre.missed() {
@@ -385,6 +409,7 @@ pub(crate) fn execute_blocks<E: Engine>(
         }
         match executed {
             Ok((updates, outputs)) => {
+                previous_hash = block.recovered.sealed_block().hash();
                 for update in &updates {
                     applied.apply(update);
                 }

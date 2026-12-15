@@ -62,6 +62,12 @@ const KEY_AUTH_PER_LIMIT_GAS: u64 = 22_000;
 /// Rounded buffer for each extra LOG3/no-data event emitted by key authorizations.
 const KEY_AUTH_EXTRA_EVENT_BUFFER: u64 = 1_500;
 
+/// Intrinsic gas for expiring nonce replay protection from T16 (TIP-1173).
+///
+/// The set lives outside EVM state: the charge covers an in-memory lookup and insert plus the
+/// transaction's share of rehashing its bucket path and the set trie when the block commits.
+const EXPIRING_NONCE_GAS_T16: u64 = 3_000;
+
 /// Counts the scope storage rows that pay the dynamic SSTORE-set path for the active spec.
 ///
 /// T3 charges for all persisted scope rows. T4 narrows this to rows
@@ -392,7 +398,9 @@ fn nonce_intrinsic_gas(host: &Evm<'_, TempoEvmTypes>, aa: &TempoAaTx) -> (u64, u
     let spec = host.config_spec_id();
     let params = &host.version().gas_params;
 
-    if tx.nonce_key == TEMPO_EXPIRING_NONCE_KEY && spec.is_t1() {
+    if tx.nonce_key == TEMPO_EXPIRING_NONCE_KEY && spec.is_t16() {
+        (EXPIRING_NONCE_GAS_T16, 0)
+    } else if tx.nonce_key == TEMPO_EXPIRING_NONCE_KEY && spec.is_t1() {
         (EXPIRING_NONCE_GAS, 0)
     } else if spec.is_t1() && tx.nonce == 0 {
         // TIP-1000: Storage pricing updates for launch
@@ -428,6 +436,7 @@ fn validate_time_window(
     valid_after: Option<u64>,
     valid_before: Option<u64>,
     timestamp: u64,
+    max_expiring_nonce_expiry: Option<u64>,
 ) -> Result<(), TempoInvalidTransaction> {
     // Validate validAfter constraint
     if let Some(valid_after) = valid_after
@@ -440,13 +449,21 @@ fn validate_time_window(
     }
     // Validate validBefore constraint
     // Keep this aligned with transaction-pool expiry checks.
-    if let Some(valid_before) = valid_before
-        && timestamp >= valid_before
-    {
-        return Err(TempoInvalidTransaction::ValidBefore {
-            current: timestamp,
-            valid_before,
-        });
+    if let Some(valid_before) = valid_before {
+        if let Some(max_allowed) = max_expiring_nonce_expiry {
+            if valid_before <= timestamp || valid_before > max_allowed {
+                return Err(TempoInvalidTransaction::InvalidExpiringNonceExpiry {
+                    timestamp,
+                    valid_before,
+                    max_allowed,
+                });
+            }
+        } else if timestamp >= valid_before {
+            return Err(TempoInvalidTransaction::ValidBefore {
+                current: timestamp,
+                valid_before,
+            });
+        }
     }
     Ok(())
 }
@@ -1158,13 +1175,29 @@ fn apply_nonce(
             .valid_before
             .map(|value| value.get())
             .ok_or(TempoInvalidTransaction::ExpiringNonceMissingValidBefore)?;
+        if spec.is_t16() {
+            // TIP-1173: the time window was checked above and the block executor handles replays.
+            return Ok(protocol_nonce);
+        }
+        let timestamp = host.block().timestamp.saturating_to::<u64>();
+        let max_expiry_secs = spec.expiring_nonce_max_expiry_secs();
+        let max_allowed = timestamp.saturating_add(max_expiry_secs);
+        let expiry_error = || {
+            TempoInvalidTransaction::NonceManagerError(if valid_before <= timestamp {
+                format!(
+                    "expiring nonce transaction expired: valid_before ({valid_before}) <= block timestamp ({timestamp})"
+                )
+            } else {
+                format!(
+                    "expiring nonce valid_before ({valid_before}) too far in the future: must be within {max_expiry_secs}s of block timestamp ({timestamp}), max allowed is {max_allowed}"
+                )
+            })
+        };
         let replay_hash = if spec.is_t1b() {
             envelope.unique_tx_identifier()
         } else {
             envelope.tx_hash()
         };
-        let timestamp = host.block().timestamp.saturating_to::<u64>();
-        let max_expiry_secs = spec.expiring_nonce_max_expiry_secs();
         let capacity = spec.expiring_nonce_set_capacity();
         return StorageCtx::enter_evm_without_tip1060_accounting(host, || {
             let mut nonces = NonceManager::new();
@@ -1181,18 +1214,11 @@ fn apply_nonce(
             nonces
                 .check_and_mark_expiring_nonce(replay_hash, valid_before)
                 .map_err(|error| match error {
-                    TempoPrecompileError::Database(_) | TempoPrecompileError::Fatal(_) => error.into(),
+                    TempoPrecompileError::Database(_) | TempoPrecompileError::Fatal(_) => {
+                        error.into()
+                    }
                     TempoPrecompileError::NonceError(NonceError::InvalidExpiringNonceExpiry(_)) => {
-                        let max_allowed = timestamp.saturating_add(max_expiry_secs);
-                        if valid_before <= timestamp {
-                            TempoInvalidTransaction::NonceManagerError(format!(
-                                "expiring nonce transaction expired: valid_before ({valid_before}) <= block timestamp ({timestamp})"
-                            )).into()
-                        } else {
-                            TempoInvalidTransaction::NonceManagerError(format!(
-                                "expiring nonce valid_before ({valid_before}) too far in the future: must be within {max_expiry_secs}s of block timestamp ({timestamp}), max allowed is {max_allowed}"
-                            )).into()
-                        }
+                        expiry_error().into()
                     }
                     TempoPrecompileError::NonceError(NonceError::ExpiringNonceReplay(_)) => {
                         TempoInvalidTransaction::ExpiringNonceReplay.into()
@@ -1475,6 +1501,8 @@ fn prepare_aa(
             .filter(|_| !request.host.ext().skip_valid_after_check),
         tx.valid_before.map(|value| value.get()),
         timestamp,
+        (spec.is_t16() && tx.is_expiring_nonce_tx())
+            .then(|| timestamp.saturating_add(spec.expiring_nonce_max_expiry_secs())),
     )?;
 
     // From T14, configurable-account state checks load more accounts, so transaction warmth
