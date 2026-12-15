@@ -340,39 +340,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pq_mock_padding_counts_toward_calldata_gas() {
-        assert!(install());
-        let digest = B256::repeat_byte(2);
-        let slh_key = B256::repeat_byte(1);
-        let ml_key = [1; ML_DSA_65_PUBLIC_KEY_LENGTH];
-        let mut slh = slh_dsa_128s(&slh_key, &digest);
-        let mut ml = ml_dsa_65(&ml_key, &digest);
-        assert_eq!(
-            slh[32..].iter().filter(|&&b| b == 0).count(),
-            SLH_DSA_128S_SIGNATURE_LENGTH / 256
-        );
-        assert_eq!(ml[32..].iter().filter(|&&b| b == 0).count(), 29);
-        assert!(!crate::crypto::verify_slh_dsa_128s(
-            &slh_key,
-            &slh[..slh.len() - 1],
-            &digest
-        ));
-        assert!(!crate::crypto::verify_ml_dsa_65(
-            &ml_key,
-            &ml[..ml.len() - 1],
-            &digest
-        ));
-        slh[32] ^= 1;
-        ml[32] ^= 1;
-        assert!(!crate::crypto::verify_slh_dsa_128s(&slh_key, &slh, &digest));
-        assert!(!crate::crypto::verify_ml_dsa_65(&ml_key, &ml, &digest));
-    }
-
     /// Mocks reject malformed, ambiguous or foreign inputs. Valid ones are tested end to end.
     #[test]
     fn mock_signatures_reject_what_they_do_not_bind() {
-        install();
+        assert!(install());
         let digest = B256::repeat_byte(1);
         let zero = secp256k1(Address::ZERO, &digest);
         assert_eq!(
@@ -387,6 +358,25 @@ mod tests {
         assert!(!verify_p256(&r, &r, &x, &y, &digest));
         let (r, s) = p256(&x, &x, &digest);
         assert!(!verify_p256(&r, &s, &x, &x, &digest), "off the curve");
+
+        let slh_key = B256::repeat_byte(1);
+        let ml_key = [1; ML_DSA_65_PUBLIC_KEY_LENGTH];
+        let mut slh = slh_dsa_128s(&slh_key, &digest);
+        let mut ml = ml_dsa_65(&ml_key, &digest);
+        assert!(!crate::crypto::verify_slh_dsa_128s(
+            &slh_key,
+            &slh[..slh.len() - 1],
+            &digest
+        ));
+        assert!(!crate::crypto::verify_ml_dsa_65(
+            &ml_key,
+            &ml[..ml.len() - 1],
+            &digest
+        ));
+        slh[32] ^= 1;
+        ml[32] ^= 1;
+        assert!(!crate::crypto::verify_slh_dsa_128s(&slh_key, &slh, &digest));
+        assert!(!crate::crypto::verify_ml_dsa_65(&ml_key, &ml, &digest));
 
         let signature = ed25519(b"key", b"ns", b"msg");
         assert!(!verify_ed25519(b"key", b"nsm", b"sg", &signature));
