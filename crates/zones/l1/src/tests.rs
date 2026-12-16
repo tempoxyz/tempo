@@ -900,9 +900,13 @@ async fn test_sync_to_finalized_times_out_on_hung_rpc() {
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Text(text) = msg
                 && let Ok(req) = serde_json::from_str::<serde_json::Value>(&text)
-                && req["method"] == "eth_blockNumber"
+                && let Some(result) = match req["method"].as_str() {
+                    Some("eth_blockNumber") => Some("0x2a"),
+                    Some("eth_subscribe") => Some("0x1"),
+                    _ => None,
+                }
             {
-                let resp = serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": "0x2a"});
+                let resp = serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
                 ws.send(Message::Text(resp.to_string().into()))
                     .await
                     .unwrap();
@@ -924,6 +928,7 @@ async fn test_sync_to_finalized_times_out_on_hung_rpc() {
 
     tokio::time::resume();
     assert_eq!(l1_provider.get_block_number().await.unwrap(), 0x2a);
+    assert!(l1_provider.subscribe_blocks().await.is_ok());
     server.abort();
 }
 
