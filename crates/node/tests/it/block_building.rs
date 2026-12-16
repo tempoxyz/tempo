@@ -1,12 +1,16 @@
-use crate::utils::{TestNode, TestNodeBuilder, t1_account};
+use crate::{
+    tempo_transaction::helpers::{create_basic_aa_tx, nonzero_timestamp, sign_aa_tx_secp256k1},
+    utils::{TestNode, TestNodeBuilder, t1_account},
+};
 use alloy::{
     consensus::Transaction,
     primitives::{Address, B256, U256, aliases::U96},
     providers::Provider,
-    sol_types::SolEvent,
+    sol_types::{SolCall, SolEvent},
 };
 use alloy_network::ReceiptResponse;
-use reth_e2e_test_utils::wallet::{TestAccount, Wallet};
+use eyre::OptionExt;
+use reth_e2e_test_utils::wallet::{TestAccount, Wallet, test_signer};
 use reth_node_api::BuiltPayload;
 use tempo_contracts::precompiles::{
     IFeeManager, IRolesAuth, ITIP20, ITIP20ChannelReserve, ITIP20Factory, ITIPFeeAMM,
@@ -15,7 +19,10 @@ use tempo_precompiles::{
     PATH_USD_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP20_CHANNEL_RESERVE_ADDRESS,
     TIP20_FACTORY_ADDRESS, tip_fee_manager::amm::compute_amount_out, tip20::ISSUER_ROLE,
 };
-use tempo_primitives::{TempoTxEnvelope, transaction::calc_gas_balance_spending};
+use tempo_primitives::{
+    TempoTxEnvelope,
+    transaction::{TEMPO_EXPIRING_NONCE_KEY, calc_gas_balance_spending, tempo_transaction::Call},
+};
 
 /// Helper to setup a test token by manually injecting transactions and advancing blocks
 async fn setup_token_manual<P>(
@@ -705,6 +712,65 @@ async fn test_block_building_mixed_tip20_and_reserve_payments() -> eyre::Result<
     let (payment, non_payment) = count_transaction_types(&all_user_txs);
     assert_eq!(payment, 5);
     assert_eq!(non_payment, 3);
+
+    Ok(())
+}
+
+/// Independent payments are prewarmed on parent state, where the beneficiary has no collected
+/// fees, so each records an exact `0 -> fee` write and only the first replay applies. The parallel
+/// builder must execute the others sequentially instead of skipping them.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_parallel_builder_executes_conflicting_replays_sequentially() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut setup = TestNodeBuilder::new()
+        .with_parallel_builder()
+        .build_with_node_access()
+        .await?;
+    // The test genesis has timestamp 0, so `valid_before` is set relative to a mined block.
+    setup.node.advance_block().await?;
+    let provider = setup.node.rpc_provider();
+    let chain_id = provider.get_chain_id().await?;
+    let latest = provider
+        .get_block_by_number(Default::default())
+        .await?
+        .ok_or_eyre("latest block missing")?;
+    let fee_manager = IFeeManager::new(TIP_FEE_MANAGER_ADDRESS, &provider);
+    assert_eq!(
+        fee_manager
+            .collectedFees(latest.header.beneficiary, PATH_USD_ADDRESS)
+            .call()
+            .await?,
+        U256::ZERO
+    );
+
+    let txs = (1..=6).map(|index| {
+        let signer = test_signer(index);
+        let mut tx = create_basic_aa_tx(
+            chain_id,
+            0,
+            vec![Call::new(
+                PATH_USD_ADDRESS,
+                ITIP20::transferCall {
+                    to: Address::random(),
+                    amount: U256::ONE,
+                }
+                .abi_encode(),
+            )],
+            1_000_000,
+        );
+        // Payments on 2D nonce lanes and expiring nonces are both replayed in parallel.
+        if index <= 4 {
+            tx.nonce_key = U256::ONE;
+        } else {
+            tx.nonce_key = TEMPO_EXPIRING_NONCE_KEY;
+            tx.valid_before = Some(nonzero_timestamp(latest.header.timestamp + 20));
+        }
+        let signature = sign_aa_tx_secp256k1(&tx, &signer).expect("signing succeeds");
+        tx.into_signed(signature)
+    });
+
+    setup.node.mine_signed(txs).await?;
 
     Ok(())
 }
