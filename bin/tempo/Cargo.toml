@@ -152,7 +152,13 @@ required-features = ["localnet"]
 default = ["asm-keccak", "jemalloc", "otlp", "keccak-cache-global"]
 
 # Fuzz and DST builds (Rift).
-fuzz = ["tempo-evm/fuzz", "tempo-precompiles/fuzz", "reth-db/fuzz", "reth-trie/fuzz"]
+fuzz = [
+	"alloy-primitives/map-fixed-hash",
+	"tempo-evm/fuzz",
+	"tempo-precompiles/fuzz",
+	"reth-db/fuzz",
+	"reth-trie/fuzz",
+]
 
 localnet = ["dep:nix"]
 
