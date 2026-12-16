@@ -33,16 +33,14 @@ const AMSTERDAM_CODE_DEPOSIT_STATE: u32 = 2_300;
 ///
 /// T17 activates the TIP-1016 execution/state gas split.
 pub fn configure_version(mut version: Version, spec: TempoHardfork) -> Version {
-    if spec.is_t17() {
-        apply_t17(&mut version);
-        return version;
-    }
-
     if spec.is_t1() {
         apply_t1(&mut version);
     }
     if spec.is_t7() {
         apply_t7(&mut version);
+    }
+    if spec.is_t17() {
+        apply_t17(&mut version);
     }
 
     version
@@ -108,9 +106,6 @@ fn apply_t7(version: &mut Version) {
 
 /// Applies TIP-1016's feature flags, total transaction gas cap, and gas schedule.
 fn apply_t17(version: &mut Version) {
-    // TIP-1016 activates after TIP-1060 and inherits its storage-credit schedule.
-    apply_t7(version);
-
     version.features.insert(EvmFeatures::EIP8037);
     // TIP-1016 caps execution gas separately from the total transaction budget.
     version.features.remove(EvmFeatures::BLOCK_GAS_LIMIT_CHECK);
