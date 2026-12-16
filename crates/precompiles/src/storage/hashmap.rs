@@ -15,7 +15,7 @@ use crate::{
     error::TempoPrecompileError,
     storage::{
         ConfigCommitmentWriteGas, PrecompileStorageProvider, SstoreTransitionFlags,
-        account_config_commitment,
+        StorageCheckpoint, account_config_commitment,
     },
     storage_credits::{NonCreditableSlots, StorageCreditsBackend, sstore_storage_credits},
 };
@@ -31,7 +31,6 @@ pub struct HashMapStorageProvider {
     chain_id: u64,
     block_env: TempoBlockEnv,
     spec: TempoHardfork,
-    amsterdam_eip8037_enabled: bool,
     is_static: bool,
     gas_params: GasParams,
     gas_tracker: GasTracker,
@@ -83,9 +82,8 @@ impl HashMapStorageProvider {
                 ..Default::default()
             },
             spec,
-            amsterdam_eip8037_enabled: false,
             is_static: false,
-            gas_params: tempo_chainspec::gas_params::version(SpecId::OSAKA, spec, false).gas_params,
+            gas_params: tempo_chainspec::gas_params::version(SpecId::OSAKA, spec).gas_params,
             gas_tracker: GasTracker::new(u64::MAX),
             tip1060_storage_credits_enabled: spec.is_t7(),
             kind: TempoEvmKind::L1,
@@ -98,8 +96,7 @@ impl HashMapStorageProvider {
     /// Returns self with the hardfork spec overridden (builder pattern).
     pub fn with_spec(mut self, spec: TempoHardfork) -> Self {
         self.spec = spec;
-        self.gas_params =
-            tempo_chainspec::gas_params::version(SpecId::OSAKA, spec, false).gas_params;
+        self.gas_params = tempo_chainspec::gas_params::version(SpecId::OSAKA, spec).gas_params;
         self.tip1060_storage_credits_enabled = spec.is_t7();
         self
     }
@@ -107,14 +104,6 @@ impl HashMapStorageProvider {
     /// Returns self executing over an EVM of `kind` (builder pattern).
     pub fn with_kind(mut self, kind: TempoEvmKind) -> Self {
         self.kind = kind;
-        self
-    }
-
-    /// Returns self with `amsterdam_eip8037_enabled` overridden (builder pattern).
-    pub fn with_amsterdam_eip8037_enabled(mut self, enabled: bool) -> Self {
-        self.amsterdam_eip8037_enabled = enabled;
-        self.gas_params =
-            tempo_chainspec::gas_params::version(SpecId::OSAKA, self.spec, enabled).gas_params;
         self
     }
 }
@@ -256,15 +245,15 @@ impl PrecompileStorageProvider for HashMapStorageProvider {
         self.spec
     }
 
-    fn amsterdam_eip8037_enabled(&self) -> bool {
-        self.amsterdam_eip8037_enabled
+    fn tip1016_enabled(&self) -> bool {
+        self.spec.is_t17()
     }
 
     fn is_static(&self) -> bool {
         self.is_static
     }
 
-    fn checkpoint(&mut self) -> StateCheckpoint {
+    fn checkpoint(&mut self) -> StorageCheckpoint {
         let idx = self.snapshots.len();
         self.snapshots.push(Snapshot {
             accounts: self.accounts.clone(),
@@ -272,25 +261,32 @@ impl PrecompileStorageProvider for HashMapStorageProvider {
             transient: self.transient.clone(),
             events: self.events.clone(),
         });
-        StateCheckpoint::new(idx, 0)
+        StorageCheckpoint {
+            state: StateCheckpoint::new(idx, 0),
+            gas: None,
+        }
     }
 
-    fn checkpoint_commit(&mut self, checkpoint: StateCheckpoint) {
+    fn checkpoint_commit(&mut self, checkpoint: StorageCheckpoint) {
         assert_eq!(
-            checkpoint.journal_len(),
+            checkpoint.state.journal_len(),
             self.snapshots.len() - 1,
             "out-of-order checkpoint commit (expected top of stack)"
         );
         self.snapshots.pop();
     }
 
-    fn checkpoint_revert(&mut self, checkpoint: StateCheckpoint) {
+    fn checkpoint_revert(&mut self, checkpoint: StorageCheckpoint) {
         assert_eq!(
-            checkpoint.journal_len(),
+            checkpoint.state.journal_len(),
             self.snapshots.len() - 1,
             "out-of-order checkpoint revert (expected top of stack)"
         );
-        if let Some(snapshot) = self.snapshots.drain(checkpoint.journal_len()..).next() {
+        if let Some(snapshot) = self
+            .snapshots
+            .drain(checkpoint.state.journal_len()..)
+            .next()
+        {
             self.accounts = snapshot.accounts;
             self.internals = snapshot.internals;
             self.transient = snapshot.transient;
@@ -340,6 +336,10 @@ impl StorageCreditsBackend for HashMapStorageProvider {
 
     fn gas_params(&self) -> &GasParams {
         &self.gas_params
+    }
+
+    fn state_gas_enabled(&self) -> bool {
+        self.tip1016_enabled()
     }
 
     fn gas_tracker(&mut self) -> &mut GasTracker {
@@ -445,12 +445,7 @@ impl HashMapStorageProvider {
     /// Overrides the active hardfork spec.
     pub fn set_spec(&mut self, spec: TempoHardfork) {
         self.spec = spec;
-        self.gas_params = tempo_chainspec::gas_params::version(
-            SpecId::OSAKA,
-            spec,
-            self.amsterdam_eip8037_enabled,
-        )
-        .gas_params;
+        self.gas_params = tempo_chainspec::gas_params::version(SpecId::OSAKA, spec).gas_params;
         self.tip1060_storage_credits_enabled = spec.is_t7();
     }
 
@@ -494,5 +489,22 @@ impl HashMapStorageProvider {
     /// Overrides the static-call context.
     pub fn set_is_static(&mut self, is_static: bool) {
         self.is_static = is_static;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evm2::version::GasId;
+
+    #[test_case::test_case(TempoHardfork::T16, false)]
+    #[test_case::test_case(TempoHardfork::T17, true)]
+    fn tip1016_flag_matches_the_gas_schedule(spec: TempoHardfork, enabled: bool) {
+        let provider = HashMapStorageProvider::new_with_spec(1, spec);
+        assert_eq!(provider.tip1016_enabled(), enabled);
+        assert_eq!(
+            provider.gas_params[GasId::CodeDepositCost],
+            if enabled { 200 } else { 1_000 }
+        );
     }
 }

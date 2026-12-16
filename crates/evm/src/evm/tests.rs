@@ -53,6 +53,8 @@ use test_case::test_case;
 
 use crate::{FeePaymentError, ResolvedFeeToken, TempoEvm, TempoInvalidTransaction, TempoTxEnv};
 
+mod tip1016;
+
 // ==================== Test Constants ====================
 
 /// Default balance for funded accounts (1 ETH)
@@ -172,10 +174,9 @@ impl Inspector<TempoEvmTypes> for CountInspector {
 pub(super) fn configured_evm(
     spec: TempoHardfork,
     timestamp: u64,
-    amsterdam: bool,
     database: InMemoryDB,
 ) -> TempoEvm<'static> {
-    let mut version = tempo_chainspec::gas_params::version(SpecId::OSAKA, spec, amsterdam);
+    let mut version = tempo_chainspec::gas_params::version(SpecId::OSAKA, spec);
     version.chain_id = 1;
     version.features.remove(EvmFeatures::BALANCE_CHECK);
     version.features.remove(EvmFeatures::BALANCE_TOP_UP);
@@ -194,7 +195,7 @@ pub(super) fn configured_evm(
 }
 
 pub(super) fn create_evm() -> TempoEvm<'static> {
-    configured_evm(TempoHardfork::Genesis, 0, false, InMemoryDB::default())
+    configured_evm(TempoHardfork::Genesis, 0, InMemoryDB::default())
 }
 
 /// Fund an account with the default balance (1 ETH).
@@ -214,10 +215,9 @@ fn fund_account_with_nonce(evm: &mut TempoEvm<'static>, address: Address, nonce:
     );
 }
 
-/// Create an EVM at `spec` and `timestamp`, with the TIP-1016 state-gas split disabled as in
-/// production, and a funded account at `address`.
+/// Create an EVM at `spec` and `timestamp` with a funded account at `address`.
 fn funded_evm(spec: TempoHardfork, timestamp: u64, address: Address) -> TempoEvm<'static> {
-    let mut evm = configured_evm(spec, timestamp, false, InMemoryDB::default());
+    let mut evm = configured_evm(spec, timestamp, InMemoryDB::default());
     fund_account(&mut evm, address);
     evm
 }
@@ -529,7 +529,7 @@ fn test_set_block_and_replay() {
 #[test_case(TempoHardfork::T1)]
 #[test_case(TempoHardfork::T1C)]
 fn test_access_millis_timestamp(spec: TempoHardfork) -> eyre::Result<()> {
-    let mut tempo_evm = configured_evm(spec, 1000, false, InMemoryDB::default());
+    let mut tempo_evm = configured_evm(spec, 1000, InMemoryDB::default());
     let mut block = *tempo_evm.block();
     block.ext.timestamp_millis_part = 100;
     tempo_evm.set_block(block);
@@ -2331,7 +2331,7 @@ fn test_tip1060_preserve_churn_attack() -> eyre::Result<()> {
 
     let caller = Address::repeat_byte(0x11);
     const GAS_LIMIT: u64 = 16_777_216;
-    let mut evm = configured_evm(TempoHardfork::T7, 0, false, InMemoryDB::default());
+    let mut evm = configured_evm(TempoHardfork::T7, 0, InMemoryDB::default());
     let mut block = *evm.block();
     block.gas_limit = U256::from(GAS_LIMIT);
     evm.set_block(block);
@@ -3305,7 +3305,7 @@ fn test_aa_tx_gas_create_contract() -> eyre::Result<()> {
 /// TIP-1016: generic EVM CREATE charges deployed-bytecode HASH_COST(L)
 /// in addition to CREATE base gas and code deposit gas on the success path.
 #[test]
-fn test_t4_create_tx_charges_hash_cost() -> eyre::Result<()> {
+fn test_t17_create_tx_charges_hash_cost() -> eyre::Result<()> {
     let key_pair = P256KeyPair::random();
     let caller = key_pair.address;
 
@@ -3317,21 +3317,20 @@ fn test_t4_create_tx_charges_hash_cost() -> eyre::Result<()> {
     let signed_tx = key_pair.sign_tx(tx)?;
 
     let run_create = |without_word_cost: bool| -> eyre::Result<u64> {
-        let mut evm = configured_evm(TempoHardfork::T4, 0, true, InMemoryDB::default());
-        fund_account(&mut evm, caller);
+        let mut evm = funded_evm(TempoHardfork::T17, 0, caller);
         if without_word_cost {
             let mut version = *evm.version();
             version
                 .gas_params
                 .set(evm2::version::GasId::Keccak256PerWord, 0);
             let precompiles = tempo_precompiles::TempoPrecompiles::<TempoEvmTypes>::new(
-                TempoHardfork::T4,
+                TempoHardfork::T17,
                 evm.ext().actions.clone(),
                 evm.ext().non_creditable_slots.clone(),
             );
             evm.set_execution_config(
-                ExecutionConfig::for_spec_and_version(TempoHardfork::T4, version),
-                TempoHardfork::T4,
+                ExecutionConfig::for_spec_and_version(TempoHardfork::T17, version),
+                TempoHardfork::T17,
                 tempo_tx_registry(SpecId::OSAKA),
                 precompiles,
             );
@@ -3342,14 +3341,14 @@ fn test_t4_create_tx_charges_hash_cost() -> eyre::Result<()> {
         )?;
         assert!(
             result.status,
-            "T4 CREATE transaction should succeed with keccak256_per_word={without_word_cost:?}"
+            "T17 CREATE transaction should succeed with keccak256_per_word={without_word_cost:?}"
         );
         Ok(result.tx_gas_used())
     };
 
     assert_eq!(
         run_create(false)? - run_create(true)?, // gas_with_hash - gas_without_hash (test fixture)
-        tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T4, true)
+        tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T17)
             .gas_params
             .keccak256_word_cost(1),
         "generic CREATE should add HASH_COST(L) on top of the non-hash baseline"
@@ -3361,10 +3360,10 @@ fn test_t4_create_tx_charges_hash_cost() -> eyre::Result<()> {
 /// no matter where the CREATE sits.
 ///
 /// Each scenario's create-state-gas consumption is measured as the gas
-/// delta between default T4 params and `create_state_gas` overridden to
+/// delta between default T17 params and `create_state_gas` overridden to
 /// zero: equal gas across the override means the charge was fully refunded.
 #[test]
-fn test_t4_reverting_create_refunds_state_gas_like_inner_create() -> eyre::Result<()> {
+fn test_t17_reverting_create_refunds_state_gas_like_inner_create() -> eyre::Result<()> {
     let caller = Address::repeat_byte(0x11);
     // PUSH1 0 PUSH1 0 REVERT
     let reverting_initcode = bytes!("60006000fd");
@@ -3374,27 +3373,26 @@ fn test_t4_reverting_create_refunds_state_gas_like_inner_create() -> eyre::Resul
     let inner_create_code = bytes!("6460006000fd6000526005601b6000f05000");
 
     assert!(
-        tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T4, true)
+        tempo_chainspec::gas_params::version(SpecId::OSAKA, TempoHardfork::T17)
             .gas_params
             .create_state_gas()
             > 0,
-        "T4 must price CREATE state gas for this test to be meaningful"
+        "T17 must price CREATE state gas for this test to be meaningful"
     );
 
     let run = |top_level: bool, zero_create_state_gas: bool| -> eyre::Result<u64> {
-        let mut evm = configured_evm(TempoHardfork::T4, 0, true, InMemoryDB::default());
-        fund_account(&mut evm, caller);
+        let mut evm = funded_evm(TempoHardfork::T17, 0, caller);
         if zero_create_state_gas {
             let mut version = *evm.version();
             version.gas_params.set(evm2::version::GasId::CreateState, 0);
             let precompiles = tempo_precompiles::TempoPrecompiles::<TempoEvmTypes>::new(
-                TempoHardfork::T4,
+                TempoHardfork::T17,
                 evm.ext().actions.clone(),
                 evm.ext().non_creditable_slots.clone(),
             );
             evm.set_execution_config(
-                ExecutionConfig::for_spec_and_version(TempoHardfork::T4, version),
-                TempoHardfork::T4,
+                ExecutionConfig::for_spec_and_version(TempoHardfork::T17, version),
+                TempoHardfork::T17,
                 tempo_tx_registry(SpecId::OSAKA),
                 precompiles,
             );
@@ -3451,7 +3449,7 @@ fn test_t4_reverting_create_refunds_state_gas_like_inner_create() -> eyre::Resul
 /// CREATE itself and a successfully deployed CREATE whose state is rolled
 /// back by the atomic batch revert.
 #[test]
-fn test_t4_aa_reverting_create_refunds_state_gas() -> eyre::Result<()> {
+fn test_t17_aa_reverting_create_refunds_state_gas() -> eyre::Result<()> {
     let key_pair = P256KeyPair::random();
     let caller = key_pair.address;
 
@@ -3479,19 +3477,18 @@ fn test_t4_aa_reverting_create_refunds_state_gas() -> eyre::Result<()> {
     )?;
 
     let run = |signed_tx: &AASigned, zero_create_state_gas: bool| -> eyre::Result<u64> {
-        let mut evm = configured_evm(TempoHardfork::T4, 0, true, InMemoryDB::default());
-        fund_account(&mut evm, caller);
+        let mut evm = funded_evm(TempoHardfork::T17, 0, caller);
         if zero_create_state_gas {
             let mut version = *evm.version();
             version.gas_params.set(evm2::version::GasId::CreateState, 0);
             let precompiles = tempo_precompiles::TempoPrecompiles::<TempoEvmTypes>::new(
-                TempoHardfork::T4,
+                TempoHardfork::T17,
                 evm.ext().actions.clone(),
                 evm.ext().non_creditable_slots.clone(),
             );
             evm.set_execution_config(
-                ExecutionConfig::for_spec_and_version(TempoHardfork::T4, version),
-                TempoHardfork::T4,
+                ExecutionConfig::for_spec_and_version(TempoHardfork::T17, version),
+                TempoHardfork::T17,
                 tempo_tx_registry(SpecId::OSAKA),
                 precompiles,
             );
@@ -3863,7 +3860,7 @@ fn test_key_authorization_t1(spec: TempoHardfork) -> eyre::Result<()> {
     let caller = key_pair.address;
 
     // Create a T1/T1A EVM (the fix only applies before T1B)
-    let mut evm = configured_evm(spec, 0, false, InMemoryDB::default());
+    let mut evm = configured_evm(spec, 0, InMemoryDB::default());
     fund_account(&mut evm, caller);
 
     // Set up TIP20 for fee payment
@@ -4043,7 +4040,7 @@ fn test_create_nonce_replay_regression() -> eyre::Result<()> {
         let key_pair = P256KeyPair::random();
         let caller = key_pair.address;
 
-        let mut evm = configured_evm(spec, 0, false, InMemoryDB::default());
+        let mut evm = configured_evm(spec, 0, InMemoryDB::default());
         fund_account(&mut evm, caller);
         let mut block = *evm.block();
         block.basefee = U256::from(100_000_000_000u64);
@@ -4174,7 +4171,7 @@ fn test_double_charge_key_authorization_regression() -> eyre::Result<()> {
         let key_pair = P256KeyPair::random();
         let caller = key_pair.address;
 
-        let mut evm = configured_evm(spec, 0, false, InMemoryDB::default());
+        let mut evm = configured_evm(spec, 0, InMemoryDB::default());
         fund_account(&mut evm, caller);
         {
             let spec = evm.config_spec_id();

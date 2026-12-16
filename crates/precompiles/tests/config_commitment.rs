@@ -40,8 +40,8 @@ const ACCOUNT: Address = Address::repeat_byte(1);
 const INITIAL: B256 = B256::repeat_byte(2);
 const ROTATED: B256 = B256::repeat_byte(3);
 
-fn new_evm(spec: TempoHardfork, amsterdam_eip8037_enabled: bool) -> Evm<'static, TestTypes> {
-    new_evm_with_version(version(SpecId::OSAKA, spec, amsterdam_eip8037_enabled))
+fn new_evm(spec: TempoHardfork) -> Evm<'static, TestTypes> {
+    new_evm_with_version(version(SpecId::OSAKA, spec))
 }
 
 fn new_evm_with_version(version: Version) -> Evm<'static, TestTypes> {
@@ -55,8 +55,8 @@ fn new_evm_with_version(version: Version) -> Evm<'static, TestTypes> {
     )
 }
 
-fn gas_params(spec: TempoHardfork, amsterdam_eip8037_enabled: bool) -> GasParams {
-    version(SpecId::OSAKA, spec, amsterdam_eip8037_enabled).gas_params
+fn gas_params(spec: TempoHardfork) -> GasParams {
+    version(SpecId::OSAKA, spec).gas_params
 }
 
 /// Runs `f` inside a [`StorageCtx`] over the in-memory provider, then over the EVM provider.
@@ -65,7 +65,7 @@ fn on_each_provider(spec: TempoHardfork, is_static: bool, f: impl Fn()) {
     storage.set_is_static(is_static);
     StorageCtx::enter(&mut storage, &f);
 
-    let mut evm = new_evm(spec, false);
+    let mut evm = new_evm(spec);
     let mut gas_tracker = GasTracker::new(u64::MAX);
     let mut storage =
         EvmPrecompileStorageProvider::new(&mut evm, &mut gas_tracker, spec, is_static);
@@ -209,9 +209,9 @@ fn checkpoint_revert_restores_commitment() {
 #[test]
 fn evm_storage_reads_and_writes_commitments() {
     let spec = TempoHardfork::T14;
-    let params = gas_params(spec, false);
+    let params = gas_params(spec);
     let new_account = params.get(GasId::NewAccountCost);
-    let mut evm = new_evm(spec, false);
+    let mut evm = new_evm(spec);
     {
         let mut storage = EvmPrecompileStorageProvider::new_max_gas(&mut evm, spec);
         let before = storage.gas_used();
@@ -292,7 +292,7 @@ fn evm_storage_reads_and_writes_commitments() {
 #[test]
 fn evm_static_write_is_rejected_uncharged() {
     let spec = TempoHardfork::T14;
-    let mut evm = new_evm(spec, false);
+    let mut evm = new_evm(spec);
     let mut gas_tracker = GasTracker::new(u64::MAX);
     let mut storage = EvmPrecompileStorageProvider::new(&mut evm, &mut gas_tracker, spec, true);
     assert_eq!(storage.config_commitment(ACCOUNT).unwrap(), B256::ZERO);
@@ -314,7 +314,7 @@ fn evm_static_write_is_rejected_uncharged() {
 #[test_case(INITIAL)]
 fn evm_write_gas_boundary(previous: B256) {
     let spec = TempoHardfork::T14;
-    let params = gas_params(spec, false);
+    let params = gas_params(spec);
     let registration = 2 * params.get(GasId::NewAccountCost);
     // The expected regular and state gas of a commitment write to an account holding `previous`.
     let (cost, state_gas) = if previous.is_zero() {
@@ -323,7 +323,7 @@ fn evm_write_gas_boundary(previous: B256) {
         (5_000, 0)
     };
     for shortfall in [1, 0] {
-        let mut evm = new_evm(spec, false);
+        let mut evm = new_evm(spec);
         {
             let mut storage = EvmPrecompileStorageProvider::new_max_gas(&mut evm, spec);
             if !previous.is_zero() {
@@ -369,7 +369,7 @@ fn evm_registration_state_gas_spills_into_regular_gas() {
     // No T14 schedule prices new-account state gas yet, so set it here to pin the spill path.
     let spec = TempoHardfork::T14;
     let state_gas = 100_000;
-    let mut version = version(SpecId::OSAKA, spec, false);
+    let mut version = version(SpecId::OSAKA, spec);
     version.gas_params[GasId::NewAccountState] = state_gas;
     // The commitment write and the account creation each charge it.
     let state_gas = 2 * u64::from(state_gas);
@@ -404,7 +404,7 @@ fn invalid_write_reverts_without_data() {
 fn evm_warm_caller_info_is_free_and_rejects_cold() {
     let spec = TempoHardfork::T14;
     let caller = Address::repeat_byte(0x12);
-    let mut evm = new_evm(spec, false);
+    let mut evm = new_evm(spec);
     let mut gas_tracker = GasTracker::new(u64::MAX);
     let mut provider = EvmPrecompileStorageProvider::new(&mut evm, &mut gas_tracker, spec, false);
 
