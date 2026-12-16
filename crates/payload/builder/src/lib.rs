@@ -84,8 +84,8 @@ const NON_TRANSACTION_SIZE_ESTIMATE: usize = 2048;
 /// takes; it is builder policy, not a consensus rule.
 pub const MAX_BLOCK_SLH_DSA_VERIFICATIONS: usize = 256;
 
-/// Slowest known general-lane execution rate, ~100 Mgas/s (`BLAKE2F` with many rounds).
-const WORST_CASE_NANOS_PER_GAS: u64 = 10;
+/// Slowest known general-lane execution rate, in Mgas/s (`BLAKE2F` with many rounds).
+const WORST_CASE_MGAS_PER_SECOND: u64 = 100;
 
 /// Source of transactions for payload building.
 enum PayloadTransactions {
@@ -636,7 +636,7 @@ where
                 && pool_transactions_included > 0
             {
                 let worst_case =
-                    Duration::from_nanos(max_regular_gas_used * WORST_CASE_NANOS_PER_GAS);
+                    Duration::from_micros(max_regular_gas_used / WORST_CASE_MGAS_PER_SECOND);
                 let decision = plan.decision(
                     start.elapsed() + worst_case,
                     normal_transaction_fill_idle_elapsed,
