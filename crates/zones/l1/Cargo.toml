@@ -52,6 +52,7 @@ schnellru.workspace = true
 serde = { workspace = true, features = ["alloc", "derive"] }
 thiserror.workspace = true
 tokio.workspace = true
+tower.workspace = true
 tracing.workspace = true
 url = "2"
 
@@ -61,3 +62,4 @@ const-hex.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
 serde_json = { workspace = true, default-features = true }
 test-case.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
