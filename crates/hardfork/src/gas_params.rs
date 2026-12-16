@@ -35,14 +35,15 @@ const AMSTERDAM_CODE_DEPOSIT_STATE: u32 = 2_300;
 pub fn configure_version(mut version: Version, spec: TempoHardfork) -> Version {
     if spec.is_t17() {
         apply_t17(&mut version);
-    } else {
-        version.features.remove(EvmFeatures::EIP8037);
-        if spec.is_t1() {
-            apply_t1(&mut version);
-        }
-        if spec.is_t7() {
-            apply_t7(&mut version);
-        }
+        return version;
+    }
+
+    version.features.remove(EvmFeatures::EIP8037);
+    if spec.is_t1() {
+        apply_t1(&mut version);
+    }
+    if spec.is_t7() {
+        apply_t7(&mut version);
     }
 
     version
