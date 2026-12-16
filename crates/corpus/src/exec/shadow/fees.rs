@@ -4,7 +4,10 @@
 //! slots, and fee paths outside these hooks are not tracked.
 
 use alloy_primitives::{Address, U256};
-use tempo_precompiles::storage::{FeeHook, StorageAction};
+use tempo_precompiles::{
+    storage::{FeeHook, StorageAction},
+    tip_fee_manager::amm::{Pool, compute_amount_out},
+};
 
 /// The post-transaction fee hook, if it returned, with the pre-transaction charge it settles.
 pub(super) struct PostTxFee<'a> {
@@ -105,7 +108,13 @@ pub(super) fn fee_hook_slot_change(
             StorageAction::Sstore(_, _, before, after) => (before, after),
             StorageAction::Sinc(_, _, before, delta) => (before, before.checked_add(delta)?),
             StorageAction::Sdec(_, _, before, delta) => (before, before.checked_sub(delta)?),
-            StorageAction::FeeAmmSwap(_, before, _, after) => (before, after),
+            // Recompute the swap rather than trust the post-value the checked execution recorded.
+            StorageAction::FeeAmmSwap(_, before, amount_in, _) => {
+                let mut pool = Pool::decode_from_slot(before);
+                pool.apply_swap(amount_in, compute_amount_out(amount_in).ok()?)
+                    .ok()?;
+                (before, pool.encode_to_slot().ok()?)
+            }
             _ => continue,
         };
         let initial = match change {
@@ -159,12 +168,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             fee_hook_slot_change(
-                &[StorageAction::FeeAmmSwap(
-                    slot,
-                    old,
-                    amount,
-                    expected.encode_to_slot().unwrap()
-                )],
+                // A wrong recorded post-value must not become the derived change.
+                &[StorageAction::FeeAmmSwap(slot, old, amount, U256::from(1))],
                 TIP_FEE_MANAGER_ADDRESS,
                 slot,
             ),
