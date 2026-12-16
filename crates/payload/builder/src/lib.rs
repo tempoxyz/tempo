@@ -84,6 +84,9 @@ const NON_TRANSACTION_SIZE_ESTIMATE: usize = 2048;
 /// takes; it is builder policy, not a consensus rule.
 pub const MAX_BLOCK_SLH_DSA_VERIFICATIONS: usize = 256;
 
+/// Slowest known general-lane execution rate, ~100 Mgas/s (`BLAKE2F` with many rounds).
+const WORST_CASE_NANOS_PER_GAS: u64 = 10;
+
 /// Source of transactions for payload building.
 enum PayloadTransactions {
     Sequential(StateAwareBestTransactions<Box<dyn BestTransactions<Item = BestTransaction>>>),
@@ -624,6 +627,34 @@ where
                 );
                 self.metrics.inc_pool_tx_skipped("exceeds_slh_dsa_limit");
                 continue;
+            }
+
+            // A started transaction can't be interrupted, so skip general-lane transactions that
+            // could overrun the budget at the worst-case gas rate, unless the block has none yet.
+            if let Some(plan) = build_plan.as_ref()
+                && !is_payment
+                && pool_transactions_included > 0
+            {
+                let worst_case =
+                    Duration::from_nanos(max_regular_gas_used * WORST_CASE_NANOS_PER_GAS);
+                let decision = plan.decision(
+                    start.elapsed() + worst_case,
+                    normal_transaction_fill_idle_elapsed,
+                    ValidationLatencyWorkload::new(
+                        cumulative_gas_used + max_regular_gas_used,
+                        pool_transactions_included as usize + 1,
+                    ),
+                );
+                if plan.exhausted(&decision) {
+                    best_txs.mark_invalid(
+                        &pool_tx,
+                        InvalidPoolTransactionError::Other(Box::new(
+                            TempoPoolTransactionError::ExceedsBuildBudget,
+                        )),
+                    );
+                    self.metrics.inc_pool_tx_skipped("exceeds_build_budget");
+                    continue;
+                }
             }
 
             check_cancel!();

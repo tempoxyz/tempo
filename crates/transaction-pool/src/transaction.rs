@@ -702,6 +702,11 @@ pub enum TempoPoolTransactionError {
     #[error("Transaction exceeds the block's SLH-DSA verification limit")]
     ExceedsBlockSlhDsaLimit,
 
+    /// Thrown by the payload builder when the transaction could overrun the remaining build
+    /// budget if it ran at the worst-case gas rate.
+    #[error("Transaction could exceed the remaining payload build budget")]
+    ExceedsBuildBudget,
+
     /// Canonical updates kept changing the pool while the transaction validated.
     ///
     /// Thrown during pool admission when a canonical update landed during every validation
@@ -927,6 +932,7 @@ impl PoolTransactionError for TempoPoolTransactionError {
             ),
             Self::ExceedsNonPaymentLimit
             | Self::ExceedsBlockSlhDsaLimit
+            | Self::ExceedsBuildBudget
             | Self::StateChangedDuringValidation
             | Self::InvalidValidBefore(_)
             | Self::InvalidValidAfter(_)
@@ -1690,6 +1696,7 @@ mod tests {
 
     #[test_case(TempoPoolTransactionError::ExceedsNonPaymentLimit => false)]
     #[test_case(TempoPoolTransactionError::ExceedsBlockSlhDsaLimit => false)]
+    #[test_case(TempoPoolTransactionError::ExceedsBuildBudget => false)]
     #[test_case(TempoPoolTransactionError::InvalidValidBefore(InvalidValidBefore { valid_before: 100, min_allowed: 200 }) => false)]
     #[test_case(TempoPoolTransactionError::InvalidValidAfter(InvalidValidAfter { valid_after: 200, max_allowed: 100 }) => false)]
     #[test_case(TempoPoolTransactionError::Keychain("test error") => false)]
