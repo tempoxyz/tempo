@@ -1675,9 +1675,10 @@ fn execute_aa(
             )
         };
     // Refund only the reservoir: the full intrinsic state charge still limits execution gas.
-    reservoir = reservoir.checked_add(state_refund).ok_or_else(|| {
+    let initial_state_gas = initial_state_gas.checked_sub(state_refund).ok_or_else(|| {
         HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
     })?;
+    reservoir += state_refund;
     configurable_account::register_commitments(request.host, request.tx.inner())?;
     // The calls run one level below the transaction, as under revm's batch checkpoint, so
     // tracers nest them under one root and see them as internal calls.
@@ -1707,9 +1708,7 @@ fn execute_aa(
             gas_price,
             gas_limit: tx.gas_limit,
             floor_gas,
-            initial_state_gas: initial_state_gas.checked_sub(state_refund).ok_or_else(|| {
-                HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
-            })?,
+            initial_state_gas,
             result,
         },
     )

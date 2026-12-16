@@ -646,7 +646,7 @@ fn execute_eip7702(
         chain_id: U256::from(chain_id),
         ..TxEnvExt::default()
     };
-    let (execution_gas_limit, reservoir) = ethereum::initial_gas_and_reservoir(
+    let (execution_gas_limit, mut reservoir) = ethereum::initial_gas_and_reservoir(
         host.version(),
         tx.gas_limit,
         intrinsic,
@@ -671,12 +671,10 @@ fn execute_eip7702(
                 })?;
         }
     }
-    let reservoir = reservoir.checked_add(state_refund).ok_or_else(|| {
-        HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
-    })?;
     let initial_state_gas = initial_state_gas.checked_sub(state_refund).ok_or_else(|| {
         HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
     })?;
+    reservoir += state_refund;
     let mut tx_gas =
         GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir);
     let frame = ethereum::prepare_initial_frame(
