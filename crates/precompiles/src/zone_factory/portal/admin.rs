@@ -274,6 +274,27 @@ impl ZonePortalStorage {
         ))
     }
 
+    /// Retire one address key version at a time (TIP-1094).
+    pub(super) fn retire_address_versions_below(
+        &mut self,
+        sender: Address,
+        call: ZonePortal::retireAddressVersionsBelowCall,
+    ) -> Result<()> {
+        self.only_admin(sender)?;
+        self.require_capability_active(ZonePortalCapability::AccessPolicy)?;
+        let next = self
+            .minimum_address_version
+            .read()?
+            .max(1)
+            .checked_add(1)
+            .ok_or_else(TempoPrecompileError::under_overflow)?;
+        if call.minimumVersion != next {
+            return Err(ZonePortalError::invalid_version_retirement(call.minimumVersion).into());
+        }
+        self.minimum_address_version.write(next)?;
+        self.emit(ZonePortalEvent::address_versions_retired(next))
+    }
+
     /// Solidity `setIdentityConfig`.
     pub fn set_identity_config(
         &mut self,

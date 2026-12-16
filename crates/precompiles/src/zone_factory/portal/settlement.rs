@@ -141,6 +141,7 @@ impl ZonePortalStorage {
         let last_processed_deposit_number = deposits.nextDepositNumber;
         self.last_processed_deposit_number
             .write(last_processed_deposit_number)?;
+        self.prune_deposit_buckets()?;
         if cursor_initialized || tokens.nextProcessedTokenCount != 0 {
             self.last_processed_enabled_token_count
                 .write(tokens.nextProcessedTokenCount)?;

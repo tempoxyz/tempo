@@ -1,8 +1,12 @@
 //! ABI dispatch for native ZonePortal accounts (T16+).
 
-use super::{ZonePortalConstants, ZonePortalStorage};
+use super::{
+    DEPOSIT_BUCKETS_PRUNED_PER_CALL, DEPOSIT_GAS_FLOOR, ZonePortalConstants, ZonePortalStorage,
+};
 use crate::{
-    Precompile, charge_input_cost, dispatch, mutate, selector_from_calldata,
+    Precompile, charge_input_cost, dispatch,
+    error::TempoPrecompileError,
+    mutate, selector_from_calldata,
     storage::{Handler, Slot},
     view,
 };
@@ -12,7 +16,7 @@ use alloy::{
 };
 use evm2::{
     evm::precompile::PrecompileOutput,
-    precompiles::{PrecompileError, PrecompileResult},
+    precompiles::{PrecompileError, PrecompileHalt, PrecompileResult},
 };
 use tempo_contracts::zones::ZonePortal;
 
@@ -42,7 +46,7 @@ impl Precompile for ZonePortalStorage {
                     FIXED_DEPOSIT_GAS(call) => view(call, |call| self.fixed_deposit_gas(call)),
                     MAX_GAS_FEE_RATE(call) => view(call, |call| self.max_gas_fee_rate(call)),
                     MAX_TOKEN_METADATA_BYTES(call) => view(call, |call| self.max_token_metadata_bytes(call)),
-                    MAX_UNPROCESSED_DEPOSITS(call) => view(call, |call| self.max_unprocessed_deposits(call)),
+                    MAX_UNPROCESSED_DEPOSITS(_) => empty_revert(),
                     MAX_UNPROCESSED_TOKEN_ENABLEMENTS(call) => view(call, |call| self.max_unprocessed_token_enablements(call)),
                     MAX_WITHDRAWAL_GAS_LIMIT(call) => view(call, |call| self.max_withdrawal_gas_limit(call)),
                     abdicate(call) => mutate(call, msg_sender, |sender, call| self.abdicate(sender, call)),
@@ -125,25 +129,30 @@ impl Precompile for ZonePortalStorage {
                     zoneId(call) => view(call, |call| self.zone_id(call)),
                     callbackSenderOrg(call) => view(call, |_| Slot::<u64>::new(U256::ZERO, self.address).t_read()),
                     DEPOSITS_PER_BUCKET(call) => view(call, |_| Ok(tempo_contracts::zones::DEPOSITS_PER_BUCKET as u64)),
-                    DEPOSIT_BUCKETS_PRUNED_PER_CALL(call) => view(call, |_| Ok(2)),
-                    DEPOSIT_GAS_FLOOR(call) => view(call, |_| Ok(U256::from(900_000))),
+                    DEPOSIT_BUCKETS_PRUNED_PER_CALL(call) => view(call, |_| Ok(DEPOSIT_BUCKETS_PRUNED_PER_CALL)),
+                    DEPOSIT_GAS_FLOOR(call) => view(call, |_| Ok(U256::from(DEPOSIT_GAS_FLOOR))),
                     depositBucketBase(call) => view(call, |_| self.deposit_bucket_base.read()),
                     nextDepositBucketToPrune(call) => view(call, |_| self.next_deposit_bucket_to_prune.read()),
                     minimumAddressVersion(call) => view(call, |_| Ok(self.minimum_address_version.read()?.max(1))),
-                    // TODO: port the remaining T15 queue, limit and virtual deposit paths before T16.
-                    depositBuckets(_) => empty_revert(),
-                    depositVirtual(_) => empty_revert(),
-                    retireAddressVersionsBelow(_) => empty_revert(),
-                    setWithdrawalLimit(_) => empty_revert(),
-                    withdrawalLimit(_) => empty_revert(),
-                    queuedWithdrawals(_) => empty_revert(),
-                    queuedWithdrawalAt(_) => empty_revert(),
-                    processQueuedWithdrawals(_) => empty_revert(),
+                    depositBuckets(call) => view(call, |call| {
+                        // Solidity’s generated getter reverts without Panic data out of bounds.
+                        let index = usize::try_from(call.index).map_err(|_| TempoPrecompileError::RawRevert(Bytes::new()))?;
+                        self.deposit_buckets.at(index)?.ok_or_else(|| TempoPrecompileError::RawRevert(Bytes::new()))?.hash.read()
+                    }),
+                    depositVirtual(call) => mutate(call, msg_sender, |sender, call| self.deposit_virtual(sender, call)),
+                    retireAddressVersionsBelow(call) => mutate(call, msg_sender, |sender, call| self.retire_address_versions_below(sender, call)),
+                    setWithdrawalLimit(call) => mutate(call, msg_sender, |sender, call| self.set_withdrawal_limit(sender, call)),
+                    withdrawalLimit(call) => view(call, |call| self.withdrawal_limit(call)),
+                    queuedWithdrawals(call) => view(call, |call| self.queued_withdrawals(call)),
+                    queuedWithdrawalAt(call) => view(call, |call| self.queued_withdrawal_at(call)),
+                    processQueuedWithdrawals(call) => mutate(call, msg_sender, |_, call| self.process_queued_withdrawals(call)),
                     MAX_DEPOSITS_PER_TEMPO_BLOCK(_) => empty_revert(),
                     MAX_TOKENS_ENABLED_PER_TEMPO_BLOCK(_) => empty_revert(),
                     submitBatch_0(_) => empty_revert(),
                 }
                 ZonePortalConstants::ZonePortalConstantsCalls {
+                    // The Solidity gas burner executes INVALID, consuming all forwarded gas.
+                    burnForwardedGas(_) => Err(PrecompileHalt::OutOfGas.into()),
                     ABDICATION_DELAY(call) => view(call, |call| self.abdication_delay(call)),
                     MAX_SEQUENCERS(call) => view(call, |call| self.max_sequencers(call)),
                     PAUSE_DURATION(call) => view(call, |call| self.pause_duration(call)),

@@ -215,11 +215,14 @@ impl reth_evm_ethereum::EvmFactory for TempoEvmFactory {
 }
 
 #[cfg(test)]
+mod portal_diff;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod runtime_tests {
     use super::{
+        portal_diff::initialize_zone_factory,
         tests::{TestEvmExt, configured_evm, create_evm, legacy_tx_env},
         *,
     };
@@ -239,6 +242,7 @@ mod runtime_tests {
         version::GasId,
     };
     use indexmap::IndexMap;
+    use proptest::prelude::*;
     use reth_evm::BlockExecutorFactory;
     use std::collections::BTreeMap;
     use tempo_chainspec::hardfork::TempoHardfork;
@@ -251,8 +255,9 @@ mod runtime_tests {
         zones::{
             BlockTransition, DepositQueueTransition,
             SwapAndDepositRouter as TestWithdrawalReceiver, T13_ZONE_VERIFIER_RUNTIME,
-            TokenEnablementTransition, ZONE_MESSENGER_RUNTIME, ZONE_PORTAL_RUNTIME,
-            ZoneMessenger as IZoneMessenger, ZonePortal as IZonePortal, legacySubmitBatchCall,
+            T15_ZONE_PORTAL_RUNTIME, TokenEnablementTransition, ZONE_MESSENGER_RUNTIME,
+            ZONE_PORTAL_RUNTIME, ZoneMessenger as IZoneMessenger, ZonePortal as IZonePortal,
+            legacySubmitBatchCall,
         },
     };
     use tempo_precompiles::{
@@ -301,15 +306,6 @@ mod runtime_tests {
             opcode::RETURN,
         ]);
         Bytecode::new_raw(code.into())
-    }
-
-    fn initialize_zone_factory(db: &mut InMemoryDB, owner: Address) {
-        db.insert_account_info(
-            &ZONE_FACTORY_ADDRESS,
-            AccountInfo::default().with_code(Bytecode::new_raw(Bytes::from_static(&[0xef]))),
-        );
-        let factory_config = U256::from(1) | (U256::from_be_slice(owner.as_slice()) << u32::BITS);
-        db.insert_account_storage(&ZONE_FACTORY_ADDRESS, &U256::ZERO, &factory_config);
     }
 
     fn system_tx_env(to: TxKind, input: Bytes) -> TempoTxEnv {
@@ -481,56 +477,13 @@ mod runtime_tests {
         assert_eq!(U256::from_be_slice(&result.output), U256::from(42));
     }
 
-    /// Creates a zone whose shared portal runtime returns 42 for every call, so a call that
-    /// reaches the ERC-1167 proxy is easy to tell from native dispatch.
-    fn evm_with_zone(spec: TempoHardfork) -> (TempoEvm<'static>, Address, Address) {
-        let owner = Address::repeat_byte(0x11);
-        let admin = Address::repeat_byte(0x22);
-        let logic_runtime = Bytecode::new_raw(Bytes::from_static(&[
-            0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
-        ]));
-        let mut db = InMemoryDB::default();
-        db.insert_account_info(
-            &ZONE_PORTAL_IMPL_ADDRESS,
-            AccountInfo::default().with_code(logic_runtime),
-        );
-        initialize_zone_factory(&mut db, owner);
-        let mut evm = configured_evm(spec, 0, false, db);
-        StorageCtx::enter_evm(&mut evm, || TIP20Setup::path_usd(admin).apply()).unwrap();
-
-        let result = evm
-            .system_call(
-                SystemTx::new(
-                    ZONE_FACTORY_ADDRESS,
-                    IZoneFactory::createZoneCall {
-                        params: IZoneFactory::CreateZoneParams {
-                            initialToken: PATH_USD_ADDRESS,
-                            accessMode: true,
-                            gatewayMode: true,
-                            allowedAccounts: vec![admin],
-                            zoneGateways: vec![Address::repeat_byte(0x44)],
-                            admin,
-                            sequencers: vec![Address::repeat_byte(0x33)],
-                            threshold: 1,
-                            rpcUrl: "https://zone.example".to_string(),
-                        },
-                    }
-                    .abi_encode()
-                    .into(),
-                )
-                .with_caller(owner),
-            )
-            .unwrap()
-            .commit();
-        assert!(result.status, "createZone failed: {result:?}");
-        let created = IZoneFactory::createZoneCall::abi_decode_returns(&result.output).unwrap();
-        (evm, created.portal, admin)
-    }
-
     #[test]
     fn zone_portal_dispatches_natively_from_t16() {
         for (spec, native) in [(TempoHardfork::T15, false), (TempoHardfork::T16, true)] {
-            let (mut evm, portal, admin) = evm_with_zone(spec);
+            // The proxy returns 42; the precompile returns the actual admin.
+            let runtime =
+                Bytes::from_static(&[0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+            let (mut evm, portal, admin) = portal_diff::evm_with_zone(spec, runtime, &[]);
             let result = evm
                 .system_call(
                     SystemTx::new(portal, IZonePortal::adminCall {}.abi_encode().into())
@@ -550,9 +503,29 @@ mod runtime_tests {
 
     #[test]
     fn native_zone_portal_reaches_precompiles_through_nested_calls() {
-        let (mut evm, portal, admin) = evm_with_zone(TempoHardfork::T16);
-        // claimRefund with nothing parked still runs _tryTransfer: the address registry and
-        // TIP-403 lookups and a zero TIP-20 transfer, each a nested call from the portal.
+        let (mut evm, portal, admin) =
+            portal_diff::evm_with_zone(TempoHardfork::T16, T15_ZONE_PORTAL_RUNTIME, &[]);
+        // Even an empty queue queries the token pause state and TIP-403 sender policy.
+        let drained = evm
+            .system_call(
+                SystemTx::new(
+                    portal,
+                    IZonePortal::processQueuedWithdrawalsCall {
+                        token: PATH_USD_ADDRESS,
+                        maxEntries: U256::ONE,
+                    }
+                    .abi_encode()
+                    .into(),
+                )
+                .with_caller(admin),
+            )
+            .unwrap()
+            .commit();
+        assert!(drained.status, "drain failed: {drained:?}");
+        assert_eq!(
+            IZonePortal::processQueuedWithdrawalsCall::abi_decode_returns(&drained.output).unwrap(),
+            U256::ZERO
+        );
         let result = evm
             .system_call(
                 SystemTx::new(
@@ -625,6 +598,10 @@ mod runtime_tests {
                 db.insert_account_storage(&account.address, &slot, &value);
             }
         }
+        db.insert_account_info(
+            &tempo_contracts::precompiles::STORAGE_CREDITS_ADDRESS,
+            AccountInfo::default().with_code(Bytecode::new_raw(Bytes::from_static(&[0xef]))),
+        );
         let mut evm = configured_evm(spec, 0, false, db);
         let second_token =
             StorageCtx::enter_evm(&mut evm, || -> Result<_, TempoPrecompileError> {
@@ -1180,6 +1157,63 @@ mod runtime_tests {
             native
                 .iter()
                 .any(|(name, status, ..)| *name == "deposit" && *status)
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn native_zone_portal_differential(
+            limit in 1u128..500,
+            amount in 1u128..1000,
+            org in prop_oneof![Just(0u64),1u64..1000],
+            memo in any::<[u8;32]>(),
+            nonce in 0u64..3,
+            actions in prop::collection::vec((0u8..13,0u16..1000,any::<bool>()),1..25)
+        ) {
+            portal_diff::compare_portals(limit, amount, org, memo, nonce, actions);
+        }
+    }
+
+    #[test]
+    fn native_zone_portal_virtual_deposit_gas_floor_and_rollback() {
+        let (mut evm, portal, admin) =
+            portal_diff::evm_with_zone(TempoHardfork::T16, T15_ZONE_PORTAL_RUNTIME, &[]);
+        let deposit = IZonePortal::depositVirtualCall {
+            originator: admin,
+            grossAmount: 1_000_000,
+            destination: tempo_contracts::zones::ZoneDepositAddress {
+                zone_id: 1,
+                version: 1,
+                ciphertext: [1; 6].into(),
+            }
+            .encode(),
+            hasMemo: false,
+            memo: B256::ZERO,
+        };
+        let tx = |gas| {
+            SystemTx::new(portal, deposit.abi_encode().into())
+                .with_caller(PATH_USD_ADDRESS)
+                .with_gas_limit(gas)
+        };
+        let short = evm.system_call(tx(800_000)).unwrap().commit();
+        assert!(!short.status);
+        assert_eq!(
+            short.output,
+            IZonePortal::DepositGasFloorNotMet {}.abi_encode()
+        );
+        let funded = evm.system_call(tx(2_000_000)).unwrap().commit();
+        assert!(funded.status);
+        assert!(funded.tx_gas_used() >= 900_000);
+        let count = evm
+            .system_call(SystemTx::new(
+                portal,
+                IZonePortal::depositCountCall {}.abi_encode().into(),
+            ))
+            .unwrap()
+            .discard();
+        assert_eq!(
+            IZonePortal::depositCountCall::abi_decode_returns(&count.output).unwrap(),
+            1
         );
     }
 

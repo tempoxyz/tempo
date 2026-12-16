@@ -1,25 +1,27 @@
 //! Withdrawal processing, callback delivery, bounce-backs and refunds.
 
 use super::{
-    CALLBACK_DEPOSIT_AVAILABLE, MAX_UNPROCESSED_DEPOSITS, WITHDRAWAL_NOT_ENTERED,
-    WITHDRAWAL_PROCESSING, ZonePortalStorage,
+    CALLBACK_DEPOSIT_AVAILABLE, PortalQueuedWithdrawal, PortalWithdrawalLimit,
+    WITHDRAWAL_NOT_ENTERED, WITHDRAWAL_PROCESSING, ZonePortalStorage,
 };
 use crate::{
     error::{Result, TempoPrecompileError},
-    storage::{CallOutcome, Handler, Slot},
+    storage::{Handler, Slot},
 };
 use alloy::{
-    primitives::{Address, B256, Bytes, U256},
+    primitives::{Address, B256, U256},
     sol,
-    sol_types::{SolCall, SolError, SolValue},
+    sol_types::{SolError, SolValue},
 };
 use tempo_contracts::{
     precompiles::{
         ADDRESS_REGISTRY_ADDRESS, IAddressRegistry, ITIP20, ITIP403Registry,
-        TIP403_REGISTRY_ADDRESS, ZonePortalError, ZonePortalEvent, ZonePortalRole,
+        TIP403_REGISTRY_ADDRESS, ZonePortalCapability, ZonePortalError, ZonePortalEvent,
+        ZonePortalRole,
     },
     zones::{MAX_WITHDRAWAL_GAS_LIMIT, Withdrawal, ZoneMessenger, ZonePortal},
 };
+use tempo_primitives::TempoAddressExt;
 
 sol! {
     /// `WithdrawalQueueLib.InvalidWithdrawalProof`.
@@ -33,14 +35,25 @@ impl ZonePortalStorage {
         sender: Address,
         call: ZonePortal::claimRefundCall,
     ) -> Result<u128> {
+        self.when_not_paused()?;
         self.require_allowed(sender)?;
-        let amount = self.refunds[call.token][sender].read()?;
-        self.refunds[call.token][sender].write(0)?;
-
-        if !self.try_transfer(call.token, sender, amount)? {
+        let token = call.token;
+        let queue = &self.queued_withdrawals[token];
+        let mut amount = 0;
+        if queue.head.read()? == queue.tail.read()? {
+            let owed = self.refunds[token][sender].read()?;
+            amount = owed;
+            let limit = self.withdrawal_limits[token].read()?;
+            if limit.max_amount != 0 {
+                let available = self.refilled_capacity(limit)?;
+                amount = owed.min(available);
+                self.set_available(token, available - amount)?;
+            }
+            self.refunds[token][sender].write(owed - amount)?;
+        }
+        if amount != 0 && !self.try_transfer(token, sender, amount, B256::ZERO)? {
             return Err(ZonePortalError::callback_rejected().into());
         }
-
         self.emit(ZonePortalEvent::refund_claimed(sender, call.token, amount))?;
         Ok(amount)
     }
@@ -116,31 +129,11 @@ impl ZonePortalStorage {
         call: ZonePortal::processWithdrawalsCall,
     ) -> Result<()> {
         self.only_sequencer(sender)?;
-        self.when_not_paused()?;
-        // `nonReentrantWithdrawal`. A revert rolls back the status write with the frame.
-        if self.withdrawal_reentrancy_status.read()? != WITHDRAWAL_NOT_ENTERED {
-            return Err(ZonePortalError::reentrant_withdrawal().into());
-        }
-        self.withdrawal_reentrancy_status
-            .write(WITHDRAWAL_PROCESSING)?;
-
+        self.enter_withdrawal()?;
         let ZonePortal::processWithdrawalsCall {
             withdrawals,
             remainingQueue: remaining_queue,
         } = call;
-
-        let unprocessed = self
-            .deposit_count
-            .read()?
-            .checked_sub(self.last_processed_deposit_number.read()?)
-            .ok_or_else(TempoPrecompileError::under_overflow)?;
-        if unprocessed > MAX_UNPROCESSED_DEPOSITS
-            || withdrawals.len() as u64 > MAX_UNPROCESSED_DEPOSITS - unprocessed
-        {
-            return Err(
-                ZonePortalError::deposit_block_capacity_exceeded(MAX_UNPROCESSED_DEPOSITS).into(),
-            );
-        }
 
         // Each entry is the withdrawal's queue link hash and the queue suffix after it.
         let mut links = vec![(B256::ZERO, B256::ZERO); withdrawals.len()];
@@ -156,6 +149,7 @@ impl ZonePortalStorage {
             next_queue = link.0;
         }
 
+        self.prune_deposit_buckets()?;
         for (withdrawal, (hash, remaining)) in withdrawals.iter().zip(links) {
             self.process_withdrawal(withdrawal, hash, remaining)?;
         }
@@ -185,64 +179,369 @@ impl ZonePortalStorage {
         self.withdrawal_queue.tail.read()
     }
 
-    /// Solidity `_processWithdrawal`; `hash` is `keccak256(abi.encode(withdrawal, remainingQueue))`.
+    fn enter_withdrawal(&mut self) -> Result<()> {
+        self.when_not_paused()?;
+        if self.withdrawal_reentrancy_status.read()? != WITHDRAWAL_NOT_ENTERED {
+            return Err(ZonePortalError::reentrant_withdrawal().into());
+        }
+        self.withdrawal_reentrancy_status
+            .write(WITHDRAWAL_PROCESSING)
+    }
+
+    fn refilled_capacity(&self, limit: PortalWithdrawalLimit) -> Result<u128> {
+        if limit.max_amount == 0 {
+            return Ok(0);
+        }
+        let elapsed = self
+            .storage
+            .timestamp()
+            .checked_sub(U256::from(limit.updated_at))
+            .ok_or_else(TempoPrecompileError::under_overflow)?;
+        let rate = limit
+            .max_amount
+            .checked_div(u128::from(limit.period))
+            .ok_or_else(TempoPrecompileError::under_overflow)?;
+        let refilled = elapsed
+            .checked_mul(U256::from(rate))
+            .and_then(|n| n.checked_add(U256::from(limit.available)))
+            .ok_or_else(TempoPrecompileError::under_overflow)?;
+        Ok(refilled.min(U256::from(limit.max_amount)).to())
+    }
+
+    fn set_available(&mut self, token: Address, available: u128) -> Result<()> {
+        let limit = &mut self.withdrawal_limits[token];
+        limit.available.write(available)?;
+        limit
+            .updated_at
+            .write(self.storage.timestamp().wrapping_to())
+    }
+
+    /// TIP-1150: a changed limit preserves the old refilled balance, capped at the new maximum.
+    pub(super) fn set_withdrawal_limit(
+        &mut self,
+        sender: Address,
+        call: ZonePortal::setWithdrawalLimitCall,
+    ) -> Result<()> {
+        self.only_admin(sender)?;
+        let ZonePortal::setWithdrawalLimitCall {
+            token,
+            maxAmount: max,
+            period,
+        } = call;
+        if (max == 0) != (period == 0) || (period != 0 && !max.is_multiple_of(u128::from(period))) {
+            return Err(ZonePortalError::invalid_withdrawal_limit().into());
+        }
+        let old = self.withdrawal_limits[token].read()?;
+        if self
+            .abdication_effective_at_slot(ZonePortalCapability::PausePortal)
+            .read()?
+            != 0
+            && max != 0
+            && (old.max_amount == 0 || max < old.max_amount || period > old.period)
+        {
+            return Err(ZonePortalError::withdrawal_limit_tightened().into());
+        }
+        if max == 0 {
+            self.withdrawal_limits[token].delete()?;
+        } else {
+            let available = if old.max_amount == 0 {
+                max
+            } else {
+                self.refilled_capacity(old)?.min(max)
+            };
+            self.withdrawal_limits[token].write(PortalWithdrawalLimit {
+                max_amount: max,
+                period,
+                available,
+                updated_at: self.storage.timestamp().wrapping_to(),
+            })?;
+        }
+        self.emit(ZonePortalEvent::withdrawal_limit_set(token, max, period))
+    }
+
+    /// Report capacity as of this block without advancing the refill clock.
+    pub(super) fn withdrawal_limit(
+        &self,
+        call: ZonePortal::withdrawalLimitCall,
+    ) -> Result<ZonePortal::withdrawalLimitReturn> {
+        let limit = self.withdrawal_limits[call.token].read()?;
+        Ok(ZonePortal::withdrawalLimitReturn {
+            maxAmount: limit.max_amount,
+            period: limit.period,
+            available: self.refilled_capacity(limit)?,
+        })
+    }
+
+    /// Read the per-token FIFO cursors.
+    pub(super) fn queued_withdrawals(
+        &self,
+        call: ZonePortal::queuedWithdrawalsCall,
+    ) -> Result<ZonePortal::queuedWithdrawalsReturn> {
+        let queue = &self.queued_withdrawals[call.token];
+        Ok(ZonePortal::queuedWithdrawalsReturn {
+            head: queue.head.read()?,
+            tail: queue.tail.read()?,
+        })
+    }
+
+    /// Unwritten and cleared queue entries read as zero, as in Solidity.
+    pub(super) fn queued_withdrawal_at(
+        &self,
+        call: ZonePortal::queuedWithdrawalAtCall,
+    ) -> Result<ZonePortal::QueuedWithdrawal> {
+        let e = self.queued_withdrawals[call.token].entries[call.index].read()?;
+        Ok(ZonePortal::QueuedWithdrawal {
+            to: e.to,
+            fallbackNonce: e.fallback_nonce,
+            partlyPaid: e.partly_paid,
+            senderTag: e.sender_tag,
+            remaining: e.remaining,
+            memo: e.memo,
+        })
+    }
+
     fn process_withdrawal(
         &mut self,
-        withdrawal: &Withdrawal,
+        w: &Withdrawal,
         hash: B256,
         remaining_queue: B256,
     ) -> Result<()> {
         self.dequeue_withdrawal(hash, remaining_queue)?;
-
-        let token = withdrawal.token;
-
-        if withdrawal.fallbackNonce == 0 {
-            return self.process_deposit_bounce_back(withdrawal);
+        let token = w.token;
+        let user = w.fallbackNonce != 0;
+        if user && w.gasLimit > MAX_WITHDRAWAL_GAS_LIMIT {
+            return self.bounce(token, w.to, w.senderTag, w.amount, w.fallbackNonce);
         }
-
-        if withdrawal.gasLimit > MAX_WITHDRAWAL_GAS_LIMIT {
-            self.enqueue_bounce_back(token, withdrawal.amount, withdrawal.fallbackNonce)?;
-            return self.emit(ZonePortalEvent::withdrawal_processed(
-                withdrawal.to,
-                withdrawal.senderTag,
-                token,
-                withdrawal.amount,
-                false,
-            ));
+        let queue = &self.queued_withdrawals[token];
+        if queue.head.read()? == queue.tail.read()? {
+            let limit = self.withdrawal_limits[token].read()?;
+            if limit.max_amount == 0 {
+                self.pay_withdrawal(w)?;
+                return Ok(());
+            }
+            let available = self.refilled_capacity(limit)?;
+            if w.amount <= available {
+                self.set_available(token, available - w.amount)?;
+                let unpaid = self.pay_withdrawal(w)?;
+                // A callback may have changed the limit; restore against the current cap.
+                if unpaid != 0 {
+                    let current = self.withdrawal_limits[token].read()?;
+                    let restored = (U256::from(current.available) + U256::from(unpaid))
+                        .min(U256::from(current.max_amount));
+                    self.withdrawal_limits[token]
+                        .available
+                        .write(restored.to())?;
+                }
+                return Ok(());
+            }
         }
+        if user && w.gasLimit != 0 {
+            return self.bounce(token, w.to, w.senderTag, w.amount, w.fallbackNonce);
+        }
+        if (user
+            && (w.to.is_zero()
+                || w.to.is_tip20()
+                || !self.can_receive_plain(w.to)?
+                || !self.authorized_recipient(token, w.to)?))
+            || !self.can_pay_out(token)?
+        {
+            self.pay_withdrawal(w)?;
+            return Ok(());
+        }
+        let queue = &mut self.queued_withdrawals[token];
+        let index = queue.tail.read()?;
+        let tag = if user { w.senderTag } else { B256::ZERO };
+        queue.entries[U256::from(index)].write(PortalQueuedWithdrawal {
+            to: w.to,
+            fallback_nonce: w.fallbackNonce,
+            partly_paid: false,
+            sender_tag: tag,
+            remaining: w.amount,
+            memo: if user { w.memo } else { B256::ZERO },
+        })?;
+        queue.tail.write(
+            index
+                .checked_add(1)
+                .ok_or_else(TempoPrecompileError::under_overflow)?,
+        )?;
+        self.emit(ZonePortalEvent::withdrawal_queued(
+            token,
+            U256::from(index),
+            w.to,
+            w.amount,
+            tag,
+            w.fallbackNonce,
+        ))
+    }
 
-        let success = if withdrawal.gasLimit == 0 {
-            // Re-check current roles without reverting so an in-flight withdrawal to a revoked
-            // account or newly registered gateway bounces without blocking the FIFO.
-            (!self.is_gateway_enforced.read()?
-                || !self.has_role_of(withdrawal.to, ZonePortalRole::CallbackGateway)?)
-                && self.is_allowed(withdrawal.to)?
-                && self.try_transfer(token, withdrawal.to, withdrawal.amount)?
+    fn pay_withdrawal(&mut self, w: &Withdrawal) -> Result<u128> {
+        if w.fallbackNonce == 0 {
+            let (refunded, fee) = self.refund_deposit(w.token, w.to, w.amount, w.amount, false)?;
+            return Ok(if refunded { 0 } else { w.amount - fee });
+        }
+        let success = if w.gasLimit == 0 {
+            self.deliver_plain(w.token, w.to, w.senderTag, w.amount, w.memo)?
         } else {
-            // Isolate callback effects so failure can be caught without reverting the dequeue.
             let deliver = ZonePortal::deliverWithdrawalCall {
-                token,
-                target: withdrawal.to,
-                amount: withdrawal.amount,
-                senderTag: withdrawal.senderTag,
-                senderOrg: withdrawal.senderOrg,
-                gasLimit: withdrawal.gasLimit,
-                data: withdrawal.callbackData.clone(),
+                token: w.token,
+                target: w.to,
+                amount: w.amount,
+                senderTag: w.senderTag,
+                senderOrg: w.senderOrg,
+                gasLimit: w.gasLimit,
+                data: w.callbackData.clone(),
             };
-            self.try_external_call(self.address, &deliver, false)?
+            if self
+                .try_external_call(self.address, &deliver, false)?
                 .is_some()
+            {
+                self.emit(ZonePortalEvent::withdrawal_processed(
+                    w.to,
+                    w.senderTag,
+                    w.token,
+                    w.amount,
+                    true,
+                ))?;
+                true
+            } else {
+                false
+            }
         };
+        if success {
+            return Ok(0);
+        }
+        self.bounce(w.token, w.to, w.senderTag, w.amount, w.fallbackNonce)?;
+        Ok(w.amount)
+    }
 
-        if !success {
-            self.enqueue_bounce_back(token, withdrawal.amount, withdrawal.fallbackNonce)?;
+    fn can_receive_plain(&self, to: Address) -> Result<bool> {
+        Ok((!self.is_gateway_enforced.read()?
+            || !self.has_role_of(to, ZonePortalRole::CallbackGateway)?)
+            && self.is_allowed(to)?)
+    }
+
+    fn deliver_plain(
+        &mut self,
+        token: Address,
+        to: Address,
+        tag: B256,
+        amount: u128,
+        memo: B256,
+    ) -> Result<bool> {
+        if !self.can_receive_plain(to)? || !self.try_transfer(token, to, amount, memo)? {
+            return Ok(false);
         }
         self.emit(ZonePortalEvent::withdrawal_processed(
-            withdrawal.to,
-            withdrawal.senderTag,
-            token,
-            withdrawal.amount,
-            success,
+            to, tag, token, amount, true,
+        ))?;
+        Ok(true)
+    }
+
+    fn bounce(
+        &mut self,
+        token: Address,
+        to: Address,
+        tag: B256,
+        amount: u128,
+        nonce: u64,
+    ) -> Result<()> {
+        self.enqueue_bounce_back(token, amount, nonce)?;
+        self.emit(ZonePortalEvent::withdrawal_processed(
+            to, tag, token, amount, false,
         ))
+    }
+
+    fn can_pay_out(&mut self, token: Address) -> Result<bool> {
+        if self.external_static_call(token, &ITIP20::pausedCall {})? {
+            return Ok(false);
+        }
+        let policy_id = self.external_static_call(token, &ITIP20::transferPolicyIdCall {})?;
+        Ok(self.try_external_call(
+            TIP403_REGISTRY_ADDRESS,
+            &ITIP403Registry::isAuthorizedSenderCall {
+                policyId: policy_id,
+                user: self.address,
+            },
+            true,
+        )? == Some(true))
+    }
+
+    /// Permissionless drain. An installment consumes capacity but does not advance the FIFO head.
+    pub(super) fn process_queued_withdrawals(
+        &mut self,
+        call: ZonePortal::processQueuedWithdrawalsCall,
+    ) -> Result<U256> {
+        self.enter_withdrawal()?;
+        let token = call.token;
+        let blocked = !self.can_pay_out(token)?;
+        self.prune_deposit_buckets()?;
+        let queue = &self.queued_withdrawals[token];
+        let first = queue.head.read()?;
+        let mut head = first;
+        let tail = queue.tail.read()?;
+        let limit = self.withdrawal_limits[token].read()?;
+        let (max, mut available) = if limit.max_amount == 0 {
+            (u128::MAX, u128::MAX)
+        } else {
+            (limit.max_amount, self.refilled_capacity(limit)?)
+        };
+        while head < tail && U256::from(head - first) < call.maxEntries {
+            let index = U256::from(head);
+            let e = self.queued_withdrawals[token].entries[index].read()?;
+            let (paid, remaining) = if blocked {
+                if e.fallback_nonce == 0 {
+                    self.park_refund(token, e.to, e.remaining, 0)?;
+                } else {
+                    self.bounce(token, e.to, e.sender_tag, e.remaining, e.fallback_nonce)?;
+                }
+                (0, 0)
+            } else if e.fallback_nonce != 0
+                && (!self.can_receive_plain(e.to)? || !self.authorized_recipient(token, e.to)?)
+            {
+                self.bounce(token, e.to, e.sender_tag, e.remaining, e.fallback_nonce)?;
+                (0, 0)
+            } else {
+                let pay = e.remaining.min(max);
+                if available < pay {
+                    break;
+                }
+                if e.fallback_nonce == 0 {
+                    let (refunded, fee) =
+                        self.refund_deposit(token, e.to, pay, e.remaining, e.partly_paid)?;
+                    if refunded {
+                        (pay, e.remaining - pay)
+                    } else {
+                        (fee, 0)
+                    }
+                } else if self.deliver_plain(token, e.to, e.sender_tag, pay, e.memo)? {
+                    (pay, e.remaining - pay)
+                } else {
+                    self.bounce(token, e.to, e.sender_tag, e.remaining, e.fallback_nonce)?;
+                    (0, 0)
+                }
+            };
+            available -= paid;
+            self.emit(ZonePortalEvent::queued_withdrawal_paid(
+                token, index, paid, remaining,
+            ))?;
+            let entry = &mut self.queued_withdrawals[token].entries[index];
+            if remaining != 0 {
+                entry.remaining.write(remaining)?;
+                if e.fallback_nonce == 0 {
+                    entry.partly_paid.write(true)?;
+                }
+                break;
+            }
+            entry.delete()?;
+            head += 1;
+        }
+        self.queued_withdrawals[token].head.write(head)?;
+        if limit.max_amount != 0 {
+            self.set_available(token, available)?;
+        }
+        self.withdrawal_reentrancy_status
+            .write(WITHDRAWAL_NOT_ENTERED)?;
+        Ok(U256::from(head - first))
     }
 
     /// `WithdrawalQueueLib.dequeue`: pops the head withdrawal whose link hash is `hash`.
@@ -265,92 +564,108 @@ impl ZonePortalStorage {
         Ok(())
     }
 
-    /// Solidity `_processDepositBounceBack`.
-    fn process_deposit_bounce_back(&mut self, withdrawal: &Withdrawal) -> Result<()> {
-        let token = withdrawal.token;
-        let bounceback_fee = self
-            .calculate_bounceback_fee(ZonePortal::calculateBouncebackFeeCall {})?
-            .min(withdrawal.amount);
-        // Only deduct the fee if the admin transfer succeeds; otherwise the full amount remains
-        // refundable to the deposit recipient.
-        let mut collected_fee = 0;
-        if bounceback_fee > 0 {
-            let admin = self.admin.read()?;
-            if self.try_transfer(token, admin, bounceback_fee)? {
-                collected_fee = bounceback_fee;
-            }
-        }
-        let refund_amount = withdrawal.amount - collected_fee;
-
-        let success = self.is_allowed(withdrawal.to)?
-            && self.try_transfer(token, withdrawal.to, refund_amount)?;
-
-        if success {
-            self.emit(ZonePortalEvent::deposit_bounce_back(
-                withdrawal.to,
-                token,
-                refund_amount,
-                collected_fee,
-            ))
-        } else {
-            let refund = &mut self.refunds[token][withdrawal.to];
-            let pending = refund
+    fn park_refund(&mut self, token: Address, to: Address, amount: u128, fee: u128) -> Result<()> {
+        let refund = &mut self.refunds[token][to];
+        refund.write(
+            refund
                 .read()?
-                .checked_add(refund_amount)
-                .ok_or_else(TempoPrecompileError::under_overflow)?;
-            refund.write(pending)?;
-            self.emit(ZonePortalEvent::deposit_bounce_back_pending(
-                withdrawal.to,
-                token,
-                refund_amount,
-                collected_fee,
-            ))
-        }
+                .checked_add(amount)
+                .ok_or_else(TempoPrecompileError::under_overflow)?,
+        )?;
+        self.emit(ZonePortalEvent::deposit_bounce_back_pending(
+            to, token, amount, fee,
+        ))
     }
 
-    /// Solidity `_tryTransfer`: whether a TIP-20 transfer to `to` went through, without
-    /// bubbling registry, policy or token reverts.
-    fn try_transfer(&mut self, token: Address, to: Address, amount: u128) -> Result<bool> {
+    fn refund_deposit(
+        &mut self,
+        token: Address,
+        to: Address,
+        amount: u128,
+        remaining: u128,
+        partly_paid: bool,
+    ) -> Result<(bool, u128)> {
+        let mut fee = if partly_paid {
+            0
+        } else {
+            self.calculate_bounceback_fee(ZonePortal::calculateBouncebackFeeCall {})?
+                .min(amount)
+        };
+        if fee > 0 && !self.try_transfer(token, self.admin.read()?, fee, B256::ZERO)? {
+            fee = 0;
+        }
+        let refunded =
+            self.is_allowed(to)? && self.try_transfer(token, to, amount - fee, B256::ZERO)?;
+        if refunded {
+            self.emit(ZonePortalEvent::deposit_bounce_back(
+                to,
+                token,
+                amount - fee,
+                fee,
+            ))?;
+        } else {
+            self.park_refund(token, to, remaining - fee, fee)?;
+        }
+        Ok((refunded, fee))
+    }
+
+    fn authorized_recipient(&mut self, token: Address, to: Address) -> Result<bool> {
         let resolve = IAddressRegistry::resolveRecipientCall { to };
-        let Some(effective_recipient) = self.try_call(ADDRESS_REGISTRY_ADDRESS, &resolve, true)?
+        let Some(effective_recipient) =
+            self.try_external_call(ADDRESS_REGISTRY_ADDRESS, &resolve, true)?
         else {
             return Ok(false);
         };
 
+        let Some(policy_id) =
+            self.try_external_call(token, &ITIP20::transferPolicyIdCall {}, true)?
+        else {
+            return Ok(false);
+        };
+        if self.try_external_call(
+            TIP403_REGISTRY_ADDRESS,
+            &ITIP403Registry::isAuthorizedRecipientCall {
+                policyId: policy_id,
+                user: effective_recipient,
+            },
+            true,
+        )? != Some(true)
+        {
+            return Ok(false);
+        }
         let validate = ITIP403Registry::validateReceivePolicyCall {
             token,
             sender: self.address,
             receiver: effective_recipient,
         };
-        match self.try_call(TIP403_REGISTRY_ADDRESS, &validate, true)? {
-            Some(policy) if policy.authorized => {}
-            _ => return Ok(false),
-        }
-
-        let transfer = ITIP20::transferCall {
-            to,
-            amount: U256::from(amount),
-        };
-        Ok(self.try_call(token, &transfer, false)?.unwrap_or_default())
+        Ok(self
+            .try_external_call(TIP403_REGISTRY_ADDRESS, &validate, true)?
+            .is_some_and(|policy| policy.authorized))
     }
 
-    /// A Solidity `try` call with return values: `None` when the callee reverts. Unlike
-    /// [`Self::try_external_call`], return data that does not decode reverts with empty data, as
-    /// Solidity's `catch` does not catch decoding failures.
-    fn try_call<C: SolCall>(
+    fn try_transfer(
         &mut self,
-        target: Address,
-        call: &C,
-        is_static: bool,
-    ) -> Result<Option<C::Return>> {
-        let CallOutcome::Success(output) =
-            self.raw_call(target, call.abi_encode().into(), is_static)?
-        else {
-            return Ok(None);
-        };
-        C::abi_decode_returns_validate(&output)
-            .map(Some)
-            .map_err(|_| TempoPrecompileError::RawRevert(Bytes::new()))
+        token: Address,
+        to: Address,
+        amount: u128,
+        memo: B256,
+    ) -> Result<bool> {
+        if !self.authorized_recipient(token, to)? {
+            return Ok(false);
+        }
+        let amount = U256::from(amount);
+        if !memo.is_zero() {
+            return Ok(self
+                .try_external_call(
+                    token,
+                    &ITIP20::transferWithMemoCall { to, amount, memo },
+                    false,
+                )?
+                .is_some());
+        }
+        Ok(self
+            .try_external_call(token, &ITIP20::transferCall { to, amount }, false)?
+            .unwrap_or_default())
     }
 }
 
@@ -363,7 +678,7 @@ mod tests {
         test_util::TIP20Setup,
         zone_factory::ZoneFactory,
     };
-    use alloy::primitives::{IntoLogData, LogData, b256};
+    use alloy::primitives::{Bytes, IntoLogData, LogData, b256};
     use tempo_chainspec::hardfork::TempoHardfork;
     use tempo_contracts::precompiles::IZoneFactory;
 
@@ -456,8 +771,49 @@ mod tests {
     }
 
     #[test]
+    fn limit_refills_without_resetting_on_reconfiguration() -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
+        StorageCtx::enter(&mut storage, || -> eyre::Result<()> {
+            let mut portal = create_portal()?;
+            let token = PATH_USD_ADDRESS;
+            let limit = |max, period| ZonePortal::setWithdrawalLimitCall {
+                token,
+                maxAmount: max,
+                period,
+            };
+            let view = ZonePortal::withdrawalLimitCall { token };
+            StorageCtx.set_timestamp(U256::from(100));
+            assert_eq!(
+                portal.set_withdrawal_limit(ADMIN, limit(11, 2)),
+                Err(ZonePortalError::invalid_withdrawal_limit().into())
+            );
+            portal.set_withdrawal_limit(ADMIN, limit(100, 10))?;
+            portal.set_available(token, 5)?;
+            StorageCtx.set_timestamp(U256::from(103));
+            assert_eq!(portal.withdrawal_limit(view.clone())?.available, 35);
+            portal.set_withdrawal_limit(ADMIN, limit(200, 10))?;
+            assert_eq!(portal.withdrawal_limit(view.clone())?.available, 35);
+            StorageCtx.set_timestamp(U256::from(120));
+            assert_eq!(portal.withdrawal_limit(view.clone())?.available, 200);
+            portal.abdicate(
+                ADMIN,
+                ZonePortal::abdicateCall {
+                    capability: ZonePortalCapability::PausePortal,
+                },
+            )?;
+            assert_eq!(
+                portal.set_withdrawal_limit(ADMIN, limit(100, 10)),
+                Err(ZonePortalError::withdrawal_limit_tightened().into())
+            );
+            portal.set_withdrawal_limit(ADMIN, limit(0, 0))?;
+            assert_eq!(portal.withdrawal_limit(view)?.maxAmount, 0);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn process_withdrawals_matches_solidity_hash_chain() -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T13);
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
         let portal_address = StorageCtx::enter(&mut storage, || -> eyre::Result<Address> {
             let mut portal = create_portal()?;
             portal.process_withdrawals(
@@ -497,7 +853,7 @@ mod tests {
 
     #[test]
     fn process_withdrawals_keeps_head_on_partial_batch() -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T13);
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
         StorageCtx::enter(&mut storage, || {
             let mut portal = create_portal()?;
             portal.process_withdrawals(SEQUENCER, process(vec![withdrawal_1()], HASH_2))?;
@@ -511,7 +867,7 @@ mod tests {
 
     #[test]
     fn process_withdrawals_rejects() -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T13);
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
         StorageCtx::enter(&mut storage, || {
             let mut portal = create_portal()?;
 
@@ -537,19 +893,6 @@ mod tests {
                 .withdrawal_reentrancy_status
                 .write(WITHDRAWAL_NOT_ENTERED)?;
 
-            portal.deposit_count.write(MAX_UNPROCESSED_DEPOSITS)?;
-            assert_eq!(
-                portal.process_withdrawals(SEQUENCER, process(vec![withdrawal_1()], HASH_2)),
-                Err(
-                    ZonePortalError::deposit_block_capacity_exceeded(MAX_UNPROCESSED_DEPOSITS)
-                        .into()
-                )
-            );
-            portal.deposit_count.write(0)?;
-            portal
-                .withdrawal_reentrancy_status
-                .write(WITHDRAWAL_NOT_ENTERED)?;
-
             portal
                 .withdrawal_reentrancy_status
                 .write(WITHDRAWAL_PROCESSING)?;
@@ -569,7 +912,7 @@ mod tests {
 
     #[test]
     fn deliver_withdrawal_rejects() -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T13);
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
         StorageCtx::enter(&mut storage, || {
             let mut portal = create_portal()?;
             let call = ZonePortal::deliverWithdrawalCall {
@@ -596,7 +939,7 @@ mod tests {
 
     #[test]
     fn claim_refund_requires_allowed_account() -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T13);
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
         StorageCtx::enter(&mut storage, || {
             let mut portal = create_portal()?;
             assert_eq!(

@@ -1,9 +1,8 @@
 //! Read-only getters, constants and derived views.
 
 use super::{
-    ABDICATION_DELAY, FIXED_DEPOSIT_GAS, MAX_GAS_FEE_RATE, MAX_UNPROCESSED_DEPOSITS,
-    MAX_UNPROCESSED_TOKEN_ENABLEMENTS, PAUSE_DURATION, ZonePortalConstants, ZonePortalStorage,
-    secp256k1::derive_address,
+    ABDICATION_DELAY, FIXED_DEPOSIT_GAS, MAX_GAS_FEE_RATE, MAX_UNPROCESSED_TOKEN_ENABLEMENTS,
+    PAUSE_DURATION, ZonePortalConstants, ZonePortalStorage, secp256k1::derive_address,
 };
 use crate::{
     error::{Result, TempoPrecompileError},
@@ -48,14 +47,6 @@ impl ZonePortalStorage {
         _call: ZonePortal::MAX_TOKEN_METADATA_BYTESCall,
     ) -> Result<U256> {
         Ok(U256::from(MAX_TOKEN_METADATA_BYTES))
-    }
-
-    /// Solidity `MAX_UNPROCESSED_DEPOSITS`.
-    pub fn max_unprocessed_deposits(
-        &self,
-        _call: ZonePortal::MAX_UNPROCESSED_DEPOSITSCall,
-    ) -> Result<u64> {
-        Ok(MAX_UNPROCESSED_DEPOSITS)
     }
 
     /// Solidity `MAX_UNPROCESSED_TOKEN_ENABLEMENTS`.
@@ -518,10 +509,6 @@ mod tests {
             assert_eq!(
                 portal.max_token_metadata_bytes(ZonePortal::MAX_TOKEN_METADATA_BYTESCall {})?,
                 uint!(31_U256)
-            );
-            assert_eq!(
-                portal.max_unprocessed_deposits(ZonePortal::MAX_UNPROCESSED_DEPOSITSCall {})?,
-                230
             );
             assert_eq!(
                 portal.max_unprocessed_token_enablements(

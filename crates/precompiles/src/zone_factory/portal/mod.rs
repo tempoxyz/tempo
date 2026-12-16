@@ -249,23 +249,24 @@ impl ZonePortalStorage {
 }
 
 alloy::sol! {
-    /// Public constants of `ZonePortal.sol` that the `IZonePortal` interface, and so the shared
+    /// Public functions of `ZonePortal.sol` that the `IZonePortal` interface, and so the shared
     /// `ZonePortal` binding, does not declare.
     interface ZonePortalConstants {
         function MAX_SEQUENCERS() external view returns (uint256);
         function PAUSE_DURATION() external view returns (uint64);
         function ABDICATION_DELAY() external view returns (uint64);
+        function burnForwardedGas() external pure;
     }
 }
 
 /// `FIXED_DEPOSIT_GAS`: deposit fee = this * `zoneGasRate`.
 pub const FIXED_DEPOSIT_GAS: u64 = 100_000;
-/// `MAX_UNPROCESSED_DEPOSITS`.
-pub const MAX_UNPROCESSED_DEPOSITS: u64 = 230;
+/// TIP-1171 minimum execution gas per non-callback deposit.
+const DEPOSIT_GAS_FLOOR: u64 = 900_000;
+/// Maximum number of settled checkpoints cleared per call.
+const DEPOSIT_BUCKETS_PRUNED_PER_CALL: u64 = 2;
 /// `MAX_UNPROCESSED_TOKEN_ENABLEMENTS`.
 pub const MAX_UNPROCESSED_TOKEN_ENABLEMENTS: u64 = 8;
-/// `WITHDRAWAL_PROCESSING_DEPOSIT_RESERVE`: deposit-queue capacity kept for one withdrawal batch.
-pub const WITHDRAWAL_PROCESSING_DEPOSIT_RESERVE: u64 = 20;
 /// `MAX_GAS_FEE_RATE`.
 pub const MAX_GAS_FEE_RATE: u128 = 1_000_000_000_000_000_000;
 /// `TEMPO_BASE_FEE_SCALE`: 18-decimal gas prices to 6-decimal TIP-20 units.

@@ -1,14 +1,15 @@
 //! Deposits into the zone and the shared deposit queue.
 
 use super::{
-    CALLBACK_DEPOSIT_AVAILABLE, CALLBACK_DEPOSIT_CONSUMED, FIXED_DEPOSIT_GAS,
-    MAX_UNPROCESSED_DEPOSITS, TEMPO_BASE_FEE_SCALE, WITHDRAWAL_PROCESSING_DEPOSIT_RESERVE,
-    ZonePortalStorage,
+    CALLBACK_DEPOSIT_AVAILABLE, CALLBACK_DEPOSIT_CONSUMED, DEPOSIT_BUCKETS_PRUNED_PER_CALL,
+    DEPOSIT_GAS_FLOOR, FIXED_DEPOSIT_GAS, PortalDepositBucket, TEMPO_BASE_FEE_SCALE,
+    WITHDRAWAL_NOT_ENTERED, ZonePortalStorage,
     secp256k1::{is_compressed_y_parity, is_valid_x},
 };
 use crate::{
     error::{Result, TempoPrecompileError},
     storage::Handler,
+    storage_credits::StorageCredits,
 };
 use alloy::{
     primitives::{Address, B256, U256},
@@ -16,11 +17,15 @@ use alloy::{
 };
 use tempo_contracts::{
     precompiles::{
-        ITIP20, ITIP403Registry, TIP20Error, TIP403_REGISTRY_ADDRESS, ZonePortalError,
-        ZonePortalEvent, ZonePortalRole,
+        IStorageCredits, ITIP20, ITIP403Registry, TIP20Error, TIP403_REGISTRY_ADDRESS,
+        ZonePortalError, ZonePortalEvent, ZonePortalRole,
     },
-    zones::{Deposit, DepositPayload, DepositType, WithdrawalBounceBackDeposit, ZonePortal},
+    zones::{
+        DEPOSITS_PER_BUCKET, Deposit, DepositPayload, DepositType, VirtualDeposit,
+        WithdrawalBounceBackDeposit, ZoneDepositAddress, ZonePortal,
+    },
 };
+use tempo_primitives::TempoAddressExt;
 
 /// `ENCRYPTED_PAYLOAD_PLAINTEXT_SIZE`: required ciphertext length of an encrypted deposit.
 const ENCRYPTED_PAYLOAD_PLAINTEXT_SIZE: usize = 64;
@@ -56,7 +61,6 @@ impl ZonePortalStorage {
 
     /// Solidity `deposit`, an alias for `depositEncrypted`.
     pub fn deposit(&mut self, sender: Address, call: ZonePortal::depositCall) -> Result<B256> {
-        self.when_not_paused()?;
         self.deposit_internal(
             sender,
             call.token,
@@ -73,7 +77,6 @@ impl ZonePortalStorage {
         sender: Address,
         call: ZonePortal::depositEncryptedCall,
     ) -> Result<B256> {
-        self.when_not_paused()?;
         self.deposit_internal(
             sender,
             call.token,
@@ -97,7 +100,7 @@ impl ZonePortalStorage {
             amount,
         };
         let new_hash = self.deposit_queue_hash(DepositType::WithdrawalBounceBack, deposit)?;
-        let this_deposit = self.record_deposit(new_hash, MAX_UNPROCESSED_DEPOSITS)?;
+        let this_deposit = self.record_deposit(new_hash)?;
 
         self.emit(ZonePortalEvent::withdrawal_bounce_back(
             new_hash,
@@ -118,31 +121,14 @@ impl ZonePortalStorage {
         encrypted: DepositPayload,
         tempo_refund_recipient: Address,
     ) -> Result<B256> {
-        if tempo_refund_recipient.is_zero() {
+        let start = self.deposit_start()?;
+        if tempo_refund_recipient.is_zero()
+            || tempo_refund_recipient.is_virtual()
+            || ZoneDepositAddress::is_reserved(&tempo_refund_recipient)
+        {
             return Err(ZonePortalError::invalid_bounceback_recipient().into());
         }
-        self.require_allowed_depositor(sender)?;
-        self.require_allowed(tempo_refund_recipient)?;
-
-        // _validateDepositsActive
-        if !self.token_configs[token].enabled.read()? {
-            return Err(ZonePortalError::token_not_enabled().into());
-        }
-        if !self.token_configs[token].deposits_active.read()? {
-            return Err(ZonePortalError::deposits_not_active().into());
-        }
-
-        let policy_id = self.external_static_call(token, &ITIP20::transferPolicyIdCall {})?;
-        let authorized = self.external_static_call(
-            TIP403_REGISTRY_ADDRESS,
-            &ITIP403Registry::isAuthorizedRecipientCall {
-                policyId: policy_id,
-                user: tempo_refund_recipient,
-            },
-        )?;
-        if !authorized {
-            return Err(TIP20Error::policy_forbids().into());
-        }
+        self.validate_deposit(sender, token, tempo_refund_recipient)?;
 
         if !is_compressed_y_parity(encrypted.ephemeralPubkeyYParity)
             || !is_valid_x(encrypted.ephemeralPubkeyX)
@@ -179,7 +165,7 @@ impl ZonePortalStorage {
             .into());
         }
 
-        let (fee, net_amount) = self.collect_deposit_funds(sender, token, amount)?;
+        let (fee, net_amount) = self.collect_deposit_funds(Some(sender), token, amount)?;
 
         let deposit = Deposit {
             token,
@@ -191,16 +177,7 @@ impl ZonePortalStorage {
         };
         let new_hash = self.deposit_queue_hash(DepositType::Deposit, deposit.clone())?;
 
-        // A withdrawal callback may return one deposit through the capacity reserved from
-        // public deposits. Further deposits remain subject to the public cap.
-        let mut maximum = MAX_UNPROCESSED_DEPOSITS - WITHDRAWAL_PROCESSING_DEPOSIT_RESERVE;
-        if self.withdrawal_reentrancy_status.read()? == CALLBACK_DEPOSIT_AVAILABLE {
-            self.withdrawal_reentrancy_status
-                .write(CALLBACK_DEPOSIT_CONSUMED)?;
-            maximum = MAX_UNPROCESSED_DEPOSITS;
-        }
-
-        let this_deposit = self.record_deposit(new_hash, maximum)?;
+        let this_deposit = self.record_deposit(new_hash)?;
 
         let Deposit { encrypted, .. } = deposit;
         self.emit(ZonePortalEvent::deposit_made(
@@ -219,7 +196,126 @@ impl ZonePortalStorage {
             this_deposit,
         ))?;
 
+        self.finish_deposit(start)?;
         Ok(new_hash)
+    }
+
+    /// TIP-1094: the calling TIP-20 has already credited the gross amount.
+    pub(super) fn deposit_virtual(
+        &mut self,
+        token: Address,
+        call: ZonePortal::depositVirtualCall,
+    ) -> Result<B256> {
+        let start = self.deposit_start()?;
+        if !token.is_tip20() {
+            return Err(ZonePortalError::token_not_enabled().into());
+        }
+        if !call.hasMemo && !call.memo.is_zero() {
+            return Err(ZonePortalError::invalid_virtual_deposit().into());
+        }
+        let destination = ZoneDepositAddress::decode(&call.destination)
+            .ok_or_else(ZonePortalError::invalid_virtual_deposit)?;
+        if destination.zone_id != self.zone_id.read()? {
+            return Err(ZonePortalError::invalid_virtual_deposit().into());
+        }
+        if destination.version < self.minimum_address_version.read()?.max(1) {
+            return Err(ZonePortalError::address_version_retired(destination.version).into());
+        }
+        let originator = call.originator;
+        if originator.is_zero()
+            || originator
+                .as_slice()
+                .starts_with(&Address::ZONE_PORTAL_PREFIX)
+        {
+            return Err(ZonePortalError::invalid_bounceback_recipient().into());
+        }
+        self.validate_deposit(originator, token, originator)?;
+        let (fee, amount) = self.collect_deposit_funds(None, token, call.grossAmount)?;
+        let hash = self.deposit_queue_hash(
+            DepositType::ZoneVirtual,
+            VirtualDeposit {
+                token,
+                originator,
+                amount,
+                destination: call.destination,
+                hasMemo: call.hasMemo,
+                memo: call.memo,
+            },
+        )?;
+        let number = self.record_deposit(hash)?;
+        self.emit(ZonePortalEvent::virtual_deposit_made(
+            hash,
+            originator,
+            token,
+            call.destination,
+            amount,
+            fee,
+            number,
+            call.hasMemo,
+            call.memo,
+        ))?;
+        self.finish_deposit(start)?;
+        Ok(hash)
+    }
+
+    fn deposit_start(&self) -> Result<Option<u64>> {
+        let start = self.storage.gas_used();
+        let exempt = self.withdrawal_reentrancy_status.read()? == CALLBACK_DEPOSIT_AVAILABLE;
+        self.when_not_paused()?;
+        Ok((!exempt).then_some(start))
+    }
+
+    fn finish_deposit(&self, start: Option<u64>) -> Result<()> {
+        let Some(start) = start else { return Ok(()) };
+        let spent = self.storage.gas_used();
+        let used = spent
+            .checked_sub(start)
+            .ok_or_else(TempoPrecompileError::under_overflow)?;
+        if used >= DEPOSIT_GAS_FLOOR {
+            return Ok(());
+        }
+        let remaining = self
+            .storage
+            .gas_limit()
+            .checked_sub(spent)
+            .ok_or(TempoPrecompileError::OutOfGas)?;
+        let shortfall = DEPOSIT_GAS_FLOOR - used;
+        if remaining - remaining / 64 < shortfall {
+            return Err(ZonePortalError::deposit_gas_floor_not_met().into());
+        }
+        self.storage.deduct_gas(shortfall)
+    }
+
+    fn validate_deposit(
+        &mut self,
+        sender: Address,
+        token: Address,
+        tempo_refund_recipient: Address,
+    ) -> Result<()> {
+        self.require_allowed_depositor(sender)?;
+        self.require_allowed(tempo_refund_recipient)?;
+
+        // _validateDepositsActive
+        if !self.token_configs[token].enabled.read()? {
+            return Err(ZonePortalError::token_not_enabled().into());
+        }
+        if !self.token_configs[token].deposits_active.read()? {
+            return Err(ZonePortalError::deposits_not_active().into());
+        }
+
+        let policy_id = self.external_static_call(token, &ITIP20::transferPolicyIdCall {})?;
+        let authorized = self.external_static_call(
+            TIP403_REGISTRY_ADDRESS,
+            &ITIP403Registry::isAuthorizedRecipientCall {
+                policyId: policy_id,
+                user: tempo_refund_recipient,
+            },
+        )?;
+        if !authorized {
+            return Err(TIP20Error::policy_forbids().into());
+        }
+
+        Ok(())
     }
 
     /// Solidity `_requireAllowedDepositor`: enforced gateways may deposit without the
@@ -239,15 +335,19 @@ impl ZonePortalStorage {
         Ok(())
     }
 
-    /// Solidity `_collectDepositFunds`: pulls `amount` from `sender` and pays the deposit fee
+    /// Solidity `_collectDepositFunds`: pulls `amount` if not credited and pays the deposit fee
     /// to the admin. Returns `(fee, netAmount)`.
     fn collect_deposit_funds(
         &mut self,
-        sender: Address,
+        sender: Option<Address>,
         token: Address,
         amount: u128,
     ) -> Result<(u128, u128)> {
         let fee = self.calculate_deposit_fee(ZonePortal::calculateDepositFeeCall {})?;
+        if self.withdrawal_reentrancy_status.read()? == CALLBACK_DEPOSIT_AVAILABLE {
+            self.withdrawal_reentrancy_status
+                .write(CALLBACK_DEPOSIT_CONSUMED)?;
+        }
         let bounceback_fee =
             self.calculate_bounceback_fee(ZonePortal::calculateBouncebackFeeCall {})?;
         let minimum = fee
@@ -259,14 +359,16 @@ impl ZonePortalStorage {
         // `amount >= fee + bounceback_fee`, so this cannot underflow.
         let net_amount = amount - fee;
 
-        self.external_call(
-            token,
-            &ITIP20::transferFromCall {
-                from: sender,
-                to: self.address,
-                amount: U256::from(amount),
-            },
-        )?;
+        if let Some(sender) = sender {
+            self.external_call(
+                token,
+                &ITIP20::transferFromCall {
+                    from: sender,
+                    to: self.address,
+                    amount: U256::from(amount),
+                },
+            )?;
+        }
         if fee > 0 {
             let admin = self.admin.read()?;
             self.external_call(
@@ -293,21 +395,67 @@ impl ZonePortalStorage {
     }
 
     /// Solidity `_recordDeposit`: stores the new queue head and returns the deposit number.
-    fn record_deposit(&mut self, new_hash: B256, maximum: u64) -> Result<u64> {
-        let deposit_count = self.deposit_count.read()?;
-        let unprocessed = deposit_count
-            .checked_sub(self.last_processed_deposit_number.read()?)
-            .ok_or_else(TempoPrecompileError::under_overflow)?;
-        if unprocessed >= maximum {
-            return Err(ZonePortalError::deposit_block_capacity_exceeded(maximum).into());
-        }
-
+    fn record_deposit(&mut self, new_hash: B256) -> Result<u64> {
+        let count = self.deposit_count.read()?;
+        let mut credits = StorageCredits::new();
+        let base = if self.deposit_buckets.is_empty()? {
+            // Bootstrap writes the base, length and first hash.
+            credits.set_budget(self.address, 3)?;
+            self.deposit_bucket_base.write(count)?;
+            self.deposit_buckets.push(PortalDepositBucket {
+                hash: self.current_deposit_queue_hash.read()?,
+            })?;
+            credits.set_mode(self.address, IStorageCredits::Mode::Refund)?;
+            count
+        } else {
+            self.deposit_bucket_base.read()?
+        };
         self.current_deposit_queue_hash.write(new_hash)?;
-        let this_deposit = deposit_count
+        let next = count
             .checked_add(1)
             .ok_or_else(TempoPrecompileError::under_overflow)?;
-        self.deposit_count.write(this_deposit)?;
-        Ok(this_deposit)
+        self.deposit_count.write(next)?;
+        if self.withdrawal_reentrancy_status.read()? == WITHDRAWAL_NOT_ENTERED {
+            self.prune_deposit_buckets()?;
+        }
+        if next
+            .checked_sub(base)
+            .ok_or_else(TempoPrecompileError::under_overflow)?
+            .is_multiple_of(DEPOSITS_PER_BUCKET as u64)
+        {
+            credits.set_budget(self.address, 1)?;
+            self.deposit_buckets
+                .push(PortalDepositBucket { hash: new_hash })?;
+            credits.set_mode(self.address, IStorageCredits::Mode::Refund)?;
+        }
+        Ok(next)
+    }
+
+    /// Delete a checkpoint only once its successor has settled. Indices never shift.
+    pub(super) fn prune_deposit_buckets(&mut self) -> Result<()> {
+        let first = self.next_deposit_bucket_to_prune.read()?;
+        let end = first
+            .checked_add(DEPOSIT_BUCKETS_PRUNED_PER_CALL)
+            .ok_or_else(TempoPrecompileError::under_overflow)?
+            .min(self.deposit_buckets.len()? as u64);
+        let base = self.deposit_bucket_base.read()?;
+        let settled = self.last_processed_deposit_number.read()?;
+        let mut next = first;
+        while next < end {
+            let successor = (next + 1)
+                .checked_mul(DEPOSITS_PER_BUCKET as u64)
+                .and_then(|n| n.checked_add(base))
+                .ok_or_else(TempoPrecompileError::under_overflow)?;
+            if successor > settled {
+                break;
+            }
+            self.deposit_buckets[next as usize].hash.delete()?;
+            next += 1;
+        }
+        if next != first {
+            self.next_deposit_bucket_to_prune.write(next)?;
+        }
+        Ok(())
     }
 }
 
@@ -430,21 +578,36 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_bounce_back_enforces_unprocessed_cap() -> eyre::Result<()> {
+    fn bootstrap_and_prune_deposit_checkpoints() -> eyre::Result<()> {
         with_portal(|portal| {
-            portal.deposit_count.write(MAX_UNPROCESSED_DEPOSITS + 3)?;
-            portal.last_processed_deposit_number.write(3)?;
-            assert_eq!(
-                portal.enqueue_bounce_back(PATH_USD_ADDRESS, 1, 1),
-                Err(
-                    ZonePortalError::deposit_block_capacity_exceeded(MAX_UNPROCESSED_DEPOSITS)
-                        .into()
-                )
-            );
-
-            portal.last_processed_deposit_number.write(4)?;
+            portal.deposit_count.write(233)?;
+            portal.current_deposit_queue_hash.write(PREVIOUS_HASH)?;
             portal.enqueue_bounce_back(PATH_USD_ADDRESS, 1, 1)?;
-            assert_eq!(portal.deposit_count.read()?, MAX_UNPROCESSED_DEPOSITS + 4);
+            assert_eq!(portal.deposit_bucket_base.read()?, 233);
+            assert_eq!(portal.deposit_buckets[0].hash.read()?, PREVIOUS_HASH);
+            for n in 1..=3u64 {
+                portal
+                    .deposit_count
+                    .write(232 + n * DEPOSITS_PER_BUCKET as u64)?;
+                portal.record_deposit(B256::from(U256::from(n)))?;
+            }
+            assert_eq!(portal.deposit_buckets.len()?, 4);
+            portal
+                .last_processed_deposit_number
+                .write(portal.deposit_count.read()?)?;
+            portal.prune_deposit_buckets()?;
+            assert_eq!(portal.next_deposit_bucket_to_prune.read()?, 2);
+            assert_eq!(portal.deposit_buckets[0].hash.read()?, B256::ZERO);
+            assert_eq!(
+                portal.deposit_buckets[2].hash.read()?,
+                B256::from(U256::from(2))
+            );
+            portal.prune_deposit_buckets()?;
+            assert_eq!(portal.next_deposit_bucket_to_prune.read()?, 3);
+            assert_eq!(
+                portal.deposit_buckets[3].hash.read()?,
+                B256::from(U256::from(3))
+            );
             Ok(())
         })
     }
