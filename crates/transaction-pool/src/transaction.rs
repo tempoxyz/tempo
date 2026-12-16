@@ -18,15 +18,19 @@ use reth_evm::{SenderRecoveryCache, execute::WithTxEnv};
 use reth_primitives_traits::{InMemorySize, Recovered, SignerRecoverable};
 use reth_transaction_pool::{
     EthBlobTransactionSidecar, EthPoolTransaction, EthPooledTransaction, PoolTransaction,
-    error::{PoolTransactionError, RawPoolTransactionError},
+    error::{InvalidPoolTransactionError, PoolTransactionError, RawPoolTransactionError},
 };
 use std::{
     convert::Infallible,
     fmt::Debug,
     sync::{Arc, OnceLock},
 };
+use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::precompiles::PaymentSlots;
-use tempo_evm::{ResolvedFeeToken, TempoInvalidTransaction, TempoTxEnv};
+use tempo_evm::{
+    ResolvedFeeToken, TempoInvalidTransaction, TempoTxEnv,
+    transaction_error::ConfigurableAccountError,
+};
 use tempo_precompiles::{
     DEFAULT_FEE_TOKEN,
     nonce::NonceManager,
@@ -35,12 +39,19 @@ use tempo_precompiles::{
     tip403_registry::tip403_registry_slots,
 };
 use tempo_primitives::{
-    TempoTxEnvelope,
+    TEMPO_TX_TYPE_ID, TempoTxEnvelope,
     transaction::{
         InvalidValidAfter, InvalidValidBefore, SignatureType, calc_gas_balance_spending,
     },
 };
 use thiserror::Error;
+
+/// Largest encoded Tempo transaction (`0x76`) the pool recovers or admits, in bytes.
+///
+/// TIP-1190 caps SLH-DSA transactions at this size. Raw submissions above it are rejected before
+/// they are decoded or their sender recovered. `--txpool.max-tx-input-bytes` can lower the
+/// admission limit for Tempo transactions, not raise it.
+pub const MAX_AA_TX_ENCODED_BYTES: usize = 256 * 1024;
 
 /// Tempo pooled transaction representation.
 ///
@@ -91,10 +102,50 @@ impl TempoPooledTransaction {
         Self::new_with_encoded_length(transaction, encoded_length)
     }
 
+    /// Rejects a raw Tempo transaction larger than `limit` bytes, before it is decoded or its
+    /// sender recovered.
+    pub fn ensure_raw_aa_size(
+        data: &[u8],
+        limit: usize,
+    ) -> Result<(), InvalidPoolTransactionError> {
+        if data.first() == Some(&TEMPO_TX_TYPE_ID) && data.len() > limit {
+            return Err(InvalidPoolTransactionError::OversizedData {
+                size: data.len(),
+                limit,
+            });
+        }
+        Ok(())
+    }
+
+    /// Rejects a Tempo transaction signed with a signature type that `spec` doesn't accept, such as
+    /// SLH-DSA or ML-DSA before T15
+    /// ([`AASigned::signature_types_active_at`](tempo_primitives::AASigned::signature_types_active_at)).
+    ///
+    /// Only inspects signature types, so a caller running it before sender recovery never pays
+    /// for verifying signatures of a transaction execution would reject.
+    pub fn ensure_signature_types_active(
+        transaction: &TempoTxEnvelope,
+        spec: TempoHardfork,
+    ) -> Result<(), InvalidPoolTransactionError> {
+        if transaction
+            .as_aa()
+            .is_some_and(|aa| !aa.signature_types_active_at(spec))
+        {
+            return Err(InvalidPoolTransactionError::other(
+                TempoPoolTransactionError::Evm(
+                    ConfigurableAccountError::InactiveSignatureType.into(),
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn from_raw_transaction(
         data: &[u8],
         cache: Option<&SenderRecoveryCache>,
     ) -> Result<Self, RawPoolTransactionError> {
+        Self::ensure_raw_aa_size(data, MAX_AA_TX_ENCODED_BYTES)
+            .map_err(RawPoolTransactionError::other)?;
         let transaction = Self::decode_raw_transaction(data)?;
         let recover = |tx: &TempoTxEnvelope| match tx {
             TempoTxEnvelope::AA(aa) => aa
@@ -954,6 +1005,19 @@ impl PoolTransactionError for TempoPoolTransactionError {
     }
 }
 
+/// Whether a decoded transaction, such as one received from a peer, is an SLH-DSA-signed Tempo
+/// transaction too large to recover.
+///
+/// Reth scores a failed recovery against the sending peer, so other oversized transactions are
+/// recovered and left to the validator's `OversizedData` rejection, which carries no peer penalty. No honest peer
+/// relays an oversized SLH-DSA transaction: every node accepting SLH-DSA enforces this limit.
+fn refuses_recovery(transaction: &TempoTxEnvelope) -> bool {
+    transaction.as_aa().is_some_and(|aa| {
+        transaction.encode_2718_len() > MAX_AA_TX_ENCODED_BYTES
+            && aa.slh_dsa_verification_count() > 0
+    })
+}
+
 impl InMemorySize for TempoPooledTransaction {
     fn size(&self) -> usize {
         self.inner.size()
@@ -999,6 +1063,29 @@ impl PoolTransaction for TempoPooledTransaction {
 
     fn from_pooled(tx: Recovered<Self::Pooled>) -> Self {
         Self::new(tx)
+    }
+
+    fn try_recover(pooled: Self::Pooled) -> Result<Self, Self::Pooled> {
+        if refuses_recovery(&pooled) {
+            return Err(pooled);
+        }
+        match pooled.recover_signer() {
+            Ok(signer) => Ok(Self::from_pooled(Recovered::new_unchecked(pooled, signer))),
+            Err(_) => Err(pooled),
+        }
+    }
+
+    fn try_recover_with_cache(
+        pooled: Self::Pooled,
+        cache: &SenderRecoveryCache,
+    ) -> Result<Self, Self::Pooled> {
+        if refuses_recovery(&pooled) {
+            return Err(pooled);
+        }
+        match cache.recover(&pooled) {
+            Ok(signer) => Ok(Self::from_pooled(Recovered::new_unchecked(pooled, signer))),
+            Err(_) => Err(pooled),
+        }
     }
 
     fn recover_raw_transaction(data: &[u8]) -> Result<Self, RawPoolTransactionError> {
@@ -1330,10 +1417,13 @@ mod tests {
     use proptest_arbitrary_interop::arb_sized;
     use tempo_contracts::precompiles::ITIP20;
     use tempo_precompiles::{PATH_USD_ADDRESS, nonce::NonceManager};
-    use tempo_primitives::transaction::{
-        ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountSignature,
-        KeyAuthorization, KeychainSignature, PrimitiveSignature, TEMPO_EXPIRING_NONCE_KEY,
-        TempoSignature, TempoTransaction, tempo_transaction::Call,
+    use tempo_primitives::{
+        crypto::post_quantum_test_utils,
+        transaction::{
+            ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountSignature,
+            KeyAuthorization, KeychainSignature, PrimitiveSignature, SlhDsa128sSignature,
+            TEMPO_EXPIRING_NONCE_KEY, TempoSignature, TempoTransaction, tempo_transaction::Call,
+        },
     };
     use test_case::test_case;
 
@@ -2102,5 +2192,202 @@ mod tests {
         // A configurable grant's validity doesn't depend on its key ID's commitment value.
         let configurable = grant(SignatureType::ConfigurableAccount);
         assert!(!configurable.has_authority_in(&AddressSet::from_iter([key_id])));
+    }
+
+    /// A Tempo transaction carrying `signature`, whose body has `input_len` bytes of call input.
+    fn aa_envelope(signature: TempoSignature, input_len: usize) -> TempoTxEnvelope {
+        let tx = TempoTransaction {
+            chain_id: 1,
+            gas_limit: 1_000_000,
+            calls: vec![Call {
+                to: TxKind::Call(Address::with_last_byte(2)),
+                value: U256::ZERO,
+                input: vec![0; input_len].into(),
+            }],
+            ..Default::default()
+        };
+        tx.into_signed(signature).into()
+    }
+
+    /// An SLH-DSA signature that does not verify over anything.
+    fn unverifiable_slh_dsa() -> PrimitiveSignature {
+        PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
+            public_key: B256::repeat_byte(0x11),
+            signature: alloy_primitives::FixedBytes::repeat_byte(0x22),
+        }))
+    }
+
+    fn assert_oversized(error: &InvalidPoolTransactionError, size: usize) {
+        assert!(
+            matches!(
+                error,
+                InvalidPoolTransactionError::OversizedData { size: s, limit }
+                    if *s == size && *limit == MAX_AA_TX_ENCODED_BYTES
+            ),
+            "{error:?}"
+        );
+    }
+
+    fn raw_oversized_size(error: RawPoolTransactionError) -> InvalidPoolTransactionError {
+        let RawPoolTransactionError::Other(error) = error else {
+            panic!("expected a size rejection, got {error:?}");
+        };
+        *error
+            .downcast::<InvalidPoolTransactionError>()
+            .expect("size rejection")
+    }
+
+    #[test]
+    fn raw_tempo_transaction_above_size_limit_rejected_before_decoding() {
+        // Not a decodable transaction: only the size check can reject it as oversized.
+        let mut raw = vec![0; MAX_AA_TX_ENCODED_BYTES + 1];
+        raw[0] = TEMPO_TX_TYPE_ID;
+        let cache = SenderRecoveryCache::new(4);
+        for error in [
+            TempoPooledTransaction::recover_raw_transaction(&raw).unwrap_err(),
+            TempoPooledTransaction::recover_raw_transaction_with_cache(&raw, &cache).unwrap_err(),
+        ] {
+            assert_oversized(&raw_oversized_size(error), raw.len());
+        }
+
+        // At the limit, or for another type, decoding runs and fails.
+        raw.pop();
+        assert!(matches!(
+            TempoPooledTransaction::recover_raw_transaction(&raw),
+            Err(RawPoolTransactionError::FailedToDecodeSignedTransaction)
+        ));
+        raw.push(0);
+        raw[0] = 0x02;
+        assert!(matches!(
+            TempoPooledTransaction::recover_raw_transaction(&raw),
+            Err(RawPoolTransactionError::FailedToDecodeSignedTransaction)
+        ));
+    }
+
+    #[test]
+    fn decoded_slh_dsa_transaction_above_size_limit_not_recovered() {
+        let signer = PrivateKeySigner::from_bytes(&B256::with_last_byte(1)).unwrap();
+        let sign = |input_len| {
+            let unsigned = aa_envelope(TempoSignature::default(), input_len);
+            let tx = unsigned.as_aa().unwrap().tx().clone();
+            let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+            TempoTxEnvelope::from(tx.into_signed(signature.into()))
+        };
+        let cache = SenderRecoveryCache::new(4);
+
+        // An oversized SLH-DSA transaction is refused before its signature is verified.
+        let slh_dsa = aa_envelope(
+            TempoSignature::Primitive(unverifiable_slh_dsa()),
+            MAX_AA_TX_ENCODED_BYTES,
+        );
+        assert!(slh_dsa.encode_2718_len() > MAX_AA_TX_ENCODED_BYTES);
+        assert!(TempoPooledTransaction::try_recover(slh_dsa.clone()).is_err());
+        assert!(TempoPooledTransaction::try_recover_with_cache(slh_dsa, &cache).is_err());
+
+        // Other transactions recover at any size, so a failed recovery (scored against a peer)
+        // never stands in for the validator's size rejection.
+        for input_len in [1024, MAX_AA_TX_ENCODED_BYTES] {
+            let tx = sign(input_len);
+            assert_eq!(
+                TempoPooledTransaction::try_recover(tx.clone())
+                    .unwrap()
+                    .sender(),
+                signer.address()
+            );
+            assert_eq!(
+                TempoPooledTransaction::try_recover_with_cache(tx, &cache)
+                    .unwrap()
+                    .sender(),
+                signer.address()
+            );
+        }
+    }
+
+    #[test]
+    fn post_quantum_rejected_before_t15_without_verification() {
+        let standalone = aa_envelope(TempoSignature::Primitive(unverifiable_slh_dsa()), 0);
+        // An ML-DSA signature over another digest.
+        let ml_dsa = aa_envelope(
+            TempoSignature::Primitive(post_quantum_test_utils::sign(
+                SignatureType::MlDsa65,
+                1,
+                &B256::ZERO,
+            )),
+            0,
+        );
+        let approval = ConfigurableAccountSignature::try_new(
+            Address::with_last_byte(0xaa),
+            configurable_account_signature(1, 1).config().clone(),
+            vec![unverifiable_slh_dsa()],
+        )
+        .unwrap();
+        let configurable = aa_envelope(TempoSignature::ConfigurableAccount(approval.clone()), 0);
+        let keychain = aa_envelope(
+            TempoSignature::Keychain(KeychainSignature::new(
+                Address::with_last_byte(0xaa),
+                PrimitiveSignature::Secp256k1(Signature::test_signature()),
+            )),
+            0,
+        );
+        let mut grant_body = keychain.as_aa().unwrap().tx().clone();
+        grant_body.key_authorization = Some(
+            KeyAuthorization::unrestricted(1, SignatureType::Secp256k1, Address::with_last_byte(3))
+                .into_signed(approval),
+        );
+        let grant = TempoTxEnvelope::from(grant_body.into_signed(TempoSignature::Primitive(
+            PrimitiveSignature::Secp256k1(Signature::test_signature()),
+        )));
+
+        for envelope in [standalone, ml_dsa, configurable, grant] {
+            // Recovery would fail: the signature doesn't verify.
+            assert!(envelope.recover_signer().is_err());
+            let error = TempoPooledTransaction::ensure_signature_types_active(
+                &envelope,
+                TempoHardfork::T14,
+            )
+            .unwrap_err();
+            let error = error
+                .downcast_other_ref::<TempoPoolTransactionError>()
+                .and_then(|error| match error {
+                    TempoPoolTransactionError::Evm(error) => {
+                        error.external_ref::<TempoInvalidTransaction>()
+                    }
+                    _ => None,
+                });
+            assert!(
+                matches!(
+                    error,
+                    Some(TempoInvalidTransaction::ConfigurableAccount(
+                        ConfigurableAccountError::InactiveSignatureType
+                    ))
+                ),
+                "{error:?}"
+            );
+            TempoPooledTransaction::ensure_signature_types_active(&envelope, TempoHardfork::T15)
+                .unwrap();
+        }
+
+        // Transactions without post-quantum signatures pass before T15.
+        TempoPooledTransaction::ensure_signature_types_active(&keychain, TempoHardfork::T14)
+            .unwrap();
+    }
+
+    #[test]
+    fn valid_slh_dsa_transaction_recovers_after_t15() {
+        let unsigned = aa_envelope(TempoSignature::default(), 0);
+        let tx = unsigned.as_aa().unwrap().tx().clone();
+        let signature =
+            post_quantum_test_utils::sign(SignatureType::SlhDsa128s, 0x42, &tx.signature_hash());
+        let envelope = TempoTxEnvelope::from(tx.into_signed(TempoSignature::Primitive(signature)));
+
+        TempoPooledTransaction::ensure_signature_types_active(&envelope, TempoHardfork::T15)
+            .unwrap();
+        let raw = envelope.encoded_2718();
+        TempoPooledTransaction::ensure_raw_aa_size(&raw, MAX_AA_TX_ENCODED_BYTES).unwrap();
+        let pooled = TempoPooledTransaction::recover_raw_transaction(&raw).unwrap();
+        assert_eq!(
+            pooled.sender(),
+            post_quantum_test_utils::address(SignatureType::SlhDsa128s, 0x42)
+        );
     }
 }

@@ -3,7 +3,7 @@ use crate::{
     amm::AmmLiquidityCache,
     metrics::ValidationMetrics,
     state_cache::{StateCache, StateCacheDb},
-    transaction::{TempoPoolTransactionError, TempoPooledTransaction},
+    transaction::{MAX_AA_TX_ENCODED_BYTES, TempoPoolTransactionError, TempoPooledTransaction},
 };
 
 use alloy_consensus::{Transaction, transaction::Recovered};
@@ -194,6 +194,12 @@ where
     pub fn active_hardfork(&self) -> TempoHardfork {
         TempoHardfork::from_variant_index(self.active_hardfork.load(Ordering::Relaxed))
             .expect("stored hardfork index is valid")
+    }
+
+    /// Largest encoded Tempo transaction (`0x76`) the pool admits: `--txpool.max-tx-input-bytes`,
+    /// capped at [`MAX_AA_TX_ENCODED_BYTES`].
+    pub fn max_aa_tx_input_bytes(&self) -> usize {
+        self.inner.max_tx_input_bytes().min(MAX_AA_TX_ENCODED_BYTES)
     }
 
     /// Obtains a clone of the shared [`AmmLiquidityCache`].
@@ -544,7 +550,11 @@ where
 
         // Early reject oversized transactions before doing any expensive validation.
         let tx_size = transaction.encoded_length();
-        let max_size = self.inner.max_tx_input_bytes();
+        let max_size = if transaction.inner().is_aa() {
+            self.max_aa_tx_input_bytes()
+        } else {
+            self.inner.max_tx_input_bytes()
+        };
         if tx_size > max_size {
             return TransactionValidationOutcome::Invalid(
                 transaction,
@@ -1195,10 +1205,12 @@ mod tests {
         builder.build()
     }
 
-    /// Helper function to setup validator with the given transaction and tip timestamp.
+    /// Helper function to setup validator with the given transaction and tip timestamp, and
+    /// `--txpool.max-tx-input-bytes` set to `max_tx_input_bytes`, if any.
     fn setup_validator(
         transaction: &TempoPooledTransaction,
         tip_timestamp: u64,
+        max_tx_input_bytes: Option<usize>,
     ) -> TempoTransactionValidator<MockEthProvider<TempoPrimitives, TempoChainSpec>> {
         let provider = MockEthProvider::<TempoPrimitives>::new()
             .with_chain_spec(Arc::unwrap_or_clone(MODERATO.clone()));
@@ -1245,11 +1257,14 @@ mod tests {
             ]),
         );
 
-        let inner =
+        let mut inner =
             EthTransactionValidatorBuilder::new(provider.clone(), TempoEvmConfig::moderato())
                 .with_custom_tx_type(TempoTxType::AA as u8)
-                .disable_balance_check()
-                .build(InMemoryBlobStore::default());
+                .disable_balance_check();
+        if let Some(max_tx_input_bytes) = max_tx_input_bytes {
+            inner = inner.with_max_tx_input_bytes(max_tx_input_bytes);
+        }
+        let inner = inner.build(InMemoryBlobStore::default());
         let amm_cache =
             AmmLiquidityCache::new(provider).expect("failed to setup AmmLiquidityCache");
         let validator = TempoTransactionValidator::new(
@@ -1288,7 +1303,7 @@ mod tests {
                     nonce,
                     "test transaction must preserve its nonce"
                 );
-                let validator = setup_validator(&tx, 1);
+                let validator = setup_validator(&tx, 1, None);
                 let result = validator
                     .inner
                     .validate_stateless(TransactionOrigin::External, &tx);
@@ -1308,7 +1323,7 @@ mod tests {
     #[test]
     fn state_cache_for_tip_reuses_only_matching_tip_cache() {
         let tx = TxBuilder::eip1559(Address::random()).build_eip1559();
-        let validator = setup_validator(&tx, 1);
+        let validator = setup_validator(&tx, 1, None);
         let (shared_tip_hash, shared_cache) = validator.cached_state.read().clone();
 
         let matching_cache = validator.state_cache_for_tip(shared_tip_hash);
@@ -1332,7 +1347,7 @@ mod tests {
                 Call::new(checked_address, Bytes::new()),
             ])
             .build();
-        let validator = setup_validator(&transaction, 1)
+        let validator = setup_validator(&transaction, 1, None)
             .with_address_filter(AddressFilter::new([checked_address]));
 
         let outcome = validator
@@ -1375,7 +1390,7 @@ mod tests {
                 signature.into(),
             )])
             .build();
-        let validator = setup_validator(&transaction, current_time)
+        let validator = setup_validator(&transaction, current_time, None)
             .with_address_filter(AddressFilter::new([authority]));
 
         let outcome = validator
@@ -1397,7 +1412,7 @@ mod tests {
     #[test]
     fn latest_state_provider_uses_shared_cache_for_current_tip() {
         let tx = TxBuilder::eip1559(Address::random()).build_eip1559();
-        let validator = setup_validator(&tx, 1);
+        let validator = setup_validator(&tx, 1, None);
         let latest_hash = validator.client().chain_info().unwrap().best_hash;
         let shared_cache = Arc::new(StateCache::default());
         *validator.cached_state.write() = (latest_hash, shared_cache.clone());
@@ -1410,7 +1425,7 @@ mod tests {
     #[test]
     fn latest_state_provider_uses_ephemeral_cache_when_tip_hash_mismatches_latest() {
         let tx = TxBuilder::eip1559(Address::random()).build_eip1559();
-        let validator = setup_validator(&tx, 1);
+        let validator = setup_validator(&tx, 1, None);
         let latest_hash = validator.client().chain_info().unwrap().best_hash;
         let mismatched_tip_hash = if latest_hash == B256::repeat_byte(0x42) {
             B256::repeat_byte(0x43)
@@ -1429,7 +1444,7 @@ mod tests {
     #[test]
     fn provider_for_old_tip_never_uses_cache_retagged_to_new_tip() {
         let tx = TxBuilder::eip1559(Address::random()).build_eip1559();
-        let validator = setup_validator(&tx, 1);
+        let validator = setup_validator(&tx, 1, None);
         let tip_x = validator.client().chain_info().unwrap().best_hash;
         let tip_y = B256::repeat_byte(0x59);
         assert_ne!(tip_x, tip_y);
@@ -1450,7 +1465,7 @@ mod tests {
     #[test]
     fn missing_tip_provider_falls_back_to_latest_with_ephemeral_cache() {
         let tx = TxBuilder::eip1559(Address::random()).build_eip1559();
-        let validator = setup_validator(&tx, 1);
+        let validator = setup_validator(&tx, 1, None);
         let tip = validator.client().chain_info().unwrap().best_hash;
         let shared_cache = Arc::new(StateCache::default());
         *validator.cached_state.write() = (tip, shared_cache.clone());
@@ -1488,7 +1503,7 @@ mod tests {
             .fee_token(PATH_USD_ADDRESS)
             .authorization_list(vec![tempo_authorization])
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -1513,7 +1528,7 @@ mod tests {
         let transaction = TxBuilder::eip1559(Address::random())
             .value(U256::ONE)
             .build_eip1559();
-        let validator = setup_validator(&transaction, 0);
+        let validator = setup_validator(&transaction, 0, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction.clone())
@@ -1549,7 +1564,7 @@ mod tests {
         let transaction = TempoPooledTransaction::new(
             reth_primitives_traits::Recovered::new_unchecked(envelope, Address::ZERO),
         );
-        let validator = setup_validator(&transaction, 0);
+        let validator = setup_validator(&transaction, 0, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -1587,7 +1602,7 @@ mod tests {
         let transaction = TempoPooledTransaction::new(
             TempoTxEnvelope::from(signed).try_into_recovered().unwrap(),
         );
-        let validator = setup_validator(&transaction, 0);
+        let validator = setup_validator(&transaction, 0, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -1639,7 +1654,7 @@ mod tests {
         let transaction = TempoPooledTransaction::new(
             reth_primitives_traits::Recovered::new_unchecked(envelope, sender),
         );
-        let validator = setup_validator(&transaction, u64::MAX);
+        let validator = setup_validator(&transaction, u64::MAX, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -1670,7 +1685,7 @@ mod tests {
 
         // Test case 1: No `valid_before`
         let tx_no_valid_before = create_aa_transaction(None, None);
-        let validator = setup_validator(&tx_no_valid_before, current_time);
+        let validator = setup_validator(&tx_no_valid_before, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, tx_no_valid_before)
             .await;
@@ -1685,7 +1700,7 @@ mod tests {
         // Test case 2: `valid_before` too small (at boundary)
         let tx_too_close =
             create_aa_transaction(None, Some(current_time + AA_VALID_BEFORE_MIN_SECS));
-        let validator = setup_validator(&tx_too_close, current_time);
+        let validator = setup_validator(&tx_too_close, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, tx_too_close)
             .await;
@@ -1706,7 +1721,7 @@ mod tests {
         // Test case 3: `valid_before` sufficiently in the future
         let tx_valid =
             create_aa_transaction(None, Some(current_time + AA_VALID_BEFORE_MIN_SECS + 1));
-        let validator = setup_validator(&tx_valid, current_time);
+        let validator = setup_validator(&tx_valid, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, tx_valid)
             .await;
@@ -1729,7 +1744,7 @@ mod tests {
 
         // Test case 1: No `valid_after`
         let tx_no_valid_after = create_aa_transaction(None, None);
-        let validator = setup_validator(&tx_no_valid_after, current_time);
+        let validator = setup_validator(&tx_no_valid_after, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, tx_no_valid_after)
             .await;
@@ -1743,7 +1758,7 @@ mod tests {
 
         // Test case 2: `valid_after` within limit (60 seconds)
         let tx_within_limit = create_aa_transaction(Some(current_time + 60), None);
-        let validator = setup_validator(&tx_within_limit, current_time);
+        let validator = setup_validator(&tx_within_limit, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, tx_within_limit)
             .await;
@@ -1757,7 +1772,7 @@ mod tests {
 
         // Test case 3: `valid_after` beyond limit (5 minutes, exceeds 120s max)
         let tx_too_far = create_aa_transaction(Some(current_time + 300), None);
-        let validator = setup_validator(&tx_too_far, current_time);
+        let validator = setup_validator(&tx_too_far, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, tx_too_far)
             .await;
@@ -1810,7 +1825,7 @@ mod tests {
         // Intrinsic gas for 10 calls: 21k base + 10*2600 cold access + 10*100*4 calldata = ~51k
         // Test 1: 30k gas should be rejected
         let tx_low_gas = create_aa_tx(30_000);
-        let validator = setup_validator(&tx_low_gas, current_time);
+        let validator = setup_validator(&tx_low_gas, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, tx_low_gas)
             .await;
@@ -1831,7 +1846,7 @@ mod tests {
 
         // Test 2: 1M gas should pass intrinsic gas check
         let tx_high_gas = create_aa_tx(1_000_000);
-        let validator = setup_validator(&tx_high_gas, current_time);
+        let validator = setup_validator(&tx_high_gas, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, tx_high_gas)
             .await;
@@ -1900,7 +1915,7 @@ mod tests {
 
         // Test 1: Verify 1D nonce (nonce_key=0) with low gas fails intrinsic gas check
         let tx_1d_low_gas = create_aa_tx(30_000, U256::ZERO, false);
-        let validator1 = setup_validator(&tx_1d_low_gas, current_time);
+        let validator1 = setup_validator(&tx_1d_low_gas, current_time, None);
         let outcome1 = validator1
             .validate_transaction(TransactionOrigin::External, tx_1d_low_gas)
             .await;
@@ -1923,7 +1938,7 @@ mod tests {
         // Test 2: Verify 2D nonce (nonce_key != 0) with same low gas also fails intrinsic gas check
         // This confirms that 2D nonce adds additional gas requirements (for nonce == 0 case)
         let tx_2d_low_gas = create_aa_tx(30_000, TEMPO_EXPIRING_NONCE_KEY, false);
-        let validator2 = setup_validator(&tx_2d_low_gas, current_time);
+        let validator2 = setup_validator(&tx_2d_low_gas, current_time, None);
         let outcome2 = validator2
             .validate_transaction(TransactionOrigin::External, tx_2d_low_gas)
             .await;
@@ -1945,7 +1960,7 @@ mod tests {
 
         // Test 3: 1D nonce with sufficient gas should NOT fail intrinsic gas check
         let tx_1d_high_gas = create_aa_tx(1_000_000, U256::ZERO, false);
-        let validator3 = setup_validator(&tx_1d_high_gas, current_time);
+        let validator3 = setup_validator(&tx_1d_high_gas, current_time, None);
         let outcome3 = validator3
             .validate_transaction(TransactionOrigin::External, tx_1d_high_gas)
             .await;
@@ -1965,7 +1980,7 @@ mod tests {
 
         // Test 4: 2D nonce with sufficient gas should NOT fail intrinsic gas check
         let tx_2d_high_gas = create_aa_tx(1_000_000, TEMPO_EXPIRING_NONCE_KEY, false);
-        let validator4 = setup_validator(&tx_2d_high_gas, current_time);
+        let validator4 = setup_validator(&tx_2d_high_gas, current_time, None);
         let outcome4 = validator4
             .validate_transaction(TransactionOrigin::External, tx_2d_high_gas)
             .await;
@@ -2017,7 +2032,7 @@ mod tests {
         // NOT 250k+ which would be required for new account creation
         // Test: 50k gas should pass for expiring nonce (would fail if 250k was required)
         let tx = create_expiring_nonce_tx(50_000);
-        let validator = setup_validator(&tx, current_time);
+        let validator = setup_validator(&tx, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, tx)
             .await;
@@ -2076,7 +2091,7 @@ mod tests {
         // Test 1: 1D nonce (nonce_key=0) with nonce > 0 has no extra 2D nonce charge.
         // 50k gas should be sufficient (base ~21k + calldata).
         let tx_1d = create_aa_tx(50_000, U256::ZERO, 5);
-        let validator = setup_validator(&tx_1d, current_time);
+        let validator = setup_validator(&tx_1d, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, tx_1d)
             .await;
@@ -2100,7 +2115,7 @@ mod tests {
         // Test 2: 2D nonce (nonce_key != 0) with nonce > 0, same 50k gas.
         // This triggers the EXISTING_NONCE_KEY_GAS branch (+5k), but 50k is still enough.
         let tx_2d_ok = create_aa_tx(50_000, U256::ONE, 5);
-        let validator = setup_validator(&tx_2d_ok, current_time);
+        let validator = setup_validator(&tx_2d_ok, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, tx_2d_ok)
             .await;
@@ -2125,7 +2140,7 @@ mod tests {
         // base intrinsic gas but NOT sufficient when EXISTING_NONCE_KEY_GAS (5k) is added.
         // Use 22_000 gas: enough for base ~21k + calldata but not when +5k is charged.
         let tx_2d_low = create_aa_tx(22_000, U256::ONE, 5);
-        let validator = setup_validator(&tx_2d_low, current_time);
+        let validator = setup_validator(&tx_2d_low, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, tx_2d_low)
             .await;
@@ -2154,7 +2169,7 @@ mod tests {
         // Test 4: Same scenario as test 3, but with 1D nonce (nonce_key=0).
         // Without the 5k charge, 22k should be sufficient.
         let tx_1d_low = create_aa_tx(22_000, U256::ZERO, 5);
-        let validator = setup_validator(&tx_1d_low, current_time);
+        let validator = setup_validator(&tx_1d_low, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, tx_1d_low)
             .await;
@@ -2186,7 +2201,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -2217,7 +2232,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -2255,7 +2270,7 @@ mod tests {
             builder = builder.fee_token(fee_token);
         }
         let transaction = builder.build();
-        let validator = setup_validator(&transaction, 1);
+        let validator = setup_validator(&transaction, 1, None);
 
         match validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -2275,7 +2290,7 @@ mod tests {
         let transaction = TxBuilder::aa(Address::random())
             .calls(vec![uncreated_tip20_transfer()])
             .build();
-        let validator = setup_validator(&transaction, 1);
+        let validator = setup_validator(&transaction, 1, None);
         // Code without a USD currency: created, but never a valid fee token.
         validator.client().add_account(
             UNCREATED_TIP20,
@@ -2300,7 +2315,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -2332,7 +2347,7 @@ mod tests {
         let valid_before = current_time + 3600;
 
         let transaction = create_aa_transaction(Some(valid_after), Some(valid_before));
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -2378,7 +2393,7 @@ mod tests {
                     authorization.into_signed(PrimitiveSignature::Secp256k1(signature)),
                 )
                 .build_keychain(root.address(), &access_key);
-            let validator = setup_validator(&transaction, current_time);
+            let validator = setup_validator(&transaction, current_time, None);
 
             let outcome = validator
                 .validate_transaction(TransactionOrigin::External, transaction)
@@ -2415,7 +2430,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
             .await;
@@ -2440,7 +2455,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let validator = setup_validator(&transaction, current_time).with_minimum_fee_cap(0);
+        let validator = setup_validator(&transaction, current_time, None).with_minimum_fee_cap(0);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
             .await;
@@ -2467,7 +2482,7 @@ mod tests {
                     .max_priority_fee(0)
                     .build_eip1559(),
             ] {
-                let validator = setup_validator(&transaction, current_time);
+                let validator = setup_validator(&transaction, current_time, None);
                 assert!(validator.active_hardfork().is_t7());
                 assert!(validator.cached_evm_env.read().block.basefee > fee);
                 let outcome = validator
@@ -2588,7 +2603,7 @@ mod tests {
         // Create transaction with more authorizations than the default limit
         let transaction =
             create_aa_transaction_with_authorizations(DEFAULT_MAX_TEMPO_AUTHORIZATIONS + 1);
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -2616,7 +2631,7 @@ mod tests {
         // Create transaction with exactly the limit
         let transaction =
             create_aa_transaction_with_authorizations(DEFAULT_MAX_TEMPO_AUTHORIZATIONS);
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -2645,7 +2660,7 @@ mod tests {
             .fee_token(Address::with_last_byte(2))
             .calls(vec![]) // Empty calls
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -2689,7 +2704,7 @@ mod tests {
             .fee_token(Address::with_last_byte(2))
             .calls(calls)
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -2733,7 +2748,7 @@ mod tests {
             .fee_token(Address::with_last_byte(2))
             .calls(calls)
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -2778,7 +2793,7 @@ mod tests {
             .calls(calls)
             .gas_limit(TEMPO_T1_TX_GAS_LIMIT_CAP)
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -2831,7 +2846,7 @@ mod tests {
             .authorization_list(vec![authorization])
             .gas_limit(TEMPO_T1_TX_GAS_LIMIT_CAP)
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -2900,7 +2915,7 @@ mod tests {
             .gas_limit(1_000) // Way below intrinsic gas
             .build_eip1559();
 
-        let validator = setup_validator(&tx, current_time);
+        let validator = setup_validator(&tx, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, tx)
             .await;
@@ -2934,7 +2949,7 @@ mod tests {
             .gas_limit(1_000_000) // Well above intrinsic gas
             .build_eip1559();
 
-        let validator = setup_validator(&tx, current_time);
+        let validator = setup_validator(&tx, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, tx)
             .await;
@@ -2961,7 +2976,7 @@ mod tests {
             .gas_limit(gas_limit)
             .build_eip1559();
 
-        let validator = setup_validator(&tx, current_time);
+        let validator = setup_validator(&tx, current_time, None);
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, tx)
             .await;
@@ -3051,7 +3066,7 @@ mod tests {
             .gas_limit(TEMPO_T1_TX_GAS_LIMIT_CAP)
             .calls(calls)
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -3084,7 +3099,7 @@ mod tests {
             .gas_limit(TEMPO_T1_TX_GAS_LIMIT_CAP)
             .calls(calls)
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -3119,7 +3134,7 @@ mod tests {
                 vec![0u8; MAX_CALL_INPUT_SIZE],
             )])
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -3167,7 +3182,7 @@ mod tests {
                 signature,
             )])
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::Local, transaction)
@@ -3205,7 +3220,7 @@ mod tests {
                 vec![0u8; MAX_CALL_INPUT_SIZE + 1],
             )])
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -3224,6 +3239,49 @@ mod tests {
                 );
             }
             _ => panic!("Expected Invalid outcome, got: {outcome:?}"),
+        }
+    }
+
+    /// A larger `--txpool.max-tx-input-bytes` admits larger transactions of other types, but not
+    /// Tempo transactions above [`MAX_AA_TX_ENCODED_BYTES`].
+    #[tokio::test]
+    async fn test_aa_size_capped_above_max_tx_input_bytes() {
+        let current_time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let transaction = TxBuilder::aa(Address::random())
+            .fee_token(Address::with_last_byte(2))
+            .gas_limit(TEMPO_T1_TX_GAS_LIMIT_CAP)
+            .calls(vec![Call::new(
+                Address::random(),
+                vec![0u8; MAX_AA_TX_ENCODED_BYTES],
+            )])
+            .build();
+        let size = transaction.encoded_length();
+        assert!(size > MAX_AA_TX_ENCODED_BYTES);
+        let validator = setup_validator(
+            &transaction,
+            current_time,
+            Some(4 * MAX_AA_TX_ENCODED_BYTES),
+        );
+
+        let outcome = validator
+            .validate_transaction(TransactionOrigin::External, transaction)
+            .await;
+
+        match outcome {
+            TransactionValidationOutcome::Invalid(
+                _,
+                InvalidPoolTransactionError::OversizedData {
+                    size: rejected,
+                    limit,
+                },
+            ) => {
+                assert_eq!(rejected, size);
+                assert_eq!(limit, MAX_AA_TX_ENCODED_BYTES);
+            }
+            _ => panic!("Expected OversizedData, got: {outcome:?}"),
         }
     }
 
@@ -3246,7 +3304,7 @@ mod tests {
             .gas_limit(TEMPO_T1_TX_GAS_LIMIT_CAP)
             .access_list(AccessList(items))
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -3282,7 +3340,7 @@ mod tests {
             .gas_limit(TEMPO_T1_TX_GAS_LIMIT_CAP)
             .access_list(AccessList(items))
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -3323,7 +3381,7 @@ mod tests {
             .gas_limit(TEMPO_T1_TX_GAS_LIMIT_CAP)
             .access_list(AccessList(items))
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -3359,7 +3417,7 @@ mod tests {
             .gas_limit(TEMPO_T1_TX_GAS_LIMIT_CAP)
             .access_list(AccessList(items))
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -3406,7 +3464,7 @@ mod tests {
             .gas_limit(TEMPO_T1_TX_GAS_LIMIT_CAP)
             .access_list(AccessList(items))
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -3452,7 +3510,7 @@ mod tests {
             .gas_limit(TEMPO_T1_TX_GAS_LIMIT_CAP)
             .access_list(AccessList(items))
             .build();
-        let validator = setup_validator(&transaction, current_time);
+        let validator = setup_validator(&transaction, current_time, None);
 
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
@@ -3520,7 +3578,7 @@ mod tests {
         assert_eq!(rejected.sender(), root.address());
         assert_eq!(valid.sender(), root.address());
 
-        let validator = setup_validator(&rejected, TIP_TIMESTAMP);
+        let validator = setup_validator(&rejected, TIP_TIMESTAMP, None);
         let outcomes = validator
             .validate_transactions([
                 (TransactionOrigin::External, rejected),
@@ -3563,7 +3621,7 @@ mod tests {
     #[test_case(HandlerError::external(TempoInvalidTransaction::CallsValidation("custom policy")) => false)]
     fn registered_handler_errors_keep_pool_classification(error: HandlerError) -> bool {
         let tx = TxBuilder::eip1559(Address::repeat_byte(0x55)).build_eip1559();
-        let validator = setup_validator(&tx, 10);
+        let validator = setup_validator(&tx, 10, None);
         let mut evm = build_tempo_evm(
             TempoHardfork::T10,
             MODERATO.chain_id(),

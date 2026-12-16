@@ -24,7 +24,9 @@ use reth_primitives_traits::{
     HeaderTy, Recovered, RecoveredBlock, SealedHeaderFor, TransactionMeta, WithEncoded,
 };
 use reth_rpc_eth_api::{FromEthApiError, IntoEthApiError, RpcBlock, RpcTxReq};
-use reth_transaction_pool::{PoolTransaction, PoolTx, TransactionOrigin};
+use reth_transaction_pool::{
+    PoolTransaction, PoolTx, TransactionOrigin, error::InvalidPoolTransactionError,
+};
 pub use simulate::{TempoSimulate, TempoSimulateApiServer, TempoSimulateV1Response};
 use std::{borrow::Cow, fmt::Debug, marker::PhantomData, sync::Arc};
 pub use tempo_alloy::rpc::TempoTransactionRequest;
@@ -69,7 +71,7 @@ use reth_rpc_eth_api::{
 use reth_rpc_eth_types::{
     EthApiError, EthApiSettings, EthStateCache, FeeHistoryCache, GasPriceOracle, PendingBlock,
     RpcInvalidTransactionError, SignError, builder::config::PendingBlockKind,
-    receipt::EthReceiptConverter,
+    receipt::EthReceiptConverter, utils::decode_raw_transaction,
 };
 use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt};
 use tempo_evm::{
@@ -77,9 +79,13 @@ use tempo_evm::{
     account_access_gas,
 };
 use tempo_primitives::{
-    TEMPO_GAS_PRICE_SCALING_FACTOR, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope,
+    TEMPO_GAS_PRICE_SCALING_FACTOR, TEMPO_TX_TYPE_ID, TempoHeader, TempoPrimitives, TempoReceipt,
+    TempoTxEnvelope,
 };
-use tempo_transaction_pool::TempoTransactionPoolExt;
+use tempo_transaction_pool::{
+    TempoTransactionPoolExt,
+    transaction::{MAX_AA_TX_ENCODED_BYTES, TempoPooledTransaction},
+};
 use tokio::sync::Mutex;
 
 /// Placeholder constant for `eth_getBalance` calls because the native token balance is N/A on
@@ -146,6 +152,35 @@ where
     pub fn new(eth_api: EthApi<N, DynRpcConverter<N::Evm, TempoNetwork>>) -> Self {
         Self { inner: eth_api }
     }
+
+    /// Rejects a raw transaction submitted to the pool that it would never admit, with checks
+    /// cheap enough to run before sender recovery verifies its signatures: a Tempo transaction
+    /// above the pool's size limit, and one signed with a signature type the pool's fork doesn't
+    /// accept, such as SLH-DSA before T15, each of whose signatures takes about a millisecond to
+    /// verify.
+    ///
+    /// A node that forwards raw transactions skips the signature type check: its destination
+    /// decides which hardfork applies, and its own tip may still be before T15 when the
+    /// destination's is not.
+    fn check_raw_transaction(&self, tx: &[u8]) -> Result<(), EthApiError> {
+        TempoPooledTransaction::ensure_raw_aa_size(tx, self.pool().max_aa_tx_input_bytes())
+            .map_err(pool_error)?;
+        if self.inner.raw_tx_forwarder().is_some() {
+            return Ok(());
+        }
+        let spec = self.pool().active_hardfork();
+        // Every signature type is active from T15, so the extra decode only runs before it.
+        if !spec.is_t15() && tx.first() == Some(&TEMPO_TX_TYPE_ID) {
+            let transaction = decode_raw_transaction::<TempoTxEnvelope>(tx)?;
+            TempoPooledTransaction::ensure_signature_types_active(&transaction, spec)
+                .map_err(pool_error)?;
+        }
+        Ok(())
+    }
+}
+
+fn pool_error(error: InvalidPoolTransactionError) -> EthApiError {
+    EthApiError::PoolError(error.into())
 }
 
 impl<N> EthApiTypes for TempoEthApi<N>
@@ -531,6 +566,10 @@ where
         &self,
         tx: &[u8],
     ) -> Result<Recovered<TempoTxEnvelope>, EthApiError> {
+        // Simulations resolve their own block, which may be past T15 while the pool's tip is not,
+        // so only the fork-independent size limit applies before recovery.
+        TempoPooledTransaction::ensure_raw_aa_size(tx, MAX_AA_TX_ENCODED_BYTES)
+            .map_err(pool_error)?;
         let transaction = self.inner.recover_raw_pooled_transaction(tx)?;
         if transaction.inner().is_system_tx() {
             return Err(EthApiError::InvalidTransactionSignature);
@@ -549,6 +588,11 @@ where
 
     fn send_raw_transaction_sync_timeout(&self) -> std::time::Duration {
         self.inner.send_raw_transaction_sync_timeout()
+    }
+
+    fn recover_raw_pool_transaction(&self, tx: &[u8]) -> Result<PoolTx<Self::Pool>, Self::Error> {
+        self.check_raw_transaction(tx)?;
+        Ok(self.inner.recover_raw_pool_transaction(tx)?)
     }
 
     fn send_pool_transaction(

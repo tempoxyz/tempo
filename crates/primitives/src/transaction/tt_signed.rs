@@ -18,6 +18,7 @@ use core::{
     fmt::Debug,
     hash::{Hash, Hasher},
 };
+use tempo_hardfork::TempoHardfork;
 
 #[cfg(not(feature = "std"))]
 use once_cell::race::OnceBox as OnceLock;
@@ -160,6 +161,31 @@ impl AASigned {
             .as_ref()
             .and_then(|auth| auth.signature().as_configurable_account());
         outer.into_iter().chain(grant)
+    }
+
+    /// Whether every signature type signing this transaction is active at `spec`
+    /// ([`SignatureType::is_active_at`](super::SignatureType::is_active_at)): its signature, its
+    /// `tempo_authorization_list` entries, and its inline key authorization's signature and granted
+    /// key type. Execution rejects the transaction otherwise.
+    ///
+    /// A structural check that verifies nothing, so callers can reject a transaction signed with a
+    /// type its fork doesn't accept (such as SLH-DSA before T15) without paying for its
+    /// verification during sender recovery.
+    pub fn signature_types_active_at(&self, spec: TempoHardfork) -> bool {
+        self.signature.is_active_at(spec)
+            && self
+                .tx
+                .tempo_authorization_list
+                .iter()
+                .all(|authorization| authorization.signature().is_active_at(spec))
+            && self
+                .tx
+                .key_authorization
+                .as_ref()
+                .is_none_or(|authorization| {
+                    authorization.key_type.is_active_at(spec)
+                        && authorization.signature().is_active_at(spec)
+                })
     }
 
     /// Recovers the sender and verifies any configurable account owner quorum signing an inline key

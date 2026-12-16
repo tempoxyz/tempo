@@ -64,6 +64,12 @@ pub trait TempoTransactionPoolExt: TransactionPool {
         address: Address,
         nonce_key: U256,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>>;
+
+    /// Returns the hardfork active at the pool's tip, which validation applies.
+    fn active_hardfork(&self) -> TempoHardfork;
+
+    /// Returns the largest encoded Tempo transaction (`0x76`) the pool admits.
+    fn max_aa_tx_input_bytes(&self) -> usize;
 }
 
 /// Tempo transaction pool that keeps all transactions in the 2D nonce pool
@@ -1596,6 +1602,17 @@ where
             .read()
             .get_pending_transactions_by_address_and_nonce_key(address, nonce_key)
             .collect()
+    }
+
+    fn active_hardfork(&self) -> TempoHardfork {
+        self.reth_pool.validator().validator().active_hardfork()
+    }
+
+    fn max_aa_tx_input_bytes(&self) -> usize {
+        self.reth_pool
+            .validator()
+            .validator()
+            .max_aa_tx_input_bytes()
     }
 }
 
