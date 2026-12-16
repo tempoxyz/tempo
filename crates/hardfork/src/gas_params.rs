@@ -109,13 +109,14 @@ fn apply_t7(version: &mut Version) {
 
 /// Applies TIP-1016's feature flags, total transaction gas cap, and gas schedule.
 fn apply_t17(version: &mut Version) {
+    // TIP-1016 activates after TIP-1060 and inherits its storage-credit schedule.
+    apply_t7(version);
+
     version.features.insert(EvmFeatures::EIP8037);
     // TIP-1016 caps execution gas separately from the total transaction budget.
     version.features.remove(EvmFeatures::BLOCK_GAS_LIMIT_CHECK);
     version.tx_total_gas_cap = u64::from(u32::MAX);
 
-    // TIP-1016 activates after TIP-1060 and inherits its storage-credit schedule.
-    apply_t7(version);
     let gas = &mut version.gas_params;
     // Charge the creditable portion as state gas from T17.
     gas[GasId::SstoreSetState] = STORAGE_CREDIT_VALUE as u32;
