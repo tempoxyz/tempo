@@ -55,6 +55,9 @@ pub(crate) mod rpc {
     use alloy_rpc_client::{ConnectionConfig, WebSocketConfig};
     use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
 
+    /// Per-request timeout for L1 RPC calls so a dropped WebSocket response cannot park a task.
+    pub(crate) const L1_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
     pub(crate) fn rpc_connection_config(retry_connection_interval: Duration) -> ConnectionConfig {
         ConnectionConfig::new()
             .with_max_retries(u32::MAX)
