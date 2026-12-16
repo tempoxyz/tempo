@@ -4,7 +4,7 @@
 //! finalized raw L1 storage via `L1StateCache` and rejects mutating calls. The cache is populated
 //! directly in tests (no L1 subscriber).
 
-use alloy::primitives::{Address, U256, address};
+use alloy::primitives::{Address, U256};
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_rpc_types_eth::TransactionRequest;
 use tempo_chainspec::spec::TEMPO_T0_BASE_FEE;
@@ -13,7 +13,7 @@ use tempo_precompiles::{PATH_USD_ADDRESS, TIP403_REGISTRY_ADDRESS, tip403_regist
 use zone_precompiles::ZONE_FEE_MANAGER_ADDRESS;
 
 use crate::utils::{
-    DEFAULT_TIMEOUT, PolicySeed, TIP20_TX_GAS, l1_dev_signer, seed_raw_tip403_policy,
+    DEFAULT_TIMEOUT, PolicySeed, TIP20_TX_GAS, dev_account, l1_dev_signer, seed_raw_tip403_policy,
     seed_raw_tip403_token_policy, start_local_zone_with_fixture,
 };
 
@@ -84,8 +84,8 @@ async fn test_l1_blacklisted_sender_cannot_pay_for_empty_transaction() -> eyre::
 async fn test_policy_proxy_simple_policy_authorization() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let alice = address!("0x000000000000000000000000000000000000A11C");
-    let bob = address!("0x0000000000000000000000000000000000000B0B");
+    let alice = dev_account(204);
+    let bob = dev_account(203);
 
     // Alice is the only member of each policy.
     for (policy_type, alice_authorized) in [
@@ -131,7 +131,7 @@ async fn test_policy_proxy_builtin_policies() -> eyre::Result<()> {
 
     let (zone, mut fixture) = start_local_zone_with_fixture(10).await?;
 
-    let alice = address!("0x000000000000000000000000000000000000A11C");
+    let alice = dev_account(204);
     let registry = fixture.tip403_registry_check(&zone, PATH_USD_ADDRESS, &[alice], 1, 0)?;
 
     fixture.inject_empty_block(zone.deposit_queue());
@@ -183,9 +183,9 @@ async fn test_compound_policy_transfer_role_authorization() -> eyre::Result<()> 
 
     let (zone, mut fixture) = start_local_zone_with_fixture(10).await?;
 
-    let alice = address!("0x000000000000000000000000000000000000A11C");
-    let bob = address!("0x0000000000000000000000000000000000000B0B");
-    let carol = address!("0x000000000000000000000000000000000000CA01");
+    let alice = dev_account(204);
+    let bob = dev_account(203);
+    let carol = dev_account(208);
 
     // Seed the complete policy membership at block 1.
     seed_raw_tip403_policy(
@@ -254,7 +254,7 @@ async fn test_policy_proxy_uses_block_versioned_raw_state() -> eyre::Result<()> 
 
     let (zone, mut fixture) = start_local_zone_with_fixture(10).await?;
 
-    let alice = address!("0x000000000000000000000000000000000000A11C");
+    let alice = dev_account(204);
     // Step 1: materialize block-1 state before accepting block 1, then query at anchor 1.
     let registry = fixture.tip403_registry_check(&zone, PATH_USD_ADDRESS, &[alice], 1, 5)?;
     seed_raw_tip403_policy(

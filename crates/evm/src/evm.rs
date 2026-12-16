@@ -528,8 +528,8 @@ mod runtime_tests {
     }
 
     #[test]
-    fn zone_portal_dispatches_natively_from_t15() {
-        for (spec, native) in [(TempoHardfork::T14, false), (TempoHardfork::T15, true)] {
+    fn zone_portal_dispatches_natively_from_t16() {
+        for (spec, native) in [(TempoHardfork::T15, false), (TempoHardfork::T16, true)] {
             let (mut evm, portal, admin) = evm_with_zone(spec);
             let result = evm
                 .system_call(
@@ -550,7 +550,7 @@ mod runtime_tests {
 
     #[test]
     fn native_zone_portal_reaches_precompiles_through_nested_calls() {
-        let (mut evm, portal, admin) = evm_with_zone(TempoHardfork::T15);
+        let (mut evm, portal, admin) = evm_with_zone(TempoHardfork::T16);
         // claimRefund with nothing parked still runs _tryTransfer: the address registry and
         // TIP-403 lookups and a zero TIP-20 transfer, each a nested call from the portal.
         let result = evm
@@ -600,7 +600,7 @@ mod runtime_tests {
 
     /// Runs one script of portal calls and records each call's status, output and logs.
     ///
-    /// Before T15 the calls reach the T13 Solidity runtime through the ERC-1167 proxy; from T15
+    /// Before T16 the calls reach the T15 Solidity runtime through the ERC-1167 proxy; from T16
     /// they reach the native portal. Gas is not compared: the native portal prices differently.
     fn run_portal_script(
         spec: TempoHardfork,
@@ -614,7 +614,7 @@ mod runtime_tests {
         let new_admin = Address::repeat_byte(0x77);
 
         let mut db = InMemoryDB::default();
-        for account in tempo_contracts::zones::t13_zone_factory_state(owner) {
+        for account in tempo_contracts::zones::t15_zone_factory_state(owner) {
             let mut info = AccountInfo::default().with_code(Bytecode::new_raw(account.code));
             if account.address == ZONE_FACTORY_ADDRESS {
                 info = AccountInfo::default()
@@ -879,6 +879,7 @@ mod runtime_tests {
                     target: gateway,
                     amount: 1,
                     senderTag: B256::ZERO,
+                    senderOrg: 0,
                     gasLimit: 1,
                     data: Bytes::new(),
                 }
@@ -1162,13 +1163,13 @@ mod runtime_tests {
 
     #[test]
     fn native_zone_portal_matches_solidity_runtime() {
-        let solidity = run_portal_script(TempoHardfork::T14);
-        let native = run_portal_script(TempoHardfork::T15);
+        let solidity = run_portal_script(TempoHardfork::T15);
+        let native = run_portal_script(TempoHardfork::T16);
         assert_eq!(solidity.len(), native.len());
         for (expected, actual) in solidity.iter().zip(&native) {
             assert_eq!(
                 expected, actual,
-                "step {:?} differs (left: Solidity at T14, right: native at T15)",
+                "step {:?} differs (left: Solidity at T15, right: native at T16)",
                 expected.0
             );
         }
@@ -1180,6 +1181,175 @@ mod runtime_tests {
                 .iter()
                 .any(|(name, status, ..)| *name == "deposit" && *status)
         );
+    }
+
+    #[test]
+    fn tip20_transfer_to_zone_deposit_address_queues_virtual_deposit() {
+        let owner = Address::repeat_byte(0x11);
+        let admin = Address::repeat_byte(0x22);
+        let sequencer = Address::repeat_byte(0x33);
+        let alice = Address::repeat_byte(0xa1);
+        let amount = U256::from(1_000_000u64);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &ZONE_PORTAL_IMPL_ADDRESS,
+            AccountInfo::default().with_code(Bytecode::new_raw(
+                tempo_contracts::zones::T15_ZONE_PORTAL_RUNTIME,
+            )),
+        );
+        initialize_zone_factory(&mut db, owner);
+        // The portal's deposit checkpoints call the TIP-1060 precompile, which Solidity only calls
+        // when it has code.
+        db.insert_account_info(
+            &tempo_contracts::precompiles::STORAGE_CREDITS_ADDRESS,
+            AccountInfo::default().with_code(Bytecode::new_raw(Bytes::from_static(&[0xef]))),
+        );
+        let mut evm = configured_evm(TempoHardfork::T15, 0, false, db);
+        StorageCtx::enter_evm(&mut evm, || {
+            TIP20Setup::path_usd(admin)
+                .with_issuer(admin)
+                .with_mint(alice, amount * U256::from(2))
+                .apply()
+        })
+        .unwrap();
+
+        let result = evm
+            .system_call(
+                SystemTx::new(
+                    ZONE_FACTORY_ADDRESS,
+                    IZoneFactory::createZoneCall {
+                        params: IZoneFactory::CreateZoneParams {
+                            initialToken: PATH_USD_ADDRESS,
+                            accessMode: false,
+                            gatewayMode: false,
+                            allowedAccounts: vec![],
+                            zoneGateways: vec![],
+                            admin,
+                            sequencers: vec![sequencer],
+                            threshold: 1,
+                            rpcUrl: "https://zone.example".to_string(),
+                        },
+                    }
+                    .abi_encode()
+                    .into(),
+                )
+                .with_caller(owner),
+            )
+            .unwrap()
+            .commit();
+        assert!(result.status, "createZone failed: {result:?}");
+        let created = IZoneFactory::createZoneCall::abi_decode_returns(&result.output).unwrap();
+        let destination = tempo_contracts::zones::ZoneDepositAddress {
+            zone_id: created.zoneId,
+            version: 1,
+            ciphertext: [1, 2, 3, 4, 5, 6].into(),
+        }
+        .encode();
+        let transfer = ITIP20::transferCall {
+            to: destination,
+            amount,
+        }
+        .abi_encode();
+        let balance = |evm: &mut TempoEvm<'static>, account| {
+            StorageCtx::enter_evm(evm, || {
+                TIP20Token::from_address(PATH_USD_ADDRESS)?
+                    .balance_of(ITIP20::balanceOfCall { account })
+            })
+            .unwrap()
+        };
+
+        let result = evm
+            .system_call(SystemTx::new(PATH_USD_ADDRESS, transfer.into()).with_caller(alice))
+            .unwrap()
+            .commit();
+        assert!(result.status, "transfer failed: {result:?}");
+        assert_eq!(balance(&mut evm, alice), amount);
+        assert_eq!(balance(&mut evm, destination), U256::ZERO);
+        let queued = result
+            .logs
+            .iter()
+            .find_map(|log| IZonePortal::VirtualDepositMade::decode_log(log).ok())
+            .expect("portal queued the deposit");
+        assert_eq!(queued.originator, alice);
+        assert_eq!(queued.destination, destination);
+        assert_eq!(queued.depositNumber, 1);
+        assert_eq!(
+            balance(&mut evm, created.portal) + balance(&mut evm, admin),
+            amount
+        );
+
+        // A deposit address for a zone that does not exist reverts with ZoneUnregistered.
+        let unregistered = tempo_contracts::zones::ZoneDepositAddress {
+            zone_id: created.zoneId + 1,
+            version: 1,
+            ciphertext: [1, 2, 3, 4, 5, 6].into(),
+        }
+        .encode();
+        let result = evm
+            .system_call(
+                SystemTx::new(
+                    PATH_USD_ADDRESS,
+                    ITIP20::transferCall {
+                        to: unregistered,
+                        amount,
+                    }
+                    .abi_encode()
+                    .into(),
+                )
+                .with_caller(alice),
+            )
+            .unwrap()
+            .commit();
+        assert!(!result.status);
+        assert_eq!(
+            result.output.as_ref(),
+            ITIP20::ZoneUnregistered {
+                zoneId: created.zoneId + 1
+            }
+            .abi_encode()
+        );
+        assert_eq!(balance(&mut evm, alice), amount);
+
+        // A zero-amount transfer to a deposit address reverts: it needs no allowance, so it could
+        // name any account as the originator.
+        let result = evm
+            .system_call(
+                SystemTx::new(
+                    PATH_USD_ADDRESS,
+                    ITIP20::transferCall {
+                        to: destination,
+                        amount: U256::ZERO,
+                    }
+                    .abi_encode()
+                    .into(),
+                )
+                .with_caller(alice),
+            )
+            .unwrap()
+            .commit();
+        assert!(!result.status);
+        assert_eq!(
+            result.output.as_ref(),
+            ITIP20::InvalidAmount {}.abi_encode()
+        );
+
+        // Mints to deposit addresses revert.
+        let result = evm
+            .system_call(
+                SystemTx::new(
+                    PATH_USD_ADDRESS,
+                    ITIP20::mintCall {
+                        to: destination,
+                        amount,
+                    }
+                    .abi_encode()
+                    .into(),
+                )
+                .with_caller(admin),
+            )
+            .unwrap()
+            .commit();
+        assert!(!result.status);
     }
 
     #[test]
@@ -1702,6 +1872,7 @@ mod runtime_tests {
                         .reconstructed
                         .insert(key, pool.encode_to_slot().unwrap());
                 }
+                StorageAction::Marker(_) => {}
                 StorageAction::FeeAmmLiquidityCheck(
                     slot,
                     sload_value,
@@ -1837,6 +2008,7 @@ mod runtime_tests {
                         labels.slot(action.address(), slot),
                     )
                 }
+                StorageAction::Marker(marker) => format!("FeeHook::{marker:?}"),
                 StorageAction::FeeAmmLiquidityCheck(
                     slot,
                     slot_value,

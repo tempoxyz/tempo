@@ -95,6 +95,11 @@ pub(crate) fn test_precompiles(
 }
 
 impl TestContext {
+    /// Logs emitted in this context so far.
+    pub(crate) fn logs(&self) -> &[alloy_primitives::Log] {
+        self.evm.logs()
+    }
+
     pub(crate) fn sync(&mut self) {
         let version = tempo_chainspec::gas_params::version(SpecId::OSAKA, self.cfg.spec, false);
         self.evm.set_block_and_execution_config(

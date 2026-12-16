@@ -33,7 +33,7 @@ async fn test_t12_to_t13_tip1096_activation() -> eyre::Result<()> {
     // A zone block takes the later of its L1 header's timestamp and the wall clock, so L1 headers
     // stamped at activation reach T13 without waiting for the wall clock to get there.
     let activation = now_secs() + 3600;
-    let mut genesis = zone_node::genesis::genesis_template()?;
+    let mut genesis = zone_chainspec::genesis_template()?;
     set_tempo_fork(&mut genesis, TempoHardfork::T13, activation);
     genesis.config.chain_id = zone_primitives::constants::zone_chain_id(1_337, 1096)?;
     let spec = ZoneChainSpec::from_genesis(genesis.clone())?;

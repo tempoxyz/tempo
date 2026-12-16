@@ -392,9 +392,9 @@ impl ZonePortalStorage {
         self.token_enablement_cursor_initialized.read()
     }
 
-    /// Solidity `transfersEnabled`.
-    pub fn transfers_enabled(&self, _call: ZonePortal::transfersEnabledCall) -> Result<bool> {
-        self.transfers_enabled.read()
+    /// Solidity `isIdentityEnforced`.
+    pub fn is_identity_enforced(&self, _call: ZonePortal::isIdentityEnforcedCall) -> Result<bool> {
+        self.identity_enforced.read()
     }
 
     /// Solidity `tokenEnablementHash`.
@@ -454,9 +454,9 @@ mod tests {
     const ALLOWED_ACCOUNT: Address = Address::with_last_byte(0x55);
     const ZONE_GATEWAY: Address = Address::with_last_byte(0x66);
 
-    /// Runs `f` on a portal the native factory created at T15.
+    /// Runs `f` on a portal the native factory created at T16.
     fn with_portal(f: impl FnOnce(&mut ZonePortalStorage) -> eyre::Result<()>) -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
         storage.set_block_number(42);
         StorageCtx::enter(&mut storage, || -> eyre::Result<()> {
             TIP20Setup::path_usd(ADMIN).apply()?;

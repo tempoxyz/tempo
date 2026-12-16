@@ -5,53 +5,36 @@ use super::{
         SignatureType,
     },
 };
-use crate::gas::{P256_VERIFY_GAS, SECP256K1_VERIFY_GAS, WEBAUTHN_VERIFY_GAS};
-use alloc::vec::Vec;
+use crate::{
+    crypto::{
+        self, ML_DSA_65_PUBLIC_KEY_LENGTH, ML_DSA_65_SIGNATURE_LENGTH,
+        SLH_DSA_128S_PUBLIC_KEY_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH,
+    },
+    gas::{
+        ML_DSA_65_VERIFY_GAS, P256_VERIFY_GAS, SECP256K1_VERIFY_GAS, SLH_DSA_128S_VERIFY_GAS,
+        WEBAUTHN_VERIFY_GAS,
+    },
+};
+use alloc::{boxed::Box, vec::Vec};
 use alloy_consensus::crypto::RecoveryError;
 use alloy_eips::eip7623::{STANDARD_TOKEN_COST, tokens_in_calldata};
-use alloy_primitives::{Address, B256, Bytes, Signature, U256, keccak256, uint};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, Signature, keccak256};
 use alloy_rlp::{BufMut, Decodable, Encodable, Error as RlpError, Header, decode_exact};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
+use tempo_hardfork::{TempoHardfork, constants::gas::KEYCHAIN_VALIDATION_GAS};
 
 // Always mark `p256` as used to avoid `unused_crate_dependencies` warnings in `std` builds.
 use p256 as _;
+
+pub use crate::crypto::{
+    P256_ORDER, P256N_HALF, derive_ml_dsa_65_address, derive_p256_address,
+    derive_slh_dsa_128s_address, normalize_p256_s,
+};
 
 #[cfg(not(feature = "std"))]
 use once_cell::race::OnceBox as OnceLock;
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
-
-/// The P256 (secp256r1/prime256v1) curve order n.
-pub const P256_ORDER: U256 =
-    uint!(0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551_U256);
-
-/// Half of the P256 curve order (n/2).
-///
-/// For signatures to be valid, the s value must be less than or equal to n/2
-/// (low-s requirement). This prevents signature malleability where (r, s) and
-/// (r, n-s) are both valid signatures for the same message.
-pub const P256N_HALF: U256 =
-    uint!(0x7FFFFFFF800000007FFFFFFFFFFFFFFFDE737D56D38BCF4279DCE5617E3192A8_U256);
-
-/// Normalize P256 signature s value to low-s form.
-///
-/// For any ECDSA signature (r, s), both (r, s) and (r, n-s) are valid.
-/// To prevent signature malleability, we require s <= n/2.
-/// If s > n/2, we replace it with n - s.
-///
-/// Returns an error if `s` is zero or `s >= P256_ORDER` (out of range for a
-/// valid scalar). This function should be called by all P256 signing code
-/// before creating a signature, as the p256 crate does not guarantee low-s
-/// signatures.
-pub fn normalize_p256_s(s_bytes: &[u8]) -> Result<B256, &'static str> {
-    let s = U256::from_be_slice(s_bytes);
-    if s.is_zero() || s >= P256_ORDER {
-        return Err("P256 s value out of range");
-    }
-    let normalized_s = if s > P256N_HALF { P256_ORDER - s } else { s };
-    Ok(B256::from(normalized_s))
-}
 
 /// Signature type identifiers
 /// Note: Secp256k1 has no identifier - detected by length (65 bytes)
@@ -59,16 +42,19 @@ pub const SIGNATURE_TYPE_P256: u8 = 0x01;
 pub const SIGNATURE_TYPE_WEBAUTHN: u8 = 0x02;
 pub const SIGNATURE_TYPE_KEYCHAIN: u8 = 0x03;
 pub const SIGNATURE_TYPE_KEYCHAIN_V2: u8 = 0x04;
+/// SLH-DSA-SHAKE-128s signature type identifier (TIP-1190).
+pub const SIGNATURE_TYPE_SLH_DSA_128S: u8 = 0x06;
 
-// Minimum authenticatorData is 37 bytes (32 rpIdHash + 1 flags + 4 signCount)
-const MIN_AUTH_DATA_LEN: usize = 37;
+/// Encoded length of an SLH-DSA-SHAKE-128s signature: `0x06 || public_key (32) || signature
+/// (7,856)`.
+pub const SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH: usize =
+    1 + SLH_DSA_128S_PUBLIC_KEY_LENGTH + SLH_DSA_128S_SIGNATURE_LENGTH;
+/// ML-DSA-65 signature type identifier (TIP-1193).
+pub const SIGNATURE_TYPE_ML_DSA_65: u8 = 0x0a;
 
-/// WebAuthn authenticator data flags (byte 32)
-/// ref: <https://www.w3.org/TR/webauthn-2/#sctn-authenticator-data>
-const UP: u8 = 0x01; // User Presence (bit 0)
-const UV: u8 = 0x04; // User Verified (bit 2)
-const AT: u8 = 0x40; // Attested credential data (bit 6)
-const ED: u8 = 0x80; // Extension data present (bit 7)
+/// Encoded length of an ML-DSA-65 signature: `0x0a || public_key (1,952) || signature (3,309)`.
+pub const ML_DSA_65_SIGNATURE_ENCODED_LENGTH: usize =
+    1 + ML_DSA_65_PUBLIC_KEY_LENGTH + ML_DSA_65_SIGNATURE_LENGTH;
 
 /// P256 signature with pre-hash flag
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -83,6 +69,17 @@ pub struct P256SignatureWithPreHash {
     pub pub_key_x: B256,
     pub pub_key_y: B256,
     pub pre_hash: bool,
+}
+
+impl P256SignatureWithPreHash {
+    /// The digest a P256 signature signs for `hash`: its SHA-256 if `pre_hash`, else `hash`.
+    pub fn digest(hash: &B256, pre_hash: bool) -> B256 {
+        if pre_hash {
+            B256::from_slice(&Sha256::digest(hash))
+        } else {
+            *hash
+        }
+    }
 }
 
 /// WebAuthn signature with authenticator data
@@ -119,8 +116,67 @@ fn split_p256_signature_fields(
     (r, s, pub_key_x, pub_key_y, pre_hash[0] != 0)
 }
 
+/// SLH-DSA-SHAKE-128s signature (FIPS 205, pure mode, empty context) with its public key
+/// (TIP-1190).
+///
+/// Encoded as `0x06 || public_key || signature`. Signs the same 32-byte digest as every other
+/// signature type in the same role.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+pub struct SlhDsa128sSignature {
+    /// `PK.seed || PK.root`.
+    pub public_key: B256,
+    /// The FIPS 205 signature.
+    pub signature: FixedBytes<SLH_DSA_128S_SIGNATURE_LENGTH>,
+}
+
+impl SlhDsa128sSignature {
+    /// Whether the signature verifies over `digest`.
+    pub fn verify(&self, digest: &B256) -> bool {
+        crypto::verify_slh_dsa_128s(&self.public_key, self.signature.as_slice(), digest)
+    }
+
+    /// The address derived from the embedded public key.
+    pub fn address(&self) -> Address {
+        derive_slh_dsa_128s_address(&self.public_key)
+    }
+}
+
+/// ML-DSA-65 signature (FIPS 204, pure mode, empty context) with its public key (TIP-1193).
+///
+/// Encoded as `0x0a || public_key || signature`. Signs the same 32-byte digest as every other
+/// signature type in the same role.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+pub struct MlDsa65Signature {
+    /// The FIPS 204 public key.
+    pub public_key: FixedBytes<ML_DSA_65_PUBLIC_KEY_LENGTH>,
+    /// The FIPS 204 signature.
+    pub signature: FixedBytes<ML_DSA_65_SIGNATURE_LENGTH>,
+}
+
+impl MlDsa65Signature {
+    /// Whether the signature verifies over `digest`.
+    pub fn verify(&self, digest: &B256) -> bool {
+        crypto::verify_ml_dsa_65(
+            self.public_key.as_slice(),
+            self.signature.as_slice(),
+            digest,
+        )
+    }
+
+    /// The address derived from the embedded public key.
+    pub fn address(&self) -> Address {
+        derive_ml_dsa_65_address(self.public_key.as_slice())
+    }
+}
+
 /// Primitive signature types that can be used standalone or within a Keychain signature.
-/// This enum contains only the base signature types: Secp256k1, P256, and WebAuthn.
+/// This enum contains only the base signature types: Secp256k1, P256, WebAuthn, SLH-DSA (TIP-1190)
+/// and ML-DSA (TIP-1193). Decoding accepts every type; [`SignatureType::is_active_at`] and the
+/// handler and precompiles decide where each may sign.
 /// It does NOT support Keychain signatures to prevent recursion.
 ///
 /// Custom RLP and Compact encoding writes signature bytes directly through
@@ -142,6 +198,14 @@ pub enum PrimitiveSignature {
 
     /// WebAuthn signature with variable-length authenticator data
     WebAuthn(WebAuthnSignature),
+
+    /// SLH-DSA-SHAKE-128s signature with embedded public key (7,889 bytes, TIP-1190), boxed so
+    /// the enum stays small.
+    SlhDsa128s(Box<SlhDsa128sSignature>),
+
+    /// ML-DSA-65 signature with embedded public key (5,262 bytes, TIP-1193), boxed so the enum
+    /// stays small.
+    MlDsa65(Box<MlDsa65Signature>),
 }
 
 impl PrimitiveSignature {
@@ -206,6 +270,27 @@ impl PrimitiveSignature {
                     webauthn_data: Bytes::copy_from_slice(webauthn_data),
                 }))
             }
+            SIGNATURE_TYPE_SLH_DSA_128S => {
+                if sig_data.len() != SLH_DSA_128S_PUBLIC_KEY_LENGTH + SLH_DSA_128S_SIGNATURE_LENGTH
+                {
+                    return Err("Invalid SLH-DSA-SHAKE-128s signature length");
+                }
+                let (public_key, signature) = sig_data.split_at(SLH_DSA_128S_PUBLIC_KEY_LENGTH);
+                Ok(Self::SlhDsa128s(Box::new(SlhDsa128sSignature {
+                    public_key: B256::from_slice(public_key),
+                    signature: FixedBytes::from_slice(signature),
+                })))
+            }
+            SIGNATURE_TYPE_ML_DSA_65 => {
+                if sig_data.len() != ML_DSA_65_PUBLIC_KEY_LENGTH + ML_DSA_65_SIGNATURE_LENGTH {
+                    return Err("Invalid ML-DSA-65 signature length");
+                }
+                let (public_key, signature) = sig_data.split_at(ML_DSA_65_PUBLIC_KEY_LENGTH);
+                Ok(Self::MlDsa65(Box::new(MlDsa65Signature {
+                    public_key: FixedBytes::from_slice(public_key),
+                    signature: FixedBytes::from_slice(signature),
+                })))
+            }
 
             _ => Err("Unknown signature type identifier"),
         }
@@ -247,6 +332,16 @@ impl PrimitiveSignature {
                 out.put_slice(webauthn_sig.pub_key_x.as_slice());
                 out.put_slice(webauthn_sig.pub_key_y.as_slice());
             }
+            Self::SlhDsa128s(slh_dsa_sig) => {
+                out.put_u8(SIGNATURE_TYPE_SLH_DSA_128S);
+                out.put_slice(slh_dsa_sig.public_key.as_slice());
+                out.put_slice(slh_dsa_sig.signature.as_slice());
+            }
+            Self::MlDsa65(ml_dsa_sig) => {
+                out.put_u8(SIGNATURE_TYPE_ML_DSA_65);
+                out.put_slice(ml_dsa_sig.public_key.as_slice());
+                out.put_slice(ml_dsa_sig.signature.as_slice());
+            }
         }
     }
 
@@ -260,6 +355,8 @@ impl PrimitiveSignature {
             Self::Secp256k1(_) => SECP256K1_SIGNATURE_LENGTH,
             Self::P256(_) => 1 + P256_SIGNATURE_LENGTH,
             Self::WebAuthn(webauthn_sig) => 1 + webauthn_sig.webauthn_data.len() + 128,
+            Self::SlhDsa128s(_) => SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH,
+            Self::MlDsa65(_) => ML_DSA_65_SIGNATURE_ENCODED_LENGTH,
         }
     }
 
@@ -269,6 +366,8 @@ impl PrimitiveSignature {
             Self::Secp256k1(_) => SignatureType::Secp256k1,
             Self::P256(_) => SignatureType::P256,
             Self::WebAuthn(_) => SignatureType::WebAuthn,
+            Self::SlhDsa128s(_) => SignatureType::SlhDsa128s,
+            Self::MlDsa65(_) => SignatureType::MlDsa65,
         }
     }
 
@@ -278,6 +377,8 @@ impl PrimitiveSignature {
             + match self {
                 Self::Secp256k1(_) | Self::P256(_) => 0,
                 Self::WebAuthn(webauthn_sig) => webauthn_sig.webauthn_data.len(),
+                Self::SlhDsa128s(_) => size_of::<SlhDsa128sSignature>(),
+                Self::MlDsa65(_) => size_of::<MlDsa65Signature>(),
             }
     }
 
@@ -287,6 +388,7 @@ impl PrimitiveSignature {
     /// - secp256k1: Uses standard ecrecover (signature verification + address recovery)
     /// - P256: Verifies P256 signature then derives address from public key
     /// - WebAuthn: Parses WebAuthn data, verifies P256 signature, derives address
+    /// - SLH-DSA/ML-DSA: Verifies the signature over `sig_hash`, derives address from public key
     pub fn recover_signer(
         &self,
         sig_hash: &B256,
@@ -298,23 +400,19 @@ impl PrimitiveSignature {
                 alloy_consensus::crypto::secp256k1::recover_signer(sig, *sig_hash)
             }
             Self::P256(p256_sig) => {
-                // Prepare message hash for verification
-                let message_hash = if p256_sig.pre_hash {
-                    // Some P256 implementations (like Web Crypto) require pre-hashing
-                    B256::from_slice(Sha256::digest(sig_hash).as_ref())
-                } else {
-                    *sig_hash
-                };
+                // Some P256 implementations (like Web Crypto) require pre-hashing
+                let message_hash = P256SignatureWithPreHash::digest(sig_hash, p256_sig.pre_hash);
 
                 // Verify P256 signature cryptographically
-                verify_p256_signature_internal(
-                    p256_sig.r.as_slice(),
-                    p256_sig.s.as_slice(),
-                    p256_sig.pub_key_x.as_slice(),
-                    p256_sig.pub_key_y.as_slice(),
+                if !crypto::verify_p256(
+                    &p256_sig.r,
+                    &p256_sig.s,
+                    &p256_sig.pub_key_x,
+                    &p256_sig.pub_key_y,
                     &message_hash,
-                )
-                .map_err(|_| alloy_consensus::crypto::RecoveryError::new())?;
+                ) {
+                    return Err(RecoveryError::new());
+                }
 
                 // Derive and return address
                 Ok(derive_p256_address(
@@ -323,20 +421,9 @@ impl PrimitiveSignature {
                 ))
             }
             Self::WebAuthn(webauthn_sig) => {
-                // Parse and verify WebAuthn data, compute challenge hash
-                let message_hash =
-                    verify_webauthn_data_internal(&webauthn_sig.webauthn_data, sig_hash)
-                        .map_err(|_| alloy_consensus::crypto::RecoveryError::new())?;
-
-                // Verify P256 signature over the computed message hash
-                verify_p256_signature_internal(
-                    webauthn_sig.r.as_slice(),
-                    webauthn_sig.s.as_slice(),
-                    webauthn_sig.pub_key_x.as_slice(),
-                    webauthn_sig.pub_key_y.as_slice(),
-                    &message_hash,
-                )
-                .map_err(|_| alloy_consensus::crypto::RecoveryError::new())?;
+                if !crypto::verify_webauthn(webauthn_sig, sig_hash) {
+                    return Err(RecoveryError::new());
+                }
 
                 // Derive and return address
                 Ok(derive_p256_address(
@@ -344,7 +431,24 @@ impl PrimitiveSignature {
                     &webauthn_sig.pub_key_y,
                 ))
             }
+            Self::SlhDsa128s(sig) => {
+                if !sig.verify(sig_hash) {
+                    return Err(RecoveryError::new());
+                }
+                Ok(sig.address())
+            }
+            Self::MlDsa65(sig) => {
+                if !sig.verify(sig_hash) {
+                    return Err(RecoveryError::new());
+                }
+                Ok(sig.address())
+            }
         }
+    }
+
+    /// Whether this is an SLH-DSA signature (`0x06`).
+    pub const fn is_slh_dsa(&self) -> bool {
+        matches!(self, Self::SlhDsa128s(_))
     }
 
     /// Gas to verify the signature itself, excluding any calldata cost.
@@ -353,11 +457,14 @@ impl PrimitiveSignature {
             Self::Secp256k1(_) => SECP256K1_VERIFY_GAS,
             Self::P256(_) => P256_VERIFY_GAS,
             Self::WebAuthn(_) => WEBAUTHN_VERIFY_GAS,
+            Self::SlhDsa128s(_) => SLH_DSA_128S_VERIFY_GAS,
+            Self::MlDsa65(_) => ML_DSA_65_VERIFY_GAS,
         }
     }
 
     /// Full gas to verify the signature: [`Self::base_verification_gas`] plus, for `WebAuthn`,
-    /// the calldata cost of `webauthn_data`.
+    /// the calldata cost of `webauthn_data` and, for SLH-DSA and ML-DSA, of the whole encoding
+    /// `type || public_key || signature` (TIP-1190, TIP-1193).
     ///
     /// This does not subtract the ecrecover baseline already covered by ordinary intrinsic gas.
     pub fn verification_gas(&self) -> u64 {
@@ -367,6 +474,10 @@ impl PrimitiveSignature {
                 self.base_verification_gas()
                     + tokens_in_calldata(&sig.webauthn_data) * STANDARD_TOKEN_COST
             }
+            Self::SlhDsa128s(_) | Self::MlDsa65(_) => {
+                self.base_verification_gas()
+                    + tokens_in_calldata(&self.to_bytes()) * STANDARD_TOKEN_COST
+            }
         }
     }
 
@@ -375,6 +486,8 @@ impl PrimitiveSignature {
     /// - Secp256k1: 0
     /// - P256: 5000
     /// - WebAuthn: 5000 + calldata cost of `webauthn_data`
+    /// - SLH-DSA-SHAKE-128s: 125,000 + calldata cost of its whole encoding
+    /// - ML-DSA-65: 37,000 + calldata cost of its whole encoding
     pub fn intrinsic_verification_gas(&self) -> u64 {
         // Every signature type costs at least a secp256k1 verification, so this cannot underflow.
         self.verification_gas() - SECP256K1_VERIFY_GAS
@@ -431,6 +544,16 @@ pub enum KeychainVersion {
     V2,
 }
 
+impl KeychainVersion {
+    /// The hash an access key signs for `user_address` over `sig_hash` under this version.
+    pub fn signing_hash(self, sig_hash: B256, user_address: Address) -> B256 {
+        match self {
+            Self::V1 => sig_hash,
+            Self::V2 => KeychainSignature::signing_hash(sig_hash, user_address),
+        }
+    }
+}
+
 /// Keychain version validation error.
 ///
 /// Returned by [`TempoSignature::validate_version`] when a keychain
@@ -446,7 +569,7 @@ pub enum KeychainVersionError {
 /// Keychain signature wrapping another signature with a user address.
 /// This allows an access key to sign on behalf of a root account.
 /// V1 accepts only primitive signatures; V2 also accepts configurable account signatures.
-/// Serde permits V1 + configurable account values; `key_id()` and execution validation reject them.
+/// Serde permits V1 + configurable account values; execution validation rejects them.
 ///
 /// No `Compact` impl — always wrapped in [`TempoSignature`] whose `Compact` delegates
 /// to `to_bytes()`/`from_bytes()` which encodes the version via the wire type byte
@@ -515,10 +638,7 @@ impl KeychainSignature {
     /// - V1: returns `sig_hash` directly (legacy, deprecated)
     /// - V2: returns `keccak256(0x04 || sig_hash || user_address)`
     fn effective_sig_hash(&self, sig_hash: &B256) -> B256 {
-        match self.version {
-            KeychainVersion::V1 => *sig_hash,
-            KeychainVersion::V2 => Self::signing_hash(*sig_hash, self.user_address),
-        }
+        self.version.signing_hash(*sig_hash, self.user_address)
     }
 
     /// Get the access key ID for Keychain signatures.
@@ -532,20 +652,53 @@ impl KeychainSignature {
         &self,
         sig_hash: &B256,
     ) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
-        if self.is_legacy() && self.signature.is_configurable_account() {
-            return Err(RecoveryError::new());
-        }
         // Check if already cached
         if let Some(cached) = self.cached_key_id.get() {
             return Ok(*cached);
         }
-
         // Not cached - recover and cache
         let effective_hash = self.effective_sig_hash(sig_hash);
         let key_id = self.signature.recover_account(&effective_hash)?;
         #[allow(clippy::useless_conversion)]
         let _ = self.cached_key_id.set(key_id.into());
         Ok(key_id)
+    }
+
+    /// For RPC serialization of a signature that carries a post-quantum key and has no verified key
+    /// ID yet:
+    /// a copy whose `keyId` is the key its approval names (a post-quantum key's derived address or a
+    /// configurable delegate's account) without verifying it. `None` otherwise.
+    ///
+    /// The copy's key ID is unverified, so it must not be used to validate a transaction.
+    pub(crate) fn with_unverified_post_quantum_key_id(&self) -> Option<Self> {
+        if self.cached_key_id.get().is_some() {
+            return None;
+        }
+        let key_id = match &self.signature {
+            AccountSignature::Primitive(PrimitiveSignature::SlhDsa128s(signature)) => {
+                signature.address()
+            }
+            AccountSignature::Primitive(PrimitiveSignature::MlDsa65(signature)) => {
+                signature.address()
+            }
+            AccountSignature::ConfigurableAccount(signature)
+                if signature.signatures().iter().any(|approval| {
+                    matches!(
+                        approval,
+                        PrimitiveSignature::SlhDsa128s(_) | PrimitiveSignature::MlDsa65(_)
+                    )
+                }) =>
+            {
+                signature.account()
+            }
+            AccountSignature::Primitive(_) | AccountSignature::ConfigurableAccount(_) => {
+                return None;
+            }
+        };
+        let copy = self.clone();
+        #[allow(clippy::useless_conversion)]
+        let _ = copy.cached_key_id.set(key_id.into());
+        Some(copy)
     }
 
     /// Returns true if this is a legacy V1 keychain signature.
@@ -585,6 +738,33 @@ impl core::hash::Hash for KeychainSignature {
         self.user_address.hash(state);
         self.signature.hash(state);
         self.version.hash(state);
+    }
+}
+
+#[cfg(any(test, feature = "arbitrary"))]
+impl<'a> arbitrary::Arbitrary<'a> for SlhDsa128sSignature {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let public_key = u.arbitrary()?;
+        let mut signature = FixedBytes::ZERO;
+        u.fill_buffer(signature.as_mut_slice())?;
+        Ok(Self {
+            public_key,
+            signature,
+        })
+    }
+}
+
+#[cfg(any(test, feature = "arbitrary"))]
+impl<'a> arbitrary::Arbitrary<'a> for MlDsa65Signature {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let mut public_key = FixedBytes::ZERO;
+        u.fill_buffer(public_key.as_mut_slice())?;
+        let mut signature = FixedBytes::ZERO;
+        u.fill_buffer(signature.as_mut_slice())?;
+        Ok(Self {
+            public_key,
+            signature,
+        })
     }
 }
 
@@ -660,6 +840,25 @@ impl AccountSignature {
             Self::Primitive(signature) => signature.encoded_length(),
             Self::ConfigurableAccount(signature) => signature.encoded_length(),
         }
+    }
+
+    /// Returns the primitive signatures of this approval: the direct approval, or the owner
+    /// approvals of a configurable account.
+    pub fn primitive_signatures(&self) -> &[PrimitiveSignature] {
+        match self {
+            Self::Primitive(signature) => core::slice::from_ref(signature),
+            Self::ConfigurableAccount(signature) => signature.signatures(),
+        }
+    }
+
+    /// Whether this approval's type and each of its primitive signatures' types are active at
+    /// `spec` ([`SignatureType::is_active_at`]).
+    pub fn is_active_at(&self, spec: TempoHardfork) -> bool {
+        self.signature_type().is_active_at(spec)
+            && self
+                .primitive_signatures()
+                .iter()
+                .all(|signature| signature.signature_type().is_active_at(spec))
     }
 
     /// Returns the signature's access-key type, including configurable account.
@@ -809,7 +1008,8 @@ impl From<AccountSignatureError> for &'static str {
 #[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
 #[cfg_attr(test, reth_codecs::add_arbitrary_tests(compact, rlp))]
 pub enum TempoSignature {
-    /// Primitive signature types: Secp256k1, P256, or WebAuthn
+    /// Primitive signature types: Secp256k1, P256, WebAuthn, SLH-DSA (TIP-1190) or ML-DSA
+    /// (TIP-1193)
     Primitive(PrimitiveSignature),
 
     /// Parent address plus a direct primitive or configurable account approval.
@@ -821,6 +1021,36 @@ pub enum TempoSignature {
 }
 
 impl TempoSignature {
+    /// Verification gas this signature adds to the base 21k, which covers one secp256k1
+    /// verification; a keychain signature also pays [`KEYCHAIN_VALIDATION_GAS`].
+    #[inline]
+    pub fn intrinsic_verification_gas(&self) -> u64 {
+        match self {
+            Self::Primitive(signature) => signature.intrinsic_verification_gas(),
+            Self::Keychain(signature) => match &signature.signature {
+                AccountSignature::Primitive(signature) => signature.intrinsic_verification_gas(),
+                // Only a `u64` overflow fails; saturating keeps such a transaction unaffordable.
+                AccountSignature::ConfigurableAccount(signature) => {
+                    signature.intrinsic_verification_gas().unwrap_or(u64::MAX)
+                }
+            }
+            .saturating_add(KEYCHAIN_VALIDATION_GAS),
+            Self::ConfigurableAccount(signature) => {
+                signature.intrinsic_verification_gas().unwrap_or(u64::MAX)
+            }
+        }
+    }
+
+    /// Returns the primitive signatures this signature carries, including the approvals inside
+    /// a keychain or configurable account signature.
+    pub fn primitive_signatures(&self) -> &[PrimitiveSignature] {
+        match self {
+            Self::Primitive(signature) => core::slice::from_ref(signature),
+            Self::Keychain(signature) => signature.signature.primitive_signatures(),
+            Self::ConfigurableAccount(signature) => signature.signatures(),
+        }
+    }
+
     /// Parse signature from bytes with backward compatibility
     ///
     /// For backward compatibility with existing secp256k1 signatures:
@@ -975,6 +1205,17 @@ impl TempoSignature {
         }
     }
 
+    /// Whether every signature type this carries, including a configurable account standalone or
+    /// keychain-wrapped, is active at `spec` ([`SignatureType::is_active_at`]).
+    pub fn is_active_at(&self, spec: TempoHardfork) -> bool {
+        (!self.is_or_wraps_configurable_account()
+            || SignatureType::ConfigurableAccount.is_active_at(spec))
+            && self
+                .primitive_signatures()
+                .iter()
+                .all(|signature| signature.signature_type().is_active_at(spec))
+    }
+
     /// Check if this is a Keychain signature
     pub fn is_keychain(&self) -> bool {
         matches!(self, Self::Keychain(_))
@@ -1090,14 +1331,6 @@ impl From<AccountSignature> for TempoSignature {
 // Helper Functions for Signature Verification
 // ============================================================================
 
-/// Derives a P256 address from public key coordinates
-pub fn derive_p256_address(pub_key_x: &B256, pub_key_y: &B256) -> Address {
-    let mut encoded_key = [0u8; 64];
-    encoded_key[..32].copy_from_slice(pub_key_x.as_slice());
-    encoded_key[32..].copy_from_slice(pub_key_y.as_slice());
-    Address::from_raw_public_key(&encoded_key)
-}
-
 /// Generates a random P256 signing key, returning it with its public key coordinates and the
 /// address derived from them.
 #[cfg(any(test, feature = "test-utils"))]
@@ -1110,208 +1343,6 @@ pub fn p256_keypair() -> (p256::ecdsa::SigningKey, B256, B256, Address) {
     (signing_key, pub_key_x, pub_key_y, address)
 }
 
-/// Concatenates byte slices into a fixed-size array without heap allocations.
-fn concat<const N: usize>(slices: &[&[u8]]) -> [u8; N] {
-    let mut out = [0u8; N];
-    let mut offset = 0;
-    for s in slices {
-        out[offset..offset + s.len()].copy_from_slice(s);
-        offset += s.len();
-    }
-    debug_assert_eq!(offset, N, "slices length doesn't match array size");
-    out
-}
-
-#[cfg(feature = "std")]
-fn verify_p256_signature_with_aws_lc(
-    r: &[u8],
-    s: &[u8],
-    pub_key_x: &[u8],
-    pub_key_y: &[u8],
-    message_hash: &B256,
-) -> Result<(), &'static str> {
-    use aws_lc_rs::{
-        digest::{Digest as AwsLcDigest, SHA256 as AwsLcSha256},
-        signature::{ECDSA_P256_SHA256_FIXED, ParsedPublicKey as AwsLcParsedPublicKey},
-    };
-
-    let encoded_point = concat::<65>(&[&[0x04], pub_key_x, pub_key_y]);
-    let verifying_key = AwsLcParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, encoded_point)
-        .map_err(|_| "Invalid P256 public key")?;
-
-    let signature = concat::<64>(&[r, s]);
-
-    // Tempo verifies already-computed 32-byte message digests.
-    // Switching to message-based aws-lc verifier would hash again and change consensus behavior.
-    let digest = AwsLcDigest::import_less_safe(message_hash.as_slice(), &AwsLcSha256)
-        .map_err(|_| "Invalid P256 message digest")?;
-
-    verifying_key
-        .verify_digest_sig(&digest, &signature)
-        .map_err(|_| "P256 signature verification failed")
-}
-
-#[cfg(any(test, not(feature = "std")))]
-fn verify_p256_signature_with_p256(
-    r: &[u8],
-    s: &[u8],
-    pub_key_x: &[u8],
-    pub_key_y: &[u8],
-    message_hash: &B256,
-) -> Result<(), &'static str> {
-    use p256::{
-        EncodedPoint,
-        ecdsa::{Signature as P256Signature, VerifyingKey, signature::hazmat::PrehashVerifier},
-    };
-
-    let encoded_point =
-        EncodedPoint::from_affine_coordinates(pub_key_x.into(), pub_key_y.into(), false);
-    let verifying_key =
-        VerifyingKey::from_encoded_point(&encoded_point).map_err(|_| "Invalid P256 public key")?;
-
-    let signature = P256Signature::from_slice(&concat::<64>(&[r, s]))
-        .map_err(|_| "Invalid P256 signature encoding")?;
-
-    // Tempo verifies already-computed 32-byte message digests.
-    verifying_key
-        .verify_prehash(message_hash.as_slice(), &signature)
-        .map_err(|_| "P256 signature verification failed")
-}
-
-/// Verifies a P256 signature using the provided components
-///
-/// This performs actual cryptographic verification of the P256 signature
-/// according to the spec. Called during `recover_signer()` to ensure only
-/// valid signatures enter the mempool.
-///
-/// Includes a high-s value check to prevent signature malleability. For any
-/// ECDSA signature (r, s), a second valid signature (r, n-s) exists. By
-/// requiring s <= n/2 (the "low-s" requirement), we ensure only one canonical
-/// form is accepted, preventing transaction hash malleability attacks.
-///
-/// NOTE: this function conditionally compiles based on the cfg
-/// - !std → p256
-/// - std && !test → aws-lc-rs (best performance)
-/// - std && test → both (ensures verification backend alignment)
-fn verify_p256_signature_internal(
-    r: &[u8],
-    s: &[u8],
-    pub_key_x: &[u8],
-    pub_key_y: &[u8],
-    message_hash: &B256,
-) -> Result<(), &'static str> {
-    // High-s value check: reject signatures where s > n/2 to prevent malleability
-    if U256::from_be_slice(s) > P256N_HALF {
-        return Err("P256 signature has high s value");
-    }
-
-    #[cfg(all(feature = "std", not(test)))]
-    {
-        // production `std` builds use the `aws-lc-rs` crate
-        verify_p256_signature_with_aws_lc(r, s, pub_key_x, pub_key_y, message_hash)
-    }
-
-    #[cfg(not(feature = "std"))]
-    {
-        // production `no-std` builds use the `p256` crate
-        verify_p256_signature_with_p256(r, s, pub_key_x, pub_key_y, message_hash)
-    }
-
-    #[cfg(all(feature = "std", test))]
-    {
-        // test builds use both crates to verify alignment
-        let aws_lc = verify_p256_signature_with_aws_lc(r, s, pub_key_x, pub_key_y, message_hash);
-        let p256 = verify_p256_signature_with_p256(r, s, pub_key_x, pub_key_y, message_hash);
-
-        assert_eq!(
-            aws_lc.is_ok(),
-            p256.is_ok(),
-            "aws-lc and p256 verification backends disagreed"
-        );
-
-        aws_lc
-    }
-}
-
-/// Minimal struct to deserialize only the fields we need from clientDataJSON.
-/// serde_json will ignore unknown fields and only parse `type` and `challenge`.
-#[derive(serde::Deserialize)]
-struct ClientDataJson<'a> {
-    #[serde(rename = "type")]
-    type_field: &'a str,
-    challenge: &'a str,
-}
-
-/// Parses and validates WebAuthn data, returning the message hash for P256 verification.
-/// ref: <https://www.w3.org/TR/webauthn-2/#sctn-authenticator-data>
-///
-/// 1. Parses authenticatorData and clientDataJSON
-/// 2. Validates authenticatorData (min 37 bytes, UP flag set)
-/// 3. Validates clientDataJSON (type="webauthn.get", challenge matches tx_hash)
-/// 4. Computes message hash = sha256(authenticatorData || sha256(clientDataJSON))
-fn verify_webauthn_data_internal(
-    webauthn_data: &[u8],
-    tx_hash: &B256,
-) -> Result<B256, &'static str> {
-    // Ensure that we have clientDataJSON after authenticatorData
-    if webauthn_data.len() < MIN_AUTH_DATA_LEN + 32 {
-        return Err("WebAuthn data too short");
-    }
-
-    // Check flags (byte 32)
-    let flags = webauthn_data[32];
-    let (up_flag, uv_flag, at_flag, ed_flag) = (flags & UP, flags & UV, flags & AT, flags & ED);
-
-    // UP or UV flag MUST be set (UV implies user presence per WebAuthn spec)
-    if up_flag == 0 && uv_flag == 0 {
-        return Err("neither UP, nor UV flag set");
-    }
-
-    // AT flag must NOT be set for assertion signatures (`webauthn.get`)
-    if at_flag != 0 {
-        return Err("AT flag must not be set for assertion signatures");
-    }
-
-    // Determine authenticatorData length
-    let auth_data_len = if ed_flag == 0 {
-        // If ED flag is not set, exactly 37 bytes (no extensions)
-        MIN_AUTH_DATA_LEN
-    } else {
-        // ED flag must NOT be set, as Tempo AA doesn't support extensions
-        // NOTE: If we ever want to support extensions, we will have to parse CBOR data
-        return Err("ED flag must not be set, as Tempo doesn't support extensions");
-    };
-
-    let authenticator_data = &webauthn_data[..auth_data_len];
-    let client_data_json = &webauthn_data[auth_data_len..];
-
-    // Parse clientDataJSON (only extracts type and challenge fields)
-    // NOTE: Size is already bounded by MAX_WEBAUTHN_SIGNATURE_LENGTH (2KB) at signature parsing
-    let client_data: ClientDataJson<'_> =
-        serde_json::from_slice(client_data_json).map_err(|_| "clientDataJSON is not valid JSON")?;
-
-    // Validate type field
-    if client_data.type_field != "webauthn.get" {
-        return Err("clientDataJSON type must be webauthn.get");
-    }
-
-    // Validate challenge matches tx_hash (Base64URL encoded)
-    if client_data.challenge != URL_SAFE_NO_PAD.encode(tx_hash.as_slice()) {
-        return Err("clientDataJSON challenge does not match transaction hash");
-    }
-
-    // Compute message hash according to spec:
-    // messageHash = sha256(authenticatorData || sha256(clientDataJSON))
-    let client_data_hash = Sha256::digest(client_data_json);
-
-    let mut final_hasher = Sha256::new();
-    final_hasher.update(authenticator_data);
-    final_hasher.update(client_data_hash);
-    let message_hash = final_hasher.finalize();
-
-    Ok(B256::from_slice(&message_hash))
-}
-
 #[cfg(feature = "serde")]
 /// Helper function to serialize a [`OnceLock`] as an [`Option`] if it's initialized.
 fn serialize_once_lock<S>(value: &OnceLock<Address>, serializer: S) -> Result<S::Ok, S::Error>
@@ -1322,12 +1353,12 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::transaction::tt_authorization::tests::{generate_secp256k1_keypair, sign_hash};
-    use alloy_primitives::hex;
+    use alloy_primitives::{U256, hex};
     use alloy_rlp::{Decodable, Encodable};
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use p256::{
         ecdsa::{SigningKey as P256SigningKey, signature::hazmat::PrehashSigner},
         elliptic_curve::rand_core::OsRng,
@@ -1341,7 +1372,7 @@ mod tests {
     use test_case::test_case;
 
     /// Generate P256 keypair, return (signing_key, pub_key_x, pub_key_y)
-    fn generate_p256_keypair() -> (P256SigningKey, B256, B256) {
+    pub(crate) fn generate_p256_keypair() -> (P256SigningKey, B256, B256) {
         let signing_key = P256SigningKey::random(&mut OsRng);
         let verifying_key = signing_key.verifying_key();
         let encoded_point = verifying_key.to_encoded_point(false);
@@ -1351,9 +1382,8 @@ mod tests {
     }
 
     /// Sign a message hash with P256, normalize s, return (r, s)
-    fn sign_p256_normalized(signing_key: &P256SigningKey, message_hash: &B256) -> (B256, B256) {
-        let signature: p256::ecdsa::Signature =
-            signing_key.sign_prehash(message_hash.as_slice()).unwrap();
+    pub(crate) fn sign_p256_normalized(key: &P256SigningKey, msg_hash: &B256) -> (B256, B256) {
+        let signature: p256::ecdsa::Signature = key.sign_prehash(msg_hash.as_slice()).unwrap();
         let sig_bytes = signature.to_bytes();
         let r = B256::from_slice(&sig_bytes[0..32]);
         let s = normalize_p256_s(&sig_bytes[32..64]).expect("p256 crate produces valid s");
@@ -1361,7 +1391,11 @@ mod tests {
     }
 
     /// Build webauthn data with given flags and optional extension bytes
-    fn build_webauthn_data(flags: u8, extension: Option<&[u8]>, tx_hash: &B256) -> Vec<u8> {
+    pub(crate) fn build_webauthn_data(
+        flags: u8,
+        extension: Option<&[u8]>,
+        tx_hash: &B256,
+    ) -> Vec<u8> {
         let mut data = vec![0u8; 32]; // rpIdHash
         data.push(flags);
         data.extend_from_slice(&[0u8; 4]); // signCount
@@ -1580,219 +1614,6 @@ mod tests {
     }
 
     #[test]
-    fn test_p256_signature_verification_invalid_pubkey() {
-        // Invalid public key should fail
-        let r = [0u8; 32];
-        let s = [0u8; 32];
-        let pub_key_x = [0u8; 32]; // Invalid: point not on curve
-        let pub_key_y = [0u8; 32];
-        let message_hash = B256::ZERO;
-
-        let result = verify_p256_signature_internal(&r, &s, &pub_key_x, &pub_key_y, &message_hash);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_p256_signature_verification_invalid_signature() {
-        let (_, pub_key_x, pub_key_y) = generate_p256_keypair();
-        let message_hash = B256::ZERO;
-
-        let assert_invalid = |r: &[u8], s: &[u8], context: &str| {
-            let result = verify_p256_signature_internal(
-                r,
-                s,
-                pub_key_x.as_slice(),
-                pub_key_y.as_slice(),
-                &message_hash,
-            );
-            assert!(result.is_err(), "{context} should fail verification");
-        };
-
-        // Use invalid signature (all zeros)
-        let r = [0u8; 32];
-        let s = [0u8; 32];
-        assert_invalid(&r, &s, "all-zero signature");
-
-        let one = U256::from(1u64).to_be_bytes::<32>();
-        let order = P256_ORDER.to_be_bytes::<32>();
-        assert_invalid(&order, &one, "signature with r == P256_ORDER");
-        assert_invalid(&one, &order, "signature with s == P256_ORDER");
-    }
-
-    #[test]
-    fn test_p256_signature_verification_valid() {
-        let (signing_key, pub_key_x, pub_key_y) = generate_p256_keypair();
-        let message_hash = B256::from_slice(&Sha256::digest(b"test message"));
-        let (r, s) = sign_p256_normalized(&signing_key, &message_hash);
-
-        let result = verify_p256_signature_internal(
-            r.as_slice(),
-            s.as_slice(),
-            pub_key_x.as_slice(),
-            pub_key_y.as_slice(),
-            &message_hash,
-        );
-        assert!(
-            result.is_ok(),
-            "Valid P256 signature should verify successfully"
-        );
-    }
-
-    #[test]
-    fn test_p256_high_s_rejection() {
-        let (signing_key, pub_key_x, pub_key_y) = generate_p256_keypair();
-        let message_hash = B256::from_slice(&Sha256::digest(b"test message for high s"));
-
-        // Sign and get raw (non-normalized) signature
-        let signature: p256::ecdsa::Signature =
-            signing_key.sign_prehash(message_hash.as_slice()).unwrap();
-        let sig_bytes = signature.to_bytes();
-        let r = &sig_bytes[0..32];
-        let original_s = &sig_bytes[32..64];
-
-        // Convert s to U256 and compute n - s (the high-s equivalent)
-        let s_value = alloy_primitives::U256::from_be_slice(original_s);
-        let computed_high_s = P256_ORDER - s_value;
-        let computed_high_s_bytes: [u8; 32] = computed_high_s.to_be_bytes();
-
-        // Depending on which s was originally produced, either original or high-s
-        // should be rejected
-        let s_is_low = s_value <= P256N_HALF;
-        if s_is_low {
-            // Original s is low, so high-s version should be rejected
-            let result = verify_p256_signature_internal(
-                r,
-                &computed_high_s_bytes,
-                pub_key_x.as_slice(),
-                pub_key_y.as_slice(),
-                &message_hash,
-            );
-            assert!(
-                result.is_err(),
-                "High-s signature should be rejected for signature malleability prevention"
-            );
-            assert_eq!(result.unwrap_err(), "P256 signature has high s value");
-        } else {
-            // Original s was already high, so the computed "high_s" is actually low
-            // This means the original should fail
-            let original_result = verify_p256_signature_internal(
-                r,
-                original_s,
-                pub_key_x.as_slice(),
-                pub_key_y.as_slice(),
-                &message_hash,
-            );
-            assert!(
-                original_result.is_err(),
-                "Original high-s signature should be rejected"
-            );
-        }
-    }
-
-    #[test]
-    fn test_webauthn_data_verification_too_short() {
-        // WebAuthn data must be at least 37 bytes (authenticatorData minimum)
-        let short_data = vec![0u8; 36];
-        let tx_hash = B256::ZERO;
-
-        let result = verify_webauthn_data_internal(&short_data, &tx_hash);
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), "WebAuthn data too short");
-    }
-
-    #[test]
-    fn test_webauthn_data_verification_missing_up_and_uv_flags() {
-        let tx_hash = B256::ZERO;
-        let client_data = b"{\"type\":\"webauthn.get\",\"challenge\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}";
-
-        // Create valid authenticatorData without UV nor UP flag
-        let mut auth_data = vec![0u8; 37];
-        auth_data[32] = 0x00;
-        let mut webauthn_data = auth_data;
-        webauthn_data.extend_from_slice(client_data);
-
-        let result = verify_webauthn_data_internal(&webauthn_data, &tx_hash);
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), "neither UP, nor UV flag set");
-
-        // Create valid authenticatorData with UV flag
-        let mut auth_data = vec![0u8; 37];
-        auth_data[32] = 0x04;
-        let mut webauthn_data = auth_data;
-        webauthn_data.extend_from_slice(client_data);
-
-        assert!(verify_webauthn_data_internal(&webauthn_data, &tx_hash).is_ok());
-    }
-
-    #[test]
-    fn test_webauthn_data_verification_invalid_type() {
-        // Create valid authenticatorData with UP flag
-        let mut auth_data = vec![0u8; 37];
-        auth_data[32] = 0x01; // flags byte with UP flag set
-
-        // Add clientDataJSON with wrong type
-        let client_data = b"{\"type\":\"webauthn.create\",\"challenge\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}";
-        let mut webauthn_data = auth_data;
-        webauthn_data.extend_from_slice(client_data);
-
-        let tx_hash = B256::ZERO;
-        let result = verify_webauthn_data_internal(&webauthn_data, &tx_hash);
-
-        assert!(result.is_err());
-        assert_eq!(
-            result.unwrap_err(),
-            "clientDataJSON type must be webauthn.get"
-        );
-    }
-
-    #[test]
-    fn test_webauthn_data_verification_invalid_challenge() {
-        // Create valid authenticatorData with UP flag
-        let mut auth_data = vec![0u8; 37];
-        auth_data[32] = 0x01; // flags byte with UP flag set
-
-        // Add clientDataJSON with wrong challenge
-        let client_data =
-            b"{\"type\":\"webauthn.get\",\"challenge\":\"wrong_challenge_value_here\"}";
-        let mut webauthn_data = auth_data;
-        webauthn_data.extend_from_slice(client_data);
-
-        let tx_hash = B256::ZERO;
-        let result = verify_webauthn_data_internal(&webauthn_data, &tx_hash);
-
-        assert!(result.is_err());
-        assert_eq!(
-            result.unwrap_err(),
-            "clientDataJSON challenge does not match transaction hash"
-        );
-    }
-
-    #[test]
-    fn test_webauthn_data_verification_valid() {
-        let tx_hash = B256::from_slice(&[0xAA; 32]);
-        let webauthn_data = build_webauthn_data(0x01, None, &tx_hash); // UP flag
-
-        let result = verify_webauthn_data_internal(&webauthn_data, &tx_hash);
-        assert!(
-            result.is_ok(),
-            "Valid WebAuthn data should verify successfully"
-        );
-
-        // Verify the computed message hash is correct
-        let message_hash = result.unwrap();
-        let auth_data = &webauthn_data[..37];
-        let client_data = &webauthn_data[37..];
-
-        let client_data_hash = Sha256::digest(client_data);
-        let mut final_hasher = Sha256::new();
-        final_hasher.update(auth_data);
-        final_hasher.update(client_data_hash);
-        let expected_hash = final_hasher.finalize();
-
-        assert_eq!(message_hash.as_slice(), &expected_hash[..]);
-    }
-
-    #[test]
     fn test_tempo_signature_from_bytes_secp256k1() {
         // Secp256k1 signatures are detected by length (65 bytes), no type identifier
         let sig_bytes = vec![0u8; SECP256K1_SIGNATURE_LENGTH];
@@ -1986,28 +1807,6 @@ mod tests {
     }
 
     #[test]
-    fn test_webauthn_flag_validation() {
-        let tx_hash = B256::ZERO;
-
-        // AT flag must be rejected for assertion signatures
-        let data = build_webauthn_data(0x41, None, &tx_hash); // UP + AT
-        let err = verify_webauthn_data_internal(&data, &tx_hash).unwrap_err();
-        assert!(err.contains("AT flag"), "Should reject AT flag");
-
-        // ED flag must be rejected, as extensions are not supported
-        let data = build_webauthn_data(0x81, Some(&[0xa0]), &tx_hash); // UP + ED, empty map
-        let err = verify_webauthn_data_internal(&data, &tx_hash).unwrap_err();
-        assert!(err.contains("ED flag"), "Should reject ED flag");
-
-        // Valid with only UP flag set
-        let data = build_webauthn_data(0x01, None, &tx_hash); // UP only
-        assert!(
-            verify_webauthn_data_internal(&data, &tx_hash).is_ok(),
-            "Should accept valid webauthn data with only UP flag"
-        );
-    }
-
-    #[test]
     fn test_recover_signer_p256() {
         let (signing_key, pub_key_x, pub_key_y) = generate_p256_keypair();
         let expected_address = derive_p256_address(&pub_key_x, &pub_key_y);
@@ -2095,7 +1894,10 @@ mod tests {
         let tx_hash = B256::repeat_byte(0xCC);
         let webauthn_data = build_webauthn_data(0x01, None, &tx_hash);
 
-        let message_hash = verify_webauthn_data_internal(&webauthn_data, &tx_hash).unwrap();
+        let (auth_data, client_data) = webauthn_data.split_at(37);
+        let message_hash = B256::from_slice(&Sha256::digest(
+            [auth_data, Sha256::digest(client_data).as_slice()].concat(),
+        ));
 
         let (r, s) = sign_p256_normalized(&signing_key, &message_hash);
 
@@ -2277,49 +2079,6 @@ mod tests {
             KeychainSignature::signing_hash(hash_a, addr_a),
             KeychainSignature::signing_hash(hash_a, addr_a),
         );
-    }
-
-    #[test]
-    fn test_webauthn_rejects_challenge_injection() {
-        let (tx_hash, attack_hash) = (B256::repeat_byte(0xAA), B256::repeat_byte(0xFF));
-        let (challenge, attack_challenge) = (
-            URL_SAFE_NO_PAD.encode(tx_hash.as_slice()),
-            URL_SAFE_NO_PAD.encode(attack_hash.as_slice()),
-        );
-
-        // Ensure that the happy path works
-        let valid_payload = format!(r#"{{"type":"webauthn.get","challenge":"{challenge}"}}"#);
-
-        let mut auth_data = vec![0u8; 37];
-        auth_data[32] = 0x01;
-        let mut webauthn_data = auth_data;
-        webauthn_data.extend_from_slice(valid_payload.as_bytes());
-
-        let result = verify_webauthn_data_internal(&webauthn_data, &tx_hash);
-        assert!(result.is_ok());
-
-        // Ensure that malicious payloads cannot pass validation
-        let attack_variants = [
-            format!(
-                r#"{{"type":"webauthn.get","challenge":"{attack_challenge}","extra":{{"challenge":"{challenge}"}}}}"#
-            ),
-            format!(
-                r#"{{"type":"webauthn.get","data":[{{"challenge":"{challenge}"}}],"challenge":"{attack_challenge}"}}"#
-            ),
-        ];
-
-        for (i, attack_json) in attack_variants.iter().enumerate() {
-            let mut auth_data = vec![0u8; 37];
-            auth_data[32] = 0x01;
-            let mut webauthn_data = auth_data;
-            webauthn_data.extend_from_slice(attack_json.as_bytes());
-
-            let result = verify_webauthn_data_internal(&webauthn_data, &tx_hash);
-            assert!(
-                result.is_err(),
-                "Attack variant {i} should be rejected: {attack_json}"
-            );
-        }
     }
 
     #[test]
@@ -2553,5 +2312,449 @@ mod compact_tests {
 
         let (decoded, _) = WebAuthnSignature::from_compact(&expected, expected.len());
         assert_eq!(decoded, sig);
+    }
+}
+
+#[cfg(test)]
+mod post_quantum_tests {
+    use super::*;
+    use crate::{
+        crypto::post_quantum_test_utils::{address, sign},
+        transaction::{
+            ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountQuorumError,
+            configurable_account_digest,
+        },
+    };
+    use alloy_signer::SignerSync;
+    use alloy_signer_local::PrivateKeySigner;
+    use test_case::test_case;
+
+    const INNER_DIGEST: B256 = B256::repeat_byte(0x11);
+
+    fn ecdsa() -> PrivateKeySigner {
+        PrivateKeySigner::from_bytes(&B256::repeat_byte(3)).unwrap()
+    }
+
+    /// A 2-of-2 configuration of `ecdsa` and the `signature_type` key from `pq_seed`.
+    fn config(
+        ecdsa: &PrivateKeySigner,
+        signature_type: SignatureType,
+        pq_seed: u8,
+    ) -> ConfigurableAccountConfig {
+        let mut owners = vec![
+            ConfigurableAccountOwner {
+                owner: ecdsa.address(),
+                weight: 1,
+            },
+            ConfigurableAccountOwner {
+                owner: address(signature_type, pq_seed),
+                weight: 1,
+            },
+        ];
+        owners.sort_by_key(|owner| owner.owner);
+        ConfigurableAccountConfig {
+            salt: B256::repeat_byte(0x33),
+            version: 0,
+            threshold: 2,
+            owners,
+        }
+    }
+
+    /// Approvals of `INNER_DIGEST` for `config` by `ecdsa` and the `signature_type` key
+    /// `pq_seed`, which signs the owner-approval digest of `pq_inner` instead, in ascending
+    /// owner order unless `reverse`.
+    fn two_of_two(
+        config: &ConfigurableAccountConfig,
+        ecdsa: &PrivateKeySigner,
+        signature_type: SignatureType,
+        pq_seed: u8,
+        pq_inner: B256,
+        reverse: bool,
+    ) -> ConfigurableAccountSignature {
+        let account = config.derive_account().unwrap();
+        let digest = configurable_account_digest(INNER_DIGEST, account, 0);
+        let mut approvals = vec![
+            (
+                ecdsa.address(),
+                PrimitiveSignature::Secp256k1(ecdsa.sign_hash_sync(&digest).unwrap()),
+            ),
+            (
+                address(signature_type, pq_seed),
+                sign(
+                    signature_type,
+                    pq_seed,
+                    &configurable_account_digest(pq_inner, account, 0),
+                ),
+            ),
+        ];
+        approvals.sort_by_key(|(owner, _)| *owner);
+        if reverse {
+            approvals.reverse();
+        }
+        ConfigurableAccountSignature::try_new(
+            account,
+            config.clone(),
+            approvals
+                .into_iter()
+                .map(|(_, approval)| approval)
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    /// Serde, like RLP decoding, only builds post-quantum signatures of their fixed lengths.
+    #[cfg(feature = "serde")]
+    #[test_case(SignatureType::SlhDsa128s, "slhDsa128s"; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65, "mlDsa65"; "ml-dsa")]
+    fn serde_accepts_only_fixed_lengths(signature_type: SignatureType, tag: &str) {
+        let signature = sign(signature_type, 1, &INNER_DIGEST);
+        let json = serde_json::to_string(&signature).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PrimitiveSignature>(&json).unwrap(),
+            signature
+        );
+        let short = format!(
+            r#"{{"type":"{tag}","publicKey":"0x{}","signature":"0x02"}}"#,
+            "11".repeat(32)
+        );
+        assert!(serde_json::from_str::<PrimitiveSignature>(&short).is_err());
+    }
+
+    #[test_case(SignatureType::SlhDsa128s, 7_889, SLH_DSA_128S_VERIFY_GAS; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65, 5_262, ML_DSA_65_VERIFY_GAS; "ml-dsa")]
+    fn encoding_has_tip_length_and_decodes(
+        signature_type: SignatureType,
+        length: usize,
+        verify_gas: u64,
+    ) {
+        let approval = sign(signature_type, 1, &INNER_DIGEST);
+        let bytes = approval.to_bytes();
+        assert_eq!(bytes.len(), length);
+        assert_eq!(approval.encoded_length(), length);
+        assert_eq!(approval.signature_type(), signature_type);
+        assert_eq!(PrimitiveSignature::from_bytes(&bytes).unwrap(), approval);
+        assert_eq!(
+            TempoSignature::from_bytes(&bytes).unwrap(),
+            TempoSignature::Primitive(approval.clone())
+        );
+        // A Keychain V2 access key.
+        let keychain = [&[SIGNATURE_TYPE_KEYCHAIN_V2][..], &[0x11; 20], &bytes].concat();
+        assert_eq!(
+            TempoSignature::from_bytes(&keychain).unwrap(),
+            TempoSignature::Keychain(KeychainSignature::new(
+                Address::repeat_byte(0x11),
+                approval.clone()
+            ))
+        );
+        assert!(PrimitiveSignature::from_bytes(&bytes[..length - 1]).is_err());
+        assert!(PrimitiveSignature::from_bytes(&[&bytes[..], &[0]].concat()).is_err());
+        assert_eq!(
+            approval.verification_gas(),
+            verify_gas + tokens_in_calldata(&bytes) * STANDARD_TOKEN_COST
+        );
+    }
+
+    #[test]
+    fn ml_dsa_rejects_wrong_lengths() {
+        let bytes = sign(SignatureType::MlDsa65, 1, &INNER_DIGEST).to_bytes();
+        for len in [2, ML_DSA_65_SIGNATURE_ENCODED_LENGTH - 1] {
+            assert_eq!(
+                PrimitiveSignature::from_bytes(&bytes[..len]),
+                Err("Invalid ML-DSA-65 signature length")
+            );
+        }
+        assert_eq!(
+            PrimitiveSignature::from_bytes(&[&bytes[..], &[0]].concat()),
+            Err("Invalid ML-DSA-65 signature length")
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test_case(SignatureType::SlhDsa128s; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65; "ml-dsa")]
+    fn round_trips_through_serde(signature_type: SignatureType) {
+        let approval = sign(signature_type, 1, &INNER_DIGEST);
+        let json = serde_json::to_string(&approval).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PrimitiveSignature>(&json).unwrap(),
+            approval
+        );
+        assert_eq!(
+            serde_json::from_str::<AccountSignature>(&json).unwrap(),
+            AccountSignature::Primitive(approval.clone())
+        );
+        assert_eq!(
+            serde_json::from_str::<TempoSignature>(&json).unwrap(),
+            TempoSignature::Primitive(approval.clone())
+        );
+        let keychain = TempoSignature::Keychain(KeychainSignature::new(Address::ZERO, approval));
+        let json = serde_json::to_string(&keychain).unwrap();
+        assert_eq!(
+            serde_json::from_str::<TempoSignature>(&json).unwrap(),
+            keychain
+        );
+
+        // Classical signatures keep their format.
+        let classical = TempoSignature::from(ecdsa().sign_hash_sync(&INNER_DIGEST).unwrap());
+        let json = serde_json::to_string(&classical).unwrap();
+        assert_eq!(
+            serde_json::from_str::<TempoSignature>(&json).unwrap(),
+            classical
+        );
+
+        // Owner approvals still round-trip, through their RLP encoding.
+        let ecdsa = ecdsa();
+        let config = config(&ecdsa, signature_type, 1);
+        let signature = two_of_two(&config, &ecdsa, signature_type, 1, INNER_DIGEST, false);
+        let json = serde_json::to_string(&signature).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ConfigurableAccountSignature>(&json).unwrap(),
+            signature
+        );
+    }
+
+    #[test_case(SignatureType::SlhDsa128s; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65; "ml-dsa")]
+    fn standalone_signature_recovers_over_its_digest(signature_type: SignatureType) {
+        let owner = address(signature_type, 1);
+        let signature = sign(signature_type, 1, &INNER_DIGEST);
+        assert_eq!(signature.recover_signer(&INNER_DIGEST).unwrap(), owner);
+        assert!(signature.recover_signer(&B256::ZERO).is_err());
+        // Signing the digest's hash instead of the digest itself does not verify.
+        assert!(signature.recover_signer(&keccak256(INNER_DIGEST)).is_err());
+
+        // A configurable owner approval signs the owner-approval digest, not the inner digest.
+        let approval = sign(
+            signature_type,
+            1,
+            &configurable_account_digest(INNER_DIGEST, owner, 0),
+        );
+        assert!(approval.recover_signer(&INNER_DIGEST).is_err());
+
+        // A tampered signature does not verify.
+        let mut bytes = signature.to_bytes().to_vec();
+        let len = bytes.len();
+        bytes[len - 100] ^= 1;
+        assert!(
+            PrimitiveSignature::from_bytes(&bytes)
+                .unwrap()
+                .recover_signer(&INNER_DIGEST)
+                .is_err()
+        );
+    }
+
+    #[test_case(SignatureType::SlhDsa128s; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65; "ml-dsa")]
+    fn access_key_signs_the_keychain_signing_hash(signature_type: SignatureType) {
+        let owner = address(signature_type, 1);
+        let user = Address::repeat_byte(0x22);
+        let signing_hash = KeychainSignature::signing_hash(INNER_DIGEST, user);
+
+        // A Keychain V2 access key round-trips and recovers over the V2 signing hash.
+        let keychain = TempoSignature::Keychain(KeychainSignature::new(
+            user,
+            sign(signature_type, 1, &signing_hash),
+        ));
+        assert!(!keychain.is_active_at(TempoHardfork::T14));
+        let decoded = TempoSignature::from_bytes(&keychain.to_bytes()).unwrap();
+        assert_eq!(decoded, keychain);
+        let decoded = decoded.as_keychain().unwrap();
+        assert_eq!(decoded.key_id(&INNER_DIGEST).unwrap(), owner);
+
+        // Signing the bare transaction hash, or another user's signing hash, recovers no key.
+        for digest in [
+            INNER_DIGEST,
+            KeychainSignature::signing_hash(INNER_DIGEST, Address::ZERO),
+        ] {
+            let wrong = KeychainSignature::new(user, sign(signature_type, 1, &digest));
+            assert!(wrong.key_id(&INNER_DIGEST).is_err());
+        }
+
+        // A configurable delegate's post-quantum owner signs the owner-approval digest of the V2
+        // signing hash, bound to the delegate account.
+        let config = ConfigurableAccountConfig {
+            salt: B256::repeat_byte(0x44),
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner { owner, weight: 1 }],
+        };
+        let delegate = config.derive_account().unwrap();
+        let delegate_signed = |digest: B256| {
+            KeychainSignature::new(
+                user,
+                ConfigurableAccountSignature::try_new(
+                    delegate,
+                    config.clone(),
+                    vec![sign(signature_type, 1, &digest)],
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(
+            delegate_signed(configurable_account_digest(signing_hash, delegate, 0))
+                .key_id(&INNER_DIGEST)
+                .unwrap(),
+            delegate
+        );
+        assert!(delegate_signed(signing_hash).key_id(&INNER_DIGEST).is_err());
+    }
+
+    #[test_case(SignatureType::SlhDsa128s; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65; "ml-dsa")]
+    fn precompile_gas_excludes_post_quantum_calldata(signature_type: SignatureType) {
+        let ecdsa = ecdsa();
+        let config = config(&ecdsa, signature_type, 1);
+        let signature = two_of_two(&config, &ecdsa, signature_type, 1, INNER_DIGEST, false);
+        let pq = signature
+            .signatures()
+            .iter()
+            .find(|approval| approval.signature_type() == signature_type)
+            .unwrap();
+        assert_eq!(
+            signature.verification_gas().unwrap()
+                - signature.precompile_verification_gas().unwrap(),
+            pq.verification_gas() - pq.base_verification_gas()
+        );
+    }
+
+    #[test_case(SignatureType::SlhDsa128s; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65; "ml-dsa")]
+    fn ecdsa_and_post_quantum_two_of_two(signature_type: SignatureType) {
+        let ecdsa = ecdsa();
+        let config = config(&ecdsa, signature_type, 4);
+        let signature = two_of_two(&config, &ecdsa, signature_type, 4, INNER_DIGEST, false);
+        assert!(
+            !TempoSignature::ConfigurableAccount(signature.clone())
+                .is_active_at(TempoHardfork::T14)
+        );
+        assert_eq!(signature.verify_approvals(INNER_DIGEST), Ok(()));
+        // Cached, so it verifies again for free; another digest does not reuse the cache.
+        assert_eq!(signature.verify_approvals(INNER_DIGEST), Ok(()));
+        assert!(signature.verify_approvals(B256::ZERO).is_err());
+        assert_eq!(
+            signature.recover_account(INNER_DIGEST).unwrap(),
+            signature.account()
+        );
+    }
+
+    /// Owners of both post-quantum types approve one quorum, with neither type standing in for
+    /// the other.
+    #[test]
+    fn slh_dsa_and_ml_dsa_two_of_two() {
+        let mut owners =
+            [SignatureType::SlhDsa128s, SignatureType::MlDsa65].map(|signature_type| {
+                ConfigurableAccountOwner {
+                    owner: address(signature_type, 6),
+                    weight: 1,
+                }
+            });
+        owners.sort_by_key(|owner| owner.owner);
+        let config = ConfigurableAccountConfig {
+            salt: B256::repeat_byte(0x55),
+            version: 0,
+            threshold: 2,
+            owners: owners.to_vec(),
+        };
+        let account = config.derive_account().unwrap();
+        let digest = configurable_account_digest(INNER_DIGEST, account, 0);
+        let mut approvals = [SignatureType::SlhDsa128s, SignatureType::MlDsa65]
+            .map(|signature_type| (address(signature_type, 6), sign(signature_type, 6, &digest)));
+        approvals.sort_by_key(|(owner, _)| *owner);
+        let signature = ConfigurableAccountSignature::try_new(
+            account,
+            config,
+            approvals
+                .into_iter()
+                .map(|(_, approval)| approval)
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(signature.recover_account(INNER_DIGEST).unwrap(), account);
+    }
+
+    #[test_case(SignatureType::SlhDsa128s; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65; "ml-dsa")]
+    fn post_quantum_approvals_fail_in_place(signature_type: SignatureType) {
+        let ecdsa = ecdsa();
+        let config = config(&ecdsa, signature_type, 4);
+        // A validly signed non-owner key is rejected.
+        let outsider = two_of_two(&config, &ecdsa, signature_type, 5, INNER_DIGEST, false);
+        assert!(matches!(
+            outsider.verify_approvals(INNER_DIGEST),
+            Err(ConfigurableAccountQuorumError::SignerNotOwner
+                | ConfigurableAccountQuorumError::SignersNotAscending)
+        ));
+        // Misordered approvals fail on ordering even though both signatures are valid.
+        let reversed = two_of_two(&config, &ecdsa, signature_type, 4, INNER_DIGEST, true);
+        assert_eq!(
+            reversed.verify_approvals(INNER_DIGEST),
+            Err(ConfigurableAccountQuorumError::SignersNotAscending)
+        );
+        // A valid quorum shape over a bad post-quantum signature fails at that approval.
+        let bad = two_of_two(&config, &ecdsa, signature_type, 4, B256::ZERO, false);
+        let index = bad
+            .signatures()
+            .iter()
+            .position(|approval| approval.signature_type() == signature_type)
+            .unwrap();
+        assert_eq!(
+            bad.verify_approvals(INNER_DIGEST),
+            Err(
+                ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed {
+                    approval_index: index
+                }
+            )
+        );
+    }
+
+    #[test_case(TempoHardfork::T13, [true, true, true, false, false, false])]
+    #[test_case(TempoHardfork::T14, [true, true, true, true, false, false])]
+    #[test_case(TempoHardfork::T15, [true; 6])]
+    fn signature_type_is_active_at(spec: TempoHardfork, expected: [bool; 6]) {
+        let types = [
+            SignatureType::Secp256k1,
+            SignatureType::P256,
+            SignatureType::WebAuthn,
+            SignatureType::ConfigurableAccount,
+            SignatureType::SlhDsa128s,
+            SignatureType::MlDsa65,
+        ];
+        for (signature_type, expected) in types.into_iter().zip(expected) {
+            assert_eq!(
+                signature_type.is_active_at(spec),
+                expected,
+                "{signature_type:?}"
+            );
+        }
+
+        // A signature is active only when its own type and every primitive signature it carries are.
+        let ecdsa = ecdsa();
+        let config = config(&ecdsa, SignatureType::MlDsa65, 1);
+        let quorum = TempoSignature::ConfigurableAccount(two_of_two(
+            &config,
+            &ecdsa,
+            SignatureType::MlDsa65,
+            1,
+            INNER_DIGEST,
+            false,
+        ));
+        assert_eq!(quorum.is_active_at(spec), spec.is_t15());
+        let classical_approval =
+            PrimitiveSignature::Secp256k1(ecdsa.sign_hash_sync(&INNER_DIGEST).unwrap());
+        let classical_quorum = ConfigurableAccountSignature::try_new(
+            config.derive_account().unwrap(),
+            config,
+            vec![classical_approval.clone()],
+        )
+        .unwrap();
+        assert_eq!(
+            TempoSignature::ConfigurableAccount(classical_quorum.clone()).is_active_at(spec),
+            spec.is_t14()
+        );
+        assert_eq!(
+            AccountSignature::ConfigurableAccount(classical_quorum).is_active_at(spec),
+            spec.is_t14()
+        );
+        assert!(TempoSignature::Primitive(classical_approval).is_active_at(spec));
     }
 }

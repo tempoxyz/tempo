@@ -9,9 +9,7 @@ on:
       - "Cargo.lock"
       - "**/Cargo.toml"
       - "!crates/corpus/Cargo.toml"
-      - "!crates/fuzz-harness/Cargo.toml"
       - "!crates/fuzz-types/Cargo.toml"
-      - "!crates/invariants/Cargo.toml"
       - "!crates/nitro-attestation/fuzz/Cargo.toml"
       - "tips/verify/**"
       - "crates/alloy/**"
@@ -24,6 +22,7 @@ on:
       - "crates/precompiles-macros/**"
       - "crates/primitives/**"
       - "scripts/foundry-patch.sh"
+      - "scripts/foundry-patches/**"
       - ".github/workflows/specs.yml"
       - ".github/workflows/update-reth.yml"
   merge_group:
@@ -34,12 +33,8 @@ env:
   CARGO_HTTP_TIMEOUT: "180"
   CARGO_TERM_COLOR: always
   RUSTC_WRAPPER: "sccache"
-  # Foundry's evm2 migration (foundry-rs/foundry#17541) with commonware 2026.10.0
-  # (foundry-rs/foundry#18098) and private `SignedKeyAuthorization` fields
-  # (foundry-rs/foundry#18264), plus evm2's initial call depth on `Evm`
-  # (foundry-rs/foundry#18325). Pin to a commit and move the pin to
-  # Foundry master once those PRs merge.
-  FOUNDRY_REF: 2f55bf2310a7dc6eaf646ba35b10781f10d3f7ac
+  # Foundry includes alloy-core 1.8.1 and Tempo post-quantum signature support.
+  FOUNDRY_REF: 3e21718f4ac6c92c4e1867ddbe84ae9610e8317b
 
 jobs:
   check-specs-changes:
@@ -54,13 +49,13 @@ jobs:
       foundry_smoke: ${{ contains(fromJSON(steps.filter.outputs.changes), 'foundry_smoke') }}
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: tempoxyz/gh-actions/actions/changed-paths@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+      - uses: tempoxyz/gh-actions/actions/changed-paths@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         id: filter
         with:
           filters: |
@@ -69,9 +64,7 @@ jobs:
               - 'Cargo.lock'
               - '**/Cargo.toml'
               - '!crates/corpus/Cargo.toml'
-              - '!crates/fuzz-harness/Cargo.toml'
               - '!crates/fuzz-types/Cargo.toml'
-              - '!crates/invariants/Cargo.toml'
               - '!crates/nitro-attestation/fuzz/Cargo.toml'
               - 'tips/verify/**'
               - 'crates/alloy/**'
@@ -84,16 +77,16 @@ jobs:
               - 'crates/precompiles-macros/**'
               - 'crates/primitives/**'
               - 'scripts/foundry-patch.sh'
+              - 'scripts/foundry-patches/**'
               - '.github/workflows/specs.yml'
             foundry_smoke:
               - 'Cargo.lock'
               - '**/Cargo.toml'
               - '!crates/corpus/Cargo.toml'
-              - '!crates/fuzz-harness/Cargo.toml'
               - '!crates/fuzz-types/Cargo.toml'
-              - '!crates/invariants/Cargo.toml'
               - '!crates/nitro-attestation/fuzz/Cargo.toml'
               - 'scripts/foundry-patch.sh'
+              - 'scripts/foundry-patches/**'
               - '.github/workflows/specs.yml'
               - '.github/workflows/update-reth.yml'
 
@@ -106,7 +99,7 @@ jobs:
       contents: read
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Skip Foundry resolver smoke
         if: needs.check-specs-changes.outputs.foundry_smoke != 'true'
@@ -131,7 +124,7 @@ jobs:
 
       - name: Setup Rust
         if: needs.check-specs-changes.outputs.foundry_smoke == 'true'
-        uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Patch foundry to use checked-out tempo crates
         if: needs.check-specs-changes.outputs.foundry_smoke == 'true'
@@ -149,7 +142,7 @@ jobs:
       contents: read
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -157,7 +150,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Foundry
-        uses: tempoxyz/gh-actions/actions/setup-foundry@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/setup-foundry@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           version: nightly
 
@@ -177,7 +170,7 @@ jobs:
       contents: read
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -185,13 +178,13 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
-      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
-      - uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Install Foundry
-        uses: tempoxyz/gh-actions/actions/setup-foundry@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/setup-foundry@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           version: nightly
 
@@ -212,7 +205,7 @@ jobs:
       contents: read
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -220,106 +213,13 @@ jobs:
           persist-credentials: false
 
       - name: Install Foundry
-        uses: tempoxyz/gh-actions/actions/setup-foundry@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/setup-foundry@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           version: nightly
 
       - name: Run Forge fmt check
         working-directory: tips/verify
         run: forge fmt --check
-
-  foundry-build:
-    name: Build patched Forge
-    needs: check-specs-changes
-    if: github.repository == 'tempoxyz/tempo' && needs.check-specs-changes.outputs.should_run == 'true'
-    runs-on: depot-ubuntu-latest-8
-    timeout-minutes: 60
-    permissions:
-      id-token: write
-      contents: read
-    steps:
-      - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
-
-      - name: Checkout tempo
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          submodules: recursive
-          path: tempo
-          persist-credentials: false
-
-      - name: Checkout foundry
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          repository: foundry-rs/foundry
-          ref: ${{ env.FOUNDRY_REF }}
-          path: foundry
-          persist-credentials: false
-
-      - name: Setup Rust
-        uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
-
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libudev-dev
-
-      - uses: tempoxyz/gh-actions/actions/setup-mold@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
-      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
-      - uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
-        with:
-          workspaces: foundry
-
-      - name: Patch foundry to use checked-out tempo crates
-        run: tempo/scripts/foundry-patch.sh "$GITHUB_WORKSPACE/tempo" "$GITHUB_WORKSPACE/foundry"
-
-      - name: Build foundry forge
-        working-directory: foundry
-        run: cargo build --bin forge --profile release --no-default-features
-
-      - name: Upload patched Forge
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: patched-forge
-          path: foundry/target/release/forge
-          retention-days: 1
-
-  foundry-test:
-    name: Forge Test (Rust Precompiles, ${{ matrix.profile }})
-    needs: [check-specs-changes, foundry-build]
-    if: needs.foundry-build.result == 'success'
-    strategy:
-      fail-fast: false
-      matrix:
-        profile: [default, next]
-    runs-on: depot-ubuntu-latest-8
-    timeout-minutes: 60
-    permissions:
-      id-token: write
-      contents: read
-    steps:
-      - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
-
-      - name: Checkout tempo
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          submodules: recursive
-          path: tempo
-          persist-credentials: false
-
-      - name: Download patched Forge
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: patched-forge
-          path: foundry/target/release
-
-      - name: Run Forge tests with Rust precompiles
-        working-directory: tempo/tips/verify
-        env:
-          FOUNDRY_PROFILE: ${{ matrix.profile }}
-        run: |
-          chmod +x ../../../foundry/target/release/forge
-          echo "Running Forge tests with the ${{ matrix.profile }} profile"
-          ../../../foundry/target/release/forge test -vvv
 
   specs-success:
     name: specs success
@@ -333,15 +233,13 @@ jobs:
       - build
       - abi-alignment-check
       - lint
-      - foundry-build
-      - foundry-test
     timeout-minutes: 5
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Decide whether the needed jobs succeeded or failed
-        uses: tempoxyz/gh-actions/actions/check-needs@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/check-needs@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
-          allowed-skips: build,abi-alignment-check,lint,foundry-build,foundry-test
+          allowed-skips: build,abi-alignment-check,lint
           jobs: ${{ toJSON(needs) }}

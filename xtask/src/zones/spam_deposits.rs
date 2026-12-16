@@ -306,7 +306,7 @@ impl SpamDeposits {
             tag: encrypted.tag.into(),
         };
 
-        Ok(ZonePortal::depositCall {
+        Ok(ZonePortal::depositEncryptedCall {
             token: self.token,
             amount: self.amount,
             keyIndex: key_index,

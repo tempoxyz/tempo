@@ -1,9 +1,13 @@
-//! ABI dispatch for native ZonePortal accounts (T15+).
+//! ABI dispatch for native ZonePortal accounts (T16+).
 
 use super::{ZonePortalConstants, ZonePortalStorage};
-use crate::{Precompile, charge_input_cost, dispatch, mutate, selector_from_calldata, view};
+use crate::{
+    Precompile, charge_input_cost, dispatch, mutate, selector_from_calldata,
+    storage::{Handler, Slot},
+    view,
+};
 use alloy::{
-    primitives::{Address, Bytes},
+    primitives::{Address, Bytes, U256},
     sol_types::{SolCall, SolInterface},
 };
 use evm2::{
@@ -108,8 +112,8 @@ impl Precompile for ZonePortalStorage {
                     tokenConfig(call) => view(call, |call| self.token_config(call)),
                     tokenEnablementCursorInitialized(call) => view(call, |call| self.token_enablement_cursor_initialized(call)),
                     tokenEnablementHash(call) => view(call, |call| self.token_enablement_hash(call)),
-                    transfersEnabled(call) => view(call, |call| self.transfers_enabled(call)),
-                    setTransfersEnabled(call) => mutate(call, msg_sender, |sender, call| self.set_transfers_enabled(sender, call)),
+                    isIdentityEnforced(call) => view(call, |call| self.is_identity_enforced(call)),
+                    setIdentityConfig(call) => mutate(call, msg_sender, |sender, call| self.set_identity_config(sender, call)),
                     transferAdmin(call) => mutate(call, msg_sender, |sender, call| self.transfer_admin(sender, call)),
                     verifier(call) => view(call, |call| self.verifier(call)),
                     withdrawalBatchIndex(call) => view(call, |call| self.withdrawal_batch_index(call)),
@@ -119,6 +123,22 @@ impl Precompile for ZonePortalStorage {
                     zoneGasRate(call) => view(call, |call| self.zone_gas_rate(call)),
                     zoneHeight(call) => view(call, |call| self.zone_height(call)),
                     zoneId(call) => view(call, |call| self.zone_id(call)),
+                    callbackSenderOrg(call) => view(call, |_| Slot::<u64>::new(U256::ZERO, self.address).t_read()),
+                    DEPOSITS_PER_BUCKET(call) => view(call, |_| Ok(tempo_contracts::zones::DEPOSITS_PER_BUCKET as u64)),
+                    DEPOSIT_BUCKETS_PRUNED_PER_CALL(call) => view(call, |_| Ok(2)),
+                    DEPOSIT_GAS_FLOOR(call) => view(call, |_| Ok(U256::from(900_000))),
+                    depositBucketBase(call) => view(call, |_| self.deposit_bucket_base.read()),
+                    nextDepositBucketToPrune(call) => view(call, |_| self.next_deposit_bucket_to_prune.read()),
+                    minimumAddressVersion(call) => view(call, |_| Ok(self.minimum_address_version.read()?.max(1))),
+                    // TODO: port the remaining T15 queue, limit and virtual deposit paths before T16.
+                    depositBuckets(_) => empty_revert(),
+                    depositVirtual(_) => empty_revert(),
+                    retireAddressVersionsBelow(_) => empty_revert(),
+                    setWithdrawalLimit(_) => empty_revert(),
+                    withdrawalLimit(_) => empty_revert(),
+                    queuedWithdrawals(_) => empty_revert(),
+                    queuedWithdrawalAt(_) => empty_revert(),
+                    processQueuedWithdrawals(_) => empty_revert(),
                     MAX_DEPOSITS_PER_TEMPO_BLOCK(_) => empty_revert(),
                     MAX_TOKENS_ENABLED_PER_TEMPO_BLOCK(_) => empty_revert(),
                     submitBatch_0(_) => empty_revert(),
@@ -136,6 +156,7 @@ impl Precompile for ZonePortalStorage {
 /// Whether the T15 Solidity runtime exposes `selector`.
 fn is_portal_selector(selector: [u8; 4]) -> bool {
     let retired = [
+        ZonePortal::MAX_UNPROCESSED_DEPOSITSCall::SELECTOR,
         ZonePortal::MAX_DEPOSITS_PER_TEMPO_BLOCKCall::SELECTOR,
         ZonePortal::MAX_TOKENS_ENABLED_PER_TEMPO_BLOCKCall::SELECTOR,
         ZonePortal::submitBatch_0Call::SELECTOR,

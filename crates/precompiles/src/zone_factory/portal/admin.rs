@@ -274,16 +274,20 @@ impl ZonePortalStorage {
         ))
     }
 
-    /// Solidity `setTransfersEnabled`.
-    pub fn set_transfers_enabled(
+    /// Solidity `setIdentityConfig`.
+    pub fn set_identity_config(
         &mut self,
         sender: Address,
-        call: ZonePortal::setTransfersEnabledCall,
+        call: ZonePortal::setIdentityConfigCall,
     ) -> Result<()> {
         self.only_admin(sender)?;
         self.require_capability_active(ZonePortalCapability::AccessPolicy)?;
-        self.transfers_enabled.write(call.enabled)?;
-        self.emit(ZonePortalEvent::transfers_enabled_updated(call.enabled))
+        self.identity_registrar.write(call.registrar)?;
+        self.identity_enforced.write(call.enforced)?;
+        self.emit(ZonePortalEvent::identity_config_updated(
+            call.registrar,
+            call.enforced,
+        ))
     }
 
     /// Solidity `setLeader` with `_setLeader`.
@@ -603,12 +607,12 @@ mod tests {
         TempoPrecompileError::RawRevert(Bytes::new())
     }
 
-    /// Runs `f` on a fresh portal created by the native factory at T15, then returns the
+    /// Runs `f` on a fresh portal created by the native factory at T16, then returns the
     /// provider for event assertions.
     fn with_portal(
         f: impl FnOnce(&mut ZonePortalStorage) -> eyre::Result<()>,
     ) -> eyre::Result<(HashMapStorageProvider, Address)> {
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
         storage.set_block_number(CREATION_BLOCK);
         storage.set_timestamp(U256::from(START_TIME));
         let portal = StorageCtx::enter(&mut storage, || -> eyre::Result<Address> {
@@ -999,9 +1003,12 @@ mod tests {
                 abdicated
             );
             assert_eq!(
-                portal.set_transfers_enabled(
+                portal.set_identity_config(
                     ADMIN,
-                    ZonePortal::setTransfersEnabledCall { enabled: true }
+                    ZonePortal::setIdentityConfigCall {
+                        registrar: ADMIN,
+                        enforced: true
+                    }
                 ),
                 abdicated
             );
@@ -1098,26 +1105,32 @@ mod tests {
     }
 
     #[test]
-    fn set_transfers_enabled_is_admin_only() -> eyre::Result<()> {
+    fn set_identity_config_is_admin_only() -> eyre::Result<()> {
         let (storage, portal) = with_portal(|portal| {
-            assert!(!portal.transfers_enabled(ZonePortal::transfersEnabledCall {})?);
+            assert!(!portal.is_identity_enforced(ZonePortal::isIdentityEnforcedCall {})?);
             assert_eq!(
-                portal.set_transfers_enabled(
+                portal.set_identity_config(
                     SEQUENCER_A,
-                    ZonePortal::setTransfersEnabledCall { enabled: true }
+                    ZonePortal::setIdentityConfigCall {
+                        registrar: ADMIN,
+                        enforced: true
+                    }
                 ),
                 Err(ZonePortalError::not_admin().into())
             );
-            portal.set_transfers_enabled(
+            portal.set_identity_config(
                 ADMIN,
-                ZonePortal::setTransfersEnabledCall { enabled: true },
+                ZonePortal::setIdentityConfigCall {
+                    registrar: ADMIN,
+                    enforced: true,
+                },
             )?;
-            assert!(portal.transfers_enabled(ZonePortal::transfersEnabledCall {})?);
+            assert!(portal.is_identity_enforced(ZonePortal::isIdentityEnforcedCall {})?);
             Ok(())
         })?;
         assert_eq!(
             events_after_creation(&storage, portal),
-            [ZonePortalEvent::transfers_enabled_updated(true).into_log_data()]
+            [ZonePortalEvent::identity_config_updated(ADMIN, true).into_log_data()]
         );
         Ok(())
     }

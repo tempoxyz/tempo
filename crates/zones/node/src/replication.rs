@@ -9,21 +9,21 @@ use minicbor::data::Type;
 use reth_chain_state::PersistedBlockSubscriptions;
 use reth_primitives_traits::SealedBlock;
 use reth_storage_api::{BlockNumReader, BlockReader, StateProviderFactory};
-use tempo_primitives::Block;
+use tempo_primitives::{Block, TempoHeader};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync;
 use tracing::debug;
 use zone_l1::TempoStateExt as _;
 use zone_p2p::{BackfillCommand, BackfillRequest, EncodedBlock, P2pCommand, P2pEvent, PeerTip};
-use zone_sequencer::{ProofCollectorHandle, SettlementManager, StoredBlockProof};
+use zone_sequencer::{
+    DurableBlockReader, ProofCollectorHandle, SettlementManager, StoredBlockProof,
+};
 
 /// A decoded block and the optional witness supplied by its peer.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PeerBlock {
     pub block: Block,
     pub witness: Option<StoredBlockProof>,
-    /// Encoded block and witness bytes retained while this block is pending.
-    pub encoded_size: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -50,7 +50,10 @@ pub(crate) enum BroadcasterShutdown {
 
 /// Interface used by the replication task to keep track of blocks that are persisted vs broadcast
 pub(crate) trait PersistedBlockSource: Clone + Send + Sync + 'static {
-    fn last_block_number(&self) -> eyre::Result<u64>;
+    /// The highest block that survives a crash; see [`DurableBlockReader`].
+    ///
+    /// Every height this node signs, serves or broadcasts must be at or below it.
+    fn durable_block_number(&self) -> eyre::Result<u64>;
     /// The canonical head, which may be ahead of the persisted head (reth persists lazily).
     ///
     /// This is a drain *target*, never a broadcast height: a canonical-only block lives in
@@ -64,10 +67,14 @@ pub(crate) trait PersistedBlockSource: Clone + Send + Sync + 'static {
 
 impl<P> PersistedBlockSource for P
 where
-    P: PersistedBlockSubscriptions + BlockReader<Block = Block> + Clone + 'static,
+    P: PersistedBlockSubscriptions
+        + BlockReader<Block = Block>
+        + DurableBlockReader
+        + Clone
+        + 'static,
 {
-    fn last_block_number(&self) -> eyre::Result<u64> {
-        Ok(BlockNumReader::last_block_number(self)?)
+    fn durable_block_number(&self) -> eyre::Result<u64> {
+        Ok(DurableBlockReader::last_durable_block_num_hash(self)?.number)
     }
 
     fn canonical_block_number(&self) -> eyre::Result<u64> {
@@ -119,7 +126,7 @@ pub(crate) async fn broadcast_persisted_blocks<P>(
     // Handle race conditions carefully at startup. Read before subscribing, then reconcile after subscribing.
     // This closes both startup windows: a block persisted before the subscription is found by the
     // second read, while a block persisted after the subscription is retained by the stream.
-    let mut last_broadcast = match provider.last_block_number() {
+    let mut last_broadcast = match provider.durable_block_number() {
         Ok(number) => number,
         Err(err) => {
             tracing::error!(target: "zone::p2p", %err, "Failed reading persisted zone head");
@@ -127,7 +134,7 @@ pub(crate) async fn broadcast_persisted_blocks<P>(
         }
     };
     let mut persisted = provider.persisted_block_stream();
-    let startup_tip = match provider.last_block_number() {
+    let startup_tip = match provider.durable_block_number() {
         Ok(number) => number,
         Err(err) => {
             tracing::error!(target: "zone::p2p", %err, "Failed reconciling persisted zone head");
@@ -173,7 +180,7 @@ pub(crate) async fn broadcast_persisted_blocks<P>(
                         // durable and abandon the rest: a canonical-only block would disappear
                         // from this node on restart, leaving followers on a height no replica can
                         // serve.
-                        match provider.last_block_number() {
+                        match provider.durable_block_number() {
                             Ok(persisted_head) => {
                                 if let Err(err) = broadcast_persisted_range(
                                     &provider,
@@ -252,7 +259,7 @@ where
     P: PersistedBlockSource,
 {
     let canonical = provider.canonical_block_number()?;
-    let persisted_head = provider.last_block_number()?;
+    let persisted_head = provider.durable_block_number()?;
     broadcast_persisted_range(
         provider,
         commands,
@@ -350,6 +357,45 @@ fn encode_block_with_witness(
 
 // Shared envelope for live blocks and backfill: magic/version, one RLP block, then witness CBOR.
 // Settled history and nodes without proof persistence keep using bare RLP blocks.
+
+/// Reads only the block number from an encoded peer block so out-of-order frames can be queued
+/// without decoding transactions or witness data.
+pub(crate) fn decode_peer_block_number(encoded: &[u8]) -> eyre::Result<u64> {
+    let witnessed = encoded.starts_with(EncodedBlock::WITNESS_PREFIX);
+    let mut input = if witnessed {
+        &encoded[EncodedBlock::WITNESS_PREFIX.len()..]
+    } else {
+        encoded
+    };
+    let rlp_header = alloy_rlp::Header::decode(&mut input)
+        .map_err(|err| eyre::eyre!("invalid RLP-encoded zone block: {err}"))?;
+    eyre::ensure!(
+        rlp_header.list,
+        "invalid RLP-encoded zone block: expected RLP list"
+    );
+    // `alloy_rlp::Header::decode` already enforces `input.len() >= rlp_header.payload_length`.
+    let (mut payload, trailing) = input.split_at(rlp_header.payload_length);
+    if witnessed {
+        eyre::ensure!(
+            !trailing.is_empty(),
+            "encoded zone block is missing witness payload"
+        );
+    } else {
+        eyre::ensure!(
+            trailing.is_empty(),
+            "encoded zone block has {} trailing bytes",
+            trailing.len()
+        );
+    }
+    let header = TempoHeader::decode(&mut payload)
+        .map_err(|err| eyre::eyre!("invalid RLP-encoded zone block header: {err}"))?;
+    eyre::ensure!(
+        !payload.is_empty(),
+        "invalid RLP-encoded zone block: missing block body"
+    );
+    Ok(header.number())
+}
+
 pub(crate) fn decode_peer_block(encoded: &[u8]) -> eyre::Result<PeerBlock> {
     let witnessed = encoded.starts_with(EncodedBlock::WITNESS_PREFIX);
     let mut input = if witnessed {
@@ -436,11 +482,7 @@ pub(crate) fn decode_peer_block(encoded: &[u8]) -> eyre::Result<PeerBlock> {
         "encoded zone block has {} trailing bytes",
         input.len()
     );
-    Ok(PeerBlock {
-        block,
-        witness,
-        encoded_size: encoded.len(),
-    })
+    Ok(PeerBlock { block, witness })
 }
 
 const BACKFILL_PAGE_SIZE: u64 = 64;
@@ -461,9 +503,11 @@ fn serve_backfill_page<P>(
     proofs: Option<&ProofCollectorHandle>,
 ) -> eyre::Result<()>
 where
-    P: BlockReader<Block = Block> + StateProviderFactory,
+    P: BlockReader<Block = Block> + DurableBlockReader + StateProviderFactory,
 {
-    let tip = provider.last_block_number()?;
+    // Never serve a block this node could still lose: a requester that imports it would
+    // conflict with the block rebuilt at that height after a crash.
+    let tip = provider.last_durable_block_num_hash()?.number;
     let end = tip.min(start.saturating_add(BACKFILL_PAGE_SIZE.saturating_sub(1)));
     for number in start..=end {
         let block = provider.block_by_number(number)?.ok_or_else(|| {
@@ -519,7 +563,7 @@ pub(crate) async fn serve_backfill_requests<P>(
     mut requests: mpsc::Receiver<BackfillRequest>,
     proofs: Option<ProofCollectorHandle>,
 ) where
-    P: BlockReader<Block = Block> + StateProviderFactory + Clone + 'static,
+    P: BlockReader<Block = Block> + DurableBlockReader + StateProviderFactory + Clone + 'static,
 {
     // One worker deliberately serializes page construction and sending, bounding serving
     // concurrency independently of the block import loop.
@@ -612,9 +656,11 @@ mod tests {
 
     use super::{
         Block, BroadcasterShutdown, EncodedPersistedBlock, PersistedBlockSource, PersistedTip,
-        StoredBlockProof, broadcast_persisted_blocks, decode_peer_block, encode_block_with_witness,
+        StoredBlockProof, TempoHeader, broadcast_persisted_blocks, decode_peer_block,
+        decode_peer_block_number, encode_block_with_witness,
     };
     use alloy_primitives::B256;
+    use test_case::test_case;
     use zone_p2p::{EncodedBlock, P2pCommand};
 
     #[derive(Clone)]
@@ -624,7 +670,7 @@ mod tests {
     }
 
     impl PersistedBlockSource for StartupRaceSource {
-        fn last_block_number(&self) -> eyre::Result<u64> {
+        fn durable_block_number(&self) -> eyre::Result<u64> {
             let read = self.reads.fetch_add(1, Ordering::SeqCst);
             Ok(if read == 0 {
                 self.tip.number - 1
@@ -666,7 +712,7 @@ mod tests {
     }
 
     impl PersistedBlockSource for DivergentHeadSource {
-        fn last_block_number(&self) -> eyre::Result<u64> {
+        fn durable_block_number(&self) -> eyre::Result<u64> {
             let read = self.startup_reads.fetch_add(1, Ordering::SeqCst);
             Ok(if read < 2 {
                 self.startup_persisted
@@ -738,12 +784,12 @@ mod tests {
                 .encode(),
             bare
         );
+        assert_eq!(decode_peer_block_number(&bare).unwrap(), 0);
         assert_eq!(
             decode_peer_block(&bare).unwrap(),
             super::PeerBlock {
                 block: block.clone(),
                 witness: None,
-                encoded_size: bare.len(),
             }
         );
         let mut proof = StoredBlockProof {
@@ -762,12 +808,12 @@ mod tests {
         proof.witness.execution_witness.headers = nodes.clone();
         proof.witness.tempo_state = nodes;
         let encoded = witness_envelope(bare.clone(), &proof);
+        assert_eq!(decode_peer_block_number(&encoded).unwrap(), 0);
         assert_eq!(
             decode_peer_block(&encoded).unwrap(),
             super::PeerBlock {
                 block,
                 witness: Some(proof.clone()),
-                encoded_size: encoded.len(),
             }
         );
 
@@ -884,6 +930,100 @@ mod tests {
         assert_eq!(
             decode_peer_block(&stray_break).unwrap_err().to_string(),
             "unexpected CBOR break"
+        );
+    }
+
+    #[test]
+    fn decode_peer_block_number_reads_height_without_decoding_body_or_witness() {
+        let mut block = Block::default();
+        block.header.inner.number = 42;
+        let bare = alloy_rlp::encode(&block);
+        let proof = StoredBlockProof {
+            format_version: 2,
+            witness: Default::default(),
+        };
+        let witnessed = witness_envelope(bare.clone(), &proof);
+        assert_eq!(decode_peer_block_number(&bare).unwrap(), 42);
+        assert_eq!(decode_peer_block_number(&witnessed).unwrap(), 42);
+
+        // Valid header followed by invalid body bytes: height extraction succeeds without
+        // decoding transactions, while full decode at import rejects the body.
+        let mut payload = alloy_rlp::encode(&block.header);
+        payload.push(0x01);
+        let mut bad_body = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: payload.len(),
+        }
+        .encode(&mut bad_body);
+        bad_body.extend_from_slice(&payload);
+        assert_eq!(decode_peer_block_number(&bad_body).unwrap(), 42);
+        assert!(
+            decode_peer_block(&bad_body)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid RLP-encoded zone block")
+        );
+
+        // Valid header followed by invalid witness CBOR: height extraction does not decode CBOR.
+        let bad_witness = [EncodedBlock::WITNESS_PREFIX, &bare, &[0xff]].concat();
+        assert_eq!(decode_peer_block_number(&bad_witness).unwrap(), 42);
+        assert_eq!(
+            decode_peer_block(&bad_witness).unwrap_err().to_string(),
+            "unexpected CBOR break"
+        );
+    }
+
+    #[test_case(&[], "invalid RLP-encoded zone block")]
+    #[test_case(&[0x01], "expected RLP list")]
+    #[test_case(b"ZWIT\x02\xc0", "expected RLP list")]
+    #[test_case(&[0xc2, 0x01], "input too short")]
+    #[test_case(&[0xc1, 0x01], "invalid RLP-encoded zone block header")]
+    fn decode_peer_block_number_rejects_malformed_framing(input: &[u8], expected_err: &str) {
+        let err = decode_peer_block_number(input).unwrap_err().to_string();
+        assert!(err.contains(expected_err), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn decode_peer_block_number_rejects_missing_body_missing_witness_and_trailing_bytes() {
+        let header = TempoHeader {
+            inner: alloy_consensus::Header {
+                number: 7,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let header_rlp = alloy_rlp::encode(&header);
+        let mut header_only = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: header_rlp.len(),
+        }
+        .encode(&mut header_only);
+        header_only.extend_from_slice(&header_rlp);
+        assert!(
+            decode_peer_block_number(&header_only)
+                .unwrap_err()
+                .to_string()
+                .contains("missing block body")
+        );
+
+        let bare = alloy_rlp::encode(Block::default());
+        let mut bare_trailing = bare.clone();
+        bare_trailing.push(0x00);
+        assert_eq!(
+            decode_peer_block_number(&bare_trailing)
+                .unwrap_err()
+                .to_string(),
+            "encoded zone block has 1 trailing bytes"
+        );
+
+        let missing_witness = [EncodedBlock::WITNESS_PREFIX, &bare].concat();
+        assert_eq!(
+            decode_peer_block_number(&missing_witness)
+                .unwrap_err()
+                .to_string(),
+            "encoded zone block is missing witness payload"
         );
     }
 

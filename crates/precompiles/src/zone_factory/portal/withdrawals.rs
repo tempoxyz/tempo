@@ -6,15 +6,12 @@ use super::{
 };
 use crate::{
     error::{Result, TempoPrecompileError},
-    storage::{CallOutcome, Handler},
+    storage::{CallOutcome, Handler, Slot},
 };
 use alloy::{
     primitives::{Address, B256, Bytes, U256},
     sol,
-    sol_types::{
-        SolCall, SolError, SolType,
-        abi::{self, token::WordToken},
-    },
+    sol_types::{SolCall, SolError, SolValue},
 };
 use tempo_contracts::{
     precompiles::{
@@ -57,13 +54,12 @@ impl ZonePortalStorage {
         if sender != self.address {
             return Err(ZonePortalError::not_self().into());
         }
-        // The binding names the Solidity `(token, target, senderTag)` parameters
-        // `(to, token, memo)`; positions and the selector match.
         let ZonePortal::deliverWithdrawalCall {
             token,
             target,
             amount,
             senderTag: sender_tag,
+            senderOrg: sender_org,
             gasLimit: gas_limit,
             data,
         } = call;
@@ -96,7 +92,11 @@ impl ZonePortalStorage {
             gasLimit: gas_limit,
             data,
         };
+        // ZonePortal.sol declares a single transient variable, _callbackSenderOrg.
+        let mut callback_org = Slot::<u64>::new(U256::ZERO, self.address);
+        callback_org.t_write(sender_org)?;
         self.external_call(messenger, &relay)?;
+        callback_org.t_delete()?;
 
         self.withdrawal_reentrancy_status
             .write(WITHDRAWAL_PROCESSING)?;
@@ -146,10 +146,12 @@ impl ZonePortalStorage {
         let mut links = vec![(B256::ZERO, B256::ZERO); withdrawals.len()];
         let mut next_queue = remaining_queue;
         for (withdrawal, link) in withdrawals.iter().zip(&mut links).rev() {
-            let encoded = abi::encode_params(&(
-                <Withdrawal as SolType>::tokenize(withdrawal),
-                WordToken(next_queue),
-            ));
+            // Org zero keeps the pre-T15 queue commitment.
+            let encoded = if withdrawal.senderOrg == 0 {
+                (withdrawal.to_legacy(), next_queue).abi_encode_params()
+            } else {
+                (withdrawal.clone(), next_queue).abi_encode_params()
+            };
             *link = (self.storage.keccak256(&encoded)?, next_queue);
             next_queue = link.0;
         }
@@ -223,6 +225,7 @@ impl ZonePortalStorage {
                 target: withdrawal.to,
                 amount: withdrawal.amount,
                 senderTag: withdrawal.senderTag,
+                senderOrg: withdrawal.senderOrg,
                 gasLimit: withdrawal.gasLimit,
                 data: withdrawal.callbackData.clone(),
             };
@@ -417,6 +420,7 @@ mod tests {
             gasLimit: 0,
             fallbackNonce: 0,
             callbackData: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+            senderOrg: 0,
             encryptedSender: Bytes::from_static(&[0xca, 0xfe]),
         }
     }
@@ -431,6 +435,7 @@ mod tests {
             gasLimit: 0,
             fallbackNonce: 0,
             callbackData: Bytes::new(),
+            senderOrg: 0,
             encryptedSender: Bytes::new(),
         }
     }
@@ -572,6 +577,7 @@ mod tests {
                 target: RECIPIENT_1,
                 amount: 1,
                 senderTag: B256::ZERO,
+                senderOrg: 0,
                 gasLimit: 1,
                 data: Bytes::new(),
             };

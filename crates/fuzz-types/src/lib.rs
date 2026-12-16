@@ -2,13 +2,18 @@
 //! that load it. They are exchanged bincode-encoded across the harness's C ABI;
 //! [`TYPED_HARNESS_SCHEMA_VERSION`] changes with their encoding.
 
-use std::collections::BTreeMap;
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    fmt::{self, Display},
+};
 
 use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use evm2::interpreter::InstrStop;
-pub use invariants_core::Counts;
 use serde::{Deserialize, Serialize};
 use tempo_hardfork::{TempoHardfork, constants::moderato::MODERATO_CHAIN_ID};
+
+pub mod zone;
 
 /// What a C ABI function returns.
 pub type FuzzStatus = i32;
@@ -19,7 +24,7 @@ pub const FUZZ_REJECT: FuzzStatus = 0;
 pub const FUZZ_ACCEPT: FuzzStatus = 1;
 
 /// The version of these types' encoding, reported in [`TempoHarnessCapabilities`].
-pub const TYPED_HARNESS_SCHEMA_VERSION: u32 = 4;
+pub const TYPED_HARNESS_SCHEMA_VERSION: u32 = 7;
 
 /// Why an input, or part of it, did not execute.
 #[repr(u8)]
@@ -30,8 +35,7 @@ pub enum ErrorClass {
     None = 0,
     /// The input contradicts itself or this harness's contract, e.g. a decreasing hardfork
     /// schedule, senders that do not match the transactions, blocks out of timestamp order, or a
-    /// pre-state that already breaks an invariant (reported in `invariant_failures` at
-    /// [`InvariantScope::Execution`]).
+    /// hardfork or input mode the harness's capabilities do not list.
     InvalidInput = 1,
     /// A transaction or header does not decode, or has trailing bytes.
     RlpDecode = 2,
@@ -43,6 +47,9 @@ pub enum ErrorClass {
     /// Execution read an account, storage slot, code or block hash that an exact pre-state
     /// ([`PreState::Exact`]) does not hold.
     IncompletePreState = 5,
+    /// The pre-state already breaks an invariant, so it is not a reachable state and nothing ran on
+    /// it. Its failures are in `invariant_failures` at [`InvariantScope::Execution`].
+    BrokenPreState = 6,
 }
 
 /// A sequence with at least one element.
@@ -206,7 +213,8 @@ pub struct TempoBlockchainInput {
     pub blocks: NonEmpty<TempoBlock>,
 }
 
-/// The state blocks execute on.
+/// The state blocks execute on, assumed to hold every protocol invariant: steps check only what
+/// they change.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum PreState {
     /// The dev genesis allocation plus these accounts. One at a genesis address replaces it whole: its
@@ -236,10 +244,13 @@ pub struct TempoBlock {
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum BlockHeaderInput {
     /// The fields a fuzzer picks. The harness fills in the rest, and moves the timestamp into the
-    /// window where the requested hardfork is active.
+    /// window where the requested hardfork is active. The chain adds the transactions its node's
+    /// block builder adds around the input's, such as a zone's `advanceTempo`
+    /// ([`TxIndex::Synthesized`]); the header commits only to the input's.
     Context(BlockContextInput),
     /// An RLP-encoded Tempo header, executed as given if the node's header checks accept it. It is
-    /// not checked against a parent or against what the block produced.
+    /// not checked against a parent or against what the block produced. The block holds exactly
+    /// the input's transactions, as a node imports it.
     Rlp(Bytes),
 }
 
@@ -252,20 +263,66 @@ pub struct TransactionOutcome {
     pub tx_type: Option<u8>,
 }
 
-/// A protocol invariant broken at `scope`. `id` names the invariant, e.g. `TEMPO-TIP20-SUPPLY-CAP`;
-/// `message` describes this instance.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+/// How one check fared, counted per subject.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Counts {
+    /// Subjects judged, zero if the check never applied (no context, a rejecting `when`, off-fork).
+    pub evaluated: u64,
+    /// Subjects whose precondition held, so the verdict asserted something.
+    pub armed: u64,
+    /// Subjects that broke the invariant.
+    pub fired: u64,
+}
+
+impl Counts {
+    /// Adds `other` to these counts.
+    pub fn add(&mut self, other: Self) {
+        self.evaluated += other.evaluated;
+        self.armed += other.armed;
+        self.fired += other.fired;
+    }
+}
+
+/// A subject that broke a check.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Violation {
+    /// The check's ID, owned only once deserialized.
+    pub id: Cow<'static, str>,
+    pub subject: String,
+    pub detail: String,
+}
+
+impl Display for Violation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {} {}", self.id, self.subject, self.detail)
+    }
+}
+
+/// A protocol invariant broken at `scope`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct InvariantFailure {
-    pub id: String,
-    pub message: String,
+    /// The invariant, e.g. `TEMPO-TIP20-SUPPLY-CAP`, the subject that broke it and how.
+    pub violation: Violation,
     pub scope: InvariantScope,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum InvariantScope {
-    Transaction { block_index: u64, tx_index: u64 },
+    Transaction { block_index: u64, tx: TxIndex },
     Block { block_index: u64 },
+    PostBlock { block_index: u64 },
     Execution,
+}
+
+/// Which transaction of a block a receipt or an invariant failure is about. Receipts list both
+/// kinds in execution order; each kind is counted on its own.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub enum TxIndex {
+    /// The transaction at this index of the block's [`TempoBlock::txs`].
+    Input(u64),
+    /// The transaction at this index among those the chain's block builder added, such as a
+    /// zone's `advanceTempo`.
+    Synthesized(u64),
 }
 
 /// The outcome of a [`TempoHarnessInput`], in the variant of the same name.
@@ -283,6 +340,8 @@ pub struct TempoExecutionOutcome {
     pub error: ErrorClass,
     /// Receipts of the blocks that applied, in order.
     pub receipts: Vec<TxReceiptOutput>,
+    /// What each block that applied commits to in its header, in order.
+    pub blocks: Vec<BlockOutput>,
     /// The state root of `final_state`. `None` for an exact pre-state, which holds only part of the
     /// state.
     pub state_root: Option<B256>,
@@ -296,7 +355,8 @@ pub struct TempoExecutionOutcome {
     pub invariant_failures: Vec<InvariantFailure>,
     /// By invariant ID, how many subjects (tokens, accounts, signatures...) each judged after a
     /// step, for how many its precondition held (armed), and how many broke it (fired). An
-    /// invariant that is never armed checks nothing.
+    /// invariant that is never armed checks nothing. Only invariants that judged a subject are
+    /// listed: one of [`TempoHarnessCapabilities::invariants`] missing here never applied.
     pub invariant_counts: BTreeMap<String, Counts>,
 }
 
@@ -309,6 +369,25 @@ pub struct TempoHarnessCapabilities {
     pub git_revision: String,
     pub supported_hardforks: NonEmpty<TempoHardfork>,
     pub supported_inputs: NonEmpty<HarnessInputKind>,
+    /// Every invariant the harness knows, whether or not any input applies it.
+    pub invariants: Vec<InvariantInfo>,
+}
+
+/// An invariant a harness checks, as its catalog describes it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct InvariantInfo {
+    /// The ID its counts and failures carry, e.g. `TEMPO-TIP20-SUPPLY-CAP`.
+    pub id: String,
+    /// The invariant in one sentence.
+    pub doc: String,
+    /// The specification that states it, such as `TIP-1107`.
+    pub tip: Option<String>,
+    /// The IDs of earlier invariants, such as Solidity ones, that it replaces.
+    pub covers: Vec<String>,
+    /// The first hardfork it applies at, every one when `None`.
+    pub since: Option<TempoHardfork>,
+    /// The first hardfork it no longer applies at, `None` if it never stops.
+    pub until: Option<TempoHardfork>,
 }
 
 /// What changed, overall and at each step of each block that applied.
@@ -324,8 +403,11 @@ pub struct StateDiff {
 pub struct BlockChanges {
     /// System calls before the transactions.
     pub pre_block: StateChanges,
-    /// One entry per transaction, in order.
+    /// One entry per transaction of the input, in order: `txs[i]` is [`TxIndex::Input`]`(i)`'s.
     pub txs: Vec<StateChanges>,
+    /// One entry per transaction the chain added, in order: `synthesized[i]` is
+    /// [`TxIndex::Synthesized`]`(i)`'s.
+    pub synthesized: Vec<StateChanges>,
     /// System calls after the transactions.
     pub post_block: StateChanges,
 }
@@ -383,10 +465,21 @@ impl ResultGas {
     }
 }
 
+/// The header commitments of a block that applied.
+#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct BlockOutput {
+    pub gas_used: u64,
+    /// The root of all the block's receipts, including those of transactions the chain's block
+    /// builder added.
+    pub receipts_root: B256,
+    /// The hash of the block access list execution built, if it built one.
+    pub bal_hash: Option<B256>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct TxReceiptOutput {
     pub block_index: u64,
-    pub tx_index: u64,
+    pub tx: TxIndex,
     pub outcome: TxOutcome,
     pub gas: ResultGas,
     pub cumulative_gas_used: u64,

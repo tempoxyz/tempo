@@ -44,7 +44,7 @@ use crate::{
     signature_verifier::SignatureVerifier,
     stablecoin_dex::StablecoinDEX,
     storage::{
-        StorageCtx,
+        FieldLayout, StorageCtx,
         actions::StorageActions,
         evm::{EvmPrecompileStorageProvider, EvmStorageExt, Frame},
     },
@@ -178,10 +178,10 @@ sol! {
 
 /// Returns whether `address` runs a native Tempo precompile under `spec`.
 ///
-/// From T15, every `ZONE_PORTAL_PREFIX` address dispatches to the native ZonePortal, which
+/// From T16, every `ZONE_PORTAL_PREFIX` address dispatches to the native ZonePortal, which
 /// takes precedence over the ERC-1167 proxy code installed by the factory.
 fn is_tempo_precompile(address: &Address, spec: TempoHardfork) -> bool {
-    address.is_precompile(spec) || (spec.is_t15() && address.zone_portal_id().is_some())
+    address.is_precompile(spec) || (spec.is_t16() && address.zone_portal_id().is_some())
 }
 
 /// Tempo's built-in and protocol precompiles for EVM2.
@@ -382,7 +382,44 @@ where
     }
 }
 
-/// Asserts that `result` is a reverted output whose bytes decode to `expected_error`.
+/// How a Tempo precompile lays out its persistent storage slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageLayout {
+    /// Solidity-compatible fields at fixed slots and hashed mappings or dynamic arrays.
+    Fields(&'static [FieldLayout]),
+    /// Slots keyed directly by left-padded account address holding a low-order `value_bytes` value.
+    AddressKeyed { value_bytes: usize },
+}
+
+/// The storage layout of the Tempo precompile at `address`, or `None` for any other address.
+pub fn storage_layout(address: Address) -> Option<StorageLayout> {
+    use StorageLayout::{AddressKeyed, Fields};
+
+    Some(match address {
+        TIP20_FACTORY_ADDRESS => Fields(tip20_factory::slots::FIELDS),
+        TIP20_CHANNEL_RESERVE_ADDRESS => Fields(tip20_channel_reserve::slots::FIELDS),
+        ADDRESS_REGISTRY_ADDRESS => Fields(address_registry::slots::FIELDS),
+        TIP403_REGISTRY_ADDRESS => Fields(tip403_registry::slots::FIELDS),
+        TIP_FEE_MANAGER_ADDRESS => Fields(tip_fee_manager::slots::FIELDS),
+        STABLECOIN_DEX_ADDRESS => Fields(stablecoin_dex::slots::FIELDS),
+        NONCE_PRECOMPILE_ADDRESS => Fields(nonce::slots::FIELDS),
+        CONFIGURABLE_ACCOUNT_ADDRESS => Fields(configurable_account::slots::FIELDS),
+        VALIDATOR_CONFIG_ADDRESS => Fields(validator_config::slots::FIELDS),
+        ACCOUNT_KEYCHAIN_ADDRESS => Fields(account_keychain::slots::FIELDS),
+        VALIDATOR_CONFIG_V2_ADDRESS => Fields(validator_config_v2::slots::FIELDS),
+        SIGNATURE_VERIFIER_ADDRESS => Fields(signature_verifier::slots::FIELDS),
+        RECEIVE_POLICY_GUARD_ADDRESS => Fields(receive_policy_guard::slots::FIELDS),
+        STORAGE_CREDITS_ADDRESS => AddressKeyed {
+            value_bytes: size_of::<u64>(),
+        },
+        CURRENT_COMMITTEE_ADDRESS => Fields(current_committee::slots::FIELDS),
+        ZONE_FACTORY_ADDRESS => Fields(zone_factory::slots::FIELDS),
+        ZONE_VERIFIER_ADDRESS => Fields(zone_verifier::slots::FIELDS),
+        _ if address.is_tip20() => Fields(tip20::slots::FIELDS),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 pub fn expect_precompile_revert<E>(result: &PrecompileResult, expected_error: E)
 where
@@ -522,6 +559,22 @@ mod tests {
             .execute(evm, &message, &mut gas)
             .expect("Tempo precompile must be registered");
         (result, gas)
+    }
+
+    #[test]
+    fn test_every_system_precompile_has_a_storage_layout() {
+        for (address, _) in SYSTEM_PRECOMPILES {
+            assert!(storage_layout(*address).is_some(), "{address}");
+        }
+        assert_eq!(
+            storage_layout(STORAGE_CREDITS_ADDRESS),
+            Some(StorageLayout::AddressKeyed { value_bytes: 8 })
+        );
+        assert_eq!(
+            storage_layout(PATH_USD_ADDRESS),
+            Some(StorageLayout::Fields(tip20::slots::FIELDS))
+        );
+        assert_eq!(storage_layout(Address::ZERO), None);
     }
 
     #[test]

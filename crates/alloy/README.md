@@ -71,14 +71,17 @@ Use `TempoAccountsWallet::from_store(path)` for a non-default store. A request
 with an explicit `key_id` pins that key: if it expires or disappears before
 signing, the wallet returns an error instead of silently switching credentials.
 
-This crate also exposes bindings for all Tempo precompiles, such as [TIP20](https://docs.tempo.xyz/protocol/tip20/overview):
+This crate also exposes bindings for all Tempo precompiles, such as [TIP20](https://tempo.com/developers/docs/protocol/tip20/overview):
 
 ```rust,no_run
 use alloy::{
     primitives::{U256, address},
     providers::ProviderBuilder,
 };
-use tempo_alloy::{TempoNetwork, contracts::precompiles::ITIP20};
+use tempo_alloy::{
+    TempoNetwork,
+    contracts::precompiles::{ITIP20, PATH_USD_ADDRESS},
+};
  
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -87,14 +90,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
  
     let token = ITIP20::new( 
-        address!("0x20c0000000000000000000000000000000000001"), // AlphaUSD 
+        PATH_USD_ADDRESS, // pathUSD
         provider, 
     ); 
  
     let receipt = token 
         .transfer( 
             address!("0x742d35Cc6634C0532925a3b844Bc9e7595f0bEbb"), 
-            U256::from(100).pow(U256::from(10e6)), // 100 tokens (6 decimals) 
+            U256::from(100_000_000), // 100 pathUSD (6 decimals)
         ) 
         .send() 
         .await?

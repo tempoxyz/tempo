@@ -92,6 +92,11 @@ impl ResolvedForks {
             .ok_or_else(|| eyre!("no Tempo fork is active at genesis anchor timestamp {timestamp}"))
     }
 
+    /// Returns whether `fork` has an activation time.
+    pub(crate) fn is_scheduled(&self, fork: TempoHardfork) -> bool {
+        self.activations.contains_key(&fork)
+    }
+
     pub(crate) fn validate_chain_id(&self, chain_id: u64) -> eyre::Result<()> {
         if let Some(parent_chain_id) = self.parent_chain_id {
             let expected = decode_l1_chain_id(chain_id)?;

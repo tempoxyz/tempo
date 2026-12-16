@@ -13,6 +13,27 @@ use alloc::format;
 use alloy_primitives::{Address, B256, Bytes, keccak256};
 use alloy_sol_types::SolValue;
 
+crate::sol! {
+    /// A withdrawal as the portal took it before T15, without `senderOrg`.
+    #[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
+    struct LegacyWithdrawal {
+        address token;
+        bytes32 senderTag;
+        address to;
+        uint128 amount;
+        bytes32 memo;
+        uint64 gasLimit;
+        uint64 fallbackNonce;
+        bytes callbackData;
+        bytes encryptedSender;
+    }
+
+    /// `processWithdrawals` as the portal took it before T15.
+    interface LegacyZonePortal {
+        function processWithdrawals(LegacyWithdrawal[] calldata withdrawals, bytes32 remainingQueue) external;
+    }
+}
+
 /// Maximum UTF-8 byte length of each enabled token metadata string.
 pub const MAX_TOKEN_METADATA_BYTES: usize = 31;
 
@@ -44,6 +65,17 @@ crate::sol! {
             uint64 fallbackNonce;
             bytes callbackData;
             bytes encryptedSender;
+            uint64 senderOrg;
+        }
+
+        /// TIP-1150 token-queue entry: what its payout reads.
+        struct QueuedWithdrawal {
+            address to;
+            uint64 fallbackNonce;
+            bool partlyPaid;
+            bytes32 senderTag;
+            uint128 remaining;
+            bytes32 memo;
         }
 
         /// Deposit payload (ECIES-encrypted recipient and memo).
@@ -111,6 +143,20 @@ crate::sol! {
             address tempoRefundRecipient,
             uint64 depositNumber
         );
+
+        /// TIP-1094: a TIP-20 transfer to a zone deposit address was queued.
+        event VirtualDepositMade(
+            bytes32 indexed newCurrentDepositQueueHash,
+            address indexed originator,
+            address token,
+            address destination,
+            uint128 netAmount,
+            uint128 fee,
+            uint64 depositNumber,
+            bool hasMemo,
+            bytes32 memo
+        );
+        event AddressVersionsRetired(uint8 minimumVersion);
 
         /// Event emitted when a new TIP-20 token is enabled for bridging.
         /// Includes token metadata so the zone can create a matching TIP-20.
@@ -201,7 +247,22 @@ crate::sol! {
 
         event RoleUpdated(address indexed account, Role prev, Role next);
         event EnforcementModesUpdated(bool accessMode, bool gatewayMode);
-        event TransfersEnabledUpdated(bool enabled);
+        event IdentityConfigUpdated(address registrar, bool enforced);
+        event WithdrawalLimitSet(address indexed token, uint128 maxAmount, uint64 period);
+        event WithdrawalQueued(
+            address indexed token,
+            uint256 indexed queueIndex,
+            address to,
+            uint128 amount,
+            bytes32 senderTag,
+            uint64 fallbackNonce
+        );
+        event QueuedWithdrawalPaid(
+            address indexed token,
+            uint256 indexed queueIndex,
+            uint128 paid,
+            uint128 remaining
+        );
         event SequencerSetUpdated(uint64 indexed nonce, uint8 threshold, address[] sequencers);
 
         /// Emitted when block-production leadership transitions to a new sequencer.
@@ -239,6 +300,7 @@ crate::sol! {
         error InvalidCiphertextLength(uint256 actual, uint256 expected);
         error InvalidProofOfPossession();
         error DepositTooSmall();
+        error DepositGasFloorNotMet();
         error TokenEnablementBlockCapacityExceeded(uint64 maximum);
         error TokenMetadataTooLong();
         error GasFeeRateTooHigh();
@@ -253,10 +315,15 @@ crate::sol! {
         error InvalidQuorumCertificate();
         error CallbackDidNotReturnToZone();
         error InvalidBouncebackRecipient();
+        error AddressVersionRetired(uint8 version);
+        error InvalidVersionRetirement(uint8 minimumVersion);
+        error InvalidVirtualDeposit();
         error TokenNotEnabled();
         error DepositBlockCapacityExceeded(uint64 maximum);
         error InvalidCallbackTarget();
         error AccountNotAllowed(address account);
+        error WithdrawalLimitTightened();
+        error InvalidWithdrawalLimit();
         error InvalidLeader();
         error ActiveLeaderRemoved();
         error LeaderAlreadyUpdatedThisBlock();
@@ -267,12 +334,23 @@ crate::sol! {
         function zoneId() external view returns (uint32);
         function admin() external view returns (address);
         function messenger() external view returns (address);
+        function callbackSenderOrg() external view returns (uint64);
         function isAccessEnforced() external view returns (bool);
         function setAccessMode(bool enforced) external;
         function isGatewayOpen() external view returns (bool);
         function setGatewayMode(bool enforced) external;
-        function transfersEnabled() external view returns (bool);
-        function setTransfersEnabled(bool enabled) external;
+        function isIdentityEnforced() external view returns (bool);
+        function setIdentityConfig(address registrar, bool enforced) external;
+        /// TIP-1094: called by native TIP-20 routing after crediting the portal. Active from T15.
+        function depositVirtual(
+            address originator,
+            uint128 grossAmount,
+            address destination,
+            bool hasMemo,
+            bytes32 memo
+        ) external returns (bytes32 newCurrentDepositQueueHash);
+        function minimumAddressVersion() external view returns (uint8);
+        function retireAddressVersionsBelow(uint8 minimumVersion) external;
         function hasRole(address account, Role role) external view returns (bool);
         function setAllowedAccount(address account, bool allowed) external;
         function setGateway(address account, bool allowed) external;
@@ -306,12 +384,32 @@ crate::sol! {
         function MAX_TOKEN_METADATA_BYTES() external view returns (uint256);
         function areDepositsActive(address token) external view returns (bool);
         function tokenConfig(address token) external view returns (TokenConfig memory);
-        function initialize(uint32 zoneId, address initialToken, bool accessMode, bool gatewayMode, address[] calldata allowedAccounts, address[] calldata zoneGateways, address messenger, address admin, address[] calldata sequencers, uint8 threshold, address verifier, string calldata rpcUrl) external;
-        function deliverWithdrawal(address token, address target, uint128 amount, bytes32 senderTag, uint64 gasLimit, bytes calldata data) external;
+        function initialize(uint32 zoneId, address initialToken, bool accessMode, bool gatewayMode, address[] calldata allowedAccounts, address[] calldata zoneGateways, address admin, address messenger, address[] calldata sequencers, uint8 threshold, address verifier, string calldata rpcUrl) external;
+        function deliverWithdrawal(address token, address target, uint128 amount, bytes32 senderTag, uint64 senderOrg, uint64 gasLimit, bytes calldata data) external;
         function MAX_DEPOSITS_PER_TEMPO_BLOCK() external view returns (uint64);
+        /// Pre-T15 only.
         function MAX_UNPROCESSED_DEPOSITS() external view returns (uint64);
+        function DEPOSITS_PER_BUCKET() external view returns (uint64);
+        function DEPOSIT_BUCKETS_PRUNED_PER_CALL() external view returns (uint64);
+        function DEPOSIT_GAS_FLOOR() external view returns (uint256);
+        function depositBucketBase() external view returns (uint64);
+        function nextDepositBucketToPrune() external view returns (uint64);
+        function depositBuckets(uint256 index) external view returns (bytes32 hash);
         function MAX_UNPROCESSED_TOKEN_ENABLEMENTS() external view returns (uint64);
         function MAX_WITHDRAWAL_GAS_LIMIT() external view returns (uint64);
+        function setWithdrawalLimit(address token, uint128 maxAmount, uint64 period) external;
+        function withdrawalLimit(address token)
+            external
+            view
+            returns (uint128 maxAmount, uint64 period, uint128 available);
+        function queuedWithdrawals(address token) external view returns (uint64 head, uint64 tail);
+        function queuedWithdrawalAt(address token, uint256 index)
+            external
+            view
+            returns (QueuedWithdrawal memory);
+        function processQueuedWithdrawals(address token, uint256 maxEntries)
+            external
+            returns (uint256 completed);
         function paused() external view returns (bool);
         function pauseExpiry() external view returns (uint64);
         function abdicationEffectiveAt(Capability capability) external view returns (uint64);
@@ -742,6 +840,7 @@ impl Withdrawal {
         event: &IZoneOutbox::WithdrawalRequested,
         tx_hash: B256,
         encrypted_sender: Bytes,
+        sender_org: u64,
     ) -> Self {
         Self {
             token: event.token,
@@ -753,12 +852,34 @@ impl Withdrawal {
             fallbackNonce: event.fallbackNonce,
             callbackData: event.data.clone(),
             encryptedSender: encrypted_sender,
+            senderOrg: sender_org,
         }
     }
 
     /// Hash this withdrawal as one link in a withdrawal queue.
+    ///
+    /// A withdrawal in org 0 hashes without `senderOrg`, as every withdrawal did before T15, so
+    /// withdrawals queued before T15 keep their hashes. Any other withdrawal commits its org.
     pub fn hash_with_tail(&self, tail: B256) -> B256 {
-        keccak256((self.clone(), tail).abi_encode_params())
+        if self.senderOrg != 0 {
+            return keccak256((self.clone(), tail).abi_encode_params());
+        }
+        keccak256((self.to_legacy(), tail).abi_encode_params())
+    }
+
+    /// This withdrawal without `senderOrg`, as the portal took it before T15.
+    pub fn to_legacy(&self) -> LegacyWithdrawal {
+        LegacyWithdrawal {
+            token: self.token,
+            senderTag: self.senderTag,
+            to: self.to,
+            amount: self.amount,
+            memo: self.memo,
+            gasLimit: self.gasLimit,
+            fallbackNonce: self.fallbackNonce,
+            callbackData: self.callbackData.clone(),
+            encryptedSender: self.encryptedSender.clone(),
+        }
     }
 
     /// Compute the withdrawal queue hash for a slice of withdrawals.

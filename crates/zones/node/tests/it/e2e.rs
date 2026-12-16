@@ -7,7 +7,7 @@
 
 use std::{net::TcpListener, time::Duration};
 
-use alloy::primitives::{Address, B256, Bytes, U256, address};
+use alloy::primitives::{Address, B256, Bytes, U256};
 use alloy_consensus::{BlockHeader, Transaction};
 use alloy_eips::NumHash;
 use alloy_network::{ReceiptResponse, TransactionBuilder as _};
@@ -30,12 +30,11 @@ use zone_primitives::constants::zone_chain_id;
 
 use crate::utils::{
     DEFAULT_POLL, DEFAULT_TIMEOUT, L1Fixture, PolicySeed, TIP20_TX_GAS, WITHDRAWAL_TX_GAS, ZoneL1,
-    ZoneLaunch, ZoneTestNode, approve_outbox, leader_p2p_config, local_dev_zone_account,
-    next_unique_chain_id, poll_until, seed_fixture_for_zone, seed_raw_tip403_policy,
-    seed_raw_tip403_token_policy, start_chain_id_rpc, start_local_p2p_cluster,
-    start_local_zone_with_fixture,
+    ZoneLaunch, ZoneTestNode, approve_outbox, dev_account, leader_p2p_config,
+    local_dev_zone_account, next_unique_chain_id, poll_until, seed_fixture_for_zone,
+    seed_raw_tip403_policy, seed_raw_tip403_token_policy, signer_at, start_chain_id_rpc,
+    start_local_p2p_cluster, start_local_zone_with_fixture,
 };
-use tempo_primitives::test_utils::signers;
 
 const CONTRACT_CREATION_TX_GAS: u64 = 1_000_000;
 const LEADER_INCLUSION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -126,8 +125,8 @@ async fn test_p2p_follower_tracks_leader_balance() -> eyre::Result<()> {
     follower.l1_block_tracker().record(anchor)?;
     follower.wait_for_block_number(1, DEFAULT_TIMEOUT).await?;
 
-    let depositor = address!("0x0000000000000000000000000000000000001234");
-    let recipient = address!("0x0000000000000000000000000000000000005678");
+    let depositor = dev_account(200);
+    let recipient = dev_account(201);
     let amount = 1_000_000_u128;
     let deposit = fixture.make_deposit(PATH_USD_ADDRESS, depositor, recipient, amount);
     let observed = fixture.portal_events_from_deposits(std::slice::from_ref(&deposit));
@@ -161,7 +160,7 @@ async fn test_p2p_follower_tracks_leader_balance() -> eyre::Result<()> {
     // Submit only to the follower. Its local pool admission is forwarded as canonical EIP-2718
     // bytes, then independently validated by the leader pool for the next L1-derived build.
     let (follower_wallet, sender) = local_dev_zone_account(&follower)?;
-    let transfer_recipient = address!("0x0000000000000000000000000000000000009abc");
+    let transfer_recipient = dev_account(202);
     fixture.seed_transfer_recipient(transfer_recipient)?;
     let sender_deposit = fixture.make_deposit(PATH_USD_ADDRESS, sender, sender, amount);
     let observed = fixture.portal_events_from_deposits(std::slice::from_ref(&sender_deposit));
@@ -297,9 +296,9 @@ async fn test_p2p_follower_enforces_policy_change_at_anchor_block() -> eyre::Res
         .map_err(|_| eyre::eyre!("cluster must have three nodes"))?;
 
     // Alice funds the transfer; Bob becomes blacklisted at the next L1 anchor.
-    let [alice_signer] = signers();
+    let alice_signer = signer_at(209);
     let alice = alice_signer.address();
-    let bob = address!("0x0000000000000000000000000000000000000B0B");
+    let bob = dev_account(203);
 
     // --- Block 1: fund Alice while pathUSD is still allow-all (anchor L1#1). ---
     let deposit_amount: u128 = 1_000_000;
@@ -454,8 +453,8 @@ async fn test_deposit_via_queue_injection() -> eyre::Result<()> {
 
     let (zone, mut fixture) = start_local_zone_with_fixture(10).await?;
 
-    let depositor = address!("0x0000000000000000000000000000000000001234");
-    let recipient = address!("0x0000000000000000000000000000000000005678");
+    let depositor = dev_account(200);
+    let recipient = dev_account(201);
     let deposit_amount: u128 = 1_000_000; // 1 pathUSD (6 decimals)
 
     let balance = fixture
@@ -510,9 +509,9 @@ async fn test_multiple_deposits_across_blocks() -> eyre::Result<()> {
 
     let (zone, mut fixture) = start_local_zone_with_fixture(10).await?;
 
-    let alice = address!("0x000000000000000000000000000000000000A11C");
-    let bob = address!("0x0000000000000000000000000000000000000B0B");
-    let sender = address!("0x0000000000000000000000000000000000001111");
+    let alice = dev_account(204);
+    let bob = dev_account(203);
+    let sender = dev_account(205);
 
     // Block 1: deposit to Alice
     let d1 = fixture.make_deposit(PATH_USD_ADDRESS, sender, alice, 500_000);
@@ -575,8 +574,8 @@ async fn test_zone_rejects_fork_of_consumed_l1_history() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
     let (zone, mut fixture) = start_local_zone_with_fixture(10).await?;
-    let alice = address!("0x000000000000000000000000000000000000A11C");
-    let bob = address!("0x0000000000000000000000000000000000000B0B");
+    let alice = dev_account(204);
+    let bob = dev_account(203);
     let amount = 1_000_000u128;
 
     let parent = fixture.next_block();
@@ -715,9 +714,9 @@ async fn test_two_zones_independent_deposits() -> eyre::Result<()> {
     seed_fixture_for_zone(&fixture, &zone1, 20);
     seed_fixture_for_zone(&fixture, &zone2, 20);
 
-    let sender = address!("0x0000000000000000000000000000000000001111");
-    let alice = address!("0x000000000000000000000000000000000000A11C");
-    let bob = address!("0x0000000000000000000000000000000000000B0B");
+    let sender = dev_account(205);
+    let alice = dev_account(204);
+    let bob = dev_account(203);
 
     // L1 block 1: deposit to Alice on zone1, empty on zone2
     let b1 = fixture.next_block();
@@ -828,8 +827,8 @@ async fn test_zone_inbox_events_on_deposit() -> eyre::Result<()> {
 
     let (zone, mut fixture) = start_local_zone_with_fixture(10).await?;
 
-    let sender = address!("0x0000000000000000000000000000000000001111");
-    let recipient = address!("0x0000000000000000000000000000000000002222");
+    let sender = dev_account(205);
+    let recipient = dev_account(206);
     let deposit_amount: u128 = 5_000_000;
 
     fixture
@@ -899,13 +898,13 @@ async fn test_large_deposit_batch() -> eyre::Result<()> {
 
     let (zone, mut fixture) = start_local_zone_with_fixture(10).await?;
 
-    let sender = address!("0x0000000000000000000000000000000000001111");
+    let sender = dev_account(205);
     let num_deposits = 10u128;
     let amount_each: u128 = 100_000;
 
     // Build 10 deposits to different recipients in one L1 block
     let recipients: Vec<Address> = (0..num_deposits)
-        .map(|i| Address::with_last_byte((i + 1) as u8))
+        .map(|i| dev_account(300 + i as u32))
         .collect();
     let deposits: Vec<_> = recipients
         .iter()
@@ -1059,7 +1058,7 @@ async fn submit_withdrawals(
     for (offset, amount) in amounts.iter().copied().enumerate() {
         pending.push(
             outbox
-                .requestWithdrawal(
+                .requestWithdrawal_0(
                     PATH_USD_ADDRESS,
                     dev_address,
                     amount,
@@ -1140,7 +1139,8 @@ async fn test_withdrawal_request_finalizes_same_block() -> eyre::Result<()> {
     let withdrawal_tx_hash = requested_log
         .transaction_hash
         .ok_or_else(|| eyre::eyre!("WithdrawalRequested log missing transaction hash"))?;
-    let withdrawal = Withdrawal::from_requested_event(requested, withdrawal_tx_hash, Bytes::new());
+    let withdrawal =
+        Withdrawal::from_requested_event(requested, withdrawal_tx_hash, Bytes::new(), 0);
     let expected_hash = Withdrawal::queue_hash(&[withdrawal]);
 
     let finalized_logs = outbox
@@ -1249,6 +1249,7 @@ async fn test_multiple_withdrawals_finalize_in_one_batch() -> eyre::Result<()> {
             requested,
             tx_hash,
             Bytes::new(),
+            0,
         ));
     }
     let expected_hash = Withdrawal::queue_hash(&withdrawals);
@@ -1386,7 +1387,8 @@ async fn test_current_only_block_finalizes_at_batch_boundary() -> eyre::Result<(
     let withdrawal_tx_hash = requested_log
         .transaction_hash
         .ok_or_else(|| eyre::eyre!("WithdrawalRequested log missing transaction hash"))?;
-    let withdrawal = Withdrawal::from_requested_event(requested, withdrawal_tx_hash, Bytes::new());
+    let withdrawal =
+        Withdrawal::from_requested_event(requested, withdrawal_tx_hash, Bytes::new(), 0);
     assert_eq!(
         finalized_logs[0].0.withdrawalQueueHash,
         Withdrawal::queue_hash(&[withdrawal])
@@ -1436,7 +1438,7 @@ async fn test_withdrawal_request_rejects_over_max_callback_gas() -> eyre::Result
     let max_callback_gas = outbox.MAX_WITHDRAWAL_GAS_LIMIT().call().await?;
 
     let withdrawal_pending = outbox
-        .requestWithdrawal(
+        .requestWithdrawal_0(
             PATH_USD_ADDRESS,
             dev_address,
             250_000,

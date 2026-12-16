@@ -1,9 +1,9 @@
 //! Native ZonePortal: the Solidity-compatible storage layout of every portal account and, from
-//! T15, the precompile that runs it.
+//! T16, the precompile that runs it.
 //!
-//! Before T15, calls to a portal execute the ERC-1167 proxy and the canonical Solidity
+//! Before T16, calls to a portal execute the ERC-1167 proxy and the canonical Solidity
 //! implementation at `ZONE_PORTAL_IMPL_ADDRESS`, and this type is only a storage handle for the
-//! factory. From T15, every `ZONE_PORTAL_PREFIX` address dispatches here instead, on the same
+//! factory. From T16, every `ZONE_PORTAL_PREFIX` address dispatches here instead, on the same
 //! storage, as TIP-1091 allows once precompiles can make the portal's external calls.
 //!
 //! The port follows `ZonePortal.sol` function by function. Every call the Solidity makes to
@@ -53,6 +53,13 @@ pub struct PortalEncryptionKeyEntry {
     activation_block: u64,
 }
 
+/// Deposit-queue checkpoint stored by ZonePortal every `DEPOSITS_PER_BUCKET` entries.
+#[derive(Debug, Clone, Copy, Storable)]
+pub struct PortalDepositBucket {
+    /// Queue hash through the checkpoint entry.
+    pub hash: B256,
+}
+
 /// Withdrawal queue stored by ZonePortal.
 #[derive(Debug, Clone, Storable)]
 pub struct PortalWithdrawalQueue {
@@ -62,10 +69,39 @@ pub struct PortalWithdrawalQueue {
     slots: Mapping<U256, B256>,
 }
 
+/// TIP-1150 `WithdrawalLimit` stored per token by ZonePortal, two slots.
+#[derive(Debug, Clone, Copy, Storable)]
+pub struct PortalWithdrawalLimit {
+    max_amount: u128,
+    period: u64,
+    available: u128,
+    updated_at: u64,
+}
+
+/// TIP-1150 queued withdrawal record, four slots per entry.
+#[derive(Debug, Clone, Copy, Storable)]
+pub struct PortalQueuedWithdrawal {
+    to: Address,
+    fallback_nonce: u64,
+    partly_paid: bool,
+    sender_tag: B256,
+    remaining: u128,
+    memo: B256,
+}
+
+/// TIP-1150 token queue stored per token by ZonePortal.
+#[derive(Debug, Clone, Storable)]
+pub struct PortalQueuedWithdrawals {
+    head: u64,
+    tail: u64,
+    #[expect(dead_code)]
+    entries: Mapping<U256, PortalQueuedWithdrawal>,
+}
+
 /// Canonical Solidity storage layout of the ZonePortal runtime installed at T10.
 ///
 /// The generated handlers let the native factory initialize a portal without duplicating raw
-/// slot numbers. From T15 the same type is the native portal precompile.
+/// slot numbers. From T16 the same type is the native portal precompile.
 #[contract]
 pub struct ZonePortalStorage {
     admin: Address,
@@ -123,8 +159,23 @@ pub struct ZonePortalStorage {
     last_processed_enabled_token_count: u64,
     /// Whether the token cursor has been initialized, packed into slot 28.
     token_enablement_cursor_initialized: bool,
-    /// Whether zone-internal TIP-20 transfers are enabled, packed into slot 28.
-    transfers_enabled: bool,
+    /// ZoneIdentity registrar, packed into slot 28 after the token cursor flag.
+    identity_registrar: Address,
+    /// Whether the zone enforces ZoneIdentity org edges, packed into slot 28. Zone-internal TIP-20
+    /// transfers are admitted only while it is set.
+    identity_enforced: bool,
+    /// Deposit-queue checkpoints, stored in slot 29. Empty before bootstrap.
+    deposit_buckets: Vec<PortalDepositBucket>,
+    /// `deposit_count` when checkpoints bootstrapped, stored in slot 30.
+    deposit_bucket_base: u64,
+    /// First checkpoint index not yet pruned, packed into slot 30.
+    next_deposit_bucket_to_prune: u64,
+    /// TIP-1094 version floor packed after the deposit cursors in slot 30.
+    minimum_address_version: u8,
+    /// TIP-1150 per-token withdrawal limits, stored as a Solidity mapping in slot 31.
+    withdrawal_limits: Mapping<Address, PortalWithdrawalLimit>,
+    /// TIP-1150 per-token withdrawal queues, stored as a Solidity mapping in slot 32.
+    queued_withdrawals: Mapping<Address, PortalQueuedWithdrawals>,
 }
 
 impl ZonePortalStorage {

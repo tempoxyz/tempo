@@ -20,7 +20,7 @@ assert equal $existing.fee_token any_tip20
 assert equal (txgen-parse-tip20-scenario public).recipient users
 
 # Alias resolution must retain the actual mix and state-bloat setup.
-let mix = (^uv run --no-project --with yq==3.4.3 yq -c .mix $default.spec_path | from json)
+let mix = (^uv run --no-project --with yq==3.4.3 --with pyyaml==6.0.4 yq -c .mix $default.spec_path | from json)
 assert equal ($mix | get weight | math sum) 100
 txgen-configure-existing-recipients-env $default.spec_path 1000 4
 txgen-configure-existing-recipients-env $default.spec_path 1024 4
@@ -84,7 +84,7 @@ for preset in [zone-earn-mix bridge-mix] {
     assert equal ($spec.spec_path | path basename) $"($preset).yml"
     assert ($preset in $TXGEN_HELPER_ALWAYS_FUND_PRESETS)
     assert equal (txgen-scenario-metadata-args $preset $spec.spec_path) ["-m" $"preset=($preset)" "-m" $"scenario=($preset)"]
-    let mix = (^uv run --no-project --with yq==3.4.3 yq -c .mix $spec.spec_path | from json)
+    let mix = (^uv run --no-project --with yq==3.4.3 --with pyyaml==6.0.4 yq -c .mix $spec.spec_path | from json)
     assert equal ($mix | get weight | math sum) 100
 }
 assert ("zone-earn-mix" in $TXGEN_HELPER_PUBLIC_MIX_PRESETS)
@@ -140,7 +140,7 @@ let neobank_dir = (mktemp -d)
 let neobank_spec = (txgen-resolve-bench-spec neobank-generic)
 assert ("neobank-generic" in $TXGEN_HELPER_PUBLIC_MIX_PRESETS)
 assert ("neobank-generic" in $TXGEN_HELPER_ALWAYS_FUND_PRESETS)
-assert equal ((^uv run --no-project --with yq==3.4.3 yq -c .mix $neobank_spec.spec_path | from json) | get weight | math sum) 100
+assert equal ((^uv run --no-project --with yq==3.4.3 --with pyyaml==6.0.4 yq -c .mix $neobank_spec.spec_path | from json) | get weight | math sum) 100
 let neobank_path = (txgen-prepare-public-mix-preset $neobank_spec.spec_path 1000 40 2 1337 --out-dir $neobank_dir)
 let neobank = (open $neobank_path)
 let neobank_cards = ($neobank.mix | get template | where { |name| $name | str starts-with "card_settlement_" })
@@ -159,7 +159,7 @@ assert (($neobank.templates.reward_distribution.gas_limit) <= $TXGEN_HELPER_TX_G
 assert equal ($neobank.setup.steps | where id =~ "^dex_wall_" | length) 6
 rm -rf $neobank_dir
 # Module toggles filter neobank-generic's mix before composition; DEX and keychain setup follow it.
-assert equal ($TXGEN_HELPER_NEOBANK_MODULES | values | flatten | sort) ((^uv run --no-project --with yq==3.4.3 yq -c .mix $neobank_spec.spec_path | from json) | get template | sort)
+assert equal ($TXGEN_HELPER_NEOBANK_MODULES | values | flatten | sort) ((^uv run --no-project --with yq==3.4.3 --with pyyaml==6.0.4 yq -c .mix $neobank_spec.spec_path | from json) | get template | sort)
 assert equal (txgen-neobank-modules "") [account deposit earn transfer spend cashout]
 assert equal (txgen-neobank-modules " cashout,spend ") [spend cashout]
 assert (try { txgen-neobank-modules "earn,cards"; false } catch { true })
@@ -194,7 +194,7 @@ let multi_path = (txgen-prepare-public-mix-preset $multi_spec.spec_path 1000 40 
 assert equal ($multi_path | path basename) "neobank-multi.yml"
 let multi = (open $multi_path)
 let copies_path = ($multi_dir | path join neobank-multi-templates.yml)
-let copies = (^uv run --no-project --with yq==3.4.3 yq -c '.templates | to_entries | map({name: .key, pool: .value.from.pool, setup: .value.auth.access_key.from_setup, text: (.value | tojson)})' $copies_path | from json)
+let copies = (^uv run --no-project --with yq==3.4.3 --with pyyaml==6.0.4 yq -c '.templates | to_entries | map({name: .key, pool: .value.from.pool, setup: .value.auth.access_key.from_setup, text: (.value | tojson)})' $copies_path | from json)
 assert ((open --raw $copies_path) =~ 'nonce: \{ uniform: \[0, 18446744073709551615\] \}')
 assert ((open --raw $copies_path) =~ 'choice: \$\{TXGEN_TIP20_TOKENS\}')
 mut user_end = 0
@@ -251,10 +251,10 @@ for instance in $instances {
 }
 assert equal ($multi_weights | columns | where { |key| $key starts-with "payroll-earn/" } | sort) [payroll-earn/cash_out payroll-earn/payroll_existing payroll-earn/payroll_new payroll-earn/public_transfer payroll-earn/reward_distribution payroll-earn/vault_deposit payroll-earn/vault_withdraw payroll-earn/zone_deposit]
 # Only instances with delegated-key spend get keychain setup, over their own slice.
-let keychain = (^uv run --no-project --with yq==3.4.3 yq -c '.append.setup.steps | map({id, pool: .keychain_authorize_pool.accounts.pool, keys: .keychain_authorize_pool.access_keys.range, depends_on})' $multi_path | from json)
+let keychain = (^uv run --no-project --with yq==3.4.3 --with pyyaml==6.0.4 yq -c '.append.setup.steps | map({id, pool: .keychain_authorize_pool.accounts.pool, keys: .keychain_authorize_pool.access_keys.range, depends_on})' $multi_path | from json)
 assert equal ($keychain | get id) [authorize_keychain_full authorize_keychain_card_heavy]
-# Each waits for the prepare_user that funds its slice's last user (one ordered nonce lane).
-assert equal ($keychain.1.depends_on) [$"prepare_user_($multi.accounts.users_card_heavy.range.1 - 1)"]
+# Each waits for every prepare_user step in its slice (parallel 2D nonce lanes).
+assert equal ($keychain.1.depends_on) (($multi.accounts.users_card_heavy.range.0)..<($multi.accounts.users_card_heavy.range.1) | each { |i| $"prepare_user_($i)" })
 assert ($keychain | get depends_on | flatten | all { |id| $id in ($multi.setup.steps | get id) })
 assert equal ($keychain.1.keys) ($multi.accounts.users_card_heavy.range | each { |user| $user + $TXGEN_HELPER_KEYCHAIN_ACCESS_KEYS_START })
 assert equal ($multi.setup.steps | where id =~ "^dex_wall_" | length) 6
@@ -281,7 +281,7 @@ let presets_dir = ($multi_spec.spec_path | path dirname)
 let plain = (txgen-neobank-instances ($presets_dir | path join neobank instances-pipeline-plain-cards.yml))
 assert equal ($plain | get name) [card-heavy earn-app remittance payroll-earn settlement]
 assert equal ($plain | get share | math sum) 100
-let base_mix = ((^uv run --no-project --with yq==3.4.3 yq -c .mix ($presets_dir | path join neobank-generic.yml)) | from json)
+let base_mix = ((^uv run --no-project --with yq==3.4.3 --with pyyaml==6.0.4 yq -c .mix ($presets_dir | path join neobank-generic.yml)) | from json)
 let card_mix = (txgen-neobank-instance-mix $base_mix ($plain | first))
 assert not ("card_settlement" in ($card_mix | get template))
 assert equal ($card_mix | where template == card_spend | get 0.weight) 13
@@ -341,7 +341,7 @@ with-env {TXGEN_NEOBANK_INSTANCES: "contrib/bench/txgen/presets/shapes/examples.
     }
     assert equal ($weights | get "treasury-settlement/public_transfer_memo") (($weights | get "treasury-settlement/dex_swap") * 5 / 2)
     assert equal ($rendered.templates | columns | where { |name| $name =~ '^card-earn-app/card_settlement_' } | length) 18
-    let keychain = (^uv run --no-project --with yq==3.4.3 yq -c '.append.setup.steps | map(.id)' $path | from json)
+    let keychain = (^uv run --no-project --with yq==3.4.3 --with pyyaml==6.0.4 yq -c '.append.setup.steps | map(.id)' $path | from json)
     assert equal $keychain [authorize_keychain_agent_payments]
 }
 for bad in [
@@ -419,14 +419,14 @@ assert equal ($cross.templates.dex_swap.call.args.values | last 2) [{uniform: [1
 txgen-configure-existing-recipients-env $cross_spec.spec_path 1024 4
 assert (($env.TXGEN_EXISTING_RECIPIENTS_END | into int) > 10000)
 # dex.yml keeps its walls through the shared append piece.
-assert equal ((^uv run --no-project --with yq==3.4.3 yq -c '.include' ($cross_spec.spec_path | path dirname | path join dex.yml)) | from json) [dex/walls.yml]
-assert equal ((^uv run --no-project --with yq==3.4.3 yq -c '.append.setup.steps | map(.id)' ($cross_spec.spec_path | path dirname | path join dex walls.yml)) | from json | length) 6
+assert equal ((^uv run --no-project --with yq==3.4.3 --with pyyaml==6.0.4 yq -c '.include' ($cross_spec.spec_path | path dirname | path join dex.yml)) | from json) [dex/walls.yml]
+assert equal ((^uv run --no-project --with yq==3.4.3 --with pyyaml==6.0.4 yq -c '.append.setup.steps | map(.id)' ($cross_spec.spec_path | path dirname | path join dex walls.yml)) | from json | length) 6
 # The access-key mix authorises keys in setup and inline, and pays one merchant account.
 let access_spec = (txgen-resolve-bench-spec access-key-mix)
 assert equal $access_spec.kind static
 assert equal $access_spec.requires_keychain_setup true
 assert equal (txgen-workload-metadata-args access-key-mix $access_spec.spec_path) ["-m" "workload_mix_weighting=gas"]
-let access = (^uv run --no-project --with yq==3.4.3 yq -c '{mix, templates}' $access_spec.spec_path | from json)
+let access = (^uv run --no-project --with yq==3.4.3 --with pyyaml==6.0.4 yq -c '{mix, templates}' $access_spec.spec_path | from json)
 assert equal ($access.mix | get weight | math sum) 100
 assert equal ($access.mix | get template | sort) [access_key_create access_key_rotate keychain_agent_spend keychain_merchant_pull]
 for name in [access_key_create access_key_rotate] {
@@ -443,7 +443,7 @@ assert equal $agentic_spec.kind static
 assert equal $agentic_spec.requires_keychain_setup true
 assert ("agentic" in $TXGEN_HELPER_ALWAYS_FUND_PRESETS)
 assert equal (txgen-workload-metadata-args agentic $agentic_spec.spec_path) ["-m" "workload_mix_weighting=gas"]
-let agentic = (^uv run --no-project --with yq==3.4.3 yq -c '{mix, templates, accounts}' $agentic_spec.spec_path | from json)
+let agentic = (^uv run --no-project --with yq==3.4.3 --with pyyaml==6.0.4 yq -c '{mix, templates, accounts}' $agentic_spec.spec_path | from json)
 assert equal ($agentic.mix | get weight | math sum) 100
 assert equal ($agentic.mix | get template | sort) [access_key_create keychain_agent_spend mpp_charge mpp_session_open]
 assert equal $agentic.accounts.services.range [200000 200016]
@@ -540,4 +540,35 @@ with-env {TXGEN_NEOBANK_SHAPES_GZ_B64: "bm90IGd6aXA="} {
     assert (try { txgen-neobank-inline-shapes $inline_dir; false } catch { true })
 }
 rm -rf $inline_dir
+# Standalone vault presets keep the vault fixture barrier on keyed prepare_user steps.
+for vault_preset in ["vault-deposit" "vault-withdraw"] {
+    let vault_spec = ($multi_spec.spec_path | path dirname | path join $"($vault_preset).yml")
+    let vault_setup_ids = ((open ([ ($vault_spec | path dirname) "vault" "setup.yml" ] | path join)).setup.steps | get id)
+    let prepared_vault_path = (txgen-prepare-vault-preset $vault_spec 3 1337)
+    let prepared_vault = (open $prepared_vault_path)
+    let prep_steps = $prepared_vault.append.setup.steps
+    assert equal ($prep_steps | get id) ["prepare_user_0" "prepare_user_1" "prepare_user_2"]
+    assert equal ($prep_steps | get tx.nonce_key) [1 2 3]
+    assert ($prep_steps | all { |step| $vault_setup_ids | all { |dep| $dep in $step.depends_on } })
+    rm -rf ($prepared_vault_path | path dirname)
+}
 print "Preset, policy setup, state-bloat, and workload metadata checks passed"
+# public-mix-gas reuses public-mix's fixtures and templates with gas-share weights.
+let gas_spec = (txgen-resolve-bench-spec public-mix-gas)
+assert equal ($gas_spec.spec_path | path basename) public-mix-gas.yml
+assert ("public-mix-gas" in $TXGEN_HELPER_PUBLIC_MIX_PRESETS)
+assert ("public-mix-gas" in $TXGEN_HELPER_ALWAYS_FUND_PRESETS)
+let gas_mix = (^uv run --no-project --with yq==3.4.3 --with pyyaml==6.0.4 yq -c .mix $gas_spec.spec_path | from json)
+assert equal ($gas_mix | get weight | math sum) 100
+let names = { |entries| $entries | each { |entry| $entry | get -o template | default ($entry | get -o sequence) } | sort }
+assert equal (do $names $gas_mix) (do $names $mix)
+print "public-mix-gas checks passed"
+# public-mix runs as transaction shares; public-mix-gas as gas shares.
+assert equal (txgen-mix-weighting $public_mix.spec_path) tx
+assert equal (txgen-mix-weighting $gas_spec.spec_path) gas
+let pm_out = (mktemp -d)
+let pm_rendered = (txgen-prepare-public-mix-preset $public_mix.spec_path 1000 4 2 1337 --out-dir $pm_out)
+assert ((txgen-workload-metadata-args public-mix $pm_rendered) | any { |arg| $arg == "workload_mix_weighting=tx" })
+assert equal (^uv run --no-project --with yq==3.4.3 --with pyyaml==6.0.4 yq -c '.templates.keychain_spend.call.args[0]' $public_mix.spec_path | from json) {address_pool: {pool: existing_recipients, select: random}}
+rm -rf $pm_out
+print "public-mix weighting checks passed"

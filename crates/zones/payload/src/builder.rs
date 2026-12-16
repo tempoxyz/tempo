@@ -8,9 +8,8 @@ use crate::{
     abi::{self, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS},
     validate_transfer_calls,
 };
-use alloy_consensus::{SignableTransaction, TxLegacy};
 use alloy_eips::eip4895::Withdrawals;
-use alloy_primitives::{Bytes, TxHash, U256};
+use alloy_primitives::{B256, Bytes, TxHash, U256};
 use alloy_sol_types::SolCall;
 use reth_basic_payload_builder::{
     BuildArguments, BuildOutcome, MissingPayloadBehaviour, PayloadBuilder, PayloadConfig,
@@ -40,15 +39,14 @@ use std::{error::Error, sync::Arc, time::Instant};
 use tempo_evm::{TempoNextBlockEnvAttributes, TempoTxEnv};
 use tempo_payload_types::{EncodedBlock, TempoBuiltPayload};
 use tempo_primitives::{
-    TempoHeader, TempoTxEnvelope,
-    transaction::envelope::{TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE},
+    TempoHeader, TempoTxEnvelope, transaction::envelope::TEMPO_SYSTEM_TX_SENDER,
 };
 use tempo_transaction_pool::{
     StateAwareBestTransactions, TempoTransactionPool, transaction::TempoPooledTransaction,
 };
 use tracing::{error, info, warn};
 use zone_chainspec::ZoneChainSpec;
-use zone_evm::{ZoneEvm, ZoneEvmConfig};
+use zone_evm::{ZoneEvm, ZoneEvmConfig, advance_tempo_tx, system_tx};
 use zone_l1::{PreparedL1Block, TempoStateExt};
 use zone_precompiles::L1StateError;
 use zone_primitives::constants::MAX_RLP_BLOCK_SIZE;
@@ -74,6 +72,29 @@ const BLOCK_SIZE_SAFETY_MARGIN: usize = 1024 * 1024;
 /// Diagnostic retained when upstream Tempo precompile storage stringifies an [`L1StateError`].
 const L1_STORAGE_UNAVAILABLE_ERROR_PREFIX: &str = "Tempo L1 storage unavailable";
 
+/// TIP-1094 FF1 address key. It decrypts every deposit address of its version, so its `Debug`
+/// output is redacted like the zone's other sequencer keys.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct VirtualAddressKey(B256);
+
+impl VirtualAddressKey {
+    /// Wrap a 32-byte FF1 key.
+    pub const fn new(key: B256) -> Self {
+        Self(key)
+    }
+
+    /// The raw key.
+    pub const fn expose(&self) -> B256 {
+        self.0
+    }
+}
+
+impl core::fmt::Debug for VirtualAddressKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("VirtualAddressKey(<redacted>)")
+    }
+}
+
 /// Factory for constructing the zone payload builder.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -81,6 +102,7 @@ pub struct ZonePayloadFactory {
     withdrawal_batch_interval_blocks: u64,
     withdrawal_reveal_encryptor: Option<Arc<dyn WithdrawalRevealEncryptor>>,
     transfer_allowlist: Option<Arc<dyn TransferAllowlist>>,
+    virtual_address_keys: Vec<(u8, VirtualAddressKey)>,
 }
 
 impl ZonePayloadFactory {
@@ -90,7 +112,23 @@ impl ZonePayloadFactory {
             withdrawal_batch_interval_blocks: withdrawal_batch_interval_blocks.max(1),
             withdrawal_reveal_encryptor: None,
             transfer_allowlist: None,
+            virtual_address_keys: Vec::new(),
         }
+    }
+
+    /// TIP-1094: address keys to initialize, each with its version. From T15, each block this
+    /// node builds initializes the lowest listed version that is not yet in state, once the
+    /// version before it is. Keys already initialized are read from state, so a node only needs
+    /// keys it has not rotated in yet.
+    pub fn with_virtual_address_keys(mut self, mut keys: Vec<(u8, VirtualAddressKey)>) -> Self {
+        keys.sort_by_key(|(version, _)| *version);
+        self.virtual_address_keys = keys;
+        self
+    }
+
+    /// TIP-1094: configure `key` as address key version 1.
+    pub fn with_virtual_address_key(self, key: VirtualAddressKey) -> Self {
+        self.with_virtual_address_keys(vec![(1, key)])
     }
 
     pub fn with_withdrawal_reveal_encryptor(
@@ -143,6 +181,7 @@ where
             withdrawal_reveal_encryptor: self.withdrawal_reveal_encryptor.clone(),
             transfer_allowlist: self.transfer_allowlist.clone(),
             metrics: ZonePayloadBuilderMetrics::default(),
+            virtual_address_keys: self.virtual_address_keys.clone(),
         })
     }
 }
@@ -166,6 +205,8 @@ pub struct ZonePayloadBuilder<Provider> {
     /// Accounts that may send and receive TIP-20 transfers. `None` admits every transfer.
     transfer_allowlist: Option<Arc<dyn TransferAllowlist>>,
     metrics: ZonePayloadBuilderMetrics,
+    /// TIP-1094 address key version 1, initialized once when still unset.
+    virtual_address_keys: Vec<(u8, VirtualAddressKey)>,
 }
 
 impl<Provider> PayloadBuilder for ZonePayloadBuilder<Provider>
@@ -313,6 +354,37 @@ where
                 err
             })?;
         drop(prewarming);
+
+        // TIP-1094: the executor accepts key initialization only directly after a full
+        // advanceTempo, at most once per block.
+        if !tempo_import.is_checkpoint_only() && builder.evm().config_spec_id().is_t15() {
+            let next = self
+                .virtual_address_keys
+                .iter()
+                .find(|(version, _)| {
+                    let initialized = |version: u8| {
+                        zone_precompiles::inbox::ZoneInbox::new()
+                            .virtual_address_key(version)
+                            .map(|key| key.is_some())
+                            .unwrap_or(false)
+                    };
+                    read_parent_state(state_provider.as_ref(), || {
+                        !initialized(*version) && (*version == 1 || initialized(*version - 1))
+                    })
+                })
+                .copied();
+            if let Some((version, key)) = next {
+                info!(target: "zone::payload", version, "Initializing TIP-1094 address key");
+                builder
+                    .execute_transaction(build_initialize_virtual_address_key_tx(
+                        version,
+                        key.expose(),
+                        chain_id,
+                    ))
+                    .map(|_| ())
+                    .map_err(PayloadBuilderError::evm)?;
+            }
+        }
 
         if let Some(pool_txs) = pool_txs {
             // Execute pool transactions until either all of them fit or their packed RLP bytes reach
@@ -758,26 +830,14 @@ pub(crate) fn build_finalize_withdrawal_batch_tx(
     encrypted_senders: Vec<Bytes>,
     chain_id: u64,
 ) -> Recovered<TempoTxEnvelope> {
-    let calldata = abi::IZoneOutbox::finalizeWithdrawalBatchCall {
-        count,
-        blockNumber: block_number,
-        encryptedSenders: encrypted_senders,
-    }
-    .abi_encode();
-
-    let tx = TxLegacy {
-        chain_id: Some(chain_id),
-        nonce: 0,
-        gas_price: 0,
-        gas_limit: 0,
-        to: ZONE_OUTBOX_ADDRESS.into(),
-        value: U256::ZERO,
-        input: calldata.into(),
-    };
-
-    Recovered::new_unchecked(
-        TempoTxEnvelope::Legacy(tx.into_signed(TEMPO_SYSTEM_TX_SIGNATURE)),
-        TEMPO_SYSTEM_TX_SENDER,
+    system_tx(
+        chain_id,
+        ZONE_OUTBOX_ADDRESS,
+        abi::IZoneOutbox::finalizeWithdrawalBatchCall {
+            count,
+            blockNumber: block_number,
+            encryptedSenders: encrypted_senders,
+        },
     )
 }
 
@@ -836,7 +896,7 @@ pub fn build_advance_tempo_tx(
     prepared: &PreparedL1Block,
     chain_id: u64,
 ) -> Recovered<TempoTxEnvelope> {
-    build_advance_tempo_tx_from_parts(
+    advance_tempo_tx(
         prepared.header.header(),
         prepared.queued_deposits.clone(),
         prepared.decryptions.clone(),
@@ -850,7 +910,7 @@ pub(crate) fn build_advance_tempo_tx_owned(
     prepared: PreparedL1Block,
     chain_id: u64,
 ) -> Recovered<TempoTxEnvelope> {
-    build_advance_tempo_tx_from_parts(
+    advance_tempo_tx(
         prepared.header.header(),
         prepared.queued_deposits,
         prepared.decryptions,
@@ -859,34 +919,27 @@ pub(crate) fn build_advance_tempo_tx_owned(
     )
 }
 
-fn build_advance_tempo_tx_from_parts(
-    header: &TempoHeader,
-    deposits: Vec<abi::QueuedDeposit>,
-    decryptions: Vec<abi::DecryptionData>,
-    enabled_tokens: Vec<abi::EnabledToken>,
+/// Runs `f` against the parent block's state in a read-only storage context.
+fn read_parent_state<R>(state: &dyn reth_storage_api::StateProvider, f: impl FnOnce() -> R) -> R {
+    use tempo_evm::TempoStateAccess as _;
+    let mut state = state;
+    state.with_read_only_storage_ctx(
+        tempo_chainspec::hardfork::TempoHardfork::T15,
+        tempo_precompiles::storage::StorageActions::disabled(),
+        f,
+    )
+}
+
+/// Build the TIP-1094 `initializeVirtualAddressKey(version, key)` system transaction.
+fn build_initialize_virtual_address_key_tx(
+    version: u8,
+    key: B256,
     chain_id: u64,
 ) -> Recovered<TempoTxEnvelope> {
-    let calldata = abi::IZoneInbox::advanceTempoCall {
-        header: alloy_rlp::encode(header).into(),
-        deposits,
-        decryptions,
-        enabledTokens: enabled_tokens,
-    }
-    .abi_encode();
-
-    let tx = TxLegacy {
-        chain_id: Some(chain_id),
-        nonce: 0,
-        gas_price: 0,
-        gas_limit: 0,
-        to: ZONE_INBOX_ADDRESS.into(),
-        value: U256::ZERO,
-        input: calldata.into(),
-    };
-
-    Recovered::new_unchecked(
-        TempoTxEnvelope::Legacy(tx.into_signed(TEMPO_SYSTEM_TX_SIGNATURE)),
-        TEMPO_SYSTEM_TX_SENDER,
+    system_tx(
+        chain_id,
+        ZONE_INBOX_ADDRESS,
+        abi::IZoneInbox::initializeVirtualAddressKeyCall { version, key },
     )
 }
 
@@ -909,19 +962,10 @@ pub fn build_advance_tempo_headers_tx(
         .iter()
         .map(|header| alloy_rlp::encode(header.header()).into())
         .collect();
-    let calldata = abi::IZoneInbox::advanceTempoHeadersCall { headers }.abi_encode();
-    let tx = TxLegacy {
-        chain_id: Some(chain_id),
-        nonce: 0,
-        gas_price: 0,
-        gas_limit: 0,
-        to: ZONE_INBOX_ADDRESS.into(),
-        value: U256::ZERO,
-        input: calldata.into(),
-    };
-    Ok(Recovered::new_unchecked(
-        TempoTxEnvelope::Legacy(tx.into_signed(TEMPO_SYSTEM_TX_SIGNATURE)),
-        TEMPO_SYSTEM_TX_SENDER,
+    Ok(system_tx(
+        chain_id,
+        ZONE_INBOX_ADDRESS,
+        abi::IZoneInbox::advanceTempoHeadersCall { headers },
     ))
 }
 

@@ -36,8 +36,8 @@ use tempo_primitives::{
     transaction::{Call, KeyAuthorization, TempoSignature, TempoTransaction},
 };
 use test_case::test_case;
-use zone_chainspec::ZoneChainSpec;
-use zone_node::{genesis::genesis_template, rpc::auth::build_token_fields};
+use zone_chainspec::{ZoneChainSpec, genesis_template};
+use zone_node::rpc::auth::build_token_fields;
 use zone_spf::{SpfConfig, prove_zone_batch};
 
 use crate::{
@@ -493,7 +493,7 @@ async fn test_tempo_change_reaches_the_zone(change: Change) -> eyre::Result<()> 
     let withdraw = Call {
         to: ZONE_OUTBOX_ADDRESS.into(),
         value: U256::ZERO,
-        input: IZoneOutbox::requestWithdrawalCall {
+        input: IZoneOutbox::requestWithdrawal_0Call {
             token: ZONE_TOKEN_ADDRESS,
             to: account,
             amount,

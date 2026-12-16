@@ -5,7 +5,7 @@
 
 set -e
 
-ETH_RPC_URL="https://eng:zealous-mayer@rpc-adagietto.tempoxyz.dev"
+ETH_RPC_URL="https://eng:zealous-mayer@rpc-adagietto.tempoxyz.net"
 
 echo "Testing fee-amm with predeployed tokens..."
 

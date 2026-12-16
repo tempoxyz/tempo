@@ -13,10 +13,10 @@ use crate::{
     tip403_registry::TIP403Registry,
 };
 use alloy::{
-    primitives::{Address, B256, IntoLogData, keccak256},
+    primitives::{Address, B256, IntoLogData, keccak256, map::AddressSet},
     sol_types::SolValue,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use tempo_contracts::precompiles::{
     IZoneFactory, ZONE_MESSENGER_ADDRESS, ZONE_VERIFIER_ADDRESS, ZoneFactoryError,
     ZoneFactoryEvent, ZoneInfo, ZonePortalEvent, ZonePortalRole,
@@ -313,8 +313,10 @@ fn validate_closed_loop_config(
         return Ok(());
     }
 
-    let mut seen =
-        HashSet::with_capacity(allowed_accounts.len().saturating_add(zone_gateways.len()));
+    let mut seen = AddressSet::with_capacity_and_hasher(
+        allowed_accounts.len().saturating_add(zone_gateways.len()),
+        Default::default(),
+    );
     seen.extend(allowed_accounts.iter().copied());
     if zone_gateways.iter().any(|gateway| seen.contains(gateway)) {
         return Err(ZoneFactoryError::invalid_closed_loop_config().into());

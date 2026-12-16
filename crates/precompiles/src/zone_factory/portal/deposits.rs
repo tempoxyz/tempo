@@ -338,7 +338,7 @@ mod tests {
 
     /// Runs `f` on a freshly created zone whose portal enforces access and gateway modes.
     fn with_portal(f: impl FnOnce(&mut ZonePortalStorage) -> eyre::Result<()>) -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
         StorageCtx::enter(&mut storage, || {
             TIP20Setup::path_usd(ADMIN).apply()?;
             let mut factory = ZoneFactory::new();
