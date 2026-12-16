@@ -23,6 +23,30 @@ const BASE_SPECS: [SpecId; 7] = [
     SpecId::OSAKA,
 ];
 
+/// Compressed BLS12-381 G1 point at infinity.
+const G1_INFINITY: [u8; 48] = {
+    let mut point = [0; 48];
+    point[0] = 0xc0;
+    point
+};
+
+const ECRECOVER_MSG: [u8; 32] =
+    hex!("456e9aea5e197a1f1af7a3e85a3212fa4049a3ba34c2289b4c860fc0b0c64ef3");
+const ECRECOVER_SIG: [u8; 64] = hex!(
+    "9242685bf161793cc25603c231bc2f568eb630ea16aa137d2664ac8038825608"
+    "4f8ae3bd7535248d0bd448298cc2e2071e56992d0774dc340c368ae950852ada"
+);
+
+const P256_MSG: [u8; 32] = hex!("8d6546721a1d106cf8d27f7326ebae7e83c1592aeb7479b8f7ec9d8d700d464f");
+const P256_SIG: [u8; 64] = hex!(
+    "c3a8544290275003e96a00c562d6784df98c65e75a2f2e1beb90fa0d56c34aed"
+    "42f365eed4000dcc476824ad7f5d4303d58dad2ea9ae6998f27f5a6c52102f4a"
+);
+const P256_PK: [u8; 64] = hex!(
+    "9fad84aeae08bbef7f010014d82cef6a09de2b0cf871b5ce0c4f1d13a59a5934"
+    "07cb45769f1070e2c2470fe5b1bfe63133c0b0cdc64ea4bf3791a8ec2a07fd4f"
+);
+
 #[used]
 #[cfg_attr(
     any(target_os = "linux", target_os = "android"),
@@ -72,30 +96,6 @@ pub(crate) fn warm_up() {
     let _ = crypto.bls12_381_fp_to_g1(&[0; 48]);
     let _ = crypto.bls12_381_fp2_to_g2(([0; 48], [0; 48]));
 }
-
-/// Compressed BLS12-381 G1 point at infinity.
-const G1_INFINITY: [u8; 48] = {
-    let mut point = [0; 48];
-    point[0] = 0xc0;
-    point
-};
-
-const ECRECOVER_MSG: [u8; 32] =
-    hex!("456e9aea5e197a1f1af7a3e85a3212fa4049a3ba34c2289b4c860fc0b0c64ef3");
-const ECRECOVER_SIG: [u8; 64] = hex!(
-    "9242685bf161793cc25603c231bc2f568eb630ea16aa137d2664ac8038825608"
-    "4f8ae3bd7535248d0bd448298cc2e2071e56992d0774dc340c368ae950852ada"
-);
-
-const P256_MSG: [u8; 32] = hex!("8d6546721a1d106cf8d27f7326ebae7e83c1592aeb7479b8f7ec9d8d700d464f");
-const P256_SIG: [u8; 64] = hex!(
-    "c3a8544290275003e96a00c562d6784df98c65e75a2f2e1beb90fa0d56c34aed"
-    "42f365eed4000dcc476824ad7f5d4303d58dad2ea9ae6998f27f5a6c52102f4a"
-);
-const P256_PK: [u8; 64] = hex!(
-    "9fad84aeae08bbef7f010014d82cef6a09de2b0cf871b5ce0c4f1d13a59a5934"
-    "07cb45769f1070e2c2470fe5b1bfe63133c0b0cdc64ea4bf3791a8ec2a07fd4f"
-);
 
 #[cfg(test)]
 mod tests {
