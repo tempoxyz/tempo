@@ -229,6 +229,9 @@ async fn install_consensus_archive(
     let output_files = &loaded.manifest.consensus_archive.output_files;
     extract_zstd_tar_archive(archive_file.path(), staging.path())?;
     verify_consensus_directory(staging.path(), output_files)?;
+    if !force {
+        remove_installed_staged_files(staging.path(), &consensus_dir, output_files)?;
+    }
     move_consensus_directory(staging.path(), &consensus_dir, force)?;
 
     info!("persisted consensus archive");
@@ -366,15 +369,18 @@ fn move_consensus_directory(source: &Path, target: &Path, force: bool) -> eyre::
     for partition in fs::read_dir(source)? {
         let partition = partition?;
         let destination = target.join(partition.file_name());
-        match fs::create_dir(&destination) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => ensure!(
-                fs::symlink_metadata(&destination)?.is_dir(),
-                "consensus destination is not a directory: {}",
-                destination.display(),
-            ),
+        let created = match fs::create_dir(&destination) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                ensure!(
+                    fs::symlink_metadata(&destination)?.is_dir(),
+                    "consensus destination is not a directory: {}",
+                    destination.display(),
+                );
+                false
+            }
             Err(error) => return Err(error.into()),
-        }
+        };
         for file in fs::read_dir(partition.path())? {
             let file = file?;
             let output_path = destination.join(file.file_name());
@@ -383,7 +389,51 @@ fn move_consensus_directory(source: &Path, target: &Path, force: bool) -> eyre::
                 .map_err(|error| error.error)
                 .wrap_err_with(|| format!("failed to create {}", output_path.display()))?;
         }
-        fs::set_permissions(&destination, partition.metadata()?.permissions())?;
+        if created {
+            fs::set_permissions(&destination, partition.metadata()?.permissions())?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Check existing files against the manifest before any move and drop their staged copies.
+fn remove_installed_staged_files(
+    staging: &Path,
+    target: &Path,
+    output_files: &[OutputFileChecksum],
+) -> eyre::Result<()> {
+    let mut expected_files = output_files
+        .iter()
+        .map(|expected| (PathBuf::from(&expected.path), expected))
+        .collect();
+
+    for partition in fs::read_dir(staging)? {
+        let destination = target.join(partition?.file_name());
+        // A file or symlink here would fail the move midway, so refuse it before anything moves.
+        match fs::symlink_metadata(&destination) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            metadata => ensure!(
+                metadata?.is_dir(),
+                "consensus destination is not a directory: {}",
+                destination.display(),
+            ),
+        }
+
+        for file in fs::read_dir(&destination)? {
+            let file = file?;
+            let path = file.path();
+            verify_consensus_output_file(target, &file, &mut expected_files).wrap_err_with(
+                || {
+                    format!(
+                        "existing consensus file {} does not match the snapshot, \
+                         use --force to replace the consensus state",
+                        path.display()
+                    )
+                },
+            )?;
+            fs::remove_file(staging.join(path.strip_prefix(target)?))?;
+        }
     }
 
     Ok(())
@@ -459,9 +509,8 @@ fn verify_consensus_directory(
     Ok(())
 }
 
-/// Verify one staged partition file: it must be a regular file with no other hard
-/// links, checked on unix only, listed in the manifest with the listed size and
-/// checksum. Removes its manifest entry.
+/// Verify one partition file: it must be a regular file listed in the manifest
+/// with the listed size and checksum. Removes its manifest entry.
 fn verify_consensus_output_file(
     root: &Path,
     file: &fs::DirEntry,
@@ -504,6 +553,10 @@ mod tests {
 
     use alloy_primitives::B256;
     use clap::CommandFactory;
+    use test_case::test_case;
+
+    const METADATA_FILE: &str = "engine-finalizations-by-height-metadata/00";
+    const FREEZER_FILE: &str = "engine-finalizations-by-height-freezer/00";
 
     fn write_test_archive(bytes: &[u8]) -> tempfile::NamedTempFile {
         let archive_file = tempfile::NamedTempFile::new().unwrap();
@@ -1117,14 +1170,89 @@ mod tests {
             b"existing"
         );
 
+        install_consensus_archive(target.path(), &loaded, false)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(target.path().join(output_path)).unwrap(), b"abc");
+    }
+
+    #[tokio::test]
+    async fn install_consensus_archive_resumes_interrupted_install_without_force() {
+        let target = tempfile::tempdir().unwrap();
+        let installed = "engine-finalizations-by-height-metadata/00";
+        let missing = "engine-finalizations-by-height-freezer/00";
+        let entries: &[(&str, &[u8])] = &[(installed, b"abc"), (missing, b"def")];
+        let archive = write_test_consensus_archive(entries);
+        let loaded = loaded_test_archive(&archive, entries);
+        fs::create_dir_all(target.path().join(installed).parent().unwrap()).unwrap();
+        fs::write(target.path().join(installed), b"abc").unwrap();
+
+        install_consensus_archive(target.path(), &loaded, false)
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read(target.path().join(installed)).unwrap(), b"abc");
+        assert_eq!(fs::read(target.path().join(missing)).unwrap(), b"def");
+    }
+
+    #[tokio::test]
+    async fn install_consensus_archive_keeps_existing_partition_permissions_without_force() {
+        let target = tempfile::tempdir().unwrap();
+        let output_path = "engine-finalizations-by-height-metadata/00";
+        let entries: &[(&str, &[u8])] = &[(output_path, b"abc")];
+        let archive = write_test_consensus_archive(entries);
+        let loaded = loaded_test_archive(&archive, entries);
+        install_consensus_archive(target.path(), &loaded, false)
+            .await
+            .unwrap();
+        let partition = target
+            .path()
+            .join("engine-finalizations-by-height-metadata");
+        let original = fs::metadata(&partition).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&partition, readonly).unwrap();
+
+        install_consensus_archive(target.path(), &loaded, false)
+            .await
+            .unwrap();
+
+        assert!(fs::metadata(&partition).unwrap().permissions().readonly());
+        fs::set_permissions(&partition, original).unwrap();
+    }
+
+    // Both partition orders, so the conflict is found after the other partition in one of them.
+    #[test_case(METADATA_FILE, FREEZER_FILE)]
+    #[test_case(FREEZER_FILE, METADATA_FILE)]
+    #[tokio::test]
+    async fn install_consensus_archive_moves_nothing_on_conflict_without_force(
+        missing: &str,
+        conflict: &str,
+    ) {
+        let target = tempfile::tempdir().unwrap();
+        let entries: &[(&str, &[u8])] = &[(missing, b"abc"), (conflict, b"abc")];
+        let archive = write_test_consensus_archive(entries);
+        let loaded = loaded_test_archive(&archive, entries);
+        let existing = target.path().join(conflict);
+        fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        fs::write(&existing, b"xyz").unwrap();
+
         let error = install_consensus_archive(target.path(), &loaded, false)
             .await
             .unwrap_err();
+
         assert_eq!(
-            error.downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::AlreadyExists
+            format!("{error:#}"),
+            format!(
+                "existing consensus file {} does not match the snapshot, \
+                 use --force to replace the consensus state: checksum mismatch: expected {}, got {}",
+                existing.display(),
+                blake3::hash(b"abc").to_hex(),
+                blake3::hash(b"xyz").to_hex(),
+            )
         );
-        assert_eq!(fs::read(target.path().join(output_path)).unwrap(), b"abc");
+        assert_eq!(fs::read(&existing).unwrap(), b"xyz");
+        assert!(!target.path().join(missing).exists());
     }
 
     #[cfg(unix)]
