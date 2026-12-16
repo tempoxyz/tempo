@@ -6,10 +6,30 @@ use alloy_eips::eip7623::{STANDARD_TOKEN_COST, tokens_in_calldata};
 use alloy_primitives::{Address, B256, Keccak256, keccak256};
 use alloy_rlp::{BufMut, Decodable, Encodable, Error as RlpError};
 
+#[cfg(feature = "rayon")]
+use core::cell::Cell;
 #[cfg(not(feature = "std"))]
 use once_cell::race::OnceBox as OnceLock;
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
+
+#[cfg(feature = "rayon")]
+std::thread_local! {
+    static PARALLEL_SLH_DSA_VERIFICATION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with configurable account owner approvals, SLH-DSA included, recovered in parallel on
+/// the current rayon pool.
+///
+/// Only for work that is already paid for, such as block import: unpaid callers like the pool
+/// would let one request occupy every core.
+#[cfg(feature = "rayon")]
+pub fn with_parallel_slh_dsa_verification<R>(f: impl FnOnce() -> R) -> R {
+    let previous = PARALLEL_SLH_DSA_VERIFICATION.replace(true);
+    let result = f();
+    PARALLEL_SLH_DSA_VERIFICATION.set(previous);
+    result
+}
 
 /// Tempo signature type byte for configurable account signatures.
 pub const SIGNATURE_TYPE_CONFIGURABLE_ACCOUNT: u8 = 0x05;
@@ -355,10 +375,31 @@ impl ConfigurableAccountSignature {
         }
         let digest = self.digest(inner_digest);
         let mut weight = ConfigurableAccountWeightAccumulator::new(self.config.threshold)?;
-        for (approval_index, approval) in self.signatures.iter().enumerate() {
-            let owner = approval.recover_signer(&digest).map_err(|_| {
+        let recover = |approval_index: usize, approval: &PrimitiveSignature| {
+            approval.recover_signer(&digest).map_err(|_| {
                 ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { approval_index }
-            })?;
+            })
+        };
+        // Inside `with_parallel_slh_dsa_verification`, every approval is recovered up front in
+        // parallel. The loop below still checks the results in order, so it returns the same
+        // error as serial recovery.
+        #[cfg(feature = "rayon")]
+        let mut recovered = PARALLEL_SLH_DSA_VERIFICATION.get().then(|| {
+            use rayon::prelude::*;
+            self.signatures
+                .par_iter()
+                .enumerate()
+                .map(|(approval_index, approval)| recover(approval_index, approval))
+                .collect::<Vec<_>>()
+                .into_iter()
+        });
+        #[cfg(not(feature = "rayon"))]
+        let mut recovered: Option<alloc::vec::IntoIter<Result<Address, _>>> = None;
+        for (approval_index, approval) in self.signatures.iter().enumerate() {
+            let owner = match recovered.as_mut() {
+                Some(recovered) => recovered.next().expect("one result per approval"),
+                None => recover(approval_index, approval),
+            }?;
             let owner_weight = self
                 .config
                 .owner_weight(owner)

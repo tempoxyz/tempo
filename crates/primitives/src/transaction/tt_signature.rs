@@ -2707,6 +2707,23 @@ mod post_quantum_tests {
         );
     }
 
+    #[cfg(feature = "rayon")]
+    #[test_case(SignatureType::SlhDsa128s)]
+    #[test_case(SignatureType::MlDsa65)]
+    fn parallel_approval_verification_matches_serial(signature_type: SignatureType) {
+        let ecdsa = ecdsa();
+        let config = config(&ecdsa, signature_type, 4);
+        for signed in [INNER_DIGEST, B256::ZERO] {
+            let signature = || two_of_two(&config, &ecdsa, signature_type, 4, signed, false);
+            assert_eq!(
+                crate::transaction::with_parallel_slh_dsa_verification(|| {
+                    signature().verify_approvals(INNER_DIGEST)
+                }),
+                signature().verify_approvals(INNER_DIGEST)
+            );
+        }
+    }
+
     #[test_case(TempoHardfork::T13, [true, true, true, false, false, false])]
     #[test_case(TempoHardfork::T14, [true, true, true, true, false, false])]
     #[test_case(TempoHardfork::T15, [true; 6])]
