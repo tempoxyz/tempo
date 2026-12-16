@@ -5,6 +5,7 @@ use alloy_primitives::{Bloom, Bytes, address};
 use alloy_rpc_types_eth::{Header as RpcHeader, TransactionReceipt};
 use alloy_sol_types::SolEvent;
 use alloy_transport::mock::Asserter;
+use futures::SinkExt as _;
 use k256::{AffinePoint, ProjectivePoint, Scalar};
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use serde::Deserialize;
@@ -12,6 +13,7 @@ use std::{collections::HashSet, time::Duration};
 use tempo_alloy::rpc::{TempoHeaderResponse, TempoTransactionReceipt};
 use tempo_contracts::precompiles::{ITIP20, TIP403_REGISTRY_ADDRESS};
 use tempo_primitives::{TempoReceipt, TempoTxType};
+use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -891,9 +893,6 @@ async fn test_follow_finalized_times_out_on_silent_stream() {
 
 #[tokio::test]
 async fn test_sync_to_finalized_times_out_on_hung_rpc() {
-    use futures::SinkExt as _;
-    use tokio_tungstenite::tungstenite::Message;
-
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -904,7 +903,6 @@ async fn test_sync_to_finalized_times_out_on_hung_rpc() {
                 continue;
             };
             let req: serde_json::Value = serde_json::from_str(&text).unwrap();
-            // Drop finalized block responses to trigger TimeoutLayer, then answer follow-up RPCs.
             if req["method"] != "eth_blockNumber" {
                 continue;
             }

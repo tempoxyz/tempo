@@ -1,11 +1,10 @@
+use alloy_json_rpc::{RequestPacket, ResponsePacket};
+use alloy_rpc_client::{ConnectionConfig, RpcClient, WebSocketConfig};
+use alloy_transport::{TransportError, TransportErrorKind, TransportFut, TransportResult};
 use std::{
     task::{Context, Poll},
     time::Duration,
 };
-
-use alloy_json_rpc::{RequestPacket, ResponsePacket};
-use alloy_rpc_client::{ConnectionConfig, RpcClient, WebSocketConfig};
-use alloy_transport::{TransportError, TransportErrorKind, TransportFut, TransportResult};
 use tower::{Layer, Service};
 use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
 
@@ -36,7 +35,7 @@ impl<S> Layer<S> for TimeoutLayer {
     }
 }
 
-/// Tower service bounding each RPC request future with `tokio::time::timeout`.
+/// Tower service that bounds each RPC request with a timeout.
 #[derive(Clone, Debug)]
 pub struct TimeoutService<S> {
     inner: S,
@@ -83,7 +82,7 @@ pub fn rpc_connection_config(retry_connection_interval: Duration) -> ConnectionC
         .with_retry_interval(retry_connection_interval)
 }
 
-/// Connects an L1 [`RpcClient`] with [`TimeoutLayer`] and a bounded connect timeout.
+/// Connects an L1 [`RpcClient`] with [`L1_RPC_TIMEOUT`] and unbounded WebSocket reconnects.
 pub async fn connect_l1_rpc_client(
     url: &str,
     retry_connection_interval: Duration,
@@ -91,8 +90,7 @@ pub async fn connect_l1_rpc_client(
     connect_l1_rpc_client_with_config(url, rpc_connection_config(retry_connection_interval)).await
 }
 
-/// Connects an L1 [`RpcClient`] with a custom [`ConnectionConfig`], [`TimeoutLayer`], and a
-/// bounded connect timeout.
+/// Connects an L1 [`RpcClient`] using a custom [`ConnectionConfig`] with [`L1_RPC_TIMEOUT`].
 pub async fn connect_l1_rpc_client_with_config(
     url: &str,
     config: ConnectionConfig,
