@@ -86,6 +86,7 @@ pub mod zone_identity;
 pub mod zone_state;
 pub mod ztip20;
 
+pub use chaum_pedersen::verify as verify_chaum_pedersen;
 pub use inbox::{ADVANCE_TEMPO_HEADERS_SELECTOR, ADVANCE_TEMPO_SELECTOR, ZoneInbox};
 pub use outbox::ZoneOutbox;
 pub use storage::{L1State, L1StateError, L1StorageReader};

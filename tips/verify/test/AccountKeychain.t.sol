@@ -10,7 +10,6 @@ import { IAccountKeychain } from "tempo-std/interfaces/IAccountKeychain.sol";
  * @dev These tests run against the native Tempo precompile.
  */
 /// forge-config: default.isolate = true
-/// forge-config: fuzz500.isolate = true
 contract AccountKeychainTest is TempoTest {
 
     // Using addresses for keyIds (derived from public keys)
@@ -685,6 +684,19 @@ contract AccountKeychainTest is TempoTest {
             );
     }
 
+    function test_AuthorizeKey_SelfGrant() public {
+        vm.prank(alice, alice);
+        (bool success, bytes memory data) = _authorizeKeyRaw(alice, 0);
+        if (_isTempoForkOrLater(16)) {
+            assertFalse(success);
+            assertEq(bytes4(data), IAccountKeychain.InvalidKeyId.selector);
+            assertEq(keychain.getKey(alice, alice).keyId, address(0));
+        } else {
+            assertTrue(success);
+            assertEq(keychain.getKey(alice, alice).keyId, alice);
+        }
+    }
+
     function test_AuthorizeKey_ConfigurableAccount() public {
         vm.skip(!_isT14OrLater(), "ConfigurableAccount keys are accepted from T14");
 
@@ -920,7 +932,7 @@ contract AccountKeychainTest is TempoTest {
     )
         public
     {
-        vm.assume(keyId != address(0));
+        vm.assume(keyId != address(0) && keyId != alice);
         vm.assume(sigType <= 2);
         vm.assume(expiry > block.timestamp); // Ensure expiry is in future for valid key
 
@@ -957,7 +969,7 @@ contract AccountKeychainTest is TempoTest {
     )
         public
     {
-        vm.assume(keyId != address(0));
+        vm.assume(keyId != address(0) && keyId != alice);
         vm.assume(token1 != token2);
         // T3 caps spending limits to u128
         amount1 = bound(amount1, 0, type(uint128).max);
@@ -998,7 +1010,7 @@ contract AccountKeychainTest is TempoTest {
     )
         public
     {
-        vm.assume(keyId != address(0));
+        vm.assume(keyId != address(0) && keyId != alice);
         // T3 caps spending limits to u128
         initialLimit = bound(initialLimit, 0, type(uint128).max);
         newLimit = bound(newLimit, 0, type(uint128).max);
@@ -1032,7 +1044,7 @@ contract AccountKeychainTest is TempoTest {
     }
 
     function testFuzz_RevokeKey(address keyId, uint64 expiry) public {
-        vm.assume(keyId != address(0));
+        vm.assume(keyId != address(0) && keyId != alice);
         vm.assume(expiry > block.timestamp);
 
         vm.startPrank(alice, alice);
@@ -1099,7 +1111,7 @@ contract AccountKeychainTest is TempoTest {
         vm.assume(account1 != address(0));
         vm.assume(account2 != address(0));
         vm.assume(account1 != account2);
-        vm.assume(keyId != address(0));
+        vm.assume(keyId != address(0) && keyId != account1 && keyId != account2);
         vm.assume(account1.code.length == 0);
         vm.assume(account2.code.length == 0);
 

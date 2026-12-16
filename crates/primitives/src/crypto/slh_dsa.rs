@@ -54,6 +54,10 @@ pub fn derive_slh_dsa_128s_address(public_key: &B256) -> Address {
 /// Whether `signature` is a pure-mode SLH-DSA-SHAKE-128s signature (FIPS 205 Algorithm 24, empty
 /// context) by `public_key` over `digest`.
 pub fn verify_slh_dsa_128s(public_key: &B256, signature: &[u8], digest: &B256) -> bool {
+    #[cfg(feature = "mock-crypto")]
+    if super::mock::verify_slh_dsa_128s(public_key, signature, digest) {
+        return true;
+    }
     let (Ok(public_key), Ok(signature)) = (
         VerifyingKey::<Shake128s>::try_from(public_key.as_slice()),
         Signature::<Shake128s>::try_from(signature),

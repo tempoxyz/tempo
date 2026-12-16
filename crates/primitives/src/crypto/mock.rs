@@ -5,6 +5,8 @@
 //! |---|---|
 //! | secp256k1 | `r` = tag of digest and signer, `s` = the signer's address (never zero) |
 //! | P256, WebAuthn | `r` = tag of digest and public key, `s` = 1 |
+//! | SLH-DSA-128s | tag of public key and digest, then 0xff and 30 trailing zero bytes |
+//! | ML-DSA-65 | tag of public key and digest, then 0xff and 29 trailing zero bytes |
 //! | Ed25519 | tag of key, namespace and message, then 32 zero bytes |
 //! | P-384, COSE | tag of key and digest, then 64 zero bytes |
 //! | P-384, X.509 | DER `SEQUENCE { INTEGER tag, INTEGER 1 }` of the same tag |
@@ -12,6 +14,7 @@
 //! tag = `keccak256("tempo-mock-crypto" || scheme || (u64_be(len) || part)...)`.
 
 use super::{
+    ML_DSA_65_PUBLIC_KEY_LENGTH, ML_DSA_65_SIGNATURE_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH,
     p384::FIXED_SIGNATURE_SIZE,
     webauthn::{MIN_AUTH_DATA_LEN, UP, webauthn_digest},
 };
@@ -28,8 +31,8 @@ use secp256k1::{
     ecdsa::{RecoverableSignature, RecoveryId, Signature as SecpSignature},
 };
 
-/// Mock format version, reported to fuzzers.
-pub const VERSION: u32 = 1;
+/// Version 2 adds SLH-DSA and ML-DSA without changing version 1 signatures.
+pub const VERSION: u32 = 2;
 
 /// Whether [`install`] ran and installed the provider.
 static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -40,6 +43,8 @@ enum Scheme {
     P256 = 2,
     Ed25519 = 3,
     P384 = 4,
+    SlhDsa128s = 5,
+    MlDsa65 = 6,
 }
 
 /// Installs the mock-aware secp256k1 provider into alloy and turns mocks on, process-wide.
@@ -134,14 +139,32 @@ pub fn webauthn_data(hash: &B256) -> Bytes {
     data.into()
 }
 
+/// SLH-DSA-SHAKE-128s mock over the same digest and public key as the real signature.
+pub fn slh_dsa_128s(key: &B256, digest: &B256) -> [u8; SLH_DSA_128S_SIGNATURE_LENGTH] {
+    // Roughly one zero per 256 bytes of a real SLH-DSA signature.
+    padded(
+        tag(Scheme::SlhDsa128s, &[key.as_slice(), digest.as_slice()]),
+        30,
+    )
+}
+
+/// ML-DSA-65 mock over the full raw public key and digest.
+pub fn ml_dsa_65(
+    key: &[u8; ML_DSA_65_PUBLIC_KEY_LENGTH],
+    digest: &B256,
+) -> [u8; ML_DSA_65_SIGNATURE_LENGTH] {
+    // Real ML-DSA-65 signatures averaged 29 zeros, including unused hint slots.
+    padded(tag(Scheme::MlDsa65, &[key, digest.as_slice()]), 29)
+}
+
 /// The Ed25519 mock by `key` over `message` in `namespace`.
 pub fn ed25519(key: &[u8], namespace: &[u8], message: &[u8]) -> [u8; 64] {
-    padded(tag(Scheme::Ed25519, &[key, namespace, message]))
+    padded(tag(Scheme::Ed25519, &[key, namespace, message]), 32)
 }
 
 /// The P-384 mock by `key` over `digest` in COSE's `r || s` form.
 pub fn p384_fixed(key: &[u8], digest: &[u8]) -> [u8; FIXED_SIGNATURE_SIZE] {
-    padded(tag(Scheme::P384, &[key, digest]))
+    padded(tag(Scheme::P384, &[key, digest]), 64)
 }
 
 /// The P-384 mock by `key` over `digest` in X.509's DER form.
@@ -175,6 +198,19 @@ pub fn verify_p256(r: &B256, s: &B256, x: &B256, y: &B256, digest: &B256) -> boo
     p256::PublicKey::from_sec1_bytes(&point).is_ok()
 }
 
+/// Whether the installed provider accepts this SLH-DSA-SHAKE-128s mock.
+pub(super) fn verify_slh_dsa_128s(key: &B256, signature: &[u8], digest: &B256) -> bool {
+    enabled() && signature == slh_dsa_128s(key, digest)
+}
+
+/// Whether the installed provider accepts this raw-key ML-DSA-65 mock.
+pub(super) fn verify_ml_dsa_65(key: &[u8], signature: &[u8], digest: &B256) -> bool {
+    enabled()
+        && key
+            .try_into()
+            .is_ok_and(|key| signature == ml_dsa_65(key, digest))
+}
+
 /// Whether `signature` is the Ed25519 mock by `key` over `message` in `namespace`.
 pub(super) fn verify_ed25519(
     key: &[u8],
@@ -206,10 +242,11 @@ fn tag(scheme: Scheme, parts: &[&[u8]]) -> B256 {
     hasher.finalize()
 }
 
-/// `tag` followed by zero bytes, `N` bytes wide.
-fn padded<const N: usize>(tag: B256) -> [u8; N] {
+/// Pads `tag` to `N` bytes with `0xff`, leaving `trailing_zeros` zero bytes at the end.
+fn padded<const N: usize>(tag: B256, trailing_zeros: usize) -> [u8; N] {
     let mut out = [0; N];
     out[..32].copy_from_slice(tag.as_slice());
+    out[32..N - trailing_zeros].fill(0xff);
     out
 }
 
@@ -228,17 +265,71 @@ fn der(tag: B256) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transaction::tt_signature::{
-        KeychainSignature, P256SignatureWithPreHash, PrimitiveSignature, TempoSignature,
-        p256_keypair,
+    use crate::{
+        SignatureType,
+        crypto::post_quantum_test_utils::sign,
+        transaction::tt_signature::{
+            KeychainSignature, P256SignatureWithPreHash, PrimitiveSignature, TempoSignature,
+            p256_keypair,
+        },
     };
     use alloy_consensus::crypto::secp256k1::{recover_signer, sign_message};
     use secp256k1::SecretKey;
 
+    #[test_case::test_case(1, 2 => true)]
+    #[test_case::test_case(3, 2 => false)]
+    #[test_case::test_case(1, 3 => false)]
+    fn slh_dsa_mock(key: u8, digest: u8) -> bool {
+        assert!(install());
+        let sig = slh_dsa_128s(&B256::repeat_byte(1), &B256::repeat_byte(2));
+        crate::crypto::verify_slh_dsa_128s(
+            &B256::repeat_byte(key),
+            &sig,
+            &B256::repeat_byte(digest),
+        )
+    }
+
+    #[test_case::test_case(1, 2, ML_DSA_65_PUBLIC_KEY_LENGTH => true)]
+    #[test_case::test_case(3, 2, ML_DSA_65_PUBLIC_KEY_LENGTH => false)]
+    #[test_case::test_case(1, 3, ML_DSA_65_PUBLIC_KEY_LENGTH => false)]
+    #[test_case::test_case(1, 2, ML_DSA_65_PUBLIC_KEY_LENGTH - 1 => false)]
+    #[test_case::test_case(1, 2, ML_DSA_65_PUBLIC_KEY_LENGTH + 1 => false)]
+    fn ml_dsa_mock(key: u8, digest: u8, len: usize) -> bool {
+        assert!(install());
+        let sig = ml_dsa_65(&[1; ML_DSA_65_PUBLIC_KEY_LENGTH], &B256::repeat_byte(2));
+        crate::crypto::verify_ml_dsa_65(&vec![key; len], &sig, &B256::repeat_byte(digest))
+    }
+
+    #[test_case::test_case(SignatureType::SlhDsa128s)]
+    #[test_case::test_case(SignatureType::MlDsa65)]
+    fn pq_mock_tracks_real_verification_gas(kind: SignatureType) {
+        let digest = B256::repeat_byte(0x11);
+        let real = sign(kind, 7, &digest);
+        let mut mock = real.clone();
+        match &mut mock {
+            PrimitiveSignature::SlhDsa128s(sig) => {
+                sig.signature = slh_dsa_128s(&sig.public_key, &digest).into();
+            }
+            PrimitiveSignature::MlDsa65(sig) => {
+                sig.signature = ml_dsa_65(&sig.public_key.0, &digest).into();
+            }
+            _ => unreachable!(),
+        }
+
+        assert_eq!(mock.base_verification_gas(), real.base_verification_gas());
+        // Each zero byte saves 12 gas. Allow up to 32 bytes of variation
+        // between these fixed real signatures and the synthetic padding.
+        let delta = mock.verification_gas().abs_diff(real.verification_gas());
+        assert!(
+            delta <= 32 * 12,
+            "{kind:?} verification gas differs by {delta}"
+        );
+    }
+
     /// Mocks reject malformed, ambiguous or foreign inputs. Valid ones are tested end to end.
     #[test]
     fn mock_signatures_reject_what_they_do_not_bind() {
-        install();
+        assert!(install());
         let digest = B256::repeat_byte(1);
         let zero = secp256k1(Address::ZERO, &digest);
         assert_eq!(
@@ -253,6 +344,25 @@ mod tests {
         assert!(!verify_p256(&r, &r, &x, &y, &digest));
         let (r, s) = p256(&x, &x, &digest);
         assert!(!verify_p256(&r, &s, &x, &x, &digest), "off the curve");
+
+        let slh_key = B256::repeat_byte(1);
+        let ml_key = [1; ML_DSA_65_PUBLIC_KEY_LENGTH];
+        let mut slh = slh_dsa_128s(&slh_key, &digest);
+        let mut ml = ml_dsa_65(&ml_key, &digest);
+        assert!(!crate::crypto::verify_slh_dsa_128s(
+            &slh_key,
+            &slh[..slh.len() - 1],
+            &digest
+        ));
+        assert!(!crate::crypto::verify_ml_dsa_65(
+            &ml_key,
+            &ml[..ml.len() - 1],
+            &digest
+        ));
+        slh[32] ^= 1;
+        ml[32] ^= 1;
+        assert!(!crate::crypto::verify_slh_dsa_128s(&slh_key, &slh, &digest));
+        assert!(!crate::crypto::verify_ml_dsa_65(&ml_key, &ml, &digest));
 
         let signature = ed25519(b"key", b"ns", b"msg");
         assert!(!verify_ed25519(b"key", b"nsm", b"sg", &signature));

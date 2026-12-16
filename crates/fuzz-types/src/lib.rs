@@ -10,6 +10,8 @@ pub use invariants_core::{Counts, Violation};
 use serde::{Deserialize, Serialize};
 use tempo_hardfork::{TempoHardfork, constants::moderato::MODERATO_CHAIN_ID};
 
+pub mod zone;
+
 /// What a C ABI function returns.
 pub type FuzzStatus = i32;
 

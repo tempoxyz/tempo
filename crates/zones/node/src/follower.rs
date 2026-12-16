@@ -6,15 +6,11 @@ use alloy_primitives::B256;
 use alloy_rlp::Decodable as _;
 use alloy_rpc_types_engine::ForkchoiceState;
 use alloy_sol_types::SolCall as _;
-#[cfg(feature = "fuzz")]
-use antithesis_sdk::assert_always;
 use eyre::{OptionExt as _, WrapErr as _};
 use reth_node_api::{ConsensusEngineHandle, PayloadTypes as _};
 use reth_primitives_traits::{SealedBlock, SealedHeader};
 use reth_provider::HeaderProvider;
 use reth_storage_api::{BlockReader, StateProviderFactory};
-#[cfg(feature = "fuzz")]
-use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -44,7 +40,7 @@ use zone_sequencer::{
 };
 
 use crate::{
-    replication::{PeerBlock, decode_peer_block},
+    replication::{PeerBlock, decode_peer_block, decode_peer_block_number},
     settlement_attestation::{AttestationContext, build_settlement_attestation},
 };
 
@@ -106,11 +102,12 @@ impl BackfillProgress {
 
 /// A peer block awaiting import, with its provenance.
 ///
-/// `live_sender` is the broadcast sender for live blocks and `None` for
+/// `encoded` holds the raw P2P block frame until import so `PendingBlocks` accounts for the bytes
+/// it actually retains. `live_sender` is the broadcast sender for live blocks and `None` for
 /// backfilled blocks.
 #[derive(Debug)]
 struct PendingPeerBlock {
-    block: PeerBlock,
+    encoded: Box<[u8]>,
     live_sender: Option<P2pPeerId>,
 }
 
@@ -128,15 +125,16 @@ impl PendingBlocks {
         if self.blocks.contains_key(&number) {
             return Vec::new();
         }
-        if block.block.encoded_size > MAX_PENDING_BYTES {
+        let encoded_len = block.encoded.len();
+        if encoded_len > MAX_PENDING_BYTES {
             return vec![number];
         }
-        self.bytes += block.block.encoded_size;
+        self.bytes += encoded_len;
         self.blocks.insert(number, block);
         let mut dropped = Vec::new();
         while self.blocks.len() > MAX_PENDING_BLOCKS || self.bytes > MAX_PENDING_BYTES {
             let (height, block) = self.blocks.pop_last().expect("pending buffer is nonempty");
-            self.bytes -= block.block.encoded_size;
+            self.bytes -= block.encoded.len();
             dropped.push(height);
         }
         dropped
@@ -148,7 +146,7 @@ impl PendingBlocks {
 
     fn take_next_after(&mut self, head: u64) -> Option<PendingPeerBlock> {
         let block = self.blocks.remove(&head.saturating_add(1))?;
-        self.bytes -= block.block.encoded_size;
+        self.bytes -= block.encoded.len();
         Some(block)
     }
 
@@ -277,16 +275,15 @@ where
                     };
                     match response {
                         BackfillResponse::Block { block, .. } => {
-                            let block = match decode_peer_block(&block) {
-                                Ok(block) => block,
+                            let number = match decode_peer_block_number(&block) {
+                                Ok(number) => number,
                                 Err(err) => {
                                     tracing::error!(target: "zone::p2p", %err, "Rejected malformed peer block");
                                     continue;
                                 }
                             };
                             let previous_head = self.context.provider.best_block_number();
-                            if !self.process_follower_block(block, None).await
-                            {
+                            if !self.process_follower_block(number, block, None).await {
                                 return;
                             }
                             match (previous_head, self.context.provider.best_block_number()) {
@@ -331,8 +328,8 @@ where
                             }
                         }
                         P2pEvent::BlockReceived { leader_ed25519_public_key, block } => {
-                            let block = match decode_peer_block(&block) {
-                                Ok(block) => block,
+                            let number = match decode_peer_block_number(&block) {
+                                Ok(number) => number,
                                 Err(err) => {
                                     tracing::error!(target: "zone::p2p", %err, "Rejected malformed peer block");
                                     continue;
@@ -340,7 +337,9 @@ where
                             };
                             let live_sender = Some(leader_ed25519_public_key);
                             let previous_head = self.context.provider.best_block_number();
-                            if !self.process_follower_block(block, live_sender).await
+                            if !self
+                                .process_follower_block(number, block, live_sender)
+                                .await
                             {
                                 return;
                             }
@@ -484,10 +483,10 @@ where
 
     async fn process_follower_block(
         &mut self,
-        block: PeerBlock,
+        number: u64,
+        encoded: Vec<u8>,
         live_sender: Option<P2pPeerId>,
     ) -> bool {
-        let number = block.block.header.number();
         let best = match self.context.provider.best_block_number() {
             Ok(best) => best,
             Err(err) => {
@@ -495,9 +494,15 @@ where
                 return true;
             }
         };
-        let peer_block = PendingPeerBlock { block, live_sender };
         if number <= best {
-            match self.import_peer_block(peer_block).await {
+            let decoded = match decode_peer_block(&encoded) {
+                Ok(decoded) => decoded,
+                Err(err) => {
+                    tracing::error!(target: "zone::p2p", %err, "Rejected malformed peer block");
+                    return true;
+                }
+            };
+            match self.import_peer_block(decoded, live_sender).await {
                 Ok(PeerBlockImportOutcome::Cancelled) => return false,
                 Ok(PeerBlockImportOutcome::TimedOut { .. }) => {
                     tracing::warn!(target: "zone::p2p", "Dropping peer block whose L1 anchor was not observed before the import deadline");
@@ -510,6 +515,10 @@ where
             }
             return true;
         }
+        let peer_block = PendingPeerBlock {
+            encoded: encoded.into_boxed_slice(),
+            live_sender,
+        };
         self.backfill.observe_block(number, best);
         let dropped = self.pending.insert(number, peer_block);
         if !dropped.is_empty() {
@@ -552,15 +561,17 @@ where
             let Some(block) = self.pending.take_next_after(head) else {
                 return Ok(PeerBlockImportOutcome::Imported);
             };
-            self.import_peer_block(block).await?;
+            let decoded = decode_peer_block(&block.encoded)?;
+            self.import_peer_block(decoded, block.live_sender).await?;
         }
     }
 
     async fn import_peer_block(
         &self,
-        peer_block: PendingPeerBlock,
+        decoded: PeerBlock,
+        live_sender: Option<P2pPeerId>,
     ) -> eyre::Result<PeerBlockImportOutcome> {
-        let block = SealedBlock::seal_slow(peer_block.block.block);
+        let block = SealedBlock::seal_slow(decoded.block);
         let block_number = block.number();
         let hash = block.hash();
         let best_block = self.context.provider.best_block_number()?;
@@ -577,7 +588,7 @@ where
             if existing.hash() == hash {
                 // Live duplicates cannot advance local state. Ignore them before doing body-root
                 // work; backfill responses still reconcile a raced canonical import below.
-                if peer_block.live_sender.is_some() {
+                if live_sender.is_some() {
                     debug!(target: "zone::p2p", block_number, ?hash, "Ignoring duplicate live block");
                     return Ok(PeerBlockImportOutcome::Imported);
                 }
@@ -665,7 +676,7 @@ where
         // recovery overrides. Backfilled blocks carry no producer claim.
         validate_live_block_sender(
             &self.context.schedule,
-            peer_block.live_sender.as_ref(),
+            live_sender.as_ref(),
             leader_anchor,
             block_number,
         )?;
@@ -691,7 +702,7 @@ where
 
         // Bind the received witness to this block. Its contents are trusted here; execution
         // still goes through the normal engine, without an additional stateless replay.
-        if let Some(proof) = &peer_block.block.witness {
+        if let Some(proof) = &decoded.witness {
             eyre::ensure!(
                 proof.witness.block_number == block_number
                     && proof.witness.block_hash == hash
@@ -705,12 +716,6 @@ where
         let timestamp = block.header().timestamp();
         let payload = ZonePayloadTypes::block_to_payload(block, None);
         let status = self.context.engine.new_payload(payload).await?;
-        #[cfg(feature = "fuzz")]
-        assert_always!(
-            !status.is_invalid(),
-            "Follower execution accepts leader blocks",
-            &json!({ "block_number": block_number, "block_hash": hash, "status": status })
-        );
         if !status.is_valid() {
             eyre::bail!("execution engine rejected peer block {block_number} ({hash}): {status:?}");
         }
@@ -722,7 +727,7 @@ where
         if let Some(collector) = &self.context.proof_collector {
             self.stop
                 .run_until_cancelled(async {
-                    match peer_block.block.witness {
+                    match decoded.witness {
                         Some(proof) => collector.persist_received(proof).await,
                         None if collector.witness_mandatory(timestamp) => collector
                             .collect_and_persist(block_number, hash)
@@ -745,12 +750,6 @@ where
             .engine
             .fork_choice_updated(forkchoice, None)
             .await?;
-        #[cfg(feature = "fuzz")]
-        assert_always!(
-            !result.is_invalid(),
-            "Follower forkchoice accepts leader blocks",
-            &json!({ "block_number": block_number, "block_hash": hash, "result": result })
-        );
         if !result.is_valid() {
             eyre::bail!(
                 "execution engine rejected forkchoice for block {block_number} ({hash}): {result:?}"
@@ -1590,23 +1589,30 @@ mod tests {
         assert_eq!(snapshot[0].1, tip);
     }
 
-    fn pending_block(number: u64) -> PendingPeerBlock {
-        PendingPeerBlock {
-            block: crate::replication::PeerBlock {
-                witness: None,
-                encoded_size: 1,
-                block: Block {
-                    header: TempoHeader {
-                        inner: alloy_consensus::Header {
-                            number,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    },
+    fn encoded_peer_block(number: u64) -> Vec<u8> {
+        alloy_rlp::encode(Block {
+            header: TempoHeader {
+                inner: alloy_consensus::Header {
+                    number,
                     ..Default::default()
                 },
+                ..Default::default()
             },
+            ..Default::default()
+        })
+    }
+
+    fn pending_block(number: u64) -> PendingPeerBlock {
+        PendingPeerBlock {
+            encoded: encoded_peer_block(number).into_boxed_slice(),
             live_sender: None,
+        }
+    }
+
+    fn pending_block_with_bytes(size: usize, live_sender: Option<P2pPeerId>) -> PendingPeerBlock {
+        PendingPeerBlock {
+            encoded: vec![0u8; size].into_boxed_slice(),
+            live_sender,
         }
     }
 
@@ -1636,17 +1642,27 @@ mod tests {
         let next = pending
             .take_next_after(98)
             .expect("the immediately next pending block must be available");
-        assert_eq!(next.block.block.header.number(), 99);
+        assert_eq!(
+            decode_peer_block(&next.encoded)
+                .unwrap()
+                .block
+                .header
+                .number(),
+            99
+        );
         assert_eq!(pending.first_number(), Some(100));
     }
 
     #[test]
     fn pending_block_limit_counts_retained_bytes() {
         let mut pending = PendingBlocks::default();
-        let mut far = pending_block(2);
-        far.block.encoded_size = MAX_PENDING_BYTES;
+        let far = pending_block_with_bytes(MAX_PENDING_BYTES, None);
         assert!(pending.insert(2, far).is_empty());
-        assert_eq!(pending.insert(1, pending_block(1)), vec![2]);
+        assert_eq!(pending.bytes, MAX_PENDING_BYTES);
+        assert_eq!(
+            pending.insert(1, pending_block_with_bytes(1, None)),
+            vec![2]
+        );
         assert_eq!(pending.bytes, 1);
         pending.take_next_after(0).unwrap();
         assert_eq!(pending.bytes, 0);
@@ -1656,16 +1672,136 @@ mod tests {
     fn pending_byte_limit_reports_every_eviction() {
         let mut pending = PendingBlocks::default();
         for number in 2..=4 {
-            let mut block = pending_block(number);
-            block.block.encoded_size = MAX_PENDING_BYTES / 3;
-            assert!(pending.insert(number, block).is_empty());
+            assert!(
+                pending
+                    .insert(
+                        number,
+                        pending_block_with_bytes(MAX_PENDING_BYTES / 3, None)
+                    )
+                    .is_empty()
+            );
         }
-        let mut near = pending_block(1);
-        near.block.encoded_size = MAX_PENDING_BYTES;
-        assert_eq!(pending.insert(1, near), vec![4, 3, 2]);
+        assert_eq!(
+            pending.insert(1, pending_block_with_bytes(MAX_PENDING_BYTES, None)),
+            vec![4, 3, 2]
+        );
         assert_eq!(pending.len(), 1);
         assert_eq!(pending.bytes, MAX_PENDING_BYTES);
         assert!(pending.contains(1));
+    }
+
+    #[test]
+    fn pending_blocks_rejects_oversized_and_deduplicates_heights() {
+        let mut pending = PendingBlocks::default();
+        let sender = PrivateKey::from_seed(1).public_key();
+        let encoded = encoded_peer_block(5);
+        let expected_len = encoded.len();
+
+        assert!(
+            pending
+                .insert(
+                    5,
+                    PendingPeerBlock {
+                        encoded: encoded.clone().into_boxed_slice(),
+                        live_sender: Some(sender.clone()),
+                    },
+                )
+                .is_empty()
+        );
+        assert_eq!(pending.bytes, expected_len);
+
+        // A duplicate height is ignored without replacing the sender or double-counting bytes.
+        assert!(
+            pending
+                .insert(5, pending_block_with_bytes(1024, None))
+                .is_empty()
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.bytes, expected_len);
+
+        // A single frame larger than the entire byte budget is dropped without evicting existing entries.
+        assert_eq!(
+            pending.insert(4, pending_block_with_bytes(MAX_PENDING_BYTES + 1, None)),
+            vec![4]
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.bytes, expected_len);
+
+        let next = pending.take_next_after(4).unwrap();
+        assert_eq!(next.live_sender.as_ref(), Some(&sender));
+        assert_eq!(&*next.encoded, encoded.as_slice());
+        assert_eq!(
+            decode_peer_block(&next.encoded)
+                .unwrap()
+                .block
+                .header
+                .number(),
+            5
+        );
+        assert_eq!(pending.bytes, 0);
+    }
+
+    #[test]
+    fn pending_blocks_defers_body_and_witness_decoding_until_import() {
+        let mut pending = PendingBlocks::default();
+        let leader = PrivateKey::from_seed(2).public_key();
+
+        // Live block with valid header + invalid CBOR witness can be queued by height without
+        // decoding the witness, then fails decode when popped for import and frees its bytes.
+        let bare_live = encoded_peer_block(10);
+        let malformed_live = [zone_p2p::EncodedBlock::WITNESS_PREFIX, &bare_live, &[0xff]].concat();
+        let live_number = decode_peer_block_number(&malformed_live).unwrap();
+        assert_eq!(live_number, 10);
+        let live_len = malformed_live.len();
+        assert!(
+            pending
+                .insert(
+                    live_number,
+                    PendingPeerBlock {
+                        encoded: malformed_live.into_boxed_slice(),
+                        live_sender: Some(leader.clone()),
+                    },
+                )
+                .is_empty()
+        );
+
+        // Backfilled block at the next height preserves None provenance and decodes cleanly.
+        let bare_backfill = encoded_peer_block(11);
+        let backfill_number = decode_peer_block_number(&bare_backfill).unwrap();
+        assert_eq!(backfill_number, 11);
+        let backfill_len = bare_backfill.len();
+        assert!(
+            pending
+                .insert(
+                    backfill_number,
+                    PendingPeerBlock {
+                        encoded: bare_backfill.into_boxed_slice(),
+                        live_sender: None,
+                    },
+                )
+                .is_empty()
+        );
+        assert_eq!(pending.bytes, live_len + backfill_len);
+
+        let first = pending.take_next_after(9).unwrap();
+        assert_eq!(first.live_sender.as_ref(), Some(&leader));
+        assert_eq!(pending.bytes, backfill_len);
+        assert_eq!(
+            decode_peer_block(&first.encoded).unwrap_err().to_string(),
+            "unexpected CBOR break"
+        );
+
+        let second = pending.take_next_after(10).unwrap();
+        assert_eq!(second.live_sender, None);
+        assert_eq!(pending.bytes, 0);
+        assert_eq!(
+            decode_peer_block(&second.encoded)
+                .unwrap()
+                .block
+                .header
+                .number(),
+            11
+        );
     }
 
     #[test]
