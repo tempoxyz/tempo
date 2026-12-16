@@ -104,8 +104,6 @@ fn apply_t7(version: &mut Version) {
     // credit minting, so the legacy clearing refund is removed. Restore-to-original-nonzero
     // refunds (SstoreResetRefund) remain at their upstream reset refund.
     gas[GasId::SstoreClearingSlotRefund] = 0;
-    // The creditable cost is unchanged when TIP-1016 moves it to state gas.
-    gas[GasId::SstoreSetState] = STORAGE_CREDIT_VALUE as u32;
     gas[GasId::MaxRefundQuotient] = 1;
 }
 
@@ -119,6 +117,8 @@ fn apply_t17(version: &mut Version) {
     // TIP-1016 activates after TIP-1060 and inherits its storage-credit schedule.
     apply_t7(version);
     let gas = &mut version.gas_params;
+    // Charge the creditable portion as state gas from T17.
+    gas[GasId::SstoreSetState] = STORAGE_CREDIT_VALUE as u32;
     gas[GasId::TxCreateCost] = AMSTERDAM_CREATE_REGULAR;
     gas[GasId::Create] = AMSTERDAM_CREATE_REGULAR;
     gas[GasId::CreateState] = AMSTERDAM_CREATE_STATE;
@@ -144,7 +144,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tip1016_preserves_t7_sstore_prices() {
+    fn tip1016_preserves_t7_sstore_execution_prices() {
         let t7 = version(SpecId::OSAKA, TempoHardfork::T7).gas_params;
         for &spec in TempoHardfork::VARIANTS.iter().filter(|spec| spec.is_t7()) {
             let gas = version(SpecId::OSAKA, spec).gas_params;
@@ -152,7 +152,6 @@ mod tests {
                 GasId::SstoreStatic,
                 GasId::SstoreSetWithoutLoadCost,
                 GasId::SstoreResetWithoutColdLoadCost,
-                GasId::SstoreSetState,
                 GasId::SstoreSetRefund,
                 GasId::SstoreResetRefund,
                 GasId::SstoreClearingSlotRefund,
@@ -195,8 +194,12 @@ mod tests {
                 spec.is_t17(),
                 "{spec:?}"
             );
+            assert_eq!(
+                version.gas_params[GasId::SstoreSetState],
+                if spec.is_t17() { 245_000 } else { 0 },
+                "{spec:?}"
+            );
             if spec.is_t17() {
-                assert_eq!(version.gas_params[GasId::SstoreSetState], 245_000);
                 assert_eq!(version.gas_params[GasId::CodeDepositState], 2_300);
             }
         }
@@ -295,13 +298,8 @@ mod tests {
         assert_eq!(gas[GasId::Create], 500_000);
         assert_eq!(gas[GasId::CodeDepositCost], 1_000);
 
-        // The creditable price exists at T7, but stays in execution gas until TIP-1016.
         assert!(!t7.feature(EvmFeatures::EIP8037));
-        assert_eq!(
-            gas[GasId::SstoreSetState],
-            STORAGE_CREDIT_VALUE as u32,
-            "T7 defines the storage-credit price inherited by TIP-1016"
-        );
+        assert_eq!(gas[GasId::SstoreSetState], 0);
 
         assert_eq!(gas[GasId::MaxRefundQuotient], 1);
 
