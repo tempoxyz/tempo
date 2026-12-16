@@ -44,6 +44,9 @@ where
     }
 
     fn call(&mut self, req: RequestPacket) -> Self::Future {
+        if matches!(&req, RequestPacket::Single(r) if r.method() == "eth_sendRawTransactionSync") {
+            return Box::pin(self.0.call(req));
+        }
         let fut = self.0.call(req);
         Box::pin(async move {
             tokio::time::timeout(TIMEOUT, fut)
