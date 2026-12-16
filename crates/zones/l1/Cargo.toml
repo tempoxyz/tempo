@@ -32,6 +32,7 @@ reth-storage-api.workspace = true
 # alloy
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
+alloy-json-rpc.workspace = true
 alloy-network.workspace = true
 alloy-primitives = { workspace = true, features = ["k256"] }
 alloy-provider = { workspace = true, features = ["ws"] }
@@ -52,6 +53,7 @@ schnellru.workspace = true
 serde = { workspace = true, features = ["alloc", "derive"] }
 thiserror.workspace = true
 tokio.workspace = true
+tower.workspace = true
 tracing.workspace = true
 url = "2"
 

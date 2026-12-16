@@ -30,7 +30,6 @@ pub mod nonce_keys;
 mod proofs;
 mod prover;
 mod prover_config;
-mod rpc;
 pub mod settlement;
 mod settlement_manager;
 pub mod withdrawals;
@@ -58,7 +57,7 @@ pub use withdrawals::{
     WithdrawalProcessorConfig, WithdrawalStore,
 };
 
-use crate::rpc::rpc_connection_config;
+use zone_l1::rpc::connect_l1_rpc_client;
 
 /// Native Zone node provider capabilities required by sequencer components.
 ///
@@ -228,11 +227,11 @@ async fn connect_l1_provider(
     retry_connection_interval: Duration,
     signer: PrivateKeySigner,
 ) -> TransportResult<DynProvider<TempoNetwork>> {
+    let client = connect_l1_rpc_client(l1_rpc_url, retry_connection_interval).await?;
     let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
         .with_nonce_key_filler()
         .wallet(signer)
-        .connect_with_config(l1_rpc_url, rpc_connection_config(retry_connection_interval))
-        .await?
+        .connect_client(client)
         .erased();
     let l1_chain = Chain::from_id(provider.get_chain_id().await?);
     if !provider.client().is_local()

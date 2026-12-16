@@ -95,7 +95,6 @@ use zone_l1::{
 };
 use zone_sequencer::DurableBlockReader;
 
-use alloy_rpc_client::{ConnectionConfig, WebSocketConfig};
 use tempo_contracts::zones::{
     IZoneIdentity, IZoneInbox, IZoneOutbox, Unauthorized, ZONE_IDENTITY_ADDRESS,
     ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal,
@@ -107,7 +106,7 @@ use zone_precompiles::{
     is_zone_precompile,
     zone_identity::{DelegatedRead, audit_reads},
 };
-use zone_primitives::constants::{MAX_WITHDRAWAL_GAS_LIMIT, MAX_WS_FRAME_AND_MESSAGE_SIZE};
+use zone_primitives::constants::MAX_WITHDRAWAL_GAS_LIMIT;
 use zone_rpc::{
     auth::AuthContext,
     filter::LogScope,
@@ -2418,17 +2417,6 @@ fn redact_block(block: &mut RpcBlock) {
     redact_header(&mut block.header);
     block.transactions = BlockTransactions::Hashes(Vec::new());
     block.withdrawals = block.withdrawals.take().map(|_| Default::default());
-}
-
-pub(crate) fn rpc_connection_config(retry_connection_interval: Duration) -> ConnectionConfig {
-    ConnectionConfig::new()
-        .with_max_retries(u32::MAX)
-        .with_retry_interval(retry_connection_interval)
-        .with_ws_config(
-            WebSocketConfig::default()
-                .max_frame_size(Some(MAX_WS_FRAME_AND_MESSAGE_SIZE))
-                .max_message_size(Some(MAX_WS_FRAME_AND_MESSAGE_SIZE)),
-        )
 }
 
 #[cfg(test)]

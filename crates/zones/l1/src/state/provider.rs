@@ -13,7 +13,7 @@
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_provider::{DynProvider, Provider, ProviderBuilder};
 use alloy_rpc_client::RpcClient;
-use alloy_transport::layers::RetryBackoffLayer;
+use alloy_transport::{TransportErrorKind, layers::RetryBackoffLayer};
 use eyre::{Result, WrapErr as _};
 use std::num::NonZeroU32;
 use tempo_alloy::TempoNetwork;
@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 use zone_precompiles::{L1StateError, L1StorageReader};
 
 use super::cache::L1StateCache;
-use crate::rpc::{rpc_connection_config, with_timeout};
+use crate::rpc::{L1_RPC_TIMEOUT, TimeoutLayer, rpc_connection_config};
 
 /// Configuration for the [`L1StateProvider`].
 #[derive(Debug, Clone)]
@@ -98,7 +98,7 @@ impl L1StateProvider {
     pub async fn chain_id(&self) -> Result<u64> {
         match self.chain_id {
             Some(chain_id) => Ok(chain_id),
-            None => Ok(with_timeout("eth_chainId", self.provider.get_chain_id()).await??),
+            None => Ok(self.provider.get_chain_id().await?),
         }
     }
 
@@ -118,16 +118,21 @@ impl L1StateProvider {
 
         let conn_config = rpc_connection_config(config.retry_connection_interval);
 
-        let client = RpcClient::builder()
-            .layer(retry_layer)
-            .connect_with_config(&config.l1_rpc_url, conn_config)
-            .await
-            .map_err(|e| {
-                eyre::eyre!(
-                    "Failed to connect L1 state provider at {}: {e}",
-                    config.l1_rpc_url
-                )
-            })?;
+        let client = tokio::time::timeout(
+            L1_RPC_TIMEOUT,
+            RpcClient::builder()
+                .layer(retry_layer)
+                .layer(TimeoutLayer::new(L1_RPC_TIMEOUT))
+                .connect_with_config(&config.l1_rpc_url, conn_config),
+        )
+        .await
+        .unwrap_or_else(|_| Err(TransportErrorKind::custom_str("L1 RPC connect timed out")))
+        .map_err(|e| {
+            eyre::eyre!(
+                "Failed to connect L1 state provider at {}: {e}",
+                config.l1_rpc_url
+            )
+        })?;
 
         let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
             .connect_client(client)
@@ -280,19 +285,9 @@ impl L1StateProvider {
 
     /// Fetch a single storage slot from L1 at a specific block via the shared HTTP provider.
     async fn fetch_slot(&self, address: Address, slot: B256, block_number: u64) -> Result<B256> {
-        let value: U256 = with_timeout(
-            "eth_getStorageAt",
-            self.provider
-                .get_storage_at(address, slot.into())
-                .number(block_number),
-        )
-        .await
-        .and_then(|res| res.map_err(Into::into))
-        .map_err(|e| {
+        let value: U256 = self.provider.get_storage_at(address, slot.into()).number(block_number).await.map_err(|e| {
             warn!(%address, %slot, block_number, %e, "eth_getStorageAt RPC call failed");
-            eyre::eyre!(
-                "eth_getStorageAt failed for address={address} slot={slot} block={block_number}: {e}"
-            )
+            eyre::eyre!("eth_getStorageAt failed for address={address} slot={slot} block={block_number}: {e}")
         })?;
 
         let result = B256::from(value);
@@ -303,15 +298,14 @@ impl L1StateProvider {
     /// Fetch an account's raw extension, which holds its TIP-1108 commitment, from L1 at a
     /// specific block via `eth_getAccountInfo`.
     async fn fetch_account_extension(&self, account: Address, block_number: u64) -> Result<Bytes> {
-        let info = with_timeout(
-            "eth_getAccountInfo",
-            self.provider.get_account_info(account).number(block_number),
-        )
-        .await
-        .and_then(|res| res.map_err(Into::into))
-        .wrap_err_with(|| {
-            format!("eth_getAccountInfo failed for account={account} block={block_number}")
-        })?;
+        let info = self
+            .provider
+            .get_account_info(account)
+            .number(block_number)
+            .await
+            .wrap_err_with(|| {
+                format!("eth_getAccountInfo failed for account={account} block={block_number}")
+            })?;
         Ok(Bytes::copy_from_slice(&info.extension))
     }
 

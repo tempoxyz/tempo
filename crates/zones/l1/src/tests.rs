@@ -891,13 +891,32 @@ async fn test_follow_finalized_times_out_on_silent_stream() {
 
 #[tokio::test]
 async fn test_sync_to_finalized_times_out_on_hung_rpc() {
+    use futures::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-        let _ = ws.next().await;
-        futures::future::pending::<()>().await;
+        while let Some(Ok(msg)) = ws.next().await {
+            let Message::Text(text) = msg else {
+                continue;
+            };
+            let req: serde_json::Value = serde_json::from_str(&text).unwrap();
+            // Drop finalized block responses to trigger TimeoutLayer, then answer follow-up RPCs.
+            if req["method"] != "eth_blockNumber" {
+                continue;
+            }
+            let resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": "0x2a",
+            });
+            ws.send(Message::Text(resp.to_string().into()))
+                .await
+                .unwrap();
+        }
     });
 
     let mut subscriber = test_subscriber(10);
@@ -910,10 +929,10 @@ async fn test_sync_to_finalized_times_out_on_hung_rpc() {
         .await
         .expect_err("hung L1 RPC must time out");
     assert!(err.should_retry());
-    assert!(
-        err.to_string()
-            .contains("fetching finalized L1 header timed out")
-    );
+    assert!(err.to_string().contains("L1 RPC request timed out"));
+
+    tokio::time::resume();
+    assert_eq!(l1_provider.get_block_number().await.unwrap(), 0x2a);
     server.abort();
 }
 

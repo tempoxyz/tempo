@@ -655,11 +655,9 @@ where
             conn_config = conn_config.with_auth(auth);
         }
 
-        let client = crate::rpc::with_timeout(
-            "connecting to L1",
-            RpcClient::builder().connect_with_config(&self.config.l1_rpc_url, conn_config),
-        )
-        .await??;
+        let client =
+            crate::rpc::connect_l1_rpc_client_with_config(&self.config.l1_rpc_url, conn_config)
+                .await?;
 
         let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
             .connect_client(client)
@@ -678,12 +676,7 @@ where
         &self,
         provider: &DynProvider<TempoNetwork>,
     ) -> Result<HeaderStream, L1SubscriberError> {
-        match crate::rpc::with_timeout(
-            "subscribing to L1 block headers",
-            provider.subscribe_blocks(),
-        )
-        .await?
-        {
+        match provider.subscribe_blocks().await {
             Ok(subscription) => {
                 info!("Using WebSocket newHeads notifications");
                 Ok(Box::pin(subscription.into_stream().map(|_| ())))
@@ -694,9 +687,7 @@ where
                     .is_some_and(|transport| transport.is_pubsub_unavailable()) =>
             {
                 info!("Pubsub unavailable, using HTTP block filter polling");
-                let mut watcher =
-                    crate::rpc::with_timeout("creating L1 block filter", provider.watch_blocks())
-                        .await??;
+                let mut watcher = provider.watch_blocks().await?;
                 watcher.set_poll_interval(HTTP_POLL_INTERVAL);
                 Ok(Box::pin(watcher.into_stream().filter_map(
                     |hashes| async move { (!hashes.is_empty()).then_some(()) },
@@ -752,15 +743,12 @@ where
         &self,
         l1_provider: &impl Provider<TempoNetwork>,
     ) -> Result<u64, L1SubscriberError> {
-        Ok(crate::rpc::with_timeout(
-            "fetching finalized L1 header",
-            l1_provider.get_header_by_number(BlockNumberOrTag::Finalized),
-        )
-        .await
-        .and_then(|res| res.map_err(Into::into))
-        .inspect_err(|_| self.subscriber_metrics.fetch_failures.increment(1))?
-        .map(|header| header.number())
-        .ok_or_eyre("L1 finalized block is not available")?)
+        Ok(l1_provider
+            .get_header_by_number(BlockNumberOrTag::Finalized)
+            .await
+            .inspect_err(|_| self.subscriber_metrics.fetch_failures.increment(1))?
+            .map(|header| header.number())
+            .ok_or_eyre("L1 finalized block is not available")?)
     }
 
     /// Synchronize all missing blocks through the current finalized L1 head.
@@ -831,8 +819,9 @@ where
         // up remains queued in the stream.
         next_block = self.sync_to_finalized(l1_provider, next_block).await?;
 
-        while crate::rpc::with_timeout("waiting for L1 head notification", stream.next())
-            .await?
+        while tokio::time::timeout(crate::rpc::L1_RPC_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| eyre::eyre!("waiting for L1 head notification timed out"))?
             .is_some()
         {
             next_block = self.sync_to_finalized(l1_provider, next_block).await?;
@@ -985,20 +974,17 @@ where
                     block_tracker.wait_for_capacity(block_number).await?;
                     let start = std::time::Instant::now();
                     let fetch_failures = &subscriber_metrics.fetch_failures;
-                    let header_resp = crate::rpc::with_timeout(
-                        "fetching L1 header",
-                        provider.get_header_by_number(block_number.into()),
-                    )
-                    .await
-                    .and_then(|res| res.map_err(Into::into))
-                    .and_then(|header| {
-                        header.ok_or_else(|| {
-                            eyre::eyre!("L1 header not found for block {block_number}")
-                        })
-                    })
-                    .inspect_err(|_| {
-                        fetch_failures.increment(1);
-                    })?;
+                    let header_resp =
+                        async {
+                            let header = provider.get_header_by_number(block_number.into()).await?;
+                            Ok::<_, L1SubscriberError>(header.ok_or_eyre(format!(
+                                "L1 header not found for block {block_number}"
+                            ))?)
+                        }
+                        .await
+                        .inspect_err(|_| {
+                            fetch_failures.increment(1);
+                        })?;
                     // Use the recomputed hash, not the one reported by the RPC.
                     let sealed = SealedHeader::seal_slow(header_resp.inner.inner);
                     if sealed.number() != block_number {
@@ -1245,12 +1231,14 @@ async fn fetch_and_verify_receipts_for_header(
     expected_receipts_root: B256,
     expected_logs_bloom: Bloom,
 ) -> Result<Vec<tempo_alloy::rpc::TempoTransactionReceipt>, L1SubscriberError> {
-    let receipts = crate::rpc::with_timeout(
-        "fetching L1 block receipts",
-        provider.get_block_receipts(BlockId::hash(block.hash)),
-    )
-    .await??
-    .ok_or_else(|| eyre::eyre!("no receipts for block {} ({})", block.number, block.hash))?;
+    let block_number = block.number;
+    let block_hash = block.hash;
+    let receipts = provider
+        .get_block_receipts(BlockId::hash(block_hash))
+        .await?
+        .ok_or_eyre(format!(
+            "no receipts for block {block_number} ({block_hash})"
+        ))?;
     verify_receipts_against_header(
         block,
         expected_receipts_root,
