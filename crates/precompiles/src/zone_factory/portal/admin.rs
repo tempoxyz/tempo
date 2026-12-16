@@ -469,7 +469,9 @@ impl ZonePortalStorage {
                 ZonePortalRole::None,
             ))?;
         }
-        // Replacing the array clears the stale tail, matching `delete _sequencers` + `push`.
+        // Solidity clears even retained slots before repopulating the array. TIP-1060
+        // accounts for those intermediate clears, not just the final slot values.
+        self.sequencers.delete()?;
         self.sequencers.write(new_sequencers.clone())?;
         for &signer in &new_sequencers {
             self.role[signer].write(u8::from(ZonePortalRole::Sequencer))?;

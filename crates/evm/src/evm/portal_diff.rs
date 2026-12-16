@@ -1,8 +1,10 @@
 //! Shared ZonePortal differential oracle for regression and coverage-guided tests.
 //! Compare only observable execution and committed slots, not fork-specific gas charges.
 use super::{TempoEvm, tests::configured_evm};
-use alloy_primitives::{Address, B256, Bytes, U256};
-use alloy_sol_types::SolCall;
+use alloy_primitives::{Address, B256, Bytes, U256, address, bytes, keccak256};
+use alloy_signer::SignerSync;
+use alloy_signer_local::PrivateKeySigner;
+use alloy_sol_types::{SolCall, SolError, SolStruct, SolValue, eip712_domain, sol};
 use evm2::{
     bytecode::Bytecode,
     evm::{AccountInfo, InMemoryDB, StateChangeSink, StateChangeSource, StorageChange, SystemTx},
@@ -10,16 +12,48 @@ use evm2::{
 use std::collections::BTreeMap;
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
-    precompiles::{IZoneFactory, ZONE_FACTORY_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS},
-    zones::{T15_ZONE_PORTAL_RUNTIME, Withdrawal, ZoneDepositAddress, ZonePortal as IZonePortal},
+    precompiles::{
+        IZoneFactory, NO_PROOF_FALLBACK_VERIFIER, ZONE_FACTORY_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS,
+        ZONE_VERIFIER_ADDRESS,
+    },
+    zones::{
+        DepositPayload, T15_ZONE_PORTAL_RUNTIME, Withdrawal, ZoneDepositAddress,
+        ZonePortal as IZonePortal,
+    },
 };
 use tempo_precompiles::{
     PATH_USD_ADDRESS, STORAGE_CREDITS_ADDRESS,
+    configurable_account::CONFIGURABLE_ACCOUNT_CODE,
     storage::{StorageCtx, StorageKey},
     test_util::TIP20Setup,
     tip20::ITIP20,
     zone_factory::{portal_address, zone_portal_slots},
 };
+use tempo_primitives::{
+    account::encode_config_commitment,
+    transaction::{
+        ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountSignature,
+        PrimitiveSignature, TempoSignature, configurable_account_digest,
+    },
+};
+
+sol! {
+    struct SettlementAttestation {
+        uint32 zoneId;
+        uint64 sequencerSetVersion;
+        uint256 zoneHeight;
+        uint256 withdrawalBatchIndex;
+        address verifier;
+        uint64 tempoBlockNumber;
+        uint64 anchorBlockNumber;
+        bytes32 anchorBlockHash;
+        bytes32 blockTransitionHash;
+        bytes32 depositQueueTransitionHash;
+        bytes32 tokenEnablementTransitionHash;
+        bytes32 withdrawalQueueHash;
+        bytes32 verifierConfigHash;
+    }
+}
 
 pub(super) fn initialize_zone_factory(db: &mut InMemoryDB, owner: Address) {
     db.insert_account_info(
@@ -187,6 +221,19 @@ pub(super) fn compare_portals(
             ITIP20::transferCall { to, amount }.abi_encode()
         }
     };
+    // Retaining the first sequencer still clears and recreates the array slots.
+    let other = Address::repeat_byte(0x55);
+    for new_sequencers in [vec![sequencer, other], vec![sequencer]] {
+        assert!(compare(
+            portal,
+            admin,
+            IZonePortal::setSequencerSetCall {
+                newSequencers: new_sequencers,
+                newThreshold: 1,
+            }
+            .abi_encode()
+        ));
+    }
     assert!(compare(portal, admin, set_limit(limit, 1)));
     assert!(compare(
         portal,
@@ -254,4 +301,236 @@ pub(super) fn compare_portals(
     }
     compare(portal, admin, set_limit(0, 0));
     compare(portal, admin, drain(2u64));
+}
+
+#[test]
+fn native_zone_portal_uses_current_sequencer_owners() {
+    let (mut evm, portal, admin) = evm_with_zone(TempoHardfork::T16, T15_ZONE_PORTAL_RUNTIME, &[]);
+    let root = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x42)).unwrap();
+    let owner = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x43)).unwrap();
+    let peer = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x45)).unwrap();
+    let account = root.address();
+    let relayer = Address::repeat_byte(0x33);
+    let config = ConfigurableAccountConfig {
+        salt: B256::ZERO,
+        version: 1,
+        threshold: 1,
+        owners: vec![ConfigurableAccountOwner {
+            owner: owner.address(),
+            weight: 1,
+        }],
+    };
+    let mut info = AccountInfo::default().with_code(Bytecode::new_raw(CONFIGURABLE_ACCOUNT_CODE));
+    info.extension = encode_config_commitment(config.commitment().unwrap()).into();
+    evm.overlay_db_mut().insert_account_info(&account, info);
+    // Deterministic EIP-2935 anchor.
+    evm.overlay_db_mut().insert_account_info(
+        &address!("0000F90827F1C53a10cb7A02335B175320002935"),
+        AccountInfo::default().with_code(Bytecode::new_raw(bytes!("602a60005260206000f3"))),
+    );
+    let set = IZonePortal::setSequencerSetCall {
+        newSequencers: vec![relayer, account, peer.address()],
+        newThreshold: 2,
+    };
+    assert!(
+        evm.system_call(SystemTx::new(portal, set.abi_encode().into()).with_caller(admin))
+            .unwrap()
+            .commit()
+            .status
+    );
+    let mut batch = IZonePortal::submitBatch_1Call {
+        tempoBlockNumber: 0,
+        recentTempoBlockNumber: 0,
+        blockTransition: IZonePortal::BlockTransition {
+            prevBlockHash: B256::ZERO,
+            nextBlockHash: B256::repeat_byte(1),
+        },
+        depositQueueTransition: IZonePortal::DepositQueueTransition {
+            prevProcessedHash: B256::ZERO,
+            nextProcessedHash: B256::ZERO,
+            prevDepositNumber: 0,
+            nextDepositNumber: 0,
+        },
+        tokenEnablementTransition: IZonePortal::TokenEnablementTransition {
+            prevProcessedTokenCount: 0,
+            nextProcessedTokenCount: 1,
+        },
+        withdrawalQueueHash: B256::ZERO,
+        verifierConfig: Bytes::from_static(NO_PROOF_FALLBACK_VERIFIER),
+        proof: Bytes::new(),
+        nextZoneHeight: U256::ONE,
+        signatures: vec![],
+    };
+    let digest = SettlementAttestation {
+        zoneId: 1,
+        sequencerSetVersion: 1,
+        zoneHeight: U256::ONE,
+        withdrawalBatchIndex: U256::ONE,
+        verifier: ZONE_VERIFIER_ADDRESS,
+        tempoBlockNumber: 0,
+        anchorBlockNumber: 0,
+        anchorBlockHash: B256::from(U256::from(42)),
+        blockTransitionHash: keccak256(batch.blockTransition.abi_encode()),
+        depositQueueTransitionHash: keccak256(batch.depositQueueTransition.abi_encode()),
+        tokenEnablementTransitionHash: keccak256(batch.tokenEnablementTransition.abi_encode()),
+        withdrawalQueueHash: B256::ZERO,
+        verifierConfigHash: keccak256(&batch.verifierConfig),
+    }
+    .eip712_signing_hash(&eip712_domain! {
+        name: "ZonePortal",
+        version: "1",
+        chain_id: 1,
+        verifying_contract: portal,
+    });
+    let sign = |config: ConfigurableAccountConfig| {
+        let approval = owner
+            .sign_hash_sync(&configurable_account_digest(
+                digest,
+                account,
+                config.version,
+            ))
+            .unwrap();
+        TempoSignature::ConfigurableAccount(
+            ConfigurableAccountSignature::try_new(
+                account,
+                config,
+                vec![PrimitiveSignature::Secp256k1(approval)],
+            )
+            .unwrap(),
+        )
+        .to_bytes()
+    };
+    let vote = sign(config.clone());
+    let stale = sign(ConfigurableAccountConfig {
+        version: 2,
+        ..config
+    });
+    let primitive = Bytes::from(root.sign_hash_sync(&digest).unwrap().as_bytes());
+    let peer_vote = Bytes::from(peer.sign_hash_sync(&digest).unwrap().as_bytes());
+    let mut submit = |signatures| {
+        batch.signatures = signatures;
+        evm.system_call(SystemTx::new(portal, batch.abi_encode().into()).with_caller(relayer))
+            .unwrap()
+            .commit()
+    };
+    for invalid in [
+        vec![peer_vote.clone(), primitive],
+        vec![peer_vote.clone(), stale],
+        vec![peer_vote.clone(), bytes!("05ff")],
+        vec![vote.clone(), vote.clone()],
+    ] {
+        let rejected = submit(invalid);
+        assert!(!rejected.status);
+        assert_eq!(
+            rejected.output,
+            IZonePortal::InvalidQuorumCertificate {}.abi_encode()
+        );
+    }
+    let accepted = submit(vec![peer_vote, vote]);
+    assert!(accepted.status, "{accepted:?}");
+}
+
+#[test]
+fn native_zone_portal_encrypted_deposit_forwarding_boundary() {
+    for spec in [TempoHardfork::T15, TempoHardfork::T16] {
+        let (mut evm, portal, admin) = evm_with_zone(spec, T15_ZONE_PORTAL_RUNTIME, &[]);
+        let key = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x42)).unwrap();
+        let point = key.credential().verifying_key().to_encoded_point(true);
+        let x = B256::from_slice(&point.as_bytes()[1..]);
+        let parity = point.as_bytes()[0];
+        let pop = key
+            .sign_hash_sync(&keccak256(
+                (portal, x, U256::from(parity)).abi_encode_params(),
+            ))
+            .unwrap();
+        let register = IZonePortal::setSequencerEncryptionKeyCall {
+            x,
+            yParity: parity,
+            popV: 27 + u8::from(pop.v()),
+            popR: pop.r().into(),
+            popS: pop.s().into(),
+        };
+        let approve = ITIP20::approveCall {
+            spender: portal,
+            amount: U256::from(1_000_000),
+        };
+        for (target, input) in [
+            (portal, register.abi_encode()),
+            (PATH_USD_ADDRESS, approve.abi_encode()),
+        ] {
+            assert!(
+                evm.system_call(SystemTx::new(target, input.into()).with_caller(admin))
+                    .unwrap()
+                    .commit()
+                    .status
+            );
+        }
+        let deposit = IZonePortal::depositCall {
+            token: PATH_USD_ADDRESS,
+            amount: 1_000_000,
+            keyIndex: U256::ZERO,
+            encrypted: DepositPayload {
+                ephemeralPubkeyX: x,
+                ephemeralPubkeyYParity: parity,
+                ciphertext: vec![0xab; 64].into(),
+                nonce: Default::default(),
+                tag: Default::default(),
+            },
+            tempoRefundRecipient: admin,
+        };
+        let mut run = |gas| {
+            evm.system_call(
+                SystemTx::new(portal, deposit.abi_encode().into())
+                    .with_caller(admin)
+                    .with_gas_limit(gas),
+            )
+            .unwrap()
+            .commit()
+        };
+        let short = run(910_000);
+        assert!(!short.status, "{spec:?}");
+        assert_eq!(
+            short.output,
+            IZonePortal::DepositGasFloorNotMet {}.abi_encode(),
+            "{spec:?}"
+        );
+        let funded = run(920_000);
+        assert!(funded.status, "{spec:?}: {funded:?}");
+    }
+}
+
+#[test]
+fn native_zone_portal_transfer_forwarding_boundary() {
+    let to = ZoneDepositAddress {
+        zone_id: 1,
+        version: 1,
+        ciphertext: [1; 6].into(),
+    }
+    .encode();
+    let transfer = ITIP20::transferWithMemoCall {
+        to,
+        amount: U256::from(1_000_000),
+        memo: B256::repeat_byte(7),
+    };
+    for spec in [TempoHardfork::T15, TempoHardfork::T16] {
+        let (mut evm, _, admin) = evm_with_zone(spec, T15_ZONE_PORTAL_RUNTIME, &[]);
+        let mut run = |gas| {
+            evm.system_call(
+                SystemTx::new(PATH_USD_ADDRESS, transfer.abi_encode().into())
+                    .with_caller(admin)
+                    .with_gas_limit(gas),
+            )
+            .unwrap()
+            .commit()
+        };
+        let short = run(950_000);
+        assert!(!short.status, "{spec:?}");
+        assert_eq!(
+            short.output,
+            IZonePortal::DepositGasFloorNotMet {}.abi_encode(),
+            "{spec:?}"
+        );
+        let funded = run(1_100_000);
+        assert!(funded.status, "{spec:?}: {funded:?}");
+    }
 }

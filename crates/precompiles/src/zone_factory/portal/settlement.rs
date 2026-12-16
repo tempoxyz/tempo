@@ -18,6 +18,9 @@ use tempo_contracts::{
     },
     zones::ZonePortal,
 };
+use tempo_primitives::transaction::{
+    SECP256K1_SIGNATURE_LENGTH, SIGNATURE_TYPE_CONFIGURABLE_ACCOUNT, TempoSignature,
+};
 
 /// EIP-2935 block hash history contract, as in `BlockHashHistory.sol`.
 const EIP2935_ADDRESS: Address = address!("0x0000F90827F1C53a10cb7A02335B175320002935");
@@ -220,24 +223,48 @@ impl ZonePortalStorage {
 
         let mut recovered = Vec::new();
         for signature in signatures {
-            // A call to a `view` function compiles to STATICCALL; its reverts become `false`.
-            let Some(signer) = self.try_external_call(
-                SIGNATURE_VERIFIER_ADDRESS,
-                &ISignatureVerifier::recoverCall {
-                    hash: digest,
-                    signature: signature.clone(),
-                },
-                true,
-            )?
-            else {
-                return Ok(false);
+            // A 65-byte primitive has no type prefix, even when r starts with 0x05.
+            let configurable = signature.len() != SECP256K1_SIGNATURE_LENGTH
+                && signature.first() == Some(&SIGNATURE_TYPE_CONFIGURABLE_ACCOUNT);
+            let signer = if configurable {
+                let Ok(TempoSignature::ConfigurableAccount(approval)) =
+                    TempoSignature::from_bytes(signature)
+                else {
+                    return Ok(false);
+                };
+                let account = approval.account();
+                if self.try_external_call(
+                    SIGNATURE_VERIFIER_ADDRESS,
+                    &ISignatureVerifier::verifyConfigurableAccountCall {
+                        account,
+                        hash: digest,
+                        signature: signature.clone(),
+                    },
+                    true,
+                )? != Some(true)
+                {
+                    return Ok(false);
+                }
+                account
+            } else {
+                let Some(signer) = self.try_external_call(
+                    SIGNATURE_VERIFIER_ADDRESS,
+                    &ISignatureVerifier::recoverCall {
+                        hash: digest,
+                        signature: signature.clone(),
+                    },
+                    true,
+                )?
+                else {
+                    return Ok(false);
+                };
+                signer
             };
-            if signer.is_zero() || !self.is_sequencer_account(signer)? {
-                return Ok(false);
-            }
-            // TIP-1020 recovery is stateless, so TIP-1112 leaves rejecting the retired primitive
-            // key of a sequencer that upgraded to a configurable account to this consumer.
-            if self.is_retired_root(signer)? || recovered.contains(&signer) {
+            if signer.is_zero()
+                || !self.is_sequencer_account(signer)?
+                || (!configurable && self.is_retired_root(signer)?)
+                || recovered.contains(&signer)
+            {
                 return Ok(false);
             }
             recovered.push(signer);

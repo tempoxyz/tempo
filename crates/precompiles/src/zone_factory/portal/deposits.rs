@@ -280,7 +280,13 @@ impl ZonePortalStorage {
             .checked_sub(spent)
             .ok_or(TempoPrecompileError::OutOfGas)?;
         let shortfall = DEPOSIT_GAS_FLOOR - used;
-        if remaining - remaining / 64 < shortfall {
+        // The old proxy retained one 64th on DELEGATECALL before the implementation
+        // applied the burner's own forwarding cap. Reserve it without charging it.
+        let reserve = self.storage.gas_limit() / 64;
+        let Some(forwardable) = remaining.checked_sub(reserve) else {
+            return Err(ZonePortalError::deposit_gas_floor_not_met().into());
+        };
+        if forwardable - forwardable / 64 < shortfall {
             return Err(ZonePortalError::deposit_gas_floor_not_met().into());
         }
         self.storage.deduct_gas(shortfall)
