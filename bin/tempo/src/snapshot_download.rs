@@ -369,18 +369,15 @@ fn move_consensus_directory(source: &Path, target: &Path, force: bool) -> eyre::
     for partition in fs::read_dir(source)? {
         let partition = partition?;
         let destination = target.join(partition.file_name());
-        let created = match fs::create_dir(&destination) {
-            Ok(()) => true,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                ensure!(
-                    fs::symlink_metadata(&destination)?.is_dir(),
-                    "consensus destination is not a directory: {}",
-                    destination.display(),
-                );
-                false
-            }
+        match fs::create_dir(&destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => ensure!(
+                fs::symlink_metadata(&destination)?.is_dir(),
+                "consensus destination is not a directory: {}",
+                destination.display(),
+            ),
             Err(error) => return Err(error.into()),
-        };
+        }
         for file in fs::read_dir(partition.path())? {
             let file = file?;
             let output_path = destination.join(file.file_name());
@@ -389,9 +386,7 @@ fn move_consensus_directory(source: &Path, target: &Path, force: bool) -> eyre::
                 .map_err(|error| error.error)
                 .wrap_err_with(|| format!("failed to create {}", output_path.display()))?;
         }
-        if created {
-            fs::set_permissions(&destination, partition.metadata()?.permissions())?;
-        }
+        fs::set_permissions(&destination, partition.metadata()?.permissions())?;
     }
 
     Ok(())
@@ -1196,7 +1191,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn install_consensus_archive_keeps_existing_partition_permissions_without_force() {
+    async fn install_consensus_archive_restores_partition_permissions_on_resume() {
         let target = tempfile::tempdir().unwrap();
         let output_path = "engine-finalizations-by-height-metadata/00";
         let entries: &[(&str, &[u8])] = &[(output_path, b"abc")];
@@ -1209,16 +1204,16 @@ mod tests {
             .path()
             .join("engine-finalizations-by-height-metadata");
         let original = fs::metadata(&partition).unwrap().permissions();
-        let mut readonly = original.clone();
-        readonly.set_readonly(true);
-        fs::set_permissions(&partition, readonly).unwrap();
+        // An install killed before it set the permissions leaves the partition with other ones.
+        let mut interrupted = original.clone();
+        interrupted.set_readonly(true);
+        fs::set_permissions(&partition, interrupted).unwrap();
 
         install_consensus_archive(target.path(), &loaded, false)
             .await
             .unwrap();
 
-        assert!(fs::metadata(&partition).unwrap().permissions().readonly());
-        fs::set_permissions(&partition, original).unwrap();
+        assert_eq!(fs::metadata(&partition).unwrap().permissions(), original);
     }
 
     // Both partition orders, so the conflict is found after the other partition in one of them.
@@ -1256,15 +1251,18 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test_case(METADATA_FILE, FREEZER_FILE)]
+    #[test_case(FREEZER_FILE, METADATA_FILE)]
     #[tokio::test]
-    async fn install_consensus_archive_does_not_follow_destination_symlinks() {
+    async fn install_consensus_archive_does_not_follow_destination_symlinks(
+        missing: &str,
+        symlinked: &str,
+    ) {
         let target = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        let partition = target
-            .path()
-            .join("engine-finalizations-by-height-metadata");
+        let partition = target.path().join(symlinked).parent().unwrap().to_owned();
         std::os::unix::fs::symlink(outside.path(), &partition).unwrap();
-        let entries: &[(&str, &[u8])] = &[("engine-finalizations-by-height-metadata/00", b"abc")];
+        let entries: &[(&str, &[u8])] = &[(missing, b"abc"), (symlinked, b"abc")];
         let archive = write_test_consensus_archive(entries);
         let loaded = loaded_test_archive(&archive, entries);
 
@@ -1280,6 +1278,7 @@ mod tests {
             )
         );
         assert!(!outside.path().join("00").exists());
+        assert!(!target.path().join(missing).exists());
     }
 
     #[tokio::test]
