@@ -2,6 +2,7 @@ use super::*;
 use crate::{abi::DepositType, subscriber::L1SubscriberError};
 use alloy_consensus::{Header, ReceiptWithBloom, Sealable as _, TxReceipt as _};
 use alloy_primitives::{Bloom, Bytes, address};
+use alloy_provider::ProviderBuilder;
 use alloy_rpc_types_eth::{Header as RpcHeader, TransactionReceipt};
 use alloy_sol_types::SolEvent;
 use alloy_transport::mock::Asserter;

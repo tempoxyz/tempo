@@ -110,7 +110,7 @@ where
     .unwrap_or_else(|_| Err(TransportErrorKind::custom_str("L1 RPC connect timed out")))
 }
 
-/// Connects a read-only L1 [`DynProvider`] with [`L1_RPC_TIMEOUT`].
+/// Connects an L1 [`DynProvider`] with [`L1_RPC_TIMEOUT`].
 pub async fn connect_l1_provider(
     url: &str,
     retry_interval: Option<Duration>,
@@ -118,8 +118,7 @@ pub async fn connect_l1_provider(
     connect_l1_provider_with_layer(url, retry_interval, Identity::new()).await
 }
 
-/// Connects a read-only L1 [`DynProvider`] with an outer Tower layer stacked outside
-/// [`TimeoutLayer`].
+/// Connects an L1 [`DynProvider`] with an outer Tower layer stacked outside [`TimeoutLayer`].
 pub async fn connect_l1_provider_with_layer<L>(
     url: &str,
     retry_interval: Option<Duration>,
