@@ -19,10 +19,8 @@ use std::{
     time::Duration,
 };
 
-use alloy_consensus::BlockHeader as _;
-use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256};
-use alloy_provider::{DynProvider, Provider as _};
+use alloy_provider::DynProvider;
 use alloy_rpc_types_eth::BlockId;
 use eyre::{OptionExt as _, WrapErr as _};
 use reth_provider::ProviderError;
@@ -230,7 +228,7 @@ fn recovery_leader(manifest: &ZoneManifest, leader: Address) -> eyre::Result<P2p
 ///
 /// The recovery block must be in the local canonical chain and already persisted, so the
 /// directive file never names a block a crash could drop before it reaches the database. Its
-/// embedded Tempo anchor and the finalized portal epoch at the first missing anchor fix the
+/// embedded Tempo anchor and the portal epoch at the first missing anchor fix the
 /// recovery window. Whether a transition already completed it is
 /// decided by the schedule when installing.
 async fn validate<P>(
@@ -272,24 +270,6 @@ where
         .checked_add(1)
         .ok_or_eyre("forced recovery Tempo anchor overflow")
         .map_err(Error::Rejected)?;
-    // The durable checkpoint only establishes finality through the preceding anchor.
-    let finalized = tokio::time::timeout(
-        L1_READ_TIMEOUT,
-        l1_provider
-            .get_block_by_number(BlockNumberOrTag::Finalized)
-            .into_future(),
-    )
-    .await
-    .map_err(|_| Error::Unavailable(eyre::eyre!("timed out reading finalized Tempo block")))?
-    .map_err(|err| Error::Unavailable(err.into()))?
-    .ok_or_else(|| Error::Unavailable(eyre::eyre!("no finalized Tempo block")))?
-    .header
-    .number();
-    if finalized < recovery_start_tempo_block {
-        return Err(Error::Unavailable(eyre::eyre!(
-            "Tempo block {recovery_start_tempo_block} is not finalized yet; retry"
-        )));
-    }
     let portal = ZonePortal::new(portal_address, l1_provider);
     let call = portal
         .leaderEpoch()
