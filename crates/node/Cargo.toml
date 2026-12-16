@@ -175,8 +175,3 @@ trie-debug = [
 ]
 # Native EVM2 JIT compilation; building requires LLVM.
 jit = ["tempo-evm/jit"]
-fuzz = [
-	"tempo-payload-builder/fuzz",
-	"tempo-payload-types/fuzz",
-	"tempo-transaction-pool/fuzz",
-]

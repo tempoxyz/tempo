@@ -47,6 +47,22 @@ pub use handler::{
 };
 pub use transaction::{ExecutionContext, RecoveredTxEnvelope, TempoAaTx, TempoEvmTx, TempoTxEnv};
 pub use transaction_error::{FeePaymentError, TempoInvalidTransaction};
+
+// Re-export execution dependencies so callers use the same types and traits as the executor.
+pub use alloy_consensus;
+pub use alloy_eip7928;
+pub use alloy_eips;
+pub use alloy_primitives;
+pub use alloy_rlp;
+pub use alloy_sol_types;
+pub use evm2;
+pub use reth_chainspec;
+pub use reth_consensus;
+pub use reth_evm;
+pub use reth_execution_types;
+pub use reth_primitives_traits;
+pub use reth_trie_common;
+
 #[cfg(feature = "genesis")]
 pub mod genesis;
 use core::num::NonZeroU64;

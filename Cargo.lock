@@ -1247,47 +1247,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "antithesis-instrumentation"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "009bd9354d773dea6b85c08fa0d929ff6c52003cbe3cf496614eff79d2895eb5"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "antithesis-trie-shapes"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "alloy-rlp",
- "alloy-trie",
- "antithesis_sdk",
- "eyre",
- "rand 0.9.5",
- "reth-trie-common",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "antithesis_sdk"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8ed6751597568a284314fd9e2db420665898600109dedc7d8d9b588f00ae9c4"
-dependencies = [
- "libc",
- "libloading",
- "linkme",
- "once_cell",
- "rand 0.8.8",
- "rand_core 0.9.5",
- "rustc_version_runtime",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7284,26 +7243,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "linkme"
-version = "0.3.37"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3045e122bd98aef8ec3ad58ce84f0791f64e70163d1a02710af4aa11a4d54cc5"
-dependencies = [
- "linkme-impl",
-]
-
-[[package]]
-name = "linkme-impl"
-version = "0.3.37"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77060ebe535362c3da75682cd17b0431017b6e7c5661e714fc69a7ad017d1301"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.6",
-]
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7582,9 +7521,7 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "hashbrown 0.16.1",
- "indexmap 2.14.2",
  "metrics",
- "ordered-float",
  "quanta 0.12.6",
  "rand 0.9.5",
  "rand_xoshiro",
@@ -8329,15 +8266,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
-]
-
-[[package]]
-name = "ordered-float"
-version = "5.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f59006ce1e204c30956638535b74d317bca99477b9356dfaec54c37f6f600ab"
-dependencies = [
- "num-traits",
 ]
 
 [[package]]
@@ -12272,46 +12200,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "reth-state-root-antithesis"
-version = "0.1.0"
-dependencies = [
- "alloy-consensus",
- "alloy-eips",
- "alloy-primitives",
- "alloy-rlp",
- "alloy-trie",
- "antithesis-instrumentation",
- "antithesis-trie-shapes",
- "antithesis_sdk",
- "evm2",
- "eyre",
- "metrics-util",
- "rand 0.9.5",
- "reth-chain-state",
- "reth-chainspec",
- "reth-db",
- "reth-db-api",
- "reth-db-common",
- "reth-engine-primitives",
- "reth-engine-tree",
- "reth-ethereum-primitives",
- "reth-evm",
- "reth-evm-ethereum",
- "reth-execution-types",
- "reth-node-builder",
- "reth-node-core",
- "reth-primitives-traits",
- "reth-provider",
- "reth-stages-types",
- "reth-storage-overlay",
- "reth-tasks",
- "reth-trie",
- "reth-trie-db",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "reth-static-file"
 version = "2.12.1"
 source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
@@ -12943,16 +12831,6 @@ version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
- "semver 1.0.28",
-]
-
-[[package]]
-name = "rustc_version_runtime"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2dd18cd2bae1820af0b6ad5e54f4a51d0f3fcc53b05f845675074efcc7af071d"
-dependencies = [
- "rustc_version 0.4.1",
  "semver 1.0.28",
 ]
 
@@ -14384,8 +14262,6 @@ dependencies = [
  "alloy-signer-local",
  "alloy-signer-trezor",
  "alloy-sol-types",
- "antithesis-instrumentation",
- "antithesis_sdk",
  "base64 0.22.1",
  "blake3",
  "clap",
@@ -14475,7 +14351,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-alloy"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "alloy",
  "alloy-consensus",
@@ -14523,7 +14399,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-chainspec"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "alloy-eips",
  "alloy-genesis",
@@ -14562,7 +14438,6 @@ dependencies = [
  "alloy-rpc-types-engine",
  "alloy-rpc-types-eth",
  "alloy-transport",
- "antithesis_sdk",
  "axum",
  "bytes",
  "clap",
@@ -14606,7 +14481,6 @@ dependencies = [
  "reth-primitives-traits",
  "reth-provider",
  "reth-stages-types",
- "serde_json",
  "tempfile",
  "tempo-alloy",
  "tempo-chainspec",
@@ -14647,7 +14521,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-contracts"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "alloy-contract",
  "alloy-network",
@@ -14950,7 +14824,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-hardfork"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "alloy-eips",
  "alloy-hardforks",
@@ -15108,14 +14982,12 @@ dependencies = [
  "alloy-eips",
  "alloy-primitives",
  "alloy-rlp",
- "antithesis_sdk",
  "commonware-codec",
  "crossbeam-channel",
  "metrics",
  "proptest",
  "reth-basic-payload-builder",
  "reth-chainspec",
- "reth-consensus",
  "reth-consensus-common",
  "reth-engine-tree",
  "reth-errors",
@@ -15128,7 +15000,6 @@ dependencies = [
  "reth-tasks",
  "reth-transaction-pool",
  "reth-trie-common",
- "serde_json",
  "tempo-chainspec",
  "tempo-evm",
  "tempo-payload-types",
@@ -15149,7 +15020,6 @@ dependencies = [
  "alloy-rlp",
  "alloy-rpc-types-engine",
  "alloy-rpc-types-eth",
- "antithesis_sdk",
  "derive_more",
  "reth-ethereum-engine-primitives",
  "reth-evm",
@@ -15173,7 +15043,6 @@ dependencies = [
  "alloy-primitives",
  "alloy-signer",
  "alloy-signer-local",
- "antithesis_sdk",
  "base64 0.22.1",
  "bitflags 2.13.2",
  "codspeed-criterion-compat",
@@ -15219,7 +15088,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-primitives"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -15312,7 +15181,6 @@ dependencies = [
  "alloy-signer",
  "alloy-signer-local",
  "alloy-sol-types",
- "antithesis_sdk",
  "dashmap",
  "derive_more",
  "evm2",
@@ -15333,7 +15201,6 @@ dependencies = [
  "reth-tracing",
  "reth-transaction-pool",
  "reth-trie-common",
- "serde_json",
  "tempo-chainspec",
  "tempo-contracts",
  "tempo-evm",
@@ -15387,7 +15254,6 @@ dependencies = [
  "alloy-rlp",
  "alloy-rpc-types-eth",
  "alloy-trie",
- "antithesis-instrumentation",
  "base64 0.22.1",
  "bytes",
  "clap",
@@ -15445,8 +15311,6 @@ name = "tempo-zone"
 version = "0.6.0"
 dependencies = [
  "alloy-primitives",
- "antithesis-instrumentation",
- "antithesis_sdk",
  "reth-cli-util",
  "reth-node-core",
  "rustls",
@@ -15515,26 +15379,6 @@ dependencies = [
  "zone-prover",
  "zone-rpc",
  "zone-spf",
-]
-
-[[package]]
-name = "tempo-zones-antithesis"
-version = "1.19.4"
-dependencies = [
- "alloy",
- "antithesis_sdk",
- "clap",
- "eyre",
- "futures",
- "rustls",
- "serde",
- "serde_json",
- "tempfile",
- "tempo-contracts",
- "tempo-primitives",
- "tokio",
- "zone-precompiles",
- "zone-rpc",
 ]
 
 [[package]]
@@ -17681,7 +17525,6 @@ dependencies = [
  "alloy-rpc-types-eth",
  "alloy-sol-types",
  "alloy-transport",
- "antithesis_sdk",
  "bincode",
  "bytes",
  "evm2",
@@ -17845,7 +17688,6 @@ dependencies = [
  "alloy-signer-local",
  "alloy-sol-types",
  "alloy-transport",
- "antithesis_sdk",
  "backon",
  "base64 0.22.1",
  "clap",
@@ -18139,7 +17981,6 @@ dependencies = [
  "alloy-signer-local",
  "alloy-sol-types",
  "alloy-transport",
- "antithesis_sdk",
  "eyre",
  "futures",
  "jsonrpsee",

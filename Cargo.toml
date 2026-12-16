@@ -12,8 +12,6 @@ publish = false
 
 [workspace]
 members = [
-  "contrib/antithesis/reth-state-root",
-  "contrib/antithesis/trie-shapes",
   "bin/tempo",
   "crates/alloy",
   "crates/chainspec",
@@ -46,7 +44,6 @@ members = [
   "crates/transaction-pool",
   "crates/state-bloat",
   "xtask",
-  "xtask/zones-antithesis",
   "bin/tempo-zone",
   "bin/prover/enclave",
   "bin/prover/utils",
@@ -149,17 +146,6 @@ incremental = true
 inherits = "profiling"
 debug-assertions = true
 overflow-checks = true
-
-# The fuzz profile for Antithesis images built with coverage instrumentation (see
-# contrib/antithesis/zones/Dockerfile). Antithesis cannot symbolize instrumented code that link-time
-# optimization inlined or merged. lto = "off" also disables the crate-local ThinLTO pass that
-# otherwise runs over multiple codegen units, so crates keep 16 units and codegen in parallel.
-# One-off CI builds gain nothing from incremental compilation.
-[profile.antithesis]
-inherits = "fuzz"
-lto = "off"
-codegen-units = 16
-incremental = false
 
 [profile.bench]
 inherits = "maxperf"
@@ -374,9 +360,6 @@ commonware-stream = "2026.11.0"
 commonware-storage = "2026.11.0"
 commonware-utils = "2026.11.0"
 
-antithesis_sdk = { version = "0.3.0", default-features = false }
-antithesis-instrumentation = "0.1.1"
-antithesis-trie-shapes = { path = "contrib/antithesis/trie-shapes" }
 arbitrary = { version = "1.4", features = ["derive"] }
 async-trait = "0.1"
 auto_impl = "1"

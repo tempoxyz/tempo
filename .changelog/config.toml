@@ -6,9 +6,7 @@ dependent_bump = "patch"
 
 # Ignore all workspace-only crates (not published to crates.io).
 ignore = [
-    "antithesis-trie-shapes",
     "exithatch",
-    "reth-state-root-antithesis",
     "tempo",
     "tempo-consensus",
     "tempo-consensus-config",
@@ -40,7 +38,6 @@ ignore = [
     "tempo-zone",
     "tempo-zone-prover-enclave",
     "tempo-zone-prover-utils",
-    "tempo-zones-antithesis",
     "zone-chainspec",
     "zone-checker",
     "zone-evm",
