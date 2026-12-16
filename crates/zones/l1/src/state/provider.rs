@@ -22,7 +22,6 @@ use tracing::{debug, info, warn};
 use zone_precompiles::{L1StateError, L1StorageReader};
 
 use super::cache::L1StateCache;
-use crate::rpc::connect_l1_provider_with_layer;
 
 /// Configuration for the [`L1StateProvider`].
 #[derive(Debug, Clone)]
@@ -112,13 +111,10 @@ impl L1StateProvider {
         cache: L1StateCache,
         runtime_handle: tokio::runtime::Handle,
     ) -> Result<Self> {
-        let retry_layer =
-            RetryBackoffLayer::new(config.max_retries, config.initial_backoff_ms, u64::MAX);
-
-        let provider = connect_l1_provider_with_layer(
+        let provider = crate::rpc::connect_provider_with_layer(
             &config.l1_rpc_url,
             Some(config.retry_connection_interval),
-            retry_layer,
+            RetryBackoffLayer::new(config.max_retries, config.initial_backoff_ms, u64::MAX),
         )
         .await
         .map_err(|e| {

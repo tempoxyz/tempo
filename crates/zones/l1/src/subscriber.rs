@@ -645,8 +645,7 @@ where
     #[instrument(skip(self), fields(l1_rpc_url = %self.config.l1_rpc_url))]
     pub(crate) async fn connect(&self) -> Result<DynProvider<TempoNetwork>, L1SubscriberError> {
         info!(url = %self.config.l1_rpc_url, "Connecting to L1 node");
-
-        let provider = crate::rpc::connect_l1_provider(
+        let provider = crate::rpc::connect_provider(
             &self.config.l1_rpc_url,
             Some(self.config.retry_connection_interval),
         )
@@ -808,7 +807,7 @@ where
         // up remains queued in the stream.
         next_block = self.sync_to_finalized(l1_provider, next_block).await?;
 
-        while tokio::time::timeout(crate::rpc::L1_RPC_TIMEOUT, stream.next())
+        while tokio::time::timeout(crate::rpc::TIMEOUT, stream.next())
             .await
             .map_err(|_| eyre::eyre!("waiting for L1 head notification timed out"))?
             .is_some()

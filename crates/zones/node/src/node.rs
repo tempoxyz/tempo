@@ -627,7 +627,7 @@ where
         let tempo_block_number = ctx.node.provider().latest()?.tempo_block_number()?;
         let latest_import =
             LatestImport::find(ctx.node.provider(), &ctx.node.provider().chain_spec())?;
-        let l1_provider = zone_l1::rpc::connect_l1_provider(
+        let l1_provider = zone_l1::rpc::connect_provider(
             &self.l1_config.l1_rpc_url,
             Some(self.l1_config.retry_connection_interval),
         )
@@ -1278,11 +1278,9 @@ where
         let peer_tips = PeerTipRegistry::default();
         let relayer = match individual_signer {
             Some(signer) => {
-                let client = zone_l1::rpc::connect_l1_rpc_client(
-                    &l1_rpc_url,
-                    Some(retry_connection_interval),
-                )
-                .await?;
+                let client =
+                    zone_l1::rpc::connect_client(&l1_rpc_url, Some(retry_connection_interval))
+                        .await?;
                 let provider = alloy_provider::ProviderBuilder::new_with_network::<TempoNetwork>()
                     .with_nonce_key_filler()
                     .wallet(signer)
@@ -1572,7 +1570,7 @@ where
     ) -> eyre::Result<()> {
         let eth_handlers = handle.eth_handlers().clone();
         let l1_provider =
-            zone_l1::rpc::connect_l1_provider(&l1_rpc_url, Some(retry_connection_interval)).await?;
+            zone_l1::rpc::connect_provider(&l1_rpc_url, Some(retry_connection_interval)).await?;
         let redacted_rpc_config = zone_rpc::RedactedRpcConfig {
             listen_addr: ([0, 0, 0, 0], config.redacted_rpc_port).into(),
             zone_id: config.zone_id,

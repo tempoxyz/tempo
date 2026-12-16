@@ -57,8 +57,6 @@ pub use withdrawals::{
     WithdrawalProcessorConfig, WithdrawalStore,
 };
 
-use zone_l1::rpc::connect_l1_rpc_client;
-
 /// Native Zone node provider capabilities required by sequencer components.
 ///
 /// This is a zero-method convenience trait over Reth's storage and canonical-state
@@ -227,7 +225,7 @@ async fn connect_l1_provider(
     retry_connection_interval: Duration,
     signer: PrivateKeySigner,
 ) -> TransportResult<DynProvider<TempoNetwork>> {
-    let client = connect_l1_rpc_client(l1_rpc_url, Some(retry_connection_interval)).await?;
+    let client = zone_l1::rpc::connect_client(l1_rpc_url, Some(retry_connection_interval)).await?;
     let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
         .with_nonce_key_filler()
         .wallet(signer)

@@ -14,25 +14,21 @@ use tower::{Layer, Service, layer::util::Identity};
 use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
 
 /// Timeout for L1 RPC connects, requests, and head notifications.
-pub const L1_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+pub const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Tower layer bounding every RPC request with [`L1_RPC_TIMEOUT`].
 #[derive(Clone, Copy, Debug)]
-pub struct TimeoutLayer;
+pub(crate) struct TimeoutLayer;
 
 impl<S> Layer<S> for TimeoutLayer {
     type Service = TimeoutService<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        TimeoutService { inner }
+        TimeoutService(inner)
     }
 }
 
-/// Tower service that bounds each RPC request with [`L1_RPC_TIMEOUT`].
 #[derive(Clone, Debug)]
-pub struct TimeoutService<S> {
-    inner: S,
-}
+pub(crate) struct TimeoutService<S>(S);
 
 impl<S> Service<RequestPacket> for TimeoutService<S>
 where
@@ -44,20 +40,36 @@ where
     type Future = TransportFut<'static>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
+        self.0.poll_ready(cx)
     }
 
     fn call(&mut self, req: RequestPacket) -> Self::Future {
-        let fut = self.inner.call(req);
+        let fut = self.0.call(req);
         Box::pin(async move {
-            tokio::time::timeout(L1_RPC_TIMEOUT, fut)
+            tokio::time::timeout(TIMEOUT, fut)
                 .await
                 .unwrap_or_else(|_| Err(TransportErrorKind::custom_str("L1 RPC request timed out")))
         })
     }
 }
 
-fn connection_config(url: &str, retry_interval: Option<Duration>) -> ConnectionConfig {
+/// Connects an L1 [`RpcClient`] with [`TIMEOUT`] and optional WS reconnects.
+pub async fn connect_client(
+    url: &str,
+    retry_interval: Option<Duration>,
+) -> TransportResult<RpcClient> {
+    connect_client_with_layer(url, retry_interval, Identity::new()).await
+}
+
+async fn connect_client_with_layer<L>(
+    url: &str,
+    retry_interval: Option<Duration>,
+    layer: L,
+) -> TransportResult<RpcClient>
+where
+    L: Layer<TimeoutService<BoxTransport>>,
+    L::Service: IntoBoxTransport,
+{
     let mut config = ConnectionConfig::new().with_ws_config(
         WebSocketConfig::default()
             .max_frame_size(Some(MAX_WS_FRAME_AND_MESSAGE_SIZE))
@@ -76,50 +88,26 @@ fn connection_config(url: &str, retry_interval: Option<Duration>) -> ConnectionC
             parsed.password().unwrap_or_default(),
         ));
     }
-    config
-}
-
-/// Connects an L1 [`RpcClient`] with [`L1_RPC_TIMEOUT`].
-///
-/// Passing `Some(interval)` enables unbounded WebSocket reconnects at that interval.
-pub async fn connect_l1_rpc_client(
-    url: &str,
-    retry_interval: Option<Duration>,
-) -> TransportResult<RpcClient> {
-    connect_l1_rpc_client_with_layer(url, retry_interval, Identity::new()).await
-}
-
-/// Connects an L1 [`RpcClient`] with an outer Tower layer stacked outside [`TimeoutLayer`].
-pub async fn connect_l1_rpc_client_with_layer<L>(
-    url: &str,
-    retry_interval: Option<Duration>,
-    layer: L,
-) -> TransportResult<RpcClient>
-where
-    L: Layer<TimeoutService<BoxTransport>>,
-    L::Service: IntoBoxTransport,
-{
     tokio::time::timeout(
-        L1_RPC_TIMEOUT,
+        TIMEOUT,
         RpcClient::builder()
             .layer(layer)
             .layer(TimeoutLayer)
-            .connect_with_config(url, connection_config(url, retry_interval)),
+            .connect_with_config(url, config),
     )
     .await
     .unwrap_or_else(|_| Err(TransportErrorKind::custom_str("L1 RPC connect timed out")))
 }
 
-/// Connects an L1 [`DynProvider`] with [`L1_RPC_TIMEOUT`].
-pub async fn connect_l1_provider(
+/// Connects an L1 [`DynProvider`] with [`TIMEOUT`] and optional WS reconnects.
+pub async fn connect_provider(
     url: &str,
     retry_interval: Option<Duration>,
 ) -> TransportResult<DynProvider<TempoNetwork>> {
-    connect_l1_provider_with_layer(url, retry_interval, Identity::new()).await
+    connect_provider_with_layer(url, retry_interval, Identity::new()).await
 }
 
-/// Connects an L1 [`DynProvider`] with an outer Tower layer stacked outside [`TimeoutLayer`].
-pub async fn connect_l1_provider_with_layer<L>(
+pub(crate) async fn connect_provider_with_layer<L>(
     url: &str,
     retry_interval: Option<Duration>,
     layer: L,
@@ -128,8 +116,7 @@ where
     L: Layer<TimeoutService<BoxTransport>>,
     L::Service: IntoBoxTransport,
 {
-    let client = connect_l1_rpc_client_with_layer(url, retry_interval, layer).await?;
     Ok(ProviderBuilder::new_with_network::<TempoNetwork>()
-        .connect_client(client)
+        .connect_client(connect_client_with_layer(url, retry_interval, layer).await?)
         .erased())
 }

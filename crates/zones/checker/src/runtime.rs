@@ -205,7 +205,7 @@ where
 async fn connect(url: &str) -> eyre::Result<DynProvider<TempoNetwork>> {
     retry_transient(
         || async {
-            zone_l1::rpc::connect_l1_provider(url, None)
+            zone_l1::rpc::connect_provider(url, None)
                 .await
                 .map_err(classify_rpc_error)
         },

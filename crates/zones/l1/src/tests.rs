@@ -872,15 +872,13 @@ async fn test_follow_finalized_uses_new_heads_to_sync_missing_finalized_range() 
 
 #[tokio::test(start_paused = true)]
 async fn test_follow_finalized_times_out_on_silent_stream() {
-    let subscriber = test_subscriber(10);
     let asserter = Asserter::new();
     let l1_provider =
         ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter.clone());
-
     asserter.push_success(&Some(header_response(make_test_header(10))));
     asserter.push_success(&Some(header_response(make_test_header(10))));
 
-    let err = subscriber
+    let err = test_subscriber(10)
         .follow_finalized(&l1_provider, Box::pin(futures::stream::pending()))
         .await
         .expect_err("silent header stream must time out");
@@ -900,21 +898,15 @@ async fn test_sync_to_finalized_times_out_on_hung_rpc() {
         let (stream, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
         while let Some(Ok(msg)) = ws.next().await {
-            let Message::Text(text) = msg else {
-                continue;
-            };
-            let req: serde_json::Value = serde_json::from_str(&text).unwrap();
-            if req["method"] != "eth_blockNumber" {
-                continue;
+            if let Message::Text(text) = msg
+                && let Ok(req) = serde_json::from_str::<serde_json::Value>(&text)
+                && req["method"] == "eth_blockNumber"
+            {
+                let resp = serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": "0x2a"});
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
-            let resp = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": req["id"],
-                "result": "0x2a",
-            });
-            ws.send(Message::Text(resp.to_string().into()))
-                .await
-                .unwrap();
         }
     });
 
