@@ -9,11 +9,7 @@ on:
       - "Cargo.lock"
       - "**/Cargo.toml"
       - "!crates/corpus/Cargo.toml"
-      - "!crates/fuzz-engine/Cargo.toml"
-      - "!crates/zones/fuzz-harness/Cargo.toml"
-      - "!crates/fuzz-harness/Cargo.toml"
       - "!crates/fuzz-types/Cargo.toml"
-      - "!crates/invariants/Cargo.toml"
       - "!crates/nitro-attestation/fuzz/Cargo.toml"
       - "tips/verify/**"
       - "crates/alloy/**"
@@ -37,10 +33,8 @@ env:
   CARGO_HTTP_TIMEOUT: "180"
   CARGO_TERM_COLOR: always
   RUSTC_WRAPPER: "sccache"
-  # Foundry master at the evm2 1.0.0 bump (foundry-rs/foundry#18991). scripts/foundry-patch.sh
-  # applies scripts/foundry-patches/ on top (SLH-DSA support until foundry-rs/foundry#19023 merges,
-  # ML-DSA-65 on top of it).
-  FOUNDRY_REF: 5b6b0d7d07c3515a5bfe3b64d8a62456e7cba73e
+  # Foundry includes alloy-core 1.8.1 and Tempo post-quantum signature support.
+  FOUNDRY_REF: 3e21718f4ac6c92c4e1867ddbe84ae9610e8317b
 
 jobs:
   check-specs-changes:
@@ -70,11 +64,7 @@ jobs:
               - 'Cargo.lock'
               - '**/Cargo.toml'
               - '!crates/corpus/Cargo.toml'
-              - '!crates/fuzz-engine/Cargo.toml'
-              - '!crates/zones/fuzz-harness/Cargo.toml'
-              - '!crates/fuzz-harness/Cargo.toml'
               - '!crates/fuzz-types/Cargo.toml'
-              - '!crates/invariants/Cargo.toml'
               - '!crates/nitro-attestation/fuzz/Cargo.toml'
               - 'tips/verify/**'
               - 'crates/alloy/**'
@@ -93,11 +83,7 @@ jobs:
               - 'Cargo.lock'
               - '**/Cargo.toml'
               - '!crates/corpus/Cargo.toml'
-              - '!crates/fuzz-engine/Cargo.toml'
-              - '!crates/zones/fuzz-harness/Cargo.toml'
-              - '!crates/fuzz-harness/Cargo.toml'
               - '!crates/fuzz-types/Cargo.toml'
-              - '!crates/invariants/Cargo.toml'
               - '!crates/nitro-attestation/fuzz/Cargo.toml'
               - 'scripts/foundry-patch.sh'
               - 'scripts/foundry-patches/**'
@@ -126,9 +112,6 @@ jobs:
         with:
           path: tempo
           persist-credentials: false
-      - name: Private git dependencies
-        if: needs.check-specs-changes.outputs.foundry_smoke == 'true'
-        uses: $/.github/actions/private-git-deps
 
       - name: Checkout foundry
         if: needs.check-specs-changes.outputs.foundry_smoke == 'true'
@@ -193,8 +176,6 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
-      - name: Private git dependencies
-        uses: $/.github/actions/private-git-deps
 
       - name: Setup Rust
         uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
