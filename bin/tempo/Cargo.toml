@@ -156,7 +156,7 @@ fuzz = ["tempo-precompiles/fuzz", "reth-db/fuzz", "reth-trie/fuzz"]
 
 localnet = ["dep:nix"]
 
-# Historical execution corpus commands (`tempo corpus fill/replay`).
+# Historical execution corpus commands (`tempo corpus fill/replay/gc/widen`).
 corpus = ["dep:tempo-corpus", "tempo-corpus/cli"]
 
 asm-keccak = [
