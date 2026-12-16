@@ -53,8 +53,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Private git dependencies
-        uses: $/.github/actions/private-git-deps
 
       - name: Configure git
         run: |
