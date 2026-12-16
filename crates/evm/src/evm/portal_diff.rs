@@ -25,6 +25,7 @@ use tempo_precompiles::{
     PATH_USD_ADDRESS, STORAGE_CREDITS_ADDRESS,
     configurable_account::CONFIGURABLE_ACCOUNT_CODE,
     storage::{StorageCtx, StorageKey},
+    storage_credits::StorageCredits,
     test_util::TIP20Setup,
     tip20::ITIP20,
     zone_factory::{portal_address, zone_portal_slots},
@@ -142,7 +143,19 @@ impl StateChangeSink for PortalWrites {
 
     fn storage(&mut self, change: StorageChange) -> Result<(), Self::Error> {
         if change.original != change.current {
-            self.0.insert((change.address, change.key), change.current);
+            // System calls do not settle refunds. Compare the portal's credit delta so
+            // previous rotations cannot affect the comparison of later calls.
+            let slot = (change.address, change.key);
+            let value = if slot
+                == (
+                    STORAGE_CREDITS_ADDRESS,
+                    StorageCredits::slot(portal_address(1)),
+                ) {
+                change.current.wrapping_sub(change.original)
+            } else {
+                change.current
+            };
+            self.0.insert(slot, value);
         }
         Ok(())
     }
@@ -177,6 +190,7 @@ pub(super) fn compare_portals(
     let (mut solidity, portal, _) =
         evm_with_zone(TempoHardfork::T15, T15_ZONE_PORTAL_RUNTIME, batch);
     let (mut native, _, _) = evm_with_zone(TempoHardfork::T16, T15_ZONE_PORTAL_RUNTIME, batch);
+    let mut sequencer_count = 1;
     let mut compare = |target: Address, caller: Address, input: Vec<u8>| {
         let execute = |evm: &mut TempoEvm<'_>| {
             let tx = evm
@@ -189,7 +203,19 @@ pub(super) fn compare_portals(
             (tx.result.status, tx.result.output, tx.result.logs, writes)
         };
         let expected = execute(&mut solidity);
-        let actual = execute(&mut native);
+        let mut actual = execute(&mut native);
+        if expected.0
+            && actual.0
+            && target == portal
+            && let Ok(rotation) = IZonePortal::setSequencerSetCall::abi_decode(&input)
+        {
+            // Solidity additionally clears the length and each overlapping index.
+            let next = rotation.newSequencers.len();
+            let extra = 1 + next.min(sequencer_count);
+            let credits = (STORAGE_CREDITS_ADDRESS, StorageCredits::slot(portal));
+            *actual.3.0.entry(credits).or_default() += U256::from(extra);
+            sequencer_count = next;
+        }
         assert_eq!(expected, actual, "calldata {input:02x?}");
         actual.0
     };
@@ -221,7 +247,7 @@ pub(super) fn compare_portals(
             ITIP20::transferCall { to, amount }.abi_encode()
         }
     };
-    // Retaining the first sequencer still clears and recreates the array slots.
+    // Exercise both growth and shrinkage while retaining the first sequencer.
     let other = Address::repeat_byte(0x55);
     for new_sequencers in [vec![sequencer, other], vec![sequencer]] {
         assert!(compare(
