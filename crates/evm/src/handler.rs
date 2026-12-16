@@ -66,7 +66,7 @@ const KEY_AUTH_EXTRA_EVENT_BUFFER: u64 = 1_500;
 ///
 /// The set lives outside EVM state: the charge covers an in-memory lookup and insert plus the
 /// transaction's share of rehashing its bucket path and the set trie when the block commits.
-const EXPIRING_NONCE_GAS_T16: u64 = 3_000;
+const EXPIRING_NONCE_GAS_T16: u64 = 15_000;
 
 /// Counts the scope storage rows that pay the dynamic SSTORE-set path for the active spec.
 ///
