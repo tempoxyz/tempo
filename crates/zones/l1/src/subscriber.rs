@@ -643,7 +643,7 @@ where
     ///
     /// The transport (HTTP or WebSocket) is auto-detected from the URL scheme.
     #[instrument(skip(self), fields(l1_rpc_url = %self.config.l1_rpc_url))]
-    pub(crate) async fn connect(&self) -> Result<DynProvider<TempoNetwork>, L1SubscriberError> {
+    async fn connect(&self) -> Result<DynProvider<TempoNetwork>, L1SubscriberError> {
         info!(url = %self.config.l1_rpc_url, "Connecting to L1 node");
         let provider = crate::rpc::connect_provider(
             &self.config.l1_rpc_url,

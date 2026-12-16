@@ -32,7 +32,6 @@ reth-storage-api.workspace = true
 # alloy
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
-alloy-json-rpc.workspace = true
 alloy-network.workspace = true
 alloy-primitives = { workspace = true, features = ["k256"] }
 alloy-provider = { workspace = true, features = ["ws"] }
@@ -64,4 +63,3 @@ reth-provider = { workspace = true, features = ["test-utils"] }
 serde_json = { workspace = true, default-features = true }
 test-case.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-tokio-tungstenite.workspace = true

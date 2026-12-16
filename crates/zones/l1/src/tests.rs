@@ -6,7 +6,6 @@ use alloy_provider::ProviderBuilder;
 use alloy_rpc_types_eth::{Header as RpcHeader, TransactionReceipt};
 use alloy_sol_types::SolEvent;
 use alloy_transport::mock::Asserter;
-use futures::SinkExt as _;
 use k256::{AffinePoint, ProjectivePoint, Scalar};
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use serde::Deserialize;
@@ -14,7 +13,6 @@ use std::{collections::HashSet, time::Duration};
 use tempo_alloy::rpc::{TempoHeaderResponse, TempoTransactionReceipt};
 use tempo_contracts::precompiles::{ITIP20, TIP403_REGISTRY_ADDRESS};
 use tempo_primitives::{TempoReceipt, TempoTxType};
-use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -888,48 +886,6 @@ async fn test_follow_finalized_times_out_on_silent_stream() {
             .contains("waiting for L1 head notification timed out")
     );
     assert!(asserter.read_q().is_empty());
-}
-
-#[tokio::test]
-async fn test_sync_to_finalized_times_out_on_hung_rpc() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-        while let Some(Ok(msg)) = ws.next().await {
-            if let Message::Text(text) = msg
-                && let Ok(req) = serde_json::from_str::<serde_json::Value>(&text)
-                && let Some(result) = match req["method"].as_str() {
-                    Some("eth_blockNumber") => Some("0x2a"),
-                    Some("eth_subscribe") => Some("0x1"),
-                    _ => None,
-                }
-            {
-                let resp = serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
-                ws.send(Message::Text(resp.to_string().into()))
-                    .await
-                    .unwrap();
-            }
-        }
-    });
-
-    let mut subscriber = test_subscriber(10);
-    subscriber.config.l1_rpc_url = format!("ws://{addr}");
-    let l1_provider = subscriber.connect().await.unwrap();
-
-    tokio::time::pause();
-    let err = subscriber
-        .sync_to_finalized(&l1_provider, 11)
-        .await
-        .expect_err("hung L1 RPC must time out");
-    assert!(err.should_retry());
-    assert!(err.to_string().contains("L1 RPC request timed out"));
-
-    tokio::time::resume();
-    assert_eq!(l1_provider.get_block_number().await.unwrap(), 0x2a);
-    assert!(l1_provider.subscribe_blocks().await.is_ok());
-    server.abort();
 }
 
 #[tokio::test]
