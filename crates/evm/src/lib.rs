@@ -9,7 +9,7 @@ mod block;
 mod common;
 pub mod consensus;
 mod context;
-#[cfg(any(feature = "fuzz", dst))]
+#[cfg(all(feature = "fuzz", dst))]
 mod eager_init;
 #[cfg(feature = "engine")]
 mod engine;
