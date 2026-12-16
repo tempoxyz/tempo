@@ -10,10 +10,7 @@ use reth_evm::{
 };
 use reth_primitives_traits::{SealedOrRecoveredBlock, SignedTransaction};
 use tempo_payload_types::TempoExecutionData;
-use tempo_primitives::{
-    Block, TempoTxEnvelope, gas::SECP256K1_VERIFY_GAS,
-    transaction::with_parallel_slh_dsa_verification,
-};
+use tempo_primitives::{Block, TempoTxEnvelope, gas::SECP256K1_VERIFY_GAS};
 
 impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
     fn evm_env_for_payload(
@@ -51,18 +48,15 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
             }
         }
 
-        let convert = move |(index, expiring_nonce_idx)| {
-            with_parallel_slh_dsa_verification(|| {
+        Ok(WithConversionCost::new(
+            (transactions, move |(index, expiring_nonce_idx)| {
                 RecoveredInBlock::new(
                     block.clone(),
                     index,
                     expiring_nonce_idx,
                     sender_recovery_cache.as_ref(),
                 )
-            })
-        };
-        Ok(WithConversionCost::new(
-            (transactions, convert),
+            }),
             conversion_cost,
         ))
     }
