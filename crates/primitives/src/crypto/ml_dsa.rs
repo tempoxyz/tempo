@@ -3,6 +3,7 @@
 //! A `0x0a` signature is a pure-mode FIPS 204 signature with an empty context over the same
 //! 32-byte digest a classical signature signs in its role, like an SLH-DSA `0x06` signature.
 
+use crate::transaction::tt_signature::SIGNATURE_TYPE_ML_DSA_65;
 use alloy_primitives::{Address, B256, Keccak256};
 
 /// Public key length of ML-DSA-65: `pkEncode(rho, t1)`.
@@ -25,10 +26,11 @@ pub const ML_DSA_65_ADDRESS_DOMAIN_TAG: B256 =
 const CONTEXT: &[u8] = &[];
 
 /// Derives the 20-byte address of an ML-DSA-65 public key:
-/// `last20(keccak256(DOMAIN_TAG[0x0a] || public_key))`, where `DOMAIN_TAG[0x0a]` is
+/// `last20(keccak256(0x0a || DOMAIN_TAG[0x0a] || public_key))`, where `DOMAIN_TAG[0x0a]` is
 /// [`ML_DSA_65_ADDRESS_DOMAIN_TAG`].
 pub fn derive_ml_dsa_65_address(public_key: &[u8]) -> Address {
     let mut hasher = Keccak256::new();
+    hasher.update([SIGNATURE_TYPE_ML_DSA_65]);
     hasher.update(ML_DSA_65_ADDRESS_DOMAIN_TAG);
     hasher.update(public_key);
     Address::from_word(hasher.finalize())
@@ -266,7 +268,7 @@ mod tests {
         let pk = alloy_primitives::hex::decode(line.split(' ').nth(2).unwrap()).unwrap();
         assert_eq!(
             derive_ml_dsa_65_address(&pk),
-            alloy_primitives::address!("0x06acaf870b4f6a325f18f2eaa1365a68112a13d6")
+            alloy_primitives::address!("0x93a8e30c5df30f7dd9ac949d6fcae577954cf792")
         );
     }
 }

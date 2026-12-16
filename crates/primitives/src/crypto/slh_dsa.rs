@@ -4,6 +4,7 @@
 //! 32-byte digest a classical signature signs in its role (TIP-1190 §2), so it verifies through
 //! the same digest-based paths as every other signature type.
 
+use crate::transaction::tt_signature::SIGNATURE_TYPE_SLH_DSA_128S;
 use alloy_primitives::{Address, B256, keccak256};
 use slh_dsa::{Shake128s, Signature, VerifyingKey};
 
@@ -28,13 +29,19 @@ pub const SLH_DSA_128S_ADDRESS_DOMAIN_TAG: B256 =
 const CONTEXT: &[u8] = &[];
 
 /// Derives the 20-byte address of an SLH-DSA-SHAKE-128s public key:
-/// `last20(keccak256(DOMAIN_TAG[0x06] || public_key))`, where `DOMAIN_TAG[0x06]` is
-/// [`SLH_DSA_128S_ADDRESS_DOMAIN_TAG`].
+/// `last20(keccak256(0x06 || DOMAIN_TAG[0x06] || public_key))`, where `DOMAIN_TAG[0x06]` is
+/// [`SLH_DSA_128S_ADDRESS_DOMAIN_TAG`]. The 65-byte preimage fits in one Keccak-256 block.
 pub fn derive_slh_dsa_128s_address(public_key: &B256) -> Address {
-    Address::from_word(keccak256(
-        [SLH_DSA_128S_ADDRESS_DOMAIN_TAG, *public_key].concat(),
-    ))
+    let mut preimage = [0u8; SLH_DSA_128S_ADDRESS_PREIMAGE_LENGTH];
+    preimage[0] = SIGNATURE_TYPE_SLH_DSA_128S;
+    preimage[1..33].copy_from_slice(SLH_DSA_128S_ADDRESS_DOMAIN_TAG.as_slice());
+    preimage[33..].copy_from_slice(public_key.as_slice());
+    Address::from_word(keccak256(preimage))
 }
+
+/// Length of the SLH-DSA-SHAKE-128s address preimage `0x06 || DOMAIN_TAG[0x06] || public_key`.
+pub(crate) const SLH_DSA_128S_ADDRESS_PREIMAGE_LENGTH: usize =
+    1 + 32 + SLH_DSA_128S_PUBLIC_KEY_LENGTH;
 
 /// Whether `signature` is a pure-mode SLH-DSA-SHAKE-128s signature (FIPS 205 Algorithm 24, empty
 /// context) by `public_key` over `digest`.
@@ -201,7 +208,8 @@ mod tests {
         );
     }
 
-    /// TIP-1190 address of a fixed key, computed independently with @noble/hashes' keccak_256.
+    /// TIP-1190 address of a fixed key, computed independently with @noble/hashes' keccak_256 and
+    /// cross-checked with `cast keccak`.
     #[test]
     fn address_matches_independent_derivation() {
         let pk = alloy_primitives::b256!(
@@ -209,7 +217,7 @@ mod tests {
         );
         assert_eq!(
             derive_slh_dsa_128s_address(&pk),
-            alloy_primitives::address!("0x7c41d597ce444b6daf13b0cde57779d8aa3ec381")
+            alloy_primitives::address!("0x8a97b83bc947e876b9ced1cc03ff115cf8246be5")
         );
     }
 }

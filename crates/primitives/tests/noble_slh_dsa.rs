@@ -1,6 +1,6 @@
 //! Interop with @noble/post-quantum 0.4.1 (the SLH-DSA library viem and ox sign with): pure-mode
 //! SLH-DSA-SHAKE-128s signatures (empty context) over TIP-1190 role digests, and the key's
-//! TIP-1190 address `last20(keccak256(DOMAIN_TAG[0x06] || pk))`, derived with
+//! TIP-1190 address `last20(keccak256(0x06 || DOMAIN_TAG[0x06] || pk))`, derived with
 //! @noble/hashes' keccak_256.
 //!
 //! The fixture is `<public key> <address>`, then one `<digest> <signature>` line per role digest:
