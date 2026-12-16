@@ -155,6 +155,11 @@ impl TempoBlockExecutor<'_> {
                     let value = current
                         .checked_add(delta)
                         .ok_or(StorageActionReplayError::Overflow)?;
+                    // Recording turns zero crossings into `Sstore` because their storage gas
+                    // differs, so a delta that crosses zero here cannot replay.
+                    if current.is_zero() != value.is_zero() {
+                        return Err(StorageActionReplayError::ActionConflict.into());
+                    }
                     self.replay_state.sstore(address, key, value)?;
                 }
                 StorageAction::Sdec(address, key, sload_value, delta) => {
@@ -164,6 +169,9 @@ impl TempoBlockExecutor<'_> {
                     let value = current
                         .checked_sub(delta)
                         .ok_or(StorageActionReplayError::Underflow)?;
+                    if current.is_zero() != value.is_zero() {
+                        return Err(StorageActionReplayError::ActionConflict.into());
+                    }
                     self.replay_state.sstore(address, key, value)?;
                 }
                 StorageAction::FeeAmmSwap(key, sload_value, amount_in) => {
@@ -718,6 +726,7 @@ mod tests {
     use std::sync::Arc;
     use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
     use tempo_primitives::TempoTxEnvelope;
+    use test_case::test_case;
 
     fn empty_evm(database: InMemoryDB) -> TempoEvm<'static> {
         build_tempo_evm(
@@ -982,6 +991,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test_case(true, 10, 1 => Ok(2))]
+    #[test_case(true, 10, 0 => Err(StorageActionReplayError::ActionConflict))]
+    #[test_case(false, 10, 2 => Ok(1))]
+    #[test_case(false, 10, 1 => Err(StorageActionReplayError::ActionConflict))]
+    fn delta_replays_only_without_zero_crossing(
+        increment: bool,
+        recorded: u64,
+        current: u64,
+    ) -> Result<u64, StorageActionReplayError> {
+        let token = Address::repeat_byte(0x42);
+        let slot = U256::from(7);
+        let chainspec = test_chainspec();
+        let mut executor = executor_with_storage(&chainspec, token, slot, U256::from(current));
+        let action = if increment {
+            StorageAction::Sinc(token, slot, U256::from(recorded), U256::ONE)
+        } else {
+            StorageAction::Sdec(token, slot, U256::from(recorded), U256::ONE)
+        };
+        let state = executor
+            .replay_actions(&[], [action], None)
+            .map_err(|err| StorageActionReplayError::from_block_execution_error(&err).unwrap())?;
+        let value = state
+            .account_changes()
+            .find(|changes| changes.address == token)
+            .and_then(|changes| changes.storage.slots.get(&slot).map(|slot| slot.value))
+            .unwrap();
+        assert_eq!(value.original, U256::from(current));
+        Ok(value.current.to())
     }
 
     #[test]
