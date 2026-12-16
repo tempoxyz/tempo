@@ -880,19 +880,16 @@ async fn test_follow_finalized_times_out_on_silent_stream() {
     let err = subscriber
         .follow_finalized(&l1_provider, Box::pin(futures::stream::pending()))
         .await
-        .expect_err("silent header stream must time out so the subscriber reconnects");
-    assert!(matches!(
-        err,
-        L1SubscriberError::Timeout {
-            operation: "waiting for L1 head notification",
-            timeout,
-        } if timeout == crate::subscriber::L1_HEAD_NOTIFICATION_TIMEOUT
-    ));
+        .expect_err("silent header stream must time out");
     assert!(err.should_retry());
+    assert!(
+        err.to_string()
+            .contains("waiting for L1 head notification timed out")
+    );
     assert!(asserter.read_q().is_empty());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn test_sync_to_finalized_times_out_on_hung_rpc() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -907,18 +904,16 @@ async fn test_sync_to_finalized_times_out_on_hung_rpc() {
     subscriber.config.l1_rpc_url = format!("ws://{addr}");
     let l1_provider = subscriber.connect().await.unwrap();
 
+    tokio::time::pause();
     let err = subscriber
         .sync_to_finalized(&l1_provider, 11)
         .await
-        .expect_err("hung L1 RPC must time out so the subscriber reconnects");
-    assert!(matches!(
-        err,
-        L1SubscriberError::Timeout {
-            operation: "fetching finalized L1 header",
-            timeout,
-        } if timeout == crate::rpc::L1_RPC_TIMEOUT
-    ));
+        .expect_err("hung L1 RPC must time out");
     assert!(err.should_retry());
+    assert!(
+        err.to_string()
+            .contains("fetching finalized L1 header timed out")
+    );
     server.abort();
 }
 

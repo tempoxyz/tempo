@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 use zone_precompiles::{L1StateError, L1StorageReader};
 
 use super::cache::L1StateCache;
-use crate::rpc::{L1_RPC_TIMEOUT, rpc_connection_config};
+use crate::rpc::{rpc_connection_config, with_timeout};
 
 /// Configuration for the [`L1StateProvider`].
 #[derive(Debug, Clone)]
@@ -98,11 +98,7 @@ impl L1StateProvider {
     pub async fn chain_id(&self) -> Result<u64> {
         match self.chain_id {
             Some(chain_id) => Ok(chain_id),
-            None => Ok(
-                tokio::time::timeout(L1_RPC_TIMEOUT, self.provider.get_chain_id())
-                    .await
-                    .map_err(|_| eyre::eyre!("eth_chainId timed out after {L1_RPC_TIMEOUT:?}"))??,
-            ),
+            None => Ok(with_timeout("eth_chainId", self.provider.get_chain_id()).await??),
         }
     }
 
@@ -284,25 +280,14 @@ impl L1StateProvider {
 
     /// Fetch a single storage slot from L1 at a specific block via the shared HTTP provider.
     async fn fetch_slot(&self, address: Address, slot: B256, block_number: u64) -> Result<B256> {
-        let value: U256 = tokio::time::timeout(
-            L1_RPC_TIMEOUT,
+        let value: U256 = with_timeout(
+            "eth_getStorageAt",
             self.provider
                 .get_storage_at(address, slot.into())
                 .number(block_number),
         )
         .await
-        .map_err(|_| {
-            warn!(
-                %address,
-                %slot,
-                block_number,
-                ?L1_RPC_TIMEOUT,
-                "eth_getStorageAt RPC call timed out"
-            );
-            eyre::eyre!(
-                "eth_getStorageAt timed out after {L1_RPC_TIMEOUT:?} for address={address} slot={slot} block={block_number}"
-            )
-        })?
+        .and_then(|res| res.map_err(Into::into))
         .map_err(|e| {
             warn!(%address, %slot, block_number, %e, "eth_getStorageAt RPC call failed");
             eyre::eyre!(
@@ -318,16 +303,12 @@ impl L1StateProvider {
     /// Fetch an account's raw extension, which holds its TIP-1108 commitment, from L1 at a
     /// specific block via `eth_getAccountInfo`.
     async fn fetch_account_extension(&self, account: Address, block_number: u64) -> Result<Bytes> {
-        let info = tokio::time::timeout(
-            L1_RPC_TIMEOUT,
+        let info = with_timeout(
+            "eth_getAccountInfo",
             self.provider.get_account_info(account).number(block_number),
         )
         .await
-        .map_err(|_| {
-            eyre::eyre!(
-                "eth_getAccountInfo timed out after {L1_RPC_TIMEOUT:?} for account={account} block={block_number}"
-            )
-        })?
+        .and_then(|res| res.map_err(Into::into))
         .wrap_err_with(|| {
             format!("eth_getAccountInfo failed for account={account} block={block_number}")
         })?;

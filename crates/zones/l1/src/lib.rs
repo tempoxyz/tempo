@@ -50,13 +50,22 @@ pub(crate) mod precompiles {
 }
 
 pub(crate) mod rpc {
-    use std::time::Duration;
+    use std::{future::IntoFuture, time::Duration};
 
     use alloy_rpc_client::{ConnectionConfig, WebSocketConfig};
     use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
 
-    /// Per-request timeout for L1 RPC calls so a dropped WebSocket response cannot park a task.
+    /// Timeout for L1 RPC requests and head notifications.
     pub(crate) const L1_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
+    pub(crate) async fn with_timeout<T>(
+        operation: &'static str,
+        fut: impl IntoFuture<Output = T>,
+    ) -> eyre::Result<T> {
+        tokio::time::timeout(L1_RPC_TIMEOUT, fut.into_future())
+            .await
+            .map_err(|_| eyre::eyre!("{operation} timed out after {L1_RPC_TIMEOUT:?}"))
+    }
 
     pub(crate) fn rpc_connection_config(retry_connection_interval: Duration) -> ConnectionConfig {
         ConnectionConfig::new()
