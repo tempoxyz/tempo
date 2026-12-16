@@ -282,7 +282,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: tempoxyz/tempo-multi-region-benchmark
-          ref: dbc2fe7b073b20f52fab5359fb65979c4dd22aee # tempo-multi-region-benchmark #524 (re-pin to main after merge)
+          ref: 38d142d312f985c2787724eb0d9ec0748694b31c # tempo-multi-region-benchmark main (#524)
           path: benchmark
           token: ${{ steps.benchmark-token.outputs.token }}
           persist-credentials: false
