@@ -227,7 +227,7 @@ async fn connect_l1_provider(
     retry_connection_interval: Duration,
     signer: PrivateKeySigner,
 ) -> TransportResult<DynProvider<TempoNetwork>> {
-    let client = connect_l1_rpc_client(l1_rpc_url, retry_connection_interval).await?;
+    let client = connect_l1_rpc_client(l1_rpc_url, Some(retry_connection_interval)).await?;
     let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
         .with_nonce_key_filler()
         .wallet(signer)

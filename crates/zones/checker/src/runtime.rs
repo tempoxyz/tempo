@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, future::Future, time::Duration};
 
 use alloy_consensus::BlockHeader as _;
 use alloy_eips::BlockNumHash;
-use alloy_provider::{DynProvider, Provider as _, ProviderBuilder};
+use alloy_provider::{DynProvider, Provider as _};
 use futures::{StreamExt as _, TryStreamExt as _, future};
 use reth_chainspec::ChainSpecProvider;
 use reth_exex::{ExExContext, ExExHead, ExExNotification};
@@ -203,22 +203,15 @@ where
 }
 
 async fn connect(url: &str) -> eyre::Result<DynProvider<TempoNetwork>> {
-    let provider = retry_transient(
+    retry_transient(
         || async {
-            let client = zone_l1::rpc::connect_l1_rpc_client_with_config(
-                url,
-                zone_l1::rpc::ws_connection_config(),
-            )
-            .await
-            .map_err(classify_rpc_error)?;
-            Ok(ProviderBuilder::new_with_network::<TempoNetwork>()
-                .connect_client(client)
-                .erased())
+            zone_l1::rpc::connect_l1_provider(url, None)
+                .await
+                .map_err(classify_rpc_error)
         },
         "Tempo RPC connection",
     )
-    .await?;
-    Ok(provider)
+    .await
 }
 
 /// Retry transient failures up to the acquisition bound.

@@ -646,22 +646,11 @@ where
     pub(crate) async fn connect(&self) -> Result<DynProvider<TempoNetwork>, L1SubscriberError> {
         info!(url = %self.config.l1_rpc_url, "Connecting to L1 node");
 
-        let url: url::Url = self.config.l1_rpc_url.parse().map_err(eyre::Report::from)?;
-        let mut conn_config =
-            crate::rpc::rpc_connection_config(self.config.retry_connection_interval);
-
-        if !url.username().is_empty() {
-            let auth = Authorization::basic(url.username(), url.password().unwrap_or_default());
-            conn_config = conn_config.with_auth(auth);
-        }
-
-        let client =
-            crate::rpc::connect_l1_rpc_client_with_config(&self.config.l1_rpc_url, conn_config)
-                .await?;
-
-        let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
-            .connect_client(client)
-            .erased();
+        let provider = crate::rpc::connect_l1_provider(
+            &self.config.l1_rpc_url,
+            Some(self.config.retry_connection_interval),
+        )
+        .await?;
         info!("Connected to L1 node");
         Ok(provider)
     }

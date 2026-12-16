@@ -627,14 +627,11 @@ where
         let tempo_block_number = ctx.node.provider().latest()?.tempo_block_number()?;
         let latest_import =
             LatestImport::find(ctx.node.provider(), &ctx.node.provider().chain_spec())?;
-        let client = zone_l1::rpc::connect_l1_rpc_client(
+        let l1_provider = zone_l1::rpc::connect_l1_provider(
             &self.l1_config.l1_rpc_url,
-            self.l1_config.retry_connection_interval,
+            Some(self.l1_config.retry_connection_interval),
         )
         .await?;
-        let l1_provider = alloy_provider::ProviderBuilder::new_with_network::<TempoNetwork>()
-            .connect_client(client)
-            .erased();
         let l1_chain_id = l1_provider.get_chain_id().await?;
         let chain_spec = ctx.node.provider().chain_spec();
         let chain_id = chain_spec.genesis().config.chain_id;
@@ -1281,9 +1278,11 @@ where
         let peer_tips = PeerTipRegistry::default();
         let relayer = match individual_signer {
             Some(signer) => {
-                let client =
-                    zone_l1::rpc::connect_l1_rpc_client(&l1_rpc_url, retry_connection_interval)
-                        .await?;
+                let client = zone_l1::rpc::connect_l1_rpc_client(
+                    &l1_rpc_url,
+                    Some(retry_connection_interval),
+                )
+                .await?;
                 let provider = alloy_provider::ProviderBuilder::new_with_network::<TempoNetwork>()
                     .with_nonce_key_filler()
                     .wallet(signer)
@@ -1572,11 +1571,8 @@ where
         max_response_size: usize,
     ) -> eyre::Result<()> {
         let eth_handlers = handle.eth_handlers().clone();
-        let client =
-            zone_l1::rpc::connect_l1_rpc_client(&l1_rpc_url, retry_connection_interval).await?;
-        let l1_provider = alloy_provider::ProviderBuilder::new_with_network::<TempoNetwork>()
-            .connect_client(client)
-            .erased();
+        let l1_provider =
+            zone_l1::rpc::connect_l1_provider(&l1_rpc_url, Some(retry_connection_interval)).await?;
         let redacted_rpc_config = zone_rpc::RedactedRpcConfig {
             listen_addr: ([0, 0, 0, 0], config.redacted_rpc_port).into(),
             zone_id: config.zone_id,

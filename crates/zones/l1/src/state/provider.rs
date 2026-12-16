@@ -11,9 +11,8 @@
 //! call indefinitely with exponential backoff to avoid bricking the chain on transient outages.
 
 use alloy_primitives::{Address, B256, Bytes, U256};
-use alloy_provider::{DynProvider, Provider, ProviderBuilder};
-use alloy_rpc_client::RpcClient;
-use alloy_transport::{TransportErrorKind, layers::RetryBackoffLayer};
+use alloy_provider::{DynProvider, Provider};
+use alloy_transport::layers::RetryBackoffLayer;
 use eyre::{Result, WrapErr as _};
 use std::num::NonZeroU32;
 use tempo_alloy::TempoNetwork;
@@ -23,7 +22,7 @@ use tracing::{debug, info, warn};
 use zone_precompiles::{L1StateError, L1StorageReader};
 
 use super::cache::L1StateCache;
-use crate::rpc::{L1_RPC_TIMEOUT, TimeoutLayer, rpc_connection_config};
+use crate::rpc::connect_l1_provider_with_layer;
 
 /// Configuration for the [`L1StateProvider`].
 #[derive(Debug, Clone)]
@@ -116,27 +115,18 @@ impl L1StateProvider {
         let retry_layer =
             RetryBackoffLayer::new(config.max_retries, config.initial_backoff_ms, u64::MAX);
 
-        let conn_config = rpc_connection_config(config.retry_connection_interval);
-
-        let client = tokio::time::timeout(
-            L1_RPC_TIMEOUT,
-            RpcClient::builder()
-                .layer(retry_layer)
-                .layer(TimeoutLayer::new(L1_RPC_TIMEOUT))
-                .connect_with_config(&config.l1_rpc_url, conn_config),
+        let provider = connect_l1_provider_with_layer(
+            &config.l1_rpc_url,
+            Some(config.retry_connection_interval),
+            retry_layer,
         )
         .await
-        .unwrap_or_else(|_| Err(TransportErrorKind::custom_str("L1 RPC connect timed out")))
         .map_err(|e| {
             eyre::eyre!(
                 "Failed to connect L1 state provider at {}: {e}",
                 config.l1_rpc_url
             )
         })?;
-
-        let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
-            .connect_client(client)
-            .erased();
 
         Ok(Self {
             chain_id: config.chain_id,
@@ -380,6 +370,7 @@ const fn account_unavailable(account: Address, block_number: u64, reason: String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_provider::ProviderBuilder;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn finite_sync_attempt_limit_returns_diagnostic_error() {
