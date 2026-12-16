@@ -184,12 +184,12 @@ impl ZonePortalStorage {
     }
 
     /// Returns the storage handler for the current pause expiry timestamp.
-    pub fn pause_expiry_slot(&self) -> &Slot<u64> {
+    pub fn pause_expiry(&self) -> &Slot<u64> {
         &self.pause_expiry
     }
 
     /// Returns the storage handler for a capability's abdication timestamp.
-    pub fn abdication_effective_at_slot(&self, capability: ZonePortalCapability) -> &Slot<u64> {
+    pub fn abdication_effective_at(&self, capability: ZonePortalCapability) -> &Slot<u64> {
         &self.abdication_effective_at[u8::from(capability)]
     }
 

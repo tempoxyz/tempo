@@ -504,13 +504,13 @@ mod tests {
             assert_eq!(portal.pause_expiry.read()?, 0);
             assert_eq!(
                 portal
-                    .abdication_effective_at_slot(ZonePortalCapability::PausePortal)
+                    .abdication_effective_at(ZonePortalCapability::PausePortal)
                     .read()?,
                 0
             );
             assert_eq!(
                 portal
-                    .abdication_effective_at_slot(ZonePortalCapability::AccessPolicy)
+                    .abdication_effective_at(ZonePortalCapability::AccessPolicy)
                     .read()?,
                 0
             );
@@ -592,7 +592,7 @@ mod tests {
             );
             assert_eq!(
                 portal
-                    .abdication_effective_at_slot(ZonePortalCapability::AccessPolicy)
+                    .abdication_effective_at(ZonePortalCapability::AccessPolicy)
                     .slot(),
                 access_abdication_slot
             );

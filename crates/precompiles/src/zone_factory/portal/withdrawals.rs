@@ -233,7 +233,7 @@ impl ZonePortalStorage {
         }
         let old = self.withdrawal_limits[token].read()?;
         if self
-            .abdication_effective_at_slot(ZonePortalCapability::PausePortal)
+            .abdication_effective_at(ZonePortalCapability::PausePortal)
             .read()?
             != 0
             && max != 0

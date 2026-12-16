@@ -70,14 +70,6 @@ impl ZonePortalStorage {
         Ok(PAUSE_DURATION)
     }
 
-    /// Solidity `abdicationEffectiveAt`.
-    pub fn abdication_effective_at(
-        &self,
-        call: ZonePortal::abdicationEffectiveAtCall,
-    ) -> Result<u64> {
-        self.abdication_effective_at_slot(call.capability).read()
-    }
-
     /// Solidity `admin`.
     pub fn admin(&self, _call: ZonePortal::adminCall) -> Result<Address> {
         self.admin.read()
@@ -294,11 +286,6 @@ impl ZonePortalStorage {
     /// Solidity `messenger`.
     pub fn messenger(&self, _call: ZonePortal::messengerCall) -> Result<Address> {
         self.messenger.read()
-    }
-
-    /// Solidity `pauseExpiry`.
-    pub fn pause_expiry(&self, _call: ZonePortal::pauseExpiryCall) -> Result<u64> {
-        self.pause_expiry.read()
     }
 
     /// Solidity `paused`.
@@ -586,9 +573,9 @@ mod tests {
             );
             assert!(!portal.is_token_enabled(ZonePortal::isTokenEnabledCall { token: ADMIN })?);
             assert_eq!(
-                portal.abdication_effective_at(ZonePortal::abdicationEffectiveAtCall {
-                    capability: ZonePortalCapability::PausePortal,
-                })?,
+                portal
+                    .abdication_effective_at(ZonePortalCapability::PausePortal)
+                    .read()?,
                 0
             );
             Ok(())
@@ -608,7 +595,7 @@ mod tests {
             portal.pause_expiry.write(expiry)?;
             assert!(portal.paused(ZonePortal::pausedCall {})?);
             assert!(!portal.are_deposits_active(call())?);
-            assert_eq!(portal.pause_expiry(ZonePortal::pauseExpiryCall {})?, expiry);
+            assert_eq!(portal.pause_expiry().read()?, expiry);
 
             portal.storage.set_timestamp(U256::from(expiry));
             assert!(!portal.paused(ZonePortal::pausedCall {})?);
