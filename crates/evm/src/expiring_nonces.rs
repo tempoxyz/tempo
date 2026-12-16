@@ -21,29 +21,39 @@
 //! [`PartialExpiringNonceSet`] verifies a block's set transition statelessly from a pool of trie nodes, for the
 //! zone prover.
 
+mod cached_trie;
+use cached_trie::{ReplayTrie, outer_branch, outer_leaf};
 mod witness;
 pub use witness::{BlockParams, PartialExpiringNonceSet, WitnessError, WitnessTrie};
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use alloy_consensus::transaction::TxHashRef;
-use alloy_primitives::{Address, B256, Keccak256, U256, map::B256Map};
+use alloy_primitives::{Address, B256, Keccak256, U256};
 use imbl::OrdMap;
-use parking_lot::{Mutex, RwLock};
-use rayon::prelude::{IntoParallelRefMutIterator, ParallelIterator};
+use parking_lot::Mutex;
+use rayon::prelude::{IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelIterator};
 use reth_evm::{BlockExecutionError, BlockValidationError};
-use reth_trie_common::{EMPTY_ROOT_HASH, HashBuilder, Nibbles};
-use reth_trie_sparse::{
-    LeafUpdate, PersistentArenaParallelSparseTrie, SparseTrie, TrieNodeEpoch,
-    errors::SparseTrieError,
-};
+use reth_trie_common::{EMPTY_ROOT_HASH, HashBuilder, Nibbles, RlpNode};
+use reth_trie_sparse::errors::SparseTrieError;
 use schnellru::{ByLength, LruMap};
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_primitives::TempoTxEnvelope;
 use tracing::{debug, error, trace};
+
+const REPLAY_BUCKET_BATCH: usize = 24;
+const REPLAY_BUCKET_WORKERS: usize = 2;
+const HOT_RECOVERY_CHUNK: usize = 8;
+const HOT_RECOVERY_LIMIT: usize = 128;
+const SMALL_REPLAY_LIMIT: usize = 32;
+const INLINE_BLOCK_LIMIT: usize = 64;
+const MAX_INLINE_BUCKETS: usize = 4;
 
 /// Number of unpinned assembled payloads (RPC pending blocks) whose sets are kept. Nothing builds
 /// on them, so evicting one costs at most a recomputation.
@@ -115,6 +125,10 @@ pub enum Error {
 #[derive(Debug, Clone)]
 pub struct ExpiringNonceSet {
     buckets: OrdMap<u64, Arc<Bucket>>,
+    live_entries: usize,
+    outer_groups: OrdMap<u64, OuterGroup>,
+    outer_parents: OrdMap<u64, OuterGroup>,
+    dirty_groups: BTreeSet<u64>,
     root: B256,
     /// Whether the set was derived under T16 rules. A pre-T16 (shadow) set is not the parent set
     /// of the first T16 block, which starts empty.
@@ -128,6 +142,10 @@ impl Default for ExpiringNonceSet {
     fn default() -> Self {
         Self {
             buckets: OrdMap::new(),
+            live_entries: 0,
+            outer_groups: OrdMap::new(),
+            outer_parents: OrdMap::new(),
+            dirty_groups: BTreeSet::new(),
             root: EMPTY_ROOT_HASH,
             authoritative: false,
             witness_keys: false,
@@ -188,13 +206,9 @@ impl ExpiringNonceSet {
 
     /// Returns whether `entry` is in the set.
     pub fn contains(&self, entry: &ExpiringNonce) -> bool {
-        self.buckets.get(&entry.valid_before).is_some_and(|bucket| {
-            bucket
-                .trie
-                .read()
-                .get_leaf_value(&Nibbles::unpack(entry.hash))
-                .is_some()
-        })
+        self.buckets
+            .get(&entry.valid_before)
+            .is_some_and(|bucket| bucket.trie.contains(&entry.hash))
     }
 
     /// Drops every bucket with `valid_before <= timestamp` and recomputes the root.
@@ -217,27 +231,98 @@ impl ExpiringNonceSet {
             .is_some_and(|(expiry, _)| *expiry <= timestamp)
         {
             self.buckets = OrdMap::new();
+            self.live_entries = 0;
+            self.outer_groups = OrdMap::new();
+            self.outer_parents = OrdMap::new();
+            self.dirty_groups.clear();
+            self.root = EMPTY_ROOT_HASH;
             return;
         }
         // Removing the expired prefix preserves sharing of the live part of the map.
         while let Some(expiry) = self.buckets.get_min().map(|(expiry, _)| *expiry)
             && expiry <= timestamp
         {
-            self.buckets.remove(&expiry);
+            if let Some(bucket) = self.buckets.remove(&expiry) {
+                self.live_entries -= bucket.len;
+            }
+            self.dirty_groups.insert(expiry >> 4);
         }
     }
 
     fn refresh_root(&mut self) {
-        self.root = root_of(
-            self.buckets
-                .iter()
-                .map(|(valid_before, bucket)| (*valid_before, bucket.root)),
+        if self.dirty_groups.is_empty() {
+            return;
+        }
+
+        let groups = std::mem::take(&mut self.dirty_groups);
+        self.refresh_ordered_groups(groups);
+    }
+
+    fn refresh_ordered_groups(&mut self, groups: impl IntoIterator<Item = u64>) {
+        let mut dirty_parents = smallvec::SmallVec::<[u64; 4]>::new();
+        for group in groups {
+            let first = group << 4;
+            if dirty_parents.last() != Some(&(group >> 4)) {
+                dirty_parents.push(group >> 4);
+            }
+            let buckets = self.buckets.range(first..=(first | 15));
+            if let Some(node) = Self::outer_group(first, buckets) {
+                self.outer_groups.insert(group, node);
+            } else {
+                self.outer_groups.remove(&group);
+            }
+        }
+        self.refresh_outer_parents(dirty_parents);
+    }
+
+    fn outer_group<'a>(
+        first: u64,
+        buckets: impl Iterator<Item = (&'a u64, &'a Arc<Bucket>)>,
+    ) -> Option<OuterGroup> {
+        let mut buckets = buckets.peekable();
+        let first_bucket = buckets.next()?;
+        if buckets.peek().is_none() {
+            return Some(OuterGroup::Leaf(*first_bucket.0, first_bucket.1.root));
+        }
+        let root = outer_branch(
+            std::iter::once(first_bucket)
+                .chain(buckets)
+                .map(|(&k, b)| ((k & 15) as usize, &b.outer_leaf)),
         );
+        Some(OuterGroup::Branch(first, 15, root))
+    }
+
+    fn refresh_outer_parents(&mut self, dirty_parents: impl IntoIterator<Item = u64>) {
+        for parent in dirty_parents {
+            let first = parent << 4;
+            let mut children = self.outer_groups.range(first..=(first | 15)).peekable();
+            let node = match children.next() {
+                None => {
+                    self.outer_parents.remove(&parent);
+                    continue;
+                }
+                Some((_, &node)) if children.peek().is_none() => node,
+                Some(head) => {
+                    let root = OuterGroup::parent_branch(
+                        std::iter::once(head)
+                            .chain(children)
+                            .map(|(&group, &node)| ((group & 15) as usize, node)),
+                    );
+                    OuterGroup::Branch(parent << 8, 14, root)
+                }
+            };
+            self.outer_parents.insert(parent, node);
+        }
+        let mut builder = HashBuilder::default();
+        for node in self.outer_parents.values() {
+            node.add(&mut builder, 0);
+        }
+        self.root = builder.root();
     }
 
     /// Returns the number of live entries in the set.
-    pub fn len(&self) -> usize {
-        self.buckets.values().map(|bucket| bucket.len).sum()
+    pub const fn len(&self) -> usize {
+        self.live_entries
     }
 
     /// Returns whether the set holds no entries.
@@ -262,9 +347,39 @@ impl ExpiringNonceSet {
         self.apply_inner(timestamp, entries, true)
     }
 
+    // A single entry can update its bucket without allocating replay or grouping tables.
+    fn apply_one(&mut self, timestamp: u64, entry: ExpiringNonce, check_replay: bool) -> bool {
+        self.drop_expired(timestamp);
+        if check_replay && self.contains(&entry) {
+            return false;
+        }
+        let bucket = Arc::make_mut(self.buckets.entry(entry.valid_before).or_default());
+        bucket.len += 1;
+        self.live_entries += 1;
+        if self.witness_keys {
+            bucket.keys.push(Arc::from([entry.hash]));
+        }
+        let mut hash = [entry.hash];
+        bucket.trie.insert(&mut hash, false);
+        bucket.root = bucket.trie.root();
+        bucket.outer_leaf = outer_leaf(bucket.root, None);
+        let group = entry.valid_before >> 4;
+        if self.dirty_groups.is_empty() {
+            self.refresh_ordered_groups([group]);
+        } else {
+            self.dirty_groups.insert(group);
+            self.refresh_root();
+        }
+        true
+    }
+
     /// Like [`Self::apply`] for entries already checked against this set, as the block executor
     /// does before each transaction: skips the per-entry lookups in the existing buckets.
     fn apply_checked(&mut self, timestamp: u64, entries: &[ExpiringNonce]) -> Result<(), Error> {
+        if let &[entry] = entries {
+            self.apply_one(timestamp, entry, false);
+            return Ok(());
+        }
         self.apply_inner(timestamp, entries, false).map(|_| ())
     }
 
@@ -277,42 +392,39 @@ impl ExpiringNonceSet {
         self.drop_expired(timestamp);
 
         let mut replays = Vec::new();
-        let mut updates = BTreeMap::<u64, B256Map<LeafUpdate>>::new();
+        let mut seen = HashSet::new();
+        let mut updates = BTreeMap::<u64, Vec<B256>>::new();
+        let mut added = 0;
         for entry in entries {
             let pending = updates.entry(entry.valid_before).or_default();
-            if (check_replays && self.contains(entry)) || pending.contains_key(&entry.hash) {
+            if check_replays && (self.contains(entry) || !seen.insert(*entry)) {
                 replays.push(*entry);
                 continue;
             }
-            pending.insert(entry.hash, LeafUpdate::Changed(PRESENT.to_vec()));
+            pending.push(entry.hash);
+            added += 1;
         }
 
         updates.retain(|_, leaves| !leaves.is_empty());
+        self.dirty_groups
+            .extend(updates.keys().map(|expiry| expiry >> 4));
         let witness_keys = self.witness_keys;
-        let update_bucket =
-            |valid_before: u64, bucket: &mut Arc<Bucket>, leaves: &mut B256Map<LeafUpdate>| {
-                let bucket = Arc::make_mut(bucket);
-                bucket.len += leaves.len();
-                if witness_keys {
-                    bucket.keys.push(leaves.keys().copied().collect());
-                }
-                let mut blinded = false;
-                let trie = bucket.trie.get_mut();
-                trie.update_leaves(leaves, |_, _| blinded = true)?;
-                if blinded || !leaves.is_empty() {
-                    return Err(Error::BlindedBucket { valid_before });
-                }
-                bucket.root = trie.root(TrieNodeEpoch::UNMODIFIED);
-                Ok(())
-            };
+        let internal_parallelism = updates.len() <= 4;
+        let update_bucket = |bucket: &mut Arc<Bucket>, leaves: &mut Vec<B256>| {
+            let bucket = Arc::make_mut(bucket);
+            bucket.len += leaves.len();
+            if witness_keys {
+                bucket.keys.push(Arc::from(leaves.as_slice()));
+            }
+            let parallel = internal_parallelism && leaves.len() >= 8;
+            bucket.trie.insert(leaves, parallel);
+            bucket.root = bucket.trie.root();
+            bucket.outer_leaf = outer_leaf(bucket.root, None);
+        };
 
         if updates.len() <= 1 {
             for (valid_before, mut leaves) in updates {
-                update_bucket(
-                    valid_before,
-                    self.buckets.entry(valid_before).or_default(),
-                    &mut leaves,
-                )?;
+                update_bucket(self.buckets.entry(valid_before).or_default(), &mut leaves);
             }
         } else {
             // Take the handles so reconstructing an owned set does not force trie snapshots.
@@ -326,19 +438,14 @@ impl ExpiringNonceSet {
                     )
                 })
                 .collect::<Vec<_>>();
-            let results = jobs
-                .par_iter_mut()
-                .map(|(valid_before, bucket, leaves)| update_bucket(*valid_before, bucket, leaves))
-                .collect::<Vec<_>>();
+            jobs.par_iter_mut()
+                .for_each(|(_, bucket, leaves)| update_bucket(bucket, leaves));
             for (valid_before, bucket, _) in jobs {
                 self.buckets.insert(valid_before, bucket);
             }
-            // Report an invariant error in timestamp order, regardless of worker ordering.
-            for result in results {
-                result?;
-            }
         }
 
+        self.live_entries += added;
         self.refresh_root();
         Ok(replays)
     }
@@ -360,6 +467,7 @@ impl ExpiringNonceSet {
 pub struct ExpiringNonceSets {
     inner: Arc<Mutex<Snapshots>>,
     rebuilder: Arc<std::sync::OnceLock<Rebuilder>>,
+    spec_slot: Arc<Mutex<Option<(B256, Arc<SpeculativeReplay>)>>>,
 }
 
 /// Rebuilds the set at a canonical block hash, returning its block number with it.
@@ -380,18 +488,641 @@ impl Default for ExpiringNonceSets {
     fn default() -> Self {
         Self {
             inner: Arc::new(Mutex::new(Snapshots {
-                pinned: HashMap::default(),
+                pinned: BTreeMap::new(),
                 unpinned: LruMap::new(ByLength::new(UNPINNED_CAPACITY)),
                 staged: HashMap::default(),
                 finalized: None,
                 witness_keys: false,
             })),
             rebuilder: Default::default(),
+            spec_slot: Default::default(),
+        }
+    }
+}
+
+/// The recovered entries and optional trie work for one sealed block. The executor only
+/// consumes results matching its committed entries and always verifies the header root.
+pub(crate) struct SpeculativeReplay {
+    base: ExpiringNonceSet,
+    timestamp: u64,
+    spec: TempoHardfork,
+    entries: smallvec::SmallVec<[OnceLock<ExpiringNonce>; 1]>,
+    remaining: AtomicUsize,
+    short: Option<ShortReplay>,
+    checked_absence: Option<Vec<AtomicBool>>,
+    result: OnceLock<(smallvec::SmallVec<[ExpiringNonce; 4]>, ExpiringNonceSet)>,
+}
+
+// Construct independent bucket updates while signature recovery is still in flight.
+// Wide replays submit ready buckets in groups, not one task per bucket.
+struct ShortReplay {
+    lookup: Vec<usize>,
+    buckets: Vec<RecoveringBucket>,
+    remaining: AtomicUsize,
+    inline: bool,
+    ready_batch: Option<Box<Mutex<ReadyBuckets>>>,
+    bounded: bool,
+    hot: Option<(usize, Box<Mutex<HotCheckpoint>>)>,
+}
+
+#[derive(Default)]
+struct HotCheckpoint {
+    applied: usize,
+    running: bool,
+    rejected: bool,
+    // Recovery can publish nonces out of order. Keep the actual arrival order so
+    // the execution thread can reuse a completed version even if recovery stalls.
+    recovered: smallvec::SmallVec<[usize; 32]>,
+    bucket: Option<Arc<Bucket>>,
+}
+
+#[derive(Default)]
+struct ReadyBuckets {
+    slots: smallvec::SmallVec<[usize; REPLAY_BUCKET_BATCH]>,
+    submitted: usize,
+    workers: usize,
+}
+
+struct RecoveringBucket {
+    valid_before: u64,
+    indices: smallvec::SmallVec<[usize; 4]>,
+    remaining: AtomicUsize,
+    sole_group_write: bool,
+    result: OnceLock<RecoveredBucket>,
+}
+
+struct RecoveredBucket {
+    bucket: Arc<Bucket>,
+    group: Option<OuterGroup>,
+}
+
+impl ShortReplay {
+    fn new(
+        block_txs: usize,
+        expiries: &[Option<u64>],
+        expiry_window: Option<std::ops::RangeInclusive<u64>>,
+    ) -> Option<Self> {
+        let expected = expiries.len();
+        let bounded = expiry_window.is_some();
+        if !bounded
+            && (block_txs > INLINE_BLOCK_LIMIT || !(2..=SMALL_REPLAY_LIMIT).contains(&expected))
+        {
+            return None;
+        }
+        let mut groups = BTreeMap::<_, smallvec::SmallVec<[usize; 4]>>::new();
+        for (i, expiry) in expiries.iter().copied().enumerate() {
+            let expiry = expiry?;
+            if let Some(window) = &expiry_window
+                && !window.contains(&expiry)
+            {
+                return None;
+            }
+            groups.entry(expiry).or_default().push(i);
+        }
+        let mut lookup = vec![0; expected];
+        let mut buckets = Vec::with_capacity(groups.len());
+        let mut prior = None;
+        let mut groups = groups.into_iter().enumerate().peekable();
+        while let Some((slot, (valid_before, indices))) = groups.next() {
+            let group = valid_before >> 4;
+            let collides_next = groups
+                .peek()
+                .is_some_and(|(_, (expiry, _))| expiry >> 4 == group);
+            let sole_group_write = !bounded && prior != Some(group) && !collides_next;
+            prior = Some(group);
+            for i in &indices {
+                lookup[*i] = slot;
+            }
+            buckets.push(RecoveringBucket {
+                valid_before,
+                remaining: AtomicUsize::new(indices.len()),
+                indices,
+                sole_group_write,
+                result: OnceLock::new(),
+            });
+        }
+        let hot = (24..=HOT_RECOVERY_LIMIT)
+            .contains(&expected)
+            .then(|| {
+                buckets.iter().position(|work| {
+                    work.indices.len() >= (2 * HOT_RECOVERY_CHUNK).max(expected.div_ceil(2))
+                })
+            })
+            .flatten()
+            .map(|slot| (slot, Box::new(Mutex::default())));
+        Some(Self {
+            lookup,
+            remaining: AtomicUsize::new(buckets.len()),
+            buckets,
+            inline: !bounded,
+            ready_batch: bounded.then(|| Box::new(Mutex::default())),
+            bounded,
+            hot,
+        })
+    }
+
+    fn recovered(&self, job: &Arc<SpeculativeReplay>, index: usize) {
+        let slot = self.lookup[index];
+        let work = &self.buckets[slot];
+        if let Some((hot_slot, progress)) = &self.hot
+            && slot == *hot_slot
+        {
+            self.record_hot(job, index, slot, progress);
+            return;
+        }
+        if work.remaining.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        let slots = if let Some(batch) = &self.ready_batch {
+            let mut batch = batch.lock();
+            batch.slots.push(slot);
+            batch.submitted += 1;
+            let spawn_batch = REPLAY_BUCKET_BATCH;
+            let hot_workers = usize::from(self.hot.is_some());
+            // The separately streamed bucket does not submit a regular batch job.
+            if batch.slots.len() < spawn_batch && batch.submitted + hot_workers < self.buckets.len()
+            {
+                return;
+            }
+            if self.bounded {
+                if batch.workers >= REPLAY_BUCKET_WORKERS - hot_workers {
+                    return;
+                }
+                batch.workers += 1;
+                smallvec::SmallVec::new()
+            } else {
+                std::mem::take(&mut batch.slots)
+            }
+        } else {
+            smallvec::smallvec![slot]
+        };
+        let job = Arc::clone(job);
+        let compute = move || {
+            let mut slots = slots;
+            let Some(short) = &job.short else { return };
+            let mut complete = false;
+            loop {
+                // An input can contribute at most one queued job per admissible expiry second.
+                // Stop draining atomically with the empty check so a concurrent submit can wake us.
+                if let Some(batch) = short.ready_batch.as_ref().filter(|_| short.bounded) {
+                    let mut batch = batch.lock();
+                    if batch.slots.is_empty() {
+                        batch.workers -= 1;
+                        break;
+                    }
+                    let take = batch.slots.len().min(REPLAY_BUCKET_BATCH);
+                    slots.extend(batch.slots.drain(..take));
+                }
+                for slot in slots.drain(..) {
+                    let work = &short.buckets[slot];
+                    if let Some(bucket) = work.derive(&job)
+                        && work.result.set(bucket).is_ok()
+                    {
+                        complete |= short.remaining.fetch_sub(1, Ordering::AcqRel) == 1;
+                    }
+                }
+                if !short.bounded {
+                    break;
+                }
+            }
+            if !complete {
+                return;
+            }
+            short.publish_complete(&job);
+        };
+        if self.inline {
+            compute();
+        } else {
+            rayon::spawn_fifo(compute);
+        }
+    }
+
+    fn publish_complete(&self, job: &SpeculativeReplay) {
+        let Some((set, _)) = self.assemble(job, 0, false) else {
+            return;
+        };
+        let Some(entries) = job
+            .entries
+            .iter()
+            .map(|entry| entry.get().copied())
+            .collect::<Option<smallvec::SmallVec<_>>>()
+        else {
+            return;
+        };
+        let _ = job.result.set((entries, set));
+    }
+
+    fn record_hot(
+        &self,
+        job: &Arc<SpeculativeReplay>,
+        index: usize,
+        slot: usize,
+        hot: &Mutex<HotCheckpoint>,
+    ) {
+        let work = &self.buckets[slot];
+        let total = work.indices.len();
+        let mut state = hot.lock();
+        state.recovered.push(index);
+        let received = state.recovered.len();
+        if received != total && received - state.applied < HOT_RECOVERY_CHUNK {
+            return;
+        }
+        if state.running || state.rejected {
+            return;
+        }
+        state.running = true;
+        drop(state);
+
+        let job = Arc::clone(job);
+        let compute = move || {
+            let Some(short) = &job.short else { return };
+            let Some((_, hot)) = &short.hot else { return };
+            let work = &short.buckets[slot];
+            let total = work.indices.len();
+            loop {
+                let (upto, previous, indices) = {
+                    let mut state = hot.lock();
+                    let accepted = state.recovered.len();
+                    if state.applied == total
+                        || (accepted != total && accepted - state.applied < HOT_RECOVERY_CHUNK)
+                    {
+                        state.running = false;
+                        return;
+                    }
+                    let upto = accepted.min(state.applied + HOT_RECOVERY_CHUNK);
+                    let indices = smallvec::SmallVec::<[usize; HOT_RECOVERY_CHUNK]>::from_slice(
+                        &state.recovered[state.applied..upto],
+                    );
+                    (upto, state.bucket.clone(), indices)
+                };
+                // Recovery has not passed consensus replay checks yet. A published
+                // bucket lets the EVM skip the parent lookup, so reject parent and
+                // intra-bucket duplicates before publishing speculative work.
+                let Some(next) = work.extend_hot(&job, previous, &indices, true) else {
+                    let mut state = hot.lock();
+                    state.running = false;
+                    state.rejected = true;
+                    return;
+                };
+                {
+                    let mut state = hot.lock();
+                    state.applied = upto;
+                    state.bucket = Some(Arc::clone(&next));
+                }
+                if upto == total {
+                    let mut next = next;
+                    let bucket = Arc::make_mut(&mut next);
+                    bucket.root = bucket.trie.root();
+                    bucket.outer_leaf = outer_leaf(bucket.root, None);
+                    if work
+                        .result
+                        .set(RecoveredBucket {
+                            bucket: next,
+                            group: None,
+                        })
+                        .is_ok()
+                    {
+                        if short.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            short.publish_complete(&job);
+                        }
+                    }
+                }
+            }
+        };
+        rayon::spawn_fifo(compute);
+    }
+
+    fn assemble(
+        &self,
+        job: &SpeculativeReplay,
+        max_help: usize,
+        partial: bool,
+    ) -> Option<(ExpiringNonceSet, usize)> {
+        let missing = self
+            .buckets
+            .iter()
+            .filter(|work| work.result.get().is_none())
+            .count();
+        let mut prepared = if missing > max_help {
+            if !partial || missing == self.buckets.len() {
+                return None;
+            }
+            let missing_work = self
+                .buckets
+                .iter()
+                .enumerate()
+                .filter(|(_, work)| work.result.get().is_none())
+                .collect::<Vec<_>>();
+            // Resolve only unfinished buckets on the caller's Rayon pool. Recheck readiness
+            // before deriving so we can consume results that arrived while the group was queued.
+            let derive = |&(index, work): &(usize, &RecoveringBucket)| {
+                Some((
+                    index,
+                    match work.result.get() {
+                        Some(ready) => (false, Arc::clone(&ready.bucket), ready.group),
+                        None => {
+                            let computed = work.derive(job)?;
+                            (true, computed.bucket, computed.group)
+                        }
+                    },
+                ))
+            };
+            let prepared = if missing_work.len() >= 8 {
+                missing_work
+                    .par_iter()
+                    .map(derive)
+                    .collect::<Option<Vec<_>>>()?
+            } else {
+                missing_work
+                    .iter()
+                    .map(derive)
+                    .collect::<Option<Vec<_>>>()?
+            };
+            // Rayon preserves the indexed input order for Vec internally, but Option's
+            // specialized collection need not expose that property to the merge.
+            let mut prepared = prepared;
+            prepared.sort_unstable_by_key(|(index, _)| *index);
+            prepared.into_iter().peekable()
+        } else {
+            Vec::new().into_iter().peekable()
+        };
+        let mut set = job.base.clone();
+        set.drop_expired(job.timestamp);
+        let mut prepared_parents = smallvec::SmallVec::<[u64; 4]>::new();
+        let mut helped = 0;
+        for (index, work) in self.buckets.iter().enumerate() {
+            let (derived, bucket, outer_group) = if let Some((slot, _)) = prepared.peek()
+                && *slot == index
+            {
+                prepared.next()?.1
+            } else if let Some(ready) = work.result.get() {
+                (false, Arc::clone(&ready.bucket), ready.group)
+            } else {
+                let owned = work.derive(job)?;
+                (true, owned.bucket, owned.group)
+            };
+            helped += usize::from(derived);
+            let len = bucket.len;
+            let previous = set.buckets.insert(work.valid_before, bucket);
+            set.live_entries += len - previous.map_or(0, |bucket| bucket.len);
+            let group = work.valid_before >> 4;
+            if let Some(node) = outer_group {
+                set.outer_groups.insert(group, node);
+                set.dirty_groups.remove(&group);
+                let parent = group >> 4;
+                if prepared_parents.last() != Some(&parent) {
+                    prepared_parents.push(parent);
+                }
+            } else {
+                set.dirty_groups.insert(group);
+            }
+        }
+        if set.dirty_groups.is_empty() {
+            set.refresh_outer_parents(prepared_parents);
+        } else {
+            // A parent may contain both newly prepared and ordinary dirty groups.
+            set.refresh_root();
+            if !prepared_parents.is_empty() {
+                set.refresh_outer_parents(prepared_parents);
+            }
+        }
+        Some((set, helped))
+    }
+}
+
+impl RecoveringBucket {
+    fn extend_hot(
+        &self,
+        job: &SpeculativeReplay,
+        previous: Option<Arc<Bucket>>,
+        indices: &[usize],
+        check_replays: bool,
+    ) -> Option<Arc<Bucket>> {
+        let mut bucket = previous.unwrap_or_else(|| {
+            job.base
+                .buckets
+                .get(&self.valid_before)
+                .cloned()
+                .unwrap_or_default()
+        });
+        let mut hashes = smallvec::SmallVec::<[B256; HOT_RECOVERY_CHUNK]>::new();
+        for index in indices {
+            let entry = job.entries[*index].get()?;
+            if entry.valid_before != self.valid_before
+                || (check_replays
+                    && (bucket.trie.contains(&entry.hash) || hashes.contains(&entry.hash)))
+            {
+                return None;
+            }
+            hashes.push(entry.hash);
+        }
+        let updated = Arc::make_mut(&mut bucket);
+        updated.len += hashes.len();
+        if job.base.witness_keys && !hashes.is_empty() {
+            updated.keys.push(Arc::from(hashes.as_slice()));
+        }
+        let parallel = hashes.len() >= HOT_RECOVERY_LIMIT;
+        updated.trie.insert(&mut hashes, parallel);
+        Some(bucket)
+    }
+
+    fn derive(&self, job: &SpeculativeReplay) -> Option<RecoveredBucket> {
+        if let Some(short) = job.short.as_ref()
+            && let Some((slot, progress)) = &short.hot
+            && std::ptr::eq(self, &short.buckets[*slot])
+        {
+            // Finish only reaches this path after matching the entire committed sequence.
+            let mut remaining = smallvec::SmallVec::<[usize; HOT_RECOVERY_LIMIT]>::new();
+            let (previous, indices) = if let Some(state) = progress.try_lock() {
+                let mut applied = [false; HOT_RECOVERY_LIMIT];
+                for &i in &state.recovered[..state.applied] {
+                    applied[i] = true;
+                }
+                remaining.extend(self.indices.iter().copied().filter(|&i| !applied[i]));
+                (state.bucket.clone(), remaining.as_slice())
+            } else {
+                (None, self.indices.as_slice())
+            };
+            let mut bucket = self.extend_hot(job, previous, indices, false)?;
+            let updated = Arc::make_mut(&mut bucket);
+            updated.root = updated.trie.root();
+            updated.outer_leaf = outer_leaf(updated.root, None);
+            return Some(RecoveredBucket {
+                bucket,
+                group: None,
+            });
+        }
+        if self.valid_before <= job.timestamp {
+            return None;
+        }
+        let mut bucket = job
+            .base
+            .buckets
+            .get(&self.valid_before)
+            .cloned()
+            .unwrap_or_default();
+        let mut hashes = smallvec::SmallVec::<[B256; 4]>::new();
+        let bounded = job.short.as_ref().is_some_and(|short| short.bounded);
+        for i in &self.indices {
+            let entry = job.entries[*i].get()?;
+            let known_absent = bounded
+                && job
+                    .checked_absence
+                    .as_ref()
+                    .is_some_and(|flags| flags[*i].load(Ordering::Acquire));
+            if entry.valid_before != self.valid_before
+                || (!known_absent && bucket.trie.contains(&entry.hash))
+                || (!bounded && hashes.contains(&entry.hash))
+            {
+                return None;
+            }
+            hashes.push(entry.hash);
+        }
+        if bounded {
+            hashes.sort_unstable();
+            if hashes.windows(2).any(|pair| pair[0] == pair[1]) {
+                return None;
+            }
+        }
+        let updated = Arc::make_mut(&mut bucket);
+        updated.len += hashes.len();
+        if job.base.witness_keys {
+            updated.keys.push(Arc::from(hashes.as_slice()));
+        }
+        updated.trie.insert(&mut hashes, self.indices.len() >= 8);
+        updated.root = updated.trie.root();
+        updated.outer_leaf = outer_leaf(updated.root, None);
+        let group = self
+            .sole_group_write
+            .then(|| {
+                let first = self.valid_before & !15;
+                let mut siblings = job
+                    .base
+                    .buckets
+                    .range(first..=(first | 15))
+                    .filter(|(expiry, _)| **expiry > job.timestamp)
+                    .collect::<smallvec::SmallVec<[_; 16]>>();
+                match siblings.binary_search_by_key(&self.valid_before, |(expiry, _)| **expiry) {
+                    Ok(i) => siblings[i] = (&self.valid_before, &bucket),
+                    Err(i) => siblings.insert(i, (&self.valid_before, &bucket)),
+                }
+                ExpiringNonceSet::outer_group(first, siblings.into_iter())
+            })
+            .flatten();
+        Some(RecoveredBucket { bucket, group })
+    }
+}
+
+impl core::fmt::Debug for SpeculativeReplay {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SpeculativeReplay")
+            .field("count", &self.entries.len())
+            .finish()
+    }
+}
+impl SpeculativeReplay {
+    pub(crate) fn recovered(self: &Arc<Self>, index: usize, tx: &TempoTxEnvelope, sender: Address) {
+        let Some(entry) = ExpiringNonce::from_tx(tx, sender, self.spec) else {
+            return;
+        };
+        if !self
+            .timestamp
+            .checked_add(self.spec.expiring_nonce_max_expiry_secs())
+            .is_some_and(|last| self.timestamp < entry.valid_before && entry.valid_before <= last)
+            || self.entries[index].set(entry).is_err()
+        {
+            return;
+        }
+        if let Some(checked) = &self.checked_absence {
+            checked[index].store(!self.base.contains(&entry), Ordering::Release);
+        }
+        if let Some(short) = &self.short {
+            short.recovered(self, index);
+            return;
+        }
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+
+        let job = Arc::clone(self);
+        let compute = move || {
+            let Some(entries) = job
+                .entries
+                .iter()
+                .map(|entry| entry.get().copied())
+                .collect::<Option<smallvec::SmallVec<[ExpiringNonce; 4]>>>()
+            else {
+                return;
+            };
+            let mut set = job.base.clone();
+            let valid = if let &[entry] = entries.as_slice() {
+                set.apply_one(job.timestamp, entry, true)
+            } else {
+                set.apply(job.timestamp, &entries)
+                    .is_ok_and(|replays| replays.is_empty())
+            };
+            if valid {
+                let _ = job.result.set((entries, set));
+            }
+        };
+        if self.entries.len() == 1 {
+            compute();
+        } else {
+            rayon::spawn_fifo(compute);
         }
     }
 }
 
 impl ExpiringNonceSets {
+    pub(crate) fn prepare_speculative(
+        &self,
+        hash: B256,
+        parent: B256,
+        timestamp: u64,
+        spec: TempoHardfork,
+        block_txs: usize,
+        expiries: &[Option<u64>],
+    ) -> Option<Arc<SpeculativeReplay>> {
+        let count = expiries.len();
+        if !spec.is_t16() || count == 0 {
+            return None;
+        }
+        let first = timestamp.checked_add(1)?;
+        let last = timestamp.checked_add(spec.expiring_nonce_max_expiry_secs())?;
+        if !expiries
+            .iter()
+            .all(|v| v.is_some_and(|v| (first..=last).contains(&v)))
+        {
+            return None;
+        }
+        let base = self.get(parent)?.for_block(true);
+        let short = ShortReplay::new(
+            block_txs,
+            expiries,
+            (count > SMALL_REPLAY_LIMIT).then_some(first..=last),
+        );
+        let job = Arc::new(SpeculativeReplay {
+            base,
+            timestamp,
+            spec,
+            entries: (0..count).map(|_| OnceLock::new()).collect(),
+            remaining: count.into(),
+            result: OnceLock::new(),
+            checked_absence: (count >= INLINE_BLOCK_LIMIT)
+                .then(|| (0..count).map(|_| AtomicBool::new(false)).collect()),
+            short,
+        });
+        *self.spec_slot.lock() = Some((hash, Arc::clone(&job)));
+        Some(job)
+    }
+
+    fn take_speculative(&self, hash: B256) -> Option<Arc<SpeculativeReplay>> {
+        self.spec_slot
+            .lock()
+            .take_if(|(block_hash, _)| *block_hash == hash)
+            .map(|(_, job)| job)
+    }
+
     /// Makes sets created from now on keep the replay hashes witnesses need (zone nodes).
     pub fn retain_witness_keys(&self) {
         self.inner.lock().witness_keys = true;
@@ -595,7 +1326,8 @@ pub fn staged_key(parent_hash: B256, timestamp: u64, tx_hashes: &[B256]) -> B256
 struct Snapshots {
     /// Sets of blocks this node executed and payloads it handed to consensus, by hash, with their
     /// block numbers. Dropped only when finality passes their height.
-    pinned: HashMap<B256, (u64, ExpiringNonceSet)>,
+    // Avoid hash-table growth pauses when a new block publishes its replay snapshot.
+    pinned: BTreeMap<B256, (u64, ExpiringNonceSet)>,
     /// Sets of assembled payloads nothing builds on yet (RPC pending blocks), most recent first.
     unpinned: LruMap<B256, (u64, ExpiringNonceSet), ByLength>,
     /// Sets of payloads executed but not assembled yet, by [`staged_key`], with block numbers.
@@ -622,38 +1354,60 @@ impl Snapshots {
     }
 }
 
+/// A cached commitment for all bucket roots sharing the first 15 nibbles of their key.
+#[derive(Debug, Clone, Copy)]
+enum OuterGroup {
+    Leaf(u64, B256),
+    Branch(u64, usize, B256),
+}
+
+impl OuterGroup {
+    // Each group occupies one nibble at depth 14. Its child is either the already-computed
+    // branch at depth 15 or a leaf with one nibble left; neither requires a HashBuilder stack.
+    fn parent_branch(children: impl Iterator<Item = (usize, Self)>) -> B256 {
+        outer_branch(children.map(|(slot, group)| {
+            let child = match group {
+                Self::Leaf(expiry, root) => outer_leaf(root, Some((expiry & 15) as u8)),
+                Self::Branch(_, depth, root) => {
+                    debug_assert_eq!(depth, 15);
+                    RlpNode::word_rlp(&root)
+                }
+            };
+            (slot, child)
+        }))
+    }
+
+    fn add(self, builder: &mut HashBuilder, start: usize) {
+        match self {
+            Self::Leaf(expiry, root) => {
+                builder.add_leaf(bucket_key(expiry).slice(start..), &alloy_rlp::encode(root));
+            }
+            Self::Branch(expiry, depth, root) => {
+                builder.add_branch(bucket_key(expiry).slice(start..depth), root, false);
+            }
+        }
+    }
+}
+
 /// One `valid_before` second's replay hashes.
 ///
 /// Sets share buckets through `Arc`; a block that inserts into a shared bucket copies it with
 /// [`Clone`], which takes a persistent snapshot of the trie: the copy shares every node the
 /// insert does not touch, so it costs about the changed paths, not the whole bucket.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Bucket {
-    /// Behind a lock because [`SparseTrie::snapshot`] prepares the source for sharing through
-    /// `&mut self` while other sets may read the same bucket.
-    trie: RwLock<PersistentArenaParallelSparseTrie>,
+    trie: ReplayTrie,
+    outer_leaf: RlpNode,
     root: B256,
     len: usize,
-    /// The bucket's replay hashes, one chunk per update, to build witness proofs from. Empty
-    /// unless the set keeps witness keys.
     keys: Vec<Arc<[B256]>>,
-}
-
-impl Clone for Bucket {
-    fn clone(&self) -> Self {
-        Self {
-            trie: RwLock::new(self.trie.write().snapshot()),
-            root: self.root,
-            len: self.len,
-            keys: self.keys.clone(),
-        }
-    }
 }
 
 impl Default for Bucket {
     fn default() -> Self {
         Self {
-            trie: RwLock::new(PersistentArenaParallelSparseTrie::default()),
+            trie: ReplayTrie::default(),
+            outer_leaf: RlpNode::default(),
             root: EMPTY_ROOT_HASH,
             len: 0,
             keys: Vec::new(),
@@ -752,12 +1506,13 @@ pub struct BlockExpiringNonces {
     timestamp: u64,
     spec: TempoHardfork,
     authoritative: bool,
-    entries: Vec<ExpiringNonce>,
+    entries: smallvec::SmallVec<[ExpiringNonce; 4]>,
     tx_hashes: Vec<B256>,
     /// T16+: the parent's set with this block's expired buckets dropped, loaded on first use.
     base: Option<ExpiringNonceSet>,
     /// T16+: entries committed earlier in this block.
     pending: HashSet<ExpiringNonce>,
+    speculative: Option<Arc<SpeculativeReplay>>,
 }
 
 impl Default for BlockExpiringNonces {
@@ -773,10 +1528,11 @@ impl Default for BlockExpiringNonces {
             timestamp: 0,
             spec: TempoHardfork::default(),
             authoritative: false,
-            entries: Vec::new(),
+            entries: smallvec::SmallVec::new(),
             tx_hashes: Vec::new(),
             base: None,
             pending: HashSet::new(),
+            speculative: None,
         }
     }
 }
@@ -795,6 +1551,12 @@ impl BlockExpiringNonces {
         frozen_window: bool,
     ) -> Self {
         let authoritative = spec.is_t16();
+        let speculative = if authoritative {
+            ctx.block_hash
+                .and_then(|h| sets.as_ref()?.take_speculative(h))
+        } else {
+            None
+        };
         Self {
             sets,
             frozen_window: authoritative && frozen_window,
@@ -805,10 +1567,11 @@ impl BlockExpiringNonces {
             timestamp,
             spec,
             authoritative,
-            entries: Vec::new(),
+            entries: smallvec::SmallVec::new(),
             tx_hashes: Vec::new(),
             base: None,
             pending: HashSet::new(),
+            speculative,
         }
     }
 
@@ -861,7 +1624,28 @@ impl BlockExpiringNonces {
         if self.sets.is_none() {
             return Ok(());
         }
-        let replay = self.pending.contains(entry) || self.base()?.contains(entry);
+        let i = self.entries.len();
+        let known_absent = self.speculative.as_ref().is_some_and(|job| {
+            if let Some(checked) = &job.checked_absence
+                && checked
+                    .get(i)
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                && job.entries.get(i).and_then(OnceLock::get) == Some(entry)
+            {
+                return true;
+            }
+            if let Some(short) = &job.short {
+                return job.entries.get(i).and_then(OnceLock::get) == Some(entry)
+                    && short.buckets[short.lookup[i]].result.get().is_some();
+            }
+            job.result.get().and_then(|(entries, _)| entries.get(i)) == Some(entry)
+        });
+        let already_committed = if self.entries.len() <= 4 {
+            self.entries.contains(entry)
+        } else {
+            self.pending.contains(entry)
+        };
+        let replay = already_committed || (!known_absent && self.base()?.contains(entry));
         if replay {
             trace!(target: "evm::expiring_nonces", ?tx_hash, hash = %entry.hash, "Rejecting: expiring nonce replay");
             return Err(ExpiringNonceReplayError::block_error(tx_hash));
@@ -871,11 +1655,16 @@ impl BlockExpiringNonces {
 
     /// Records the entry of committed transaction `tx_hash`.
     pub fn record(&mut self, tx_hash: B256, entry: ExpiringNonce) {
-        if self.authoritative {
+        if self.authoritative && self.entries.len() >= 4 {
+            if self.entries.len() == 4 {
+                self.pending.extend(self.entries.iter().copied());
+            }
             self.pending.insert(entry);
         }
         self.entries.push(entry);
-        self.tx_hashes.push(tx_hash);
+        if self.block_hash.is_none() {
+            self.tx_hashes.push(tx_hash);
+        }
     }
 
     /// Returns the entries recorded so far, in commit order.
@@ -896,10 +1685,33 @@ impl BlockExpiringNonces {
             return Ok(None);
         }
 
-        let mut set = std::mem::take(self.base()?);
-        // Every entry was checked against the set and the block before its transaction executed.
-        set.apply_checked(self.timestamp, &self.entries)
-            .map_err(BlockExecutionError::other)?;
+        let ready = self
+            .speculative
+            .as_ref()
+            .and_then(|job| job.result.get())
+            .filter(|(entries, _)| entries.as_slice() == self.entries.as_slice());
+        let set = if let Some((_, set)) = ready {
+            set.clone()
+        } else if let Some((set, _)) = self.speculative.as_ref().and_then(|job| {
+            let short = job.short.as_ref()?;
+            if job.entries.len() != self.entries.len()
+                || job
+                    .entries
+                    .iter()
+                    .zip(&self.entries)
+                    .any(|(expected, confirmed)| expected.get() != Some(confirmed))
+            {
+                return None;
+            }
+            short.assemble(job, MAX_INLINE_BUCKETS, true)
+        }) {
+            set
+        } else {
+            let mut set = std::mem::take(self.base()?);
+            set.apply_checked(self.timestamp, &self.entries)
+                .map_err(BlockExecutionError::other)?;
+            set
+        };
         let root = set.root();
         if self.block_hash.is_some() && self.header_root != Some(root) {
             return Err(BlockValidationError::msg(format!(
@@ -942,6 +1754,7 @@ fn root_of(buckets: impl IntoIterator<Item = (u64, B256)>) -> B256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     /// Worst case for copy-on-write: every block touches every bucket.
     /// Run: cargo test -p tempo-evm --release --lib worst_case_bucket_cow -- --ignored --nocapture
@@ -1105,6 +1918,249 @@ mod tests {
     }
 
     /// Root computed from scratch with `HashBuilder` for every level.
+    #[test_case::test_case(33, false; "spread just above short inline threshold")]
+    #[test_case::test_case(33, true; "one bucket just above short inline threshold")]
+    #[test_case::test_case(64, false; "spread in the medium window")]
+    #[test_case::test_case(127, false; "spread just below the old bounded threshold")]
+    #[test_case::test_case(1_025, false; "spread above original threshold")]
+    #[test_case::test_case(2_049, true; "single bucket above widened threshold")]
+    fn bounded_replay_commits_reference_root(n: usize, hot: bool) -> Result<(), Error> {
+        let entries: Vec<_> = (0..n)
+            .map(|i| entry(i as u64, 101 + if hot { 0 } else { i as u64 % 296 }))
+            .collect();
+        let expiries: Vec<_> = entries
+            .iter()
+            .map(|entry| Some(entry.valid_before))
+            .collect();
+        let parent = [entry(10_000, 103), entry(10_001, 100)];
+        let mut base = ExpiringNonceSet::default();
+        assert!(base.apply(99, &parent)?.is_empty());
+        let job = Arc::new(SpeculativeReplay {
+            base,
+            timestamp: 100,
+            spec: TempoHardfork::default(),
+            entries: entries.iter().copied().map(OnceLock::from).collect(),
+            remaining: n.into(),
+            short: ShortReplay::new(n, &expiries, Some(101..=400)),
+            checked_absence: Some((0..n).map(|_| AtomicBool::new(true)).collect()),
+            result: OnceLock::new(),
+        });
+        let short = job.short.as_ref().unwrap();
+        assert!(short.bounded);
+
+        // Submit in reverse recovery order. Expiry groups and final entry order are independent.
+        for index in (0..n).rev() {
+            short.recovered(&job, index);
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let (expected_entries, set) = loop {
+            if let Some(result) = job.result.get() {
+                break result;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "bounded bucket queue did not complete"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(expected_entries.as_slice(), entries.as_slice());
+        let mut reference = job.base.clone();
+        assert!(reference.apply(100, &entries)?.is_empty());
+        assert_eq!(set.root(), reference.root());
+        assert_eq!(set.len(), n + 1);
+        assert_eq!(job.base.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_partial_finish_preserves_ready_buckets_without_waiting() -> Result<(), Error> {
+        let entries: Vec<_> = (0..128u64).map(|i| entry(i, 101 + i)).collect();
+        let expiries: Vec<_> = entries
+            .iter()
+            .map(|entry| Some(entry.valid_before))
+            .collect();
+        let mut base = ExpiringNonceSet::default();
+        assert!(
+            base.apply(90, &[entry(10_000, 101), entry(10_001, 100)])?
+                .is_empty()
+        );
+        let job = SpeculativeReplay {
+            base,
+            timestamp: 100,
+            spec: TempoHardfork::default(),
+            entries: entries.iter().copied().map(OnceLock::from).collect(),
+            remaining: entries.len().into(),
+            short: ShortReplay::new(entries.len(), &expiries, Some(101..=400)),
+            checked_absence: None,
+            result: OnceLock::new(),
+        };
+        let short = job.short.as_ref().unwrap();
+        // Simulate the execution thread reaching finish before the workers drain.
+        for work in &short.buckets[..100] {
+            assert!(work.result.set(work.derive(&job).unwrap()).is_ok());
+        }
+        assert!(short.assemble(&job, 4, false).is_none());
+        let (actual, helped) = short.assemble(&job, 4, true).unwrap();
+        let mut reference = job.base.clone();
+        assert!(reference.apply(100, &entries)?.is_empty());
+        assert_eq!(helped, 28);
+        assert_eq!(actual.root(), reference.root());
+        assert_eq!(actual.len(), 129);
+        Ok(())
+    }
+
+    #[test_case::test_case(false; "recovered out of order")]
+    #[test_case::test_case(true; "parent replay never publishes")]
+    fn hot_recovery_publishes_only_verified_hashes(parent_replay: bool) -> Result<(), Error> {
+        let entries: Vec<_> = (0..33).map(|i| entry(i, 110)).collect();
+        let expiries = vec![Some(110); entries.len()];
+        let mut short = ShortReplay::new(entries.len(), &expiries, Some(101..=400)).unwrap();
+        short.hot = Some((0, Box::new(Mutex::default())));
+        let mut base = ExpiringNonceSet::default();
+        let prior = if parent_replay {
+            entries[32]
+        } else {
+            entry(1_000, 110)
+        };
+        assert!(base.apply(99, &[prior])?.is_empty());
+        let job = Arc::new(SpeculativeReplay {
+            base,
+            timestamp: 100,
+            spec: TempoHardfork::default(),
+            entries: entries.iter().copied().map(OnceLock::from).collect(),
+            remaining: entries.len().into(),
+            short: Some(short),
+            checked_absence: None,
+            result: OnceLock::new(),
+        });
+        let short = job.short.as_ref().unwrap();
+        let hot = &short.hot.as_ref().unwrap().1;
+        for index in (17..33).rev() {
+            short.recovered(&job, index);
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !{
+            let state = hot.lock();
+            if parent_replay {
+                state.rejected
+            } else {
+                state.applied == 16 && !state.running
+            }
+        } {
+            assert!(
+                Instant::now() < deadline,
+                "hot recovery chunk did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(job.result.get().is_none());
+        assert!(short.buckets[0].result.get().is_none());
+        if !parent_replay {
+            let (assisted, helped) = short.assemble(&job, 4, false).unwrap();
+            let mut reference = job.base.clone();
+            assert!(reference.apply(100, &entries)?.is_empty());
+            assert_eq!(assisted.root(), reference.root());
+            assert_eq!(assisted.len(), 34);
+            assert_eq!(helped, 1);
+
+            for index in (0..17).rev() {
+                short.recovered(&job, index);
+            }
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            let (confirmed, completed) = loop {
+                if let Some(result) = job.result.get() {
+                    break result;
+                }
+                assert!(Instant::now() < deadline, "hot recovery did not publish");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            assert_eq!(confirmed.as_slice(), entries.as_slice());
+            assert_eq!(completed.root(), reference.root());
+            assert_eq!(completed.len(), 34);
+        }
+        assert_eq!(job.base.len(), 1);
+        Ok(())
+    }
+
+    #[test_case::test_case(false; "regular bucket finishes first")]
+    #[test_case::test_case(true; "streamed bucket finishes first")]
+    fn dominant_recovery_waits_for_both_buckets(hot_first: bool) -> Result<(), Error> {
+        let entries: Vec<_> = std::iter::once(entry(0, 109))
+            .chain((1..33).map(|i| entry(i, 110)))
+            .collect();
+        let expiries: Vec<_> = entries.iter().map(|e| Some(e.valid_before)).collect();
+        let short = ShortReplay::new(entries.len(), &expiries, Some(101..=400)).unwrap();
+        assert_eq!(short.hot.as_ref().map(|(slot, _)| *slot), Some(1));
+        let mut base = ExpiringNonceSet::default();
+        assert!(
+            base.apply(99, &[entry(1000, 109), entry(1001, 110)])?
+                .is_empty()
+        );
+        let job = Arc::new(SpeculativeReplay {
+            base,
+            timestamp: 100,
+            spec: TempoHardfork::default(),
+            entries: entries.iter().copied().map(OnceLock::from).collect(),
+            remaining: entries.len().into(),
+            short: Some(short),
+            checked_absence: None,
+            result: OnceLock::new(),
+        });
+        let short = job.short.as_ref().unwrap();
+        let mut reference = job.base.clone();
+        assert!(reference.apply(100, &entries)?.is_empty());
+        if hot_first {
+            for index in (1..33).rev() {
+                short.recovered(&job, index);
+            }
+        } else {
+            short.recovered(&job, 0);
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let first = usize::from(hot_first);
+        while short.buckets[first].result.get().is_none() {
+            assert!(Instant::now() < deadline, "first bucket did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(short.buckets[1 - first].result.get().is_none());
+        assert!(job.result.get().is_none());
+        let (assisted, helped) = short.assemble(&job, 4, false).unwrap();
+        assert_eq!(helped, 1);
+        assert_eq!(assisted.root(), reference.root());
+        if hot_first {
+            short.recovered(&job, 0);
+        } else {
+            for index in (1..33).rev() {
+                short.recovered(&job, index);
+            }
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let (confirmed, completed) = loop {
+            if let Some(result) = job.result.get() {
+                break result;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "second bucket did not publish the root"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(confirmed.as_slice(), entries.as_slice());
+        assert_eq!(completed.root(), reference.root());
+        assert_eq!(completed.len(), 35);
+        assert_eq!(job.base.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_plan_does_not_queue_expiries_outside_the_activation_window() {
+        let mut expiries = vec![Some(101); 1_025];
+        expiries[512] = Some(100);
+        assert!(ShortReplay::new(expiries.len(), &expiries, Some(101..=400)).is_none());
+        expiries[512] = Some(401);
+        assert!(ShortReplay::new(expiries.len(), &expiries, Some(101..=400)).is_none());
+    }
+
     fn reference_root(entries: &[ExpiringNonce]) -> B256 {
         let mut buckets = BTreeMap::<u64, Vec<B256>>::new();
         for entry in entries {
@@ -1132,6 +2188,32 @@ mod tests {
         Ok(())
     }
 
+    #[test_case::test_case(&[0, 31, 255]; "sparse singleton groups")]
+    #[test_case::test_case(&[0, 15, 17, 31, 241]; "mixed branches and singleton groups")]
+    #[test_case::test_case(&[0, 15, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240]; "all sixteen slots")]
+    fn direct_outer_parent_matches_flat_reference(offsets: &[u64]) -> Result<(), Error> {
+        let start = u64::MAX & !255;
+        let entries: Vec<_> = offsets.iter().map(|&i| entry(i, start + i)).collect();
+        let mut set = ExpiringNonceSet::default();
+        assert!(set.apply(0, &entries)?.is_empty());
+        assert_eq!(set.root(), reference_root(&entries));
+
+        let mut reference = HashBuilder::default();
+        for (&expiry, bucket) in set.buckets.iter() {
+            reference.add_leaf(
+                bucket_key(expiry).slice(14..),
+                &alloy_rlp::encode(bucket.root),
+            );
+        }
+        let direct = OuterGroup::parent_branch(
+            set.outer_groups
+                .iter()
+                .map(|(&group, &node)| ((group & 15) as usize, node)),
+        );
+        assert_eq!(direct, reference.root());
+        Ok(())
+    }
+
     #[test]
     fn root_matches_reference_and_ignores_order() -> Result<(), Error> {
         let entries: Vec<_> = (0..500).map(|i| entry(i, 101 + i % 7)).collect();
@@ -1147,6 +2229,32 @@ mod tests {
 
         assert_eq!(forward.root(), reference_root(&entries));
         assert_eq!(forward.root(), reversed.root());
+        Ok(())
+    }
+
+    #[test_case::test_case(110, false; "existing bucket")]
+    #[test_case::test_case(122, true; "new bucket retaining witness keys")]
+    fn checked_singleton_matches_reference(expiry: u64, witness: bool) -> Result<(), Error> {
+        let expired = entry(0, 100);
+        let existing = entry(1, 110);
+        let new_entry = entry(2, expiry);
+        let mut parent = ExpiringNonceSet::default();
+        if witness {
+            parent = parent.retain_witness_keys();
+        }
+        assert!(parent.apply(99, &[expired, existing])?.is_empty());
+
+        let mut expected = parent.clone();
+        expected.apply_inner(100, &[new_entry], false)?;
+        let mut actual = parent.clone();
+        assert!(actual.apply_one(100, new_entry, false));
+        assert_eq!(actual.root(), reference_root(&[existing, new_entry]));
+        assert_eq!(actual.root(), expected.root());
+        assert_eq!(actual.len(), 2);
+        assert_eq!(parent.root(), reference_root(&[expired, existing]));
+        let actual_keys = &actual.buckets.get(&expiry).unwrap().keys;
+        let expected_keys = &expected.buckets.get(&expiry).unwrap().keys;
+        assert!(actual_keys.iter().eq(expected_keys.iter()));
         Ok(())
     }
 
@@ -1169,6 +2277,32 @@ mod tests {
         assert!(set.apply(110, &[])?.is_empty());
         assert!(!set.contains(&first));
         assert_eq!(set.root(), EMPTY_ROOT_HASH);
+        Ok(())
+    }
+
+    #[test]
+    fn live_count_survives_snapshot_updates_and_expiry() -> Result<(), Error> {
+        let first = entry(1, 110);
+        let second = entry(2, 111);
+        let third = entry(3, 110);
+        let fourth = entry(4, 112);
+        let mut parent = ExpiringNonceSet::default();
+        assert!(parent.apply(100, &[first, second])?.is_empty());
+        let mut child = parent.clone();
+        assert!(child.apply_one(101, third, true));
+        assert!(!child.apply_one(102, third, true));
+        assert_eq!(
+            child.apply(102, &[first, fourth, fourth])?,
+            vec![first, fourth]
+        );
+        assert_eq!(parent.len(), 2);
+        assert_eq!(child.len(), 4);
+        child.expire(110);
+        assert_eq!(child.len(), 2);
+        assert_eq!(child.root(), reference_root(&[second, fourth]));
+        child.expire(112);
+        assert_eq!(child.len(), 0);
+        assert_eq!(child.root(), EMPTY_ROOT_HASH);
         Ok(())
     }
 
