@@ -760,6 +760,19 @@ provision_up() {
 
     local localnet_dir="$state_a_root/localnet"
     local patched_genesis="$state_a_root/tempo-genesis.json"
+    if [[ -n "${ZONES_BENCH_ZONE_VERIFIER:-}" ]]; then
+        # Run with a zoneVerifier policy (a JSON list of hardfork entries, as in the genesis
+        # config) without touching the cached snapshot genesis, whose hash its manifests pin. The
+        # policy is chain config only, so the genesis block hash the L1 databases hold is unchanged.
+        require_file "$ZONES_BENCH_ZONE_VERIFIER"
+        local verifier_genesis="$control_root/tempo-genesis.json"
+        jq -e --slurpfile policy "$ZONES_BENCH_ZONE_VERIFIER" \
+            '$policy[0] | type == "array" and length > 0' -n >/dev/null \
+            || die "ZONES_BENCH_ZONE_VERIFIER must hold a non-empty JSON list"
+        jq --slurpfile policy "$ZONES_BENCH_ZONE_VERIFIER" '.config.zoneVerifier = $policy[0]' \
+            "$patched_genesis" >"$verifier_genesis"
+        patched_genesis="$verifier_genesis"
+    fi
     local l1_a_db="$state_a_root/l1-a"
     local l1_b_db="$state_b_root/l1-b"
     local zone_db="$zone_state_root/zone"
