@@ -81,3 +81,42 @@ pub mod post_quantum_test_utils {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::{U256, uint};
+
+    /// Whether some point on `y^2 = x^3 + a*x + b (mod p)` has x-coordinate `x`.
+    fn is_curve_x(x: U256, p: U256, a: U256, b: U256) -> bool {
+        if x >= p {
+            return false;
+        }
+        let rhs = x
+            .mul_mod(x, p)
+            .mul_mod(x, p)
+            .add_mod(a.mul_mod(x, p), p)
+            .add_mod(b, p);
+        rhs.is_zero() || rhs.pow_mod((p - U256::from(1)) / U256::from(2), p) == U256::from(1)
+    }
+
+    /// No PQ address preimage `DOMAIN_TAG[T] || pk` equals a secp256k1 or P256 address preimage,
+    /// the 64-byte raw public key `x || y` (TIP-1190 address derivation): an ML-DSA-65 preimage
+    /// is longer, and the 64-byte SLH-DSA preimage's first half is no x-coordinate on either curve.
+    #[test]
+    fn pq_address_preimages_are_never_classical_public_keys() {
+        assert_ne!(32 + ML_DSA_65_PUBLIC_KEY_LENGTH, 64);
+        assert_eq!(32 + SLH_DSA_128S_PUBLIC_KEY_LENGTH, 64);
+
+        let x = U256::from_be_bytes(SLH_DSA_128S_ADDRESS_DOMAIN_TAG.0);
+        let secp256k1_p =
+            uint!(0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f_U256);
+        assert!(!is_curve_x(x, secp256k1_p, U256::ZERO, U256::from(7)));
+        let p256_p = uint!(0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff_U256);
+        let p256_b = uint!(0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b_U256);
+        assert!(!is_curve_x(x, p256_p, p256_p - U256::from(3), p256_b));
+        // The check is not vacuous: the secp256k1 generator's x-coordinate passes.
+        let g_x = uint!(0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798_U256);
+        assert!(is_curve_x(g_x, secp256k1_p, U256::ZERO, U256::from(7)));
+    }
+}

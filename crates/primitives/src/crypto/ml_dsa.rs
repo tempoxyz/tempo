@@ -3,11 +3,7 @@
 //! A `0x0a` signature is a pure-mode FIPS 204 signature with an empty context over the same
 //! 32-byte digest a classical signature signs in its role, like an SLH-DSA `0x06` signature.
 
-use alloy_primitives::{Address, B256};
-use sha3::{
-    Shake256,
-    digest::{ExtendableOutput, Update},
-};
+use alloy_primitives::{Address, B256, Keccak256};
 
 /// Public key length of ML-DSA-65: `pkEncode(rho, t1)`.
 pub const ML_DSA_65_PUBLIC_KEY_LENGTH: usize = 1_952;
@@ -15,29 +11,27 @@ pub const ML_DSA_65_PUBLIC_KEY_LENGTH: usize = 1_952;
 /// Signature length of ML-DSA-65.
 pub const ML_DSA_65_SIGNATURE_LENGTH: usize = 3_309;
 
-/// Address-derivation domain string of ML-DSA-65 (TIP-1190 `ADDRESS_DOMAIN[0x0a]`). It is never
-/// used as a raw prefix; derivation uses its hash [`ML_DSA_65_ADDRESS_DOMAIN_TAG`].
-pub const ML_DSA_65_ADDRESS_DOMAIN: &[u8] = b"tempo:ml-dsa-65:address:v1";
+/// Chain-neutral address-derivation domain string of ML-DSA-65 (TIP-1190 `ADDRESS_DOMAIN[0x0a]`).
+/// It is never used as a raw prefix; derivation uses its hash [`ML_DSA_65_ADDRESS_DOMAIN_TAG`].
+pub const ML_DSA_65_ADDRESS_DOMAIN: &[u8] = b"ml-dsa-65:address:v1";
 
 /// Fixed-length address-derivation prefix of ML-DSA-65 (TIP-1190 `DOMAIN_TAG[0x0a]`):
-/// `SHAKE256(ML_DSA_65_ADDRESS_DOMAIN, 256)`.
+/// `keccak256(ML_DSA_65_ADDRESS_DOMAIN)`.
 pub const ML_DSA_65_ADDRESS_DOMAIN_TAG: B256 =
-    alloy_primitives::b256!("0x9dc50ce7e475164592a1588c60858851bbc9c67517ef0f38e8c4dc71e1fcf2cd");
+    alloy_primitives::b256!("0x16cb736a1b109893560f3122b5f4c6282910866d5448fe3f068bacf105c6d615");
 
 /// FIPS 204 context of every `0x0a` signature: empty, because the signed role digest is already
 /// domain separated.
 const CONTEXT: &[u8] = &[];
 
 /// Derives the 20-byte address of an ML-DSA-65 public key:
-/// `last20(SHAKE256(DOMAIN_TAG[0x0a] || public_key, 256))`, where `DOMAIN_TAG[0x0a]` is
+/// `last20(keccak256(DOMAIN_TAG[0x0a] || public_key))`, where `DOMAIN_TAG[0x0a]` is
 /// [`ML_DSA_65_ADDRESS_DOMAIN_TAG`].
 pub fn derive_ml_dsa_65_address(public_key: &[u8]) -> Address {
-    let mut digest = B256::ZERO;
-    Shake256::default()
-        .chain(ML_DSA_65_ADDRESS_DOMAIN_TAG)
-        .chain(public_key)
-        .finalize_xof_into(digest.as_mut_slice());
-    Address::from_word(digest)
+    let mut hasher = Keccak256::new();
+    hasher.update(ML_DSA_65_ADDRESS_DOMAIN_TAG);
+    hasher.update(public_key);
+    Address::from_word(hasher.finalize())
 }
 
 /// Whether `signature` is a pure-mode ML-DSA-65 signature (FIPS 204 Algorithm 3, empty context)
@@ -255,24 +249,24 @@ mod tests {
         }
     }
 
-    /// The domain tag is the SHAKE256 hash of the domain string (TIP-1190 `DOMAIN_TAG[0x0a]`).
+    /// The domain tag is the Keccak-256 hash of the domain string (TIP-1190 `DOMAIN_TAG[0x0a]`).
     #[test]
     fn domain_tag_is_hash_of_domain() {
-        let mut tag = B256::ZERO;
-        Shake256::default()
-            .chain(ML_DSA_65_ADDRESS_DOMAIN)
-            .finalize_xof_into(tag.as_mut_slice());
-        assert_eq!(ML_DSA_65_ADDRESS_DOMAIN_TAG, tag);
+        assert_eq!(
+            ML_DSA_65_ADDRESS_DOMAIN_TAG,
+            alloy_primitives::keccak256(ML_DSA_65_ADDRESS_DOMAIN)
+        );
     }
 
-    /// TIP-1193 address of the ACVP tcId 32 key, computed independently with Python's hashlib.
+    /// TIP-1193 address of the ACVP tcId 32 key, computed independently with @noble/hashes'
+    /// keccak_256.
     #[test]
     fn address_matches_independent_derivation() {
         let line = include_str!("fixtures/acvp_ml_dsa_65_sigver_pure.txt");
         let pk = alloy_primitives::hex::decode(line.split(' ').nth(2).unwrap()).unwrap();
         assert_eq!(
             derive_ml_dsa_65_address(&pk),
-            alloy_primitives::address!("0x34118f56494812e5f05c2684e6892d24ee73949f")
+            alloy_primitives::address!("0x06acaf870b4f6a325f18f2eaa1365a68112a13d6")
         );
     }
 }
