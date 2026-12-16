@@ -38,7 +38,6 @@ pub fn configure_version(mut version: Version, spec: TempoHardfork) -> Version {
         return version;
     }
 
-    version.features.remove(EvmFeatures::EIP8037);
     if spec.is_t1() {
         apply_t1(&mut version);
     }
