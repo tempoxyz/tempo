@@ -19,7 +19,7 @@ use evm2::{
     Evm, EvmFeatures, TxResult, Version,
     env::TxEnv,
     ethereum::{
-        access_list_counts, eip7702, execute_initial_frame, initial_gas_and_reservoir,
+        access_list_counts, execute_initial_frame, initial_gas_and_reservoir,
         prepare_initial_frame, validate_block_gas_limit, validate_chain_id,
         validate_create_initcode, validate_execution_gas_limit_cap, validate_floor_gas,
         validate_gas_price, validate_intrinsic_gas, validate_nonce_not_overflow,
@@ -957,28 +957,38 @@ fn apply_key_authorization(
     Ok(gas_used)
 }
 
-/// Adapts Tempo's recovered signature to EVM2's shared authorization validator.
-struct RecoveredTempoAuthorization<'a> {
-    authorization: &'a tempo_primitives::transaction::TempoSignedAuthorization,
-    authority: Address,
-}
-
-impl eip7702::Eip7702Authorization for RecoveredTempoAuthorization<'_> {
-    fn chain_id(&self) -> U256 {
-        self.authorization.chain_id
+/// Applies one authorization; returns its legacy refund eligibility if accepted.
+fn apply_one_authorization(
+    host: &mut Evm<'_, TempoEvmTypes>,
+    authorization: &tempo_primitives::transaction::TempoSignedAuthorization,
+) -> HandlerResult<Option<bool>> {
+    if !authorization.chain_id.is_zero()
+        && authorization.chain_id != U256::from(host.version().chain_id)
+    {
+        return Ok(None);
     }
-
-    fn nonce(&self) -> u64 {
-        self.authorization.nonce
+    if authorization.nonce == u64::MAX {
+        return Ok(None);
     }
-
-    fn address(&self) -> Address {
-        self.authorization.address
+    let Ok(authority) = authorization.recover_authority() else {
+        return Ok(None);
+    };
+    let mut account = host.state_mut().account(&authority)?;
+    account.warm();
+    // Historically, the sender was touched before authorization processing, making even an
+    // initially absent sender eligible for the pre-T1 refund when authorizing itself.
+    let refund_eligible = account.exists() || account.is_touched();
+    let nonce = account.nonce();
+    let code = account.load_code()?;
+    let delegated_now = !code.is_empty();
+    if delegated_now && !code.is_eip7702() {
+        return Ok(None);
     }
-
-    fn authority(&self) -> Option<Address> {
-        Some(self.authority)
+    if authorization.nonce != nonce {
+        return Ok(None);
     }
+    account.set_delegation(authorization.address);
+    Ok(Some(refund_eligible))
 }
 
 /// Returns the prepaid state gas for an authorization, including the nonce-zero surcharge.
@@ -997,53 +1007,36 @@ fn apply_authorization_list(
     authorizations: &[tempo_primitives::transaction::TempoSignedAuthorization],
     spec: TempoHardfork,
 ) -> HandlerResult<(u64, u64)> {
-    let chain_id = host.version().chain_id;
     let regular_per_auth = host.version().gas_params.get(GasId::TxEip7702AuthRefund);
     let refund_state_gas = spec.is_t17() && host.feature(EvmFeatures::EIP8037);
     let mut state_refund = 0u64;
     let mut regular_refund = 0u64;
+
     for authorization in authorizations {
-        let authorization_state_gas = if refund_state_gas {
-            authorization_state_gas(host.version(), authorization.nonce)?
+        let applied = if spec.is_t0() && authorization.signature().is_keychain() {
+            None
         } else {
-            0
+            apply_one_authorization(host, authorization)?
         };
-        // Assume rejection until the shared validator accepts this entry.
-        state_refund = state_refund
-            .checked_add(authorization_state_gas)
-            .ok_or_else(|| {
-                HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
-            })?;
-        if spec.is_t0() && authorization.signature().is_keychain() {
-            continue;
-        }
-        // Keep cheap rejections ahead of Tempo's signature recovery. The shared validator
-        // handles account warming, code eligibility, and the current account nonce.
-        if (!authorization.chain_id.is_zero() && authorization.chain_id != U256::from(chain_id))
-            || authorization.nonce == u64::MAX
-        {
-            continue;
-        }
-        let Ok(authority) = authorization.recover_authority() else {
+        let Some(refund_eligible) = applied else {
+            if refund_state_gas {
+                state_refund = state_refund
+                    .checked_add(authorization_state_gas(
+                        host.version(),
+                        authorization.nonce,
+                    )?)
+                    .ok_or_else(|| {
+                        HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
+                    })?;
+            }
             continue;
         };
-        let recovered = RecoveredTempoAuthorization {
-            authorization,
-            authority,
-        };
-        let Some((authority, _)) = eip7702::validate_one_auth(host, chain_id, &recovered)? else {
-            continue;
-        };
-        let mut account = host.state_mut().account(&authority)?;
-        // Historically, an initially absent sender touched before authorization processing
-        // was eligible for the pre-T1 refund when authorizing itself.
-        if account.exists() || account.is_touched() {
+
+        if refund_eligible {
             regular_refund = regular_refund.saturating_add(regular_per_auth);
         }
-        account.set_delegation(authorization.address);
-        // This entry's charge was added above; accepted repeats, redelegations and clears pay it.
-        state_refund -= authorization_state_gas;
     }
+
     // Authorization processing precedes the batch checkpoint, so its refunds survive failure.
     Ok((state_refund, regular_refund))
 }
