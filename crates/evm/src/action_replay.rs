@@ -120,6 +120,10 @@ impl TempoBlockExecutor<'_> {
         let db = self.inner.evm_mut().overlay_db_mut();
         // Config commitments per account, as (before the tx, current).
         let mut commitments = AddressMap::<(B256, B256)>::default();
+        // Commitments before each write inside an open rollback, and where each rollback's
+        // entries start, innermost last.
+        let mut commitment_undo = Vec::<(Address, B256)>::new();
+        let mut commitment_rollbacks = Vec::<usize>::new();
         for action in actions {
             // Expiring nonces are handled above
             if is_expiring_nonce && action.address() == NONCE_PRECOMPILE_ADDRESS {
@@ -166,7 +170,7 @@ impl TempoBlockExecutor<'_> {
                         .ok_or(StorageActionReplayError::Underflow)?;
                     self.replay_state.sstore(address, key, value)?;
                 }
-                StorageAction::FeeAmmSwap(key, sload_value, amount_in) => {
+                StorageAction::FeeAmmSwap(key, sload_value, amount_in, _) => {
                     let pool_slot = self.replay_state.sload_current_or(
                         db,
                         action.address(),
@@ -186,6 +190,21 @@ impl TempoBlockExecutor<'_> {
                     self.replay_state.sstore(action.address(), key, value)?;
                 }
                 StorageAction::Marker(_) => {}
+                StorageAction::RollbackStart => {
+                    self.replay_state.begin_rollback();
+                    commitment_rollbacks.push(commitment_undo.len());
+                }
+                StorageAction::RollbackEnd => {
+                    self.replay_state.end_rollback()?;
+                    let start = commitment_rollbacks
+                        .pop()
+                        .ok_or(StorageActionReplayError::UnbalancedRollback)?;
+                    for (address, previous) in commitment_undo.drain(start..).rev() {
+                        if let Some((_, current)) = commitments.get_mut(&address) {
+                            *current = previous;
+                        }
+                    }
+                }
                 StorageAction::FeeAmmLiquidityCheck(
                     key,
                     sload_value,
@@ -214,9 +233,17 @@ impl TempoBlockExecutor<'_> {
                     if *current != before {
                         return Err(StorageActionReplayError::ActionConflict.into());
                     }
+                    if !commitment_rollbacks.is_empty() && before != after {
+                        commitment_undo.push((address, before));
+                    }
                     *current = after;
                 }
             }
+        }
+
+        // A rollback left open would commit writes its checkpoint undid.
+        if !commitment_rollbacks.is_empty() {
+            return Err(StorageActionReplayError::UnbalancedRollback.into());
         }
 
         let mut state = PendingState::default();
@@ -455,6 +482,8 @@ pub enum StorageActionReplayError {
     Overflow,
     #[error("storage action underflow")]
     Underflow,
+    #[error("unbalanced storage action rollback")]
+    UnbalancedRollback,
 }
 
 impl StorageActionReplayError {
@@ -488,6 +517,11 @@ pub struct StorageActionReplayState {
     tx_changes: AddressMap<U256Map<SlotChange>>,
     /// Expiring nonce replay state.
     expiring_nonce: ExpiringNonceReplayState,
+    /// Slot changes before each write inside an open rollback; `None` when the write first
+    /// touched the slot.
+    undo: Vec<(Address, U256, Option<SlotChange>)>,
+    /// Where each open rollback's entries in [`Self::undo`] start, innermost last.
+    rollbacks: Vec<usize>,
 }
 
 impl StorageActionReplayState {
@@ -512,6 +546,9 @@ impl StorageActionReplayState {
             .get_mut(&address)
             .and_then(|slots| slots.get_mut(&slot))
             .ok_or(StorageActionReplayError::ActionConflict)?;
+        if !self.rollbacks.is_empty() {
+            self.undo.push((address, slot, Some(*change)));
+        }
         change.current = value;
         change.written = true;
 
@@ -538,19 +575,27 @@ impl StorageActionReplayState {
 
     /// Records a storage slot write with a known transaction-start value.
     fn record_sstore(&mut self, address: Address, slot: U256, original: U256, current: U256) {
-        self.tx_changes
-            .entry(address)
-            .or_default()
-            .entry(slot)
-            .and_modify(|change| {
+        let change = self.tx_changes.entry(address).or_default().entry(slot);
+        let previous = match change {
+            Entry::Occupied(mut change) => {
+                let previous = *change.get();
+                let change = change.get_mut();
                 change.current = current;
                 change.written = true;
-            })
-            .or_insert(SlotChange {
-                original,
-                current,
-                written: true,
-            });
+                Some(previous)
+            }
+            Entry::Vacant(change) => {
+                change.insert(SlotChange {
+                    original,
+                    current,
+                    written: true,
+                });
+                None
+            }
+        };
+        if !self.rollbacks.is_empty() {
+            self.undo.push((address, slot, previous));
+        }
     }
 
     fn cached_storage_value<DB>(db: &CacheDB<DB>, address: Address, slot: U256) -> Option<U256> {
@@ -636,20 +681,54 @@ impl StorageActionReplayState {
         }
     }
 
+    /// Starts logging writes so [`Self::end_rollback`] can undo them.
+    fn begin_rollback(&mut self) {
+        self.rollbacks.push(self.undo.len());
+    }
+
+    /// Undoes the writes since the matching [`Self::begin_rollback`], newest first.
+    ///
+    /// Slots first loaded inside the rollback keep their load, so later reads still check
+    /// against it.
+    fn end_rollback(&mut self) -> Result<(), BlockExecutionError> {
+        let start = self
+            .rollbacks
+            .pop()
+            .ok_or(StorageActionReplayError::UnbalancedRollback)?;
+        for (address, slot, previous) in self.undo.drain(start..).rev() {
+            if let Some(change) = self
+                .tx_changes
+                .get_mut(&address)
+                .and_then(|slots| slots.get_mut(&slot))
+            {
+                *change = previous.unwrap_or(SlotChange {
+                    original: change.original,
+                    current: change.original,
+                    written: false,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Resets the accumulated transaction changes.
     fn reset_tx_changes(&mut self) {
         self.tx_changes.clear();
+        self.undo.clear();
+        self.rollbacks.clear();
         self.expiring_nonce.reset_pending_ring_ptr();
     }
 
     /// Commits the accumulated transaction changes to the state.
     pub(crate) fn commit_tx_changes(&mut self) {
         self.tx_changes.clear();
+        self.undo.clear();
+        self.rollbacks.clear();
         self.expiring_nonce.commit_pending_ring_ptr();
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct SlotChange {
     original: U256,
     current: U256,
@@ -1184,5 +1263,118 @@ mod tests {
         assert_eq!(change.original, U256::from(11));
         assert_eq!(change.current, U256::from(14));
         assert!(change.written);
+    }
+
+    #[test]
+    fn rollback_undoes_writes_but_keeps_reads() {
+        let chainspec = test_chainspec();
+        let address = Address::repeat_byte(0x42);
+        let slot = U256::from(7);
+        let other = U256::from(8);
+        let ten = U256::from(10);
+
+        // A nested rollback undoes inner and outer writes; a committed write after it stays.
+        let mut executor = executor_with_storage(&chainspec, address, slot, ten);
+        executor
+            .replay_actions(
+                &[],
+                [
+                    StorageAction::RollbackStart,
+                    StorageAction::Sstore(address, slot, ten, U256::from(20)),
+                    StorageAction::RollbackStart,
+                    StorageAction::Sinc(address, slot, U256::from(20), U256::ONE),
+                    StorageAction::Sstore(address, other, U256::ZERO, U256::ONE),
+                    StorageAction::RollbackEnd,
+                    StorageAction::Sload(address, slot, U256::from(20)),
+                    StorageAction::RollbackEnd,
+                    StorageAction::Sload(address, slot, ten),
+                    StorageAction::Sload(address, other, U256::ZERO),
+                    StorageAction::Sstore(address, other, U256::ZERO, U256::from(3)),
+                ],
+                None,
+            )
+            .unwrap();
+        let slots = &executor.replay_state.tx_changes[&address];
+        assert_eq!((slots[&slot].current, slots[&slot].written), (ten, false));
+        assert_eq!(
+            (slots[&other].current, slots[&other].written),
+            (U256::from(3), true)
+        );
+        executor.replay_state.reset_tx_changes();
+
+        // A read on a reverted path still conflicts when the block state differs.
+        let result = executor.replay_actions(
+            &[],
+            [
+                StorageAction::RollbackStart,
+                StorageAction::Sload(address, slot, U256::from(99)),
+                StorageAction::RollbackEnd,
+            ],
+            None,
+        );
+        assert_eq!(
+            StorageActionReplayError::from_block_execution_error(&result.unwrap_err()),
+            Some(StorageActionReplayError::ActionConflict)
+        );
+    }
+
+    #[test]
+    fn unbalanced_rollback_does_not_commit() {
+        let chainspec = test_chainspec();
+        let address = Address::repeat_byte(0x42);
+        let slot = U256::from(7);
+        let ten = U256::from(10);
+        let write = StorageAction::Sstore(address, slot, ten, U256::from(20));
+        for actions in [
+            vec![StorageAction::RollbackStart, write],
+            vec![write, StorageAction::RollbackEnd],
+            vec![
+                StorageAction::RollbackStart,
+                StorageAction::RollbackStart,
+                write,
+                StorageAction::RollbackEnd,
+            ],
+        ] {
+            let mut executor = executor_with_storage(&chainspec, address, slot, ten);
+            let result = executor.replay_actions(&[], actions.clone(), None);
+            assert_eq!(
+                StorageActionReplayError::from_block_execution_error(&result.unwrap_err()),
+                Some(StorageActionReplayError::UnbalancedRollback),
+                "{actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_restores_config_commitment() {
+        let chainspec = test_chainspec();
+        let sender = Address::repeat_byte(0x11);
+        let (first, second) = (B256::repeat_byte(0x77), B256::repeat_byte(0x88));
+        let mut executor = TestExecutorBuilder::default()
+            .with_spec(TempoHardfork::T14)
+            .build(InMemoryDB::default(), &chainspec);
+        executor
+            .evm_mut()
+            .overlay_db_mut()
+            .insert_account_info(&sender, AccountInfo::default());
+        let state = executor
+            .replay_actions(
+                &[],
+                [
+                    StorageAction::ConfigCommitment(sender, B256::ZERO, first),
+                    StorageAction::RollbackStart,
+                    StorageAction::ConfigCommitment(sender, first, second),
+                    StorageAction::RollbackEnd,
+                    // Replay conflicts unless the rollback restored `first`.
+                    StorageAction::ConfigCommitment(sender, first, first),
+                ],
+                None,
+            )
+            .unwrap();
+        let info = state.account_info(&sender).unwrap();
+        assert_eq!(
+            account_config_commitment(info, TempoHardfork::T14).unwrap(),
+            first
+        );
     }
 }
