@@ -84,6 +84,7 @@ unreachable_pub = "warn"
 unused_must_use = "warn"
 redundant_lifetimes = "warn"
 unnameable_types = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dst)'] }
 
 [workspace.lints.rustdoc]
 all = "warn"
