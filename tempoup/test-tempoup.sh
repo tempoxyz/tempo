@@ -339,7 +339,7 @@ ok "preflight requires jq only for anonymous release selection"
 
 # Use local stubs; verification failures must abort before installation proceeds.
 for tag in v0.0.0 v1.1.1 v1.1.2 v1.1.3 v1.13.1; do
-    for result in valid other-key invalid missing; do
+    for result in valid other-key gpg-error invalid missing; do
         VERIFY_LOG="$TMP_ROOT/verify-$tag-$result.log"
         if output="$(VERIFY_LOG="$VERIFY_LOG" VERIFY_TAG="$tag" VERIFY_RESULT="$result" run_tempoup '
             gh_authenticated() { return 1; }
@@ -352,11 +352,13 @@ for tag in v0.0.0 v1.1.1 v1.1.2 v1.1.3 v1.13.1; do
                     printf "verify\n" >> "$VERIFY_LOG"
                     # gpg exits 0 for a good signature from any key in the keyring.
                     case "$VERIFY_RESULT" in
-                        valid) signer="$GPG_KEY_FINGERPRINT" ;;
+                        valid | gpg-error) signer="$GPG_KEY_FINGERPRINT" ;;
                         other-key) signer=4C9417B98D1298F150902AB37C9956CE201932DB ;;
                         *) return 1 ;;
                     esac
                     printf "[GNUPG:] VALIDSIG %s 2026-12-16 1797380430 0 4 0 22 10 00 %s\n" "$signer" "$signer"
+                    # gpg can print the pinned VALIDSIG and still fail on another signature.
+                    [[ "$VERIFY_RESULT" != gpg-error ]]
                 fi
             }
             verify_release_archive "$VERIFY_TAG" archive.tar.gz /unused
