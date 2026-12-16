@@ -405,7 +405,7 @@ serde = { version = "1.0.228", features = ["derive"], default-features = false }
 serde_json = { version = "1.0.149", features = ["alloc", "raw_value"], default-features = false }
 schnellru = "0.2"
 sha2 = { version = "0.10", default-features = false }
-# SHAKE256 for the TIP-1190 SLH-DSA address derivation; matches slh-dsa's.
+# SHAKE256 for tempo-primitives' HashSLH-DSA rejection test; matches slh-dsa's.
 sha3 = { version = "0.11", default-features = false }
 # SLH-DSA (FIPS 205).
 slh-dsa = { version = "0.2.0", default-features = false }
