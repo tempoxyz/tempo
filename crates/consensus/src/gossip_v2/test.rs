@@ -456,6 +456,14 @@ async fn ask(context: &deterministic::Context, rig: &mut Rig, announcer: B512, v
     .await;
 }
 
+/// Counts the requests for single certificates sent to a peer so far.
+fn requests_to(rig: &mut Rig, peer: B512) -> usize {
+    heard(rig, peer)
+        .iter()
+        .filter(|message| matches!(message, wire::Message::Get { .. }))
+        .count()
+}
+
 /// Sends a real certificate for `view` as `peer`.
 async fn push(rig: &Rig, peer: B512, view: u64) {
     say(
@@ -1420,10 +1428,7 @@ fn unanswered_request_is_not_repeated(silent: bool) -> usize {
             metric(&context, "gossip_requests_unanswered_total"),
             i64::from(silent),
         );
-        heard(&mut rig, peer(2))
-            .into_iter()
-            .filter(|message| matches!(message, wire::Message::Get { .. }))
-            .count()
+        requests_to(&mut rig, peer(2))
     })
 }
 
@@ -1963,6 +1968,192 @@ fn certificate_the_driver_did_not_check_earns_no_credit() {
         assert_eq!(heard(&mut rig, peer(1)), [wire::Message::Graft]);
         assert_eq!(metric(&context, "gossip_parent_changes_total"), 0);
         assert_eq!(metric(&context, "gossip_latest_verified_view"), 10);
+        assert!(rig.peer_control.penalized().is_empty());
+        assert!(rig.peer_control.disconnected().is_empty());
+    });
+}
+
+/// A parent pruned for announcing instead of pushing is not grafted again for
+/// ten seconds, whether it confirms the prune or reconnects. Until then it is
+/// asked for single certificates: for the round it announced as the parent,
+/// unless it reconnected, and for the next round it announces.
+#[test_case(false => 2 ; "confirms the prune")]
+#[test_case(true => 1 ; "reconnects")]
+fn pruned_parent_is_not_grafted_again_for_ten_seconds(reconnects: bool) -> usize {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        adopt_parent(&context, &mut rig, peer(1), 5).await;
+
+        say(&rig, peer(1), wire::Message::Announce(round(6))).await;
+        context.sleep(Duration::from_millis(300)).await;
+        wait_until(&context, || rig.relayed(peer(1)).len() == 2).await;
+        assert_eq!(
+            heard(&mut rig, peer(1)),
+            [wire::Message::Graft, wire::Message::Prune]
+        );
+
+        if reconnects {
+            rig.disconnect(peer(1));
+            rig.connect(peer(1));
+        } else {
+            say(&rig, peer(1), wire::Message::Choke).await;
+        }
+        say(&rig, peer(1), wire::Message::Announce(round(7))).await;
+
+        // The peer refuses every request for ten seconds.
+        let mut refused = 0;
+        for _ in 0..100 {
+            context.sleep(Duration::from_millis(100)).await;
+            if requests_to(&mut rig, peer(1)) > refused {
+                say(&rig, peer(1), wire::Message::Choke).await;
+                refused += 1;
+            }
+        }
+        assert_eq!(metric(&context, "gossip_grafts_total"), 1);
+        assert_eq!(metric(&context, "gossip_parent_present"), 0);
+
+        say(&rig, peer(1), wire::Message::Announce(round(8))).await;
+        wait_until(&context, || {
+            heard(&mut rig, peer(1)).last() == Some(&wire::Message::Graft)
+        })
+        .await;
+        assert!(rig.peer_control.penalized().is_empty());
+        assert!(rig.peer_control.disconnected().is_empty());
+        refused
+    })
+}
+
+/// Two peers announce a round that the parent does not deliver. The first is
+/// asked for it. The second is asked 300 ms later if the first refuses, and
+/// not at all if the first delivers.
+#[test_case(false => 1 ; "the first refuses")]
+#[test_case(true => 0 ; "the first delivers")]
+fn second_announcer_is_asked_if_the_first_does_not_deliver(delivers: bool) -> usize {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        rig.sink.always(Ok(()));
+        adopt_parent(&context, &mut rig, peer(1), 5).await;
+        rig.connect(peer(2));
+        rig.connect(peer(3));
+
+        say(&rig, peer(2), wire::Message::Announce(round(6))).await;
+        say(&rig, peer(3), wire::Message::Announce(round(6))).await;
+        context.sleep(Duration::from_millis(300)).await;
+        wait_until(&context, || !rig.relayed(peer(2)).is_empty()).await;
+        assert_eq!(
+            heard(&mut rig, peer(2)),
+            [wire::Message::Get { after: round(5) }]
+        );
+        assert!(rig.relayed(peer(3)).is_empty());
+
+        if delivers {
+            push(&rig, peer(2), 6).await;
+        } else {
+            say(&rig, peer(2), wire::Message::Choke).await;
+        }
+        context.sleep(Duration::from_millis(290)).await;
+        assert!(rig.relayed(peer(3)).is_empty());
+        context.sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(requests_to(&mut rig, peer(2)), 1);
+        requests_to(&mut rig, peer(3))
+    })
+}
+
+/// A peer that has not answered its last request cannot be asked again. What
+/// it announces meanwhile does not keep another announcer from being asked.
+#[test_traced]
+fn peer_that_cannot_be_asked_does_not_hold_up_another_announcer() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        adopt_parent(&context, &mut rig, peer(1), 5).await;
+        rig.connect(peer(3));
+        ask(&context, &mut rig, peer(2), 6).await;
+
+        say(&rig, peer(2), wire::Message::Announce(round(7))).await;
+        say(&rig, peer(3), wire::Message::Announce(round(7))).await;
+        context.sleep(Duration::from_millis(300)).await;
+        wait_until(&context, || !rig.relayed(peer(3)).is_empty()).await;
+
+        assert_eq!(
+            heard(&mut rig, peer(3)),
+            [wire::Message::Get { after: round(5) }]
+        );
+        assert_eq!(requests_to(&mut rig, peer(2)), 1);
+    });
+}
+
+/// Of two peers that announced at the same time, the one whose last request
+/// brought no certificate is asked second, whichever announced first.
+#[test_traced]
+fn peer_that_delivered_nothing_is_asked_after_the_others() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        adopt_parent(&context, &mut rig, peer(1), 5).await;
+        rig.connect(peer(3));
+        ask(&context, &mut rig, peer(2), 100).await;
+
+        say(&rig, peer(2), wire::Message::Choke).await;
+        say(&rig, peer(2), wire::Message::Announce(round(101))).await;
+        say(&rig, peer(3), wire::Message::Announce(round(6))).await;
+        context.sleep(Duration::from_millis(300)).await;
+        wait_until(&context, || !rig.relayed(peer(3)).is_empty()).await;
+        assert_eq!(
+            heard(&mut rig, peer(3)),
+            [wire::Message::Get { after: round(5) }]
+        );
+        assert_eq!(requests_to(&mut rig, peer(2)), 1);
+
+        context.sleep(Duration::from_millis(300)).await;
+        wait_until(&context, || requests_to(&mut rig, peer(2)) == 2).await;
+        assert!(rig.peer_control.disconnected().is_empty());
+    });
+}
+
+/// A parent that never delivers is replaced once another peer delivered three
+/// rounds, also while a third peer announces ten rounds a second, ahead of
+/// everyone, and refuses every request for them.
+#[test_traced]
+fn refusing_announcer_does_not_shield_a_parent_that_never_delivers() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        rig.sink.always(Ok(()));
+        for id in 1..=3 {
+            rig.connect(peer(id));
+        }
+        say(&rig, peer(1), wire::Message::Announce(round(5))).await;
+        wait_until(&context, || !rig.relayed(peer(1)).is_empty()).await;
+
+        let (mut refused, mut answered, mut view) = (0, 0, 5);
+        // Three seconds. Without the refuser the parent is replaced after 1.4.
+        for step in 0..30 {
+            say(&rig, peer(2), wire::Message::Announce(round(1_000 + step))).await;
+            // The honest peer has a new round every 500 ms.
+            if step % 5 == 0 {
+                view += 1;
+                say(&rig, peer(3), wire::Message::Announce(round(view))).await;
+            }
+            context.sleep(Duration::from_millis(100)).await;
+
+            if requests_to(&mut rig, peer(2)) > refused {
+                say(&rig, peer(2), wire::Message::Choke).await;
+                refused += 1;
+            }
+            if requests_to(&mut rig, peer(3)) > answered {
+                push(&rig, peer(3), view).await;
+                answered += 1;
+            }
+            if heard(&mut rig, peer(1)).len() == 2 {
+                break;
+            }
+        }
+
+        assert_eq!(
+            heard(&mut rig, peer(1)),
+            [wire::Message::Graft, wire::Message::Prune]
+        );
+        assert_eq!(heard(&mut rig, peer(3)).last(), Some(&wire::Message::Graft));
+        assert_eq!(answered, 3);
         assert!(rig.peer_control.penalized().is_empty());
         assert!(rig.peer_control.disconnected().is_empty());
     });

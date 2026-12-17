@@ -14,6 +14,13 @@
 //! decides whether a certificate was asked for, and one that was not ends the
 //! connection.
 //!
+//! Every peer that announced a round this node still lacks may be asked for
+//! it, one peer per [`RESCUE_AFTER`]. Peers whose requests brought verified
+//! certificates are asked first, so a peer that announces rounds and delivers
+//! none of them does not keep the others from being asked. A parent that was
+//! pruned for withholding or for being slow, and a peer that refused a graft,
+//! is not grafted again for [`REGRAFT_AFTER`], also if it reconnects.
+//!
 //! Peers are not trusted, and a round is only a claim until the driver has
 //! verified its certificate. A claim changes what this node knows about the
 //! peer that made it. Which peer is the parent, and whether a round still has
@@ -28,7 +35,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use alloy_primitives::{B256, Bytes, Keccak256};
+use alloy_primitives::{B256, B512, Bytes, Keccak256};
 use commonware_consensus::types::{Epoch, Epocher as _, FixedEpocher, Height, Round};
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics as RuntimeMetrics, Quota, RateLimiter, Spawner, spawn_cell,
@@ -94,8 +101,9 @@ const STRIKES: u8 = 3;
 /// How long a pruned peer has to confirm with `Choke`.
 const CHOKE_WITHIN: Duration = Duration::from_secs(2);
 
-/// How long this node waits before it grafts a peer that refused it or stopped
-/// pushing. Until then it asks that peer for single certificates.
+/// How long this node waits before it grafts a peer that refused it, stopped
+/// pushing, or that it pruned for withholding or for being slow. Until then it
+/// asks that peer for single certificates.
 const REGRAFT_AFTER: Duration = Duration::from_secs(10);
 
 /// Shortest time between two answers to the requests of one peer.
@@ -165,11 +173,15 @@ struct Peer {
     answer_due: Option<SystemTime>,
     /// When the peer must have confirmed this node's prune.
     choke_due: Option<SystemTime>,
-    /// When the peer last refused a graft or stopped pushing.
-    refused_at: Option<SystemTime>,
     /// Rounds whose certificate the driver verified from this peer before the
     /// parent delivered one, since the parent changed.
     firsts: u32,
+    /// When the peer announced a round that this node still lacks and has not
+    /// asked the peer for.
+    claimed_at: Option<SystemTime>,
+    /// Requests to the peer since the driver last verified a certificate it
+    /// sent.
+    misses: u32,
 }
 
 impl Peer {
@@ -185,8 +197,9 @@ impl Peer {
             answered_at: None,
             answer_due: None,
             choke_due: None,
-            refused_at: None,
             firsts: 0,
+            claimed_at: None,
+            misses: 0,
         }
     }
 
@@ -209,6 +222,18 @@ impl Peer {
     /// once it answered the last request.
     fn is_usable(&self) -> bool {
         self.link.is_idle() && !self.is_silent()
+    }
+
+    /// Whether a follower may ask this peer for a certificate now.
+    fn is_askable(&self) -> bool {
+        self.link.is_idle() && !self.link.is_asked()
+    }
+
+    /// Whether the certificate of a round the peer announced has not arrived
+    /// [`RESCUE_AFTER`] later.
+    fn is_overdue(&self, now: SystemTime) -> bool {
+        self.claimed_at
+            .is_some_and(|claimed| claimed + RESCUE_AFTER <= now)
     }
 
     /// Offers a certificate if the peer has not seen its round or a later one.
@@ -273,13 +298,6 @@ struct Parent {
     /// Whether the driver verified a certificate this peer delivered before
     /// every other peer.
     delivered: bool,
-}
-
-/// The first announcement of a round whose certificate has not arrived.
-struct Awaited {
-    round: Round,
-    announcer: Session,
-    due: SystemTime,
 }
 
 /// A certificate the driver is judging.
@@ -347,13 +365,14 @@ where
         mailbox,
         latest_processed_epoch,
         peers: BTreeMap::new(),
+        regraft_at: BTreeMap::new(),
         latest: None,
         pending: OptionFuture::none(),
         budget_wakeup: OptionFuture::none(),
         latest_verified_round: Round::zero(),
         next_ready_ticket: 0,
         parent: None,
-        awaited: None,
+        rescued_at: None,
         delivered_round: Round::zero(),
         answers: VecDeque::new(),
         next_pushed_ticket: 0,
@@ -376,6 +395,12 @@ pub(crate) struct Actor<TContext: Clock, K, P, M = crate::alias::marshal::Mailbo
     /// RLPx network's peer limit to keep this map small. The map is ordered so
     /// that a run repeats exactly under the deterministic runtime.
     peers: BTreeMap<Session, Peer>,
+    /// When a peer that refused a graft or was pruned may be grafted again, by
+    /// peer ID so that a reconnect does not clear it.
+    ///
+    /// Entries are dropped once they are over, so the map holds the peers
+    /// that parted within the last [`REGRAFT_AFTER`].
+    regraft_at: BTreeMap<B512, SystemTime>,
     latest: Option<Published>,
 
     pending: OptionFuture<BoxFuture<'static, PendingJudgement>>,
@@ -390,8 +415,8 @@ pub(crate) struct Actor<TContext: Clock, K, P, M = crate::alias::marshal::Mailbo
 
     /// The peer this follower asked to push every certificate.
     parent: Option<Parent>,
-    /// The announcement whose certificate this follower waits for.
-    awaited: Option<Awaited>,
+    /// When this follower last asked a peer for a single certificate.
+    rescued_at: Option<SystemTime>,
     /// Highest round of a certificate that a peer delivered and the driver
     /// verified. A round that a peer only claims never moves it.
     delivered_round: Round,
@@ -489,7 +514,6 @@ where
                     if self.parent.take_if(|parent| parent.peer == peer).is_some() {
                         self.metrics.parent_changed(false);
                     }
-                    self.awaited.take_if(|awaited| awaited.announcer == peer);
                     self.metrics.peers.set(self.peers.len() as i64);
                     self.update_slot_metrics();
                     self.update_pushing_metric();
@@ -547,15 +571,18 @@ where
 
         if state.sent_round.is_some_and(|sent| sent >= round) {
             self.metrics.dropped_replay.inc();
+            self.schedule_rescue();
             return;
+        }
+        // The peer delivered what it announced. A certificate from any other
+        // peer ends the wait only once it is verified, so that a forged one
+        // cannot stop this node from asking the announcer.
+        if state.seen_round.is_none_or(|seen| seen <= round) {
+            state.claimed_at = None;
         }
         state.sent_round = Some(round);
         state.seen_round = state.seen_round.max(Some(round));
-        // The announcer delivered what it announced. A certificate from any
-        // other peer ends the wait only once it is verified, so that a forged
-        // one cannot stop this node from asking the announcer.
-        self.awaited
-            .take_if(|awaited| awaited.announcer == peer && awaited.round <= round);
+        self.schedule_rescue();
 
         if round <= self.latest_verified_round {
             self.metrics.dropped_stale.inc();
@@ -653,28 +680,23 @@ where
         }
 
         self.metrics.announced(round, now);
-        let graftable = state.is_usable()
-            && state
-                .refused_at
-                .is_none_or(|refused| refused + REGRAFT_AFTER <= now);
+        let graftable = state.is_usable() && self.may_graft(peer.peer_id, now);
         if self.parent.is_none() && graftable {
             self.graft(peer, now);
             return;
         }
 
         // Give the certificate time to follow before asking the announcer for
-        // it. The parent announces only while it does not push, which a graft
+        // it. The time counts from the first announcement this node has not
+        // followed up, so that a peer that announces again does not put off
+        // being asked.
+        //
+        // The parent announces only while it does not push, which a graft
         // that has not reached it explains. If its certificate still does not
         // follow, the parent is pruned.
-        if self.awaited.is_none() {
-            let due = now + RESCUE_AFTER;
-            self.awaited = Some(Awaited {
-                round,
-                announcer: peer,
-                due,
-            });
-            self.arm(due);
-        }
+        let state = self.peers.get_mut(&peer).expect("peer was checked above");
+        state.claimed_at.get_or_insert(now);
+        self.schedule_rescue();
     }
 
     /// Asks `peer` to push every certificate and makes it the parent.
@@ -687,6 +709,9 @@ where
             .get_mut(&peer)
             .expect("grafted peer is connected");
         state.link.graft();
+        // What the peer announced before does not count against it as a
+        // parent.
+        state.claimed_at = None;
         self.parent = Some(Parent {
             peer,
             since: now,
@@ -727,7 +752,7 @@ where
         match state.link.on_choke() {
             Choked::Get => state.answer_due = None,
             Choked::Graft => {
-                state.refused_at = Some(now);
+                self.defer_graft(peer.peer_id, now);
                 if self.parent.take_if(|parent| parent.peer == peer).is_some() {
                     self.metrics.parent_changed(false);
                 }
@@ -736,6 +761,7 @@ where
             Choked::Prune => state.choke_due = None,
             Choked::Nothing => {}
         }
+        self.schedule_rescue();
     }
 
     fn on_graft(&mut self, peer: Session) {
@@ -904,10 +930,6 @@ where
     fn on_deadline(&mut self) {
         let now = self.context.current();
 
-        if let Some(awaited) = self.awaited.take_if(|awaited| awaited.due <= now) {
-            self.rescue(awaited, now);
-        }
-
         let mut silent = Vec::new();
         for (peer, state) in &mut self.peers {
             // The request stays open on the link, which leaves the peer out
@@ -924,11 +946,13 @@ where
             self.disconnect(peer);
         }
 
+        self.rescue(now);
+
         let next = self
             .peers
             .values()
             .flat_map(|state| [state.answer_due, state.choke_due])
-            .chain([self.awaited.as_ref().map(|awaited| awaited.due)])
+            .chain([self.rescue_at()])
             .flatten()
             .min();
         if let Some(next) = next {
@@ -936,38 +960,115 @@ where
         }
     }
 
-    /// Asks the announcer for a certificate that did not follow its announcement.
-    fn rescue(&mut self, awaited: Awaited, now: SystemTime) {
+    /// Asks for a certificate that did not follow its announcement.
+    ///
+    /// Every peer that announced a round this node still lacks is asked for it
+    /// [`RESCUE_AFTER`] later, unless the certificate arrived. One peer is
+    /// asked per [`RESCUE_AFTER`], so that a round several peers announced is
+    /// fetched once if the first of them delivers it.
+    ///
+    /// The peer with the fewest requests since it last delivered goes first,
+    /// and among equals the one that has waited longest. A peer that announces
+    /// rounds and delivers none of them is asked after the others and cannot
+    /// keep them from being asked.
+    fn rescue(&mut self, now: SystemTime) {
+        // Certificates of later rounds would wait for the same epoch.
         if self.is_behind() {
+            for state in self.peers.values_mut() {
+                state.claimed_at = None;
+            }
             return;
         }
 
         // The parent announced instead of pushing.
-        if self
-            .parent
-            .as_ref()
-            .is_some_and(|parent| parent.peer == awaited.announcer)
+        if let Some(parent) = self.parent.as_ref().map(|parent| parent.peer)
+            && self
+                .peers
+                .get(&parent)
+                .is_some_and(|state| state.is_overdue(now))
         {
+            self.defer_graft(parent.peer_id, now);
             self.prune_parent(now);
-            return;
         }
 
-        let usable = self
-            .peers
-            .get(&awaited.announcer)
-            .is_some_and(|state| state.is_usable() && !state.link.is_asked());
-        let after = self.latest_verified_round;
-        if usable && self.send(awaited.announcer, &wire::Message::Get { after }) {
-            let state = self
-                .peers
-                .get_mut(&awaited.announcer)
-                .expect("the announcer is connected");
-            state.link.get();
-            let due = now + ANSWER_WITHIN;
-            state.answer_due = Some(due);
-            self.arm(due);
-            self.metrics.rescues.inc();
+        if self
+            .rescued_at
+            .is_some_and(|rescued| rescued + RESCUE_AFTER > now)
+        {
+            return;
         }
+        // Ties go to the smaller key so that a run repeats exactly.
+        let Some(peer) = self
+            .peers
+            .iter()
+            .filter(|(_, state)| state.is_overdue(now) && state.is_askable())
+            .min_by_key(|(peer, state)| (state.misses, state.claimed_at, **peer))
+            .map(|(peer, _)| *peer)
+        else {
+            return;
+        };
+
+        // A peer is asked once for what it announced, also if the request
+        // cannot be queued.
+        self.peers
+            .get_mut(&peer)
+            .expect("the peer was just found")
+            .claimed_at = None;
+        let after = self.latest_verified_round;
+        if !self.send(peer, &wire::Message::Get { after }) {
+            return;
+        }
+        let state = self.peers.get_mut(&peer).expect("the peer was just found");
+        state.link.get();
+        let due = now + ANSWER_WITHIN;
+        state.answer_due = Some(due);
+        // The request counts against the peer until the driver verifies a
+        // certificate it sent. A refusal, no answer, and a certificate that is
+        // stale or already known all leave it counted.
+        state.misses = state.misses.saturating_add(1);
+        self.rescued_at = Some(now);
+        self.arm(due);
+        self.metrics.rescues.inc();
+    }
+
+    /// Wakes the actor when [`Self::rescue`] next has something to do.
+    ///
+    /// That changes when a peer announces a round, and when a peer answers and
+    /// can be asked for what it announced since.
+    fn schedule_rescue(&mut self) {
+        if let Some(at) = self.rescue_at() {
+            self.arm(at);
+        }
+    }
+
+    /// The earliest time at which [`Self::rescue`] has something to do.
+    fn rescue_at(&self) -> Option<SystemTime> {
+        let parent = self.parent.as_ref().map(|parent| parent.peer);
+        let spaced = self.rescued_at.map(|rescued| rescued + RESCUE_AFTER);
+        self.peers
+            .iter()
+            .filter_map(|(peer, state)| {
+                let due = state.claimed_at? + RESCUE_AFTER;
+                if parent == Some(*peer) {
+                    Some(due)
+                } else if state.is_askable() {
+                    Some(spaced.map_or(due, |spaced| due.max(spaced)))
+                } else {
+                    None
+                }
+            })
+            .min()
+    }
+
+    /// Keeps `peer` from being grafted for [`REGRAFT_AFTER`], under any of its
+    /// sessions.
+    fn defer_graft(&mut self, peer: B512, now: SystemTime) {
+        self.regraft_at.retain(|_, at| *at > now);
+        self.regraft_at.insert(peer, now + REGRAFT_AFTER);
+    }
+
+    fn may_graft(&self, peer: B512, now: SystemTime) -> bool {
+        self.regraft_at.get(&peer).is_none_or(|at| *at <= now)
     }
 
     /// Replaces a parent that other peers were faster than too often with the
@@ -993,9 +1094,7 @@ where
                 **peer != parent.peer
                     && state.firsts > 0
                     && state.is_usable()
-                    && state
-                        .refused_at
-                        .is_none_or(|refused| refused + REGRAFT_AFTER <= now)
+                    && self.may_graft(peer.peer_id, now)
             })
             .max_by(|(a_peer, a), (b_peer, b)| a.firsts.cmp(&b.firsts).then(b_peer.cmp(a_peer)))
             .map(|(peer, _)| *peer)
@@ -1003,6 +1102,8 @@ where
             return;
         };
 
+        let replaced = parent.peer.peer_id;
+        self.defer_graft(replaced, now);
         self.prune_parent(now);
         self.graft(replacement, now);
         for state in self.peers.values_mut() {
@@ -1124,7 +1225,6 @@ where
         }
 
         self.latest_verified_round = round;
-        self.awaited.take_if(|awaited| awaited.round <= round);
         self.metrics
             .latest_verified_epoch
             .set(round.epoch().get() as i64);
@@ -1140,6 +1240,10 @@ where
                 .is_some_and(|slot| slot.certificate.round() <= round)
             {
                 state.slot = None;
+            }
+            // What the peer announced is verified.
+            if state.seen_round.is_none_or(|seen| seen <= round) {
+                state.claimed_at = None;
             }
         }
         self.update_slot_metrics();
@@ -1239,7 +1343,9 @@ where
                 );
                 // A result from a retired session advances finality but doesn't
                 // count for or against the current parent.
-                if self.peers.contains_key(&pending.peer) {
+                if let Some(state) = self.peers.get_mut(&pending.peer) {
+                    // The peer delivered, whatever it left unanswered before.
+                    state.misses = 0;
                     self.on_delivered(pending.peer, pending.round);
                 }
                 self.advance_latest_verified_round(pending.round);
