@@ -41,12 +41,30 @@ use tempo_primitives::test_utils::{actors, signers, signers_vec};
 use zone_node::{
     DepositAllowlist, DepositAllowlistAdmin,
     dev::{ProvisionConfig, provision_zone},
+    rpc::types::{DepositState, DepositStatus, WithdrawalState, WithdrawalStatus},
 };
 use zone_precompiles::ecies;
 
 const ROUTER_SWAP_TICK: i16 = 0;
 const ROUTER_SWAP_AMOUNT: u128 = 100_000_000;
 const ROUTER_DEX_LIQUIDITY: u128 = 300_000_000;
+
+/// Polls `method` for `id` on the Zone's operator RPC until `done` accepts the status.
+async fn wait_for_status<T>(
+    zone: &ZoneTestNode,
+    method: &'static str,
+    id: B256,
+    done: impl Fn(&T) -> bool,
+) -> eyre::Result<T>
+where
+    T: serde::de::DeserializeOwned + std::fmt::Debug + Send + Sync + Unpin + 'static,
+{
+    poll_until(L1_TIMEOUT, DEFAULT_POLL, method, || async {
+        let status: Option<T> = zone.provider().raw_request(method.into(), (id,)).await?;
+        Ok(status.filter(|status| done(status)))
+    })
+    .await
+}
 
 async fn wait_for_stable_zone_head(zone: &ZoneTestNode) -> eyre::Result<u64> {
     tokio::time::timeout(L1_TIMEOUT, async {
@@ -1892,13 +1910,34 @@ async fn test_multiasset_deposit_withdrawal() -> eyre::Result<()> {
 async fn test_deposit_and_withdrawal() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let (_, [zone], [depositor, recipient]) = &Network::default().fund(2_000_000).start().await?;
+    let (l1, [zone], [depositor, recipient]) = &Network::default().fund(2_000_000).start().await?;
 
     zone.deposit_to(depositor, recipient.address(), 1_000_000)
         .await?;
 
     let _sequencer = zone.spawn_sequencer().await;
     zone.withdraw(recipient, PATH_USD_ADDRESS, 500_000).await?;
+
+    let processed = ZonePortal::new(zone.portal_address(), l1.provider())
+        .WithdrawalProcessed_filter()
+        .from_block(0)
+        .query()
+        .await?;
+    let [(event, log)] = processed.as_slice() else {
+        eyre::bail!("expected one WithdrawalProcessed, got {}", processed.len());
+    };
+    let status: WithdrawalStatus = wait_for_status(
+        zone,
+        "zone_getWithdrawalStatus",
+        event.senderTag,
+        |status: &WithdrawalStatus| status.status == WithdrawalState::Processed,
+    )
+    .await?;
+    assert_eq!(status.paid.to::<u128>(), 500_000);
+    assert_eq!(
+        status.tempo_transactions,
+        vec![log.transaction_hash.expect("payout transaction")]
+    );
 
     Ok(())
 }
@@ -2249,6 +2288,10 @@ async fn test_deposit_policy_failure_bounces_to_tempo_refund_recipient() -> eyre
         receipt.status(),
         "encrypted L1 deposit failed before queueing"
     );
+    let deposit_hash = receipt
+        .decoded_log::<ZonePortal::DepositMade>()
+        .ok_or_else(|| eyre::eyre!("deposit receipt has no DepositMade log"))?
+        .newCurrentDepositQueueHash;
 
     l1.wait_for_balance(
         PATH_USD_ADDRESS,
@@ -2269,14 +2312,39 @@ async fn test_deposit_policy_failure_bounces_to_tempo_refund_recipient() -> eyre
         .from_block(0)
         .query()
         .await?;
-    let bounced = bouncebacks.iter().any(|(event, _)| {
-        event.tempoRefundRecipient == tempo_refund_recipient
-            && event.token == PATH_USD_ADDRESS
-            && event.amount + event.bouncebackFee == deposit_amount
-    });
-    eyre::ensure!(
-        bounced,
-        "expected completed encrypted deposit bounceback event"
+    let (_, bounce_log) = bouncebacks
+        .iter()
+        .find(|(event, _)| {
+            event.depositHash == deposit_hash
+                && event.tempoRefundRecipient == tempo_refund_recipient
+                && event.token == PATH_USD_ADDRESS
+                && event.amount + event.bouncebackFee == deposit_amount
+        })
+        .ok_or_else(|| eyre::eyre!("expected completed encrypted deposit bounceback event"))?;
+
+    let status: DepositStatus = wait_for_status(
+        &zone,
+        "zone_getDepositStatus",
+        deposit_hash,
+        |status: &DepositStatus| {
+            status
+                .refund
+                .as_ref()
+                .is_some_and(|refund| refund.status == WithdrawalState::Processed)
+        },
+    )
+    .await?;
+    assert_eq!(status.status, DepositState::Failed);
+    let refund = status.refund.expect("refund is processed");
+    assert_eq!(refund.id, deposit_hash);
+    assert_eq!(refund.amount.to::<u128>(), deposit_amount);
+    assert_eq!(
+        refund.paid.to::<u128>() + refund.fee.expect("refund fee").to::<u128>(),
+        deposit_amount
+    );
+    assert_eq!(
+        refund.tempo_transactions,
+        vec![bounce_log.transaction_hash.expect("bounceback transaction")]
     );
 
     Ok(())

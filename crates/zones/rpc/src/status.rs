@@ -25,6 +25,10 @@
 //! `QueuedWithdrawalPaid`, which names its record by `(token, queueIndex)`. A user withdrawal's
 //! return to the Zone is linked by the `fallbackNonce` the portal's `WithdrawalBounceBack` carries.
 //!
+//! The outbox numbers withdrawals consecutively and `finalizeWithdrawalBatch` takes every pending
+//! one, so each batch is the `withdrawalIndex` range after the previous batch's, and the portal pays
+//! withdrawals in `withdrawalIndex` order.
+//!
 //! The index is an MDBX database. Each applied block journals the previous value of every row it
 //! writes, so the index can unwind to any of its last 256 applied blocks after a Zone reorg.
 
@@ -62,14 +66,17 @@ use crate::types::{
 const UNDO_DEPTH: u64 = 256;
 /// Upper bound of the database's memory map, which reserves address space and not disk.
 const MAX_DATABASE_SIZE: usize = 1 << 40;
+/// Version of the stored rows' layout. Bump it whenever a map's key, value or meaning changes, so
+/// that [`StatusIndex::open`] clears an index written in another layout.
+const SCHEMA_VERSION: u64 = 1;
 
 type RwTx = <DatabaseEnv as Database>::TXMut;
 
 /// Outcomes of the deposit queue entries and withdrawals of the Zone blocks applied to the index,
 /// stored in an MDBX database.
 ///
-/// Entries made, and withdrawals batched, before the first applied block are unknown, and their
-/// IDs return `None`. Reads see the index as of its head, the last applied block.
+/// IDs that no applied block has seen return `None`. Reads see the index as of its head, the last
+/// applied block.
 #[derive(Debug)]
 pub struct StatusIndex {
     /// The Zone's portal on Tempo; portal logs from other addresses are skipped.
@@ -79,7 +86,8 @@ pub struct StatusIndex {
 
 impl StatusIndex {
     /// Opens the index stored in directory `path`, creating an empty one if there is none, for the
-    /// Zone whose portal is `portal`.
+    /// Zone whose portal is `portal`. An index stored in another [`SCHEMA_VERSION`] is cleared, so
+    /// the caller rebuilds it from genesis.
     ///
     /// Commits are not flushed to disk one by one, so after a system crash the index can reopen at
     /// an earlier head, from which the caller applies the blocks again.
@@ -88,7 +96,11 @@ impl StatusIndex {
             .with_geometry_max_size(Some(MAX_DATABASE_SIZE))
             .with_sync_mode(Some(SyncMode::SafeNoSync));
         let db = init_db_for::<_, Tables>(path, arguments).map_err(Error::Open)?;
-        Ok(Self { portal, db })
+        let index = Self { portal, db };
+        if get::<SchemaVersion>(&index.db.tx()?, &())? != Some(SCHEMA_VERSION) {
+            index.clear()?;
+        }
+        Ok(index)
     }
 
     /// The outcome of the deposit queue entry with `deposit_hash`, or `None` if it is unknown.
@@ -196,6 +208,10 @@ impl StatusIndex {
         tx.clear::<Rows>()?;
         tx.clear::<Journal>()?;
         tx.clear::<Blocks>()?;
+        tx.put::<Rows>(
+            row_key::<SchemaVersion>(&())?,
+            Raw(encode_row(&SCHEMA_VERSION)?),
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -359,11 +375,8 @@ impl BlockWriter<'_> {
                 } else if *topic0 == IZoneOutbox::BatchFinalized::SIGNATURE_HASH
                     && let Some(event) = decode::<IZoneOutbox::BatchFinalized>(log)
                 {
-                    let withdrawals = self.get::<Unbatched>(&())?.unwrap_or_default();
-                    if !withdrawals.is_empty() {
-                        self.delete::<Unbatched>(&())?;
-                        self.put::<Batches>(&event.withdrawalBatchIndex, &withdrawals)?;
-                    }
+                    let end = self.get::<NextWithdrawal>(&())?.unwrap_or_default();
+                    self.put::<BatchEnds>(&event.withdrawalBatchIndex, &end)?;
                 }
             }
         }
@@ -419,9 +432,8 @@ impl BlockWriter<'_> {
                 bounce_back: None,
             },
         )?;
-        let mut unbatched = self.get::<Unbatched>(&())?.unwrap_or_default();
-        unbatched.push(index);
-        self.put::<Unbatched>(&(), &unbatched)
+        // The outbox numbers withdrawals consecutively, so this cannot overflow.
+        self.put::<NextWithdrawal>(&(), &index.saturating_add(1))
     }
 
     /// Records the outcomes of the `count` entries an `advanceTempo` processed through `last`, and
@@ -529,20 +541,20 @@ impl BlockWriter<'_> {
                 settled.max(last_deposit_number)
             });
         self.put::<SettledThrough>(&(), &settled)?;
-        let Some(withdrawals) = self.get::<Batches>(&batch_index)? else {
+        let Some(end) = self.get::<BatchEnds>(&batch_index)? else {
+            warn!(target: "zone::rpc::status", batch_index, "accepted batch was never finalized in the Zone");
             return Ok(());
         };
-        self.delete::<Batches>(&batch_index)?;
-        let mut unpaid = self.get::<UnpaidRange>(&())?.unwrap_or_default();
-        for index in withdrawals {
+        self.delete::<BatchEnds>(&batch_index)?;
+        let mut unpaid = self.get::<Unpaid>(&())?.unwrap_or_default();
+        for index in unpaid.end..end {
             if let Some(mut withdrawal) = self.get::<Withdrawals>(&index)? {
                 withdrawal.state = WithdrawalState::Batched;
                 self.put::<Withdrawals>(&index, &withdrawal)?;
-                self.put::<Unpaid>(&unpaid.end, &index)?;
-                unpaid.end += 1;
             }
         }
-        self.put::<UnpaidRange>(&(), &unpaid)
+        unpaid.end = unpaid.end.max(end);
+        self.put::<Unpaid>(&(), &unpaid)
     }
 
     /// Applies a `processWithdrawals` entry's outcome to the unpaid withdrawal it pays: the refund
@@ -558,50 +570,46 @@ impl BlockWriter<'_> {
             },
             None => None,
         };
-        let mut unpaid = self.get::<UnpaidRange>(&())?.unwrap_or_default();
-        let mut position = unpaid.first;
+        let mut unpaid = self.get::<Unpaid>(&())?.unwrap_or_default();
         // The portal pays in order, so the linked refund is the oldest unpaid withdrawal unless the
         // index missed earlier payouts. Those are dropped from the payout order with it, so later
         // payouts keep matching by order.
-        if let Some(linked) = linked {
-            while self.get::<Unpaid>(&position)? != Some(linked) {
-                if position == unpaid.end {
-                    return Ok(());
-                }
-                position += 1;
-            }
-        }
-        // An event that does not match pays a withdrawal batched before the index started, which
-        // the portal pays before any batch the index knows. Positions from `unpaid.end` on are never
-        // written, so an empty queue has no row at `unpaid.first`.
-        let Some(index) = self.get::<Unpaid>(&position)? else {
-            return Ok(());
+        let index = linked.unwrap_or(unpaid.first);
+        let withdrawal = if (unpaid.first..unpaid.end).contains(&index) {
+            let Some(withdrawal) = self.get::<Withdrawals>(&index)? else {
+                // A withdrawal whose request did not decode still takes its place in payout order.
+                warn!(target: "zone::rpc::status", index, "payout of a withdrawal the index has no record of");
+                unpaid.first = index + 1;
+                return self.put::<Unpaid>(&(), &unpaid);
+            };
+            Some(withdrawal)
+        } else {
+            None
         };
-        let Some(mut withdrawal) = self.get::<Withdrawals>(&index)? else {
-            return Ok(());
-        };
-        if !withdrawal.matches_entry(&payout) {
-            if linked.is_some() {
-                warn!(
-                    target: "zone::rpc::status",
-                    index,
-                    "refund event does not match the refund its depositHash names"
-                );
-            }
-            return Ok(());
-        }
-        if position != unpaid.first {
+        // The index sees every withdrawal from genesis, so a payout that does not match the
+        // withdrawal it pays means the index and the portal disagree.
+        let Some(mut withdrawal) =
+            withdrawal.filter(|withdrawal| withdrawal.matches_entry(&payout))
+        else {
             warn!(
                 target: "zone::rpc::status",
-                skipped = position - unpaid.first,
+                index,
+                linked = linked.is_some(),
+                ?payout,
+                "payout matches no unpaid withdrawal"
+            );
+            metrics::counter!("zone_status_unmatched_payouts_total").increment(1);
+            return Ok(());
+        };
+        if index != unpaid.first {
+            warn!(
+                target: "zone::rpc::status",
+                skipped = index - unpaid.first,
                 "refund event pays a withdrawal behind unpaid ones"
             );
         }
-        for paid in unpaid.first..=position {
-            self.delete::<Unpaid>(&paid)?;
-        }
-        unpaid.first = position + 1;
-        self.put::<UnpaidRange>(&(), &unpaid)?;
+        unpaid.first = index + 1;
+        self.put::<Unpaid>(&(), &unpaid)?;
         match payout {
             Payout::Withdrawn { success, .. } => {
                 if success {
@@ -782,23 +790,22 @@ maps! {
     SenderTags = 3: B256 => u64;
     /// Unpaid user withdrawals' `withdrawalIndex` by `fallbackNonce`.
     FallbackNonces = 4: u64 => u64;
-    /// Withdrawals requested since the last `BatchFinalized`, in request order.
-    Unbatched = 5: () => Vec<u64>;
-    /// Withdrawals of batches finalized in the Zone and not yet accepted on Tempo.
-    Batches = 6: u64 => Vec<u64>;
-    /// Withdrawals of accepted batches by their position in the order `processWithdrawals` pays
-    /// them.
-    Unpaid = 7: u64 => u64;
-    /// The positions [`Unpaid`] holds.
-    UnpaidRange = 8: () => Positions;
+    /// The `withdrawalIndex` the outbox assigns next.
+    NextWithdrawal = 5: () => u64;
+    /// The `withdrawalIndex` after the last withdrawal of each batch finalized in the Zone and not
+    /// yet accepted on Tempo, by `withdrawalBatchIndex`.
+    BatchEnds = 6: u64 => u64;
+    /// The `withdrawalIndex`es of accepted batches that `processWithdrawals` has not paid yet.
+    Unpaid = 7: () => Positions;
     /// Queued withdrawals by their token queue record.
-    TokenQueues = 9: (Address, U256) => u64;
+    TokenQueues = 8: (Address, U256) => u64;
     /// Highest `lastProcessedDepositNumber` of an accepted batch.
-    SettledThrough = 10: () => u64;
+    SettledThrough = 9: () => u64;
+    /// The index's [`SCHEMA_VERSION`], written only by [`StatusIndex::clear`].
+    SchemaVersion = 10: () => u64;
 }
 
-/// The positions `first..end` of a queue. Each position holds one withdrawal, so they cannot
-/// overflow.
+/// The `withdrawalIndex`es `first..end`. Each is one withdrawal, so they cannot overflow.
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 struct Positions {
     first: u64,
@@ -1937,7 +1944,7 @@ mod tests {
     fn t16_refund_links_by_deposit_hash_when_its_range_is_incomplete() {
         let deposit_hash = B256::repeat_byte(2);
         let mut index = TestIndex::new();
-        // Deposit 1 was made before the index started.
+        // The index never saw deposit 1.
         index.apply_portal_logs(&[deposit_made(deposit_hash, 2)]);
         index.apply_zone_receipt(
             tx(1),
@@ -2067,8 +2074,8 @@ mod tests {
         // The portal pays the first refund before T16 and the others after it, where a refund
         // enqueued before T16 names zero. All have the same recipient and amounts.
         index.apply_portal_logs(&[
-            // A refund naming a deposit the index does not know pays a withdrawal batched before
-            // the index started, never one linked to another deposit.
+            // A refund naming a deposit the index does not know never pays one linked to another
+            // deposit.
             portal_log(refunded_for(B256::repeat_byte(9), REFUND_TO, 97, 3), tx(4)),
             portal_log(refunded(REFUND_TO, 97, 3), tx(5)),
             portal_log(refunded_for(B256::ZERO, REFUND_TO, 97, 3), tx(6)),
@@ -2083,6 +2090,40 @@ mod tests {
             assert_eq!(status.tempo_transactions, vec![transaction]);
             assert_eq!(status.tempo_transaction_count, U64::from(1));
         }
+    }
+
+    #[test]
+    fn t16_refund_paid_ahead_of_unpaid_withdrawals_drops_them_from_payout_order() {
+        let deposit_hash = B256::repeat_byte(1);
+        let sender_tag = Withdrawal::sender_tag(USER, tx(1), 1);
+        let mut index = TestIndex::new();
+        index.apply_portal_logs(&[deposit_made(deposit_hash, 1)]);
+        index.apply_zone_receipt(
+            tx(1),
+            &[
+                requested(0, USER, RECIPIENT, 100, 1),
+                requested(1, Address::ZERO, REFUND_TO, 100, 0),
+                bounce_back_requested(1, deposit_hash),
+                deposit_failed_t16(deposit_hash),
+                advanced(1, 1),
+            ],
+        );
+        index.apply_zone_receipt(tx(2), &[batch_finalized(1)]);
+        index.apply_portal_logs(&[batch_submitted(1, 1)]);
+
+        // The index missed the user withdrawal's payout, so the refund's event pays past it.
+        index.apply_portal_logs(&[
+            portal_log(refunded_for(deposit_hash, REFUND_TO, 97, 3), tx(5)),
+            portal_log(withdrawal_processed(sender_tag, 100, true), tx(6)),
+        ]);
+        assert_eq!(
+            refund(&index, deposit_hash).status,
+            WithdrawalState::Processed
+        );
+        assert_eq!(
+            index.withdrawal_status(sender_tag).unwrap().status,
+            WithdrawalState::Batched
+        );
     }
 
     #[test]
@@ -2328,7 +2369,7 @@ mod tests {
     #[test]
     fn payouts_of_unknown_withdrawals_are_skipped() {
         let (mut index, sender_tag) = index_with_batched_withdrawal();
-        // The portal first pays withdrawals batched before the index started.
+        // Payouts that do not match the oldest unpaid withdrawal are skipped.
         index.apply_portal_logs(&[
             portal_log(
                 withdrawal_processed(B256::repeat_byte(0xee), 100, true),
@@ -2355,7 +2396,7 @@ mod tests {
     fn unlinked_bounce_back_keeps_its_place_in_payout_order() {
         let deposit_hash = B256::repeat_byte(2);
         let mut index = TestIndex::new();
-        // Deposit 1 was made before the index started, so its bounce-back cannot be linked.
+        // The index never saw deposit 1, so its bounce-back cannot be linked.
         index.apply_portal_logs(&[deposit_made(deposit_hash, 2)]);
         index.apply_zone_receipt(
             tx(1),
@@ -2592,6 +2633,60 @@ mod tests {
         index.index.clear().unwrap();
         assert_eq!(index.index.head().unwrap(), None);
         assert_eq!(index.index.unwind_head().unwrap(), None);
+    }
+
+    #[test]
+    fn payout_of_an_unrecorded_withdrawal_keeps_payout_order() {
+        let sender_tag = Withdrawal::sender_tag(USER, tx(7), 1);
+        let undecodable = Log::new_unchecked(
+            ZONE_OUTBOX_ADDRESS,
+            vec![IZoneOutbox::WithdrawalRequested::SIGNATURE_HASH],
+            Bytes::new(),
+        );
+        let mut index = TestIndex::new();
+        index.apply_zone_receipt(tx(6), &[undecodable]);
+        index.apply_zone_receipt(tx(7), &[requested(1, USER, RECIPIENT, 100, 1)]);
+        index.apply_zone_receipt(tx(8), &[batch_finalized(1)]);
+        index.apply_portal_logs(&[batch_submitted(1, 0)]);
+
+        index.apply_portal_logs(&[portal_log(refunded(REFUND_TO, 97, 3), tx(9))]);
+        assert_eq!(
+            index.withdrawal_status(sender_tag).unwrap().status,
+            WithdrawalState::Batched
+        );
+        index.apply_portal_logs(&[portal_log(
+            withdrawal_processed(sender_tag, 100, true),
+            tx(10),
+        )]);
+        assert_eq!(
+            index.withdrawal_status(sender_tag).unwrap().status,
+            WithdrawalState::Processed
+        );
+    }
+
+    #[test]
+    fn reopen_in_another_schema_version_clears_the_index() {
+        let (index, sender_tag) = index_with_batched_withdrawal();
+        let index = index.reopen();
+        assert!(index.withdrawal_status(sender_tag).is_some());
+
+        let tx = index.index.db.tx_mut().unwrap();
+        tx.put::<Rows>(
+            row_key::<SchemaVersion>(&()).unwrap(),
+            Raw(encode_row(&(SCHEMA_VERSION + 1)).unwrap()),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let index = index.reopen();
+        assert_eq!(index.index.head().unwrap(), None);
+        assert_eq!(index.withdrawal_status(sender_tag), None);
+        assert_eq!(
+            index.rows(),
+            vec![(
+                row_key::<SchemaVersion>(&()).unwrap(),
+                Raw(encode_row(&SCHEMA_VERSION).unwrap())
+            )]
+        );
     }
 
     #[test]

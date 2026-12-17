@@ -128,7 +128,8 @@ mod read_access;
 mod status_index;
 
 use read_access::ReadAccess;
-pub(crate) use status_index::{STATUS_INDEX_DIR_NAME, follow_status_index};
+pub(crate) use status_index::STATUS_INDEX_DIR_NAME;
+pub use status_index::follow_status_index;
 
 /// Retries of `eth_getMultiProof` while the serving L1 node has not imported the block.
 ///

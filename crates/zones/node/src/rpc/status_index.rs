@@ -1,7 +1,7 @@
 //! Follows the Zone and its portal to feed the [`StatusIndex`] served by `zone_getDepositStatus`
 //! and `zone_getWithdrawalStatus`.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use alloy_consensus::{BlockHeader as _, Sealable as _, transaction::TxHashRef as _};
 use alloy_primitives::{Address, B256};
@@ -10,13 +10,13 @@ use alloy_rpc_types_eth::{Filter, Log};
 use alloy_sol_types::SolEvent as _;
 use eyre::{OptionExt as _, WrapErr as _};
 use futures::StreamExt as _;
-use reth_provider::{BlockReader, CanonStateSubscriptions};
+use reth_provider::{BlockReader, CanonStateSubscriptions, ProviderError};
 use reth_storage_api::StateProviderFactory;
 use tempo_alloy::TempoNetwork;
 use tempo_contracts::zones::{LegacyTempoAdvanced, TempoAdvanced, ZONE_INBOX_ADDRESS};
 use tempo_primitives::{Block, TempoReceipt};
-use tracing::{instrument, warn};
-use zone_l1::TempoStateExt as _;
+use tracing::{error, instrument, warn};
+use zone_l1::{TempoStateExt as _, rpc::TIMEOUT};
 use zone_rpc::status::{IndexedBlock, StatusIndex};
 
 /// Directory of the status index in the node's data directory.
@@ -28,11 +28,14 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Applies every canonical Zone block after the index's head to `index`, from Zone genesis
 /// when it is empty, with the portal logs of the Tempo blocks each one imports. Runs until the
-/// canonical state stream closes.
+/// canonical state stream closes, or until the task executor drops it, with any retry sleep, on
+/// shutdown.
 ///
 /// Blocks the Zone reorged out are unwound first, and the index is rebuilt from genesis when it
-/// cannot unwind far enough.
-pub(crate) async fn follow_status_index<P>(
+/// cannot unwind far enough. Failed reads are retried. If the node pruned Zone state or receipts
+/// the index still needs, it logs an error, clears the index, whose IDs then all return `None`,
+/// and returns.
+pub async fn follow_status_index<P>(
     provider: P,
     l1_provider: DynProvider<TempoNetwork>,
     portal: Address,
@@ -42,15 +45,23 @@ pub(crate) async fn follow_status_index<P>(
         + StateProviderFactory
         + CanonStateSubscriptions,
 {
+    let mut portal_logs = PortalLogs::default();
     let mut notifications = provider.canonical_state_stream();
     loop {
-        match apply_through_head(&provider, &l1_provider, portal, &index).await {
+        match apply_through_head(&provider, &l1_provider, portal, &index, &mut portal_logs).await {
             Ok(()) => {
                 // Each notification only wakes the loop; blocks are read from the provider, so a
                 // lagging stream skips none.
                 if notifications.next().await.is_none() {
                     return;
                 }
+            }
+            Err(error) if error.downcast_ref::<Pruned>().is_some() => {
+                error!(target: "zone::rpc::status", %error, "status index cannot be built from Zone genesis; deposit and withdrawal statuses are unavailable");
+                if let Err(error) = index.clear() {
+                    error!(target: "zone::rpc::status", %error, "failed to clear the status index");
+                }
+                return;
             }
             Err(error) => {
                 warn!(target: "zone::rpc::status", %error, "status index cannot advance; retrying");
@@ -61,12 +72,16 @@ pub(crate) async fn follow_status_index<P>(
 }
 
 /// Applies every canonical Zone block after the index's head, through the current head.
+///
+/// Returns a [`Pruned`] error if the node no longer has the state or receipts of a Zone block the
+/// index has not applied.
 #[instrument(skip_all)]
 async fn apply_through_head<P>(
     provider: &P,
     l1_provider: &DynProvider<TempoNetwork>,
     portal: Address,
     index: &StatusIndex,
+    portal_logs: &mut PortalLogs,
 ) -> eyre::Result<()>
 where
     P: BlockReader<Block = Block, Receipt = TempoReceipt> + StateProviderFactory,
@@ -76,7 +91,19 @@ where
             let hash = provider
                 .block_hash(0)?
                 .ok_or_eyre("missing Zone genesis block hash")?;
-            let tempo_block_number = provider.state_by_block_hash(hash)?.tempo_block_number()?;
+            let tempo_block_number = match provider
+                .state_by_block_hash(hash)
+                .and_then(|state| state.tempo_block_number())
+            {
+                Err(ProviderError::StateAtBlockPruned(_)) => {
+                    return Err(Pruned {
+                        number: 0,
+                        data: "state",
+                    }
+                    .into());
+                }
+                result => result?,
+            };
             let genesis = IndexedBlock {
                 number: 0,
                 hash,
@@ -89,27 +116,45 @@ where
         let Some(block) = provider.block_by_number(number)? else {
             return Ok(());
         };
-        let receipts = provider
-            .receipts_by_block(number.into())?
-            .ok_or_eyre("missing Zone block receipts")?;
+        // Receipts are read by the hash of the body just read, so a reorg between the two reads
+        // cannot pair the body with another block's receipts.
+        let hash = block.header.hash_slow();
+        let receipts = match provider.receipts_by_block(hash.into())? {
+            Some(receipts) if receipts.len() == block.body.transactions.len() => receipts,
+            _ if provider.block_hash(number)? == Some(hash) => {
+                return Err(Pruned {
+                    number,
+                    data: "receipts",
+                }
+                .into());
+            }
+            _ => eyre::bail!("Zone block {number} was reorged out while it was read"),
+        };
 
         let mut tempo_block_number = head.tempo_block_number;
-        let mut portal_logs = Vec::new();
+        let mut logs = Vec::new();
         if let Some(anchor) = tempo_anchor(&receipts)
             && anchor > tempo_block_number
         {
-            portal_logs =
-                fetch_portal_logs(l1_provider, portal, tempo_block_number + 1, anchor).await?;
+            logs = portal_logs
+                .take(
+                    provider,
+                    l1_provider,
+                    portal,
+                    tempo_block_number + 1,
+                    anchor,
+                )
+                .await?;
             tempo_block_number = anchor;
         }
         index.apply_block(
             IndexedBlock {
                 number,
-                hash: block.header.hash_slow(),
+                hash,
                 tempo_block_number,
             },
             block.header.parent_hash(),
-            &portal_logs,
+            &logs,
             block
                 .body
                 .transactions
@@ -119,6 +164,94 @@ where
         )?;
         // Backfilling from genesis applies blocks without awaiting anything else.
         tokio::task::yield_now().await;
+    }
+}
+
+/// The node pruned the state or receipts of a Zone block the index has not applied, so the index
+/// cannot be built from genesis.
+#[derive(Debug, thiserror::Error)]
+#[error("the node pruned the {data} of Zone block {number}")]
+struct Pruned {
+    number: u64,
+    data: &'static str,
+}
+
+/// Portal logs fetched ahead of the Zone blocks that import their Tempo blocks, so a follower that
+/// is catching up queries many Tempo blocks at once instead of once per Zone block.
+#[derive(Debug)]
+struct PortalLogs {
+    /// First Tempo block whose logs [`Self::logs`] holds.
+    from: u64,
+    /// First Tempo block not fetched yet.
+    end: u64,
+    /// Every portal log in Tempo blocks `from..end`, in chain order.
+    logs: VecDeque<Log>,
+    /// Most Tempo blocks the next query spans: halved after a failed query, so an endpoint that
+    /// caps query ranges is still served, and doubled after a successful one, up to
+    /// [`PORTAL_LOG_BLOCK_CHUNK`].
+    chunk: u64,
+}
+
+impl Default for PortalLogs {
+    fn default() -> Self {
+        Self {
+            from: 0,
+            end: 0,
+            logs: VecDeque::new(),
+            chunk: PORTAL_LOG_BLOCK_CHUNK,
+        }
+    }
+}
+
+impl PortalLogs {
+    /// Takes the portal logs in Tempo blocks `from..=to`, fetching them if needed. A fetch also
+    /// covers the Tempo blocks after `to` that the Zone's latest state imported, for the Zone blocks
+    /// after this one. The Zone imports Tempo blocks only once they are finalized, so their logs
+    /// never change.
+    async fn take(
+        &mut self,
+        provider: &impl StateProviderFactory,
+        l1_provider: &DynProvider<TempoNetwork>,
+        portal: Address,
+        from: u64,
+        to: u64,
+    ) -> eyre::Result<Vec<Log>> {
+        if self.from != from {
+            self.from = from;
+            self.end = from;
+            self.logs.clear();
+        }
+        if self.end <= to {
+            let imported = provider.latest()?.tempo_block_number()?.max(to);
+            while self.end <= to {
+                let start = self.end;
+                let last = imported.min(start.saturating_add(self.chunk - 1));
+                let filter = Filter::new()
+                    .address(portal)
+                    .from_block(start)
+                    .to_block(last);
+                let logs = tokio::time::timeout(TIMEOUT, l1_provider.get_logs(&filter))
+                    .await
+                    .map_err(|_| eyre::eyre!("timed out after {TIMEOUT:?}"))
+                    .and_then(|logs| logs.map_err(eyre::Report::from))
+                    .wrap_err_with(|| {
+                        format!("failed to fetch portal logs in Tempo blocks {start}..={last}")
+                    })
+                    .inspect_err(|_| self.chunk = (self.chunk / 2).max(1))?;
+                for log in &logs {
+                    log.block_number
+                        .ok_or_eyre("portal log without a block number")?;
+                }
+                self.logs.extend(logs);
+                self.end = last + 1;
+                self.chunk = self.chunk.saturating_mul(2).min(PORTAL_LOG_BLOCK_CHUNK);
+            }
+        }
+        let count = self
+            .logs
+            .partition_point(|log| log.block_number.is_some_and(|number| number <= to));
+        self.from = to + 1;
+        Ok(self.logs.drain(..count).collect())
     }
 }
 
@@ -166,30 +299,6 @@ fn tempo_anchor(receipts: &[TempoReceipt]) -> Option<u64> {
         })
 }
 
-/// Fetches the portal's logs in Tempo blocks `from..=to`, which the Zone imported only once they
-/// were finalized.
-async fn fetch_portal_logs(
-    l1_provider: &DynProvider<TempoNetwork>,
-    portal: Address,
-    from: u64,
-    to: u64,
-) -> eyre::Result<Vec<Log>> {
-    let mut logs = Vec::new();
-    let mut start = from;
-    while start <= to {
-        let end = to.min(start.saturating_add(PORTAL_LOG_BLOCK_CHUNK - 1));
-        let filter = Filter::new()
-            .address(portal)
-            .from_block(start)
-            .to_block(end);
-        logs.extend(l1_provider.get_logs(&filter).await.wrap_err_with(|| {
-            format!("failed to fetch portal logs in Tempo blocks {start}..={end}")
-        })?);
-        start = end + 1;
-    }
-    Ok(logs)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,11 +307,16 @@ mod tests {
     use alloy_provider::ProviderBuilder;
     use alloy_sol_types::SolEvent;
     use alloy_transport::mock::Asserter;
-    use reth_provider::{BlockHashReader as _, BlockNumReader as _, test_utils::MockEthProvider};
+    use reth_provider::{
+        BlockHashReader as _, BlockNumReader as _,
+        test_utils::{ExtendedAccount, MockEthProvider},
+    };
     use tempo_contracts::zones::{
         BatchSubmitted, IZoneInbox, IZoneOutbox, Withdrawal, ZONE_OUTBOX_ADDRESS, ZonePortal,
     };
     use tempo_primitives::{TempoHeader, TempoPrimitives, TempoTxEnvelope, TempoTxType};
+    use zone_precompiles::tempo_state::TEMPO_BLOCK_NUMBER_SLOT;
+    use zone_primitives::constants::TEMPO_STATE_ADDRESS;
     use zone_rpc::types::{DepositState, DepositStatus, WithdrawalState, WithdrawalStatus};
 
     const PORTAL: Address = Address::repeat_byte(0xaa);
@@ -400,6 +514,52 @@ mod tests {
         Withdrawal::sender_tag(USER, *transaction(1, 0, salt).tx_hash(), 1)
     }
 
+    /// The portal logs of the Tempo blocks `block` imports, all in its anchor, or `None` if it
+    /// imports none.
+    fn imported_logs(block: &TestBlock) -> Option<Vec<Log>> {
+        let receipts: Vec<_> = block.transactions.iter().cloned().map(receipt).collect();
+        let anchor = tempo_anchor(&receipts)?;
+        Some(
+            block
+                .portal_logs
+                .iter()
+                .map(|log| Log {
+                    block_number: Some(anchor),
+                    ..log.clone()
+                })
+                .collect(),
+        )
+    }
+
+    /// The `(fromBlock, toBlock)` of each `eth_getLogs` sent to `asserter`, taking them.
+    fn queried_ranges(asserter: &Asserter) -> Vec<(u64, u64)> {
+        asserter
+            .take_requests()
+            .iter()
+            .map(|request| {
+                assert_eq!(request.method(), "eth_getLogs");
+                let params: [Filter; 1] =
+                    serde_json::from_str(request.params().unwrap().get()).unwrap();
+                let [filter] = params;
+                (
+                    filter.get_from_block().unwrap(),
+                    filter.get_to_block().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// Sets the Tempo block the latest state of `provider` imported.
+    fn set_imported(provider: &MockEthProvider<TempoPrimitives>, tempo_block_number: u64) {
+        provider.add_account(
+            TEMPO_STATE_ADDRESS,
+            ExtendedAccount::new(0, U256::ZERO).extend_storage([(
+                TEMPO_BLOCK_NUMBER_SLOT.into(),
+                U256::from(tempo_block_number),
+            )]),
+        );
+    }
+
     /// Appends `blocks` to the canonical chain of `provider`, the first being genesis when it has
     /// none, and queues each block's portal logs on `asserter` if it imports a Tempo block.
     fn extend(
@@ -426,8 +586,8 @@ mod tests {
                 .map(|(index, _)| transaction(number, index, block.salt))
                 .collect();
             let receipts: Vec<_> = block.transactions.iter().cloned().map(receipt).collect();
-            if tempo_anchor(&receipts).is_some() {
-                asserter.push_success(&block.portal_logs);
+            if let Some(logs) = imported_logs(block) {
+                asserter.push_success(&logs);
             }
             provider.add_block(
                 header.hash_slow(),
@@ -455,9 +615,15 @@ mod tests {
         let (provider, asserter) = (MockEthProvider::<TempoPrimitives>::new(), Asserter::new());
         extend(&provider, &asserter, blocks);
         let index = StatusIndex::open(dir.path(), PORTAL).unwrap();
-        apply_through_head(&provider, &l1(&asserter), PORTAL, &index)
-            .await
-            .unwrap();
+        apply_through_head(
+            &provider,
+            &l1(&asserter),
+            PORTAL,
+            &index,
+            &mut PortalLogs::default(),
+        )
+        .await
+        .unwrap();
         index
     }
 
@@ -520,9 +686,15 @@ mod tests {
         for block in chain_a() {
             extend(&provider, &asserter, &[block]);
             let index = StatusIndex::open(dir.path(), PORTAL).unwrap();
-            apply_through_head(&provider, &l1_provider, PORTAL, &index)
-                .await
-                .unwrap();
+            apply_through_head(
+                &provider,
+                &l1_provider,
+                PORTAL,
+                &index,
+                &mut PortalLogs::default(),
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 index.head().unwrap().map(|head| head.number),
                 Some(provider.best_block_number().unwrap())
@@ -556,9 +728,15 @@ mod tests {
         let (provider, asserter) = (MockEthProvider::<TempoPrimitives>::new(), Asserter::new());
         extend(&provider, &Asserter::new(), &chain_b[..3]);
         extend(&provider, &asserter, &chain_b[3..]);
-        apply_through_head(&provider, &l1(&asserter), PORTAL, &index)
-            .await
-            .unwrap();
+        apply_through_head(
+            &provider,
+            &l1(&asserter),
+            PORTAL,
+            &index,
+            &mut PortalLogs::default(),
+        )
+        .await
+        .unwrap();
 
         let fork_tag = Withdrawal::sender_tag(USER, *transaction(3, 0, 1).tx_hash(), 2);
         let sender_tags = [user_sender_tag(0), fork_tag];
@@ -596,9 +774,15 @@ mod tests {
         chain_c.extend(deposits());
         let (provider, asserter) = (MockEthProvider::<TempoPrimitives>::new(), Asserter::new());
         extend(&provider, &asserter, &chain_c);
-        apply_through_head(&provider, &l1(&asserter), PORTAL, &index)
-            .await
-            .unwrap();
+        apply_through_head(
+            &provider,
+            &l1(&asserter),
+            PORTAL,
+            &index,
+            &mut PortalLogs::default(),
+        )
+        .await
+        .unwrap();
 
         let fresh_dir = tempfile::tempdir().unwrap();
         let rebuilt = statuses(&index, &[user_sender_tag(0)]);
@@ -613,6 +797,120 @@ mod tests {
                 &[user_sender_tag(0)]
             )
         );
+    }
+
+    #[tokio::test]
+    async fn backfill_fetches_portal_logs_ahead_in_one_query() {
+        let blocks = chain_a();
+        let (provider, asserter) = (MockEthProvider::<TempoPrimitives>::new(), Asserter::new());
+        let l1_provider = l1(&asserter);
+        let dir = tempfile::tempdir().unwrap();
+        let index = StatusIndex::open(dir.path(), PORTAL).unwrap();
+        let mut portal_logs = PortalLogs::default();
+        // Genesis imports Tempo block 0, and the Zone's latest state then imports Tempo block 20.
+        extend(&provider, &asserter, &blocks[..1]);
+        apply_through_head(&provider, &l1_provider, PORTAL, &index, &mut portal_logs)
+            .await
+            .unwrap();
+        set_imported(&provider, 20);
+        extend(&provider, &Asserter::new(), &blocks[1..]);
+        let logs: Vec<_> = blocks[1..]
+            .iter()
+            .filter_map(imported_logs)
+            .flatten()
+            .collect();
+        asserter.push_success(&logs);
+        apply_through_head(&provider, &l1_provider, PORTAL, &index, &mut portal_logs)
+            .await
+            .unwrap();
+
+        assert_eq!(queried_ranges(&asserter), vec![(1, 20)]);
+        let fresh_dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            statuses(&index, &[user_sender_tag(0)]),
+            statuses(
+                &backfilled(&fresh_dir, &blocks).await,
+                &[user_sender_tag(0)]
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_portal_log_query_halves_the_next_range() {
+        let (provider, asserter) = (MockEthProvider::<TempoPrimitives>::new(), Asserter::new());
+        let l1_provider = l1(&asserter);
+        set_imported(&provider, 10_000);
+        let mut portal_logs = PortalLogs::default();
+        asserter.push_failure_msg("block range too large");
+        let error = portal_logs
+            .take(&provider, &l1_provider, PORTAL, 1, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "failed to fetch portal logs in Tempo blocks 1..=5000"
+        );
+        asserter.push_success(&Vec::<Log>::new());
+        portal_logs
+            .take(&provider, &l1_provider, PORTAL, 1, 1)
+            .await
+            .unwrap();
+
+        assert_eq!(queried_ranges(&asserter), vec![(1, 5_000), (1, 2_500)]);
+        assert_eq!(portal_logs.chunk, PORTAL_LOG_BLOCK_CHUNK);
+    }
+
+    #[tokio::test]
+    async fn hung_portal_log_query_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Accepts connections and never answers.
+        tokio::spawn(async move {
+            let mut connections = Vec::new();
+            loop {
+                connections.push(listener.accept().await.unwrap());
+            }
+        });
+        let l1_provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+            .connect_http(url.parse().unwrap())
+            .erased();
+
+        let error = PortalLogs::default()
+            .take(
+                &MockEthProvider::<TempoPrimitives>::new(),
+                &l1_provider,
+                PORTAL,
+                1,
+                1,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.root_cause().to_string(),
+            format!("timed out after {TIMEOUT:?}")
+        );
+    }
+
+    #[tokio::test]
+    async fn pruned_receipts_stop_the_index_before_their_block() {
+        let (provider, asserter) = (MockEthProvider::<TempoPrimitives>::new(), Asserter::new());
+        extend(&provider, &asserter, &chain_a()[..3]);
+        provider.add_receipts(2, Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let index = StatusIndex::open(dir.path(), PORTAL).unwrap();
+
+        let error = apply_through_head(
+            &provider,
+            &l1(&asserter),
+            PORTAL,
+            &index,
+            &mut PortalLogs::default(),
+        )
+        .await
+        .unwrap_err();
+        let pruned = error.downcast_ref::<Pruned>().unwrap();
+        assert_eq!((pruned.number, pruned.data), (2, "receipts"));
+        assert_eq!(index.head().unwrap().map(|head| head.number), Some(1));
     }
 
     #[test]

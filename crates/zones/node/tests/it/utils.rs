@@ -1469,6 +1469,17 @@ impl ZoneTestNode {
             &node_handle.node.data_dir.data_dir().join("test-rpc-status"),
             portal_address,
         )?);
+        if !portal_address.is_zero() {
+            node_handle
+                .node
+                .task_executor
+                .spawn_task(zone_node::rpc::follow_status_index(
+                    node_handle.node.provider().clone(),
+                    l1_provider.clone(),
+                    portal_address,
+                    rpc_status.clone(),
+                ));
+        }
         let rpc_api_factory = Arc::new(move |config: zone_node::rpc::RedactedRpcConfig| {
             let eth_handlers = eth_handlers.clone();
             let status = rpc_status.clone();
