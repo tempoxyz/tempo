@@ -241,7 +241,13 @@ impl TempoPooledTransaction {
     pub fn keychain_subject(&self) -> Option<KeychainSubject> {
         let aa_tx = self.inner().as_aa()?;
         let keychain_sig = aa_tx.signature().as_keychain()?;
-        let key_id = aa_tx.access_key_id()?.ok()?;
+        // Validation verifies the key on the cached environment's copy. A sender-cache hit at
+        // ingress leaves this envelope's key ID unverified, so reuse the validated copy.
+        let signed = self
+            .cached_tx_env()
+            .and_then(TempoTxEnv::as_aa)
+            .map_or(aa_tx, |validated| validated.inner());
+        let key_id = signed.access_key_id()?.ok()?;
         let fee_token = self.effective_fee_token();
         Some(KeychainSubject {
             account: keychain_sig.user_address,
@@ -1821,6 +1827,30 @@ mod tests {
             assert_eq!(pooled.encoded_length(), expected.encoded_length());
             assert_eq!(cache.get(pooled.hash()), Some(expected.sender()));
         }
+    }
+
+    #[test]
+    fn keychain_subject_reuses_validated_key_id_after_sender_cache_hit() {
+        let user = Address::random();
+        let access_key = PrivateKeySigner::random();
+        let raw = TxBuilder::aa(user)
+            .build_keychain(user, &access_key)
+            .encoded_2718();
+        let cache = SenderRecoveryCache::new(16);
+        TempoPooledTransaction::recover_raw_transaction_with_cache(&raw, &cache).unwrap();
+        let pooled =
+            TempoPooledTransaction::recover_raw_transaction_with_cache(&raw, &cache).unwrap();
+
+        // Validation caches the transaction environment.
+        pooled.tx_env();
+        assert_eq!(
+            pooled.keychain_subject().unwrap().key_id,
+            access_key.address()
+        );
+        // The cache hit skipped recovery, and the subject didn't verify the signature again.
+        let signature = pooled.inner().as_aa().unwrap().signature();
+        let signature = serde_json::to_value(signature.as_keychain().unwrap()).unwrap();
+        assert!(signature["keyId"].is_null());
     }
 
     #[test]
