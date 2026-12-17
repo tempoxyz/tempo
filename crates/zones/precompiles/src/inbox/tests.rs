@@ -1492,13 +1492,16 @@ fn rejected_virtual_deposit_refunds_the_originator_without_crediting() -> eyre::
 }
 
 /// From T16 a failed virtual deposit's bounce-back carries the deposit's `depositHash`, whether
-/// the sequencer rejected it, its address did not resolve or its mint failed.
-#[test_case(false, true, false ; "rejected")]
-#[test_case(false, false, false ; "unresolved")]
-#[test_case(true, false, true ; "mint failed")]
+/// the sequencer rejected it, its address did not resolve, its recipient's org rejected the
+/// originator or its mint failed. Only a deposit that resolved emits `VirtualDepositFailed`.
+#[test_case(false, true, false, false ; "rejected")]
+#[test_case(false, false, false, false ; "unresolved")]
+#[test_case(true, false, true, false ; "identity rejected")]
+#[test_case(true, false, false, true ; "mint failed")]
 fn failed_virtual_deposit_bounce_back_carries_deposit_hash_from_t16(
     registered: bool,
     rejected: bool,
+    identity_enforced: bool,
     blocked: bool,
 ) -> eyre::Result<()> {
     let mut env = virtual_env(TempoHardfork::T16)?;
@@ -1508,6 +1511,12 @@ fn failed_virtual_deposit_bounce_back_carries_deposit_hash_from_t16(
     } else {
         1_000
     };
+    // BOB is in org 0, which accepts no deposits.
+    if identity_enforced {
+        env.write_portal(env.child_header.inner.number, |portal| {
+            portal.identity_enforced.write(true)
+        });
+    }
     if blocked {
         env.with_storage(|| {
             TIP20Token::from_address(PATH_USD_ADDRESS)?.change_transfer_policy_id(
@@ -1532,6 +1541,17 @@ fn failed_virtual_deposit_bounce_back_carries_deposit_hash_from_t16(
     assert_eq!(env.balance(PATH_USD_ADDRESS, BOB), U256::ZERO);
     assert_single_bounce_back(&mut env, VIRTUAL_AMOUNT, ALICE);
     assert_bounce_back_deposit_hash(&mut env, Some(deposit_hash));
+    let failed = env
+        .ctx
+        .logs()
+        .iter()
+        .filter_map(|log| IZoneInbox::VirtualDepositFailed::decode_log(log).ok())
+        .map(|log| (log.data.to, log.data.depositHash))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        failed,
+        Vec::from_iter(registered.then_some((BOB, deposit_hash)))
+    );
     Ok(())
 }
 
