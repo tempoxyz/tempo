@@ -76,7 +76,6 @@ pub(super) struct Metrics {
     pub(super) requests_answered: Counter,
     pub(super) requests_refused: Counter,
     pub(super) requests_unanswered: Counter,
-    pub(super) muted: Counter,
     pub(super) unsolicited: Counter,
     pub(super) disconnects: Counter,
 }
@@ -204,10 +203,6 @@ impl Metrics {
             requests_unanswered: context.counter(
                 "requests_unanswered",
                 "requests of this node that a peer left unanswered",
-            ),
-            muted: context.counter(
-                "muted",
-                "peers whose announcements are ignored after unanswered requests",
             ),
             unsolicited: context.counter(
                 "unsolicited",

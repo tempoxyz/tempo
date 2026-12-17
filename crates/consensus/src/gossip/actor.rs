@@ -78,16 +78,15 @@ const RESCUES_TO_REPLACE: u32 = 8;
 const PARENT_TENURE: Duration = Duration::from_secs(30);
 
 /// How long a peer has to answer a `Get`.
+///
+/// A peer that takes longer is left out until its answer arrives: it is
+/// neither asked again nor grafted, and its announcements are ignored unless
+/// it is the parent. A second `Get` would break the rules of [`Link`].
 const ANSWER_WITHIN: Duration = Duration::from_secs(1);
 
-/// Failures in a row after which a peer is given up on. A peer that leaves this
-/// many requests unanswered has its announcements ignored for [`MUTE`]. A
-/// parent that lets other peers deliver this many rounds before it delivered
-/// one is replaced without regard to [`PARENT_TENURE`].
+/// Rounds that other peers deliver before a parent that has delivered none,
+/// after which the parent is replaced without regard to [`PARENT_TENURE`].
 const STRIKES: u8 = 3;
-
-/// How long the announcements of a peer that does not answer are ignored.
-const MUTE: Duration = Duration::from_secs(60);
 
 /// How long a pruned peer has to confirm with `Choke`.
 const CHOKE_WITHIN: Duration = Duration::from_secs(2);
@@ -164,10 +163,6 @@ struct Peer {
     answer_due: Option<SystemTime>,
     /// When the peer must have confirmed this node's prune.
     choke_due: Option<SystemTime>,
-    /// Requests the peer left unanswered since it last answered one.
-    strikes: u8,
-    /// Until when the peer's announcements are ignored.
-    muted_until: Option<SystemTime>,
     /// When the peer last refused a graft or stopped pushing.
     refused_at: Option<SystemTime>,
     /// Rounds whose certificate the driver verified from this peer before the
@@ -189,8 +184,6 @@ impl Peer {
             answered_at: None,
             answer_due: None,
             choke_due: None,
-            strikes: 0,
-            muted_until: None,
             refused_at: None,
             firsts: 0,
         }
@@ -205,11 +198,16 @@ impl Peer {
         self.seen_round = Some(round);
     }
 
-    /// Whether a follower may graft this peer or ask it for a certificate.
-    fn is_usable(&self, now: SystemTime) -> bool {
-        self.version == Version::V2
-            && self.link.is_idle()
-            && self.muted_until.is_none_or(|until| until <= now)
+    /// Whether the peer left a request unanswered for longer than
+    /// [`ANSWER_WITHIN`].
+    fn is_silent(&self) -> bool {
+        self.link.is_asked() && self.answer_due.is_none()
+    }
+
+    /// Whether a follower may graft this peer, or ask it for a certificate
+    /// once it answered the last request.
+    fn is_usable(&self) -> bool {
+        self.version == Version::V2 && self.link.is_idle() && !self.is_silent()
     }
 
     /// Offers a certificate if the peer has not seen its round or a later one.
@@ -556,7 +554,6 @@ where
         };
         if state.version == Version::V2 {
             state.answer_due = None;
-            state.strikes = 0;
         }
         let receipt = self.metrics.received(source, round);
 
@@ -662,12 +659,13 @@ where
             return;
         }
         // While a certificate waits for its epoch, newer ones would wait too.
-        if behind || state.muted_until.is_some_and(|until| until > now) {
+        // A silent parent is still heard, so that it is pruned for announcing.
+        if behind || (state.is_silent() && !state.link.is_grafted()) {
             return;
         }
 
         self.metrics.announced(round, now);
-        let graftable = state.is_usable(now)
+        let graftable = state.is_usable()
             && state
                 .refused_at
                 .is_none_or(|refused| refused + REGRAFT_AFTER <= now);
@@ -919,14 +917,10 @@ where
 
         let mut silent = Vec::new();
         for (peer, state) in &mut self.peers {
+            // The request stays open on the link, which leaves the peer out
+            // until it answers.
             if state.answer_due.take_if(|due| *due <= now).is_some() {
                 self.metrics.requests_unanswered.inc();
-                state.strikes += 1;
-                if state.strikes >= STRIKES {
-                    state.strikes = 0;
-                    state.muted_until = Some(now + MUTE);
-                    self.metrics.muted.inc();
-                }
             }
             if state.choke_due.take_if(|due| *due <= now).is_some() {
                 silent.push(*peer);
@@ -968,7 +962,7 @@ where
         let usable = self
             .peers
             .get(&awaited.announcer)
-            .is_some_and(|state| state.is_usable(now) && state.answer_due.is_none());
+            .is_some_and(|state| state.is_usable() && !state.link.is_asked());
         let after = self.latest_verified_round;
         if usable && self.send(awaited.announcer, &v2::Message::Get { after }) {
             let state = self
@@ -1005,7 +999,7 @@ where
             .filter(|(peer, state)| {
                 **peer != parent.peer
                     && state.firsts > 0
-                    && state.is_usable(now)
+                    && state.is_usable()
                     && state
                         .refused_at
                         .is_none_or(|refused| refused + REGRAFT_AFTER <= now)

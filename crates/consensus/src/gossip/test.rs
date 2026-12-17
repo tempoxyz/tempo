@@ -1680,11 +1680,11 @@ fn late_certificate_is_requested_from_the_announcer() {
     });
 }
 
-/// A peer that announces and then leaves three requests unanswered is ignored
-/// for a minute. A peer that refuses is not.
+/// A peer that leaves a request unanswered is not asked again, so that two
+/// answers never wait for it together. A peer that refuses is asked again.
 #[test_case(false => 4)]
-#[test_case(true => 3)]
-fn unanswered_requests_mute_the_announcer(silent: bool) -> usize {
+#[test_case(true => 1)]
+fn unanswered_request_is_not_repeated(silent: bool) -> usize {
     deterministic::Runner::default().start(|mut context| async move {
         let mut rig = start(&mut context);
         adopt_parent(&context, &mut rig, peer(1), 5).await;
@@ -1701,12 +1701,83 @@ fn unanswered_requests_mute_the_announcer(silent: bool) -> usize {
 
         assert!(rig.peer_control.penalized().is_empty());
         assert!(rig.peer_control.disconnected().is_empty());
-        assert_eq!(metric(&context, "gossip_muted_total"), i64::from(silent),);
+        assert_eq!(
+            metric(&context, "gossip_requests_unanswered_total"),
+            i64::from(silent),
+        );
         heard(&mut rig, peer(2))
             .into_iter()
             .filter(|message| matches!(message, v2::Message::Get { .. }))
             .count()
     })
+}
+
+/// The answer to an overdue request is still accepted, and the peer is asked
+/// again once it arrived.
+#[test_traced]
+fn late_answer_lets_the_peer_be_asked_again() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        adopt_parent(&context, &mut rig, peer(1), 5).await;
+        rig.connect(peer(2), Version::V2);
+
+        say(&rig, peer(2), v2::Message::Announce(round(6))).await;
+        context.sleep(Duration::from_millis(1400)).await;
+        say(&rig, peer(2), v2::Message::Announce(round(7))).await;
+        context.sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            heard(&mut rig, peer(2)),
+            [v2::Message::Get { after: round(5) }]
+        );
+        assert_eq!(metric(&context, "gossip_requests_unanswered_total"), 1);
+
+        rig.sink.answer(Ok(()));
+        say(&rig, peer(2), v2::Message::Finalization(rig.certificate(7))).await;
+        wait_until(&context, || metric(&context, "gossip_settled_total") == 2).await;
+        assert_eq!(delivery_counts(&context, "v2_get"), (1, 1));
+
+        say(&rig, peer(2), v2::Message::Announce(round(8))).await;
+        context.sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            heard(&mut rig, peer(2)),
+            [
+                v2::Message::Get { after: round(5) },
+                v2::Message::Get { after: round(7) }
+            ]
+        );
+        assert!(rig.peer_control.disconnected().is_empty());
+    });
+}
+
+/// A peer that was grafted before its answer was due, and then neither
+/// answers nor pushes, is pruned as a parent that announces.
+#[test_traced]
+fn silent_parent_is_still_pruned_for_announcing() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        adopt_parent(&context, &mut rig, peer(1), 5).await;
+        rig.connect(peer(2), Version::V2);
+
+        say(&rig, peer(2), v2::Message::Announce(round(6))).await;
+        context.sleep(Duration::from_millis(400)).await;
+        rig.disconnect(peer(1));
+        wait_until(&context, || metric(&context, "gossip_parent_present") == 0).await;
+        say(&rig, peer(2), v2::Message::Announce(round(7))).await;
+        context.sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            heard(&mut rig, peer(2)),
+            [v2::Message::Get { after: round(5) }, v2::Message::Graft]
+        );
+        assert_eq!(metric(&context, "gossip_requests_unanswered_total"), 1);
+
+        say(&rig, peer(2), v2::Message::Announce(round(8))).await;
+        context.sleep(Duration::from_millis(400)).await;
+        assert_eq!(heard(&mut rig, peer(2)).last(), Some(&v2::Message::Prune));
+
+        context.sleep(Duration::from_secs(2)).await;
+        assert_eq!(rig.peer_control.disconnected(), [peer(2)]);
+        assert!(rig.peer_control.penalized().is_empty());
+    });
 }
 
 /// A parent that another peer was faster than in 8 of the last 32 rounds is

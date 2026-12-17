@@ -944,10 +944,10 @@ fn flooder_is_disconnected_after_one_certificate() {
     }
 }
 
-/// A peer that announces rounds it cannot deliver is asked three times and then
+/// A peer that announces rounds it cannot deliver is asked once and then
 /// ignored. Followers keep their parent and keep up.
 #[test]
-fn liar_is_muted_after_three_requests() {
+fn liar_is_asked_once() {
     const ROUNDS: u64 = 14;
     let observations = with_adversary(Adversary::Liar, false, ROUNDS);
 
@@ -955,7 +955,7 @@ fn liar_is_muted_after_three_requests() {
     assert_eq!(observations.disconnected, []);
     for follower in 1..5 {
         assert!(observations.lag(follower, 2..=ROUNDS) < Duration::from_millis(500));
-        assert_eq!(observations.requested[&follower], 3);
+        assert_eq!(observations.requested[&follower], 1);
         assert_eq!(observations.grafted[&follower], 1);
     }
 }

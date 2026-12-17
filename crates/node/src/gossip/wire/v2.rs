@@ -46,8 +46,9 @@
 //!   refuses with `Choke`.
 //! - A puller sends `Prune` to end a graft. The pusher confirms with `Choke`.
 //!   A pusher may also end a graft on its own, with `Choke`.
-//! - A puller that is not grafted sends `Get` to ask for one certificate. The
-//!   pusher answers each `Get` with one `Finalization` or one `Choke`.
+//! - A puller that is not grafted sends `Get` to ask for one certificate, and
+//!   no other `Get` until that one is answered. The pusher answers each `Get`
+//!   with one `Finalization` or one `Choke`.
 //! - A pusher sends `Finalization` only as the answer to a `Get` or while a
 //!   graft is in force. A puller that receives one it did not ask for closes
 //!   the connection.

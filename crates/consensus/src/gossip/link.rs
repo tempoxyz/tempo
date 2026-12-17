@@ -14,13 +14,16 @@
 //!
 //! - The puller sends `Graft` or `Get` only while it is not grafted, and
 //!   `Prune` only while it is.
+//! - The puller sends `Get` only once its last `Get` was answered. The
+//!   answers to two requests could otherwise wait in the transport together
+//!   and leave as one.
 //! - The pusher answers every `Get` with a certificate or a `Choke`.
 //! - The pusher sends `Choke` to refuse a `Graft`, and whenever it stops
 //!   pushing, whether it was pruned or decided to stop.
 //!
 //! A `Choke` does not say which request it answers. Answers arrive in the
-//! order of their requests, so a `Choke` answers the oldest unanswered
-//! `Get` if there is one, and otherwise ends the graft.
+//! order of their requests, so a `Choke` answers the unanswered `Get` if
+//! there is one, and otherwise ends the graft.
 
 /// What this node asked the peer to push.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,16 +66,22 @@ pub(super) enum Source {
 #[derive(Debug, Default)]
 pub(super) struct Link {
     pull: Pull,
-    /// `Get`s this node sent that the peer has not answered.
-    asked: u8,
+    /// Whether this node sent a `Get` that the peer has not answered.
+    asked: bool,
     /// Whether this node pushes every certificate to the peer.
     pushing: bool,
 }
 
 impl Link {
-    /// Whether this node may send `Graft` or `Get`.
+    /// Whether this node may send `Graft`, or `Get` once its last one was
+    /// answered.
     pub(super) fn is_idle(&self) -> bool {
         self.pull == Pull::Idle
+    }
+
+    /// Whether the peer has not answered this node's `Get`.
+    pub(super) fn is_asked(&self) -> bool {
+        self.asked
     }
 
     /// Whether this node asked the peer to push and has not pruned it.
@@ -92,16 +101,16 @@ impl Link {
         self.pull = Pull::Pruning;
     }
 
-    /// Records that this node sent `Get`. The link must be idle.
+    /// Records that this node sent `Get`. The link must be idle and its last
+    /// `Get` answered.
     pub(super) fn get(&mut self) {
-        debug_assert!(self.is_idle());
-        self.asked = self.asked.saturating_add(1);
+        debug_assert!(self.is_idle() && !self.asked);
+        self.asked = true;
     }
 
     /// Records a `Choke` from the peer and returns what it answered.
     pub(super) fn on_choke(&mut self) -> Choked {
-        if self.asked > 0 {
-            self.asked -= 1;
+        if std::mem::take(&mut self.asked) {
             return Choked::Get;
         }
         match std::mem::take(&mut self.pull) {
@@ -113,8 +122,7 @@ impl Link {
 
     /// Records a certificate and returns its source, or `None` if unsolicited.
     pub(super) fn on_certificate(&mut self) -> Option<Source> {
-        if self.asked > 0 {
-            self.asked -= 1;
+        if std::mem::take(&mut self.asked) {
             return Some(Source::V2Get);
         }
         (self.pull != Pull::Idle).then_some(Source::V2Push)
@@ -162,13 +170,7 @@ mod tests {
         Graft,
         /// The puller prunes, if the rules allow it.
         Prune,
-        /// The puller asks for one certificate, if the rules allow it and its
-        /// last request was answered.
-        ///
-        /// The actor may ask again once a request is a second overdue, which
-        /// this model leaves out. Two answers that wait in the transport
-        /// together would then leave as one, and the puller would count a
-        /// request as unanswered.
+        /// The puller asks for one certificate, if the rules allow it.
         Get,
         /// The pusher has a new certificate.
         Publish,
@@ -265,7 +267,7 @@ mod tests {
                     self.puller.prune();
                     self.to_pusher.push_back(Message::Prune);
                 }
-                Step::Get if self.puller.is_idle() && self.puller.asked == 0 => {
+                Step::Get if self.puller.is_idle() && !self.puller.is_asked() => {
                     self.puller.get();
                     self.to_pusher.push_back(Message::Get);
                 }
@@ -345,7 +347,7 @@ mod tests {
 
             prop_assert!(pair.puller.is_idle() || pair.puller.is_grafted());
             prop_assert_eq!(pair.puller.is_grafted(), pair.pusher.is_pushing());
-            prop_assert_eq!(pair.puller.asked, 0);
+            prop_assert!(!pair.puller.is_asked());
         }
 
         // Bounded work: a puller that never grafts accepts at most one
@@ -358,8 +360,10 @@ mod tests {
             let (mut requests, mut accepted) = (0usize, 0usize);
             for request in sent {
                 if request {
-                    puller.get();
-                    requests += 1;
+                    if !puller.is_asked() {
+                        puller.get();
+                        requests += 1;
+                    }
                 } else if puller.on_certificate().is_some() {
                     accepted += 1;
                 }
