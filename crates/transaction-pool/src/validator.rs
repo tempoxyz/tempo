@@ -737,6 +737,18 @@ where
                     .amm_liquidity_cache
                     .is_active_validator_token(&fee_token)
             {
+                // Pending transactions below the base fee would hold the token's slots for free.
+                let base_fee = self.cached_evm_env.read().block.basefee;
+                if U256::from(transaction.max_fee_per_gas()) < base_fee {
+                    let error = HandlerError::FeeCapLessThanBaseFee {
+                        max_fee_per_gas: U256::from(transaction.max_fee_per_gas()),
+                        base_fee,
+                    };
+                    return TransactionValidationOutcome::Invalid(
+                        transaction,
+                        InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(error)),
+                    );
+                }
                 transaction.set_untrusted_fee_token(fee_token);
             }
         }
@@ -2261,19 +2273,31 @@ mod tests {
         }
     }
 
-    #[test_case(PATH_USD_ADDRESS, false => None)]
-    #[test_case(address!("20C0000000000000000000000000000000000002"), true => None)]
-    #[test_case(address!("20C0000000000000000000000000000000000002"), false => Some(address!("20C0000000000000000000000000000000000002")))]
+    #[test_case(PATH_USD_ADDRESS, false, false => Some(None))]
+    #[test_case(address!("20C0000000000000000000000000000000000002"), true, false => Some(None))]
+    #[test_case(address!("20C0000000000000000000000000000000000002"), false, false => Some(Some(address!("20C0000000000000000000000000000000000002"))))]
+    #[test_case(address!("20C0000000000000000000000000000000000002"), true, true => Some(None))]
+    #[test_case(address!("20C0000000000000000000000000000000000002"), false, true => None; "untrusted below base fee")]
     #[tokio::test]
     async fn caches_untrusted_fee_token(
         fee_token: Address,
         is_validator_token: bool,
-    ) -> Option<Address> {
+        below_base_fee: bool,
+    ) -> Option<Option<Address>> {
         let validator_token = address!("20C0000000000000000000000000000000000003");
-        let transaction = TxBuilder::aa(Address::random())
-            .fee_token(fee_token)
-            .build();
-        let mut validator = setup_validator(&transaction, 1);
+        let mut transaction = TxBuilder::aa(Address::random()).fee_token(fee_token);
+        let mut tip_timestamp = 1;
+        if below_base_fee {
+            transaction = transaction
+                .max_fee(u128::from(TEMPO_T7_BASE_FEE_FLOOR))
+                .max_priority_fee(0);
+            tip_timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+        }
+        let transaction = transaction.build();
+        let mut validator = setup_validator(&transaction, tip_timestamp);
 
         let provider = validator.client();
         let usd_currency_value =
@@ -2316,10 +2340,19 @@ mod tests {
         let outcome = validator
             .validate_transaction(TransactionOrigin::External, transaction)
             .await;
-        let TransactionValidationOutcome::Valid { transaction, .. } = outcome else {
-            panic!("expected a valid transaction, got {outcome:?}");
-        };
-        transaction.transaction().untrusted_fee_token()
+        match outcome {
+            TransactionValidationOutcome::Valid { transaction, .. } => {
+                Some(transaction.transaction().untrusted_fee_token())
+            }
+            TransactionValidationOutcome::Invalid(_, err) => {
+                assert!(
+                    err.to_string().contains("base fee"),
+                    "unexpected error: {err}"
+                );
+                None
+            }
+            outcome => panic!("unexpected outcome: {outcome:?}"),
+        }
     }
 
     #[tokio::test]
