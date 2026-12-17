@@ -3,6 +3,7 @@ use alloy_rpc_client::{ConnectionConfig, RpcClient, WebSocketConfig};
 use alloy_transport::{
     Authorization, BoxTransport, IntoBoxTransport, TransportErrorKind, TransportResult,
 };
+use futures::FutureExt as _;
 use std::time::Duration;
 use tempo_alloy::TempoNetwork;
 use tower::{Layer, layer::util::Identity};
@@ -57,14 +58,16 @@ where
 }
 
 /// Awaits an L1 `request`, failing with a transport error carrying `message` after `timeout`.
-pub(crate) async fn with_timeout<T>(
+///
+/// Not an `async fn`, which would hold both `request` and its timeout future and grow the
+/// already large node launch future enough to overflow a 2 MiB stack in debug builds.
+pub(crate) fn with_timeout<'a, T>(
     timeout: Duration,
-    request: impl IntoFuture<Output = TransportResult<T>>,
-    message: &str,
-) -> TransportResult<T> {
+    request: impl IntoFuture<Output = TransportResult<T>> + 'a,
+    message: &'a str,
+) -> impl Future<Output = TransportResult<T>> + 'a {
     tokio::time::timeout(timeout, request)
-        .await
-        .unwrap_or_else(|_| Err(TransportErrorKind::custom_str(message)))
+        .map(|result| result.unwrap_or_else(|_| Err(TransportErrorKind::custom_str(message))))
 }
 
 /// Connects an L1 [`DynProvider`] within [`TIMEOUT`], with optional WS reconnects.
