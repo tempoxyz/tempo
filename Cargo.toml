@@ -29,12 +29,6 @@ members = [
   "crates/fuzz-types",
   "crates/node",
   "crates/node-launcher",
-  "crates/evmdb-archive/archive-primitives",
-  "crates/evmdb-archive/archive-io",
-  "crates/evmdb-archive/archive-manifest",
-  "crates/evmdb-archive/archive-static",
-  "crates/evmdb-archive/archive-index",
-  "crates/evmdb-archive/archive-engine",
   "crates/reth-tempodb",
   "crates/nitro-attestation",
   "crates/nitro-attestation/fuzz",
@@ -226,12 +220,12 @@ aws-lc-rs = { version = "1.17.0", default-features = false, features = ["alloc",
 tempo-alloy = { path = "crates/alloy" }
 tempo-node = { path = "crates/node" }
 tempo-node-launcher = { path = "crates/node-launcher" }
-archive-primitives = { path = "crates/evmdb-archive/archive-primitives" }
-archive-io = { path = "crates/evmdb-archive/archive-io" }
-archive-manifest = { path = "crates/evmdb-archive/archive-manifest" }
-archive-static = { path = "crates/evmdb-archive/archive-static" }
-archive-index = { path = "crates/evmdb-archive/archive-index" }
-archive-engine = { path = "crates/evmdb-archive/archive-engine" }
+archive-primitives = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
+archive-io = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
+archive-manifest = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
+archive-static = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
+archive-index = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
+archive-engine = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
 reth-tempodb = { path = "crates/reth-tempodb" }
 tempo-nitro-attestation = { path = "crates/nitro-attestation", default-features = false }
 tempo-chainspec = { path = "crates/chainspec", default-features = false }
