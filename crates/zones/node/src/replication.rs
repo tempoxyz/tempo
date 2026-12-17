@@ -471,8 +471,10 @@ pub(crate) fn decode_peer_block(encoded: &[u8]) -> eyre::Result<PeerBlock> {
         let mut deserializer = minicbor_serde::Deserializer::from(minicbor::Decoder::new(
             &input[..depth_check.position()],
         ));
-        let proof = serde::Deserialize::deserialize(&mut deserializer)?;
+        let proof: StoredBlockProof = serde::Deserialize::deserialize(&mut deserializer)?;
         input = &input[deserializer.decoder().position()..];
+        // Reject unsupported witness formats before the block is executed.
+        proof.validate()?;
         Some(proof)
     } else {
         None
@@ -793,7 +795,7 @@ mod tests {
             }
         );
         let mut proof = StoredBlockProof {
-            format_version: 2,
+            format_version: 1,
             witness: Default::default(),
         };
         proof.witness.block_number = 42;
@@ -847,10 +849,11 @@ mod tests {
     #[test]
     fn witness_envelope_rejects_truncation_trailing_data_and_unknown_formats() {
         let bare = alloy_rlp::encode(Block::default());
-        let proof = StoredBlockProof {
-            format_version: 2,
+        let mut proof = StoredBlockProof {
+            format_version: 1,
             witness: Default::default(),
         };
+        proof.witness.block_number = 1;
         let encoded = witness_envelope(bare.clone(), &proof);
         for len in EncodedBlock::WITNESS_PREFIX.len()..encoded.len() {
             assert!(
@@ -871,6 +874,14 @@ mod tests {
         json.extend_from_slice(&bare);
         serde_json::to_writer(&mut json, &proof).unwrap();
         assert!(decode_peer_block(&json).is_err());
+
+        proof.format_version = 2;
+        assert_eq!(
+            decode_peer_block(&witness_envelope(bare, &proof))
+                .unwrap_err()
+                .to_string(),
+            "unsupported proof format version 2"
+        );
     }
 
     #[test]
