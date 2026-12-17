@@ -332,8 +332,8 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
             .await?;
         assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
     }
-    for (org, admin) in org_admins {
-        assert_eq!(registrar.identity().orgAdmin(org).call().await?, admin);
+    for (org, admin) in [(org_a, &admin_a), (org_b, &admin_b)] {
+        assert_eq!(admin.identity().orgAdmin(org).call().await?, admin.address);
     }
     // Only the registrar creates orgs.
     let create = IZoneIdentity::createOrgCall {
@@ -358,7 +358,7 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
     }
     assert_eq!(alice.identity().orgOf(alice.address).call().await?, org_a);
-    // Membership is private to the account, its org's admin and the registrar.
+    // Membership is private to the account and its org's admin and readers.
     let org_of = IZoneIdentity::orgOfCall {
         account: alice.address,
     };
@@ -970,10 +970,7 @@ async fn test_cross_org_deposit_transfer_and_settlement() -> eyre::Result<()> {
                 },
             )
             .await?;
-        assert_eq!(
-            registrar.identity().orgAdmin(org).call().await?,
-            admin.address
-        );
+        assert_eq!(admin.identity().orgAdmin(org).call().await?, admin.address);
         admin
             .execute(
                 ZONE_IDENTITY_ADDRESS,
