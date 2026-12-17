@@ -1886,7 +1886,7 @@ interface IZoneFactory {
 interface IZonePortal {
     // Events
     event DepositMade(
-        bytes32 indexed newCurrentDepositQueueHash,
+        bytes32 indexed depositHash,
         address indexed sender,
         address token,
         uint128 netAmount,

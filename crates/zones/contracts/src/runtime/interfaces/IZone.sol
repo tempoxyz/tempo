@@ -544,7 +544,7 @@ interface IZonePortal {
 
     /// @notice Emitted when a deposit is made (recipient/memo not revealed)
     event DepositMade(
-        bytes32 indexed newCurrentDepositQueueHash,
+        bytes32 indexed depositHash,
         address indexed sender,
         address token,
         uint128 netAmount,
@@ -561,7 +561,7 @@ interface IZonePortal {
 
     /// @notice TIP-1094: a TIP-20 transfer to a zone deposit address was queued
     event VirtualDepositMade(
-        bytes32 indexed newCurrentDepositQueueHash,
+        bytes32 indexed depositHash,
         address indexed originator,
         address token,
         address destination,

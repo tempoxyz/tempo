@@ -34,7 +34,7 @@
   {
     "type":"event", "name":"DepositMade", "anonymous":false,
     "inputs":[
-      {"name":"newCurrentDepositQueueHash","type":"bytes32","indexed":true},
+      {"name":"depositHash","type":"bytes32","indexed":true},
       {"name":"sender","type":"address","indexed":true},
       {"name":"token","type":"address","indexed":false},
       {"name":"netAmount","type":"uint128","indexed":false},

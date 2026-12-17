@@ -82,7 +82,7 @@ scenario:
         abi: ZoneInbox
         event: DepositProcessed
         where:
-          depositHash: { var: deposit_made.args.newCurrentDepositQueueHash }
+          depositHash: { var: deposit_made.args.depositHash }
           sender: { var: account.address }
           to: "${ZONES_BENCH_SEQUENCER_ADDRESS}"
           token: "${ZONES_BENCH_TOKEN}"
