@@ -826,7 +826,7 @@ where
             whitelist_removals = updates.whitelist_removals.len(),
             "Processing transaction invalidation events"
         );
-        let evicted = {
+        let eviction = {
             let all_txs = all_txs.get_or_insert_with(|| pool.all_transactions());
             pool.evict_invalidated_transactions_from(
                 &updates,
@@ -838,8 +838,15 @@ where
         };
         metrics
             .transactions_invalidated
-            .increment(evicted.len() as u64);
-        removed_txs.push(evicted);
+            .increment(eviction.evicted.len() as u64);
+        removed_txs.push(eviction.evicted);
+        if !eviction.unchecked.is_empty() {
+            let dropped = revalidation_queue.extend(pool.remove_transactions(eviction.unchecked));
+            if dropped > 0 {
+                metrics.revalidation_dropped.increment(dropped as u64);
+                debug!(target: "txpool", dropped, "Revalidation queue full, dropped transactions");
+            }
+        }
         metrics
             .invalidation_eviction_duration_seconds
             .record(invalidation_start.elapsed());

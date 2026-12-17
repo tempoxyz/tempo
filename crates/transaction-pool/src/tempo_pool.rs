@@ -245,6 +245,7 @@ where
 
         let all_txs = self.all_transactions();
         self.evict_invalidated_transactions_from(updates, all_txs.iter(), None)
+            .evicted
     }
 
     /// See [`Self::evict_invalidated_transactions`]; returns the removed transactions so
@@ -254,9 +255,9 @@ where
         updates: &crate::maintain::TempoPoolUpdates,
         transactions: impl IntoIterator<Item = &'a Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
         expiry_cutoff: Option<u64>,
-    ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
+    ) -> Eviction {
         if !updates.has_invalidation_events() && expiry_cutoff.is_none() {
-            return Vec::new();
+            return Eviction::default();
         }
 
         // Fetch state provider if any check needs on-chain reads:
@@ -316,6 +317,7 @@ where
         };
 
         let mut to_remove = Vec::new();
+        let mut unchecked = Vec::new();
         let mut revoked_count = 0;
         let mut key_authorization_target_count = 0;
         let mut spending_limit_count = 0;
@@ -333,7 +335,8 @@ where
         // Liquidity is only re-checked when admission checks it.
         let check_liquidity = !self.reth_pool.validator().validator().disable_fee_amm_check;
         let has_transfer_policy_updates = !updates.transfer_policy_updates.is_empty();
-        let mut fee_payer_authorized_cache: HashMap<(Address, Address), bool> = HashMap::default();
+        let mut fee_payer_authorized_cache: HashMap<(Address, Address), Option<bool>> =
+            HashMap::default();
         let has_keychain_subject_updates = updates.has_keychain_subject_updates();
         let has_key_authorization_target_updates =
             !updates.key_authorization_target_changes.is_empty();
@@ -449,25 +452,32 @@ where
             // A quote token change can remove the route through the old quote token, so
             // transactions paying in that token get the same re-check. The AMM cache already
             // dropped the stale quote token in `on_new_state`.
-            if check_liquidity
-                && (has_active_validator_token_changes
-                    || has_quote_token_updates
-                        && updates
-                            .quote_token_updates
-                            .contains(&tx.transaction.effective_fee_token()))
-                && let Some(ref provider) = state_provider
-            {
+            let quote_token_updated = has_quote_token_updates
+                && updates
+                    .quote_token_updates
+                    .contains(&tx.transaction.effective_fee_token());
+            if check_liquidity && (has_active_validator_token_changes || quote_token_updated) {
                 let user_token = tx.transaction.effective_fee_token();
                 let cost = tx.transaction.fee_token_cost();
 
-                match amm_cache.has_enough_liquidity(user_token, cost, provider) {
-                    Ok(true) => {}
-                    Ok(false) => {
+                match state_provider
+                    .as_ref()
+                    .map(|provider| amm_cache.has_enough_liquidity(user_token, cost, provider))
+                {
+                    Some(Ok(true)) => {}
+                    Some(Ok(false)) => {
                         to_remove.push(*tx.hash());
                         liquidity_count += 1;
                         continue;
                     }
-                    Err(_) => continue,
+                    // The old route may be gone, so a check that can't run hands the
+                    // transaction to full revalidation instead of keeping it.
+                    _ if quote_token_updated => {
+                        unchecked.push(*tx.hash());
+                        continue;
+                    }
+                    Some(Err(_)) => continue,
+                    None => {}
                 }
             }
 
@@ -515,22 +525,33 @@ where
             // Zero-fee transactions skip fee collection and its policy authorization.
             if has_transfer_policy_updates
                 && !tx.transaction.fee_token_cost().is_zero()
-                && let Some(ref mut provider) = state_provider
+                && updates
+                    .transfer_policy_updates
+                    .contains(&tx.transaction.effective_fee_token())
             {
                 let fee_token = tx.transaction.effective_fee_token();
-                if updates.transfer_policy_updates.contains(&fee_token) {
-                    let fee_payer = tx
-                        .transaction
-                        .fee_payer()
-                        .unwrap_or_else(|_| tx.transaction.sender());
-                    let authorized = *fee_payer_authorized_cache
+                let fee_payer = tx
+                    .transaction
+                    .fee_payer()
+                    .unwrap_or_else(|_| tx.transaction.sender());
+                let authorized = state_provider.as_mut().and_then(|provider| {
+                    *fee_payer_authorized_cache
                         .entry((fee_token, fee_payer))
                         .or_insert_with(|| {
-                            is_fee_payer_authorized(provider, fee_token, fee_payer, spec)
-                        });
-                    if !authorized {
+                            is_fee_payer_authorized(provider, fee_token, fee_payer, spec).ok()
+                        })
+                });
+                match authorized {
+                    Some(true) => {}
+                    Some(false) => {
                         to_remove.push(*tx.hash());
                         transfer_policy_count += 1;
+                        continue;
+                    }
+                    // A policy that can't be read hands the transaction to full revalidation
+                    // instead of keeping it.
+                    None => {
+                        unchecked.push(*tx.hash());
                         continue;
                     }
                 }
@@ -624,13 +645,14 @@ where
             }
         }
 
-        if to_remove.is_empty() {
-            return Vec::new();
+        if to_remove.is_empty() && unchecked.is_empty() {
+            return Eviction::default();
         }
 
         tracing::debug!(
             target: "txpool",
             total = to_remove.len(),
+            unchecked = unchecked.len(),
             revoked_count,
             key_authorization_target_count,
             spending_limit_count,
@@ -645,7 +667,10 @@ where
             transfer_policy_count,
             "Evicting invalidated or expired transactions"
         );
-        self.remove_transactions(to_remove)
+        Eviction {
+            evicted: self.remove_transactions(to_remove),
+            unchecked,
+        }
     }
 
     /// Delays a validated transaction in the delayed sub-pool until `valid_after`.
@@ -1818,30 +1843,36 @@ fn get_recipient_policy_ids(
 
 /// Returns whether `fee_payer` may pay fees in `fee_token` under the token's current transfer
 /// policy, matching the authorization `TipFeeManager::collect_fee_pre_tx` enforces.
-///
-/// Read errors count as authorized, so a failed read never evicts.
 fn is_fee_payer_authorized(
     provider: &mut impl StateProvider,
     fee_token: Address,
     fee_payer: Address,
     spec: TempoHardfork,
-) -> bool {
-    provider
-        .with_read_only_storage_ctx(
-            spec,
-            StorageActions::disabled(),
-            || -> TempoPrecompileResult<bool> {
-                let token = TIP20Token::from_address(fee_token)?;
-                // TIP-1042: T8 fee collection exempts the fee manager recipient.
-                if spec.is_t8() {
-                    let policy_id = token.transfer_policy_id()?;
-                    TIP403Registry::new().is_authorized_as(policy_id, fee_payer, AuthRole::sender())
-                } else {
-                    token.is_transfer_authorized(fee_payer, TIP_FEE_MANAGER_ADDRESS)
-                }
-            },
-        )
-        .unwrap_or(true)
+) -> TempoPrecompileResult<bool> {
+    provider.with_read_only_storage_ctx(
+        spec,
+        StorageActions::disabled(),
+        || -> TempoPrecompileResult<bool> {
+            let token = TIP20Token::from_address(fee_token)?;
+            // TIP-1042: T8 fee collection exempts the fee manager recipient.
+            if spec.is_t8() {
+                let policy_id = token.transfer_policy_id()?;
+                TIP403Registry::new().is_authorized_as(policy_id, fee_payer, AuthRole::sender())
+            } else {
+                token.is_transfer_authorized(fee_payer, TIP_FEE_MANAGER_ADDRESS)
+            }
+        },
+    )
+}
+
+/// Result of [`TempoTransactionPool::evict_invalidated_transactions_from`].
+#[derive(Debug, Default)]
+pub(crate) struct Eviction {
+    /// Transactions removed from the pool as invalid or expired.
+    pub(crate) evicted: Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
+    /// Transactions still in the pool whose fee token changed policy or quote token, but whose
+    /// in-place check couldn't read state. The caller should remove and revalidate them.
+    pub(crate) unchecked: Vec<TxHash>,
 }
 
 #[cfg(test)]
@@ -3365,16 +3396,10 @@ mod tests {
 
         let mut state = provider.latest().unwrap();
         assert_eq!(
-            is_fee_payer_authorized(&mut state, fee_token, fee_payer, spec),
+            is_fee_payer_authorized(&mut state, fee_token, fee_payer, spec).unwrap(),
             authorized
         );
-        // Read errors count as authorized, so an unlisted payer shows the policy was read.
-        assert!(!is_fee_payer_authorized(
-            &mut state,
-            fee_token,
-            Address::random(),
-            spec
-        ));
+        assert!(!is_fee_payer_authorized(&mut state, fee_token, Address::random(), spec).unwrap());
     }
 
     #[tokio::test]
@@ -4445,11 +4470,15 @@ mod tests {
 
         let all = pool.all_transactions();
         assert_eq!(
-            tx_hashes(&pool.evict_invalidated_transactions_from(
-                &crate::TempoPoolUpdates::new(),
-                all.iter(),
-                Some(tip + 22),
-            )),
+            tx_hashes(
+                &pool
+                    .evict_invalidated_transactions_from(
+                        &crate::TempoPoolUpdates::new(),
+                        all.iter(),
+                        Some(tip + 22),
+                    )
+                    .evicted
+            ),
             vec![expiring]
         );
 
