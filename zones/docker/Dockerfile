@@ -69,11 +69,15 @@ ENTRYPOINT ["/usr/local/bin/tempo-zone"]
 
 # tempo-zone-xtask: zone provisioning tooling (create-zone, zone-info, deploy-router).
 # Ships the compiled contract artifacts used by provisioning and router deployment.
-FROM base AS tempo-zone-xtask
-ARG RUST_PROFILE=profiling
+# OS packages of tempo-zone-xtask, kept in their own stage so image-scan.yml can scan
+# them without building the Rust binaries.
+FROM base AS tempo-zone-xtask-runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
     jq \
     && rm -rf /var/lib/apt/lists/*
+
+FROM tempo-zone-xtask-runtime AS tempo-zone-xtask
+ARG RUST_PROFILE=profiling
 COPY --from=xtask-builder /app/target/${RUST_PROFILE}/tempo-zone-xtask /usr/local/bin/tempo-xtask
 COPY --from=solidity /root/.foundry/bin/cast /usr/local/bin/cast
 COPY --from=solidity /app/crates/zones/contracts/out /app/crates/zones/contracts/out

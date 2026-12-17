@@ -1,22 +1,32 @@
 name: Image Scan
 
-# Scans the runtime layers of the published Docker images (Debian base and the
-# packages installed on top of it) for known vulnerabilities. Rust dependencies
-# are covered by cargo-deny in lint.yml and by dependency-scan.yml.
+# Scans the OS packages of the published Docker images for known vulnerabilities.
+# Each entry builds the runtime stage an image ships, without the Rust binaries.
+# Rust dependencies are covered by cargo-deny in lint.yml and by dependency-scan.yml.
+# Pull requests run only when they change what is scanned; the weekly run catches
+# vulnerabilities newly fixed upstream in the unchanged images.
 
 permissions: {}
 
 on:
   pull_request:
+    paths:
+      - .github/workflows/image-scan.yml
+      - Dockerfile
+      - zones/docker/Dockerfile
+      - zones/docker/Dockerfile.reproducible
+  schedule:
+    - cron: "23 6 * * 1"
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   trivy:
     name: Trivy (${{ matrix.image.name }})
+    if: ${{ github.event_name != 'schedule' || github.repository == 'tempoxyz/tempo' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -26,12 +36,17 @@ jobs:
       fail-fast: false
       matrix:
         image:
-          # The `base` stage is every runtime image minus the copied Rust binaries,
-          # so the scan needs no cargo build.
+          # tempo, tempo-devnet, tempo-localnet and tempo-xtask (docker-bake.hcl).
           - name: tempo
             dockerfile: Dockerfile
+            target: base
+          # Published from the snapshot-pinned reproducible runtime (zones/docker/docker-bake.hcl).
           - name: tempo-zone
+            dockerfile: zones/docker/Dockerfile.reproducible
+            target: reproducible-runtime-base
+          - name: tempo-zone-xtask
             dockerfile: zones/docker/Dockerfile
+            target: tempo-zone-xtask-runtime
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
@@ -40,17 +55,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build runtime base image
+      - name: Build runtime image
         env:
           DOCKERFILE: ${{ matrix.image.dockerfile }}
-          IMAGE: image-scan/${{ matrix.image.name }}:base
-        run: docker buildx build --file "$DOCKERFILE" --target base --tag "$IMAGE" --load .
+          TARGET: ${{ matrix.image.target }}
+          IMAGE: image-scan/${{ matrix.image.name }}:runtime
+        run: |
+          # Dockerfile.reproducible requires a numeric SOURCE_DATE_EPOCH; other stages ignore it.
+          docker buildx build --file "$DOCKERFILE" --target "$TARGET" \
+            --build-arg SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
+            --tag "$IMAGE" --load .
 
       - name: Scan with Trivy
         uses: tempoxyz/gh-actions/vendor/aquasecurity/trivy-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           version: v0.76.1
-          image-ref: image-scan/${{ matrix.image.name }}:base
+          image-ref: image-scan/${{ matrix.image.name }}:runtime
           scanners: vuln
           severity: CRITICAL,HIGH
           ignore-unfixed: true
