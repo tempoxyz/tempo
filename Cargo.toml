@@ -26,10 +26,7 @@ members = [
   "crates/hardfork",
   "crates/e2e",
   "crates/faucet",
-  "crates/fuzz-engine",
-  "crates/fuzz-harness",
   "crates/fuzz-types",
-  "crates/invariants",
   "crates/node",
   "crates/node-launcher",
   "crates/nitro-attestation",
@@ -52,7 +49,6 @@ members = [
   "crates/zones/checker",
   "crates/zones/evm",
   "crates/zones/exithatch",
-  "crates/zones/fuzz-harness",
   "crates/zones/l1",
   "crates/zones/node",
   "crates/zones/p2p",
@@ -144,6 +140,7 @@ incremental = true
 
 [profile.fuzz]
 inherits = "profiling"
+lto = "off"
 debug-assertions = true
 overflow-checks = true
 
@@ -206,7 +203,6 @@ alloy-chains = "0.2.36"
 alloy-rpc-types-debug = "2.7.0"
 bincode = "1.3.3"
 backon = { version = "1.6", default-features = false, features = ["tokio-sleep"] }
-invariants-core = { git = "https://github.com/tempoxyz/invariants-core", rev = "bce1dca" }
 minicbor = { version = "=2.3.0", default-features = false, features = ["alloc"] }
 minicbor-serde = { version = "=0.7.1", default-features = false, features = ["alloc"] }
 libc = "0.2.186"
@@ -230,9 +226,7 @@ tempo-corpus = { path = "crates/corpus" }
 tempo-consensus-config = { path = "crates/consensus-config", default-features = false }
 tempo-dkg-onchain-artifacts = { path = "crates/dkg-onchain-artifacts", default-features = false }
 tempo-faucet = { path = "crates/faucet", default-features = false }
-tempo-fuzz-engine = { path = "crates/fuzz-engine" }
 tempo-fuzz-types = { path = "crates/fuzz-types", default-features = false }
-tempo-invariants = { path = "crates/invariants" }
 tempo-evm = { path = "crates/evm", default-features = false }
 tempo-eyre = { path = "crates/eyre", default-features = false }
 tempo-hardfork = { path = "crates/hardfork", default-features = false }
@@ -343,7 +337,7 @@ alloy-signer-ledger = "2.7.0"
 alloy-signer-local = "2.7.0"
 alloy-signer-trezor = "2.7.0"
 alloy-transport = "2.7.0"
-alloy-pubsub = "2.7.0"
+alloy-pubsub = "2.9.0"
 
 commonware-actor = "2026.11.0"
 commonware-broadcast = "2026.11.0"
@@ -406,13 +400,13 @@ rand_09 = { package = "rand", version = "0.9" }
 rand_08 = { package = "rand", version = "0.8.5" }
 rand_core = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs"] }
 semver = "1"
 serde = { version = "1.0.228", features = ["derive"], default-features = false }
 serde_json = { version = "1.0.149", features = ["alloc", "raw_value"], default-features = false }
 schnellru = "0.2"
 sha2 = { version = "0.10", default-features = false }
-# SHAKE256 for the TIP-1190 SLH-DSA address derivation; matches slh-dsa's.
+# SHAKE256 for tempo-primitives' HashSLH-DSA rejection test; matches slh-dsa's.
 sha3 = { version = "0.11", default-features = false }
 # SLH-DSA (FIPS 205).
 slh-dsa = { version = "0.2.0", default-features = false }

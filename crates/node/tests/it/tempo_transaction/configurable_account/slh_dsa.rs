@@ -451,11 +451,20 @@ async fn ecdsa_and_slh_dsa_128s_sign_two_of_two() -> eyre::Result<()> {
         let tx = create_basic_aa_tx(chain_id, nonce, vec![noop()], GAS_LIMIT);
         let signature = signed_by_all(ecdsa_account, ecdsa_config.clone(), &tx, &both_ecdsa);
         let ecdsa_send = submit(&mut env, tx, signature, true).await?;
-        // Registered sends of the same shape differ only by the second approval's verification.
+        // Registered sends of the same shape differ only by the second approval's verification
+        // and the calldata of the account and owner addresses they carry.
         if nonce == 1 {
+            let address_gas = |address: Address| -> u64 {
+                address
+                    .iter()
+                    .map(|&byte| if byte == 0 { 4 } else { 16 })
+                    .sum()
+            };
             assert_eq!(
-                slh_send.gas_used() - ecdsa_send.gas_used(),
-                slh_gas - SECP256K1_VERIFY_GAS
+                slh_send.gas_used() + address_gas(ecdsa_account) + address_gas(other.address()),
+                ecdsa_send.gas_used() + slh_gas - SECP256K1_VERIFY_GAS
+                    + address_gas(account)
+                    + address_gas(slh.address())
             );
         }
     }

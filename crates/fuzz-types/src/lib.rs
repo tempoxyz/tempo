@@ -2,11 +2,14 @@
 //! that load it. They are exchanged bincode-encoded across the harness's C ABI;
 //! [`TYPED_HARNESS_SCHEMA_VERSION`] changes with their encoding.
 
-use std::collections::BTreeMap;
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    fmt::{self, Display},
+};
 
 use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use evm2::interpreter::InstrStop;
-pub use invariants_core::{Counts, Violation};
 use serde::{Deserialize, Serialize};
 use tempo_hardfork::{TempoHardfork, constants::moderato::MODERATO_CHAIN_ID};
 
@@ -258,6 +261,41 @@ pub struct TransactionOutcome {
     pub error: ErrorClass,
     pub sender: Option<Address>,
     pub tx_type: Option<u8>,
+}
+
+/// How one check fared, counted per subject.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Counts {
+    /// Subjects judged, zero if the check never applied (no context, a rejecting `when`, off-fork).
+    pub evaluated: u64,
+    /// Subjects whose precondition held, so the verdict asserted something.
+    pub armed: u64,
+    /// Subjects that broke the invariant.
+    pub fired: u64,
+}
+
+impl Counts {
+    /// Adds `other` to these counts.
+    pub fn add(&mut self, other: Self) {
+        self.evaluated += other.evaluated;
+        self.armed += other.armed;
+        self.fired += other.fired;
+    }
+}
+
+/// A subject that broke a check.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Violation {
+    /// The check's ID, owned only once deserialized.
+    pub id: Cow<'static, str>,
+    pub subject: String,
+    pub detail: String,
+}
+
+impl Display for Violation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {} {}", self.id, self.subject, self.detail)
+    }
 }
 
 /// A protocol invariant broken at `scope`.
