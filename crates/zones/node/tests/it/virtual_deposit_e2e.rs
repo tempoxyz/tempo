@@ -214,13 +214,22 @@ async fn test_transfer_to_zone_deposit_address_fits_recommended_gas_limit() -> e
         .get_transaction_count(sender_address)
         .pending()
         .await?;
-    try_join_all((nonce..nonce + fillers).map(|nonce| {
-        let transfer = l1_token.transfer(to, amount).gas(GAS_LIMIT).nonce(nonce);
-        async move {
-            let receipt = transfer.send().await?.get_receipt().await?;
-            eyre::ensure!(receipt.status(), "filler transfer failed");
-            Ok(())
-        }
+    // Submitted in nonce order so the pool never queues more than its limit for the fee token.
+    let mut pending = Vec::new();
+    for nonce in nonce..nonce + fillers {
+        pending.push(
+            l1_token
+                .transfer(to, amount)
+                .gas(GAS_LIMIT)
+                .nonce(nonce)
+                .send()
+                .await?,
+        );
+    }
+    try_join_all(pending.into_iter().map(|pending| async move {
+        let receipt = pending.get_receipt().await?;
+        eyre::ensure!(receipt.status(), "filler transfer failed");
+        Ok(())
     }))
     .await?;
     assert_eq!(portal.depositCount().call().await?, last_in_bucket - 1);
