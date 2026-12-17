@@ -28,6 +28,7 @@ tempo-eyre.workspace = true
 tempo-node = { workspace = true, features = ["default"] }
 tempo-node-launcher.workspace = true
 reth-tempodb.workspace = true
+tempodb-primitives = { path = "/mnt/nvme/work/evmdb/crates/primitives" }
 tempo-consensus.workspace = true
 tempo-consensus-config.workspace = true
 tempo-payload-builder.workspace = true

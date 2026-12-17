@@ -1018,12 +1018,13 @@ pub async fn launch_execution_node<P: AsRef<Path>>(
     };
     let executed_state = tempo_node.executed_state();
 
+    let tempo_db = tempo_node::TempoDb::from(database);
     let builder = if let Some(rocksdb) = rocksdb {
         NodeBuilder::new(node_config)
-            .with_database(database)
+            .with_database(tempo_db)
             .with_rocksdb_provider(rocksdb)
     } else {
-        NodeBuilder::new(node_config).with_database(database)
+        NodeBuilder::new(node_config).with_database(tempo_db)
     }
     .with_launch_context(runtime.clone())
     .node(tempo_node)

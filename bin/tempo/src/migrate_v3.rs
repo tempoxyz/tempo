@@ -21,9 +21,8 @@ use reth_db::open_db_read_only;
 use reth_db_api::{
     cursor::DbCursorRO,
     database::Database,
-    table::Table,
     tables,
-    transaction::{DbTx, DbTxMut},
+    transaction::DbTx,
 };
 use reth_ethereum::tasks::Runtime;
 use reth_provider::{
@@ -108,55 +107,32 @@ where
         // Read optional tip canonical header state_root from static_files (read-only) or MDBX.
         let tip_header_root = read_tip_header_state_root(&mdbx_tx, &data_dir.static_files());
 
+        let _ = batch_size;
+        drop(mdbx_tx);
+        drop(mdbx_db);
+
+        // Execute parallel 256-partition bulk-ingest into EvmdbRadixStore + L2 metadata slab.
+        crate::migrate_v2_to_v3(&mdbx_dir, &target_db_dir, &data_dir.static_files())
+            .wrap_err("bulk v2 -> v3 migration failed")?;
+
+        let mdbx_db = open_db_read_only(&mdbx_dir, Default::default())
+            .wrap_err_with(|| format!("failed to reopen source MDBX at {}", mdbx_dir.display()))?;
+        let mdbx_tx = mdbx_db
+            .tx()
+            .wrap_err("failed to open read-only MDBX transaction")?;
         let tempodb = TempoDbEnv::open(&target_db_dir).wrap_err_with(|| {
             format!(
-                "failed to open destination TempoDB at {}",
+                "failed to reopen migrated TempoDB at {}",
                 target_db_dir.display()
             )
         })?;
-
-        // Stream core v3 state tables.
-        let hashed_accounts = stream_table::<tables::HashedAccounts>(&mdbx_tx, &tempodb, batch_size)
-            .wrap_err("failed streaming HashedAccounts")?;
-        info!(count = hashed_accounts, "Streamed HashedAccounts");
-
-        let hashed_storages = stream_table::<tables::HashedStorages>(&mdbx_tx, &tempodb, batch_size)
-            .wrap_err("failed streaming HashedStorages")?;
-        info!(count = hashed_storages, "Streamed HashedStorages");
-
-        let bytecodes = stream_table::<tables::Bytecodes>(&mdbx_tx, &tempodb, batch_size)
-            .wrap_err("failed streaming Bytecodes")?;
-        info!(count = bytecodes, "Streamed Bytecodes");
-
-        // Stream essential execution metadata & canonical index tables so the datadir boots cleanly.
-        let _ = stream_table::<tables::StageCheckpoints>(&mdbx_tx, &tempodb, batch_size)?;
-        let _ = stream_table::<tables::PruneCheckpoints>(&mdbx_tx, &tempodb, batch_size)?;
-        let _ = stream_table::<tables::VersionHistory>(&mdbx_tx, &tempodb, batch_size)?;
-        let _ = stream_table::<tables::CanonicalHeaders>(&mdbx_tx, &tempodb, batch_size)?;
-        let _ = stream_table::<tables::HeaderNumbers>(&mdbx_tx, &tempodb, batch_size)?;
-        let _ = stream_table::<tables::Headers>(&mdbx_tx, &tempodb, batch_size)?;
-        let _ = stream_table::<tables::BlockBodyIndices>(&mdbx_tx, &tempodb, batch_size)?;
-        let _ = stream_table::<tables::HeaderTerminalDifficulties>(&mdbx_tx, &tempodb, batch_size)?;
-
-        // Persist an atomic checkpoint on disk.
-        tempodb
-            .checkpoint()
-            .wrap_err("failed to checkpoint migrated TempoDB")?;
-
-        // Verify entry counts and state_root against source MDBX (and tip header when present).
+        let radix_sb = tempodb.radix().superblock();
+        let hashed_accounts = radix_sb.total_accounts as usize;
+        let hashed_storages = radix_sb.total_storage_slots as usize;
+        let bytecodes = mdbx_tx.entries::<tables::Bytecodes>()?;
         let tdb_tx = tempodb
             .tx()
             .wrap_err("failed to open read-only TempoDB transaction for verification")?;
-
-        let tdb_accounts = tdb_tx.entries::<tables::HashedAccounts>()?;
-        let tdb_storages = tdb_tx.entries::<tables::HashedStorages>()?;
-        let tdb_bytecodes = tdb_tx.entries::<tables::Bytecodes>()?;
-        ensure!(
-            tdb_accounts == hashed_accounts
-                && tdb_storages == hashed_storages
-                && tdb_bytecodes == bytecodes,
-            "migrated entry count mismatch: HashedAccounts ({tdb_accounts} vs {hashed_accounts}),              HashedStorages ({tdb_storages} vs {hashed_storages}),              Bytecodes ({tdb_bytecodes} vs {bytecodes})"
-        );
 
         info!(threads, "Verifying Ethereum MPT state_root");
         let (_, source_root) = TempoDbParallelRoot::from_db_tx(&mdbx_tx, threads)
@@ -215,38 +191,7 @@ where
     }
 }
 
-fn stream_table<T: Table>(
-    mdbx_tx: &impl DbTx,
-    tempodb: &TempoDbEnv,
-    batch_size: usize,
-) -> eyre::Result<usize> {
-    let mut cursor = mdbx_tx.cursor_read::<T>()?;
-    let mut walker = cursor.walk(None)?;
-    let mut total = 0usize;
-    let mut in_batch = 0usize;
-    let mut tx_mut = tempodb.tx_mut()?;
 
-    while let Some(entry) = walker.next() {
-        let (k, v) = entry?;
-        tx_mut.put::<T>(k, v)?;
-        total += 1;
-        in_batch += 1;
-
-        if in_batch >= batch_size {
-            tx_mut.commit()?;
-            tx_mut = tempodb.tx_mut()?;
-            in_batch = 0;
-        }
-    }
-
-    if in_batch > 0 {
-        tx_mut.commit()?;
-    } else {
-        tx_mut.abort();
-    }
-
-    Ok(total)
-}
 
 fn read_tip_header_state_root(
     mdbx_tx: &impl DbTx,

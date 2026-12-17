@@ -4910,8 +4910,6 @@ dependencies = [
 [[package]]
 name = "evm2"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98278115ebae2ab2e5c169e55fdb5698f23ec1aef3438e62b94e24171a9cf646"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -4930,6 +4928,7 @@ dependencies = [
  "bitflags 2.13.2",
  "blst",
  "c-kzg",
+ "corosensei",
  "derive-where",
  "evm2-macros",
  "k256 0.14.0",
@@ -4951,8 +4950,6 @@ dependencies = [
 [[package]]
 name = "evm2-inspectors"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "798151ffea08880cbdef54b9d72cfe78936e0482ce74b60793c4384d96d71e3e"
 dependencies = [
  "alloy-consensus",
  "alloy-eip2930",
@@ -4976,8 +4973,6 @@ dependencies = [
 [[package]]
 name = "evm2-jit"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "313550df16912d9980c35d936ede193388ede0f283347637611bcb792752dd2b"
 dependencies = [
  "evm2",
  "evm2-jit-backend",
@@ -4992,8 +4987,6 @@ dependencies = [
 [[package]]
 name = "evm2-jit-backend"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "599b437a8367db6578e087d4df94c492ffc6fdefc13457bcf5f8e3f9a18c0d3e"
 dependencies = [
  "eyre",
  "ruint",
@@ -5002,14 +4995,10 @@ dependencies = [
 [[package]]
 name = "evm2-jit-build"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63f231a3755e767e6d174c34317f0993c6d67804f7383510a89b2c328609e5dc"
 
 [[package]]
 name = "evm2-jit-builtins"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64c9287b32f882bea34faebe90b82bdb30f0ab2d4b412a47c5bf0c14bcb3f698"
 dependencies = [
  "alloy-primitives",
  "evm2",
@@ -5022,8 +5011,6 @@ dependencies = [
 [[package]]
 name = "evm2-jit-codegen"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1516b3a211c8aa53c5c8e5f78f43aa568afa457dd046a7b4c5a0e56ed8c2255c"
 dependencies = [
  "alloy-primitives",
  "bitflags 2.13.2",
@@ -5046,8 +5033,6 @@ dependencies = [
 [[package]]
 name = "evm2-jit-context"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8c28117c685064394fe8bc5a039a3fb0e42357d5293072f12ddb4871aecbdcd"
 dependencies = [
  "alloy-primitives",
  "evm2",
@@ -5057,8 +5042,6 @@ dependencies = [
 [[package]]
 name = "evm2-jit-llvm"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55ed09fef753a634b58fadee0f7029d4b909a205b61790ee0b0f1d2a8f483651"
 dependencies = [
  "alloy-primitives",
  "cc",
@@ -5071,12 +5054,9 @@ dependencies = [
 [[package]]
 name = "evm2-jit-runtime"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c05f2e6fcc50a8258775a48cde124d15705d3b42656b772bdf216049f505f7e"
 dependencies = [
  "alloy-primitives",
  "crossbeam-channel",
- "crossbeam-queue",
  "dashmap",
  "derive_more",
  "evm2",
@@ -5098,8 +5078,6 @@ dependencies = [
 [[package]]
 name = "evm2-macros"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4435338995008484abe702c73c351e2b1510aa52426c958ae852cc881e9f3167"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5120,11 +5098,27 @@ dependencies = [
 [[package]]
 name = "evmdb-disk"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
 dependencies = [
  "tempodb-io",
- "tempodb-pages",
  "tempodb-primitives",
+]
+
+[[package]]
+name = "evmdb-radix"
+version = "0.1.0"
+dependencies = [
+ "tempodb-io",
+ "tempodb-primitives",
+ "tempodb-r3",
+]
+
+[[package]]
+name = "evmdb-trie"
+version = "0.1.0"
+dependencies = [
+ "tempodb-io",
+ "tempodb-primitives",
+ "tempodb-r3",
 ]
 
 [[package]]
@@ -12336,7 +12330,10 @@ dependencies = [
  "alloy-signer",
  "alloy-signer-local",
  "alloy-sol-types",
+ "evm2",
  "evmdb-disk",
+ "evmdb-radix",
+ "evmdb-trie",
  "eyre",
  "metrics",
  "parking_lot 0.12.5",
@@ -12371,6 +12368,7 @@ dependencies = [
  "tempodb-io",
  "tempodb-primitives",
  "tempodb-r3",
+ "tikv-jemallocator",
  "tracing",
 ]
 
@@ -14392,6 +14390,7 @@ dependencies = [
  "tempo-telemetry-util",
  "tempo-transaction-pool",
  "tempo-validator-config",
+ "tempodb-primitives",
  "tokio",
  "tokio-util",
  "tracing",
@@ -14921,6 +14920,7 @@ dependencies = [
  "reth-stages-types",
  "reth-storage-api",
  "reth-storage-overlay",
+ "reth-tempodb",
  "reth-tracing",
  "reth-transaction-pool",
  "reth-trie-common",
@@ -14951,7 +14951,6 @@ version = "1.19.4"
 dependencies = [
  "eyre",
  "futures",
- "reth-db",
  "reth-node-builder",
  "reth-tempodb",
  "tempo-node",
@@ -15367,7 +15366,6 @@ dependencies = [
 [[package]]
 name = "tempodb-hot"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
 dependencies = [
  "tempodb-primitives",
 ]
@@ -15375,15 +15373,6 @@ dependencies = [
 [[package]]
 name = "tempodb-io"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
-dependencies = [
- "tempodb-primitives",
-]
-
-[[package]]
-name = "tempodb-pages"
-version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
 dependencies = [
  "tempodb-primitives",
 ]
@@ -15391,12 +15380,10 @@ dependencies = [
 [[package]]
 name = "tempodb-primitives"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
 
 [[package]]
 name = "tempodb-r3"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
 dependencies = [
  "tempodb-primitives",
 ]

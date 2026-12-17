@@ -13,6 +13,11 @@ use reth_db_api::{
     transaction::{DbTx, DbTxMut},
 };
 
+use alloy_primitives::{Bytes, keccak256};
+use evmdb_radix::EvmdbStateView as _;
+use reth_primitives_traits::{Account as RethAccount, Bytecode as RethBytecode, StorageEntry};
+use tempodb_primitives::{EMPTY_ROOT_HASH, H256};
+
 use crate::{
     codec::{
         TableId, TableSchema, is_trie_table_type, prefix_exclusive_end, table_bounds,
@@ -20,7 +25,166 @@ use crate::{
     cursor::{TempoDbCursorRO, TempoDbCursorRW},
     delta::TxWriteOverlay,
     env::{TempoDbEnv, UndoDelta, WriterPermit},
+    radix_view::{alloy_u256_to_td, radix_account_to_reth, reth_account_to_radix},
 };
+
+/// Transparent read fallback into embedded `EvmdbRadixStore` for canonical state tables
+/// (`PlainAccountState`, `HashedAccounts`, `Bytecodes`) when bulk-ingested into radix.
+fn radix_fallback_get<T: Table>(
+    env: &TempoDbEnv,
+    key: &[u8],
+) -> Result<Option<T::Value>, DatabaseError> {
+    if !env.has_radix_state() {
+        return Ok(None);
+    }
+    match T::TABLE {
+        Some(Tables::PlainAccountState) if key.len() == 20 => {
+            let ha = H256(keccak256(key).0);
+            if let Some(acct) = env
+                .inner
+                .radix
+                .get_account_hashed_with_hint(&ha)
+                .map_err(|e| DatabaseError::Other(format!("radix get PlainAccountState: {e}")))?
+                .0
+            {
+                let reth_acc = radix_account_to_reth(&acct);
+                let mut buf = Vec::new();
+                reth_acc.compress_to_buf(&mut buf);
+                return Ok(Some(T::Value::decompress(&buf)?));
+            }
+            Ok(None)
+        }
+        Some(Tables::HashedAccounts) if key.len() == 32 => {
+            let mut h = [0u8; 32];
+            h.copy_from_slice(key);
+            if let Some(acct) = env
+                .inner
+                .radix
+                .get_account_hashed_with_hint(&H256(h))
+                .map_err(|e| DatabaseError::Other(format!("radix get HashedAccounts: {e}")))?
+                .0
+            {
+                let reth_acc = radix_account_to_reth(&acct);
+                let mut buf = Vec::new();
+                reth_acc.compress_to_buf(&mut buf);
+                return Ok(Some(T::Value::decompress(&buf)?));
+            }
+            Ok(None)
+        }
+        Some(Tables::Bytecodes) if key.len() == 32 => {
+            let mut h = [0u8; 32];
+            h.copy_from_slice(key);
+            if let Some(raw) = env
+                .inner
+                .radix
+                .get_code(&H256(h))
+                .map_err(|e| DatabaseError::Other(format!("radix get Bytecodes: {e}")))?
+            {
+                let bc = RethBytecode::new_raw(Bytes::from(raw));
+                let mut buf = Vec::new();
+                bc.compress_to_buf(&mut buf);
+                return Ok(Some(T::Value::decompress(&buf)?));
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Mirrors Reth `DbTxMut` state table mutations into the embedded `EvmdbRadixStore` when
+/// radix state is active, keeping canonical radix state synchronized with generic `DbTxMut` writes.
+fn mirror_batch_to_radix(
+    env: &TempoDbEnv,
+    batch: &[(u8, Vec<u8>, Option<Vec<u8>>)],
+) -> Result<(), DatabaseError> {
+    if !env.has_radix_state() {
+        return Ok(());
+    }
+    let plain_acct_tid = Tables::PlainAccountState as u8;
+    let hashed_acct_tid = Tables::HashedAccounts as u8;
+    let plain_stor_tid = Tables::PlainStorageState as u8;
+    let hashed_stor_tid = Tables::HashedStorages as u8;
+    let bytecodes_tid = Tables::Bytecodes as u8;
+
+    for (tid, dk, dv) in batch {
+        if *tid == plain_acct_tid && dk.len() == 20 {
+            let ha = H256(keccak256(dk).0);
+            let val = match dv {
+                Some(bytes) => {
+                    let acc = RethAccount::decompress(bytes)?;
+                    Some(reth_account_to_radix(&acc, EMPTY_ROOT_HASH))
+                }
+                None => None,
+            };
+            env.inner
+                .radix
+                .put_account_hashed(ha, val)
+                .map_err(|e| DatabaseError::Other(format!("radix mirror PlainAccountState: {e}")))?;
+        } else if *tid == hashed_acct_tid && dk.len() == 32 {
+            let mut h = [0u8; 32];
+            h.copy_from_slice(dk);
+            let val = match dv {
+                Some(bytes) => {
+                    let acc = RethAccount::decompress(bytes)?;
+                    Some(reth_account_to_radix(&acc, EMPTY_ROOT_HASH))
+                }
+                None => None,
+            };
+            env.inner
+                .radix
+                .put_account_hashed(H256(h), val)
+                .map_err(|e| DatabaseError::Other(format!("radix mirror HashedAccounts: {e}")))?;
+        } else if *tid == plain_stor_tid && dk.len() == 52 {
+            let ha = H256(keccak256(&dk[..20]).0);
+            let hs = H256(keccak256(&dk[20..52]).0);
+            let val = match dv {
+                Some(bytes) => {
+                    let mut full = Vec::with_capacity(32 + bytes.len());
+                    full.extend_from_slice(&dk[20..52]);
+                    full.extend_from_slice(bytes);
+                    let entry = StorageEntry::decompress(&full)?;
+                    alloy_u256_to_td(entry.value)
+                }
+                None => tempodb_primitives::U256::ZERO,
+            };
+            env.inner
+                .radix
+                .put_storage_hashed(ha, hs, val)
+                .map_err(|e| DatabaseError::Other(format!("radix mirror PlainStorageState: {e}")))?;
+        } else if *tid == hashed_stor_tid && dk.len() == 64 {
+            let mut ha = [0u8; 32];
+            let mut hs = [0u8; 32];
+            ha.copy_from_slice(&dk[..32]);
+            hs.copy_from_slice(&dk[32..64]);
+            let val = match dv {
+                Some(bytes) => {
+                    let mut full = Vec::with_capacity(32 + bytes.len());
+                    full.extend_from_slice(&dk[32..64]);
+                    full.extend_from_slice(bytes);
+                    let entry = StorageEntry::decompress(&full)?;
+                    alloy_u256_to_td(entry.value)
+                }
+                None => tempodb_primitives::U256::ZERO,
+            };
+            env.inner
+                .radix
+                .put_storage_hashed(H256(ha), H256(hs), val)
+                .map_err(|e| DatabaseError::Other(format!("radix mirror HashedStorages: {e}")))?;
+        } else if *tid == bytecodes_tid && dk.len() == 32
+            && let Some(bytes) = dv
+        {
+            let bc = RethBytecode::decompress(bytes)?;
+            let raw = bc.original_bytes();
+            if !raw.is_empty() {
+                env.inner
+                    .radix
+                    .put_code(raw.as_ref())
+                    .map_err(|e| DatabaseError::Other(format!("radix mirror Bytecodes: {e}")))?;
+            }
+        }
+    }
+    Ok(())
+}
 
 pub struct TempoDbTx {
     env: TempoDbEnv,
@@ -64,7 +228,7 @@ impl TempoDbTx {
                 }
                 return Ok(Some(T::Value::decompress(&bytes)?));
             }
-            return Ok(None);
+            return radix_fallback_get::<T>(&self.env, key);
         }
 
         // DupSort table get(): returns the first duplicate value for `key` (matching MDBX).
@@ -195,7 +359,7 @@ impl TempoDbTxMut {
             let raw = self.env.mvcc_get(self.base_version, disk_tid, &dk)?;
             return match raw {
                 Some(bytes) => Ok(Some(T::Value::decompress(&bytes)?)),
-                None => Ok(None),
+                None => radix_fallback_get::<T>(&self.env, key),
             };
         }
 
@@ -346,6 +510,7 @@ impl DbTx for TempoDbTxMut {
             }
 
             env.inner.hot.apply_commit_batch(&cleared_tids, &batch);
+            mirror_batch_to_radix(&env, &batch)?;
 
             env.inner
                 .store

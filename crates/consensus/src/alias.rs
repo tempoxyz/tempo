@@ -21,11 +21,11 @@ pub(crate) mod marshal {
     use commonware_utils::acknowledgement::Exact;
     use eyre::{OptionExt as _, WrapErr as _, bail, ensure, eyre};
     use rand_core::{CryptoRng, Rng};
-    use reth_ethereum::{chainspec::EthChainSpec, provider::db::DatabaseEnv};
+    use reth_ethereum::chainspec::EthChainSpec;
     use reth_node_builder::NodeTypesWithDBAdapter;
     use reth_provider::{BlockReader as _, providers::BlockchainProvider};
     use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
-    use tempo_node::{TempoFullNode, node::TempoNode};
+    use tempo_node::{TempoDb, TempoFullNode, node::TempoNode};
     use tempo_primitives::TempoHeader;
     use tracing::{info, instrument};
 
@@ -41,7 +41,7 @@ pub(crate) mod marshal {
         Standard<Block>,
         SchemeProvider,
         immutable::Archive<TContext, Digest, Certificate>,
-        Hybrid<TContext, BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, DatabaseEnv>>>,
+        Hybrid<TContext, BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, TempoDb>>>,
         FixedEpocher,
         Sequential,
         Exact,
@@ -281,7 +281,7 @@ pub(crate) mod marshal {
         certificates: &immutable::Archive<TContext, Digest, Certificate>,
         blocks: &Hybrid<
             TContext,
-            BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, DatabaseEnv>>,
+            BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, TempoDb>>,
         >,
         execution_node: &TempoFullNode,
     ) -> eyre::Result<FinalizationRange>
@@ -406,7 +406,7 @@ pub(crate) mod marshal {
         scheme_provider: &SchemeProvider,
         finalized_blocks: &Hybrid<
             TContext,
-            BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, DatabaseEnv>>,
+            BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, TempoDb>>,
         >,
         finalization: &Certificate,
     ) -> eyre::Result<()>

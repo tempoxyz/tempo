@@ -19,6 +19,11 @@ use reth_db_api::{
     table::{Compress, Decode, Decompress, DupSort, Encode, IntoVec, Table},
 };
 
+use alloy_primitives::{B256, keccak256};
+use reth_db_api::Tables;
+use reth_primitives_traits::StorageEntry;
+use tempodb_primitives::H256;
+
 use crate::{
     codec::{
         TableId, TableSchema, bump_byte_at, is_trie_table_type, min_end_bound, next_lex_key,
@@ -26,7 +31,47 @@ use crate::{
     },
     delta::{MergedForwardIter, TableOverlay, TxWriteOverlay},
     env::TempoDbEnv,
+    radix_view::td_u256_to_alloy,
 };
+
+fn radix_fallback_storage_seek<T: Table>(
+    env: &TempoDbEnv,
+    key: &[u8],
+    subkey: &[u8],
+) -> Result<Option<T::Value>, DatabaseError> {
+    let (ha, hs) = match T::TABLE {
+        Some(Tables::PlainStorageState) if key.len() == 20 && subkey.len() == 32 => {
+            (H256(keccak256(key).0), H256(keccak256(subkey).0))
+        }
+        Some(Tables::HashedStorages) if key.len() == 32 && subkey.len() == 32 => {
+            let mut a = [0u8; 32];
+            let mut s = [0u8; 32];
+            a.copy_from_slice(key);
+            s.copy_from_slice(subkey);
+            (H256(a), H256(s))
+        }
+        _ => return Ok(None),
+    };
+    let val_opt = env
+        .inner
+        .radix
+        .get_storage_hashed_with_hint(&ha, &hs)
+        .map_err(|e| DatabaseError::Other(format!("radix storage seek: {e}")))?
+        .0;
+    let Some(val) = val_opt else {
+        return Ok(None);
+    };
+    if val.is_zero() {
+        return Ok(None);
+    }
+    let entry = StorageEntry {
+        key: B256::from_slice(subkey),
+        value: td_u256_to_alloy(val),
+    };
+    let mut buf = Vec::new();
+    entry.compress_to_buf(&mut buf);
+    Ok(Some(T::Value::decompress(&buf)?))
+}
 
 /// Active cursor position expressed in encoded `evmdb_key` space.
 #[derive(Debug, Clone)]
@@ -744,6 +789,13 @@ impl<T: DupSort> DbDupCursorRO<T> for TempoDbCursorRO<T> {
             return Ok(Some(decoded));
         }
 
+        // Fast path 1b: Direct fallback into embedded EvmdbRadixStore for canonical storage tables.
+        if self.env.has_radix_state() && self.custom_prefix.is_empty()
+            && let Some(decoded) = radix_fallback_storage_seek::<T>(&self.env, ek.as_ref(), es.as_ref())?
+        {
+            return Ok(Some(decoded));
+        }
+
         // Exact key missed -> MDBX MDB_GET_BOTH_RANGE fallback (first entry >= subkey for key).
         let prefix = self
             .schema
@@ -1265,6 +1317,13 @@ impl<T: DupSort> DbDupCursorRO<T> for TempoDbCursorRW<T> {
                 self.pos = CursorPos::At { dk: point_dk, dv };
                 return Ok(Some(decoded));
             }
+        }
+
+        // Fast path 1b: Direct fallback into embedded EvmdbRadixStore for canonical storage tables.
+        if self.env.has_radix_state() && self.custom_prefix.is_empty()
+            && let Some(decoded) = radix_fallback_storage_seek::<T>(&self.env, ek.as_ref(), es.as_ref())?
+        {
+            return Ok(Some(decoded));
         }
 
         let prefix = self

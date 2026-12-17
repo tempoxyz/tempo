@@ -16,7 +16,6 @@ publish.workspace = true
 [dependencies]
 eyre.workspace = true
 futures.workspace = true
-reth-db.workspace = true
 reth-node-builder.workspace = true
 reth-tempodb.workspace = true
 tempo-node.workspace = true

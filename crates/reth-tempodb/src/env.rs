@@ -18,13 +18,15 @@ use evmdb_disk::{
     ActiveIoBackend, CheckpointReceipt, CompactionStats, EvmdbDiskStore, FlushHandle,
     SUPERBLOCK_FILENAME, StoreConfig, TelemetrySnapshot,
 };
+use evmdb_radix::{EvmdbRadixStore, RadixConfig};
+use evmdb_trie::EvmdbTrieConfig;
 use metrics::Label;
 use parking_lot::{Condvar, Mutex, RwLock};
 use reth_db_api::{
     DatabaseError, Tables,
     database::Database,
     database_metrics::DatabaseMetrics,
-    table::{Decompress, Encode},
+    table::{Compress, Decompress, Encode, Table},
 };
 use reth_primitives_traits::{Account, StorageEntry};
 use tempodb_primitives::H256;
@@ -56,16 +58,31 @@ pub struct TempoDbConfig {
     /// Flush remaining dirty L0 to an immutable slab + superblock on graceful `Drop` of the last
     /// `TempoDbEnv` handle. Defaults to `true`.
     pub flush_on_drop: bool,
+    /// Number of persistent worker threads for the embedded 256-partition `EvmdbRadixStore`.
+    pub radix_workers: usize,
+    /// Prefer Linux `io_uring` with 256 fixed files & fixed 4 KiB buffers in `EvmdbRadixStore`.
+    pub radix_prefer_uring: bool,
+    /// Optional bounded 4 KiB page cache entries per partition in `EvmdbRadixStore` (0 = strictly cold O_DIRECT).
+    pub radix_page_cache_pages_per_partition: usize,
+    /// Maximum RAM budget in bytes for bounded-RAM CLOCK `EvmdbTrie`.
+    pub trie_max_ram_bytes: usize,
 }
 
 impl Default for TempoDbConfig {
     fn default() -> Self {
+        let avail = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
         Self {
             store: StoreConfig::default(),
             skip_trie_writes: true,
             max_l0_bytes: DEFAULT_MAX_L0_BYTES,
             checkpoint_interval_commits: 0,
             flush_on_drop: true,
+            radix_workers: avail.clamp(1, 16),
+            radix_prefer_uring: true,
+            radix_page_cache_pages_per_partition: 0,
+            trie_max_ram_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -98,6 +115,26 @@ impl TempoDbConfig {
 
     pub fn with_l1_compaction_trigger(mut self, trigger: usize) -> Self {
         self.store.l1_compaction_trigger = trigger;
+        self
+    }
+
+    pub fn with_radix_workers(mut self, workers: usize) -> Self {
+        self.radix_workers = workers.max(1);
+        self
+    }
+
+    pub fn with_radix_prefer_uring(mut self, prefer_uring: bool) -> Self {
+        self.radix_prefer_uring = prefer_uring;
+        self
+    }
+
+    pub fn with_radix_page_cache_pages(mut self, pages_per_partition: usize) -> Self {
+        self.radix_page_cache_pages_per_partition = pages_per_partition;
+        self
+    }
+
+    pub fn with_trie_max_ram_bytes(mut self, max_ram_bytes: usize) -> Self {
+        self.trie_max_ram_bytes = max_ram_bytes;
         self
     }
 }
@@ -168,6 +205,9 @@ impl Drop for WriterPermit {
 pub(crate) struct TempoDbInner {
     pub(crate) path: PathBuf,
     pub(crate) store: Arc<EvmdbDiskStore>,
+    pub(crate) radix: Arc<EvmdbRadixStore>,
+    pub(crate) trie_dir: PathBuf,
+    pub(crate) has_radix_state: AtomicBool,
     pub(crate) config: TempoDbConfig,
     pub(crate) hot: HotStateCache,
     /// MVCC undo log (oldest -> newest) retained ONLY while older readers are pinned.
@@ -233,11 +273,26 @@ impl TempoDbEnv {
         let dir = path.as_ref().to_path_buf();
         let store = EvmdbDiskStore::open_with_config(&dir, config.store.clone())
             .map_err(|e| eyre::eyre!("open evmdb-disk store at {}: {e}", dir.display()))?;
+        let radix_dir = dir.join("radix");
+        let mut radix_cfg = RadixConfig::new(&radix_dir);
+        radix_cfg.num_workers = config.radix_workers.max(1);
+        radix_cfg.prefer_uring = config.radix_prefer_uring;
+        radix_cfg.page_cache_pages_per_partition = config.radix_page_cache_pages_per_partition;
+        let radix = EvmdbRadixStore::open(radix_cfg)
+            .map_err(|e| eyre::eyre!("open evmdb-radix store at {}: {e}", radix_dir.display()))?;
+        let radix_sb = radix.superblock();
+        let has_radix_state = radix_sb.total_accounts > 0
+            || radix_sb.total_storage_slots > 0
+            || radix_sb.bytecode_slab_len > 0;
+        let trie_dir = dir.join("trie");
         let initial_version = store.superblock_generation();
         let flush_on_drop = config.flush_on_drop;
         let inner = Arc::new(TempoDbInner {
             path: dir,
             store: Arc::new(store),
+            radix: Arc::new(radix),
+            trie_dir,
+            has_radix_state: AtomicBool::new(has_radix_state),
             config,
             hot: HotStateCache::new(initial_version),
             undo_log: RwLock::new(VecDeque::new()),
@@ -252,10 +307,104 @@ impl TempoDbEnv {
         Ok(Self { inner })
     }
 
-    /// Returns a reference to the underlying `evmdb-disk::EvmdbDiskStore`.
+    /// Returns a reference to the underlying `evmdb-disk::EvmdbDiskStore` (metadata/headers/Reth tables).
     #[inline]
     pub fn store(&self) -> &Arc<EvmdbDiskStore> {
         &self.inner.store
+    }
+
+    /// Returns a reference to the embedded 256-partition `evmdb-radix::EvmdbRadixStore`
+    /// (canonical hashed EVM accounts, storage slots, bytecodes, co-located 4 KiB state+Merkle pages).
+    #[inline]
+    pub fn radix(&self) -> &Arc<EvmdbRadixStore> {
+        &self.inner.radix
+    }
+
+    /// Directory reserved for the bounded-RAM CLOCK `EvmdbTrie` (`DiskMerkleSlabs`).
+    #[inline]
+    pub fn trie_dir(&self) -> &Path {
+        &self.inner.trie_dir
+    }
+
+    /// Opens or creates a bounded-RAM CLOCK `TempoDbBoundedTrie` inside this environment's `trie/` directory.
+    pub fn open_bounded_trie(&self) -> eyre::Result<crate::radix_view::TempoDbBoundedTrie> {
+        let cfg = EvmdbTrieConfig {
+            max_ram_bytes: self.inner.config.trie_max_ram_bytes,
+            worker_threads: self.inner.config.radix_workers.max(1),
+            ..EvmdbTrieConfig::default()
+        };
+        crate::radix_view::TempoDbBoundedTrie::open_dir(&self.inner.trie_dir, cfg)
+    }
+
+    /// Returns `true` if canonical EVM state has been populated in the embedded `EvmdbRadixStore`.
+    #[inline]
+    pub fn has_radix_state(&self) -> bool {
+        self.inner.has_radix_state.load(Ordering::Acquire)
+    }
+
+    /// Marks the embedded `EvmdbRadixStore` as populated (enabling transparent fallback from
+    /// generic Reth `DbTx` / `DbDupCursorRO` lookups into `EvmdbRadixStore`).
+    #[inline]
+    pub fn mark_radix_populated(&self) {
+        self.inner.has_radix_state.store(true, Ordering::Release);
+    }
+
+    /// Constructs a zero-alloc `EvmdbRadixStateView` directly over the embedded `EvmdbRadixStore`.
+    #[inline]
+    pub fn state_view(&self) -> crate::radix_view::EvmdbRadixStateView {
+        crate::radix_view::EvmdbRadixStateView::new(
+            Arc::clone(&self.inner.radix),
+            Some(Arc::clone(&self.inner.store)),
+        )
+    }
+
+    /// Encodes a single Reth table `(key, value)` pair into `evmdb-disk`'s exact on-disk
+    /// `(table_id, key, Some(val))` `SlabEntry` format for streaming `bulk_ingest_metadata_l2`.
+    pub fn encode_table_slab_entry<T: Table>(key: T::Key, value: T::Value) -> evmdb_disk::SlabEntry {
+        let id = crate::codec::TableId::for_table::<T>();
+        let disk_tid = id.disk_table_id();
+        let custom_prefix = id.custom_prefix();
+        let schema = TableSchema::for_table::<T>();
+        let ek = key.encode();
+        let mut val_buf = Vec::new();
+        value.compress_to_buf(&mut val_buf);
+        let (dk, dv) = schema.encode_entry(&custom_prefix, ek.as_ref(), &val_buf);
+        (disk_tid, dk, Some(dv))
+    }
+
+    /// Returns the `evmdb-disk` `table_id` for standard Reth table `T`.
+    #[inline]
+    pub fn disk_table_id<T: Table>() -> u8 {
+        crate::codec::TableId::for_table::<T>().disk_table_id()
+    }
+
+    /// Streaming sorted bulk-ingest of metadata/header/index tables directly into an immutable L2
+    /// slab on `EvmdbDiskStore` (zero L0 spill, zero intermediate compaction, 1 superblock flip).
+    pub fn bulk_ingest_metadata_l2<I>(
+        &self,
+        entries: I,
+        checkpoint_block: u64,
+        checkpoint_hash: B256,
+        state_root: B256,
+        static_file_tip: u64,
+    ) -> eyre::Result<CheckpointReceipt>
+    where
+        I: IntoIterator<Item = evmdb_disk::SlabEntry>,
+    {
+        self.inner.l0_only_dup.write().clear();
+        let receipt = self
+            .inner
+            .store
+            .bulk_ingest_l2_slab(
+                entries,
+                checkpoint_block,
+                H256(checkpoint_hash.0),
+                H256(state_root.0),
+                static_file_tip,
+            )
+            .map_err(|e| eyre::eyre!("evmdb-disk bulk_ingest_l2_slab failed: {e}"))?;
+        self.inner.checkpoints.fetch_add(1, Ordering::Relaxed);
+        Ok(receipt)
     }
 
     /// Returns `true` if trie table (`AccountsTrie`, `StoragesTrie`) writes are NO-OPs.
@@ -347,6 +496,18 @@ impl TempoDbEnv {
         static_file_tip: u64,
     ) -> eyre::Result<CheckpointReceipt> {
         self.inner.l0_only_dup.write().clear();
+        if self.has_radix_state() {
+            let _ = self
+                .inner
+                .radix
+                .flush_all(
+                    checkpoint_block,
+                    H256(checkpoint_hash.0),
+                    H256(state_root.0),
+                    static_file_tip,
+                )
+                .map_err(|e| eyre::eyre!("evmdb-radix flush_all failed: {e}"))?;
+        }
         let receipt = self
             .inner
             .store

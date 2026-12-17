@@ -9,8 +9,10 @@ use evm2::{
     precompiles::{PrecompileError, PrecompileResult},
     version::GasParams,
 };
-use scoped_tls::scoped_thread_local;
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 use tempo_chainspec::{hardfork::TempoHardfork, zone_verifier::PcrPolicy};
 use tempo_primitives::{TempoBlockEnv, TempoBlockExt, TempoEvmKind};
 
@@ -22,7 +24,20 @@ use crate::{
     },
 };
 
-scoped_thread_local!(static STORAGE: RefCell<&mut dyn PrecompileStorageProvider>);
+type StorageCell = RefCell<&'static mut dyn PrecompileStorageProvider>;
+
+thread_local! {
+    static STORAGE: Cell<*const StorageCell> = const { Cell::new(std::ptr::null()) };
+}
+
+struct StorageResetGuard(*const StorageCell);
+
+impl Drop for StorageResetGuard {
+    #[inline]
+    fn drop(&mut self) {
+        STORAGE.with(|s| s.set(self.0));
+    }
+}
 
 /// Thread-local storage accessor that implements `PrecompileStorageProvider` without the trait bound.
 ///
@@ -60,7 +75,20 @@ impl StorageCtx {
         let storage_static: &mut (dyn PrecompileStorageProvider + 'static) =
             unsafe { std::mem::transmute(storage) };
         let cell = RefCell::new(storage_static);
-        STORAGE.set(&cell, f)
+        let prev = STORAGE.with(|s| s.replace(&cell as *const StorageCell));
+        let _guard = StorageResetGuard(prev);
+        f()
+    }
+
+    /// Swaps the current thread-local storage context pointer with saved, allowing stackful
+    /// cooperative fibers (such as evm2::Evm::transact_async) multiplexed on the same OS thread
+    /// to preserve their own independent StorageCtx across suspend/resume boundaries.
+    #[inline]
+    pub fn swap_fiber_slot(saved: &mut usize) {
+        STORAGE.with(|s| {
+            let cur = s.replace((*saved) as *const StorageCell);
+            *saved = cur as usize;
+        });
     }
 
     /// Execute an infallible function with access to the current thread-local storage provider.
@@ -71,16 +99,16 @@ impl StorageCtx {
     where
         F: FnOnce(&mut dyn PrecompileStorageProvider) -> R,
     {
+        let ptr = STORAGE.with(Cell::get);
         assert!(
-            STORAGE.is_set(),
+            !ptr.is_null(),
             "No storage context. 'StorageCtx::enter' must be called first"
         );
-        STORAGE.with(|cell| {
-            // SAFETY: `scoped_tls` ensures the pointer is only accessible within the closure scope.
-            // Holding the guard prevents re-entrant borrows.
-            let mut guard = cell.borrow_mut();
-            f(&mut **guard)
-        })
+        // SAFETY: ptr points to a live StorageCell on the active call stack (or suspended
+        // fiber stack) set by StorageCtx::enter, and borrow_mut() prevents re-entrant borrows.
+        let cell = unsafe { &*ptr };
+        let mut guard = cell.borrow_mut();
+        f(&mut **guard)
     }
 
     /// Execute a (fallible) function with access to the current thread-local storage provider.
@@ -88,17 +116,17 @@ impl StorageCtx {
     where
         F: FnOnce(&mut dyn PrecompileStorageProvider) -> Result<R>,
     {
-        if !STORAGE.is_set() {
+        let ptr = STORAGE.with(Cell::get);
+        if ptr.is_null() {
             return Err(TempoPrecompileError::Fatal(
                 "No storage context. 'StorageCtx::enter' must be called first".to_string(),
             ));
         }
-        STORAGE.with(|cell| {
-            // SAFETY: `scoped_tls` ensures the pointer is only accessible within the closure scope.
-            // Holding the guard prevents re-entrant borrows.
-            let mut guard = cell.borrow_mut();
-            f(&mut **guard)
-        })
+        // SAFETY: ptr points to a live StorageCell on the active call stack (or suspended
+        // fiber stack) set by StorageCtx::enter, and borrow_mut() prevents re-entrant borrows.
+        let cell = unsafe { &*ptr };
+        let mut guard = cell.borrow_mut();
+        f(&mut **guard)
     }
 
     // `PrecompileStorageProvider` methods (with modified mutability for read-only methods)

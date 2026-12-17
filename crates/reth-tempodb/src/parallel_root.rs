@@ -123,7 +123,9 @@ impl TempoDbParallelRoot {
         let built_storages: Vec<eyre::Result<(B256, ParallelR3, B256)>> = storages_by_addr
             .into_par_iter()
             .map(|(hashed_addr, slots)| {
-                let cap = (slots.len() / 16 * 2 + 512).max(MIN_SEEDED_STORAGE_NODES_PER_SHARD);
+                let cap = (slots.len() / 16 * 2 + 512)
+                    .max(storage_nodes_per_shard)
+                    .max(MIN_SEEDED_STORAGE_NODES_PER_SHARD);
                 let mut trie = ParallelR3::new(cap);
                 let mut batches: [Vec<(H256, LeafVal)>; 16] = core::array::from_fn(|_| Vec::new());
                 let mut rlp = Vec::with_capacity(40);
