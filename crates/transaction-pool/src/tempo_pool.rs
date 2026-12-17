@@ -58,7 +58,8 @@ const ADMISSION_ATTEMPTS: usize = 10;
 
 /// Transaction pool operations for Tempo nonce lanes.
 pub trait TempoTransactionPoolExt: TransactionPool {
-    /// Returns pending transactions in the address's sequential 2D nonce lane.
+    /// Returns the pending transactions in the address's sequential 2D nonce lane, and the ones
+    /// waiting for the base fee after them.
     fn get_pending_transactions_by_address_and_nonce_key(
         &self,
         address: Address,
@@ -1610,7 +1611,10 @@ where
 
     fn set_block_info(&self, info: BlockInfo) {
         self.reth_pool.set_block_info(info);
-        self.aa_2d_pool.write().set_base_fee(info.pending_basefee);
+        let (promoted, discarded) = self.aa_2d_pool.write().set_base_fee(info.pending_basefee);
+        self.reth_pool
+            .inner()
+            .notify_on_transaction_updates(promoted, discarded);
         self.delayed_pool.write().set_base_fee(info.pending_basefee);
     }
 
@@ -1626,7 +1630,10 @@ where
         // bookkeeping that nothing removes.
         update.changed_accounts.clear();
         self.reth_pool.on_canonical_state_change(update);
-        self.aa_2d_pool.write().set_base_fee(pending_basefee);
+        let (promoted, discarded) = self.aa_2d_pool.write().set_base_fee(pending_basefee);
+        self.reth_pool
+            .inner()
+            .notify_on_transaction_updates(promoted, discarded);
         self.delayed_pool.write().set_base_fee(pending_basefee);
     }
 
@@ -2473,6 +2480,47 @@ mod tests {
             pool.reth_pool.block_info().pending_basefee,
             pending_block_base_fee
         );
+    }
+
+    #[test]
+    fn base_fee_drop_reports_promoted_aa_2d_transactions() {
+        let pool = create_test_pool(create_provider_with_tip());
+        let block_info = pool.block_info();
+        let tx = TxBuilder::aa(Address::random())
+            .nonce_key(U256::ONE)
+            .build();
+        let max_fee = u64::try_from(tx.max_fee_per_gas()).unwrap();
+        pool.set_block_info(BlockInfo {
+            pending_basefee: max_fee + 1,
+            ..block_info
+        });
+        let mut events = pool.all_transactions_event_listener();
+
+        let (hash, result) = add_aa_2d(&pool, tx);
+        assert_eq!(
+            result.unwrap().state,
+            AddedTransactionState::Queued(QueuedReason::InsufficientBaseFee)
+        );
+        assert!(matches!(
+            next_event_for(&mut events, hash),
+            Some(FullTransactionEvent::Queued(..))
+        ));
+        assert!(pool.pending_transactions().is_empty());
+
+        pool.on_canonical_state_change(CanonicalStateUpdate {
+            new_tip: &SealedBlock::seal_slow(Block::default()),
+            pending_block_base_fee: max_fee,
+            pending_block_blob_fee: None,
+            changed_accounts: Vec::new(),
+            mined_transactions: Vec::new(),
+            update_kind: PoolUpdateKind::Commit,
+        });
+
+        assert!(matches!(
+            next_event_for(&mut events, hash),
+            Some(FullTransactionEvent::Pending(_))
+        ));
+        assert_eq!(tx_hashes(&pool.pending_transactions()), [hash]);
     }
 
     #[test]
