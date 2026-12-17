@@ -4,6 +4,10 @@
 //! certificates they receive and whether honest peers stay connected.
 //! Each node can push certificates to at most eight peers.
 //!
+//! Each seed has a separate test so failures can be replayed by name.
+//! The seed controls scheduling and link jitter. In the tree scenario it
+//! also determines which nodes connect and the latency of each link.
+//!
 //! The runtime's `external` feature makes each simulated second take a
 //! real second. Keep the scenarios short.
 
@@ -13,7 +17,7 @@ use std::{collections::BTreeSet, time::Duration};
 
 use commonware_runtime::{Runner as _, deterministic};
 use tempo_node::gossip_v2::{Delivery, wire};
-use test_case::test_case;
+use test_case::test_matrix;
 use tokio::sync::mpsc;
 
 use harness::{Adversary, Observations, Simulation, round, session};
@@ -45,9 +49,7 @@ fn tree(seed: u64, rounds: u64, size: (wire::Scheme, usize)) -> Observations {
 
 /// With honest peers, every follower gets every round soon after it was
 /// produced, from about one copy per round, and nobody is blamed.
-#[test_case(0)]
-#[test_case(1)]
-#[test_case(2)]
+#[test_matrix([0, 1, 2, 3, 5])]
 fn followers_form_a_tree(seed: u64) {
     const ROUNDS: u64 = 20;
     /// Rounds a follower needs to find its place before it is measured.
@@ -110,12 +112,10 @@ fn same_seed_gives_the_same_run() {
 
 /// The tree carries every scheme, from today's 132-byte certificate to the
 /// largest frame, over links that take longer for more bytes.
-#[test_case(BLS)]
-#[test_case(ML_DSA_20)]
-#[test_case((wire::Scheme::MlDsa65, wire::MAX_FRAME_BYTES))]
-fn tree_carries_every_scheme_and_size(size: (wire::Scheme, usize)) {
+#[test_matrix([0, 1, 2, 3, 5], [BLS, ML_DSA_20, (wire::Scheme::MlDsa65, wire::MAX_FRAME_BYTES)])]
+fn tree_carries_every_scheme_and_size(seed: u64, size: (wire::Scheme, usize)) {
     const ROUNDS: u64 = 10;
-    let observations = deterministic::Runner::seeded(3).start(|context| async move {
+    let observations = deterministic::Runner::seeded(seed).start(|context| async move {
         let mut simulation = Simulation::new(context, 8, size).await;
         simulation.validator().await;
         for _ in 1..8 {
@@ -155,8 +155,13 @@ const ADVERSARY: usize = 5;
 /// One validator, four followers and one adversary that every follower is
 /// connected to. For the first two rounds the followers know only the
 /// adversary, or only the honest nodes if `adversary_first` is not set.
-fn with_adversary(behavior: Adversary, adversary_first: bool, rounds: u64) -> Observations {
-    deterministic::Runner::seeded(5).start(|context| async move {
+fn with_adversary(
+    seed: u64,
+    behavior: Adversary,
+    adversary_first: bool,
+    rounds: u64,
+) -> Observations {
+    deterministic::Runner::seeded(seed).start(|context| async move {
         let mut simulation = Simulation::new(context, 6, ML_DSA_20).await;
         simulation.validator().await;
         for _ in 1..5 {
@@ -196,10 +201,10 @@ fn every_follower_and_the_adversary() -> BTreeSet<(usize, usize)> {
 
 /// A peer that sends certificates nobody asked for is disconnected by each of
 /// its peers after one frame, and its reputation is left alone.
-#[test]
-fn flooder_is_disconnected_after_one_certificate() {
+#[test_matrix([0, 1, 2, 3, 5])]
+fn flooder_is_disconnected_after_one_certificate(seed: u64) {
     const ROUNDS: u64 = 10;
-    let observations = with_adversary(Adversary::Flooder, true, ROUNDS);
+    let observations = with_adversary(seed, Adversary::Flooder, true, ROUNDS);
 
     assert_eq!(observations.penalized, []);
     assert_eq!(
@@ -223,10 +228,10 @@ fn flooder_is_disconnected_after_one_certificate() {
 
 /// A peer that announces rounds it cannot deliver is asked once and then
 /// ignored. Followers keep their parent and keep up.
-#[test]
-fn liar_is_asked_once() {
+#[test_matrix([0, 1, 2, 3, 5])]
+fn liar_is_asked_once(seed: u64) {
     const ROUNDS: u64 = 14;
-    let observations = with_adversary(Adversary::Liar, false, ROUNDS);
+    let observations = with_adversary(seed, Adversary::Liar, false, ROUNDS);
 
     assert_eq!(observations.penalized, []);
     assert_eq!(observations.disconnected, []);
@@ -240,10 +245,10 @@ fn liar_is_asked_once() {
 /// A liar that a follower grafted before it knew anyone else is pruned as soon
 /// as it announces instead of pushing, and disconnected when it does not
 /// confirm.
-#[test]
-fn liar_that_was_grafted_is_disconnected() {
+#[test_matrix([0, 1, 2, 3, 5])]
+fn liar_that_was_grafted_is_disconnected(seed: u64) {
     const ROUNDS: u64 = 10;
-    let observations = with_adversary(Adversary::Liar, true, ROUNDS);
+    let observations = with_adversary(seed, Adversary::Liar, true, ROUNDS);
 
     assert_eq!(observations.penalized, []);
     assert_eq!(
@@ -259,10 +264,11 @@ fn liar_that_was_grafted_is_disconnected() {
 /// A peer that answers with certificates that do not verify is penalized and
 /// disconnected by each follower it answered. Followers keep up through honest
 /// peers.
-#[test]
-fn forger_is_penalized_and_disconnected() {
+#[test_matrix([0, 1, 2, 3, 5])]
+fn forger_is_penalized_and_disconnected(seed: u64) {
     const ROUNDS: u64 = 10;
     let observations = with_adversary(
+        seed,
         Adversary::Forger {
             grafted: BTreeSet::new(),
         },
@@ -287,13 +293,15 @@ fn forger_is_penalized_and_disconnected() {
 /// the wait for a rescue on a few rounds. It is replaced once another peer
 /// delivered three rounds, and disconnected when it does not confirm the prune.
 /// The round it announced to be grafted makes no difference.
-#[test_case(Adversary::Silent { grafted: BTreeSet::new() } ; "silent")]
-#[test_case(Adversary::Squatter { grafted: BTreeSet::new() } ; "squatter")]
-fn silent_parent_is_rescued_then_replaced(behavior: Adversary) {
+#[test_matrix([0, 1, 2, 3, 5], [
+    Adversary::Silent { grafted: BTreeSet::new() },
+    Adversary::Squatter { grafted: BTreeSet::new() },
+])]
+fn silent_parent_is_rescued_then_replaced(seed: u64, behavior: Adversary) {
     const ROUNDS: u64 = 24;
     /// Rounds a follower may need to see three rescues and replace its parent.
     const REPLACED_BY: u64 = 14;
-    let observations = with_adversary(behavior, true, ROUNDS);
+    let observations = with_adversary(seed, behavior, true, ROUNDS);
 
     assert_eq!(observations.penalized, []);
     assert_eq!(
@@ -310,9 +318,9 @@ fn silent_parent_is_rescued_then_replaced(behavior: Adversary) {
     }
 }
 
-#[test]
-fn incoming_frames_do_not_delay_the_hogs_requests() {
-    deterministic::Runner::seeded(7).start(|context| async move {
+#[test_matrix([0, 1, 2, 3, 7])]
+fn incoming_frames_do_not_delay_the_hogs_requests(seed: u64) {
+    deterministic::Runner::seeded(seed).start(|context| async move {
         let mut simulation = Simulation::new(context, 2, BLS).await;
         let (peer, mut transport) = simulation.peer().await;
         let hog = simulation.adversary(Adversary::Hog).await;
@@ -346,10 +354,10 @@ fn incoming_frames_do_not_delay_the_hogs_requests() {
 /// A validator pushes to eight of its nine followers, so one of them at a time
 /// depends on its answers to requests. Two peers that ask ten times a second
 /// do not take those answers from it.
-#[test]
-fn followers_are_answered_while_other_peers_ask_all_the_time() {
+#[test_matrix([0, 1, 2, 3, 7])]
+fn followers_are_answered_while_other_peers_ask_all_the_time(seed: u64) {
     const ROUNDS: u64 = 24;
-    let observations = deterministic::Runner::seeded(7).start(|context| async move {
+    let observations = deterministic::Runner::seeded(seed).start(|context| async move {
         let mut simulation = Simulation::new(context, 12, ML_DSA_20).await;
         simulation.validator().await;
         for _ in 1..10 {
