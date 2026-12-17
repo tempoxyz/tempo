@@ -394,8 +394,8 @@ pub struct Args {
     #[arg(long = "consensus.fcu-heartbeat-interval", default_value = "5m")]
     pub fcu_heartbeat_interval: PositiveDuration,
 
-    /// Offer the `tempo/1` subprotocol, which gossips finalization
-    /// certificates between nodes. On by default; set to `false` to disable.
+    /// Gossip finalization certificates over devp2p. This is on by default.
+    /// Pass `--consensus.devp2p.finalizations=false` to disable all versions.
     #[arg(
         long = "consensus.devp2p.finalizations",
         default_value_t = true,
@@ -405,9 +405,14 @@ pub struct Args {
     )]
     pub gossip_enabled: bool,
 
-    /// Versions of the finalization gossip subprotocol to offer. Two peers
-    /// use the highest version both offer, and exchange no certificates over
-    /// devp2p if they share none. `tempo/2` is offered only if listed here.
+    /// Versions of the finalization gossip subprotocol to offer.
+    ///
+    /// The default is `tempo/1` only. Pass
+    /// `--consensus.devp2p.finalizations.versions=1,2` to offer both versions
+    /// or `--consensus.devp2p.finalizations.versions=2` to offer only `tempo/2`.
+    ///
+    /// Peers use the highest version they both offer. If they share no
+    /// version, they exchange no certificates over devp2p.
     #[arg(
         long = "consensus.devp2p.finalizations.versions",
         value_enum,
