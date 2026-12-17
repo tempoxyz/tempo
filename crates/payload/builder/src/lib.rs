@@ -84,8 +84,9 @@ const NON_TRANSACTION_SIZE_ESTIMATE: usize = 2048;
 /// takes; it is builder policy, not a consensus rule.
 pub const MAX_BLOCK_SLH_DSA_VERIFICATIONS: usize = 256;
 
-/// Slowest known general-lane execution rate, in Mgas/s (`BLAKE2F` with many rounds).
-const WORST_CASE_MGAS_PER_SECOND: u64 = 100;
+/// Assumed worst-case general-lane execution rate, in Mgas/s, high enough for a 30M gas tx to fit
+/// an empty build.
+const WORST_CASE_MGAS_PER_SECOND: u64 = 200;
 
 /// Source of transactions for payload building.
 enum PayloadTransactions {
@@ -630,10 +631,9 @@ where
             }
 
             // A started transaction can't be interrupted, so skip general-lane transactions that
-            // could overrun the budget at the worst-case gas rate, unless the block has none yet.
+            // could overrun the budget at the worst-case gas rate.
             if let Some(plan) = build_plan.as_ref()
                 && !is_payment
-                && pool_transactions_included > 0
             {
                 let worst_case =
                     Duration::from_micros(max_regular_gas_used / WORST_CASE_MGAS_PER_SECOND);
