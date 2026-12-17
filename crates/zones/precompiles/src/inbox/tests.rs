@@ -117,8 +117,12 @@ fn maximum_metadata_token(index: u16) -> EnabledToken {
     }
 }
 
-fn failed_deposit_gas(deposits: usize, token_enablements: usize) -> eyre::Result<u64> {
-    let mut env = spec().apply()?;
+fn failed_deposit_gas(
+    hardfork: TempoHardfork,
+    deposits: usize,
+    token_enablements: usize,
+) -> eyre::Result<u64> {
+    let mut env = ZoneSpec { hardfork, ..spec() }.apply()?;
     let enabled_tokens = (1..=token_enablements)
         .map(|index| maximum_metadata_token(index as u16))
         .collect::<Vec<_>>();
@@ -203,14 +207,16 @@ fn encrypted_deposit(
     (deposit, decryption)
 }
 
-#[test]
-fn max_portal_deposit_block_fits_system_gas_budget() -> eyre::Result<()> {
+#[test_case(TempoHardfork::T13)]
+#[test_case(TempoHardfork::T15)]
+#[test_case(TempoHardfork::T16)]
+fn max_portal_deposit_block_fits_system_gas_budget(hardfork: TempoHardfork) -> eyre::Result<()> {
     const BUFFERED_GAS_LIMIT: u64 = 200_000_000;
 
     for deposits in [640, DEPOSITS_PER_BUCKET] {
         let should_fit = deposits <= DEPOSITS_PER_BUCKET;
-        let gas_used = failed_deposit_gas(deposits, 0)?;
-        eprintln!("{deposits} portal deposit block: {gas_used} gas");
+        let gas_used = failed_deposit_gas(hardfork, deposits, 0)?;
+        eprintln!("{hardfork:?} {deposits} portal deposit block: {gas_used} gas");
         assert_eq!(
             gas_used <= BUFFERED_GAS_LIMIT,
             should_fit,
@@ -220,12 +226,20 @@ fn max_portal_deposit_block_fits_system_gas_budget() -> eyre::Result<()> {
     Ok(())
 }
 
-#[test]
-fn max_portal_deposit_and_token_block_fits_system_gas_budget() -> eyre::Result<()> {
+#[test_case(TempoHardfork::T13)]
+#[test_case(TempoHardfork::T15)]
+#[test_case(TempoHardfork::T16)]
+fn max_portal_deposit_and_token_block_fits_system_gas_budget(
+    hardfork: TempoHardfork,
+) -> eyre::Result<()> {
     const COMBINED_BUFFERED_GAS_LIMIT: u64 = 225_000_000;
 
-    let gas_used = failed_deposit_gas(DEPOSITS_PER_BUCKET, MAX_UNPROCESSED_TOKEN_ENABLEMENTS)?;
-    eprintln!("max portal deposit and token block: {gas_used} gas");
+    let gas_used = failed_deposit_gas(
+        hardfork,
+        DEPOSITS_PER_BUCKET,
+        MAX_UNPROCESSED_TOKEN_ENABLEMENTS,
+    )?;
+    eprintln!("{hardfork:?} max portal deposit and token block: {gas_used} gas");
     assert!(
         gas_used <= COMBINED_BUFFERED_GAS_LIMIT,
         "max portal deposit and token block used {gas_used} gas"
@@ -235,11 +249,12 @@ fn max_portal_deposit_and_token_block_fits_system_gas_budget() -> eyre::Result<(
 
 /// A full block of virtual deposits that each resolve, then fail the mint and refund, fits the
 /// system transaction budget.
-#[test]
-fn max_virtual_deposit_block_fits_system_gas_budget() -> eyre::Result<()> {
+#[test_case(TempoHardfork::T15)]
+#[test_case(TempoHardfork::T16)]
+fn max_virtual_deposit_block_fits_system_gas_budget(hardfork: TempoHardfork) -> eyre::Result<()> {
     const BUFFERED_GAS_LIMIT: u64 = 200_000_000;
 
-    let mut env = virtual_env(TempoHardfork::T15)?;
+    let mut env = virtual_env(hardfork)?;
     assert!(init_key(&mut env, 1)?.is_success());
     let master = register(&mut env, BOB)?;
     env.with_storage(|| {
@@ -259,7 +274,10 @@ fn max_virtual_deposit_block_fits_system_gas_budget() -> eyre::Result<()> {
         output.is_success(),
         "virtual deposit block failed: {output:?}"
     );
-    eprintln!("max virtual deposit block: {} gas", output.gas_used);
+    eprintln!(
+        "{hardfork:?} max virtual deposit block: {} gas",
+        output.gas_used
+    );
     assert!(
         output.gas_used <= BUFFERED_GAS_LIMIT,
         "max virtual deposit block used {} gas",

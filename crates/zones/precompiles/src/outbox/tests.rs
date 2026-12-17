@@ -394,6 +394,56 @@ fn tagged_bounce_back_is_inbox_only_from_t16() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A bounce-back's `depositHash` fills unused bytes of slots it already writes, so every other
+/// field keeps its pre-T16 location.
+#[test]
+fn pending_withdrawal_deposit_hash_fills_existing_slots() {
+    use super::__packing_pending_withdrawal as layout;
+
+    let location = |loc: tempo_precompiles::storage::packing::FieldLocation| {
+        (loc.offset_slots, loc.offset_bytes, loc.size)
+    };
+    assert_eq!(
+        [
+            layout::TOKEN_LOC,
+            layout::SENDER_LOC,
+            layout::TX_HASH_LOC,
+            layout::TO_LOC,
+            layout::AMOUNT_LOC,
+            layout::MEMO_LOC,
+            layout::GAS_LIMIT_LOC,
+            layout::FALLBACK_NONCE_LOC,
+            layout::SENDER_ORG_LOC,
+            layout::CALLBACK_DATA_LOC,
+            layout::REVEAL_TO_LOC,
+        ]
+        .map(location),
+        [
+            (0, 0, 20),
+            (1, 0, 20),
+            (2, 0, 32),
+            (3, 0, 20),
+            (4, 0, 16),
+            (5, 0, 32),
+            (6, 0, 8),
+            (6, 8, 8),
+            (6, 16, 8),
+            (7, 0, 32),
+            (8, 0, 32),
+        ]
+    );
+    assert_eq!(
+        [
+            layout::DEPOSIT_HASH_HEAD_LOC,
+            layout::DEPOSIT_HASH_MID_LOC,
+            layout::DEPOSIT_HASH_TAIL_LOC,
+        ]
+        .map(location),
+        [(0, 20, 12), (3, 20, 12), (4, 16, 8)]
+    );
+    assert_eq!(layout::SLOT_COUNT, 9);
+}
+
 /// A T16 bounce-back finalizes with its deposit's `depositHash` as `senderTag` and announces it
 /// in `DepositBounceBackRequested`; an untagged one keeps the zero-sender tag.
 #[test]
