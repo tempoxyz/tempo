@@ -473,7 +473,7 @@ pub(crate) fn decode_peer_block(encoded: &[u8]) -> eyre::Result<PeerBlock> {
         ));
         let proof: StoredBlockProof = serde::Deserialize::deserialize(&mut deserializer)?;
         input = &input[deserializer.decoder().position()..];
-        // Reject unsupported witness formats before the block is executed.
+        // Reject unsupported formats and genesis witnesses before the block is executed.
         proof.validate()?;
         Some(proof)
     } else {
@@ -875,6 +875,15 @@ mod tests {
         serde_json::to_writer(&mut json, &proof).unwrap();
         assert!(decode_peer_block(&json).is_err());
 
+        proof.witness.block_number = 0;
+        assert_eq!(
+            decode_peer_block(&witness_envelope(bare.clone(), &proof))
+                .unwrap_err()
+                .to_string(),
+            "cannot store a genesis block proof"
+        );
+
+        proof.witness.block_number = 1;
         proof.format_version = 2;
         assert_eq!(
             decode_peer_block(&witness_envelope(bare, &proof))
