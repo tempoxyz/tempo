@@ -602,12 +602,14 @@ where
     let mut revalidation_queue = RevalidationQueue::default();
     // The batch being revalidated. The next one starts once it finishes.
     let mut revalidation = Fuse::terminated();
+    let mut revalidating = Vec::new();
 
     loop {
         if revalidation.is_terminated() {
-            let batch = revalidation_queue.next_batch();
-            if !batch.is_empty() {
+            revalidating = revalidation_queue.next_batch();
+            if !revalidating.is_empty() {
                 let pool = pool.clone();
+                let batch = revalidating.clone();
                 revalidation = tokio::spawn(async move {
                     let txs = batch
                         .into_iter()
@@ -674,7 +676,9 @@ where
         // unblocked transactions before later pool scans.
         let nonce_pool_start = Instant::now();
         removed_txs.push(pool.notify_aa_pool_on_state_updates(bundle_state));
-        pool.evict_expired_gapped_transactions();
+        pool.evict_expired_gapped_transactions(
+            revalidating.iter().chain(revalidation_queue.txs.values()),
+        );
         metrics
             .nonce_pool_update_duration_seconds
             .record(nonce_pool_start.elapsed());

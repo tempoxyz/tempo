@@ -281,7 +281,9 @@ impl AA2dPool {
 
         // The pool only holds runs that start at the on-chain nonce, so a transaction is
         // executable if it is at that nonce or follows a pooled one.
+        // A pooled transaction at this nonce is replaced in place.
         if tx_id.nonce > on_chain_nonce
+            && !self.by_id.contains_key(&tx_id)
             && !self
                 .by_id
                 .contains_key(&AA2dTransactionId::new(tx_id.seq_id, tx_id.nonce - 1))
@@ -289,7 +291,19 @@ impl AA2dPool {
             return self.add_gapped_transaction(transaction);
         }
 
-        let replaced = self.insert_executable(Arc::clone(&transaction), on_chain_nonce)?;
+        // A gapped transaction at this nonce is replaced by the executable one.
+        if let Some(existing) = self.gapped.get(&tx_id)
+            && existing.is_replacement_underpriced(&transaction, &self.config.price_bump_config)
+        {
+            return Err(PoolError::new(
+                *transaction.hash(),
+                PoolErrorKind::ReplacementUnderpriced,
+            ));
+        }
+        let replaced = self
+            .insert_executable(Arc::clone(&transaction), on_chain_nonce)?
+            .map(|tx| tx.transaction.clone())
+            .or_else(|| self.gapped.remove(&tx_id));
         let (promoted, mut discarded) = match tx_id.nonce.checked_add(1) {
             Some(next) => self.promote_gapped(tx_id.seq_id, next, on_chain_nonce),
             None => Default::default(),
@@ -299,7 +313,7 @@ impl AA2dPool {
 
         Ok(AddedTransaction::Pending(AddedPendingTransaction {
             transaction,
-            replaced: replaced.map(|tx| tx.transaction.clone()),
+            replaced,
             promoted,
             discarded,
         }))
@@ -393,8 +407,15 @@ impl AA2dPool {
         self.pending_eviction_order
             .insert(EvictionKey::with_base_fee(&tx, tx_id, self.base_fee));
 
-        // The transaction at the on-chain nonce is the lane's next executable one.
-        if tx_id.nonce == on_chain_nonce {
+        // The transaction at the on-chain nonce, or replacing the one there, is the lane's next
+        // executable one.
+        if tx_id.nonce == on_chain_nonce
+            || self
+                .independent_transactions
+                .transactions
+                .get(&tx_id.seq_id)
+                .is_some_and(|independent| independent.transaction.nonce() == tx_id.nonce)
+        {
             self.independent_transactions.insert(tx.as_ref().clone());
         }
 
@@ -491,20 +512,33 @@ impl AA2dPool {
         // In nonce order, so a kept transaction is back in place before its successors look it up.
         expired.sort_unstable_by_key(|tx| tx.transaction.lane_transaction_id());
         let mut evicted = Vec::new();
+        // The last kept transaction and its missing nonce, which its successors share.
+        let mut last_kept: Option<(AA2dTransactionId, AA2dTransactionId)> = None;
         for transaction in expired {
-            let mut missing = transaction.transaction.lane_transaction_id();
+            let id = transaction.transaction.lane_transaction_id();
+            let mut missing = id;
             while missing.nonce > 0 {
                 missing.nonce -= 1;
+                if let Some((kept, kept_missing)) = last_kept
+                    && kept == missing
+                {
+                    missing = kept_missing;
+                    break;
+                }
                 if self.gapped.get(&missing).is_none() {
                     break;
                 }
             }
             if is_delayed(&missing) {
                 self.gapped.insert(transaction, now);
+                last_kept = Some((id, missing));
             } else {
-                self.release_lane_slot(&transaction.transaction);
                 evicted.push(transaction);
             }
+        }
+        // After the kept transactions are back, so their lanes keep their slots.
+        for transaction in &evicted {
+            self.release_lane_slot(&transaction.transaction);
         }
         if !evicted.is_empty() {
             self.metrics.inc_removed(evicted.len());
@@ -974,8 +1008,8 @@ impl AA2dPool {
     /// Removes the transactions with the given hashes.
     ///
     /// The executable transactions after a removed one in its lane can't execute until it is
-    /// resubmitted, so they move to [`GappedTransactions`]. Returns the removed transactions and
-    /// any gapped ones evicted to make room.
+    /// resubmitted, so they move to [`GappedTransactions`]; the caller enforces the gapped limit
+    /// with [`Self::discard`]. Returns the removed transactions.
     pub(crate) fn remove_transactions<'a, I>(
         &mut self,
         tx_hashes: I,
@@ -1020,7 +1054,6 @@ impl AA2dPool {
                 }
             }
         }
-        removed.extend(self.discard());
         removed
     }
 
@@ -4981,6 +5014,146 @@ mod tests {
         );
         assert_eq!(pool.pending_and_queued_txn_count(), (0, 0));
         assert!(pool.slot_to_nonce_entry.is_empty());
+        pool.assert_invariants();
+    }
+
+    #[test]
+    fn expiring_gapped_transaction_keeps_lane_slot_of_kept_successor() {
+        let mut pool = AA2dPool::default();
+        let sender = Address::random();
+        for nonce in [1, 3] {
+            let tx = TxBuilder::aa(sender)
+                .nonce_key(U256::ONE)
+                .nonce(nonce)
+                .build();
+            pool.add_transaction(
+                Arc::new(wrap_valid_tx(tx, TransactionOrigin::External)),
+                0,
+                TempoHardfork::T1,
+            )
+            .unwrap();
+        }
+
+        // Nonce 1 waits for nonce 0 and is evicted, nonce 3 waits for delayed nonce 2.
+        let expired = Instant::now() + GAPPED_TRANSACTION_LIFETIME + Duration::from_secs(1);
+        let delayed = AA2dTransactionId::new(AASequenceId::new(sender, U256::ONE), 2);
+        assert_eq!(
+            pool.evict_expired_gapped(expired, |id| *id == delayed)
+                .len(),
+            1
+        );
+        assert_eq!(pool.pending_and_queued_txn_count(), (0, 1));
+        assert!(!pool.slot_to_nonce_entry.is_empty());
+        pool.assert_invariants();
+    }
+
+    #[test]
+    fn replacement_with_stale_nonce_replaces_pooled_transaction() {
+        let mut pool = AA2dPool::default();
+        let sender = Address::random();
+        let build = |fee: u128| {
+            Arc::new(wrap_valid_tx(
+                TxBuilder::aa(sender)
+                    .nonce_key(U256::ONE)
+                    .nonce(5)
+                    .max_priority_fee(fee)
+                    .max_fee(2 * fee)
+                    .build(),
+                TransactionOrigin::External,
+            ))
+        };
+        let original = build(1_000_000_000);
+        pool.add_transaction(Arc::clone(&original), 5, TempoHardfork::T1)
+            .unwrap();
+
+        // Admitted against an on-chain nonce read before nonce 4 was mined.
+        let err = pool
+            .add_transaction(build(1_050_000_000), 4, TempoHardfork::T1)
+            .unwrap_err();
+        assert!(matches!(err.kind, PoolErrorKind::ReplacementUnderpriced));
+
+        let AddedTransaction::Pending(added) = pool
+            .add_transaction(build(2_000_000_000), 4, TempoHardfork::T1)
+            .unwrap()
+        else {
+            panic!("expected pending transaction")
+        };
+        assert_eq!(added.replaced.unwrap().hash(), original.hash());
+        assert_eq!(pool.pending_and_queued_txn_count(), (1, 0));
+        pool.assert_invariants();
+    }
+
+    #[test]
+    fn executable_transaction_replaces_gapped_one() {
+        let mut pool = AA2dPool::default();
+        let sender = Address::random();
+        let build = |fee: u128| {
+            Arc::new(wrap_valid_tx(
+                TxBuilder::aa(sender)
+                    .nonce_key(U256::ONE)
+                    .nonce(1)
+                    .max_priority_fee(fee)
+                    .max_fee(2 * fee)
+                    .build(),
+                TransactionOrigin::External,
+            ))
+        };
+        let gapped = build(1_000_000_000);
+        pool.add_transaction(Arc::clone(&gapped), 0, TempoHardfork::T1)
+            .unwrap();
+
+        // Admitted against an on-chain nonce read after nonce 0 was mined.
+        let err = pool
+            .add_transaction(build(1_050_000_000), 1, TempoHardfork::T1)
+            .unwrap_err();
+        assert!(matches!(err.kind, PoolErrorKind::ReplacementUnderpriced));
+
+        let AddedTransaction::Pending(added) = pool
+            .add_transaction(build(2_000_000_000), 1, TempoHardfork::T1)
+            .unwrap()
+        else {
+            panic!("expected pending transaction")
+        };
+        assert_eq!(added.replaced.unwrap().hash(), gapped.hash());
+        assert_eq!(pool.pending_and_queued_txn_count(), (1, 0));
+        pool.assert_invariants();
+    }
+
+    #[test]
+    fn remove_transactions_leaves_gapped_limit_to_caller() {
+        let config = AA2dPoolConfig {
+            queued_limit: SubPoolLimit {
+                max_txs: 1,
+                max_size: usize::MAX,
+            },
+            ..Default::default()
+        };
+        let mut pool = AA2dPool::new(config);
+        let sender = Address::random();
+        let hashes: Vec<_> = (0..3)
+            .map(|nonce| {
+                let tx = TxBuilder::aa(sender)
+                    .nonce_key(U256::ONE)
+                    .nonce(nonce)
+                    .build();
+                let hash = *tx.hash();
+                pool.add_transaction(
+                    Arc::new(wrap_valid_tx(tx, TransactionOrigin::External)),
+                    0,
+                    TempoHardfork::T1,
+                )
+                .unwrap();
+                hash
+            })
+            .collect();
+
+        let removed = pool.remove_transactions(std::iter::once(&hashes[0]));
+        assert_eq!(
+            removed.iter().map(|tx| *tx.hash()).collect::<Vec<_>>(),
+            [hashes[0]]
+        );
+        assert_eq!(pool.pending_and_queued_txn_count(), (0, 2));
+        assert_eq!(pool.discard().len(), 1);
         pool.assert_invariants();
     }
 

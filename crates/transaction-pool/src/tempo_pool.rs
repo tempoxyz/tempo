@@ -208,22 +208,39 @@ where
     }
 
     /// Removes the transactions that waited too long behind a nonce gap and reports them as
-    /// discarded. Successors of delayed transactions keep waiting for their release.
-    pub(crate) fn evict_expired_gapped_transactions(&self) {
-        let delayed: HashSet<_> = self
-            .delayed_pool
-            .read()
-            .transactions()
-            .filter(|tx| !tx.transaction.is_expiring_nonce())
-            .map(|tx| tx.transaction.lane_transaction_id())
-            .collect();
+    /// discarded. Successors of delayed transactions and of `pending_readd` ones keep waiting.
+    pub(crate) fn evict_expired_gapped_transactions<'a>(
+        &self,
+        pending_readd: impl IntoIterator<Item = &'a Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
+    ) {
+        let lane_id = |tx: &Arc<ValidPoolTransaction<TempoPooledTransaction>>| {
+            (!tx.transaction.is_expiring_nonce()).then(|| tx.transaction.lane_transaction_id())
+        };
+        let mut waiting: HashSet<_> = pending_readd.into_iter().filter_map(lane_id).collect();
+        waiting.extend(self.delayed_pool.read().transactions().filter_map(lane_id));
         let evicted = self
             .aa_2d_pool
             .write()
-            .evict_expired_gapped(Instant::now(), |id| delayed.contains(id));
+            .evict_expired_gapped(Instant::now(), |id| waiting.contains(id));
         if !evicted.is_empty() {
             self.notify_discarded(&evicted);
         }
+    }
+
+    /// Removes the 2D pool transactions with the given hashes and returns them. The gapped
+    /// transactions evicted to make room for their successors are reported as discarded.
+    fn remove_aa_2d_transactions(
+        &self,
+        hashes: &[TxHash],
+    ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
+        let mut pool = self.aa_2d_pool.write();
+        let removed = pool.remove_transactions(hashes.iter());
+        let discarded = pool.discard();
+        drop(pool);
+        if !discarded.is_empty() {
+            self.notify_discarded(&discarded);
+        }
+        removed
     }
 
     /// Reports removed transactions as discarded.
@@ -1256,7 +1273,7 @@ where
         &self,
         hashes: Vec<B256>,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self.aa_2d_pool.write().remove_transactions(hashes.iter());
+        let mut txs = self.remove_aa_2d_transactions(&hashes);
         txs.extend(self.delayed_pool.write().remove_transactions(&hashes));
         self.notify_discarded(&txs);
         txs
@@ -1297,7 +1314,7 @@ where
         &self,
         hashes: Vec<TxHash>,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self.aa_2d_pool.write().remove_transactions(hashes.iter());
+        let mut txs = self.remove_aa_2d_transactions(&hashes);
         txs.extend(self.delayed_pool.write().remove_transactions(&hashes));
         txs
     }
