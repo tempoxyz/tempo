@@ -33,6 +33,7 @@ pub mod cli;
 pub mod corpus;
 mod defaults;
 mod follow;
+pub mod migrate_v3;
 mod overrides;
 pub mod p2p_proxy;
 pub mod payload_bench;
@@ -329,6 +330,10 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         telemetry_config = Some(config);
     }
 
+    let use_storage_v3 = matches!(
+        &cli.command,
+        Commands::Node(cmd) if cmd.ext.use_storage_v3()
+    );
     let is_node = matches!(cli.command, Commands::Node(_));
 
     let (consensus_startup_tx, consensus_startup_rx) = oneshot::channel::<(
@@ -499,305 +504,408 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         ret
     });
 
-    let jit_args = match &cli.command {
-        Commands::ReExecute(cmd) => cmd.jit.clone(),
-        _ => Default::default(),
-    };
-    let components = move |spec: Arc<TempoChainSpec>| {
-        let (evm_config, _) = tempo_node::node::build_evm_config(spec.clone(), &jit_args, None)
-            .expect("failed to build EVM config");
-        (evm_config, TempoConsensus::new(spec))
-    };
-
-    // The node command handles SIGINT and SIGTERM in the launcher below, so that it stops consensus
-    // before Reth's graceful shutdown terminates the engine. Other commands keep Reth's handling.
-    let mut cli = cli.configure();
+    // Unified node launch path for BOTH `--storage.v2` (MDBX) and `--storage.v3` (evmdb-disk) backed by the top-level `TempoDb` bypass enum, running Commonware consensus
+    // identically across both storage backends!
     if is_node {
-        cli.set_runner_config(CliRunnerConfig::new().with_signal_handling(false));
-    }
-
-    // Reth's graceful shutdown terminates the engine once the launcher returns, also when it returns
-    // early with an error. Cancelling then lets the consensus root's biased select exit cleanly
-    // before engine calls fail.
-    let cancel_consensus = shutdown_token.clone().drop_guard();
-    let launcher_token = shutdown_token.clone();
-    cli.run_with_components::<TempoNode>(components, async move |builder, args| {
-        let _cancel_consensus = cancel_consensus;
-        tokio::spawn({
-            let token = launcher_token.clone();
-            async move {
-                match shutdown_signal().await {
-                    Ok(()) => info!("received shutdown signal"),
-                    Err(err) => {
-                        warn!(%err, "failed to listen for shutdown signals");
-                        return;
-                    }
-                }
-                token.cancel();
-            }
-        });
-        if let Some(value) = args.consensus.message_backlog {
-            warn!(
-                flag = "--consensus.message-backlog",
-                value,
-                "deprecated flag ignored; P2P queue capacities are derived from peer-set limits and channel quotas"
-            );
-        }
-        if let Some(value) = &args.consensus.verification_mode {
-            warn!(
-                flag = "--consensus.verification-mode",
-                value,
-                "deprecated flag ignored; the node always uses deferred verification. \
-                 The flag will be removed in a future release"
-            );
-        }
-        if let Some(value) = args.consensus.inactive_views_until_leader_skip {
-            warn!(
-                flag = "--consensus.inactive-views-until-leader-skip",
-                value,
-                "deprecated flag ignored; leader skipping is driven by --consensus.inactive-time-before-leader-skip"
-            );
-        }
-
-        // Register before launch because each RLPx session negotiates its
-        // subprotocols during the handshake. The startup channel passes the
-        // consensus half of the transport to the consensus thread.
-        let (gossip_protocol_handler, gossip_transport) =
-            if args.has_gossip(builder.config().dev.dev) {
-                let (protocol_handler, transport) = tempo_node::gossip::init(
-                    args.consensus.gossip_transport(args.follow.is_some()),
-                    builder.task_executor(),
-                );
-                (Some(protocol_handler), Some(transport))
-            } else {
-                (None, None)
-            };
-
-        let faucet_args = args.faucet_args.clone();
-        let consensus_rpc_limits = Limits {
-            max_subscriptions: args.consensus_max_subscriptions,
-            max_subscriptions_per_connection: args.consensus_max_subscriptions_per_connection,
-            max_concurrent_lookups: args.consensus_max_concurrent_lookups,
+        let Commands::Node(node_cmd) = cli.command else {
+            unreachable!()
         };
-        let validator_key = args
-            .consensus
-            .public_key()
-            .await?
-            .map(|key| B256::from_slice(key.as_ref()));
+        cli.logs.log_file_directory = cli
+            .logs
+            .log_file_directory
+            .join(node_cmd.chain.chain().to_string());
+        let runner = CliRunner::try_default_runtime()?
+            .with_config(CliRunnerConfig::new().with_signal_handling(false));
+        let _guard = cli.logs.init_tracing()?;
 
-        // Initialize Pyroscope profiling if enabled
-        #[cfg(feature = "pyroscope")]
-        let pyroscope_agent = if args.pyroscope_args.pyroscope_enabled {
-            let agent = pyroscope::PyroscopeAgent::builder(
-                &args.pyroscope_args.server_url,
-                &args.pyroscope_args.application_name,
-            )
-            .backend(pyroscope_pprofrs::pprof_backend(
-                pyroscope_pprofrs::PprofConfig::new()
-                    .sample_rate(args.pyroscope_args.sample_rate)
-                    .report_thread_id()
-                    .report_thread_name(),
-            ))
-            .build()
-            .wrap_err("failed to build Pyroscope agent")?;
+        // Reth's graceful shutdown terminates the engine once the launcher returns, also when it
+        // returns early with an error. Cancelling then lets the consensus root's biased select exit
+        // cleanly before engine calls fail.
+        let cancel_consensus = shutdown_token.clone().drop_guard();
+        let launcher_token = shutdown_token.clone();
 
-            let agent = agent.start().wrap_err("failed to start Pyroscope agent")?;
-            info!(
-                server_url = %args.pyroscope_args.server_url,
-                application_name = %args.pyroscope_args.application_name,
-                "Pyroscope profiling enabled"
-            );
-
-            Some(agent)
-        } else {
-            None
-        };
-        let chain_id = builder.config().chain.chain_id();
-
-        // Resolve the bootnodes endpoint:
-        // --tempo.bootnodes-endpoint=none -> disabled
-        // otherwise -> use the provided/default URL
-        let bootnodes_endpoint = match args.bootnodes_endpoint.trim() {
-            value if value.eq_ignore_ascii_case("none") => None,
-            url => Some(url.to_string()),
-        };
-
-        let tempo_node = overrides.apply_tempo_node({
-            let node = TempoNode::new(&args.node_args, validator_key);
-            match gossip_protocol_handler {
-                Some(protocol_handler) => node.with_finalization_cert_gossip(protocol_handler),
-                None => node,
-            }
-        });
-        let estimator = tempo_node
-            .payload_builder_builder()
-            .resolve_estimator(args.consensus.estimator_config())
-            .wrap_err("invalid proposal budget flags")?;
-        // Share the overridden settings with both the payload builder and consensus.
-        let tempo_node = tempo_node.with_estimator(estimator.clone());
-        let executed_state = tempo_node.executed_state();
-
-        let NodeHandle {
-            node,
-            node_exit_future,
-        } = match launch_unless_cancelled(&launcher_token, tempo_node_launcher::launch(builder
-            .node(tempo_node)
-            .apply(|mut builder: WithLaunchContext<_>| {
-                // Uncertified follower mode: set debug RPC when certification is off
-                if args.is_following_uncertified() {
-                    let follow_url = args
-                        .follow
-                        .as_ref()
-                        .and_then(|follow| follow.resolve_url(&builder.config().chain));
-                    builder.config_mut().debug.rpc_consensus_url =
-                        follow_url.map(|url| url.expose().to_owned());
-                }
-
-                let has_consensus_engine =
-                    args.has_consensus_engine(builder.config().dev.dev);
-
-                builder.extend_rpc_modules(move |ctx| {
-                    if faucet_args.enabled {
-                        let faucet_ext = TempoFaucetExt::new(
-                            faucet_args.addresses(),
-                            faucet_args.amount(),
-                            faucet_args.provider(),
-                        );
-
-                        ctx.modules.merge_configured(faucet_ext.into_rpc())
-                            .wrap_err("failed to register faucet rpc module")?;
-                    }
-
-                    if has_consensus_engine {
-                        let module_config = ctx.modules.module_config();
-                        let mut missing = Vec::new();
-                        if cli::selection_lacks_consensus(module_config.http()) {
-                            missing.push("--http.api");
-                        }
-                        if cli::selection_lacks_consensus(module_config.ws()) {
-                            missing.push("--ws.api");
-                        }
-                        if !missing.is_empty() {
-                            warn!(
-                                flags = %missing.join(", "),
-                                "the consensus RPC module (consensus_*) is served on transports \
-                                 whose module selection does not list it; this implicit activation \
-                                 is deprecated and will be removed in a future release, add \
-                                 `consensus` to the listed flags to keep serving it",
-                            );
-                        }
-
-                        // Registered on HTTP, WS and IPC regardless of selection until the
-                        // deprecation above is completed.
-                        // Connection IDs are only unique within one server, so the handler with
-                        // the per-connection cap serves HTTP and WS only. They share one server
-                        // when they share a port, and HTTP never runs subscriptions otherwise.
-                        // IPC is a separate server and local, so it only gets the global cap.
-                        let consensus_rpc = TempoConsensusRpc::new(cl_feed_state, consensus_rpc_limits);
-                        let without_connection_cap = consensus_rpc.without_connection_cap();
-                        ctx.modules.merge_http(consensus_rpc.clone().into_rpc())
-                            .wrap_err("failed to register consensus rpc module on http")?;
-                        ctx.modules.merge_ws(consensus_rpc.into_rpc())
-                            .wrap_err("failed to register consensus rpc module on ws")?;
-                        ctx.modules.merge_ipc(without_connection_cap.into_rpc())
-                            .wrap_err("failed to register consensus rpc module on ipc")?;
-                    }
-
-                    Ok(())
-                })
-            })))
-            .await
-        {
-            Some(handle) => handle.wrap_err("failed launching execution node")?,
-            None => {
-                stop_consensus(&launcher_token, consensus_dead_rx).await;
-                return Ok(());
-            }
-        };
-
-        // Fetch bootnodes from the endpoint in a background task and inject
-        // them into the already-running discovery services.
-        if let Some(endpoint) = bootnodes_endpoint {
-            let network = node.network.clone();
-            node.tasks().spawn_task(async move {
-                match fetch_bootnodes(&endpoint, chain_id).await {
-                    Ok(nodes) if nodes.is_empty() => {}
-                    Ok(nodes) => {
-                        info!(
-                            chain_id,
-                            count = nodes.len(),
-                            endpoint,
-                            "fetched bootnodes from endpoint"
-                        );
-                        for node in &nodes {
-                            if let Some(discv4) = network.discv4() {
-                                discv4.add_node(*node);
+        runner
+            .run_command_until_exit(|ctx| async move {
+                let _cancel_consensus = cancel_consensus;
+                tokio::spawn({
+                    let token = launcher_token.clone();
+                    async move {
+                        match shutdown_signal().await {
+                            Ok(()) => info!("received shutdown signal"),
+                            Err(err) => {
+                                warn!(%err, "failed to listen for shutdown signals");
+                                return;
                             }
-                            network.add_peer_kind(
-                                node.id,
-                                None,
-                                node.tcp_addr(),
-                                Some(node.udp_addr()),
-                            );
                         }
-                        if let Some(discv5) = network.discv5() {
-                            let enr_requests = nodes.iter().filter_map(|node| {
-                                match reth_discv5::BootNode::from_unsigned(*node) {
-                                    Ok(boot_node) => Some(async move {
-                                        if let Err(err) = discv5
-                                            .with_discv5(|d| {
-                                                d.request_enr(boot_node.to_string())
-                                            })
-                                            .await
-                                        {
-                                            debug!(%err, %node, "failed adding boot node to discv5");
-                                        }
-                                    }),
-                                    Err(err) => {
-                                        warn!(%err, %node, "failed converting boot node for discv5");
-                                        None
-                                    }
-                                }
-                            });
-                            futures::future::join_all(enr_requests).await;
-                        }
+                        token.cancel();
                     }
-                    Err(err) => {
-                        warn!(%err, endpoint, "failed to fetch bootnodes from endpoint");
+                });
+
+                let reth_cli_commands::node::NodeCommand {
+                    datadir,
+                    config,
+                    chain,
+                    metrics,
+                    instance,
+                    with_unused_ports,
+                    network,
+                    rpc,
+                    txpool,
+                    builder,
+                    debug,
+                    db,
+                    dev,
+                    pruning,
+                    engine,
+                    era,
+                    static_files,
+                    storage,
+                    jit,
+                    ext: args,
+                } = *node_cmd;
+
+                engine.validate()?;
+
+                let mut node_config = reth_node_builder::NodeConfig {
+                    datadir,
+                    config,
+                    chain,
+                    metrics,
+                    instance,
+                    network,
+                    rpc,
+                    txpool,
+                    builder,
+                    debug,
+                    db,
+                    dev,
+                    pruning,
+                    engine,
+                    era,
+                    static_files,
+                    storage,
+                    jit,
+                };
+
+                let data_dir = node_config.datadir();
+                let tempo_db = if use_storage_v3 {
+                    let evmdb_dir = data_dir.data_dir().join("evmdb");
+                    let superblock_path = evmdb_dir.join(reth_tempodb::SUPERBLOCK_FILENAME);
+                    let mdbx_dat = data_dir.db().join("mdbx.dat");
+                    if !superblock_path.exists() && mdbx_dat.exists() {
+                        info!(
+                            source_mdbx = %data_dir.db().display(),
+                            target_evmdb = %evmdb_dir.display(),
+                            static_files = %data_dir.static_files().display(),
+                            "Detected existing MDBX snapshot without evmdb.superblock; running automatic v2 -> v3 migration"
+                        );
+                        migrate_v2_to_v3(&data_dir.db(), &evmdb_dir, &data_dir.static_files())
+                            .wrap_err("automatic MDBX -> evmdb-disk v3 migration failed")?;
                     }
+                    info!(
+                        path = ?evmdb_dir,
+                        "Opening TempoDB (--storage.v3) evmdb-disk backend (zero libmdbx)"
+                    );
+                    reth_tempodb::TempoDb::Evmdb(Arc::new(reth_tempodb::TempoDbEnv::open(&evmdb_dir)?))
+                } else {
+                    let db_path = data_dir.db();
+                    info!(path = ?db_path, "Opening MDBX (--storage.v2) database");
+                    let mdbx = reth_db::init_db(db_path, node_config.db.database_args())?
+                        .with_metrics_if(node_config.db.metrics_enabled());
+                    reth_tempodb::TempoDb::Mdbx(Arc::new(mdbx))
+                };
+
+                if with_unused_ports {
+                    node_config = node_config.with_unused_ports();
                 }
-            });
-        }
 
-        // The receiver is only dropped when the consensus thread has already
-        // exited, which `consensus_dead_rx` below reports.
-        let _ = consensus_startup_tx.send((node, executed_state, args, gossip_transport, estimator));
+                let builder = reth_node_builder::NodeBuilder::new(node_config)
+                    .with_database(tempo_db)
+                    .with_launch_context(ctx.task_executor);
 
-        // TODO: emit these inside a span
-        let consensus_exited = tokio::select! {
-            result = node_exit_future => {
-                result.wrap_err("execution node exited with error")?;
-                tracing::info!("execution node exited");
-                false
-            }
-            _ = &mut consensus_dead_rx => {
-                tracing::info!("consensus node exited");
-                true
-            }
-            () = launcher_token.cancelled() => false,
+                if let Some(value) = args.consensus.message_backlog {
+                    warn!(
+                        flag = "--consensus.message-backlog",
+                        value,
+                        "deprecated flag ignored; P2P queue capacities are derived from peer-set limits and channel quotas"
+                    );
+                }
+                if let Some(value) = &args.consensus.verification_mode {
+                    warn!(
+                        flag = "--consensus.verification-mode",
+                        value,
+                        "deprecated flag ignored; the node always uses deferred verification. \
+                         The flag will be removed in a future release"
+                    );
+                }
+                if let Some(value) = args.consensus.inactive_views_until_leader_skip {
+                    warn!(
+                        flag = "--consensus.inactive-views-until-leader-skip",
+                        value,
+                        "deprecated flag ignored; leader skipping is driven by --consensus.inactive-time-before-leader-skip"
+                    );
+                }
+
+                // Register before launch because each RLPx session negotiates its
+                // subprotocols during the handshake. The startup channel passes the
+                // consensus half of the transport to the consensus thread.
+                let (gossip_protocol_handler, gossip_transport) =
+                    if args.has_gossip(builder.config().dev.dev) {
+                        let (protocol_handler, transport) = tempo_node::gossip::init(
+                            args.consensus.gossip_transport(args.follow.is_some()),
+                            builder.task_executor(),
+                        );
+                        (Some(protocol_handler), Some(transport))
+                    } else {
+                        (None, None)
+                    };
+
+                let faucet_args = args.faucet_args.clone();
+                let consensus_rpc_limits = Limits {
+                    max_subscriptions: args.consensus_max_subscriptions,
+                    max_subscriptions_per_connection: args.consensus_max_subscriptions_per_connection,
+                    max_concurrent_lookups: args.consensus_max_concurrent_lookups,
+                };
+                let validator_key = args
+                    .consensus
+                    .public_key()
+                    .await?
+                    .map(|key| B256::from_slice(key.as_ref()));
+
+                // Initialize Pyroscope profiling if enabled
+                #[cfg(feature = "pyroscope")]
+                let pyroscope_agent = if args.pyroscope_args.pyroscope_enabled {
+                    let agent = pyroscope::PyroscopeAgent::builder(
+                        &args.pyroscope_args.server_url,
+                        &args.pyroscope_args.application_name,
+                    )
+                    .backend(pyroscope_pprofrs::pprof_backend(
+                        pyroscope_pprofrs::PprofConfig::new()
+                            .sample_rate(args.pyroscope_args.sample_rate)
+                            .report_thread_id()
+                            .report_thread_name(),
+                    ))
+                    .build()
+                    .wrap_err("failed to build Pyroscope agent")?;
+
+                    let agent = agent.start().wrap_err("failed to start Pyroscope agent")?;
+                    info!(
+                        server_url = %args.pyroscope_args.server_url,
+                        application_name = %args.pyroscope_args.application_name,
+                        "Pyroscope profiling enabled"
+                    );
+
+                    Some(agent)
+                } else {
+                    None
+                };
+                let chain_id = builder.config().chain.chain_id();
+
+                // Resolve the bootnodes endpoint:
+                // --tempo.bootnodes-endpoint=none -> disabled
+                // otherwise -> use the provided/default URL
+                let bootnodes_endpoint = match args.bootnodes_endpoint.trim() {
+                    value if value.eq_ignore_ascii_case("none") => None,
+                    url => Some(url.to_string()),
+                };
+
+                let tempo_node = overrides.apply_tempo_node({
+                    let node = TempoNode::new(&args.node_args, validator_key);
+                    match gossip_protocol_handler {
+                        Some(protocol_handler) => node.with_finalization_cert_gossip(protocol_handler),
+                        None => node,
+                    }
+                });
+                let estimator = tempo_node
+                    .payload_builder_builder()
+                    .resolve_estimator(args.consensus.estimator_config())
+                    .wrap_err("invalid proposal budget flags")?;
+                // Share the overridden settings with both the payload builder and consensus.
+                let tempo_node = tempo_node.with_estimator(estimator.clone());
+                let executed_state = tempo_node.executed_state();
+
+                let NodeHandle {
+                    node,
+                    node_exit_future,
+                } = match launch_unless_cancelled(
+                    &launcher_token,
+                    tempo_node_launcher::launch(builder.node(tempo_node).apply(
+                        |mut builder: WithLaunchContext<_>| {
+                            // Uncertified follower mode: set debug RPC when certification is off
+                            if args.is_following_uncertified() {
+                                let follow_url = args
+                                    .follow
+                                    .as_ref()
+                                    .and_then(|follow| follow.resolve_url(&builder.config().chain));
+                                builder.config_mut().debug.rpc_consensus_url =
+                                    follow_url.map(|url| url.expose().to_owned());
+                            }
+
+                            let has_consensus_engine =
+                                args.has_consensus_engine(builder.config().dev.dev);
+
+                            builder.extend_rpc_modules(move |ctx| {
+                                if faucet_args.enabled {
+                                    let faucet_ext = TempoFaucetExt::new(
+                                        faucet_args.addresses(),
+                                        faucet_args.amount(),
+                                        faucet_args.provider(),
+                                    );
+
+                                    ctx.modules
+                                        .merge_configured(faucet_ext.into_rpc())
+                                        .wrap_err("failed to register faucet rpc module")?;
+                                }
+
+                                if has_consensus_engine {
+                                    let module_config = ctx.modules.module_config();
+                                    let mut missing = Vec::new();
+                                    if cli::selection_lacks_consensus(module_config.http()) {
+                                        missing.push("--http.api");
+                                    }
+                                    if cli::selection_lacks_consensus(module_config.ws()) {
+                                        missing.push("--ws.api");
+                                    }
+                                    if !missing.is_empty() {
+                                        warn!(
+                                            flags = %missing.join(", "),
+                                            "the consensus RPC module (consensus_*) is served on transports \
+                                             whose module selection does not list it; this implicit activation \
+                                             is deprecated and will be removed in a future release, add \
+                                             `consensus` to the listed flags to keep serving it",
+                                        );
+                                    }
+
+                                    let consensus_rpc =
+                                        TempoConsensusRpc::new(cl_feed_state, consensus_rpc_limits);
+                                    let without_connection_cap =
+                                        consensus_rpc.without_connection_cap();
+                                    ctx.modules
+                                        .merge_http(consensus_rpc.clone().into_rpc())
+                                        .wrap_err("failed to register consensus rpc module on http")?;
+                                    ctx.modules
+                                        .merge_ws(consensus_rpc.into_rpc())
+                                        .wrap_err("failed to register consensus rpc module on ws")?;
+                                    ctx.modules
+                                        .merge_ipc(without_connection_cap.into_rpc())
+                                        .wrap_err("failed to register consensus rpc module on ipc")?;
+                                }
+
+                                Ok(())
+                            })
+                        },
+                    )),
+                )
+                .await
+                {
+                    Some(handle) => handle.wrap_err("failed launching execution node")?,
+                    None => {
+                        stop_consensus(&launcher_token, consensus_dead_rx).await;
+                        return Ok::<(), eyre::Report>(());
+                    }
+                };
+
+                // Fetch bootnodes from the endpoint in a background task and inject
+                // them into the already-running discovery services.
+                if let Some(endpoint) = bootnodes_endpoint {
+                    let network = node.network.clone();
+                    node.tasks().spawn_task(async move {
+                        match fetch_bootnodes(&endpoint, chain_id).await {
+                            Ok(nodes) if nodes.is_empty() => {}
+                            Ok(nodes) => {
+                                info!(
+                                    chain_id,
+                                    count = nodes.len(),
+                                    endpoint,
+                                    "fetched bootnodes from endpoint"
+                                );
+                                for node in &nodes {
+                                    if let Some(discv4) = network.discv4() {
+                                        discv4.add_node(*node);
+                                    }
+                                    network.add_peer_kind(
+                                        node.id,
+                                        None,
+                                        node.tcp_addr(),
+                                        Some(node.udp_addr()),
+                                    );
+                                }
+                                if let Some(discv5) = network.discv5() {
+                                    let enr_requests = nodes.iter().filter_map(|node| {
+                                        match reth_discv5::BootNode::from_unsigned(*node) {
+                                            Ok(boot_node) => Some(async move {
+                                                if let Err(err) = discv5
+                                                    .with_discv5(|d| {
+                                                        d.request_enr(boot_node.to_string())
+                                                    })
+                                                    .await
+                                                {
+                                                    debug!(%err, %node, "failed adding boot node to discv5");
+                                                }
+                                            }),
+                                            Err(err) => {
+                                                warn!(%err, %node, "failed converting boot node for discv5");
+                                                None
+                                            }
+                                        }
+                                    });
+                                    futures::future::join_all(enr_requests).await;
+                                }
+                            }
+                            Err(err) => {
+                                warn!(%err, endpoint, "failed to fetch bootnodes from endpoint");
+                            }
+                        }
+                    });
+                }
+
+                // Hand execution node handle to Commonware consensus thread (identical for v2 & v3!).
+                let _ = consensus_startup_tx
+                    .send((node, executed_state, args, gossip_transport, estimator));
+
+                let consensus_exited = tokio::select! {
+                    result = node_exit_future => {
+                        result.wrap_err("execution node exited with error")?;
+                        tracing::info!("execution node exited");
+                        false
+                    }
+                    _ = &mut consensus_dead_rx => {
+                        tracing::info!("consensus node exited");
+                        true
+                    }
+                    () = launcher_token.cancelled() => false,
+                };
+                if !consensus_exited {
+                    stop_consensus(&launcher_token, consensus_dead_rx).await;
+                }
+
+                #[cfg(feature = "pyroscope")]
+                if let Some(agent) = pyroscope_agent {
+                    agent.shutdown();
+                }
+
+                Ok(())
+            })
+            .wrap_err("execution node failed")?;
+    } else {
+        let jit_args = match &cli.command {
+            Commands::ReExecute(cmd) => cmd.jit.clone(),
+            _ => Default::default(),
         };
-        if !consensus_exited {
-            stop_consensus(&launcher_token, consensus_dead_rx).await;
-        }
-
-        #[cfg(feature = "pyroscope")]
-        if let Some(agent) = pyroscope_agent {
-            agent.shutdown();
-        }
-
-        Ok(())
-    })
-    .wrap_err("execution node failed")?;
+        let components = move |spec: Arc<TempoChainSpec>| {
+            let (evm_config, _) = tempo_node::node::build_evm_config(spec.clone(), &jit_args, None)
+                .expect("failed to build EVM config");
+            (evm_config, TempoConsensus::new(spec))
+        };
+        drop(consensus_startup_tx);
+        drop(cl_feed_state);
+        drop(overrides);
+        cli.configure()
+            .run_with_components::<TempoNode>(components, async move |_builder, _args| {
+                unreachable!("Commands::Node is handled by the unified TempoDb launcher above")
+            })
+            .wrap_err("cli command failed")?;
+    }
 
     shutdown_token.cancel();
 
@@ -854,6 +962,185 @@ async fn stop_consensus(token: &CancellationToken, consensus_dead: oneshot::Rece
             "consensus did not stop in time, shutting down execution anyway",
         );
     }
+}
+
+/// Automatically migrates an existing MDBX (v2) datadir at `mdbx_dir` into an `evmdb-disk`
+/// (`--storage.v3`) directory at `evmdb_dir`, leaving `static_files/`, `rocksdb/`, and
+/// `db/mdbx.dat` completely untouched.
+///
+/// Streams all canonical state, history, changeset, header/body/tx/receipt, and metadata tables
+/// while skipping `AccountsTrie` and `StoragesTrie` (zero trie DB under `--storage.v3`), then
+/// flushes an immutable slab checkpoint and dual-slot CRC32C `evmdb.superblock`.
+pub fn migrate_v2_to_v3(
+    mdbx_dir: &std::path::Path,
+    evmdb_dir: &std::path::Path,
+    static_files_dir: &std::path::Path,
+) -> eyre::Result<()> {
+    use alloy_consensus::BlockHeader as _;
+    use reth_db::open_db_read_only;
+    use reth_db_api::{
+        cursor::DbCursorRO,
+        database::Database,
+        table::Table,
+        tables,
+        transaction::{DbTx, DbTxMut},
+    };
+    use reth_provider::{HeaderProvider as _, providers::StaticFileProvider};
+    use std::time::Instant;
+    use tempo_primitives::{TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope};
+
+    const BATCH_SIZE: usize = 25_000;
+
+    fn stream_table<T: Table>(
+        mdbx_tx: &impl DbTx,
+        tempodb: &reth_tempodb::TempoDbEnv,
+    ) -> eyre::Result<usize> {
+        let mut cursor = mdbx_tx.cursor_read::<T>()?;
+        let mut walker = cursor.walk(None)?;
+        let mut total = 0usize;
+        let mut in_batch = 0usize;
+        let mut tx_mut = tempodb.tx_mut()?;
+
+        while let Some(entry) = walker.next() {
+            let (k, v) = entry?;
+            tx_mut.put::<T>(k, v)?;
+            total += 1;
+            in_batch += 1;
+            if in_batch >= BATCH_SIZE {
+                tx_mut.commit()?;
+                tx_mut = tempodb.tx_mut()?;
+                in_batch = 0;
+            }
+        }
+        if in_batch > 0 {
+            tx_mut.commit()?;
+        } else {
+            tx_mut.abort();
+        }
+        Ok(total)
+    }
+
+    let start = Instant::now();
+    std::fs::create_dir_all(evmdb_dir).wrap_err_with(|| {
+        format!(
+            "failed to create evmdb target directory {}",
+            evmdb_dir.display()
+        )
+    })?;
+
+    let mdbx_db = open_db_read_only(mdbx_dir, Default::default())
+        .wrap_err_with(|| format!("failed to open source MDBX read-only at {}", mdbx_dir.display()))?;
+    let mdbx_tx = mdbx_db
+        .tx()
+        .wrap_err("failed to open read-only MDBX transaction")?;
+
+    let tempodb = reth_tempodb::TempoDbEnv::open(evmdb_dir).wrap_err_with(|| {
+        format!(
+            "failed to open destination evmdb-disk store at {}",
+            evmdb_dir.display()
+        )
+    })?;
+
+    // Stream canonical state tables (zero AccountsTrie / StoragesTrie writes).
+    let plain_accounts = stream_table::<tables::PlainAccountState>(&mdbx_tx, &tempodb)
+        .wrap_err("failed migrating PlainAccountState")?;
+    let plain_storages = stream_table::<tables::PlainStorageState>(&mdbx_tx, &tempodb)
+        .wrap_err("failed migrating PlainStorageState")?;
+    let hashed_accounts = stream_table::<tables::HashedAccounts>(&mdbx_tx, &tempodb)
+        .wrap_err("failed migrating HashedAccounts")?;
+    let hashed_storages = stream_table::<tables::HashedStorages>(&mdbx_tx, &tempodb)
+        .wrap_err("failed migrating HashedStorages")?;
+    let bytecodes = stream_table::<tables::Bytecodes>(&mdbx_tx, &tempodb)
+        .wrap_err("failed migrating Bytecodes")?;
+
+    // Stream canonical indices, headers, bodies, txs, receipts, history, changesets, and metadata.
+    let _ = stream_table::<tables::CanonicalHeaders>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::HeaderTerminalDifficulties>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::HeaderNumbers>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::Headers<TempoHeader>>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::BlockBodyIndices>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::BlockOmmers<TempoHeader>>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::BlockWithdrawals>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::BlockAccessLists>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::BlockAccessListBlockNumbers>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::Transactions<TempoTxEnvelope>>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::TransactionHashNumbers>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::TransactionBlocks>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::TransactionSenders>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::Receipts<TempoReceipt>>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::AccountsHistory>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::StoragesHistory>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::AccountChangeSets>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::StorageChangeSets>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::StageCheckpoints>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::StageCheckpointProgresses>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::PruneCheckpoints>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::VersionHistory>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::ChainState>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::Metadata>(&mdbx_tx, &tempodb)?;
+
+    // Determine tip checkpoint metadata from static_files (read-only) or MDBX Headers/CanonicalHeaders.
+    let mut tip_block = 0u64;
+    let mut tip_hash = B256::ZERO;
+    let mut tip_state_root = B256::ZERO;
+    let mut static_file_tip = 0u64;
+
+    if static_files_dir.exists()
+        && let Ok(sf) = StaticFileProvider::<TempoPrimitives>::read_only(static_files_dir)
+        && let Some(highest) =
+            sf.get_highest_static_file_block(reth_provider::StaticFileSegment::Headers)
+    {
+        static_file_tip = highest;
+        tip_block = highest;
+        if let Ok(Some(sealed)) = sf.sealed_header(highest) {
+            tip_hash = sealed.hash();
+            tip_state_root = sealed.header().state_root();
+        }
+    }
+
+    if tip_block == 0 {
+        if let Ok(mut cur) = mdbx_tx.cursor_read::<tables::Headers<TempoHeader>>()
+            && let Ok(Some((bn, hdr))) = cur.last()
+        {
+            tip_block = bn;
+            tip_state_root = hdr.state_root();
+            if let Ok(Some(h)) = mdbx_tx.get::<tables::CanonicalHeaders>(bn) {
+                tip_hash = h;
+            }
+        } else if let Ok(mut cur) = mdbx_tx.cursor_read::<tables::CanonicalHeaders>()
+            && let Ok(Some((bn, h))) = cur.last()
+        {
+            tip_block = bn;
+            tip_hash = h;
+        }
+    }
+
+    // Flush immutable L1 slab and atomically write dual-slot CRC32C evmdb.superblock (S >= C).
+    let receipt = tempodb
+        .flush_checkpoint(
+            tip_block,
+            tip_hash,
+            tip_state_root,
+            static_file_tip.max(tip_block),
+        )
+        .wrap_err("failed to flush evmdb-disk checkpoint during v2 -> v3 migration")?;
+    tempodb
+        .wait_background()
+        .wrap_err("failed waiting for evmdb-disk background jobs after migration")?;
+
+    info!(
+        plain_accounts,
+        plain_storages,
+        hashed_accounts,
+        hashed_storages,
+        bytecodes,
+        checkpoint_block = receipt.checkpoint_block,
+        flushed_entries = receipt.flushed_entries,
+        flushed_bytes = receipt.flushed_bytes,
+        elapsed_ms = start.elapsed().as_millis(),
+        "Automatic v2 -> v3 migration into evmdb/ complete (static_files/, rocksdb/, db/mdbx.dat untouched)"
+    );
+    Ok(())
 }
 
 /// Creates a temporary directory on tmpfs where available.
@@ -1559,5 +1846,102 @@ mod tests {
         };
         assert!(node_cmd.jit.enabled);
         assert_eq!(node_cmd.jit.hot_threshold, 8);
+    }
+
+    #[test]
+    fn auto_migrate_v2_to_v3_preserves_mdbx_and_populates_evmdb() {
+        use alloy_primitives::U256;
+        use reth_db::{
+            DatabaseEnv,
+            mdbx::{DatabaseArguments, DatabaseEnvKind},
+        };
+        use reth_db_api::{
+            cursor::DbDupCursorRO,
+            database::Database,
+            models::ClientVersion,
+            tables,
+            transaction::{DbTx, DbTxMut},
+        };
+        use reth_primitives_traits::{Account, StorageEntry};
+        use reth_trie_common::{BranchNodeCompact, Nibbles, StoredNibbles};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mdbx_dir = tmp.path().join("db");
+        let evmdb_dir = tmp.path().join("evmdb");
+        let static_files_dir = tmp.path().join("static_files");
+
+        // Seed a minimal v2 MDBX database including trie nodes.
+        let addr = Address::repeat_byte(0x42);
+        let hashed_addr = alloy_primitives::keccak256(addr);
+        let slot = B256::with_last_byte(7);
+        let acct = Account {
+            nonce: 9,
+            balance: U256::from(123_456u64),
+            bytecode_hash: None,
+            ..Default::default()
+        };
+        {
+            let mut db = DatabaseEnv::open(
+                &mdbx_dir,
+                DatabaseEnvKind::RW,
+                DatabaseArguments::new(ClientVersion::default()),
+            )
+            .unwrap();
+            db.create_tables().unwrap();
+            let tx = db.tx_mut().unwrap();
+            tx.put::<tables::PlainAccountState>(addr, acct.clone()).unwrap();
+            tx.put::<tables::HashedAccounts>(hashed_addr, acct.clone()).unwrap();
+            tx.put::<tables::PlainStorageState>(
+                addr,
+                StorageEntry {
+                    key: slot,
+                    value: U256::from(999u64),
+                },
+            )
+            .unwrap();
+            tx.put::<tables::HashedStorages>(
+                hashed_addr,
+                StorageEntry {
+                    key: alloy_primitives::keccak256(slot),
+                    value: U256::from(999u64),
+                },
+            )
+            .unwrap();
+            tx.put::<tables::AccountsTrie>(
+                StoredNibbles(Nibbles::from_nibbles_unchecked([1, 2])),
+                BranchNodeCompact::new(0, 0, 0, Vec::new(), None),
+            )
+            .unwrap();
+            tx.put::<tables::CanonicalHeaders>(5, B256::repeat_byte(0xaa))
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let mdbx_len_before = std::fs::metadata(mdbx_dir.join("mdbx.dat")).unwrap().len();
+
+        super::migrate_v2_to_v3(&mdbx_dir, &evmdb_dir, &static_files_dir).unwrap();
+
+        // Verify evmdb.superblock exists, mdbx.dat is untouched, state matches, and trie DB is empty.
+        assert!(evmdb_dir.join(reth_tempodb::SUPERBLOCK_FILENAME).exists());
+        assert_eq!(
+            std::fs::metadata(mdbx_dir.join("mdbx.dat")).unwrap().len(),
+            mdbx_len_before
+        );
+
+        let tdb = reth_tempodb::TempoDbEnv::open(&evmdb_dir).unwrap();
+        assert_eq!(tdb.checkpoint_block(), 5);
+        assert_eq!(tdb.checkpoint_hash(), B256::repeat_byte(0xaa));
+        let ro = tdb.tx().unwrap();
+        assert_eq!(ro.get::<tables::PlainAccountState>(addr).unwrap(), Some(acct.clone()));
+        assert_eq!(
+            ro.get::<tables::HashedAccounts>(hashed_addr).unwrap(),
+            Some(acct)
+        );
+        let mut cur = ro.cursor_dup_read::<tables::PlainStorageState>().unwrap();
+        assert_eq!(
+            cur.seek_by_key_subkey(addr, slot).unwrap().unwrap().value,
+            U256::from(999u64)
+        );
+        assert_eq!(ro.entries::<tables::AccountsTrie>().unwrap(), 0);
+        assert_eq!(ro.entries::<tables::StoragesTrie>().unwrap(), 0);
     }
 }

@@ -18,7 +18,6 @@ pub use orderbook::{
     base_to_quote, quote_to_base, step_exact_in, step_exact_out, taker_output, tick_to_price,
     validate_order_terms, validate_tick_spacing,
 };
-use tempo_chainspec::constants::moderato::MODERATO_CHAIN_ID;
 use tempo_contracts::precompiles::PATH_USD_ADDRESS;
 pub use tempo_contracts::precompiles::{IStablecoinDEX, StablecoinDEXError, StablecoinDEXEvents};
 
@@ -34,7 +33,7 @@ use crate::{
     tip20_factory::TIP20Factory,
     tip403_registry::{AuthRole, TIP403Registry, is_policy_lookup_error},
 };
-use alloy::primitives::{Address, B256, U256, address, map::AddressSet};
+use alloy::primitives::{Address, B256, U256, map::AddressSet};
 use tempo_precompiles_macros::contract;
 use tempo_primitives::TempoAddressExt;
 
@@ -1029,23 +1028,7 @@ impl StablecoinDEX {
         mut level: TickLevel,
         taker: Address,
     ) -> Result<Option<(TickLevel, Order)>> {
-        // Moderato's AlphaUSD, BetaUSD and ThetaUSD books against pathUSD hold ghost orders (see
-        // `step_exact_in`), which read back as empty orders with a zero book key.
-        // TODO: remove the Moderato exception once testnet is regenesised.
-        debug_assert!(
-            order.book_key() == book_key
-                || self.storage.chain_id() == MODERATO_CHAIN_ID
-                    && [
-                        address!("0x20c0000000000000000000000000000000000001"),
-                        address!("0x20c0000000000000000000000000000000000002"),
-                        address!("0x20c0000000000000000000000000000000000003"),
-                    ]
-                    .into_iter()
-                    .any(|base| compute_book_key(base, PATH_USD_ADDRESS) == book_key),
-            "order {} belongs to book {}, not {book_key}",
-            order.order_id(),
-            order.book_key()
-        );
+        debug_assert_eq!(order.book_key(), book_key);
 
         let orderbook = self.books[book_key].read()?;
         let fill_amount = order.remaining();

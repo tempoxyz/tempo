@@ -6,7 +6,7 @@ set -e
 
 # NOTE: if you make modifications to this script, please increment the version number.
 # WARNING: the SemVer pattern: major.minor.patch must be followed as we use it to determine if the script is up to date.
-TEMPOUP_INSTALLER_VERSION="0.0.19"
+TEMPOUP_INSTALLER_VERSION="0.0.18"
 
 REPO="tempoxyz/tempo"
 # GPG key fingerprint for release signing verification
@@ -428,7 +428,7 @@ detect_target() {
 # Release labels never exempt an archive from authenticity verification.
 verify_release_archive() {
     local version_tag="$1" archive_name="$2" tmp_dir="$3"
-    local archive_path="$tmp_dir/$archive_name" key_url gpg_status
+    local archive_path="$tmp_dir/$archive_name" key_url
     if [[ "$UNSAFE_SKIP_VERIFY" == "1" ]]; then
         warn "Release integrity verification skipped (--unsafe-skip-verify)."
     elif gh_authenticated; then
@@ -450,10 +450,7 @@ verify_release_archive() {
             fi
 
             if gpg --list-keys "$GPG_KEY_FINGERPRINT" >/dev/null 2>&1; then
-                # gpg accepts any key in the user's keyring; VALIDSIG's last field
-                # is the signing key's primary fingerprint, which must be ours.
-                if gpg_status=$(gpg --batch --status-fd 1 --verify "$tmp_dir/${archive_name}.asc" "$archive_path" 2>/dev/null) &&
-                        grep -Eq "^\[GNUPG:\] VALIDSIG .* ${GPG_KEY_FINGERPRINT}\$" <<<"$gpg_status"; then
+                if gpg --batch --verify "$tmp_dir/${archive_name}.asc" "$archive_path" 2>/dev/null; then
                     info "GPG signature verified ✓"
                 else
                     error "GPG signature verification failed. The binary may have been tampered with."

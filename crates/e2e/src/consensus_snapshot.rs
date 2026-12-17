@@ -1,16 +1,15 @@
 use commonware_consensus::types::FixedEpocher;
 use commonware_runtime::{Supervisor as _, deterministic};
-use reth_db::DatabaseEnv;
 use reth_ethereum::provider::{ChainSpecProvider as _, providers::BlockchainProvider};
 use reth_node_builder::NodeTypesWithDBAdapter;
-use tempo_node::node::TempoNode;
+use tempo_node::{TempoDb, node::TempoNode};
 
 use crate::TestingNode;
 
 pub async fn write_consensus_snapshot(
     context: &deterministic::Context,
     source: &TestingNode<deterministic::Context>,
-    execution_provider: BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, DatabaseEnv>>,
+    execution_provider: BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, TempoDb>>,
     target_partition_prefix: &str,
 ) -> tempo_consensus::storage::snapshot::State {
     let source_partition_prefix = source.partition_prefix.clone();

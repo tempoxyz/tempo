@@ -5118,6 +5118,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "evmdb-disk"
+version = "0.1.0"
+source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
+dependencies = [
+ "tempodb-io",
+ "tempodb-pages",
+ "tempodb-primitives",
+]
+
+[[package]]
 name = "exithatch"
 version = "0.6.0"
 
@@ -12315,6 +12325,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "reth-tempodb"
+version = "1.19.4"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-genesis",
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-signer",
+ "alloy-signer-local",
+ "alloy-sol-types",
+ "evmdb-disk",
+ "eyre",
+ "metrics",
+ "parking_lot 0.12.5",
+ "rayon",
+ "reth-chainspec",
+ "reth-db",
+ "reth-db-api",
+ "reth-db-common",
+ "reth-ethereum-primitives",
+ "reth-evm",
+ "reth-execution-types",
+ "reth-node-api",
+ "reth-node-builder",
+ "reth-primitives-traits",
+ "reth-provider",
+ "reth-stages-types",
+ "reth-storage-api",
+ "reth-storage-overlay",
+ "reth-tasks",
+ "reth-trie",
+ "reth-trie-common",
+ "reth-trie-db",
+ "reth-trie-sparse",
+ "tempfile",
+ "tempo-chainspec",
+ "tempo-contracts",
+ "tempo-evm",
+ "tempo-node",
+ "tempo-precompiles",
+ "tempo-primitives",
+ "tempodb-hot",
+ "tempodb-io",
+ "tempodb-primitives",
+ "tempodb-r3",
+ "tracing",
+]
+
+[[package]]
 name = "reth-testing-utils"
 version = "2.12.1"
 source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
@@ -14300,6 +14360,7 @@ dependencies = [
  "reth-static-file-types",
  "reth-storage-api",
  "reth-storage-overlay",
+ "reth-tempodb",
  "reth-trie",
  "reth-trie-common",
  "reth-trie-db",
@@ -14860,6 +14921,7 @@ dependencies = [
  "reth-stages-types",
  "reth-storage-api",
  "reth-storage-overlay",
+ "reth-tempodb",
  "reth-tracing",
  "reth-transaction-pool",
  "reth-trie-common",
@@ -14890,8 +14952,8 @@ version = "1.19.4"
 dependencies = [
  "eyre",
  "futures",
- "reth-db",
  "reth-node-builder",
+ "reth-tempodb",
  "tempo-node",
 ]
 
@@ -15300,6 +15362,43 @@ dependencies = [
  "zone-prover",
  "zone-rpc",
  "zone-spf",
+]
+
+[[package]]
+name = "tempodb-hot"
+version = "0.1.0"
+source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
+dependencies = [
+ "tempodb-primitives",
+]
+
+[[package]]
+name = "tempodb-io"
+version = "0.1.0"
+source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
+dependencies = [
+ "tempodb-primitives",
+]
+
+[[package]]
+name = "tempodb-pages"
+version = "0.1.0"
+source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
+dependencies = [
+ "tempodb-primitives",
+]
+
+[[package]]
+name = "tempodb-primitives"
+version = "0.1.0"
+source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
+
+[[package]]
+name = "tempodb-r3"
+version = "0.1.0"
+source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
+dependencies = [
+ "tempodb-primitives",
 ]
 
 [[package]]

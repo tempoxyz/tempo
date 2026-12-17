@@ -27,6 +27,7 @@ tempo-ext.workspace = true
 tempo-eyre.workspace = true
 tempo-node = { workspace = true, features = ["default"] }
 tempo-node-launcher.workspace = true
+reth-tempodb.workspace = true
 tempo-consensus.workspace = true
 tempo-consensus-config.workspace = true
 tempo-payload-builder.workspace = true
@@ -154,7 +155,6 @@ default = ["asm-keccak", "jemalloc", "otlp", "keccak-cache-global"]
 # Fuzz and DST builds (Rift).
 fuzz = [
 	"alloy-primitives/map-fixed-hash",
-	"tempo-evm/fuzz",
 	"tempo-precompiles/fuzz",
 	"reth-db/fuzz",
 	"reth-trie/fuzz",

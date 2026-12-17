@@ -16,8 +16,8 @@ pub use crate::{
         TempoNetworkBuilder, TempoNode, TempoNodeArgs, TempoPayloadBuilderBuilder, TempoPoolBuilder,
     },
 };
-use reth_ethereum::provider::db::DatabaseEnv;
 use reth_node_builder::{FullNode, NodeAdapter, RethFullAdapter};
+pub use reth_tempodb::TempoDb;
 pub use reth_storage_api::AccountInfoReader;
 pub use reth_transaction_pool::{
     PoolTransaction, StatefulValidationFn, StatelessValidationFn, TransactionOrigin,
@@ -45,7 +45,7 @@ pub use tempo_primitives as primitives;
 
 pub mod version;
 
-type TempoFullNodeTypes = RethFullAdapter<DatabaseEnv, TempoNode>;
+type TempoFullNodeTypes = RethFullAdapter<TempoDb, TempoNode>;
 type TempoNodeAdapter = NodeAdapter<TempoFullNodeTypes>;
 
 /// Type alias for a launched tempo node.

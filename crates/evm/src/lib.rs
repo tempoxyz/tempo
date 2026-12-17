@@ -9,8 +9,6 @@ mod block;
 mod common;
 pub mod consensus;
 mod context;
-#[cfg(feature = "fuzz")]
-mod eager_init;
 #[cfg(feature = "engine")]
 mod engine;
 pub mod error;
