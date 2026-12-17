@@ -86,7 +86,7 @@ pub struct StatusIndex {
 
 impl StatusIndex {
     /// Opens the index stored in directory `path`, creating an empty one if there is none, for the
-    /// Zone whose portal is `portal`. An index stored in another [`SCHEMA_VERSION`] is cleared, so
+    /// Zone whose portal is `portal`. An index stored in another schema version is cleared, so
     /// the caller rebuilds it from genesis.
     ///
     /// Commits are not flushed to disk one by one, so after a system crash the index can reopen at
