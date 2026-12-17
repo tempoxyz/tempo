@@ -17,6 +17,10 @@ use tempo_primitives::is_tip20_prefix;
 
 use std::collections::BTreeMap;
 
+/// Timeout for each header and receipts request of a pipelined L1 block fetch, which can queue
+/// behind other in-flight receipt responses near the WS message size limit on the same socket.
+const BLOCK_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Maximum number of authenticated L1 blocks the subscriber may retain ahead of the Zone
 /// consumer's imported Tempo checkpoint (approximately one hour at Tempo's 500ms block time).
 pub const MAX_L1_LOOKAHEAD_BLOCKS: u64 = 7_200;
@@ -483,10 +487,6 @@ impl L1BlockTracker {
 
 /// Poll interval for the HTTP block filter fallback (500ms, matching L1 block time).
 const HTTP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// Timeout for one L1 block's receipts, which can approach the WS message size limit and queue
-/// behind other in-flight receipt responses on the same socket.
-const RECEIPTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 type L1ProcessedEvents = (
     L1PortalEvents,
@@ -984,7 +984,7 @@ where
                     let header_resp =
                         async {
                             let header = with_timeout(
-                                crate::rpc::TIMEOUT,
+                                BLOCK_FETCH_TIMEOUT,
                                 provider.get_header_by_number(block_number.into()),
                                 &format!("L1 header request timed out for block {block_number}"),
                             )
@@ -1246,7 +1246,7 @@ async fn fetch_and_verify_receipts_for_header(
     let block_number = block.number;
     let block_hash = block.hash;
     let receipts = with_timeout(
-        RECEIPTS_TIMEOUT,
+        BLOCK_FETCH_TIMEOUT,
         provider.get_block_receipts(BlockId::hash(block_hash)),
         &format!("L1 receipts request timed out for block {block_number} ({block_hash})"),
     )
