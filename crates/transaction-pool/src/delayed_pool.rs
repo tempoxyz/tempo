@@ -4,7 +4,7 @@
 //! their limits until a block reaches their `valid_after` and pool maintenance releases them.
 //!
 //! A released transaction goes through normal admission. While one with a sequential nonce is
-//! delayed, its successors wait in the live sub-pools as queued.
+//! delayed, its successors wait behind the nonce gap until it is released.
 
 use crate::{
     authority_counts::AuthorityCounts, metrics::DelayedPoolMetrics, ordering::TempoTipOrdering,

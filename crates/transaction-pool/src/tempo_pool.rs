@@ -14,7 +14,7 @@ use crate::{
 use alloy_consensus::Transaction;
 use alloy_primitives::{
     Address, B256, TxHash, U256,
-    map::{AddressMap, AddressSet, Entry, HashMap},
+    map::{AddressMap, AddressSet, Entry, HashMap, HashSet},
 };
 use parking_lot::RwLock;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
@@ -205,6 +205,25 @@ where
             .inner()
             .notify_on_transaction_updates(promoted, discarded);
         mined
+    }
+
+    /// Removes the transactions that waited too long behind a nonce gap and reports them as
+    /// discarded. Successors of delayed transactions keep waiting for their release.
+    pub(crate) fn evict_expired_gapped_transactions(&self) {
+        let delayed: HashSet<_> = self
+            .delayed_pool
+            .read()
+            .transactions()
+            .filter(|tx| !tx.transaction.is_expiring_nonce())
+            .map(|tx| tx.transaction.lane_transaction_id())
+            .collect();
+        let evicted = self
+            .aa_2d_pool
+            .write()
+            .evict_expired_gapped(Instant::now(), |id| delayed.contains(id));
+        if !evicted.is_empty() {
+            self.notify_discarded(&evicted);
+        }
     }
 
     /// Reports removed transactions as discarded.
@@ -1384,7 +1403,7 @@ where
         self.aa_2d_pool
             .read()
             .lane_transactions_from(AASequenceId::new(sender, U256::ZERO), 0)
-            .next_back()
+            .last()
             .cloned()
     }
 
@@ -3727,7 +3746,7 @@ mod tests {
     }
 
     #[test]
-    fn aa_2d_queued_eviction_rejects_self_and_emits_discarded() {
+    fn aa_2d_gapped_eviction_drops_oldest_and_emits_discarded() {
         let pool = create_test_pool(create_provider_with_tip());
         *pool.aa_2d_pool.write() = AA2dPool::new(AA2dPoolConfig {
             queued_limit: SubPoolLimit {
@@ -3737,7 +3756,7 @@ mod tests {
             ..Default::default()
         });
         let mut events = pool.all_transactions_event_listener();
-        let add_queued = |priority_fee| {
+        let add_gapped = |priority_fee| {
             let tx = TxBuilder::aa(Address::random())
                 .nonce_key(U256::ONE)
                 .nonce(1)
@@ -3746,20 +3765,17 @@ mod tests {
             add_aa_2d(&pool, tx)
         };
 
-        let (queued, result) = add_queued(2_000_000_000);
+        let (first, result) = add_gapped(2_000_000_000);
         assert!(result.is_ok());
-        let (self_evicted, result) = add_queued(1_000_000_000);
-        assert!(matches!(
-            result.unwrap_err().kind,
-            PoolErrorKind::DiscardedOnInsert
-        ));
-        let (displacing, result) = add_queued(3_000_000_000);
+        let (second, result) = add_gapped(1_000_000_000);
+        assert!(result.is_ok());
+        let (third, result) = add_gapped(3_000_000_000);
         assert!(result.is_ok());
 
-        assert!(!pool.contains(&queued));
-        assert!(!pool.contains(&self_evicted));
-        assert!(pool.contains(&displacing));
-        assert_eq!(discarded_hashes(&mut events), [self_evicted, queued]);
+        assert!(!pool.contains(&first));
+        assert!(!pool.contains(&second));
+        assert!(pool.contains(&third));
+        assert_eq!(discarded_hashes(&mut events), [first, second]);
     }
 
     #[test]

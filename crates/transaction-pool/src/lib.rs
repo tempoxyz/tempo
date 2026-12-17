@@ -8,6 +8,7 @@ pub mod validator;
 
 mod address_filter;
 mod authority_counts;
+mod gapped;
 pub use address_filter::AddressFilter;
 
 pub use transaction::{KeychainSubject, RevokedKeys, SpendingLimitUpdates};
