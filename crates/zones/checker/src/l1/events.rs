@@ -343,7 +343,7 @@ mod tests {
     }
     fn deposit() -> alloy_rpc_types_eth::Log {
         log(ZonePortal::DepositMade {
-            depositHash: B256::repeat_byte(1),
+            newCurrentDepositQueueHash: B256::repeat_byte(1),
             sender: Address::ZERO,
             token: Address::repeat_byte(3),
             netAmount: 500,

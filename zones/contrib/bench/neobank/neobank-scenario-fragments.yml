@@ -99,7 +99,7 @@ fragments:
         depends_on: [zone_before, enqueued]
         with:
           from_block: { var: zone_before.block_number }
-          deposit_hash: { var: enqueued.events.deposit.args.depositHash }
+          deposit_hash: { var: enqueued.events.deposit.args.newCurrentDepositQueueHash }
           sender: { param: sender_address }
           recipient: { param: recipient }
           token: { param: token }

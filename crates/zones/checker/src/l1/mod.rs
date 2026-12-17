@@ -370,7 +370,7 @@ mod tests {
             }
             .encode_log_data(),
             ZonePortal::DepositMade {
-                depositHash: B256::ZERO,
+                newCurrentDepositQueueHash: B256::ZERO,
                 sender: Address::ZERO,
                 token,
                 netAmount: 500,

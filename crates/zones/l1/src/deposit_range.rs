@@ -197,7 +197,7 @@ mod tests {
             inner: alloy_primitives::Log {
                 address: Address::ZERO,
                 data: VirtualDepositMade {
-                    depositHash: B256::ZERO,
+                    newCurrentDepositQueueHash: B256::ZERO,
                     originator: Address::ZERO,
                     token: Address::ZERO,
                     destination: Address::ZERO,

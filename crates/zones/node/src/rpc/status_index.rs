@@ -283,7 +283,7 @@ mod tests {
 
     fn deposit_made(deposit_hash: B256, number: u64) -> Log {
         portal_log(ZonePortal::DepositMade {
-            depositHash: deposit_hash,
+            newCurrentDepositQueueHash: deposit_hash,
             sender: USER,
             token: TOKEN,
             netAmount: 100,

@@ -256,11 +256,19 @@ impl BlockWriter<'_> {
             };
             if *topic0 == ZonePortal::DepositMade::SIGNATURE_HASH {
                 if let Some(event) = decode::<ZonePortal::DepositMade>(&log.inner) {
-                    self.observe_entry(event.depositHash, event.depositNumber, EntryKind::Deposit)?;
+                    self.observe_entry(
+                        event.newCurrentDepositQueueHash,
+                        event.depositNumber,
+                        EntryKind::Deposit,
+                    )?;
                 }
             } else if *topic0 == ZonePortal::VirtualDepositMade::SIGNATURE_HASH {
                 if let Some(event) = decode::<ZonePortal::VirtualDepositMade>(&log.inner) {
-                    self.observe_entry(event.depositHash, event.depositNumber, EntryKind::Virtual)?;
+                    self.observe_entry(
+                        event.newCurrentDepositQueueHash,
+                        event.depositNumber,
+                        EntryKind::Virtual,
+                    )?;
                 }
             } else if *topic0 == ZonePortal::WithdrawalBounceBack::SIGNATURE_HASH {
                 if let Some(event) = decode::<ZonePortal::WithdrawalBounceBack>(&log.inner) {
@@ -1430,7 +1438,7 @@ mod tests {
     fn deposit_made(deposit_hash: B256, number: u64) -> alloy_rpc_types_eth::Log {
         portal_log(
             ZonePortal::DepositMade {
-                depositHash: deposit_hash,
+                newCurrentDepositQueueHash: deposit_hash,
                 sender: USER,
                 token: TOKEN,
                 netAmount: 100,
@@ -1451,7 +1459,7 @@ mod tests {
     fn virtual_deposit_made(deposit_hash: B256, number: u64) -> alloy_rpc_types_eth::Log {
         portal_log(
             ZonePortal::VirtualDepositMade {
-                depositHash: deposit_hash,
+                newCurrentDepositQueueHash: deposit_hash,
                 originator: USER,
                 token: TOKEN,
                 destination: Address::with_last_byte(0x44),
