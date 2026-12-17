@@ -17,6 +17,9 @@ pub use crate::{
     },
 };
 use reth_node_builder::{FullNode, NodeAdapter, RethFullAdapter};
+pub use evmdb_engine::{
+    EvmdbEngineSlot, EvmdbEngineValidator, EvmdbEngineValidatorBuilder, EvmdbLiveEngine,
+};
 pub use reth_tempodb::TempoDb;
 pub use reth_storage_api::AccountInfoReader;
 pub use reth_transaction_pool::{
@@ -33,6 +36,7 @@ pub use tempo_transaction_pool::{
 use reth_node_ethereum as _;
 
 pub mod engine;
+pub mod evmdb_engine;
 pub mod executed_state;
 pub mod gossip;
 pub mod network;

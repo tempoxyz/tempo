@@ -14,13 +14,13 @@ keywords.workspace = true
 publish.workspace = true
 
 [dependencies]
-evmdb-radix = { git = "https://github.com/gakonst/evmdb", rev = "171b3fabb70c2219352782ade28c5dcfca7d8163" }
-evmdb-disk = { git = "https://github.com/gakonst/evmdb", rev = "171b3fabb70c2219352782ade28c5dcfca7d8163" }
-evmdb-trie = { git = "https://github.com/gakonst/evmdb", rev = "171b3fabb70c2219352782ade28c5dcfca7d8163" }
-tempodb-primitives = { git = "https://github.com/gakonst/evmdb", rev = "171b3fabb70c2219352782ade28c5dcfca7d8163" }
-tempodb-io = { git = "https://github.com/gakonst/evmdb", rev = "171b3fabb70c2219352782ade28c5dcfca7d8163" }
-tempodb-hot = { git = "https://github.com/gakonst/evmdb", rev = "171b3fabb70c2219352782ade28c5dcfca7d8163" }
-tempodb-r3 = { git = "https://github.com/gakonst/evmdb", rev = "171b3fabb70c2219352782ade28c5dcfca7d8163" }
+evmdb-radix = { git = "https://github.com/gakonst/evmdb", rev = "22e246ff9f1c8f64e46557a814d7956b963d3df2" }
+evmdb-disk = { git = "https://github.com/gakonst/evmdb", rev = "22e246ff9f1c8f64e46557a814d7956b963d3df2" }
+evmdb-trie = { git = "https://github.com/gakonst/evmdb", rev = "22e246ff9f1c8f64e46557a814d7956b963d3df2" }
+tempodb-primitives = { git = "https://github.com/gakonst/evmdb", rev = "22e246ff9f1c8f64e46557a814d7956b963d3df2" }
+tempodb-io = { git = "https://github.com/gakonst/evmdb", rev = "22e246ff9f1c8f64e46557a814d7956b963d3df2" }
+tempodb-hot = { git = "https://github.com/gakonst/evmdb", rev = "22e246ff9f1c8f64e46557a814d7956b963d3df2" }
+tempodb-r3 = { git = "https://github.com/gakonst/evmdb", rev = "22e246ff9f1c8f64e46557a814d7956b963d3df2" }
 
 alloy-consensus.workspace = true
 alloy-eips.workspace = true

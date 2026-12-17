@@ -615,6 +615,13 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                         .with_metrics_if(node_config.db.metrics_enabled());
                     reth_tempodb::TempoDb::Mdbx(Arc::new(mdbx))
                 };
+                // `--storage.v3` only: share the evmdb environment with the engine validator and
+                // the payload builder for the zero-BundleState parallel fast path.
+                let evmdb_env = if use_storage_v3 {
+                    tempo_db.as_evmdb().cloned()
+                } else {
+                    None
+                };
 
                 if with_unused_ports {
                     node_config = node_config.with_unused_ports();
@@ -723,6 +730,10 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                     .wrap_err("invalid proposal budget flags")?;
                 // Share the overridden settings with both the payload builder and consensus.
                 let tempo_node = tempo_node.with_estimator(estimator.clone());
+                let tempo_node = match evmdb_env {
+                    Some(evmdb_env) => tempo_node.with_evmdb_env(evmdb_env),
+                    None => tempo_node,
+                };
                 let executed_state = tempo_node.executed_state();
 
                 let NodeHandle {

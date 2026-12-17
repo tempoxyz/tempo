@@ -533,6 +533,14 @@ impl TempoPublicMixPredictor {
         self.inner.plan_block_from_hints(hints)
     }
 
+    /// Returns whether `sig` has enough observations for learned stats to guide planning.
+    #[inline]
+    pub fn is_signature_learned(&self, sig: &CallSignature) -> bool {
+        self.inner
+            .signature_stats(sig)
+            .is_some_and(|s| s.executions >= self.inner.config().min_observations)
+    }
+
     /// Compiles learned per-signature hot keys and mapping rules into a `Send + Sync`
     /// [`CompiledPredictor`] for parallel per-transaction hint augmentation.
     pub fn compile(&self) -> CompiledPredictor {
@@ -3627,9 +3635,12 @@ fn pass2_direct_diff<DB: DatabaseRef>(
         .collect();
 
     // Step B: Merge pre_exec + P small account maps + bytecodes + delta/fee/ring_ptr touched addrs.
-    let mut seen_code: HashSet<B256> = HashSet::default();
+    let mut seen_code: HashSet<B256> = HashSet::with_capacity_and_hasher(
+        pre_exec_bundle.contracts.len() + 8,
+        Default::default(),
+    );
     let mut new_bytecodes: Vec<(B256, alloy_primitives::Bytes)> =
-        Vec::with_capacity(pre_exec_bundle.contracts.len());
+        Vec::with_capacity(pre_exec_bundle.contracts.len() + 8);
     for (hash, code) in pre_exec_bundle.contracts {
         let raw = code.original_bytes();
         if !raw.is_empty() && seen_code.insert(hash) {
@@ -3637,8 +3648,12 @@ fn pass2_direct_diff<DB: DatabaseRef>(
         }
     }
 
+    let merged_cap = pre_exec_bundle.state.len()
+        + chunk_results.iter().map(|c| c.accounts.len()).sum::<usize>()
+        + delta_balances.len().min(256)
+        + 16;
     let mut merged_accounts: AddressMap<DirectAccountTrack> =
-        AddressMap::with_capacity_and_hasher(64, Default::default());
+        AddressMap::with_capacity_and_hasher(merged_cap, Default::default());
     let mut pre_exec_shards: Vec<Vec<DirectSlotWrite>> =
         (0..DIRECT_STORAGE_SHARDS).map(|_| Vec::new()).collect();
 
@@ -3734,7 +3749,10 @@ fn pass2_direct_diff<DB: DatabaseRef>(
     let mut extra_shards: Vec<Vec<DirectSlotWrite>> = (0..DIRECT_STORAGE_SHARDS)
         .map(|_| Vec::with_capacity(extra_cap))
         .collect();
-    let mut extra_addrs: HashSet<Address> = HashSet::default();
+    let mut extra_addrs: HashSet<Address> = HashSet::with_capacity_and_hasher(
+        (delta_balances.len() + fee_and_ptr_slots.len()).min(4096),
+        Default::default(),
+    );
 
     for (sk, (base_val, final_val, _)) in delta_balances {
         if base_val != final_val {
@@ -3893,7 +3911,10 @@ fn pass2_direct_diff<DB: DatabaseRef>(
     };
 
     let mut storage_shards = Vec::with_capacity(DIRECT_STORAGE_SHARDS);
-    let mut addrs_with_storage: HashSet<Address> = HashSet::default();
+    let mut addrs_with_storage: HashSet<Address> = HashSet::with_capacity_and_hasher(
+        shard_results.iter().map(|(_, a)| a.len()).sum::<usize>(),
+        Default::default(),
+    );
     for (shard_vec, shard_addrs) in shard_results {
         addrs_with_storage.extend(shard_addrs);
         storage_shards.push(shard_vec);

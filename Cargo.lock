@@ -5109,7 +5109,7 @@ dependencies = [
 [[package]]
 name = "evmdb-disk"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=171b3fabb70c2219352782ade28c5dcfca7d8163#171b3fabb70c2219352782ade28c5dcfca7d8163"
+source = "git+https://github.com/gakonst/evmdb?rev=22e246ff9f1c8f64e46557a814d7956b963d3df2#22e246ff9f1c8f64e46557a814d7956b963d3df2"
 dependencies = [
  "tempodb-io",
  "tempodb-primitives",
@@ -5118,7 +5118,7 @@ dependencies = [
 [[package]]
 name = "evmdb-radix"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=171b3fabb70c2219352782ade28c5dcfca7d8163#171b3fabb70c2219352782ade28c5dcfca7d8163"
+source = "git+https://github.com/gakonst/evmdb?rev=22e246ff9f1c8f64e46557a814d7956b963d3df2#22e246ff9f1c8f64e46557a814d7956b963d3df2"
 dependencies = [
  "tempodb-io",
  "tempodb-primitives",
@@ -5128,7 +5128,7 @@ dependencies = [
 [[package]]
 name = "evmdb-trie"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=171b3fabb70c2219352782ade28c5dcfca7d8163#171b3fabb70c2219352782ade28c5dcfca7d8163"
+source = "git+https://github.com/gakonst/evmdb?rev=22e246ff9f1c8f64e46557a814d7956b963d3df2#22e246ff9f1c8f64e46557a814d7956b963d3df2"
 dependencies = [
  "tempodb-io",
  "tempodb-primitives",
@@ -15380,7 +15380,7 @@ dependencies = [
 [[package]]
 name = "tempodb-hot"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=171b3fabb70c2219352782ade28c5dcfca7d8163#171b3fabb70c2219352782ade28c5dcfca7d8163"
+source = "git+https://github.com/gakonst/evmdb?rev=22e246ff9f1c8f64e46557a814d7956b963d3df2#22e246ff9f1c8f64e46557a814d7956b963d3df2"
 dependencies = [
  "tempodb-primitives",
 ]
@@ -15388,7 +15388,7 @@ dependencies = [
 [[package]]
 name = "tempodb-io"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=171b3fabb70c2219352782ade28c5dcfca7d8163#171b3fabb70c2219352782ade28c5dcfca7d8163"
+source = "git+https://github.com/gakonst/evmdb?rev=22e246ff9f1c8f64e46557a814d7956b963d3df2#22e246ff9f1c8f64e46557a814d7956b963d3df2"
 dependencies = [
  "tempodb-primitives",
 ]
@@ -15396,12 +15396,12 @@ dependencies = [
 [[package]]
 name = "tempodb-primitives"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=171b3fabb70c2219352782ade28c5dcfca7d8163#171b3fabb70c2219352782ade28c5dcfca7d8163"
+source = "git+https://github.com/gakonst/evmdb?rev=22e246ff9f1c8f64e46557a814d7956b963d3df2#22e246ff9f1c8f64e46557a814d7956b963d3df2"
 
 [[package]]
 name = "tempodb-r3"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=171b3fabb70c2219352782ade28c5dcfca7d8163#171b3fabb70c2219352782ade28c5dcfca7d8163"
+source = "git+https://github.com/gakonst/evmdb?rev=22e246ff9f1c8f64e46557a814d7956b963d3df2#22e246ff9f1c8f64e46557a814d7956b963d3df2"
 dependencies = [
  "tempodb-primitives",
 ]

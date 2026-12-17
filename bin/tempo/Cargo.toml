@@ -28,7 +28,7 @@ tempo-eyre.workspace = true
 tempo-node = { workspace = true, features = ["default"] }
 tempo-node-launcher.workspace = true
 reth-tempodb.workspace = true
-tempodb-primitives = { git = "https://github.com/gakonst/evmdb", rev = "171b3fabb70c2219352782ade28c5dcfca7d8163" }
+tempodb-primitives = { git = "https://github.com/gakonst/evmdb", rev = "22e246ff9f1c8f64e46557a814d7956b963d3df2" }
 tempo-consensus.workspace = true
 tempo-consensus-config.workspace = true
 tempo-payload-builder.workspace = true
