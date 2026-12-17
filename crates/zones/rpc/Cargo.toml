@@ -56,4 +56,4 @@ sha2 = { workspace = true, default-features = true }
 tempo-primitives = { workspace = true, features = ["test-utils"] }
 test-case.workspace = true
 tokio-tungstenite.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

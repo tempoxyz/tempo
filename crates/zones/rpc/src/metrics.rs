@@ -37,6 +37,17 @@ pub(crate) struct RedactedRpcAuthMetrics {
 }
 
 #[derive(Metrics, Clone)]
+#[metrics(scope = "tempo_zone_redacted_rpc_connections")]
+pub(crate) struct RedactedRpcConnectionMetrics {
+    /// Number of HTTP requests rejected at the connection limit.
+    pub(crate) http_rejected_total: Counter,
+    /// Number of WebSocket upgrades rejected at the connection limit.
+    pub(crate) ws_rejected_total: Counter,
+    /// Number of HTTP requests and WebSocket calls that ran past the request timeout.
+    pub(crate) timed_out_total: Counter,
+}
+
+#[derive(Metrics, Clone)]
 #[metrics(scope = "tempo_zone_redacted_rpc_provider")]
 pub(crate) struct ZoneProviderMetrics {
     /// Number of redacted RPC provider token refresh attempts.
