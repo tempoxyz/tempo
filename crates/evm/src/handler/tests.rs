@@ -475,7 +475,7 @@ fn test_self_sponsored_fee_payer_rejected_post_t2() {
             TempoTransaction {
                 chain_id: 1,
                 fee_token: Some(invalid_token),
-                fee_payer_signature: Some(Signature::test_signature()),
+                fee_payer_signature: Some(Signature::test_signature().into()),
                 gas_limit: 1_000_000,
                 calls: vec![Call::new(Address::ZERO, Bytes::new())],
                 ..Default::default()
@@ -529,7 +529,8 @@ fn test_self_sponsored_fee_payer_not_rejected_pre_t2() {
     tx.fee_payer_signature = Some(
         signer
             .sign_hash_sync(&tx.fee_payer_signature_hash(caller))
-            .unwrap(),
+            .unwrap()
+            .into(),
     );
     let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
     let env: TempoTxEnv = Recovered::new_unchecked(
@@ -786,7 +787,8 @@ fn batch_intrinsic_gas(
         tx.fee_payer_signature = Some(
             fee_payer
                 .sign_hash_sync(&tx.fee_payer_signature_hash(caller))
-                .unwrap(),
+                .unwrap()
+                .into(),
         );
     }
     let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();

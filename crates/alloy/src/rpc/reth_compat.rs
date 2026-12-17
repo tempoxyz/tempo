@@ -769,7 +769,7 @@ mod tests {
                 chain_id: Some(4217),
                 ..Default::default()
             },
-            fee_payer_signature: Some(fee_payer_sig),
+            fee_payer_signature: Some(fee_payer_sig.into()),
             ..Default::default()
         };
 

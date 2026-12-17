@@ -50,7 +50,8 @@ use tempo_precompiles::{
     storage::{Handler as _, StorageCtx, account_config_commitment},
 };
 use tempo_primitives::transaction::{
-    SignedKeyAuthorization, TEMPO_EXPIRING_NONCE_KEY, TempoTransaction, validate_calls,
+    FeePayerSignature, SignedKeyAuthorization, TEMPO_EXPIRING_NONCE_KEY, TempoTransaction,
+    validate_calls,
 };
 
 /// Base gas for KeyAuthorization (22k storage + 5k buffer), signature gas added at runtime
@@ -293,6 +294,12 @@ fn intrinsic_gas(
 
     // 2. Signature verification gas
     regular = regular.saturating_add(signed.signature().intrinsic_verification_gas());
+    // A post-quantum fee payer pays its full verification gas; secp256k1 stays free (TIP-1190).
+    regular = regular.saturating_add(
+        tx.fee_payer_signature
+            .as_ref()
+            .map_or(0, FeePayerSignature::intrinsic_verification_gas),
+    );
 
     // 3. Per-call overhead: account access for calls after the first. The 21k base stipend
     // already covers the first call's target access.
@@ -1383,12 +1390,17 @@ fn prepare_aa(
     {
         return Err(ConfigurableAccountError::InvalidSignatureContext.into());
     }
-    // Signatures, owner approvals, authorizations and granted key types must be active at this fork.
+    // Signatures, owner approvals, authorizations, fee payers and granted key types must be active at
+    // this fork.
     if !signed.signature().is_active_at(spec)
         || tx
             .tempo_authorization_list
             .iter()
             .any(|authorization| !authorization.signature().is_active_at(spec))
+        || tx
+            .fee_payer_signature
+            .as_ref()
+            .is_some_and(|signature| !signature.signature_type().is_active_at(spec))
         || tx.key_authorization.as_ref().is_some_and(|auth| {
             !auth.key_type.is_active_at(spec) || !auth.signature().is_active_at(spec)
         })

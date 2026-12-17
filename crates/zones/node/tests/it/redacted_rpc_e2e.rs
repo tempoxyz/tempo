@@ -97,7 +97,7 @@ fn signed_raw_transaction_with_fee(
 
     if let Some(fee_payer) = fee_payer {
         let fee_payer_hash = transaction.fee_payer_signature_hash(signer.address());
-        transaction.fee_payer_signature = Some(fee_payer.sign_hash_sync(&fee_payer_hash)?);
+        transaction.fee_payer_signature = Some(fee_payer.sign_hash_sync(&fee_payer_hash)?.into());
     }
 
     let signature = signer.sign_hash_sync(&transaction.signature_hash())?;
@@ -321,7 +321,7 @@ async fn test_simulation_omits_fee_payer_allowance() -> eyre::Result<()> {
         .build_aa()
         .map_err(|err| eyre::eyre!("{err}"))?;
     let fee_payer_hash = transaction.fee_payer_signature_hash(user.address());
-    request.fee_payer_signature = Some(fee_payer.sign_hash_sync(&fee_payer_hash)?);
+    request.fee_payer_signature = Some(fee_payer.sign_hash_sync(&fee_payer_hash)?.into());
 
     let response = ctx
         .call_as_user("eth_estimateGas", json!([request, "latest"]), &user)
@@ -376,7 +376,7 @@ async fn test_simulation_omits_fee_payer_allowance_from_out_of_gas() -> eyre::Re
         .build_aa()
         .map_err(|err| eyre::eyre!("{err}"))?;
     let fee_payer_hash = transaction.fee_payer_signature_hash(user.address());
-    request.fee_payer_signature = Some(fee_payer.sign_hash_sync(&fee_payer_hash)?);
+    request.fee_payer_signature = Some(fee_payer.sign_hash_sync(&fee_payer_hash)?.into());
 
     let response = ctx
         .call_as_user("eth_estimateGas", json!([request, "latest"]), &user)
