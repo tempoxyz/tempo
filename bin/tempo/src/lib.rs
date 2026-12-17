@@ -34,6 +34,7 @@ pub mod corpus;
 mod defaults;
 mod follow;
 pub mod migrate_v3;
+pub mod migrate_v3_history;
 mod overrides;
 pub mod p2p_proxy;
 pub mod payload_bench;
@@ -334,6 +335,10 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         &cli.command,
         Commands::Node(cmd) if cmd.ext.use_storage_v3()
     );
+    let use_storage_v3_history = matches!(
+        &cli.command,
+        Commands::Node(cmd) if cmd.ext.use_storage_v3_history()
+    );
     let is_node = matches!(cli.command, Commands::Node(_));
 
     let (consensus_startup_tx, consensus_startup_rx) = oneshot::channel::<(
@@ -614,6 +619,73 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                     let mdbx = reth_db::init_db(db_path, node_config.db.database_args())?
                         .with_metrics_if(node_config.db.metrics_enabled());
                     reth_tempodb::TempoDb::Mdbx(Arc::new(mdbx))
+                };
+
+                let _archive_provider = if use_storage_v3_history {
+                    let archive_dir = data_dir.data_dir().join("evmdb-archive");
+                    let manifest_path = archive_dir.join(reth_tempodb::ARCHIVE_MANIFEST_FILENAME);
+                    let static_files_dir = data_dir.static_files();
+                    let rocksdb_dir = data_dir.rocksdb();
+                    let has_legacy_static = static_files_dir.exists()
+                        && reth_provider::providers::StaticFileProvider::<
+                            tempo_primitives::TempoPrimitives,
+                        >::read_only(&static_files_dir)
+                        .ok()
+                        .and_then(|sf| {
+                            sf.get_highest_static_file_block(
+                                reth_provider::StaticFileSegment::Headers,
+                            )
+                        })
+                        .is_some();
+                    if !manifest_path.exists() && has_legacy_static {
+                        info!(
+                            static_files = %static_files_dir.display(),
+                            rocksdb = %rocksdb_dir.display(),
+                            target_archive = %archive_dir.display(),
+                            "Detected existing static_files without evmdb-archive manifest.sb; running automatic v3-history migration"
+                        );
+                        let evmdb_dir = data_dir.data_dir().join("evmdb");
+                        migrate_v3_history::migrate_history_to_v3(
+                            &static_files_dir,
+                            &rocksdb_dir,
+                            Some(&data_dir.db()),
+                            Some(&evmdb_dir),
+                            &archive_dir,
+                            256,
+                        )
+                        .wrap_err("automatic static_files/rocksdb -> evmdb-archive migration failed")?;
+                    }
+                    let archive = Arc::new(
+                        reth_tempodb::TempoArchiveProvider::open(&archive_dir)
+                            .wrap_err("failed to open evmdb-archive (--storage.v3-history)")?,
+                    );
+                    let manifest = archive.manifest()?;
+                    let stats = archive.stats_summary()?;
+                    info!(
+                        path = %archive_dir.display(),
+                        io_backend = archive.active_io_backend().as_str(),
+                        has_blocks = manifest.has_blocks,
+                        static_tip_block = manifest.static_tip_block,
+                        static_tip_tx = manifest.static_tip_tx,
+                        has_evmdb_checkpoint = manifest.has_evmdb_checkpoint,
+                        evmdb_checkpoint_block = manifest.evmdb_checkpoint_block,
+                        disk_bytes = stats.disk_bytes,
+                        locator_ram_bytes = stats.locator_ram_bytes,
+                        "Opened evmdb-archive (--storage.v3-history)"
+                    );
+                    if let reth_tempodb::TempoDb::Evmdb(ref env) = tempo_db {
+                        env.attach_archive(Arc::clone(&archive));
+                        if let Some(replay_range) = archive.evmdb_replay_range()? {
+                            info!(
+                                start = *replay_range.start(),
+                                end = *replay_range.end(),
+                                "evmdb-archive Option B replay range detected"
+                            );
+                        }
+                    }
+                    Some(archive)
+                } else {
+                    None
                 };
 
                 if with_unused_ports {

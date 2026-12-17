@@ -6,6 +6,12 @@ dependent_bump = "patch"
 
 # Ignore all workspace-only crates (not published to crates.io).
 ignore = [
+    "archive-engine",
+    "archive-index",
+    "archive-io",
+    "archive-manifest",
+    "archive-primitives",
+    "archive-static",
     "exithatch",
     "tempo",
     "tempo-consensus",

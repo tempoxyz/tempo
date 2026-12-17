@@ -79,6 +79,14 @@ pub struct TempoArgs {
     )]
     pub(crate) storage_v3: bool,
 
+    /// Enable storage v3 history archive (`evmdb-archive`: static files + tx/history indices).
+    #[arg(
+        long = "storage.v3-history",
+        default_value_t = false,
+        env = "TEMPO_STORAGE_V3_HISTORY"
+    )]
+    pub(crate) storage_v3_history: bool,
+
     /// Backwards-compatible alias for selecting the storage backend (`mdbx` or `tempodb`).
     /// Prefer `--storage.v3` for TempoDB.
     #[arg(
@@ -178,6 +186,12 @@ impl TempoArgs {
         self.storage_v3 || self.db_backend == DbBackend::Tempodb
     }
 
+    /// Returns whether the node should use the v3 hybrid archive (`evmdb-archive`) for static
+    /// files and history indices.
+    pub fn use_storage_v3_history(&self) -> bool {
+        self.storage_v3_history
+    }
+
     pub(crate) fn is_following_uncertified(&self) -> bool {
         self.follow.is_some() && self.follow_nocertify
     }
@@ -273,5 +287,41 @@ mod tests {
         assert!(!node.ext.storage_v3);
         assert_eq!(node.ext.db_backend, DbBackend::Mdbx);
         assert!(!node.ext.use_storage_v3());
+        assert!(!node.ext.use_storage_v3_history());
+    }
+
+    #[test]
+    fn storage_v3_history_standalone_and_combined() {
+        use clap::Parser;
+        use reth_ethereum::cli::Commands;
+
+        let cli = TempoCli::try_parse_from([
+            "tempo",
+            "node",
+            "--dev",
+            "--storage.v3-history",
+        ])
+        .unwrap();
+        let Commands::Node(node) = cli.command else {
+            panic!("expected node command");
+        };
+        assert!(!node.ext.use_storage_v3());
+        assert!(node.ext.storage_v3_history);
+        assert!(node.ext.use_storage_v3_history());
+
+        let cli = TempoCli::try_parse_from([
+            "tempo",
+            "node",
+            "--dev",
+            "--storage.v3",
+            "--storage.v3-history",
+        ])
+        .unwrap();
+        let Commands::Node(node) = cli.command else {
+            panic!("expected node command");
+        };
+        assert!(node.ext.use_storage_v3());
+        assert!(node.ext.storage_v3_history);
+        assert!(node.ext.use_storage_v3_history());
     }
 }
