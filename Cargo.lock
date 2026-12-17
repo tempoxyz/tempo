@@ -5120,7 +5120,6 @@ dependencies = [
 [[package]]
 name = "evmdb-disk"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
 dependencies = [
  "tempodb-io",
  "tempodb-pages",
