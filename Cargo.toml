@@ -220,6 +220,12 @@ aws-lc-rs = { version = "1.17.0", default-features = false, features = ["alloc",
 tempo-alloy = { path = "crates/alloy" }
 tempo-node = { path = "crates/node" }
 tempo-node-launcher = { path = "crates/node-launcher" }
+archive-primitives = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
+archive-io = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
+archive-manifest = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
+archive-static = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
+archive-index = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
+archive-engine = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
 reth-tempodb = { path = "crates/reth-tempodb" }
 tempo-nitro-attestation = { path = "crates/nitro-attestation", default-features = false }
 tempo-chainspec = { path = "crates/chainspec", default-features = false }

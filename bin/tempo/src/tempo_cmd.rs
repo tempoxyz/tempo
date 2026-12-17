@@ -48,7 +48,9 @@ use tempo_validator_config::ValidatorConfig;
 
 #[cfg(feature = "corpus")]
 use crate::corpus;
-use crate::{init_state, migrate_v3, p2p_proxy::P2pProxyArgs, payload_bench, regenesis};
+use crate::{
+    init_state, migrate_v3, migrate_v3_history, p2p_proxy::P2pProxyArgs, payload_bench, regenesis,
+};
 
 fn get_env(key: &str) -> eyre::Result<String> {
     std::env::var(key).wrap_err_with(|| format!("failed reading environment variable `{key}`"))
@@ -89,6 +91,9 @@ pub enum TempoSubcommand {
 
     /// Migrate an existing MDBX datadir to TempoDB (`--storage.v3`) format.
     MigrateV3(Box<migrate_v3::MigrateV3<TempoChainSpecParser>>),
+
+    /// Migrate existing `static_files/` and `rocksdb/` indices to `evmdb-archive` (`--storage.v3-history`).
+    MigrateV3History(Box<migrate_v3_history::MigrateV3History<TempoChainSpecParser>>),
 
     /// Historical execution corpus: capture an archive range once, replay it without a DB.
     #[cfg(feature = "corpus")]
@@ -144,6 +149,11 @@ impl ExtendedCommand for TempoSubcommand {
                 Ok(())
             }
             Self::MigrateV3(cmd) => {
+                let runtime = runner.runtime();
+                runner.run_blocking_until_ctrl_c(cmd.execute(runtime))?;
+                Ok(())
+            }
+            Self::MigrateV3History(cmd) => {
                 let runtime = runner.runtime();
                 runner.run_blocking_until_ctrl_c(cmd.execute(runtime))?;
                 Ok(())
