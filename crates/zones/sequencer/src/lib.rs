@@ -357,17 +357,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
 
-        // The first four connections close without answering `eth_chainId`, so Alloy gives up on
-        // the request after its reissue limit on the next, healthy connection.
+        // Every connection closes after reading `eth_chainId` without answering it, so the lookup
+        // can only end with Alloy giving up after its reissue limit.
         let server = tokio::spawn(async move {
-            for _ in 0..4 {
+            loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = accept_async(stream).await.unwrap();
                 ws.next().await;
-            }
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                tokio::spawn(serve_block_number(stream, "0x1", false));
             }
         });
 
