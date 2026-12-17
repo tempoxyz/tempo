@@ -13,6 +13,7 @@ use std::{collections::HashSet, time::Duration};
 use tempo_alloy::rpc::{TempoHeaderResponse, TempoTransactionReceipt};
 use tempo_contracts::precompiles::{ITIP20, TIP403_REGISTRY_ADDRESS};
 use tempo_primitives::{TempoReceipt, TempoTxType};
+use tokio::io::{AsyncBufReadExt as _, BufReader};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2472,8 +2473,6 @@ async fn recovery_restores_owed_entries(start_block: u64, entries_in_block: usiz
 
 #[tokio::test]
 async fn connect_client_sends_percent_decoded_url_credentials() {
-    use tokio::io::{AsyncBufReadExt as _, BufReader};
-
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://user:p%40ss@{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -2497,5 +2496,12 @@ async fn connect_client_sends_percent_decoded_url_credentials() {
         .await
         .expect_err("server rejects the upgrade");
     // `dXNlcjpwQHNz` is base64 of `user:p@ss`.
-    assert_eq!(server.await.unwrap().as_deref(), Some("Basic dXNlcjpwQHNz"));
+    assert_eq!(
+        tokio::time::timeout(crate::rpc::TIMEOUT, server)
+            .await
+            .expect("server receives the upgrade request")
+            .unwrap()
+            .as_deref(),
+        Some("Basic dXNlcjpwQHNz")
+    );
 }
