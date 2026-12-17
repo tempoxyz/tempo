@@ -1122,9 +1122,8 @@ async fn prune_filter_owners<Api: EthApiTypes + 'static>(
 /// - **`from`-enforcement** — `eth_call` / `eth_estimateGas` may only
 ///   simulate from the authenticated account (`-32004` on mismatch,
 ///   auto-set when omitted); state overrides are rejected (`-32602`).
-/// - **Sender verification** — `eth_sendRawTransaction` checks that the
-///   recovered transaction sender matches the authenticated account
-///   (`-32003` on mismatch).
+/// - **Submitter check** — `eth_sendRawTransaction` accepts a transaction only from its sender or
+///   a caller that may read the sender (`-32003` otherwise).
 pub struct ZoneRpc<Api: EthApiTypes> {
     eth: EthHandlers<Api>,
     config: zone_rpc::RedactedRpcConfig,
@@ -1284,6 +1283,15 @@ where
         account: Address,
     ) -> Result<Option<ReadAccess>, JsonRpcError> {
         ReadAccess::check(self.eth.api.provider(), reader, account).map_err(eyre_internal)
+    }
+
+    /// Rejects the raw transaction `data` with `-32003` unless `caller` may read its sender.
+    fn ensure_may_submit(&self, data: &[u8], caller: Address) -> Result<(), JsonRpcError> {
+        let sender = zone_rpc::policy::recover_raw_tx_sender(data)?;
+        if self.read_access(caller, sender)?.is_none() {
+            return Err(JsonRpcError::transaction_rejected());
+        }
+        Ok(())
     }
 
     /// `scope`'s redacted logs from `query` if `reader` may read them, else none, unqueried.
@@ -1625,7 +1633,7 @@ where
 
     fn send_raw_transaction(&self, data: Bytes, auth: AuthContext) -> BoxFut<'_> {
         Box::pin(async move {
-            zone_rpc::policy::verify_raw_tx_sender(&data, &auth)?;
+            self.ensure_may_submit(&data, auth.caller)?;
 
             let hash = EthTransactions::send_raw_transaction(&self.eth.api, data)
                 .await
@@ -1636,7 +1644,7 @@ where
 
     fn send_raw_transaction_sync(&self, data: Bytes, auth: AuthContext) -> BoxFut<'_> {
         Box::pin(async move {
-            zone_rpc::policy::verify_raw_tx_sender(&data, &auth)?;
+            self.ensure_may_submit(&data, auth.caller)?;
 
             let mut receipt = EthTransactions::send_raw_transaction_sync(&self.eth.api, data, None)
                 .await

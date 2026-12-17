@@ -1,7 +1,8 @@
 //! ZoneIdentity policy across the T14 to T15 transition and through settlement on a local L1.
 
-use alloy::network::Ethereum;
+use alloy::network::{Ethereum, EthereumWallet, TransactionBuilder as _};
 use alloy_consensus::BlockHeader as _;
+use alloy_eips::eip2718::Encodable2718 as _;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_provider::{DynProvider, PendingTransactionBuilder, Provider, ProviderBuilder};
 use alloy_rpc_types_eth::{Log, TransactionRequest};
@@ -838,6 +839,55 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         assert_call(method, 162, &before_reader, &allowance, false).await?;
     }
 
+    // A reader submits a transaction its member signed; anyone else is refused.
+    let signed_by_alice = async || {
+        let transfer = ITIP20::transferCall {
+            to: carol.address,
+            amount: U256::ONE,
+        };
+        let envelope = TransactionRequest::default()
+            .to(PATH_USD_ADDRESS)
+            .input(Bytes::from(transfer.abi_encode()).into())
+            .nonce(
+                alice
+                    .provider
+                    .get_transaction_count(alice.address)
+                    .pending()
+                    .await?,
+            )
+            .gas_limit(WITHDRAWAL_TX_GAS)
+            .gas_price(u128::from(TEMPO_T0_BASE_FEE))
+            .with_chain_id(chain_id)
+            .build(&EthereumWallet::from(signer_at(163)))
+            .await?;
+        eyre::Ok((*envelope.tx_hash(), Bytes::from(envelope.encoded_2718())))
+    };
+    let assert_submit_rejected = async |index: u32, raw: &Bytes| {
+        let body = rpc(index, "eth_sendRawTransaction", serde_json::json!([raw])).await?;
+        assert_eq!(body["error"]["code"], -32003, "signer {index}: {body}");
+        assert_eq!(
+            body["error"]["message"], "Transaction rejected",
+            "signer {index}: {body}"
+        );
+        eyre::Ok(())
+    };
+    let (submitted_tx, raw) = signed_by_alice().await?;
+    assert_submit_rejected(162, &raw).await?;
+    let body = rpc(170, "eth_sendRawTransaction", serde_json::json!([raw])).await?;
+    assert_eq!(body["result"], serde_json::json!(submitted_tx), "{body}");
+    let submitted = PendingTransactionBuilder::new(alice.provider.root().clone(), submitted_tx);
+    assert_eq!(mine(&mut fixture, &zone, vec![submitted]).await?, [true]);
+    assert_eq!(filter_changes().await?, [submitted_tx]);
+    let Some(Ok(Message::Text(notification))) = next_ws_message(&mut reader_ws).await? else {
+        eyre::bail!("expected a log notification");
+    };
+    let notification = serde_json::from_str::<serde_json::Value>(&notification)?;
+    assert_eq!(
+        notification["params"]["result"]["transactionHash"],
+        serde_json::json!(submitted_tx),
+        "{notification}"
+    );
+
     // Removing the reader revokes its reads of every block.
     let remove_reader = IZoneIdentity::setReaderCall {
         orgId: org_a,
@@ -851,6 +901,8 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     assert_tx(before_reader_tx, 161, true).await?;
     assert_eq!(alice_logs(170).await?, []);
     assert!(org_events(170, &readers_of_a).await?.is_empty());
+    // It also revokes the right to submit for A's members.
+    assert_submit_rejected(170, &signed_by_alice().await?.1).await?;
     assert_eq!(
         org_events(161, &readers_of_a).await?,
         [auditor_updated.clone(), auditor_updated]

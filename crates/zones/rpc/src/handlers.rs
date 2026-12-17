@@ -135,14 +135,14 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
 
     /// `eth_sendRawTransaction(data)` — submits a signed transaction to the pool.
     ///
-    /// Verifies that the recovered tx sender matches the authenticated account;
-    /// rejects with `-32003` on mismatch.
+    /// Rejects with `-32003` unless the authenticated account is the recovered sender or, from
+    /// T15, `ZoneIdentity.canRead` allows it to read the sender at the latest block.
     fn send_raw_transaction(&self, data: Bytes, auth: AuthContext) -> BoxFut<'_>;
 
     /// `eth_sendRawTransactionSync(data)` — submits a signed transaction and
     /// waits for inclusion, returning the receipt.
     ///
-    /// Same sender verification as [`send_raw_transaction`](Self::send_raw_transaction).
+    /// Same submitter check as [`send_raw_transaction`](Self::send_raw_transaction).
     fn send_raw_transaction_sync(&self, data: Bytes, auth: AuthContext) -> BoxFut<'_>;
 
     /// `eth_fillTransaction(request)` — fills defaults on an unsigned transaction
@@ -569,7 +569,7 @@ async fn handle_fill_transaction(
     )
 }
 
-/// Handle `eth_sendRawTransaction`. Sender verification is delegated to the API impl.
+/// Handle `eth_sendRawTransaction`. The submitter check is delegated to the API impl.
 async fn handle_send_raw_transaction(
     id: Value,
     raw: &str,
@@ -588,7 +588,7 @@ async fn handle_send_raw_transaction(
     )
 }
 
-/// Handle `eth_sendRawTransactionSync`. Sender verification is delegated to
+/// Handle `eth_sendRawTransactionSync`. The submitter check is delegated to
 /// the API impl.
 async fn handle_send_raw_transaction_sync(
     id: Value,

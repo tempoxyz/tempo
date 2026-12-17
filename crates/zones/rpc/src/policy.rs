@@ -116,21 +116,13 @@ fn enforce_contract_creation_with_allowlist(
     Ok(())
 }
 
-/// Decode a raw transaction and verify the recovered sender matches the
-/// authenticated caller. Returns `-32003 Transaction rejected` on mismatch.
-pub fn verify_raw_tx_sender(data: &[u8], auth: &AuthContext) -> Result<(), JsonRpcError> {
-    let tx = TempoTxEnvelope::decode_2718_exact(data)
-        .map_err(|_| JsonRpcError::invalid_params("failed to decode transaction"))?;
-
-    let sender = tx
+/// Decode a raw transaction and recover its sender. Returns `-32602 Invalid params` if the
+/// transaction does not decode or its signature does not recover.
+pub fn recover_raw_tx_sender(data: &[u8]) -> Result<Address, JsonRpcError> {
+    TempoTxEnvelope::decode_2718_exact(data)
+        .map_err(|_| JsonRpcError::invalid_params("failed to decode transaction"))?
         .recover_signer()
-        .map_err(|_| JsonRpcError::invalid_params("invalid transaction signature"))?;
-
-    if sender != auth.caller {
-        return Err(JsonRpcError::transaction_rejected());
-    }
-
-    Ok(())
+        .map_err(|_| JsonRpcError::invalid_params("invalid transaction signature"))
 }
 
 #[cfg(test)]

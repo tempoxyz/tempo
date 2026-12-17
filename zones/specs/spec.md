@@ -1059,7 +1059,7 @@ Fee quotes are caller-independent: `eth_gasPrice` returns the fixed T1 gas price
 
 - `eth_getBalance`, `eth_getTransactionCount`: return `0x0` for accounts the caller may not read (no error, to avoid leaking account existence).
 - `eth_getTransactionByHash`, `eth_getTransactionReceipt`: return `null` if the caller may not read the sender. A receipt's logs are filtered as for the sender.
-- `eth_sendRawTransaction`, `eth_sendRawTransactionSync`: reject if the transaction sender does not match the authenticated account.
+- `eth_sendRawTransaction`, `eth_sendRawTransactionSync`: reject unless the caller may read the transaction sender, so the sender or, from T15, its org's admin or readers can submit it. A sync receipt's logs are filtered as for the sender.
 - `eth_fillTransaction`: fills but does not sign an unsigned transaction, with the same authenticated `from` enforcement as simulation methods.
 - `eth_call`, `eth_estimateGas`: `from` must equal the authenticated account. Account-indexed reads are then protected by the execution-level access controls described in [Privacy Modifications](#privacy-modifications), including for nested calls. At a block other than `latest` or `pending`, the call fails with `Unauthorized()` if it makes a read through `ZoneIdentity.canRead` that the latest block denies, like the methods above, even a read that would not revert, such as `canRead` itself. State override sets and block override objects are rejected.
 - `eth_getLogs`, `eth_getFilterLogs`, `eth_getFilterChanges`: filtered to TIP-20 and withdrawal request events where one account the caller may read is a relevant party, or to the `ZoneIdentity` events of one org the caller may read (see [Event Filtering](#event-filtering)).
@@ -1178,7 +1178,7 @@ Authentication failures are HTTP errors with an empty body, not JSON-RPC errors:
 
 | Code | Message | When |
 |------|---------|------|
-| `-32003` | Transaction rejected | Sender mismatch on `eth_sendRawTransaction` |
+| `-32003` | Transaction rejected | Caller may not read the sender on `eth_sendRawTransaction` |
 | `-32004` | Account mismatch | `from` mismatch on `eth_call` / `eth_estimateGas` |
 | `-32005` | Sequencer only | Full block transactions require the unrestricted operator RPC |
 | `-32006` | Method disabled | WebSocket subscription kind is not available on zones |
