@@ -8,9 +8,13 @@ use crate::{
     TempoReceiptBuilder, TempoTx, TempoTxEnv, tempo_tx_registry,
 };
 use alloy_consensus::transaction::{Recovered, TxHashRef};
+use alloy_eips::{
+    eip2935::{HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
+    eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
+};
 use alloy_primitives::{
-    Address, B256, IntoLogData, TxKind, U256, address, keccak256,
-    map::{AddressMap, HashMap, HashSet},
+    Address, B256, IntoLogData, TxKind, U256, keccak256,
+    map::{AddressMap, HashMap},
 };
 use alloy_sol_types::SolCall;
 use evm2::{
@@ -20,11 +24,12 @@ use evm2::{
     interpreter::Word,
     parallel::{
         AccessPredictor, BlockAccessFeedback, BlockExecutionPlan, CallSignature, CalldataSample,
-        MemoryLocation, ParallelError, ParallelStats, ParallelWorkerPool, PostExecResult,
-        PredictorConfig, PrefetchPlan, ReadSet, ReadVersion, StaticAccessInferrer, StorageDelta,
-        TxAccessHint,
+        CompiledPredictor, MemoryLocation, ParallelError, ParallelStats, ParallelWorkerPool,
+        PostExecResult, PredictorConfig, PrefetchPlan, ReadSet, ReadVersion, StaticAccessInferrer,
+        StorageDelta, TxAccessHint, TxParallelOutcome,
     },
 };
+use reth_chainspec::{EthChainSpec as _, EthereumHardfork, EthereumHardforks as _};
 use reth_evm::{
     BlockExecutionError, BlockExecutionOutput, BlockExecutor, ConfigureEvm, ReceiptBuilder,
     ReceiptBuilderCtx,
@@ -36,8 +41,12 @@ use std::{
     sync::{Arc, OnceLock},
     time::Instant,
 };
-use tempo_chainspec::hardfork::TempoHardfork;
-use tempo_contracts::precompiles::{ITIP20, TIP20Event};
+use tempo_chainspec::hardfork::{TempoHardfork, TempoHardforks as _};
+use tempo_contracts::precompiles::{
+    ADDRESS_REGISTRY_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, CURRENT_COMMITTEE_ADDRESS, ITIP20,
+    RECEIVE_POLICY_GUARD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS, TIP20Event,
+    VALIDATOR_CONFIG_V2_ADDRESS, ZONE_FACTORY_ADDRESS,
+};
 use tempo_precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, PATH_USD_ADDRESS, STABLECOIN_DEX_ADDRESS,
     STORAGE_CREDITS_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP20_CHANNEL_RESERVE_ADDRESS,
@@ -524,10 +533,35 @@ impl TempoPublicMixPredictor {
         self.inner.plan_block_from_hints(hints)
     }
 
+    /// Compiles learned per-signature hot keys and mapping rules into a `Send + Sync`
+    /// [`CompiledPredictor`] for parallel per-transaction hint augmentation.
+    pub fn compile(&self) -> CompiledPredictor {
+        self.inner.compile()
+    }
+
+    /// Builds conflict dependency lanes and call metadata from pre-augmented hints with an empty
+    /// [`PrefetchPlan`] (zero global deduplication or sorting).
+    pub fn plan_execution_from_augmented_hints(
+        &self,
+        hints: &[TxAccessHint],
+    ) -> BlockExecutionPlan {
+        self.inner.plan_execution_from_augmented_hints(hints)
+    }
+
     /// Feeds observed non-delta runtime accesses and conflicts from a completed block back into
-    /// cross-block statistics.
+    /// cross-block statistics. Skips empty feedback (e.g. once converged).
     pub fn record_block_feedback(&mut self, feedback: &BlockAccessFeedback) {
+        if feedback.txs.is_empty() {
+            return;
+        }
         self.inner.record_block_feedback(feedback);
+    }
+
+    /// Returns whether all tracked call signatures have converged so per-block feedback collection
+    /// can be skipped without affecting prediction quality.
+    #[inline]
+    pub fn is_converged(&self) -> bool {
+        self.inner.is_converged()
     }
 
     /// Returns the number of learned `(target, selector)` call signatures.
@@ -546,6 +580,10 @@ pub struct TempoParallelConfig {
     pub use_predicted_lanes: bool,
     /// Enable commutative `sinc`/`sdec` TIP-20 delta tracking.
     pub enable_commutative_deltas: bool,
+    /// Skip allocating and building per-block `AccountRevert` maps in `BundleState.reverts`.
+    /// Defaults to `false` for 100% Reth backward compatibility; set `true` when the caller
+    /// only consumes `BundleState.state` and `BundleState.contracts` (e.g. direct radix commit).
+    pub skip_reverts: bool,
 }
 
 impl Default for TempoParallelConfig {
@@ -554,6 +592,7 @@ impl Default for TempoParallelConfig {
             threads: 16,
             use_predicted_lanes: true,
             enable_commutative_deltas: true,
+            skip_reverts: false,
         }
     }
 }
@@ -574,6 +613,12 @@ impl TempoParallelConfig {
     /// Enables or disables commutative TIP-20 delta tracking.
     pub const fn with_commutative_deltas(mut self, enabled: bool) -> Self {
         self.enable_commutative_deltas = enabled;
+        self
+    }
+
+    /// Enables or disables skipping `BundleState.reverts` construction.
+    pub const fn with_skip_reverts(mut self, skip: bool) -> Self {
+        self.skip_reverts = skip;
         self
     }
 }
@@ -689,8 +734,52 @@ pub struct PreparedTempoParallelBlock {
     pub use_expiring_reservation: bool,
     /// Static inferrer configured for this block.
     pub inferrer: TempoStaticInferrer,
-    /// Execution plan (prefetch keys + conflict lanes) computed by [`TempoPublicMixPredictor`].
+    /// Execution plan (conflict lanes + call signatures) computed by [`TempoPublicMixPredictor`].
     pub plan: BlockExecutionPlan,
+    /// Per-transaction static + predictor-augmented access hints for zero-sort parallel prefetching.
+    pub hints: Vec<TxAccessHint>,
+    /// Block-constant protocol & system accounts to include in parallel prefetching.
+    pub extra_accounts: Vec<Address>,
+    /// Block-constant protocol & system storage keys to include in parallel prefetching.
+    pub extra_storage: Vec<StorageKey>,
+    /// Whether the cross-block predictor had already converged when this block was prepared.
+    pub predictor_converged: bool,
+}
+
+impl PreparedTempoParallelBlock {
+    /// Returns the expected post-block `NonceManager.expiring_nonce_ring_ptr` value after this
+    /// block commits, enabling lookahead preparation of Block `N+1` without reading `base_db`.
+    #[inline]
+    pub const fn next_ring_ptr(&self) -> u32 {
+        if self.use_expiring_reservation && self.expiring_capacity > 0 {
+            (self.base_ring_ptr + self.expiring_count as u32) % self.expiring_capacity
+        } else {
+            self.base_ring_ptr
+        }
+    }
+}
+
+/// Offloads large per-block scratch allocations (`tx_envs`, `hints`, etc.) to a persistent
+/// background thread so synchronous `free()` does not stall `execute_prepared_block`.
+fn async_drop<T: Send + 'static>(val: T) {
+    use std::sync::mpsc::{self, SyncSender};
+    static DROP_TX: OnceLock<SyncSender<Box<dyn std::any::Any + Send>>> = OnceLock::new();
+    let tx = DROP_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Box<dyn std::any::Any + Send>>(64);
+        let _ = std::thread::Builder::new()
+            .name("tempo-par-drop".to_owned())
+            .spawn(move || {
+                while let Ok(item) = rx.recv() {
+                    drop(item);
+                }
+            });
+        tx
+    });
+    if let Err(mpsc::TrySendError::Full(item) | mpsc::TrySendError::Disconnected(item)) =
+        tx.try_send(Box::new(val))
+    {
+        drop(item);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -732,17 +821,31 @@ impl TempoParallelExecutor {
         base_db: &DB,
         predictor: &TempoPublicMixPredictor,
     ) -> Result<PreparedTempoParallelBlock, BlockExecutionError> {
-        let evm_env = evm_config
-            .evm_env(block.header())
-            .map_err(BlockExecutionError::other)?;
-        let spec = evm_env.spec;
-        let capacity = spec.expiring_nonce_set_capacity();
-
         let ptr_slot = NonceManager::new().expiring_nonce_ring_ptr.slot();
         let base_ring_ptr = base_db
             .get_storage(&NONCE_PRECOMPILE_ADDRESS, &ptr_slot)
             .map_err(|e| BlockExecutionError::msg(format!("read ring_ptr failed: {e}")))?
             .saturating_to::<u32>();
+        self.prepare_block_with_ring_ptr(evm_config, block, txs, base_ring_ptr, predictor)
+    }
+
+    /// Prepares a Tempo block for prefetched parallel execution using an explicit `base_ring_ptr`
+    /// without reading `base_db`, enabling Stage-0 lookahead preparation of Block `N+1` while
+    /// Block `N` is still executing.
+    pub fn prepare_block_with_ring_ptr(
+        &self,
+        evm_config: &TempoEvmConfig,
+        block: &SealedBlock<TempoBlock>,
+        txs: &[Recovered<TempoTxEnvelope>],
+        base_ring_ptr: u32,
+        predictor: &TempoPublicMixPredictor,
+    ) -> Result<PreparedTempoParallelBlock, BlockExecutionError> {
+        let evm_env = evm_config
+            .evm_env(block.header())
+            .map_err(BlockExecutionError::other)?;
+        let spec = evm_env.spec;
+        let capacity = spec.expiring_nonce_set_capacity();
+        let ptr_slot = NonceManager::new().expiring_nonce_ring_ptr.slot();
 
         // Assign deterministic expiring-nonce ranks in O(N) without hashing or cloning yet.
         let mut ranks: Vec<Option<usize>> = Vec::with_capacity(txs.len());
@@ -772,7 +875,10 @@ impl TempoParallelExecutor {
             expiring_capacity: capacity,
         };
 
-        // Build TempoTxEnvs and compute static access hints in parallel across cores!
+        // Compile learned predictor stats once before parallel per-tx hint augmentation.
+        let compiled = predictor.compile();
+
+        // Build TempoTxEnvs and compute + augment access hints in parallel across cores!
         #[cfg(feature = "engine")]
         let (tx_envs, hints): (Vec<Recovered<TempoTxEnv>>, Vec<TxAccessHint>) = {
             use rayon::prelude::*;
@@ -785,7 +891,8 @@ impl TempoParallelExecutor {
                         env.set_expiring_nonce_idx(rank);
                     }
                     let rec = Recovered::new_unchecked(env, tx.signer());
-                    let hint = inferrer.infer(&rec);
+                    let mut hint = inferrer.infer(&rec);
+                    compiled.augment_hint(&mut hint);
                     (rec, hint)
                 })
                 .unzip()
@@ -801,16 +908,18 @@ impl TempoParallelExecutor {
                     env.set_expiring_nonce_idx(rank);
                 }
                 let rec = Recovered::new_unchecked(env, tx.signer());
-                let hint = inferrer.infer(&rec);
+                let mut hint = inferrer.infer(&rec);
+                compiled.augment_hint(&mut hint);
                 (rec, hint)
             })
             .unzip();
 
-        let mut plan = predictor.plan_block_from_hints(hints);
+        // Build conflict dependency lanes & call metadata with ZERO global HashSet / sort!
+        let plan = predictor.plan_execution_from_augmented_hints(&hints);
 
-        // Insert block-constant Tempo protocol & system contract keys via binary search into the
-        // already-sorted plan (O(log N) per key — avoids re-sorting tens of thousands of keys!).
-        let mut extra_accts = vec![
+        // Block-constant Tempo protocol & EIP-2935 / EIP-4788 system contract keys passed directly
+        // to parallel prefetchers (avoiding global prefetch sorting altogether).
+        let mut extra_accounts = vec![
             PATH_USD_ADDRESS,
             TIP_FEE_MANAGER_ADDRESS,
             NONCE_PRECOMPILE_ADDRESS,
@@ -819,7 +928,7 @@ impl TempoParallelExecutor {
             ACCOUNT_KEYCHAIN_ADDRESS,
             evm_env.block.beneficiary,
         ];
-        let mut extra_stor = vec![
+        let mut extra_storage = vec![
             StorageKey::new(NONCE_PRECOMPILE_ADDRESS, ptr_slot),
             StorageKey::new(PATH_USD_ADDRESS, tip20_slots::PAUSED),
             StorageKey::new(PATH_USD_ADDRESS, tip20_slots::TRANSFER_POLICY_ID),
@@ -851,44 +960,30 @@ impl TempoParallelExecutor {
             ),
         ];
 
-        // Include EIP-2935 / EIP-4788 pre-execution system contract slots in the unified prefetch
-        // plan so apply_pre_execution_changes() incurs zero synchronous NVMe page stalls.
-        const HISTORY_STORAGE_ADDR: Address =
-            address!("0x0000F90827F1C53a10cb7A02335B175320002935");
-        const BEACON_ROOTS_ADDR: Address =
-            address!("0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02");
         let block_num = block.header().inner.number;
         if block_num > 0 {
-            extra_accts.push(HISTORY_STORAGE_ADDR);
-            extra_stor.push(StorageKey::new(
-                HISTORY_STORAGE_ADDR,
+            extra_accounts.push(HISTORY_STORAGE_ADDRESS);
+            extra_storage.push(StorageKey::new(
+                HISTORY_STORAGE_ADDRESS,
                 Word::from((block_num - 1) % 8191),
             ));
         }
         if block.header().inner.parent_beacon_block_root.is_some() {
             let ts = block.header().inner.timestamp;
             let ring_idx = ts % 8191;
-            extra_accts.push(BEACON_ROOTS_ADDR);
-            extra_stor.push(StorageKey::new(BEACON_ROOTS_ADDR, Word::from(ring_idx)));
-            extra_stor.push(StorageKey::new(
-                BEACON_ROOTS_ADDR,
+            extra_accounts.push(BEACON_ROOTS_ADDRESS);
+            extra_storage.push(StorageKey::new(BEACON_ROOTS_ADDRESS, Word::from(ring_idx)));
+            extra_storage.push(StorageKey::new(
+                BEACON_ROOTS_ADDRESS,
                 Word::from(ring_idx + 8191),
             ));
         }
-        extra_accts.sort_unstable();
-        extra_accts.dedup();
-        for addr in extra_accts {
-            if plan.prefetch.accounts.binary_search(&addr).is_err() {
-                plan.prefetch.accounts.push(addr);
-            }
-        }
-        extra_stor.sort_unstable();
-        extra_stor.dedup();
-        for sk in extra_stor {
-            if plan.prefetch.storage.binary_search(&sk).is_err() {
-                plan.prefetch.storage.push(sk);
-            }
-        }
+        extra_accounts.sort_unstable();
+        extra_accounts.dedup();
+        extra_storage.sort_unstable();
+        extra_storage.dedup();
+
+        let predictor_converged = predictor.is_converged();
 
         Ok(PreparedTempoParallelBlock {
             evm_env,
@@ -899,6 +994,10 @@ impl TempoParallelExecutor {
             use_expiring_reservation,
             inferrer,
             plan,
+            hints,
+            extra_accounts,
+            extra_storage,
+            predictor_converged,
         })
     }
 
@@ -920,20 +1019,19 @@ impl TempoParallelExecutor {
             base_ring_ptr,
             expiring_capacity,
             use_expiring_reservation,
+            inferrer: _,
             plan,
-            ..
+            hints,
+            extra_accounts,
+            extra_storage,
+            predictor_converged,
         } = prepared;
 
-        let pre_exec_bundle = {
-            let mut pre_exec = evm_config
-                .executor_for_block(RefDbAdapter(base_db), block)
-                .map_err(BlockExecutionError::other)?;
-            pre_exec.apply_pre_execution_changes()?;
-            pre_exec.into_state()
-        };
+        let pre_exec_bundle = compute_pre_execution_bundle(evm_config, &evm_env, block, base_db)?;
         let overlay_db = PreExecOverlayDb::from_bundle(base_db, &pre_exec_bundle);
 
         if txs.is_empty() || txs.iter().any(|t| t.inner().is_system_tx()) {
+            async_drop((tx_envs, hints, extra_accounts, extra_storage));
             let out = self.execute_sequential_full(evm_config, block, txs, base_db)?;
             return Ok(TempoParallelBlockOutput {
                 output: out,
@@ -961,11 +1059,13 @@ impl TempoParallelExecutor {
             .get_or_init(|| ParallelWorkerPool::new(num_threads));
 
         let t_stm = Instant::now();
-        let raw = pool.execute_block_with_hooks(
+        let collect_feedback = !predictor_converged;
+        let raw = pool.execute_block_with_hooks_with_feedback(
             &overlay_db,
             &tx_envs,
             plan,
             self.config.use_predicted_lanes,
+            collect_feedback,
             |view| {
                 let mut ext = TempoEvmExt::new(
                     tempo_primitives::TempoEvmKind::L1,
@@ -1047,6 +1147,9 @@ impl TempoParallelExecutor {
             },
         );
         let par_stm_ms = t_stm.elapsed().as_secs_f64() * 1000.0;
+        // Offload tx_envs + prefetch hints deallocation off the critical path so synchronous
+        // free() does not stall exec_dur.
+        async_drop((tx_envs, hints, extra_accounts, extra_storage));
 
         let raw = match raw {
             Ok(raw) => raw,
@@ -1079,13 +1182,19 @@ impl TempoParallelExecutor {
         let ring_ptr_slot = NonceManager::new().expiring_nonce_ring_ptr.slot();
         let validator_token_slot = beneficiary.mapping_slot(fee_manager_slots::VALIDATOR_TOKENS);
 
-        let mut block_state = BlockState::new();
-        apply_bundle_to_block_state(&mut block_state, &pre_exec_bundle);
-
-        let mut delta_balances: HashMap<StorageKey, (U256, U256)> = HashMap::default();
-        let mut dirty_delta_slots: HashSet<StorageKey> = HashSet::default();
+        // Pass 1A: Fast tiny sequential scan over ONLY storage_deltas, deferred_fee, expiring_rank,
+        // and gas-lane budgets (NO read_set / write_set scans here!). Stores (base, running, first_tx)
+        // inline in delta_balances and first_tx in dirty_fee_slots / dirty_*_addrs so Pass 1B
+        // checks every read_set/write_set entry in parallel with 100% mathematical equivalence!
+        let mut delta_balances: HashMap<StorageKey, (U256, U256, usize)> =
+            HashMap::with_capacity_and_hasher(
+                (raw.outcomes.len() * 4).min(65_536),
+                Default::default(),
+            );
+        let mut dirty_delta_addrs = SmallAddrFirstTx::default();
         let mut deferred_fee_totals: HashMap<(Address, Address), U256> = HashMap::default();
-        let mut dirty_fee_slots: HashSet<StorageKey> = HashSet::default();
+        let mut dirty_fee_slots = SmallSlotFirstTx::default();
+        let mut dirty_fee_addrs = SmallAddrFirstTx::default();
 
         let use_regular_gas = evm_env.version.feature(EvmFeatures::EIP8037);
         let mut cumulative_gas_used = 0u64;
@@ -1096,65 +1205,11 @@ impl TempoParallelExecutor {
         let mut non_shared_gas_left = block_gas_limit.saturating_sub(block.header().shared_gas_limit);
         let mut non_payment_gas_left =
             evm_config.chain_spec().general_gas_limit_at(ts_u64, block_gas_limit, shared_limit);
-        let mut receipts = Vec::with_capacity(txs.len());
-        let receipt_builder = TempoReceiptBuilder::default();
+        let mut cumulative_gas_per_tx: Vec<u64> = Vec::with_capacity(raw.outcomes.len());
         let mut fallback_reason: Option<String> = None;
         let mut actual_expiring_committed = 0usize;
 
         for (tx_idx, outcome) in raw.outcomes.iter().enumerate() {
-            for &(loc, _) in &outcome.read_set.reads {
-                if let MemoryLocation::Storage(addr, key) = loc {
-                    let sk = StorageKey::new(addr, key);
-                    if dirty_delta_slots.contains(&sk) || dirty_fee_slots.contains(&sk) {
-                        fallback_reason = Some(format!("non_delta_read_dirty tx={tx_idx} addr={addr} key={key:#x}"));
-                        break;
-                    }
-                    if use_expiring_reservation
-                        && addr == NONCE_PRECOMPILE_ADDRESS
-                        && key == ring_ptr_slot
-                        && outcome.meta.expiring_rank.is_none()
-                    {
-                        fallback_reason = Some(format!("non_expiring_read_ring_ptr tx={tx_idx}"));
-                        break;
-                    }
-                }
-            }
-            if fallback_reason.is_some() {
-                break;
-            }
-            for (loc, _) in &outcome.write_set.writes {
-                if let MemoryLocation::Storage(addr, key) = *loc {
-                    let sk = StorageKey::new(addr, key);
-                    if dirty_delta_slots.contains(&sk) || dirty_fee_slots.contains(&sk) {
-                        let rv = outcome.read_set.read_version_of(loc);
-                        fallback_reason = Some(format!("non_delta_write_dirty tx={tx_idx} addr={addr} key={key:#x} rv={rv:?} deltas_len={}", outcome.storage_deltas.len()));
-                        break;
-                    }
-                    if use_expiring_reservation
-                        && addr == NONCE_PRECOMPILE_ADDRESS
-                        && key == ring_ptr_slot
-                    {
-                        fallback_reason = Some(format!("write_ring_ptr tx={tx_idx}"));
-                        break;
-                    }
-                    if addr == TIP_FEE_MANAGER_ADDRESS && key == validator_token_slot {
-                        fallback_reason = Some(format!("write_validator_token tx={tx_idx}"));
-                        break;
-                    }
-                } else if let MemoryLocation::StorageWipe(addr) = *loc
-                    && (dirty_delta_slots.iter().any(|s| s.address() == addr)
-                        || dirty_fee_slots.iter().any(|s| s.address() == addr)
-                        || addr == NONCE_PRECOMPILE_ADDRESS
-                        || addr == TIP_FEE_MANAGER_ADDRESS)
-                {
-                    fallback_reason = Some(format!("storage_wipe tx={tx_idx} addr={addr}"));
-                    break;
-                }
-            }
-            if fallback_reason.is_some() {
-                break;
-            }
-
             for &(sk, delta) in &outcome.storage_deltas {
                 let entry = match delta_balances.entry(sk) {
                     alloy_primitives::map::Entry::Occupied(e) => e.into_mut(),
@@ -1166,7 +1221,7 @@ impl TempoParallelExecutor {
                                     "commit read base storage failed: {err}"
                                 ))
                             })?;
-                        e.insert((base_val, base_val))
+                        e.insert((base_val, base_val, tx_idx))
                     }
                 };
                 let running = entry.1;
@@ -1189,7 +1244,7 @@ impl TempoParallelExecutor {
                     }
                 };
                 entry.1 = next;
-                dirty_delta_slots.insert(sk);
+                dirty_delta_addrs.insert(sk.address(), tx_idx);
             }
             if fallback_reason.is_some() {
                 break;
@@ -1198,6 +1253,7 @@ impl TempoParallelExecutor {
             if let Some(df) = outcome.meta.deferred_fee {
                 let key = (df.fee_token, df.beneficiary);
                 let total = deferred_fee_totals.entry(key).or_insert(U256::ZERO);
+                let was_zero = total.is_zero();
                 match total.checked_add(df.actual_spending) {
                     Some(sum) => *total = sum,
                     None => {
@@ -1205,18 +1261,26 @@ impl TempoParallelExecutor {
                         break;
                     }
                 }
-                if !df.actual_spending.is_zero() {
-                    dirty_fee_slots.insert(StorageKey::new(
-                        df.fee_token,
-                        TIP_FEE_MANAGER_ADDRESS.mapping_slot(tip20_slots::BALANCES),
-                    ));
-                    dirty_fee_slots.insert(StorageKey::new(
-                        TIP_FEE_MANAGER_ADDRESS,
-                        df.fee_token.mapping_slot(
-                            df.beneficiary
-                                .mapping_slot(fee_manager_slots::COLLECTED_FEES),
+                if was_zero && !df.actual_spending.is_zero() {
+                    dirty_fee_slots.insert(
+                        StorageKey::new(
+                            df.fee_token,
+                            TIP_FEE_MANAGER_ADDRESS.mapping_slot(tip20_slots::BALANCES),
                         ),
-                    ));
+                        tx_idx,
+                    );
+                    dirty_fee_slots.insert(
+                        StorageKey::new(
+                            TIP_FEE_MANAGER_ADDRESS,
+                            df.fee_token.mapping_slot(
+                                df.beneficiary
+                                    .mapping_slot(fee_manager_slots::COLLECTED_FEES),
+                            ),
+                        ),
+                        tx_idx,
+                    );
+                    dirty_fee_addrs.insert(df.fee_token, tx_idx);
+                    dirty_fee_addrs.insert(TIP_FEE_MANAGER_ADDRESS, tx_idx);
                 }
             }
 
@@ -1254,10 +1318,120 @@ impl TempoParallelExecutor {
             }
             block_gas_used = block_gas_used.saturating_add(tx_block_gas);
             cumulative_gas_used = cumulative_gas_used.saturating_add(tx_gas);
+            cumulative_gas_per_tx.push(cumulative_gas_used);
         }
 
-        if fallback_reason.is_none() && use_expiring_reservation && actual_expiring_committed != expiring_count {
+        if fallback_reason.is_none()
+            && use_expiring_reservation
+            && actual_expiring_committed != expiring_count
+        {
             fallback_reason = Some("expiring_count_mismatch".to_owned());
+        }
+
+        // Pass 1B: Parallel read_set & write_set conflict verification across all transactions!
+        // Deterministically reports the lowest tx_idx conflict if any exists.
+        if fallback_reason.is_none() {
+            #[cfg(feature = "engine")]
+            if raw.outcomes.len() >= 128 && num_threads > 1 {
+                use rayon::prelude::*;
+                fallback_reason = raw
+                    .outcomes
+                    .par_iter()
+                    .enumerate()
+                    .filter_map(|(tx_idx, outcome)| {
+                        check_tx_rw_conflicts(
+                            tx_idx,
+                            outcome,
+                            &delta_balances,
+                            &dirty_delta_addrs,
+                            &dirty_fee_slots,
+                            &dirty_fee_addrs,
+                            use_expiring_reservation,
+                            ring_ptr_slot,
+                            validator_token_slot,
+                        )
+                        .map(|reason| (tx_idx, reason))
+                    })
+                    .reduce_with(|a, b| if a.0 <= b.0 { a } else { b })
+                    .map(|(_, reason)| reason);
+            } else {
+                for (tx_idx, outcome) in raw.outcomes.iter().enumerate() {
+                    if let Some(reason) = check_tx_rw_conflicts(
+                        tx_idx,
+                        outcome,
+                        &delta_balances,
+                        &dirty_delta_addrs,
+                        &dirty_fee_slots,
+                        &dirty_fee_addrs,
+                        use_expiring_reservation,
+                        ring_ptr_slot,
+                        validator_token_slot,
+                    ) {
+                        fallback_reason = Some(reason);
+                        break;
+                    }
+                }
+            }
+
+            #[cfg(not(feature = "engine"))]
+            for (tx_idx, outcome) in raw.outcomes.iter().enumerate() {
+                if let Some(reason) = check_tx_rw_conflicts(
+                    tx_idx,
+                    outcome,
+                    &delta_balances,
+                    &dirty_delta_addrs,
+                    &dirty_fee_slots,
+                    &dirty_fee_addrs,
+                    use_expiring_reservation,
+                    ring_ptr_slot,
+                    validator_token_slot,
+                ) {
+                    fallback_reason = Some(reason);
+                    break;
+                }
+            }
+        }
+
+        // Precompute deferred fee-collector & expiring ring_ptr slots (and check fee overflow)
+        // before launching Pass 2 so Pass 2 never aborts mid-merge.
+        let mut fee_and_ptr_slots: Vec<(Address, U256, U256, U256)> = Vec::new();
+        if fallback_reason.is_none() {
+            for ((fee_token, ben), total_fee) in deferred_fee_totals {
+                if total_fee.is_zero() {
+                    continue;
+                }
+                let fm_bal_slot = TIP_FEE_MANAGER_ADDRESS.mapping_slot(tip20_slots::BALANCES);
+                let orig_fm_bal = overlay_db
+                    .get_storage(&fee_token, &fm_bal_slot)
+                    .map_err(|e| BlockExecutionError::msg(format!("read fm balance: {e}")))?;
+                let Some(new_fm_bal) = orig_fm_bal.checked_add(total_fee) else {
+                    fallback_reason = Some("fee_commit_overflow".to_owned());
+                    break;
+                };
+                fee_and_ptr_slots.push((fee_token, fm_bal_slot, orig_fm_bal, new_fm_bal));
+
+                let cf_slot = fee_token
+                    .mapping_slot(ben.mapping_slot(fee_manager_slots::COLLECTED_FEES));
+                let orig_cf = overlay_db
+                    .get_storage(&TIP_FEE_MANAGER_ADDRESS, &cf_slot)
+                    .map_err(|e| BlockExecutionError::msg(format!("read collected_fees: {e}")))?;
+                let Some(new_cf) = orig_cf.checked_add(total_fee) else {
+                    fallback_reason = Some("fee_commit_overflow".to_owned());
+                    break;
+                };
+                fee_and_ptr_slots.push((TIP_FEE_MANAGER_ADDRESS, cf_slot, orig_cf, new_cf));
+            }
+        }
+        if fallback_reason.is_none() && use_expiring_reservation && expiring_count > 0 {
+            let final_ptr = (base_ring_ptr + expiring_count as u32) % expiring_capacity;
+            if final_ptr != base_ring_ptr {
+                fee_and_ptr_slots.push((
+                    NONCE_PRECOMPILE_ADDRESS,
+                    ring_ptr_slot,
+                    U256::from(base_ring_ptr),
+                    U256::from(final_ptr),
+                ));
+            }
         }
 
         if let Some(reason) = fallback_reason {
@@ -1274,111 +1448,55 @@ impl TempoParallelExecutor {
             });
         }
 
-        let mut cumulative_gas = 0u64;
-        for (tx_idx, outcome) in raw.outcomes.into_iter().enumerate() {
-            for changes in outcome.pending_state.account_changes() {
-                block_state.commit_account_changes(changes, None);
-            }
-
-            cumulative_gas = cumulative_gas.saturating_add(outcome.result.tx_gas_used());
-            let receipt = receipt_builder.build_receipt::<crate::TempoEvmTypes>(ReceiptBuilderCtx {
-                tx_type: txs[tx_idx].inner().tx_type(),
-                result: outcome.result,
-                cumulative_gas_used: cumulative_gas,
-            });
-            receipts.push(receipt);
-        }
-
-        let mut final_pending = PendingState::default();
-        let ensure_acct = |pending: &mut PendingState, addr: Address| -> Result<(), BlockExecutionError> {
-            if pending.account_info(&addr).is_none() {
-                let info = overlay_db
-                    .get_account(&addr)
-                    .map_err(|e| BlockExecutionError::msg(format!("read account {addr}: {e}")))?;
-                pending.insert_account(addr, info.clone(), info);
-            }
-            Ok(())
-        };
-
-        for (sk, (base_val, final_val)) in delta_balances {
-            if base_val != final_val {
-                ensure_acct(&mut final_pending, sk.address())?;
-                final_pending.insert_storage(sk.address(), sk.key(), base_val, final_val);
-            }
-        }
-
-        for ((fee_token, ben), total_fee) in deferred_fee_totals {
-            if total_fee.is_zero() {
-                continue;
-            }
-            let fm_bal_slot = TIP_FEE_MANAGER_ADDRESS.mapping_slot(tip20_slots::BALANCES);
-            let orig_fm_bal = overlay_db
-                .get_storage(&fee_token, &fm_bal_slot)
-                .map_err(|e| BlockExecutionError::msg(format!("read fm balance: {e}")))?;
-            let Some(new_fm_bal) = orig_fm_bal.checked_add(total_fee) else {
-                let out = self.execute_sequential_full(evm_config, block, txs, base_db)?;
-                return Ok(TempoParallelBlockOutput {
-                    output: out,
-                    stats: raw.stats,
-                    prefetch_plan: raw.prefetch_plan,
-                    feedback: raw.feedback,
-                    sequential_fallbacks: txs.len(),
-                    fallback_reason: Some("fee_commit_overflow".to_owned()),
-                    par_stm_ms,
-                    par_merge_ms: t_merge.elapsed().as_secs_f64() * 1000.0,
-                });
+        // Pass 2: Sharded parallel reduction directly into BundleState (eliminating both the
+        // single-threaded PATH_USD BlockState::merge tree root AND single-threaded into_bundle()
+        // revert map construction while remaining 100% bit-exact!).
+        let skip_reverts = self.config.skip_reverts;
+        #[cfg(feature = "engine")]
+        let (bundle, receipts): (reth_evm::BundleState, Vec<TempoReceipt>) =
+            if raw.outcomes.len() >= 128 && num_threads > 1 {
+                parallel_pass2_sharded_bundle(
+                    raw.outcomes,
+                    txs,
+                    &cumulative_gas_per_tx,
+                    pre_exec_bundle,
+                    delta_balances,
+                    fee_and_ptr_slots,
+                    &overlay_db,
+                    num_threads,
+                    skip_reverts,
+                )?
+            } else {
+                sequential_pass2_bundle(
+                    raw.outcomes,
+                    txs,
+                    &cumulative_gas_per_tx,
+                    &pre_exec_bundle,
+                    delta_balances,
+                    fee_and_ptr_slots,
+                    &overlay_db,
+                    skip_reverts,
+                )?
             };
-            ensure_acct(&mut final_pending, fee_token)?;
-            final_pending.insert_storage(fee_token, fm_bal_slot, orig_fm_bal, new_fm_bal);
 
-            let cf_slot = fee_token
-                .mapping_slot(ben.mapping_slot(fee_manager_slots::COLLECTED_FEES));
-            let orig_cf = overlay_db
-                .get_storage(&TIP_FEE_MANAGER_ADDRESS, &cf_slot)
-                .map_err(|e| BlockExecutionError::msg(format!("read collected_fees: {e}")))?;
-            let Some(new_cf) = orig_cf.checked_add(total_fee) else {
-                let out = self.execute_sequential_full(evm_config, block, txs, base_db)?;
-                return Ok(TempoParallelBlockOutput {
-                    output: out,
-                    stats: raw.stats,
-                    prefetch_plan: raw.prefetch_plan,
-                    feedback: raw.feedback,
-                    sequential_fallbacks: txs.len(),
-                    fallback_reason: Some("fee_commit_overflow".to_owned()),
-                    par_stm_ms,
-                    par_merge_ms: t_merge.elapsed().as_secs_f64() * 1000.0,
-                });
-            };
-            ensure_acct(&mut final_pending, TIP_FEE_MANAGER_ADDRESS)?;
-            final_pending.insert_storage(TIP_FEE_MANAGER_ADDRESS, cf_slot, orig_cf, new_cf);
-        }
-
-        if use_expiring_reservation && expiring_count > 0 {
-            let final_ptr = (base_ring_ptr + expiring_count as u32) % expiring_capacity;
-            if final_ptr != base_ring_ptr {
-                ensure_acct(&mut final_pending, NONCE_PRECOMPILE_ADDRESS)?;
-                final_pending.insert_storage(
-                    NONCE_PRECOMPILE_ADDRESS,
-                    ring_ptr_slot,
-                    U256::from(base_ring_ptr),
-                    U256::from(final_ptr),
-                );
-            }
-        }
-
-        if !final_pending.is_empty() {
-            for changes in final_pending.account_changes() {
-                block_state.commit_account_changes(changes, None);
-            }
-        }
+        #[cfg(not(feature = "engine"))]
+        let (bundle, receipts): (reth_evm::BundleState, Vec<TempoReceipt>) =
+            sequential_pass2_bundle(
+                raw.outcomes,
+                txs,
+                &cumulative_gas_per_tx,
+                &pre_exec_bundle,
+                delta_balances,
+                fee_and_ptr_slots,
+                &overlay_db,
+                skip_reverts,
+            )?;
 
         let gas_used = if use_regular_gas {
             block_gas_used
         } else {
             cumulative_gas_used
         };
-
-        let bundle = block_state.into_bundle();
         let par_merge_ms = t_merge.elapsed().as_secs_f64() * 1000.0;
         let result = BlockExecutionResult {
             receipts,
@@ -1553,6 +1671,1265 @@ fn extract_commutative_deltas(
         ));
     }
     out
+}
+
+#[inline]
+fn clone_info_no_code(info: &AccountInfo) -> AccountInfo {
+    AccountInfo {
+        code: None,
+        ..info.clone()
+    }
+}
+
+#[inline]
+fn zone_runtime_fork_for_pre_exec(spec: TempoHardfork) -> Option<TempoHardfork> {
+    if spec.is_t15() {
+        Some(TempoHardfork::T15)
+    } else if spec.is_t14() {
+        Some(TempoHardfork::T14)
+    } else if spec.is_t13() {
+        Some(TempoHardfork::T13)
+    } else {
+        None
+    }
+}
+
+/// Computes the pre-execution `BundleState` via a zero-EVM-allocation fast path when the block is
+/// on the standard non-boundary path (empty withdrawals, no consensus proposer check, all active
+/// boundary precompiles already deployed, and standard EIP-2935 / EIP-4788 system contracts),
+/// automatically falling back to `TempoBlockExecutor::apply_pre_execution_changes` for any
+/// boundary, fork transition, genesis, or custom system-contract block.
+fn compute_pre_execution_bundle<DB: DatabaseRef + Sync>(
+    evm_config: &TempoEvmConfig,
+    evm_env: &TempoEvmEnv,
+    block: &SealedBlock<TempoBlock>,
+    base_db: &DB,
+) -> Result<reth_evm::BundleState, BlockExecutionError> {
+    if let Some(bundle) = try_fast_pre_execution_bundle(evm_config, evm_env, block, base_db)? {
+        return Ok(bundle);
+    }
+    let mut pre_exec = evm_config
+        .executor_for_block(RefDbAdapter(base_db), block)
+        .map_err(BlockExecutionError::other)?;
+    pre_exec.apply_pre_execution_changes()?;
+    Ok(pre_exec.into_state())
+}
+
+fn try_fast_pre_execution_bundle<DB: DatabaseRef + Sync>(
+    evm_config: &TempoEvmConfig,
+    evm_env: &TempoEvmEnv,
+    block: &SealedBlock<TempoBlock>,
+    base_db: &DB,
+) -> Result<Option<reth_evm::BundleState>, BlockExecutionError> {
+    if block
+        .body()
+        .withdrawals
+        .as_ref()
+        .is_some_and(|w| !w.is_empty())
+    {
+        return Ok(None);
+    }
+
+    let spec = evm_env.spec;
+    if spec.is_t14() && evm_env.block.ext.proposer_public_key.is_some() {
+        return Ok(None);
+    }
+
+    let header = &block.header().inner;
+    let block_number = header.number;
+    let ts = header.timestamp;
+    if block_number == 0 || ts == 0 {
+        return Ok(None);
+    }
+
+    let chain_spec = evm_config.chain_spec();
+    if chain_spec
+        .ethereum_fork_activation(EthereumHardfork::Dao)
+        .transitions_at_block(block_number)
+    {
+        return Ok(None);
+    }
+
+    let runtime_fork = zone_runtime_fork_for_pre_exec(spec);
+    let genesis_spec = chain_spec.tempo_hardfork_at(chain_spec.genesis().timestamp);
+    if runtime_fork.is_some() && runtime_fork != zone_runtime_fork_for_pre_exec(genesis_spec) {
+        return Ok(None);
+    }
+
+    let has_code = |addr: Address| -> Result<bool, BlockExecutionError> {
+        Ok(base_db
+            .get_account(&addr)
+            .map_err(|e| BlockExecutionError::msg(format!("pre-exec read account {addr}: {e}")))?
+            .is_some_and(|info| !info.is_empty_code_hash()))
+    };
+
+    if spec.is_t2() && !has_code(VALIDATOR_CONFIG_V2_ADDRESS)? {
+        return Ok(None);
+    }
+    if spec.is_t3()
+        && (!has_code(SIGNATURE_VERIFIER_ADDRESS)? || !has_code(ADDRESS_REGISTRY_ADDRESS)?)
+    {
+        return Ok(None);
+    }
+    if spec.is_t5() && !has_code(TIP20_CHANNEL_RESERVE_ADDRESS)? {
+        return Ok(None);
+    }
+    if spec.is_t6() && !has_code(RECEIVE_POLICY_GUARD_ADDRESS)? {
+        return Ok(None);
+    }
+    if spec.is_t7() && !has_code(STORAGE_CREDITS_ADDRESS)? {
+        return Ok(None);
+    }
+    if spec.is_t8() && !has_code(CURRENT_COMMITTEE_ADDRESS)? {
+        return Ok(None);
+    }
+    if spec.is_t10() && !has_code(ZONE_FACTORY_ADDRESS)? {
+        return Ok(None);
+    }
+    if spec.is_t14() && !has_code(CONFIGURABLE_ACCOUNT_ADDRESS)? {
+        return Ok(None);
+    }
+
+    static HISTORY_CODE_HASH: OnceLock<B256> = OnceLock::new();
+    static BEACON_CODE_HASH: OnceLock<B256> = OnceLock::new();
+    let history_code_hash =
+        *HISTORY_CODE_HASH.get_or_init(|| keccak256(HISTORY_STORAGE_CODE.as_ref()));
+    let beacon_code_hash = *BEACON_CODE_HASH.get_or_init(|| keccak256(BEACON_ROOTS_CODE.as_ref()));
+
+    let mut pending = PendingState::default();
+
+    // EIP-4788 beacon roots (disabled in T13+, active pre-T13 when Cancun is active).
+    if !spec.is_t13() && chain_spec.is_cancun_active_at_timestamp(ts) {
+        let Some(parent_beacon_root) = header.parent_beacon_block_root else {
+            return Ok(None);
+        };
+        if let Some(acct) = base_db
+            .get_account(&BEACON_ROOTS_ADDRESS)
+            .map_err(|e| BlockExecutionError::msg(format!("pre-exec read beacon roots: {e}")))?
+            && !acct.is_empty_code_hash()
+        {
+            if acct.code_hash != beacon_code_hash {
+                return Ok(None);
+            }
+            let ring_idx = Word::from(ts % 8191);
+            let root_slot = Word::from((ts % 8191) + 8191);
+            let orig_ts = base_db
+                .get_storage(&BEACON_ROOTS_ADDRESS, &ring_idx)
+                .map_err(|e| BlockExecutionError::msg(format!("pre-exec read beacon ts: {e}")))?;
+            let orig_root = base_db
+                .get_storage(&BEACON_ROOTS_ADDRESS, &root_slot)
+                .map_err(|e| {
+                    BlockExecutionError::msg(format!("pre-exec read beacon root: {e}"))
+                })?;
+            let new_ts = Word::from(ts);
+            let new_root = Word::from_be_bytes(parent_beacon_root.0);
+            if orig_ts != new_ts || orig_root != new_root {
+                let info = clone_info_no_code(&acct);
+                pending.insert_account(BEACON_ROOTS_ADDRESS, Some(info.clone()), Some(info));
+                pending.insert_storage(BEACON_ROOTS_ADDRESS, ring_idx, orig_ts, new_ts);
+                pending.insert_storage(BEACON_ROOTS_ADDRESS, root_slot, orig_root, new_root);
+            }
+        }
+    }
+
+    // EIP-2935 historical block hashes (active whenever Prague is active and block_number > 0).
+    if chain_spec.is_prague_active_at_timestamp(ts)
+        && let Some(acct) = base_db
+            .get_account(&HISTORY_STORAGE_ADDRESS)
+            .map_err(|e| BlockExecutionError::msg(format!("pre-exec read history storage: {e}")))?
+        && !acct.is_empty_code_hash()
+    {
+        if acct.code_hash != history_code_hash {
+            return Ok(None);
+        }
+        let slot = Word::from((block_number - 1) % 8191);
+        let orig = base_db
+            .get_storage(&HISTORY_STORAGE_ADDRESS, &slot)
+            .map_err(|e| BlockExecutionError::msg(format!("pre-exec read history slot: {e}")))?;
+        let new_val = Word::from_be_bytes(header.parent_hash.0);
+        if orig != new_val {
+            let info = clone_info_no_code(&acct);
+            pending.insert_account(HISTORY_STORAGE_ADDRESS, Some(info.clone()), Some(info));
+            pending.insert_storage(HISTORY_STORAGE_ADDRESS, slot, orig, new_val);
+        }
+    }
+
+    let mut block_state = BlockState::new();
+    if !pending.is_empty() {
+        for changes in pending.account_changes() {
+            block_state.commit_account_changes(changes, None);
+        }
+    }
+    Ok(Some(block_state.into_bundle()))
+}
+
+/// Checks one transaction's read_set and write_set against all commutative delta slots, deferred
+/// fee-collector slots, expiring ring_ptr, validator token, and storage wipes.
+///
+/// Checking `first < tx_idx` is 100% mathematically equivalent to the sequential Pass 1 check
+/// where delta/fee entries from `0..tx_idx` were inserted before checking `tx_idx`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn check_tx_rw_conflicts(
+    tx_idx: usize,
+    outcome: &TxParallelOutcome<crate::TempoEvmTypes, TempoTxMeta>,
+    delta_balances: &HashMap<StorageKey, (U256, U256, usize)>,
+    dirty_delta_addrs: &SmallAddrFirstTx,
+    dirty_fee_slots: &SmallSlotFirstTx,
+    dirty_fee_addrs: &SmallAddrFirstTx,
+    use_expiring_reservation: bool,
+    ring_ptr_slot: U256,
+    validator_token_slot: U256,
+) -> Option<String> {
+    let has_dirty_delta = !dirty_delta_addrs.is_empty();
+    let has_dirty_fee = !dirty_fee_addrs.is_empty();
+
+    for &(loc, _) in &outcome.read_set.reads {
+        if let MemoryLocation::Storage(addr, key) = loc {
+            if has_dirty_delta
+                && dirty_delta_addrs
+                    .first_tx(&addr)
+                    .is_some_and(|first| first < tx_idx)
+            {
+                let sk = StorageKey::new(addr, key);
+                if delta_balances
+                    .get(&sk)
+                    .is_some_and(|&(_, _, first)| first < tx_idx)
+                {
+                    return Some(format!(
+                        "non_delta_read_dirty tx={tx_idx} addr={addr} key={key:#x}"
+                    ));
+                }
+            }
+            if has_dirty_fee
+                && dirty_fee_addrs
+                    .first_tx(&addr)
+                    .is_some_and(|first| first < tx_idx)
+            {
+                let sk = StorageKey::new(addr, key);
+                if dirty_fee_slots
+                    .first_tx(&sk)
+                    .is_some_and(|first| first < tx_idx)
+                {
+                    return Some(format!(
+                        "non_delta_read_dirty tx={tx_idx} addr={addr} key={key:#x}"
+                    ));
+                }
+            }
+            if use_expiring_reservation
+                && addr == NONCE_PRECOMPILE_ADDRESS
+                && key == ring_ptr_slot
+                && outcome.meta.expiring_rank.is_none()
+            {
+                return Some(format!("non_expiring_read_ring_ptr tx={tx_idx}"));
+            }
+        }
+    }
+
+    for (loc, _) in &outcome.write_set.writes {
+        if let MemoryLocation::Storage(addr, key) = *loc {
+            if has_dirty_delta
+                && dirty_delta_addrs
+                    .first_tx(&addr)
+                    .is_some_and(|first| first < tx_idx)
+            {
+                let sk = StorageKey::new(addr, key);
+                if delta_balances
+                    .get(&sk)
+                    .is_some_and(|&(_, _, first)| first < tx_idx)
+                {
+                    let rv = outcome.read_set.read_version_of(loc);
+                    return Some(format!(
+                        "non_delta_write_dirty tx={tx_idx} addr={addr} key={key:#x} rv={rv:?} deltas_len={}",
+                        outcome.storage_deltas.len()
+                    ));
+                }
+            }
+            if has_dirty_fee
+                && dirty_fee_addrs
+                    .first_tx(&addr)
+                    .is_some_and(|first| first < tx_idx)
+            {
+                let sk = StorageKey::new(addr, key);
+                if dirty_fee_slots
+                    .first_tx(&sk)
+                    .is_some_and(|first| first < tx_idx)
+                {
+                    let rv = outcome.read_set.read_version_of(loc);
+                    return Some(format!(
+                        "non_delta_write_dirty tx={tx_idx} addr={addr} key={key:#x} rv={rv:?} deltas_len={}",
+                        outcome.storage_deltas.len()
+                    ));
+                }
+            }
+            if use_expiring_reservation
+                && addr == NONCE_PRECOMPILE_ADDRESS
+                && key == ring_ptr_slot
+            {
+                return Some(format!("write_ring_ptr tx={tx_idx}"));
+            }
+            if addr == TIP_FEE_MANAGER_ADDRESS && key == validator_token_slot {
+                return Some(format!("write_validator_token tx={tx_idx}"));
+            }
+        } else if let MemoryLocation::StorageWipe(addr) = *loc
+            && (dirty_delta_addrs
+                .first_tx(&addr)
+                .is_some_and(|first| first < tx_idx)
+                || dirty_fee_addrs
+                    .first_tx(&addr)
+                    .is_some_and(|first| first < tx_idx)
+                || addr == NONCE_PRECOMPILE_ADDRESS
+                || addr == TIP_FEE_MANAGER_ADDRESS)
+        {
+            return Some(format!("storage_wipe tx={tx_idx} addr={addr}"));
+        }
+    }
+
+    None
+}
+
+/// Stack-allocated small map `Address -> first_tx_idx` (zero heap allocations up to 8 addresses,
+/// overflowing to a `HashMap` if a block touches > 8 distinct TIP-20 / fee-manager contracts).
+#[derive(Default)]
+struct SmallAddrFirstTx {
+    inline: [(Address, usize); 8],
+    len: usize,
+    overflow: Option<HashMap<Address, usize>>,
+}
+
+impl SmallAddrFirstTx {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn first_tx(&self, addr: &Address) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        let n = self.len.min(8);
+        for i in 0..n {
+            if self.inline[i].0 == *addr {
+                return Some(self.inline[i].1);
+            }
+        }
+        self.overflow.as_ref().and_then(|map| map.get(addr).copied())
+    }
+
+    #[inline]
+    fn insert(&mut self, addr: Address, tx_idx: usize) {
+        if self.first_tx(&addr).is_some() {
+            return;
+        }
+        if self.len < 8 {
+            self.inline[self.len] = (addr, tx_idx);
+            self.len += 1;
+        } else {
+            self.overflow
+                .get_or_insert_with(HashMap::default)
+                .insert(addr, tx_idx);
+            self.len += 1;
+        }
+    }
+}
+
+/// Stack-allocated small map `StorageKey -> first_tx_idx` (zero heap allocations up to 8 slots,
+/// used for deferred fee-collector slots where blocks normally have only 2 entries).
+struct SmallSlotFirstTx {
+    inline: [(StorageKey, usize); 8],
+    len: usize,
+    overflow: Option<HashMap<StorageKey, usize>>,
+}
+
+impl Default for SmallSlotFirstTx {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            inline: [(StorageKey::new(Address::ZERO, Word::ZERO), 0); 8],
+            len: 0,
+            overflow: None,
+        }
+    }
+}
+
+impl SmallSlotFirstTx {
+    #[inline]
+    fn first_tx(&self, sk: &StorageKey) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        let n = self.len.min(8);
+        for i in 0..n {
+            if self.inline[i].0 == *sk {
+                return Some(self.inline[i].1);
+            }
+        }
+        self.overflow.as_ref().and_then(|map| map.get(sk).copied())
+    }
+
+    #[inline]
+    fn insert(&mut self, sk: StorageKey, tx_idx: usize) {
+        if self.first_tx(&sk).is_some() {
+            return;
+        }
+        if self.len < 8 {
+            self.inline[self.len] = (sk, tx_idx);
+            self.len += 1;
+        } else {
+            self.overflow
+                .get_or_insert_with(HashMap::default)
+                .insert(sk, tx_idx);
+            self.len += 1;
+        }
+    }
+}
+
+/// Sequential Pass 2 fallback for small blocks (< 128 txs) or single-threaded / non-engine builds.
+#[allow(clippy::too_many_arguments)]
+fn sequential_pass2_bundle<DB: DatabaseRef>(
+    outcomes: Vec<TxParallelOutcome<crate::TempoEvmTypes, TempoTxMeta>>,
+    txs: &[Recovered<TempoTxEnvelope>],
+    cumulative_gas_per_tx: &[u64],
+    pre_exec_bundle: &reth_evm::BundleState,
+    delta_balances: HashMap<StorageKey, (U256, U256, usize)>,
+    fee_and_ptr_slots: Vec<(Address, U256, U256, U256)>,
+    overlay_db: &DB,
+    skip_reverts: bool,
+) -> Result<(reth_evm::BundleState, Vec<TempoReceipt>), BlockExecutionError> {
+    let mut block_state = BlockState::new();
+    apply_bundle_to_block_state(&mut block_state, pre_exec_bundle);
+    let mut receipts = Vec::with_capacity(txs.len());
+    let receipt_builder = TempoReceiptBuilder::default();
+    for (tx_idx, outcome) in outcomes.into_iter().enumerate() {
+        for changes in outcome.pending_state.account_changes() {
+            block_state.commit_account_changes(changes, None);
+        }
+        let receipt = receipt_builder.build_receipt::<crate::TempoEvmTypes>(ReceiptBuilderCtx {
+            tx_type: txs[tx_idx].inner().tx_type(),
+            result: outcome.result,
+            cumulative_gas_used: cumulative_gas_per_tx[tx_idx],
+        });
+        receipts.push(receipt);
+    }
+
+    let mut final_pending = PendingState::default();
+    let ensure_acct = |pending: &mut PendingState, addr: Address| -> Result<(), BlockExecutionError> {
+        if pending.account_info(&addr).is_none() {
+            let info = overlay_db
+                .get_account(&addr)
+                .map_err(|e| BlockExecutionError::msg(format!("read account {addr}: {e}")))?;
+            pending.insert_account(addr, info.clone(), info);
+        }
+        Ok(())
+    };
+    for (sk, (base_val, final_val, _)) in delta_balances {
+        if base_val != final_val {
+            ensure_acct(&mut final_pending, sk.address())?;
+            final_pending.insert_storage(sk.address(), sk.key(), base_val, final_val);
+        }
+    }
+    for (addr, slot, orig, new_val) in fee_and_ptr_slots {
+        ensure_acct(&mut final_pending, addr)?;
+        final_pending.insert_storage(addr, slot, orig, new_val);
+    }
+    if !final_pending.is_empty() {
+        for changes in final_pending.account_changes() {
+            block_state.commit_account_changes(changes, None);
+        }
+    }
+
+    let mut bundle = block_state.into_bundle();
+    if skip_reverts {
+        bundle.reverts = evm2::block::bundle_state::Reverts::new(Vec::new());
+        bundle.reverts_size = 0;
+    }
+    Ok((bundle, receipts))
+}
+
+/// Sharded Parallel Pass 2 directly into `BundleState`:
+/// 1. Splits `outcomes` into `P` chunks and folds each chunk's `PendingState`s + builds receipts
+///    (and drops per-tx scratch maps) in parallel across worker threads.
+/// 2. Groups transitions by `Address` (prepending `pre_exec_bundle` and appending `delta_balances`
+///    + `fee_and_ptr_slots` in exact chronological order).
+/// 3. Reduces every account in parallel across cores, using 64-way slot-sharded reduction +
+///    `rayon::join` for simultaneous `BundleAccount.storage` and `AccountRevert.storage`
+///    construction on mega-accounts (such as `PATH_USD` and `NONCE_PRECOMPILE`), with exact
+///    `evm2` `TransitionAccount` delegation for any wiped/selfdestructed account. When
+///    `skip_reverts == true`, skips allocating/building `AccountRevert` maps altogether while
+///    preserving 100% bit-exact `BundleState.state`, `contracts`, and `state_size`.
+#[cfg(feature = "engine")]
+#[allow(clippy::too_many_arguments)]
+fn parallel_pass2_sharded_bundle<DB: DatabaseRef>(
+    outcomes: Vec<TxParallelOutcome<crate::TempoEvmTypes, TempoTxMeta>>,
+    txs: &[Recovered<TempoTxEnvelope>],
+    cumulative_gas_per_tx: &[u64],
+    pre_exec_bundle: reth_evm::BundleState,
+    delta_balances: HashMap<StorageKey, (U256, U256, usize)>,
+    fee_and_ptr_slots: Vec<(Address, U256, U256, U256)>,
+    overlay_db: &DB,
+    num_threads: usize,
+    skip_reverts: bool,
+) -> Result<(reth_evm::BundleState, Vec<TempoReceipt>), BlockExecutionError> {
+    use alloy_primitives::map::{B256Map, U256Map};
+    use evm2::block::bundle_state::{
+        AccountInfoRevert, AccountRevert, AccountStatus, BundleAccount, BundleState, RevertToSlot,
+        Reverts, StorageSlot as BundleStorageSlot, TransitionAccount,
+    };
+    use evm2::evm::AccountChanges;
+    use rayon::prelude::*;
+
+    #[inline]
+    fn loaded_status(info: Option<&AccountInfo>) -> AccountStatus {
+        match info {
+            None => AccountStatus::LoadedNotExisting,
+            Some(info) if info.is_empty() => AccountStatus::LoadedEmptyEIP161,
+            Some(_) => AccountStatus::Loaded,
+        }
+    }
+
+    #[inline]
+    fn merge_account_status(
+        lhs: AccountStatus,
+        rhs: AccountStatus,
+        rhs_original: Option<&AccountInfo>,
+    ) -> AccountStatus {
+        match rhs {
+            AccountStatus::Destroyed | AccountStatus::DestroyedAgain => lhs.on_selfdestructed(),
+            AccountStatus::DestroyedChanged => AccountStatus::DestroyedChanged,
+            AccountStatus::InMemoryChange => {
+                if lhs.was_destroyed() {
+                    AccountStatus::DestroyedChanged
+                } else {
+                    lhs.on_created()
+                }
+            }
+            AccountStatus::Changed => lhs.on_changed(
+                rhs_original.is_none_or(|i| i.nonce == 0 && i.is_empty_code_hash()),
+            ),
+            AccountStatus::Loaded
+            | AccountStatus::LoadedNotExisting
+            | AccountStatus::LoadedEmptyEIP161 => lhs,
+        }
+    }
+
+    #[inline]
+    fn merge_slot_non_wiped(
+        map: &mut U256Map<BundleStorageSlot>,
+        key: U256,
+        slot: BundleStorageSlot,
+    ) {
+        match map.entry(key) {
+            alloy_primitives::map::Entry::Vacant(e) => {
+                e.insert(slot);
+            }
+            alloy_primitives::map::Entry::Occupied(mut e) => {
+                if e.get().original_value() == slot.present_value() {
+                    e.remove();
+                } else {
+                    e.get_mut().present_value = slot.present_value();
+                }
+            }
+        }
+    }
+
+    fn commit_account_changes_into(
+        transitions: &mut AddressMap<TransitionAccount>,
+        contracts: &mut B256Map<Bytecode>,
+        changes: AccountChanges<'_>,
+    ) {
+        if !changes.is_changed() {
+            return;
+        }
+        if let Some((hash, code)) = changes.code {
+            contracts.entry(hash).or_insert_with(|| code.clone());
+        }
+        let address = changes.address;
+        let created = changes.created;
+        let wiped = changes.storage.wiped;
+        let original = changes.original.map(clone_info_no_code);
+        let current = changes.current.map(clone_info_no_code);
+
+        let entry = transitions.entry(address);
+        let previous_status = match &entry {
+            alloy_primitives::map::Entry::Occupied(e) => e.get().status,
+            alloy_primitives::map::Entry::Vacant(_) => loaded_status(original.as_ref()),
+        };
+        let status = if current.is_none() {
+            previous_status.on_selfdestructed()
+        } else if wiped {
+            AccountStatus::DestroyedChanged
+        } else if created {
+            previous_status.on_created()
+        } else {
+            previous_status.on_changed(
+                original
+                    .as_ref()
+                    .is_none_or(|i| i.nonce == 0 && i.is_empty_code_hash()),
+            )
+        };
+
+        match entry {
+            alloy_primitives::map::Entry::Vacant(e) => {
+                let mut storage =
+                    U256Map::with_capacity_and_hasher(changes.storage.slots.len(), Default::default());
+                for (&key, value) in changes.storage.changed_slots() {
+                    storage.insert(key, BundleStorageSlot::new_changed(value.original, value.current));
+                }
+                e.insert(TransitionAccount {
+                    info: current,
+                    status,
+                    previous_info: original,
+                    previous_status,
+                    storage,
+                    storage_was_destroyed: wiped,
+                });
+            }
+            alloy_primitives::map::Entry::Occupied(mut e) => {
+                let account = e.get_mut();
+                account.info = current;
+                account.status = status;
+                if wiped
+                    || matches!(status, AccountStatus::Destroyed | AccountStatus::DestroyedAgain)
+                {
+                    account.storage.clear();
+                    account.storage.reserve(changes.storage.slots.len());
+                    for (&key, value) in changes.storage.changed_slots() {
+                        account.storage.insert(
+                            key,
+                            BundleStorageSlot::new_changed(value.original, value.current),
+                        );
+                    }
+                    account.storage_was_destroyed = true;
+                } else {
+                    let wiped_lifetime = account.storage_was_destroyed || status.was_destroyed();
+                    account.storage.reserve(changes.storage.slots.len());
+                    for (&key, value) in changes.storage.changed_slots() {
+                        let slot = BundleStorageSlot::new_changed(value.original, value.current);
+                        match account.storage.entry(key) {
+                            alloy_primitives::map::Entry::Vacant(se) => {
+                                se.insert(slot);
+                            }
+                            alloy_primitives::map::Entry::Occupied(mut se) => {
+                                if !wiped_lifetime
+                                    && se.get().original_value() == slot.present_value()
+                                {
+                                    se.remove();
+                                } else {
+                                    se.get_mut().present_value = slot.present_value();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn transition_to_bundle_and_revert(
+        transition: TransitionAccount,
+    ) -> Option<(BundleAccount, AccountRevert)> {
+        if matches!(
+            transition.status,
+            AccountStatus::Changed | AccountStatus::InMemoryChange
+        ) {
+            let mut present_bundle = BundleAccount::new(
+                transition.previous_info.clone(),
+                transition.previous_info.clone(),
+                U256Map::default(),
+                transition.previous_status,
+            );
+            let revert = present_bundle.update_and_create_revert(transition)?;
+            Some((present_bundle, revert))
+        } else {
+            let present_bundle = transition.present_bundle_account();
+            let revert = transition.create_revert()?;
+            Some((present_bundle, revert))
+        }
+    }
+
+    fn reduce_account_to_bundle_and_revert(
+        chunks: Vec<TransitionAccount>,
+        extra_slots: Vec<(U256, BundleStorageSlot)>,
+        extra_info: Option<Option<AccountInfo>>,
+        skip_reverts: bool,
+    ) -> Option<(BundleAccount, Option<AccountRevert>)> {
+        // Fold chronological account metadata & status and detect any wipe/selfdestruct.
+        let mut iter = chunks.iter();
+        let (previous_info, previous_status, mut cur_info, mut cur_status, mut any_destroyed) =
+            if let Some(first) = iter.next() {
+                let d = first.storage_was_destroyed
+                    || matches!(
+                        first.status,
+                        AccountStatus::Destroyed | AccountStatus::DestroyedAgain
+                    );
+                (
+                    first.previous_info.clone(),
+                    first.previous_status,
+                    first.info.clone(),
+                    first.status,
+                    d,
+                )
+            } else {
+                // Only extra_slots (delta_balances / fee / ring_ptr) touched this account.
+                let info = extra_info.clone().flatten();
+                let prev_status = loaded_status(info.as_ref());
+                let st = prev_status.on_changed(
+                    info.as_ref()
+                        .is_none_or(|i| i.nonce == 0 && i.is_empty_code_hash()),
+                );
+                (info.clone(), prev_status, info, st, false)
+            };
+
+        for c in iter {
+            cur_status = merge_account_status(cur_status, c.status, c.previous_info.as_ref());
+            cur_info = c.info.clone();
+            if c.storage_was_destroyed
+                || matches!(
+                    c.status,
+                    AccountStatus::Destroyed | AccountStatus::DestroyedAgain
+                )
+            {
+                any_destroyed = true;
+            }
+        }
+
+        if !extra_slots.is_empty() && !chunks.is_empty() {
+            let extra_orig = extra_info.flatten();
+            cur_status = cur_status.on_changed(
+                extra_orig
+                    .as_ref()
+                    .is_none_or(|i| i.nonce == 0 && i.is_empty_code_hash()),
+            );
+            cur_info = extra_orig;
+        }
+
+        // Rare wipe / selfdestruct path: exact sequential TransitionAccount merge + evm2 revert.
+        if any_destroyed {
+            let mut acc_iter = chunks.into_iter();
+            let mut lhs = acc_iter.next().expect("any_destroyed requires >= 1 chunk");
+            for rhs in acc_iter {
+                let new_status =
+                    merge_account_status(lhs.status, rhs.status, rhs.previous_info.as_ref());
+                lhs.info = rhs.info;
+                lhs.status = new_status;
+                if rhs.storage_was_destroyed
+                    || matches!(
+                        rhs.status,
+                        AccountStatus::Destroyed | AccountStatus::DestroyedAgain
+                    )
+                {
+                    lhs.storage = rhs.storage;
+                    lhs.storage_was_destroyed = true;
+                } else {
+                    let wiped_lifetime =
+                        lhs.storage_was_destroyed || new_status.was_destroyed();
+                    lhs.storage.reserve(rhs.storage.len());
+                    for (key, slot) in rhs.storage {
+                        match lhs.storage.entry(key) {
+                            alloy_primitives::map::Entry::Vacant(e) => {
+                                e.insert(slot);
+                            }
+                            alloy_primitives::map::Entry::Occupied(mut e) => {
+                                if !wiped_lifetime
+                                    && e.get().original_value() == slot.present_value()
+                                {
+                                    e.remove();
+                                } else {
+                                    e.get_mut().present_value = slot.present_value();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !extra_slots.is_empty() {
+                lhs.info = cur_info;
+                lhs.status = cur_status;
+                let wiped_lifetime = lhs.storage_was_destroyed || cur_status.was_destroyed();
+                lhs.storage.reserve(extra_slots.len());
+                for (key, slot) in extra_slots {
+                    match lhs.storage.entry(key) {
+                        alloy_primitives::map::Entry::Vacant(e) => {
+                            e.insert(slot);
+                        }
+                        alloy_primitives::map::Entry::Occupied(mut e) => {
+                            if !wiped_lifetime
+                                && e.get().original_value() == slot.present_value()
+                            {
+                                e.remove();
+                            } else {
+                                e.get_mut().present_value = slot.present_value();
+                            }
+                        }
+                    }
+                }
+            }
+            return transition_to_bundle_and_revert(lhs)
+                .map(|(bundle, revert)| (bundle, if skip_reverts { None } else { Some(revert) }));
+        }
+
+        // Fast non-wiped path: 64-way parallel slot-sharded merge + simultaneous rayon::join
+        // storage/revert construction for mega-accounts (PATH_USD, NONCE_PRECOMPILE, etc.),
+        // or single pre-sized HashMap for small accounts! When skip_reverts == true, skip
+        // allocating and populating AccountRevert.storage completely.
+        let total_slots_est: usize =
+            chunks.iter().map(|c| c.storage.len()).sum::<usize>() + extra_slots.len();
+
+        let (storage, revert_storage) = if total_slots_est >= 512 {
+            const SHARDS: usize = 64;
+            const MASK: usize = SHARDS - 1;
+
+            let (chunk_buckets, extra_buckets) = rayon::join(
+                || {
+                    chunks
+                        .into_par_iter()
+                        .map(|c| {
+                            let mut b: Vec<Vec<(U256, BundleStorageSlot)>> =
+                                (0..SHARDS).map(|_| Vec::new()).collect();
+                            for (k, slot) in c.storage {
+                                let s = (k.as_limbs()[0] as usize) & MASK;
+                                b[s].push((k, slot));
+                            }
+                            b
+                        })
+                        .collect::<Vec<_>>()
+                },
+                || {
+                    if extra_slots.is_empty() {
+                        Vec::new()
+                    } else if extra_slots.len() >= 512 {
+                        extra_slots
+                            .par_chunks(256)
+                            .map(|slice| {
+                                let mut b: Vec<Vec<(U256, BundleStorageSlot)>> =
+                                    (0..SHARDS).map(|_| Vec::new()).collect();
+                                for &(k, slot) in slice {
+                                    let s = (k.as_limbs()[0] as usize) & MASK;
+                                    b[s].push((k, slot));
+                                }
+                                b
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        let mut b: Vec<Vec<(U256, BundleStorageSlot)>> =
+                            (0..SHARDS).map(|_| Vec::new()).collect();
+                        for (k, slot) in extra_slots {
+                            let s = (k.as_limbs()[0] as usize) & MASK;
+                            b[s].push((k, slot));
+                        }
+                        vec![b]
+                    }
+                },
+            );
+
+            let merged_shards: Vec<Vec<(U256, BundleStorageSlot)>> = (0..SHARDS)
+                .into_par_iter()
+                .map(|s| {
+                    let est: usize = chunk_buckets.iter().map(|cb| cb[s].len()).sum::<usize>()
+                        + extra_buckets.iter().map(|eb| eb[s].len()).sum::<usize>();
+                    if est == 0 {
+                        return Vec::new();
+                    }
+                    let mut map: U256Map<BundleStorageSlot> =
+                        U256Map::with_capacity_and_hasher(est, Default::default());
+                    for cb in &chunk_buckets {
+                        for &(k, slot) in &cb[s] {
+                            merge_slot_non_wiped(&mut map, k, slot);
+                        }
+                    }
+                    for eb in &extra_buckets {
+                        for &(k, slot) in &eb[s] {
+                            merge_slot_non_wiped(&mut map, k, slot);
+                        }
+                    }
+                    map.into_iter().collect()
+                })
+                .collect();
+
+            let exact_len: usize = merged_shards.iter().map(Vec::len).sum();
+            if skip_reverts {
+                let mut m = U256Map::with_capacity_and_hasher(exact_len, Default::default());
+                for shard in merged_shards {
+                    for (k, slot) in shard {
+                        m.insert(k, slot);
+                    }
+                }
+                (m, None)
+            } else {
+                let (m, r) = rayon::join(
+                    || {
+                        let mut m = U256Map::with_capacity_and_hasher(exact_len, Default::default());
+                        for shard in &merged_shards {
+                            for &(k, slot) in shard {
+                                m.insert(k, slot);
+                            }
+                        }
+                        m
+                    },
+                    || {
+                        let mut r = U256Map::with_capacity_and_hasher(exact_len, Default::default());
+                        for shard in &merged_shards {
+                            for &(k, slot) in shard {
+                                if slot.is_changed() {
+                                    r.insert(k, RevertToSlot::Some(slot.original_value()));
+                                }
+                            }
+                        }
+                        r
+                    },
+                );
+                (m, Some(r))
+            }
+        } else if chunks.len() == 1 && extra_slots.is_empty() {
+            let storage = chunks.into_iter().next().unwrap().storage;
+            if skip_reverts {
+                (storage, None)
+            } else {
+                let mut revert_storage =
+                    U256Map::with_capacity_and_hasher(storage.len(), Default::default());
+                for (&k, &slot) in &storage {
+                    if slot.is_changed() {
+                        revert_storage.insert(k, RevertToSlot::Some(slot.original_value()));
+                    }
+                }
+                (storage, Some(revert_storage))
+            }
+        } else {
+            let mut storage =
+                U256Map::with_capacity_and_hasher(total_slots_est, Default::default());
+            for c in chunks {
+                for (k, slot) in c.storage {
+                    merge_slot_non_wiped(&mut storage, k, slot);
+                }
+            }
+            for (k, slot) in extra_slots {
+                merge_slot_non_wiped(&mut storage, k, slot);
+            }
+            if skip_reverts {
+                (storage, None)
+            } else {
+                let mut revert_storage =
+                    U256Map::with_capacity_and_hasher(storage.len(), Default::default());
+                for (&k, &slot) in &storage {
+                    if slot.is_changed() {
+                        revert_storage.insert(k, RevertToSlot::Some(slot.original_value()));
+                    }
+                }
+                (storage, Some(revert_storage))
+            }
+        };
+
+        match cur_status {
+            AccountStatus::Changed => {
+                if skip_reverts {
+                    let info_changed = previous_info != cur_info;
+                    let has_changed_storage = storage.values().any(|s| s.is_changed());
+                    if !info_changed && !has_changed_storage {
+                        None
+                    } else {
+                        let final_storage = match previous_status {
+                            AccountStatus::Changed | AccountStatus::Loaded => storage,
+                            AccountStatus::LoadedEmptyEIP161 => U256Map::default(),
+                            _ => unreachable!(
+                                "Invalid state transfer to Changed from {previous_status:?}"
+                            ),
+                        };
+                        let bundle = BundleAccount::new(
+                            previous_info,
+                            cur_info,
+                            final_storage,
+                            AccountStatus::Changed,
+                        );
+                        Some((bundle, None))
+                    }
+                } else {
+                    let info_revert = if previous_info != cur_info {
+                        AccountInfoRevert::RevertTo(previous_info.clone().unwrap_or_default())
+                    } else {
+                        AccountInfoRevert::DoNothing
+                    };
+                    let final_storage = match previous_status {
+                        AccountStatus::Changed | AccountStatus::Loaded => storage,
+                        AccountStatus::LoadedEmptyEIP161 => U256Map::default(),
+                        _ => unreachable!(
+                            "Invalid state transfer to Changed from {previous_status:?}"
+                        ),
+                    };
+                    let revert = AccountRevert {
+                        account: info_revert,
+                        storage: revert_storage.expect("revert_storage built when skip_reverts=false"),
+                        previous_status,
+                        wipe_storage: false,
+                    };
+                    if revert.is_empty() {
+                        None
+                    } else {
+                        let bundle = BundleAccount::new(
+                            previous_info,
+                            cur_info,
+                            final_storage,
+                            AccountStatus::Changed,
+                        );
+                        Some((bundle, Some(revert)))
+                    }
+                }
+            }
+            AccountStatus::InMemoryChange => {
+                if skip_reverts {
+                    let info_reverted = match previous_status {
+                        AccountStatus::Loaded
+                        | AccountStatus::InMemoryChange
+                        | AccountStatus::LoadedEmptyEIP161 => previous_info != cur_info,
+                        AccountStatus::LoadedNotExisting => true,
+                        _ => unreachable!(
+                            "Invalid change to InMemoryChange from {previous_status:?}"
+                        ),
+                    };
+                    let has_changed_storage = storage.values().any(|s| s.is_changed());
+                    if !info_reverted && !has_changed_storage {
+                        None
+                    } else {
+                        let bundle = BundleAccount::new(
+                            previous_info,
+                            cur_info,
+                            storage,
+                            AccountStatus::InMemoryChange,
+                        );
+                        Some((bundle, None))
+                    }
+                } else {
+                    let info_revert = match previous_status {
+                        AccountStatus::Loaded
+                        | AccountStatus::InMemoryChange
+                        | AccountStatus::LoadedEmptyEIP161 => {
+                            if previous_info != cur_info {
+                                AccountInfoRevert::RevertTo(
+                                    previous_info.clone().unwrap_or_default(),
+                                )
+                            } else {
+                                AccountInfoRevert::DoNothing
+                            }
+                        }
+                        AccountStatus::LoadedNotExisting => AccountInfoRevert::DeleteIt,
+                        _ => unreachable!(
+                            "Invalid change to InMemoryChange from {previous_status:?}"
+                        ),
+                    };
+                    let revert = AccountRevert {
+                        account: info_revert,
+                        storage: revert_storage.expect("revert_storage built when skip_reverts=false"),
+                        previous_status,
+                        wipe_storage: false,
+                    };
+                    if revert.is_empty() {
+                        None
+                    } else {
+                        let bundle = BundleAccount::new(
+                            previous_info,
+                            cur_info,
+                            storage,
+                            AccountStatus::InMemoryChange,
+                        );
+                        Some((bundle, Some(revert)))
+                    }
+                }
+            }
+            AccountStatus::Loaded
+            | AccountStatus::LoadedNotExisting
+            | AccountStatus::LoadedEmptyEIP161 => None,
+            _ => transition_to_bundle_and_revert(TransitionAccount {
+                info: cur_info,
+                status: cur_status,
+                previous_info,
+                previous_status,
+                storage,
+                storage_was_destroyed: false,
+            })
+            .map(|(bundle, revert)| (bundle, if skip_reverts { None } else { Some(revert) })),
+        }
+    }
+
+    // Step A: Split outcomes into P chronological chunks and fold each chunk + build receipts
+    // (and drop per-tx PendingState/ReadSet/WriteSet allocations) in parallel!
+    let n = outcomes.len();
+    let p = num_threads.min(n);
+    let chunk_size = n.div_ceil(p);
+    let mut starts = Vec::with_capacity(p);
+    let mut s = 0usize;
+    while s < n {
+        starts.push(s);
+        s = (s + chunk_size).min(n);
+    }
+    let mut rem = outcomes;
+    let mut outcome_chunks = Vec::with_capacity(starts.len());
+    for &start_idx in starts.iter().rev() {
+        let chunk = rem.split_off(start_idx);
+        outcome_chunks.push((start_idx, chunk));
+    }
+    outcome_chunks.reverse();
+
+    let chunk_results: Vec<(
+        AddressMap<TransitionAccount>,
+        B256Map<Bytecode>,
+        Vec<TempoReceipt>,
+    )> = outcome_chunks
+        .into_par_iter()
+        .map(|(start_idx, chunk)| {
+            let mut local_transitions = AddressMap::with_capacity_and_hasher(32, Default::default());
+            let mut local_contracts = B256Map::default();
+            let mut local_receipts = Vec::with_capacity(chunk.len());
+            let receipt_builder = TempoReceiptBuilder::default();
+            for (offset, outcome) in chunk.into_iter().enumerate() {
+                let tx_idx = start_idx + offset;
+                for changes in outcome.pending_state.account_changes() {
+                    commit_account_changes_into(&mut local_transitions, &mut local_contracts, changes);
+                }
+                let receipt =
+                    receipt_builder.build_receipt::<crate::TempoEvmTypes>(ReceiptBuilderCtx {
+                        tx_type: txs[tx_idx].inner().tx_type(),
+                        result: outcome.result,
+                        cumulative_gas_used: cumulative_gas_per_tx[tx_idx],
+                    });
+                local_receipts.push(receipt);
+            }
+            (local_transitions, local_contracts, local_receipts)
+        })
+        .collect();
+
+    // Step B: Group chronological per-address transitions (pre_exec -> chunk 0..P) and partition
+    // final delta/fee/ring_ptr slots by address, fetching overlay AccountInfo once per dirty addr.
+    let mut all_contracts: B256Map<Bytecode> = pre_exec_bundle.contracts;
+    let mut per_addr: AddressMap<Vec<TransitionAccount>> =
+        AddressMap::with_capacity_and_hasher(64, Default::default());
+
+    if !pre_exec_bundle.state.is_empty() {
+        let mut pre_pending = PendingState::default();
+        for (addr, acc) in pre_exec_bundle.state {
+            pre_pending.insert_account(addr, acc.original_info, acc.info);
+            for (slot, sval) in acc.storage {
+                pre_pending.insert_storage(addr, slot, sval.original_value(), sval.present_value);
+            }
+        }
+        let mut pre_transitions = AddressMap::default();
+        for changes in pre_pending.account_changes() {
+            commit_account_changes_into(&mut pre_transitions, &mut all_contracts, changes);
+        }
+        for (addr, trans) in pre_transitions {
+            per_addr.entry(addr).or_default().push(trans);
+        }
+    }
+
+    let mut chunk_receipts = Vec::with_capacity(chunk_results.len());
+    for (local_trans, local_contracts, local_rc) in chunk_results {
+        for (hash, code) in local_contracts {
+            all_contracts.entry(hash).or_insert(code);
+        }
+        for (addr, trans) in local_trans {
+            per_addr.entry(addr).or_default().push(trans);
+        }
+        chunk_receipts.push(local_rc);
+    }
+
+    let mut extra_by_addr: AddressMap<Vec<(U256, BundleStorageSlot)>> = AddressMap::default();
+    for (sk, (base_val, final_val, _)) in delta_balances {
+        if base_val != final_val {
+            extra_by_addr
+                .entry(sk.address())
+                .or_default()
+                .push((sk.key(), BundleStorageSlot::new_changed(base_val, final_val)));
+        }
+    }
+    for (addr, slot, orig, new_val) in fee_and_ptr_slots {
+        extra_by_addr
+            .entry(addr)
+            .or_default()
+            .push((slot, BundleStorageSlot::new_changed(orig, new_val)));
+    }
+
+    let mut extra_info_by_addr: AddressMap<Option<AccountInfo>> =
+        AddressMap::with_capacity_and_hasher(extra_by_addr.len(), Default::default());
+    for &addr in extra_by_addr.keys() {
+        let info = overlay_db
+            .get_account(&addr)
+            .map_err(|e| BlockExecutionError::msg(format!("read account {addr}: {e}")))?
+            .map(|i| clone_info_no_code(&i));
+        extra_info_by_addr.insert(addr, info);
+    }
+
+    let mut addr_work: Vec<(
+        Address,
+        Vec<TransitionAccount>,
+        Vec<(U256, BundleStorageSlot)>,
+        Option<Option<AccountInfo>>,
+    )> = Vec::with_capacity(per_addr.len() + extra_by_addr.len());
+    for (addr, chunks) in per_addr {
+        let extra_slots = extra_by_addr.remove(&addr).unwrap_or_default();
+        let extra_info = extra_info_by_addr.remove(&addr);
+        addr_work.push((addr, chunks, extra_slots, extra_info));
+    }
+    for (addr, extra_slots) in extra_by_addr {
+        let extra_info = extra_info_by_addr.remove(&addr);
+        addr_work.push((addr, Vec::new(), extra_slots, extra_info));
+    }
+
+    // Step C: Reduce all accounts in parallel (with 64-way sharded mega-account storage/revert
+    // construction) while flattening receipts concurrently!
+    let (reduced, receipts) = rayon::join(
+        || {
+            addr_work
+                .into_par_iter()
+                .filter_map(|(addr, chunks, extra_slots, extra_info)| {
+                    reduce_account_to_bundle_and_revert(
+                        chunks,
+                        extra_slots,
+                        extra_info,
+                        skip_reverts,
+                    )
+                    .map(|(bundle, revert)| (addr, bundle, revert))
+                })
+                .collect::<Vec<_>>()
+        },
+        || {
+            let mut all_receipts = Vec::with_capacity(n);
+            for chunk in chunk_receipts {
+                all_receipts.extend(chunk);
+            }
+            all_receipts
+        },
+    );
+
+    // Step D: Assemble final BundleState with exact state_size (and reverts_size when enabled).
+    let mut state = AddressMap::with_capacity_and_hasher(reduced.len(), Default::default());
+    let mut state_size = 0usize;
+    let (reverts, reverts_size) = if skip_reverts {
+        for (addr, bundle_acc, _) in reduced {
+            state_size += bundle_acc.size_hint();
+            state.insert(addr, bundle_acc);
+        }
+        (Reverts::new(Vec::new()), 0usize)
+    } else {
+        let mut rev_vec = Vec::with_capacity(reduced.len());
+        let mut rev_size = 0usize;
+        for (addr, bundle_acc, revert) in reduced {
+            state_size += bundle_acc.size_hint();
+            let revert = revert.expect("revert built when skip_reverts=false");
+            rev_size += revert.size_hint();
+            state.insert(addr, bundle_acc);
+            rev_vec.push((addr, revert));
+        }
+        (Reverts::new(vec![rev_vec]), rev_size)
+    };
+
+    let bundle = BundleState {
+        state,
+        contracts: all_contracts,
+        reverts,
+        state_size,
+        reverts_size,
+    };
+
+    Ok((bundle, receipts))
 }
 
 fn apply_bundle_to_block_state(block_state: &mut BlockState, bundle: &reth_evm::BundleState) {
@@ -1875,5 +3252,163 @@ mod tests {
 
         assert_eq!(seq_out.result, par_out.output.result);
         assert_eq!(seq_out.state.state(), par_out.output.state.state());
+    }
+
+    #[test]
+    fn parallel_merge_256_txs_matches_sequential_bit_exact() {
+        let signers: Vec<PrivateKeySigner> = (0u32..16)
+            .map(|i| MnemonicBuilder::from_phrase_nth(TEST_MNEMONIC, i))
+            .collect();
+        let db = seed_in_memory_dev_db(&signers);
+        let spec = test_chainspec_high_gas();
+        let chain_id = spec.chain().id();
+        let ts = DEV.genesis_header().inner.timestamp + 10;
+        let block = make_block(1, ts);
+
+        let recip0 = address!("0x1111111111111111111111111111111111111111");
+        let mut txs = Vec::with_capacity(256);
+        for i in 0..256usize {
+            let signer = &signers[i % signers.len()];
+            let to = match i % 5 {
+                0 => recip0,
+                1 => signers[(i + 1) % signers.len()].address(),
+                _ => Address::from_slice(&keccak256((i as u64).to_be_bytes())[12..32]),
+            };
+            let input = Bytes::from(
+                ITIP20::transferCall {
+                    to,
+                    amount: U256::from(10u64 + i as u64),
+                }
+                .abi_encode(),
+            );
+            txs.push(sign_aa(
+                signer,
+                chain_id,
+                ts + 25,
+                vec![Call {
+                    to: TxKind::Call(PATH_USD_ADDRESS),
+                    value: U256::ZERO,
+                    input,
+                }],
+            ));
+        }
+
+        let cfg_sx = TempoEvmConfig::new(spec).with_superinstructions(true);
+        let mut seq_exec = cfg_sx
+            .executor_for_block(RefDbAdapter(&db), &block)
+            .unwrap();
+        seq_exec.apply_pre_execution_changes().unwrap();
+        for tx in &txs {
+            seq_exec.execute_transaction(tx.as_recovered_ref()).unwrap();
+        }
+        let seq_out = seq_exec.finish().unwrap();
+        assert!(seq_out.result.receipts.iter().all(|r| r.success));
+
+        let mut predictor = TempoPublicMixPredictor::default();
+        for threads in [4usize, 16usize] {
+            let par =
+                TempoParallelExecutor::new(TempoParallelConfig::default().with_threads(threads));
+            let prepared = par
+                .prepare_block(&cfg_sx, &block, &txs, &db, &predictor)
+                .unwrap();
+            assert_eq!(prepared.hints.len(), txs.len());
+            assert!(!prepared.extra_accounts.is_empty());
+            assert!(!prepared.extra_storage.is_empty());
+            let par_out = par
+                .execute_prepared_block(&cfg_sx, &block, &txs, &db, prepared)
+                .unwrap();
+            predictor.record_block_feedback(&par_out.feedback);
+
+            assert_eq!(
+                par_out.sequential_fallbacks, 0,
+                "expected 0 sequential fallbacks on 256-tx parallel merge, reason={:?}",
+                par_out.fallback_reason
+            );
+            assert_eq!(
+                par_out.stats.conflict_aborts, 0,
+                "expected 0 conflict aborts on 256-tx block"
+            );
+            assert_eq!(
+                seq_out.result, par_out.output.result,
+                "parallel({threads}t) 256-tx result mismatch"
+            );
+            assert_eq!(
+                seq_out.state.state(),
+                par_out.output.state.state(),
+                "parallel({threads}t) 256-tx state mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn skip_reverts_and_prepare_with_ring_ptr_match_sequential_bit_exact() {
+        let signers: Vec<PrivateKeySigner> = (0u32..16)
+            .map(|i| MnemonicBuilder::from_phrase_nth(TEST_MNEMONIC, i))
+            .collect();
+        let db = seed_in_memory_dev_db(&signers);
+        let spec = test_chainspec_high_gas();
+        let chain_id = spec.chain().id();
+        let ts = DEV.genesis_header().inner.timestamp + 10;
+        let block = make_block(1, ts);
+
+        let recip0 = address!("0x1111111111111111111111111111111111111111");
+        let mut txs = Vec::with_capacity(256);
+        for i in 0..256usize {
+            let signer = &signers[i % signers.len()];
+            let to = match i % 5 {
+                0 => recip0,
+                1 => signers[(i + 1) % signers.len()].address(),
+                _ => Address::from_slice(&keccak256((i as u64).to_be_bytes())[12..32]),
+            };
+            let input = Bytes::from(
+                ITIP20::transferCall {
+                    to,
+                    amount: U256::from(10u64 + i as u64),
+                }
+                .abi_encode(),
+            );
+            txs.push(sign_aa(
+                signer,
+                chain_id,
+                ts + 25,
+                vec![Call {
+                    to: TxKind::Call(PATH_USD_ADDRESS),
+                    value: U256::ZERO,
+                    input,
+                }],
+            ));
+        }
+
+        let cfg_sx = TempoEvmConfig::new(spec).with_superinstructions(true);
+        let mut seq_exec = cfg_sx
+            .executor_for_block(RefDbAdapter(&db), &block)
+            .unwrap();
+        seq_exec.apply_pre_execution_changes().unwrap();
+        for tx in &txs {
+            seq_exec.execute_transaction(tx.as_recovered_ref()).unwrap();
+        }
+        let seq_out = seq_exec.finish().unwrap();
+
+        let predictor = TempoPublicMixPredictor::default();
+        let par = TempoParallelExecutor::new(
+            TempoParallelConfig::default()
+                .with_threads(8)
+                .with_skip_reverts(true),
+        );
+        let prepared = par
+            .prepare_block_with_ring_ptr(&cfg_sx, &block, &txs, 0, &predictor)
+            .unwrap();
+        assert_eq!(prepared.next_ring_ptr(), 256);
+        let par_out = par
+            .execute_prepared_block(&cfg_sx, &block, &txs, &db, prepared)
+            .unwrap();
+
+        assert_eq!(par_out.sequential_fallbacks, 0);
+        assert_eq!(seq_out.result, par_out.output.result);
+        assert_eq!(seq_out.state.state(), par_out.output.state.state());
+        assert_eq!(seq_out.state.contracts, par_out.output.state.contracts);
+        assert_eq!(seq_out.state.state_size, par_out.output.state.state_size);
+        assert!(par_out.output.state.reverts.is_empty());
+        assert_eq!(par_out.output.state.reverts_size, 0);
     }
 }

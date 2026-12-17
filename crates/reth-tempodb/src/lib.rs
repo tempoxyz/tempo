@@ -45,7 +45,8 @@ pub use evmdb_trie::{
 };
 pub use parallel_root::TempoDbParallelRoot;
 pub use radix_view::{
-    BorrowedRadixStateView, EvmdbRadixStateView, RadixPrefetchReport, RadixRamCaches, RadixViewError,
+    BorrowedRadixStateView, EvmdbRadixStateView, PrefetchedColdBatch, RadixPrefetchReport,
+    RadixRamCaches, RadixViewError,
     SpeculativeMissView, TempoDbBoundedTrie, alloy_u256_to_td, radix_account_to_evm2,
     radix_account_to_reth, reth_account_to_radix, td_u256_to_alloy,
 };

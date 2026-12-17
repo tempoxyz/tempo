@@ -65,8 +65,9 @@ use reth_storage_api::EvmStateProviderAdapter;
 use reth_tasks::Runtime;
 use reth_tempodb::{
     ActiveIoBackend, BorrowedRadixStateView, DiskAccountRecord, DiskStorageRecord,
-    EvmdbRadixStateView, EvmdbTrieConfig, StateKey, StoreConfig, TempoDb, TempoDbBoundedTrie,
-    TempoDbConfig, TempoDbEnv, TempoDbParallelRoot, alloy_u256_to_td, reth_account_to_radix,
+    EvmdbRadixStateView, EvmdbTrieConfig, PrefetchedColdBatch, StateKey, StoreConfig, TempoDb,
+    TempoDbBoundedTrie, TempoDbConfig, TempoDbEnv, TempoDbParallelRoot, alloy_u256_to_td,
+    reth_account_to_radix,
 };
 use reth_trie::{HashedPostState, HashedStorage, KeccakKeyHasher, TrieAccount, updates::TrieUpdates};
 use reth_trie_common::EMPTY_ROOT_HASH;
@@ -85,6 +86,7 @@ fn bench_chainspec() -> Arc<TempoChainSpec> {
 use tempo_contracts::precompiles::{IStablecoinDEX, ITIP20, tip20_channel_reserve::ITIP20ChannelReserve};
 use tempo_evm::{
     TempoEvmConfig, TempoParallelConfig, TempoParallelExecutor, TempoPublicMixPredictor,
+    parallel::PreparedTempoParallelBlock,
 };
 use tempo_node::node::TempoNode;
 use tempo_precompiles::{
@@ -102,6 +104,8 @@ const TEST_MNEMONIC: &str = "test test test test test test test test test test t
 const DEFAULT_SCALE: usize = 500_000;
 const DEFAULT_BLOCKS: u64 = 10;
 const DEFAULT_TXS_PER_BLOCK: usize = 1_000;
+const DEFAULT_SIGNERS: usize = 1_000;
+const DEFAULT_INSTANCES: usize = 1;
 const DEFAULT_BASE_DIR: &str = "/mnt/nvme";
 
 const ALPHA_USD_ADDRESS: Address = address!("0x20c0000000000000000000000000000000000001");
@@ -112,6 +116,26 @@ const THETA_USD_ADDRESS: Address = address!("0x20c000000000000000000000000000000
 const VAULT_CONTRACT_ADDR: Address = address!("0x7ab1b8f13760b57021ad9baff0be170259245992");
 const ZONE_PORTAL_ADDR: Address = address!("0x9090000000000000000000000000000000000001");
 const KEYCHAIN_AUTH_ADDR: Address = address!("0xaaaa000000000000000000000000000000000001");
+
+#[inline]
+fn vault_contract_addr(instance: usize) -> Address {
+    if instance == 0 {
+        return VAULT_CONTRACT_ADDR;
+    }
+    let val = U256::from_be_slice(VAULT_CONTRACT_ADDR.as_slice()) + U256::from(instance as u64);
+    let bytes = val.to_be_bytes::<32>();
+    Address::from_slice(&bytes[12..32])
+}
+
+#[inline]
+fn zone_portal_addr(instance: usize) -> Address {
+    if instance == 0 {
+        return ZONE_PORTAL_ADDR;
+    }
+    let val = U256::from_be_slice(ZONE_PORTAL_ADDR.as_slice()) + U256::from(instance as u64);
+    let bytes = val.to_be_bytes::<32>();
+    Address::from_slice(&bytes[12..32])
+}
 
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
@@ -438,14 +462,38 @@ fn addr_word(addr: Address) -> B256 {
     B256::left_padding_from(addr.as_slice())
 }
 
-fn sign_tempo_calls(
-    signer: &PrivateKeySigner,
+/// Deterministically derives `num_signers` bench signers. Indices `0..16` use the exact DEV
+/// mnemonic accounts (keeping `signers[0]` as DEV genesis `ISSUER_ROLE` and keeping `--signers 16`
+/// 100% bit-exact with previous baselines); indices `16..` derive fast keccak256 secp256k1 keys.
+fn make_bench_signers(num_signers: usize) -> Vec<PrivateKeySigner> {
+    let n = num_signers.max(1);
+    let mnemonic_count = n.min(16);
+    let mut signers: Vec<PrivateKeySigner> = (0..mnemonic_count as u32)
+        .map(|i| MnemonicBuilder::from_phrase_nth(TEST_MNEMONIC, i))
+        .collect();
+    if n > mnemonic_count {
+        let extra: Vec<PrivateKeySigner> = (mnemonic_count..n)
+            .into_par_iter()
+            .map(|i| {
+                let mut buf = [0u8; 24];
+                buf[..16].copy_from_slice(b"tempo-bench-sgr-");
+                buf[16..24].copy_from_slice(&(i as u64).to_be_bytes());
+                let key = keccak256(buf);
+                PrivateKeySigner::from_bytes(&key).expect("valid secp256k1 key")
+            })
+            .collect();
+        signers.extend(extra);
+    }
+    signers
+}
+
+fn build_tempo_tx(
     chain_id: u64,
     valid_before: u64,
     gas_limit: u64,
     calls: Vec<Call>,
-) -> alloy_consensus::transaction::Recovered<TempoTxEnvelope> {
-    let tx = TempoTransaction {
+) -> TempoTransaction {
+    TempoTransaction {
         chain_id,
         fee_token: Some(PATH_USD_ADDRESS),
         max_priority_fee_per_gas: TEMPO_T1_BASE_FEE as u128,
@@ -460,7 +508,17 @@ fn sign_tempo_calls(
         valid_after: None,
         key_authorization: None,
         tempo_authorization_list: Vec::new(),
-    };
+    }
+}
+
+fn sign_tempo_calls(
+    signer: &PrivateKeySigner,
+    chain_id: u64,
+    valid_before: u64,
+    gas_limit: u64,
+    calls: Vec<Call>,
+) -> alloy_consensus::transaction::Recovered<TempoTxEnvelope> {
+    let tx = build_tempo_tx(chain_id, valid_before, gas_limit, calls);
     let sig = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
     TempoTxEnvelope::from(tx.into_signed(sig.into()))
         .try_into_recovered()
@@ -536,6 +594,7 @@ fn build_public_mix_workload(
     blocks: u64,
     txs_per_block: usize,
     genesis_ts: u64,
+    instances: usize,
 ) -> Vec<Vec<alloy_consensus::transaction::Recovered<TempoTxEnvelope>>> {
     let chain_id = DEV.chain().id();
     let num_signers = signers.len();
@@ -584,25 +643,37 @@ fn build_public_mix_workload(
         let block_num = b + 2; // Block 1 is unmeasured setup block
         let ts = genesis_ts + block_num * 2;
         let valid_before = ts + 25;
-        let mut txs = Vec::with_capacity(txs_per_block);
+        let mut unsigned: Vec<(usize, TempoTransaction)> = Vec::with_capacity(txs_per_block);
+        let mut vault_rr = 0usize;
+        let mut zone_rr = 0usize;
+        let instances = instances.max(1);
 
         for t in 0..txs_per_block {
             // Deterministic pseudo-random permutation across the 100-slot public-mix schedule.
             let kind = schedule[(t * 37 + b as usize * 13) % 100];
             let r = next_rand();
             let signer_idx = (t + (r as usize)) % num_signers;
-            let signer = &signers[signer_idx];
             let n_path = (scale * 8) / 10;
             let n_vault = (scale - n_path) / 2;
             let n_zone = scale - n_path - n_vault;
             let r_idx = next_rand() as usize;
-            let cold_recip = match kind {
-                Kind::VaultDeposit | Kind::VaultWithdraw => make_bloat_recipient(r_idx % n_vault.max(1)),
-                Kind::ZoneDeposit | Kind::ZoneWithdraw => make_bloat_recipient(r_idx % n_zone.max(1)),
-                _ => make_bloat_recipient(r_idx % n_path.max(1)),
+            let (target_inst, cold_recip) = match kind {
+                Kind::VaultDeposit | Kind::VaultWithdraw => {
+                    let inst = vault_rr % instances;
+                    vault_rr += 1;
+                    let per_v = (n_vault / instances).max(1);
+                    (inst, make_bloat_recipient((r_idx % per_v) * instances + inst))
+                }
+                Kind::ZoneDeposit | Kind::ZoneWithdraw => {
+                    let inst = zone_rr % instances;
+                    zone_rr += 1;
+                    let per_z = (n_zone / instances).max(1);
+                    (inst, make_bloat_recipient((r_idx % per_z) * instances + inst))
+                }
+                _ => (0, make_bloat_recipient(r_idx % n_path.max(1))),
             };
 
-            let tx = match kind {
+            let (sidx, tx) = match kind {
                 Kind::PublicTransfer => {
                     let input = Bytes::from(
                         ITIP20::transferCall {
@@ -611,16 +682,18 @@ fn build_public_mix_workload(
                         }
                         .abi_encode(),
                     );
-                    sign_tempo_calls(
-                        signer,
-                        chain_id,
-                        valid_before,
-                        600_000,
-                        vec![Call {
-                            to: TxKind::Call(PATH_USD_ADDRESS),
-                            value: U256::ZERO,
-                            input,
-                        }],
+                    (
+                        signer_idx,
+                        build_tempo_tx(
+                            chain_id,
+                            valid_before,
+                            600_000,
+                            vec![Call {
+                                to: TxKind::Call(PATH_USD_ADDRESS),
+                                value: U256::ZERO,
+                                input,
+                            }],
+                        ),
                     )
                 }
                 Kind::KeychainSpend => {
@@ -635,23 +708,25 @@ fn build_public_mix_workload(
                         }
                         .abi_encode(),
                     );
-                    sign_tempo_calls(
-                        signer,
-                        chain_id,
-                        valid_before,
-                        3_000_000,
-                        vec![
-                            Call {
-                                to: TxKind::Call(KEYCHAIN_AUTH_ADDR),
-                                value: U256::ZERO,
-                                input: Bytes::from(auth_data),
-                            },
-                            Call {
-                                to: TxKind::Call(PATH_USD_ADDRESS),
-                                value: U256::ZERO,
-                                input: xfer,
-                            },
-                        ],
+                    (
+                        signer_idx,
+                        build_tempo_tx(
+                            chain_id,
+                            valid_before,
+                            3_000_000,
+                            vec![
+                                Call {
+                                    to: TxKind::Call(KEYCHAIN_AUTH_ADDR),
+                                    value: U256::ZERO,
+                                    input: Bytes::from(auth_data),
+                                },
+                                Call {
+                                    to: TxKind::Call(PATH_USD_ADDRESS),
+                                    value: U256::ZERO,
+                                    input: xfer,
+                                },
+                            ],
+                        ),
                     )
                 }
                 Kind::PublicTransferMemo => {
@@ -664,19 +739,22 @@ fn build_public_mix_workload(
                         }
                         .abi_encode(),
                     );
-                    sign_tempo_calls(
-                        signer,
-                        chain_id,
-                        valid_before,
-                        600_000,
-                        vec![Call {
-                            to: TxKind::Call(PATH_USD_ADDRESS),
-                            value: U256::ZERO,
-                            input,
-                        }],
+                    (
+                        signer_idx,
+                        build_tempo_tx(
+                            chain_id,
+                            valid_before,
+                            600_000,
+                            vec![Call {
+                                to: TxKind::Call(PATH_USD_ADDRESS),
+                                value: U256::ZERO,
+                                input,
+                            }],
+                        ),
                     )
                 }
                 Kind::VaultDeposit | Kind::VaultWithdraw => {
+                    let vault_addr = vault_contract_addr(target_inst);
                     let is_withdraw = matches!(kind, Kind::VaultWithdraw);
                     let mut vdata = Vec::with_capacity(96);
                     vdata.extend_from_slice(
@@ -686,28 +764,30 @@ fn build_public_mix_workload(
                     vdata.extend_from_slice(B256::from(U256::from(1_000u64 + (t as u64))).as_slice());
                     let xfer = Bytes::from(
                         ITIP20::transferCall {
-                            to: VAULT_CONTRACT_ADDR,
+                            to: vault_addr,
                             amount: U256::from(100u64),
                         }
                         .abi_encode(),
                     );
-                    sign_tempo_calls(
-                        signer,
-                        chain_id,
-                        valid_before,
-                        3_000_000,
-                        vec![
-                            Call {
-                                to: TxKind::Call(PATH_USD_ADDRESS),
-                                value: U256::ZERO,
-                                input: xfer,
-                            },
-                            Call {
-                                to: TxKind::Call(VAULT_CONTRACT_ADDR),
-                                value: U256::ZERO,
-                                input: Bytes::from(vdata),
-                            },
-                        ],
+                    (
+                        signer_idx,
+                        build_tempo_tx(
+                            chain_id,
+                            valid_before,
+                            3_000_000,
+                            vec![
+                                Call {
+                                    to: TxKind::Call(PATH_USD_ADDRESS),
+                                    value: U256::ZERO,
+                                    input: xfer,
+                                },
+                                Call {
+                                    to: TxKind::Call(vault_addr),
+                                    value: U256::ZERO,
+                                    input: Bytes::from(vdata),
+                                },
+                            ],
+                        ),
                     )
                 }
                 Kind::DexSwap => {
@@ -728,19 +808,22 @@ fn build_public_mix_workload(
                         }
                         .abi_encode(),
                     );
-                    sign_tempo_calls(
-                        signer,
-                        chain_id,
-                        valid_before,
-                        1_000_000,
-                        vec![Call {
-                            to: TxKind::Call(STABLECOIN_DEX_ADDRESS),
-                            value: U256::ZERO,
-                            input,
-                        }],
+                    (
+                        signer_idx,
+                        build_tempo_tx(
+                            chain_id,
+                            valid_before,
+                            1_000_000,
+                            vec![Call {
+                                to: TxKind::Call(STABLECOIN_DEX_ADDRESS),
+                                value: U256::ZERO,
+                                input,
+                            }],
+                        ),
                     )
                 }
                 Kind::ZoneDeposit | Kind::ZoneWithdraw => {
+                    let zone_addr = zone_portal_addr(target_inst);
                     let is_withdraw = matches!(kind, Kind::ZoneWithdraw);
                     let tag = keccak256(((block_num << 32) | (t as u64) | 0x8000_0000).to_be_bytes());
                     let mut zdata = Vec::with_capacity(96);
@@ -751,28 +834,30 @@ fn build_public_mix_workload(
                     zdata.extend_from_slice(tag.as_slice());
                     let xfer = Bytes::from(
                         ITIP20::transferCall {
-                            to: ZONE_PORTAL_ADDR,
+                            to: zone_addr,
                             amount: U256::from(10u64),
                         }
                         .abi_encode(),
                     );
-                    sign_tempo_calls(
-                        signer,
-                        chain_id,
-                        valid_before,
-                        3_500_000,
-                        vec![
-                            Call {
-                                to: TxKind::Call(PATH_USD_ADDRESS),
-                                value: U256::ZERO,
-                                input: xfer,
-                            },
-                            Call {
-                                to: TxKind::Call(ZONE_PORTAL_ADDR),
-                                value: U256::ZERO,
-                                input: Bytes::from(zdata),
-                            },
-                        ],
+                    (
+                        signer_idx,
+                        build_tempo_tx(
+                            chain_id,
+                            valid_before,
+                            3_500_000,
+                            vec![
+                                Call {
+                                    to: TxKind::Call(PATH_USD_ADDRESS),
+                                    value: U256::ZERO,
+                                    input: xfer,
+                                },
+                                Call {
+                                    to: TxKind::Call(zone_addr),
+                                    value: U256::ZERO,
+                                    input: Bytes::from(zdata),
+                                },
+                            ],
+                        ),
                     )
                 }
                 Kind::MppOpenOnly => {
@@ -789,16 +874,18 @@ fn build_public_mix_workload(
                         }
                         .abi_encode(),
                     );
-                    sign_tempo_calls(
-                        signer,
-                        chain_id,
-                        valid_before,
-                        1_000_000,
-                        vec![Call {
-                            to: TxKind::Call(TIP20_CHANNEL_RESERVE_ADDRESS),
-                            value: U256::ZERO,
-                            input,
-                        }],
+                    (
+                        signer_idx,
+                        build_tempo_tx(
+                            chain_id,
+                            valid_before,
+                            1_000_000,
+                            vec![Call {
+                                to: TxKind::Call(TIP20_CHANNEL_RESERVE_ADDRESS),
+                                value: U256::ZERO,
+                                input,
+                            }],
+                        ),
                     )
                 }
                 Kind::PublicMint => {
@@ -810,16 +897,18 @@ fn build_public_mix_workload(
                         }
                         .abi_encode(),
                     );
-                    sign_tempo_calls(
-                        &signers[0],
-                        chain_id,
-                        valid_before,
-                        600_000,
-                        vec![Call {
-                            to: TxKind::Call(PATH_USD_ADDRESS),
-                            value: U256::ZERO,
-                            input,
-                        }],
+                    (
+                        0usize,
+                        build_tempo_tx(
+                            chain_id,
+                            valid_before,
+                            600_000,
+                            vec![Call {
+                                to: TxKind::Call(PATH_USD_ADDRESS),
+                                value: U256::ZERO,
+                                input,
+                            }],
+                        ),
                     )
                 }
                 Kind::AccountFirstReceive => {
@@ -831,21 +920,34 @@ fn build_public_mix_workload(
                         }
                         .abi_encode(),
                     );
-                    sign_tempo_calls(
-                        signer,
-                        chain_id,
-                        valid_before,
-                        1_000_000,
-                        vec![Call {
-                            to: TxKind::Call(PATH_USD_ADDRESS),
-                            value: U256::ZERO,
-                            input,
-                        }],
+                    (
+                        signer_idx,
+                        build_tempo_tx(
+                            chain_id,
+                            valid_before,
+                            1_000_000,
+                            vec![Call {
+                                to: TxKind::Call(PATH_USD_ADDRESS),
+                                value: U256::ZERO,
+                                input,
+                            }],
+                        ),
                     )
                 }
             };
-            txs.push(tx);
+            unsigned.push((sidx, tx));
         }
+
+        // Deterministic RFC-6979 ECDSA signing in parallel across cores (100% bit-exact!).
+        let txs: Vec<alloy_consensus::transaction::Recovered<TempoTxEnvelope>> = unsigned
+            .into_par_iter()
+            .map(|(sidx, tx)| {
+                let sig = signers[sidx].sign_hash_sync(&tx.signature_hash()).unwrap();
+                TempoTxEnvelope::from(tx.into_signed(sig.into()))
+                    .try_into_recovered()
+                    .unwrap()
+            })
+            .collect();
         blocks_out.push(txs);
     }
 
@@ -854,7 +956,13 @@ fn build_public_mix_workload(
 
 /// Seeds identical canonical state (500k cold bloat slots across PATH_USD + Vault + Zone +
 /// KeychainAuth + real EVM contracts + funded signers) into any Reth `Database` (MDBX or evmdb-disk).
-fn seed_public_mix_db<DB: Database>(db: &DB, signers: &[PrivateKeySigner], scale: usize) {
+fn seed_public_mix_db<DB: Database>(
+    db: &DB,
+    signers: &[PrivateKeySigner],
+    scale: usize,
+    instances: usize,
+) {
+    let instances = instances.max(1);
     let vault_code = Bytecode::new_raw(build_vault_bytecode());
     let zone_code = Bytecode::new_raw(build_zone_portal_bytecode());
     let auth_code = Bytecode::new_raw(build_keychain_auth_bytecode());
@@ -863,37 +971,60 @@ fn seed_public_mix_db<DB: Database>(db: &DB, signers: &[PrivateKeySigner], scale
     let zone_hash = zone_code.hash_slow();
     let auth_hash = auth_code.hash_slow();
 
-    // 1. Deploy the 3 real EVM contracts + fund signers across all 4 TIP-20 tokens.
+    // 1. Deploy KeychainAuth + N independent Vaults + N independent Zone Portals + fund signers.
     {
         let tx = db.tx_mut().unwrap();
-        for (addr, hash, code) in [
-            (VAULT_CONTRACT_ADDR, vault_hash, vault_code),
-            (ZONE_PORTAL_ADDR, zone_hash, zone_code),
-            (KEYCHAIN_AUTH_ADDR, auth_hash, auth_code),
-        ] {
-            tx.put::<Bytecodes>(hash, code).unwrap();
-            let acct = Account {
-                nonce: 1,
-                balance: U256::ZERO,
-                bytecode_hash: Some(hash),
-                ..Default::default()
-            };
-            tx.put::<HashedAccounts>(keccak256(addr.as_slice()), acct)
-                .unwrap();
-        }
+        tx.put::<Bytecodes>(vault_hash, vault_code).unwrap();
+        tx.put::<Bytecodes>(zone_hash, zone_code).unwrap();
+        tx.put::<Bytecodes>(auth_hash, auth_code).unwrap();
 
-        // Seed Vault global totalAssets (slot 1) and totalShares (slot 2) so ERC-4626 math is non-trivial.
-        let h_vault = keccak256(VAULT_CONTRACT_ADDR.as_slice());
-        for (slot_idx, val) in [
-            (1u64, U256::from(1_000_000_000_000u64)),
-            (2u64, U256::from(1_000_000_000_000u64)),
-        ] {
-            let slot = B256::from(U256::from(slot_idx));
-            tx.put::<HashedStorages>(
+        let auth_acct = Account {
+            nonce: 1,
+            balance: U256::ZERO,
+            bytecode_hash: Some(auth_hash),
+            ..Default::default()
+        };
+        tx.put::<HashedAccounts>(keccak256(KEYCHAIN_AUTH_ADDR.as_slice()), auth_acct)
+            .unwrap();
+
+        for inst in 0..instances {
+            let v_addr = vault_contract_addr(inst);
+            let h_vault = keccak256(v_addr.as_slice());
+            tx.put::<HashedAccounts>(
                 h_vault,
-                StorageEntry {
-                    key: keccak256(slot.as_slice()),
-                    value: val,
+                Account {
+                    nonce: 1,
+                    balance: U256::ZERO,
+                    bytecode_hash: Some(vault_hash),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            // Seed Vault global totalAssets (slot 1) and totalShares (slot 2) so ERC-4626 math is non-trivial.
+            for (slot_idx, val) in [
+                (1u64, U256::from(1_000_000_000_000u64)),
+                (2u64, U256::from(1_000_000_000_000u64)),
+            ] {
+                let slot = B256::from(U256::from(slot_idx));
+                tx.put::<HashedStorages>(
+                    h_vault,
+                    StorageEntry {
+                        key: keccak256(slot.as_slice()),
+                        value: val,
+                    },
+                )
+                .unwrap();
+            }
+
+            let z_addr = zone_portal_addr(inst);
+            let h_zone = keccak256(z_addr.as_slice());
+            tx.put::<HashedAccounts>(
+                h_zone,
+                Account {
+                    nonce: 1,
+                    balance: U256::ZERO,
+                    bytecode_hash: Some(zone_hash),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -934,8 +1065,6 @@ fn seed_public_mix_db<DB: Database>(db: &DB, signers: &[PrivateKeySigner], scale
     let n_zone = scale - n_path - n_vault;
 
     let h_path = keccak256(PATH_USD_ADDRESS.as_slice());
-    let h_vault = keccak256(VAULT_CONTRACT_ADDR.as_slice());
-    let h_zone = keccak256(ZONE_PORTAL_ADDR.as_slice());
 
     let write_sorted = |hashed_addr: B256, mut entries: Vec<(B256, U256)>| {
         entries.sort_unstable_by_key(|(k, _)| *k);
@@ -958,21 +1087,31 @@ fn seed_public_mix_db<DB: Database>(db: &DB, signers: &[PrivateKeySigner], scale
     }
     write_sorted(h_path, path_entries);
 
-    let mut vault_entries = Vec::with_capacity(n_vault);
+    let mut vault_buckets: Vec<Vec<(B256, U256)>> = (0..instances)
+        .map(|_| Vec::with_capacity(n_vault.div_ceil(instances)))
+        .collect();
     for i in 0..n_vault {
         let addr = make_bloat_recipient(i);
         let slot = mapping_slot_u256(addr_word(addr), 0);
-        vault_entries.push((keccak256(slot.as_slice()), U256::from(500_000u64 + i as u64)));
+        vault_buckets[i % instances]
+            .push((keccak256(slot.as_slice()), U256::from(500_000u64 + i as u64)));
     }
-    write_sorted(h_vault, vault_entries);
+    for (inst, entries) in vault_buckets.into_iter().enumerate() {
+        write_sorted(keccak256(vault_contract_addr(inst).as_slice()), entries);
+    }
 
-    let mut zone_entries = Vec::with_capacity(n_zone);
+    let mut zone_buckets: Vec<Vec<(B256, U256)>> = (0..instances)
+        .map(|_| Vec::with_capacity(n_zone.div_ceil(instances)))
+        .collect();
     for i in 0..n_zone {
         let addr = make_bloat_recipient(i);
         let slot = mapping_slot_u256(addr_word(addr), 3);
-        zone_entries.push((keccak256(slot.as_slice()), U256::from(100u64 + i as u64)));
+        zone_buckets[i % instances]
+            .push((keccak256(slot.as_slice()), U256::from(100u64 + i as u64)));
     }
-    write_sorted(h_zone, zone_entries);
+    for (inst, entries) in zone_buckets.into_iter().enumerate() {
+        write_sorted(keccak256(zone_portal_addr(inst).as_slice()), entries);
+    }
 }
 
 // ============================================================================
@@ -1332,10 +1471,8 @@ fn read_prep_meta(dir: &Path) -> PrepMeta {
 // Arm 1: --storage.v2 (Stock MDBX + Reth SparseStateTrie + 1-core evm2)
 // ============================================================================
 
-fn prepare_arm_v2_mdbx(scale: usize, arm_dir: &Path) {
-    let signers: Vec<PrivateKeySigner> = (0u32..16)
-        .map(|i| MnemonicBuilder::from_phrase_nth(TEST_MNEMONIC, i))
-        .collect();
+fn prepare_arm_v2_mdbx(scale: usize, num_signers: usize, instances: usize, arm_dir: &Path) {
+    let signers = make_bench_signers(num_signers);
     let genesis_ts = DEV.genesis_header().inner.timestamp;
     let setup_txs = build_setup_txs(&signers, DEV.chain().id(), genesis_ts + 100);
     let evm_config = TempoEvmConfig::new(bench_chainspec());
@@ -1345,7 +1482,7 @@ fn prepare_arm_v2_mdbx(scale: usize, arm_dir: &Path) {
     let db = open_mdbx(&mdbx_dir);
     let factory = make_provider_factory(db.clone(), arm_dir);
     let block0_hash = init_genesis(&factory).unwrap();
-    seed_public_mix_db(&db, &signers, scale);
+    seed_public_mix_db(&db, &signers, scale, instances);
 
     // Execute unmeasured setup block 1 (DEX liquidity walls + approvals) identically across all arms.
     let provider = BlockchainProvider::new(factory.clone()).unwrap();
@@ -1405,16 +1542,17 @@ fn prepare_arm_v2_mdbx(scale: usize, arm_dir: &Path) {
 
 fn worker_arm_v2_mdbx(
     scale: usize,
+    num_signers: usize,
     blocks: u64,
     txs_per_block: usize,
+    instances: usize,
     arm_dir: &Path,
 ) -> WorkerReport {
     let meta = read_prep_meta(arm_dir);
-    let signers: Vec<PrivateKeySigner> = (0u32..16)
-        .map(|i| MnemonicBuilder::from_phrase_nth(TEST_MNEMONIC, i))
-        .collect();
+    let signers = make_bench_signers(num_signers);
     let genesis_ts = DEV.genesis_header().inner.timestamp;
-    let workload = build_public_mix_workload(&signers, scale, blocks, txs_per_block, genesis_ts);
+    let workload =
+        build_public_mix_workload(&signers, scale, blocks, txs_per_block, genesis_ts, instances);
     let evm_config = TempoEvmConfig::new(bench_chainspec());
 
     let mdbx_dir = arm_dir.join("mdbx");
@@ -1537,14 +1675,12 @@ fn worker_arm_v2_mdbx(
 // Arm 2: --storage.v3 v1 generic (evmdb-disk via Reth Database + ParallelR3 + 1-core evm2)
 // ============================================================================
 
-fn prepare_arm_v3_v1_generic(scale: usize, arm_dir: &Path) {
+fn prepare_arm_v3_v1_generic(scale: usize, num_signers: usize, instances: usize, arm_dir: &Path) {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(8)
         .min(16);
-    let signers: Vec<PrivateKeySigner> = (0u32..16)
-        .map(|i| MnemonicBuilder::from_phrase_nth(TEST_MNEMONIC, i))
-        .collect();
+    let signers = make_bench_signers(num_signers);
     let genesis_ts = DEV.genesis_header().inner.timestamp;
     let setup_txs = build_setup_txs(&signers, DEV.chain().id(), genesis_ts + 100);
     let evm_config = TempoEvmConfig::new(bench_chainspec());
@@ -1559,7 +1695,7 @@ fn prepare_arm_v3_v1_generic(scale: usize, arm_dir: &Path) {
     let db = Arc::new(TempoDbEnv::open_with_config(&evmdb_dir, cfg).unwrap());
     let factory = make_provider_factory(db.clone(), arm_dir);
     let block0_hash = init_genesis(&factory).unwrap();
-    seed_public_mix_db(&*db, &signers, scale);
+    seed_public_mix_db(&*db, &signers, scale, instances);
 
     // Execute unmeasured setup block 1 identically.
     let provider = BlockchainProvider::new(factory.clone()).unwrap();
@@ -1618,8 +1754,10 @@ fn prepare_arm_v3_v1_generic(scale: usize, arm_dir: &Path) {
 
 fn worker_arm_v3_v1_generic(
     scale: usize,
+    num_signers: usize,
     blocks: u64,
     txs_per_block: usize,
+    instances: usize,
     arm_dir: &Path,
 ) -> WorkerReport {
     let threads = std::thread::available_parallelism()
@@ -1627,11 +1765,10 @@ fn worker_arm_v3_v1_generic(
         .unwrap_or(8)
         .min(16);
     let meta = read_prep_meta(arm_dir);
-    let signers: Vec<PrivateKeySigner> = (0u32..16)
-        .map(|i| MnemonicBuilder::from_phrase_nth(TEST_MNEMONIC, i))
-        .collect();
+    let signers = make_bench_signers(num_signers);
     let genesis_ts = DEV.genesis_header().inner.timestamp;
-    let workload = build_public_mix_workload(&signers, scale, blocks, txs_per_block, genesis_ts);
+    let workload =
+        build_public_mix_workload(&signers, scale, blocks, txs_per_block, genesis_ts, instances);
     let evm_config = TempoEvmConfig::new(bench_chainspec());
 
     let evmdb_dir = arm_dir.join("evmdb_v1");
@@ -1909,14 +2046,12 @@ fn cooperative_speculative_prewarm(
     (waves_run, total_hints)
 }
 
-fn prepare_arm_v3_v2_radix_bypass(scale: usize, arm_dir: &Path) {
+fn prepare_arm_v3_v2_radix_bypass(scale: usize, num_signers: usize, instances: usize, arm_dir: &Path) {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(8)
         .min(16);
-    let signers: Vec<PrivateKeySigner> = (0u32..16)
-        .map(|i| MnemonicBuilder::from_phrase_nth(TEST_MNEMONIC, i))
-        .collect();
+    let signers = make_bench_signers(num_signers);
     let genesis_ts = DEV.genesis_header().inner.timestamp;
     let setup_txs = build_setup_txs(&signers, DEV.chain().id(), genesis_ts + 100);
     let evm_config = TempoEvmConfig::new(bench_chainspec());
@@ -1932,7 +2067,7 @@ fn prepare_arm_v3_v2_radix_bypass(scale: usize, arm_dir: &Path) {
     let mdbx_tmp = open_mdbx(&seed_dir.join("mdbx"));
     let factory = make_provider_factory(mdbx_tmp.clone(), &seed_dir);
     let block0_hash = init_genesis(&factory).unwrap();
-    seed_public_mix_db(&mdbx_tmp, &signers, scale);
+    seed_public_mix_db(&mdbx_tmp, &signers, scale, instances);
 
     let provider = BlockchainProvider::new(factory.clone()).unwrap();
     let header1 = make_block_header(block0_hash, 1, genesis_ts + 2);
@@ -2103,8 +2238,10 @@ fn prepare_arm_v3_v2_radix_bypass(scale: usize, arm_dir: &Path) {
 
 fn worker_arm_v3_v2_radix_bypass(
     scale: usize,
+    num_signers: usize,
     blocks: u64,
     txs_per_block: usize,
+    instances: usize,
     arm_dir: &Path,
     enable_sx: bool,
 ) -> WorkerReport {
@@ -2113,11 +2250,10 @@ fn worker_arm_v3_v2_radix_bypass(
         .unwrap_or(8)
         .min(16);
     let meta = read_prep_meta(arm_dir);
-    let signers: Vec<PrivateKeySigner> = (0u32..16)
-        .map(|i| MnemonicBuilder::from_phrase_nth(TEST_MNEMONIC, i))
-        .collect();
+    let signers = make_bench_signers(num_signers);
     let genesis_ts = DEV.genesis_header().inner.timestamp;
-    let workload = build_public_mix_workload(&signers, scale, blocks, txs_per_block, genesis_ts);
+    let workload =
+        build_public_mix_workload(&signers, scale, blocks, txs_per_block, genesis_ts, instances);
     let evm_config = TempoEvmConfig::new(bench_chainspec()).with_superinstructions(enable_sx);
 
     let evmdb_dir = arm_dir.join("evmdb_v2_radix");
@@ -2156,17 +2292,20 @@ fn worker_arm_v3_v2_radix_bypass(
     // (EvmdbRadixStore) remains 100% strictly cold O_DIRECT (L0 == 0)!
     {
         let mut warm = reth_tempodb::HashedStateDelta::new();
-        for addr in [
+        let mut warm_addrs = vec![
             PATH_USD_ADDRESS,
             ALPHA_USD_ADDRESS,
             BETA_USD_ADDRESS,
             THETA_USD_ADDRESS,
             STABLECOIN_DEX_ADDRESS,
-            VAULT_CONTRACT_ADDR,
-            ZONE_PORTAL_ADDR,
             KEYCHAIN_AUTH_ADDR,
             TIP20_CHANNEL_RESERVE_ADDRESS,
-        ] {
+        ];
+        for inst in 0..instances.max(1) {
+            warm_addrs.push(vault_contract_addr(inst));
+            warm_addrs.push(zone_portal_addr(inst));
+        }
+        for addr in warm_addrs {
             let ha = tempodb_primitives::H256(keccak256(addr.as_slice()).0);
             for nib in 0u8..16 {
                 let mut hs = [0u8; 32];
@@ -2333,30 +2472,43 @@ fn worker_arm_v3_v2_radix_bypass(
 
 fn worker_arm_v3_v2_parallel(
     scale: usize,
+    num_signers: usize,
     blocks: u64,
     txs_per_block: usize,
+    instances: usize,
     arm_dir: &Path,
     parallel_threads: usize,
+    pipelined_root: bool,
 ) -> WorkerReport {
     let avail = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(parallel_threads);
     let threads = parallel_threads.min(avail).max(1);
     let meta = read_prep_meta(arm_dir);
-    let signers: Vec<PrivateKeySigner> = (0u32..16)
-        .map(|i| MnemonicBuilder::from_phrase_nth(TEST_MNEMONIC, i))
-        .collect();
+    let signers = make_bench_signers(num_signers);
     let genesis_ts = DEV.genesis_header().inner.timestamp;
-    let workload = build_public_mix_workload(&signers, scale, blocks, txs_per_block, genesis_ts);
+    let workload = Arc::new(build_public_mix_workload(
+        &signers,
+        scale,
+        blocks,
+        txs_per_block,
+        genesis_ts,
+        instances,
+    ));
     let evm_config = TempoEvmConfig::new(bench_chainspec()).with_superinstructions(true);
 
     let evmdb_dir = arm_dir.join("evmdb_v2_radix");
     evict_dir_page_cache(&evmdb_dir);
 
+    let radix_workers = if pipelined_root {
+        threads.min(8)
+    } else {
+        threads.min(16)
+    };
     let cfg = TempoDbConfig::default()
         .with_skip_trie_writes(true)
         .with_o_direct(true)
-        .with_radix_workers(threads)
+        .with_radix_workers(radix_workers)
         .with_radix_prefer_uring(true)
         .with_radix_page_cache_pages(0)
         .with_trie_max_ram_bytes(2 * 1024 * 1024 * 1024);
@@ -2368,45 +2520,63 @@ fn worker_arm_v3_v2_parallel(
     assert_eq!(fp.page_cache_bytes, 0, "Parallel arm page cache MUST be 0!");
     radix.reset_stats();
 
+    let trie_dir = tempo_db.as_evmdb().unwrap().trie_dir().to_path_buf();
+    let trie_threads = if pipelined_root {
+        (threads / 2).clamp(4, 8)
+    } else {
+        threads.min(16)
+    };
     let trie_cfg = EvmdbTrieConfig {
         max_ram_bytes: 2 * 1024 * 1024 * 1024,
-        worker_threads: threads,
+        worker_threads: trie_threads,
         nodes_per_shard: 2_048,
         large_storage_threshold: 256,
     };
-    let (mut bounded_trie, loaded_meta) =
-        TempoDbBoundedTrie::reopen_dir(tempo_db.as_evmdb().unwrap().trie_dir(), trie_cfg).unwrap();
-    let init_root = B256::from(loaded_meta.state_root.0);
-    assert_eq!(init_root, meta.init_root);
-    {
-        let mut warm = reth_tempodb::HashedStateDelta::new();
-        for addr in [
-            PATH_USD_ADDRESS,
-            ALPHA_USD_ADDRESS,
-            BETA_USD_ADDRESS,
-            THETA_USD_ADDRESS,
-            STABLECOIN_DEX_ADDRESS,
-            VAULT_CONTRACT_ADDR,
-            ZONE_PORTAL_ADDR,
-            KEYCHAIN_AUTH_ADDR,
-            TIP20_CHANNEL_RESERVE_ADDRESS,
-        ] {
-            let ha = tempodb_primitives::H256(keccak256(addr.as_slice()).0);
-            for nib in 0u8..16 {
-                let mut hs = [0u8; 32];
-                hs[0] = nib << 4;
-                warm.put_slot(ha, tempodb_primitives::H256(hs), tempodb_primitives::U256::ZERO);
+    let open_and_warm_trie =
+        move |dir: &Path, cfg: EvmdbTrieConfig| -> (TempoDbBoundedTrie, B256) {
+            let (mut trie, loaded_meta) = TempoDbBoundedTrie::reopen_dir(dir, cfg).unwrap();
+            let root = B256::from(loaded_meta.state_root.0);
+            let mut warm = reth_tempodb::HashedStateDelta::new();
+            let mut warm_addrs = vec![
+                PATH_USD_ADDRESS,
+                ALPHA_USD_ADDRESS,
+                BETA_USD_ADDRESS,
+                THETA_USD_ADDRESS,
+                STABLECOIN_DEX_ADDRESS,
+                KEYCHAIN_AUTH_ADDR,
+                TIP20_CHANNEL_RESERVE_ADDRESS,
+            ];
+            for inst in 0..instances.max(1) {
+                warm_addrs.push(vault_contract_addr(inst));
+                warm_addrs.push(zone_portal_addr(inst));
             }
-        }
-        let _ = bounded_trie.inner_mut().reveal_hashed_batch(&warm).unwrap();
-    }
+            for addr in warm_addrs {
+                let ha = tempodb_primitives::H256(keccak256(addr.as_slice()).0);
+                for nib in 0u8..16 {
+                    let mut hs = [0u8; 32];
+                    hs[0] = nib << 4;
+                    warm.put_slot(
+                        ha,
+                        tempodb_primitives::H256(hs),
+                        tempodb_primitives::U256::ZERO,
+                    );
+                }
+            }
+            let _ = trie.inner_mut().reveal_hashed_batch(&warm).unwrap();
+            (trie, root)
+        };
+    let init_root = meta.init_root;
 
     let mut view = tempo_db.state_view().expect("TempoDb::Evmdb state_view");
     view.insert_block_hash(0, meta.block0_hash);
     view.insert_block_hash(1, meta.parent_hash);
 
     let mut predictor = TempoPublicMixPredictor::default();
-    let par_exec = TempoParallelExecutor::new(TempoParallelConfig::default().with_threads(threads));
+    let par_exec = TempoParallelExecutor::new(
+        TempoParallelConfig::default()
+            .with_threads(threads)
+            .with_skip_reverts(true),
+    );
 
     let (_, io_w0) = read_proc_io();
     let mut parent_hash = meta.parent_hash;
@@ -2431,106 +2601,566 @@ fn worker_arm_v3_v2_parallel(
 
     view.reset_miss_keys();
 
-    for (i, txs) in workload.iter().enumerate() {
-        let block_num = i as u64 + 2;
-        let ts = genesis_ts + block_num * 2;
-        let header_tmpl = make_block_header(parent_hash, block_num, ts);
-        let block_exec = TempoBlock {
-            header: header_tmpl.clone(),
-            body: Default::default(),
+    const HISTORY_STORAGE_ADDR: Address =
+        address!("0x0000F90827F1C53a10cb7A02335B175320002935");
+    const PLACEHOLDER_PARENT_HASH: B256 = B256::repeat_byte(0xAA);
+
+    struct TrieJob {
+        block_num: u64,
+        post_state: HashedPostState,
+    }
+    struct TrieDone {
+        block_num: u64,
+        root: B256,
+        bg_dur: Duration,
+    }
+
+    let mut bg_root_dur = Duration::ZERO;
+    let mut s0_merge_dur = Duration::ZERO;
+    let mut steady_dur: Option<Duration> = None;
+    let wall_dur: Duration;
+
+    if !pipelined_root {
+        let (mut bounded_trie, loaded_root) = open_and_warm_trie(&trie_dir, trie_cfg);
+        assert_eq!(loaded_root, meta.init_root);
+        let wall_start = Instant::now();
+        // Default: 100% consensus-strict synchronous root + commit on every block!
+        for (i, txs) in workload.iter().enumerate() {
+            let block_num = i as u64 + 2;
+            let ts = genesis_ts + block_num * 2;
+            let header_tmpl = make_block_header(parent_hash, block_num, ts);
+            let block_exec = TempoBlock {
+                header: header_tmpl.clone(),
+                body: Default::default(),
+            }
+            .seal_slow();
+
+            // Phase 1: Parallel compiled predictor augmentation + zero-sort parallel io_uring
+            //          prefetch without Merkle hint overhead (active tries are already warmed
+            //          and bounded_trie.apply_hashed_post_state only reads post_state).
+            let tp0 = Instant::now();
+            let prepared = par_exec
+                .prepare_block(&evm_config, &block_exec, txs, &view, &predictor)
+                .unwrap();
+            let tp1 = Instant::now();
+            prep_dur += tp1 - tp0;
+
+            let p0 = radix.stats().nvme_pages_read;
+            let rep1 = view
+                .prefetch_hints_parallel_no_hints(
+                    &prepared.hints,
+                    &prepared.extra_accounts,
+                    &prepared.extra_storage,
+                )
+                .unwrap();
+            let tp2 = Instant::now();
+            s1_io_dur += tp2 - tp1;
+            let p1 = radix.stats().nvme_pages_read;
+            stage1_pages += p1.saturating_sub(p0);
+            stage1_keys += (rep1.fetched_accounts + rep1.fetched_storage) as u64;
+            total_hints += rep1.reveal_hints_collected as u64;
+            prewarm_dur += tp2 - tp0;
+
+            // Phase 2: Speculative Parallel evm2 + sx on Persistent Worker Pool + parallel merge!
+            let pages_before_exec = radix.stats().nvme_pages_read;
+            let t0 = Instant::now();
+            let par_out = par_exec
+                .execute_prepared_block(&evm_config, &block_exec, txs, &view, prepared)
+                .unwrap();
+            let exec_elapsed = t0.elapsed();
+            exec_dur += exec_elapsed;
+            if std::env::var_os("BENCH_PROFILE").is_some() {
+                eprintln!(
+                    "    [b{block_num} {threads}t] prep={:.1}ms s1_io={:.1}ms (k={}) | exec={:.1}ms (stm={:.1}ms merge={:.1}ms) aborts={} reexecs={} lanes={} exec_pages={}",
+                    (tp1 - tp0).as_secs_f64() * 1000.0,
+                    (tp2 - tp1).as_secs_f64() * 1000.0,
+                    rep1.fetched_accounts + rep1.fetched_storage,
+                    exec_elapsed.as_secs_f64() * 1000.0,
+                    par_out.par_stm_ms,
+                    par_out.par_merge_ms,
+                    par_out.stats.conflict_aborts,
+                    par_out
+                        .stats
+                        .total_executions
+                        .saturating_sub(par_out.stats.tx_count),
+                    par_out.stats.predicted_lanes,
+                    radix.stats().nvme_pages_read.saturating_sub(pages_before_exec),
+                );
+            }
+            total_par_stm_ms += par_out.par_stm_ms;
+            total_par_merge_ms += par_out.par_merge_ms;
+            exec_sync_pages += radix.stats().nvme_pages_read.saturating_sub(pages_before_exec);
+
+            if let Some(ref reason) = par_out.fallback_reason {
+                eprintln!(
+                    "  [Par-{threads}t block {block_num} FALLBACK] reason={reason} fallbacks={}",
+                    par_out.sequential_fallbacks
+                );
+            }
+            total_aborts += (par_out.stats.conflict_aborts + par_out.stats.estimate_aborts) as u64;
+            total_reexecs += par_out
+                .stats
+                .total_executions
+                .saturating_sub(par_out.stats.tx_count) as u64;
+            total_fallbacks += par_out.sequential_fallbacks as u64;
+
+            if !par_out.feedback.txs.is_empty() {
+                predictor.record_block_feedback(&par_out.feedback);
+            }
+
+            let out = par_out.output;
+            let reverted = out.result.receipts.iter().filter(|r| !r.success).count();
+            assert_eq!(reverted, 0, "Par-{threads}t block {block_num}: {reverted} txs reverted!");
+
+            // Phase 3: Parallel zero-codec commit to EvmdbRadixStore (updating hot RAM cache) +
+            //          bounded-RAM EvmdbTrie state root!
+            let t_commit0 = Instant::now();
+            let post_state = view.commit_bundle_state_parallel(&out.state, true).unwrap();
+            commit_dur += t_commit0.elapsed();
+
+            let t1 = Instant::now();
+            let root = bounded_trie
+                .apply_hashed_post_state(block_num, &post_state)
+                .unwrap();
+            let _ = bounded_trie.enforce_ram_budget(block_num).unwrap();
+            root_dur += t1.elapsed();
+
+            let t2 = Instant::now();
+            let sealed = seal_block_with_root(header_tmpl, txs, root, out.result.gas_used);
+            let block_hash = sealed.hash();
+            view.insert_block_hash(block_num, block_hash);
+            commit_dur += t2.elapsed();
+
+            parent_hash = block_hash;
+            last_root = root;
+            block_roots.push(root);
+            block_hashes.push(block_hash);
         }
-        .seal_slow();
-
-        // Phase 1: Unified Static + Cross-Block Stats + Calldata-Mapping Predictor ->
-        //          ONE Multi-Core io_uring Prefetch (ZERO redundant Stage-2 fiber replay!).
-        let tp0 = Instant::now();
-        view.clear_block_prefetch();
-        let prepared = par_exec
-            .prepare_block(&evm_config, &block_exec, txs, &view, &predictor)
-            .unwrap();
-        let tp1 = Instant::now();
-        prep_dur += tp1 - tp0;
-
-        let p0 = radix.stats().nvme_pages_read;
-        let rep1 = view.prefetch_evm2_plan(&prepared.plan.prefetch).unwrap();
-        let tp2 = Instant::now();
-        s1_io_dur += tp2 - tp1;
-        let p1 = radix.stats().nvme_pages_read;
-        stage1_pages += p1.saturating_sub(p0);
-        stage1_keys += (rep1.fetched_accounts + rep1.fetched_storage) as u64;
-        total_hints += rep1.reveal_hints_collected as u64;
-        prewarm_dur += tp2 - tp0;
-
-        // Phase 2: Speculative Parallel evm2 + sx on Persistent Worker Pool (any tiny remaining
-        //          unpredicted misses are fetched directly in parallel via each worker's pinned
-        //          io_uring ring + sharded block-local miss cache!).
-        let pages_before_exec = radix.stats().nvme_pages_read;
-        let t0 = Instant::now();
-        let par_out = par_exec
-            .execute_prepared_block(&evm_config, &block_exec, txs, &view, prepared)
-            .unwrap();
-        let exec_elapsed = t0.elapsed();
-        exec_dur += exec_elapsed;
-        if std::env::var_os("BENCH_PROFILE").is_some() {
-            eprintln!(
-                "    [b{block_num} {threads}t] prep={:.1}ms s1_io={:.1}ms (k={}) | exec={:.1}ms (stm={:.1}ms merge={:.1}ms) aborts={} reexecs={} lanes={} exec_pages={}",
-                (tp1 - tp0).as_secs_f64() * 1000.0,
-                (tp2 - tp1).as_secs_f64() * 1000.0,
-                rep1.fetched_accounts + rep1.fetched_storage,
-                exec_elapsed.as_secs_f64() * 1000.0,
-                par_out.par_stm_ms,
-                par_out.par_merge_ms,
-                par_out.stats.conflict_aborts,
-                par_out.stats.total_executions.saturating_sub(par_out.stats.tx_count),
-                par_out.stats.predicted_lanes,
-                radix.stats().nvme_pages_read.saturating_sub(pages_before_exec),
-            );
+        wall_dur = wall_start.elapsed();
+    } else {
+        // Full 3-stage pipeline:
+        //   Stage-0: Prefetch(N+1) on lookahead thread via standalone lock-free radix reads
+        //   Stage-1: Exec+Merge+Commit(N) on main thread + persistent Block-STM pool
+        //   Stage-2: TrieRoot(N-1) on background EvmdbTrie thread
+        // Patched EIP-2935 parent_hash before committing Block N keeps EVERY block 100% bit-exact!
+        struct Stage0Req {
+            block_idx: usize,
+            block_num: u64,
+            ts: u64,
+            base_ring_ptr: u32,
         }
-        total_par_stm_ms += par_out.par_stm_ms;
-        total_par_merge_ms += par_out.par_merge_ms;
-        exec_sync_pages += radix.stats().nvme_pages_read.saturating_sub(pages_before_exec);
-
-        if let Some(ref reason) = par_out.fallback_reason {
-            eprintln!(
-                "  [Par-{threads}t block {block_num} FALLBACK] reason={reason} fallbacks={}",
-                par_out.sequential_fallbacks
-            );
+        struct Stage0Res {
+            block_idx: usize,
+            header_tmpl: TempoHeader,
+            block_exec: SealedBlock<TempoBlock>,
+            prepared: PreparedTempoParallelBlock,
+            cold_batch: PrefetchedColdBatch,
+            prep_dur: Duration,
+            io_dur: Duration,
+            nvme_pages_read: u64,
         }
-        total_aborts += (par_out.stats.conflict_aborts + par_out.stats.estimate_aborts) as u64;
-        total_reexecs += par_out
-            .stats
-            .total_executions
-            .saturating_sub(par_out.stats.tx_count) as u64;
-        total_fallbacks += par_out.sequential_fallbacks as u64;
 
-        predictor.record_block_feedback(&par_out.feedback);
-
-        let out = par_out.output;
-        let reverted = out.result.receipts.iter().filter(|r| !r.success).count();
-        assert_eq!(reverted, 0, "Par-{threads}t block {block_num}: {reverted} txs reverted!");
-
-        // Phase 3: Direct zero-codec commit to EvmdbRadixStore + bounded-RAM EvmdbTrie state root!
-        let t_commit0 = Instant::now();
-        let post_state = view.commit_bundle_state(&out.state).unwrap();
-        commit_dur += t_commit0.elapsed();
-
-        let t1 = Instant::now();
-        let root = bounded_trie
-            .apply_hashed_post_state(block_num, &post_state)
+        let (drop_tx, drop_rx) =
+            std::sync::mpsc::sync_channel::<Box<dyn std::any::Any + Send>>(16);
+        let drop_handle = std::thread::Builder::new()
+            .name("bench-out-drop".to_owned())
+            .spawn(move || {
+                while let Ok(item) = drop_rx.recv() {
+                    drop(item);
+                }
+            })
             .unwrap();
-        let _ = bounded_trie.enforce_ram_budget(block_num).unwrap();
-        root_dur += t1.elapsed();
 
-        let t2 = Instant::now();
-        let sealed = seal_block_with_root(header_tmpl, txs, root, out.result.gas_used);
-        let block_hash = sealed.hash();
-        view.insert_block_hash(block_num, block_hash);
-        commit_dur += t2.elapsed();
+        let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<TrieJob>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<TrieDone>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<B256>();
+        let trie_dir_bg = trie_dir.clone();
+        let trie_handle = std::thread::spawn(move || {
+            let (mut trie, loaded_root) = open_and_warm_trie(&trie_dir_bg, trie_cfg);
+            ready_tx.send(loaded_root).unwrap();
+            while let Ok(job) = job_rx.recv() {
+                let t0 = Instant::now();
+                let root = trie
+                    .apply_hashed_post_state(job.block_num, &job.post_state)
+                    .unwrap();
+                let _ = trie.enforce_ram_budget(job.block_num).unwrap();
+                let bg_dur = t0.elapsed();
+                done_tx
+                    .send(TrieDone {
+                        block_num: job.block_num,
+                        root,
+                        bg_dur,
+                    })
+                    .unwrap();
+            }
+        });
 
-        parent_hash = block_hash;
-        last_root = root;
-        block_roots.push(root);
-        block_hashes.push(block_hash);
+        let loaded_root = ready_rx.recv().unwrap();
+        assert_eq!(loaded_root, meta.init_root);
+        let mut pending_seal: Option<(u64, TempoHeader, usize, u64)> = None;
+        let mut s0_req_tx: Option<std::sync::mpsc::SyncSender<Stage0Req>> = None;
+        let mut s0_res_rx: Option<std::sync::mpsc::Receiver<Stage0Res>> = None;
+        let mut s0_handle: Option<std::thread::JoinHandle<()>> = None;
+        let mut steady_start: Option<Instant> = None;
+
+        let wall_start = Instant::now();
+
+        for i in 0..workload.len() {
+            let txs = &workload[i];
+            let block_num = i as u64 + 2;
+            let ts = genesis_ts + block_num * 2;
+
+            if i == 0 {
+                // Block 2 (cold start): normal prepare + prefetch + execute + predictor feedback
+                // so cross-block predictor converges on all call signatures before Stage-0 starts!
+                let header_tmpl = make_block_header(parent_hash, block_num, ts);
+                let block_exec = TempoBlock {
+                    header: header_tmpl.clone(),
+                    body: Default::default(),
+                }
+                .seal_slow();
+
+                let tp0 = Instant::now();
+                let prepared = par_exec
+                    .prepare_block(&evm_config, &block_exec, txs, &view, &predictor)
+                    .unwrap();
+                let next_ring_ptr = prepared.next_ring_ptr();
+                let tp1 = Instant::now();
+                prep_dur += tp1 - tp0;
+
+                let p0 = radix.stats().nvme_pages_read;
+                let rep1 = view
+                    .prefetch_hints_parallel_no_hints(
+                        &prepared.hints,
+                        &prepared.extra_accounts,
+                        &prepared.extra_storage,
+                    )
+                    .unwrap();
+                let tp2 = Instant::now();
+                s1_io_dur += tp2 - tp1;
+                let p1 = radix.stats().nvme_pages_read;
+                stage1_pages += p1.saturating_sub(p0);
+                stage1_keys += (rep1.fetched_accounts + rep1.fetched_storage) as u64;
+                total_hints += rep1.reveal_hints_collected as u64;
+                prewarm_dur += tp2 - tp0;
+
+                let pages_before_exec = radix.stats().nvme_pages_read;
+                let t0 = Instant::now();
+                let par_out = par_exec
+                    .execute_prepared_block(&evm_config, &block_exec, txs, &view, prepared)
+                    .unwrap();
+                let exec_elapsed = t0.elapsed();
+                exec_dur += exec_elapsed;
+                total_par_stm_ms += par_out.par_stm_ms;
+                total_par_merge_ms += par_out.par_merge_ms;
+                exec_sync_pages += radix.stats().nvme_pages_read.saturating_sub(pages_before_exec);
+
+                if let Some(ref reason) = par_out.fallback_reason {
+                    eprintln!(
+                        "  [Par-{threads}t-3stage block {block_num} FALLBACK] reason={reason} fallbacks={}",
+                        par_out.sequential_fallbacks
+                    );
+                }
+                total_aborts +=
+                    (par_out.stats.conflict_aborts + par_out.stats.estimate_aborts) as u64;
+                total_reexecs += par_out
+                    .stats
+                    .total_executions
+                    .saturating_sub(par_out.stats.tx_count) as u64;
+                total_fallbacks += par_out.sequential_fallbacks as u64;
+
+                if !par_out.feedback.txs.is_empty() {
+                    predictor.record_block_feedback(&par_out.feedback);
+                }
+
+                // Immediately after Block 2's predictor converges (BEFORE Block 2's commit!),
+                // spawn the persistent Stage-0 lookahead thread and submit Block 3 (i == 1)!
+                if workload.len() > 1 {
+                    let (mut skip_accts, mut addr_hashes) =
+                        view.snapshot_known_accounts_and_hashes();
+                    let predictor_snap = predictor.clone();
+                    let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<Stage0Req>(1);
+                    let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<Stage0Res>(1);
+                    let s0_radix = Arc::clone(radix);
+                    let s0_workload = Arc::clone(&workload);
+                    let s0_evm_config = evm_config.clone();
+                    let s0_par_exec = TempoParallelExecutor::new(
+                        TempoParallelConfig::default()
+                            .with_threads(threads)
+                            .with_skip_reverts(true),
+                    );
+                    let handle = std::thread::Builder::new()
+                        .name("stage0-lookahead".to_owned())
+                        .spawn(move || {
+                            while let Ok(req) = req_rx.recv() {
+                                let s0_txs = &s0_workload[req.block_idx];
+                                let s0_header_tmpl = make_block_header(
+                                    PLACEHOLDER_PARENT_HASH,
+                                    req.block_num,
+                                    req.ts,
+                                );
+                                let s0_block_exec = TempoBlock {
+                                    header: s0_header_tmpl.clone(),
+                                    body: Default::default(),
+                                }
+                                .seal_slow();
+                                let sp0 = Instant::now();
+                                let s0_prepared = s0_par_exec
+                                    .prepare_block_with_ring_ptr(
+                                        &s0_evm_config,
+                                        &s0_block_exec,
+                                        s0_txs,
+                                        req.base_ring_ptr,
+                                        &predictor_snap,
+                                    )
+                                    .unwrap();
+                                let sp1 = Instant::now();
+                                let p0 = s0_radix.stats().nvme_pages_read;
+                                let cold_batch =
+                                    EvmdbRadixStateView::prefetch_cold_batch_standalone(
+                                        &s0_radix,
+                                        &s0_prepared.hints,
+                                        &s0_prepared.extra_accounts,
+                                        &s0_prepared.extra_storage,
+                                        &skip_accts,
+                                        &addr_hashes,
+                                    )
+                                    .unwrap();
+                                let sp2 = Instant::now();
+                                let p1 = s0_radix.stats().nvme_pages_read;
+                                for (addr, _) in &cold_batch.accounts {
+                                    skip_accts.insert(*addr);
+                                }
+                                for &(addr, ha) in &cold_batch.addr_hashes {
+                                    addr_hashes.insert(addr, ha);
+                                }
+                                if res_tx
+                                    .send(Stage0Res {
+                                        block_idx: req.block_idx,
+                                        header_tmpl: s0_header_tmpl,
+                                        block_exec: s0_block_exec,
+                                        prepared: s0_prepared,
+                                        cold_batch,
+                                        prep_dur: sp1 - sp0,
+                                        io_dur: sp2 - sp1,
+                                        nvme_pages_read: p1.saturating_sub(p0),
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        })
+                        .unwrap();
+
+                    let next_bn = 3u64;
+                    let next_ts = genesis_ts + next_bn * 2;
+                    req_tx
+                        .send(Stage0Req {
+                            block_idx: 1,
+                            block_num: next_bn,
+                            ts: next_ts,
+                            base_ring_ptr: next_ring_ptr,
+                        })
+                        .unwrap();
+                    s0_req_tx = Some(req_tx);
+                    s0_res_rx = Some(res_rx);
+                    s0_handle = Some(handle);
+                }
+
+                let out = par_out.output;
+                let reverted = out.result.receipts.iter().filter(|r| !r.success).count();
+                assert_eq!(
+                    reverted, 0,
+                    "Par-{threads}t-3stage block {block_num}: {reverted} txs reverted!"
+                );
+
+                let t_commit0 = Instant::now();
+                let post_state = view.commit_bundle_state_parallel(&out.state, true).unwrap();
+                commit_dur += t_commit0.elapsed();
+                let gas_used = out.result.gas_used;
+                let _ = drop_tx.try_send(Box::new(out));
+
+                job_tx.send(TrieJob { block_num, post_state }).unwrap();
+                pending_seal = Some((block_num, header_tmpl, i, gas_used));
+            } else {
+                // Steady-state Blocks i >= 1 (b3..b11): full 3-stage overlap!
+                if i == 1 {
+                    steady_start = Some(Instant::now());
+                }
+
+                // 1. Receive Block i's prepared state & prefetched cold batch from Stage-0 and
+                //    merge non-overwriting (.or_insert()) into view!
+                let tp0 = Instant::now();
+                let s0_res = s0_res_rx
+                    .as_ref()
+                    .unwrap()
+                    .recv()
+                    .expect("Stage-0 lookahead thread exited early");
+                assert_eq!(s0_res.block_idx, i);
+                let mut header_tmpl = s0_res.header_tmpl;
+                let block_exec = s0_res.block_exec;
+                let prepared = s0_res.prepared;
+                let tm0 = Instant::now();
+                let rep1 = view.merge_prefetched_cold_batch(s0_res.cold_batch);
+                let tp2 = Instant::now();
+                prewarm_dur += tp2 - tp0;
+                s0_merge_dur += tp2 - tm0;
+                prep_dur += s0_res.prep_dur;
+                s1_io_dur += s0_res.io_dur;
+                stage1_pages += s0_res.nvme_pages_read;
+                stage1_keys += (rep1.fetched_accounts + rep1.fetched_storage) as u64;
+                total_hints += rep1.reveal_hints_collected as u64;
+
+                // 2. Immediately submit Block i+1 to Stage-0 BEFORE entering execute_prepared_block
+                //    so Stage-0 prefetches Block i+1 concurrently with Block i's exec+merge+commit
+                //    AND Stage-2's Block i-1 MPT root!
+                let next_ring_ptr = prepared.next_ring_ptr();
+                if i + 1 < workload.len() {
+                    let next_bn = (i + 1) as u64 + 2;
+                    let next_ts = genesis_ts + next_bn * 2;
+                    s0_req_tx
+                        .as_ref()
+                        .unwrap()
+                        .send(Stage0Req {
+                            block_idx: i + 1,
+                            block_num: next_bn,
+                            ts: next_ts,
+                            base_ring_ptr: next_ring_ptr,
+                        })
+                        .unwrap();
+                }
+
+                // 3. Execute Block i on the persistent Block-STM pool!
+                let t0 = Instant::now();
+                let par_out = par_exec
+                    .execute_prepared_block(&evm_config, &block_exec, txs, &view, prepared)
+                    .unwrap();
+                let exec_elapsed = t0.elapsed();
+                exec_dur += exec_elapsed;
+                total_par_stm_ms += par_out.par_stm_ms;
+                total_par_merge_ms += par_out.par_merge_ms;
+
+                if std::env::var_os("BENCH_PROFILE").is_some() {
+                    eprintln!(
+                        "    [b{block_num} {threads}t-3stage] wait={:.1}ms merge_batch={:.1}ms (s0_prep={:.1}ms s0_io={:.1}ms k={}) | exec={:.1}ms (stm={:.1}ms merge={:.1}ms) aborts={} reexecs={} lanes={}",
+                        (tm0 - tp0).as_secs_f64() * 1000.0,
+                        (tp2 - tm0).as_secs_f64() * 1000.0,
+                        s0_res.prep_dur.as_secs_f64() * 1000.0,
+                        s0_res.io_dur.as_secs_f64() * 1000.0,
+                        rep1.fetched_accounts + rep1.fetched_storage,
+                        exec_elapsed.as_secs_f64() * 1000.0,
+                        par_out.par_stm_ms,
+                        par_out.par_merge_ms,
+                        par_out.stats.conflict_aborts,
+                        par_out
+                            .stats
+                            .total_executions
+                            .saturating_sub(par_out.stats.tx_count),
+                        par_out.stats.predicted_lanes,
+                    );
+                }
+
+                if let Some(ref reason) = par_out.fallback_reason {
+                    eprintln!(
+                        "  [Par-{threads}t-3stage block {block_num} FALLBACK] reason={reason} fallbacks={}",
+                        par_out.sequential_fallbacks
+                    );
+                }
+                total_aborts +=
+                    (par_out.stats.conflict_aborts + par_out.stats.estimate_aborts) as u64;
+                total_reexecs += par_out
+                    .stats
+                    .total_executions
+                    .saturating_sub(par_out.stats.tx_count) as u64;
+                total_fallbacks += par_out.sequential_fallbacks as u64;
+
+                if !par_out.feedback.txs.is_empty() {
+                    predictor.record_block_feedback(&par_out.feedback);
+                }
+
+                let mut out = par_out.output;
+                let reverted = out.result.receipts.iter().filter(|r| !r.success).count();
+                assert_eq!(
+                    reverted, 0,
+                    "Par-{threads}t-3stage block {block_num}: {reverted} txs reverted!"
+                );
+
+                // 4. Receive Block i-1's finalized root from Stage-2, seal Block i-1, patch
+                //    Block i's EIP-2935 parent_hash slot, commit Block i, dispatch to Stage-2,
+                //    and offload old output deallocation to the background dropper thread!
+                if let Some((prev_bn, prev_hdr, prev_idx, prev_gas)) = pending_seal.take() {
+                    let tw0 = Instant::now();
+                    let done = done_rx.recv().expect("pipelined trie thread exited early");
+                    root_dur += tw0.elapsed();
+                    bg_root_dur += done.bg_dur;
+                    assert_eq!(done.block_num, prev_bn);
+
+                    let tc = Instant::now();
+                    let sealed =
+                        seal_block_with_root(prev_hdr, &workload[prev_idx], done.root, prev_gas);
+                    let prev_hash = sealed.hash();
+                    view.insert_block_hash(prev_bn, prev_hash);
+                    commit_dur += tc.elapsed();
+
+                    parent_hash = prev_hash;
+                    last_root = done.root;
+                    block_roots.push(done.root);
+                    block_hashes.push(prev_hash);
+
+                    header_tmpl.inner.parent_hash = parent_hash;
+                    let hist_slot = U256::from((block_num - 1) % 8191);
+                    if let Some(hist_acc) = out.state.state.get_mut(&HISTORY_STORAGE_ADDR)
+                        && let Some(slot_entry) = hist_acc.storage.get_mut(&hist_slot)
+                        && slot_entry.present_value
+                            == U256::from_be_bytes(PLACEHOLDER_PARENT_HASH.0)
+                    {
+                        slot_entry.present_value = U256::from_be_bytes(parent_hash.0);
+                    }
+                }
+
+                let t_commit0 = Instant::now();
+                let post_state = view.commit_bundle_state_parallel(&out.state, true).unwrap();
+                commit_dur += t_commit0.elapsed();
+                let gas_used = out.result.gas_used;
+                let _ = drop_tx.try_send(Box::new(out));
+
+                job_tx.send(TrieJob { block_num, post_state }).unwrap();
+                pending_seal = Some((block_num, header_tmpl, i, gas_used));
+            }
+        }
+
+        if let Some((prev_bn, prev_hdr, prev_idx, prev_gas)) = pending_seal.take() {
+            let tw0 = Instant::now();
+            let done = done_rx.recv().expect("pipelined trie thread exited early");
+            root_dur += tw0.elapsed();
+            bg_root_dur += done.bg_dur;
+            assert_eq!(done.block_num, prev_bn);
+
+            let tc = Instant::now();
+            let sealed = seal_block_with_root(prev_hdr, &workload[prev_idx], done.root, prev_gas);
+            let prev_hash = sealed.hash();
+            view.insert_block_hash(prev_bn, prev_hash);
+            commit_dur += tc.elapsed();
+
+            parent_hash = prev_hash;
+            last_root = done.root;
+            block_roots.push(done.root);
+            block_hashes.push(prev_hash);
+        }
+
+        // Stop wall_dur & steady_dur BEFORE background thread shutdown and post-loop compaction checkpoint!
+        wall_dur = wall_start.elapsed();
+        steady_dur = steady_start.map(|s| s.elapsed());
+        drop(s0_req_tx);
+        drop(s0_res_rx);
+        if let Some(h) = s0_handle {
+            h.join().unwrap();
+        }
+        drop(job_tx);
+        trie_handle.join().unwrap();
+        drop(drop_tx);
+        drop_handle.join().unwrap();
     }
 
     let tf = Instant::now();
@@ -2548,7 +3178,8 @@ fn worker_arm_v3_v2_parallel(
         }
         Ok::<(), tempodb_primitives::Error>(())
     });
-    commit_dur += tf.elapsed();
+    let spawn_ckpt_dur = tf.elapsed();
+    commit_dur += spawn_ckpt_dur;
     bg_handle.join().unwrap().unwrap();
 
     let st = radix.stats();
@@ -2559,25 +3190,65 @@ fn worker_arm_v3_v2_parallel(
     } else {
         100.0
     };
+    let stage1_pages_clamped = stage1_pages.min(st.nvme_pages_read);
     let prewarm_cov = if st.nvme_pages_read > 0 {
-        (stage1_pages as f64 / st.nvme_pages_read as f64) * 100.0
+        (stage1_pages_clamped as f64 / st.nvme_pages_read as f64) * 100.0
     } else {
         100.0
     };
+    let tag = if pipelined_root {
+        format!("Par-{threads}t-3stage")
+    } else {
+        format!("Par-{threads}t")
+    };
+    if pipelined_root {
+        let steady_suffix = if let Some(sd) = steady_dur {
+            let steady_txs = workload.len().saturating_sub(1) * txs_per_block;
+            let steady_tps = if sd.as_secs_f64() > 0.0 {
+                steady_txs as f64 / sd.as_secs_f64()
+            } else {
+                0.0
+            };
+            format!(
+                " | steady_b3..b{}_wall={:.1}ms steady_e2e_tps={:.0}",
+                blocks + 1,
+                sd.as_secs_f64() * 1000.0,
+                steady_tps,
+            )
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "  [{tag} timing] prewarm_wait={:.1}ms (s0_prep={:.1}ms s0_io={:.1}ms s0_merge={:.1}ms) | exec={:.1}ms (stm={:.1}ms merge={:.1}ms) | root_wait={:.1}ms (bg_root={:.1}ms) commit={:.1}ms | wall={:.1}ms{steady_suffix}",
+            prewarm_dur.as_secs_f64() * 1000.0,
+            prep_dur.as_secs_f64() * 1000.0,
+            s1_io_dur.as_secs_f64() * 1000.0,
+            s0_merge_dur.as_secs_f64() * 1000.0,
+            exec_dur.as_secs_f64() * 1000.0,
+            total_par_stm_ms,
+            total_par_merge_ms,
+            root_dur.as_secs_f64() * 1000.0,
+            bg_root_dur.as_secs_f64() * 1000.0,
+            commit_dur.as_secs_f64() * 1000.0,
+            wall_dur.as_secs_f64() * 1000.0,
+        );
+    } else {
+        eprintln!(
+            "  [{tag} timing] prep={:.1}ms s1_io={:.1}ms | exec={:.1}ms (stm={:.1}ms merge={:.1}ms) | root={:.1}ms commit={:.1}ms | wall={:.1}ms",
+            prep_dur.as_secs_f64() * 1000.0,
+            s1_io_dur.as_secs_f64() * 1000.0,
+            exec_dur.as_secs_f64() * 1000.0,
+            total_par_stm_ms,
+            total_par_merge_ms,
+            root_dur.as_secs_f64() * 1000.0,
+            commit_dur.as_secs_f64() * 1000.0,
+            wall_dur.as_secs_f64() * 1000.0,
+        );
+    }
     eprintln!(
-        "  [Par-{threads}t timing] prep={:.1}ms s1_io={:.1}ms | exec={:.1}ms (stm={:.1}ms merge={:.1}ms) | root={:.1}ms commit={:.1}ms",
-        prep_dur.as_secs_f64() * 1000.0,
-        s1_io_dur.as_secs_f64() * 1000.0,
-        exec_dur.as_secs_f64() * 1000.0,
-        total_par_stm_ms,
-        total_par_merge_ms,
-        root_dur.as_secs_f64() * 1000.0,
-        commit_dur.as_secs_f64() * 1000.0,
-    );
-    eprintln!(
-        "  [Par-{threads}t breakdown] cold_pages={} (stage1_pred={}, exec_par={}) | prewarm_cov={:.2}% | stage1_keys={} exec_miss_keys={} | aborts={} reexecs={} fallbacks={} | tracked_sigs={} | bloom_skips={} | hints={}",
+        "  [{tag} breakdown] cold_pages={} (stage1_pred={}, exec_par={}) | prewarm_cov={:.2}% | stage1_keys={} exec_miss_keys={} | aborts={} reexecs={} fallbacks={} | tracked_sigs={} | bloom_skips={} | hints={}",
         st.nvme_pages_read,
-        stage1_pages,
+        stage1_pages_clamped,
         exec_sync_pages,
         prewarm_cov,
         stage1_keys,
@@ -2592,17 +3263,31 @@ fn worker_arm_v3_v2_parallel(
 
     let (_, io_w1) = read_proc_io();
     let total_txs = blocks as usize * txs_per_block;
-    let total_dur = prewarm_dur + exec_dur + root_dur + commit_dur;
-    // Cold IOPS measured over active I/O phase (prewarm + exec sync stalls).
-    let io_dur = prewarm_dur.as_secs_f64();
+    let total_dur = if pipelined_root {
+        wall_dur
+    } else {
+        prewarm_dur + exec_dur + root_dur + commit_dur
+    };
+    // Cold IOPS measured over active I/O phase (Stage-0 I/O when pipelined, prewarm otherwise).
+    let io_dur = if pipelined_root {
+        s1_io_dur.as_secs_f64().max(prewarm_dur.as_secs_f64())
+    } else {
+        prewarm_dur.as_secs_f64()
+    };
     let cold_iops = if io_dur > 0.0 {
         st.nvme_pages_read as f64 / io_dur
     } else {
         0.0
     };
 
+    let arm_label = if pipelined_root {
+        format!("v3-v2 + sx + Par {threads}t (3-stage)")
+    } else {
+        format!("v3-v2 + sx + Par {threads}t")
+    };
+
     WorkerReport {
-        arm: format!("v3-v2 + sx + Par {threads}t"),
+        arm: arm_label,
         scale,
         total_txs,
         prewarm_ms: prewarm_dur.as_secs_f64() * 1000.0,
@@ -2642,7 +3327,14 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
     }
 }
 
-fn spawn_prepare(exe: &PathBuf, arm: &str, scale: usize, arm_dir: &Path) {
+fn spawn_prepare(
+    exe: &PathBuf,
+    arm: &str,
+    scale: usize,
+    num_signers: usize,
+    instances: usize,
+    arm_dir: &Path,
+) {
     let output = Command::new(exe)
         .args([
             "--prepare",
@@ -2650,6 +3342,10 @@ fn spawn_prepare(exe: &PathBuf, arm: &str, scale: usize, arm_dir: &Path) {
             arm,
             "--scale",
             &scale.to_string(),
+            "--signers",
+            &num_signers.to_string(),
+            "--instances",
+            &instances.to_string(),
             "--dir",
             arm_dir.to_str().unwrap(),
         ])
@@ -2657,7 +3353,7 @@ fn spawn_prepare(exe: &PathBuf, arm: &str, scale: usize, arm_dir: &Path) {
         .expect("spawn cold_disk_public_mix_bench prepare");
     if !output.status.success() {
         panic!(
-            "prepare arm={arm} scale={scale} failed (status={}):\nSTDOUT:\n{}\nSTDERR:\n{}",
+            "prepare arm={arm} scale={scale} signers={num_signers} instances={instances} failed (status={}):\nSTDOUT:\n{}\nSTDERR:\n{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
@@ -2665,28 +3361,40 @@ fn spawn_prepare(exe: &PathBuf, arm: &str, scale: usize, arm_dir: &Path) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_worker(
     exe: &PathBuf,
     arm: &str,
     scale: usize,
+    num_signers: usize,
     blocks: u64,
     txs_per_block: usize,
+    instances: usize,
     arm_dir: &Path,
+    pipelined_root: bool,
 ) -> WorkerReport {
-    let output = Command::new(exe)
-        .args([
-            "--worker",
-            "--arm",
-            arm,
-            "--scale",
-            &scale.to_string(),
-            "--blocks",
-            &blocks.to_string(),
-            "--txs",
-            &txs_per_block.to_string(),
-            "--dir",
-            arm_dir.to_str().unwrap(),
-        ])
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--worker",
+        "--arm",
+        arm,
+        "--scale",
+        &scale.to_string(),
+        "--signers",
+        &num_signers.to_string(),
+        "--blocks",
+        &blocks.to_string(),
+        "--txs",
+        &txs_per_block.to_string(),
+        "--instances",
+        &instances.to_string(),
+        "--dir",
+        arm_dir.to_str().unwrap(),
+    ]);
+    if pipelined_root {
+        cmd.arg("--pipelined-root");
+    }
+    let output = cmd
         .output()
         .expect("spawn cold_disk_public_mix_bench worker");
     if !output.stderr.is_empty() {
@@ -2694,7 +3402,7 @@ fn spawn_worker(
     }
     if !output.status.success() {
         panic!(
-            "worker arm={arm} scale={scale} failed (status={}):\nSTDOUT:\n{}\nSTDERR:\n{}",
+            "worker arm={arm} scale={scale} instances={instances} failed (status={}):\nSTDOUT:\n{}\nSTDERR:\n{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
@@ -2707,10 +3415,13 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut is_prepare = false;
     let mut is_worker = false;
+    let mut pipelined_root = false;
     let mut arm = String::new();
     let mut scale = DEFAULT_SCALE;
+    let mut num_signers = DEFAULT_SIGNERS;
     let mut blocks = DEFAULT_BLOCKS;
     let mut txs_per_block = DEFAULT_TXS_PER_BLOCK;
+    let mut instances = DEFAULT_INSTANCES;
     let mut base_dir = DEFAULT_BASE_DIR.to_owned();
 
     let mut i = 1;
@@ -2724,6 +3435,10 @@ fn main() {
                 is_worker = true;
                 i += 1;
             }
+            "--pipelined-root" => {
+                pipelined_root = true;
+                i += 1;
+            }
             "--arm" if i + 1 < args.len() => {
                 arm = args[i + 1].clone();
                 i += 2;
@@ -2732,12 +3447,22 @@ fn main() {
                 scale = args[i + 1].parse().expect("invalid --scale");
                 i += 2;
             }
+            "--signers" if i + 1 < args.len() => {
+                num_signers = args[i + 1].parse().expect("invalid --signers");
+                assert!(num_signers >= 1, "--signers must be >= 1");
+                i += 2;
+            }
             "--blocks" if i + 1 < args.len() => {
                 blocks = args[i + 1].parse().expect("invalid --blocks");
                 i += 2;
             }
             "--txs" if i + 1 < args.len() => {
                 txs_per_block = args[i + 1].parse().expect("invalid --txs");
+                i += 2;
+            }
+            "--instances" if i + 1 < args.len() => {
+                instances = args[i + 1].parse().expect("invalid --instances");
+                assert!(instances >= 1, "--instances must be >= 1");
                 i += 2;
             }
             "--dir" if i + 1 < args.len() => {
@@ -2751,9 +3476,9 @@ fn main() {
     if is_prepare {
         let arm_dir = PathBuf::from(&base_dir);
         match arm.as_str() {
-            "v2" => prepare_arm_v2_mdbx(scale, &arm_dir),
-            "v3-v1" => prepare_arm_v3_v1_generic(scale, &arm_dir),
-            "v3-v2" => prepare_arm_v3_v2_radix_bypass(scale, &arm_dir),
+            "v2" => prepare_arm_v2_mdbx(scale, num_signers, instances, &arm_dir),
+            "v3-v1" => prepare_arm_v3_v1_generic(scale, num_signers, instances, &arm_dir),
+            "v3-v2" => prepare_arm_v3_v2_radix_bypass(scale, num_signers, instances, &arm_dir),
             other => panic!("unknown --arm {other}"),
         }
         return;
@@ -2762,18 +3487,95 @@ fn main() {
     if is_worker {
         let arm_dir = PathBuf::from(&base_dir);
         let report = match arm.as_str() {
-            "v2" => worker_arm_v2_mdbx(scale, blocks, txs_per_block, &arm_dir),
-            "v3-v1" => worker_arm_v3_v1_generic(scale, blocks, txs_per_block, &arm_dir),
-            "v3-v2" => worker_arm_v3_v2_radix_bypass(scale, blocks, txs_per_block, &arm_dir, false),
-            "v3-v2-sx" => {
-                worker_arm_v3_v2_radix_bypass(scale, blocks, txs_per_block, &arm_dir, true)
+            "v2" => {
+                worker_arm_v2_mdbx(scale, num_signers, blocks, txs_per_block, instances, &arm_dir)
             }
-            "v3-v2-sx-par16" => {
-                worker_arm_v3_v2_parallel(scale, blocks, txs_per_block, &arm_dir, 16)
-            }
-            "v3-v2-sx-par32" => {
-                worker_arm_v3_v2_parallel(scale, blocks, txs_per_block, &arm_dir, 32)
-            }
+            "v3-v1" => worker_arm_v3_v1_generic(
+                scale,
+                num_signers,
+                blocks,
+                txs_per_block,
+                instances,
+                &arm_dir,
+            ),
+            "v3-v2" => worker_arm_v3_v2_radix_bypass(
+                scale,
+                num_signers,
+                blocks,
+                txs_per_block,
+                instances,
+                &arm_dir,
+                false,
+            ),
+            "v3-v2-sx" => worker_arm_v3_v2_radix_bypass(
+                scale,
+                num_signers,
+                blocks,
+                txs_per_block,
+                instances,
+                &arm_dir,
+                true,
+            ),
+            "v3-v2-sx-par16" => worker_arm_v3_v2_parallel(
+                scale,
+                num_signers,
+                blocks,
+                txs_per_block,
+                instances,
+                &arm_dir,
+                16,
+                pipelined_root,
+            ),
+            "v3-v2-sx-par24" => worker_arm_v3_v2_parallel(
+                scale,
+                num_signers,
+                blocks,
+                txs_per_block,
+                instances,
+                &arm_dir,
+                24,
+                pipelined_root,
+            ),
+            "v3-v2-sx-par32" => worker_arm_v3_v2_parallel(
+                scale,
+                num_signers,
+                blocks,
+                txs_per_block,
+                instances,
+                &arm_dir,
+                32,
+                pipelined_root,
+            ),
+            "v3-v2-sx-par16-pipe" => worker_arm_v3_v2_parallel(
+                scale,
+                num_signers,
+                blocks,
+                txs_per_block,
+                instances,
+                &arm_dir,
+                16,
+                true,
+            ),
+            "v3-v2-sx-par24-pipe" => worker_arm_v3_v2_parallel(
+                scale,
+                num_signers,
+                blocks,
+                txs_per_block,
+                instances,
+                &arm_dir,
+                24,
+                true,
+            ),
+            "v3-v2-sx-par32-pipe" => worker_arm_v3_v2_parallel(
+                scale,
+                num_signers,
+                blocks,
+                txs_per_block,
+                instances,
+                &arm_dir,
+                32,
+                true,
+            ),
             other => panic!("unknown --arm {other}"),
         };
         println!("{}", report.to_kv_lines());
@@ -2784,11 +3586,12 @@ fn main() {
     std::fs::create_dir_all(&base_dir).unwrap();
     let run_root = TempDir::new_in(&base_dir).unwrap();
 
+    let arm_count = if pipelined_root { 7 } else { 5 };
     println!(
-        "=== Honest Cold-Disk `public-mix` 5-Arm Ladder (Loop 3B: evm2 sx + Parallel Block-STM + Predictor + Multi-Core io_uring) ==="
+        "=== Honest Cold-Disk `public-mix` {arm_count}-Arm Ladder (Loop 3B: evm2 sx + Parallel Block-STM + Predictor + Multi-Core io_uring) ==="
     );
     println!(
-        "Workload: {scale} initial cold bloat slots | {blocks} blocks x {txs_per_block} real signed Tempo public-mix txs = {} measured txs | dir={base_dir}",
+        "Workload: {scale} initial cold bloat slots | {num_signers} signers | {instances} vault/zone instance(s) | {blocks} blocks x {txs_per_block} real signed Tempo public-mix txs = {} measured txs | pipelined_root={pipelined_root} | dir={base_dir}",
         blocks as usize * txs_per_block
     );
     println!(
@@ -2801,44 +3604,138 @@ fn main() {
 
     let d1 = run_root.path().join("arm_v2");
     eprintln!("Preparing & running Arm 1 (--storage.v2 MDBX + SparseTrie + 1c plain evm2)...");
-    spawn_prepare(&exe, "v2", scale, &d1);
-    let r1 = spawn_worker(&exe, "v2", scale, blocks, txs_per_block, &d1);
+    spawn_prepare(&exe, "v2", scale, num_signers, instances, &d1);
+    let r1 = spawn_worker(
+        &exe,
+        "v2",
+        scale,
+        num_signers,
+        blocks,
+        txs_per_block,
+        instances,
+        &d1,
+        false,
+    );
     let _ = std::fs::remove_dir_all(&d1);
 
     let v3_base = run_root.path().join("arm_v3_v2_base");
-    eprintln!("Preparing cold-disk evmdb-radix + EvmdbTrie base snapshot (scale={scale})...");
-    spawn_prepare(&exe, "v3-v2", scale, &v3_base);
+    eprintln!(
+        "Preparing cold-disk evmdb-radix + EvmdbTrie base snapshot (scale={scale}, signers={num_signers}, instances={instances})..."
+    );
+    spawn_prepare(&exe, "v3-v2", scale, num_signers, instances, &v3_base);
 
     let d2 = run_root.path().join("arm_v3_v2");
     copy_dir_recursive(&v3_base, &d2);
     evict_dir_page_cache(&d2);
     eprintln!("Running Arm 2 (--storage.v3 v2 bypass + evmdb-radix + 1c plain evm2)...");
-    let r2 = spawn_worker(&exe, "v3-v2", scale, blocks, txs_per_block, &d2);
+    let r2 = spawn_worker(
+        &exe,
+        "v3-v2",
+        scale,
+        num_signers,
+        blocks,
+        txs_per_block,
+        instances,
+        &d2,
+        false,
+    );
     let _ = std::fs::remove_dir_all(&d2);
 
     let d3 = run_root.path().join("arm_v3_v2_sx");
     copy_dir_recursive(&v3_base, &d3);
     evict_dir_page_cache(&d3);
     eprintln!("Running Arm 3 (--storage.v3 v2 + Superinstructions sx + 1c evm2+sx)...");
-    let r3 = spawn_worker(&exe, "v3-v2-sx", scale, blocks, txs_per_block, &d3);
+    let r3 = spawn_worker(
+        &exe,
+        "v3-v2-sx",
+        scale,
+        num_signers,
+        blocks,
+        txs_per_block,
+        instances,
+        &d3,
+        false,
+    );
     let _ = std::fs::remove_dir_all(&d3);
 
     let d4 = run_root.path().join("arm_v3_v2_sx_par16");
     copy_dir_recursive(&v3_base, &d4);
     evict_dir_page_cache(&d4);
     eprintln!("Running Arm 4 (--storage.v3 v2 + sx + Parallel evm2 16 threads)...");
-    let r4 = spawn_worker(&exe, "v3-v2-sx-par16", scale, blocks, txs_per_block, &d4);
+    let r4 = spawn_worker(
+        &exe,
+        "v3-v2-sx-par16",
+        scale,
+        num_signers,
+        blocks,
+        txs_per_block,
+        instances,
+        &d4,
+        false,
+    );
     let _ = std::fs::remove_dir_all(&d4);
 
     let d5 = run_root.path().join("arm_v3_v2_sx_par32");
     copy_dir_recursive(&v3_base, &d5);
     evict_dir_page_cache(&d5);
     eprintln!("Running Arm 5 (--storage.v3 v2 + sx + Parallel evm2 32 threads)...");
-    let r5 = spawn_worker(&exe, "v3-v2-sx-par32", scale, blocks, txs_per_block, &d5);
+    let r5 = spawn_worker(
+        &exe,
+        "v3-v2-sx-par32",
+        scale,
+        num_signers,
+        blocks,
+        txs_per_block,
+        instances,
+        &d5,
+        false,
+    );
     let _ = std::fs::remove_dir_all(&d5);
+
+    let mut extra_reports: Vec<WorkerReport> = Vec::new();
+    if pipelined_root {
+        let d6 = run_root.path().join("arm_v3_v2_sx_par16_pipe");
+        copy_dir_recursive(&v3_base, &d6);
+        evict_dir_page_cache(&d6);
+        eprintln!("Running Arm 6 (--storage.v3 v2 + sx + Parallel evm2 16t + pipelined EvmdbTrie root)...");
+        let r6 = spawn_worker(
+            &exe,
+            "v3-v2-sx-par16",
+            scale,
+            num_signers,
+            blocks,
+            txs_per_block,
+            instances,
+            &d6,
+            true,
+        );
+        let _ = std::fs::remove_dir_all(&d6);
+        extra_reports.push(r6);
+
+        let d7 = run_root.path().join("arm_v3_v2_sx_par32_pipe");
+        copy_dir_recursive(&v3_base, &d7);
+        evict_dir_page_cache(&d7);
+        eprintln!("Running Arm 7 (--storage.v3 v2 + sx + Parallel evm2 32t + pipelined EvmdbTrie root)...");
+        let r7 = spawn_worker(
+            &exe,
+            "v3-v2-sx-par32",
+            scale,
+            num_signers,
+            blocks,
+            txs_per_block,
+            instances,
+            &d7,
+            true,
+        );
+        let _ = std::fs::remove_dir_all(&d7);
+        extra_reports.push(r7);
+    }
     let _ = std::fs::remove_dir_all(&v3_base);
 
-    let reports = [&r1, &r2, &r3, &r4, &r5];
+    let mut reports: Vec<&WorkerReport> = vec![&r1, &r2, &r3, &r4, &r5];
+    for r in &extra_reports {
+        reports.push(r);
+    }
     for (idx, r) in reports.iter().enumerate().skip(1) {
         let arm_no = idx + 1;
         assert_eq!(r1.init_root, r.init_root, "init_root mismatch Arm 1 vs Arm {arm_no}");
@@ -2847,8 +3744,9 @@ fn main() {
     }
 
     println!(
-        "BIT-EXACT VERIFIED: {blocks}/{blocks} blocks ({} txs) match 100% across ALL 5 arms on state_root & block_hash (final state_root={:#x})",
+        "BIT-EXACT VERIFIED: {blocks}/{blocks} blocks ({} txs) match 100% across ALL {} arms on state_root & block_hash (final state_root={:#x})",
         r1.total_txs,
+        reports.len(),
         r1.block_roots.last().copied().unwrap_or_default()
     );
     println!();
@@ -2901,4 +3799,11 @@ fn main() {
         r2.exec_ms / r4.exec_ms,
         r2.exec_ms / r5.exec_ms,
     );
+    if extra_reports.len() == 2 {
+        println!(
+            "Pipelined-root speedups vs Arm 1 (MDBX): Arm 6 (16t pipe) = {:.2}x | Arm 7 (32t pipe) = {:.2}x",
+            extra_reports[0].e2e_tps / r1.e2e_tps,
+            extra_reports[1].e2e_tps / r1.e2e_tps,
+        );
+    }
 }
