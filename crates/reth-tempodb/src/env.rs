@@ -206,6 +206,7 @@ pub(crate) struct TempoDbInner {
     pub(crate) path: PathBuf,
     pub(crate) store: Arc<EvmdbDiskStore>,
     pub(crate) radix: Arc<EvmdbRadixStore>,
+    pub(crate) archive: RwLock<Option<Arc<crate::archive::TempoArchiveProvider>>>,
     pub(crate) trie_dir: PathBuf,
     pub(crate) has_radix_state: AtomicBool,
     pub(crate) config: TempoDbConfig,
@@ -291,6 +292,7 @@ impl TempoDbEnv {
             path: dir,
             store: Arc::new(store),
             radix: Arc::new(radix),
+            archive: RwLock::new(None),
             trie_dir,
             has_radix_state: AtomicBool::new(has_radix_state),
             config,
@@ -318,6 +320,22 @@ impl TempoDbEnv {
     #[inline]
     pub fn radix(&self) -> &Arc<EvmdbRadixStore> {
         &self.inner.radix
+    }
+
+    /// Attaches a [`crate::TempoArchiveProvider`] (`--storage.v3-history`) so state checkpoints
+    /// coordinate `evmdb_checkpoint_block` (`C`) with the archive manifest (`S >= C`).
+    pub fn attach_archive(&self, archive: Arc<crate::archive::TempoArchiveProvider>) {
+        *self.inner.archive.write() = Some(archive);
+    }
+
+    /// Detaches any attached [`crate::TempoArchiveProvider`].
+    pub fn detach_archive(&self) {
+        *self.inner.archive.write() = None;
+    }
+
+    /// Returns the attached [`crate::TempoArchiveProvider`], if `--storage.v3-history` is active.
+    pub fn archive(&self) -> Option<Arc<crate::archive::TempoArchiveProvider>> {
+        self.inner.archive.read().clone()
     }
 
     /// Directory reserved for the bounded-RAM CLOCK `EvmdbTrie` (`DiskMerkleSlabs`).
@@ -495,6 +513,22 @@ impl TempoDbEnv {
         state_root: B256,
         static_file_tip: u64,
     ) -> eyre::Result<CheckpointReceipt> {
+        let attached_archive = self.archive();
+        if let Some(ref archive) = attached_archive {
+            let manifest = archive.manifest()?;
+            if manifest.has_blocks {
+                if checkpoint_block > manifest.static_tip_block {
+                    eyre::bail!(
+                        "archive checkpoint invariant violated: checkpoint_block ({checkpoint_block}) > archive static_tip_block ({})",
+                        manifest.static_tip_block
+                    );
+                }
+            } else if checkpoint_block > 0 {
+                eyre::bail!(
+                    "archive checkpoint invariant violated: checkpoint_block ({checkpoint_block}) > empty archive"
+                );
+            }
+        }
         self.inner.l0_only_dup.write().clear();
         if self.has_radix_state() {
             let _ = self
@@ -520,6 +554,11 @@ impl TempoDbEnv {
             .map_err(|e| eyre::eyre!("evmdb-disk flush_checkpoint failed: {e}"))?;
         self.inner.l0_only_dup.write().clear();
         self.inner.checkpoints.fetch_add(1, Ordering::Relaxed);
+        if let Some(ref archive) = attached_archive
+            && archive.manifest()?.has_blocks
+        {
+            archive.set_evmdb_checkpoint(checkpoint_block)?;
+        }
         Ok(receipt)
     }
 

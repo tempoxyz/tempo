@@ -13,6 +13,7 @@
 //! - `TempoDbBoundedTrie` & `TempoDbParallelRoot`: Bounded-RAM CLOCK `EvmdbTrie` + 16-shard
 //!   AVX-512F Keccak-256 `ParallelR3` Ethereum MPT engine (zero trie DB writes under `--storage.v3`).
 
+mod archive;
 mod async_batcher;
 mod codec;
 mod cursor;
@@ -24,6 +25,14 @@ mod radix_view;
 mod tempo_db;
 mod tx;
 
+pub use archive::{
+    ARCHIVE_MANIFEST_FILENAME, AccountChangeEntry, ArchiveBlockInput, ArchiveIoBackend,
+    ArchiveTxInput, BlockData, DEFAULT_ARCHIVE_BUFFER_SIZE, DEFAULT_ARCHIVE_QUEUE_DEPTH,
+    DEFAULT_READ_POOL_QD_PER_RING, EngineConfig, EngineStats, HistoryConfig, HistoryInfo, IoStats,
+    Manifest, PrunePlan, StaticConfig, StorageChangeEntry, TempoArchiveConfig,
+    TempoArchiveProvider, TxIndexMode, TxRecord, encode_block_data, from_reth_history_info,
+    to_reth_history_info,
+};
 pub use async_batcher::{
     AsyncBatcherPool, AsyncBatcherReport, AsyncEvmdbBatcher, AsyncRadixFiberDb,
 };

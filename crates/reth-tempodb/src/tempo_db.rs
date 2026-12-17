@@ -119,6 +119,15 @@ impl TempoDb {
         Self::Evmdb(db)
     }
 
+    /// Returns the attached [`crate::TempoArchiveProvider`] when running `--storage.v3 --storage.v3-history`.
+    #[inline]
+    pub fn archive(&self) -> Option<Arc<crate::archive::TempoArchiveProvider>> {
+        match self {
+            Self::Mdbx(_) => None,
+            Self::Evmdb(env) => env.archive(),
+        }
+    }
+
     /// Returns `true` if backed by `evmdb` (`--storage.v3`).
     #[inline]
     pub const fn is_evmdb(&self) -> bool {

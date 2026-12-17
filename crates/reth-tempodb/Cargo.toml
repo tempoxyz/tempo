@@ -22,6 +22,13 @@ tempodb-io = { git = "https://github.com/gakonst/evmdb", rev = "5ed770d47c12b448
 tempodb-hot = { git = "https://github.com/gakonst/evmdb", rev = "5ed770d47c12b4488e3a621681ceae68e059c711" }
 tempodb-r3 = { git = "https://github.com/gakonst/evmdb", rev = "5ed770d47c12b4488e3a621681ceae68e059c711" }
 
+archive-primitives.workspace = true
+archive-io.workspace = true
+archive-manifest.workspace = true
+archive-static.workspace = true
+archive-index.workspace = true
+archive-engine.workspace = true
+
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
@@ -31,6 +38,7 @@ eyre.workspace = true
 metrics.workspace = true
 parking_lot.workspace = true
 rayon.workspace = true
+reth-codecs.workspace = true
 reth-db.workspace = true
 reth-db-api.workspace = true
 reth-primitives-traits.workspace = true
@@ -46,6 +54,7 @@ alloy-genesis.workspace = true
 alloy-signer.workspace = true
 alloy-signer-local = { workspace = true, features = ["mnemonic"] }
 alloy-sol-types.workspace = true
+libc.workspace = true
 reth-chainspec.workspace = true
 reth-db-common = { git = "https://github.com/paradigmxyz/reth", rev = "94cda3c9c353696cee0f924874681818088a494b" }
 reth-node-builder.workspace = true
@@ -55,10 +64,12 @@ reth-execution-types.workspace = true
 reth-node-api.workspace = true
 reth-provider.workspace = true
 reth-stages-types.workspace = true
+reth-static-file-types.workspace = true
 reth-storage-overlay.workspace = true
 reth-tasks.workspace = true
 reth-trie-db.workspace = true
 reth-trie-sparse.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 tikv-jemallocator = "0.6.1"
 tempo-chainspec = { workspace = true, features = ["default"] }
