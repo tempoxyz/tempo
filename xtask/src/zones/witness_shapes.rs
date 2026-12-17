@@ -3,15 +3,12 @@
 //! deposits that make a Zone verify both proof shapes. It whitelists two ground accounts on a new
 //! policy, whose `policy_set` keys share a trie path prefix and so hang below an extension.
 //!
-//! On the Zone, it approves two ground spenders whose pathUSD allowance keys hang below an
-//! extension, then sets and clears an allowance diverging inside it within one block. That block
-//! writes zero to a slot absent at an extension, which provers before reth#28671 can only apply
-//! when the witness keeps the extension's child.
+//! On the Zone, it sets and clears, within one block, a pathUSD allowance absent at an extension:
+//! provers before reth#28671 apply that zero write only if the witness keeps the extension's child.
 
 use alloy::{
     primitives::{Address, B256, U256, keccak256},
     providers::{Provider, ProviderBuilder},
-    rpc::types::EIP1186AccountProofResponse,
 };
 use alloy_rlp::Decodable as _;
 use alloy_trie::{Nibbles, nodes::TrieNode};
@@ -30,9 +27,6 @@ const PREFIX: usize = 3;
 
 /// Nibbles the two Zone allowance keys share: deep enough that no other Zone pathUSD key does.
 const ZONE_PREFIX: usize = 6;
-
-/// Gas limit for the free Zone approvals.
-const ZONE_GAS: u64 = 1_000_000;
 
 #[derive(Debug, clap::Parser)]
 pub(crate) struct WitnessShapes {
@@ -60,7 +54,7 @@ async fn proof_ends<N: alloy::network::Network>(
     address: Address,
     slots: Vec<B256>,
 ) -> eyre::Result<Vec<TrieNode>> {
-    let proof: EIP1186AccountProofResponse = tokio::time::timeout(
+    let proof = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         provider.get_proof(address, slots),
     )
@@ -92,7 +86,7 @@ impl WitnessShapes {
         let signer = parse_private_key(&self.private_key)?;
         let admin = signer.address();
         let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
-            .wallet(signer)
+            .wallet(signer.clone())
             .connect(&normalize_http_rpc(&self.l1_rpc_url))
             .await?;
         let registry = TIP403Registry::new(TIP403_REGISTRY_ADDRESS, &provider);
@@ -114,20 +108,13 @@ impl WitnessShapes {
         // there below an extension, unless an existing key shares it: the proofs catch that.
         let first = grind(0, whitelisted, |_| true);
         let prefix = path(whitelisted(first));
-        let shares = |p: &Nibbles, len: usize| p.common_prefix_length(&prefix) >= len;
-        let second = grind(1, whitelisted, |p| {
-            shares(p, PREFIX) && p.get_unchecked(PREFIX) != prefix.get_unchecked(PREFIX)
-        });
-        let children = [
-            prefix.get_unchecked(PREFIX),
-            path(whitelisted(second)).get_unchecked(PREFIX),
-        ];
+        let parts = |p: &Nibbles, at| p.common_prefix_length(&prefix) == at;
+        let second = grind(1, whitelisted, |p| parts(p, PREFIX));
+        let second_child = path(whitelisted(second)).get_unchecked(PREFIX);
         // Diverging inside the extension ends at it; below it, an unused nibble is empty.
-        let extension = grind(2, receive, |p| {
-            shares(p, PREFIX - 1) && p.get_unchecked(PREFIX - 1) != prefix.get_unchecked(PREFIX - 1)
-        });
+        let extension = grind(2, receive, |p| parts(p, PREFIX - 1));
         let empty_child = grind(3, receive, |p| {
-            shares(p, PREFIX) && !children.contains(&p.get_unchecked(PREFIX))
+            parts(p, PREFIX) && p.get_unchecked(PREFIX) != second_child
         });
         for account in [first, second] {
             let receipt = registry
@@ -147,41 +134,29 @@ impl WitnessShapes {
             ),
             "an existing registry key shares the ground prefix"
         );
-        let zone_block = self.clear_absent_allowance(admin).await?;
-        println!(
-            "{}",
-            serde_json::json!({ "recipients": [extension, empty_child], "zone_block": zone_block })
-        );
-        Ok(())
-    }
-
-    /// Approves two spenders whose allowance keys share `ZONE_PREFIX` nibbles, then sets and
-    /// clears, in one Zone block, an allowance diverging inside their extension. Returns the block.
-    async fn clear_absent_allowance(&self, owner: Address) -> eyre::Result<u64> {
         let zone = ProviderBuilder::new()
-            .wallet(parse_private_key(&self.private_key)?)
+            .wallet(signer)
             .connect(&normalize_http_rpc(&self.zone_rpc_url))
             .await?;
         let token = ITIP20::new(PATH_USD_ADDRESS, &zone);
-        let owner_slot = owner.mapping_slot(tip20_slots::ALLOWANCES);
+        let owner_slot = admin.mapping_slot(tip20_slots::ALLOWANCES);
         let allowance = |spender: Address| spender.mapping_slot(owner_slot);
         let first = grind(4, allowance, |_| true);
         let prefix = path(allowance(first));
-        let shares = |p: &Nibbles, len| p.common_prefix_length(&prefix) == len;
-        let second = grind(5, allowance, |p| shares(p, ZONE_PREFIX));
-        let split = grind(6, allowance, |p| shares(p, ZONE_PREFIX - 2));
+        let parts = |p: &Nibbles, at| p.common_prefix_length(&prefix) == at;
+        let split = grind(6, allowance, |p| parts(p, ZONE_PREFIX - 2));
         let approve = async |spender, amount, nonce| {
             token
                 .approve(spender, U256::from(amount))
                 .nonce(nonce)
                 .gas_price(0)
-                .gas(ZONE_GAS)
+                .gas(1_000_000)
                 .send()
                 .await
                 .map(|pending| pending.with_timeout(Some(std::time::Duration::from_secs(60))))
         };
-        let mut nonce = zone.get_transaction_count(owner).await?;
-        for spender in [first, second] {
+        let mut nonce = zone.get_transaction_count(admin).await?;
+        for spender in [first, grind(5, allowance, |p| parts(p, ZONE_PREFIX))] {
             let receipt = approve(spender, 1, nonce).await?.get_receipt().await?;
             check(&receipt, "Zone approve")?;
             nonce += 1;
@@ -192,7 +167,7 @@ impl WitnessShapes {
             "an existing Zone pathUSD key shares the ground prefix"
         );
         // Sent back to back so the builder usually takes both: retry when they land apart.
-        for _ in 0..5 {
+        for attempt in 1.. {
             let set = approve(split, 1, nonce).await?;
             let clear = approve(split, 0, nonce + 1).await?;
             let (set, clear) = (set.get_receipt().await?, clear.get_receipt().await?);
@@ -200,11 +175,17 @@ impl WitnessShapes {
             check(&clear, "Zone approve")?;
             nonce += 2;
             if set.block_number == clear.block_number {
-                return set
-                    .block_number
-                    .ok_or_eyre("receipt without a block number");
+                break;
             }
+            ensure!(
+                attempt < 5,
+                "Zone approvals kept landing in different blocks"
+            );
         }
-        eyre::bail!("Zone approvals kept landing in different blocks")
+        println!(
+            "{}",
+            serde_json::json!({ "recipients": [extension, empty_child] })
+        );
+        Ok(())
     }
 }
