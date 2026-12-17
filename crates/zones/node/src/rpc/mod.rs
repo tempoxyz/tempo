@@ -110,22 +110,25 @@ use zone_primitives::constants::MAX_WITHDRAWAL_GAS_LIMIT;
 use zone_rpc::{
     auth::AuthContext,
     filter::LogScope,
+    status::StatusIndex,
     types::{
         ActiveLeaderInfo, AuthorizationTokenInfoResponse, BoundDecryptionKey, BoxEyreFut, BoxFut,
-        DecryptionKeyCandidate, DecryptionKeyStatus, DeriveDepositAddressesRequest,
+        DecryptionKeyCandidate, DecryptionKeyStatus, DepositStatus, DeriveDepositAddressesRequest,
         DeriveDepositAddressesResponse, EstimateWithdrawalFeeRequest,
         EstimateWithdrawalFeeResponse, ForceRecoveryResponse, JsonRpcError, LocalSequencerInfo,
         MAX_DERIVE_DEPOSIT_ADDRESSES, PeerTipInfo, SequencerInfoResponse, SequencerPeerInfo,
-        SequencerProgress, SequencerReadiness, SetLeaderResponse, ZoneExecutionWitness,
-        ZoneInfoResponse, internal, raw_null, raw_zero, to_raw,
+        SequencerProgress, SequencerReadiness, SetLeaderResponse, WithdrawalStatus,
+        ZoneExecutionWitness, ZoneInfoResponse, internal, raw_null, raw_zero, to_raw,
     },
 };
 
 use crate::{follower::PeerTipRegistry, forced_recovery, role::SharedRoleStatus};
 
 mod read_access;
+mod status_index;
 
 use read_access::ReadAccess;
+pub(crate) use status_index::follow_status_index;
 
 /// Retries of `eth_getMultiProof` while the serving L1 node has not imported the block.
 ///
@@ -207,7 +210,7 @@ impl SequencerRpcContext {
     }
 }
 
-/// Public, authentication-independent Zone metadata methods.
+/// Public, authentication-independent Zone methods.
 #[rpc(server, namespace = "zone")]
 pub(crate) trait ZoneApi {
     /// Returns metadata for this Zone.
@@ -217,6 +220,16 @@ pub(crate) trait ZoneApi {
     /// Returns the encryption key active at the current Tempo L1 head.
     #[method(name = "getEncryptionKey")]
     async fn get_encryption_key(&self) -> RpcResult<ZonePortal::encryptionKeyAtBlockReturn>;
+
+    /// Returns the outcome of the deposit queue entry with `deposit_hash`, or `None` if the node
+    /// does not know it.
+    #[method(name = "getDepositStatus")]
+    fn get_deposit_status(&self, deposit_hash: B256) -> RpcResult<Option<DepositStatus>>;
+
+    /// Returns the outcome of the user withdrawal with `sender_tag`, or `None` if the node does
+    /// not know it.
+    #[method(name = "getWithdrawalStatus")]
+    fn get_withdrawal_status(&self, sender_tag: B256) -> RpcResult<Option<WithdrawalStatus>>;
 }
 
 /// Public Zone API backed directly by the node and Tempo L1 providers.
@@ -227,6 +240,7 @@ pub(crate) struct OperatorZoneApi<P> {
     portal_address: Address,
     l1_provider: DynProvider<TempoNetwork>,
     zone_provider: P,
+    status: Arc<parking_lot::RwLock<StatusIndex>>,
 }
 
 impl<P> OperatorZoneApi<P> {
@@ -236,6 +250,7 @@ impl<P> OperatorZoneApi<P> {
         portal_address: Address,
         l1_provider: DynProvider<TempoNetwork>,
         zone_provider: P,
+        status: Arc<parking_lot::RwLock<StatusIndex>>,
     ) -> Self {
         Self {
             zone_id,
@@ -243,6 +258,7 @@ impl<P> OperatorZoneApi<P> {
             portal_address,
             l1_provider,
             zone_provider,
+            status,
         }
     }
 }
@@ -273,6 +289,14 @@ where
         encryption_key(self.portal_address, &self.l1_provider)
             .await
             .map_err(operator_rpc_error)
+    }
+
+    fn get_deposit_status(&self, deposit_hash: B256) -> RpcResult<Option<DepositStatus>> {
+        Ok(self.status.read().deposit_status(deposit_hash))
+    }
+
+    fn get_withdrawal_status(&self, sender_tag: B256) -> RpcResult<Option<WithdrawalStatus>> {
+        Ok(self.status.read().withdrawal_status(sender_tag))
     }
 }
 
@@ -1132,20 +1156,25 @@ pub struct ZoneRpc<Api: EthApiTypes> {
     l1_provider: DynProvider<TempoNetwork>,
     /// Reads Tempo commitments through the node's L1 state cache.
     l1_state: L1StateProvider,
+    /// Deposit and withdrawal outcomes served by `zone_getDepositStatus` and
+    /// `zone_getWithdrawalStatus`.
+    status: Arc<parking_lot::RwLock<StatusIndex>>,
     /// Maps filter IDs to their owners. The reth filter registry remains the source of truth for
     /// filter liveness.
     filter_owners: Arc<Mutex<HashMap<FilterId, FilterOwner>>>,
 }
 
 impl<Api: EthApiTypes + 'static> ZoneRpc<Api> {
-    /// Wrap reth's [`EthHandlers`] (api + filter + pubsub), an L1 provider, and the node's L1 state
-    /// cache, which commitment reads share with execution.
+    /// Wrap reth's [`EthHandlers`] (api + filter + pubsub), an L1 provider, the node's L1 state
+    /// cache, which commitment reads share with execution, and the node's deposit and withdrawal
+    /// status index.
     pub fn new(
         eth: EthHandlers<Api>,
         config: zone_rpc::RedactedRpcConfig,
         enabled_tokens: EnabledTokenRegistry,
         l1_provider: DynProvider<TempoNetwork>,
         l1_state_cache: L1StateCache,
+        status: Arc<parking_lot::RwLock<StatusIndex>>,
     ) -> Self {
         let l1_state = L1StateProvider::new_raw(
             L1StateProviderConfig::default(),
@@ -1159,6 +1188,7 @@ impl<Api: EthApiTypes + 'static> ZoneRpc<Api> {
             enabled_tokens,
             l1_provider,
             l1_state,
+            status,
             filter_owners: Arc::new(Mutex::new(HashMap::new())),
         };
         rpc.spawn_filter_owner_pruner();
@@ -1902,6 +1932,16 @@ where
             .await?;
             to_raw(&info)
         })
+    }
+
+    fn zone_get_deposit_status(&self, deposit_hash: B256, _auth: AuthContext) -> BoxFut<'_> {
+        let status = self.status.read().deposit_status(deposit_hash);
+        Box::pin(async move { to_raw(&status) })
+    }
+
+    fn zone_get_withdrawal_status(&self, sender_tag: B256, _auth: AuthContext) -> BoxFut<'_> {
+        let status = self.status.read().withdrawal_status(sender_tag);
+        Box::pin(async move { to_raw(&status) })
     }
 
     fn zone_get_encryption_key(&self, _auth: AuthContext) -> BoxFut<'_> {
@@ -2865,13 +2905,18 @@ mod tests {
             Address::repeat_byte(0x11),
             l1_provider,
             Arc::new(reth_provider::test_utils::MockEthProvider::default()),
+            Arc::new(parking_lot::RwLock::new(StatusIndex::new(
+                Address::repeat_byte(0x11),
+            ))),
         )
         .into_rpc();
 
         let methods = module.method_names().collect::<HashSet<_>>();
-        assert_eq!(methods.len(), 2);
+        assert_eq!(methods.len(), 4);
         assert!(methods.contains("zone_getZoneInfo"));
         assert!(methods.contains("zone_getEncryptionKey"));
+        assert!(methods.contains("zone_getDepositStatus"));
+        assert!(methods.contains("zone_getWithdrawalStatus"));
         assert!(!methods.contains("zone_getAuthorizationTokenInfo"));
     }
 

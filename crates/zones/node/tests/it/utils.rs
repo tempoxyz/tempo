@@ -1460,12 +1460,16 @@ impl ZoneTestNode {
             let l1_provider = rpc_l1_provider.clone();
             let l1_state_cache = rpc_l1_state_cache.clone();
             Box::pin(async move {
+                let status = Arc::new(parking_lot::RwLock::new(
+                    zone_node::rpc::status::StatusIndex::new(config.zone_portal),
+                ));
                 Ok(Arc::new(zone_node::rpc::ZoneRpc::new(
                     eth_handlers,
                     config,
                     enabled_tokens,
                     l1_provider,
                     l1_state_cache,
+                    status,
                 )) as Arc<dyn zone_node::rpc::ZoneRpcApi>)
             })
                 as Pin<Box<dyn Future<Output = eyre::Result<Arc<dyn zone_node::rpc::ZoneRpcApi>>>>>

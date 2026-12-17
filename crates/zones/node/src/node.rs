@@ -19,7 +19,7 @@ use crate::{
     },
     rpc::{
         NodeZoneDebugApi, OperatorWeb3Api, OperatorZoneApi, SequencerRpcContext,
-        ZoneApiServer as _, ZoneRpc, ZoneRpcApi, operator_get_code_module,
+        ZoneApiServer as _, ZoneRpc, ZoneRpcApi, follow_status_index, operator_get_code_module,
         operator_zone_rpc_module, start_redacted_rpc,
     },
     settlement_attestation::AttestationContext,
@@ -113,7 +113,7 @@ use zone_payload::{
     ZonePayloadAttributes, ZonePayloadFactory, ZonePayloadTypes, validate_transfer_calls,
 };
 use zone_primitives::constants::{decode_l1_chain_id, zone_chain_id};
-use zone_rpc::ZoneDebugApiRpcServer;
+use zone_rpc::{ZoneDebugApiRpcServer, status::StatusIndex};
 use zone_sequencer::{
     BatchAnchorConfig, ProofCollectorConfig, ProofCollectorHandle, ProverAddresses,
     SettlementManager, SettlementProver, SettlementProverConfig, WithdrawalBatchLimits,
@@ -826,12 +826,24 @@ where
         let payload_builder = ctx.node.payload_builder_handle().clone();
         let operator_rpc_slot = sequencer_rpc_slot.clone();
         let operator_rpc_provider = provider.clone();
+        let status_index = Arc::new(parking_lot::RwLock::new(StatusIndex::new(
+            self.portal_address,
+        )));
+        if !self.portal_address.is_zero() {
+            task_executor.spawn_task(follow_status_index(
+                provider.clone(),
+                l1_provider.clone(),
+                self.portal_address,
+                status_index.clone(),
+            ));
+        }
         let operator_zone_api = OperatorZoneApi::new(
             self.redacted_rpc_config.zone_id,
             chain_id,
             self.portal_address,
             l1_provider.clone(),
             provider.clone(),
+            status_index.clone(),
         );
         let portal_address = self.portal_address;
         let get_code_l1_state = L1StateProvider::new_raw(
@@ -963,6 +975,7 @@ where
             self.l1_config.portal_address,
             self.enabled_tokens.clone(),
             self.l1_state_cache.clone(),
+            status_index,
             chain_id,
             max_response_size,
         )
@@ -1565,6 +1578,7 @@ where
         portal_address: Address,
         enabled_tokens: EnabledTokenRegistry,
         l1_state_cache: L1StateCache,
+        status_index: Arc<parking_lot::RwLock<StatusIndex>>,
         chain_id: u64,
         max_response_size: usize,
     ) -> eyre::Result<()> {
@@ -1585,6 +1599,7 @@ where
             enabled_tokens,
             l1_provider,
             l1_state_cache,
+            status_index,
         ));
         let local_addr = start_redacted_rpc(redacted_rpc_config, api).await?;
         info!(target: "reth::cli", %local_addr, "Redacted zone RPC server started");
