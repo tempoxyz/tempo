@@ -446,17 +446,17 @@ smolgen = { version = "0.1.2", features = ["build", "cargo", "emit_and_set", "gi
 [patch.crates-io]
 # LLVM 23 support is not released yet.
 inkwell = { git = "https://github.com/TheDan64/inkwell", rev = "c9d9734ae17dbaf1d9902dab3b8ee9d2041781ff" }
-evm2 = { path = "/mnt/nvme/work/evm2/crates/evm2" }
-evm2-macros = { path = "/mnt/nvme/work/evm2/crates/macros" }
-evm2-inspectors = { path = "/mnt/nvme/work/evm2/crates/inspectors" }
-evm2-jit = { path = "/mnt/nvme/work/evm2/crates/jit" }
-evm2-jit-backend = { path = "/mnt/nvme/work/evm2/crates/jit/backend" }
-evm2-jit-build = { path = "/mnt/nvme/work/evm2/crates/jit/build" }
-evm2-jit-builtins = { path = "/mnt/nvme/work/evm2/crates/jit/builtins" }
-evm2-jit-codegen = { path = "/mnt/nvme/work/evm2/crates/jit/codegen" }
-evm2-jit-context = { path = "/mnt/nvme/work/evm2/crates/jit/context" }
-evm2-jit-llvm = { path = "/mnt/nvme/work/evm2/crates/jit/llvm" }
-evm2-jit-runtime = { path = "/mnt/nvme/work/evm2/crates/jit/runtime" }
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "a53642eb0a61b03855c9e94c5032ee8902b9d75c" }
+evm2-macros = { git = "https://github.com/alloy-rs/evm2", rev = "a53642eb0a61b03855c9e94c5032ee8902b9d75c" }
+evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "a53642eb0a61b03855c9e94c5032ee8902b9d75c" }
+evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "a53642eb0a61b03855c9e94c5032ee8902b9d75c" }
+evm2-jit-backend = { git = "https://github.com/alloy-rs/evm2", rev = "a53642eb0a61b03855c9e94c5032ee8902b9d75c" }
+evm2-jit-build = { git = "https://github.com/alloy-rs/evm2", rev = "a53642eb0a61b03855c9e94c5032ee8902b9d75c" }
+evm2-jit-builtins = { git = "https://github.com/alloy-rs/evm2", rev = "a53642eb0a61b03855c9e94c5032ee8902b9d75c" }
+evm2-jit-codegen = { git = "https://github.com/alloy-rs/evm2", rev = "a53642eb0a61b03855c9e94c5032ee8902b9d75c" }
+evm2-jit-context = { git = "https://github.com/alloy-rs/evm2", rev = "a53642eb0a61b03855c9e94c5032ee8902b9d75c" }
+evm2-jit-llvm = { git = "https://github.com/alloy-rs/evm2", rev = "a53642eb0a61b03855c9e94c5032ee8902b9d75c" }
+evm2-jit-runtime = { git = "https://github.com/alloy-rs/evm2", rev = "a53642eb0a61b03855c9e94c5032ee8902b9d75c" }
 
 # [patch."https://github.com/paradigmxyz/reth"]
 # reth-basic-payload-builder = { path = "../reth/crates/payload/basic" }
