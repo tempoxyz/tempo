@@ -101,6 +101,8 @@ engine = ["dep:tempo-payload-types", "dep:rayon"]
 genesis = ["dep:alloy-genesis", "dep:eyre"]
 # Native EVM2 JIT compilation; building requires LLVM.
 jit = ["dep:evm2-jit", "reth-evm-ethereum/jit"]
+# Fuzz and DST builds: build evm2's lazy globals at load so coverage depends only on the input.
+fuzz = []
 
 [[bench]]
 name = "tip20_execution"
