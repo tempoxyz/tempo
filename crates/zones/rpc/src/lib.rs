@@ -16,6 +16,7 @@ mod metrics;
 pub mod policy;
 pub mod provider;
 pub mod server;
+pub mod status;
 pub mod subscription;
 pub mod types;
 mod ws;

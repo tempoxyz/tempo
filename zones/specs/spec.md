@@ -1048,7 +1048,7 @@ Keychain keys allow session keys and scoped access keys to authenticate to the R
 
 The RPC uses a default-deny model. Any method not explicitly listed returns `-32601` (method not found). Exposed methods fall into two categories:
 
-**Allowed.** `eth_chainId`, `eth_blockNumber`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_getBlockByNumber` and `eth_getBlockByHash` (without full transactions), `eth_syncing`, `eth_coinbase`, `net_version`, `net_listening`, `web3_clientVersion`, `web3_sha3`, `zone_getAuthorizationTokenInfo`, `zone_getZoneInfo`, `zone_getEncryptionKey`, and `zone_estimateWithdrawalFee`.
+**Allowed.** `eth_chainId`, `eth_blockNumber`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_getBlockByNumber` and `eth_getBlockByHash` (without full transactions), `eth_syncing`, `eth_coinbase`, `net_version`, `net_listening`, `web3_clientVersion`, `web3_sha3`, `zone_getAuthorizationTokenInfo`, `zone_getZoneInfo`, `zone_getEncryptionKey`, `zone_estimateWithdrawalFee`, `zone_getDepositStatus`, and `zone_getWithdrawalStatus`.
 
 **Recipient- or creator-scoped.** `zone_deriveDepositAddresses` derives TIP-1094 deposit addresses only for a master ID whose recipient or registration-named creator is the authenticated account, from the last settled zone block. The response names the master ID's recipient and creator.
 
@@ -1090,7 +1090,7 @@ Sequencers and operators retrieve full block data from the unrestricted RPC on p
 
 ### Event Filtering
 
-Every log query names one account in its indexed address topics: the authenticated caller when it names the caller, and otherwise the only address its first, or else its second, indexed topic names. A query for `MasterRegistered` alone may instead name the account in its third indexed topic, the creator; a query whose only address is the address registry and that omits topic0 asks for `MasterRegistered` alone. Queries naming no account this way are rejected. Results are restricted to events where that account is a relevant party:
+Every log query names one account in its indexed address topics: the authenticated caller when it names the caller, and otherwise the only address its first, or else its second, indexed topic names. A query for only `MasterRegistered`, `DepositProcessed` and the T16 `DepositFailed` may instead name the account in its third indexed topic, the creator or the recipient; a query whose only address is the address registry and that omits topic0 asks for `MasterRegistered` alone. Queries naming no account this way are rejected. Results are restricted to events where that account is a relevant party:
 
 | Event | Relevant if |
 |-------|-------------|
@@ -1101,10 +1101,15 @@ Every log query names one account in its indexed address topics: the authenticat
 | `Burn(from, amount)` | `from == account` |
 | `VirtualDepositProcessed(to, originator, depositHash, ...)` (zone inbox) | `to == account` |
 | `VirtualDepositFailed(to, originator, depositHash, ...)` (zone inbox) | `to == account` |
+| `DepositProcessed(depositHash, sender, to, ...)` (zone inbox) | `to == account` |
+| `DepositFailed(depositHash, sender, token, amount)`, before T16 (zone inbox) | `sender == account` |
+| `DepositFailed(depositHash, sender, to, ..., reason)`, from T16 (zone inbox) | `to == account` (a zero `to` matches no account; `sender` never qualifies) |
+| `WithdrawalBounceBackProcessed(zoneFallbackRecipient, ...)`, both versions (zone inbox) | `zoneFallbackRecipient == account` |
+| `WithdrawalBounceBackPending(zoneFallbackRecipient, ...)`, both versions (zone inbox) | `zoneFallbackRecipient == account` |
 | `WithdrawalRequested(withdrawalIndex, sender, ...)` (zone outbox) | `sender == account` |
 | `MasterRegistered(recipient, masterId, creator, requestHash)` (address registry) | `recipient == account` OR `creator == account` (a zero creator matches no account) |
 
-All other events (system events, configuration events) are filtered out, except `ZoneIdentity` events in org queries. The two TIP-1094 virtual deposit result events count only when the zone inbox emitted them, `WithdrawalRequested` only when the zone outbox emitted it, and `MasterRegistered` only when the address registry emitted it. A creator never sees the virtual deposit result events of a master ID it created unless it is also the recipient. The `address` filter parameter must be a zone token address, the receive-policy guard, the zone inbox, the zone outbox, the address registry, or omitted, or be only `ZoneIdentity` for an org query. The RPC server injects topic filters to restrict indexed address parameters to the account, then post-filters results as a final pass. When the account is not the caller, a caller that may not read it gets no logs, without the logs being queried (see [Method Access Control](#method-access-control)).
+All other events (system events, configuration events) are filtered out, except `ZoneIdentity` events in org queries. The zone inbox events above count only when the zone inbox emitted them, `WithdrawalRequested` only when the zone outbox emitted it, and `MasterRegistered` only when the address registry emitted it. A creator never sees the virtual deposit result events of a master ID it created unless it is also the recipient, and a sender never sees the `DepositProcessed` or T16 `DepositFailed` of its deposit unless it is also the recipient, since a router can be the recorded sender of the deposits it forwards. The `address` filter parameter must be a zone token address, the receive-policy guard, the zone inbox, the zone outbox, the address registry, or omitted, or be only `ZoneIdentity` for an org query. The RPC server injects topic filters to restrict indexed address parameters to the account, then post-filters results as a final pass. When the account is not the caller, a caller that may not read it gets no logs, without the logs being queried (see [Method Access Control](#method-access-control)).
 
 From T15, an org query has `ZoneIdentity` as its only address and names one org ID in its first, or else its second, indexed topic. It returns that org's `ZoneIdentity` events: `OrgCreated`, `OrgAdminUpdated`, `L1TargetUpdated`, `L1PolicyUpdated` and `ReaderUpdated` naming the org first, `MemberAdded` and `MemberRemoved` naming it second, and `EdgeUpdated` naming it either way. `MemberRemoved` names the org the account left. Only the org's admin and its readers at the latest block may read them, and others get no logs, without the logs being queried. They then read all of the org's history.
 
@@ -1136,6 +1141,8 @@ operator RPC transports and the authenticated redacted RPC.
 | `zone_getEncryptionKey` | Operator RPC and authenticated redacted RPC | Returns the active sequencer encryption key at the current Tempo L1 head |
 | `zone_deriveDepositAddresses` | Authenticated redacted RPC only | Returns TIP-1094 deposit addresses, with the master ID's recipient and creator, for a master ID whose recipient or creator is the caller and up to 1024 user tags, using the registry and key versions at the zone block the portal last settled |
 | `zone_estimateWithdrawalFee` | Authenticated redacted RPC only | Simulates a withdrawal's callback on Tempo and returns the callback gas limit it needs with the withdrawal fee for it |
+| `zone_getDepositStatus` | Operator RPC and authenticated redacted RPC | Returns the outcome of the deposit queue entry with a `depositHash`, or `null` if the node does not know it |
+| `zone_getWithdrawalStatus` | Operator RPC and authenticated redacted RPC | Returns the outcome of the user withdrawal with a `senderTag`, or `null` if the node does not know it |
 
 `zone_getEncryptionKey` reads the active key directly from the portal at the current Tempo L1 head.
 Its response is:
@@ -1170,6 +1177,51 @@ gas limit that succeeds, stopping within 1.5% above it. Its response is:
 Amounts are in units of the withdrawn token and use JSON-RPC quantity encoding. The callback runs
 and fees are charged when the withdrawal is processed, so its gas use and the charged amounts can
 differ from the estimate.
+
+`zone_getDepositStatus(depositHash)` and `zone_getWithdrawalStatus(senderTag)` follow TIP-1201.
+Any authenticated caller may query any ID. The node records each deposit queue entry's outcome and
+each withdrawal's batch as it imports Zone blocks, and follows the portal's events on Tempo up to
+each imported Tempo block. From T16, a deposit bounce-back is linked to its deposit by the
+`depositHash` in the outbox's `DepositBounceBackRequested`, and to its refund on Tempo by the
+nonzero `depositHash` in `DepositBounceBack`, `DepositBounceBackPending` and `WithdrawalQueued`.
+Bounce-backs enqueued earlier, which name none, link to the failed entries of their `advanceTempo`
+that no `depositHash` names, in queue order, and to their refunds by queue order:
+`processWithdrawals` pays its entries in order and each ends in exactly one of
+`WithdrawalProcessed`, `DepositBounceBack`, `DepositBounceBackPending` or `WithdrawalQueued`,
+where such a refund names `depositHash = 0` or, before T16, no `depositHash`. A refund event
+naming a `depositHash` never pays a bounce-back linked to another deposit. A queued entry is
+followed by `(token, queueIndex)` through `QueuedWithdrawalPaid`. A failed user withdrawal's
+return to the Zone is linked by the `fallbackNonce` the portal's `WithdrawalBounceBack` carries. Responses never include a Zone recipient, memo, fallback recipient, failure
+reason, Zone block number or Zone transaction hash, and a withdrawal bounce-back that was minted
+and one held in the inbox are both `processed`. Their responses are:
+
+```ts
+type DepositStatus = {
+  id: Hex                      // depositHash
+  depositNumber: bigint
+  status: 'pending' | 'processed' | 'failed'
+  settled: boolean             // a BatchSubmitted reported lastProcessedDepositNumber >= depositNumber
+  refund: WithdrawalStatus | null  // a failed deposit's bounce-back, or null if not linked
+}
+
+type WithdrawalStatus = {
+  id: Hex                      // senderTag; for a refund, its deposit's depositHash
+  status: 'pending' | 'batched' | 'queued' | 'processed' | 'parked' | 'failed'
+  token: Address
+  amount: bigint               // for a refund, before the bounce-back fee
+  fee: bigint | null           // refund only, null until its first payout or park; 0 for user withdrawals
+  paid: bigint                 // delivered so far, after any fee
+  tempoTransactions: Hex[]     // up to 100 most recent Tempo transactions that paid, parked or failed it
+  tempoTransactionCount: bigint
+  bounceBack: DepositStatus | null // a failed user withdrawal's return to the Zone
+}
+```
+
+Quantities use JSON-RPC quantity encoding. The node keeps this index in its data directory, built
+from Zone genesis, and resumes from the last Zone block it indexed after a restart. A Zone reorg
+unwinds the index to the fork point. Responses reflect the last indexed Zone block: while the node
+catches up, for example when it first builds the index, a deposit queue entry that no indexed block
+imported, or a withdrawal that no indexed block requested, returns `null`.
 
 There are no state-changing methods via authorization token. Withdrawals require a signed transaction submitted via `eth_sendRawTransaction`.
 
