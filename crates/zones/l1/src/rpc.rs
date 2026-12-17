@@ -8,7 +8,7 @@ use tempo_alloy::TempoNetwork;
 use tower::{Layer, layer::util::Identity};
 use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
 
-/// Timeout for L1 RPC connects and head notifications.
+/// Timeout for L1 RPC connects, head notifications, and requests.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Connects an L1 [`RpcClient`] within [`TIMEOUT`], with optional WS reconnects.
@@ -46,14 +46,25 @@ where
             parsed.password().unwrap_or_default(),
         ));
     }
-    tokio::time::timeout(
+    with_timeout(
         TIMEOUT,
         RpcClient::builder()
             .layer(layer)
             .connect_with_config(url, config),
+        "L1 RPC connect timed out",
     )
     .await
-    .unwrap_or_else(|_| Err(TransportErrorKind::custom_str("L1 RPC connect timed out")))
+}
+
+/// Awaits an L1 `request`, failing with a transport error carrying `message` after `timeout`.
+pub(crate) async fn with_timeout<T>(
+    timeout: Duration,
+    request: impl IntoFuture<Output = TransportResult<T>>,
+    message: &str,
+) -> TransportResult<T> {
+    tokio::time::timeout(timeout, request)
+        .await
+        .unwrap_or_else(|_| Err(TransportErrorKind::custom_str(message)))
 }
 
 /// Connects an L1 [`DynProvider`] within [`TIMEOUT`], with optional WS reconnects.
