@@ -128,6 +128,8 @@ fn zone_inbox_t13_surface() -> eyre::Result<AbiSurface> {
         retired: JsonAbi::from_iter([
             zones::LegacyTempoAdvanced::abi().into(),
             zones::LegacyWithdrawalBounceBackProcessed::abi().into(),
+            zones::LegacyDepositFailed::abi().into(),
+            zones::LegacyWithdrawalBounceBackPending::abi().into(),
         ]),
     }
     .apply(IZoneInbox::abi::contract())?;
@@ -143,6 +145,8 @@ fn zone_portal_t13_surface() -> eyre::Result<AbiSurface> {
             ZonePortal::MAX_UNPROCESSED_DEPOSITSCall::abi().into(),
             ZonePortal::DepositBlockCapacityExceeded::abi().into(),
             zones::legacySubmitBatchCall::abi().into(),
+            ZonePortal::DepositBounceBack_0::abi().into(),
+            ZonePortal::DepositBounceBackPending_0::abi().into(),
         ]),
     }
     .apply(ZonePortal::abi::contract())?;
