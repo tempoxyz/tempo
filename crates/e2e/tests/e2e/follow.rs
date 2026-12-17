@@ -496,9 +496,24 @@ fn follower_progresses_over_devp2p_without_upstream(
 
 /// A follower relays the certificates it verified. A second follower that
 /// knows only the first, and has no upstream either, follows the chain through
-/// it over `tempo/2`.
-#[test_traced]
-fn follower_progresses_through_another_follower_without_upstream() {
+/// it.
+///
+/// The relay may receive over one version and serve over the other. The two
+/// gossip actors of a node that offers both share nothing but the driver, so
+/// a certificate crosses from one version to the other only once the relay
+/// has verified and stored it. A migration from `tempo/1` to `tempo/2` depends
+/// on that path while nodes of both kinds are on the network.
+///
+/// Returns how often the leaf grafted, which is `None` unless it offers
+/// `tempo/2`.
+#[test_case(&[GossipVersion::V2], &[GossipVersion::V2], &[GossipVersion::V2] => Some(1) ; "tempo/2 all the way")]
+#[test_case(&[GossipVersion::V1], &[GossipVersion::V1, GossipVersion::V2], &[GossipVersion::V2] => Some(1) ; "from tempo/1 to tempo/2")]
+#[test_case(&[GossipVersion::V2], &[GossipVersion::V1, GossipVersion::V2], &[GossipVersion::V1] => None ; "from tempo/2 to tempo/1")]
+fn follower_progresses_through_another_follower_without_upstream(
+    validator_versions: &'static [GossipVersion],
+    relay_versions: &'static [GossipVersion],
+    leaf_versions: &'static [GossipVersion],
+) -> Option<u64> {
     let _ = tempo_eyre::install();
 
     let warmup_height = 5;
@@ -506,7 +521,8 @@ fn follower_progresses_through_another_follower_without_upstream() {
     let setup = Setup::new()
         .how_many_signers(1)
         .epoch_length(EPOCH_LENGTH)
-        .gossip_v2(true);
+        .gossip(validator_versions.contains(&GossipVersion::V1))
+        .gossip_v2(validator_versions.contains(&GossipVersion::V2));
 
     let cfg = deterministic::Config::default().with_seed(setup.seed);
 
@@ -519,7 +535,7 @@ fn follower_progresses_through_another_follower_without_upstream() {
         // `follower_progresses_over_devp2p_without_upstream`.
         let relay = Follower::builder()
             .runtime(execution_runtime.handle())
-            .gossip_versions(&[GossipVersion::V2])
+            .gossip_versions(relay_versions)
             .silent_upstream()
             .follow(&mut context, &validators[0])
             .await;
@@ -527,7 +543,7 @@ fn follower_progresses_through_another_follower_without_upstream() {
 
         let leaf = Follower::builder()
             .runtime(execution_runtime.handle())
-            .gossip_versions(&[GossipVersion::V2])
+            .gossip_versions(leaf_versions)
             .silent_upstream()
             .follow(&mut context, &validators[0])
             .await;
@@ -548,19 +564,19 @@ fn follower_progresses_through_another_follower_without_upstream() {
         let finalization = leaf.feed.get_finalization(Query::Latest).await.unwrap();
         assert!(finalization.block.number() >= baseline + 10);
 
-        // The leaf found its one source without asking twice.
         let metrics = context.to_metrics();
-        assert_eq!(
-            metrics
-                .for_scope(&leaf)
-                .value::<u64>("gossip_v2_grafts_total"),
-            Some(1)
-        );
-        assert_eq!(
-            metrics.for_scope(&relay).value::<u64>("gossip_v2_pushing"),
-            Some(1)
-        );
-    });
+        // The relay pushes to the leaf only if the leaf asked over `tempo/2`.
+        if leaf_versions.contains(&GossipVersion::V2) {
+            assert_eq!(
+                metrics.for_scope(&relay).value::<u64>("gossip_v2_pushing"),
+                Some(1)
+            );
+        }
+        // The leaf found its one source without asking twice.
+        metrics
+            .for_scope(&leaf)
+            .value::<u64>("gossip_v2_grafts_total")
+    })
 }
 
 #[test_traced]
