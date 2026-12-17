@@ -5,12 +5,12 @@
 //! and does no I/O: the actor tells it which messages it sent and received, and
 //! follows its answers.
 //!
-//! The rules assume that messages arrive in the order they were sent and that
-//! none is lost. A connection guarantees the order. The transport loses none:
-//! a frame that finds no room waits, and a peer too slow to read its frames is
-//! disconnected. The one thing it leaves out is a certificate that a newer
-//! certificate replaced before it was sent, which the rules allow for. They
-//! are:
+//! The rules assume that messages arrive once, in the order they were sent,
+//! and that none is lost. A session has one connection, which guarantees the
+//! order. The transport loses none: a frame that finds no room waits, and a
+//! peer too slow to read its frames is disconnected. The one thing it leaves
+//! out is a certificate that a newer certificate replaced before it was sent,
+//! which the rules allow for. They are:
 //!
 //! - The puller sends `Graft` or `Get` only while it is not grafted, and
 //!   `Prune` only while it is.

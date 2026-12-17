@@ -551,8 +551,8 @@ where
             Version::V2 if self.config.ingest => state.link.on_certificate(),
             Version::V2 => None,
         };
-        // A validator asks for nothing. The peer may have sent this certificate
-        // twice over a duplicate connection, so its reputation is left alone.
+        // A validator asks for nothing. A certificate that was not asked for
+        // closes the connection and leaves the peer's reputation alone.
         let Some(source) = source else {
             self.metrics.unsolicited.inc();
             self.disconnect(peer);

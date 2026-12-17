@@ -13,8 +13,8 @@
 //! receives about one copy however many peers it has.
 //!
 //! This module contains the code that must live next to reth: the frame format,
-//! the streams polled by reth's session manager, and the coordinator that hides
-//! transient duplicate connections behind one logical peer. The transport
+//! the streams polled by reth's session manager, and the coordinator that shows
+//! consensus one session per peer whatever connections back it. The transport
 //! enforces byte-level guards and a per-connection rate limit. Consensus handles
 //! the rules for asking, peer fairness, verification limits, and certificate
 //! verification. The transport does not inspect certificate payloads because

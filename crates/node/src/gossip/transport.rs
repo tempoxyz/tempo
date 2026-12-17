@@ -4,12 +4,19 @@
 //! carry the session so that a frame queued before a disconnect cannot affect
 //! a new subscription or be decoded with a newly negotiated version.
 //!
-//! Normally, that logical connection is backed by one RLPx connection. As a
-//! short-lived edge case, reth can expose both sides of a duplicate-connection
-//! race before it selects the survivor. The coordinator hides this window by
-//! accepting at most two equivalent physical connections: inbound frames from
-//! either use the same session, while outbound frames are offered to both. Reth
-//! remains responsible for selecting and closing the duplicate.
+//! Normally, that logical connection is backed by one RLPx connection. What
+//! happens to a second connection from the same peer depends on the version:
+//!
+//! - A session of `tempo/1` accepts it. Its frames do not depend on each other,
+//!   so the two connections are equivalent: inbound frames from either use the
+//!   same session, while outbound frames are offered to both. Reth remains
+//!   responsible for selecting and closing the duplicate.
+//! - A session of `tempo/2` ends, and the second connection starts its own.
+//!   The messages of `tempo/2` are requests and their answers, which have to
+//!   arrive once and in order, and two connections cannot promise that. Reth
+//!   creates a connection here only for a session it accepted, which it does
+//!   not do while the peer has an active one, so the first connection belongs
+//!   to a session that reth already closed.
 //!
 //! Reth polls each physical [`Connection`] from its RLPx session task. The
 //! transport limits frame size and inbound rate per connection but otherwise
@@ -22,7 +29,7 @@
 //! FIFO. Replaceable frames supersede only earlier frames with the same key.
 //! The queue never inspects the frame bytes to decide what to retain.
 //!
-//! Each active `tempo/2` connection sends retained frames in queue order.
+//! A `tempo/2` connection sends retained frames in queue order.
 //! A reader that falls behind the ordered queue is disconnected. Inbound,
 //! a frame that finds no room waits and holds back the frames behind it.
 //! The frames of `tempo/1` do not depend on each other and are dropped instead.
@@ -69,7 +76,7 @@ use tokio_stream::wrappers::WatchStream;
 
 use super::wire::{Version, v1, v2};
 
-/// Allow two connections per peer.
+/// Allow two `tempo/1` connections per peer. A session of `tempo/2` has one.
 ///
 /// This is the maximum number of connections allowed for a single peer. Reth devp2p API suffers
 /// from race conditions around reconnections and it's technically possible that more than
@@ -106,16 +113,18 @@ const FRAME_QUEUE_BYTES: usize = 8 * v2::MAX_FRAME_BYTES;
 pub struct Session {
     /// The peer whose reputation persists across reconnects.
     pub peer_id: PeerId,
-    /// Shared by overlapping connections, replaced on reconnect.
+    /// Shared by overlapping `tempo/1` connections, replaced on reconnect.
     pub generation: u64,
 }
 
 /// Events for the consensus-facing logical peer.
 ///
 /// The coordinator emits [`PeerEvent::Up`] when it accepts the first physical
-/// connection for a peer. A transient duplicate connection joins the same
-/// logical peer and does not produce another `Up`. [`PeerEvent::Down`] follows
-/// when the last physical connection disappears.
+/// connection for a peer. A transient duplicate `tempo/1` connection joins the
+/// same logical peer and does not produce another `Up`. [`PeerEvent::Down`]
+/// follows when the last physical connection disappears. A second `tempo/2`
+/// connection replaces the session: `Down` for the old one, then `Up` for its
+/// own.
 ///
 /// These events use an unbounded channel because losing lifecycle events would
 /// leave stale peer state.
@@ -386,11 +395,13 @@ impl Shared {
 
 /// Implements the logical peer abstraction over physical connections.
 ///
-/// A peer normally has one connection. The second slot exists only for reth's
-/// transient duplicate-reconciliation edge case. Both slots are equivalent:
-/// outbound frames are offered to both, [`PeerEvent::Up`] is emitted for the
-/// first, and [`PeerEvent::Down`] for the last. Any further connection is
-/// rejected, as is a connection that negotiated another version than the first.
+/// A peer normally has one connection. In `tempo/1` a second slot exists for
+/// reth's transient duplicate-reconciliation edge case. Both slots are
+/// equivalent: outbound frames are offered to both, [`PeerEvent::Up`] is
+/// emitted for the first, and [`PeerEvent::Down`] for the last. Any further
+/// connection is rejected. In `tempo/2` a second connection ends the session of
+/// the first and starts its own. A connection that negotiated another version
+/// than the first is rejected.
 #[derive(Debug)]
 struct TransportCoordinator {
     commands: mpsc::UnboundedReceiver<ConnectionCommand>,
@@ -439,7 +450,7 @@ impl TransportCoordinator {
         id: ConnectionId,
         registration: oneshot::Sender<Registration>,
     ) {
-        let (connections, sent) = match self.peers.entry(peer) {
+        let connections = match self.peers.entry(peer) {
             Entry::Vacant(entry) => {
                 let connections = entry.insert(PeerConnections::new(id, version));
                 let session = Session {
@@ -452,35 +463,49 @@ impl TransportCoordinator {
                 // this connection can forward inbound bytes.
                 let _ = self.peer_events.send(PeerEvent::Up(session, version));
 
-                (connections, 0)
+                connections
             }
             Entry::Occupied(entry) => {
                 let connections = entry.into_mut();
-                if connections.ids.len() >= MAX_CONNECTIONS_PER_PEER
-                    || connections.version != version
-                {
+                let full =
+                    version == Version::V1 && connections.ids.len() >= MAX_CONNECTIONS_PER_PEER;
+                if full || connections.version != version {
                     self.metrics.rejected_excess_connections.increment(1);
                     let _ = registration.send(Registration::Rejected);
                     return;
                 }
 
-                connections.ids.push(id);
-                // A `tempo/1` certificate is always welcome, so a replacement
-                // connection sends the waiting one. Frames of `tempo/2` depend
-                // on what the peer asked for, which the first connection has
-                // already delivered or will deliver.
-                let sent = match version {
-                    Version::V1 => 0,
-                    Version::V2 => connections.outbound.borrow().queued,
-                };
-                (connections, sent)
+                match version {
+                    // A `tempo/1` certificate is always welcome, so a replacement
+                    // connection shares the session and sends the waiting one.
+                    Version::V1 => connections.ids.push(id),
+                    // Frames of `tempo/2` depend on what the peer asked for and
+                    // must arrive once, so two connections cannot share a
+                    // session. Dropping the queue of the old session closes its
+                    // connection, and the new one starts with nothing asked,
+                    // as it does for the peer.
+                    Version::V2 => {
+                        let old = Session {
+                            peer_id: peer,
+                            generation: connections.generation,
+                        };
+                        *connections = PeerConnections::new(id, version);
+                        let new = Session {
+                            peer_id: peer,
+                            generation: connections.generation,
+                        };
+                        self.metrics.replaced_sessions.increment(1);
+                        let _ = self.peer_events.send(PeerEvent::Down(old));
+                        let _ = self.peer_events.send(PeerEvent::Up(new, version));
+                    }
+                }
+                connections
             }
         };
 
         let accepted = Registration::Accepted {
             generation: connections.generation,
             outbound: connections.outbound.subscribe(),
-            sent,
         };
         if registration.send(accepted).is_err() {
             self.unregister(peer, id);
@@ -617,8 +642,6 @@ enum Registration {
         /// The generation of the logical session this connection joined.
         generation: u64,
         outbound: watch::Receiver<Outbound>,
-        /// The last queued frame this connection does not send.
-        sent: u64,
     },
     Rejected,
 }
@@ -695,7 +718,8 @@ impl ConnectionHandler for GossipProtocolHandler {
 /// registration. Registration rejection or an invalid frame ends this satellite
 /// stream and therefore the containing RLPx connection.
 pub struct Connection<S = ProtocolConnection> {
-    /// Starts with this connection's ID; registration adopts the existing generation for a duplicate.
+    /// Starts with this connection's ID; registration adopts the existing generation for a
+    /// `tempo/1` duplicate.
     session: Session,
     version: Version,
     id: ConnectionId,
@@ -727,11 +751,9 @@ impl<S> Connection<S> {
             Poll::Ready(Ok(Registration::Accepted {
                 generation,
                 outbound,
-                sent,
             })) => {
                 self.session.generation = generation;
                 self.outbound = Some(WatchStream::new(outbound));
-                self.sent = sent;
                 self.state = ConnectionState::Active;
                 self.poll_active(cx)
             }
@@ -1069,6 +1091,8 @@ struct GossipMetrics {
     rejected_excess_connections: Counter,
     /// RLPx connections closed because they fell behind the ordered queue.
     closed_slow_reader: Counter,
+    /// tempo/2 sessions ended because their peer opened another connection.
+    replaced_sessions: Counter,
 }
 
 #[cfg(test)]
@@ -1643,31 +1667,67 @@ mod tests {
         assert!(connection.next().await.is_none());
     }
 
+    /// A second `tempo/2` connection ends the session of the first. Neither
+    /// connection carries a frame of the other's session.
     #[tokio::test]
-    async fn tempo_2_duplicate_connection_sends_only_later_frames() {
+    async fn tempo_2_connection_replaces_the_session_of_an_earlier_one() {
         let (handler, mut coordinator, mut transport) = build_protocol(test_config(), Version::V2);
         let peer = PeerId::with_last_byte(8);
         let mut first = connection(&handler, peer, stream::pending::<BytesMut>());
         let command = coordinator.commands.recv().await.unwrap();
         coordinator.on_command(command);
         assert!(register(&mut first).await);
-        let session = take_up(&mut transport, peer, Version::V2);
+        let old = take_up(&mut transport, peer, Version::V2);
 
-        let before = v2::encode(&v2::Message::Graft);
-        coordinator.route(&transport, session, Delivery::Ordered, before.clone());
+        let graft = v2::encode(&v2::Message::Graft);
+        coordinator.route(&transport, old, Delivery::Ordered, graft.clone());
 
+        // `register` fails if the new connection sends the waiting frame.
         let mut second = connection(&handler, peer, stream::pending::<BytesMut>());
         let command = coordinator.commands.recv().await.unwrap();
         coordinator.on_command(command);
         assert!(register(&mut second).await);
+        assert!(
+            matches!(transport.control.try_recv(), Ok(PeerEvent::Down(session)) if session == old)
+        );
+        let new = take_up(&mut transport, peer, Version::V2);
+        assert_ne!(new, old);
+
+        // A frame the old connection still reads belongs to the ended session.
+        assert!(matches!(
+            first.on_inbound(BytesMut::from(graft.as_ref())),
+            InboundAction::Continue
+        ));
+        assert_eq!(transport.frames.try_recv().unwrap().session, old);
+
+        // The old connection closes without sending what waited for it.
+        assert!(first.next().await.is_none());
+        coordinator.route(
+            &transport,
+            old,
+            Delivery::Ordered,
+            v2::encode(&v2::Message::Prune),
+        );
         assert!(futures::poll!(second.next()).is_pending());
 
-        let after = v2::encode(&v2::Message::Prune);
-        coordinator.route(&transport, session, Delivery::Ordered, after.clone());
+        let get = v2::encode(&v2::Message::Get { after: round(1) });
+        coordinator.route(&transport, new, Delivery::Ordered, get.clone());
+        assert_eq!(next_outbound(&mut second).await, get);
 
-        assert_eq!(next_outbound(&mut first).await, before);
-        assert_eq!(next_outbound(&mut first).await, after);
-        assert_eq!(next_outbound(&mut second).await, after);
+        // The session now belongs to the second connection alone.
+        drop(first);
+        let command = coordinator.commands.recv().await.unwrap();
+        coordinator.on_command(command);
+        assert!(matches!(
+            transport.control.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop(second);
+        let command = coordinator.commands.recv().await.unwrap();
+        coordinator.on_command(command);
+        assert!(
+            matches!(transport.control.try_recv(), Ok(PeerEvent::Down(session)) if session == new)
+        );
     }
 
     /// The route may run before, between, or after unregister and register.
