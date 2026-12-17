@@ -41,7 +41,7 @@ asm-keccak = [
 	"reth-node-core/asm-keccak",
 	"zone-node/asm-keccak",
 ]
-jemalloc = ["reth-cli-util/jemalloc", "reth-node-core/jemalloc", "zone-node/jemalloc"]
+jemalloc = []
 # Historical execution corpus commands (`tempo-zone corpus fill/replay/gc`).
 corpus = ["zone-node/corpus"]
 # Fuzz and corpus replay images (the tempo-zone-fuzz bake target and Rift).
