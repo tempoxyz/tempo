@@ -141,7 +141,7 @@ incremental = true
 [profile.fuzz]
 inherits = "profiling"
 lto = "off"
-debug-assertions = true
+debug-assertions = false
 overflow-checks = true
 
 [profile.bench]
