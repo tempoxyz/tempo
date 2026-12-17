@@ -48,6 +48,7 @@ use tempo_precompiles::{
 };
 use tempo_primitives::{
     Block, MAX_WEBAUTHN_SIGNATURE_LENGTH, TempoAddressExt, TempoHeader, TempoPrimitives,
+    subblock::has_sub_block_nonce_key_prefix,
     transaction::{TEMPO_EXPIRING_NONCE_KEY, TempoTransaction, tt_signature::PrimitiveSignature},
 };
 
@@ -808,6 +809,16 @@ where
                 if let Some(nonce_key) = transaction.transaction().nonce_key()
                     && !nonce_key.is_zero()
                 {
+                    // ensure the nonce key isn't prefixed with the sub-block prefix
+                    if has_sub_block_nonce_key_prefix(&nonce_key) {
+                        return TransactionValidationOutcome::Invalid(
+                            transaction.into_transaction(),
+                            InvalidPoolTransactionError::other(
+                                TempoPoolTransactionError::SubblockNonceKey,
+                            ),
+                        );
+                    }
+
                     // Expiring nonces are only recognized once T1 is active at the tip.
                     if spec.is_t1() && nonce_key == TEMPO_EXPIRING_NONCE_KEY {
                         // Expiring nonce transactions are validated by the EVM

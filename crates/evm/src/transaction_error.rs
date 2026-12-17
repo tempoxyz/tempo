@@ -289,6 +289,7 @@ impl TempoInvalidTransaction {
             | Self::ValueTransferNotAllowedInAATx
             | Self::ExpiringNonceMissingTxEnv
             | Self::ExpiringNonceMissingValidBefore
+            | Self::SubblockTransactionsDisabled
             | Self::LegacyKeychainSignature
             | Self::CallsValidation(_) => true,
 
@@ -307,7 +308,6 @@ impl TempoInvalidTransaction {
             | Self::CollectFeePreTx(_)
             | Self::NonceManagerError(_)
             | Self::V2KeychainBeforeActivation
-            | Self::SubblockTransactionsDisabled
             | Self::RootKeyRetired { .. }
             | Self::AccessKeyCannotAuthorizeOtherKeys
             | Self::KeyAuthorizationNotSignedByRoot { .. } => false,
