@@ -612,9 +612,9 @@ mod tests {
         }
     }
 
-    #[test_case(503, "certificate", true; "missing certificate is a miss")]
-    #[test_case(503, "block", false; "missing block stays an error")]
-    #[test_case(-32603, "certificate", false; "internal error stays an error")]
+    #[test_case(ErrorCode::ServiceUnavailable as i32, "certificate", true)]
+    #[test_case(ErrorCode::ServiceUnavailable as i32, "block", false)]
+    #[test_case(-32603, "certificate", false)]
     #[tokio::test]
     async fn finalization_lookup_handles_missing_certificate(code: i32, data: &str, missing: bool) {
         let mut module = jsonrpsee::RpcModule::new(());
