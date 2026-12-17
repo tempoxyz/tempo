@@ -2469,3 +2469,33 @@ async fn recovery_restores_owed_entries(start_block: u64, entries_in_block: usiz
         .enqueue(next, L1PortalEvents::default());
     owed_amounts(&subscriber.deposit_queue, anchor, usize::MAX)
 }
+
+#[tokio::test]
+async fn connect_client_sends_percent_decoded_url_credentials() {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://user:p%40ss@{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(socket).lines();
+        let mut authorization = None;
+        while let Some(line) = lines.next_line().await.unwrap()
+            && !line.is_empty()
+        {
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("authorization")
+            {
+                authorization = Some(value.trim().to_owned());
+            }
+        }
+        authorization
+    });
+
+    // The server closes the connection after reading the upgrade request.
+    crate::rpc::connect_client(&url, None)
+        .await
+        .expect_err("server rejects the upgrade");
+    // `dXNlcjpwQHNz` is base64 of `user:p@ss`.
+    assert_eq!(server.await.unwrap().as_deref(), Some("Basic dXNlcjpwQHNz"));
+}

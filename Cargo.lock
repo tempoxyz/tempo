@@ -17557,7 +17557,6 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
- "url",
  "zone-precompiles",
  "zone-primitives",
 ]
