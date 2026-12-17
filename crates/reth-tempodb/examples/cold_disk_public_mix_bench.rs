@@ -64,10 +64,10 @@ use reth_provider::{
 use reth_storage_api::EvmStateProviderAdapter;
 use reth_tasks::Runtime;
 use reth_tempodb::{
-    ActiveIoBackend, BorrowedRadixStateView, DiskAccountRecord, DiskStorageRecord,
-    EvmdbRadixStateView, EvmdbTrieConfig, PrefetchedColdBatch, StateKey, StoreConfig, TempoDb,
-    TempoDbBoundedTrie, TempoDbConfig, TempoDbEnv, TempoDbParallelRoot, alloy_u256_to_td,
-    reth_account_to_radix,
+    ActiveIoBackend, BorrowedRadixStateView, DirectHashedTrieBatch, DiskAccountRecord,
+    DiskStorageRecord, EvmdbRadixStateView, EvmdbTrieConfig, PrefetchedColdBatch, StateKey,
+    StoreConfig, TempoDb, TempoDbBoundedTrie, TempoDbConfig, TempoDbEnv, TempoDbParallelRoot,
+    alloy_u256_to_td, reth_account_to_radix,
 };
 use reth_trie::{HashedPostState, HashedStorage, KeccakKeyHasher, TrieAccount, updates::TrieUpdates};
 use reth_trie_common::EMPTY_ROOT_HASH;
@@ -2467,7 +2467,7 @@ fn worker_arm_v3_v2_radix_bypass(
 // ============================================================================
 // Arms 4 & 5: --storage.v3 v2 + Superinstructions (sx) + Parallel evm2
 //             (Block-STM + TempoPublicMixPredictor + Multi-Core io_uring
-//              Prefetch + Cooperative AsyncEvmdbBatcher) on 16 / 32 threads!
+//              Prefetch + Direct 256-Shard Zero-BundleState Commit) on 16 / 24 threads!
 // ============================================================================
 
 fn worker_arm_v3_v2_parallel(
@@ -2607,13 +2607,24 @@ fn worker_arm_v3_v2_parallel(
 
     struct TrieJob {
         block_num: u64,
-        post_state: HashedPostState,
+        trie_batch: DirectHashedTrieBatch,
     }
     struct TrieDone {
         block_num: u64,
         root: B256,
         bg_dur: Duration,
     }
+
+    let (drop_tx, drop_rx) =
+        std::sync::mpsc::sync_channel::<Box<dyn std::any::Any + Send>>(16);
+    let drop_handle = std::thread::Builder::new()
+        .name("bench-out-drop".to_owned())
+        .spawn(move || {
+            while let Ok(item) = drop_rx.recv() {
+                drop(item);
+            }
+        })
+        .unwrap();
 
     let mut bg_root_dur = Duration::ZERO;
     let mut s0_merge_dur = Duration::ZERO;
@@ -2637,7 +2648,7 @@ fn worker_arm_v3_v2_parallel(
 
             // Phase 1: Parallel compiled predictor augmentation + zero-sort parallel io_uring
             //          prefetch without Merkle hint overhead (active tries are already warmed
-            //          and bounded_trie.apply_hashed_post_state only reads post_state).
+            //          and bounded_trie.apply_prehashed_direct_delta consumes DirectHashedTrieBatch).
             let tp0 = Instant::now();
             let prepared = par_exec
                 .prepare_block(&evm_config, &block_exec, txs, &view, &predictor)
@@ -2661,11 +2672,11 @@ fn worker_arm_v3_v2_parallel(
             total_hints += rep1.reveal_hints_collected as u64;
             prewarm_dur += tp2 - tp0;
 
-            // Phase 2: Speculative Parallel evm2 + sx on Persistent Worker Pool + parallel merge!
+            // Phase 2: Speculative Parallel evm2 + sx on Persistent Worker Pool + direct 256-shard diff!
             let pages_before_exec = radix.stats().nvme_pages_read;
             let t0 = Instant::now();
             let par_out = par_exec
-                .execute_prepared_block(&evm_config, &block_exec, txs, &view, prepared)
+                .execute_prepared_block_direct(&evm_config, &block_exec, txs, &view, prepared)
                 .unwrap();
             let exec_elapsed = t0.elapsed();
             exec_dur += exec_elapsed;
@@ -2708,25 +2719,33 @@ fn worker_arm_v3_v2_parallel(
                 predictor.record_block_feedback(&par_out.feedback);
             }
 
-            let out = par_out.output;
-            let reverted = out.result.receipts.iter().filter(|r| !r.success).count();
+            let reverted = par_out.receipts.iter().filter(|r| !r.success).count();
             assert_eq!(reverted, 0, "Par-{threads}t block {block_num}: {reverted} txs reverted!");
+            let gas_used = par_out.gas_used;
+            let diff = par_out.diff;
 
-            // Phase 3: Parallel zero-codec commit to EvmdbRadixStore (updating hot RAM cache) +
-            //          bounded-RAM EvmdbTrie state root!
+            // Phase 3: Direct 256-shard zero-BundleState commit to EvmdbRadixStore (updating hot
+            //          RAM cache) + prehashed DirectHashedTrieBatch into bounded-RAM EvmdbTrie!
             let t_commit0 = Instant::now();
-            let post_state = view.commit_bundle_state_parallel(&out.state, true).unwrap();
+            let trie_batch = view
+                .commit_direct_diff(&diff.accounts, &diff.new_bytecodes, diff.storage_shards, true)
+                .unwrap();
             commit_dur += t_commit0.elapsed();
+            let _ = drop_tx.try_send(Box::new((
+                par_out.receipts,
+                diff.accounts,
+                diff.new_bytecodes,
+            )));
 
             let t1 = Instant::now();
             let root = bounded_trie
-                .apply_hashed_post_state(block_num, &post_state)
+                .apply_prehashed_direct_delta(block_num, trie_batch)
                 .unwrap();
             let _ = bounded_trie.enforce_ram_budget(block_num).unwrap();
             root_dur += t1.elapsed();
 
             let t2 = Instant::now();
-            let sealed = seal_block_with_root(header_tmpl, txs, root, out.result.gas_used);
+            let sealed = seal_block_with_root(header_tmpl, txs, root, gas_used);
             let block_hash = sealed.hash();
             view.insert_block_hash(block_num, block_hash);
             commit_dur += t2.elapsed();
@@ -2737,6 +2756,8 @@ fn worker_arm_v3_v2_parallel(
             block_hashes.push(block_hash);
         }
         wall_dur = wall_start.elapsed();
+        drop(drop_tx);
+        drop_handle.join().unwrap();
     } else {
         // Full 3-stage pipeline:
         //   Stage-0: Prefetch(N+1) on lookahead thread via standalone lock-free radix reads
@@ -2760,17 +2781,6 @@ fn worker_arm_v3_v2_parallel(
             nvme_pages_read: u64,
         }
 
-        let (drop_tx, drop_rx) =
-            std::sync::mpsc::sync_channel::<Box<dyn std::any::Any + Send>>(16);
-        let drop_handle = std::thread::Builder::new()
-            .name("bench-out-drop".to_owned())
-            .spawn(move || {
-                while let Ok(item) = drop_rx.recv() {
-                    drop(item);
-                }
-            })
-            .unwrap();
-
         let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<TrieJob>(1);
         let (done_tx, done_rx) = std::sync::mpsc::channel::<TrieDone>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<B256>();
@@ -2781,7 +2791,7 @@ fn worker_arm_v3_v2_parallel(
             while let Ok(job) = job_rx.recv() {
                 let t0 = Instant::now();
                 let root = trie
-                    .apply_hashed_post_state(job.block_num, &job.post_state)
+                    .apply_prehashed_direct_delta(job.block_num, job.trie_batch)
                     .unwrap();
                 let _ = trie.enforce_ram_budget(job.block_num).unwrap();
                 let bg_dur = t0.elapsed();
@@ -2847,7 +2857,7 @@ fn worker_arm_v3_v2_parallel(
                 let pages_before_exec = radix.stats().nvme_pages_read;
                 let t0 = Instant::now();
                 let par_out = par_exec
-                    .execute_prepared_block(&evm_config, &block_exec, txs, &view, prepared)
+                    .execute_prepared_block_direct(&evm_config, &block_exec, txs, &view, prepared)
                     .unwrap();
                 let exec_elapsed = t0.elapsed();
                 exec_dur += exec_elapsed;
@@ -2968,20 +2978,31 @@ fn worker_arm_v3_v2_parallel(
                     s0_handle = Some(handle);
                 }
 
-                let out = par_out.output;
-                let reverted = out.result.receipts.iter().filter(|r| !r.success).count();
+                let reverted = par_out.receipts.iter().filter(|r| !r.success).count();
                 assert_eq!(
                     reverted, 0,
                     "Par-{threads}t-3stage block {block_num}: {reverted} txs reverted!"
                 );
+                let gas_used = par_out.gas_used;
+                let diff = par_out.diff;
 
                 let t_commit0 = Instant::now();
-                let post_state = view.commit_bundle_state_parallel(&out.state, true).unwrap();
+                let trie_batch = view
+                    .commit_direct_diff(
+                        &diff.accounts,
+                        &diff.new_bytecodes,
+                        diff.storage_shards,
+                        true,
+                    )
+                    .unwrap();
                 commit_dur += t_commit0.elapsed();
-                let gas_used = out.result.gas_used;
-                let _ = drop_tx.try_send(Box::new(out));
+                let _ = drop_tx.try_send(Box::new((
+                    par_out.receipts,
+                    diff.accounts,
+                    diff.new_bytecodes,
+                )));
 
-                job_tx.send(TrieJob { block_num, post_state }).unwrap();
+                job_tx.send(TrieJob { block_num, trie_batch }).unwrap();
                 pending_seal = Some((block_num, header_tmpl, i, gas_used));
             } else {
                 // Steady-state Blocks i >= 1 (b3..b11): full 3-stage overlap!
@@ -3031,10 +3052,10 @@ fn worker_arm_v3_v2_parallel(
                         .unwrap();
                 }
 
-                // 3. Execute Block i on the persistent Block-STM pool!
+                // 3. Execute Block i on the persistent Block-STM pool (direct 256-shard diff)!
                 let t0 = Instant::now();
                 let par_out = par_exec
-                    .execute_prepared_block(&evm_config, &block_exec, txs, &view, prepared)
+                    .execute_prepared_block_direct(&evm_config, &block_exec, txs, &view, prepared)
                     .unwrap();
                 let exec_elapsed = t0.elapsed();
                 exec_dur += exec_elapsed;
@@ -3079,16 +3100,17 @@ fn worker_arm_v3_v2_parallel(
                     predictor.record_block_feedback(&par_out.feedback);
                 }
 
-                let mut out = par_out.output;
-                let reverted = out.result.receipts.iter().filter(|r| !r.success).count();
+                let reverted = par_out.receipts.iter().filter(|r| !r.success).count();
                 assert_eq!(
                     reverted, 0,
                     "Par-{threads}t-3stage block {block_num}: {reverted} txs reverted!"
                 );
+                let gas_used = par_out.gas_used;
+                let mut diff = par_out.diff;
 
                 // 4. Receive Block i-1's finalized root from Stage-2, seal Block i-1, patch
-                //    Block i's EIP-2935 parent_hash slot, commit Block i, dispatch to Stage-2,
-                //    and offload old output deallocation to the background dropper thread!
+                //    Block i's EIP-2935 parent_hash slot, commit Block i directly, dispatch to
+                //    Stage-2, and offload leftover allocations to the background dropper thread!
                 if let Some((prev_bn, prev_hdr, prev_idx, prev_gas)) = pending_seal.take() {
                     let tw0 = Instant::now();
                     let done = done_rx.recv().expect("pipelined trie thread exited early");
@@ -3109,23 +3131,31 @@ fn worker_arm_v3_v2_parallel(
                     block_hashes.push(prev_hash);
 
                     header_tmpl.inner.parent_hash = parent_hash;
-                    let hist_slot = U256::from((block_num - 1) % 8191);
-                    if let Some(hist_acc) = out.state.state.get_mut(&HISTORY_STORAGE_ADDR)
-                        && let Some(slot_entry) = hist_acc.storage.get_mut(&hist_slot)
-                        && slot_entry.present_value
-                            == U256::from_be_bytes(PLACEHOLDER_PARENT_HASH.0)
-                    {
-                        slot_entry.present_value = U256::from_be_bytes(parent_hash.0);
-                    }
+                    let hist_slot = B256::from(U256::from((block_num - 1) % 8191).to_be_bytes::<32>());
+                    diff.patch_storage_slot(
+                        HISTORY_STORAGE_ADDR,
+                        hist_slot,
+                        U256::from_be_bytes(parent_hash.0),
+                    );
                 }
 
                 let t_commit0 = Instant::now();
-                let post_state = view.commit_bundle_state_parallel(&out.state, true).unwrap();
+                let trie_batch = view
+                    .commit_direct_diff(
+                        &diff.accounts,
+                        &diff.new_bytecodes,
+                        diff.storage_shards,
+                        true,
+                    )
+                    .unwrap();
                 commit_dur += t_commit0.elapsed();
-                let gas_used = out.result.gas_used;
-                let _ = drop_tx.try_send(Box::new(out));
+                let _ = drop_tx.try_send(Box::new((
+                    par_out.receipts,
+                    diff.accounts,
+                    diff.new_bytecodes,
+                )));
 
-                job_tx.send(TrieJob { block_num, post_state }).unwrap();
+                job_tx.send(TrieJob { block_num, trie_batch }).unwrap();
                 pending_seal = Some((block_num, header_tmpl, i, gas_used));
             }
         }
@@ -3675,13 +3705,13 @@ fn main() {
     );
     let _ = std::fs::remove_dir_all(&d4);
 
-    let d5 = run_root.path().join("arm_v3_v2_sx_par32");
+    let d5 = run_root.path().join("arm_v3_v2_sx_par24");
     copy_dir_recursive(&v3_base, &d5);
     evict_dir_page_cache(&d5);
-    eprintln!("Running Arm 5 (--storage.v3 v2 + sx + Parallel evm2 32 threads)...");
+    eprintln!("Running Arm 5 (--storage.v3 v2 + sx + Parallel evm2 24 threads)...");
     let r5 = spawn_worker(
         &exe,
-        "v3-v2-sx-par32",
+        "v3-v2-sx-par24",
         scale,
         num_signers,
         blocks,
@@ -3712,13 +3742,13 @@ fn main() {
         let _ = std::fs::remove_dir_all(&d6);
         extra_reports.push(r6);
 
-        let d7 = run_root.path().join("arm_v3_v2_sx_par32_pipe");
+        let d7 = run_root.path().join("arm_v3_v2_sx_par24_pipe");
         copy_dir_recursive(&v3_base, &d7);
         evict_dir_page_cache(&d7);
-        eprintln!("Running Arm 7 (--storage.v3 v2 + sx + Parallel evm2 32t + pipelined EvmdbTrie root)...");
+        eprintln!("Running Arm 7 (--storage.v3 v2 + sx + Parallel evm2 24t + pipelined EvmdbTrie root)...");
         let r7 = spawn_worker(
             &exe,
-            "v3-v2-sx-par32",
+            "v3-v2-sx-par24",
             scale,
             num_signers,
             blocks,
@@ -3787,21 +3817,21 @@ fn main() {
     }
     println!();
     println!(
-        "Speedups vs Arm 1 (MDBX): Arm 2 = {:.2}x | Arm 3 (sx) = {:.2}x | Arm 4 (16t) = {:.2}x | Arm 5 (32t) = {:.2}x",
+        "Speedups vs Arm 1 (MDBX): Arm 2 = {:.2}x | Arm 3 (sx) = {:.2}x | Arm 4 (16t) = {:.2}x | Arm 5 (24t) = {:.2}x",
         r2.e2e_tps / r1.e2e_tps,
         r3.e2e_tps / r1.e2e_tps,
         r4.e2e_tps / r1.e2e_tps,
         r5.e2e_tps / r1.e2e_tps,
     );
     println!(
-        "Exec speedups vs Arm 2 (1c plain evm2): Arm 3 (1c sx) = {:.2}x | Arm 4 (16t) = {:.2}x | Arm 5 (32t) = {:.2}x",
+        "Exec speedups vs Arm 2 (1c plain evm2): Arm 3 (1c sx) = {:.2}x | Arm 4 (16t) = {:.2}x | Arm 5 (24t) = {:.2}x",
         r2.exec_ms / r3.exec_ms,
         r2.exec_ms / r4.exec_ms,
         r2.exec_ms / r5.exec_ms,
     );
     if extra_reports.len() == 2 {
         println!(
-            "Pipelined-root speedups vs Arm 1 (MDBX): Arm 6 (16t pipe) = {:.2}x | Arm 7 (32t pipe) = {:.2}x",
+            "Pipelined-root speedups vs Arm 1 (MDBX): Arm 6 (16t pipe) = {:.2}x | Arm 7 (24t pipe) = {:.2}x",
             extra_reports[0].e2e_tps / r1.e2e_tps,
             extra_reports[1].e2e_tps / r1.e2e_tps,
         );

@@ -47,8 +47,9 @@ pub use handler::{
     tempo_execution_config, tempo_opcode_config, tempo_tx_registry,
 };
 pub use parallel::{
-    DeferredTempoFeeManager, TempoParallelBlockOutput, TempoParallelConfig, TempoParallelExecutor,
-    TempoPublicMixPredictor, TempoStaticInferrer,
+    DIRECT_STORAGE_SHARDS, DeferredTempoFeeManager, DirectBlockStateDiff,
+    TempoDirectParallelBlockOutput, TempoParallelBlockOutput, TempoParallelConfig,
+    TempoParallelExecutor, TempoPublicMixPredictor, TempoStaticInferrer, direct_storage_shard,
 };
 pub use transaction::{ExecutionContext, RecoveredTxEnvelope, TempoAaTx, TempoEvmTx, TempoTxEnv};
 pub use transaction_error::{FeePaymentError, TempoInvalidTransaction};

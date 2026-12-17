@@ -14,7 +14,7 @@ use alloy_eips::{
 };
 use alloy_primitives::{
     Address, B256, IntoLogData, TxKind, U256, keccak256,
-    map::{AddressMap, HashMap},
+    map::{AddressMap, B256Map, HashMap, HashSet},
 };
 use alloy_sol_types::SolCall;
 use evm2::{
@@ -24,9 +24,9 @@ use evm2::{
     interpreter::Word,
     parallel::{
         AccessPredictor, BlockAccessFeedback, BlockExecutionPlan, CallSignature, CalldataSample,
-        CompiledPredictor, MemoryLocation, ParallelError, ParallelStats, ParallelWorkerPool,
-        PostExecResult, PredictorConfig, PrefetchPlan, ReadSet, ReadVersion, StaticAccessInferrer,
-        StorageDelta, TxAccessHint, TxParallelOutcome,
+        CompiledPredictor, MemoryLocation, ParallelError, ParallelRawBlockOutput, ParallelStats,
+        ParallelWorkerPool, PostExecResult, PredictorConfig, PrefetchPlan, ReadSet, ReadVersion,
+        StaticAccessInferrer, StorageDelta, TxAccessHint, TxParallelOutcome, WriteSet,
     },
 };
 use reth_chainspec::{EthChainSpec as _, EthereumHardfork, EthereumHardforks as _};
@@ -644,6 +644,127 @@ pub struct TempoParallelBlockOutput {
     pub par_merge_ms: f64,
 }
 
+/// Number of lock-free storage shards in [`DirectBlockStateDiff::storage_shards`], matching
+/// `EvmdbRadixStateView::PLAIN_STORAGE_SHARDS`.
+pub const DIRECT_STORAGE_SHARDS: usize = 256;
+
+/// Fast uniform shard index (`0..DIRECT_STORAGE_SHARDS`) for `(Address, B256)` storage keys.
+///
+/// Matches `EvmdbRadixStateView`'s plain-storage sharding so Pass 2 output feeds directly into the
+/// 256-shard radix/trie commit path with zero re-bucketing.
+#[inline]
+pub fn direct_storage_shard(addr: &Address, slot: &B256) -> usize {
+    let a = addr.0.0;
+    let s = slot.0;
+    usize::from(a[19] ^ a[18].rotate_left(3) ^ s[31] ^ s[30].rotate_left(5) ^ s[0])
+}
+
+/// Compact 256-shard post-block state diff produced directly from parallel Block-STM outcomes with
+/// zero Reth `BundleState`, `BundleAccount`, `StorageSlot`, or `AccountRevert` allocations.
+#[derive(Clone, Debug)]
+pub struct DirectBlockStateDiff {
+    /// Final post-block account state per touched address (`None` = destroyed or EIP-161 empty),
+    /// plus `was_destroyed` flag.
+    pub accounts: Vec<(Address, Option<evm2::evm::AccountInfo>, bool)>,
+    /// Newly deployed contract bytecodes (`code_hash`, `raw_bytes`).
+    pub new_bytecodes: Vec<(B256, alloy_primitives::Bytes)>,
+    /// 256 lock-free shards of final modified `(Address, B256 /* slot */, U256 /* present_value */)`,
+    /// deduplicated in exact chronological tx order and matching `EvmdbRadixStateView::PLAIN_STORAGE_SHARDS`.
+    pub storage_shards: Vec<Vec<(Address, B256, U256)>>,
+}
+
+impl DirectBlockStateDiff {
+    /// O(1) patch for a single storage slot (used for EIP-2935 `parent_hash` patching in the
+    /// 3-stage pipeline).
+    pub fn patch_storage_slot(&mut self, addr: Address, slot: B256, new_val: U256) {
+        if self.storage_shards.len() < DIRECT_STORAGE_SHARDS {
+            self.storage_shards
+                .resize_with(DIRECT_STORAGE_SHARDS, Vec::new);
+        }
+        let shard = &mut self.storage_shards[direct_storage_shard(&addr, &slot)];
+        for entry in shard.iter_mut() {
+            if entry.0 == addr && entry.1 == slot {
+                entry.2 = new_val;
+                return;
+            }
+        }
+        shard.push((addr, slot, new_val));
+    }
+
+    /// Converts a Reth/evm2 `BundleState` into a [`DirectBlockStateDiff`] (used on rare
+    /// sequential fallback blocks so edge cases remain 100% bit-exact).
+    pub fn from_bundle_state(bundle: &reth_evm::BundleState) -> Self {
+        let mut seen_code: HashSet<B256> = HashSet::default();
+        let mut new_bytecodes = Vec::with_capacity(bundle.contracts.len());
+        for (&hash, code) in &bundle.contracts {
+            let raw = code.original_bytes();
+            if !raw.is_empty() && seen_code.insert(hash) {
+                new_bytecodes.push((hash, raw));
+            }
+        }
+
+        let mut accounts = Vec::with_capacity(bundle.state.len());
+        let mut storage_shards: Vec<Vec<(Address, B256, U256)>> =
+            (0..DIRECT_STORAGE_SHARDS).map(|_| Vec::new()).collect();
+
+        for (&addr, acc) in &bundle.state {
+            if let Some(ref info) = acc.info
+                && let Some(ref code) = info.code
+            {
+                let unchanged = acc
+                    .original_info
+                    .as_ref()
+                    .is_some_and(|orig| orig.code_hash == info.code_hash);
+                if !unchanged {
+                    let raw = code.original_bytes();
+                    if !raw.is_empty() && seen_code.insert(info.code_hash) {
+                        new_bytecodes.push((info.code_hash, raw));
+                    }
+                }
+            }
+            let was_destroyed = acc.was_destroyed();
+            let final_info = acc.info.as_ref().map(clone_info_no_code);
+            accounts.push((addr, final_info, was_destroyed));
+
+            for (&slot_u256, sval) in &acc.storage {
+                let slot = B256::from(slot_u256.to_be_bytes::<32>());
+                let shard = direct_storage_shard(&addr, &slot);
+                storage_shards[shard].push((addr, slot, sval.present_value));
+            }
+        }
+
+        Self {
+            accounts,
+            new_bytecodes,
+            storage_shards,
+        }
+    }
+}
+
+/// Result of executing a Tempo block in parallel with [`TempoParallelExecutor::execute_prepared_block_direct`],
+/// bypassing Reth `BundleState` completely on the fast path.
+#[derive(Debug)]
+pub struct TempoDirectParallelBlockOutput {
+    /// Transaction receipts in canonical block order.
+    pub receipts: Vec<TempoReceipt>,
+    /// Total block gas used.
+    pub gas_used: u64,
+    /// Direct 256-shard post-block state diff.
+    pub diff: DirectBlockStateDiff,
+    /// Block-STM parallel execution statistics.
+    pub stats: ParallelStats,
+    /// Observed non-delta access feedback for [`TempoPublicMixPredictor::record_block_feedback`].
+    pub feedback: BlockAccessFeedback,
+    /// Number of transactions that fell back to sequential re-execution.
+    pub sequential_fallbacks: usize,
+    /// Optional diagnostic reason if sequential fallback occurred.
+    pub fallback_reason: Option<String>,
+    /// Time spent inside parallel Block-STM worker execution & validation (milliseconds).
+    pub par_stm_ms: f64,
+    /// Time spent in Pass 1 verification & direct Pass 2 diff construction (milliseconds).
+    pub par_merge_ms: f64,
+}
+
 /// Pre-execution state overlay database combining a read-only `base_db` with the mutations
 /// produced by `TempoBlockExecutor::apply_pre_execution_changes`.
 struct PreExecOverlayDb<'a, DB: DatabaseRef + Sync> {
@@ -786,6 +907,31 @@ fn async_drop<T: Send + 'static>(val: T) {
 struct TempoTxMeta {
     deferred_fee: Option<DeferredTempoFee>,
     expiring_rank: Option<usize>,
+}
+
+struct ParallelPass1Ready<'a, DB: DatabaseRef + Sync> {
+    raw: ParallelRawBlockOutput<crate::TempoEvmTypes, TempoTxMeta>,
+    pre_exec_bundle: reth_evm::BundleState,
+    overlay_db: PreExecOverlayDb<'a, DB>,
+    delta_balances: HashMap<StorageKey, (U256, U256, usize)>,
+    fee_and_ptr_slots: Vec<(Address, U256, U256, U256)>,
+    cumulative_gas_per_tx: Vec<u64>,
+    gas_used: u64,
+    num_threads: usize,
+    par_stm_ms: f64,
+    t_merge: Instant,
+}
+
+enum ParallelPass1Result<'a, DB: DatabaseRef + Sync> {
+    Fallback {
+        stats: ParallelStats,
+        prefetch_plan: PrefetchPlan,
+        feedback: BlockAccessFeedback,
+        reason: String,
+        par_stm_ms: f64,
+        t_merge: Option<Instant>,
+    },
+    Ready(Box<ParallelPass1Ready<'a, DB>>),
 }
 
 /// Speculative parallel Tempo block executor combining:
@@ -1001,17 +1147,14 @@ impl TempoParallelExecutor {
         })
     }
 
-    /// Executes a prepared Tempo block in parallel over `base_db`, producing a 100% bit-exact
-    /// [`BlockExecutionOutput<TempoReceipt>`] (automatically falling back to sequential execution
-    /// on any commit-time edge case).
-    pub fn execute_prepared_block<DB: DatabaseRef + Sync>(
+    fn run_parallel_pass1<'a, DB: DatabaseRef + Sync>(
         &self,
         evm_config: &TempoEvmConfig,
         block: &SealedBlock<TempoBlock>,
         txs: &[Recovered<TempoTxEnvelope>],
-        base_db: &DB,
+        base_db: &'a DB,
         prepared: PreparedTempoParallelBlock,
-    ) -> Result<TempoParallelBlockOutput, BlockExecutionError> {
+    ) -> Result<ParallelPass1Result<'a, DB>, BlockExecutionError> {
         let PreparedTempoParallelBlock {
             evm_env,
             tx_envs,
@@ -1032,9 +1175,7 @@ impl TempoParallelExecutor {
 
         if txs.is_empty() || txs.iter().any(|t| t.inner().is_system_tx()) {
             async_drop((tx_envs, hints, extra_accounts, extra_storage));
-            let out = self.execute_sequential_full(evm_config, block, txs, base_db)?;
-            return Ok(TempoParallelBlockOutput {
-                output: out,
+            return Ok(ParallelPass1Result::Fallback {
                 stats: ParallelStats {
                     tx_count: txs.len(),
                     total_executions: txs.len(),
@@ -1042,10 +1183,9 @@ impl TempoParallelExecutor {
                 },
                 prefetch_plan: plan.prefetch,
                 feedback: BlockAccessFeedback::default(),
-                sequential_fallbacks: txs.len(),
-                fallback_reason: Some("empty_or_system_tx".to_owned()),
+                reason: "empty_or_system_tx".to_owned(),
                 par_stm_ms: 0.0,
-                par_merge_ms: 0.0,
+                t_merge: None,
             });
         }
 
@@ -1159,9 +1299,7 @@ impl TempoParallelExecutor {
                 )));
             }
             Err(ParallelError::Transaction { tx_idx, error }) => {
-                let out = self.execute_sequential_full(evm_config, block, txs, base_db)?;
-                return Ok(TempoParallelBlockOutput {
-                    output: out,
+                return Ok(ParallelPass1Result::Fallback {
                     stats: ParallelStats {
                         tx_count: txs.len(),
                         total_executions: txs.len(),
@@ -1169,10 +1307,9 @@ impl TempoParallelExecutor {
                     },
                     prefetch_plan: PrefetchPlan::default(),
                     feedback: BlockAccessFeedback::default(),
-                    sequential_fallbacks: txs.len(),
-                    fallback_reason: Some(format!("parallel_tx_err tx={tx_idx}: {error}")),
+                    reason: format!("parallel_tx_err tx={tx_idx}: {error}"),
                     par_stm_ms,
-                    par_merge_ms: 0.0,
+                    t_merge: None,
                 });
             }
         };
@@ -1435,18 +1572,84 @@ impl TempoParallelExecutor {
         }
 
         if let Some(reason) = fallback_reason {
-            let out = self.execute_sequential_full(evm_config, block, txs, base_db)?;
-            return Ok(TempoParallelBlockOutput {
-                output: out,
+            async_drop(raw.outcomes);
+            return Ok(ParallelPass1Result::Fallback {
                 stats: raw.stats,
                 prefetch_plan: raw.prefetch_plan,
                 feedback: raw.feedback,
-                sequential_fallbacks: txs.len(),
-                fallback_reason: Some(reason),
+                reason,
                 par_stm_ms,
-                par_merge_ms: t_merge.elapsed().as_secs_f64() * 1000.0,
+                t_merge: Some(t_merge),
             });
         }
+
+        let gas_used = if use_regular_gas {
+            block_gas_used
+        } else {
+            cumulative_gas_used
+        };
+
+        Ok(ParallelPass1Result::Ready(Box::new(ParallelPass1Ready {
+            raw,
+            pre_exec_bundle,
+            overlay_db,
+            delta_balances,
+            fee_and_ptr_slots,
+            cumulative_gas_per_tx,
+            gas_used,
+            num_threads,
+            par_stm_ms,
+            t_merge,
+        })))
+    }
+
+    /// Executes a prepared Tempo block in parallel over `base_db`, producing a 100% bit-exact
+    /// [`BlockExecutionOutput<TempoReceipt>`] (automatically falling back to sequential execution
+    /// on any commit-time edge case).
+    pub fn execute_prepared_block<DB: DatabaseRef + Sync>(
+        &self,
+        evm_config: &TempoEvmConfig,
+        block: &SealedBlock<TempoBlock>,
+        txs: &[Recovered<TempoTxEnvelope>],
+        base_db: &DB,
+        prepared: PreparedTempoParallelBlock,
+    ) -> Result<TempoParallelBlockOutput, BlockExecutionError> {
+        let ready = match self.run_parallel_pass1(evm_config, block, txs, base_db, prepared)? {
+            ParallelPass1Result::Fallback {
+                stats,
+                prefetch_plan,
+                feedback,
+                reason,
+                par_stm_ms,
+                t_merge,
+            } => {
+                let out = self.execute_sequential_full(evm_config, block, txs, base_db)?;
+                return Ok(TempoParallelBlockOutput {
+                    output: out,
+                    stats,
+                    prefetch_plan,
+                    feedback,
+                    sequential_fallbacks: txs.len(),
+                    fallback_reason: Some(reason),
+                    par_stm_ms,
+                    par_merge_ms: t_merge.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0),
+                });
+            }
+            ParallelPass1Result::Ready(ready) => *ready,
+        };
+
+        let ParallelPass1Ready {
+            raw,
+            pre_exec_bundle,
+            overlay_db,
+            delta_balances,
+            fee_and_ptr_slots,
+            cumulative_gas_per_tx,
+            gas_used,
+            num_threads,
+            par_stm_ms,
+            t_merge,
+        } = ready;
 
         // Pass 2: Sharded parallel reduction directly into BundleState (eliminating both the
         // single-threaded PATH_USD BlockState::merge tree root AND single-threaded into_bundle()
@@ -1492,11 +1695,6 @@ impl TempoParallelExecutor {
                 skip_reverts,
             )?;
 
-        let gas_used = if use_regular_gas {
-            block_gas_used
-        } else {
-            cumulative_gas_used
-        };
         let par_merge_ms = t_merge.elapsed().as_secs_f64() * 1000.0;
         let result = BlockExecutionResult {
             receipts,
@@ -1509,6 +1707,83 @@ impl TempoParallelExecutor {
             output: BlockExecutionOutput::new(result, bundle),
             stats: raw.stats,
             prefetch_plan: raw.prefetch_plan,
+            feedback: raw.feedback,
+            sequential_fallbacks: 0,
+            fallback_reason: None,
+            par_stm_ms,
+            par_merge_ms,
+        })
+    }
+
+    /// Executes a prepared Tempo block in parallel over `base_db`, emitting a 256-shard
+    /// [`DirectBlockStateDiff`] directly from Block-STM outcomes with zero Reth `BundleState`,
+    /// `BundleAccount`, `StorageSlot`, or `AccountRevert` allocations on the fast path
+    /// (automatically falling back to 100% bit-exact sequential execution on any edge case).
+    pub fn execute_prepared_block_direct<DB: DatabaseRef + Sync>(
+        &self,
+        evm_config: &TempoEvmConfig,
+        block: &SealedBlock<TempoBlock>,
+        txs: &[Recovered<TempoTxEnvelope>],
+        base_db: &DB,
+        prepared: PreparedTempoParallelBlock,
+    ) -> Result<TempoDirectParallelBlockOutput, BlockExecutionError> {
+        let ready = match self.run_parallel_pass1(evm_config, block, txs, base_db, prepared)? {
+            ParallelPass1Result::Fallback {
+                stats,
+                prefetch_plan: _,
+                feedback,
+                reason,
+                par_stm_ms,
+                t_merge,
+            } => {
+                let out = self.execute_sequential_full(evm_config, block, txs, base_db)?;
+                let diff = DirectBlockStateDiff::from_bundle_state(&out.state);
+                let par_merge_ms = t_merge.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+                return Ok(TempoDirectParallelBlockOutput {
+                    receipts: out.result.receipts,
+                    gas_used: out.result.gas_used,
+                    diff,
+                    stats,
+                    feedback,
+                    sequential_fallbacks: txs.len(),
+                    fallback_reason: Some(reason),
+                    par_stm_ms,
+                    par_merge_ms,
+                });
+            }
+            ParallelPass1Result::Ready(ready) => *ready,
+        };
+
+        let ParallelPass1Ready {
+            raw,
+            pre_exec_bundle,
+            overlay_db,
+            delta_balances,
+            fee_and_ptr_slots,
+            cumulative_gas_per_tx,
+            gas_used,
+            num_threads,
+            par_stm_ms,
+            t_merge,
+        } = ready;
+
+        let (diff, receipts) = pass2_direct_diff(
+            raw.outcomes,
+            txs,
+            &cumulative_gas_per_tx,
+            pre_exec_bundle,
+            delta_balances,
+            fee_and_ptr_slots,
+            &overlay_db,
+            num_threads,
+        )?;
+
+        let par_merge_ms = t_merge.elapsed().as_secs_f64() * 1000.0;
+        Ok(TempoDirectParallelBlockOutput {
+            receipts,
+            gas_used,
+            diff,
+            stats: raw.stats,
             feedback: raw.feedback,
             sequential_fallbacks: 0,
             fallback_reason: None,
@@ -2171,7 +2446,7 @@ fn parallel_pass2_sharded_bundle<DB: DatabaseRef>(
     num_threads: usize,
     skip_reverts: bool,
 ) -> Result<(reth_evm::BundleState, Vec<TempoReceipt>), BlockExecutionError> {
-    use alloy_primitives::map::{B256Map, U256Map};
+    use alloy_primitives::map::U256Map;
     use evm2::block::bundle_state::{
         AccountInfoRevert, AccountRevert, AccountStatus, BundleAccount, BundleState, RevertToSlot,
         Reverts, StorageSlot as BundleStorageSlot, TransitionAccount,
@@ -2932,6 +3207,748 @@ fn parallel_pass2_sharded_bundle<DB: DatabaseRef>(
     Ok((bundle, receipts))
 }
 
+/// Compact 1-byte account lifecycle status mirroring `evm2::block::bundle_state::AccountStatus`
+/// for the zero-`BundleState` direct Pass 2 reduction path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectAccountStatus {
+    LoadedNotExisting,
+    Loaded,
+    LoadedEmptyEIP161,
+    InMemoryChange,
+    Changed,
+    Destroyed,
+    DestroyedChanged,
+    DestroyedAgain,
+}
+
+impl DirectAccountStatus {
+    #[inline]
+    fn loaded(info: Option<&AccountInfo>) -> Self {
+        match info {
+            None => Self::LoadedNotExisting,
+            Some(info) if info.is_empty() => Self::LoadedEmptyEIP161,
+            Some(_) => Self::Loaded,
+        }
+    }
+
+    #[inline]
+    const fn from_evm2(status: evm2::block::bundle_state::AccountStatus) -> Self {
+        use evm2::block::bundle_state::AccountStatus as S;
+        match status {
+            S::LoadedNotExisting => Self::LoadedNotExisting,
+            S::Loaded => Self::Loaded,
+            S::LoadedEmptyEIP161 => Self::LoadedEmptyEIP161,
+            S::InMemoryChange => Self::InMemoryChange,
+            S::Changed => Self::Changed,
+            S::Destroyed => Self::Destroyed,
+            S::DestroyedChanged => Self::DestroyedChanged,
+            S::DestroyedAgain => Self::DestroyedAgain,
+        }
+    }
+
+    #[inline]
+    const fn was_destroyed(self) -> bool {
+        matches!(
+            self,
+            Self::Destroyed | Self::DestroyedChanged | Self::DestroyedAgain
+        )
+    }
+
+    #[inline]
+    const fn on_created(self) -> Self {
+        match self {
+            Self::Destroyed | Self::DestroyedChanged | Self::DestroyedAgain => {
+                Self::DestroyedChanged
+            }
+            Self::LoadedNotExisting
+            | Self::LoadedEmptyEIP161
+            | Self::Loaded
+            | Self::Changed
+            | Self::InMemoryChange => Self::InMemoryChange,
+        }
+    }
+
+    #[inline]
+    const fn on_changed(self, had_no_nonce_and_code: bool) -> Self {
+        match self {
+            Self::LoadedNotExisting | Self::LoadedEmptyEIP161 => Self::InMemoryChange,
+            Self::Loaded => {
+                if had_no_nonce_and_code {
+                    Self::InMemoryChange
+                } else {
+                    Self::Changed
+                }
+            }
+            Self::Changed => Self::Changed,
+            Self::InMemoryChange => Self::InMemoryChange,
+            Self::DestroyedChanged | Self::Destroyed | Self::DestroyedAgain => {
+                Self::DestroyedChanged
+            }
+        }
+    }
+
+    #[inline]
+    const fn on_selfdestructed(self) -> Self {
+        match self {
+            Self::LoadedNotExisting => Self::LoadedNotExisting,
+            Self::Destroyed | Self::DestroyedChanged | Self::DestroyedAgain => {
+                Self::DestroyedAgain
+            }
+            Self::Loaded | Self::LoadedEmptyEIP161 | Self::Changed | Self::InMemoryChange => {
+                Self::Destroyed
+            }
+        }
+    }
+
+    #[inline]
+    fn merge(lhs: Self, rhs: Self, rhs_original: Option<&AccountInfo>) -> Self {
+        match rhs {
+            Self::Destroyed | Self::DestroyedAgain => lhs.on_selfdestructed(),
+            Self::DestroyedChanged => Self::DestroyedChanged,
+            Self::InMemoryChange => {
+                if lhs.was_destroyed() {
+                    Self::DestroyedChanged
+                } else {
+                    lhs.on_created()
+                }
+            }
+            Self::Changed => lhs.on_changed(
+                rhs_original.is_none_or(|i| i.nonce == 0 && i.is_empty_code_hash()),
+            ),
+            Self::Loaded | Self::LoadedNotExisting | Self::LoadedEmptyEIP161 => lhs,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DirectAccountTrack {
+    previous_info: Option<AccountInfo>,
+    previous_status: DirectAccountStatus,
+    info: Option<AccountInfo>,
+    status: DirectAccountStatus,
+    last_wipe_seq: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DirectSlotWrite {
+    addr: Address,
+    slot: B256,
+    orig: U256,
+    present: U256,
+    seq: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AddrStorageFilter {
+    DropAll,
+    KeepFromSeq(usize),
+}
+
+type TxOutcomeGarbage = (
+    PendingState,
+    ReadSet,
+    WriteSet,
+    Vec<(StorageKey, StorageDelta)>,
+);
+
+struct DirectChunkOut {
+    accounts: AddressMap<DirectAccountTrack>,
+    bytecodes: B256Map<alloy_primitives::Bytes>,
+    storage_shards: Vec<Vec<DirectSlotWrite>>,
+    receipts: Vec<TempoReceipt>,
+    garbage: Vec<TxOutcomeGarbage>,
+}
+
+fn fold_direct_chunk(
+    start_idx: usize,
+    chunk: Vec<TxParallelOutcome<crate::TempoEvmTypes, TempoTxMeta>>,
+    txs: &[Recovered<TempoTxEnvelope>],
+    cumulative_gas_per_tx: &[u64],
+) -> DirectChunkOut {
+    let mut accounts: AddressMap<DirectAccountTrack> =
+        AddressMap::with_capacity_and_hasher(32, Default::default());
+    let mut bytecodes: B256Map<alloy_primitives::Bytes> = B256Map::default();
+    let mut storage_shards: Vec<Vec<DirectSlotWrite>> =
+        (0..DIRECT_STORAGE_SHARDS).map(|_| Vec::new()).collect();
+    let mut receipts = Vec::with_capacity(chunk.len());
+    let mut garbage = Vec::with_capacity(chunk.len());
+    let receipt_builder = TempoReceiptBuilder::default();
+
+    for (offset, outcome) in chunk.into_iter().enumerate() {
+        let tx_idx = start_idx + offset;
+        let seq = tx_idx + 1;
+        let TxParallelOutcome {
+            result,
+            pending_state,
+            read_set,
+            write_set,
+            storage_deltas,
+            meta: _,
+        } = outcome;
+
+        for changes in pending_state.account_changes() {
+            if !changes.is_changed() {
+                continue;
+            }
+            if let Some((hash, code)) = changes.code
+                && !bytecodes.contains_key(&hash)
+            {
+                let raw = code.original_bytes();
+                if !raw.is_empty() {
+                    bytecodes.insert(hash, raw);
+                }
+            }
+
+            let address = changes.address;
+            let created = changes.created;
+            let wiped = changes.storage.wiped;
+            let original = changes.original.map(clone_info_no_code);
+            let current = changes.current.map(clone_info_no_code);
+            let is_destroyed_now = current.is_none();
+
+            let entry = accounts.entry(address);
+            let previous_status = match &entry {
+                alloy_primitives::map::Entry::Occupied(e) => e.get().status,
+                alloy_primitives::map::Entry::Vacant(_) => {
+                    DirectAccountStatus::loaded(original.as_ref())
+                }
+            };
+            let status = if is_destroyed_now {
+                previous_status.on_selfdestructed()
+            } else if wiped {
+                DirectAccountStatus::DestroyedChanged
+            } else if created {
+                previous_status.on_created()
+            } else {
+                previous_status.on_changed(
+                    original
+                        .as_ref()
+                        .is_none_or(|i| i.nonce == 0 && i.is_empty_code_hash()),
+                )
+            };
+            let is_wipe = wiped
+                || matches!(
+                    status,
+                    DirectAccountStatus::Destroyed | DirectAccountStatus::DestroyedAgain
+                );
+
+            match entry {
+                alloy_primitives::map::Entry::Vacant(e) => {
+                    e.insert(DirectAccountTrack {
+                        previous_info: original,
+                        previous_status,
+                        info: current,
+                        status,
+                        last_wipe_seq: is_wipe.then_some(seq),
+                    });
+                }
+                alloy_primitives::map::Entry::Occupied(mut e) => {
+                    let acc = e.get_mut();
+                    acc.info = current;
+                    acc.status = status;
+                    if is_wipe {
+                        acc.last_wipe_seq = Some(seq);
+                    }
+                }
+            }
+
+            if !is_destroyed_now {
+                for (&slot_u256, value) in changes.storage.changed_slots() {
+                    let slot = B256::from(slot_u256.to_be_bytes::<32>());
+                    let shard = direct_storage_shard(&address, &slot);
+                    storage_shards[shard].push(DirectSlotWrite {
+                        addr: address,
+                        slot,
+                        orig: value.original,
+                        present: value.current,
+                        seq,
+                    });
+                }
+            }
+        }
+
+        let receipt = receipt_builder.build_receipt::<crate::TempoEvmTypes>(ReceiptBuilderCtx {
+            tx_type: txs[tx_idx].inner().tx_type(),
+            result,
+            cumulative_gas_used: cumulative_gas_per_tx[tx_idx],
+        });
+        receipts.push(receipt);
+        garbage.push((pending_state, read_set, write_set, storage_deltas));
+    }
+
+    DirectChunkOut {
+        accounts,
+        bytecodes,
+        storage_shards,
+        receipts,
+        garbage,
+    }
+}
+
+fn merge_direct_shard(
+    shard_idx: usize,
+    pre_exec_shards: &[Vec<DirectSlotWrite>],
+    chunk_storage_shards: &[Vec<Vec<DirectSlotWrite>>],
+    extra_shards: &[Vec<DirectSlotWrite>],
+    addr_filters: &AddressMap<AddrStorageFilter>,
+) -> (Vec<(Address, B256, U256)>, HashSet<Address>) {
+    let est = pre_exec_shards[shard_idx].len()
+        + chunk_storage_shards
+            .iter()
+            .map(|c| c[shard_idx].len())
+            .sum::<usize>()
+        + extra_shards[shard_idx].len();
+    if est == 0 {
+        return (Vec::new(), HashSet::default());
+    }
+
+    let has_filters = !addr_filters.is_empty();
+    let mut map: HashMap<(Address, B256), (U256, U256)> =
+        HashMap::with_capacity_and_hasher(est, Default::default());
+
+    let mut apply_slice = |slice: &[DirectSlotWrite]| {
+        for &w in slice {
+            if has_filters
+                && let Some(&filter) = addr_filters.get(&w.addr)
+            {
+                match filter {
+                    AddrStorageFilter::DropAll => continue,
+                    AddrStorageFilter::KeepFromSeq(wipe_seq) => {
+                        if w.seq < wipe_seq {
+                            continue;
+                        }
+                        match map.entry((w.addr, w.slot)) {
+                            alloy_primitives::map::Entry::Vacant(e) => {
+                                e.insert((w.orig, w.present));
+                            }
+                            alloy_primitives::map::Entry::Occupied(mut e) => {
+                                e.get_mut().1 = w.present;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            match map.entry((w.addr, w.slot)) {
+                alloy_primitives::map::Entry::Vacant(e) => {
+                    if w.orig != w.present {
+                        e.insert((w.orig, w.present));
+                    }
+                }
+                alloy_primitives::map::Entry::Occupied(mut e) => {
+                    if e.get().0 == w.present {
+                        e.remove();
+                    } else {
+                        e.get_mut().1 = w.present;
+                    }
+                }
+            }
+        }
+    };
+
+    apply_slice(&pre_exec_shards[shard_idx]);
+    for chunk in chunk_storage_shards {
+        apply_slice(&chunk[shard_idx]);
+    }
+    apply_slice(&extra_shards[shard_idx]);
+
+    let mut out = Vec::with_capacity(map.len());
+    let mut addrs: HashSet<Address> = HashSet::default();
+    for ((addr, slot), (_, present)) in map {
+        addrs.insert(addr);
+        out.push((addr, slot, present));
+    }
+    (out, addrs)
+}
+
+/// Zero-`BundleState` Pass 2 reduction directly from validated Block-STM outcomes into a
+/// 256-shard [`DirectBlockStateDiff`] + `Vec<TempoReceipt>`:
+/// 1. Splits `outcomes` into `P = num_threads.min(n).clamp(1, 24)` contiguous chunks folded in
+///    parallel via rayon (building receipts, folding account lifecycles, and scattering storage
+///    writes directly into 256 lock-free shard Vecs).
+/// 2. Merges the `P` small account maps in chronological order (`pre_exec` -> chunks ->
+///    `delta_balances` / `fee_and_ptr_slots`).
+/// 3. Deduplicates all 256 storage shards in parallel via L1-resident per-shard maps while
+///    flattening receipts concurrently, then off-thread drops raw outcome scratch buffers.
+#[allow(clippy::too_many_arguments)]
+fn pass2_direct_diff<DB: DatabaseRef>(
+    outcomes: Vec<TxParallelOutcome<crate::TempoEvmTypes, TempoTxMeta>>,
+    txs: &[Recovered<TempoTxEnvelope>],
+    cumulative_gas_per_tx: &[u64],
+    pre_exec_bundle: reth_evm::BundleState,
+    delta_balances: HashMap<StorageKey, (U256, U256, usize)>,
+    fee_and_ptr_slots: Vec<(Address, U256, U256, U256)>,
+    overlay_db: &DB,
+    num_threads: usize,
+) -> Result<(DirectBlockStateDiff, Vec<TempoReceipt>), BlockExecutionError> {
+    let n = outcomes.len();
+    let p = num_threads.min(n).clamp(1, 24);
+    let mut outcome_chunks = Vec::with_capacity(p);
+    if n > 0 {
+        let chunk_size = n.div_ceil(p);
+        let mut starts = Vec::with_capacity(p);
+        let mut s = 0usize;
+        while s < n {
+            starts.push(s);
+            s = (s + chunk_size).min(n);
+        }
+        let mut rem = outcomes;
+        for &start_idx in starts.iter().rev() {
+            let chunk = rem.split_off(start_idx);
+            outcome_chunks.push((start_idx, chunk));
+        }
+        outcome_chunks.reverse();
+    }
+
+    // Step A: Fold each chunk in parallel (receipts + account lifecycles + 256-shard slot scatter).
+    #[cfg(feature = "engine")]
+    let chunk_results: Vec<DirectChunkOut> = if n >= 64 && p > 1 {
+        use rayon::prelude::*;
+        outcome_chunks
+            .into_par_iter()
+            .map(|(start_idx, chunk)| {
+                fold_direct_chunk(start_idx, chunk, txs, cumulative_gas_per_tx)
+            })
+            .collect()
+    } else {
+        outcome_chunks
+            .into_iter()
+            .map(|(start_idx, chunk)| {
+                fold_direct_chunk(start_idx, chunk, txs, cumulative_gas_per_tx)
+            })
+            .collect()
+    };
+
+    #[cfg(not(feature = "engine"))]
+    let chunk_results: Vec<DirectChunkOut> = outcome_chunks
+        .into_iter()
+        .map(|(start_idx, chunk)| fold_direct_chunk(start_idx, chunk, txs, cumulative_gas_per_tx))
+        .collect();
+
+    // Step B: Merge pre_exec + P small account maps + bytecodes + delta/fee/ring_ptr touched addrs.
+    let mut seen_code: HashSet<B256> = HashSet::default();
+    let mut new_bytecodes: Vec<(B256, alloy_primitives::Bytes)> =
+        Vec::with_capacity(pre_exec_bundle.contracts.len());
+    for (hash, code) in pre_exec_bundle.contracts {
+        let raw = code.original_bytes();
+        if !raw.is_empty() && seen_code.insert(hash) {
+            new_bytecodes.push((hash, raw));
+        }
+    }
+
+    let mut merged_accounts: AddressMap<DirectAccountTrack> =
+        AddressMap::with_capacity_and_hasher(64, Default::default());
+    let mut pre_exec_shards: Vec<Vec<DirectSlotWrite>> =
+        (0..DIRECT_STORAGE_SHARDS).map(|_| Vec::new()).collect();
+
+    for (addr, acc) in pre_exec_bundle.state {
+        if let Some(ref info) = acc.info
+            && let Some(ref code) = info.code
+        {
+            let unchanged = acc
+                .original_info
+                .as_ref()
+                .is_some_and(|orig| orig.code_hash == info.code_hash);
+            if !unchanged {
+                let raw = code.original_bytes();
+                if !raw.is_empty() && seen_code.insert(info.code_hash) {
+                    new_bytecodes.push((info.code_hash, raw));
+                }
+            }
+        }
+        let previous_info = acc.original_info.as_ref().map(clone_info_no_code);
+        let previous_status = DirectAccountStatus::loaded(previous_info.as_ref());
+        let status = DirectAccountStatus::from_evm2(acc.status);
+        let info = acc.info.as_ref().map(clone_info_no_code);
+        let was_destroyed = status.was_destroyed();
+        merged_accounts.insert(
+            addr,
+            DirectAccountTrack {
+                previous_info,
+                previous_status,
+                info,
+                status,
+                last_wipe_seq: was_destroyed.then_some(0),
+            },
+        );
+        if !matches!(
+            status,
+            DirectAccountStatus::Destroyed | DirectAccountStatus::DestroyedAgain
+        ) {
+            for (slot_u256, sval) in acc.storage {
+                let slot = B256::from(slot_u256.to_be_bytes::<32>());
+                let shard = direct_storage_shard(&addr, &slot);
+                pre_exec_shards[shard].push(DirectSlotWrite {
+                    addr,
+                    slot,
+                    orig: sval.original_value(),
+                    present: sval.present_value,
+                    seq: 0,
+                });
+            }
+        }
+    }
+
+    let mut chunk_storage_shards: Vec<Vec<Vec<DirectSlotWrite>>> =
+        Vec::with_capacity(chunk_results.len());
+    let mut chunk_receipts: Vec<Vec<TempoReceipt>> = Vec::with_capacity(chunk_results.len());
+    let mut chunk_garbage: Vec<Vec<TxOutcomeGarbage>> = Vec::with_capacity(chunk_results.len());
+
+    for chunk in chunk_results {
+        for (hash, raw) in chunk.bytecodes {
+            if seen_code.insert(hash) {
+                new_bytecodes.push((hash, raw));
+            }
+        }
+        for (addr, rhs) in chunk.accounts {
+            match merged_accounts.entry(addr) {
+                alloy_primitives::map::Entry::Vacant(e) => {
+                    e.insert(rhs);
+                }
+                alloy_primitives::map::Entry::Occupied(mut e) => {
+                    let lhs = e.get_mut();
+                    lhs.status = DirectAccountStatus::merge(
+                        lhs.status,
+                        rhs.status,
+                        rhs.previous_info.as_ref(),
+                    );
+                    lhs.info = rhs.info;
+                    if let Some(wipe_seq) = rhs.last_wipe_seq {
+                        lhs.last_wipe_seq = Some(wipe_seq);
+                    }
+                }
+            }
+        }
+        chunk_storage_shards.push(chunk.storage_shards);
+        chunk_receipts.push(chunk.receipts);
+        chunk_garbage.push(chunk.garbage);
+    }
+
+    let seq_extra = n + 1;
+    let extra_cap = if delta_balances.len() >= DIRECT_STORAGE_SHARDS {
+        (delta_balances.len() / DIRECT_STORAGE_SHARDS) + 4
+    } else {
+        0
+    };
+    let mut extra_shards: Vec<Vec<DirectSlotWrite>> = (0..DIRECT_STORAGE_SHARDS)
+        .map(|_| Vec::with_capacity(extra_cap))
+        .collect();
+    let mut extra_addrs: HashSet<Address> = HashSet::default();
+
+    for (sk, (base_val, final_val, _)) in delta_balances {
+        if base_val != final_val {
+            let addr = sk.address();
+            let slot = B256::from(sk.key().to_be_bytes::<32>());
+            extra_addrs.insert(addr);
+            extra_shards[direct_storage_shard(&addr, &slot)].push(DirectSlotWrite {
+                addr,
+                slot,
+                orig: base_val,
+                present: final_val,
+                seq: seq_extra,
+            });
+        }
+    }
+    for (addr, slot_u256, orig, new_val) in fee_and_ptr_slots {
+        if orig != new_val {
+            let slot = B256::from(slot_u256.to_be_bytes::<32>());
+            extra_addrs.insert(addr);
+            extra_shards[direct_storage_shard(&addr, &slot)].push(DirectSlotWrite {
+                addr,
+                slot,
+                orig,
+                present: new_val,
+                seq: seq_extra,
+            });
+        }
+    }
+
+    for addr in extra_addrs {
+        match merged_accounts.entry(addr) {
+            alloy_primitives::map::Entry::Occupied(mut e) => {
+                let acc = e.get_mut();
+                let had_no_nonce_and_code = acc
+                    .info
+                    .as_ref()
+                    .is_none_or(|i| i.nonce == 0 && i.is_empty_code_hash());
+                acc.status = acc.status.on_changed(had_no_nonce_and_code);
+            }
+            alloy_primitives::map::Entry::Vacant(e) => {
+                let info = overlay_db
+                    .get_account(&addr)
+                    .map_err(|err| BlockExecutionError::msg(format!("read account {addr}: {err}")))?
+                    .map(|i| clone_info_no_code(&i));
+                let previous_status = DirectAccountStatus::loaded(info.as_ref());
+                let status = previous_status.on_changed(
+                    info.as_ref()
+                        .is_none_or(|i| i.nonce == 0 && i.is_empty_code_hash()),
+                );
+                e.insert(DirectAccountTrack {
+                    previous_info: info.clone(),
+                    previous_status,
+                    info,
+                    status,
+                    last_wipe_seq: None,
+                });
+            }
+        }
+    }
+
+    // Build sparse wipe/destroy filter map (empty for 99.99%+ of blocks).
+    let mut addr_filters: AddressMap<AddrStorageFilter> = AddressMap::default();
+    for (&addr, track) in &merged_accounts {
+        match track.status {
+            DirectAccountStatus::Destroyed
+            | DirectAccountStatus::DestroyedAgain
+            | DirectAccountStatus::Loaded
+            | DirectAccountStatus::LoadedNotExisting
+            | DirectAccountStatus::LoadedEmptyEIP161 => {
+                addr_filters.insert(addr, AddrStorageFilter::DropAll);
+            }
+            DirectAccountStatus::DestroyedChanged => {
+                if let Some(wipe_seq) = track.last_wipe_seq {
+                    addr_filters.insert(addr, AddrStorageFilter::KeepFromSeq(wipe_seq));
+                }
+            }
+            DirectAccountStatus::Changed
+                if track.previous_status == DirectAccountStatus::LoadedEmptyEIP161 =>
+            {
+                addr_filters.insert(addr, AddrStorageFilter::DropAll);
+            }
+            DirectAccountStatus::Changed | DirectAccountStatus::InMemoryChange => {}
+        }
+    }
+
+    // Step C: Deduplicate all 256 storage shards in parallel while flattening receipts.
+    #[cfg(feature = "engine")]
+    let (shard_results, receipts): (
+        Vec<(Vec<(Address, B256, U256)>, HashSet<Address>)>,
+        Vec<TempoReceipt>,
+    ) = if n >= 64 && num_threads > 1 {
+        use rayon::prelude::*;
+        rayon::join(
+            || {
+                (0..DIRECT_STORAGE_SHARDS)
+                    .into_par_iter()
+                    .map(|s| {
+                        merge_direct_shard(
+                            s,
+                            &pre_exec_shards,
+                            &chunk_storage_shards,
+                            &extra_shards,
+                            &addr_filters,
+                        )
+                    })
+                    .collect()
+            },
+            || {
+                let mut all_receipts = Vec::with_capacity(n);
+                for chunk in chunk_receipts {
+                    all_receipts.extend(chunk);
+                }
+                all_receipts
+            },
+        )
+    } else {
+        let shards = (0..DIRECT_STORAGE_SHARDS)
+            .map(|s| {
+                merge_direct_shard(
+                    s,
+                    &pre_exec_shards,
+                    &chunk_storage_shards,
+                    &extra_shards,
+                    &addr_filters,
+                )
+            })
+            .collect();
+        let mut all_receipts = Vec::with_capacity(n);
+        for chunk in chunk_receipts {
+            all_receipts.extend(chunk);
+        }
+        (shards, all_receipts)
+    };
+
+    #[cfg(not(feature = "engine"))]
+    let (shard_results, receipts): (
+        Vec<(Vec<(Address, B256, U256)>, HashSet<Address>)>,
+        Vec<TempoReceipt>,
+    ) = {
+        let shards = (0..DIRECT_STORAGE_SHARDS)
+            .map(|s| {
+                merge_direct_shard(
+                    s,
+                    &pre_exec_shards,
+                    &chunk_storage_shards,
+                    &extra_shards,
+                    &addr_filters,
+                )
+            })
+            .collect();
+        let mut all_receipts = Vec::with_capacity(n);
+        for chunk in chunk_receipts {
+            all_receipts.extend(chunk);
+        }
+        (shards, all_receipts)
+    };
+
+    let mut storage_shards = Vec::with_capacity(DIRECT_STORAGE_SHARDS);
+    let mut addrs_with_storage: HashSet<Address> = HashSet::default();
+    for (shard_vec, shard_addrs) in shard_results {
+        addrs_with_storage.extend(shard_addrs);
+        storage_shards.push(shard_vec);
+    }
+
+    // Step D: Emit final account list matching BundleState inclusion & EIP-161 rules bit-for-bit.
+    let mut accounts = Vec::with_capacity(merged_accounts.len());
+    for (addr, track) in merged_accounts {
+        let has_storage = addrs_with_storage.contains(&addr);
+        let include = match track.status {
+            DirectAccountStatus::Loaded
+            | DirectAccountStatus::LoadedNotExisting
+            | DirectAccountStatus::LoadedEmptyEIP161 => false,
+            DirectAccountStatus::Changed => track.previous_info != track.info || has_storage,
+            DirectAccountStatus::InMemoryChange => match track.previous_status {
+                DirectAccountStatus::LoadedNotExisting => true,
+                DirectAccountStatus::Loaded
+                | DirectAccountStatus::InMemoryChange
+                | DirectAccountStatus::LoadedEmptyEIP161 => {
+                    track.previous_info != track.info || has_storage
+                }
+                _ => true,
+            },
+            DirectAccountStatus::Destroyed | DirectAccountStatus::DestroyedAgain => {
+                track.previous_status != DirectAccountStatus::LoadedNotExisting
+            }
+            DirectAccountStatus::DestroyedChanged => true,
+        };
+        if include {
+            let final_info = match track.status {
+                DirectAccountStatus::Destroyed | DirectAccountStatus::DestroyedAgain => None,
+                _ => track.info,
+            };
+            accounts.push((addr, final_info, track.status.was_destroyed()));
+        }
+    }
+
+    // Off-thread drop raw outcomes and intermediate shard buffers off the critical path.
+    async_drop((
+        chunk_garbage,
+        chunk_storage_shards,
+        pre_exec_shards,
+        extra_shards,
+    ));
+
+    Ok((
+        DirectBlockStateDiff {
+            accounts,
+            new_bytecodes,
+            storage_shards,
+        },
+        receipts,
+    ))
+}
+
 fn apply_bundle_to_block_state(block_state: &mut BlockState, bundle: &reth_evm::BundleState) {
     let mut pending = PendingState::default();
     for (&addr, acc) in &bundle.state {
@@ -3410,5 +4427,212 @@ mod tests {
         assert_eq!(seq_out.state.state_size, par_out.output.state.state_size);
         assert!(par_out.output.state.reverts.is_empty());
         assert_eq!(par_out.output.state.reverts_size, 0);
+    }
+
+    #[test]
+    fn direct_parallel_execution_matches_sequential_bundle_state_bit_exact() {
+        let signers: Vec<PrivateKeySigner> = (0u32..16)
+            .map(|i| MnemonicBuilder::from_phrase_nth(TEST_MNEMONIC, i))
+            .collect();
+        let db = seed_in_memory_dev_db(&signers);
+        let spec = test_chainspec_high_gas();
+        let chain_id = spec.chain().id();
+        let ts = DEV.genesis_header().inner.timestamp + 10;
+        let block = make_block(1, ts);
+
+        let recip0 = address!("0x1111111111111111111111111111111111111111");
+        let mut txs = Vec::with_capacity(256);
+        for i in 0..256usize {
+            let signer = &signers[i % signers.len()];
+            let to = match i % 5 {
+                0 => recip0,
+                1 => signers[(i + 1) % signers.len()].address(),
+                _ => Address::from_slice(&keccak256((i as u64).to_be_bytes())[12..32]),
+            };
+            let input = if i % 7 == 0 {
+                Bytes::from(
+                    ITIP20::transferWithMemoCall {
+                        to,
+                        amount: U256::from(10u64 + i as u64),
+                        memo: B256::from(U256::from(i as u64).to_be_bytes::<32>()),
+                    }
+                    .abi_encode(),
+                )
+            } else {
+                Bytes::from(
+                    ITIP20::transferCall {
+                        to,
+                        amount: U256::from(10u64 + i as u64),
+                    }
+                    .abi_encode(),
+                )
+            };
+            txs.push(sign_aa(
+                signer,
+                chain_id,
+                ts + 25,
+                vec![Call {
+                    to: TxKind::Call(PATH_USD_ADDRESS),
+                    value: U256::ZERO,
+                    input,
+                }],
+            ));
+        }
+
+        let cfg_sx = TempoEvmConfig::new(spec).with_superinstructions(true);
+        let mut seq_exec = cfg_sx
+            .executor_for_block(RefDbAdapter(&db), &block)
+            .unwrap();
+        seq_exec.apply_pre_execution_changes().unwrap();
+        for tx in &txs {
+            seq_exec.execute_transaction(tx.as_recovered_ref()).unwrap();
+        }
+        let seq_out = seq_exec.finish().unwrap();
+        assert!(seq_out.result.receipts.iter().all(|r| r.success));
+
+        let expected_accounts: AddressMap<(Option<AccountInfo>, bool)> = seq_out
+            .state
+            .state()
+            .iter()
+            .map(|(&addr, acc)| (addr, (acc.info.as_ref().map(clone_info_no_code), acc.was_destroyed())))
+            .collect();
+        let mut expected_storage: HashMap<(Address, B256), U256> = HashMap::default();
+        for (&addr, acc) in seq_out.state.state() {
+            for (&slot_u256, sval) in &acc.storage {
+                let slot = B256::from(slot_u256.to_be_bytes::<32>());
+                expected_storage.insert((addr, slot), sval.present_value);
+            }
+        }
+        let expected_bytecodes: B256Map<Bytes> = seq_out
+            .state
+            .contracts
+            .iter()
+            .filter_map(|(&h, code)| {
+                let raw = code.original_bytes();
+                (!raw.is_empty()).then_some((h, raw))
+            })
+            .collect();
+
+        let mut predictor = TempoPublicMixPredictor::default();
+        for threads in [4usize, 16usize] {
+            let par =
+                TempoParallelExecutor::new(TempoParallelConfig::default().with_threads(threads));
+            let prepared = par
+                .prepare_block(&cfg_sx, &block, &txs, &db, &predictor)
+                .unwrap();
+            let direct_out = par
+                .execute_prepared_block_direct(&cfg_sx, &block, &txs, &db, prepared)
+                .unwrap();
+            predictor.record_block_feedback(&direct_out.feedback);
+
+            assert_eq!(
+                direct_out.sequential_fallbacks, 0,
+                "expected 0 sequential fallbacks on direct 256-tx execution, reason={:?}",
+                direct_out.fallback_reason
+            );
+            assert_eq!(
+                direct_out.stats.conflict_aborts, 0,
+                "expected 0 conflict aborts on direct 256-tx execution"
+            );
+            assert_eq!(
+                direct_out.gas_used, seq_out.result.gas_used,
+                "direct({threads}t) gas_used mismatch"
+            );
+            assert_eq!(
+                direct_out.receipts, seq_out.result.receipts,
+                "direct({threads}t) receipts mismatch"
+            );
+            assert_eq!(
+                direct_out.diff.storage_shards.len(),
+                DIRECT_STORAGE_SHARDS,
+                "expected exactly 256 storage shards"
+            );
+
+            let mut actual_accounts: AddressMap<(Option<AccountInfo>, bool)> =
+                AddressMap::with_capacity_and_hasher(direct_out.diff.accounts.len(), Default::default());
+            for (addr, info, was_destroyed) in &direct_out.diff.accounts {
+                assert!(
+                    actual_accounts
+                        .insert(*addr, (info.clone(), *was_destroyed))
+                        .is_none(),
+                    "duplicate account {addr} in DirectBlockStateDiff"
+                );
+            }
+            assert_eq!(
+                actual_accounts, expected_accounts,
+                "direct({threads}t) accounts mismatch vs sequential BundleState"
+            );
+
+            let mut actual_storage: HashMap<(Address, B256), U256> = HashMap::default();
+            for (shard_idx, shard) in direct_out.diff.storage_shards.iter().enumerate() {
+                for &(addr, slot, val) in shard {
+                    assert_eq!(
+                        direct_storage_shard(&addr, &slot),
+                        shard_idx,
+                        "slot ({addr}, {slot}) placed in wrong shard {shard_idx}"
+                    );
+                    assert!(
+                        actual_storage.insert((addr, slot), val).is_none(),
+                        "duplicate storage slot ({addr}, {slot}) in shard {shard_idx}"
+                    );
+                }
+            }
+            assert_eq!(
+                actual_storage, expected_storage,
+                "direct({threads}t) storage slots mismatch vs sequential BundleState"
+            );
+
+            let actual_bytecodes: B256Map<Bytes> = direct_out
+                .diff
+                .new_bytecodes
+                .iter()
+                .map(|(h, raw)| (*h, raw.clone()))
+                .collect();
+            assert_eq!(
+                actual_bytecodes, expected_bytecodes,
+                "direct({threads}t) bytecodes mismatch vs sequential BundleState"
+            );
+
+            // Verify patch_storage_slot both updates an existing slot and inserts a new slot in O(1).
+            let mut patched = direct_out.diff.clone();
+            let hist_slot = B256::from(U256::ZERO.to_be_bytes::<32>());
+            let new_hash = U256::from(0xdead_beefu64);
+            patched.patch_storage_slot(HISTORY_STORAGE_ADDRESS, hist_slot, new_hash);
+            let hist_shard = direct_storage_shard(&HISTORY_STORAGE_ADDRESS, &hist_slot);
+            let matches: Vec<_> = patched.storage_shards[hist_shard]
+                .iter()
+                .filter(|&&(a, s, _)| a == HISTORY_STORAGE_ADDRESS && s == hist_slot)
+                .collect();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].2, new_hash);
+
+            let extra_slot = B256::repeat_byte(0xaa);
+            let extra_val = U256::from(42u64);
+            patched.patch_storage_slot(HISTORY_STORAGE_ADDRESS, extra_slot, extra_val);
+            let extra_shard = direct_storage_shard(&HISTORY_STORAGE_ADDRESS, &extra_slot);
+            assert!(
+                patched.storage_shards[extra_shard]
+                    .iter()
+                    .any(|&(a, s, v)| a == HISTORY_STORAGE_ADDRESS && s == extra_slot && v == extra_val)
+            );
+        }
+
+        // Verify DirectBlockStateDiff::from_bundle_state matches sequential BundleState bit-for-bit.
+        let from_bundle = DirectBlockStateDiff::from_bundle_state(&seq_out.state);
+        assert_eq!(from_bundle.storage_shards.len(), DIRECT_STORAGE_SHARDS);
+        let from_bundle_accounts: AddressMap<(Option<AccountInfo>, bool)> = from_bundle
+            .accounts
+            .into_iter()
+            .map(|(a, info, d)| (a, (info, d)))
+            .collect();
+        assert_eq!(from_bundle_accounts, expected_accounts);
+        let mut from_bundle_storage: HashMap<(Address, B256), U256> = HashMap::default();
+        for (shard_idx, shard) in from_bundle.storage_shards.iter().enumerate() {
+            for &(addr, slot, val) in shard {
+                assert_eq!(direct_storage_shard(&addr, &slot), shard_idx);
+                assert!(from_bundle_storage.insert((addr, slot), val).is_none());
+            }
+        }
+        assert_eq!(from_bundle_storage, expected_storage);
     }
 }

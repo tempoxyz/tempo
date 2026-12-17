@@ -139,6 +139,47 @@ pub struct PrefetchedColdBatch {
     pub report: RadixPrefetchReport,
 }
 
+/// Pre-hashed direct trie mutation batch produced by [`EvmdbRadixStateView::commit_direct_diff`]
+/// and consumed by [`TempoDbBoundedTrie::apply_prehashed_direct_delta`] with zero intermediate
+/// `BundleState`, `HashedPostState`, or `HashedStateDelta` allocation.
+#[derive(Clone, Debug, Default)]
+pub struct DirectHashedTrieBatch {
+    /// Hashed account updates (`Some(acc)` upserts; `None` deletes the account leaf).
+    pub accounts: Vec<(H256, Option<TempoPrimitivesAccount>)>,
+    /// Hashed addresses of selfdestructed accounts whose storage tries must be wiped first.
+    pub destroyed: Vec<H256>,
+    /// Pre-hashed storage slot updates grouped by hashed account address (`TdU256::ZERO` deletes).
+    pub storage: std::collections::HashMap<H256, std::collections::HashMap<H256, TdU256>>,
+}
+
+/// Convert `evm2::evm::AccountInfo` directly to both `AccountWithRoot` (for `EvmdbRadixStore`)
+/// and `tempodb_primitives::Account` (for `EvmdbTrie`), normalizing zero/empty code hashes to
+/// `EMPTY_CODE_HASH`.
+#[inline]
+fn evm2_account_to_radix_and_trie(
+    info: &AccountInfo,
+) -> (AccountWithRoot, TempoPrimitivesAccount) {
+    let code_hash = if info.code_hash.is_zero() || info.code_hash.0 == EMPTY_CODE_HASH.0 {
+        EMPTY_CODE_HASH
+    } else {
+        H256(info.code_hash.0)
+    };
+    let balance = alloy_u256_to_td(info.balance);
+    let radix_acc = AccountWithRoot {
+        nonce: info.nonce,
+        balance,
+        code_hash,
+        storage_root: EMPTY_ROOT_HASH,
+    };
+    let trie_acc = TempoPrimitivesAccount {
+        nonce: info.nonce,
+        balance,
+        storage_root: EMPTY_ROOT_HASH,
+        code_hash,
+    };
+    (radix_acc, trie_acc)
+}
+
 /// Error returned by `EvmdbRadixStateView` when implementing `evm2::evm::DatabaseRef`.
 #[derive(Debug)]
 pub struct RadixViewError(pub String);
@@ -1849,6 +1890,406 @@ impl EvmdbRadixStateView {
         Ok(post_state)
     }
 
+    /// Direct 256-shard commit of pre-partitioned execution diffs into `EvmdbRadixStore` with
+    /// optional warm-cache write-through and ZERO `BundleState` / `HashedPostState` /
+    /// `HashedStateDelta` overhead.
+    ///
+    /// - Step 1: Persists any `new_bytecodes` not already present in `self.bytecodes`.
+    /// - Step 2: Populates `self.addr_hash_cache`, converts `AccountInfo` directly to
+    ///   `AccountWithRoot` and `tempodb_primitives::Account`, writes accounts via
+    ///   `self.radix.put_account_hashed`, updates `self.plain_accounts` when `update_plain_cache`,
+    ///   and records `was_destroyed` accounts.
+    /// - Step 3: Executes ONE fused 256-shard parallel pass over `self.plain_storage_shards` zipped
+    ///   with `storage_shards` (partitioned with `storage_shard`), purging destroyed accounts' stale
+    ///   slots, updating `self.plain_storage_shards` when `update_plain_cache`, 8-wide SIMD-hashing
+    ///   storage slots via `hash_slots_x8`, writing to `self.radix.put_storage_hashed`, and
+    ///   assembling the pre-sized [`DirectHashedTrieBatch`] storage maps.
+    pub fn commit_direct_diff(
+        &mut self,
+        accounts: &[(Address, Option<evm2::evm::AccountInfo>, bool)],
+        new_bytecodes: &[(B256, Bytes)],
+        storage_shards: Vec<Vec<(Address, B256, U256)>>,
+        update_plain_cache: bool,
+    ) -> eyre::Result<DirectHashedTrieBatch> {
+        // 1. Persist any newly deployed bytecodes not already cached in `self.bytecodes`.
+        for (code_hash, raw) in new_bytecodes {
+            if raw.is_empty() || self.bytecodes.contains_key(code_hash) {
+                continue;
+            }
+            self.radix
+                .put_code(raw.as_ref())
+                .map_err(|e| eyre::eyre!("radix put_code failed: {e}"))?;
+            self.bytecodes
+                .insert(*code_hash, RethBytecode::new_raw(raw.clone()));
+        }
+        for (_, info_opt, _) in accounts {
+            if let Some(info) = info_opt
+                && let Some(ref code) = info.code
+                && !info.code_hash.is_zero()
+                && info.code_hash.0 != EMPTY_CODE_HASH.0
+                && !self.bytecodes.contains_key(&info.code_hash)
+            {
+                let raw = code.original_bytes();
+                if !raw.is_empty() {
+                    self.radix
+                        .put_code(raw.as_ref())
+                        .map_err(|e| eyre::eyre!("radix put_code failed: {e}"))?;
+                    self.bytecodes
+                        .insert(info.code_hash, RethBytecode::new_raw(raw));
+                }
+            }
+        }
+
+        // 2. Populate `addr_hash_cache` for missing addresses in `accounts`, convert accounts
+        //    directly to `AccountWithRoot` & `TempoPrimitivesAccount`, persist via
+        //    `radix.put_account_hashed`, update `plain_accounts`, and track destroyed accounts.
+        let mut missing_addrs: Vec<Address> = Vec::new();
+        for (addr, _, _) in accounts {
+            if !self.addr_hash_cache.contains_key(addr) {
+                missing_addrs.push(*addr);
+            }
+        }
+        if !missing_addrs.is_empty() {
+            if missing_addrs.len() >= 64 {
+                let hashed: Vec<(Address, H256)> = missing_addrs
+                    .par_iter()
+                    .map(|&addr| (addr, H256(keccak256(addr.as_slice()).0)))
+                    .collect();
+                self.addr_hash_cache.reserve(hashed.len());
+                for (addr, ha) in hashed {
+                    self.addr_hash_cache.insert(addr, ha);
+                }
+            } else {
+                self.addr_hash_cache.reserve(missing_addrs.len());
+                for addr in missing_addrs {
+                    self.addr_hash_cache
+                        .entry(addr)
+                        .or_insert_with(|| H256(keccak256(addr.as_slice()).0));
+                }
+            }
+        }
+
+        let mut hashed_accounts: Vec<(H256, Option<TempoPrimitivesAccount>)> =
+            Vec::with_capacity(accounts.len());
+        let mut destroyed: Vec<H256> = Vec::new();
+        let mut destroyed_addrs: HashSet<Address> = HashSet::default();
+
+        if update_plain_cache && !accounts.is_empty() {
+            self.plain_accounts.reserve(accounts.len());
+        }
+
+        if accounts.len() >= 64 {
+            let radix = &self.radix;
+            let addr_cache = &self.addr_hash_cache;
+            let per_account: Vec<(
+                Address,
+                H256,
+                Option<AccountWithRoot>,
+                Option<TempoPrimitivesAccount>,
+                bool,
+            )> = accounts
+                .par_iter()
+                .map(|(addr, info_opt, was_destroyed)| {
+                    let ha = addr_cache
+                        .get(addr)
+                        .copied()
+                        .unwrap_or_else(|| H256(keccak256(addr.as_slice()).0));
+                    let (radix_acc, trie_acc) = match info_opt {
+                        Some(info) => {
+                            let (r, t) = evm2_account_to_radix_and_trie(info);
+                            (Some(r), Some(t))
+                        }
+                        None => (None, None),
+                    };
+                    radix
+                        .put_account_hashed(ha, radix_acc)
+                        .map_err(|e| eyre::eyre!("radix put_account_hashed failed: {e}"))?;
+                    Ok((*addr, ha, radix_acc, trie_acc, *was_destroyed))
+                })
+                .collect::<eyre::Result<Vec<_>>>()?;
+
+            for (addr, ha, radix_acc, trie_acc, was_destroyed) in per_account {
+                hashed_accounts.push((ha, trie_acc));
+                if was_destroyed {
+                    destroyed.push(ha);
+                    if update_plain_cache {
+                        destroyed_addrs.insert(addr);
+                    }
+                }
+                if update_plain_cache {
+                    self.plain_accounts.insert(addr, radix_acc);
+                }
+            }
+        } else {
+            for (addr, info_opt, was_destroyed) in accounts {
+                let ha = self
+                    .addr_hash_cache
+                    .get(addr)
+                    .copied()
+                    .unwrap_or_else(|| H256(keccak256(addr.as_slice()).0));
+                let (radix_acc, trie_acc) = match info_opt {
+                    Some(info) => {
+                        let (r, t) = evm2_account_to_radix_and_trie(info);
+                        (Some(r), Some(t))
+                    }
+                    None => (None, None),
+                };
+                self.radix
+                    .put_account_hashed(ha, radix_acc)
+                    .map_err(|e| eyre::eyre!("radix put_account_hashed failed: {e}"))?;
+                hashed_accounts.push((ha, trie_acc));
+                if *was_destroyed {
+                    destroyed.push(ha);
+                    if update_plain_cache {
+                        destroyed_addrs.insert(*addr);
+                    }
+                }
+                if update_plain_cache {
+                    self.plain_accounts.insert(*addr, radix_acc);
+                }
+            }
+        }
+
+        // Clear stale hashed prefetch caches before updating plain storage shards.
+        if !self.prefetched_accounts.is_empty() {
+            self.prefetched_accounts.clear();
+        }
+        if !self.prefetched_storage.is_empty() {
+            self.prefetched_storage.clear();
+        }
+
+        // 3. ONE fused 256-shard parallel pass over `plain_storage_shards` zipped with
+        //    `storage_shards` (purging destroyed accounts, updating plain cache, 8-wide SIMD
+        //    hashing slots, persisting to radix, and collecting hashed trie entries).
+        let storage_shards =
+            if storage_shards.is_empty() || storage_shards.len() == PLAIN_STORAGE_SHARDS {
+                storage_shards
+            } else {
+                let mut rebucketed: Vec<Vec<(Address, B256, U256)>> =
+                    vec![Vec::new(); PLAIN_STORAGE_SHARDS];
+                for shard in storage_shards {
+                    for (addr, slot, val) in shard {
+                        rebucketed[storage_shard(&addr, &slot)].push((addr, slot, val));
+                    }
+                }
+                rebucketed
+            };
+
+        let storage: std::collections::HashMap<H256, std::collections::HashMap<H256, TdU256>> =
+            if storage_shards.is_empty() {
+                if update_plain_cache && !destroyed_addrs.is_empty() {
+                    self.plain_storage_shards
+                        .par_iter_mut()
+                        .for_each(|shard_map| {
+                            if !shard_map.is_empty() {
+                                shard_map.retain(|(addr, _), _| !destroyed_addrs.contains(addr));
+                            }
+                        });
+                }
+                std::collections::HashMap::new()
+            } else {
+                struct ShardCommitOut {
+                    entries: Vec<(H256, H256, TdU256)>,
+                    new_addr_hashes: Vec<(Address, H256)>,
+                    acct_counts: Vec<(H256, usize)>,
+                }
+
+                let has_destroyed = update_plain_cache && !destroyed_addrs.is_empty();
+                let radix = &self.radix;
+                let addr_cache = &self.addr_hash_cache;
+
+                let shard_outs: Vec<ShardCommitOut> = self
+                    .plain_storage_shards
+                    .par_iter_mut()
+                    .zip(storage_shards.into_par_iter())
+                    .map(|(shard_map, entries)| {
+                        if has_destroyed && !shard_map.is_empty() {
+                            shard_map.retain(|(addr, _), _| !destroyed_addrs.contains(addr));
+                        }
+                        if entries.is_empty() {
+                            return Ok(ShardCommitOut {
+                                entries: Vec::new(),
+                                new_addr_hashes: Vec::new(),
+                                acct_counts: Vec::new(),
+                            });
+                        }
+
+                        if update_plain_cache {
+                            shard_map.reserve(entries.len());
+                            for &(addr, slot, val) in &entries {
+                                shard_map.insert((addr, slot), val);
+                            }
+                        }
+
+                        let slots: Vec<B256> =
+                            entries.iter().map(|&(_, slot, _)| slot).collect();
+                        let hashed_slots = hash_slots_x8(&slots);
+
+                        let mut out_entries: Vec<(H256, H256, TdU256)> =
+                            Vec::with_capacity(entries.len());
+                        let mut local_new_addrs: HashMap<Address, H256> = HashMap::default();
+                        let mut last_addr: Option<(Address, H256)> = None;
+
+                        let mut first_ha: Option<(H256, usize)> = None;
+                        let mut multi_counts: HashMap<H256, usize> = HashMap::default();
+
+                        for ((addr, _slot, val), hs) in
+                            entries.into_iter().zip(hashed_slots.into_iter())
+                        {
+                            let ha = if let Some((la, lha)) = last_addr
+                                && la == addr
+                            {
+                                lha
+                            } else {
+                                let h = if let Some(&cached) = addr_cache.get(&addr) {
+                                    cached
+                                } else if let Some(&local) = local_new_addrs.get(&addr) {
+                                    local
+                                } else {
+                                    let computed = H256(keccak256(addr.as_slice()).0);
+                                    local_new_addrs.insert(addr, computed);
+                                    computed
+                                };
+                                last_addr = Some((addr, h));
+                                h
+                            };
+
+                            let td_val = alloy_u256_to_td(val);
+                            radix
+                                .put_storage_hashed(ha, hs, td_val)
+                                .map_err(|e| {
+                                    eyre::eyre!("radix put_storage_hashed failed: {e}")
+                                })?;
+                            out_entries.push((ha, hs, td_val));
+
+                            if multi_counts.is_empty() {
+                                match first_ha {
+                                    None => first_ha = Some((ha, 1)),
+                                    Some((fha, ref mut cnt)) if fha == ha => *cnt += 1,
+                                    Some((fha, cnt)) => {
+                                        multi_counts.insert(fha, cnt);
+                                        multi_counts.insert(ha, 1);
+                                    }
+                                }
+                            } else {
+                                *multi_counts.entry(ha).or_insert(0) += 1;
+                            }
+                        }
+
+                        let acct_counts = if !multi_counts.is_empty() {
+                            multi_counts.into_iter().collect()
+                        } else if let Some(pair) = first_ha {
+                            vec![pair]
+                        } else {
+                            Vec::new()
+                        };
+                        let new_addr_hashes = if local_new_addrs.is_empty() {
+                            Vec::new()
+                        } else {
+                            local_new_addrs.into_iter().collect()
+                        };
+
+                        Ok(ShardCommitOut {
+                            entries: out_entries,
+                            new_addr_hashes,
+                            acct_counts,
+                        })
+                    })
+                    .collect::<eyre::Result<Vec<_>>>()?;
+
+                let mut total_counts: HashMap<H256, usize> = HashMap::default();
+                let mut total_slots = 0usize;
+                for out in &shard_outs {
+                    total_slots += out.entries.len();
+                    for &(addr, ha) in &out.new_addr_hashes {
+                        self.addr_hash_cache.entry(addr).or_insert(ha);
+                    }
+                    for &(ha, cnt) in &out.acct_counts {
+                        *total_counts.entry(ha).or_insert(0) += cnt;
+                    }
+                }
+
+                if total_slots == 0 {
+                    std::collections::HashMap::new()
+                } else if total_counts.len() == 1 {
+                    let (&only_ha, &only_cnt) = total_counts.iter().next().expect("len == 1");
+                    let mut inner = std::collections::HashMap::with_capacity(only_cnt);
+                    for out in shard_outs {
+                        for (_ha, hs, td_val) in out.entries {
+                            inner.insert(hs, td_val);
+                        }
+                    }
+                    let mut map = std::collections::HashMap::with_capacity(1);
+                    map.insert(only_ha, inner);
+                    map
+                } else if total_slots >= 4096 && total_slots / 16 >= total_counts.len() {
+                    let num_accts = total_counts.len();
+                    let mut acct_idx: HashMap<H256, usize> =
+                        HashMap::with_capacity_and_hasher(num_accts, Default::default());
+                    let mut grouped: Vec<(H256, Vec<(H256, TdU256)>)> =
+                        Vec::with_capacity(num_accts);
+                    for (ha, cnt) in total_counts {
+                        acct_idx.insert(ha, grouped.len());
+                        grouped.push((ha, Vec::with_capacity(cnt)));
+                    }
+                    let mut last_idx: Option<(H256, usize)> = None;
+                    for out in shard_outs {
+                        for (ha, hs, td_val) in out.entries {
+                            let idx = if let Some((lha, lidx)) = last_idx
+                                && lha == ha
+                            {
+                                lidx
+                            } else {
+                                let i = acct_idx[&ha];
+                                last_idx = Some((ha, i));
+                                i
+                            };
+                            grouped[idx].1.push((hs, td_val));
+                        }
+                    }
+                    let built: Vec<(H256, std::collections::HashMap<H256, TdU256>)> = grouped
+                        .into_par_iter()
+                        .map(|(ha, slots)| {
+                            let mut inner = std::collections::HashMap::with_capacity(slots.len());
+                            for (hs, td_val) in slots {
+                                inner.insert(hs, td_val);
+                            }
+                            (ha, inner)
+                        })
+                        .collect();
+                    let mut map = std::collections::HashMap::with_capacity(built.len());
+                    for (ha, inner) in built {
+                        map.insert(ha, inner);
+                    }
+                    map
+                } else {
+                    let mut map: std::collections::HashMap<
+                        H256,
+                        std::collections::HashMap<H256, TdU256>,
+                    > = std::collections::HashMap::with_capacity(total_counts.len());
+                    for (ha, cnt) in total_counts {
+                        map.insert(ha, std::collections::HashMap::with_capacity(cnt));
+                    }
+                    for out in shard_outs {
+                        for (ha, hs, td_val) in out.entries {
+                            if let Some(inner) = map.get_mut(&ha) {
+                                inner.insert(hs, td_val);
+                            }
+                        }
+                    }
+                    map
+                }
+            };
+
+        self.miss_cache.clear();
+
+        Ok(DirectHashedTrieBatch {
+            accounts: hashed_accounts,
+            destroyed,
+            storage,
+        })
+    }
+
     #[inline]
     fn get_account_internal(&self, address: &Address) -> Result<Option<AccountWithRoot>, String> {
         if let Some(&hit) = self.plain_accounts.get(address) {
@@ -2533,6 +2974,26 @@ impl<B: MerkleSlabBackend> TempoDbBoundedTrie<B> {
             .inner
             .apply_hashed_delta(block_num, &delta)
             .map_err(|e| eyre::eyre!("EvmdbTrie::apply_hashed_delta failed: {e}"))?;
+        Ok(B256::from(root.0))
+    }
+
+    /// Apply a pre-hashed [`DirectHashedTrieBatch`] atomically to the bounded-RAM CLOCK
+    /// `EvmdbTrie` with zero intermediate `HashedPostState` or `HashedStateDelta` copy and return
+    /// the bit-exact Ethereum MPT `state_root`.
+    pub fn apply_prehashed_direct_delta(
+        &mut self,
+        block_num: u64,
+        batch: DirectHashedTrieBatch,
+    ) -> eyre::Result<B256> {
+        let root = self
+            .inner
+            .apply_prehashed_direct_delta(
+                block_num,
+                &batch.accounts,
+                &batch.destroyed,
+                batch.storage,
+            )
+            .map_err(|e| eyre::eyre!("EvmdbTrie::apply_prehashed_direct_delta failed: {e}"))?;
         Ok(B256::from(root.0))
     }
 
@@ -3257,5 +3718,352 @@ mod tests {
         );
         assert_eq!(view.addr_hash_cache.len(), 120);
         assert_eq!(view.miss_keys(), 0);
+    }
+
+    #[test]
+    fn commit_direct_diff_matches_bundle_state_parallel_bit_for_bit() {
+        use reth_trie::bundle_state::{
+            AccountStatus, BundleAccount, StorageSlot, StorageWithOriginalValues,
+        };
+
+        fn assert_send<T: Send>() {}
+        assert_send::<DirectHashedTrieBatch>();
+
+        let dir_bundle = TempDir::new().unwrap();
+        let dir_direct = TempDir::new().unwrap();
+        let cfg = TempoDbConfig::default()
+            .with_o_direct(false)
+            .with_radix_prefer_uring(false)
+            .with_radix_page_cache_pages(0);
+        let env_bundle =
+            Arc::new(TempoDbEnv::open_with_config(dir_bundle.path(), cfg.clone()).unwrap());
+        let env_direct = Arc::new(TempoDbEnv::open_with_config(dir_direct.path(), cfg).unwrap());
+        let db_bundle = TempoDb::evmdb(env_bundle.clone());
+        let db_direct = TempoDb::evmdb(env_direct.clone());
+
+        let mut view_bundle = db_bundle.state_view().unwrap();
+        let mut view_direct = db_direct.state_view().unwrap();
+
+        let trie_cfg = EvmdbTrieConfig {
+            max_ram_bytes: 64 * 1024 * 1024,
+            worker_threads: 2,
+            nodes_per_shard: 256,
+            large_storage_threshold: 256,
+        };
+        let mut trie_bundle =
+            TempoDbBoundedTrie::open_dir(env_bundle.trie_dir(), trie_cfg).unwrap();
+        let mut trie_direct =
+            TempoDbBoundedTrie::open_dir(env_direct.trie_dir(), trie_cfg).unwrap();
+
+        // Block 1: seed a warm unmodified account+slot and a doomed account+slot into BOTH paths.
+        let keep_addr = Address::repeat_byte(0xFE);
+        let keep_slot = B256::from(U256::from(999));
+        let keep_val = U256::from(0xCAFEu64);
+        let doomed_addr = Address::repeat_byte(0xDD);
+        let doomed_old_slot = B256::from(U256::from(42));
+        let doomed_old_val = U256::from(12_345u64);
+
+        let keep_info = AccountInfo::new(
+            U256::from(777u64),
+            7,
+            B256::from(EMPTY_CODE_HASH.0),
+            None,
+        );
+        let doomed_info = AccountInfo::new(
+            U256::from(50u64),
+            1,
+            B256::from(EMPTY_CODE_HASH.0),
+            None,
+        );
+
+        let mut b1_bundle = BundleState::default();
+        let mut keep_storage = StorageWithOriginalValues::default();
+        keep_storage.insert(
+            U256::from(999u64),
+            StorageSlot::new_changed(U256::ZERO, keep_val),
+        );
+        b1_bundle.state.insert(
+            keep_addr,
+            BundleAccount::new(None, Some(keep_info.clone()), keep_storage, AccountStatus::Changed),
+        );
+        let mut doomed_storage = StorageWithOriginalValues::default();
+        doomed_storage.insert(
+            U256::from(42u64),
+            StorageSlot::new_changed(U256::ZERO, doomed_old_val),
+        );
+        b1_bundle.state.insert(
+            doomed_addr,
+            BundleAccount::new(
+                None,
+                Some(doomed_info.clone()),
+                doomed_storage,
+                AccountStatus::Changed,
+            ),
+        );
+
+        let mut b1_shards: Vec<Vec<(Address, B256, U256)>> =
+            vec![Vec::new(); PLAIN_STORAGE_SHARDS];
+        b1_shards[storage_shard(&keep_addr, &keep_slot)].push((keep_addr, keep_slot, keep_val));
+        b1_shards[storage_shard(&doomed_addr, &doomed_old_slot)].push((
+            doomed_addr,
+            doomed_old_slot,
+            doomed_old_val,
+        ));
+        let b1_accounts = vec![
+            (keep_addr, Some(keep_info), false),
+            (doomed_addr, Some(doomed_info.clone()), false),
+        ];
+
+        let b1_post = view_bundle
+            .commit_bundle_state_parallel(&b1_bundle, true)
+            .unwrap();
+        let b1_root_bundle = trie_bundle.apply_hashed_post_state(1, &b1_post).unwrap();
+
+        let b1_batch = view_direct
+            .commit_direct_diff(&b1_accounts, &[], b1_shards, true)
+            .unwrap();
+        let b1_root_direct = trie_direct
+            .apply_prehashed_direct_delta(1, b1_batch)
+            .unwrap();
+        assert_eq!(b1_root_direct, b1_root_bundle);
+        assert_ne!(b1_root_direct, B256::ZERO);
+
+        // Block 2: 80 EOAs (>= 64 parallel path) + 20 small contracts + 1 large contract (300
+        // slots incl. zero deletions) + 1 newly deployed bytecode + 1 destroyed account!
+        let mut b2_bundle = BundleState::default();
+        let mut b2_accounts: Vec<(Address, Option<AccountInfo>, bool)> = Vec::new();
+        let mut b2_shards: Vec<Vec<(Address, B256, U256)>> =
+            vec![Vec::new(); PLAIN_STORAGE_SHARDS];
+
+        let deployed_raw = Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0x55, 0x00]);
+        let deployed_code = Evm2Bytecode::new_raw(deployed_raw.clone());
+        let deployed_hash = deployed_code.hash_slow();
+        b2_bundle
+            .contracts
+            .insert(deployed_hash, deployed_code.clone());
+        let new_bytecodes = vec![(deployed_hash, deployed_raw.clone())];
+
+        // 80 EOAs (mix of explicit EMPTY_CODE_HASH and B256::ZERO to verify normalization)
+        for i in 0u32..80 {
+            let mut raw = [0u8; 20];
+            raw[0] = 0x10;
+            raw[16..20].copy_from_slice(&i.to_be_bytes());
+            let addr = Address::from(raw);
+            let i_u64 = u64::from(i);
+            let info_bundle = AccountInfo::new(
+                U256::from(1_000u64 + i_u64),
+                i_u64 + 1,
+                B256::from(EMPTY_CODE_HASH.0),
+                None,
+            );
+            let info_direct = AccountInfo::new(
+                U256::from(1_000u64 + i_u64),
+                i_u64 + 1,
+                if i % 2 == 0 {
+                    B256::ZERO
+                } else {
+                    B256::from(EMPTY_CODE_HASH.0)
+                },
+                None,
+            );
+            b2_bundle.state.insert(
+                addr,
+                BundleAccount::new(
+                    None,
+                    Some(info_bundle),
+                    StorageWithOriginalValues::default(),
+                    AccountStatus::Changed,
+                ),
+            );
+            b2_accounts.push((addr, Some(info_direct), false));
+        }
+
+        // 20 small contracts (< 128 slots)
+        for c in 0u32..20 {
+            let mut raw = [0u8; 20];
+            raw[0] = 0x20;
+            raw[16..20].copy_from_slice(&c.to_be_bytes());
+            let addr = Address::from(raw);
+            let c_u64 = u64::from(c);
+            let mut storage = StorageWithOriginalValues::default();
+            for s in 0u64..5 {
+                let val = U256::from(c_u64 * 100 + s + 1);
+                storage.insert(U256::from(s), StorageSlot::new_changed(U256::ZERO, val));
+                let slot = B256::from(U256::from(s));
+                b2_shards[storage_shard(&addr, &slot)].push((addr, slot, val));
+            }
+            let info = AccountInfo::new(
+                U256::from(500u64),
+                1,
+                deployed_hash,
+                Some(deployed_code.clone()),
+            );
+            b2_bundle.state.insert(
+                addr,
+                BundleAccount::new(None, Some(info.clone()), storage, AccountStatus::Changed),
+            );
+            b2_accounts.push((addr, Some(info), false));
+        }
+
+        // 1 large contract (300 slots, including zeroed deletions)
+        let large_addr = Address::repeat_byte(0x77);
+        let mut large_storage = StorageWithOriginalValues::default();
+        for s in 0u64..300 {
+            let present = if s % 25 == 0 {
+                U256::ZERO
+            } else {
+                U256::from(s * 17 + 3)
+            };
+            large_storage.insert(U256::from(s), StorageSlot::new_changed(U256::from(1u64), present));
+            let slot = B256::from(U256::from(s));
+            b2_shards[storage_shard(&large_addr, &slot)].push((large_addr, slot, present));
+        }
+        let large_info = AccountInfo::new(
+            U256::from(999u64),
+            3,
+            deployed_hash,
+            Some(deployed_code),
+        );
+        b2_bundle.state.insert(
+            large_addr,
+            BundleAccount::new(
+                None,
+                Some(large_info.clone()),
+                large_storage,
+                AccountStatus::Changed,
+            ),
+        );
+        b2_accounts.push((large_addr, Some(large_info), false));
+
+        // 1 destroyed account
+        b2_bundle.state.insert(
+            doomed_addr,
+            BundleAccount::new(
+                Some(doomed_info),
+                None,
+                StorageWithOriginalValues::default(),
+                AccountStatus::Destroyed,
+            ),
+        );
+        b2_accounts.push((doomed_addr, None, true));
+
+        let b2_post = view_bundle
+            .commit_bundle_state_parallel(&b2_bundle, true)
+            .unwrap();
+        let b2_root_bundle = trie_bundle.apply_hashed_post_state(2, &b2_post).unwrap();
+
+        let b2_batch = view_direct
+            .commit_direct_diff(&b2_accounts, &new_bytecodes, b2_shards, true)
+            .unwrap();
+        let b2_root_direct = trie_direct
+            .apply_prehashed_direct_delta(2, b2_batch)
+            .unwrap();
+
+        // 100% bit-for-bit identical MPT state_root!
+        assert_eq!(b2_root_direct, b2_root_bundle);
+        assert_ne!(b2_root_direct, b1_root_direct);
+
+        // Verify warm cache on view_direct with ZERO disk misses!
+        view_direct.reset_miss_keys();
+        assert_eq!(
+            DatabaseRef::get_storage(&view_direct, &keep_addr, &U256::from(999u64)).unwrap(),
+            keep_val
+        );
+        assert_eq!(
+            DatabaseRef::get_account(&view_direct, &keep_addr)
+                .unwrap()
+                .unwrap()
+                .nonce,
+            7
+        );
+        for i in 0u32..80 {
+            let mut raw = [0u8; 20];
+            raw[0] = 0x10;
+            raw[16..20].copy_from_slice(&i.to_be_bytes());
+            let addr = Address::from(raw);
+            let i_u64 = u64::from(i);
+            let info = DatabaseRef::get_account(&view_direct, &addr)
+                .unwrap()
+                .unwrap();
+            assert_eq!(info.nonce, i_u64 + 1);
+            assert_eq!(info.balance, U256::from(1_000u64 + i_u64));
+        }
+        for c in 0u32..20 {
+            let mut raw = [0u8; 20];
+            raw[0] = 0x20;
+            raw[16..20].copy_from_slice(&c.to_be_bytes());
+            let addr = Address::from(raw);
+            let c_u64 = u64::from(c);
+            for s in 0u64..5 {
+                assert_eq!(
+                    DatabaseRef::get_storage(&view_direct, &addr, &U256::from(s)).unwrap(),
+                    U256::from(c_u64 * 100 + s + 1)
+                );
+            }
+        }
+        for s in 0u64..300 {
+            let expected_val = if s % 25 == 0 {
+                U256::ZERO
+            } else {
+                U256::from(s * 17 + 3)
+            };
+            assert_eq!(
+                DatabaseRef::get_storage(&view_direct, &large_addr, &U256::from(s)).unwrap(),
+                expected_val
+            );
+        }
+        assert!(
+            DatabaseRef::get_account(&view_direct, &doomed_addr)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            DatabaseRef::get_code_by_hash(&view_direct, &deployed_hash)
+                .unwrap()
+                .original_bytes(),
+            deployed_raw
+        );
+        assert_eq!(view_direct.miss_keys(), 0);
+
+        // Destroyed account's stale slot must have been purged from plain_storage_shards!
+        assert!(!view_direct.contains_plain_storage(&doomed_addr, &doomed_old_slot));
+
+        // Verify persisted state in EvmdbRadixStore matches across fresh cold views!
+        let cold_bundle = db_bundle.state_view().unwrap();
+        let cold_direct = db_direct.state_view().unwrap();
+        assert_eq!(
+            DatabaseRef::get_account(&cold_direct, &large_addr)
+                .unwrap()
+                .map(|a| (a.nonce, a.balance, a.code_hash)),
+            DatabaseRef::get_account(&cold_bundle, &large_addr)
+                .unwrap()
+                .map(|a| (a.nonce, a.balance, a.code_hash)),
+        );
+        assert!(
+            DatabaseRef::get_account(&cold_direct, &doomed_addr)
+                .unwrap()
+                .is_none()
+        );
+        for s in [0u64, 1, 25, 42, 299] {
+            assert_eq!(
+                DatabaseRef::get_storage(&cold_direct, &large_addr, &U256::from(s)).unwrap(),
+                DatabaseRef::get_storage(&cold_bundle, &large_addr, &U256::from(s)).unwrap(),
+            );
+        }
+        assert_eq!(
+            DatabaseRef::get_code_by_hash(&cold_direct, &deployed_hash)
+                .unwrap()
+                .original_bytes(),
+            deployed_raw
+        );
+
+        // Block 3: empty diff must succeed cleanly and preserve state_root.
+        let empty_batch = view_direct
+            .commit_direct_diff(&[], &[], Vec::new(), true)
+            .unwrap();
+        let b3_root = trie_direct
+            .apply_prehashed_direct_delta(3, empty_batch)
+            .unwrap();
+        assert_eq!(b3_root, b2_root_direct);
     }
 }
