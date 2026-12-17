@@ -980,8 +980,14 @@ const NODE_MAX_L0_BYTES: u64 = 1024 * 1024 * 1024;
 /// and automatic L1 -> L2 compaction is disabled because it rewrites every slab into one in memory.
 /// Without compaction every checkpoint flush adds a slab and a superblock holds at most 96, so L0
 /// is flushed at 1 GiB rather than 64 MiB.
+///
+/// Slab files are read with buffered I/O unless `TEMPO_STORAGE_V3_O_DIRECT=1` is set: the store
+/// reads single 512 B sectors, which `O_DIRECT` rejects with `EINVAL` on devices with 4 KiB
+/// logical blocks.
 fn storage_v3_node_config() -> reth_tempodb::TempoDbConfig {
+    let o_direct = std::env::var("TEMPO_STORAGE_V3_O_DIRECT").is_ok_and(|v| v == "1");
     reth_tempodb::TempoDbConfig::default()
+        .with_o_direct(o_direct)
         .with_skip_trie_writes(false)
         .with_l1_compaction_trigger(0)
         .with_max_l0_bytes(NODE_MAX_L0_BYTES)
