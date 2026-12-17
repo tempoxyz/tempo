@@ -971,14 +971,20 @@ async fn stop_consensus(token: &CancellationToken, consensus_dead: oneshot::Rece
 /// 64 MiB ones.
 const MIGRATION_MAX_L0_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+/// L0 size at which a running `storage.v3` node flushes a checkpoint slab.
+const NODE_MAX_L0_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// `storage.v3` store configuration for running a node.
 ///
 /// Reth's `AccountsTrie` and `StoragesTrie` tables are stored so state roots stay incremental,
 /// and automatic L1 -> L2 compaction is disabled because it rewrites every slab into one in memory.
+/// Without compaction every checkpoint flush adds a slab and a superblock holds at most 96, so L0
+/// is flushed at 1 GiB rather than 64 MiB.
 fn storage_v3_node_config() -> reth_tempodb::TempoDbConfig {
     reth_tempodb::TempoDbConfig::default()
         .with_skip_trie_writes(false)
         .with_l1_compaction_trigger(0)
+        .with_max_l0_bytes(NODE_MAX_L0_BYTES)
 }
 
 /// Automatically migrates an existing MDBX (v2) datadir at `mdbx_dir` into an `evmdb-disk`
@@ -996,9 +1002,9 @@ pub fn migrate_v2_to_v3(
     use alloy_consensus::BlockHeader as _;
     use reth_db::open_db_read_only;
     use reth_db_api::{
-        cursor::DbCursorRO,
+        cursor::{DbCursorRO, DbDupCursorRO},
         database::Database,
-        table::Table,
+        table::{DupSort, Table},
         tables,
         transaction::{DbTx, DbTxMut},
     };
@@ -1012,11 +1018,21 @@ pub fn migrate_v2_to_v3(
         mdbx_tx: &impl DbTx,
         tempodb: &reth_tempodb::TempoDbEnv,
     ) -> eyre::Result<usize> {
-        let mut cursor = mdbx_tx.cursor_read::<T>()?;
+        // Snapshots written by older nodes lack tables added since (e.g. BlockAccessLists).
+        const MDBX_NOTFOUND: i32 = -30798;
+        let mut cursor = match mdbx_tx.cursor_read::<T>() {
+            Ok(cursor) => cursor,
+            Err(reth_db_api::DatabaseError::Open(info)) if info.code == MDBX_NOTFOUND => {
+                info!(table = T::NAME, "v2 -> v3 migration skipping table missing from MDBX");
+                return Ok(0);
+            }
+            Err(err) => return Err(err.into()),
+        };
         let mut walker = cursor.walk(None)?;
         let mut total = 0usize;
         let mut in_batch = 0usize;
         let mut tx_mut = tempodb.tx_mut()?;
+        let table_start = Instant::now();
 
         while let Some(entry) = walker.next() {
             let (k, v) = entry?;
@@ -1028,7 +1044,23 @@ pub fn migrate_v2_to_v3(
                 tx_mut = tempodb.tx_mut()?;
                 in_batch = 0;
             }
+            if total % 20_000_000 == 0 {
+                let secs = table_start.elapsed().as_secs_f64();
+                info!(
+                    table = T::NAME,
+                    entries = total,
+                    entries_per_sec = (total as f64 / secs) as u64,
+                    elapsed_s = secs as u64,
+                    "v2 -> v3 migration progress"
+                );
+            }
         }
+        info!(
+            table = T::NAME,
+            entries = total,
+            elapsed_ms = table_start.elapsed().as_millis(),
+            "v2 -> v3 migrated table"
+        );
         if in_batch > 0 {
             tx_mut.commit()?;
         } else {
@@ -1037,7 +1069,180 @@ pub fn migrate_v2_to_v3(
         Ok(total)
     }
 
+    /// One unit of bulk-load work: either a slice of one key's duplicates, bounded by indices
+    /// into the table's subkey boundaries, or a run of whole keys.
+    enum BulkTask {
+        Slice { key: B256, lo: Option<usize>, hi: Option<usize> },
+        Keys { first: B256, last: B256 },
+    }
+
+    /// Copies a dupsort table keyed by \`B256\` straight into slabs on several threads.
+    ///
+    /// Storage in bloated databases sits under a handful of accounts, so splitting on the key alone
+    /// leaves most threads idle. The work is cut into ascending (key, subkey range) tasks instead;
+    /// workers pull them in order from a shared counter and each streams its tasks into a single
+    /// slab, which stays sorted because every worker sees its tasks in ascending order.
+    fn bulk_load_table<T>(
+        mdbx_db: &reth_db::DatabaseEnv,
+        writer: &reth_tempodb::BulkSlabWriter,
+        bounds: Vec<T::SubKey>,
+        subkey_of: fn(&T::Value) -> T::SubKey,
+    ) -> eyre::Result<u64>
+    where
+        T: DupSort<Key = B256>,
+        T::SubKey: Clone + Sync,
+    {
+        use reth_db_api::table::Encode as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Each worker writes at most one slab, and a superblock holds at most 96, so this also
+        // bounds how many slabs the migration leaves behind.
+        let workers = std::thread::available_parallelism()
+            .map_or(8, |n| n.get())
+            .clamp(4, 24);
+        let table_start = Instant::now();
+        let encoded_bounds: Vec<Vec<u8>> = bounds
+            .iter()
+            .map(|bound| bound.clone().encode().as_ref().to_vec())
+            .collect();
+
+        let keys = {
+            let tx = mdbx_db.tx()?;
+            let mut cursor = tx.cursor_dup_read::<T>()?;
+            let mut keys = Vec::new();
+            let mut entry = cursor.first()?;
+            while let Some((key, _)) = entry {
+                keys.push(key);
+                entry = cursor.next_no_dup()?;
+            }
+            keys
+        };
+        const MAX_SLICE_TASKS: usize = 1 << 20;
+        let mut tasks = Vec::new();
+        if keys.len() * (bounds.len() + 1) <= MAX_SLICE_TASKS {
+            for &key in &keys {
+                for slice in 0..=bounds.len() {
+                    tasks.push(BulkTask::Slice {
+                        key,
+                        lo: slice.checked_sub(1),
+                        hi: (slice < bounds.len()).then_some(slice),
+                    });
+                }
+            }
+        } else {
+            let chunk = keys.len().div_ceil(workers * 64).max(1);
+            for run in keys.chunks(chunk) {
+                tasks.push(BulkTask::Keys { first: run[0], last: run[run.len() - 1] });
+            }
+        }
+        let next_task = AtomicUsize::new(0);
+
+        let total = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let (tasks, bounds, encoded_bounds, next_task) =
+                        (&tasks, &bounds, &encoded_bounds, &next_task);
+                    scope.spawn(move || -> eyre::Result<u64> {
+                        let tx = mdbx_db.tx()?;
+                        let mut cursor = tx.cursor_dup_read::<T>()?;
+                        let mut read_error = None;
+                        let mut current: Option<usize> = None;
+                        let entries = std::iter::from_fn(|| {
+                            loop {
+                                if read_error.is_some() {
+                                    return None;
+                                }
+                                let (index, entry) = match current {
+                                    None => {
+                                        let index = next_task.fetch_add(1, Ordering::Relaxed);
+                                        let task = tasks.get(index)?;
+                                        let entry = match task {
+                                            BulkTask::Slice { key, lo: Some(lo), .. } => cursor
+                                                .seek_by_key_subkey(*key, bounds[*lo].clone())
+                                                .map(|value| value.map(|value| (*key, value))),
+                                            BulkTask::Slice { key, lo: None, .. } => {
+                                                cursor.seek_exact(*key)
+                                            }
+                                            BulkTask::Keys { first, .. } => cursor.seek(*first),
+                                        };
+                                        (index, entry)
+                                    }
+                                    Some(index) => {
+                                        let entry = match &tasks[index] {
+                                            BulkTask::Slice { .. } => cursor.next_dup(),
+                                            BulkTask::Keys { .. } => cursor.next(),
+                                        };
+                                        (index, entry)
+                                    }
+                                };
+                                let entry = match entry {
+                                    Ok(entry) => entry,
+                                    Err(err) => {
+                                        read_error = Some(err);
+                                        return None;
+                                    }
+                                };
+                                let in_task = entry.as_ref().is_some_and(|(key, value)| {
+                                    match &tasks[index] {
+                                        BulkTask::Slice { key: task_key, hi, .. } => {
+                                            key == task_key
+                                                && hi.is_none_or(|hi| {
+                                                    subkey_of(value).encode().as_ref()
+                                                        < encoded_bounds[hi].as_slice()
+                                                })
+                                        }
+                                        BulkTask::Keys { last, .. } => key <= last,
+                                    }
+                                });
+                                if in_task {
+                                    current = Some(index);
+                                    return entry;
+                                }
+                                current = None;
+                            }
+                        });
+                        let count = writer.write_sorted::<T>(entries)?;
+                        if let Some(err) = read_error {
+                            return Err(err.into());
+                        }
+                        Ok(count)
+                    })
+                })
+                .collect();
+            handles.into_iter().try_fold(0u64, |total, handle| {
+                let count = handle
+                    .join()
+                    .map_err(|_| eyre::eyre!("v2 -> v3 migration worker panicked"))??;
+                Ok::<_, eyre::Report>(total + count)
+            })
+        })?;
+
+        info!(
+            table = T::NAME,
+            entries = total,
+            keys = keys.len(),
+            tasks = tasks.len(),
+            workers,
+            elapsed_ms = table_start.elapsed().as_millis(),
+            "v2 -> v3 migrated table"
+        );
+        Ok(total)
+    }
+
+
     let start = Instant::now();
+    // Build the store in a staging directory and rename it into place only once it is complete,
+    // so an interrupted migration never leaves a half-written evmdb directory that later boots open.
+    let final_dir = evmdb_dir;
+    let staging_dir = final_dir.with_extension("migrating");
+    for stale in [staging_dir.as_path(), final_dir] {
+        if stale.exists() {
+            warn!(path = %stale.display(), "removing incomplete evmdb directory from an earlier migration");
+            std::fs::remove_dir_all(stale)
+                .wrap_err_with(|| format!("failed to remove {}", stale.display()))?;
+        }
+    }
+    let evmdb_dir = staging_dir.as_path();
     std::fs::create_dir_all(evmdb_dir).wrap_err_with(|| {
         format!(
             "failed to create evmdb target directory {}",
@@ -1045,11 +1250,43 @@ pub fn migrate_v2_to_v3(
         )
     })?;
 
-    let mdbx_db = open_db_read_only(mdbx_dir, Default::default())
+    // The copy takes far longer than reth's default 5 minute read-transaction limit.
+    let mdbx_args = reth_db::mdbx::DatabaseArguments::default().with_max_read_transaction_duration(
+        Some(reth_db::mdbx::MaxReadTransactionDuration::Unbounded),
+    );
+    let mdbx_db = open_db_read_only(mdbx_dir, mdbx_args)
         .wrap_err_with(|| format!("failed to open source MDBX read-only at {}", mdbx_dir.display()))?;
     let mdbx_tx = mdbx_db
         .tx()
         .wrap_err("failed to open read-only MDBX transaction")?;
+
+    // The storage tables hold nearly all of the data and go straight into slabs, written in
+    // parallel; every other table goes through the store once it is opened on top of them.
+    let bulk = reth_tempodb::BulkSlabWriter::new(evmdb_dir)?;
+    let hashed_storages = bulk_load_table::<tables::HashedStorages>(
+        &mdbx_db,
+        &bulk,
+        (1..=255u8)
+            .map(|byte| {
+                let mut subkey = B256::ZERO;
+                subkey[0] = byte;
+                subkey
+            })
+            .collect(),
+        |entry| entry.key,
+    )
+        .wrap_err("failed migrating HashedStorages")?;
+    let storages_trie = bulk_load_table::<tables::PackedStoragesTrie>(
+        &mdbx_db,
+        &bulk,
+        (1..=255u8)
+            .map(|byte| reth_trie_common::PackedStoredNibblesSubKey::from(vec![byte >> 4, byte & 0xf]))
+            .collect(),
+        |entry| entry.nibbles.clone(),
+    )
+        .wrap_err("failed migrating StoragesTrie")?;
+    bulk.finish()
+        .wrap_err("failed to register bulk-loaded slabs")?;
 
     let tempodb = reth_tempodb::TempoDbEnv::open_with_config(
         evmdb_dir,
@@ -1069,16 +1306,12 @@ pub fn migrate_v2_to_v3(
         .wrap_err("failed migrating PlainStorageState")?;
     let hashed_accounts = stream_table::<tables::HashedAccounts>(&mdbx_tx, &tempodb)
         .wrap_err("failed migrating HashedAccounts")?;
-    let hashed_storages = stream_table::<tables::HashedStorages>(&mdbx_tx, &tempodb)
-        .wrap_err("failed migrating HashedStorages")?;
     let bytecodes = stream_table::<tables::Bytecodes>(&mdbx_tx, &tempodb)
         .wrap_err("failed migrating Bytecodes")?;
     // Keep reth's stored trie nodes so state roots are computed incrementally instead of from
     // every hashed leaf on each block.
     let accounts_trie = stream_table::<tables::PackedAccountsTrie>(&mdbx_tx, &tempodb)
         .wrap_err("failed migrating AccountsTrie")?;
-    let storages_trie = stream_table::<tables::PackedStoragesTrie>(&mdbx_tx, &tempodb)
-        .wrap_err("failed migrating StoragesTrie")?;
 
     // Stream canonical indices, headers, bodies, txs, receipts, history, changesets, and metadata.
     let _ = stream_table::<tables::CanonicalHeaders>(&mdbx_tx, &tempodb)?;
@@ -1154,6 +1387,19 @@ pub fn migrate_v2_to_v3(
     tempodb
         .wait_background()
         .wrap_err("failed waiting for evmdb-disk background jobs after migration")?;
+    drop(tempodb);
+    std::fs::rename(evmdb_dir, final_dir).wrap_err_with(|| {
+        format!(
+            "failed to move migrated store {} into place at {}",
+            evmdb_dir.display(),
+            final_dir.display()
+        )
+    })?;
+    if let Some(parent) = final_dir.parent() {
+        std::fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .wrap_err_with(|| format!("failed to sync {}", parent.display()))?;
+    }
 
     info!(
         plain_accounts,

@@ -381,3 +381,16 @@ pub(crate) fn bump_byte_at(key: &[u8], idx: usize) -> Option<Vec<u8>> {
     }
     None
 }
+
+/// Encodes a reth table entry into the `(disk table id, key, value)` triple stored in
+/// `evmdb-disk`, for bulk loads that write slabs directly (see [`crate::BulkSlabWriter`]).
+pub fn encode_table_entry<T: Table>(key: T::Key, value: T::Value) -> (u8, Vec<u8>, Vec<u8>) {
+    use reth_db_api::table::{Compress, Encode, IntoVec};
+
+    let k = key.encode().into_vec();
+    let mut v = Vec::new();
+    value.compress_to_buf(&mut v);
+    let id = TableId::for_table::<T>();
+    let (dk, dv) = TableSchema::for_table::<T>().encode_entry(&id.custom_prefix(), &k, &v);
+    (id.disk_table_id(), dk, dv)
+}

@@ -11,6 +11,7 @@
 //! - `TempoDbParallelRoot`: Persistent 16-shard AVX-512F Keccak-256 Ethereum MPT backed by
 //!   `tempodb_r3::ParallelR3` + persistent `WorkerPool`.
 
+mod bulk;
 mod codec;
 mod cursor;
 mod delta;
@@ -20,6 +21,8 @@ mod parallel_root;
 mod tempo_db;
 mod tx;
 
+pub use bulk::BulkSlabWriter;
+pub use codec::encode_table_entry;
 pub use cursor::{TempoDbCursorRO, TempoDbCursorRW};
 pub use env::{DEFAULT_MAX_L0_BYTES, OptionBRecoveryStatus, TempoDbConfig, TempoDbEnv};
 pub use evmdb_disk::{
