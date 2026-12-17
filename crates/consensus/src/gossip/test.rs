@@ -22,13 +22,16 @@ use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic
 use commonware_utils::{Acknowledgement as _, acknowledgement::Exact};
 use parking_lot::Mutex;
 use tempo_node::gossip::{
-    self, Frame, PeerControl, PeerEvent, Session, TransportSender,
+    self, Delivery, Frame, PeerControl, PeerEvent, Session, TransportSender,
     wire::{self, Version, v1, v2},
 };
 use test_case::{test_case, test_matrix};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Certificate, CertificateError, CertificateMailbox, Marshal};
+use super::{
+    Certificate, CertificateError, CertificateMailbox, Marshal,
+    actor::{ANNOUNCE, CERTIFICATE},
+};
 use crate::{
     consensus::Digest,
     follow::test_utils::{EPOCH_LENGTH, make_block},
@@ -199,6 +202,8 @@ impl PeerControl for StubPeerControl {
     }
 }
 
+type SentFrame = (Delivery, Bytes);
+
 struct Rig {
     control: mpsc::UnboundedSender<PeerEvent>,
     frames: mpsc::Sender<Frame>,
@@ -206,10 +211,10 @@ struct Rig {
     marshal: StubMarshal,
     sink: StubSink,
     peer_control: StubPeerControl,
-    routes: Arc<Mutex<HashMap<Session, mpsc::Sender<Bytes>>>>,
+    routes: Arc<Mutex<HashMap<Session, mpsc::Sender<SentFrame>>>>,
     /// Keep the last session after disconnect so tests can inject delayed frames.
-    outbound: HashMap<B512, (Session, mpsc::Receiver<Bytes>)>,
-    seen: HashMap<B512, Vec<Bytes>>,
+    outbound: HashMap<B512, (Session, mpsc::Receiver<SentFrame>)>,
+    seen: HashMap<B512, Vec<SentFrame>>,
     fixture: DkgFixture,
 }
 
@@ -296,13 +301,27 @@ impl Rig {
     ///
     /// Results are kept after each read so a wait loop cannot consume frames
     /// before an assertion checks them.
-    fn relayed(&mut self, peer: B512) -> Vec<Bytes> {
+    fn sent(&mut self, peer: B512) -> &[SentFrame] {
         let (_, receiver) = self.outbound.get_mut(&peer).expect("connected peer");
         let seen = self.seen.entry(peer).or_default();
         while let Ok(frame) = receiver.try_recv() {
             seen.push(frame);
         }
-        seen.clone()
+        seen
+    }
+
+    fn relayed(&mut self, peer: B512) -> Vec<Bytes> {
+        self.sent(peer)
+            .iter()
+            .map(|(_, frame)| frame.clone())
+            .collect()
+    }
+
+    fn deliveries(&mut self, peer: B512) -> Vec<Delivery> {
+        self.sent(peer)
+            .iter()
+            .map(|(delivery, _)| *delivery)
+            .collect()
     }
 }
 
@@ -326,14 +345,24 @@ fn start_with(context: &mut deterministic::Context, verify_rate: NonZeroU32, ing
 
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     let (frames_tx, frames_rx) = mpsc::channel(64);
-    let routes = Arc::new(Mutex::new(HashMap::<Session, mpsc::Sender<Bytes>>::new()));
+    let routes = Arc::new(Mutex::new(
+        HashMap::<Session, mpsc::Sender<SentFrame>>::new(),
+    ));
     let sender = TransportSender::new({
         let routes = Arc::clone(&routes);
-        move |peer, frame| {
+        move |peer, delivery, frame| {
             let Some(outbound) = routes.lock().get(&peer).cloned() else {
                 return Err(mpsc::error::TrySendError::Closed(frame));
             };
-            outbound.try_send(frame)
+            match outbound.try_send((delivery, frame)) {
+                Ok(()) => Ok(()),
+                Err(mpsc::error::TrySendError::Full((_, frame))) => {
+                    Err(mpsc::error::TrySendError::Full(frame))
+                }
+                Err(mpsc::error::TrySendError::Closed((_, frame))) => {
+                    Err(mpsc::error::TrySendError::Closed(frame))
+                }
+            }
         }
     });
     let transport = gossip::TransportHandle {
@@ -1222,6 +1251,11 @@ fn grafted_peer_is_pushed_every_certificate() {
                 v2::Message::Finalization(rig.certificate(6)),
             ]
         );
+        assert_ne!(ANNOUNCE, CERTIFICATE);
+        assert_eq!(
+            rig.deliveries(peer(1)),
+            [ANNOUNCE, CERTIFICATE, CERTIFICATE]
+        );
         assert_eq!(metric(&context, "gossip_pushing"), 1);
     });
 }
@@ -1321,6 +1355,17 @@ fn request_is_answered_once_a_second_and_once_per_certificate() {
                 v2::Message::Choke,
                 v2::Message::Announce(round(6)),
                 v2::Message::Finalization(rig.certificate(6)),
+            ]
+        );
+        assert_eq!(
+            rig.deliveries(peer(1)),
+            [
+                ANNOUNCE,
+                CERTIFICATE,
+                Delivery::Ordered,
+                Delivery::Ordered,
+                ANNOUNCE,
+                CERTIFICATE,
             ]
         );
     });
@@ -2185,6 +2230,7 @@ fn answer_and_refusal_of_one_peer_are_told_apart() {
                 v2::Message::Graft,
             ]
         );
+        assert_eq!(rig.deliveries(peer(1)), [Delivery::Ordered; 3]);
 
         say(&rig, peer(1), v2::Message::Finalization(rig.certificate(7))).await;
         say(&rig, peer(1), v2::Message::Choke).await;

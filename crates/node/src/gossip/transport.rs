@@ -18,16 +18,14 @@
 //! asked for, removes replays, enforces fairness, verifies certificates, and
 //! reports invalid certificates.
 //!
-//! Outbound buffering keeps the latest certificate and the latest announcement
-//! for a logical peer, because a newer one supersedes an older one. The
-//! requests of `tempo/2` are not superseded, so they wait in a short queue.
+//! The sender selects the delivery policy. Ordered frames share a bounded
+//! FIFO. Replaceable frames supersede only earlier frames with the same key.
+//! The queue never inspects the frame bytes to decide what to retain.
 //!
-//! The two sides of a `tempo/2` connection count each other's requests and
-//! answers, so the transport loses none of them without closing the
-//! connection. Outbound, frames leave in the order they were queued, and a
-//! peer that leaves requests unread is disconnected. Inbound, a frame that
-//! finds no room waits and holds back the frames behind it. The frames of
-//! `tempo/1` do not depend on each other and are dropped instead.
+//! Each active `tempo/2` connection sends retained frames in queue order.
+//! A reader that falls behind the ordered queue is disconnected. Inbound,
+//! a frame that finds no room waits and holds back the frames behind it.
+//! The frames of `tempo/1` do not depend on each other and are dropped instead.
 
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
@@ -92,12 +90,12 @@ const RLPX_INBOUND_FRAME_BUFFER: usize = 64;
 /// Largest `tempo/2` frames reth buffers for a connection that may carry
 /// certificates.
 ///
-/// A peer sends a certificate only on request and a newer certificate
-/// supersedes an older one, so a deeper buffer would only hold stale work.
+/// Leave room for two full certificates without reserving the small-frame
+/// queue's entire message count at the maximum frame size.
 const RLPX_INBOUND_CERTIFICATE_BUFFER: usize = 2;
 
-/// Requests kept for a peer that is slow to read them.
-const CONTROL_QUEUE: usize = 16;
+/// Ordered frames retained for a slow reader.
+const ORDERED_QUEUE: usize = 16;
 
 /// Bytes of inbound frames that may wait for the consensus layer.
 const FRAME_QUEUE_BYTES: usize = 8 * v2::MAX_FRAME_BYTES;
@@ -152,8 +150,18 @@ impl Frame {
     }
 }
 
+/// How to buffer a frame while the connection is busy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Keep each frame in order. A connection that falls behind the queue closes.
+    Ordered,
+    /// Keep only the newest frame for a sender-chosen key within this session.
+    /// The key is local to the queue and never appears on the wire.
+    Latest(u8),
+}
+
 type SendResult = Result<(), mpsc::error::TrySendError<Bytes>>;
-type SendFrame = dyn Fn(Session, Bytes) -> SendResult + Send + Sync;
+type SendFrame = dyn Fn(Session, Delivery, Bytes) -> SendResult + Send + Sync;
 
 /// Allows sending frames to the specified peers.
 #[derive(Clone)]
@@ -165,7 +173,7 @@ impl TransportSender {
     /// Creates a sender backed by a session-routing function.
     pub fn new<F>(send: F) -> Self
     where
-        F: Fn(Session, Bytes) -> SendResult + Send + Sync + 'static,
+        F: Fn(Session, Delivery, Bytes) -> SendResult + Send + Sync + 'static,
     {
         Self {
             send: Arc::new(send),
@@ -176,10 +184,9 @@ impl TransportSender {
     ///
     /// Success means the coordinator queue accepted the frame. It does not
     /// acknowledge delivery because the peer may disconnect before the frame is
-    /// routed. Once routed, a certificate or announcement waits until a newer
-    /// one replaces it.
-    pub fn try_send(&self, session: Session, frame: Bytes) -> SendResult {
-        (self.send)(session, frame)
+    /// routed. Only frames marked [`Delivery::Latest`] can replace one another.
+    pub fn try_send(&self, session: Session, delivery: Delivery, frame: Bytes) -> SendResult {
+        (self.send)(session, delivery, frame)
     }
 }
 
@@ -262,12 +269,12 @@ fn build(config: Config) -> (GossipProtocol, TransportCoordinator, TransportHand
         sent: FrameBytes::new("sent"),
     });
     let sender = TransportSender::new({
-        move |session, frame| match outbound_tx.try_send((session, frame)) {
+        move |session, delivery, frame| match outbound_tx.try_send((session, delivery, frame)) {
             Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full((_, frame))) => {
+            Err(mpsc::error::TrySendError::Full((_, _, frame))) => {
                 Err(mpsc::error::TrySendError::Full(frame))
             }
-            Err(mpsc::error::TrySendError::Closed((_, frame))) => {
+            Err(mpsc::error::TrySendError::Closed((_, _, frame))) => {
                 Err(mpsc::error::TrySendError::Closed(frame))
             }
         }
@@ -387,7 +394,7 @@ impl Shared {
 #[derive(Debug)]
 struct TransportCoordinator {
     commands: mpsc::UnboundedReceiver<ConnectionCommand>,
-    outbound: mpsc::Receiver<(Session, Bytes)>,
+    outbound: mpsc::Receiver<(Session, Delivery, Bytes)>,
     peers: HashMap<PeerId, PeerConnections>,
     peer_events: mpsc::UnboundedSender<PeerEvent>,
     metrics: Arc<GossipMetrics>,
@@ -498,7 +505,7 @@ impl TransportCoordinator {
         }
     }
 
-    fn on_outbound(&mut self, (session, frame): (Session, Bytes)) {
+    fn on_outbound(&mut self, (session, delivery, frame): (Session, Delivery, Bytes)) {
         let Some(peer) = self
             .peers
             .get(&session.peer_id)
@@ -507,9 +514,8 @@ impl TransportCoordinator {
             self.metrics.dropped_stale_route.increment(1);
             return;
         };
-        let version = peer.version;
         peer.outbound
-            .send_modify(|outbound| outbound.push(version, frame));
+            .send_modify(|outbound| outbound.push(delivery, frame));
     }
 }
 
@@ -549,54 +555,47 @@ impl PeerConnections {
 
 /// Frames waiting to be sent to a logical peer.
 ///
-/// Every physical connection of the peer reads the same value and remembers
-/// the last frame it sent, so each sends every frame once and in order.
+/// Physical connections share this snapshot but keep separate cursors,
+/// so each sends the retained frames in sequence order.
 ///
-/// A waiting frame is removed only by a newer frame of its kind. A request or
-/// a `Choke` queued after a certificate never removes it, because the peer
-/// counts the certificate as the answer to what it asked.
+/// The sender decides which frames may replace one another before they leave.
 #[derive(Clone, Debug, Default)]
 struct Outbound {
     /// Number of frames queued so far. A frame is identified by this count
     /// after it was queued.
     queued: u64,
-    /// The latest `tempo/2` requests, oldest first.
-    control: VecDeque<(u64, Bytes)>,
-    /// The newest request dropped from `control` to keep it bounded.
+    /// Ordered frames, oldest first.
+    ordered: VecDeque<(u64, Bytes)>,
+    /// Newest sequence number evicted from the bounded FIFO.
     evicted: u64,
-    /// The latest `tempo/2` announcement.
-    announce: Option<(u64, Bytes)>,
-    /// The latest certificate.
-    certificate: Option<(u64, Bytes)>,
+    /// One entry per key used by the local sender, not per possible key.
+    latest: HashMap<u8, (u64, Bytes)>,
 }
 
 impl Outbound {
-    fn push(&mut self, version: Version, frame: Bytes) {
+    fn push(&mut self, delivery: Delivery, frame: Bytes) {
         self.queued += 1;
-        let id = frame.first().copied();
         let frame = (self.queued, frame);
-        match (version, id) {
-            (Version::V1, _) | (Version::V2, Some(v2::FINALIZATION)) => {
-                self.certificate = Some(frame)
+        match delivery {
+            Delivery::Latest(key) => {
+                self.latest.insert(key, frame);
             }
-            (Version::V2, Some(v2::ANNOUNCE)) => self.announce = Some(frame),
-            (Version::V2, _) => {
-                if self.control.len() == CONTROL_QUEUE
-                    && let Some((evicted, _)) = self.control.pop_front()
+            Delivery::Ordered => {
+                if self.ordered.len() == ORDERED_QUEUE
+                    && let Some((evicted, _)) = self.ordered.pop_front()
                 {
                     self.evicted = evicted;
                 }
-                self.control.push_back(frame);
+                self.ordered.push_back(frame);
             }
         }
     }
 
     /// Returns the oldest waiting frame queued after `sent`.
     fn next_after(&self, sent: u64) -> Option<&(u64, Bytes)> {
-        self.control
+        self.ordered
             .iter()
-            .chain(&self.announce)
-            .chain(&self.certificate)
+            .chain(self.latest.values())
             .filter(|(queued, _)| *queued > sent)
             .min_by_key(|(queued, _)| *queued)
     }
@@ -900,8 +899,7 @@ impl<S> Connection<S> {
                         Poll::Pending => break,
                     }
                 }
-                // The peer left requests unread for so long that some were
-                // dropped. Its view of this connection can no longer be trusted.
+                // A gap in ordered delivery invalidates this connection.
                 if self.sent < self.pending.evicted {
                     self.shared.metrics.closed_slow_reader.increment(1);
                     return Poll::Ready(None);
@@ -1069,7 +1067,7 @@ struct GossipMetrics {
     /// RLPx connections rejected after a peer reached its connection cap or
     /// negotiated two versions.
     rejected_excess_connections: Counter,
-    /// RLPx connections closed because the peer left tempo/2 requests unread.
+    /// RLPx connections closed because they fell behind the ordered queue.
     closed_slow_reader: Counter,
 }
 
@@ -1110,6 +1108,20 @@ mod tests {
     ) -> (GossipProtocolHandler, TransportCoordinator, TransportHandle) {
         let (protocol, coordinator, transport) = build(config);
         (protocol.into_handler(version), coordinator, transport)
+    }
+
+    impl TransportCoordinator {
+        fn route(
+            &mut self,
+            transport: &TransportHandle,
+            session: Session,
+            delivery: Delivery,
+            frame: Bytes,
+        ) {
+            transport.sender.try_send(session, delivery, frame).unwrap();
+            let outbound = self.outbound.try_recv().unwrap();
+            self.on_outbound(outbound);
+        }
     }
 
     fn spawn_coordinator(coordinator: TransportCoordinator) -> tokio::task::JoinHandle<()> {
@@ -1320,7 +1332,7 @@ mod tests {
         let outbound = Bytes::from_static(b"outbound");
         transport
             .sender
-            .try_send(session, outbound.clone())
+            .try_send(session, Delivery::Latest(7), outbound.clone())
             .unwrap();
         assert_eq!(next_outbound(&mut first).await, outbound);
         assert_eq!(next_outbound(&mut second).await, outbound);
@@ -1350,7 +1362,7 @@ mod tests {
         let remaining = Bytes::from_static(b"remaining");
         transport
             .sender
-            .try_send(session, remaining.clone())
+            .try_send(session, Delivery::Latest(7), remaining.clone())
             .unwrap();
         assert_eq!(next_outbound(&mut second).await, remaining);
 
@@ -1374,17 +1386,15 @@ mod tests {
         assert!(register(&mut first).await);
         let session = take_up(&mut transport, peer, Version::V1);
 
-        transport
-            .sender
-            .try_send(session, Bytes::from_static(b"stale"))
-            .unwrap();
-        let outbound = coordinator.outbound.recv().await.unwrap();
-        coordinator.on_outbound(outbound);
+        coordinator.route(
+            &transport,
+            session,
+            Delivery::Latest(7),
+            Bytes::from_static(b"stale"),
+        );
 
         let latest = Bytes::from_static(b"latest");
-        transport.sender.try_send(session, latest.clone()).unwrap();
-        let outbound = coordinator.outbound.recv().await.unwrap();
-        coordinator.on_outbound(outbound);
+        coordinator.route(&transport, session, Delivery::Latest(7), latest.clone());
 
         let mut second = connection(&handler, peer, stream::pending::<BytesMut>());
         let command = coordinator.commands.recv().await.unwrap();
@@ -1497,6 +1507,26 @@ mod tests {
         assert_eq!(v2_unknown.load(Ordering::Relaxed), 1);
     }
 
+    #[test]
+    fn only_the_delivery_key_controls_replacement() {
+        let mut queue = Outbound::default();
+        let same = Bytes::from_static(b"same");
+        let replacement = Bytes::from_static(b"different");
+        queue.push(Delivery::Latest(42), same.clone());
+        queue.push(Delivery::Latest(0), same.clone());
+        queue.push(Delivery::Ordered, same.clone());
+        queue.push(Delivery::Latest(u8::MAX), same.clone());
+        queue.push(Delivery::Latest(42), replacement.clone());
+
+        // Identical bytes survive under distinct keys. A different payload
+        // replaces only key 42 and takes its new position in the sequence.
+        assert_eq!(queue.next_after(0), Some(&(2, same.clone())));
+        assert_eq!(queue.next_after(2), Some(&(3, same.clone())));
+        assert_eq!(queue.next_after(3), Some(&(4, same)));
+        assert_eq!(queue.next_after(4), Some(&(5, replacement)));
+        assert_eq!(queue.next_after(5), None);
+    }
+
     #[tokio::test]
     async fn requests_keep_their_order_and_newer_broadcasts_replace_older() {
         let (mut handler, mut coordinator, mut transport) =
@@ -1521,17 +1551,17 @@ mod tests {
             v2::encode(&v2::Message::Announce(round(3))),
             v2::encode(&v2::Message::Get { after: round(3) }),
         ];
-        for queued in [
-            sent[0].clone(),
-            stale_announce,
-            stale_certificate,
-            sent[1].clone(),
-            sent[2].clone(),
-            sent[3].clone(),
+        let announce = Delivery::Latest(23);
+        let push = Delivery::Latest(7);
+        for (delivery, queued) in [
+            (Delivery::Ordered, sent[0].clone()),
+            (announce, stale_announce),
+            (push, stale_certificate),
+            (push, sent[1].clone()),
+            (announce, sent[2].clone()),
+            (Delivery::Ordered, sent[3].clone()),
         ] {
-            transport.sender.try_send(session, queued).unwrap();
-            let outbound = coordinator.outbound.recv().await.unwrap();
-            coordinator.on_outbound(outbound);
+            coordinator.route(&transport, session, delivery, queued);
         }
 
         assert_eq!(sent_bytes.load(Ordering::Relaxed), 0);
@@ -1548,11 +1578,9 @@ mod tests {
         assert!(futures::poll!(connection.next()).is_pending());
     }
 
-    /// A peer counts a certificate as the answer to its request. A `Choke`
-    /// queued after the certificate does not remove it, or the peer would take
-    /// that `Choke` for the answer.
+    /// A newer push can answer a pending request, but a later Choke cannot replace it.
     #[tokio::test]
-    async fn certificate_is_sent_before_a_later_choke() {
+    async fn newer_push_replaces_queued_reply_and_precedes_choke() {
         let (handler, mut coordinator, mut transport) = build_protocol(test_config(), Version::V2);
         let peer = PeerId::with_last_byte(6);
         let mut connection = connection(&handler, peer, stream::pending::<BytesMut>());
@@ -1561,15 +1589,14 @@ mod tests {
         assert!(register(&mut connection).await);
         let session = take_up(&mut transport, peer, Version::V2);
 
-        let answer = certificate(1, 64);
+        let delivery = Delivery::Latest(7);
+        let latest = certificate(2, 64);
         let choke = v2::encode(&v2::Message::Choke);
-        for queued in [answer.clone(), choke.clone()] {
-            transport.sender.try_send(session, queued).unwrap();
-            let outbound = coordinator.outbound.recv().await.unwrap();
-            coordinator.on_outbound(outbound);
-        }
+        coordinator.route(&transport, session, delivery, certificate(1, 64));
+        coordinator.route(&transport, session, delivery, latest.clone());
+        coordinator.route(&transport, session, Delivery::Ordered, choke.clone());
 
-        assert_eq!(next_outbound(&mut connection).await, answer);
+        assert_eq!(next_outbound(&mut connection).await, latest);
         assert_eq!(next_outbound(&mut connection).await, choke);
         assert!(futures::poll!(connection.next()).is_pending());
     }
@@ -1577,7 +1604,7 @@ mod tests {
     #[tokio::test]
     async fn connection_that_leaves_requests_unread_is_closed() {
         let mut config = test_config();
-        config.route_queue = CONTROL_QUEUE + 1;
+        config.route_queue = ORDERED_QUEUE + 1;
         let (handler, mut coordinator, mut transport) = build_protocol(config, Version::V2);
         let peer = PeerId::with_last_byte(7);
         let mut connection = connection(&handler, peer, stream::pending::<BytesMut>());
@@ -1586,18 +1613,15 @@ mod tests {
         assert!(register(&mut connection).await);
         let session = take_up(&mut transport, peer, Version::V2);
 
-        for queued in 0..CONTROL_QUEUE {
-            transport
-                .sender
-                .try_send(
-                    session,
-                    v2::encode(&v2::Message::Get {
-                        after: round(queued as u64),
-                    }),
-                )
-                .unwrap();
-            let outbound = coordinator.outbound.recv().await.unwrap();
-            coordinator.on_outbound(outbound);
+        for queued in 0..ORDERED_QUEUE {
+            coordinator.route(
+                &transport,
+                session,
+                Delivery::Ordered,
+                v2::encode(&v2::Message::Get {
+                    after: round(queued as u64),
+                }),
+            );
         }
         // Every request still waits, so the connection has lost nothing.
         assert_eq!(
@@ -1606,17 +1630,14 @@ mod tests {
         );
 
         for queued in 0..2 {
-            transport
-                .sender
-                .try_send(
-                    session,
-                    v2::encode(&v2::Message::Get {
-                        after: round(queued),
-                    }),
-                )
-                .unwrap();
-            let outbound = coordinator.outbound.recv().await.unwrap();
-            coordinator.on_outbound(outbound);
+            coordinator.route(
+                &transport,
+                session,
+                Delivery::Ordered,
+                v2::encode(&v2::Message::Get {
+                    after: round(queued),
+                }),
+            );
         }
         // The second request was dropped before this connection sent it.
         assert!(connection.next().await.is_none());
@@ -1633,9 +1654,7 @@ mod tests {
         let session = take_up(&mut transport, peer, Version::V2);
 
         let before = v2::encode(&v2::Message::Graft);
-        transport.sender.try_send(session, before.clone()).unwrap();
-        let outbound = coordinator.outbound.recv().await.unwrap();
-        coordinator.on_outbound(outbound);
+        coordinator.route(&transport, session, Delivery::Ordered, before.clone());
 
         let mut second = connection(&handler, peer, stream::pending::<BytesMut>());
         let command = coordinator.commands.recv().await.unwrap();
@@ -1644,9 +1663,7 @@ mod tests {
         assert!(futures::poll!(second.next()).is_pending());
 
         let after = v2::encode(&v2::Message::Prune);
-        transport.sender.try_send(session, after.clone()).unwrap();
-        let outbound = coordinator.outbound.recv().await.unwrap();
-        coordinator.on_outbound(outbound);
+        coordinator.route(&transport, session, Delivery::Ordered, after.clone());
 
         assert_eq!(next_outbound(&mut first).await, before);
         assert_eq!(next_outbound(&mut first).await, after);
@@ -1667,7 +1684,7 @@ mod tests {
         let old = take_up(&mut transport, peer, Version::V2);
         transport
             .sender
-            .try_send(old, v2::encode(&v2::Message::Graft))
+            .try_send(old, Delivery::Ordered, v2::encode(&v2::Message::Graft))
             .unwrap();
         drop(first);
         let mut next = protocol
@@ -1694,9 +1711,7 @@ mod tests {
             Version::V1 => Bytes::from_static(b"fresh"),
             Version::V2 => v2::encode(&v2::Message::Announce(round(2))),
         };
-        transport.sender.try_send(current, fresh.clone()).unwrap();
-        let outbound = coordinator.outbound.try_recv().unwrap();
-        coordinator.on_outbound(outbound);
+        coordinator.route(&transport, current, Delivery::Latest(7), fresh.clone());
         assert_eq!(
             futures::poll!(next.next()),
             Poll::Ready(Some(BytesMut::from(fresh.as_ref())))

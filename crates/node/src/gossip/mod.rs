@@ -27,6 +27,6 @@ pub mod wire;
 
 pub use peer_control::{NoPeerControl, PeerControl};
 pub use transport::{
-    Config, Frame, GossipProtocol, PeerEvent, Session, TransportHandle, TransportSender, Versions,
-    init,
+    Config, Delivery, Frame, GossipProtocol, PeerEvent, Session, TransportHandle, TransportSender,
+    Versions, init,
 };

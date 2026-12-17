@@ -333,7 +333,7 @@ impl Simulation {
 
         let observations = Arc::clone(&self.observations);
         let sender = Mutex::new(sender);
-        let sender = TransportSender::new(move |peer, frame: Bytes| {
+        let sender = TransportSender::new(move |peer, _delivery, frame: Bytes| {
             {
                 let mut observations = observations.lock();
                 match v2::decode(&frame) {

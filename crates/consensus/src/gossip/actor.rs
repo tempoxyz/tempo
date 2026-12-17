@@ -37,7 +37,7 @@ use commonware_runtime::{
 };
 use futures::{FutureExt as _, future::BoxFuture};
 use tempo_node::gossip::{
-    Frame, PeerControl, PeerEvent, Session, TransportHandle, TransportSender,
+    Delivery, Frame, PeerControl, PeerEvent, Session, TransportHandle, TransportSender,
     wire::{self, Version, v1, v2},
 };
 use tokio::{select, sync::mpsc};
@@ -50,6 +50,12 @@ use super::{
     metrics::{Metrics, Receipt},
 };
 use crate::utils::OptionFuture;
+
+/// A peer has at most one outstanding `Get`. A newer push can answer it
+/// in place of the queued certificate.
+pub(super) const CERTIFICATE: Delivery = Delivery::Latest(0);
+/// Announcements can advance independently of pushed certificates.
+pub(super) const ANNOUNCE: Delivery = Delivery::Latest(1);
 
 /// Peers this node pushes every certificate to.
 ///
@@ -226,7 +232,7 @@ impl Peer {
             return Ok(false);
         }
 
-        sender.try_send(peer, frame.clone())?;
+        sender.try_send(peer, CERTIFICATE, frame.clone())?;
         self.observe(round);
         Ok(true)
     }
@@ -246,7 +252,7 @@ impl Peer {
             return Ok(false);
         }
 
-        sender.try_send(peer, frame.clone())?;
+        sender.try_send(peer, ANNOUNCE, frame.clone())?;
         self.told_round = Some(round);
         Ok(true)
     }
@@ -869,7 +875,7 @@ where
                 .config
                 .transport
                 .sender
-                .try_send(peer, latest.v2.clone())
+                .try_send(peer, CERTIFICATE, latest.v2.clone())
                 .is_ok()
         {
             let state = self.peers.get_mut(&peer).expect("peer was checked above");
@@ -891,7 +897,12 @@ where
     /// views of the link, so the connection is closed and both start over.
     fn send(&mut self, peer: Session, message: &v2::Message) -> bool {
         let frame = v2::encode(message);
-        let sent = self.config.transport.sender.try_send(peer, frame).is_ok();
+        let sent = self
+            .config
+            .transport
+            .sender
+            .try_send(peer, Delivery::Ordered, frame)
+            .is_ok();
         if !sent {
             self.metrics.relay_dropped.inc();
             self.disconnect(peer);
