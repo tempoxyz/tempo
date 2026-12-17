@@ -1031,6 +1031,7 @@ impl StablecoinDEX {
     ) -> Result<Option<(TickLevel, Order)>> {
         // Moderato's AlphaUSD, BetaUSD and ThetaUSD books against pathUSD hold ghost orders (see
         // `step_exact_in`), which read back as empty orders with a zero book key.
+        // TODO: remove the Moderato exception once testnet is regenesised.
         debug_assert!(
             order.book_key() == book_key
                 || self.storage.chain_id() == MODERATO_CHAIN_ID
