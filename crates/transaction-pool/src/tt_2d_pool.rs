@@ -52,7 +52,7 @@ type StateUpdateResult = (
 /// A sub-pool that keeps track of 2D nonce transactions.
 ///
 /// It holds executable transactions: each lane is a run of nonces from its on-chain nonce. A
-/// transaction behind a nonce gap waits in [`GappedTransactions`] until the missing nonces arrive.
+/// transaction behind a nonce gap waits in `GappedTransactions` until the missing nonces arrive.
 ///
 /// This pool relies on state changes to track the nonces.
 ///
