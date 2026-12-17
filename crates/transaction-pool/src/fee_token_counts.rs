@@ -1,6 +1,6 @@
 //! Per-token transaction counts for the 2D pool's untrusted fee token limits.
 
-use crate::transaction::TempoPooledTransaction;
+use crate::{transaction::TempoPooledTransaction, tt_2d_pool::AA2dInternalTransaction};
 use alloy_primitives::{
     Address,
     map::{AddressMap, hash_map},
@@ -30,24 +30,24 @@ struct Count {
 
 impl UntrustedFeeTokenCounts {
     /// Returns the untrusted fee token of `transaction` if adding it would exceed a limit, with the
-    /// slot of the transaction it replaces, and whether that one is pending, released.
+    /// slot of the transaction it replaces released.
     pub(crate) fn at_capacity(
         &self,
         transaction: &TempoPooledTransaction,
-        replaced: Option<(&TempoPooledTransaction, bool)>,
-        is_queued: impl FnOnce() -> bool,
+        queued: bool,
+        replaced: Option<&AA2dInternalTransaction>,
     ) -> Option<Address> {
         let fee_token = transaction.untrusted_fee_token()?;
         let mut count = self.0.get(&fee_token).copied().unwrap_or_default();
-        if let Some((replaced, pending)) = replaced
-            && replaced.untrusted_fee_token() == Some(fee_token)
+        if let Some(replaced) = replaced
+            && replaced.transaction().untrusted_fee_token() == Some(fee_token)
         {
             count.total -= 1;
-            count.queued -= usize::from(!pending);
+            count.queued -= usize::from(!replaced.is_pending());
         }
         (count.total >= MAX_TXS_PER_UNTRUSTED_FEE_TOKEN
-            || count.queued >= MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN && is_queued())
-        .then_some(fee_token)
+            || queued && count.queued >= MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN)
+            .then_some(fee_token)
     }
 
     /// Counts `transaction` against its untrusted fee token, if any.

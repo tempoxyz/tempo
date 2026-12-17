@@ -293,21 +293,15 @@ impl AA2dPool {
         }
 
         // A transaction is queued unless it is at the on-chain nonce or follows a pending one.
+        let queued = tx_id.nonce > on_chain_nonce
+            && !self
+                .by_id
+                .get(&AA2dTransactionId::new(tx_id.seq_id, tx_id.nonce - 1))
+                .is_some_and(|tx| tx.is_pending());
         if let Some(fee_token) = self.txs_by_untrusted_fee_token.at_capacity(
             &transaction.transaction,
-            self.by_id.get(&tx_id).map(|replaced| {
-                (
-                    &replaced.inner.transaction.transaction,
-                    replaced.is_pending(),
-                )
-            }),
-            || {
-                tx_id.nonce > on_chain_nonce
-                    && !self
-                        .by_id
-                        .get(&AA2dTransactionId::new(tx_id.seq_id, tx_id.nonce - 1))
-                        .is_some_and(|tx| tx.is_pending())
-            },
+            queued,
+            self.by_id.get(&tx_id).map(Arc::as_ref),
         ) {
             return Err(PoolError::new(
                 *transaction.hash(),
@@ -574,7 +568,7 @@ impl AA2dPool {
         }
         if let Some(fee_token) =
             self.txs_by_untrusted_fee_token
-                .at_capacity(&transaction.transaction, None, || false)
+                .at_capacity(&transaction.transaction, false, None)
         {
             return Err(PoolError::new(
                 tx_hash,
@@ -2246,7 +2240,7 @@ impl AA2dStoredTransaction {
 }
 
 #[derive(Debug)]
-struct AA2dInternalTransaction {
+pub(crate) struct AA2dInternalTransaction {
     /// Keeps track of the transaction without an ordering priority.
     inner: AA2dStoredTransaction,
     /// Whether this transaction is pending/executable.
@@ -2260,8 +2254,13 @@ struct AA2dInternalTransaction {
 
 impl AA2dInternalTransaction {
     /// Returns whether this transaction is pending/executable.
-    fn is_pending(&self) -> bool {
+    pub(crate) fn is_pending(&self) -> bool {
         self.is_pending.load(Ordering::Relaxed)
+    }
+
+    /// Returns the pooled transaction.
+    pub(crate) fn transaction(&self) -> &TempoPooledTransaction {
+        &self.inner.transaction.transaction
     }
 
     /// Sets the pending status of this transaction, returning the previous value.
