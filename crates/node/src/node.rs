@@ -205,7 +205,7 @@ impl TempoNodeArgs {
     }
 }
 
-/// Builds the node's network and announces `tempo/1`.
+/// Builds the node's network and announces the gossip subprotocols it was given.
 ///
 /// The protocol must be registered before the network starts. `RLPx`
 /// capabilities are negotiated when a session opens, so existing sessions do
@@ -219,6 +219,7 @@ impl TempoNodeArgs {
 #[derive(Debug, Default, Clone)]
 pub struct TempoNetworkBuilder {
     gossip: Option<GossipProtocol>,
+    gossip_v2: Option<crate::gossip_v2::GossipProtocol>,
 }
 
 impl TempoNetworkBuilder {
@@ -226,6 +227,7 @@ impl TempoNetworkBuilder {
     pub fn with_finalization_cert_gossip(gossip: GossipProtocol) -> Self {
         Self {
             gossip: Some(gossip),
+            gossip_v2: None,
         }
     }
 }
@@ -251,6 +253,11 @@ where
         if let Some(gossip) = self.gossip {
             let gossip = gossip.install();
             network.network_mut().add_rlpx_sub_protocol(gossip);
+        }
+        if let Some(gossip_v2) = self.gossip_v2 {
+            network
+                .network_mut()
+                .add_rlpx_sub_protocol(gossip_v2.install());
         }
 
         let handle = ctx.start_network(network, pool);
@@ -306,7 +313,20 @@ impl TempoNode {
     /// during the handshake, so existing sessions do not learn about protocols
     /// added later.
     pub fn with_finalization_cert_gossip(mut self, gossip: crate::gossip::GossipProtocol) -> Self {
-        self.network_builder = TempoNetworkBuilder::with_finalization_cert_gossip(gossip);
+        self.network_builder.gossip = Some(gossip);
+        self
+    }
+
+    /// Announces `tempo/2` for finalization certificate gossip on every session.
+    ///
+    /// A peer that also announces `tempo/1` uses `tempo/2` with this node. Call
+    /// this before the node starts, for the same reason as
+    /// [`Self::with_finalization_cert_gossip`].
+    pub fn with_finalization_cert_gossip_v2(
+        mut self,
+        gossip: crate::gossip_v2::GossipProtocol,
+    ) -> Self {
+        self.network_builder.gossip_v2 = Some(gossip);
         self
     }
 
