@@ -2,10 +2,7 @@
 //! an extension node and through a branch's empty child, and prints deposit rounds as JSON, for
 //! deposits that make a Zone verify both proof shapes. It whitelists two ground accounts on a new
 //! policy, whose `policy_set` keys share a trie path prefix and so hang below an extension.
-//!
-//! The first round also mints Zone pathUSD to two recipients whose balance keys hang below an
-//! extension, and the second mints to one diverging inside it, so the Zone witness of its batch
-//! proves a write through an extension node.
+//! The second round mints Zone pathUSD to a balance key diverging inside an extension.
 
 use alloy::{
     primitives::{Address, B256, U256, keccak256},
@@ -26,7 +23,7 @@ use crate::zone_utils::{check, normalize_http_rpc, parse_private_key};
 /// Nibbles the two whitelisted keys share: an extension spans the last ones.
 const PREFIX: usize = 3;
 
-/// Nibbles the two Zone balance keys share: deep enough that no other Zone pathUSD key does.
+/// Nibbles the Zone balance keys of the first round share.
 const ZONE_PREFIX: usize = 5;
 
 #[derive(Debug, clap::Parser)]

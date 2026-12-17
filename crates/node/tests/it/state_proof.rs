@@ -12,9 +12,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// Snapshots and verifies `eth_getMultiProof` (the L1 witness) and the execution witness nodes
-/// (the Zone witness) per proof ending. Both tries hash keys to `1230..`, `1231..` and `20..`;
-/// absent keys end at the root (`3..`), extension (`124..`) or leaf (`21..`).
+/// Snapshots and verifies `eth_getMultiProof` and the execution witness per proof ending. Both
+/// tries hash keys to `1230..`, `1231..` and `20..`; absent keys end at the root (`3..`),
+/// extension (`124..`) or leaf (`21..`).
 #[tokio::test(flavor = "multi_thread")]
 async fn proof_snapshots() -> eyre::Result<()> {
     let address = |prefix| grind(prefix, |i| Address::from_word(i.into()));
@@ -66,10 +66,12 @@ async fn proof_snapshots() -> eyre::Result<()> {
     for (name, response) in names.into_iter().zip(&singles) {
         let proof = AccountProof::from(EIP1186AccountProofResponse::deserialize(&response[0])?);
         proof.verify(state_root)?;
-        // Witness the proven values as execution would read them.
         let hashed_address = keccak256(proof.address);
         let storage = HashedStorage::from_iter(
-            proof.storage_proofs.iter().map(|s| (keccak256(s.key), s.value)),
+            proof
+                .storage_proofs
+                .iter()
+                .map(|s| (keccak256(s.key), s.value)),
         );
         let target = HashedPostState::default()
             .with_accounts([(hashed_address, proof.info)])
