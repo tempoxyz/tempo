@@ -8,16 +8,20 @@ use std::{
 };
 
 use alloy_consensus::transaction::Recovered;
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256, U256};
 use reth_engine_tree::tree::{CachedStateProvider, SavedCache};
 use reth_evm::{BlockExecutorFactory, EvmEnv, EvmEnvFor, database::StateProviderDatabase};
-use reth_storage_api::{EvmStateProviderBox, StateProvider as _, StateProviderFactory};
+use reth_storage_api::{
+    EvmStateProviderBox, StateProvider as _, StateProviderBox, StateProviderFactory,
+};
 use reth_tasks::{TaskExecutor, WorkerStatefulPool};
 use reth_transaction_pool::{
     BestTransactions, PoolTransaction, error::InvalidPoolTransactionError,
 };
 use tempo_evm::{ExpiringNonceReplay, StorageActionReplay, TempoEvmConfig, evm::TempoEvm};
-use tempo_transaction_pool::{AASequenceId, StateAwarePoolTransaction, best::BestTransaction};
+use tempo_transaction_pool::{
+    AASequenceId, FeePayerBudgets, StateAwarePoolTransaction, best::BestTransaction,
+};
 use tracing::{instrument, trace};
 
 pub(crate) type PrewarmEvmState = Option<TempoEvm<'static>>;
@@ -37,9 +41,13 @@ pub(crate) struct BestTransactionsPrewarming {
 
 impl BestTransactionsPrewarming {
     /// Spawns prewarming for `best_txs` and returns a new [`BestTransactions`] iterator.
+    ///
+    /// `fallback_fee_tokens` lists the tokens execution may fall back to when no transaction
+    /// field or fee-manager rule selects the fee token.
     pub(crate) fn new<Txs, Provider>(
         prewarm: PrewarmingExecutionContext<Provider>,
         best_txs: Txs,
+        fallback_fee_tokens: &'static [Address],
     ) -> Self
     where
         Txs: BestTransactions<Item = BestTransaction> + 'static,
@@ -67,6 +75,7 @@ impl BestTransactionsPrewarming {
                         commands_tx,
                         prewarm,
                         next_expiring_nonce_offset: 0,
+                        fee_payer_budgets: FeePayerBudgets::new(fallback_fee_tokens),
                     },
                 );
             });
@@ -86,6 +95,7 @@ impl BestTransactionsPrewarming {
     {
         let stateful_pool = WorkerStatefulPool::new(executor.prewarming_pool().clone());
         let pool = &stateful_pool;
+        let parent_state = ctx.prewarm.parent_state();
 
         pool.in_place_scope(|scope| {
             if ctx.prewarm.parallel {
@@ -108,6 +118,12 @@ impl BestTransactionsPrewarming {
                     None
                 };
 
+                // Transactions their fee payer can't fund alongside earlier ones are still forwarded,
+                // but not executed, so one payer can't make prewarming run more than it pays for.
+                let fundable = ctx.fee_payer_budgets.try_reserve(&tx, |token, slot| {
+                    balance_of(parent_state.as_ref()?, token, slot)
+                });
+
                 let parallel = ctx.prewarm.parallel;
                 let prewarm = ctx.prewarm.clone();
                 let commands_tx = ctx.commands_tx.clone();
@@ -122,7 +138,11 @@ impl BestTransactionsPrewarming {
                 }
 
                 scope.spawn(move |_| {
-                    let tx = Self::prewarm_transaction(pool, prewarm, tx, expiring_nonce_offset);
+                    let tx = if fundable {
+                        Self::prewarm_transaction(pool, prewarm, tx, expiring_nonce_offset)
+                    } else {
+                        PrewarmedTransaction::without_replay(tx)
+                    };
                     if let Some(transactions_tx) = transactions_tx {
                         let _ = transactions_tx.send(Some(tx));
                     }
@@ -334,6 +354,7 @@ struct BestTransactionsPrewarmingContext<Txs, Provider> {
     commands_rx: Receiver<BestTransactionsCommand>,
     prewarm: PrewarmingExecutionContext<Provider>,
     next_expiring_nonce_offset: usize,
+    fee_payer_budgets: FeePayerBudgets,
 }
 
 /// Prewarmed transaction returned from [`BestTransactionsPrewarming`] iterator.
@@ -393,6 +414,22 @@ where
         }
     }
 
+    /// Returns the parent state, or `None` if it can't be opened.
+    fn parent_state(&self) -> Option<StateProviderBox> {
+        match self.provider.state_by_block_hash(self.parent_hash) {
+            Ok(state) => Some(state),
+            Err(err) => {
+                trace!(
+                    target: "payload_builder",
+                    %err,
+                    parent_hash = ?self.parent_hash,
+                    "failed to open parent state for fee payer budgets"
+                );
+                None
+            }
+        }
+    }
+
     pub(crate) fn evm_for_ctx(&self) -> PrewarmEvmState {
         let state_provider = match self.provider.state_by_block_hash(self.parent_hash) {
             Ok(provider) => provider,
@@ -448,6 +485,17 @@ impl<Provider> PrewarmingExecutionContext<Provider> {
 
     pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Reads a TIP-20 balance slot from `state`, or `None` if the read fails.
+fn balance_of(state: &StateProviderBox, token: Address, slot: U256) -> Option<U256> {
+    match state.storage(token, slot.into()) {
+        Ok(value) => Some(value.unwrap_or_default()),
+        Err(err) => {
+            trace!(target: "payload_builder", %err, %token, "failed to read fee payer balance");
+            None
+        }
     }
 }
 
@@ -702,7 +750,7 @@ mod tests {
     ) -> TestPrewarming {
         let context = prewarming_context(executor.clone(), false);
         let prewarming =
-            BestTransactionsPrewarming::new(context, TestBestTransactions::new(txs, log));
+            BestTransactionsPrewarming::new(context, TestBestTransactions::new(txs, log), &[]);
         TestPrewarming {
             prewarming: Some(prewarming),
             executor,

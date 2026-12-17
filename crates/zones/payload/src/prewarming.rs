@@ -22,7 +22,7 @@ use std::{collections::VecDeque, error::Error, future::Future, sync::Arc, time::
 use tempo_contracts::zones::DepositType;
 use tempo_evm::{TempoNextBlockEnvAttributes, TempoTxEnv};
 use tempo_primitives::TempoHeader;
-use tempo_transaction_pool::best::BestTransaction;
+use tempo_transaction_pool::{FeePayerBudgets, best::BestTransaction};
 use tokio::sync::mpsc;
 use tracing::{debug, trace};
 use zone_evm::ZoneEvmConfig;
@@ -118,9 +118,33 @@ where
         inner: I,
     ) -> PoolLookahead<I> {
         let (context, prewarming) = (self.clone(), Prewarming::default());
+        let parent_state = match self.provider.state_by_block_hash(self.parent_header.hash()) {
+            Ok(state) => Some(state),
+            Err(error) => {
+                trace!(target: "zone::payload", %error, "Failed to open parent state for fee payer budgets");
+                None
+            }
+        };
+        // Zones resolve fee tokens without a fallback list.
+        let mut fee_payer_budgets = FeePayerBudgets::new(&[]);
         PoolLookahead::new(
             inner,
-            Box::new(move |tx| context.spawn(&prewarming.0, Simulation::Pool(tx.clone()))),
+            Box::new(move |tx| {
+                // Txs their fee payer can't fund alongside earlier ones still reach the builder,
+                // but aren't simulated, so one payer can't make the lookahead run more than it pays for.
+                let fundable = fee_payer_budgets.try_reserve(tx, |token, slot| {
+                    match parent_state.as_ref()?.storage(token, slot.into()) {
+                        Ok(value) => Some(value.unwrap_or_default()),
+                        Err(error) => {
+                            trace!(target: "zone::payload", %error, %token, "Failed to read fee payer balance");
+                            None
+                        }
+                    }
+                });
+                if fundable {
+                    context.spawn(&prewarming.0, Simulation::Pool(tx.clone()));
+                }
+            }),
         )
     }
 

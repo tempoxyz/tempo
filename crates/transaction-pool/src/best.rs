@@ -1,7 +1,10 @@
 //! A state-aware iterator over the best transactions in the tempo pool.
 
 use crate::transaction::TempoPooledTransaction;
-use alloy_primitives::{Address, U256, map::HashMap};
+use alloy_primitives::{
+    Address, U256,
+    map::{Entry, HashMap},
+};
 use evm2::evm::{StateChangeSink, StateChangeSource, StorageChange};
 use reth_evm::BlockTransactionResult;
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
@@ -162,6 +165,77 @@ where
     }
 }
 
+/// Per-fee-payer balances that bound how many of a payer's transactions get prewarmed.
+///
+/// Pool admission checks each transaction's fee against its payer's balance on its own, so one
+/// payer can have more pending transactions than it can fund together. Each prewarmed transaction
+/// reserves its maximum fee from the payer's parent-state balance, and transactions the remaining
+/// balance can't cover are left for the builder without prewarming. Balances can grow during the
+/// block, so this only decides what to prewarm, never what to include.
+#[derive(Debug)]
+pub struct FeePayerBudgets {
+    /// Unreserved balance per TIP-20 balance slot: `(token_address, slot) -> balance`.
+    remaining: HashMap<(Address, U256), U256>,
+    /// Ordered fallback fee tokens active for the block being built.
+    fallback_fee_tokens: &'static [Address],
+}
+
+impl FeePayerBudgets {
+    /// Creates empty budgets.
+    ///
+    /// `fallback_fee_tokens` lists the tokens execution may fall back to when no transaction
+    /// field or fee-manager rule selects the fee token.
+    pub fn new(fallback_fee_tokens: &'static [Address]) -> Self {
+        Self {
+            remaining: HashMap::default(),
+            fallback_fee_tokens,
+        }
+    }
+
+    /// Reserves `tx`'s maximum fee and returns whether its fee payer can fund it.
+    ///
+    /// `balance_of` reads a TIP-20 balance slot from parent state the first time a slot is seen.
+    /// If it returns `None`, the transaction counts as fundable and nothing is reserved.
+    pub fn try_reserve(
+        &mut self,
+        tx: &BestTransaction,
+        mut balance_of: impl FnMut(Address, U256) -> Option<U256>,
+    ) -> bool {
+        let Some((token, slot)) = tx.transaction.fee_balance_slot() else {
+            return true;
+        };
+        let fee = tx.transaction.fee_token_cost();
+        let fallbacks = if tx.transaction.is_fallback_fee_token() {
+            self.fallback_fee_tokens
+        } else {
+            &[]
+        };
+        // TIP-20 balance slots share a layout.
+        let candidates = core::iter::once(token).chain(
+            fallbacks
+                .iter()
+                .copied()
+                .filter(|&candidate| candidate != token),
+        );
+        for candidate in candidates {
+            let remaining = match self.remaining.entry((candidate, slot)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let Some(balance) = balance_of(candidate, slot) else {
+                        return true;
+                    };
+                    entry.insert(balance)
+                }
+            };
+            if let Some(left) = remaining.checked_sub(fee) {
+                *remaining = left;
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// [`StateAwareBestTransactions`] iterator item.
 pub trait StateAwarePoolTransaction {
     fn best_transaction(&self) -> &BestTransaction;
@@ -202,6 +276,81 @@ mod tests {
                 .insert((token, slot), fee - U256::ONE);
         }
         best.next().is_some()
+    }
+
+    /// An AA transaction from `sender` that pays in pathUSD.
+    fn selected_aa_tx(sender: Address) -> BestTransaction {
+        let tx = Arc::new(wrap_valid_tx(
+            TxBuilder::aa(sender).build(),
+            TransactionOrigin::External,
+        ));
+        tx.transaction
+            .set_resolved_fee_token(ResolvedFeeToken::Selected(
+                tempo_precompiles::PATH_USD_ADDRESS,
+            ));
+        tx
+    }
+
+    #[test]
+    fn test_fee_payer_budgets_reserve_until_balance_runs_out() {
+        let payer = Address::random();
+        let txs: Vec<BestTransaction> = (0..4).map(|_| selected_aa_tx(payer)).collect();
+        let fee = txs[0].transaction.fee_token_cost();
+        assert!(!fee.is_zero());
+
+        let mut reads = 0;
+        let mut budgets = FeePayerBudgets::new(&[]);
+        let fundable: Vec<bool> = txs
+            .iter()
+            .map(|tx| {
+                budgets.try_reserve(tx, |_, _| {
+                    reads += 1;
+                    Some(fee * U256::from(5) / U256::from(2))
+                })
+            })
+            .collect();
+
+        assert_eq!(fundable, [true, true, false, false]);
+        assert_eq!(reads, 1, "parent balance is read once per slot");
+    }
+
+    #[test]
+    fn test_fee_payer_budgets_unreadable_balance_is_fundable() {
+        let tx = selected_aa_tx(Address::random());
+        let mut budgets = FeePayerBudgets::new(&[]);
+        assert!(budgets.try_reserve(&tx, |_, _| None));
+        assert!(budgets.try_reserve(&tx, |_, _| None));
+        assert!(budgets.remaining.is_empty());
+    }
+
+    #[test]
+    fn test_fee_payer_budgets_use_other_fallback_token() {
+        let t13 = TempoHardfork::T13.fallback_fee_tokens();
+        let &[path_usd, ousd] = t13 else {
+            panic!("T13 falls back to pathUSD, then OUSD");
+        };
+        let tx = |resolved| {
+            let tx: BestTransaction = Arc::new(wrap_valid_tx(
+                TxBuilder::aa(Address::random()).build(),
+                TransactionOrigin::External,
+            ));
+            tx.transaction.set_resolved_fee_token(resolved);
+            tx
+        };
+        let fee = tx(ResolvedFeeToken::Fallback(path_usd))
+            .transaction
+            .fee_token_cost();
+        // pathUSD is empty, OUSD covers one fee.
+        let balance_of = |token, _| Some(if token == ousd { fee } else { U256::ZERO });
+
+        let mut budgets = FeePayerBudgets::new(t13);
+        assert!(budgets.try_reserve(&tx(ResolvedFeeToken::Fallback(path_usd)), balance_of));
+        let mut budgets = FeePayerBudgets::new(t13);
+        assert!(!budgets.try_reserve(&tx(ResolvedFeeToken::Selected(path_usd)), balance_of));
+        assert!(
+            !FeePayerBudgets::new(TempoHardfork::T12.fallback_fee_tokens())
+                .try_reserve(&tx(ResolvedFeeToken::Fallback(path_usd)), balance_of)
+        );
     }
 
     #[test]
