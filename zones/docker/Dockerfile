@@ -55,9 +55,7 @@ RUN forge build --skip test
 
 FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS base
 
-# Upgrade picks up Debian security fixes released after the pinned base image.
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
-    && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
@@ -71,15 +69,11 @@ ENTRYPOINT ["/usr/local/bin/tempo-zone"]
 
 # tempo-zone-xtask: zone provisioning tooling (create-zone, zone-info, deploy-router).
 # Ships the compiled contract artifacts used by provisioning and router deployment.
-# OS packages of tempo-zone-xtask, kept in their own stage so image-scan.yml can scan
-# them without building the Rust binaries.
-FROM base AS tempo-zone-xtask-runtime
+FROM base AS tempo-zone-xtask
+ARG RUST_PROFILE=profiling
 RUN apt-get update && apt-get install -y --no-install-recommends \
     jq \
     && rm -rf /var/lib/apt/lists/*
-
-FROM tempo-zone-xtask-runtime AS tempo-zone-xtask
-ARG RUST_PROFILE=profiling
 COPY --from=xtask-builder /app/target/${RUST_PROFILE}/tempo-zone-xtask /usr/local/bin/tempo-xtask
 COPY --from=solidity /root/.foundry/bin/cast /usr/local/bin/cast
 COPY --from=solidity /app/crates/zones/contracts/out /app/crates/zones/contracts/out
