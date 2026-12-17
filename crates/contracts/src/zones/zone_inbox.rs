@@ -1,10 +1,13 @@
 //! `IZoneInbox` — Zone L2 system contract interface (0x1c00...0001).
 
 pub use IZoneInbox::{
-    ChaumPedersenProof, DecryptionData, DepositType, EnabledToken,
+    ChaumPedersenProof, DecryptionData, DepositFailed_0 as LegacyDepositFailed,
+    DepositFailed_1 as DepositFailed, DepositFailureReason, DepositType, EnabledToken,
     IZoneInboxErrors as ZoneInboxError, IZoneInboxEvents as ZoneInboxEvent, QueuedDeposit,
     TempoAdvanced_0 as LegacyTempoAdvanced, TempoAdvanced_1 as TempoAdvanced, VirtualDeposit,
     WithdrawalBounceBackDeposit,
+    WithdrawalBounceBackPending_0 as LegacyWithdrawalBounceBackPending,
+    WithdrawalBounceBackPending_1 as WithdrawalBounceBackPending,
     WithdrawalBounceBackProcessed_0 as LegacyWithdrawalBounceBackProcessed,
     WithdrawalBounceBackProcessed_1 as WithdrawalBounceBackProcessed,
 };
@@ -40,6 +43,16 @@ crate::sol! {
             Deposit,
             /// TIP-1094 transfer to a zone deposit address. Active from T15.
             ZoneVirtual,
+        }
+
+        /// Why an encrypted deposit failed and was bounced back.
+        enum DepositFailureReason {
+            /// The payload did not decrypt.
+            InvalidCiphertext,
+            /// The recipient's org does not accept the sender.
+            IdentityRejected,
+            /// The mint to the recipient reverted.
+            MintFailed,
         }
 
         /// TIP-1094 queue payload for a TIP-20 transfer to a zone deposit address.
@@ -112,6 +125,17 @@ crate::sol! {
             uint128 amount
         );
 
+        /// T16 failed-deposit event with the recipient and the failure reason. `to` is zero when
+        /// the payload does not decrypt.
+        event DepositFailed(
+            bytes32 indexed depositHash,
+            address indexed sender,
+            address indexed to,
+            address token,
+            uint128 amount,
+            DepositFailureReason reason
+        );
+
         event DepositRejected(
             bytes32 indexed depositHash,
             address indexed sender,
@@ -162,6 +186,14 @@ crate::sol! {
         );
 
         event WithdrawalBounceBackPending(address indexed zoneFallbackRecipient, address token, uint128 amount);
+
+        /// T16 held bounce-back event with the withdrawal's `fallbackNonce`.
+        event WithdrawalBounceBackPending(
+            address indexed zoneFallbackRecipient,
+            uint64 indexed fallbackNonce,
+            address token,
+            uint128 amount
+        );
 
         event RefundClaimed(address indexed recipient, address indexed token, uint128 amount);
 
@@ -263,7 +295,24 @@ impl WithdrawalBounceBackDeposit {
     pub fn withdrawal_bounce_back_pending_event(
         &self,
         fallback_recipient: Address,
-    ) -> ZoneInboxEvent {
-        ZoneInboxEvent::withdrawal_bounce_back_pending(fallback_recipient, self.token, self.amount)
+    ) -> WithdrawalBounceBackPending {
+        WithdrawalBounceBackPending {
+            zoneFallbackRecipient: fallback_recipient,
+            fallbackNonce: self.fallback_nonce(),
+            token: self.token,
+            amount: self.amount,
+        }
+    }
+
+    /// Build the pre-T16 event emitted after parking a failed withdrawal bounce-back.
+    pub fn legacy_withdrawal_bounce_back_pending_event(
+        &self,
+        fallback_recipient: Address,
+    ) -> LegacyWithdrawalBounceBackPending {
+        LegacyWithdrawalBounceBackPending {
+            zoneFallbackRecipient: fallback_recipient,
+            token: self.token,
+            amount: self.amount,
+        }
     }
 }

@@ -7,6 +7,9 @@
 //!
 //! From T15 (TIP-1171), each full block executes a bounded deposit-queue range and binds it to a
 //! checkpoint or the queue head. Before T15 it binds every entry to the head.
+//!
+//! From T16 (TIP-1201), a failed deposit's bounce-back is tagged with the deposit's `depositHash`,
+//! and `DepositFailed` names the recipient and the failure reason.
 
 mod dispatch;
 
@@ -18,9 +21,9 @@ use alloc::vec::Vec;
 use alloy_primitives::{Address, B256, FixedBytes, U256};
 use alloy_sol_types::{SolCall, SolValue, abi::AbiDecoderConfig};
 use tempo_contracts::zones::{
-    DecryptionData, Deposit, DepositType, EnabledToken, IZoneInbox, IZoneOutbox,
-    LegacyTempoAdvanced, QueuedDeposit, TempoAdvanced, VirtualDeposit, WithdrawalBounceBackDeposit,
-    ZoneDepositAddress, ZoneInboxError, ZoneInboxEvent,
+    DecryptionData, Deposit, DepositFailureReason, DepositType, EnabledToken, IZoneInbox,
+    IZoneOutbox, LegacyTempoAdvanced, QueuedDeposit, TempoAdvanced, VirtualDeposit,
+    WithdrawalBounceBackDeposit, ZoneDepositAddress, ZoneInboxError, ZoneInboxEvent,
 };
 use tempo_precompiles::{
     PATH_USD_ADDRESS,
@@ -336,9 +339,16 @@ impl ZoneInbox {
         key: (B256, u8),
         identity_enforced: bool,
     ) -> ZoneResult<()> {
+        // An undecryptable payload's plaintext is untrusted, so it never names a recipient.
         let Some((to, memo)) = recover_encrypted_payload(portal, &deposit, &decryption, key)?
         else {
-            return self.fail_deposit(outbox, current_hash, deposit);
+            return self.fail_deposit(
+                outbox,
+                current_hash,
+                deposit,
+                Address::ZERO,
+                DepositFailureReason::InvalidCiphertext,
+            );
         };
 
         // Bounce a deposit whose recipient's org does not accept its L1 sender.
@@ -350,7 +360,13 @@ impl ZoneInbox {
                 TransferKind::Deposit,
             )?
         {
-            return self.fail_deposit(outbox, current_hash, deposit);
+            return self.fail_deposit(
+                outbox,
+                current_hash,
+                deposit,
+                to,
+                DepositFailureReason::IdentityRejected,
+            );
         }
 
         // +T15: Credit a nonzero memo with `mintWithMemo`, as virtual deposits do.
@@ -358,26 +374,42 @@ impl ZoneInbox {
         if self.try_mint_with_memo(deposit.token, to, deposit.amount, mint_memo)? {
             self.emit_event(deposit.processed_event(current_hash, to, memo))?;
         } else {
-            self.fail_deposit(outbox, current_hash, deposit)?;
+            self.fail_deposit(
+                outbox,
+                current_hash,
+                deposit,
+                to,
+                DepositFailureReason::MintFailed,
+            )?;
         }
         Ok(())
     }
 
+    /// Bounces `deposit` back to its refund recipient. `to` is the decrypted recipient, or zero
+    /// when the payload does not decrypt; only the T16 event carries it and `reason`.
     fn fail_deposit(
         &mut self,
         outbox: &mut ZoneOutbox,
         current_hash: B256,
         deposit: Deposit,
+        to: Address,
+        reason: DepositFailureReason,
     ) -> ZoneResult<()> {
+        let t16 = self.storage.spec().is_t16();
         outbox.enqueue_deposit_bounce_back(
             ZONE_INBOX_ADDRESS,
-            IZoneOutbox::enqueueDepositBounceBackCall {
+            IZoneOutbox::enqueueDepositBounceBack_0Call {
                 token: deposit.token,
                 amount: deposit.amount,
                 tempoRefundRecipient: deposit.tempoRefundRecipient,
             },
+            t16.then_some(current_hash),
         )?;
-        self.emit_event(deposit.failed_event(current_hash))?;
+        if t16 {
+            self.emit_event(deposit.failed_event(current_hash, to, reason))?;
+        } else {
+            self.emit_event(deposit.legacy_failed_event(current_hash))?;
+        }
         Ok(())
     }
 
@@ -483,11 +515,12 @@ impl ZoneInbox {
     ) -> ZoneResult<()> {
         outbox.enqueue_deposit_bounce_back(
             ZONE_INBOX_ADDRESS,
-            IZoneOutbox::enqueueDepositBounceBackCall {
+            IZoneOutbox::enqueueDepositBounceBack_0Call {
                 token: deposit.token,
                 amount: deposit.amount,
                 tempoRefundRecipient: deposit.originator,
             },
+            self.storage.spec().is_t16().then_some(current_hash),
         )?;
         // Only a resolved recipient can be served this log; earlier failures are refunded
         // silently, like a rejected ECIES deposit.
@@ -568,7 +601,12 @@ impl ZoneInbox {
         } else {
             let slot = self.withdrawal_bounce_backs[deposit.token][recipient].slot();
             Slot::<U256>::new(slot, self.address).sinc(U256::from(deposit.amount))?;
-            self.emit_event(deposit.withdrawal_bounce_back_pending_event(recipient))?;
+            // +T16: The event carries the withdrawal's `fallbackNonce`.
+            if self.storage.spec().is_t16() {
+                self.emit_event(deposit.withdrawal_bounce_back_pending_event(recipient))?;
+            } else {
+                self.emit_event(deposit.legacy_withdrawal_bounce_back_pending_event(recipient))?;
+            }
         }
         Ok(())
     }

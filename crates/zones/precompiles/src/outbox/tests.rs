@@ -1,7 +1,7 @@
 use super::*;
 
 use alloy_primitives::{Bytes, address};
-use alloy_sol_types::{SolCall, SolInterface};
+use alloy_sol_types::{SolCall, SolError, SolEvent, SolInterface};
 use evm2::precompiles::PrecompileHalt;
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::zones::IZoneOutbox as ZoneOutboxAbi;
@@ -330,7 +330,7 @@ fn request_withdrawal_enforces_all_access_and_gateway_mode_combinations() -> eyr
 #[test]
 fn enqueue_bounce_back_is_inbox_only() -> eyre::Result<()> {
     let mut env = spec().apply()?;
-    let call = ZoneOutboxAbi::enqueueDepositBounceBackCall {
+    let call = ZoneOutboxAbi::enqueueDepositBounceBack_0Call {
         token: PATH_USD_ADDRESS,
         amount: 100,
         tempoRefundRecipient: BOB,
@@ -351,6 +351,109 @@ fn enqueue_bounce_back_is_inbox_only() -> eyre::Result<()> {
     env.request_withdrawal(ALICE, withdrawal(1, BOB, 0))?;
     assert_eq!(env.pending_withdrawals()[1].fallbackNonce, 1);
     assert_eq!(last_fallback_nonce(&mut env)?, 1);
+    Ok(())
+}
+
+#[test]
+fn tagged_bounce_back_is_inbox_only_from_t16() -> eyre::Result<()> {
+    let call = ZoneOutboxAbi::enqueueDepositBounceBack_1Call {
+        token: PATH_USD_ADDRESS,
+        amount: 100,
+        tempoRefundRecipient: BOB,
+        depositHash: B256::repeat_byte(0xdd),
+    }
+    .abi_encode();
+
+    let mut legacy = ZoneSpec {
+        hardfork: TempoHardfork::T15,
+        ..spec()
+    }
+    .apply()?;
+    let output = legacy.call(ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, &call)?;
+    assert!(output.is_revert());
+    let error = tempo_contracts::precompiles::UnknownFunctionSelector::abi_decode(&output.bytes)?;
+    assert_eq!(
+        error.selector.as_slice(),
+        &ZoneOutboxAbi::enqueueDepositBounceBack_1Call::SELECTOR
+    );
+
+    let mut env = ZoneSpec {
+        hardfork: TempoHardfork::T16,
+        ..spec()
+    }
+    .apply()?;
+    assert_revert(
+        env.call(ALICE, ZONE_OUTBOX_ADDRESS, &call),
+        ZoneOutboxError::only_zone_inbox(),
+    );
+    assert!(
+        env.call(ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, &call)?
+            .is_success()
+    );
+    assert_eq!(env.pending_withdrawals().len(), 1);
+    Ok(())
+}
+
+/// A T16 bounce-back finalizes with its deposit's `depositHash` as `senderTag` and announces it
+/// in `DepositBounceBackRequested`; an untagged one keeps the zero-sender tag.
+#[test]
+fn tagged_bounce_back_finalizes_with_deposit_hash_as_sender_tag() -> eyre::Result<()> {
+    let deposit_hash = B256::repeat_byte(0xdd);
+    let mut env = ZoneSpec {
+        hardfork: TempoHardfork::T16,
+        ..spec()
+    }
+    .apply()?;
+    env.with_storage(|| {
+        let mut outbox = ZoneOutbox::new();
+        let call = |amount| ZoneOutboxAbi::enqueueDepositBounceBack_0Call {
+            token: PATH_USD_ADDRESS,
+            amount,
+            tempoRefundRecipient: BOB,
+        };
+        outbox.enqueue_deposit_bounce_back(ZONE_INBOX_ADDRESS, call(100), Some(deposit_hash))?;
+        outbox.enqueue_deposit_bounce_back(ZONE_INBOX_ADDRESS, call(200), None)
+    })?;
+
+    let requested = env
+        .ctx
+        .logs()
+        .iter()
+        .filter_map(|log| DepositBounceBackRequested::decode_log(log).ok())
+        .map(|log| log.data)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        requested,
+        [DepositBounceBackRequested {
+            withdrawalIndex: 0,
+            depositHash: deposit_hash,
+        }]
+    );
+    let pending = env.pending_withdrawals();
+    assert_eq!(pending[0].txHash, deposit_hash);
+    assert_eq!(pending[1].txHash, B256::ZERO);
+
+    let bounce_back = |sender_tag, amount| Withdrawal {
+        token: PATH_USD_ADDRESS,
+        senderTag: sender_tag,
+        to: BOB,
+        amount,
+        memo: B256::ZERO,
+        gasLimit: 0,
+        fallbackNonce: 0,
+        callbackData: Bytes::new(),
+        encryptedSender: Bytes::new(),
+        senderOrg: 0,
+    };
+    let zero_sender_tag = Withdrawal::sender_tag(Address::ZERO, B256::ZERO, 0);
+    let output = env.finalize_batch(2)?;
+    assert_eq!(
+        ZoneOutboxAbi::finalizeWithdrawalBatchCall::abi_decode_returns(&output.bytes)?,
+        Withdrawal::queue_hash(&[
+            bounce_back(deposit_hash, 100),
+            bounce_back(zero_sender_tag, 200)
+        ])
+    );
     Ok(())
 }
 

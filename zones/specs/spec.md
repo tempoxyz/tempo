@@ -635,12 +635,12 @@ Because the deposit entry point requires a non-zero `tempoRefundRecipient`, ever
 The portal's internal withdrawal-bounce-back deposits are the only `DepositType.WithdrawalBounceBack` entries. Their canonical payload contains only `token`, the fallback nonce encoded in `to`, and `amount`. They are introduced by `_enqueueWithdrawalBounceBack` after a withdrawal callback fails, and their zone-side mint failure path is the symmetric refund-registry described in [Withdrawal Failures and Bounce-Back](#withdrawal-failures-and-bounce-back), preserving the terminal-bounce invariant.
 
 
-**Zone-side handling.** When an encrypted deposit fails, the `ZoneInbox` calls `ZoneOutbox.enqueueDepositBounceBack(token, amount, tempoRefundRecipient)`. Invalid encryption skips the mint, and a mint revert is caught. `enqueueDepositBounceBack` records a zero-callback, zero-`fallbackNonce` withdrawal in the outbox's pending list with `sender = address(0)` and `txHash = bytes32(0)`. The inbox emits `DepositFailed`, the deposit queue hash chain advances normally, and no retries are performed on the zone.
+**Zone-side handling.** When an encrypted deposit fails, the `ZoneInbox` calls `ZoneOutbox.enqueueDepositBounceBack(token, amount, tempoRefundRecipient)`, and from T16 `enqueueDepositBounceBack(token, amount, tempoRefundRecipient, depositHash)` with the failed entry's `depositHash` (TIP-1201). Invalid encryption skips the mint, and a mint revert is caught. `enqueueDepositBounceBack` records a zero-callback, zero-`fallbackNonce` withdrawal in the outbox's pending list with `sender = address(0)` and `txHash = bytes32(0)`, or from T16 `txHash = depositHash`, and from T16 emits `DepositBounceBackRequested(withdrawalIndex, depositHash)` after its `WithdrawalRequested`. The inbox emits `DepositFailed`, the deposit queue hash chain advances normally, and no retries are performed on the zone. From T16, `DepositFailed` also carries `to`, the decrypted recipient or `address(0)` when the payload does not decrypt, and `reason` (`InvalidCiphertext`, `IdentityRejected` or `MintFailed`). Deposit-address deposits pass their `depositHash` the same way from T16.
 
 
 **Tempo-side refund.** The bounce-back withdrawal is submitted in the next batch alongside any user-initiated withdrawals. When `ZonePortal.processWithdrawals` runs on the deposit-bounce-back entry (`gasLimit == 0`, `fallbackNonce == 0`), it computes `bouncebackFee = min(ceil(bouncebackGas * block.basefee / 1e12), amount)` and attempts to pay it to the portal admin. The effective `collectedFee` is `bouncebackFee` only when that transfer succeeds, otherwise it is zero; the portal then attempts to deliver `amount - collectedFee` from its escrow, wrapped in `try/catch`. Before delivery, the portal validates the recipient's TIP-1028 receive policy using the portal as the transfer sender; a blocked policy is treated as failed delivery without invoking TIP-20, so funds cannot be redirected to `ReceivePolicyGuard`.
 
-If the refund transfer succeeds, the portal emits `DepositBounceBack(tempoRefundRecipient, token, amount - collectedFee, collectedFee)`. If it reverts (e.g. the token's TIP-403 policy forbids `tempoRefundRecipient`, or the token is paused), the funds stay in the portal's locked balance and the portal credits `_refunds[token][tempoRefundRecipient] += (amount - collectedFee)` and emits `DepositBounceBackPending(...)`. Either way the bounce-back entry is fully retired. If the admin fee transfer fails, processing continues without charging the fee and the full amount remains refundable.
+If the refund transfer succeeds, the portal emits `DepositBounceBack(depositHash, tempoRefundRecipient, token, amount - collectedFee, collectedFee)`, where from T16 `depositHash` is the bounce-back's `senderTag`, or `bytes32(0)` for the zero-sender tag; earlier portals emit the event without `depositHash`. If it reverts (e.g. the token's TIP-403 policy forbids `tempoRefundRecipient`, or the token is paused), the funds stay in the portal's locked balance and the portal credits `_refunds[token][tempoRefundRecipient] += (amount - collectedFee)` and emits `DepositBounceBackPending(...)`. Either way the bounce-back entry is fully retired. If the admin fee transfer fails, processing continues without charging the fee and the full amount remains refundable.
 
 In the case of a failed bounceback, the recipient can claim the parked funds by calling `ZonePortal.claimRefund(token)` on Tempo. The portal zeroes `_refunds[token][msg.sender]` and attempts direct delivery with the same TIP-1028 precheck; on success it emits `RefundClaimed(msg.sender, token, amount)`, while a blocked policy, false return, or revert leaves storage unchanged so the user can retry later.
 
@@ -651,7 +651,8 @@ In the case of a failed bounceback, the recipient can claim the parked funds by 
 
 | Event | Emitted by | When |
 |-------|------------|------|
-| `DepositFailed` | `ZoneInbox` | Encrypted deposit failed — either invalid encryption, or valid decryption with a mint that reverted; funds queued for bounce-back |
+| `DepositFailed` | `ZoneInbox` | Encrypted deposit failed — invalid encryption, an org identity rejection, or a mint that reverted; funds queued for bounce-back. From T16 it names the recipient and reason |
+| `DepositBounceBackRequested` | `ZoneOutbox` | From T16, the `depositHash` of a queued deposit bounce-back, keyed by its `withdrawalIndex` |
 | `DepositBounceBack` | `ZonePortal` | Bounce-back withdrawal processed on Tempo and the refund transfer to `tempoRefundRecipient` succeeded |
 | `DepositBounceBackPending` | `ZonePortal` | Bounce-back transfer reverted on Tempo (e.g. TIP-403 forbids `tempoRefundRecipient`); funds parked in the portal's refund registry, claimable via `claimRefund(token)` |
 | `RefundClaimed` | `ZonePortal` | Recipient claimed an outstanding deposit-bounce-back refund |
@@ -761,7 +762,7 @@ fee = (WITHDRAWAL_BASE_GAS + gasLimit) * tempoGasRate
 
 ### Withdrawal Batching
 
-A withdrawal batch ends with exactly one call to `finalizeWithdrawalBatch(count, blockNumber, encryptedSenders)` on the `ZoneOutbox` in the final block of that batch. The block builder includes this as the last transaction using the zone system caller (`msg.sender == address(0)`), and the `blockNumber` argument must match the current zone block number. The encrypted-senders array contains one entry per finalized withdrawal. Each entry must be empty unless the withdrawal qualifies for [legacy encrypted sender reveal](#legacy-encrypted-sender-reveal). The outbox recomputes `senderTag` from the queued withdrawal sender, transaction hash, and fallback nonce. This constructs a hash chain from pending withdrawals in LIFO order (newest to oldest), so the oldest withdrawal ends up outermost, enabling FIFO processing on Tempo:
+A withdrawal batch ends with exactly one call to `finalizeWithdrawalBatch(count, blockNumber, encryptedSenders)` on the `ZoneOutbox` in the final block of that batch. The block builder includes this as the last transaction using the zone system caller (`msg.sender == address(0)`), and the `blockNumber` argument must match the current zone block number. The encrypted-senders array contains one entry per finalized withdrawal. Each entry must be empty unless the withdrawal qualifies for [legacy encrypted sender reveal](#legacy-encrypted-sender-reveal). The outbox recomputes `senderTag` from the queued withdrawal sender, transaction hash, and fallback nonce; a deposit bounce-back enqueued from T16 uses its `depositHash` as `senderTag`, and earlier ones the zero-sender tag `keccak256(abi.encodePacked(address(0), bytes32(0)))`. This constructs a hash chain from pending withdrawals in LIFO order (newest to oldest), so the oldest withdrawal ends up outermost, enabling FIFO processing on Tempo:
 
 ```
 withdrawalQueueHash = 0
@@ -831,7 +832,7 @@ currentDepositQueueHash = keccak256(abi.encode(DepositType.WithdrawalBounceBack,
 
 **Zone-side handling.** The next time the sequencer calls `ZoneInbox.advanceTempo`, the inbox sees a `WithdrawalBounceBack` entry, decodes `fallbackNonce` from `to`, and calls `ZoneOutbox.consumeFallbackRecipient(fallbackNonce)`. The outbox returns and deletes the mapped recipient, after which the inbox attempts `IZoneToken.mint(zoneFallbackRecipient, amount)` wrapped in `try/catch`.
 
-If the mint succeeds, the inbox emits `WithdrawalBounceBackProcessed(zoneFallbackRecipient, fallbackNonce, token, amount)`; before T15 the event has no `fallbackNonce`. If it reverts, the inbox credits the Zone-local refund registry and emits `WithdrawalBounceBackPending(...)`. Either way the bounce-back deposit is fully retired.
+If the mint succeeds, the inbox emits `WithdrawalBounceBackProcessed(zoneFallbackRecipient, fallbackNonce, token, amount)`; before T15 the event has no `fallbackNonce`. If it reverts, the inbox credits the Zone-local refund registry and emits `WithdrawalBounceBackPending(zoneFallbackRecipient, fallbackNonce, token, amount)`; before T16 the event has no `fallbackNonce`. Either way the bounce-back deposit is fully retired.
 
 The parked balance is exposed through `ZoneInbox.refunds(token, owner)`, which requires its immediate `msg.sender` to equal `owner`, belong to the active sequencer set (before T15), or from T15 be `address(0)` or a `ZoneIdentity.canRead` reader for `owner`. Enforcing this at the getter prevents call-forwarding contracts from exposing another account's refund balance.
 
@@ -1922,12 +1923,13 @@ interface IZonePortal {
         uint128 amount,
         uint64 depositNumber
     );
+    /// @dev From T16. depositHash is the bounce-back's senderTag, or 0 for the zero-sender tag.
     event DepositBounceBack(
-        address indexed tempoRefundRecipient, address token,
+        bytes32 indexed depositHash, address indexed tempoRefundRecipient, address token,
         uint128 amount, uint128 bouncebackFee
     );
     event DepositBounceBackPending(
-        address indexed tempoRefundRecipient, address token,
+        bytes32 indexed depositHash, address indexed tempoRefundRecipient, address token,
         uint128 amount, uint128 bouncebackFee
     );
     event RefundClaimed(address indexed recipient, address indexed token, uint128 amount);
@@ -2198,8 +2200,10 @@ interface IZoneInbox {
         bytes32 indexed depositHash, address indexed sender, address indexed to,
         address token, uint128 amount, bytes32 memo
     );
+    /// @dev From T16. `to` is address(0) when the payload does not decrypt.
     event DepositFailed(
-        bytes32 indexed depositHash, address indexed sender, address token, uint128 amount
+        bytes32 indexed depositHash, address indexed sender, address indexed to,
+        address token, uint128 amount, DepositFailureReason reason
     );
     /// @notice Emitted when a withdrawal-bounce-back deposit (synthesized by the portal
     ///         with `tempoRefundRecipient == address(0)`) was minted successfully to the
@@ -2215,7 +2219,10 @@ interface IZoneInbox {
     ///         the amount was credited to the inbox refund registry, claimable via
     ///         `claimRefund(token)`.
     event WithdrawalBounceBackPending(
-        address indexed zoneFallbackRecipient, address token, uint128 amount
+        address indexed zoneFallbackRecipient,
+        uint64 indexed fallbackNonce,
+        address token,
+        uint128 amount
     );
     /// @notice Emitted when a recipient claims an outstanding withdrawal-bounce-back refund.
     event RefundClaimed(address indexed recipient, address indexed token, uint128 amount);
@@ -2268,6 +2275,8 @@ interface IZoneOutbox {
         uint128 amount, uint128 fee, bytes32 memo, uint64 gasLimit,
         uint64 fallbackNonce, bytes data, bytes revealTo
     );
+    /// @notice From T16, emitted after a deposit bounce-back's WithdrawalRequested.
+    event DepositBounceBackRequested(uint64 indexed withdrawalIndex, bytes32 depositHash);
     event TempoGasRateUpdated(uint128 tempoGasRate);
     event MaxWithdrawalsPerBlockUpdated(uint256 maxWithdrawalsPerBlock);
     event BatchFinalized(bytes32 indexed withdrawalQueueHash, uint64 withdrawalBatchIndex);
@@ -2314,6 +2323,11 @@ interface IZoneOutbox {
 
     function enqueueDepositBounceBack(
         address token, uint128 amount, address tempoRefundRecipient
+    ) external;
+
+    /// @notice From T16: tags the bounce-back with depositHash, its senderTag.
+    function enqueueDepositBounceBack(
+        address token, uint128 amount, address tempoRefundRecipient, bytes32 depositHash
     ) external;
 
     function consumeFallbackRecipient(uint64 fallbackNonce)

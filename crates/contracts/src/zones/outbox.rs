@@ -1,8 +1,8 @@
 //! `ZoneOutbox` — deployed on the Zone L2.
 
 pub use IZoneOutbox::{
-    IZoneOutboxErrors as ZoneOutboxError, IZoneOutboxEvents as ZoneOutboxEvent, LastBatch,
-    PendingWithdrawal, StaticCallNotAllowed,
+    DepositBounceBackRequested, IZoneOutboxErrors as ZoneOutboxError,
+    IZoneOutboxEvents as ZoneOutboxEvent, LastBatch, PendingWithdrawal, StaticCallNotAllowed,
 };
 
 crate::sol! {
@@ -17,6 +17,8 @@ crate::sol! {
         struct PendingWithdrawal {
             address token;
             address sender;
+            /// The requesting transaction's hash. For a deposit bounce-back enqueued from T16, its
+            /// deposit's `depositHash`, which becomes the withdrawal's `senderTag`.
             bytes32 txHash;
             address to;
             uint128 amount;
@@ -45,6 +47,10 @@ crate::sol! {
 
         /// Emitted after `WithdrawalRequested` when the withdrawal reveals an org other than 0.
         event WithdrawalSenderOrg(uint64 indexed withdrawalIndex, uint64 senderOrg);
+
+        /// Emitted from T16 after a deposit bounce-back's `WithdrawalRequested`, with the
+        /// `depositHash` of the deposit it refunds, which is also its `senderTag`.
+        event DepositBounceBackRequested(uint64 indexed withdrawalIndex, bytes32 depositHash);
 
         event BatchFinalized(bytes32 indexed withdrawalQueueHash, uint64 withdrawalBatchIndex);
         event TempoGasRateUpdated(uint128 tempoGasRate);
@@ -119,7 +125,27 @@ crate::sol! {
             uint128 amount,
             address tempoRefundRecipient
         ) external;
+        /// `enqueueDepositBounceBack` that tags the bounce-back with its deposit's
+        /// `depositHash`. Active from T16.
+        function enqueueDepositBounceBack(
+            address token,
+            uint128 amount,
+            address tempoRefundRecipient,
+            bytes32 depositHash
+        ) external;
         function finalizeWithdrawalBatch(uint256 count, uint64 blockNumber, bytes[] calldata encryptedSenders) external returns (bytes32 withdrawalQueueHash);
+    }
+}
+
+impl From<IZoneOutbox::enqueueDepositBounceBack_1Call>
+    for IZoneOutbox::enqueueDepositBounceBack_0Call
+{
+    fn from(call: IZoneOutbox::enqueueDepositBounceBack_1Call) -> Self {
+        Self {
+            token: call.token,
+            amount: call.amount,
+            tempoRefundRecipient: call.tempoRefundRecipient,
+        }
     }
 }
 

@@ -186,8 +186,10 @@ contract ZonePortalGasLimitTest is PortalRuntimeTest {
         Withdrawal memory w = _depositBounceBackWithdrawal(1000e6);
         _storeSingleWithdrawal(w);
 
-        vm.expectEmit(true, false, false, true, address(portal));
-        emit IZonePortal.DepositBounceBack(recipient, address(token), refundAmount, bouncebackFee);
+        vm.expectEmit(true, true, false, true, address(portal));
+        emit IZonePortal.DepositBounceBack(
+            bytes32(0), recipient, address(token), refundAmount, bouncebackFee
+        );
         portal.processWithdrawals(_singleWithdrawal(w), bytes32(0));
 
         assertEq(token.balanceOf(admin), bouncebackFee);
@@ -204,8 +206,8 @@ contract ZonePortalGasLimitTest is PortalRuntimeTest {
         Withdrawal memory w = _depositBounceBackWithdrawal(1000e6);
         _storeSingleWithdrawal(w);
 
-        vm.expectEmit(true, false, false, true, address(portal));
-        emit IZonePortal.DepositBounceBack(recipient, address(token), 1000e6, 0);
+        vm.expectEmit(true, true, false, true, address(portal));
+        emit IZonePortal.DepositBounceBack(bytes32(0), recipient, address(token), 1000e6, 0);
         portal.processWithdrawals(_singleWithdrawal(w), bytes32(0));
 
         assertEq(token.balanceOf(admin), 0);
@@ -224,8 +226,8 @@ contract ZonePortalGasLimitTest is PortalRuntimeTest {
         Withdrawal memory w = _depositBounceBackWithdrawal(1000e6);
         _storeSingleWithdrawal(w);
 
-        vm.expectEmit(true, false, false, true, address(portal));
-        emit IZonePortal.DepositBounceBackPending(recipient, address(token), 1000e6, 0);
+        vm.expectEmit(true, true, false, true, address(portal));
+        emit IZonePortal.DepositBounceBackPending(bytes32(0), recipient, address(token), 1000e6, 0);
         portal.processWithdrawals(_singleWithdrawal(w), bytes32(0));
 
         assertEq(token.balanceOf(admin), 0);
@@ -250,9 +252,9 @@ contract ZonePortalGasLimitTest is PortalRuntimeTest {
         Withdrawal memory w = _depositBounceBackWithdrawal(1000e6);
         _storeSingleWithdrawal(w);
 
-        vm.expectEmit(true, false, false, true, address(portal));
+        vm.expectEmit(true, true, false, true, address(portal));
         emit IZonePortal.DepositBounceBackPending(
-            recipient, address(token), refundAmount, bouncebackFee
+            bytes32(0), recipient, address(token), refundAmount, bouncebackFee
         );
         portal.processWithdrawals(_singleWithdrawal(w), bytes32(0));
 
@@ -265,6 +267,31 @@ contract ZonePortalGasLimitTest is PortalRuntimeTest {
         assertEq(portal.claimRefund(address(token)), refundAmount);
         assertEq(token.balanceOf(recipient), refundAmount);
         assertEq(portal.refunds(address(token), recipient), 0);
+    }
+
+    function test_processWithdrawal_depositBounceBack_emitsDepositHash() public {
+        token.mint(address(portal), 1000e6);
+        Withdrawal memory w = _depositBounceBackWithdrawal(1000e6);
+        w.senderTag = keccak256("depositHash");
+        _storeSingleWithdrawal(w);
+
+        vm.expectEmit(true, true, false, true, address(portal));
+        emit IZonePortal.DepositBounceBack(w.senderTag, recipient, address(token), 1000e6, 0);
+        portal.processWithdrawals(_singleWithdrawal(w), bytes32(0));
+        assertEq(token.balanceOf(recipient), 1000e6);
+    }
+
+    function test_processWithdrawal_depositBounceBack_parkedEmitsDepositHash() public {
+        token.mint(address(portal), 1000e6);
+        token.setBlockedRecipient(recipient, true);
+        Withdrawal memory w = _depositBounceBackWithdrawal(1000e6);
+        w.senderTag = keccak256("depositHash");
+        _storeSingleWithdrawal(w);
+
+        vm.expectEmit(true, true, false, true, address(portal));
+        emit IZonePortal.DepositBounceBackPending(w.senderTag, recipient, address(token), 1000e6, 0);
+        portal.processWithdrawals(_singleWithdrawal(w), bytes32(0));
+        assertEq(portal.refunds(address(token), recipient), 1000e6);
     }
 
     function _withdrawalQueueSlot(uint256 slot) internal pure returns (bytes32) {

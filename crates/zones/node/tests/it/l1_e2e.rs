@@ -2265,7 +2265,7 @@ async fn test_deposit_policy_failure_bounces_to_tempo_refund_recipient() -> eyre
     );
 
     let bouncebacks = portal
-        .DepositBounceBack_filter()
+        .DepositBounceBack_1_filter()
         .from_block(0)
         .query()
         .await?;
@@ -2372,7 +2372,7 @@ async fn wait_for_deposit_bounce<P: Provider>(
         "deposit bounce-back on L1",
         || async move {
             let bounced = portal
-                .DepositBounceBack_filter()
+                .DepositBounceBack_1_filter()
                 .from_block(from)
                 .query()
                 .await?
@@ -2586,7 +2586,7 @@ async fn test_rpc_node_relays_deposit_allowlist_to_every_sequencer() -> eyre::Re
             let portal = &portal;
             async move {
                 let bounced = portal
-                    .DepositBounceBack_filter()
+                    .DepositBounceBack_1_filter()
                     .from_block(bounce_from)
                     .query()
                     .await?

@@ -302,36 +302,57 @@ async fn withdrawal_liability<P: Provider<TempoNetwork>>(
         .select(ranges.zone_from..=ranges.zone_to)
         .chunked()
         .chunk_size(LOG_QUERY_BLOCK_CHUNK);
-    let refunded_filter = inbox
-        .WithdrawalBounceBackPending_filter()
+    let legacy_refunded_filter = inbox
+        .WithdrawalBounceBackPending_0_filter()
         .select(ranges.zone_from..=ranges.zone_to)
         .chunked()
         .chunk_size(LOG_QUERY_BLOCK_CHUNK);
+    let refunded_filter = inbox
+        .WithdrawalBounceBackPending_1_filter()
+        .select(ranges.zone_from..=ranges.zone_to)
+        .chunked()
+        .chunk_size(LOG_QUERY_BLOCK_CHUNK);
+    let legacy_deposit_bounce_back_filter = portal
+        .DepositBounceBack_0_filter()
+        .select(ranges.l1_from..=ranges.l1_to)
+        .chunked()
+        .chunk_size(LOG_QUERY_BLOCK_CHUNK);
     let deposit_bounce_back_filter = portal
-        .DepositBounceBack_filter()
+        .DepositBounceBack_1_filter()
+        .select(ranges.l1_from..=ranges.l1_to)
+        .chunked()
+        .chunk_size(LOG_QUERY_BLOCK_CHUNK);
+    let legacy_portal_refund_filter = portal
+        .DepositBounceBackPending_0_filter()
         .select(ranges.l1_from..=ranges.l1_to)
         .chunked()
         .chunk_size(LOG_QUERY_BLOCK_CHUNK);
     let portal_refund_filter = portal
-        .DepositBounceBackPending_filter()
+        .DepositBounceBackPending_1_filter()
         .select(ranges.l1_from..=ranges.l1_to)
         .chunked()
         .chunk_size(LOG_QUERY_BLOCK_CHUNK);
     let (
         requested,
         paid,
+        legacy_deposit_bounce_backs,
         deposit_bounce_backs,
+        legacy_portal_refunds,
         portal_refunds,
         legacy_reminted,
         reminted,
+        legacy_refunded,
         refunded,
     ) = tokio::try_join!(
         requested_filter.query(),
         paid_filter.query(),
+        legacy_deposit_bounce_back_filter.query(),
         deposit_bounce_back_filter.query(),
+        legacy_portal_refund_filter.query(),
         portal_refund_filter.query(),
         legacy_reminted_filter.query(),
         reminted_filter.query(),
+        legacy_refunded_filter.query(),
         refunded_filter.query(),
     )
     .wrap_err("failed scanning withdrawal lifecycle events")?;
@@ -352,15 +373,18 @@ async fn withdrawal_liability<P: Provider<TempoNetwork>>(
                 .checked_add(U256::from(event.amount))
                 .ok_or_else(|| eyre::eyre!("paid withdrawal total overflow"))
         })?;
-    let deposit_bounce_backs = deposit_bounce_backs
+    let deposit_bounce_backs = legacy_deposit_bounce_backs
         .into_iter()
-        .filter(|(event, _)| event.token == token)
-        .try_fold(U256::ZERO, |total, (event, _)| {
+        .map(|(event, _)| (event.token, event.amount, event.bouncebackFee))
+        .chain(
+            deposit_bounce_backs
+                .into_iter()
+                .map(|(event, _)| (event.token, event.amount, event.bouncebackFee)),
+        )
+        .filter(|(event_token, ..)| *event_token == token)
+        .try_fold(U256::ZERO, |total, (_, amount, bounceback_fee)| {
             total
-                .checked_add(deposit_bounce_back_retired_amount(
-                    event.amount,
-                    event.bouncebackFee,
-                ))
+                .checked_add(deposit_bounce_back_retired_amount(amount, bounceback_fee))
                 .ok_or_else(|| eyre::eyre!("paid deposit bounce-back total overflow"))
         })?;
     let paid = paid
@@ -380,23 +404,32 @@ async fn withdrawal_liability<P: Provider<TempoNetwork>>(
                 .checked_add(U256::from(amount))
                 .ok_or_else(|| eyre::eyre!("re-minted withdrawal bounce-back total overflow"))
         })?;
-    let portal_refunds = portal_refunds
+    let portal_refunds = legacy_portal_refunds
         .into_iter()
-        .filter(|(event, _)| event.token == token)
-        .try_fold(U256::ZERO, |total, (event, _)| {
+        .map(|(event, _)| (event.token, event.amount, event.bouncebackFee))
+        .chain(
+            portal_refunds
+                .into_iter()
+                .map(|(event, _)| (event.token, event.amount, event.bouncebackFee)),
+        )
+        .filter(|(event_token, ..)| *event_token == token)
+        .try_fold(U256::ZERO, |total, (_, amount, bounceback_fee)| {
             total
-                .checked_add(deposit_bounce_back_retired_amount(
-                    event.amount,
-                    event.bouncebackFee,
-                ))
+                .checked_add(deposit_bounce_back_retired_amount(amount, bounceback_fee))
                 .ok_or_else(|| eyre::eyre!("Portal refund transition total overflow"))
         })?;
-    let refunded = refunded
+    let refunded = legacy_refunded
         .into_iter()
-        .filter(|(event, _)| event.token == token)
-        .try_fold(U256::ZERO, |total, (event, _)| {
+        .map(|(event, _)| (event.token, event.amount))
+        .chain(
+            refunded
+                .into_iter()
+                .map(|(event, _)| (event.token, event.amount)),
+        )
+        .filter(|(event_token, _)| *event_token == token)
+        .try_fold(U256::ZERO, |total, (_, amount)| {
             total
-                .checked_add(U256::from(event.amount))
+                .checked_add(U256::from(amount))
                 .ok_or_else(|| eyre::eyre!("refunded withdrawal bounce-back total overflow"))
         })?
         .checked_add(portal_refunds)
@@ -435,8 +468,16 @@ async fn portal_refund_liability<P: Provider<TempoNetwork>>(
     to_block: u64,
 ) -> eyre::Result<U256> {
     let portal = ZonePortal::new(portal, provider);
+    let legacy_pending = portal
+        .DepositBounceBackPending_0_filter()
+        .select(from_block..=to_block)
+        .chunked()
+        .chunk_size(LOG_QUERY_BLOCK_CHUNK)
+        .query()
+        .await
+        .wrap_err("failed scanning ZonePortal DepositBounceBackPending events")?;
     let pending = portal
-        .DepositBounceBackPending_filter()
+        .DepositBounceBackPending_1_filter()
         .select(from_block..=to_block)
         .chunked()
         .chunk_size(LOG_QUERY_BLOCK_CHUNK)
@@ -452,12 +493,18 @@ async fn portal_refund_liability<P: Provider<TempoNetwork>>(
         .await
         .wrap_err("failed scanning ZonePortal RefundClaimed events")?;
 
-    let pending_total = pending
+    let pending_total = legacy_pending
         .into_iter()
-        .filter(|(event, _)| event.token == token)
-        .try_fold(U256::ZERO, |total, (event, _)| {
+        .map(|(event, _)| (event.token, event.amount))
+        .chain(
+            pending
+                .into_iter()
+                .map(|(event, _)| (event.token, event.amount)),
+        )
+        .filter(|(event_token, _)| *event_token == token)
+        .try_fold(U256::ZERO, |total, (_, amount)| {
             total
-                .checked_add(U256::from(event.amount))
+                .checked_add(U256::from(amount))
                 .ok_or_else(|| eyre::eyre!("Portal pending refund total overflow"))
         })?;
     let claimed_total = claimed
@@ -479,8 +526,16 @@ async fn inbox_refund_liability<P: Provider<TempoNetwork>>(
     to_block: u64,
 ) -> eyre::Result<U256> {
     let inbox = IZoneInbox::new(ZONE_INBOX_ADDRESS, provider);
+    let legacy_pending = inbox
+        .WithdrawalBounceBackPending_0_filter()
+        .select(from_block..=to_block)
+        .chunked()
+        .chunk_size(LOG_QUERY_BLOCK_CHUNK)
+        .query()
+        .await
+        .wrap_err("failed scanning ZoneInbox WithdrawalBounceBackPending events")?;
     let pending = inbox
-        .WithdrawalBounceBackPending_filter()
+        .WithdrawalBounceBackPending_1_filter()
         .select(from_block..=to_block)
         .chunked()
         .chunk_size(LOG_QUERY_BLOCK_CHUNK)
@@ -496,12 +551,18 @@ async fn inbox_refund_liability<P: Provider<TempoNetwork>>(
         .await
         .wrap_err("failed scanning ZoneInbox RefundClaimed events")?;
 
-    let pending_total = pending
+    let pending_total = legacy_pending
         .into_iter()
-        .filter(|(event, _)| event.token == token)
-        .try_fold(U256::ZERO, |total, (event, _)| {
+        .map(|(event, _)| (event.token, event.amount))
+        .chain(
+            pending
+                .into_iter()
+                .map(|(event, _)| (event.token, event.amount)),
+        )
+        .filter(|(event_token, _)| *event_token == token)
+        .try_fold(U256::ZERO, |total, (_, amount)| {
             total
-                .checked_add(U256::from(event.amount))
+                .checked_add(U256::from(amount))
                 .ok_or_else(|| eyre::eyre!("Inbox pending refund total overflow"))
         })?;
     let claimed_total = claimed

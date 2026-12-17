@@ -6,8 +6,10 @@ use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
     precompiles::UnknownFunctionSelector,
     zones::{
-        DEPOSITS_PER_BUCKET, LegacyWithdrawalBounceBackProcessed,
-        MAX_UNPROCESSED_TOKEN_ENABLEMENTS, WithdrawalBounceBackProcessed,
+        DEPOSITS_PER_BUCKET, DepositBounceBackRequested, DepositFailed, LegacyDepositFailed,
+        LegacyWithdrawalBounceBackPending, LegacyWithdrawalBounceBackProcessed,
+        MAX_UNPROCESSED_TOKEN_ENABLEMENTS, WithdrawalBounceBackPending,
+        WithdrawalBounceBackProcessed,
     },
 };
 use tempo_precompiles::{
@@ -73,6 +75,33 @@ fn assert_single_bounce_back(env: &mut ZoneEnv, amount: u128, recipient: Address
     assert_eq!(pending[0].token, PATH_USD_ADDRESS);
     assert_eq!(pending[0].amount, amount);
     assert_eq!(pending[0].to, recipient);
+}
+
+/// The portal's deposit queue head: the `depositHash` of the last queued entry.
+fn deposit_queue_head(env: &ZoneEnv) -> B256 {
+    env.l1
+        .with_storage(env.child_header.inner.number, || {
+            ZonePortalStorage::new(env.l1_state.portal())
+                .current_deposit_queue_hash
+                .read()
+        })
+        .expect("mock L1 storage reads")
+}
+
+/// Asserts the single pending bounce-back carries `deposit_hash` and that
+/// `DepositBounceBackRequested` announced it, or that neither happened when it is `None`.
+fn assert_bounce_back_deposit_hash(env: &mut ZoneEnv, deposit_hash: Option<B256>) {
+    let pending = env.pending_withdrawals();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].txHash, deposit_hash.unwrap_or_default());
+    let requested = env
+        .ctx
+        .logs()
+        .iter()
+        .filter_map(|log| DepositBounceBackRequested::decode_log(log).ok())
+        .map(|log| log.data.depositHash)
+        .collect::<Vec<_>>();
+    assert_eq!(requested, Vec::from_iter(deposit_hash));
 }
 
 fn maximum_metadata_token(index: u16) -> EnabledToken {
@@ -633,6 +662,119 @@ fn invalid_encrypted_proof_bounces_without_mint() -> eyre::Result<()> {
     Ok(())
 }
 
+/// From T16 a failed encrypted deposit names its recipient, only when the payload decrypts, and
+/// the reason, and its bounce-back carries the deposit's `depositHash`.
+#[test_case(DepositFailureReason::InvalidCiphertext)]
+#[test_case(DepositFailureReason::IdentityRejected)]
+#[test_case(DepositFailureReason::MintFailed)]
+fn failed_deposit_names_recipient_and_reason_from_t16(
+    reason: DepositFailureReason,
+) -> eyre::Result<()> {
+    let mut env = ZoneSpec {
+        hardfork: TempoHardfork::T16,
+        ..spec()
+    }
+    .apply()?;
+    let fixture = EncryptedDepositFixture::new();
+    seed_encryption_key(&env, &fixture);
+    let (deposit, mut decryption) = encrypted_deposit(&fixture, fixture.to, 500);
+    match reason {
+        DepositFailureReason::InvalidCiphertext => decryption = INVALID_DECRYPTION,
+        // The recipient is in org 0, which accepts no deposits.
+        DepositFailureReason::IdentityRejected => env
+            .write_portal(env.child_header.inner.number, |portal| {
+                portal.identity_enforced.write(true)
+            }),
+        DepositFailureReason::MintFailed => env.with_storage(|| {
+            TIP403Registry::new().set_receive_policy(
+                fixture.to,
+                ITIP403Registry::setReceivePolicyCall {
+                    senderPolicyId: REJECT_ALL_POLICY_ID,
+                    tokenFilterId: ALLOW_ALL_POLICY_ID,
+                    recoveryAuthority: Address::ZERO,
+                },
+            )
+        })?,
+        DepositFailureReason::__Invalid => unreachable!(),
+    }
+    let queued = env.queue_deposit(DepositType::Deposit, deposit);
+    let deposit_hash = deposit_queue_head(&env);
+
+    let output = env.advance_tempo(vec![queued], vec![decryption], Vec::new())?;
+    assert!(output.is_success(), "{output:?}");
+
+    let to = if reason == DepositFailureReason::InvalidCiphertext {
+        Address::ZERO
+    } else {
+        fixture.to
+    };
+    let logs = env.ctx.logs();
+    let failed = logs
+        .iter()
+        .filter_map(|log| DepositFailed::decode_log(log).ok())
+        .map(|log| log.data)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        failed,
+        [DepositFailed {
+            depositHash: deposit_hash,
+            sender: ALICE,
+            to,
+            token: PATH_USD_ADDRESS,
+            amount: 500,
+            reason,
+        }]
+    );
+    assert!(
+        !logs
+            .iter()
+            .any(|log| LegacyDepositFailed::decode_log(log).is_ok())
+    );
+    assert_eq!(env.balance(PATH_USD_ADDRESS, fixture.to), U256::ZERO);
+    assert_bounce_back_deposit_hash(&mut env, Some(deposit_hash));
+    Ok(())
+}
+
+#[test]
+fn failed_deposit_keeps_the_legacy_event_and_tag_before_t16() -> eyre::Result<()> {
+    let mut env = ZoneSpec {
+        hardfork: TempoHardfork::T15,
+        ..spec()
+    }
+    .apply()?;
+    let fixture = EncryptedDepositFixture::new();
+    seed_encryption_key(&env, &fixture);
+    let (deposit, _) = encrypted_deposit(&fixture, fixture.to, 500);
+    let queued = env.queue_deposit(DepositType::Deposit, deposit);
+    let deposit_hash = deposit_queue_head(&env);
+
+    let output = env.advance_tempo(vec![queued], vec![INVALID_DECRYPTION], Vec::new())?;
+    assert!(output.is_success(), "{output:?}");
+
+    let logs = env.ctx.logs();
+    let legacy = logs
+        .iter()
+        .filter_map(|log| LegacyDepositFailed::decode_log(log).ok())
+        .map(|log| log.data)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        legacy,
+        [LegacyDepositFailed {
+            depositHash: deposit_hash,
+            sender: ALICE,
+            token: PATH_USD_ADDRESS,
+            amount: 500,
+        }]
+    );
+    assert!(
+        !logs
+            .iter()
+            .any(|log| DepositFailed::decode_log(log).is_ok())
+    );
+    assert_bounce_back_deposit_hash(&mut env, None);
+    Ok(())
+}
+
 /// Queues `pending` bounced-back deposits checkpointed from `base`. Returns entries, hashes and
 /// the encryption key's L1 slot.
 fn queue_checkpointed_deposits(
@@ -991,6 +1133,61 @@ fn withdrawal_bounce_back_processed_carries_fallback_nonce_from_t15(
     Ok(())
 }
 
+#[test_case(TempoHardfork::T15 ; "before t16")]
+#[test_case(TempoHardfork::T16 ; "from t16")]
+fn withdrawal_bounce_back_pending_carries_fallback_nonce_from_t16(
+    hardfork: TempoHardfork,
+) -> eyre::Result<()> {
+    let mut env = ZoneSpec { hardfork, ..spec() }.apply()?;
+    let nonce = 8u64;
+    env.with_storage(|| ZoneOutbox::new().seed_fallback_recipient(nonce, BOB))?;
+    // An uninitialized token, so the mint fails and the bounce-back is held.
+    let token = address!("0x20c00000000000000000000000000000000000cc");
+    let deposit = WithdrawalBounceBackDeposit {
+        token,
+        to: Address::left_padding_from(&nonce.to_be_bytes()),
+        amount: 555,
+    };
+    let queued = env.queue_deposit(DepositType::WithdrawalBounceBack, deposit);
+
+    env.advance_tempo(vec![queued], Vec::new(), Vec::new())?;
+
+    let logs = env.ctx.logs();
+    let current = logs
+        .iter()
+        .filter_map(|log| WithdrawalBounceBackPending::decode_log(log).ok())
+        .map(|log| log.data)
+        .collect::<Vec<_>>();
+    let legacy = logs
+        .iter()
+        .filter_map(|log| LegacyWithdrawalBounceBackPending::decode_log(log).ok())
+        .map(|log| log.data)
+        .collect::<Vec<_>>();
+    if hardfork >= TempoHardfork::T16 {
+        assert_eq!(
+            current,
+            [WithdrawalBounceBackPending {
+                zoneFallbackRecipient: BOB,
+                fallbackNonce: nonce,
+                token,
+                amount: 555,
+            }]
+        );
+        assert!(legacy.is_empty());
+    } else {
+        assert!(current.is_empty());
+        assert_eq!(
+            legacy,
+            [LegacyWithdrawalBounceBackPending {
+                zoneFallbackRecipient: BOB,
+                token,
+                amount: 555,
+            }]
+        );
+    }
+    Ok(())
+}
+
 #[test_case(TempoHardfork::T12, true, false)]
 #[test_case(TempoHardfork::T12, false, true)]
 #[test_case(TempoHardfork::T13, true, true)]
@@ -1273,6 +1470,50 @@ fn rejected_virtual_deposit_refunds_the_originator_without_crediting() -> eyre::
         U256::from(VIRTUAL_AMOUNT)
     );
     assert_single_bounce_back(&mut env, VIRTUAL_AMOUNT, ALICE);
+    Ok(())
+}
+
+/// From T16 a failed virtual deposit's bounce-back carries the deposit's `depositHash`, whether
+/// the sequencer rejected it, its address did not resolve or its mint failed.
+#[test_case(false, true, false ; "rejected")]
+#[test_case(false, false, false ; "unresolved")]
+#[test_case(true, false, true ; "mint failed")]
+fn failed_virtual_deposit_bounce_back_carries_deposit_hash_from_t16(
+    registered: bool,
+    rejected: bool,
+    blocked: bool,
+) -> eyre::Result<()> {
+    let mut env = virtual_env(TempoHardfork::T16)?;
+    assert!(init_key(&mut env, 1)?.is_success());
+    let master = if registered {
+        register(&mut env, BOB)?
+    } else {
+        1_000
+    };
+    if blocked {
+        env.with_storage(|| {
+            TIP20Token::from_address(PATH_USD_ADDRESS)?.change_transfer_policy_id(
+                ALICE,
+                ITIP20::changeTransferPolicyIdCall {
+                    newPolicyId: REJECT_ALL_POLICY_ID,
+                },
+            )
+        })?;
+    }
+    let queued = QueuedDeposit {
+        rejected,
+        ..env.queue_deposit(
+            DepositType::ZoneVirtual,
+            virtual_deposit(deposit_address(1, 0, master, 0), None),
+        )
+    };
+    let deposit_hash = deposit_queue_head(&env);
+
+    let output = env.advance_tempo(vec![queued], Vec::new(), Vec::new())?;
+    assert!(output.is_success(), "{output:?}");
+    assert_eq!(env.balance(PATH_USD_ADDRESS, BOB), U256::ZERO);
+    assert_single_bounce_back(&mut env, VIRTUAL_AMOUNT, ALICE);
+    assert_bounce_back_deposit_hash(&mut env, Some(deposit_hash));
     Ok(())
 }
 
