@@ -398,10 +398,16 @@ impl AA2dPool {
             self.record_2d_slot(&transaction.transaction);
         }
 
+        // clean up replaced
         if let Some(replaced) = &replaced {
+            // we only need to remove it from the hash list, because we already replaced it in the by id set,
+            // and if this is the independent transaction, it will be replaced by the new transaction below
             self.by_hash.remove(replaced.transaction.hash());
+            // Remove from eviction set
             self.remove_eviction_key(replaced);
         }
+
+        // insert transaction by hash
         self.by_hash
             .insert(*tx.transaction.hash(), tx.transaction.clone());
         self.pending_eviction_order
@@ -420,6 +426,7 @@ impl AA2dPool {
         }
 
         self.metrics.inc_inserted();
+        // Notify active BestAA2dTransactions iterators about new pending transactions.
         self.notify_new_pending(&tx);
         Ok(replaced)
     }
@@ -1232,8 +1239,8 @@ impl AA2dPool {
     /// to prevent DoS attacks where adversaries use vanity addresses with many leading zeroes
     /// to avoid eviction.
     ///
-    /// Evicts queued transactions first, then pending if either the transaction count or reported
-    /// size exceeds the configured subpool limit.
+    /// Evicts the oldest gapped transactions first, then pending ones, while either the transaction
+    /// count or reported size exceeds the configured subpool limit.
     pub(crate) fn discard(&mut self) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
         let mut removed = Vec::new();
 
@@ -1247,6 +1254,7 @@ impl AA2dPool {
             removed.push(tx);
         }
 
+        // For pending eviction, consider both regular 2D txs and expiring nonce txs
         while self
             .config
             .pending_limit
