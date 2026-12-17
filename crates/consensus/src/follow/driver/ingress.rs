@@ -1,6 +1,6 @@
 use commonware_actor::Feedback;
 use commonware_consensus::{Reporter, marshal};
-use tempo_node::{gossip_v2::wire, rpc::consensus::Event};
+use tempo_node::rpc::consensus::Event;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
@@ -20,7 +20,7 @@ pub(super) enum Message {
     },
     /// A `tempo/2` certificate waiting to be decoded and verified.
     CertificateV2 {
-        certificate: wire::Certificate,
+        certificate: gossip_v2::wire::Certificate,
         response: oneshot::Sender<eyre::Result<(), gossip_v2::CertificateError>>,
     },
 }
@@ -58,7 +58,7 @@ impl CertificateMailbox for Mailbox {
 impl gossip_v2::CertificateMailbox for Mailbox {
     fn process_certificate(
         &self,
-        certificate: wire::Certificate,
+        certificate: gossip_v2::wire::Certificate,
     ) -> oneshot::Receiver<eyre::Result<(), gossip_v2::CertificateError>> {
         let (response, receiver) = oneshot::channel();
         // If the driver has stopped, the response sender is dropped and the

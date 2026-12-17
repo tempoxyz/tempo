@@ -32,7 +32,7 @@ pub(crate) use ingress::Mailbox;
 
 use commonware_consensus::types::{Epoch, Height};
 use commonware_runtime::{Clock, Metrics as RuntimeMetrics, Spawner};
-use tempo_node::gossip_v2::wire;
+pub(crate) use tempo_node::gossip_v2::wire;
 use tokio::sync::oneshot;
 
 /// Transport and policy settings for `tempo/2`.

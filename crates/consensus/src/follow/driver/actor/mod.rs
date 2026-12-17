@@ -12,10 +12,7 @@ use eyre::{OptionExt as _, Report, WrapErr as _, ensure};
 use rand_core::{CryptoRng, Rng};
 use tempo_chainspec::NetworkIdentity;
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
-use tempo_node::{
-    gossip_v2::wire,
-    rpc::consensus::{CertifiedBlock, Event},
-};
+use tempo_node::rpc::consensus::{CertifiedBlock, Event};
 use tokio::{select, sync::mpsc};
 use tracing::{debug, info, instrument, warn};
 
@@ -423,12 +420,12 @@ where
     #[instrument(skip_all, fields(round = %certificate.round()))]
     async fn process_certificate_v2(
         &mut self,
-        certificate: wire::Certificate,
+        certificate: gossip_v2::wire::Certificate,
     ) -> eyre::Result<(), gossip_v2::CertificateError> {
         // Every epoch this node can follow uses the threshold scheme, so a
         // certificate of another scheme cannot be the one its epoch needs.
         let certificate = match certificate.scheme() {
-            wire::Scheme::Bls12381Threshold => {
+            gossip_v2::wire::Scheme::Bls12381Threshold => {
                 match Certificate::decode(Copying(certificate.finalization())) {
                     Ok(certificate) => certificate,
                     Err(error) => {
@@ -437,7 +434,7 @@ where
                     }
                 }
             }
-            scheme @ wire::Scheme::MlDsa65 => {
+            scheme @ gossip_v2::wire::Scheme::MlDsa65 => {
                 debug!(
                     ?scheme,
                     "certificate is of a scheme that no followed epoch uses"
