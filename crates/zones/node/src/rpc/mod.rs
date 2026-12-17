@@ -2151,7 +2151,8 @@ fn issue_deposit_codes(
             zone_l1::IssueDepositCodesError::InvalidCount => {
                 JsonRpcError::invalid_params(err.to_string())
             }
-            zone_l1::IssueDepositCodesError::Unavailable(_) => internal(err),
+            zone_l1::IssueDepositCodesError::IssuanceKeyExpired { .. }
+            | zone_l1::IssueDepositCodesError::Unavailable(_) => internal(err),
         })?;
     Ok(IssueDepositCodesResponse {
         zone_id,
@@ -3154,9 +3155,10 @@ mod tests {
     fn issue_deposit_codes_reports_zone_and_bounds_count() {
         let keys = zone_l1::LocalSymmetricKeyService::from_json(
             &format!(
-                r#"{{"issuanceVersion":1,"keys":[{{"version":1,"depositKey":"{}","blindingKey":"{}","expiresAt":77}}]}}"#,
+                r#"{{"issuanceVersion":1,"keys":[{{"version":1,"depositKey":"{}","blindingKey":"{}","expiresAt":{}}}]}}"#,
                 B256::repeat_byte(0x10),
                 B256::repeat_byte(0x11),
+                u64::MAX,
             ),
             9,
         )
@@ -3176,7 +3178,7 @@ mod tests {
                 response.key_version,
                 response.expires_at
             ),
-            (3, 9, 1, 77)
+            (3, 9, 1, u64::MAX)
         );
         assert_eq!(response.codes.len(), 2);
         let opening = zone_l1::SymmetricKeyService::open(
@@ -3198,6 +3200,22 @@ mod tests {
                 -32602
             );
         }
+
+        // An expired issuance version is the operator's to rotate, not a caller error.
+        let expired = zone_l1::LocalSymmetricKeyService::from_json(
+            &format!(
+                r#"{{"issuanceVersion":1,"keys":[{{"version":1,"depositKey":"{}","blindingKey":"{}","expiresAt":77}}]}}"#,
+                B256::repeat_byte(0x10),
+                B256::repeat_byte(0x11),
+            ),
+            9,
+        )
+        .unwrap();
+        let err = issue_deposit_codes(&expired, 3, &request(1)).unwrap_err();
+        assert_eq!(
+            (err.code, err.message.as_str()),
+            (-32603, "issuance key version 1 expired at 77")
+        );
     }
 
     #[test]

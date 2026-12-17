@@ -864,7 +864,9 @@ pub struct ZoneArgs {
     /// deposits with it, and the redacted RPC serves `zone_issueDepositCodes` from it. Without it
     /// every symmetric deposit bounces and the method is disabled. Format:
     /// `{"issuanceVersion": 1, "keys": [{"version": 1, "depositKey": "0x..", "blindingKey": "0x..",
-    /// "expiresAt": 0}]}`, where each key is 32 bytes and `expiresAt` is a unix timestamp.
+    /// "expiresAt": 1800000000}]}`, where each key is 32 bytes and `expiresAt` is a unix timestamp.
+    /// Once the issuance version's `expiresAt` passes, the node stops issuing codes until it is
+    /// rotated; every held version, expired or not, still opens deposits.
     #[arg(
         long = "sequencer.symmetric-deposit-keys-file",
         env = "ZONE_SYMMETRIC_DEPOSIT_KEYS_FILE",

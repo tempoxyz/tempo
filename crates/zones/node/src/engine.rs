@@ -56,7 +56,7 @@ use tempo_primitives::TempoHeader;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use crate::deposit_allowlist::DepositAllowlist;
+use crate::deposit_allowlist::{DepositAdmission, DepositAllowlist};
 
 /// Builds a [`ZoneStateReader`] over the node's state provider.
 pub fn zone_state_reader<P>(provider: P) -> ZoneStateReader
@@ -424,7 +424,7 @@ impl ZoneEngine {
     /// Flags unlisted virtual deposits; see [`reject_unlisted_virtual`].
     fn reject_unlisted_virtual(
         &self,
-        allowlist: &DepositAllowlist,
+        allowlist: &DepositAdmission,
         prepared: &mut zone_l1::PreparedL1Block,
     ) -> eyre::Result<usize> {
         let Some(zone_state) = &self.zone_state else {
@@ -500,12 +500,18 @@ impl ZoneEngine {
                 self.portal_address,
             )
             .await?;
+            // One snapshot screens all three deposit types, so a concurrent allowlist write cannot
+            // credit and bounce the same parties within one block.
+            let admission = self
+                .deposit_allowlist
+                .as_ref()
+                .map(DepositAllowlist::admission);
             let withheld = open_symmetric_deposits(
                 self.symmetric_deposit_keys.as_deref(),
-                self.deposit_allowlist.as_ref(),
+                admission.as_ref(),
                 &mut prepared,
             )?;
-            if let Some((allowlist, senders)) = self.deposit_allowlist.as_ref().zip(senders) {
+            if let Some((allowlist, senders)) = admission.as_ref().zip(senders) {
                 let rejected = allowlist.reject_unlisted(
                     &senders,
                     &prepared.recipients,
@@ -794,18 +800,21 @@ fn zone_timestamp_millis(
 /// Returns the number withheld by the allowlist.
 fn open_symmetric_deposits(
     keys: Option<&dyn zone_l1::SymmetricKeyService>,
-    allowlist: Option<&DepositAllowlist>,
+    allowlist: Option<&DepositAdmission>,
     prepared: &mut zone_l1::PreparedL1Block,
 ) -> eyre::Result<usize> {
     if prepared.symmetric_openings.is_empty() {
         return Ok(0);
     }
     let Some(keys) = keys else {
+        let count = prepared.symmetric_openings.len();
         warn!(
             target: "zone::engine",
-            count = prepared.symmetric_openings.len(),
+            count,
             "No symmetric deposit keys configured; bouncing symmetric deposits"
         );
+        // Count them as unopened so a sequencer missing its key file shows up in the metric.
+        metrics::counter!("zone_symmetric_deposits_unopened_total").increment(count as u64);
         return Ok(0);
     };
     let counts = prepared.open_symmetric_deposits(keys, |sender, recipient| {
@@ -826,7 +835,7 @@ fn open_symmetric_deposits(
 /// block, which is what `advanceTempo` (the block's first call) sees. Deposits the inbox refunds on
 /// its own (unresolvable address) are only checked by originator. Returns the number rejected.
 fn reject_unlisted_virtual(
-    allowlist: &DepositAllowlist,
+    allowlist: &DepositAdmission,
     portal: Address,
     queued_deposits: &mut [zone_l1::abi::QueuedDeposit],
 ) -> eyre::Result<usize> {
@@ -962,7 +971,7 @@ mod tests {
                 queued(UNLISTED, address(7)), // unresolvable, but unlisted originator
             ];
             let rejected = with_zone_state(|| {
-                reject_unlisted_virtual(&allowlist, Address::ZERO, &mut deposits)
+                reject_unlisted_virtual(&allowlist.admission(), Address::ZERO, &mut deposits)
             })
             .unwrap();
             assert_eq!(rejected, 3);
@@ -985,12 +994,64 @@ mod tests {
             .unwrap();
             let mut deposits = vec![queued(UNLISTED, address(1))];
             let rejected = with_zone_state(|| {
-                reject_unlisted_virtual(&allowlist, Address::ZERO, &mut deposits)
+                reject_unlisted_virtual(&allowlist.admission(), Address::ZERO, &mut deposits)
             })
             .unwrap();
             assert_eq!(rejected, 0);
             assert!(!deposits[0].rejected);
         }
+    }
+
+    #[test]
+    fn missing_symmetric_keys_count_every_deposit_as_unopened() {
+        use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, SharedString, Unit};
+        use std::sync::atomic::AtomicU64;
+
+        /// Records `zone_symmetric_deposits_unopened_total` and drops every other metric.
+        #[derive(Default)]
+        struct UnopenedRecorder(Arc<AtomicU64>);
+
+        impl metrics::Recorder for UnopenedRecorder {
+            fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
+                if key.name() == "zone_symmetric_deposits_unopened_total" {
+                    Counter::from_arc(self.0.clone())
+                } else {
+                    Counter::noop()
+                }
+            }
+            fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
+                Gauge::noop()
+            }
+            fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+                Histogram::noop()
+            }
+        }
+
+        let mut prepared = zone_l1::PreparedL1Block {
+            header: Default::default(),
+            queued_deposits: vec![],
+            decryptions: vec![],
+            recipients: vec![],
+            symmetric_openings: vec![zone_l1::abi::SymmetricOpening::default(); 3],
+            enabled_tokens: vec![],
+            follows_checkpoint_blocks: false,
+        };
+        let recorder = UnopenedRecorder::default();
+        let withheld = metrics::with_local_recorder(&recorder, || {
+            open_symmetric_deposits(None, None, &mut prepared)
+        })
+        .unwrap();
+
+        assert_eq!(withheld, 0);
+        assert_eq!(
+            prepared.symmetric_openings,
+            vec![zone_l1::abi::SymmetricOpening::default(); 3],
+            "every deposit bounces"
+        );
+        assert_eq!(recorder.0.load(Ordering::Relaxed), 3);
     }
 
     #[test]

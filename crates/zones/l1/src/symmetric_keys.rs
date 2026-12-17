@@ -6,7 +6,12 @@
 //! deposit. [`LocalSymmetricKeyService`] runs both operations in process from a key file; an HSM or
 //! enclave backend implements the same trait.
 
-use std::{fmt, path::Path, sync::Arc};
+use std::{
+    fmt,
+    path::Path,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use alloy_primitives::{Address, B256};
 use k256::elliptic_curve::rand_core::{OsRng, RngCore};
@@ -35,6 +40,15 @@ pub enum IssueDepositCodesError {
     /// `count` was zero or above [`MAX_ISSUED_DEPOSIT_CODES`].
     #[error("count must be between 1 and {MAX_ISSUED_DEPOSIT_CODES}")]
     InvalidCount,
+    /// The issuance key version's `expires_at` has passed, so the operator must rotate to a new
+    /// issuance version. Held expired versions still open deposits.
+    #[error("issuance key version {version} expired at {expires_at}")]
+    IssuanceKeyExpired {
+        /// The expired issuance version.
+        version: u32,
+        /// Its planned retirement time, in unix seconds.
+        expires_at: u64,
+    },
     /// The key service could not issue codes.
     #[error("key service unavailable: {0}")]
     Unavailable(String),
@@ -46,7 +60,8 @@ pub trait SymmetricKeyService: Send + Sync + fmt::Debug {
     fn zone_chain_id(&self) -> u64;
 
     /// Issues `count` codes for `recipient` and `memo` under the current issuance version,
-    /// drawing each salt inside the service and mixing in `caller_entropy`.
+    /// drawing each salt inside the service and mixing in `caller_entropy`. Refuses once the
+    /// issuance version's `expires_at` has passed.
     fn issue(
         &self,
         recipient: Address,
@@ -213,13 +228,14 @@ impl LocalSymmetricKeyService {
         self.issuance_version
     }
 
-    /// Issues codes drawing each salt's randomness from `random`.
+    /// Issues codes at unix time `now`, drawing each salt's randomness from `random`.
     fn issue_with(
         &self,
         recipient: Address,
         memo: B256,
         count: usize,
         caller_entropy: B256,
+        now: u64,
         mut random: impl FnMut() -> [u8; 32],
     ) -> Result<IssuedDepositCodes, IssueDepositCodesError> {
         if count == 0 || count > MAX_ISSUED_DEPOSIT_CODES {
@@ -230,6 +246,14 @@ impl LocalSymmetricKeyService {
             .iter()
             .find(|entry| entry.key.version == self.issuance_version)
             .expect("issuance version is held");
+        // Codes issued past the version's retirement could not be relied on, so stop issuing
+        // until the operator rotates. Opening still uses every held version.
+        if entry.expires_at <= now {
+            return Err(IssueDepositCodesError::IssuanceKeyExpired {
+                version: entry.key.version,
+                expires_at: entry.expires_at,
+            });
+        }
         let codes = (0..count)
             .map(|_| {
                 symmetric_deposit::issue(
@@ -267,7 +291,11 @@ impl SymmetricKeyService for LocalSymmetricKeyService {
         count: usize,
         caller_entropy: B256,
     ) -> Result<IssuedDepositCodes, IssueDepositCodesError> {
-        self.issue_with(recipient, memo, count, caller_entropy, || {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|err| IssueDepositCodesError::Unavailable(err.to_string()))?
+            .as_secs();
+        self.issue_with(recipient, memo, count, caller_entropy, now, || {
             let mut random = [0u8; 32];
             OsRng.fill_bytes(&mut random);
             random
@@ -372,7 +400,8 @@ mod tests {
     fn issues_under_the_issuance_version_and_opens_with_any_held_version() {
         let recipient = address!("0x1111111111111111111111111111111111111111");
         let memo = B256::repeat_byte(0x22);
-        let old = LocalSymmetricKeyService::new(CHAIN_ID, 1, vec![version(1, 0x10, 100)]).unwrap();
+        let old = LocalSymmetricKeyService::new(CHAIN_ID, 1, vec![version(1, 0x10, u64::MAX - 1)])
+            .unwrap();
         let old_code = old.issue(recipient, memo, 1, B256::ZERO).unwrap();
         assert_eq!(old_code.key_version, 1);
 
@@ -380,11 +409,11 @@ mod tests {
         let rotated = LocalSymmetricKeyService::new(
             CHAIN_ID,
             2,
-            vec![version(1, 0x10, 100), version(2, 0x20, 200)],
+            vec![version(1, 0x10, u64::MAX - 1), version(2, 0x20, u64::MAX)],
         )
         .unwrap();
         let issued = rotated.issue(recipient, memo, 3, B256::ZERO).unwrap();
-        assert_eq!((issued.key_version, issued.expires_at), (2, 200));
+        assert_eq!((issued.key_version, issued.expires_at), (2, u64::MAX));
         assert_eq!(issued.codes.len(), 3);
         for code in &issued.codes {
             assert_eq!(
@@ -407,7 +436,7 @@ mod tests {
 
         // Version 1 destroyed: its outstanding code no longer opens and the deposit bounces.
         let destroyed =
-            LocalSymmetricKeyService::new(CHAIN_ID, 2, vec![version(2, 0x20, 200)]).unwrap();
+            LocalSymmetricKeyService::new(CHAIN_ID, 2, vec![version(2, 0x20, u64::MAX)]).unwrap();
         assert_eq!(
             destroyed.open(&payload(&old_code.codes[0])),
             SymmetricOpening::default()
@@ -418,9 +447,10 @@ mod tests {
     fn codes_for_another_zone_do_not_open() {
         let recipient = address!("0x1111111111111111111111111111111111111111");
         let other =
-            LocalSymmetricKeyService::new(CHAIN_ID + 1, 1, vec![version(1, 0x10, 0)]).unwrap();
+            LocalSymmetricKeyService::new(CHAIN_ID + 1, 1, vec![version(1, 0x10, u64::MAX)])
+                .unwrap();
         let service =
-            LocalSymmetricKeyService::new(CHAIN_ID, 1, vec![version(1, 0x10, 0)]).unwrap();
+            LocalSymmetricKeyService::new(CHAIN_ID, 1, vec![version(1, 0x10, u64::MAX)]).unwrap();
         let code = other.issue(recipient, B256::ZERO, 1, B256::ZERO).unwrap();
         assert_eq!(
             service.open(&payload(&code.codes[0])),
@@ -431,7 +461,7 @@ mod tests {
     #[test]
     fn issue_count_is_bounded() {
         let service =
-            LocalSymmetricKeyService::new(CHAIN_ID, 1, vec![version(1, 0x10, 0)]).unwrap();
+            LocalSymmetricKeyService::new(CHAIN_ID, 1, vec![version(1, 0x10, u64::MAX)]).unwrap();
         for count in [0, MAX_ISSUED_DEPOSIT_CODES + 1] {
             assert_eq!(
                 service.issue(Address::ZERO, B256::ZERO, count, B256::ZERO),
@@ -456,16 +486,16 @@ mod tests {
     #[test]
     fn issue_with_fixed_randomness_matches_the_primitive() {
         let service =
-            LocalSymmetricKeyService::new(CHAIN_ID, 1, vec![version(1, 0x10, 0)]).unwrap();
+            LocalSymmetricKeyService::new(CHAIN_ID, 1, vec![version(1, 0x10, u64::MAX)]).unwrap();
         let recipient = address!("0x1111111111111111111111111111111111111111");
         let entropy = B256::repeat_byte(5);
         let issued = service
-            .issue_with(recipient, B256::ZERO, 1, entropy, || [9; 32])
+            .issue_with(recipient, B256::ZERO, 1, entropy, 0, || [9; 32])
             .unwrap();
         assert_eq!(
             issued.codes[0],
             symmetric_deposit::issue(
-                &version(1, 0x10, 0).key,
+                &version(1, 0x10, u64::MAX).key,
                 CHAIN_ID,
                 recipient,
                 B256::ZERO,
@@ -473,6 +503,58 @@ mod tests {
                 entropy
             )
         );
+    }
+
+    #[test]
+    fn expired_issuance_version_stops_issuing_but_still_opens() {
+        let recipient = address!("0x1111111111111111111111111111111111111111");
+        let memo = B256::repeat_byte(0x22);
+        let service =
+            LocalSymmetricKeyService::new(CHAIN_ID, 1, vec![version(1, 0x10, 1_000)]).unwrap();
+        let issued = service
+            .issue_with(recipient, memo, 1, B256::ZERO, 999, || [9; 32])
+            .unwrap();
+        assert_eq!(issued.expires_at, 1_000);
+
+        for now in [1_000, 1_001] {
+            assert_eq!(
+                service.issue_with(recipient, memo, 1, B256::ZERO, now, || [9; 32]),
+                Err(IssueDepositCodesError::IssuanceKeyExpired {
+                    version: 1,
+                    expires_at: 1_000
+                })
+            );
+        }
+        assert_eq!(
+            service.issue(recipient, memo, 1, B256::ZERO),
+            Err(IssueDepositCodesError::IssuanceKeyExpired {
+                version: 1,
+                expires_at: 1_000
+            }),
+            "issue uses the wall clock"
+        );
+
+        // A code issued before expiry still opens with the retained version.
+        let opening = service.open(&payload(&issued.codes[0]));
+        assert!(opening.opened);
+        assert_eq!(opening.keyVersion, 1);
+        assert_eq!((opening.recipient, opening.memo), (recipient, memo));
+
+        // Rotating to an unexpired version resumes issuance; the expired one still opens.
+        let rotated = LocalSymmetricKeyService::new(
+            CHAIN_ID,
+            2,
+            vec![version(1, 0x10, 1_000), version(2, 0x20, u64::MAX)],
+        )
+        .unwrap();
+        assert_eq!(
+            rotated
+                .issue(recipient, memo, 1, B256::ZERO)
+                .unwrap()
+                .key_version,
+            2
+        );
+        assert_eq!(rotated.open(&payload(&issued.codes[0])).keyVersion, 1);
     }
 
     #[test]
@@ -561,7 +643,7 @@ mod tests {
         use alloy_sol_types::SolValue;
 
         let service =
-            LocalSymmetricKeyService::new(CHAIN_ID, 1, vec![version(1, 0x10, 0)]).unwrap();
+            LocalSymmetricKeyService::new(CHAIN_ID, 1, vec![version(1, 0x10, u64::MAX)]).unwrap();
         let admitted = address!("0x1111111111111111111111111111111111111111");
         let barred = address!("0x2222222222222222222222222222222222222222");
         let memo = B256::repeat_byte(0x33);
