@@ -1,0 +1,71 @@
+name: Image Scan
+
+# Scans the runtime layers of the published Docker images (Debian base and the
+# packages installed on top of it) for known vulnerabilities. Rust dependencies
+# are covered by cargo-deny in lint.yml and by dependency-scan.yml.
+
+permissions: {}
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  trivy:
+    name: Trivy (${{ matrix.image.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          # The `base` stage is every runtime image minus the copied Rust binaries,
+          # so the scan needs no cargo build.
+          - name: tempo
+            dockerfile: Dockerfile
+          - name: tempo-zone
+            dockerfile: zones/docker/Dockerfile
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Build runtime base image
+        env:
+          DOCKERFILE: ${{ matrix.image.dockerfile }}
+          IMAGE: image-scan/${{ matrix.image.name }}:base
+        run: docker buildx build --file "$DOCKERFILE" --target base --tag "$IMAGE" --load .
+
+      - name: Scan with Trivy
+        uses: tempoxyz/gh-actions/vendor/aquasecurity/trivy-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          version: v0.76.1
+          image-ref: image-scan/${{ matrix.image.name }}:base
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: table
+          output: trivy-report.txt
+          exit-code: "1"
+
+      - name: Publish scan summary
+        if: ${{ !cancelled() }}
+        env:
+          NAME: ${{ matrix.image.name }}
+        run: |
+          {
+            echo "### Trivy: ${NAME} runtime image (fixable HIGH/CRITICAL)"
+            echo '```'
+            if [ -s trivy-report.txt ]; then cat trivy-report.txt; else echo "No report produced."; fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
