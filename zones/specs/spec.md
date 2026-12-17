@@ -1209,9 +1209,11 @@ type WithdrawalStatus = {
 }
 ```
 
-Quantities use JSON-RPC quantity encoding. The node keeps this index in memory from the Zone block
-it starts at, so an entry deposited, or a withdrawal batched, before the node started returns
-`null`.
+Quantities use JSON-RPC quantity encoding. The node keeps this index in its data directory, built
+from Zone genesis, and resumes from the last Zone block it indexed after a restart. A Zone reorg
+unwinds the index to the fork point. Responses reflect the last indexed Zone block: while the node
+catches up, for example when it first builds the index, a deposit queue entry that no indexed block
+imported, or a withdrawal that no indexed block requested, returns `null`.
 
 There are no state-changing methods via authorization token. Withdrawals require a signed transaction submitted via `eth_sendRawTransaction`.
 

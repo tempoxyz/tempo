@@ -128,7 +128,7 @@ mod read_access;
 mod status_index;
 
 use read_access::ReadAccess;
-pub(crate) use status_index::follow_status_index;
+pub(crate) use status_index::{STATUS_INDEX_DIR_NAME, follow_status_index};
 
 /// Retries of `eth_getMultiProof` while the serving L1 node has not imported the block.
 ///
@@ -240,7 +240,7 @@ pub(crate) struct OperatorZoneApi<P> {
     portal_address: Address,
     l1_provider: DynProvider<TempoNetwork>,
     zone_provider: P,
-    status: Arc<parking_lot::RwLock<StatusIndex>>,
+    status: Arc<StatusIndex>,
 }
 
 impl<P> OperatorZoneApi<P> {
@@ -250,7 +250,7 @@ impl<P> OperatorZoneApi<P> {
         portal_address: Address,
         l1_provider: DynProvider<TempoNetwork>,
         zone_provider: P,
-        status: Arc<parking_lot::RwLock<StatusIndex>>,
+        status: Arc<StatusIndex>,
     ) -> Self {
         Self {
             zone_id,
@@ -292,11 +292,15 @@ where
     }
 
     fn get_deposit_status(&self, deposit_hash: B256) -> RpcResult<Option<DepositStatus>> {
-        Ok(self.status.read().deposit_status(deposit_hash))
+        self.status
+            .deposit_status(deposit_hash)
+            .map_err(|error| operator_rpc_error(internal(error)))
     }
 
     fn get_withdrawal_status(&self, sender_tag: B256) -> RpcResult<Option<WithdrawalStatus>> {
-        Ok(self.status.read().withdrawal_status(sender_tag))
+        self.status
+            .withdrawal_status(sender_tag)
+            .map_err(|error| operator_rpc_error(internal(error)))
     }
 }
 
@@ -1158,7 +1162,7 @@ pub struct ZoneRpc<Api: EthApiTypes> {
     l1_state: L1StateProvider,
     /// Deposit and withdrawal outcomes served by `zone_getDepositStatus` and
     /// `zone_getWithdrawalStatus`.
-    status: Arc<parking_lot::RwLock<StatusIndex>>,
+    status: Arc<StatusIndex>,
     /// Maps filter IDs to their owners. The reth filter registry remains the source of truth for
     /// filter liveness.
     filter_owners: Arc<Mutex<HashMap<FilterId, FilterOwner>>>,
@@ -1174,7 +1178,7 @@ impl<Api: EthApiTypes + 'static> ZoneRpc<Api> {
         enabled_tokens: EnabledTokenRegistry,
         l1_provider: DynProvider<TempoNetwork>,
         l1_state_cache: L1StateCache,
-        status: Arc<parking_lot::RwLock<StatusIndex>>,
+        status: Arc<StatusIndex>,
     ) -> Self {
         let l1_state = L1StateProvider::new_raw(
             L1StateProviderConfig::default(),
@@ -1935,13 +1939,13 @@ where
     }
 
     fn zone_get_deposit_status(&self, deposit_hash: B256, _auth: AuthContext) -> BoxFut<'_> {
-        let status = self.status.read().deposit_status(deposit_hash);
-        Box::pin(async move { to_raw(&status) })
+        let status = self.status.deposit_status(deposit_hash);
+        Box::pin(async move { to_raw(&status.map_err(internal)?) })
     }
 
     fn zone_get_withdrawal_status(&self, sender_tag: B256, _auth: AuthContext) -> BoxFut<'_> {
-        let status = self.status.read().withdrawal_status(sender_tag);
-        Box::pin(async move { to_raw(&status) })
+        let status = self.status.withdrawal_status(sender_tag);
+        Box::pin(async move { to_raw(&status.map_err(internal)?) })
     }
 
     fn zone_get_encryption_key(&self, _auth: AuthContext) -> BoxFut<'_> {
@@ -2896,6 +2900,7 @@ mod tests {
 
     #[test]
     fn operator_zone_api_exposes_only_metadata_methods_without_auth() {
+        let status_dir = tempfile::tempdir().unwrap();
         let l1_provider = ProviderBuilder::new_with_network::<TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().expect("valid URL"))
             .erased();
@@ -2905,9 +2910,7 @@ mod tests {
             Address::repeat_byte(0x11),
             l1_provider,
             Arc::new(reth_provider::test_utils::MockEthProvider::default()),
-            Arc::new(parking_lot::RwLock::new(StatusIndex::new(
-                Address::repeat_byte(0x11),
-            ))),
+            Arc::new(StatusIndex::open(status_dir.path(), Address::repeat_byte(0x11)).unwrap()),
         )
         .into_rpc();
 

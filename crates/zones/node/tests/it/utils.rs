@@ -1454,15 +1454,17 @@ impl ZoneTestNode {
         let rpc_enabled_tokens = enabled_tokens.clone();
         let rpc_l1_provider = l1_provider.clone();
         let rpc_l1_state_cache = l1_state_cache.clone();
+        let rpc_status = Arc::new(zone_node::rpc::status::StatusIndex::open(
+            &node_handle.node.data_dir.data_dir().join("test-rpc-status"),
+            portal_address,
+        )?);
         let rpc_api_factory = Arc::new(move |config: zone_node::rpc::RedactedRpcConfig| {
             let eth_handlers = eth_handlers.clone();
+            let status = rpc_status.clone();
             let enabled_tokens = rpc_enabled_tokens.clone();
             let l1_provider = rpc_l1_provider.clone();
             let l1_state_cache = rpc_l1_state_cache.clone();
             Box::pin(async move {
-                let status = Arc::new(parking_lot::RwLock::new(
-                    zone_node::rpc::status::StatusIndex::new(config.zone_portal),
-                ));
                 Ok(Arc::new(zone_node::rpc::ZoneRpc::new(
                     eth_handlers,
                     config,

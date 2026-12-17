@@ -18,9 +18,9 @@ use crate::{
         run_role_controller,
     },
     rpc::{
-        NodeZoneDebugApi, OperatorWeb3Api, OperatorZoneApi, SequencerRpcContext,
-        ZoneApiServer as _, ZoneRpc, ZoneRpcApi, follow_status_index, operator_get_code_module,
-        operator_zone_rpc_module, start_redacted_rpc,
+        NodeZoneDebugApi, OperatorWeb3Api, OperatorZoneApi, STATUS_INDEX_DIR_NAME,
+        SequencerRpcContext, ZoneApiServer as _, ZoneRpc, ZoneRpcApi, follow_status_index,
+        operator_get_code_module, operator_zone_rpc_module, start_redacted_rpc,
     },
     settlement_attestation::AttestationContext,
 };
@@ -826,9 +826,13 @@ where
         let payload_builder = ctx.node.payload_builder_handle().clone();
         let operator_rpc_slot = sequencer_rpc_slot.clone();
         let operator_rpc_provider = provider.clone();
-        let status_index = Arc::new(parking_lot::RwLock::new(StatusIndex::new(
-            self.portal_address,
-        )));
+        let status_index = Arc::new(
+            StatusIndex::open(
+                &ctx.config.datadir().data_dir().join(STATUS_INDEX_DIR_NAME),
+                self.portal_address,
+            )
+            .wrap_err("failed to open the deposit and withdrawal status index")?,
+        );
         if !self.portal_address.is_zero() {
             task_executor.spawn_task(follow_status_index(
                 provider.clone(),
@@ -1578,7 +1582,7 @@ where
         portal_address: Address,
         enabled_tokens: EnabledTokenRegistry,
         l1_state_cache: L1StateCache,
-        status_index: Arc<parking_lot::RwLock<StatusIndex>>,
+        status_index: Arc<StatusIndex>,
         chain_id: u64,
         max_response_size: usize,
     ) -> eyre::Result<()> {
