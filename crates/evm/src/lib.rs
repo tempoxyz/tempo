@@ -434,7 +434,10 @@ mod tests {
     use alloy_consensus::{BlockHeader, SignableTransaction, TxLegacy};
     use alloy_primitives::{Address, B256, Bytes, TxKind};
     use alloy_rlp::{Encodable, bytes::BytesMut};
-    use evm2::evm::{EmptyDB, precompile::NoPrecompiles};
+    use evm2::{
+        evm::{EmptyDB, precompile::NoPrecompiles},
+        version::GasId,
+    };
     use reth_evm::{
         ConfigureEvm, NextBlockEnvAttributes, precompile_cache::CachedPrecompileProvider,
     };
@@ -787,5 +790,78 @@ mod tests {
             false,
         );
         assert!(evm.precompiles_as::<NoPrecompiles>().is_some());
+    }
+
+    /// Every hardfork's gas schedule as the executor resolves it: the full schedule at Genesis, then
+    /// the values each later hardfork changes. A gas cost change to any hardfork changes this snapshot.
+    #[test]
+    fn test_gas_schedule_per_hardfork() {
+        let evm_config = TempoEvmConfig::mainnet();
+        let mut snapshot = String::new();
+        let mut previous: Option<Vec<(String, String)>> = None;
+        for &spec in TempoHardfork::VARIANTS {
+            let version = evm_config
+                .resolved_env(spec, TempoBlockEnv::default(), None)
+                .version;
+            let mut schedule = vec![
+                (
+                    "tx_gas_limit_cap".to_string(),
+                    version.tx_gas_limit_cap.to_string(),
+                ),
+                (
+                    "tx_total_gas_cap".to_string(),
+                    version.tx_total_gas_cap.to_string(),
+                ),
+                (
+                    "max_code_size".to_string(),
+                    version.max_code_size.to_string(),
+                ),
+                (
+                    "max_initcode_size".to_string(),
+                    version.max_initcode_size.to_string(),
+                ),
+                ("memory_limit".to_string(), version.memory_limit.to_string()),
+                ("features".to_string(), format!("{:?}", version.features)),
+                (
+                    "general_gas_limit".to_string(),
+                    format!("{:?}", spec.general_gas_limit()),
+                ),
+                (
+                    "existing_nonce_key_gas".to_string(),
+                    spec.gas_existing_nonce_key().to_string(),
+                ),
+                (
+                    "new_nonce_key_gas".to_string(),
+                    spec.gas_new_nonce_key().to_string(),
+                ),
+            ];
+            schedule.extend((0..GasId::COUNT).map(|index| {
+                let id = GasId::from_usize(index).unwrap();
+                (format!("{id:?}"), version.gas_params[id].to_string())
+            }));
+
+            snapshot.push_str(&format!("{spec}:\n"));
+            match &previous {
+                None => {
+                    for (name, value) in &schedule {
+                        snapshot.push_str(&format!("  {name}: {value}\n"));
+                    }
+                }
+                Some(previous) => {
+                    let mut changed = false;
+                    for ((name, old), (_, new)) in previous.iter().zip(&schedule) {
+                        if old != new {
+                            snapshot.push_str(&format!("  {name}: {old} -> {new}\n"));
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        snapshot.push_str("  unchanged\n");
+                    }
+                }
+            }
+            previous = Some(schedule);
+        }
+        insta::assert_snapshot!(snapshot);
     }
 }
