@@ -214,7 +214,7 @@ impl Peer {
     /// Offers a certificate if the peer has not seen its round or a later one.
     ///
     /// Returns `true` when the coordinator queue accepts the frame. Delivery to
-    /// physical connections is best effort and is not reported here. A failed
+    /// the connection is best effort and is not reported here. A failed
     /// enqueue does not advance `seen_round`, so a later call can try again.
     fn offer(
         &mut self,
@@ -535,8 +535,8 @@ where
         } else {
             None
         };
-        // A validator asks for nothing. The peer may have sent this certificate
-        // twice over a duplicate connection, so its reputation is left alone.
+        // A validator asks for nothing. A certificate that was not asked for
+        // closes the connection and leaves the peer's reputation alone.
         let Some(source) = source else {
             self.metrics.unsolicited.inc();
             self.disconnect(peer);
