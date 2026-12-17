@@ -8,6 +8,13 @@
 //!
 //! Nothing here depends on `tempo/1` in [`crate::gossip`]. A node that offers
 //! both runs one actor for each, and both hand certificates to the same driver.
+//! Each actor publishes a certificate once marshal stored it, whichever actor
+//! received it, so such a node relays from one version to the other.
+//!
+//! This actor sees a `tempo/1` delivery only as a round that was verified
+//! another way. A parent whose certificate arrives after it is neither
+//! credited nor replaced, so the parent and delivery metrics of a node that
+//! `tempo/1` peers also feed say little about `tempo/2`.
 
 use std::{future::Future, num::NonZeroU32};
 

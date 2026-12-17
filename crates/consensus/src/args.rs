@@ -416,7 +416,8 @@ pub struct Args {
     )]
     pub gossip_versions: Vec<GossipVersion>,
 
-    /// Gossiped certificates verified per second, across all peers.
+    /// Gossiped certificates verified per second, across all peers of one
+    /// version. A node that offers both versions allows each this many.
     ///
     /// This bounds work on the follower driver. The same task acknowledges
     /// blocks to marshal, so the limit also bounds how much a certificate flood
