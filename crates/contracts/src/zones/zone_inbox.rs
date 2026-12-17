@@ -159,9 +159,9 @@ crate::sol! {
             bytes32 memo
         );
 
-        /// A virtual deposit reached its registered recipient `to` but the mint failed, so its net
-        /// amount was queued as a refund to `originator`. Deposits that fail earlier are refunded
-        /// without an event. The redacted RPC serves it only to `to`.
+        /// A virtual deposit reached its registered recipient `to` but failed identity checks or
+        /// the mint, so its net amount was queued as a refund to `originator`. Deposits that fail
+        /// before resolving are refunded without an event. The redacted RPC serves it only to `to`.
         event VirtualDepositFailed(
             address indexed to,
             address indexed originator,
