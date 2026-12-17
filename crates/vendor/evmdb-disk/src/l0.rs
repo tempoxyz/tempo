@@ -1,10 +1,9 @@
 //! 256-shard multi-block coalescing L0 memtable and EngineTree ForkOverlay stack.
 
-use crate::index::key_hash;
 use core::ops::Bound;
-use std::collections::{BTreeMap, HashMap};
-use std::sync::RwLock;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use tempodb_primitives::{Error, Result};
 
 /// Fixed number of independent L0 shards for lock-free-like concurrent writes.
@@ -35,12 +34,9 @@ pub struct L0Entry {
     pub value: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Default)]
-struct L0Shard {
-    /// Grouped by `table_id` -> sorted `key -> Option<value>` so lookups with `&[u8]`
-    /// require zero heap allocations.
-    tables: BTreeMap<u8, BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
-}
+/// Shared-structure ordered map: cloning is O(1), so range scans can snapshot a table and
+/// stream it lazily instead of copying every entry in `[start, end)` up front.
+type OrdTable = imbl::OrdMap<Arc<[u8]>, Option<Arc<[u8]>>>;
 
 #[inline]
 fn entry_ram_bytes(key_len: usize, val: &Option<Vec<u8>>) -> u64 {
@@ -48,17 +44,21 @@ fn entry_ram_bytes(key_len: usize, val: &Option<Vec<u8>>) -> u64 {
 }
 
 #[inline]
-fn shard_idx(table_id: u8, key: &[u8]) -> usize {
-    (key_hash(table_id, key) & 0xFF) as usize
+fn entry_ram_bytes_arc(key_len: usize, val: &Option<Arc<[u8]>>) -> u64 {
+    1 + key_len as u64 + val.as_ref().map_or(0, |v| v.len() as u64)
 }
 
-/// 256-shard coalescing DRAM write buffer keyed by `(table_id: u8, key: Vec<u8>) -> Option<Vec<u8>>`.
+/// Coalescing DRAM write buffer keyed by `(table_id: u8, key: Vec<u8>) -> Option<Vec<u8>>`.
 ///
 /// `None` encodes an explicit tombstone. Repeated writes to the same key across multiple
 /// blocks coalesce in RAM before ever touching NVMe.
+///
+/// Each table is a persistent ordered map, so `range_source` hands out an O(1) snapshot that a
+/// range scan consumes lazily (seeks that only need the first entry no longer copy and sort
+/// the whole tail of the table).
 #[derive(Debug)]
 pub struct L0Memtable {
-    shards: Box<[RwLock<L0Shard>]>,
+    tables: RwLock<BTreeMap<u8, OrdTable>>,
     dirty_bytes: AtomicU64,
     entry_count: AtomicUsize,
     total_writes: AtomicU64,
@@ -73,12 +73,8 @@ impl Default for L0Memtable {
 
 impl L0Memtable {
     pub fn new() -> Self {
-        let mut v = Vec::with_capacity(L0_SHARDS);
-        for _ in 0..L0_SHARDS {
-            v.push(RwLock::new(L0Shard::default()));
-        }
         Self {
-            shards: v.into_boxed_slice(),
+            tables: RwLock::new(BTreeMap::new()),
             dirty_bytes: AtomicU64::new(0),
             entry_count: AtomicUsize::new(0),
             total_writes: AtomicU64::new(0),
@@ -90,20 +86,22 @@ impl L0Memtable {
     ///
     /// Returns `true` if this write coalesced over an existing dirty entry in L0.
     pub fn put(&self, table_id: u8, key: Vec<u8>, value: Option<Vec<u8>>) -> Result<bool> {
-        let idx = shard_idx(table_id, &key);
         let new_bytes = entry_ram_bytes(key.len(), &value);
         let key_len = key.len();
-        let mut shard = self.shards[idx]
-            .write()
-            .map_err(|_| Error::Corrupt("L0 shard write lock poisoned"))?;
-        let table = shard.tables.entry(table_id).or_default();
-        let prev = table.insert(key, value);
-        drop(shard);
+        let key: Arc<[u8]> = Arc::from(key);
+        let value: Option<Arc<[u8]>> = value.map(Arc::from);
+        let prev = {
+            let mut tables = self
+                .tables
+                .write()
+                .map_err(|_| Error::Corrupt("L0 write lock poisoned"))?;
+            tables.entry(table_id).or_default().insert(key, value)
+        };
 
         self.total_writes.fetch_add(1, Ordering::Relaxed);
         match prev {
             Some(old_val) => {
-                let old_bytes = entry_ram_bytes(key_len, &old_val);
+                let old_bytes = entry_ram_bytes_arc(key_len, &old_val);
                 if new_bytes >= old_bytes {
                     self.dirty_bytes
                         .fetch_add(new_bytes - old_bytes, Ordering::Relaxed);
@@ -130,16 +128,50 @@ impl L0Memtable {
 
     /// Point lookup without allocating a key `Vec<u8>`.
     pub fn get(&self, table_id: u8, key: &[u8]) -> Result<LookupState> {
-        let idx = shard_idx(table_id, key);
-        let shard = self.shards[idx]
+        let tables = self
+            .tables
             .read()
-            .map_err(|_| Error::Corrupt("L0 shard read lock poisoned"))?;
-        let state = match shard.tables.get(&table_id).and_then(|t| t.get(key)) {
-            Some(Some(val)) => LookupState::Present(val.clone()),
+            .map_err(|_| Error::Corrupt("L0 read lock poisoned"))?;
+        let state = match tables.get(&table_id).and_then(|t| t.get(key)) {
+            Some(Some(val)) => LookupState::Present(val.to_vec()),
             Some(None) => LookupState::Tombstone,
             None => LookupState::Miss,
         };
         Ok(state)
+    }
+
+    /// O(1) snapshot of `table_id` restricted to `[start, end)`, streamed lazily.
+    ///
+    /// Returns `None` when the table has no entries in range.
+    pub fn range_source(
+        &self,
+        table_id: u8,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<Option<L0RangeSource>> {
+        let snapshot = {
+            let tables = self
+                .tables
+                .read()
+                .map_err(|_| Error::Corrupt("L0 read lock poisoned"))?;
+            match tables.get(&table_id) {
+                Some(t) if !t.is_empty() => t.clone(),
+                _ => return Ok(None),
+            }
+        };
+        let mut src = L0RangeSource {
+            map: snapshot,
+            next_start: Some(start.to_vec()),
+            next_inclusive: true,
+            end: end.map(<[u8]>::to_vec),
+            buf: VecDeque::new(),
+            batch: L0RangeSource::FIRST_BATCH,
+        };
+        src.refill();
+        if src.buf.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(src))
     }
 
     /// Collect all entries in `table_id` within `[start, end)` sorted ascending by key.
@@ -150,43 +182,30 @@ impl L0Memtable {
         end: Option<&[u8]>,
     ) -> Result<Vec<KvOpt>> {
         let mut out = Vec::new();
-        for lock in self.shards.iter() {
-            let shard = lock
-                .read()
-                .map_err(|_| Error::Corrupt("L0 shard read lock poisoned"))?;
-            if let Some(table) = shard.tables.get(&table_id) {
-                let range_iter = match end {
-                    Some(e) => table.range::<[u8], _>((Bound::Included(start), Bound::Excluded(e))),
-                    None => table.range::<[u8], _>((Bound::Included(start), Bound::Unbounded)),
-                };
-                for (k, v) in range_iter {
-                    out.push((k.clone(), v.clone()));
-                }
+        if let Some(mut src) = self.range_source(table_id, start, end)? {
+            while let Some(kv) = src.next_entry() {
+                out.push(kv);
             }
         }
-        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
 
-    /// Snapshot all dirty entries across all 256 shards in globally sorted `(table_id, key)` order.
+    /// Snapshot all dirty entries in globally sorted `(table_id, key)` order.
     pub fn snapshot_sorted(&self) -> Result<Vec<L0Entry>> {
         let mut entries = Vec::with_capacity(self.entry_count());
-        for lock in self.shards.iter() {
-            let shard = lock
-                .read()
-                .map_err(|_| Error::Corrupt("L0 shard read lock poisoned"))?;
-            for (&table_id, table) in &shard.tables {
-                for (k, v) in table {
-                    entries.push(L0Entry {
-                        table_id,
-                        key: k.clone(),
-                        value: v.clone(),
-                    });
-                }
+        let tables = self
+            .tables
+            .read()
+            .map_err(|_| Error::Corrupt("L0 read lock poisoned"))?;
+        for (&table_id, table) in tables.iter() {
+            for (k, v) in table.iter() {
+                entries.push(L0Entry {
+                    table_id,
+                    key: k.to_vec(),
+                    value: v.as_ref().map(|v| v.to_vec()),
+                });
             }
         }
-        entries
-            .sort_unstable_by(|a, b| a.table_id.cmp(&b.table_id).then_with(|| a.key.cmp(&b.key)));
         Ok(entries)
     }
 
@@ -213,6 +232,70 @@ impl L0Memtable {
     #[inline]
     pub fn coalesced_writes(&self) -> u64 {
         self.coalesced_writes.load(Ordering::Relaxed)
+    }
+}
+
+/// Lazy ascending cursor over an immutable snapshot of one L0 table.
+///
+/// Entries are materialized in small, growing batches so a point-like seek touches only a
+/// handful of keys while long walks amortize the O(log n) re-seek per batch.
+#[derive(Debug)]
+pub struct L0RangeSource {
+    map: OrdTable,
+    /// Lower bound for the next batch; `None` once the range is exhausted.
+    next_start: Option<Vec<u8>>,
+    next_inclusive: bool,
+    end: Option<Vec<u8>>,
+    buf: VecDeque<KvOpt>,
+    batch: usize,
+}
+
+impl L0RangeSource {
+    const FIRST_BATCH: usize = 8;
+    const MAX_BATCH: usize = 1024;
+
+    fn refill(&mut self) {
+        let Some(start) = self.next_start.take() else {
+            return;
+        };
+        let lo: Bound<&[u8]> = if self.next_inclusive {
+            Bound::Included(start.as_slice())
+        } else {
+            Bound::Excluded(start.as_slice())
+        };
+        let hi: Bound<&[u8]> = match self.end.as_deref() {
+            Some(e) => Bound::Excluded(e),
+            None => Bound::Unbounded,
+        };
+        if let (Bound::Included(s) | Bound::Excluded(s), Bound::Excluded(e)) = (lo, hi)
+            && s >= e
+        {
+            return;
+        }
+        let mut n = 0usize;
+        for (k, v) in self.map.range::<_, [u8]>((lo, hi)) {
+            self.buf
+                .push_back((k.to_vec(), v.as_ref().map(|v| v.to_vec())));
+            n += 1;
+            if n >= self.batch {
+                break;
+            }
+        }
+        if n >= self.batch {
+            if let Some((last, _)) = self.buf.back() {
+                self.next_start = Some(last.clone());
+                self.next_inclusive = false;
+            }
+            self.batch = (self.batch * 4).min(Self::MAX_BATCH);
+        }
+    }
+
+    /// Next entry in ascending key order (`None` value = tombstone).
+    pub fn next_entry(&mut self) -> Option<KvOpt> {
+        if self.buf.is_empty() {
+            self.refill();
+        }
+        self.buf.pop_front()
     }
 }
 

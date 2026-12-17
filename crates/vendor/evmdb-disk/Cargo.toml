@@ -10,3 +10,4 @@ publish = false
 tempodb-primitives = { git = "https://github.com/gakonst/evmdb", rev = "6299f86ce1a873a00dd3fd1da385c715d9cb7039" }
 tempodb-io = { git = "https://github.com/gakonst/evmdb", rev = "6299f86ce1a873a00dd3fd1da385c715d9cb7039" }
 tempodb-pages = { git = "https://github.com/gakonst/evmdb", rev = "6299f86ce1a873a00dd3fd1da385c715d9cb7039" }
+imbl = "7"

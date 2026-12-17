@@ -4,7 +4,7 @@
 
 use crate::batch_io::{ActiveIoBackend, BatchIoReader, MAX_IO_BATCH_SIZE};
 use crate::index::{FingerprintIndex, SlabLocation, key_hash};
-use crate::l0::{ForkId, ForkOverlayStack, KvOpt, L0Memtable, LookupState};
+use crate::l0::{ForkId, ForkOverlayStack, KvOpt, L0Memtable, L0RangeSource, LookupState};
 use crate::slab::{
     SectorLookup, SlabCursor, SlabEntry, SlabMeta, decode_large_entry, lookup_in_sector, open_slab,
     slab_path, write_slab,
@@ -1005,14 +1005,12 @@ impl EvmdbDiskStore {
             (Arc::clone(&guard.active), frozen)
         };
 
-        let active_entries = active_l0.collect_range(table_id, start, end)?;
-        if !active_entries.is_empty() {
-            sources.push(MergeSource::Memory(active_entries.into_iter()));
+        if let Some(src) = active_l0.range_source(table_id, start, end)? {
+            sources.push(MergeSource::L0(src));
         }
         for fmem in &frozen_l0s {
-            let fe = fmem.collect_range(table_id, start, end)?;
-            if !fe.is_empty() {
-                sources.push(MergeSource::Memory(fe.into_iter()));
+            if let Some(src) = fmem.range_source(table_id, start, end)? {
+                sources.push(MergeSource::L0(src));
             }
         }
 
@@ -1699,6 +1697,7 @@ fn prefix_exclusive_end(prefix: &[u8]) -> Option<Vec<u8>> {
 #[derive(Debug)]
 enum MergeSource {
     Memory(std::vec::IntoIter<(Vec<u8>, Option<Vec<u8>>)>),
+    L0(L0RangeSource),
     Slab(SlabCursor),
 }
 
@@ -1706,6 +1705,7 @@ impl MergeSource {
     fn next_entry(&mut self) -> Result<Option<KvOpt>> {
         match self {
             Self::Memory(it) => Ok(it.next()),
+            Self::L0(src) => Ok(src.next_entry()),
             Self::Slab(cur) => Ok(cur.next_entry()?.map(|(_, k, v)| (k, v))),
         }
     }
