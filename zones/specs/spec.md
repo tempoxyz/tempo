@@ -1090,7 +1090,7 @@ Sequencers and operators retrieve full block data from the unrestricted RPC on p
 
 ### Event Filtering
 
-Every log query names one account in its indexed address topics: the authenticated caller when it names the caller, and otherwise the only address its first, or else its second, indexed topic names. A query for only `MasterRegistered`, `DepositProcessed` and the T16 `DepositFailed` may instead name the account in its third indexed topic, the creator or the recipient; a query whose only address is the address registry and that omits topic0 asks for `MasterRegistered` alone. Queries naming no account this way are rejected. Results are restricted to events where that account is a relevant party:
+Every log query names one account in its indexed address topics: the authenticated caller when it names the caller, and otherwise the only address its first, or else its second, indexed topic names. A query whose topic0 lists only `MasterRegistered`, `DepositProcessed` or the T16 `DepositFailed` may instead name the account in its third indexed topic, the creator or the recipient; a query whose only address is the address registry and that omits topic0 asks for `MasterRegistered` alone. Queries naming no account this way are rejected. Results are restricted to events where that account is a relevant party:
 
 | Event | Relevant if |
 |-------|-------------|
@@ -1179,21 +1179,33 @@ and fees are charged when the withdrawal is processed, so its gas use and the ch
 differ from the estimate.
 
 `zone_getDepositStatus(depositHash)` and `zone_getWithdrawalStatus(senderTag)` follow TIP-1201.
-Any authenticated caller may query any ID. The node records each deposit queue entry's outcome and
-each withdrawal's batch as it imports Zone blocks, and follows the portal's events on Tempo up to
-each imported Tempo block. From T16, a deposit bounce-back is linked to its deposit by the
-`depositHash` in the outbox's `DepositBounceBackRequested`, and to its refund on Tempo by the
-nonzero `depositHash` in `DepositBounceBack`, `DepositBounceBackPending` and `WithdrawalQueued`.
-Bounce-backs enqueued earlier, which name none, link to the failed entries of their `advanceTempo`
-that no `depositHash` names, in queue order, and to their refunds by queue order:
-`processWithdrawals` pays its entries in order and each ends in exactly one of
-`WithdrawalProcessed`, `DepositBounceBack`, `DepositBounceBackPending` or `WithdrawalQueued`,
-where such a refund names `depositHash = 0` or, before T16, no `depositHash`. A refund event
-naming a `depositHash` never pays a bounce-back linked to another deposit. A queued entry is
-followed by `(token, queueIndex)` through `QueuedWithdrawalPaid`. A failed user withdrawal's
-return to the Zone is linked by the `fallbackNonce` the portal's `WithdrawalBounceBack` carries. Responses never include a Zone recipient, memo, fallback recipient, failure
-reason, Zone block number or Zone transaction hash, and a withdrawal bounce-back that was minted
-and one held in the inbox are both `processed`. Their responses are:
+Any authenticated caller may query any ID. The node builds its index from Zone genesis, from the
+receipts of each imported Zone block and from the portal's logs on Tempo up to the Tempo block
+that Zone block imports. It links:
+
+- **Entry outcome.** The portal's `DepositMade`, `VirtualDepositMade` and `WithdrawalBounceBack`
+  name each deposit queue entry's `depositHash` and `depositNumber`, and the inbox's
+  `TempoAdvanced` reports the entries it processed. An entry is processed when the inbox credits
+  it and failed otherwise, and each failed entry enqueues one deposit bounce-back.
+- **T16 link by `depositHash`.** From T16, the outbox's `DepositBounceBackRequested` names the
+  `depositHash` of each bounce-back's deposit, and the refund's `DepositBounceBack`,
+  `DepositBounceBackPending` and `WithdrawalQueued` on Tempo carry it. A refund event naming a
+  `depositHash` never pays a bounce-back linked to another deposit.
+- **Pre-T16 Zone-side queue order.** A bounce-back enqueued before T16 names no `depositHash`. The
+  k-th such bounce-back requested in an `advanceTempo` is the refund of that call's k-th failed
+  entry not named by a `DepositBounceBackRequested`.
+- **Pre-T16 Tempo-side queue order.** `processWithdrawals` pays its entries in order and each ends
+  in exactly one of `WithdrawalProcessed`, `DepositBounceBack`, `DepositBounceBackPending` or
+  `WithdrawalQueued`, so a refund event naming `depositHash = 0`, or before the portal's T16
+  events no `depositHash`, pays the oldest unpaid withdrawal.
+- **Queued follow-ups.** A queued entry is followed by `(token, queueIndex)` through
+  `QueuedWithdrawalPaid`.
+- **Withdrawal return.** A failed user withdrawal's return to the Zone is linked by the
+  `fallbackNonce` the portal's `WithdrawalBounceBack` carries.
+
+Responses never include a Zone recipient, memo, fallback recipient, failure reason, Zone block
+number or Zone transaction hash, and a withdrawal bounce-back that was minted and one held in the
+inbox are both `processed`. Their responses are:
 
 ```ts
 type DepositStatus = {
@@ -1815,6 +1827,12 @@ struct DepositPayload {
 enum DepositType {
     WithdrawalBounceBack,
     Deposit
+}
+
+enum DepositFailureReason {
+    InvalidCiphertext,  // the payload did not decrypt
+    IdentityRejected,   // the recipient's org does not accept the sender
+    MintFailed          // the mint to the recipient reverted
 }
 
 struct QueuedDeposit {
