@@ -6109,6 +6109,37 @@ mod tests {
     }
 
     #[test]
+    fn on_chain_nonce_fills_gap_at_per_authority_limit() {
+        let mut pool = authority_limit_pool(3);
+        let sender = Address::random();
+        let build = |nonce| {
+            TxBuilder::aa(sender)
+                .nonce_key(U256::ONE)
+                .nonce(nonce)
+                .build()
+        };
+        let gapped = [build(1), build(2), build(3)];
+        let hashes = gapped.each_ref().map(|tx| *tx.hash());
+        for tx in gapped {
+            add_expiring(&mut pool, tx).unwrap();
+        }
+        assert_eq!(pool.pending_and_queued_txn_count(), (0, 3));
+
+        // The gapped transactions don't hold live slots, so the on-chain nonce is added and the
+        // run is promoted up to the limit, dropping the highest nonce.
+        let added = add_expiring(&mut pool, build(0)).unwrap();
+        let added = added.as_pending().unwrap();
+        let hashes_of = |txs: &[Arc<ValidPoolTransaction<TempoPooledTransaction>>]| {
+            txs.iter().map(|tx| *tx.hash()).collect::<Vec<_>>()
+        };
+        assert_eq!(hashes_of(&added.promoted), hashes[..2]);
+        assert_eq!(hashes_of(&added.discarded), hashes[2..]);
+        assert_eq!(pool.pending_and_queued_txn_count(), (3, 0));
+        assert_eq!(pool.txs_by_authority.get(&sender), 3);
+        pool.assert_invariants();
+    }
+
+    #[test]
     fn per_authority_limit_counts_fee_payer_across_senders() {
         let mut pool = authority_limit_pool(2);
         let fee_payer = PrivateKeySigner::random();
