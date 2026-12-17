@@ -1573,16 +1573,6 @@ interface IZoneOutbox {
     )
         external;
 
-    /// @notice `enqueueDepositBounceBack` that sets the bounce-back's senderTag to depositHash
-    /// @dev Only callable by the ZoneInbox.
-    function enqueueDepositBounceBack(
-        address token,
-        uint128 amount,
-        address tempoRefundRecipient,
-        bytes32 depositHash
-    )
-        external;
-
     /// @notice Finalize batch at end of block - build withdrawal hash and write to state
     /// @dev Only callable by sequencer. Required per batch. `count` must equal
     ///      the current pending withdrawal count (including 0 for an empty batch).

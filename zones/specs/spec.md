@@ -635,7 +635,7 @@ Because the deposit entry point requires a non-zero `tempoRefundRecipient`, ever
 The portal's internal withdrawal-bounce-back deposits are the only `DepositType.WithdrawalBounceBack` entries. Their canonical payload contains only `token`, the fallback nonce encoded in `to`, and `amount`. They are introduced by `_enqueueWithdrawalBounceBack` after a withdrawal callback fails, and their zone-side mint failure path is the symmetric refund-registry described in [Withdrawal Failures and Bounce-Back](#withdrawal-failures-and-bounce-back), preserving the terminal-bounce invariant.
 
 
-**Zone-side handling.** When an encrypted deposit fails, the `ZoneInbox` calls `ZoneOutbox.enqueueDepositBounceBack(token, amount, tempoRefundRecipient)`, and from T16 `enqueueDepositBounceBack(token, amount, tempoRefundRecipient, depositHash)` with the failed entry's `depositHash` (TIP-1201). Invalid encryption skips the mint, and a mint revert is caught. `enqueueDepositBounceBack` records a zero-callback, zero-`fallbackNonce` withdrawal in the outbox's pending list with `sender = address(0)` and `txHash = bytes32(0)`, or from T16 `txHash = depositHash`, and from T16 emits `DepositBounceBackRequested(withdrawalIndex, depositHash)` after its `WithdrawalRequested`. The inbox emits `DepositFailed`, the deposit queue hash chain advances normally, and no retries are performed on the zone. From T16, `DepositFailed` also carries `to`, the decrypted recipient or `address(0)` when the payload does not decrypt, and `reason` (`InvalidCiphertext`, `IdentityRejected` or `MintFailed`). Deposit-address deposits pass their `depositHash` the same way from T16.
+**Zone-side handling.** When an encrypted deposit fails, the `ZoneInbox` calls `ZoneOutbox.enqueueDepositBounceBack(token, amount, tempoRefundRecipient)`, and from T16 also hands the outbox the failed entry's `depositHash` (TIP-1201); the outbox's external ABI is unchanged. Invalid encryption skips the mint, and a mint revert is caught. `enqueueDepositBounceBack` records a zero-callback, zero-`fallbackNonce` withdrawal in the outbox's pending list with `sender = address(0)` and `txHash = bytes32(0)`. From T16 the record also keeps the `depositHash` in otherwise unused bytes of slots it already writes, so tagging creates no storage slot; `getPendingWithdrawals` reports it as the record's `txHash`, and the outbox emits `DepositBounceBackRequested(withdrawalIndex, depositHash)` after its `WithdrawalRequested`. The inbox emits `DepositFailed`, the deposit queue hash chain advances normally, and no retries are performed on the zone. From T16, `DepositFailed` also carries `to`, the decrypted recipient or `address(0)` when the payload does not decrypt, and `reason` (`InvalidCiphertext`, `IdentityRejected` or `MintFailed`). Deposit-address deposits pass their `depositHash` the same way from T16.
 
 
 **Tempo-side refund.** The bounce-back withdrawal is submitted in the next batch alongside any user-initiated withdrawals. When `ZonePortal.processWithdrawals` runs on the deposit-bounce-back entry (`gasLimit == 0`, `fallbackNonce == 0`), it computes `bouncebackFee = min(ceil(bouncebackGas * block.basefee / 1e12), amount)` and attempts to pay it to the portal admin. The effective `collectedFee` is `bouncebackFee` only when that transfer succeeds, otherwise it is zero; the portal then attempts to deliver `amount - collectedFee` from its escrow, wrapped in `try/catch`. Before delivery, the portal validates the recipient's TIP-1028 receive policy using the portal as the transfer sender; a blocked policy is treated as failed delivery without invoking TIP-20, so funds cannot be redirected to `ReceivePolicyGuard`.
@@ -2375,11 +2375,6 @@ interface IZoneOutbox {
 
     function enqueueDepositBounceBack(
         address token, uint128 amount, address tempoRefundRecipient
-    ) external;
-
-    /// @notice From T16: tags the bounce-back with depositHash, its senderTag.
-    function enqueueDepositBounceBack(
-        address token, uint128 amount, address tempoRefundRecipient, bytes32 depositHash
     ) external;
 
     function consumeFallbackRecipient(uint64 fallbackNonce)

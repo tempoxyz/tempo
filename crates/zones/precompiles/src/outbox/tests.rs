@@ -1,7 +1,7 @@
 use super::*;
 
 use alloy_primitives::{Bytes, address};
-use alloy_sol_types::{SolCall, SolError, SolEvent, SolInterface};
+use alloy_sol_types::{SolCall, SolEvent, SolInterface};
 use evm2::precompiles::PrecompileHalt;
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::zones::IZoneOutbox as ZoneOutboxAbi;
@@ -330,7 +330,7 @@ fn request_withdrawal_enforces_all_access_and_gateway_mode_combinations() -> eyr
 #[test]
 fn enqueue_bounce_back_is_inbox_only() -> eyre::Result<()> {
     let mut env = spec().apply()?;
-    let call = ZoneOutboxAbi::enqueueDepositBounceBack_0Call {
+    let call = ZoneOutboxAbi::enqueueDepositBounceBackCall {
         token: PATH_USD_ADDRESS,
         amount: 100,
         tempoRefundRecipient: BOB,
@@ -351,46 +351,6 @@ fn enqueue_bounce_back_is_inbox_only() -> eyre::Result<()> {
     env.request_withdrawal(ALICE, withdrawal(1, BOB, 0))?;
     assert_eq!(env.pending_withdrawals()[1].fallbackNonce, 1);
     assert_eq!(last_fallback_nonce(&mut env)?, 1);
-    Ok(())
-}
-
-#[test]
-fn tagged_bounce_back_is_inbox_only_from_t16() -> eyre::Result<()> {
-    let call = ZoneOutboxAbi::enqueueDepositBounceBack_1Call {
-        token: PATH_USD_ADDRESS,
-        amount: 100,
-        tempoRefundRecipient: BOB,
-        depositHash: B256::repeat_byte(0xdd),
-    }
-    .abi_encode();
-
-    let mut legacy = ZoneSpec {
-        hardfork: TempoHardfork::T15,
-        ..spec()
-    }
-    .apply()?;
-    let output = legacy.call(ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, &call)?;
-    assert!(output.is_revert());
-    let error = tempo_contracts::precompiles::UnknownFunctionSelector::abi_decode(&output.bytes)?;
-    assert_eq!(
-        error.selector.as_slice(),
-        &ZoneOutboxAbi::enqueueDepositBounceBack_1Call::SELECTOR
-    );
-
-    let mut env = ZoneSpec {
-        hardfork: TempoHardfork::T16,
-        ..spec()
-    }
-    .apply()?;
-    assert_revert(
-        env.call(ALICE, ZONE_OUTBOX_ADDRESS, &call),
-        ZoneOutboxError::only_zone_inbox(),
-    );
-    assert!(
-        env.call(ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, &call)?
-            .is_success()
-    );
-    assert_eq!(env.pending_withdrawals().len(), 1);
     Ok(())
 }
 
@@ -456,7 +416,7 @@ fn tagged_bounce_back_finalizes_with_deposit_hash_as_sender_tag() -> eyre::Resul
     .apply()?;
     env.with_storage(|| {
         let mut outbox = ZoneOutbox::new();
-        let call = |amount| ZoneOutboxAbi::enqueueDepositBounceBack_0Call {
+        let call = |amount| ZoneOutboxAbi::enqueueDepositBounceBackCall {
             token: PATH_USD_ADDRESS,
             amount,
             tempoRefundRecipient: BOB,

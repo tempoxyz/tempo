@@ -125,27 +125,7 @@ crate::sol! {
             uint128 amount,
             address tempoRefundRecipient
         ) external;
-        /// `enqueueDepositBounceBack` that tags the bounce-back with its deposit's
-        /// `depositHash`. Active from T16.
-        function enqueueDepositBounceBack(
-            address token,
-            uint128 amount,
-            address tempoRefundRecipient,
-            bytes32 depositHash
-        ) external;
         function finalizeWithdrawalBatch(uint256 count, uint64 blockNumber, bytes[] calldata encryptedSenders) external returns (bytes32 withdrawalQueueHash);
-    }
-}
-
-impl From<IZoneOutbox::enqueueDepositBounceBack_1Call>
-    for IZoneOutbox::enqueueDepositBounceBack_0Call
-{
-    fn from(call: IZoneOutbox::enqueueDepositBounceBack_1Call) -> Self {
-        Self {
-            token: call.token,
-            amount: call.amount,
-            tempoRefundRecipient: call.tempoRefundRecipient,
-        }
     }
 }
 

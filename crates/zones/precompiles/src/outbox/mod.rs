@@ -311,7 +311,7 @@ impl ZoneOutbox {
     pub(crate) fn enqueue_deposit_bounce_back(
         &mut self,
         caller: Address,
-        call: IZoneOutbox::enqueueDepositBounceBack_0Call,
+        call: IZoneOutbox::enqueueDepositBounceBackCall,
         deposit_hash: Option<B256>,
     ) -> ZoneResult<()> {
         if caller != ZONE_INBOX_ADDRESS {
@@ -516,7 +516,7 @@ impl PendingWithdrawal {
     }
 
     fn from_bounce_back(
-        call: IZoneOutbox::enqueueDepositBounceBack_0Call,
+        call: IZoneOutbox::enqueueDepositBounceBackCall,
         deposit_hash: Option<B256>,
     ) -> Self {
         let deposit_hash = deposit_hash.unwrap_or_default();

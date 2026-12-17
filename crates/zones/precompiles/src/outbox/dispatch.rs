@@ -57,12 +57,7 @@ impl ZoneOutbox {
                     let reveal_org = call.revealOrg;
                     self.request_withdrawal(l1, sender, fee_payer, tx_hash, call.into(), reveal_org)
                 }),
-                enqueueDepositBounceBack_0(call) => mutate(call, msg_sender, |sender, call| self.enqueue_deposit_bounce_back(sender, call, None)),
-                #[schedule(since = T16)]
-                enqueueDepositBounceBack_1(call) => mutate(call, msg_sender, |sender, call| {
-                    let deposit_hash = call.depositHash;
-                    self.enqueue_deposit_bounce_back(sender, call.into(), Some(deposit_hash))
-                }),
+                enqueueDepositBounceBack(call) => mutate(call, msg_sender, |sender, call| self.enqueue_deposit_bounce_back(sender, call, None)),
                 consumeFallbackRecipient(call) => mutate(call, msg_sender, |sender, call| self.consume_fallback_recipient(sender, call.fallbackNonce)),
                 finalizeWithdrawalBatch(call) => mutate(call, msg_sender, |sender, call| self.finalize_withdrawal_batch(l1, sender, call)),
             }

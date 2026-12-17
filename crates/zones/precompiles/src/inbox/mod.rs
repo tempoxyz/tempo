@@ -398,7 +398,7 @@ impl ZoneInbox {
         let t16 = self.storage.spec().is_t16();
         outbox.enqueue_deposit_bounce_back(
             ZONE_INBOX_ADDRESS,
-            IZoneOutbox::enqueueDepositBounceBack_0Call {
+            IZoneOutbox::enqueueDepositBounceBackCall {
                 token: deposit.token,
                 amount: deposit.amount,
                 tempoRefundRecipient: deposit.tempoRefundRecipient,
@@ -515,7 +515,7 @@ impl ZoneInbox {
     ) -> ZoneResult<()> {
         outbox.enqueue_deposit_bounce_back(
             ZONE_INBOX_ADDRESS,
-            IZoneOutbox::enqueueDepositBounceBack_0Call {
+            IZoneOutbox::enqueueDepositBounceBackCall {
                 token: deposit.token,
                 amount: deposit.amount,
                 tempoRefundRecipient: deposit.originator,
