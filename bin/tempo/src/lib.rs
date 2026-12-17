@@ -33,6 +33,7 @@ pub mod cli;
 pub mod corpus;
 mod defaults;
 mod follow;
+pub mod migrate_v3;
 mod overrides;
 pub mod p2p_proxy;
 pub mod payload_bench;
@@ -329,7 +330,11 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         telemetry_config = Some(config);
     }
 
-    let is_node = matches!(cli.command, Commands::Node(_));
+    let use_storage_v3 = matches!(
+        &cli.command,
+        Commands::Node(cmd) if cmd.ext.use_storage_v3()
+    );
+    let is_node = matches!(cli.command, Commands::Node(_)) && !use_storage_v3;
 
     let (consensus_startup_tx, consensus_startup_rx) = oneshot::channel::<(
         TempoFullNode,
@@ -498,6 +503,134 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         let _ = consensus_dead_tx.send(());
         ret
     });
+
+    // When `--storage.v3` (or backwards-compatible `--db.backend tempodb`) is requested on `node`,
+    // launch directly on `Arc<reth_tempodb::TempoDbEnv>` without opening libmdbx / `mdbx.dat`.
+    if use_storage_v3 {
+        let Commands::Node(command) = cli.command else {
+            unreachable!()
+        };
+        let runner = CliRunner::try_default_runtime()?;
+        let _guard = cli.logs.init_tracing()?;
+        let args = command.ext.clone();
+        let node_cmd = command;
+        let res = runner.run_command_until_exit(|ctx| async move {
+            let reth_cli_commands::node::NodeCommand {
+                datadir,
+                config,
+                chain,
+                metrics,
+                instance,
+                with_unused_ports,
+                network,
+                rpc,
+                txpool,
+                builder,
+                debug,
+                db,
+                dev,
+                pruning,
+                engine,
+                era,
+                static_files,
+                storage,
+                jit,
+                ext: _,
+            } = *node_cmd;
+
+            engine.validate()?;
+
+            let mut node_config = reth_node_builder::NodeConfig {
+                datadir,
+                config,
+                chain,
+                metrics,
+                instance,
+                network,
+                rpc,
+                txpool,
+                builder,
+                debug,
+                db,
+                dev,
+                pruning,
+                engine,
+                era,
+                static_files,
+                storage,
+                jit,
+            };
+
+            let data_dir = node_config.datadir();
+            let evmdb_dir = data_dir.data_dir().join("evmdb");
+            let superblock_path = evmdb_dir.join(reth_tempodb::SUPERBLOCK_FILENAME);
+            let mdbx_dat = data_dir.db().join("mdbx.dat");
+            if !superblock_path.exists() && mdbx_dat.exists() {
+                info!(
+                    source_mdbx = %data_dir.db().display(),
+                    target_evmdb = %evmdb_dir.display(),
+                    static_files = %data_dir.static_files().display(),
+                    "Detected existing MDBX snapshot without evmdb.superblock; running automatic v2 -> v3 migration"
+                );
+                migrate_v2_to_v3(&data_dir.db(), &evmdb_dir, &data_dir.static_files())
+                    .wrap_err("automatic MDBX -> evmdb-disk v3 migration failed")?;
+            }
+            info!(path = ?evmdb_dir, "Opening TempoDB (--storage.v3) evmdb-disk backend (zero libmdbx)");
+            let tempodb = Arc::new(reth_tempodb::TempoDbEnv::open(&evmdb_dir)?);
+
+            if with_unused_ports {
+                node_config = node_config.with_unused_ports();
+            }
+
+            let validator_key = args
+                .consensus
+                .public_key()
+                .await?
+                .map(|key| B256::from_slice(key.as_ref()));
+            let tempo_node = overrides.apply_tempo_node(TempoNode::new(&args.node_args, validator_key));
+            let estimator = tempo_node
+                .payload_builder_builder()
+                .resolve_estimator(args.consensus.estimator_config())
+                .wrap_err("invalid --consensus.network-budget or --consensus.target-block-time")?;
+            let tempo_node = tempo_node.with_estimator(estimator);
+            let faucet_args = args.faucet_args.clone();
+
+            let builder = reth_node_builder::NodeBuilder::new(node_config)
+                .with_database(tempodb)
+                .with_launch_context(ctx.task_executor);
+
+            let NodeHandle {
+                node: _node,
+                node_exit_future,
+            } = tempo_node_launcher::launch_with_tempodb(builder.node(tempo_node).apply(
+                |builder: WithLaunchContext<_>| {
+                    builder.extend_rpc_modules(move |ctx| {
+                        if faucet_args.enabled {
+                            let faucet_ext = TempoFaucetExt::new(
+                                faucet_args.addresses(),
+                                faucet_args.amount(),
+                                faucet_args.provider(),
+                            );
+                            ctx.modules
+                                .merge_configured(faucet_ext.into_rpc())
+                                .wrap_err("failed to register faucet rpc module")?;
+                        }
+                        Ok(())
+                    })
+                },
+            ))
+            .await
+            .wrap_err("failed launching TempoDB execution node")?;
+
+            node_exit_future.await?;
+            info!("TempoDB execution node exited");
+            Ok(())
+        });
+        drop(consensus_startup_tx);
+        shutdown_token.cancel();
+        let _ = consensus_handle.join();
+        return res;
+    }
 
     let jit_args = match &cli.command {
         Commands::ReExecute(cmd) => cmd.jit.clone(),
@@ -854,6 +987,185 @@ async fn stop_consensus(token: &CancellationToken, consensus_dead: oneshot::Rece
             "consensus did not stop in time, shutting down execution anyway",
         );
     }
+}
+
+/// Automatically migrates an existing MDBX (v2) datadir at `mdbx_dir` into an `evmdb-disk`
+/// (`--storage.v3`) directory at `evmdb_dir`, leaving `static_files/`, `rocksdb/`, and
+/// `db/mdbx.dat` completely untouched.
+///
+/// Streams all canonical state, history, changeset, header/body/tx/receipt, and metadata tables
+/// while skipping `AccountsTrie` and `StoragesTrie` (zero trie DB under `--storage.v3`), then
+/// flushes an immutable slab checkpoint and dual-slot CRC32C `evmdb.superblock`.
+pub fn migrate_v2_to_v3(
+    mdbx_dir: &std::path::Path,
+    evmdb_dir: &std::path::Path,
+    static_files_dir: &std::path::Path,
+) -> eyre::Result<()> {
+    use alloy_consensus::BlockHeader as _;
+    use reth_db::open_db_read_only;
+    use reth_db_api::{
+        cursor::DbCursorRO,
+        database::Database,
+        table::Table,
+        tables,
+        transaction::{DbTx, DbTxMut},
+    };
+    use reth_provider::{HeaderProvider as _, providers::StaticFileProvider};
+    use std::time::Instant;
+    use tempo_primitives::{TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope};
+
+    const BATCH_SIZE: usize = 25_000;
+
+    fn stream_table<T: Table>(
+        mdbx_tx: &impl DbTx,
+        tempodb: &reth_tempodb::TempoDbEnv,
+    ) -> eyre::Result<usize> {
+        let mut cursor = mdbx_tx.cursor_read::<T>()?;
+        let mut walker = cursor.walk(None)?;
+        let mut total = 0usize;
+        let mut in_batch = 0usize;
+        let mut tx_mut = tempodb.tx_mut()?;
+
+        while let Some(entry) = walker.next() {
+            let (k, v) = entry?;
+            tx_mut.put::<T>(k, v)?;
+            total += 1;
+            in_batch += 1;
+            if in_batch >= BATCH_SIZE {
+                tx_mut.commit()?;
+                tx_mut = tempodb.tx_mut()?;
+                in_batch = 0;
+            }
+        }
+        if in_batch > 0 {
+            tx_mut.commit()?;
+        } else {
+            tx_mut.abort();
+        }
+        Ok(total)
+    }
+
+    let start = Instant::now();
+    std::fs::create_dir_all(evmdb_dir).wrap_err_with(|| {
+        format!(
+            "failed to create evmdb target directory {}",
+            evmdb_dir.display()
+        )
+    })?;
+
+    let mdbx_db = open_db_read_only(mdbx_dir, Default::default())
+        .wrap_err_with(|| format!("failed to open source MDBX read-only at {}", mdbx_dir.display()))?;
+    let mdbx_tx = mdbx_db
+        .tx()
+        .wrap_err("failed to open read-only MDBX transaction")?;
+
+    let tempodb = reth_tempodb::TempoDbEnv::open(evmdb_dir).wrap_err_with(|| {
+        format!(
+            "failed to open destination evmdb-disk store at {}",
+            evmdb_dir.display()
+        )
+    })?;
+
+    // Stream canonical state tables (zero AccountsTrie / StoragesTrie writes).
+    let plain_accounts = stream_table::<tables::PlainAccountState>(&mdbx_tx, &tempodb)
+        .wrap_err("failed migrating PlainAccountState")?;
+    let plain_storages = stream_table::<tables::PlainStorageState>(&mdbx_tx, &tempodb)
+        .wrap_err("failed migrating PlainStorageState")?;
+    let hashed_accounts = stream_table::<tables::HashedAccounts>(&mdbx_tx, &tempodb)
+        .wrap_err("failed migrating HashedAccounts")?;
+    let hashed_storages = stream_table::<tables::HashedStorages>(&mdbx_tx, &tempodb)
+        .wrap_err("failed migrating HashedStorages")?;
+    let bytecodes = stream_table::<tables::Bytecodes>(&mdbx_tx, &tempodb)
+        .wrap_err("failed migrating Bytecodes")?;
+
+    // Stream canonical indices, headers, bodies, txs, receipts, history, changesets, and metadata.
+    let _ = stream_table::<tables::CanonicalHeaders>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::HeaderTerminalDifficulties>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::HeaderNumbers>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::Headers<TempoHeader>>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::BlockBodyIndices>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::BlockOmmers<TempoHeader>>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::BlockWithdrawals>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::BlockAccessLists>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::BlockAccessListBlockNumbers>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::Transactions<TempoTxEnvelope>>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::TransactionHashNumbers>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::TransactionBlocks>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::TransactionSenders>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::Receipts<TempoReceipt>>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::AccountsHistory>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::StoragesHistory>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::AccountChangeSets>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::StorageChangeSets>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::StageCheckpoints>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::StageCheckpointProgresses>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::PruneCheckpoints>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::VersionHistory>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::ChainState>(&mdbx_tx, &tempodb)?;
+    let _ = stream_table::<tables::Metadata>(&mdbx_tx, &tempodb)?;
+
+    // Determine tip checkpoint metadata from static_files (read-only) or MDBX Headers/CanonicalHeaders.
+    let mut tip_block = 0u64;
+    let mut tip_hash = B256::ZERO;
+    let mut tip_state_root = B256::ZERO;
+    let mut static_file_tip = 0u64;
+
+    if static_files_dir.exists()
+        && let Ok(sf) = StaticFileProvider::<TempoPrimitives>::read_only(static_files_dir)
+        && let Some(highest) =
+            sf.get_highest_static_file_block(reth_provider::StaticFileSegment::Headers)
+    {
+        static_file_tip = highest;
+        tip_block = highest;
+        if let Ok(Some(sealed)) = sf.sealed_header(highest) {
+            tip_hash = sealed.hash();
+            tip_state_root = sealed.header().state_root();
+        }
+    }
+
+    if tip_block == 0 {
+        if let Ok(mut cur) = mdbx_tx.cursor_read::<tables::Headers<TempoHeader>>()
+            && let Ok(Some((bn, hdr))) = cur.last()
+        {
+            tip_block = bn;
+            tip_state_root = hdr.state_root();
+            if let Ok(Some(h)) = mdbx_tx.get::<tables::CanonicalHeaders>(bn) {
+                tip_hash = h;
+            }
+        } else if let Ok(mut cur) = mdbx_tx.cursor_read::<tables::CanonicalHeaders>()
+            && let Ok(Some((bn, h))) = cur.last()
+        {
+            tip_block = bn;
+            tip_hash = h;
+        }
+    }
+
+    // Flush immutable L1 slab and atomically write dual-slot CRC32C evmdb.superblock (S >= C).
+    let receipt = tempodb
+        .flush_checkpoint(
+            tip_block,
+            tip_hash,
+            tip_state_root,
+            static_file_tip.max(tip_block),
+        )
+        .wrap_err("failed to flush evmdb-disk checkpoint during v2 -> v3 migration")?;
+    tempodb
+        .wait_background()
+        .wrap_err("failed waiting for evmdb-disk background jobs after migration")?;
+
+    info!(
+        plain_accounts,
+        plain_storages,
+        hashed_accounts,
+        hashed_storages,
+        bytecodes,
+        checkpoint_block = receipt.checkpoint_block,
+        flushed_entries = receipt.flushed_entries,
+        flushed_bytes = receipt.flushed_bytes,
+        elapsed_ms = start.elapsed().as_millis(),
+        "Automatic v2 -> v3 migration into evmdb/ complete (static_files/, rocksdb/, db/mdbx.dat untouched)"
+    );
+    Ok(())
 }
 
 /// Creates a temporary directory on tmpfs where available.
@@ -1559,5 +1871,102 @@ mod tests {
         };
         assert!(node_cmd.jit.enabled);
         assert_eq!(node_cmd.jit.hot_threshold, 8);
+    }
+
+    #[test]
+    fn auto_migrate_v2_to_v3_preserves_mdbx_and_populates_evmdb() {
+        use alloy_primitives::U256;
+        use reth_db::{
+            DatabaseEnv,
+            mdbx::{DatabaseArguments, DatabaseEnvKind},
+        };
+        use reth_db_api::{
+            cursor::DbDupCursorRO,
+            database::Database,
+            models::ClientVersion,
+            tables,
+            transaction::{DbTx, DbTxMut},
+        };
+        use reth_primitives_traits::{Account, StorageEntry};
+        use reth_trie_common::{BranchNodeCompact, Nibbles, StoredNibbles};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mdbx_dir = tmp.path().join("db");
+        let evmdb_dir = tmp.path().join("evmdb");
+        let static_files_dir = tmp.path().join("static_files");
+
+        // Seed a minimal v2 MDBX database including trie nodes.
+        let addr = Address::repeat_byte(0x42);
+        let hashed_addr = alloy_primitives::keccak256(addr);
+        let slot = B256::with_last_byte(7);
+        let acct = Account {
+            nonce: 9,
+            balance: U256::from(123_456u64),
+            bytecode_hash: None,
+            ..Default::default()
+        };
+        {
+            let mut db = DatabaseEnv::open(
+                &mdbx_dir,
+                DatabaseEnvKind::RW,
+                DatabaseArguments::new(ClientVersion::default()),
+            )
+            .unwrap();
+            db.create_tables().unwrap();
+            let tx = db.tx_mut().unwrap();
+            tx.put::<tables::PlainAccountState>(addr, acct.clone()).unwrap();
+            tx.put::<tables::HashedAccounts>(hashed_addr, acct.clone()).unwrap();
+            tx.put::<tables::PlainStorageState>(
+                addr,
+                StorageEntry {
+                    key: slot,
+                    value: U256::from(999u64),
+                },
+            )
+            .unwrap();
+            tx.put::<tables::HashedStorages>(
+                hashed_addr,
+                StorageEntry {
+                    key: alloy_primitives::keccak256(slot),
+                    value: U256::from(999u64),
+                },
+            )
+            .unwrap();
+            tx.put::<tables::AccountsTrie>(
+                StoredNibbles(Nibbles::from_nibbles_unchecked([1, 2])),
+                BranchNodeCompact::new(0, 0, 0, Vec::new(), None),
+            )
+            .unwrap();
+            tx.put::<tables::CanonicalHeaders>(5, B256::repeat_byte(0xaa))
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let mdbx_len_before = std::fs::metadata(mdbx_dir.join("mdbx.dat")).unwrap().len();
+
+        super::migrate_v2_to_v3(&mdbx_dir, &evmdb_dir, &static_files_dir).unwrap();
+
+        // Verify evmdb.superblock exists, mdbx.dat is untouched, state matches, and trie DB is empty.
+        assert!(evmdb_dir.join(reth_tempodb::SUPERBLOCK_FILENAME).exists());
+        assert_eq!(
+            std::fs::metadata(mdbx_dir.join("mdbx.dat")).unwrap().len(),
+            mdbx_len_before
+        );
+
+        let tdb = reth_tempodb::TempoDbEnv::open(&evmdb_dir).unwrap();
+        assert_eq!(tdb.checkpoint_block(), 5);
+        assert_eq!(tdb.checkpoint_hash(), B256::repeat_byte(0xaa));
+        let ro = tdb.tx().unwrap();
+        assert_eq!(ro.get::<tables::PlainAccountState>(addr).unwrap(), Some(acct.clone()));
+        assert_eq!(
+            ro.get::<tables::HashedAccounts>(hashed_addr).unwrap(),
+            Some(acct)
+        );
+        let mut cur = ro.cursor_dup_read::<tables::PlainStorageState>().unwrap();
+        assert_eq!(
+            cur.seek_by_key_subkey(addr, slot).unwrap().unwrap().value,
+            U256::from(999u64)
+        );
+        assert_eq!(ro.entries::<tables::AccountsTrie>().unwrap(), 0);
+        assert_eq!(ro.entries::<tables::StoragesTrie>().unwrap(), 0);
     }
 }

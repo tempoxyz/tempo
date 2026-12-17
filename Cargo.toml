@@ -29,6 +29,7 @@ members = [
   "crates/fuzz-types",
   "crates/node",
   "crates/node-launcher",
+  "crates/reth-tempodb",
   "crates/nitro-attestation",
   "crates/nitro-attestation/fuzz",
   "crates/payload/builder",
@@ -219,6 +220,7 @@ aws-lc-rs = { version = "1.17.0", default-features = false, features = ["alloc",
 tempo-alloy = { path = "crates/alloy" }
 tempo-node = { path = "crates/node" }
 tempo-node-launcher = { path = "crates/node-launcher" }
+reth-tempodb = { path = "crates/reth-tempodb" }
 tempo-nitro-attestation = { path = "crates/nitro-attestation", default-features = false }
 tempo-chainspec = { path = "crates/chainspec", default-features = false }
 tempo-consensus = { path = "crates/consensus", default-features = false }
