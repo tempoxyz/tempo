@@ -1029,7 +1029,11 @@ impl EvmdbDiskStore {
                     .meta
                     .lock()
                     .map_err(|_| Error::Corrupt("meta lock poisoned"))?;
-                meta.slabs.values().cloned().collect()
+                meta.slabs
+                    .values()
+                    .filter(|sm| sm.may_overlap(table_id, start, end))
+                    .cloned()
+                    .collect()
             };
             slab_metas.sort_unstable_by(|a, b| {
                 a.level

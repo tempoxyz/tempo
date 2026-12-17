@@ -71,6 +71,8 @@ pub struct SlabMeta {
     /// Shared so cloning a `SlabMeta` (done on every range scan) does not deep-copy
     /// every fence key.
     pub fences: std::sync::Arc<[SectorFence]>,
+    /// `(table_id, key)` of the last entry in the slab, `None` for an empty slab.
+    pub last_key: Option<(u8, Vec<u8>)>,
 }
 
 impl SlabMeta {
@@ -87,6 +89,38 @@ impl SlabMeta {
     }
 
     /// Find the starting record-aligned data sector for seeking to `(table_id, start_key)`.
+    /// Whether the slab may hold entries of `table_id` within `[start_key, end_key)`.
+    ///
+    /// Bulk-loaded slabs each cover a narrow key range of a single table, so most of them can be
+    /// skipped without opening the file.
+    pub fn may_overlap(&self, table_id: u8, start_key: &[u8], end_key: Option<&[u8]>) -> bool {
+        let (Some(first), Some((last_table, last_key))) = (self.fences.first(), &self.last_key)
+        else {
+            return self.data_sectors > 0;
+        };
+        let first = (first.table_id, first.first_key.as_slice());
+        let past_end = match end_key {
+            Some(end) => (table_id, end) <= first,
+            None => table_id < first.0,
+        };
+        !past_end && (*last_table, last_key.as_slice()) >= (table_id, start_key)
+    }
+
+    /// Reads the `(table_id, key)` of the slab's last entry, scanning from its last fence.
+    fn read_last_key(&self) -> Result<Option<(u8, Vec<u8>)>> {
+        let Some(last_fence) = self.fences.last() else {
+            return Ok(None);
+        };
+        let mut cursor = SlabCursor::open_all(self)?;
+        cursor.next_sector = last_fence.sector_idx;
+        cursor.done = last_fence.sector_idx >= self.data_sectors;
+        let mut last = None;
+        while let Some((table_id, key, _)) = cursor.next_entry()? {
+            last = Some((table_id, key));
+        }
+        Ok(last)
+    }
+
     pub fn seek_sector(&self, table_id: u8, start_key: &[u8]) -> u32 {
         if self.fences.is_empty() {
             return 0;
@@ -410,7 +444,10 @@ where
         key_index_bytes,
         path: final_path,
         fences: fences.into(),
+        last_key: None,
     };
+    let mut meta = meta;
+    meta.last_key = meta.read_last_key()?;
     Ok(WrittenSlab {
         meta,
         index_entries,
@@ -468,7 +505,10 @@ pub fn open_slab(dir: &Path, expected_slab_id: u64) -> Result<(SlabMeta, Vec<(u6
         key_index_bytes: hdr.key_index_bytes,
         path,
         fences: fences.into(),
+        last_key: None,
     };
+    let mut meta = meta;
+    meta.last_key = meta.read_last_key()?;
     Ok((meta, index_entries))
 }
 
