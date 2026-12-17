@@ -90,6 +90,8 @@ pub struct Builder<TBlocker, TPeerManager> {
 
     pub feed_state: crate::feed::FeedStateHandle,
     pub gossip: Option<crate::gossip::Config>,
+    /// Optional `tempo/2` transport. Its receivers make this configuration single-use.
+    pub gossip_v2: Option<crate::gossip_v2::Config>,
 
     /// Number of recently finalized blocks retained in the prunable archive
     /// passed to the marshal actor. Older blocks are served from reth.
@@ -260,6 +262,28 @@ where
             })
             .unzip();
 
+        // A validator ingests nothing over `tempo/2`. Marshal sends durable tips
+        // to the actor, which publishes them and answers the requests of its
+        // peers.
+        let (gossip_v2_actor, gossip_v2_mailbox) = self
+            .gossip_v2
+            .map(|gossip_config| {
+                crate::gossip_v2::init(
+                    context.child("gossip_v2"),
+                    crate::gossip_v2::actor::Config {
+                        verify_rate: gossip_config.verify_rate,
+                        transport: gossip_config.transport,
+                        ingest: false,
+                        epoch_strategy: epoch_strategy.clone(),
+                        finalized_floor,
+                        peer_control: execution_node.network.clone(),
+                        driver: crate::gossip_v2::PublishOnlySink,
+                        marshal: marshal_mailbox.clone(),
+                    },
+                )
+            })
+            .unzip();
+
         let (dkg_manager, dkg_manager_mailbox) = dkg::manager::init(
             context.child("dkg_manager"),
             dkg::manager::Config {
@@ -352,6 +376,8 @@ where
             feed_mailbox,
             gossip_mailbox,
             gossip_actor,
+            gossip_v2_mailbox,
+            gossip_v2_actor,
         })
     }
 }
@@ -407,6 +433,15 @@ where
             TContext,
             crate::gossip::PublishOnlySink,
             crate::gossip::NetworkPeerControl,
+        >,
+    >,
+    gossip_v2_mailbox: Option<crate::gossip_v2::Mailbox>,
+    /// `tempo/2` for validators, which publish and answer requests.
+    gossip_v2_actor: Option<
+        crate::gossip_v2::Actor<
+            TContext,
+            crate::gossip_v2::PublishOnlySink,
+            crate::gossip_v2::NetworkPeerControl,
         >,
     >,
 }
@@ -500,9 +535,15 @@ where
             self.executor_mailbox,
             Reporters::from((
                 self.dkg_manager_mailbox,
-                Reporters::<crate::feed::Mailbox, crate::gossip::Mailbox>::from((
-                    self.feed_mailbox,
-                    self.gossip_mailbox,
+                Reporters::<
+                    Reporters<crate::feed::Mailbox, crate::gossip::Mailbox>,
+                    crate::gossip_v2::Mailbox,
+                >::from((
+                    Reporters::<crate::feed::Mailbox, crate::gossip::Mailbox>::from((
+                        self.feed_mailbox,
+                        self.gossip_mailbox,
+                    )),
+                    self.gossip_v2_mailbox,
                 )),
             )),
         ));
@@ -522,6 +563,7 @@ where
 
         let feed = self.feed.start();
         let gossip_task = self.gossip_actor.map(crate::gossip::Actor::start);
+        let gossip_v2_task = self.gossip_v2_actor.map(crate::gossip_v2::Actor::start);
 
         let dkg_manager = self.dkg_manager.start(epoch_manager_mailbox, dkg_channel);
 
@@ -537,6 +579,9 @@ where
 
         if let Some(gossip_task) = gossip_task {
             tasks.push(gossip_task);
+        }
+        if let Some(gossip_v2_task) = gossip_v2_task {
+            tasks.push(gossip_v2_task);
         }
 
         // Even a clean actor exit (e.g. marshal losing an acknowledgement) must

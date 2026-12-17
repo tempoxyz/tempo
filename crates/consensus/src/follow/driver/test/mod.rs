@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use commonware_codec::Encode as _;
 use commonware_consensus::{
     Reporter as _,
     marshal::Update,
@@ -12,7 +13,8 @@ use commonware_macros::test_traced;
 use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
 use commonware_utils::{Acknowledgement as _, acknowledgement::Exact};
 use tempo_chainspec::NetworkIdentity;
-use tempo_node::rpc::consensus::Event;
+use tempo_node::{gossip_v2::wire, rpc::consensus::Event};
+use test_case::test_case;
 
 use super::{Config, try_init};
 use crate::{
@@ -22,6 +24,7 @@ use crate::{
         make_certified_block, make_finalization,
     },
     gossip::{CertificateError, CertificateMailbox as _},
+    gossip_v2,
 };
 
 const WAIT_ATTEMPTS: usize = 100;
@@ -2015,5 +2018,59 @@ fn startup_restores_the_scheme_carried_by_an_exact_boundary_floor() {
         assert!(schemes.scoped(Epoch::new(1)).is_some());
         assert!(schemes.scoped(Epoch::new(2)).is_some());
         assert_eq!(marshal.block_reads(), vec![floor]);
+    });
+}
+
+/// A `tempo/2` certificate names its scheme, and the scheme is part of what is
+/// verified. A threshold finalization that names another scheme, or one that
+/// does not decode, is invalid and is not reported to marshal.
+#[test_case(wire::Scheme::MlDsa65, 0)]
+#[test_case(wire::Scheme::Bls12381Threshold, 1)]
+fn tempo_2_certificate_not_in_the_layout_of_its_scheme_is_invalid(
+    scheme: wire::Scheme,
+    truncated: usize,
+) {
+    deterministic::Runner::default().start(|mut context| async move {
+        let rig = start_rig(&mut context).await;
+        let block = make_block(1, None);
+        let finalization = make_finalization(&block, Epoch::zero(), &rig.fixture.schemes).encode();
+
+        let mut frame = vec![0x01, scheme as u8];
+        frame.extend_from_slice(&finalization[..finalization.len() - truncated]);
+        let wire::Message::Finalization(certificate) = wire::decode(&frame.into()).unwrap() else {
+            panic!("frame is a finalization");
+        };
+
+        let result = gossip_v2::CertificateMailbox::process_certificate(&rig.mailbox, certificate)
+            .await
+            .expect("driver should answer");
+
+        assert_eq!(result, Err(gossip_v2::CertificateError::Invalid));
+        assert_eq!(rig.marshal.report_count(), 0);
+    });
+}
+
+/// `tempo/2` credits a peer only for a certificate the driver checked, so the
+/// driver tells it when a round was already verified.
+#[test_traced]
+fn tempo_2_certificate_for_a_verified_round_is_stale() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let rig = start_rig(&mut context).await;
+        let block = make_block(1, None);
+        let finalization = make_finalization(&block, Epoch::zero(), &rig.fixture.schemes);
+        let certificate = wire::Certificate::new(wire::Scheme::Bls12381Threshold, &finalization);
+
+        let result =
+            gossip_v2::CertificateMailbox::process_certificate(&rig.mailbox, certificate.clone())
+                .await
+                .expect("driver should answer");
+        assert_eq!(result, Ok(()));
+        assert_eq!(rig.marshal.report_count(), 1);
+
+        let result = gossip_v2::CertificateMailbox::process_certificate(&rig.mailbox, certificate)
+            .await
+            .expect("driver should answer");
+        assert_eq!(result, Err(gossip_v2::CertificateError::Stale));
+        assert_eq!(rig.marshal.report_count(), 1);
     });
 }

@@ -1,5 +1,5 @@
 use alloy_consensus::BlockHeader as _;
-use commonware_codec::ReadExt as _;
+use commonware_codec::{Copying, DecodeExt as _, ReadExt as _};
 use commonware_consensus::{
     Epochable as _, Heightable as _, marshal,
     simplex::types::Activity,
@@ -12,7 +12,10 @@ use eyre::{OptionExt as _, Report, WrapErr as _, ensure};
 use rand_core::{CryptoRng, Rng};
 use tempo_chainspec::NetworkIdentity;
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
-use tempo_node::rpc::consensus::{CertifiedBlock, Event};
+use tempo_node::{
+    gossip_v2::wire,
+    rpc::consensus::{CertifiedBlock, Event},
+};
 use tokio::{select, sync::mpsc};
 use tracing::{debug, info, instrument, warn};
 
@@ -23,6 +26,7 @@ use crate::{
         CertificateVerificationError, Error as VerificationError, FinalizationVerifier,
     },
     gossip::{Certificate, CertificateError},
+    gossip_v2,
 };
 
 mod state;
@@ -212,6 +216,10 @@ where
                         }
                         Message::Certificate { certificate, response } => {
                             let result = self.process_certificate(*certificate).await;
+                            let _ = response.send(result);
+                        }
+                        Message::CertificateV2 { certificate, response } => {
+                            let result = self.process_certificate_v2(certificate).await;
                             let _ = response.send(result);
                         }
                     }
@@ -404,6 +412,52 @@ where
             .await;
 
         Ok(())
+    }
+
+    /// Decodes a certificate gossiped over `tempo/2` in the layout of its
+    /// scheme, verifies it, and applies it if valid.
+    ///
+    /// Unlike [`Self::process_certificate`], this reports a certificate for a
+    /// round that is already verified as [`gossip_v2::CertificateError::Stale`],
+    /// because `tempo/2` credits a peer only for a certificate that was checked.
+    #[instrument(skip_all, fields(round = %certificate.round()))]
+    async fn process_certificate_v2(
+        &mut self,
+        certificate: wire::Certificate,
+    ) -> eyre::Result<(), gossip_v2::CertificateError> {
+        // Every epoch this node can follow uses the threshold scheme, so a
+        // certificate of another scheme cannot be the one its epoch needs.
+        let certificate = match certificate.scheme() {
+            wire::Scheme::Bls12381Threshold => {
+                match Certificate::decode(Copying(certificate.finalization())) {
+                    Ok(certificate) => certificate,
+                    Err(error) => {
+                        debug!(%error, "certificate does not decode in the layout of its scheme");
+                        return Err(gossip_v2::CertificateError::Invalid);
+                    }
+                }
+            }
+            scheme @ wire::Scheme::MlDsa65 => {
+                debug!(
+                    ?scheme,
+                    "certificate is of a scheme that no followed epoch uses"
+                );
+                return Err(gossip_v2::CertificateError::Invalid);
+            }
+        };
+
+        if certificate.round() <= self.latest_verified_round {
+            return Err(gossip_v2::CertificateError::Stale);
+        }
+
+        self.process_certificate(certificate)
+            .await
+            .map_err(|error| match error {
+                CertificateError::Invalid => gossip_v2::CertificateError::Invalid,
+                CertificateError::NeedsScheme { epoch } => {
+                    gossip_v2::CertificateError::NeedsScheme { epoch }
+                }
+            })
     }
 
     /// Verifies a gossiped certificate and applies it if valid.

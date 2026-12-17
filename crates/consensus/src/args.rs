@@ -405,6 +405,17 @@ pub struct Args {
     )]
     pub gossip_enabled: bool,
 
+    /// Versions of the finalization gossip subprotocol to offer. Two peers
+    /// use the highest version both offer, and exchange no certificates over
+    /// devp2p if they share none. `tempo/2` is offered only if listed here.
+    #[arg(
+        long = "consensus.devp2p.finalizations.versions",
+        value_enum,
+        value_delimiter = ',',
+        default_value = "1"
+    )]
+    pub gossip_versions: Vec<GossipVersion>,
+
     /// Gossiped certificates verified per second, across all peers.
     ///
     /// This bounds work on the follower driver. The same task acknowledges
@@ -461,6 +472,17 @@ pub struct Args {
         help = "Deprecated: the legacy finalized blocks archive has been removed, so this flag no longer has any effect."
     )]
     pub no_legacy_archive: bool,
+}
+
+/// A version of the finalization gossip subprotocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum GossipVersion {
+    /// `tempo/1`: every node sends every certificate to every peer.
+    #[value(name = "1")]
+    V1,
+    /// `tempo/2`: a node sends a certificate only to a peer that asked for it.
+    #[value(name = "2")]
+    V2,
 }
 
 /// A jiff::SignedDuration that checks that the duration is positive and not zero.
@@ -541,6 +563,25 @@ impl Args {
              `--consensus.wait-to-rebroadcast-nullify` ({wait_to_rebroadcast_nullify:?})",
         );
         Ok(())
+    }
+
+    /// Whether the node offers `version` of the finalization gossip
+    /// subprotocol, if it gossips at all.
+    pub fn offers_gossip_version(&self, version: GossipVersion) -> bool {
+        self.gossip_versions.contains(&version)
+    }
+
+    /// Transport settings for `tempo/2`.
+    ///
+    /// Ingest is enabled only for a certified follower because other modes have
+    /// no driver that can verify a certificate.
+    pub fn gossip_v2_transport(&self, following: bool) -> tempo_node::gossip_v2::Config {
+        tempo_node::gossip_v2::Config {
+            ingest: following,
+            peer_frame_rate: self.gossip_peer_frame_rate,
+            frame_queue: GOSSIP_FRAME_QUEUE,
+            route_queue: GOSSIP_ROUTE_QUEUE,
+        }
     }
 
     /// Transport settings for `tempo/1`.
@@ -717,6 +758,26 @@ mod tests {
 
     fn parse(args: &[&str]) -> TestCli {
         TestCli::try_parse_from(std::iter::once("test").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test_case(&["--dev"] => vec![GossipVersion::V1])]
+    #[test_case(&["--dev", "--consensus.devp2p.finalizations.versions=1"] => vec![GossipVersion::V1])]
+    #[test_case(&["--dev", "--consensus.devp2p.finalizations.versions=2"] => vec![GossipVersion::V2])]
+    #[test_case(&["--dev", "--consensus.devp2p.finalizations.versions=1,2"] => vec![GossipVersion::V1, GossipVersion::V2])]
+    #[test_case(&["--dev", "--consensus.devp2p.finalizations.versions=2,1"] => vec![GossipVersion::V2, GossipVersion::V1])]
+    fn gossip_versions(args: &[&str]) -> Vec<GossipVersion> {
+        parse(args).consensus.gossip_versions
+    }
+
+    #[test]
+    fn gossip_versions_reject_unknown_version() {
+        let error = TestCli::try_parse_from([
+            "test",
+            "--dev",
+            "--consensus.devp2p.finalizations.versions=3",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
     }
 
     #[test_case("--consensus.time-to-prepare-proposal-transactions")]

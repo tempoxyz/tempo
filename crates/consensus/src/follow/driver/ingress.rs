@@ -1,11 +1,12 @@
 use commonware_actor::Feedback;
 use commonware_consensus::{Reporter, marshal};
-use tempo_node::rpc::consensus::Event;
+use tempo_node::{gossip_v2::wire, rpc::consensus::Event};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     consensus::Block,
     gossip::{Certificate, CertificateError, CertificateMailbox},
+    gossip_v2,
 };
 
 #[derive(Debug)]
@@ -16,6 +17,11 @@ pub(super) enum Message {
     Certificate {
         certificate: Box<Certificate>,
         response: oneshot::Sender<eyre::Result<(), CertificateError>>,
+    },
+    /// A `tempo/2` certificate waiting to be decoded and verified.
+    CertificateV2 {
+        certificate: wire::Certificate,
+        response: oneshot::Sender<eyre::Result<(), gossip_v2::CertificateError>>,
     },
 }
 
@@ -42,6 +48,23 @@ impl CertificateMailbox for Mailbox {
         // caller receives an error.
         let _ = self.0.send(Message::Certificate {
             certificate: Box::new(certificate),
+            response,
+        });
+        receiver
+    }
+}
+
+/// Routes `tempo/2` certificates to the driver because it owns the epoch schemes.
+impl gossip_v2::CertificateMailbox for Mailbox {
+    fn process_certificate(
+        &self,
+        certificate: wire::Certificate,
+    ) -> oneshot::Receiver<eyre::Result<(), gossip_v2::CertificateError>> {
+        let (response, receiver) = oneshot::channel();
+        // If the driver has stopped, the response sender is dropped and the
+        // caller receives an error.
+        let _ = self.0.send(Message::CertificateV2 {
+            certificate,
             response,
         });
         receiver

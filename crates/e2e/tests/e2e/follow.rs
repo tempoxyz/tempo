@@ -20,6 +20,7 @@ use rand_core::CryptoRng;
 use reth_ethereum::provider::BlockIdReader as _;
 use tempo_alloy::TempoNetwork;
 use tempo_consensus::{
+    GossipVersion,
     feed::FeedStateHandle,
     follow::{self, upstream::in_process},
 };
@@ -30,6 +31,7 @@ use tempo_e2e::{
     setup_validators,
 };
 use tempo_node::rpc::consensus::{ConsensusFeed as _, Event, Query, types::Response};
+use test_case::test_case;
 
 static EPOCH_LENGTH: u64 = 10;
 
@@ -73,6 +75,7 @@ async fn follower_rpc_survives_execution_node_handle_drop() {
                 runtime: _runtime,
                 exit_fut: _exit_fut,
                 gossip: _gossip,
+                gossip_v2: _gossip_v2,
                 executed_state: _executed_state,
             } = execution_node;
 
@@ -167,6 +170,7 @@ struct FollowerBuilder {
     runtime: Option<ExecutionRuntimeHandle>,
     donor: Option<TestingNode<Context>>,
     with_gossip: bool,
+    with_gossip_v2: bool,
     silent_upstream: bool,
 }
 
@@ -182,11 +186,12 @@ impl FollowerBuilder {
         }
     }
 
-    /// Announces `tempo/1` with ingest enabled, so gossiped certificates reach
-    /// the follower's driver.
-    fn gossip(self) -> Self {
+    /// Announces the given versions of the gossip subprotocol with ingest
+    /// enabled, so gossiped certificates reach the follower's driver.
+    fn gossip_versions(self, versions: &[GossipVersion]) -> Self {
         Self {
-            with_gossip: true,
+            with_gossip: versions.contains(&GossipVersion::V1),
+            with_gossip_v2: versions.contains(&GossipVersion::V2),
             ..self
         }
     }
@@ -236,6 +241,7 @@ impl FollowerBuilder {
             runtime,
             donor,
             with_gossip,
+            with_gossip_v2,
             silent_upstream,
         } = self;
         let runtime = runtime.expect("must pass a runtime handle to start a follower");
@@ -258,6 +264,7 @@ impl FollowerBuilder {
             // A follower is the only mode with a driver that can verify an
             // inbound certificate, so it is also the only one that ingests.
             gossip: with_gossip.then(|| tempo_e2e::execution_runtime::gossip_config(true)),
+            gossip_v2: with_gossip_v2.then(|| tempo_e2e::execution_runtime::gossip_v2_config(true)),
             estimator: None,
         };
 
@@ -317,6 +324,13 @@ impl FollowerBuilder {
                 .gossip
                 .take()
                 .map(|transport| tempo_consensus::gossip::Config {
+                    transport,
+                    verify_rate: commonware_utils::NZU32!(32),
+                }),
+            gossip_v2: node
+                .gossip_v2
+                .take()
+                .map(|transport| tempo_consensus::gossip_v2::Config {
                     transport,
                     verify_rate: commonware_utils::NZU32!(32),
                 }),
@@ -412,11 +426,23 @@ fn follower_bootstraps_from_validator() {
 
 /// A follower with no upstream at all still follows the chain.
 ///
-/// Certificates arrive over `tempo/1` gossip and carry only a digest, so every
-/// block body has to come down over devp2p. The upstream answers nothing, which
+/// Certificates arrive over gossip and carry only a digest, so every block
+/// body has to come down over devp2p. The upstream answers nothing, which
 /// leaves those two devp2p paths as the only source of progress.
-#[test_traced]
-fn follower_progresses_over_devp2p_without_upstream() {
+///
+/// The validator and the follower use the highest version both offer. A
+/// follower grafts its one peer only over `tempo/2`, and has no `tempo/2`
+/// metrics at all unless it offers that version.
+#[test_case(&[GossipVersion::V1], &[GossipVersion::V1] => None)]
+#[test_case(&[GossipVersion::V1], &[GossipVersion::V1, GossipVersion::V2] => Some(0))]
+#[test_case(&[GossipVersion::V1, GossipVersion::V2], &[GossipVersion::V1] => None)]
+#[test_case(&[GossipVersion::V2], &[GossipVersion::V1, GossipVersion::V2] => Some(1))]
+#[test_case(&[GossipVersion::V1, GossipVersion::V2], &[GossipVersion::V2] => Some(1))]
+#[test_case(&[GossipVersion::V1, GossipVersion::V2], &[GossipVersion::V1, GossipVersion::V2] => Some(1))]
+fn follower_progresses_over_devp2p_without_upstream(
+    validator_versions: &'static [GossipVersion],
+    follower_versions: &'static [GossipVersion],
+) -> Option<u64> {
     let _ = tempo_eyre::install();
 
     let warmup_height = 5;
@@ -424,7 +450,8 @@ fn follower_progresses_over_devp2p_without_upstream() {
     let setup = Setup::new()
         .how_many_signers(1)
         .epoch_length(EPOCH_LENGTH)
-        .gossip(true);
+        .gossip(validator_versions.contains(&GossipVersion::V1))
+        .gossip_v2(validator_versions.contains(&GossipVersion::V2));
 
     let cfg = deterministic::Config::default().with_seed(setup.seed);
 
@@ -437,7 +464,7 @@ fn follower_progresses_over_devp2p_without_upstream() {
         // heights it missed, and only the upstream serves those by height.
         let follower = Follower::builder()
             .runtime(execution_runtime.handle())
-            .gossip()
+            .gossip_versions(follower_versions)
             .silent_upstream()
             .follow(&mut context, &validators[0])
             .await;
@@ -459,6 +486,80 @@ fn follower_progresses_over_devp2p_without_upstream() {
 
         let finalization = follower.feed.get_finalization(Query::Latest).await.unwrap();
         assert!(finalization.block.number() >= baseline + 10);
+
+        context
+            .to_metrics()
+            .for_scope(&follower)
+            .value::<u64>("gossip_v2_grafts_total")
+    })
+}
+
+/// A follower relays the certificates it verified. A second follower that
+/// knows only the first, and has no upstream either, follows the chain through
+/// it over `tempo/2`.
+#[test_traced]
+fn follower_progresses_through_another_follower_without_upstream() {
+    let _ = tempo_eyre::install();
+
+    let warmup_height = 5;
+
+    let setup = Setup::new()
+        .how_many_signers(1)
+        .epoch_length(EPOCH_LENGTH)
+        .gossip_v2(true);
+
+    let cfg = deterministic::Config::default().with_seed(setup.seed);
+
+    let executor = Runner::from(cfg);
+    executor.start(|mut context| async move {
+        let (mut validators, execution_runtime) = setup_validators(&mut context, setup).await;
+        join_all(validators.iter_mut().map(|v| v.start(&context))).await;
+
+        // Both join at genesis, for the reason given in
+        // `follower_progresses_over_devp2p_without_upstream`.
+        let relay = Follower::builder()
+            .runtime(execution_runtime.handle())
+            .gossip_versions(&[GossipVersion::V2])
+            .silent_upstream()
+            .follow(&mut context, &validators[0])
+            .await;
+        relay.connect_peers(&validators).await;
+
+        let leaf = Follower::builder()
+            .runtime(execution_runtime.handle())
+            .gossip_versions(&[GossipVersion::V2])
+            .silent_upstream()
+            .follow(&mut context, &validators[0])
+            .await;
+        leaf.execution_node
+            .connect_peer(&relay.execution_node)
+            .await;
+
+        wait_for_height(&context, &leaf, warmup_height).await;
+
+        let baseline = context
+            .to_metrics()
+            .for_scope(&leaf)
+            .latest_consensus_height()
+            .expect("follower reports a processed height once it has caught up");
+
+        wait_for_height(&context, &leaf, baseline + 10).await;
+
+        let finalization = leaf.feed.get_finalization(Query::Latest).await.unwrap();
+        assert!(finalization.block.number() >= baseline + 10);
+
+        // The leaf found its one source without asking twice.
+        let metrics = context.to_metrics();
+        assert_eq!(
+            metrics
+                .for_scope(&leaf)
+                .value::<u64>("gossip_v2_grafts_total"),
+            Some(1)
+        );
+        assert_eq!(
+            metrics.for_scope(&relay).value::<u64>("gossip_v2_pushing"),
+            Some(1)
+        );
     });
 }
 
