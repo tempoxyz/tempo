@@ -1,6 +1,7 @@
 use crate::{
     TempoPayloadTypes,
     engine::TempoEngineValidator,
+    evmdb_engine::EvmdbEngineSlot,
     executed_state::{ExecutedState, TempoEngineTreeValidatorBuilder},
     gossip::GossipProtocol,
     network::ETH_VERSIONS,
@@ -35,6 +36,7 @@ use reth_node_builder::{
 use reth_node_core::args::JitArgs;
 use reth_primitives_traits::SealedHeader;
 use reth_provider::providers::ProviderFactoryBuilder;
+use reth_tempodb::TempoDbEnv;
 use reth_rpc_builder::{Identity, RethRpcModule};
 use reth_rpc_eth_api::{
     RpcNodeCore,
@@ -201,6 +203,7 @@ impl TempoNodeArgs {
             enable_parallel: self.builder_parallel,
             build_time_multiplier: self.builder_build_time_multiplier,
             estimator: None,
+            evmdb_slot: None,
         }
     }
 }
@@ -278,6 +281,10 @@ pub struct TempoNode {
     network_builder: TempoNetworkBuilder,
     /// Filled with the engine's in-memory overlay when the node launches.
     executed_state: ExecutedState,
+    /// `--storage.v3` environment enabling the evmdb engine fast path, if any.
+    evmdb_env: Option<Arc<TempoDbEnv>>,
+    /// Slot through which the payload builder reaches the engine's live evmdb state.
+    evmdb_slot: EvmdbEngineSlot,
 }
 
 impl TempoNode {
@@ -289,7 +296,18 @@ impl TempoNode {
             validator_key,
             network_builder: TempoNetworkBuilder::default(),
             executed_state: ExecutedState::default(),
+            evmdb_env: None,
+            evmdb_slot: EvmdbEngineSlot::default(),
         }
+    }
+
+    /// Enables the `--storage.v3` live evmdb engine fast path (zero-BundleState parallel block
+    /// execution and direct trie state roots) over `evmdb_env`, for both the engine validator and
+    /// the payload builder. Without it the node behaves exactly like `--storage.v2`.
+    pub fn with_evmdb_env(mut self, evmdb_env: Arc<TempoDbEnv>) -> Self {
+        self.evmdb_env = Some(evmdb_env);
+        self.payload_builder_builder.evmdb_slot = Some(self.evmdb_slot.clone());
+        self
     }
 
     /// Returns the handle that reads the state of blocks executed by this
@@ -428,12 +446,25 @@ where
     ///
     /// `executed_state` is filled when reth launches the engine.
     pub fn new(validator_key: Option<B256>, executed_state: ExecutedState) -> Self {
+        Self::new_with_evmdb(validator_key, executed_state, None)
+    }
+
+    /// Like [`Self::new`], optionally enabling the `--storage.v3` evmdb engine fast path.
+    pub fn new_with_evmdb(
+        validator_key: Option<B256>,
+        executed_state: ExecutedState,
+        evmdb: Option<(Arc<TempoDbEnv>, EvmdbEngineSlot)>,
+    ) -> Self {
+        let mut tree_validator = TempoEngineTreeValidatorBuilder::new(executed_state);
+        if let Some((env, slot)) = evmdb {
+            tree_validator = tree_validator.with_evmdb_env(env, slot);
+        }
         Self {
             inner: RpcAddOns::new(
                 TempoEthApiBuilder::default(),
                 TempoEngineValidatorBuilder,
                 NoopEngineApiBuilder::default(),
-                TempoEngineTreeValidatorBuilder::new(executed_state),
+                tree_validator,
                 Identity::default(),
                 Default::default(),
             ),
@@ -527,15 +558,26 @@ where
     type AddOns = TempoAddOns<N>;
 
     fn components_builder(&self) -> Self::ComponentsBuilder {
+        let mut payload_builder_builder = self.payload_builder_builder.clone();
+        if self.evmdb_env.is_some() {
+            // Always share the live engine slot, even if the builder settings were replaced.
+            payload_builder_builder.evmdb_slot = Some(self.evmdb_slot.clone());
+        }
         Self::components(
             self.pool_builder.clone(),
-            self.payload_builder_builder.clone(),
+            payload_builder_builder,
             self.network_builder.clone(),
         )
     }
 
     fn add_ons(&self) -> Self::AddOns {
-        TempoAddOns::new(self.validator_key, self.executed_state.clone())
+        TempoAddOns::new_with_evmdb(
+            self.validator_key,
+            self.executed_state.clone(),
+            self.evmdb_env
+                .clone()
+                .map(|env| (env, self.evmdb_slot.clone())),
+        )
     }
 }
 
@@ -1077,6 +1119,9 @@ pub struct TempoPayloadBuilderBuilder {
     /// `None` for a private one using default timing and `build_time_multiplier`.
     /// Inject a shared estimator to use consensus timing and feedback.
     pub estimator: Option<Estimator>,
+    /// Slot of the live `--storage.v3` evmdb engine. When set, payload state roots are computed
+    /// with its direct trie (falling back to the stock path whenever it is not synced).
+    pub evmdb_slot: Option<EvmdbEngineSlot>,
 }
 
 impl Default for TempoPayloadBuilderBuilder {
@@ -1087,6 +1132,7 @@ impl Default for TempoPayloadBuilderBuilder {
             enable_parallel: false,
             build_time_multiplier: BuildTimeMultiplier::default(),
             estimator: None,
+            evmdb_slot: None,
         }
     }
 }
@@ -1137,7 +1183,8 @@ where
         let estimator = self
             .resolve_estimator(EstimatorConfig::default())
             .expect("default timing and a typed build multiplier form valid estimator inputs");
-        Ok(TempoPayloadBuilder::new(
+        let evmdb_slot = self.evmdb_slot.clone();
+        let mut builder = TempoPayloadBuilder::new(
             pool,
             ctx.provider().clone(),
             ctx.task_executor().clone(),
@@ -1151,7 +1198,14 @@ where
                 enable_parallel: self.enable_parallel,
             },
             estimator,
-        ))
+        );
+        if let Some(slot) = evmdb_slot {
+            builder = builder.with_fast_state_root(Arc::new(move |parent_hash, block_num, bundle| {
+                slot.get()
+                    .and_then(|live| live.compute_payload_state_root(parent_hash, block_num, bundle))
+            }));
+        }
+        Ok(builder)
     }
 }
 

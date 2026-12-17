@@ -12,7 +12,14 @@ use reth_storage_api::{
 use reth_storage_overlay::{OverlayManager, OverlayStateProviderFactory};
 use tempo_primitives::TempoPrimitives;
 
-use crate::{TempoNode, engine::EagerHeaderValidatorBuilder, node::TempoEngineValidatorBuilder};
+use crate::{
+    TempoNode,
+    engine::EagerHeaderValidatorBuilder,
+    evmdb_engine::{EvmdbEngineSlot, EvmdbEngineValidatorBuilder},
+    node::TempoEngineValidatorBuilder,
+};
+use reth_tempodb::TempoDbEnv;
+use tempo_evm::TempoEvmConfig;
 
 /// Reads the post-state of blocks that the engine has executed, including
 /// blocks on forks.
@@ -88,7 +95,9 @@ impl ExecutedState {
 /// [`ExecutedState`].
 #[derive(Clone, Debug)]
 pub struct TempoEngineTreeValidatorBuilder {
-    inner: EagerHeaderValidatorBuilder<BasicEngineValidatorBuilder<TempoEngineValidatorBuilder>>,
+    inner: EvmdbEngineValidatorBuilder<
+        EagerHeaderValidatorBuilder<BasicEngineValidatorBuilder<TempoEngineValidatorBuilder>>,
+    >,
     executed_state: ExecutedState,
 }
 
@@ -97,20 +106,31 @@ impl TempoEngineTreeValidatorBuilder {
     /// engine.
     pub fn new(executed_state: ExecutedState) -> Self {
         Self {
-            inner: EagerHeaderValidatorBuilder::default(),
+            inner: EvmdbEngineValidatorBuilder::default(),
             executed_state,
         }
+    }
+
+    /// Enables the `--storage.v3` evmdb zero-BundleState parallel fast path over `evmdb_env`.
+    ///
+    /// The launched engine publishes itself in `slot`, which the payload builder uses to
+    /// compute payload state roots with the same live trie.
+    pub fn with_evmdb_env(mut self, evmdb_env: Arc<TempoDbEnv>, slot: EvmdbEngineSlot) -> Self {
+        self.inner = self.inner.with_evmdb(evmdb_env, slot);
+        self
     }
 }
 
 impl<Node> EngineValidatorBuilder<Node> for TempoEngineTreeValidatorBuilder
 where
     Node: FullNodeComponents<Types = TempoNode>,
-    EagerHeaderValidatorBuilder<BasicEngineValidatorBuilder<TempoEngineValidatorBuilder>>:
-        EngineValidatorBuilder<Node>,
+    Node: FullNodeComponents<Evm = TempoEvmConfig>,
+    EvmdbEngineValidatorBuilder<
+        EagerHeaderValidatorBuilder<BasicEngineValidatorBuilder<TempoEngineValidatorBuilder>>,
+    >: EngineValidatorBuilder<Node>,
 {
-    type EngineValidator = <EagerHeaderValidatorBuilder<
-        BasicEngineValidatorBuilder<TempoEngineValidatorBuilder>,
+    type EngineValidator = <EvmdbEngineValidatorBuilder<
+        EagerHeaderValidatorBuilder<BasicEngineValidatorBuilder<TempoEngineValidatorBuilder>>,
     > as EngineValidatorBuilder<Node>>::EngineValidator;
 
     async fn build_tree_validator(

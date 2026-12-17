@@ -20,6 +20,7 @@ mod handler;
 mod instructions;
 #[cfg(feature = "jit")]
 pub mod jit;
+pub mod parallel;
 #[cfg(test)]
 mod test_utils;
 mod transaction;
@@ -46,6 +47,11 @@ pub use handler::{
     TempoBlockEnv, TempoBlockExt, TempoConfig, TempoConfigSelector, TempoEvmExt, TempoEvmTypes,
     TempoTxResultExt, build_tempo_evm, configurable_account::account_access_gas,
     tempo_execution_config, tempo_opcode_config, tempo_tx_registry,
+};
+pub use parallel::{
+    DIRECT_STORAGE_SHARDS, DeferredTempoFeeManager, DirectBlockStateDiff,
+    TempoDirectParallelBlockOutput, TempoParallelBlockOutput, TempoParallelConfig,
+    TempoParallelExecutor, TempoPublicMixPredictor, TempoStaticInferrer, direct_storage_shard,
 };
 pub use transaction::{ExecutionContext, RecoveredTxEnvelope, TempoAaTx, TempoEvmTx, TempoTxEnv};
 pub use transaction_error::{FeePaymentError, TempoInvalidTransaction};
@@ -104,6 +110,7 @@ pub struct TempoEvmConfig {
     chain_spec: Arc<TempoChainSpec>,
     evm_factory: TempoEvmFactory,
     sender_recovery_cache: Option<SenderRecoveryCache>,
+    superinstructions: bool,
     /// Block assembler used by payload construction.
     pub block_assembler: TempoBlockAssembler,
 }
@@ -130,9 +137,36 @@ impl TempoEvmConfig {
         Self {
             evm_factory: TempoEvmFactory::default(),
             sender_recovery_cache: None,
+            superinstructions: false,
             block_assembler: TempoBlockAssembler::new(chain_spec.clone()),
             chain_spec,
         }
+    }
+
+    /// Enables or disables EVM2 superinstructions (`TierConfig::tempo()`).
+    pub const fn with_superinstructions(mut self, enabled: bool) -> Self {
+        self.superinstructions = enabled;
+        self
+    }
+
+    /// Returns whether EVM2 superinstructions (`TierConfig::tempo()`) are enabled.
+    pub const fn superinstructions(&self) -> bool {
+        self.superinstructions
+    }
+
+    /// Builds the EVM2 [`ExecutionConfig`] for `env`, applying this config's superinstructions
+    /// tier policy.
+    pub fn execution_config(&self, env: &TempoEvmEnv) -> ExecutionConfig<TempoEvmTypes> {
+        let tier = if self.superinstructions {
+            evm2::tier::TierConfig::tempo()
+        } else {
+            evm2::tier::TierConfig {
+                superinstructions: false,
+                compile: false,
+                ..evm2::tier::TierConfig::tempo()
+            }
+        };
+        ExecutionConfig::for_spec_and_version(env.spec, env.version).with_tier(tier)
     }
 
     /// Uses the provided sender recovery cache.
@@ -200,9 +234,10 @@ impl TempoEvmConfig {
     where
         DB: DynDatabase + 'a,
     {
+        let execution_config = self.execution_config(&env);
         #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
         let mut evm = evm2::Evm::new_with_execution_config_and_ext(
-            ExecutionConfig::for_spec_and_version(env.spec, env.version),
+            execution_config,
             env.spec,
             env.block,
             tempo_tx_registry(env.spec.into()),

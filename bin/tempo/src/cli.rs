@@ -55,9 +55,40 @@ pub(crate) fn selection_lacks_consensus(selection: Option<&RpcModuleSelection>) 
         .is_some_and(|selection| !selection.contains(&RethRpcModule::Other("consensus".to_owned())))
 }
 
+/// Storage backend for the execution node database.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum DbBackend {
+    /// Default libmdbx storage backend.
+    #[default]
+    Mdbx,
+    /// Native TempoDB storage backend (zero libmdbx).
+    Tempodb,
+}
+
 // TODO: migrate this to tempo_node eventually.
 #[derive(Debug, Clone, clap::Args)]
 pub struct TempoArgs {
+    /// Enable storage v3 (native TempoDB / zero-libmdbx storage backend).
+    ///
+    /// Primary canonical flag matching Reth's `--storage.v2`. Also supports the
+    /// backwards-compatible `--db.backend tempodb` / `TEMPO_DB_BACKEND=tempodb` alias.
+    #[arg(
+        long = "storage.v3",
+        default_value_t = false,
+        env = "TEMPO_STORAGE_V3"
+    )]
+    pub(crate) storage_v3: bool,
+
+    /// Backwards-compatible alias for selecting the storage backend (`mdbx` or `tempodb`).
+    /// Prefer `--storage.v3` for TempoDB.
+    #[arg(
+        long = "db.backend",
+        value_enum,
+        default_value_t = DbBackend::Mdbx,
+        env = "TEMPO_DB_BACKEND"
+    )]
+    pub(crate) db_backend: DbBackend,
+
     /// Run in follow mode from an upstream node.
     /// If provided without a value, defaults to the RPC URL for the selected chain.
     #[arg(long, value_name = "WEBSOCKET_URL", default_missing_value = "auto", num_args(0..=1), env = "TEMPO_FOLLOW")]
@@ -142,6 +173,11 @@ pub struct TempoArgs {
 }
 
 impl TempoArgs {
+    /// Returns whether the node should use storage v3 (native TempoDB, zero libmdbx).
+    pub fn use_storage_v3(&self) -> bool {
+        self.storage_v3 || self.db_backend == DbBackend::Tempodb
+    }
+
     pub(crate) fn is_following_uncertified(&self) -> bool {
         self.follow.is_some() && self.follow_nocertify
     }
@@ -207,5 +243,35 @@ mod tests {
     #[test]
     fn disabled_transport_does_not_lack_consensus() {
         assert!(!selection_lacks_consensus(None));
+    }
+
+    #[test]
+    fn storage_v3_and_db_backend_alias() {
+        use clap::Parser;
+        use reth_ethereum::cli::Commands;
+
+        let cli = TempoCli::try_parse_from(["tempo", "node", "--dev", "--storage.v3"]).unwrap();
+        let Commands::Node(node) = cli.command else {
+            panic!("expected node command");
+        };
+        assert!(node.ext.storage_v3);
+        assert!(node.ext.use_storage_v3());
+
+        let cli =
+            TempoCli::try_parse_from(["tempo", "node", "--dev", "--db.backend", "tempodb"]).unwrap();
+        let Commands::Node(node) = cli.command else {
+            panic!("expected node command");
+        };
+        assert!(!node.ext.storage_v3);
+        assert_eq!(node.ext.db_backend, DbBackend::Tempodb);
+        assert!(node.ext.use_storage_v3());
+
+        let cli = TempoCli::try_parse_from(["tempo", "node", "--dev"]).unwrap();
+        let Commands::Node(node) = cli.command else {
+            panic!("expected node command");
+        };
+        assert!(!node.ext.storage_v3);
+        assert_eq!(node.ext.db_backend, DbBackend::Mdbx);
+        assert!(!node.ext.use_storage_v3());
     }
 }

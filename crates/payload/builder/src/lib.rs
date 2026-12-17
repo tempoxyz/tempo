@@ -124,6 +124,22 @@ impl PayloadTransactions {
     }
 }
 
+/// Optional fast post-state root hook: given `(parent_hash, block_number, bundle)`, returns the
+/// exact post-block state root, or `None` if the hook cannot answer (callers must then use the
+/// regular state-root path).
+pub type FastStateRootFn =
+    Arc<dyn Fn(B256, u64, &reth_evm::BundleState) -> Option<B256> + Send + Sync>;
+
+/// Cloneable, debuggable wrapper around a [`FastStateRootFn`].
+#[derive(Clone)]
+pub struct FastStateRootHook(pub FastStateRootFn);
+
+impl std::fmt::Debug for FastStateRootHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FastStateRootHook(..)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TempoPayloadBuilder<Provider> {
     pool: TempoTransactionPool<Provider>,
@@ -138,6 +154,8 @@ pub struct TempoPayloadBuilder<Provider> {
     /// One [`tempo_payload_types::BuildPlan`] is taken from it per paced build,
     /// and the finished build's replayable work is reported back to it.
     estimator: Estimator,
+    /// Optional fast state-root hook consulted right before the provider state-root fallback.
+    fast_state_root: Option<FastStateRootHook>,
 }
 
 /// Runtime settings for the Tempo payload builder.
@@ -201,7 +219,15 @@ impl<Provider> TempoPayloadBuilder<Provider> {
             metrics: TempoPayloadBuilderMetrics::default(),
             cache_metrics: CachedStateMetrics::zeroed(CachedStateMetricsSource::Builder),
             estimator,
+            fast_state_root: None,
         }
+    }
+
+    /// Installs a [`FastStateRootFn`] that is tried right before the provider state-root
+    /// fallback. It never replaces the sparse-trie result and must return the exact state root.
+    pub fn with_fast_state_root(mut self, fast_state_root: FastStateRootFn) -> Self {
+        self.fast_state_root = Some(FastStateRootHook(fast_state_root));
+        self
     }
 }
 
@@ -871,6 +897,12 @@ where
             (parent_header.state_root(), Arc::new(Default::default()))
         } else if let Some(outcome) = state_root_outcome {
             (outcome.state_root, outcome.trie_updates)
+        } else if let Some(fast_root) = self
+            .fast_state_root
+            .as_ref()
+            .and_then(|hook| (hook.0)(parent_header.hash(), block_number, execution_state))
+        {
+            (fast_root, Arc::new(Default::default()))
         } else {
             let (state_root, trie_updates) = finish_provider
                 .state_root_with_updates((*hashed_state).clone())
