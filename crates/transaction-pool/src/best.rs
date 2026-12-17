@@ -8,6 +8,7 @@ use alloy_primitives::{
 use evm2::evm::{StateChangeSink, StateChangeSource, StorageChange};
 use reth_evm::BlockTransactionResult;
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
+use reth_storage_api::StateProvider;
 use reth_transaction_pool::{
     BestTransactions, ValidPoolTransaction, error::InvalidPoolTransactionError,
 };
@@ -233,6 +234,17 @@ impl FeePayerBudgets {
             }
         }
         false
+    }
+}
+
+/// Reads a TIP-20 balance slot for [`FeePayerBudgets::try_reserve`], or `None` if the read fails.
+pub fn read_fee_balance(state: &dyn StateProvider, token: Address, slot: U256) -> Option<U256> {
+    match state.storage(token, slot.into()) {
+        Ok(value) => Some(value.unwrap_or_default()),
+        Err(err) => {
+            tracing::trace!(target: "txpool", %err, %token, "failed to read fee payer balance");
+            None
+        }
     }
 }
 

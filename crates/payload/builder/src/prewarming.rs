@@ -8,19 +8,18 @@ use std::{
 };
 
 use alloy_consensus::transaction::Recovered;
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256};
 use reth_engine_tree::tree::{CachedStateProvider, SavedCache};
 use reth_evm::{BlockExecutorFactory, EvmEnv, EvmEnvFor, database::StateProviderDatabase};
-use reth_storage_api::{
-    EvmStateProviderBox, StateProvider as _, StateProviderBox, StateProviderFactory,
-};
+use reth_storage_api::{EvmStateProviderBox, StateProvider as _, StateProviderFactory};
 use reth_tasks::{TaskExecutor, WorkerStatefulPool};
 use reth_transaction_pool::{
     BestTransactions, PoolTransaction, error::InvalidPoolTransactionError,
 };
 use tempo_evm::{ExpiringNonceReplay, StorageActionReplay, TempoEvmConfig, evm::TempoEvm};
 use tempo_transaction_pool::{
-    AASequenceId, FeePayerBudgets, StateAwarePoolTransaction, best::BestTransaction,
+    AASequenceId, FeePayerBudgets, StateAwarePoolTransaction,
+    best::{BestTransaction, read_fee_balance},
 };
 use tracing::{instrument, trace};
 
@@ -95,7 +94,17 @@ impl BestTransactionsPrewarming {
     {
         let stateful_pool = WorkerStatefulPool::new(executor.prewarming_pool().clone());
         let pool = &stateful_pool;
-        let parent_state = ctx.prewarm.parent_state();
+        let parent_state = match ctx
+            .prewarm
+            .provider
+            .state_by_block_hash(ctx.prewarm.parent_hash)
+        {
+            Ok(state) => Some(state),
+            Err(err) => {
+                trace!(target: "payload_builder", %err, "failed to open parent state for fee payer budgets");
+                None
+            }
+        };
 
         pool.in_place_scope(|scope| {
             if ctx.prewarm.parallel {
@@ -118,12 +127,6 @@ impl BestTransactionsPrewarming {
                     None
                 };
 
-                // Transactions their fee payer can't fund alongside earlier ones are still forwarded,
-                // but not executed, so one payer can't make prewarming run more than it pays for.
-                let fundable = ctx.fee_payer_budgets.try_reserve(&tx, |token, slot| {
-                    balance_of(parent_state.as_ref()?, token, slot)
-                });
-
                 let parallel = ctx.prewarm.parallel;
                 let prewarm = ctx.prewarm.clone();
                 let commands_tx = ctx.commands_tx.clone();
@@ -136,6 +139,11 @@ impl BestTransactionsPrewarming {
                         .transactions_tx
                         .send(Some(PrewarmedTransaction::without_replay(tx.clone())));
                 }
+
+                // Read after forwarding, so a cold balance read never delays the builder.
+                let fundable = ctx.fee_payer_budgets.try_reserve(&tx, |token, slot| {
+                    read_fee_balance(parent_state.as_deref()?, token, slot)
+                });
 
                 scope.spawn(move |_| {
                     let tx = if fundable {
@@ -414,22 +422,6 @@ where
         }
     }
 
-    /// Returns the parent state, or `None` if it can't be opened.
-    fn parent_state(&self) -> Option<StateProviderBox> {
-        match self.provider.state_by_block_hash(self.parent_hash) {
-            Ok(state) => Some(state),
-            Err(err) => {
-                trace!(
-                    target: "payload_builder",
-                    %err,
-                    parent_hash = ?self.parent_hash,
-                    "failed to open parent state for fee payer budgets"
-                );
-                None
-            }
-        }
-    }
-
     pub(crate) fn evm_for_ctx(&self) -> PrewarmEvmState {
         let state_provider = match self.provider.state_by_block_hash(self.parent_hash) {
             Ok(provider) => provider,
@@ -485,17 +477,6 @@ impl<Provider> PrewarmingExecutionContext<Provider> {
 
     pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Reads a TIP-20 balance slot from `state`, or `None` if the read fails.
-fn balance_of(state: &StateProviderBox, token: Address, slot: U256) -> Option<U256> {
-    match state.storage(token, slot.into()) {
-        Ok(value) => Some(value.unwrap_or_default()),
-        Err(err) => {
-            trace!(target: "payload_builder", %err, %token, "failed to read fee payer balance");
-            None
-        }
     }
 }
 
@@ -854,6 +835,70 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn transactions_over_fee_payer_budget_are_forwarded_in_order_without_replay() {
+        for parallel in [false, true] {
+            let executor = TaskExecutor::test();
+            let payer = Address::random();
+            // Nonzero max fees in pathUSD, which the empty parent state can't cover.
+            let txs = (0..4u64)
+                .map(|nonce_key| {
+                    let tx = TempoTransaction {
+                        chain_id: 42431,
+                        fee_token: Some(PATH_USD_ADDRESS),
+                        max_fee_per_gas: 1,
+                        gas_limit: 500_000,
+                        calls: vec![Call::new(Address::random(), Bytes::new())],
+                        nonce_key: U256::from(nonce_key + 1),
+                        ..Default::default()
+                    };
+                    let envelope =
+                        TempoTxEnvelope::AA(tx.into_signed(Signature::test_signature().into()));
+                    let pooled =
+                        TempoPooledTransaction::new(Recovered::new_unchecked(envelope, payer));
+                    pooled.set_resolved_fee_token(tempo_evm::ResolvedFeeToken::Selected(
+                        PATH_USD_ADDRESS,
+                    ));
+                    assert!(pooled.fee_balance_slot().is_some());
+                    assert!(!pooled.fee_token_cost().is_zero());
+                    Arc::new(ValidPoolTransaction {
+                        transaction_id: TransactionId::new(0u64.into(), 0),
+                        transaction: pooled,
+                        propagate: true,
+                        timestamp: Instant::now(),
+                        origin: TransactionOrigin::External,
+                        authority_ids: None,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let expected = txs.iter().map(|tx| *tx.hash()).collect::<Vec<_>>();
+            let log = Arc::new(Mutex::new(TestLog::default()));
+
+            let mut prewarming = TestPrewarming {
+                prewarming: Some(BestTransactionsPrewarming::new(
+                    prewarming_context(executor.clone(), parallel),
+                    TestBestTransactions::new(txs, log),
+                    &[],
+                )),
+                executor,
+            };
+            let mut actual = (0..expected.len())
+                .map(|_| {
+                    let prewarmed = prewarming.next().expect("transaction");
+                    assert!(prewarmed.replay.is_none());
+                    *prewarmed.tx.hash()
+                })
+                .collect::<Vec<_>>();
+            // Parallel results arrive in completion order.
+            let mut expected = expected;
+            if parallel {
+                actual.sort();
+                expected.sort();
+            }
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
