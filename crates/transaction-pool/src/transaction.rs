@@ -734,14 +734,6 @@ pub enum TempoPoolTransactionError {
     )]
     Keychain(&'static str),
 
-    /// A pool transaction attempted to use the subblock nonce-key prefix.
-    ///
-    /// Thrown after validation when a transaction has a non-zero nonce key whose
-    /// prefix is reserved for validator subblock transactions, which are
-    /// not accepted from the public pool.
-    #[error("Tempo Transaction with subblock nonce key prefix aren't supported in the pool")]
-    SubblockNonceKey,
-
     /// An AA transaction has too many Tempo authorizations.
     ///
     /// Thrown during pool admission when the AA transaction's authorization list
@@ -938,8 +930,7 @@ impl PoolTransactionError for TempoPoolTransactionError {
             // differently.
             | Self::TooManyAuthorizations { .. }
             | Self::Keychain(_) => false,
-            Self::SubblockNonceKey
-            | Self::TooManyCalls { .. }
+            Self::TooManyCalls { .. }
             | Self::CallInputTooLarge { .. }
             | Self::WebAuthnSignatureTooLarge { .. }
             | Self::TooManyAccessListAccounts { .. }
@@ -1705,7 +1696,7 @@ mod tests {
     #[test_case(TempoPoolTransactionError::WebAuthnSignatureTooLarge { size: 2049, max_allowed: 2048 } => true)]
     // Tempo intrinsic gas reads state, e.g. the caller's nonce for a 2D-nonce CREATE.
     #[test_case(TempoPoolTransactionError::Evm(HandlerError::IntrinsicGasTooLow { got: 21_000, required: 271_000 }) => false)]
-    #[test_case(TempoPoolTransactionError::SubblockNonceKey => true)]
+    #[test_case(TempoPoolTransactionError::Evm(HandlerError::external(TempoInvalidTransaction::SubblockTransactionsDisabled)) => false)]
     #[test_case(TempoPoolTransactionError::Evm(HandlerError::external(TempoInvalidTransaction::CallsValidation("calls error"))) => true)]
     fn test_is_bad_transaction(err: TempoPoolTransactionError) -> bool {
         err.is_bad_transaction()

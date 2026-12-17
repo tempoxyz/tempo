@@ -90,7 +90,7 @@ pub enum TempoInvalidTransaction {
     #[error("expiring nonce transaction must have nonce == 0 before T12")]
     ExpiringNonceNonceNotZero,
 
-    /// The nonce key uses the reserved subblock prefix.
+    /// The nonce key uses the subblock prefix, reserved before T16.
     #[error("subblock transactions are not supported")]
     SubblockTransactionsDisabled,
 
@@ -289,7 +289,6 @@ impl TempoInvalidTransaction {
             | Self::ValueTransferNotAllowedInAATx
             | Self::ExpiringNonceMissingTxEnv
             | Self::ExpiringNonceMissingValidBefore
-            | Self::SubblockTransactionsDisabled
             | Self::LegacyKeychainSignature
             | Self::CallsValidation(_) => true,
 
@@ -308,6 +307,7 @@ impl TempoInvalidTransaction {
             | Self::CollectFeePreTx(_)
             | Self::NonceManagerError(_)
             | Self::V2KeychainBeforeActivation
+            | Self::SubblockTransactionsDisabled
             | Self::RootKeyRetired { .. }
             | Self::AccessKeyCannotAuthorizeOtherKeys
             | Self::KeyAuthorizationNotSignedByRoot { .. } => false,
