@@ -298,16 +298,20 @@ impl AA2dPool {
                 .by_id
                 .get(&AA2dTransactionId::new(tx_id.seq_id, tx_id.nonce - 1))
                 .is_some_and(|tx| tx.is_pending());
-        if let Some(fee_token) = self.txs_by_untrusted_fee_token.at_capacity(
+        let at_capacity = self.txs_by_untrusted_fee_token.at_capacity(
             &transaction.transaction,
             queued,
             self.by_id.get(&tx_id).map(Arc::as_ref),
-        ) {
-            return Err(PoolError::new(
-                *transaction.hash(),
-                PoolErrorKind::SpammerExceededCapacity(fee_token),
-            ));
-        }
+        );
+        let stuck = at_capacity
+            .map(|fee_token| {
+                self.stuck_untrusted_fee_token_tx(
+                    &transaction,
+                    fee_token,
+                    tx_id.nonce == on_chain_nonce,
+                )
+            })
+            .transpose()?;
 
         // At the per-authority limit, the on-chain nonce of a lane whose transactions wait behind
         // a gap is still added, which makes them executable, in place of the lane's highest nonce.
@@ -520,11 +524,17 @@ impl AA2dPool {
                 self.notify_new_pending(promoted_tx);
             }
 
+            // `stuck` is only set for the on-chain nonce, which is always inserted as pending.
+            let mut discarded = self.remove_transactions(stuck.iter());
+            self.metrics.inc_removed(discarded.len());
+            discarded.extend(evicted);
+            discarded.extend(self.discard());
+
             return Ok(AddedTransaction::Pending(AddedPendingTransaction {
                 transaction,
                 replaced: replaced.map(|tx| tx.inner.transaction.clone()),
                 promoted: promoted.into_iter().map(|tx| tx.transaction).collect(),
-                discarded: evicted.into_iter().chain(self.discard()).collect(),
+                discarded,
             }));
         }
 
@@ -549,12 +559,9 @@ impl AA2dPool {
         let tx_hash = *transaction.hash();
         let expiring_nonce_hash = transaction.transaction.precomputed_expiring_nonce_hash();
 
-        let expiring_nonce_entry = match self.expiring_nonce_txs.entry(expiring_nonce_hash) {
-            hash_map::Entry::Occupied(_) => {
-                return Err(PoolError::new(tx_hash, PoolErrorKind::AlreadyImported));
-            }
-            hash_map::Entry::Vacant(entry) => entry,
-        };
+        if self.expiring_nonce_txs.contains_key(&expiring_nonce_hash) {
+            return Err(PoolError::new(tx_hash, PoolErrorKind::AlreadyImported));
+        }
 
         // Check the per-authority limit
         if let Some(authority) = self
@@ -566,15 +573,11 @@ impl AA2dPool {
                 PoolErrorKind::SpammerExceededCapacity(authority),
             ));
         }
-        if let Some(fee_token) =
-            self.txs_by_untrusted_fee_token
-                .at_capacity(&transaction.transaction, false, None)
-        {
-            return Err(PoolError::new(
-                tx_hash,
-                PoolErrorKind::SpammerExceededCapacity(fee_token),
-            ));
-        }
+        let stuck = self
+            .txs_by_untrusted_fee_token
+            .at_capacity(&transaction.transaction, false, None)
+            .map(|fee_token| self.stuck_untrusted_fee_token_tx(&transaction, fee_token, true))
+            .transpose()?;
         self.txs_by_authority.add(&transaction.transaction);
         self.txs_by_untrusted_fee_token
             .add(&transaction.transaction, true);
@@ -597,7 +600,8 @@ impl AA2dPool {
         };
 
         // Insert into expiring nonce map and by_hash
-        expiring_nonce_entry.insert(pending_tx);
+        self.expiring_nonce_txs
+            .insert(expiring_nonce_hash, pending_tx);
         self.expiring_nonce_eviction_order.insert(eviction_key);
         if let Some(slot) = transaction.transaction.expiring_nonce_slot() {
             let previous = self
@@ -623,13 +627,58 @@ impl AA2dPool {
             let _ = self.new_transaction_notifier.send(pending_tx);
         }
 
+        let mut discarded = self.remove_transactions(stuck.iter());
+        self.metrics.inc_removed(discarded.len());
+        discarded.extend(self.discard());
+
         // Expiring nonce transactions are always immediately pending
         Ok(AddedTransaction::Pending(AddedPendingTransaction {
             transaction,
             replaced: None,
             promoted: vec![],
-            discarded: self.discard(),
+            discarded,
         }))
+    }
+
+    /// Returns the transaction that makes room for `transaction`, whose untrusted `fee_token` is
+    /// at its limit: a pending one paying with the same token that can't execute at the base fee,
+    /// because it or the transaction at its lane's on-chain nonce can't pay it.
+    ///
+    /// Only an `executable` transaction that pays the base fee takes such a slot, so that
+    /// transactions the base fee keeps out of blocks can't hold every slot of a token.
+    fn stuck_untrusted_fee_token_tx(
+        &self,
+        transaction: &ValidPoolTransaction<TempoPooledTransaction>,
+        fee_token: Address,
+        executable: bool,
+    ) -> PoolResult<TxHash> {
+        let base_fee = u128::from(self.base_fee);
+        let is_stuck = |hash: &TxHash| {
+            let Some(tx) = self.by_hash.get(hash) else {
+                return false;
+            };
+            if tx.transaction.is_expiring_nonce() {
+                return tx.max_fee_per_gas() < base_fee;
+            }
+            let id = tx.transaction.lane_transaction_id();
+            self.by_id.get(&id).is_some_and(|tx| tx.is_pending())
+                && self
+                    .independent_transactions
+                    .get(&id.seq_id)
+                    .is_some_and(|head| head.transaction.max_fee_per_gas() < base_fee)
+        };
+        (executable && transaction.max_fee_per_gas() >= base_fee)
+            .then(|| self.txs_by_untrusted_fee_token.txs(&fee_token))
+            .into_iter()
+            .flatten()
+            .find(|hash| is_stuck(hash))
+            .copied()
+            .ok_or_else(|| {
+                PoolError::new(
+                    *transaction.hash(),
+                    PoolErrorKind::SpammerExceededCapacity(fee_token),
+                )
+            })
     }
 
     /// Returns how many pending and queued transactions are in the pool.
@@ -6618,6 +6667,118 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(err.kind, PoolErrorKind::SpammerExceededCapacity(token) if token == fee_token)
+        );
+        pool.assert_invariants();
+    }
+
+    fn untrusted_fee_cap_tx(
+        sender: Address,
+        nonce_key: U256,
+        nonce: u64,
+        fee_token: Address,
+        max_fee: u128,
+    ) -> Arc<ValidPoolTransaction<TempoPooledTransaction>> {
+        let tx = TxBuilder::aa(sender)
+            .nonce_key(nonce_key)
+            .nonce(nonce)
+            .fee_token(fee_token)
+            .max_fee(max_fee)
+            .max_priority_fee(0)
+            .build();
+        tx.set_untrusted_fee_token(fee_token);
+        Arc::new(wrap_valid_tx(tx, TransactionOrigin::External))
+    }
+
+    #[test_case::test_case(U256::ZERO)]
+    #[test_case::test_case(U256::ONE)]
+    #[test_case::test_case(U256::MAX)]
+    fn untrusted_fee_token_limit_replaces_underpriced(nonce_key: U256) {
+        let mut pool = AA2dPool::default();
+        pool.set_base_fee(10);
+        let fee_token = Address::random();
+        for _ in 0..MAX_TXS_PER_UNTRUSTED_FEE_TOKEN {
+            let tx = untrusted_fee_cap_tx(Address::random(), nonce_key, 0, fee_token, 9);
+            pool.add_transaction(tx, 0, TempoHardfork::T1).unwrap();
+        }
+
+        // Another transaction that can't pay the base fee is rejected.
+        let tx = untrusted_fee_cap_tx(Address::random(), nonce_key, 0, fee_token, 9);
+        let err = pool.add_transaction(tx, 0, TempoHardfork::T1).unwrap_err();
+        assert!(
+            matches!(err.kind, PoolErrorKind::SpammerExceededCapacity(token) if token == fee_token)
+        );
+
+        // One that pays it takes the slot of one that can't.
+        for _ in 0..MAX_TXS_PER_UNTRUSTED_FEE_TOKEN {
+            let tx = untrusted_fee_cap_tx(Address::random(), nonce_key, 0, fee_token, 10);
+            let added = pool.add_transaction(tx, 0, TempoHardfork::T1).unwrap();
+            let AddedTransaction::Pending(added) = added else {
+                panic!("expected a pending transaction");
+            };
+            assert_eq!(added.discarded.len(), 1);
+            assert_eq!(added.discarded[0].max_fee_per_gas(), 9);
+        }
+        assert_eq!(
+            pool.pending_and_queued_txn_count(),
+            (MAX_TXS_PER_UNTRUSTED_FEE_TOKEN, 0)
+        );
+
+        // With every slot paying the base fee, the token is at its limit again.
+        let tx = untrusted_fee_cap_tx(Address::random(), nonce_key, 0, fee_token, 10);
+        let err = pool.add_transaction(tx, 0, TempoHardfork::T1).unwrap_err();
+        assert!(
+            matches!(err.kind, PoolErrorKind::SpammerExceededCapacity(token) if token == fee_token)
+        );
+        pool.assert_invariants();
+    }
+
+    #[test]
+    fn untrusted_fee_token_limit_replaces_transaction_behind_underpriced_lane() {
+        let mut pool = AA2dPool::default();
+        pool.set_base_fee(10);
+        let fee_token = Address::random();
+
+        // A lane whose first transaction pays with a trusted token but not the base fee: the
+        // one behind it is pending and pays the base fee, yet can't execute.
+        let sender = Address::random();
+        let head = TxBuilder::aa(sender)
+            .nonce_key(U256::ONE)
+            .max_fee(9)
+            .max_priority_fee(0)
+            .build();
+        pool.add_transaction(
+            Arc::new(wrap_valid_tx(head, TransactionOrigin::External)),
+            0,
+            TempoHardfork::T1,
+        )
+        .unwrap();
+        let blocked = untrusted_fee_cap_tx(sender, U256::ONE, 1, fee_token, 10);
+        let blocked_hash = *blocked.hash();
+        pool.add_transaction(blocked, 0, TempoHardfork::T1).unwrap();
+        for _ in 1..MAX_TXS_PER_UNTRUSTED_FEE_TOKEN {
+            let tx = untrusted_fee_cap_tx(Address::random(), U256::ONE, 0, fee_token, 10);
+            pool.add_transaction(tx, 0, TempoHardfork::T1).unwrap();
+        }
+
+        // A transaction behind a pending one is not known to be executable, so it is rejected.
+        let follower = untrusted_fee_cap_tx(sender, U256::ONE, 2, fee_token, 10);
+        let err = pool
+            .add_transaction(follower, 0, TempoHardfork::T1)
+            .unwrap_err();
+        assert!(
+            matches!(err.kind, PoolErrorKind::SpammerExceededCapacity(token) if token == fee_token)
+        );
+
+        let tx = untrusted_fee_cap_tx(Address::random(), U256::ONE, 0, fee_token, 10);
+        let added = pool.add_transaction(tx, 0, TempoHardfork::T1).unwrap();
+        let AddedTransaction::Pending(added) = added else {
+            panic!("expected a pending transaction");
+        };
+        assert_eq!(added.discarded.len(), 1);
+        assert_eq!(*added.discarded[0].hash(), blocked_hash);
+        assert_eq!(
+            pool.pending_and_queued_txn_count(),
+            (MAX_TXS_PER_UNTRUSTED_FEE_TOKEN + 1, 0)
         );
         pool.assert_invariants();
     }
