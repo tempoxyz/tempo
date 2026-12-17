@@ -606,7 +606,10 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                         path = ?evmdb_dir,
                         "Opening TempoDB (--storage.v3) evmdb-disk backend (zero libmdbx)"
                     );
-                    reth_tempodb::TempoDb::Evmdb(Arc::new(reth_tempodb::TempoDbEnv::open(&evmdb_dir)?))
+                    reth_tempodb::TempoDb::Evmdb(Arc::new(reth_tempodb::TempoDbEnv::open_with_config(
+                        &evmdb_dir,
+                        storage_v3_node_config(),
+                    )?))
                 } else {
                     let db_path = data_dir.db();
                     info!(path = ?db_path, "Opening MDBX (--storage.v2) database");
@@ -964,6 +967,20 @@ async fn stop_consensus(token: &CancellationToken, consensus_dead: oneshot::Rece
     }
 }
 
+/// L0 size used while migrating, so the import writes a few large slabs rather than thousands of
+/// 64 MiB ones.
+const MIGRATION_MAX_L0_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// `storage.v3` store configuration for running a node.
+///
+/// Reth's `AccountsTrie` and `StoragesTrie` tables are stored so state roots stay incremental,
+/// and automatic L1 -> L2 compaction is disabled because it rewrites every slab into one in memory.
+fn storage_v3_node_config() -> reth_tempodb::TempoDbConfig {
+    reth_tempodb::TempoDbConfig::default()
+        .with_skip_trie_writes(false)
+        .with_l1_compaction_trigger(0)
+}
+
 /// Automatically migrates an existing MDBX (v2) datadir at `mdbx_dir` into an `evmdb-disk`
 /// (`--storage.v3`) directory at `evmdb_dir`, leaving `static_files/`, `rocksdb/`, and
 /// `db/mdbx.dat` completely untouched.
@@ -1034,7 +1051,11 @@ pub fn migrate_v2_to_v3(
         .tx()
         .wrap_err("failed to open read-only MDBX transaction")?;
 
-    let tempodb = reth_tempodb::TempoDbEnv::open(evmdb_dir).wrap_err_with(|| {
+    let tempodb = reth_tempodb::TempoDbEnv::open_with_config(
+        evmdb_dir,
+        storage_v3_node_config().with_max_l0_bytes(MIGRATION_MAX_L0_BYTES),
+    )
+    .wrap_err_with(|| {
         format!(
             "failed to open destination evmdb-disk store at {}",
             evmdb_dir.display()
@@ -1052,6 +1073,12 @@ pub fn migrate_v2_to_v3(
         .wrap_err("failed migrating HashedStorages")?;
     let bytecodes = stream_table::<tables::Bytecodes>(&mdbx_tx, &tempodb)
         .wrap_err("failed migrating Bytecodes")?;
+    // Keep reth's stored trie nodes so state roots are computed incrementally instead of from
+    // every hashed leaf on each block.
+    let accounts_trie = stream_table::<tables::PackedAccountsTrie>(&mdbx_tx, &tempodb)
+        .wrap_err("failed migrating AccountsTrie")?;
+    let storages_trie = stream_table::<tables::PackedStoragesTrie>(&mdbx_tx, &tempodb)
+        .wrap_err("failed migrating StoragesTrie")?;
 
     // Stream canonical indices, headers, bodies, txs, receipts, history, changesets, and metadata.
     let _ = stream_table::<tables::CanonicalHeaders>(&mdbx_tx, &tempodb)?;
@@ -1134,6 +1161,8 @@ pub fn migrate_v2_to_v3(
         hashed_accounts,
         hashed_storages,
         bytecodes,
+        accounts_trie,
+        storages_trie,
         checkpoint_block = receipt.checkpoint_block,
         flushed_entries = receipt.flushed_entries,
         flushed_bytes = receipt.flushed_bytes,
