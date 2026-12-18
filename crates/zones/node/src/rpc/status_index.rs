@@ -11,12 +11,12 @@ use alloy_sol_types::SolEvent as _;
 use eyre::{OptionExt as _, WrapErr as _};
 use futures::StreamExt as _;
 use reth_provider::{BlockReader, CanonStateSubscriptions, ProviderError, PruneCheckpointReader};
-use reth_prune_types::{PruneCheckpoint, PruneSegment};
+use reth_prune_types::{MINIMUM_UNWIND_SAFE_DISTANCE, PruneCheckpoint, PruneSegment};
 use reth_storage_api::StateProviderFactory;
 use tempo_alloy::TempoNetwork;
 use tempo_contracts::zones::{LegacyTempoAdvanced, TempoAdvanced, ZONE_INBOX_ADDRESS};
 use tempo_primitives::{Block, TempoReceipt};
-use tracing::{debug, error, instrument, warn};
+use tracing::{error, instrument, warn};
 use zone_l1::{TempoStateExt as _, rpc::TIMEOUT};
 use zone_rpc::status::{IndexedBlock, StatusIndex};
 
@@ -26,6 +26,8 @@ pub(crate) const STATUS_INDEX_DIR_NAME: &str = "zone-status";
 const PORTAL_LOG_BLOCK_CHUNK: u64 = 5_000;
 /// Delay before retrying after a failed local or Tempo read.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Portal log queries that succeed in a row before the range a query spans doubles again.
+const PORTAL_LOG_GROW_AFTER: u32 = 16;
 
 /// Applies every canonical Zone block after the index's head to `index`, from Zone genesis
 /// when it is empty, with the portal logs of the Tempo blocks each one imports. Runs until the
@@ -173,24 +175,35 @@ where
     }
 }
 
-/// Whether the node pruned the receipts of Zone block `number`. Only a prune checkpoint at or past
-/// the block proves it: a block that is reorged out and back while it is read also misses its
-/// receipts, and a retry reads them.
-fn receipts_pruned(provider: &impl PruneCheckpointReader, number: u64) -> eyre::Result<bool> {
-    Ok(prunes(
+/// Whether the node pruned the receipts of Zone block `number`. A block that is reorged out and back
+/// while it is read also misses its receipts, and a retry reads them, so only the node's pruning
+/// proves it.
+fn receipts_pruned(
+    provider: &(impl PruneCheckpointReader + BlockReader),
+    number: u64,
+) -> eyre::Result<bool> {
+    Ok(pruned(
         provider.get_prune_checkpoint(PruneSegment::Receipts)?,
-        number,
-    ) || prunes(
         provider.get_prune_checkpoint(PruneSegment::ContractLogs)?,
         number,
+        provider.best_block_number()?,
     ))
 }
 
-/// Whether `checkpoint` is at or past block `number`.
-fn prunes(checkpoint: Option<PruneCheckpoint>, number: u64) -> bool {
-    checkpoint
+/// Whether a node with these `Receipts` and `ContractLogs` prune checkpoints and head `best` pruned
+/// receipts of block `number`. Receipt pruning removes every receipt through its checkpoint.
+/// Contract log filtering removes the receipts of other contracts through
+/// [`MINIMUM_UNWIND_SAFE_DISTANCE`] blocks below the head, past its own checkpoint.
+fn pruned(
+    receipts: Option<PruneCheckpoint>,
+    contract_logs: Option<PruneCheckpoint>,
+    number: u64,
+    best: u64,
+) -> bool {
+    receipts
         .and_then(|checkpoint| checkpoint.block_number)
         .is_some_and(|pruned| pruned >= number)
+        || (contract_logs.is_some() && number.saturating_add(MINIMUM_UNWIND_SAFE_DISTANCE) <= best)
 }
 
 /// The node pruned the state or receipts of a Zone block the index has not applied, so the index
@@ -212,11 +225,13 @@ struct PortalLogs {
     end: u64,
     /// Every portal log in Tempo blocks `from..end`, in chain order.
     logs: VecDeque<Log>,
-    /// Most Tempo blocks a query spans. Halved and retried at once when the endpoint rejects a
-    /// query, so an endpoint that caps query ranges is still served, and kept until the follower
-    /// catches up with the Tempo blocks the Zone imported, so later queries do not probe the
-    /// rejected range again.
+    /// Most Tempo blocks a query spans. A failed query halves it, so an endpoint that caps query
+    /// ranges or times out on large ones is still served, and [`PORTAL_LOG_GROW_AFTER`] queries
+    /// in a row that succeed double it, up to [`PORTAL_LOG_BLOCK_CHUNK`], so a passing failure
+    /// does not slow the rest of a backfill.
     limit: u64,
+    /// Queries that succeeded since [`Self::limit`] last changed.
+    successes: u32,
 }
 
 impl Default for PortalLogs {
@@ -226,6 +241,7 @@ impl Default for PortalLogs {
             end: 0,
             logs: VecDeque::new(),
             limit: PORTAL_LOG_BLOCK_CHUNK,
+            successes: 0,
         }
     }
 }
@@ -259,29 +275,32 @@ impl PortalLogs {
                     .to_block(last);
                 let failed =
                     || format!("failed to fetch portal logs in Tempo blocks {start}..={last}");
-                let logs = match tokio::time::timeout(TIMEOUT, l1_provider.get_logs(&filter)).await
-                {
-                    Err(_) => {
-                        return Err(eyre::eyre!("timed out after {TIMEOUT:?}"))
-                            .wrap_err_with(failed);
+                let result =
+                    match tokio::time::timeout(TIMEOUT, l1_provider.get_logs(&filter)).await {
+                        Ok(result) => result.map_err(eyre::Report::new),
+                        Err(_) => Err(eyre::eyre!("timed out after {TIMEOUT:?}")),
+                    };
+                let logs = match result {
+                    Ok(logs) => logs,
+                    Err(error) => {
+                        // The endpoint may cap the range or time out on it, so the retry spans
+                        // half of it.
+                        self.limit = (last - start).div_ceil(2).max(1);
+                        self.successes = 0;
+                        return Err(error).wrap_err_with(failed);
                     }
-                    // An error response to a multi-block query may be the endpoint's range cap.
-                    Ok(Err(error)) if last > start && error.as_error_resp().is_some() => {
-                        debug!(target: "zone::rpc::status", %error, start, last, "portal log query rejected; retrying with half the range");
-                        self.limit = (last - start).div_ceil(2);
-                        continue;
-                    }
-                    Ok(result) => result.wrap_err_with(failed)?,
                 };
+                self.successes += 1;
+                if self.successes >= PORTAL_LOG_GROW_AFTER {
+                    self.limit = self.limit.saturating_mul(2).min(PORTAL_LOG_BLOCK_CHUNK);
+                    self.successes = 0;
+                }
                 for log in &logs {
                     log.block_number
                         .ok_or_eyre("portal log without a block number")?;
                 }
                 self.logs.extend(logs);
                 self.end = last + 1;
-            }
-            if self.end > imported {
-                self.limit = PORTAL_LOG_BLOCK_CHUNK;
             }
         }
         let count = self
@@ -873,31 +892,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_portal_log_query_is_retried_with_half_the_range_until_caught_up() {
+    async fn failed_portal_log_query_halves_the_range_until_queries_succeed_in_a_row() {
         let (provider, asserter) = (MockEthProvider::<TempoPrimitives>::new(), Asserter::new());
         let l1_provider = l1(&asserter);
-        set_imported(&provider, 10_000);
+        set_imported(&provider, 100_000);
         let mut portal_logs = PortalLogs::default();
         asserter.push_failure_msg("block range too large");
-        asserter.push_success(&Vec::<Log>::new());
-        portal_logs
+        let error = portal_logs
             .take(&provider, &l1_provider, PORTAL, 1, 1)
             .await
-            .unwrap();
-        assert_eq!(queried_ranges(&asserter), vec![(1, 5_000), (1, 2_500)]);
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "failed to fetch portal logs in Tempo blocks 1..=5000"
+        );
+        assert_eq!(queried_ranges(&asserter), vec![(1, 5_000)]);
 
-        // The rejected range is not probed again until the follower catches up.
-        for _ in 0..3 {
+        let grow_after = u64::from(PORTAL_LOG_GROW_AFTER);
+        for _ in 0..=grow_after {
             asserter.push_success(&Vec::<Log>::new());
         }
         portal_logs
-            .take(&provider, &l1_provider, PORTAL, 2, 10_000)
+            .take(&provider, &l1_provider, PORTAL, 1, 2_500 * grow_after + 1)
             .await
             .unwrap();
-        assert_eq!(
-            queried_ranges(&asserter),
-            vec![(2_501, 5_000), (5_001, 7_500), (7_501, 10_000)]
-        );
+        let mut expected: Vec<_> = (0..grow_after)
+            .map(|query| (query * 2_500 + 1, (query + 1) * 2_500))
+            .collect();
+        expected.push((2_500 * grow_after + 1, 2_500 * grow_after + 5_000));
+        assert_eq!(queried_ranges(&asserter), expected);
         assert_eq!(portal_logs.limit, PORTAL_LOG_BLOCK_CHUNK);
     }
 
@@ -931,20 +954,18 @@ mod tests {
             .connect_http(url.parse().unwrap())
             .erased();
 
-        let error = PortalLogs::default()
-            .take(
-                &MockEthProvider::<TempoPrimitives>::new(),
-                &l1_provider,
-                PORTAL,
-                1,
-                1,
-            )
+        let provider = MockEthProvider::<TempoPrimitives>::new();
+        set_imported(&provider, 10);
+        let mut portal_logs = PortalLogs::default();
+        let error = portal_logs
+            .take(&provider, &l1_provider, PORTAL, 1, 1)
             .await
             .unwrap_err();
         assert_eq!(
             error.root_cause().to_string(),
             format!("timed out after {TIMEOUT:?}")
         );
+        assert_eq!(portal_logs.limit, 5);
     }
 
     #[tokio::test]
@@ -969,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_prune_checkpoint_at_or_past_a_block_prunes_it() {
+    fn receipts_are_pruned_through_the_checkpoint_or_by_contract_log_filtering() {
         let checkpoint = |block_number| {
             Some(PruneCheckpoint {
                 block_number,
@@ -977,10 +998,14 @@ mod tests {
                 prune_mode: reth_prune_types::PruneMode::Full,
             })
         };
-        assert!(!prunes(None, 2));
-        assert!(!prunes(checkpoint(None), 2));
-        assert!(!prunes(checkpoint(Some(1)), 2));
-        assert!(prunes(checkpoint(Some(2)), 2));
+        let best = 2 + MINIMUM_UNWIND_SAFE_DISTANCE;
+        assert!(!pruned(None, None, 2, best));
+        assert!(!pruned(checkpoint(None), None, 2, best));
+        assert!(!pruned(checkpoint(Some(1)), None, 2, best));
+        assert!(pruned(checkpoint(Some(2)), None, 2, best));
+        // Contract log filtering prunes past its checkpoint, but not near the head.
+        assert!(pruned(None, checkpoint(Some(0)), 2, best));
+        assert!(!pruned(None, checkpoint(Some(0)), 3, best));
     }
 
     #[test]
