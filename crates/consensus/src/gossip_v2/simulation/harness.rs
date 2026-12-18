@@ -1,7 +1,9 @@
 //! Runs real gossip actors on a deterministic network. The harness simulates
 //! block storage, certificate verification and peer control. A valid certificate
 //! takes a fixed time to verify and becomes durable as soon as the driver accepts it.
-//! Link latency and bandwidth determine when each frame arrives.
+//! Link latency and bandwidth determine when each frame arrives. The network
+//! carries an extra eight bytes per frame to identify the session. Certificate
+//! byte counts include only the gossip frame.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,7 +11,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use alloy_primitives::{B256, B512, Bytes};
+use alloy_primitives::{B256, B512, Bytes, bytes::Buf as _};
 use commonware_codec::Encode as _;
 use commonware_consensus::{
     Reporter as _,
@@ -22,13 +24,13 @@ use commonware_p2p::{
     simulated::{self, Link, Network, Oracle},
 };
 use commonware_runtime::{
-    Clock as _, Metrics as _, Quota, Spawner as _, Supervisor as _, deterministic,
+    Clock as _, IoBufs, Metrics as _, Quota, Spawner as _, Supervisor as _, deterministic,
 };
 use commonware_utils::{NZU32, NZUsize, probability};
 use parking_lot::Mutex;
 use rand::Rng as _;
 use tempo_node::gossip_v2::{
-    Frame, PeerControl, PeerEvent, Session, TransportHandle, TransportSender, wire,
+    Delivery, Frame, PeerControl, PeerEvent, Session, TransportHandle, TransportSender, wire,
 };
 use tokio::{
     select,
@@ -59,13 +61,12 @@ fn identity(node: usize) -> Identity {
     ed25519::PrivateKey::from_seed(node as u64).public_key()
 }
 
-/// These scenarios open each link only once.
-pub(super) fn session(node: usize) -> Session {
+fn session(node: usize, generation: u64) -> Session {
     let mut key = B512::ZERO;
     key[56..].copy_from_slice(&(node as u64).to_be_bytes());
     Session {
         peer_id: key,
-        generation: 0,
+        generation,
     }
 }
 
@@ -116,8 +117,8 @@ pub(super) struct Observations {
     pub(super) sent: BTreeMap<usize, u64>,
     /// Requests for a single certificate each node sent.
     pub(super) requested: BTreeMap<usize, u64>,
-    /// Grafts each node sent.
-    pub(super) grafted: BTreeMap<usize, u64>,
+    /// Sessions each node grafted, in order.
+    pub(super) grafted: BTreeMap<usize, Vec<Session>>,
     /// Number of peers each honest node pushes to at the end of the run.
     pub(super) pushing: Vec<i64>,
     /// Each `(node, peer)` where the node lowered the peer's reputation.
@@ -217,22 +218,22 @@ pub(super) enum Adversary {
     Liar,
     /// Announces the current view to each peer until that peer sends `Graft`.
     /// Then it stops sending messages to that peer. It ignores `Get`.
-    Silent { grafted: BTreeSet<Identity> },
+    Silent { grafted: BTreeSet<Session> },
     /// Claims to have the highest possible view to attract a graft. Once a
     /// peer sends `Graft`, it stays silent toward that peer. It ignores `Get`.
-    Squatter { grafted: BTreeSet<Identity> },
+    Squatter { grafted: BTreeSet<Session> },
     /// Asks each peer for a certificate every 100 ms, even with a request pending.
     Hog,
     /// Answers `Get` and `Graft` with a forged certificate. Each new round,
     /// it pushes a forgery to peers that sent `Graft` and announces the view
     /// to all other peers.
-    Forger { grafted: BTreeSet<Identity> },
+    Forger { grafted: BTreeSet<Session> },
 }
 
 impl Adversary {
     fn on_request(
         &mut self,
-        peer: &Identity,
+        peer: Session,
         request: wire::Message,
         view: u64,
         node: usize,
@@ -241,11 +242,11 @@ impl Adversary {
         let forged = || wire::Message::Finalization(certificate(size, view, node, false));
         match (self, request) {
             (Self::Silent { grafted } | Self::Squatter { grafted }, wire::Message::Graft) => {
-                grafted.insert(peer.clone());
+                grafted.insert(peer);
                 None
             }
             (Self::Forger { grafted }, wire::Message::Graft) => {
-                grafted.insert(peer.clone());
+                grafted.insert(peer);
                 Some(forged())
             }
             (Self::Forger { .. }, wire::Message::Get { .. }) => Some(forged()),
@@ -255,7 +256,7 @@ impl Adversary {
 
     fn on_tick(
         &self,
-        peer: &Identity,
+        peer: Session,
         view: u64,
         node: usize,
         size: (wire::Scheme, usize),
@@ -270,12 +271,12 @@ impl Adversary {
             Self::Hog => Some(wire::Message::Get { after: round(0) }),
             Self::Liar => Some(wire::Message::Announce(round(view + 5))),
             Self::Silent { grafted } => {
-                (!grafted.contains(peer)).then(|| wire::Message::Announce(round(view)))
+                (!grafted.contains(&peer)).then(|| wire::Message::Announce(round(view)))
             }
             Self::Squatter { grafted } => {
-                (!grafted.contains(peer)).then(|| wire::Message::Announce(round(u64::MAX)))
+                (!grafted.contains(&peer)).then(|| wire::Message::Announce(round(u64::MAX)))
             }
-            Self::Forger { grafted } if grafted.contains(peer) => Some(
+            Self::Forger { grafted } if grafted.contains(&peer) => Some(
                 wire::Message::Finalization(certificate(size, view, node, false)),
             ),
             Self::Forger { .. } => Some(wire::Message::Announce(round(view))),
@@ -289,8 +290,8 @@ struct Node {
     /// Reports durable tips of a validator to its actor.
     mailbox: Option<gossip_v2::Mailbox>,
     archive: Archive,
-    /// The peers of an adversary.
-    neighbors: Arc<Mutex<BTreeSet<usize>>>,
+    /// The current session with each neighbor.
+    neighbors: Arc<Mutex<BTreeMap<usize, Session>>>,
 }
 
 /// The nodes and links in one scenario.
@@ -300,7 +301,7 @@ pub(super) struct Simulation {
     /// The node behind each identity of the simulated network.
     identities: Arc<BTreeMap<Identity, usize>>,
     nodes: Vec<Node>,
-    links: BTreeSet<(usize, usize)>,
+    generation: u64,
     observations: Arc<Mutex<Observations>>,
     /// Hands each node's requests to close a connection to the scenario.
     disconnects: mpsc::UnboundedSender<(usize, usize)>,
@@ -322,7 +323,7 @@ impl Simulation {
         let (network, oracle) = Network::new_with_peers(
             context.child("network"),
             simulated::Config {
-                max_size: wire::MAX_FRAME_BYTES as u32,
+                max_size: (wire::MAX_FRAME_BYTES + size_of::<u64>()) as u32,
                 max_peers_per_set: NZUsize!(capacity),
                 disconnect_on_block: false,
                 tracked_peer_sets: NZUsize!(1),
@@ -338,7 +339,7 @@ impl Simulation {
             oracle,
             identities: Arc::new((0..capacity).map(|node| (identity(node), node)).collect()),
             nodes: Vec::new(),
-            links: BTreeSet::new(),
+            generation: 0,
             observations: Arc::default(),
             disconnects,
             to_disconnect,
@@ -347,25 +348,18 @@ impl Simulation {
         }
     }
 
-    async fn register(
-        &self,
-        node: usize,
-    ) -> (
-        simulated::Sender<Identity, deterministic::Context>,
-        simulated::Receiver<Identity>,
-    ) {
-        self.oracle
-            .control(identity(node))
-            .register(0, Quota::per_second(NZU32!(100_000)))
-            .await
-            .expect("the network is running")
-    }
-
     /// Adds a peer and returns its node number and transport. A scenario
     /// can drive the transport directly or give it to a gossip actor.
     pub(super) async fn peer(&mut self) -> (usize, TransportHandle) {
         let node = self.nodes.len();
-        let (sender, mut receiver) = self.register(node).await;
+        let (sender, mut receiver) = self
+            .oracle
+            .control(identity(node))
+            .register(0, Quota::per_second(NZU32!(100_000)))
+            .await
+            .expect("the network is running");
+        let neighbors = Arc::new(Mutex::new(BTreeMap::<usize, Session>::new()));
+        let peers = Arc::clone(&neighbors);
         let (events, control) = mpsc::unbounded_channel();
         let (inbound, frames) = mpsc::channel(256);
 
@@ -373,18 +367,24 @@ impl Simulation {
         let identities = Arc::clone(&self.identities);
         self.context.child("inbound").spawn(move |_| async move {
             while let Ok((from, message)) = receiver.recv().await {
-                let frame = Bytes::from(alloy_primitives::bytes::Bytes::from(message));
+                // Commonware drains a removed link. Its queued frames belong to
+                // the old session even if the same nodes have already reconnected.
+                let mut payload = alloy_primitives::bytes::Bytes::from(message);
+                let generation = payload.get_u64();
+                let Some(peer) = peers.lock().get(&identities[&from]).copied() else {
+                    continue;
+                };
+                if peer.generation != generation {
+                    continue;
+                }
+                let frame = Bytes::from(payload);
                 if matches!(wire::decode(&frame), Ok(wire::Message::Finalization(_))) {
                     let mut observations = observations.lock();
                     let (count, bytes) = observations.received.entry(node).or_default();
                     *count += 1;
                     *bytes += frame.len() as u64;
                 }
-                if inbound
-                    .send(Frame::new(session(identities[&from]), frame))
-                    .await
-                    .is_err()
-                {
+                if inbound.send(Frame::new(peer, frame)).await.is_err() {
                     break;
                 }
             }
@@ -402,13 +402,17 @@ impl Simulation {
                     Ok(wire::Message::Get { .. }) => {
                         *observations.requested.entry(node).or_default() += 1
                     }
-                    Ok(wire::Message::Graft) => *observations.grafted.entry(node).or_default() += 1,
+                    Ok(wire::Message::Graft) => {
+                        observations.grafted.entry(node).or_default().push(peer)
+                    }
                     _ => {}
                 }
             }
+            let mut payload = IoBufs::from(frame.0);
+            payload.prepend(peer.generation.encode().into());
             sender.lock().send(
                 Recipients::One(identity(node_of(peer.peer_id))),
-                frame.0,
+                payload,
                 false,
             );
             Ok(())
@@ -418,7 +422,7 @@ impl Simulation {
             events: Some(events),
             mailbox: None,
             archive: Archive::default(),
-            neighbors: Arc::default(),
+            neighbors,
         });
         (
             node,
@@ -518,15 +522,14 @@ impl Simulation {
 
     /// Adds a peer that follows a script instead of the protocol.
     pub(super) async fn adversary(&mut self, mut behavior: Adversary) -> usize {
-        let node = self.nodes.len();
-        let (mut sender, mut receiver) = self.register(node).await;
-        let neighbors = Arc::new(Mutex::new(BTreeSet::new()));
-        let peers = Arc::clone(&neighbors);
+        let (node, mut transport) = self.peer().await;
+        self.nodes[node].events = None;
+        let peers = Arc::clone(&self.nodes[node].neighbors);
         let size = self.certificate;
         let mut views = self.views.subscribe();
         self.context.child("adversary").spawn(move |context| async move {
-            let mut send = |peer, message| {
-                sender.send(Recipients::One(peer), wire::encode(&message).0, false);
+            let send = |peer, message| {
+                transport.sender.try_send(peer, Delivery::Ordered, wire::encode(&message)).unwrap();
             };
             let timed = matches!(behavior, Adversary::Flooder | Adversary::Hog);
             // Keep the same timer across requests so traffic cannot delay a send.
@@ -540,34 +543,26 @@ impl Simulation {
                             break;
                         }
                     }
-                    incoming = receiver.recv() => {
-                        let Ok((from, message)) = incoming else { break };
-                        let frame = Bytes::from(alloy_primitives::bytes::Bytes::from(message));
-                        let Ok(request) = wire::decode(&frame) else { continue };
+                    incoming = transport.frames.recv() => {
+                        let Some(frame) = incoming else { break };
+                        let Ok(request) = wire::decode(&frame.frame) else { continue };
                         let view = *views.borrow();
-                        if let Some(answer) = behavior.on_request(&from, request, view, node, size) {
-                            send(from, answer);
+                        if let Some(answer) = behavior.on_request(frame.session, request, view, node, size) {
+                            send(frame.session, answer);
                         }
                         continue;
                     }
                 }
                 let view = *views.borrow();
-                let neighbors: Vec<_> = peers.lock().iter().copied().collect();
-                for neighbor in neighbors {
-                    let peer = identity(neighbor);
-                    if let Some(message) = behavior.on_tick(&peer, view, node, size) {
+                let neighbors: Vec<_> = peers.lock().values().copied().collect();
+                for peer in neighbors {
+                    if let Some(message) = behavior.on_tick(peer, view, node, size) {
                         send(peer, message);
                     }
                 }
             }
         });
 
-        self.nodes.push(Node {
-            events: None,
-            mailbox: None,
-            archive: Archive::default(),
-            neighbors,
-        });
         node
     }
 
@@ -588,11 +583,21 @@ impl Simulation {
         self.context.sleep(duration).await;
     }
 
+    /// The latest view the follower has verified, if it has verified any.
+    pub(super) fn latest_verified(&self, node: usize) -> Option<u64> {
+        self.observations
+            .lock()
+            .verified
+            .get(&node)?
+            .keys()
+            .next_back()
+            .copied()
+    }
+
     /// Connects two nodes over a link with the given one-way latency.
-    pub(super) async fn connect(&mut self, a: usize, b: usize, latency: Duration) {
-        if a == b || !self.links.insert((a.min(b), a.max(b))) {
-            return;
-        }
+    /// Returns the session for `b` as seen by `a`.
+    pub(super) async fn connect(&mut self, a: usize, b: usize, latency: Duration) -> Session {
+        self.generation += 1;
         let link = Link {
             latency,
             jitter: latency / 10,
@@ -602,11 +607,31 @@ impl Simulation {
             self.oracle
                 .add_link(identity(from), identity(to), link.clone())
                 .await
-                .expect("nodes are linked once");
-            self.nodes[from].neighbors.lock().insert(to);
+                .expect("nodes are disconnected");
+            let peer = session(to, self.generation);
+            self.nodes[from].neighbors.lock().insert(to, peer);
             if let Some(events) = &self.nodes[from].events {
                 events
-                    .send(PeerEvent::Up(session(to)))
+                    .send(PeerEvent::Up(peer))
+                    .expect("the actor is running");
+            }
+        }
+        session(b, self.generation)
+    }
+
+    /// Closes both directions of a link, if it is still up.
+    pub(super) async fn disconnect(&mut self, a: usize, b: usize) {
+        for (from, to) in [(a, b), (b, a)] {
+            let Some(peer) = self.nodes[from].neighbors.lock().remove(&to) else {
+                continue;
+            };
+            self.oracle
+                .remove_link(identity(from), identity(to))
+                .await
+                .expect("the link exists");
+            if let Some(events) = &self.nodes[from].events {
+                events
+                    .send(PeerEvent::Down(peer))
                     .expect("the actor is running");
             }
         }
@@ -624,11 +649,7 @@ impl Simulation {
             let mut chosen = 0;
             while chosen < degree {
                 let peer = (self.context.next_u64() % nodes as u64) as usize;
-                if peer == follower
-                    || self
-                        .links
-                        .contains(&(peer.min(follower), peer.max(follower)))
-                {
+                if peer == follower || self.nodes[follower].neighbors.lock().contains_key(&peer) {
                     continue;
                 }
                 let latency = Duration::from_millis(10 + self.context.next_u64() % 111);
@@ -675,21 +696,7 @@ impl Simulation {
 
     async fn apply_disconnects(&mut self) {
         while let Ok((a, b)) = self.to_disconnect.try_recv() {
-            if !self.links.remove(&(a.min(b), a.max(b))) {
-                continue;
-            }
-            for (from, to) in [(a, b), (b, a)] {
-                self.oracle
-                    .remove_link(identity(from), identity(to))
-                    .await
-                    .expect("the link exists");
-                self.nodes[from].neighbors.lock().remove(&to);
-                if let Some(events) = &self.nodes[from].events {
-                    events
-                        .send(PeerEvent::Down(session(to)))
-                        .expect("the actor is running");
-                }
-            }
+            self.disconnect(a, b).await;
         }
     }
 

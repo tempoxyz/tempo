@@ -1,7 +1,7 @@
 //! Tests for follow mode.
 //!
-//! These tests verify that a follower node can sync blocks from an upstream
-//! node (validator or another follower) using in-process direct access.
+//! Followers sync through an in-process upstream or through devp2p gossip.
+//! With a silent upstream, only peers can supply new certificates.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -17,7 +17,13 @@ use commonware_runtime::{
 };
 use futures::{channel::oneshot, future::join_all};
 use rand_core::CryptoRng;
-use reth_ethereum::provider::BlockIdReader as _;
+use reth_ethereum::{
+    network::{
+        Peers as _,
+        api::{PeerKind, PeersInfo as _},
+    },
+    provider::BlockIdReader as _,
+};
 use tempo_alloy::TempoNetwork;
 use tempo_consensus::{
     GossipVersion,
@@ -27,7 +33,7 @@ use tempo_consensus::{
 use tempo_e2e::{
     Setup, TestingNode, connect_execution_peers,
     execution_runtime::{ExecutionNode, ExecutionRuntimeHandle, test_db_args},
-    metrics::{MetricScope, MetricsExt, wait_for_height},
+    metrics::{MetricScope, MetricsExt, wait_for_height, wait_for_metrics},
     setup_validators,
 };
 use tempo_node::rpc::consensus::{ConsensusFeed as _, Event, Query, types::Response};
@@ -577,6 +583,89 @@ fn follower_progresses_through_another_follower_without_upstream(
             .for_scope(&leaf)
             .value::<u64>("gossip_v2_grafts_total")
     })
+}
+
+/// Only the relays know the validator. The leaf must switch to the second
+/// relay when the first leaves and keep that parent when the first returns.
+#[test_traced]
+fn follower_replaces_disconnected_parent_without_upstream() {
+    let _ = tempo_eyre::install();
+    let setup = Setup::new()
+        .how_many_signers(1)
+        .epoch_length(EPOCH_LENGTH)
+        .gossip_v2(true);
+    let cfg = deterministic::Config::default()
+        .with_seed(setup.seed)
+        .with_timeout(Some(Duration::from_secs(60)));
+    Runner::from(cfg).start(|mut context| async move {
+        let (mut validators, execution_runtime) = setup_validators(&mut context, setup).await;
+        join_all(validators.iter_mut().map(|v| v.start(&context))).await;
+
+        let follower = || {
+            Follower::builder()
+                .runtime(execution_runtime.handle())
+                .gossip_versions(&[GossipVersion::V2])
+                .silent_upstream()
+        };
+        let first = follower().follow(&mut context, &validators[0]).await;
+        let second = follower().follow(&mut context, &validators[0]).await;
+        let leaf = follower().follow(&mut context, &validators[0]).await;
+        first.connect_peers(&validators).await;
+        second.connect_peers(&validators).await;
+        leaf.execution_node
+            .connect_peer(&first.execution_node)
+            .await;
+        wait_for_height(&context, &leaf, 5).await;
+        wait_for_height(&context, &second, 5).await;
+
+        // Take the validator's height after the change so queued certificates
+        // from the old connection cannot satisfy the progress check.
+        let check_progress = async |peers: u64, parent: &Follower, grafts: u64| {
+            wait_for_metrics(&context, |metrics| {
+                metrics.for_scope(&leaf).value::<u64>("gossip_v2_peers") == Some(peers)
+                    && metrics.for_scope(parent).value::<u64>("gossip_v2_pushing") == Some(1)
+            })
+            .await;
+            let baseline = validators[0]
+                .feed_state
+                .get_finalization(Query::Latest)
+                .await
+                .unwrap();
+            let target = baseline.block.number() + 5;
+            wait_for_height(&context, &leaf, target).await;
+            let latest = leaf.feed.get_finalization(Query::Latest).await.unwrap();
+            assert!(latest.block.number() >= target);
+
+            let metrics = context.to_metrics();
+            let leaf_metrics = metrics.for_scope(&leaf);
+            assert_eq!(leaf_metrics.value::<u64>("gossip_v2_peers"), Some(peers));
+            assert_eq!(
+                leaf_metrics.value::<u64>("gossip_v2_grafts_total"),
+                Some(grafts)
+            );
+            assert_eq!(
+                metrics.for_scope(parent).value::<u64>("gossip_v2_pushing"),
+                Some(1)
+            );
+        };
+
+        leaf.execution_node
+            .connect_peer(&second.execution_node)
+            .await;
+        check_progress(2, &first, 1).await;
+
+        // Remove both peer records so neither side dials back during failover.
+        let relay_network = &first.execution_node.node.network;
+        let leaf_network = &leaf.execution_node.node.network;
+        relay_network.remove_peer(leaf_network.local_node_record().id, PeerKind::Basic);
+        leaf_network.remove_peer(relay_network.local_node_record().id, PeerKind::Basic);
+        check_progress(1, &second, 2).await;
+
+        leaf.execution_node
+            .connect_peer(&first.execution_node)
+            .await;
+        check_progress(2, &second, 2).await;
+    });
 }
 
 #[test_traced]

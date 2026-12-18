@@ -5,8 +5,10 @@
 //! Each node can push certificates to at most eight peers.
 //!
 //! Each seed has a separate test so failures can be replayed by name.
-//! The seed controls scheduling and link jitter. In the tree scenario it
+//! The seed controls scheduling and link jitter. In random networks it
 //! also determines which nodes connect and the latency of each link.
+//! Tests that change the topology track each graft by session. A follower
+//! can verify the latest round after a partition without replaying the gap.
 //!
 //! The runtime's `external` feature makes each simulated second take a
 //! real second. Keep the scenarios short.
@@ -20,7 +22,7 @@ use tempo_node::gossip_v2::{Delivery, wire};
 use test_case::test_matrix;
 use tokio::sync::mpsc;
 
-use harness::{Adversary, Observations, Simulation, round, session};
+use harness::{Adversary, Observations, Simulation, round};
 
 /// The quorum certificate of a committee of 20 validators signing with ML-DSA-65.
 const ML_DSA_20: (wire::Scheme, usize) = (wire::Scheme::MlDsa65, 46_347);
@@ -96,7 +98,7 @@ fn followers_form_a_tree(seed: u64) {
     }
     // A follower that found a parent keeps it.
     for follower in 3..27 {
-        let grafted = observations.grafted[&follower];
+        let grafted = observations.grafted[&follower].len();
         assert!(grafted <= 3, "follower {follower} grafted {grafted} times");
     }
 }
@@ -147,6 +149,185 @@ fn tree_carries_every_scheme_and_size(seed: u64, size: (wire::Scheme, usize)) {
         let (_, bytes) = observations.received[&follower];
         assert_eq!(bytes, ROUNDS * size.1 as u64);
     }
+}
+
+/// A relay and its child lose their only path to the validator. Restoring
+/// that link must bring both up to the current tip before the next round.
+#[test_matrix([0, 1, 2, 3, 5])]
+fn followers_recover_after_a_partition(seed: u64) {
+    deterministic::Runner::seeded(seed).start(|context| async move {
+        let mut simulation = Simulation::new(context, 4, ML_DSA_20).await;
+        let validator = simulation.validator().await;
+        let source = simulation.follower().await;
+        let relay = simulation.follower().await;
+        let leaf = simulation.follower().await;
+        let latency = Duration::from_millis(20);
+        simulation.connect(validator, source, latency).await;
+        simulation.connect(source, relay, latency).await;
+        simulation.connect(relay, leaf, latency).await;
+        simulation.produce(1..=3).await;
+
+        simulation.disconnect(source, relay).await;
+        simulation.produce(4..=7).await;
+        assert_eq!(simulation.latest_verified(source), Some(7));
+        for follower in [relay, leaf] {
+            assert_eq!(simulation.latest_verified(follower), Some(3));
+        }
+
+        simulation.connect(source, relay, latency).await;
+        simulation.sleep(Duration::from_millis(500)).await;
+        for follower in [relay, leaf] {
+            assert_eq!(simulation.latest_verified(follower), Some(7));
+        }
+        simulation.produce(8..=10).await;
+
+        let observations = simulation.finish();
+        assert_eq!(observations.penalized, []);
+        assert_eq!(observations.disconnected, []);
+        assert!(observations.lag(source, 4..=7) < Duration::from_millis(300));
+        for follower in [relay, leaf] {
+            assert!(observations.lag(follower, 8..=10) < Duration::from_millis(300));
+        }
+    });
+}
+
+/// The returning peer can become the parent again if the replacement leaves.
+/// The second graft to that peer must use the new session.
+#[test_matrix([0, 1, 2, 3, 5])]
+fn follower_reconnects_to_a_former_parent(seed: u64) {
+    deterministic::Runner::seeded(seed).start(|context| async move {
+        let mut simulation = Simulation::new(context, 3, ML_DSA_20).await;
+        let first = simulation.validator().await;
+        let second = simulation.validator().await;
+        let leaf = simulation.follower().await;
+        let latency = Duration::from_millis(20);
+        let original = simulation.connect(leaf, first, latency).await;
+        simulation.produce(1..=2).await;
+        let backup = simulation.connect(leaf, second, latency).await;
+        simulation.produce(3..=3).await;
+
+        simulation.disconnect(leaf, first).await;
+        simulation.produce(4..=5).await;
+        let returning = simulation.connect(leaf, first, latency).await;
+        simulation.produce(6..=7).await;
+        simulation.disconnect(leaf, second).await;
+        simulation.produce(8..=10).await;
+
+        let observations = simulation.finish();
+        assert_ne!(original, returning);
+        assert_eq!(observations.grafted[&leaf], [original, backup, returning]);
+        assert_eq!(observations.pushing, [1, 0, 0]);
+        assert!(observations.lag(leaf, 1..=10) < Duration::from_millis(300));
+        assert_eq!(observations.penalized, []);
+        assert_eq!(observations.disconnected, []);
+    });
+}
+
+/// A frame still in flight when a link closes cannot arrive on its replacement.
+#[test]
+fn reconnect_discards_frames_from_the_old_session() {
+    deterministic::Runner::seeded(0).start(|context| async move {
+        let mut simulation = Simulation::new(context, 2, BLS).await;
+        let (a, sender) = simulation.peer().await;
+        let (b, mut receiver) = simulation.peer().await;
+        let announce = |peer, view| {
+            let frame = wire::encode(&wire::Message::Announce(round(view)));
+            sender
+                .sender
+                .try_send(peer, Delivery::Ordered, frame)
+                .unwrap();
+        };
+        let old = simulation.connect(a, b, Duration::from_millis(100)).await;
+        announce(old, 1);
+        simulation.sleep(Duration::from_millis(20)).await;
+        simulation.disconnect(a, b).await;
+        let new = simulation.connect(a, b, Duration::from_millis(5)).await;
+        announce(new, 2);
+        simulation.sleep(Duration::from_millis(200)).await;
+
+        let frame = receiver.frames.try_recv().unwrap();
+        assert_eq!(frame.session.generation, new.generation);
+        assert_eq!(
+            wire::decode(&frame.frame).unwrap(),
+            wire::Message::Announce(round(2))
+        );
+        assert!(receiver.frames.is_empty());
+    });
+}
+
+/// The first parent can send every certificate, but each takes about 464 ms
+/// to transmit. Requests to the second validator beat those pushes often
+/// enough to replace the parent after its 30 s minimum tenure.
+#[test_matrix([0, 1, 2, 3, 5])]
+fn follower_replaces_a_slow_parent(seed: u64) {
+    deterministic::Runner::seeded(seed).start(|context| async move {
+        let mut simulation = Simulation::new(context, 3, ML_DSA_20).await;
+        let slow = simulation.validator().await;
+        let fast = simulation.validator().await;
+        let leaf = simulation.follower().await;
+        let latency = Duration::from_millis(10);
+        simulation.limit_bandwidth(slow, 100_000).await;
+        let original = simulation.connect(leaf, slow, latency).await;
+        simulation.produce(1..=3).await;
+        assert_eq!(simulation.latest_verified(leaf), Some(3));
+        let replacement = simulation.connect(leaf, fast, latency).await;
+        simulation.produce(4..=64).await;
+
+        let observations = simulation.finish();
+        assert_eq!(observations.penalized, []);
+        assert_eq!(observations.disconnected, []);
+        assert_eq!(observations.grafted[&leaf], [original, replacement]);
+        assert_eq!(observations.pushing, [0, 1, 0]);
+        assert!(observations.requested[&leaf] >= 8);
+        assert!(observations.lag(leaf, 45..=50) > Duration::from_millis(300));
+        assert!(observations.lag(leaf, 60..=64) < Duration::from_millis(300));
+    });
+}
+
+/// The forger announces before the honest peers in the mesh. While followers
+/// find a new parent they also receive unsolicited frames from a flooder.
+#[test_matrix([0, 1, 2, 3, 5])]
+fn followers_isolate_a_forger_and_a_flooder_in_a_random_mesh(seed: u64) {
+    deterministic::Runner::seeded(seed).start(|context| async move {
+        let mut simulation = Simulation::new(context, 16, ML_DSA_20).await;
+        let followers = 2..14;
+        simulation.validator().await;
+        simulation.validator().await;
+        for _ in followers.clone() {
+            simulation.follower().await;
+        }
+        simulation.connect_at_random(followers.clone(), 3).await;
+        let forger = simulation
+            .adversary(Adversary::Forger {
+                grafted: BTreeSet::new(),
+            })
+            .await;
+        let flooder = simulation.adversary(Adversary::Flooder).await;
+        for follower in followers.clone() {
+            for peer in [forger, flooder] {
+                simulation
+                    .connect(follower, peer, Duration::from_millis(2))
+                    .await;
+            }
+        }
+        simulation.produce(1..=12).await;
+        simulation.sleep(Duration::from_secs(1)).await;
+
+        let observations = simulation.finish();
+        let mut penalized = BTreeSet::new();
+        let mut disconnected = BTreeSet::new();
+        for follower in followers {
+            penalized.insert((follower, forger));
+            disconnected.extend([(follower, forger), (follower, flooder)]);
+            let lag = observations.lag(follower, 5..=12);
+            assert!(
+                lag < Duration::from_millis(1500),
+                "follower {follower} was {lag:?} behind"
+            );
+        }
+        assert_eq!(BTreeSet::from_iter(observations.penalized), penalized);
+        assert_eq!(BTreeSet::from_iter(observations.disconnected), disconnected);
+    });
 }
 
 /// The node of the adversary in [`with_adversary`].
@@ -238,7 +419,7 @@ fn liar_is_asked_once(seed: u64) {
     for follower in 1..5 {
         assert!(observations.lag(follower, 2..=ROUNDS) < Duration::from_millis(500));
         assert_eq!(observations.requested[&follower], 1);
-        assert_eq!(observations.grafted[&follower], 1);
+        assert_eq!(observations.grafted[&follower].len(), 1);
     }
 }
 
@@ -314,7 +495,7 @@ fn silent_parent_is_rescued_then_replaced(seed: u64, behavior: Adversary) {
         assert!(observations.lag(follower, 4..=REPLACED_BY) < Duration::from_secs(4));
         // With an honest parent it does not.
         assert!(observations.lag(follower, REPLACED_BY..=ROUNDS) < Duration::from_millis(300));
-        assert_eq!(observations.grafted[&follower], 2);
+        assert_eq!(observations.grafted[&follower].len(), 2);
     }
 }
 
@@ -324,7 +505,7 @@ fn incoming_frames_do_not_delay_the_hogs_requests(seed: u64) {
         let mut simulation = Simulation::new(context, 2, BLS).await;
         let (peer, mut transport) = simulation.peer().await;
         let hog = simulation.adversary(Adversary::Hog).await;
-        simulation
+        let session = simulation
             .connect(peer, hog, Duration::from_millis(5))
             .await;
 
@@ -333,7 +514,7 @@ fn incoming_frames_do_not_delay_the_hogs_requests(seed: u64) {
             let frame = wire::encode(&wire::Message::Announce(round(view)));
             transport
                 .sender
-                .try_send(session(hog), Delivery::Ordered, frame)
+                .try_send(session, Delivery::Ordered, frame)
                 .unwrap();
             simulation.sleep(Duration::from_millis(50)).await;
         }
