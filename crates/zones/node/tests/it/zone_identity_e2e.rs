@@ -846,6 +846,14 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     };
     let pending = admin_a.send(ZONE_IDENTITY_ADDRESS, remove_reader).await?;
     assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
+    // The revoked reader's subscription closes its session in the revoking block, before any later
+    // log matches its filter.
+    loop {
+        match next_ws_message(&mut reader_ws).await? {
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+            Some(Ok(_)) => {}
+        }
+    }
     assert_history(&before_reader, false).await?;
     assert_tx(before_reader_tx, 170, false).await?;
     assert_tx(before_reader_tx, 161, true).await?;
@@ -856,25 +864,9 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         [auditor_updated.clone(), auditor_updated]
     );
     let to_carol = alice.transfer(carol.address, 1).await?;
-    let revoked_tx = *to_carol.tx_hash();
     assert_eq!(mine(&mut fixture, &zone, vec![to_carol]).await?, [true]);
     assert_eq!(filter_changes().await?, Vec::<B256>::new());
-    // The revoked reader's subscription closes its session at the first log it may no longer
-    // read, without delivering it; a new subscription is refused.
-    loop {
-        match next_ws_message(&mut reader_ws).await? {
-            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-            Some(Ok(Message::Text(text))) => {
-                let message = serde_json::from_str::<serde_json::Value>(&text)?;
-                assert_ne!(
-                    message["params"]["result"]["transactionHash"],
-                    serde_json::json!(revoked_tx),
-                    "{message}"
-                );
-            }
-            Some(Ok(_)) => {}
-        }
-    }
+    // A new subscription is refused.
     let mut reader_ws = connect_ws().await?;
     reader_ws.send(Message::Text(subscribe.into())).await?;
     let Some(Ok(Message::Text(response))) = next_ws_message(&mut reader_ws).await? else {

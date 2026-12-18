@@ -13,7 +13,9 @@ use std::{
     time::Duration,
 };
 
-use alloy_consensus::{BlockHeader, Sealable as _, Transaction as _, transaction::TxHashRef};
+use alloy_consensus::{
+    BlockHeader, Sealable as _, Transaction as _, TxReceipt as _, transaction::TxHashRef,
+};
 use alloy_eips::eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS};
 use alloy_network::{ReceiptResponse, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{
@@ -1820,8 +1822,13 @@ where
                         .blocks_and_receipts()
                         .map(|(block, receipts)| (block, receipts, false));
                     let mut all_logs = Vec::new();
+                    let mut identity_updated = false;
 
                     for (block, receipts, removed) in reverted.chain(committed) {
+                        identity_updated |= receipts
+                            .iter()
+                            .flat_map(|receipt| receipt.logs())
+                            .any(|log| log.address == ZONE_IDENTITY_ADDRESS);
                         match logs_utils::matching_block_logs_with_tx_hashes(
                             api.converter(),
                             &filter,
@@ -1840,9 +1847,9 @@ where
                             ),
                         }
                     }
-                    // Rechecked per update; a revoked reader's subscription fails, which closes
-                    // the session, at the first logs it may no longer read.
-                    if !all_logs.is_empty() {
+                    // Access only changes through ZoneIdentity, so a revoked reader's session closes
+                    // in the revoking block, not at the first logs that match its filter.
+                    if identity_updated || !all_logs.is_empty() {
                         let denied = match read_access::can_read_logs(api.provider(), caller, scope)
                         {
                             Ok(true) => None,
