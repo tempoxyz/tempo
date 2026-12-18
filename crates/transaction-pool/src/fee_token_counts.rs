@@ -135,19 +135,18 @@ impl UntrustedFeeTokenCounts {
 
     /// Moves a pending `transaction` to queued, unless its token is at the queued limit.
     pub(crate) fn demote(&mut self, transaction: &TempoPooledTransaction) -> bool {
-        if self.below_base_fee(transaction) {
-            return true;
-        }
+        // A pending transaction below the base fee is already counted as queued.
+        let counted = usize::from(self.below_base_fee(transaction));
         let Some(fee_token) = transaction.untrusted_fee_token() else {
             return true;
         };
         let Some(count) = self.counts.get_mut(&fee_token) else {
             return true;
         };
-        if count.queued >= MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN {
+        if count.queued >= MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN + counted {
             return false;
         }
-        count.queued += 1;
+        count.queued += 1 - counted;
         true
     }
 }

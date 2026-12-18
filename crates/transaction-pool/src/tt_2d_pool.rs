@@ -6429,6 +6429,38 @@ mod tests {
         pool.assert_invariants();
     }
 
+    #[test]
+    fn untrusted_fee_token_demotion_below_base_fee_keeps_queued_limit() {
+        let mut pool = AA2dPool::default();
+        pool.set_base_fee(10);
+        let fee_token = Address::random();
+        let mut heads = Vec::new();
+        for _ in 0..2 {
+            let sender = Address::random();
+            for nonce in 0..DEFAULT_MAX_TXS_PER_AUTHORITY as u64 {
+                let tx = TxBuilder::aa(sender)
+                    .nonce_key(U256::ONE)
+                    .nonce(nonce)
+                    .fee_token(fee_token)
+                    .max_fee(10)
+                    .max_priority_fee(0)
+                    .build();
+                tx.set_untrusted_fee_token(fee_token);
+                let tx = Arc::new(wrap_valid_tx(tx, TransactionOrigin::External));
+                if nonce == 0 {
+                    heads.push(*tx.hash());
+                }
+                pool.add_transaction(tx, 0, TempoHardfork::T1).unwrap();
+            }
+        }
+
+        // Transactions below the base fee that lose their lane head are held to the queued limit.
+        pool.set_base_fee(11);
+        pool.remove_transactions(heads.iter());
+        assert!(pool.pending_and_queued_txn_count().1 <= MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN);
+        pool.assert_invariants();
+    }
+
     #[test_case::test_case(U256::ZERO)]
     #[test_case::test_case(U256::ONE)]
     #[test_case::test_case(U256::MAX)]
