@@ -16,11 +16,12 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tempodb_primitives::{Error, PAGE_SIZE, Result, crc32c};
+use tempodb_primitives::{Error, PAGE_SIZE, Result};
 
 pub const SLAB_MAGIC: [u8; 8] = *b"EVMDSLB1";
 pub const SLAB_TRAILER_MAGIC: [u8; 8] = *b"EVMDTRL1";
-pub const SLAB_VERSION: u32 = 3;
+// Packed storage trie keys now end at the 33-byte subkey, not the node data.
+pub const SLAB_VERSION: u32 = 4;
 pub const SLAB_HEADER_BYTES: usize = PAGE_SIZE;
 
 pub const SECTOR_HEADER_BYTES: usize = 12;
@@ -55,9 +56,10 @@ pub struct SectorFence {
     pub first_key: Vec<u8>,
 }
 
-/// On large contracts, searching the whole directory touches a dozen or more
-/// unrelated cache lines. The two bytes after the shared prefix narrow that
-/// search to one bucket. Full key comparisons still decide the result.
+/// Narrow the page search to one bucket of keys with the same leading bytes.
+/// A large token can span millions of pages. Aim for one page per bucket so
+/// a seek doesn't have to chase pointers through a long list of separators.
+/// Full key comparisons still decide the result.
 #[derive(Debug)]
 struct BucketIndex {
     table: u8,
@@ -66,7 +68,9 @@ struct BucketIndex {
 }
 
 impl BucketIndex {
-    const BUCKETS: usize = 1 << 16;
+    const MIN_FENCES: usize = 1 << 14;
+    // Bound the offset array to 64 MiB per contract in a slab.
+    const MAX_BUCKETS: usize = 1 << 24;
 
     fn build(fences: &[SectorFence]) -> Arc<[Self]> {
         let mut indexes = Vec::new();
@@ -76,7 +80,7 @@ impl BucketIndex {
         }) {
             let first = &group[0];
             let last = &group[group.len() - 1];
-            if group.len() >= Self::BUCKETS / 4 && first.first_key.len() >= 32 {
+            if group.len() >= Self::MIN_FENCES && first.first_key.len() >= 32 {
                 let shared = first
                     .first_key
                     .iter()
@@ -84,15 +88,16 @@ impl BucketIndex {
                     .take_while(|(a, b)| a == b)
                     .count();
                 let prefix = first.first_key[..shared].to_vec();
-                let mut offsets = Vec::with_capacity(Self::BUCKETS + 1);
+                let buckets = group.len().clamp(1 << 16, Self::MAX_BUCKETS);
+                let mut offsets = Vec::with_capacity(buckets + 1);
                 for (i, f) in group.iter().enumerate() {
-                    let bucket = Self::bucket(&f.first_key[shared..]);
+                    let bucket = Self::bucket(&f.first_key[shared..], buckets);
                     if offsets.len() <= bucket {
                         // A slab has at most u32::MAX pages, and at most one fence per page.
                         offsets.resize(bucket + 1, (base + i) as u32);
                     }
                 }
-                offsets.resize(Self::BUCKETS + 1, (base + group.len()) as u32);
+                offsets.resize(buckets + 1, (base + group.len()) as u32);
                 indexes.push(Self {
                     table: first.table_id,
                     prefix,
@@ -104,10 +109,20 @@ impl BucketIndex {
         indexes.into()
     }
 
-    fn bucket(bytes: &[u8]) -> usize {
-        let first = bytes.first().copied().unwrap_or_default();
-        let second = bytes.get(1).copied().unwrap_or_default();
-        usize::from(u16::from_be_bytes([first, second]))
+    fn bucket(bytes: &[u8], buckets: usize) -> usize {
+        // Zero padding preserves sort order, including for short seek keys.
+        let head = match bytes.first_chunk::<4>() {
+            Some(head) => *head,
+            None => {
+                let mut head = [0; 4];
+                head[..bytes.len()].copy_from_slice(bytes);
+                head
+            }
+        };
+        // u32 times at most 2^24 fits in u64. Scaling by the high bits keeps
+        // the mapping monotone even when the bucket count isn't a power of two.
+        let prefix = u64::from(u32::from_be_bytes(head));
+        ((prefix * buckets as u64) >> 32) as usize
     }
 }
 
@@ -226,7 +241,7 @@ impl SlabMeta {
             if index.table == table_id
                 && let Some(suffix) = start_key.strip_prefix(index.prefix.as_slice())
             {
-                let bucket = BucketIndex::bucket(suffix);
+                let bucket = BucketIndex::bucket(suffix, index.offsets.len() - 1);
                 start = index.offsets[bucket] as usize;
                 end = index.offsets[bucket + 1] as usize;
                 break;
@@ -385,13 +400,14 @@ where
                 &key,
                 val_slice,
             );
-            let full_crc =
-                crc32c(&buf[LARGE_ENTRY_PREFIX_BYTES..LARGE_ENTRY_PREFIX_BYTES + encoded_len]);
+            let full_crc = crc_fast::crc32_iscsi(
+                &buf[LARGE_ENTRY_PREFIX_BYTES..LARGE_ENTRY_PREFIX_BYTES + encoded_len],
+            );
             buf[4..6].copy_from_slice(&SECTOR_MAGIC_LARGE.to_le_bytes());
             buf[6..8].copy_from_slice(&(total_sectors as u16).to_le_bytes());
             buf[8..12].copy_from_slice(&(encoded_len as u32).to_le_bytes());
             buf[12..16].copy_from_slice(&full_crc.to_le_bytes());
-            let sec0_crc = crc32c(&buf[4..PAGE_SIZE]);
+            let sec0_crc = crc_fast::crc32_iscsi(&buf[4..PAGE_SIZE]);
             buf[0..4].copy_from_slice(&sec0_crc.to_le_bytes());
 
             writer.write_all(&buf).map_err(|e| Error::Io {
@@ -609,7 +625,7 @@ pub fn decode_large_entry(
         return Err(Error::Corrupt("large slab entry span truncated"));
     }
     let payload = &span[LARGE_ENTRY_PREFIX_BYTES..LARGE_ENTRY_PREFIX_BYTES + plen];
-    let actual_crc = crc32c(payload);
+    let actual_crc = crc_fast::crc32_iscsi(payload);
     if actual_crc != full_crc {
         return Err(Error::ChecksumMismatch {
             expected: full_crc,
@@ -634,7 +650,7 @@ pub fn decode_large_entry(
 
 fn page_header(page: &[u8; PAGE_SIZE]) -> Result<(u16, u16, u32)> {
     let stored = u32::from_le_bytes([page[0], page[1], page[2], page[3]]);
-    let actual = crc32c(&page[4..]);
+    let actual = crc_fast::crc32_iscsi(&page[4..]);
     if stored != actual {
         return Err(Error::ChecksumMismatch {
             expected: stored,
@@ -698,6 +714,36 @@ impl SlabCursor {
 
     /// Advance to the next matching row. A missing value is a tombstone, not EOF.
     pub fn next_entry(&mut self) -> Result<Option<SlabEntry>> {
+        let start = self.start_key.take();
+        let end = self.end_key.take();
+        let item = self.read_row(start.as_deref(), end.as_deref());
+        self.end_key = end;
+        item
+    }
+
+    /// Borrow the search bounds until the caller decides whether to keep this cursor.
+    pub(crate) fn seek(
+        meta: &SlabMeta,
+        table: u8,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<Option<(SlabEntry, Self)>> {
+        let mut cursor = Self::open_all(meta)?;
+        cursor.next_sector = meta.seek_sector(table, start);
+        cursor.filter_table = Some(table);
+        Ok(cursor.read_row(Some(start), end)?.map(|row| (row, cursor)))
+    }
+
+    /// Resume this cursor only up to the next row in another layer, or the range end.
+    pub(crate) fn stop_at(&mut self, end: Option<Vec<u8>>) {
+        self.end_key = end;
+    }
+
+    fn read_row(
+        &mut self,
+        mut lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) -> Result<Option<SlabEntry>> {
         while !self.done {
             if self.row < self.layout.count {
                 let page = self.pages[self.offset..]
@@ -710,10 +756,7 @@ impl SlabCursor {
                         continue;
                     }
                     if row.table != table
-                        || self
-                            .end_key
-                            .as_deref()
-                            .is_some_and(|end| !row.compare(table, end).is_lt())
+                        || upper.is_some_and(|end| !row.compare(table, end).is_lt())
                     {
                         self.done = true;
                         return Ok(None);
@@ -734,9 +777,9 @@ impl SlabCursor {
                 SECTOR_MAGIC_PACKED => {
                     self.next_sector += 1;
                     self.layout = packed::Layout::decode(count, used)?;
-                    self.row = match (self.filter_table, self.start_key.take()) {
+                    self.row = match (self.filter_table, lower.take()) {
                         (Some(table), Some(start)) => {
-                            self.layout.lower_bound(page, table, &start)?
+                            self.layout.lower_bound(page, table, start)?
                         }
                         _ => 0,
                     };
@@ -753,20 +796,14 @@ impl SlabCursor {
                     if let Some(table) = self.filter_table {
                         if entry.0 < table
                             || (entry.0 == table
-                                && self
-                                    .start_key
-                                    .as_ref()
-                                    .is_some_and(|start| entry.1 < *start))
+                                && lower.is_some_and(|start| entry.1.as_slice() < start))
                         {
                             continue;
                         }
-                        if entry.0 > table
-                            || self.end_key.as_ref().is_some_and(|end| entry.1 >= *end)
-                        {
+                        if entry.0 > table || upper.is_some_and(|end| entry.1.as_slice() >= end) {
                             self.done = true;
                             return Ok(None);
                         }
-                        self.start_key = None;
                     }
                     return Ok(Some(entry));
                 }
@@ -816,7 +853,7 @@ fn encode_header(
     page[40..44].copy_from_slice(&data_sectors.to_le_bytes());
     page[48..56].copy_from_slice(&key_index_offset.to_le_bytes());
     page[56..64].copy_from_slice(&key_index_bytes.to_le_bytes());
-    let crc = crc32c(&page[0..64]);
+    let crc = crc_fast::crc32_iscsi(&page[0..64]);
     page[64..68].copy_from_slice(&crc.to_le_bytes());
     page
 }
@@ -826,7 +863,7 @@ fn decode_header(page: &[u8; SLAB_HEADER_BYTES]) -> Result<ParsedHeader> {
         return Err(Error::Corrupt("invalid slab magic"));
     }
     let stored_crc = u32::from_le_bytes([page[64], page[65], page[66], page[67]]);
-    let actual_crc = crc32c(&page[0..64]);
+    let actual_crc = crc_fast::crc32_iscsi(&page[0..64]);
     if stored_crc != actual_crc {
         return Err(Error::ChecksumMismatch {
             expected: stored_crc,
@@ -882,7 +919,7 @@ fn encode_trailer(index_entries: &[(u64, u32)], fences: &[SectorFence]) -> Vec<u
         out.extend_from_slice(&(f.first_key.len() as u16).to_le_bytes());
         out.extend_from_slice(&f.first_key);
     }
-    let crc = crc32c(&out);
+    let crc = crc_fast::crc32_iscsi(&out);
     out.extend_from_slice(&crc.to_le_bytes());
     out
 }
@@ -904,7 +941,7 @@ fn decode_trailer(
         buf[crc_off + 2],
         buf[crc_off + 3],
     ]);
-    let actual_crc = crc32c(&buf[..crc_off]);
+    let actual_crc = crc_fast::crc32_iscsi(&buf[..crc_off]);
     if stored_crc != actual_crc {
         return Err(Error::ChecksumMismatch {
             expected: stored_crc,
@@ -989,10 +1026,11 @@ mod tests {
             .unwrap()
             .meta;
         let mut fences = Vec::new();
-        for account in [1, 4] {
-            for i in 0..20_000u32 {
+        // Cover the small, fixed-size directory and a larger, non-power-of-two one.
+        for (account, pages) in [(1, 20_000u32), (4, 85_103)] {
+            for i in 0..pages {
                 let mut first_key = vec![account; 32];
-                first_key.extend_from_slice(&(i * 190_003).to_be_bytes());
+                first_key.extend_from_slice(&(i * (u32::MAX / pages)).to_be_bytes());
                 fences.push(SectorFence {
                     sector_idx: fences.len() as u32,
                     table_id: 1,
@@ -1012,6 +1050,7 @@ mod tests {
                 &key[..32],
                 &key[..33],
                 &key[..34],
+                &key[..35],
             ] {
                 let pos = slab
                     .fences
@@ -1020,7 +1059,7 @@ mod tests {
             }
         }
         assert_eq!(slab.seek_sector(0, &[1; 32]), 0);
-        assert_eq!(slab.seek_sector(2, &[]), 39_999);
+        assert_eq!(slab.seek_sector(2, &[]) as usize, slab.fences.len() - 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

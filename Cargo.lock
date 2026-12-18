@@ -5121,6 +5121,7 @@ dependencies = [
 name = "evmdb-disk"
 version = "0.1.0"
 dependencies = [
+ "crc-fast",
  "imbl",
  "memmap2",
  "tempodb-io",

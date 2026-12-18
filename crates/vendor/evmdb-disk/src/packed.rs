@@ -7,7 +7,7 @@ use crate::slab::{
     encode_entry_into,
 };
 use std::cmp::Ordering;
-use tempodb_primitives::{Error, PAGE_SIZE, Result, crc32c};
+use tempodb_primitives::{Error, PAGE_SIZE, Result};
 
 const PREFIX_BYTES: usize = 32;
 const SHARED_PREFIX: u8 = 2;
@@ -61,7 +61,7 @@ impl Builder {
         self.data[4..6].copy_from_slice(&SECTOR_MAGIC_PACKED.to_le_bytes());
         self.data[6..8].copy_from_slice(&(self.count as u16).to_le_bytes());
         self.data[8..12].copy_from_slice(&(self.used as u32).to_le_bytes());
-        let crc = crc32c(&self.data[4..]);
+        let crc = crc_fast::crc32_iscsi(&self.data[4..]);
         self.data[..4].copy_from_slice(&crc.to_le_bytes());
         self.count = 0;
         self.used = SECTOR_HEADER_BYTES;
@@ -201,6 +201,8 @@ mod tests {
             used: page.used,
         };
         let data = page.finish();
+        let expected_crc = tempodb_primitives::crc32c(&data[4..]);
+        assert_eq!(&data[..4], &expected_crc.to_le_bytes());
         for (index, expected) in keys.iter().enumerate() {
             let (table, key, value) = layout.row(data, index).unwrap().to_entry();
             assert_eq!(table, 1);

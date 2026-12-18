@@ -1,6 +1,6 @@
 //! Exercise the sorted import and the same incremental trie tables as a v3 node.
 
-use alloy_primitives::{B256, U256};
+use alloy_primitives::{B256, U256, keccak256, map::B256Set};
 use reth_db::{
     DatabaseEnv,
     mdbx::{DatabaseArguments, DatabaseEnvKind},
@@ -14,8 +14,12 @@ use reth_db_api::{
 };
 use reth_primitives_traits::StorageEntry;
 use reth_tempodb::{BulkSlabWriter, TempoDbConfig, TempoDbEnv};
+use reth_trie::{StorageMultiProof, StorageRoot, proof::StorageProof};
 use reth_trie_common::{
     BranchNodeCompact, Nibbles, PackedStorageTrieEntry, PackedStoredNibblesSubKey,
+};
+use reth_trie_db::{
+    DatabaseHashedCursorFactory, DatabaseStorageRoot, DatabaseTrieCursorFactory, PackedKeyAdapter,
 };
 use tempfile::TempDir;
 
@@ -178,5 +182,192 @@ fn clear_and_reinsert_do_not_change_an_inflight_read() -> eyre::Result<()> {
     let mut current = env.tx()?.cursor_dup_read::<HashedStorages>()?;
     assert_eq!(current.first()?, Some((ACCOUNT, entry(3))));
     assert_eq!(current.next_dup_val()?, None);
+    Ok(())
+}
+
+#[test]
+fn next_dup_stops_at_newer_rows_and_resumes_across_slabs() -> eyre::Result<()> {
+    let dir = TempDir::new()?;
+    let bulk = BulkSlabWriter::new(dir.path())?;
+    let account = B256::ZERO;
+    bulk.write_sorted::<HashedStorages>((0..=10).step_by(2).map(|i| (account, entry(i))))?;
+    bulk.write_sorted::<HashedStorages>([(account, entry(12)), (ACCOUNT, entry(14))])?;
+    bulk.finish()?;
+    let env = TempoDbEnv::open_with_config(
+        dir.path(),
+        TempoDbConfig::default()
+            .with_o_direct(false)
+            .with_l1_compaction_trigger(0),
+    )?;
+    let pinned = env.tx()?;
+    let mut old = pinned.cursor_dup_read::<HashedStorages>()?;
+    assert_eq!(old.seek_exact(account)?, Some((account, entry(0))));
+
+    // The first rows still come from the base. The checkpoint shadows 4
+    // and inserts 7, and the live memtable replaces 10.
+    let writer = env.tx_mut()?;
+    assert!(writer.delete::<HashedStorages>(account, Some(entry(4)))?);
+    writer.put::<HashedStorages>(account, entry(7))?;
+    writer.commit()?;
+    env.checkpoint()?;
+    let writer = env.tx_mut()?;
+    let mut replacement = entry(10);
+    replacement.value = U256::MAX;
+    writer.put::<HashedStorages>(account, replacement)?;
+    writer.commit()?;
+
+    let latest = env.tx()?;
+    let mut cursor = latest.cursor_dup_read::<HashedStorages>()?;
+    assert_eq!(
+        cursor.seek_by_key_subkey(account, entry(0).key)?,
+        Some(entry(0))
+    );
+    for row in [
+        entry(2),
+        entry(6),
+        entry(7),
+        entry(8),
+        replacement,
+        entry(12),
+    ] {
+        assert_eq!(cursor.next_dup_val()?, Some(row));
+    }
+    assert_eq!(cursor.next_dup()?, None);
+    assert_eq!(cursor.next_no_dup()?, Some((ACCOUNT, entry(14))));
+
+    // Changing direction or switching to a whole-table walk must discard
+    // the saved position in the slab.
+    assert_eq!(cursor.seek_exact(account)?, Some((account, entry(0))));
+    assert_eq!(cursor.next()?, Some((account, entry(2))));
+    assert_eq!(cursor.next_dup_val()?, Some(entry(6)));
+    assert_eq!(
+        cursor.seek_by_key_subkey(account, entry(8).key)?,
+        Some(entry(8))
+    );
+    assert_eq!(cursor.prev_dup()?, Some((account, entry(7))));
+    assert_eq!(cursor.next_dup_val()?, Some(entry(8)));
+    assert_eq!(cursor.next_dup_val()?, Some(replacement));
+
+    env.compact()?;
+    for n in (2..=12).step_by(2) {
+        assert_eq!(old.next_dup_val()?, Some(entry(n)));
+    }
+    assert_eq!(old.next_dup()?, None);
+    Ok(())
+}
+
+#[test]
+fn packed_trie_node_updates_keep_the_same_sort_key() -> eyre::Result<()> {
+    let dir = TempDir::new()?;
+    let bulk = BulkSlabWriter::new(dir.path())?;
+    let account = B256::ZERO;
+    let mut original = node(1);
+    original.nibbles = PackedStoredNibblesSubKey::from(Nibbles::from_nibbles([0, 0, 1]));
+    let mut sibling = node(2);
+    sibling.nibbles = PackedStoredNibblesSubKey::from(Nibbles::from_nibbles([0, 0, 1, 0]));
+    bulk.write_sorted::<PackedStoragesTrie>([
+        (account, original.clone()),
+        (account, sibling.clone()),
+    ])?;
+    bulk.finish()?;
+    let config = TempoDbConfig::default()
+        .with_skip_trie_writes(false)
+        .with_o_direct(false);
+    let mut updated = original.clone();
+    updated.node = node(81).node;
+    {
+        let env = TempoDbEnv::open_with_config(dir.path(), config.clone())?;
+        let before = env.tx()?;
+        let writer = env.tx_mut()?;
+        writer.put::<PackedStoragesTrie>(account, updated.clone())?;
+        assert!(!writer.delete::<PackedStoragesTrie>(account, Some(original.clone()))?);
+        writer.commit()?;
+        env.checkpoint()?;
+        assert_eq!(before.get::<PackedStoragesTrie>(account)?, Some(original));
+    }
+    let env = TempoDbEnv::open_with_config(dir.path(), config)?;
+    let reader = env.tx()?;
+    let mut cursor = reader.cursor_dup_read::<PackedStoragesTrie>()?;
+    assert_eq!(
+        cursor.seek_by_key_subkey(account, updated.nibbles.clone())?,
+        Some(updated)
+    );
+    assert_eq!(cursor.next_dup_val()?, Some(sibling));
+    assert_eq!(cursor.next_dup_val()?, None);
+    Ok(())
+}
+
+fn storage_proof(tx: &impl DbTx, targets: B256Set) -> eyre::Result<StorageMultiProof> {
+    let proof = StorageProof::new_hashed(
+        DatabaseTrieCursorFactory::<_, PackedKeyAdapter>::new(tx),
+        DatabaseHashedCursorFactory::new(tx),
+        ACCOUNT,
+    );
+    Ok(proof.storage_multiproof(targets)?)
+}
+
+#[test]
+fn packed_storage_multiproof_matches_mdbx_for_present_and_absent_slots() -> eyre::Result<()> {
+    let source = TempDir::new()?;
+    let target = TempDir::new()?;
+    let mut db = DatabaseEnv::open(
+        source.path(),
+        DatabaseEnvKind::RW,
+        DatabaseArguments::new(ClientVersion::default()),
+    )?;
+    db.create_tables()?;
+    let mut slots = Vec::new();
+    for i in 0..ROWS {
+        slots.push(StorageEntry {
+            key: keccak256(i.to_be_bytes()),
+            value: U256::from(i + 1),
+        });
+    }
+    slots.sort_unstable_by_key(|slot| slot.key);
+    let tx = db.tx_mut()?;
+    for slot in &slots {
+        tx.put::<HashedStorages>(ACCOUNT, *slot)?;
+    }
+    tx.commit()?;
+
+    let (root, _, updates) =
+        StorageRoot::<DatabaseTrieCursorFactory<_, PackedKeyAdapter>, _>::from_tx_hashed(
+            &db.tx()?,
+            ACCOUNT,
+        )
+        .root_with_updates()?;
+    let mut nodes = updates
+        .storage_nodes
+        .into_iter()
+        .map(|(path, node)| PackedStorageTrieEntry {
+            nibbles: path.into(),
+            node,
+        })
+        .collect::<Vec<_>>();
+    nodes.sort_unstable_by(|a, b| a.nibbles.cmp(&b.nibbles));
+    let tx = db.tx_mut()?;
+    for node in &nodes {
+        tx.put::<PackedStoragesTrie>(ACCOUNT, node.clone())?;
+    }
+    tx.commit()?;
+
+    let bulk = BulkSlabWriter::new(target.path())?;
+    for chunk in slots.chunks(1024) {
+        bulk.write_sorted::<HashedStorages>(chunk.iter().map(|slot| (ACCOUNT, *slot)))?;
+    }
+    bulk.write_sorted::<PackedStoragesTrie>(nodes.into_iter().map(|node| (ACCOUNT, node)))?;
+    bulk.finish()?;
+    let env = TempoDbEnv::open_with_config(
+        target.path(),
+        TempoDbConfig::default()
+            .with_o_direct(false)
+            .with_skip_trie_writes(false),
+    )?;
+    let targets: B256Set = (ROWS - 128..ROWS + 128)
+        .map(|i| keccak256(i.to_be_bytes()))
+        .collect();
+    let expected = storage_proof(&db.tx()?, targets.clone())?;
+    assert_eq!(expected.root, root);
+    assert_eq!(storage_proof(&env.tx()?, targets)?, expected);
     Ok(())
 }

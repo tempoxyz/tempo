@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 
+use evmdb_disk::SlabCursor;
 use parking_lot::RwLock;
 use reth_db_api::{
     DatabaseError,
@@ -42,6 +43,24 @@ fn decode_pair<T: Table>(
     dk: &[u8],
     dv: &[u8],
 ) -> Result<(T::Key, T::Value), DatabaseError> {
+    // A hashed slot and its compact balance fit in 64 bytes. Reassemble
+    // the value on the stack instead of allocating two buffers per row.
+    if let TableSchema::FixedDup {
+        key_len,
+        subkey_len,
+    } = schema
+        && dk.len() == key_len + subkey_len
+        && subkey_len + dv.len() <= 64
+    {
+        let mut bytes = [0; 64];
+        let len = subkey_len + dv.len();
+        bytes[..subkey_len].copy_from_slice(&dk[key_len..]);
+        bytes[subkey_len..len].copy_from_slice(dv);
+        return Ok((
+            T::Key::decode(&dk[..key_len])?,
+            T::Value::decompress(&bytes[..len])?,
+        ));
+    }
     let (k, v) = schema
         .decode_entry(custom_prefix_len, dk, dv)
         .ok_or_else(|| {
@@ -319,6 +338,14 @@ fn point_get_with_overlay(
 
 // ================================ Read-Only Cursor ================================
 
+enum ForwardScan {
+    Table(MergedForwardIter),
+    Duplicates(MergedForwardIter),
+    // A seek can leave us on the correct page. This cursor ends before
+    // the first newer row, which may be in the middle of the duplicate set.
+    Slab(SlabCursor),
+}
+
 pub struct TempoDbCursorRO<T: Table> {
     env: TempoDbEnv,
     read_version: Arc<Version>,
@@ -326,10 +353,7 @@ pub struct TempoDbCursorRO<T: Table> {
     custom_prefix: Vec<u8>,
     schema: TableSchema,
     pos: CursorPos,
-    /// Cached streaming forward iterator for O(1)-amortized `walk` / `next`.
-    active_iter: Option<MergedForwardIter>,
-    /// True if `active_iter` is bounded to a single key's duplicates rather than the whole table.
-    active_iter_dup_bounded: bool,
+    active_iter: Option<ForwardScan>,
     _marker: PhantomData<T>,
 }
 
@@ -353,7 +377,6 @@ impl<T: Table> TempoDbCursorRO<T> {
             schema: TableSchema::for_table::<T>(),
             pos: CursorPos::Unpositioned,
             active_iter: None,
-            active_iter_dup_bounded: false,
             _marker: PhantomData,
         }
     }
@@ -361,7 +384,6 @@ impl<T: Table> TempoDbCursorRO<T> {
     #[inline]
     fn invalidate_iter(&mut self) {
         self.active_iter = None;
-        self.active_iter_dup_bounded = false;
     }
 
     #[inline]
@@ -376,6 +398,19 @@ impl<T: Table> TempoDbCursorRO<T> {
         }
     }
 
+    fn seek_dup(&mut self, start: &[u8], end: Option<&[u8]>) -> PairResult<T> {
+        let hit = self
+            .read_version
+            .disk
+            .seek(self.disk_tid, start, end)
+            .map_err(|e| DatabaseError::Other(format!("seek evmdb table {}: {e}", T::NAME)))?;
+        let Some(hit) = hit else {
+            return Ok(None);
+        };
+        self.active_iter = hit.tail.map(ForwardScan::Slab);
+        self.set_pos(Some((hit.key, hit.value)))
+    }
+
     fn open_table_iter(
         &mut self,
         start: &[u8],
@@ -387,8 +422,11 @@ impl<T: Table> TempoDbCursorRO<T> {
                 .mvcc_scan_forward(&self.read_version, None, self.disk_tid, start, end)?;
         let first = iter.next_pair()?;
         if first.is_some() {
-            self.active_iter = Some(iter);
-            self.active_iter_dup_bounded = dup_bounded;
+            self.active_iter = Some(if dup_bounded {
+                ForwardScan::Duplicates(iter)
+            } else {
+                ForwardScan::Table(iter)
+            });
         } else {
             self.invalidate_iter();
         }
@@ -421,8 +459,7 @@ impl<T: Table> DbCursorRO<T> for TempoDbCursorRO<T> {
             .schema
             .encode_key_prefix(&self.custom_prefix, encoded.as_ref());
         let end = prefix_exclusive_end(&prefix);
-        let found = self.open_table_iter(&prefix, end.as_deref(), true)?;
-        self.set_pos(found)
+        self.seek_dup(&prefix, end.as_deref())
     }
 
     fn seek(&mut self, key: T::Key) -> PairResult<T> {
@@ -439,9 +476,7 @@ impl<T: Table> DbCursorRO<T> for TempoDbCursorRO<T> {
         if matches!(self.pos, CursorPos::Unpositioned) {
             return self.first();
         }
-        if !self.active_iter_dup_bounded
-            && let Some(ref mut iter) = self.active_iter
-        {
+        if let Some(ForwardScan::Table(iter)) = &mut self.active_iter {
             let found = iter.next_pair()?;
             if found.is_none() {
                 self.invalidate_iter();
@@ -562,6 +597,26 @@ impl<T: DupSort> DbDupCursorRO<T> for TempoDbCursorRO<T> {
     }
 
     fn next_dup(&mut self) -> PairResult<T> {
+        match &mut self.active_iter {
+            Some(ForwardScan::Duplicates(iter)) => {
+                let found = iter.next_pair()?;
+                if found.is_none() {
+                    self.invalidate_iter();
+                }
+                return self.set_pos(found);
+            }
+            Some(ForwardScan::Slab(cursor)) => {
+                let next = cursor
+                    .next_entry()
+                    .map_err(|e| DatabaseError::Other(format!("read next evmdb row: {e}")))?;
+                if let Some((_, key, Some(value))) = next {
+                    return self.set_pos(Some((key, value)));
+                }
+                self.invalidate_iter();
+            }
+            _ => {}
+        }
+
         let cur_dk = match &self.pos {
             CursorPos::At { dk, .. } | CursorPos::AfterDelete { dk } => dk.clone(),
             CursorPos::Unpositioned => return Ok(None),
@@ -572,16 +627,6 @@ impl<T: DupSort> DbDupCursorRO<T> for TempoDbCursorRO<T> {
         else {
             return Ok(None);
         };
-
-        if self.active_iter_dup_bounded
-            && let Some(ref mut iter) = self.active_iter
-        {
-            let found = iter.next_pair()?;
-            if found.is_none() {
-                self.invalidate_iter();
-            }
-            return self.set_pos(found);
-        }
 
         let start = next_lex_key(&cur_dk);
         let end = prefix_exclusive_end(&prefix);
@@ -677,18 +722,14 @@ impl<T: DupSort> DbDupCursorRO<T> for TempoDbCursorRO<T> {
         } else {
             None
         };
-        let found = if let Some(value) = cached {
-            Some((start, value))
-        } else {
-            self.env.first(
-                &self.read_version,
-                None,
-                self.disk_tid,
-                &start,
-                end.as_deref(),
-            )?
-        };
-        self.set_pos(found).map(|row| row.map(|(_, value)| value))
+        if let Some(value) = cached {
+            return self
+                .set_pos(Some((start, value)))
+                .map(|row| row.map(|(_, value)| value));
+        }
+
+        self.seek_dup(&start, end.as_deref())
+            .map(|row| row.map(|(_, value)| value))
     }
 
     fn walk_dup(

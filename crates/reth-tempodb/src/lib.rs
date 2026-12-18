@@ -3,7 +3,9 @@
 //! packed trie nodes in EVMDB, leaving static files and history indexes alone.
 //!
 //! Read transactions pin a consistent view of immutable slabs and the map roots
-//! of unflushed writes. See the vendored disk crate for the page format.
+//! of unflushed writes. The packed trie paths require slab version 4. For
+//! benchmarks, import a fresh copy of the MDBX snapshot rather than reusing
+//! an earlier experimental EVMDB directory.
 //! `TempoDbParallelRoot` is a separate root calculator used by the examples and
 //! parity tests. The live node does not skip trie writes or run ParallelR3.
 

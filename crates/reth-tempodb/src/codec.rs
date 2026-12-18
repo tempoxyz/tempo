@@ -1,7 +1,9 @@
 //! Order-preserving table keys for EVMDB. A fixed-width duplicate key
 //! includes its subkey so a cursor can seek by account and slot together.
 
-use reth_db_api::{Tables, table::Table};
+use std::any::TypeId;
+
+use reth_db_api::{Tables, table::Table, tables::PackedStoragesTrie};
 
 /// Reserved `evmdb-disk` `table_id` for custom tables outside `reth_db_api::Tables`.
 pub(crate) const CUSTOM_TABLE_DISK_ID: u8 = 255;
@@ -88,6 +90,16 @@ impl TableSchema {
                 key_len: 32,
                 subkey_len: 32,
             },
+            // Reth stores the packed path in the first 33 bytes of the
+            // compressed node. The rest is the value, not a sort key.
+            Some(Tables::StoragesTrie)
+                if TypeId::of::<T>() == TypeId::of::<PackedStoragesTrie>() =>
+            {
+                Self::FixedDup {
+                    key_len: 32,
+                    subkey_len: 33,
+                }
+            }
             Some(Tables::StorageChangeSets) => Self::FixedDup {
                 key_len: 28,
                 subkey_len: 32,

@@ -246,6 +246,20 @@ pub struct ReadSnapshot {
     runs: Arc<Vec<Run>>,
 }
 
+/// The first live row in a range and, when it comes from the bottom layer,
+/// a cursor for the part of the range that no newer layer can shadow.
+#[derive(Debug)]
+pub struct Seek {
+    /// Key of the first visible row.
+    pub key: Vec<u8>,
+    /// Value from the newest layer containing this key.
+    pub value: Vec<u8>,
+    /// Raw rows up to the next change, the end of this slab, or the end of the
+    /// range. Skip tombstones. When this cursor ends, resume the merged scan
+    /// after the last key returned. Absent if a newer layer supplied this row.
+    pub tail: Option<SlabCursor>,
+}
+
 impl ReadSnapshot {
     /// Find the first visible row in [start, end), breaking ties in favor of
     /// the most recent layer. A tombstone also hides older copies of the key.
@@ -255,6 +269,15 @@ impl ReadSnapshot {
         start: &[u8],
         end: Option<&[u8]>,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        Ok(self
+            .seek(table, start, end)?
+            .map(|hit| (hit.key, hit.value)))
+    }
+
+    /// Seek in `[start, end)`, keeping the winning slab cursor when it can
+    /// supply subsequent rows without consulting the other layers.
+    pub fn seek(&self, table: u8, start: &[u8], end: Option<&[u8]>) -> Result<Option<Seek>> {
+        let mut tail = None;
         let mut best: Option<KvOpt> = None;
         for tables in &self.memtables {
             let Some((key, value)) = tables.get(&table).and_then(|m| m.get_next(start)) else {
@@ -272,20 +295,46 @@ impl ReadSnapshot {
                 break;
             }
         }
-        for run in self.runs.iter() {
+        for (i, run) in self.runs.iter().enumerate() {
             let limit = best.as_ref().map(|(k, _)| k.as_slice()).or(end);
             if limit.is_some_and(|e| e <= start) {
                 break;
             }
-            if let Some(mut src) = run.open(table, start, limit)?
-                && let Some(row) = src.next_entry()?
-            {
-                best = Some(row);
+            let pos = run.start(table, start);
+            let Some(slab) = run
+                .files
+                .get(pos)
+                .filter(|slab| slab.may_overlap(table, start, limit))
+            else {
+                continue;
+            };
+            let Some(((_, key, value), mut cursor)) = SlabCursor::seek(slab, table, start, limit)?
+            else {
+                continue;
+            };
+
+            // The smallest key from the newer layers is an exclusive bound,
+            // even when it's a tombstone. Runs are ordered newest first.
+            if i + 1 == self.runs.len() && value.is_some() {
+                let stop = best
+                    .take()
+                    .map(|(key, _)| key)
+                    .or_else(|| end.map(<[u8]>::to_vec));
+                cursor.stop_at(stop);
+                tail = Some(cursor);
             }
+            best = Some((key, value));
         }
         match best {
-            Some((key, Some(value))) => Ok(Some((key, value))),
-            Some((_, None)) => self.scan_range(table, start, end)?.next().transpose(),
+            Some((key, Some(value))) => Ok(Some(Seek { key, value, tail })),
+            Some((_, None)) => {
+                let next = self.scan_range(table, start, end)?.next().transpose()?;
+                Ok(next.map(|(key, value)| Seek {
+                    key,
+                    value,
+                    tail: None,
+                }))
+            }
             None => Ok(None),
         }
     }
