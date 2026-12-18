@@ -758,6 +758,7 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
 
         // The receiver is only dropped when the consensus thread has already
         // exited, which `consensus_dead_rx` below reports.
+        let rpc_server_handle = node.rpc_server_handle().clone();
         let _ = consensus_startup_tx.send((node, executed_state, args, gossip_transport, estimator));
 
         // TODO: emit these inside a span
@@ -773,6 +774,14 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
             }
             () = launcher_token.cancelled() => false,
         };
+        // Drain RPC while the engine still runs, so in-flight calls are answered instead of reset.
+        if rpc_server_handle.clone().stop().is_ok()
+            && tokio::time::timeout(RPC_DRAIN_TIMEOUT, rpc_server_handle.stopped())
+                .await
+                .is_err()
+        {
+            warn!(timeout = ?RPC_DRAIN_TIMEOUT, "in-flight RPC calls did not finish before shutdown");
+        }
         if !consensus_exited {
             stop_consensus(&launcher_token, consensus_dead_rx).await;
         }
@@ -795,6 +804,9 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
     }
     Ok(())
 }
+
+/// How long the node waits for in-flight RPC calls on shutdown before it stops consensus.
+const RPC_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long the node waits for consensus to stop before it shuts down execution anyway.
 const CONSENSUS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
