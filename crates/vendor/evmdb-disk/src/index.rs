@@ -71,6 +71,10 @@ pub struct SlabLocation {
     pub sector_idx: u32,
 }
 
+/// Index segment built outside the index lock by [`FingerprintIndex::build_slab_segment`].
+#[derive(Debug)]
+pub struct PrebuiltSegment(IndexSegment);
+
 /// Single open-addressed 8 B/slot segment sized tightly to ~80% load factor.
 #[derive(Debug, Clone)]
 struct IndexSegment {
@@ -290,6 +294,32 @@ impl FingerprintIndex {
         }
         self.total_len += seg.len - before;
         Ok(())
+    }
+
+    /// Build the index segment for an immutable slab without touching `self`, so callers can
+    /// do the hashing work outside the index write lock and publish it with
+    /// [`Self::push_prebuilt`].
+    pub fn build_slab_segment(
+        slab_id: u64,
+        level: u8,
+        entries: &[(u64, u32)],
+    ) -> Result<PrebuiltSegment> {
+        let mut seg = IndexSegment::with_expected_entries(entries.len().max(1));
+        let slab_slot = seg.register_slab(slab_id, level)?;
+        for &(hash, sector_idx) in entries {
+            seg.insert_packed(hash, slab_slot, sector_idx);
+        }
+        Ok(PrebuiltSegment(seg))
+    }
+
+    /// Publish a segment built by [`Self::build_slab_segment`].
+    pub fn push_prebuilt(&mut self, seg: PrebuiltSegment) {
+        let seg = seg.0;
+        if seg.len == 0 {
+            return;
+        }
+        self.total_len += seg.len;
+        self.segments.push(seg);
     }
 
     /// Probe all candidate locations for `hash` into `out`, sorted newest-first

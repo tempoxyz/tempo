@@ -334,6 +334,15 @@ impl EvmdbDiskStore {
         self.inner.io.active_backend()
     }
 
+    /// Bytes buffered in the active (not yet frozen) L0 memtable.
+    pub fn active_l0_bytes(&self) -> u64 {
+        self.inner
+            .l0
+            .read()
+            .map(|s| s.active.dirty_bytes())
+            .unwrap_or(0)
+    }
+
     /// Snapshot live telemetry counters.
     pub fn telemetry(&self) -> TelemetrySnapshot {
         let l0_bytes = self
@@ -1318,12 +1327,15 @@ fn execute_flush(
 
     // Register slab file with IO reader & DRAM index BEFORE flipping superblock + dropping frozen L0.
     inner.io.register_slab(slab_id, written.meta.path.clone())?;
+    // Hash the slab's entries into a fresh segment before taking the index write lock, so
+    // readers only block for the push.
+    let segment = FingerprintIndex::build_slab_segment(slab_id, 1, &written.index_entries)?;
     {
         let mut index = inner
             .index
             .write()
             .map_err(|_| Error::Corrupt("index write lock poisoned"))?;
-        index.insert_slab_entries(slab_id, 1, &written.index_entries)?;
+        index.push_prebuilt(segment);
     }
 
     let generation = {

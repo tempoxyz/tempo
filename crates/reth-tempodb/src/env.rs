@@ -183,6 +183,9 @@ pub(crate) struct TempoDbInner {
     pub(crate) commits: AtomicU64,
     pub(crate) checkpoints: AtomicU64,
     pub(crate) flush_on_drop: AtomicBool,
+    /// Automatic checkpoint flush running on the store's background worker, if any. The next
+    /// automatic flush waits for it, so at most one frozen L0 is queued behind the active one.
+    pub(crate) pending_flush: Mutex<Option<FlushHandle>>,
 }
 
 impl std::fmt::Debug for TempoDbInner {
@@ -248,6 +251,7 @@ impl TempoDbEnv {
             commits: AtomicU64::new(0),
             checkpoints: AtomicU64::new(0),
             flush_on_drop: AtomicBool::new(flush_on_drop),
+            pending_flush: Mutex::new(None),
         });
         Ok(Self { inner })
     }
@@ -346,6 +350,13 @@ impl TempoDbEnv {
         state_root: B256,
         static_file_tip: u64,
     ) -> eyre::Result<CheckpointReceipt> {
+        // Let queued background flushes land first so slab ids stay in write order.
+        self.wait_pending_flush()
+            .map_err(|e| eyre::eyre!("evmdb-disk background flush failed: {e}"))?;
+        self.inner
+            .store
+            .wait_background()
+            .map_err(|e| eyre::eyre!("evmdb-disk wait_background failed: {e}"))?;
         self.inner.l0_only_dup.write().clear();
         let receipt = self
             .inner
@@ -843,25 +854,44 @@ impl TempoDbEnv {
         Ok((undo_vec, disk_iter))
     }
 
+    /// Waits for the automatic background flush started by [`Self::maybe_auto_checkpoint`],
+    /// if one is still running.
+    pub(crate) fn wait_pending_flush(&self) -> Result<(), DatabaseError> {
+        let pending = self.inner.pending_flush.lock().take();
+        if let Some(handle) = pending {
+            handle.wait().map_err(|e| {
+                DatabaseError::Other(format!("evmdb-disk background flush_checkpoint failed: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
     /// Checks auto-flush policy (`max_l0_bytes` / `checkpoint_interval_commits`) after commit.
+    ///
+    /// The flush runs on the store's background worker: commit only freezes the active L0, and
+    /// readers keep seeing the frozen L0 until its slab is published. Writing and fsyncing a
+    /// 1 GiB slab inline stalled block persistence for tens of seconds.
     pub(crate) fn maybe_auto_checkpoint(&self, total_commits: u64) -> Result<(), DatabaseError> {
         let cfg = &self.inner.config;
         let by_interval = cfg.checkpoint_interval_commits > 0
             && total_commits.is_multiple_of(cfg.checkpoint_interval_commits);
         let by_l0_bytes =
-            cfg.max_l0_bytes > 0 && self.inner.store.telemetry().l0_bytes >= cfg.max_l0_bytes;
+            cfg.max_l0_bytes > 0 && self.inner.store.active_l0_bytes() >= cfg.max_l0_bytes;
         if by_interval || by_l0_bytes {
+            // Backpressure: never queue more than one frozen L0 behind the background worker.
+            self.wait_pending_flush()?;
             let cp_block = self.inner.store.checkpoint_block();
             let cp_hash = self.inner.store.checkpoint_hash();
             let cp_root = self.inner.store.state_root();
             self.inner.l0_only_dup.write().clear();
-            self.inner
+            let handle = self
+                .inner
                 .store
-                .flush_checkpoint(cp_block, cp_hash, cp_root, cp_block)
+                .flush_checkpoint_async(cp_block, cp_hash, cp_root, cp_block)
                 .map_err(|e| {
                     DatabaseError::Other(format!("evmdb-disk auto flush_checkpoint failed: {e}"))
                 })?;
-            self.inner.l0_only_dup.write().clear();
+            *self.inner.pending_flush.lock() = Some(handle);
             self.inner.checkpoints.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
