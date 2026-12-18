@@ -78,6 +78,12 @@ through a `--tempo-genesis` directory. A request cannot supply its own chain
 specification. Responses use the externally tagged `zone_prover::VerifyResponse`: `ok` includes a
 `zone_spf::BatchOutput`, while `error` includes a stable `code` and diagnostic `message`.
 
+A TIP-1210 history proof starts with a `zone_prover::GenesisRequest` frame instead, followed by
+one `Some(zone_spf::HistoryItem)` frame per witness item and a final `None` frame. Each frame has
+its own request deadline. The enclave replays items as they arrive and answers with a
+`zone_prover::GenesisResponse` as soon as the replay fails or the stream ends; `ok` includes the
+attested anchor, and `proofBundle.proof` is the attestation `ZonePortal.verifyGenesis` takes.
+
 After successful SPF execution, the enclave derives the canonical Zone batch digest and asks the
 Nitro Secure Module to place it in the signed attestation document's `user_data`. A successful
 response includes `proofBundle.verifierConfig = 0x01` and the raw COSE/CBOR document in

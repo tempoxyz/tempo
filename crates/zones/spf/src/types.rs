@@ -17,8 +17,9 @@ use zone_precompiles::L1StorageReader;
 ///
 /// This is deliberately separate from [`BatchWitness`]: it is selected by the
 /// verifier for the Zone it serves, not supplied by the prover. The chain
-/// specification contains the actual Zone genesis and the parent Tempo hard-fork
-/// schedule. Block gas limits and other inherited execution fields come from the
+/// specification supplies the Zone chain ID and the parent Tempo hard-fork schedule;
+/// its genesis is never read, since a first batch's genesis is rebuilt from Tempo
+/// state. Block gas limits and other inherited execution fields come from the
 /// canonical parent Tempo header carried by the witness.
 #[derive(Debug, Clone)]
 pub struct SpfConfig {

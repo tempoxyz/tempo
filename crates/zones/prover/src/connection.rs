@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Framed, LengthDelimitedCodec, LengthDelimitedCodecError};
 
-use crate::{ErrorCode, PROTOCOL_VERSION, VerifyResponse};
+use crate::{ErrorCode, PROTOCOL_VERSION, ProverRequest, ProverResponse, VerifyRequest};
 
 // Derive a separate value-count cap to allow for owned values, vector slack, and witness indexes.
 const BYTES_PER_CBOR_VALUE: usize = 256;
@@ -60,6 +60,33 @@ where
     pub async fn receive<T: DeserializeOwned + Send + 'static>(
         &mut self,
     ) -> Result<Option<T>, ProverConnectionError> {
+        self.receive_with(decode_exact).await
+    }
+
+    /// Receives the first frame of a request, a [`VerifyRequest`] or a
+    /// [`GenesisRequest`](crate::GenesisRequest).
+    ///
+    /// A frame that is neither fails with the error of decoding it as a [`VerifyRequest`].
+    pub async fn receive_request(
+        &mut self,
+    ) -> Result<Option<ProverRequest>, ProverConnectionError> {
+        self.receive_with(|payload, maximum| {
+            match decode_exact::<VerifyRequest>(payload, maximum) {
+                Ok(request) => Ok(ProverRequest::Verify(Box::new(request))),
+                Err(error @ ProverConnectionError::CborDecode(_)) => decode_exact(payload, maximum)
+                    .map(ProverRequest::Genesis)
+                    .map_err(|_| error),
+                Err(error) => Err(error),
+            }
+        })
+        .await
+    }
+
+    /// Receives one frame and decodes it with `decode` on a blocking worker.
+    async fn receive_with<T: Send + 'static>(
+        &mut self,
+        decode: fn(&[u8], usize) -> Result<T, ProverConnectionError>,
+    ) -> Result<Option<T>, ProverConnectionError> {
         self.last_received_bytes = None;
         let Some(payload) = self.inner.next().await else {
             return Ok(None);
@@ -67,7 +94,7 @@ where
         let payload = payload.map_err(|error| classify_io_error(error, self.maximum))?;
         self.last_received_bytes = Some(payload.len());
         let maximum = self.maximum;
-        tokio::task::spawn_blocking(move || decode_exact(&payload, maximum))
+        tokio::task::spawn_blocking(move || decode(&payload, maximum))
             .await
             .map_err(|_| ProverConnectionError::WorkerPanic)?
             .map(Some)
@@ -171,7 +198,7 @@ fn classify_io_error(error: io::Error, maximum: usize) -> ProverConnectionError 
 }
 
 /// Converts a request receive error into a prover protocol response.
-pub fn request_error_response(error: &ProverConnectionError) -> VerifyResponse {
+pub fn request_error_response<T>(error: &ProverConnectionError) -> ProverResponse<T> {
     let (code, message) = match error {
         ProverConnectionError::MessageTooLarge { maximum } => (
             ErrorCode::RequestTooLarge,
@@ -205,7 +232,7 @@ pub fn request_error_response(error: &ProverConnectionError) -> VerifyResponse {
             (ErrorCode::InternalError, "CBOR worker panicked".into())
         }
     };
-    VerifyResponse::Error {
+    ProverResponse::Error {
         version: PROTOCOL_VERSION,
         request_id: None,
         code,
@@ -222,11 +249,12 @@ mod tests {
     use test_case::test_case;
     use tokio::io::AsyncWriteExt as _;
     use zone_spf::{
-        BatchWitness, PublicInputs, TempoImport, TempoStateWitness, ZoneBlock, ZoneStateWitness,
+        BatchWitness, HistoryItem, PublicInputs, TempoImport, TempoStateWitness, ZoneBlock,
+        ZoneStateWitness,
     };
 
     use super::*;
-    use crate::{DEFAULT_MAX_REQUEST_BYTES, VerifyRequest};
+    use crate::{DEFAULT_MAX_REQUEST_BYTES, GenesisRequest, VerifyRequest, VerifyResponse};
 
     #[test]
     fn value_limit_boundaries() {
@@ -351,6 +379,88 @@ mod tests {
             } if id == "round-trip"
         ));
         assert_eq!(client.last_received_bytes(), Some(sent_bytes));
+    }
+
+    #[tokio::test]
+    async fn receives_either_request_kind() {
+        let maximum = 1024 * 1024;
+        let (client, server) = tokio::io::duplex(maximum);
+        let mut client = ProverConnection::new(client, maximum);
+        let mut server = ProverConnection::new(server, maximum);
+
+        client
+            .send(VerifyRequest {
+                version: PROTOCOL_VERSION,
+                request_id: "verify".into(),
+                witness: empty_witness(),
+            })
+            .await
+            .unwrap();
+        let Some(ProverRequest::Verify(request)) = server.receive_request().await.unwrap() else {
+            panic!("expected a verify request");
+        };
+        assert_eq!(request.request_id, "verify");
+        assert_eq!(request.witness, empty_witness());
+
+        let genesis = GenesisRequest {
+            version: PROTOCOL_VERSION,
+            request_id: "genesis".into(),
+            parent_chain_id: 42_431,
+            zone_id: 7,
+        };
+        client.send(genesis.clone()).await.unwrap();
+        let Some(ProverRequest::Genesis(request)) = server.receive_request().await.unwrap() else {
+            panic!("expected a genesis request");
+        };
+        assert_eq!(
+            (request.request_id, request.parent_chain_id, request.zone_id),
+            (genesis.request_id, genesis.parent_chain_id, genesis.zone_id)
+        );
+
+        // The history witness follows as `Some(item)` frames and ends with `None`.
+        let item = HistoryItem::TempoHeader(Bytes::from_static(&[0xc0]));
+        client.send(Some(item.clone())).await.unwrap();
+        client.send(None::<HistoryItem>).await.unwrap();
+        assert_eq!(
+            server.receive::<Option<HistoryItem>>().await.unwrap(),
+            Some(Some(item))
+        );
+        assert_eq!(
+            server.receive::<Option<HistoryItem>>().await.unwrap(),
+            Some(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_a_request_of_neither_kind_as_a_verify_request() {
+        let maximum = 1024 * 1024;
+        let (client, server) = tokio::io::duplex(maximum);
+        let mut client = ProverConnection::new(client, maximum);
+        let mut server = ProverConnection::new(server, maximum);
+        client.send("neither").await.unwrap();
+
+        let error = server.receive_request().await.unwrap_err();
+        let ProverConnectionError::CborDecode(error) = error else {
+            panic!("expected a CBOR decoding error, got {error}");
+        };
+        let ProverConnectionError::CborDecode(expected) =
+            decode_exact::<VerifyRequest>(&minicbor_serde::to_vec("neither").unwrap(), maximum)
+                .unwrap_err()
+        else {
+            panic!("expected a CBOR decoding error");
+        };
+        assert_eq!(error.to_string(), expected.to_string());
+
+        // Frames over the value limit are rejected before either decoding.
+        let maximum = 2 * BYTES_PER_CBOR_VALUE;
+        let (client, server) = tokio::io::duplex(maximum);
+        let mut client = ProverConnection::new(client, maximum);
+        let mut server = ProverConnection::new(server, maximum);
+        client.send(vec![0_u8; 2]).await.unwrap();
+        assert!(matches!(
+            server.receive_request().await,
+            Err(ProverConnectionError::TooManyValues { maximum: 2 })
+        ));
     }
 
     #[test]

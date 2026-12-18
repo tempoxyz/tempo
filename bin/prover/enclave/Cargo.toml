@@ -37,3 +37,4 @@ alloy-primitives.workspace = true
 alloy-rlp.workspace = true
 reth-trie-common = { workspace = true, features = ["std"] }
 tempo-primitives = { workspace = true, features = ["reth", "reth-codec", "serde", "serde-bincode-compat"] }
+test-case.workspace = true
