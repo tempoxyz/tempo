@@ -22,7 +22,7 @@ use axum::{
 };
 use futures::{SinkExt, stream::StreamExt};
 use serde::de::DeserializeOwned;
-use serde_json::{Value, value::RawValue};
+use serde_json::value::RawValue;
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -43,7 +43,7 @@ use crate::{
         ensure_not_retired_root, serialize_response_with_limit, validate_keychain_key_info,
     },
     subscription::WsSubscriptionStream,
-    types::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, to_raw},
+    types::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, RequestId, to_raw},
 };
 
 /// Maximum WebSocket message size (1 MiB).
@@ -134,7 +134,7 @@ struct SubscribeParams(
     #[serde(default)] Option<SubscriptionParams>,
 );
 
-fn success_response<T: serde::Serialize>(id: Value, result: &T) -> JsonRpcResponse {
+fn success_response<T: serde::Serialize>(id: RequestId, result: &T) -> JsonRpcResponse {
     match to_raw(result) {
         Ok(raw) => JsonRpcResponse::success(id, raw),
         Err(err) => JsonRpcResponse::error(id, err),
@@ -387,7 +387,10 @@ async fn process_ws_text(
         match serde_json::from_str::<Vec<JsonRpcRequest>>(trimmed) {
             Ok(requests) if requests.is_empty() => (
                 serialize_response_with_limit(
-                    JsonRpcResponse::error(Value::Null, JsonRpcError::parse_error("empty batch")),
+                    JsonRpcResponse::error(
+                        RequestId::Null,
+                        JsonRpcError::parse_error("empty batch"),
+                    ),
                     max_response_size,
                 ),
                 Vec::new(),
@@ -395,7 +398,7 @@ async fn process_ws_text(
             Ok(requests) if requests.len() > MAX_BATCH_SIZE => (
                 serialize_response_with_limit(
                     JsonRpcResponse::error(
-                        Value::Null,
+                        RequestId::Null,
                         JsonRpcError::invalid_params(format!(
                             "batch too large ({} > {MAX_BATCH_SIZE})",
                             requests.len()
@@ -425,7 +428,7 @@ async fn process_ws_text(
             Err(err) => (
                 serialize_response_with_limit(
                     JsonRpcResponse::error(
-                        Value::Null,
+                        RequestId::Null,
                         JsonRpcError::parse_error(format!("parse error: {err}")),
                     ),
                     max_response_size,
@@ -445,7 +448,7 @@ async fn process_ws_text(
             Err(err) => (
                 serialize_response_with_limit(
                     JsonRpcResponse::error(
-                        Value::Null,
+                        RequestId::Null,
                         JsonRpcError::parse_error(format!("parse error: {err}")),
                     ),
                     max_response_size,
@@ -619,7 +622,7 @@ async fn handle_ws_session(
                             &close_session,
                             serialize_response_with_limit(
                                 JsonRpcResponse::error(
-                                    Value::Null,
+                                    RequestId::Null,
                                     JsonRpcError::parse_error("invalid UTF-8"),
                                 ),
                                 state.config.max_response_size,

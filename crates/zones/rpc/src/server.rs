@@ -26,7 +26,7 @@ use crate::{
     error::{AuthError, AuthenticateError},
     handlers::{self, ZoneRpcApi},
     metrics::{RedactedRpcAuthMetrics, RedactedRpcCallMetrics},
-    types::{JsonRpcError, JsonRpcRequest, JsonRpcResponse},
+    types::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, RequestId},
     ws::handle_ws_upgrade,
 };
 
@@ -105,7 +105,7 @@ pub(crate) fn append_batch_response(
     let response = serialize_response_with_limit(response, max_response_size);
     if batch.len().saturating_add(response.len()).saturating_add(1) > max_response_size {
         return Err(serialize_response(JsonRpcResponse::error(
-            serde_json::Value::Null,
+            RequestId::Null,
             JsonRpcError::batch_response_too_large(max_response_size),
         )));
     }
@@ -181,15 +181,12 @@ pub(crate) async fn process_rpc_text(
     if trimmed.starts_with('[') {
         match serde_json::from_str::<Vec<JsonRpcRequest>>(trimmed) {
             Ok(requests) if requests.is_empty() => RpcResult::single(
-                JsonRpcResponse::error(
-                    serde_json::Value::Null,
-                    JsonRpcError::parse_error("empty batch"),
-                ),
+                JsonRpcResponse::error(RequestId::Null, JsonRpcError::parse_error("empty batch")),
                 max_response_size,
             ),
             Ok(requests) if requests.len() > MAX_BATCH_SIZE => RpcResult::single(
                 JsonRpcResponse::error(
-                    serde_json::Value::Null,
+                    RequestId::Null,
                     JsonRpcError::invalid_params(format!(
                         "batch too large ({} > {MAX_BATCH_SIZE})",
                         requests.len()
@@ -213,7 +210,7 @@ pub(crate) async fn process_rpc_text(
             }
             Err(e) => RpcResult::single(
                 JsonRpcResponse::error(
-                    serde_json::Value::Null,
+                    RequestId::Null,
                     JsonRpcError::parse_error(format!("parse error: {e}")),
                 ),
                 max_response_size,
@@ -227,7 +224,7 @@ pub(crate) async fn process_rpc_text(
             ),
             Err(e) => RpcResult::single(
                 JsonRpcResponse::error(
-                    serde_json::Value::Null,
+                    RequestId::Null,
                     JsonRpcError::parse_error(format!("parse error: {e}")),
                 ),
                 max_response_size,
@@ -439,7 +436,7 @@ mod tests {
         auth::{AuthContext, AuthError, AuthSigner, build_token_fields},
         error::AuthenticateError,
         handlers::ZoneRpcApi,
-        types::{BoxEyreFut, BoxFut, JsonRpcError, JsonRpcResponse, to_raw},
+        types::{BoxEyreFut, BoxFut, JsonRpcError, JsonRpcResponse, RequestId, to_raw},
     };
     use alloy_primitives::{Address, B256, Bytes};
     use axum::http::StatusCode;
@@ -565,7 +562,7 @@ mod tests {
     #[test]
     fn oversized_response_matches_jsonrpsee_error() {
         let response = JsonRpcResponse::success(
-            serde_json::json!(7),
+            RequestId::Number(7),
             to_raw(&"x".repeat(128)).expect("test response serializes"),
         );
 
@@ -582,7 +579,7 @@ mod tests {
     #[test]
     fn batch_response_limit_is_aggregate() {
         let response = JsonRpcResponse::success(
-            serde_json::json!(1),
+            RequestId::Number(1),
             to_raw(&"result").expect("test response serializes"),
         );
         let serialized = serialize_response(response.clone());

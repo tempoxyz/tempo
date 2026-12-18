@@ -5,7 +5,7 @@
 
 use alloy_primitives::{Address, B256, Bytes, keccak256};
 use alloy_rpc_types_eth::{BlockId, BlockNumberOrTag, Filter, FilterId, state::StateOverride};
-use serde_json::{Value, value::RawValue};
+use serde_json::value::RawValue;
 use tempo_alloy::rpc::TempoTransactionRequest;
 use tempo_contracts::precompiles::account_keychain::IAccountKeychain::KeyInfo;
 use tracing::warn;
@@ -13,7 +13,7 @@ use tracing::warn;
 use crate::{
     auth::AuthContext,
     subscription::BoxWsSubscriptionFut,
-    types::{BoxEyreFut, BoxFut, JsonRpcError, JsonRpcRequest, JsonRpcResponse, Method},
+    types::{BoxEyreFut, BoxFut, JsonRpcError, JsonRpcRequest, JsonRpcResponse, Method, RequestId},
 };
 
 /// Interface to the underlying reth EthApi for the redacted zone RPC.
@@ -217,7 +217,7 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
 #[allow(clippy::result_large_err)]
 fn parse_params<T: serde::de::DeserializeOwned>(
     raw: &str,
-    id: &Value,
+    id: &RequestId,
     msg: &'static str,
 ) -> Result<T, JsonRpcResponse> {
     serde_json::from_str(raw)
@@ -261,7 +261,7 @@ impl<'de> serde::Deserialize<'de> for CallParams {
 
 /// Convert an API result into a JSON-RPC response, logging failures.
 fn api_result(
-    id: Value,
+    id: RequestId,
     method: Method,
     res: Result<Box<RawValue>, JsonRpcError>,
 ) -> JsonRpcResponse {
@@ -390,7 +390,7 @@ pub async fn dispatch(
 }
 
 /// Handle `web3_sha3(data)` locally.
-async fn handle_web3_sha3(id: Value, raw: &str) -> JsonRpcResponse {
+async fn handle_web3_sha3(id: RequestId, raw: &str) -> JsonRpcResponse {
     let (data,) = match parse_params::<(Bytes,)>(raw, &id, "expected [data]") {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -401,7 +401,7 @@ async fn handle_web3_sha3(id: Value, raw: &str) -> JsonRpcResponse {
 
 /// Handle `eth_getBlockByNumber`. Rejects `full=true` on the redacted RPC.
 async fn handle_get_block_by_number(
-    id: Value,
+    id: RequestId,
     raw: &str,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
@@ -429,7 +429,7 @@ async fn handle_get_block_by_number(
 
 /// Handle `eth_getBlockByHash`. Rejects `full=true`.
 async fn handle_get_block_by_hash(
-    id: Value,
+    id: RequestId,
     raw: &str,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
@@ -452,7 +452,7 @@ async fn handle_get_block_by_hash(
 
 /// Handle `eth_getTransactionByHash`. Access control is delegated to the API impl.
 async fn handle_get_transaction_by_hash(
-    id: Value,
+    id: RequestId,
     raw: &str,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
@@ -471,7 +471,7 @@ async fn handle_get_transaction_by_hash(
 
 /// Handle `eth_getTransactionReceipt`. Access control is delegated to the API impl.
 async fn handle_get_transaction_receipt(
-    id: Value,
+    id: RequestId,
     raw: &str,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
@@ -491,7 +491,7 @@ async fn handle_get_transaction_receipt(
 /// Handle `eth_call`. Enforces `from` matches the authenticated account and
 /// rejects state overrides.
 async fn handle_call(
-    id: Value,
+    id: RequestId,
     raw: &str,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
@@ -521,7 +521,7 @@ async fn handle_call(
 /// Handle `eth_estimateGas`. Same `from`-enforcement as `eth_call`.
 /// Rejects state overrides.
 async fn handle_estimate_gas(
-    id: Value,
+    id: RequestId,
     raw: &str,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
@@ -551,7 +551,7 @@ async fn handle_estimate_gas(
 
 /// Handle `eth_fillTransaction`. `from`-enforcement is delegated to the API impl.
 async fn handle_fill_transaction(
-    id: Value,
+    id: RequestId,
     raw: &str,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
@@ -571,7 +571,7 @@ async fn handle_fill_transaction(
 
 /// Handle `eth_sendRawTransaction`. Sender verification is delegated to the API impl.
 async fn handle_send_raw_transaction(
-    id: Value,
+    id: RequestId,
     raw: &str,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
@@ -591,7 +591,7 @@ async fn handle_send_raw_transaction(
 /// Handle `eth_sendRawTransactionSync`. Sender verification is delegated to
 /// the API impl.
 async fn handle_send_raw_transaction_sync(
-    id: Value,
+    id: RequestId,
     raw: &str,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
@@ -609,7 +609,7 @@ async fn handle_send_raw_transaction_sync(
 }
 
 /// Handle `eth_feeHistory`. Public method, no auth scoping needed.
-async fn handle_fee_history(id: Value, raw: &str, api: &dyn ZoneRpcApi) -> JsonRpcResponse {
+async fn handle_fee_history(id: RequestId, raw: &str, api: &dyn ZoneRpcApi) -> JsonRpcResponse {
     let (block_count, newest_block, reward_percentiles) =
         match parse_params::<(u64, BlockNumberOrTag, Option<Vec<f64>>)>(
             raw,
@@ -631,7 +631,7 @@ async fn handle_fee_history(id: Value, raw: &str, api: &dyn ZoneRpcApi) -> JsonR
 /// Handle `eth_getBalance`. Returns `0x0` when querying a different address
 /// (checked in API impl, no timing leak since check is pre-fetch).
 async fn handle_get_balance(
-    id: Value,
+    id: RequestId,
     raw: &str,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
@@ -652,7 +652,7 @@ async fn handle_get_balance(
 /// Handle `eth_getTransactionCount`. Returns `0x0` when querying a different address
 /// (checked in API impl, no timing leak).
 async fn handle_get_transaction_count(
-    id: Value,
+    id: RequestId,
     raw: &str,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
@@ -673,7 +673,7 @@ async fn handle_get_transaction_count(
 
 /// Handle `eth_getLogs`.
 async fn handle_get_logs(
-    id: Value,
+    id: RequestId,
     raw: &str,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
@@ -692,7 +692,7 @@ async fn handle_get_logs(
 
 /// Handle `eth_newFilter`.
 async fn handle_new_filter(
-    id: Value,
+    id: RequestId,
     raw: &str,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
@@ -711,7 +711,7 @@ async fn handle_new_filter(
 
 /// Handle `eth_getFilterLogs`.
 async fn handle_get_filter_logs(
-    id: Value,
+    id: RequestId,
     raw: &str,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
@@ -730,7 +730,7 @@ async fn handle_get_filter_logs(
 
 /// Handle `eth_getFilterChanges`.
 async fn handle_get_filter_changes(
-    id: Value,
+    id: RequestId,
     raw: &str,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
@@ -749,7 +749,7 @@ async fn handle_get_filter_changes(
 
 /// Handle `eth_newBlockFilter`.
 async fn handle_new_block_filter(
-    id: Value,
+    id: RequestId,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
 ) -> JsonRpcResponse {
@@ -762,7 +762,7 @@ async fn handle_new_block_filter(
 
 /// Handle `eth_uninstallFilter`.
 async fn handle_uninstall_filter(
-    id: Value,
+    id: RequestId,
     raw: &str,
     auth: &AuthContext,
     api: &dyn ZoneRpcApi,
@@ -957,13 +957,15 @@ mod tests {
 
         let syncing = dispatch(&request("eth_syncing", json!([])), &auth(), &api).await;
         assert_eq!(
-            serde_json::from_str::<Value>(syncing.result.as_ref().unwrap().get()).unwrap(),
+            serde_json::from_str::<serde_json::Value>(syncing.result.as_ref().unwrap().get())
+                .unwrap(),
             false
         );
 
         let coinbase = dispatch(&request("eth_coinbase", json!([])), &auth(), &api).await;
         assert_eq!(
-            serde_json::from_str::<Value>(coinbase.result.as_ref().unwrap().get()).unwrap(),
+            serde_json::from_str::<serde_json::Value>(coinbase.result.as_ref().unwrap().get())
+                .unwrap(),
             format!("{:#x}", Address::repeat_byte(0xbb))
         );
 
@@ -974,7 +976,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            serde_json::from_str::<Value>(sha3.result.as_ref().unwrap().get()).unwrap(),
+            serde_json::from_str::<serde_json::Value>(sha3.result.as_ref().unwrap().get()).unwrap(),
             "0x1c8aff950685c2ed4bc3174f3472287b56d9517b9c948127319a09a7a36deac8"
         );
     }
@@ -985,7 +987,8 @@ mod tests {
         let response = dispatch(&request("web3_clientVersion", json!([])), &auth(), &api).await;
 
         assert_eq!(
-            serde_json::from_str::<Value>(response.result.as_ref().unwrap().get()).unwrap(),
+            serde_json::from_str::<serde_json::Value>(response.result.as_ref().unwrap().get())
+                .unwrap(),
             "tempo-zone/vtest/test-target"
         );
     }
