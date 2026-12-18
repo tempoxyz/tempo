@@ -1,5 +1,11 @@
 # Changelog
 
+## `tempo-contracts@1.18.0`
+
+### Minor Changes
+
+- Added the TIP-1196 symmetric encrypted deposit bindings: `ZonePortal.depositSymmetric`, the `SymmetricDepositMade` event, the `SymmetricDeposit` queue entry, and the T15 `advanceTempo` overload that carries sequencer `SymmetricOpening`s. The legacy overload's bindings are renamed from `IZoneInbox::advanceTempoCall` to `IZoneInbox::advanceTempo_0Call` (and the `IZoneInboxCalls::advanceTempo` variant to `advanceTempo_0`). (by @Rjected, [#9861](https://github.com/tempoxyz/tempo/pull/9861))
+
 ## `tempo-contracts@1.17.0`
 
 ### Minor Changes

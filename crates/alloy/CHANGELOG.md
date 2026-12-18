@@ -1,5 +1,8 @@
 # Changelog
 
+## `tempo-alloy@1.18.0`
+
+
 ## `tempo-alloy@1.17.0`
 
 ### Minor Changes
