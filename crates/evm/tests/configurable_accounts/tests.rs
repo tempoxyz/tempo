@@ -5811,10 +5811,11 @@ fn post_quantum_approvals_outside_the_transaction_inactive_before_t15() {
     }
 }
 
-/// From T15 an SLH-DSA key (TIP-1190) can sponsor a transaction as its fee payer and pays the full
-/// verification gas of its signature, with no secp256k1 allowance. Before T15 the handler rejects it.
+/// From T16 an SLH-DSA key (TIP-1190) can sponsor a transaction as its fee payer and pays the full
+/// verification gas of its signature, with no secp256k1 allowance. Before T16 the handler rejects it,
+/// even at T15 where SLH-DSA is active in its other roles.
 #[test]
-fn slh_dsa_fee_payer_pays_full_verification_gas_from_t15() {
+fn slh_dsa_fee_payer_pays_full_verification_gas_from_t16() {
     use tempo_primitives::{crypto::post_quantum_test_utils, transaction::FeePayerSignature};
     let secp_payer = signer(9);
     let sponsored = |spec: TempoHardfork, slh_payer: bool| {
@@ -5845,16 +5846,19 @@ fn slh_dsa_fee_payer_pays_full_verification_gas_from_t15() {
         (f, tx, account, fee_payer_signature)
     };
 
-    let (mut f, tx, account, _) = sponsored(TempoHardfork::T14, true);
-    assert_eq!(
-        rejection(&mut f, &tx, account),
-        TempoInvalidTransaction::ConfigurableAccount(
-            ConfigurableAccountError::InactiveSignatureType
-        )
-    );
+    for spec in [TempoHardfork::T14, TempoHardfork::T15] {
+        let (mut f, tx, account, _) = sponsored(spec, true);
+        assert_eq!(
+            rejection(&mut f, &tx, account),
+            TempoInvalidTransaction::ConfigurableAccount(
+                ConfigurableAccountError::InactiveSignatureType
+            ),
+            "{spec:?}"
+        );
+    }
 
     let gas = |slh_payer: bool| {
-        let (mut f, tx, _, fee_payer_signature) = sponsored(TempoHardfork::T15, slh_payer);
+        let (mut f, tx, _, fee_payer_signature) = sponsored(TempoHardfork::T16, slh_payer);
         let result = f.run(&tx);
         assert!(result.status, "{result:?}");
         (result.tx_gas_used(), fee_payer_signature)

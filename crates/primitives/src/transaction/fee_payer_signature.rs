@@ -3,11 +3,12 @@
 use super::tt_signature::PrimitiveSignature;
 use alloy_primitives::Signature;
 use alloy_rlp::{BufMut, Decodable, Encodable, Header};
+use tempo_hardfork::TempoHardfork;
 
-/// Signature of the fee payer sponsoring a `0x76` transaction: secp256k1 or, from T15, an
+/// Signature of the fee payer sponsoring a `0x76` transaction: secp256k1 or, from T16, an
 /// SLH-DSA-SHAKE-128s signature (TIP-1190).
 ///
-/// RLP encodes a secp256k1 signature as the list `[y_parity, r, s]`, as before T15, and any other
+/// RLP encodes a secp256k1 signature as the list `[y_parity, r, s]`, as before T16, and any other
 /// type as the byte string of its type-prefixed encoding. Construction and decoding reject every
 /// other type, so the inner signature is always one of these.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, derive_more::Deref)]
@@ -25,6 +26,11 @@ impl FeePayerSignature {
             PrimitiveSignature::Secp256k1(signature) => Some(signature),
             _ => None,
         }
+    }
+
+    /// Whether this fee payer signature type is valid at `spec`: SLH-DSA fee payers activate at T16.
+    pub fn is_active_at(&self, spec: TempoHardfork) -> bool {
+        self.as_secp256k1().is_some() || spec.is_t16()
     }
 
     /// Gas the fee payer signature adds to intrinsic gas: none for secp256k1, whose verification
@@ -115,7 +121,7 @@ impl Decodable for FeePayerSignature {
 #[cfg(feature = "reth-codec")]
 impl reth_codecs::Compact for FeePayerSignature {
     /// Writes a secp256k1 signature with `Signature`'s layout and returns its parity (`0` or `1`), so
-    /// fee payer signatures stored before T15 still decode. Any other type writes its type-prefixed
+    /// fee payer signatures stored before T16 still decode. Any other type writes its type-prefixed
     /// encoding and returns its length, which is always above 1.
     fn to_compact<B>(&self, buf: &mut B) -> usize
     where
@@ -146,7 +152,7 @@ impl reth_codecs::Compact for FeePayerSignature {
 
 #[cfg(feature = "serde")]
 impl serde::Serialize for FeePayerSignature {
-    /// Serializes a secp256k1 signature as a plain `Signature`, as before T15, and any other type
+    /// Serializes a secp256k1 signature as a plain `Signature`, as before T16, and any other type
     /// as its tagged [`PrimitiveSignature`].
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match &self.0 {

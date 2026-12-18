@@ -594,7 +594,7 @@ where
             aa.tx()
                 .fee_payer_signature
                 .as_ref()
-                .is_some_and(|signature| !signature.signature_type().is_active_at(spec))
+                .is_some_and(|signature| !signature.is_active_at(spec))
         }) {
             return TransactionValidationOutcome::Invalid(
                 transaction,
@@ -1664,12 +1664,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_slh_dsa_fee_payer_rejected_pre_t15_before_verification() {
+    async fn test_slh_dsa_fee_payer_rejected_pre_t16_before_verification() {
         use tempo_evm::transaction_error::ConfigurableAccountError;
         use tempo_primitives::transaction::{FeePayerSignature, SlhDsa128sSignature};
 
         let sender = Address::random();
-        // A garbage SLH-DSA signature: the pre-T15 gate must reject it before verifying it.
+        // A garbage SLH-DSA signature: the pre-T16 gate must reject it before verifying it.
         let fee_payer_signature = FeePayerSignature::try_from(PrimitiveSignature::SlhDsa128s(
             Box::new(SlhDsa128sSignature {
                 public_key: B256::repeat_byte(0x11),

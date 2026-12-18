@@ -253,7 +253,7 @@ pub struct TempoTransaction {
 
     /// Optional features
 
-    /// Optional fee payer signature for sponsored transactions: secp256k1 or, from T15,
+    /// Optional fee payer signature for sponsored transactions: secp256k1 or, from T16,
     /// SLH-DSA-SHAKE-128s (TIP-1190).
     pub fee_payer_signature: Option<FeePayerSignature>,
 

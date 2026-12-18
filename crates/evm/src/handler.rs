@@ -1400,7 +1400,7 @@ fn prepare_aa(
         || tx
             .fee_payer_signature
             .as_ref()
-            .is_some_and(|signature| !signature.signature_type().is_active_at(spec))
+            .is_some_and(|signature| !signature.is_active_at(spec))
         || tx.key_authorization.as_ref().is_some_and(|auth| {
             !auth.key_type.is_active_at(spec) || !auth.signature().is_active_at(spec)
         })
