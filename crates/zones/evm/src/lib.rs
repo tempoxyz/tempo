@@ -12,6 +12,7 @@ mod consensus;
 mod database;
 mod executor;
 mod fee_manager;
+pub mod genesis;
 pub mod precompiles;
 mod system_tx;
 mod zone_evm;

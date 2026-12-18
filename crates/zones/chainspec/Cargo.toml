@@ -33,10 +33,15 @@ eyre = { workspace = true, optional = true }
 serde_json = { workspace = true, default-features = true }
 thiserror = { version = "2", default-features = false }
 
+[dev-dependencies]
+tempo-contracts.workspace = true
+zone-precompiles = { workspace = true, features = ["std"] }
+
 [features]
 default = []
 cli = ["dep:eyre", "dep:reth-cli", "tempo-primitives/reth-codec"]
 test-utils = [
     "reth-chainspec/test-utils",
     "tempo-primitives/test-utils",
+    "zone-precompiles/test-utils",
 ]

@@ -38,6 +38,7 @@ reth-trie-common.workspace = true
 # alloy
 alloy-consensus.workspace = true
 alloy-eip7928.workspace = true
+alloy-genesis.workspace = true
 alloy-primitives.workspace = true
 alloy-provider = { workspace = true, features = ["reqwest"] }
 alloy-rlp.workspace = true
@@ -46,6 +47,7 @@ evm2.workspace = true
 
 # misc
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 

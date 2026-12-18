@@ -12,6 +12,7 @@ use crate::{
     deposit::Deposit,
     generate_p2p_key::GenerateP2pKey,
     generate_zone_genesis::GenerateZoneGenesis,
+    genesis_snapshot::GenerateZoneGenesisSnapshot,
     install_reference_zone_factory::InstallReferenceZoneFactory,
     portal_access::{
         EnableToken, SetAccessMode, SetAllowedAccount, SetGateway, SetGatewayMode,
@@ -42,6 +43,7 @@ mod deposit;
 mod generate_p2p_key;
 mod generate_zone_genesis;
 mod genesis_forks;
+mod genesis_snapshot;
 mod install_reference_zone_factory;
 mod portal_access;
 mod portal_pause;
@@ -85,6 +87,9 @@ async fn main() -> eyre::Result<()> {
         Action::GenerateZoneGenesis(args) => {
             args.run().await.wrap_err("failed to generate zone genesis")
         }
+        Action::GenerateZoneGenesisSnapshot(args) => args
+            .run()
+            .wrap_err("failed to generate zone genesis snapshot"),
         Action::GenerateP2pKey(args) => args.run().wrap_err("failed to generate P2P key"),
         Action::InstallReferenceZoneFactory(args) => args
             .run()
@@ -146,6 +151,7 @@ enum Action {
     EnableToken(EnableToken),
     GenerateP2pKey(GenerateP2pKey),
     GenerateZoneGenesis(GenerateZoneGenesis),
+    GenerateZoneGenesisSnapshot(GenerateZoneGenesisSnapshot),
     InstallReferenceZoneFactory(InstallReferenceZoneFactory),
     PausePortal(PausePortal),
     SetAccessMode(SetAccessMode),

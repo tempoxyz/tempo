@@ -16,6 +16,7 @@ use tempo_contracts::{
     precompiles::{ITIP20, PATH_USD_ADDRESS},
     zones::{ZONE_FACTORY_ADDRESS, ZoneFactory},
 };
+use zone_evm::genesis::GenesisProfile;
 use zone_primitives::constants::zone_chain_id;
 use zone_sequencer::register_encryption_key;
 
@@ -53,7 +54,7 @@ pub struct ProvisionedZone {
     pub factory: Address,
     /// `ZonePortal` address on L1.
     pub portal: Address,
-    /// L1 anchor block number immediately before `createZone`.
+    /// L1 anchor block number: the block before the one that created the portal.
     pub anchor_block_number: u64,
     /// Zone genesis anchored to the L1.
     pub genesis: Genesis,
@@ -64,8 +65,8 @@ pub struct ProvisionedZone {
 /// Funds the dev account via `tempo_fundAddress` when needed, verifies TIP-1091's
 /// `ZoneFactory`, calls `createZone` with the dev account as both admin and sequencer,
 /// registers the sequencer encryption key on the portal, and
-/// builds a genesis anchored immediately before `createZone` so the zone replays the
-/// portal's initial `TokenEnabled` event.
+/// builds the canonical T16 genesis anchored at the block before the portal's creation block, so
+/// the zone replays the portal's initial `TokenEnabled` event.
 pub async fn provision_zone(config: ProvisionConfig) -> eyre::Result<ProvisionedZone> {
     let ProvisionConfig {
         l1_rpc_url,
@@ -105,16 +106,6 @@ pub async fn provision_zone(config: ProvisionConfig) -> eyre::Result<Provisioned
          {dev_address}; use the standard Tempo dev key or transfer factory ownership before \
          provisioning"
     );
-    // Anchor before createZone so the L1 subscriber replays the creation block,
-    // including the initial TokenEnabled event emitted by the portal constructor.
-    let anchor_block_number = provider.get_block_number().await?;
-    let anchor_header = provider
-        .get_header_by_number(anchor_block_number.into())
-        .await?
-        .ok_or_else(|| eyre::eyre!("anchor header {anchor_block_number} not found"))?
-        .inner
-        .inner;
-
     let receipt = factory
         .createZone(ZoneFactory::CreateZoneParams {
             initialToken: initial_token,
@@ -132,6 +123,19 @@ pub async fn provision_zone(config: ProvisionConfig) -> eyre::Result<Provisioned
         .get_receipt()
         .await?;
     eyre::ensure!(receipt.status(), "createZone reverted");
+    // Anchor at the block before the portal's creation block, as TIP-1210 requires, so the L1
+    // subscriber replays the creation block, including the initial TokenEnabled event emitted by
+    // the portal constructor.
+    let anchor_block_number = receipt
+        .block_number()
+        .and_then(|creation_block| creation_block.checked_sub(1))
+        .ok_or_else(|| eyre::eyre!("createZone receipt has no block after Tempo genesis"))?;
+    let anchor_header = provider
+        .get_header_by_number(anchor_block_number.into())
+        .await?
+        .ok_or_else(|| eyre::eyre!("anchor header {anchor_block_number} not found"))?
+        .inner
+        .inner;
 
     let zone_created = receipt
         .decoded_log::<ZoneFactory::ZoneCreated>()
@@ -143,8 +147,9 @@ pub async fn provision_zone(config: ProvisionConfig) -> eyre::Result<Provisioned
 
     register_encryption_key(&provider, portal, &dev_key).await?;
 
-    let (mut genesis, anchor_block_number) =
-        crate::genesis::l1_anchored_genesis(&anchor_header, initial_token)?;
+    let mut genesis = GenesisProfile::T16
+        .canonical_genesis(&anchor_header, initial_token)
+        .genesis;
     genesis.config.chain_id = chain_id;
 
     Ok(ProvisionedZone {
