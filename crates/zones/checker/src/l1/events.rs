@@ -275,6 +275,10 @@ fn decode_portal_event(log: &Log, block: u64) -> eyre::Result<Option<L1PortalEve
         ZonePortal::QueuedWithdrawalPaid::SIGNATURE_HASH => {
             ignored!(ZonePortal::QueuedWithdrawalPaid, "QueuedWithdrawalPaid")
         }
+        // Names the withdrawal a deposit returns value for; the deposit has its own event.
+        ZonePortal::CallbackReturn::SIGNATURE_HASH => {
+            ignored!(ZonePortal::CallbackReturn, "CallbackReturn")
+        }
         ZonePortal::LeaderUpdated::SIGNATURE_HASH => {
             ignored!(ZonePortal::LeaderUpdated, "LeaderUpdated")
         }

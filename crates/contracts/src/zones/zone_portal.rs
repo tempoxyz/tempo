@@ -249,6 +249,10 @@ crate::sol! {
             uint128 bouncebackFee
         );
 
+        /// T16: a withdrawal callback's receiver queued a deposit into the portal while the
+        /// portal delivered that withdrawal.
+        event CallbackReturn(bytes32 indexed senderTag, bytes32 indexed depositHash);
+
         event RefundClaimed(address indexed recipient, address indexed token, uint128 amount);
 
         event ZoneGasRateUpdated(uint128 zoneGasRate);

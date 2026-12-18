@@ -325,6 +325,19 @@ impl BlockWriter<'_> {
                 returns.push(log.transaction_hash, deposit_hash);
                 continue;
             }
+            if *topic0 == ZonePortal::CallbackReturn::SIGNATURE_HASH {
+                // From T16 the portal names the withdrawal each callback return belongs to.
+                if let Some(event) = decode::<ZonePortal::CallbackReturn>(&log.inner) {
+                    returns.remove(event.depositHash);
+                    if let Some(index) = self.get::<SenderTags>(&event.senderTag)?
+                        && let Some(mut withdrawal) = self.get::<Withdrawals>(&index)?
+                    {
+                        withdrawal.returns.push(event.depositHash);
+                        self.put::<Withdrawals>(&index, &withdrawal)?;
+                    }
+                }
+                continue;
+            }
             if *topic0 == ZonePortal::WithdrawalBounceBack::SIGNATURE_HASH {
                 if let Some(event) = decode::<ZonePortal::WithdrawalBounceBack>(&log.inner) {
                     self.observe_entry(
@@ -681,7 +694,7 @@ impl BlockWriter<'_> {
                 if success {
                     withdrawal.state = WithdrawalState::Processed;
                     withdrawal.paid = withdrawal.amount;
-                    withdrawal.returns = returns;
+                    withdrawal.returns.extend(returns);
                 } else {
                     withdrawal.state = WithdrawalState::Failed;
                 }
@@ -1125,6 +1138,11 @@ impl Returns {
             self.deposit_hashes.clear();
         }
         self.deposit_hashes.push(deposit_hash);
+    }
+
+    /// Drops a deposit that a `CallbackReturn` already linked.
+    fn remove(&mut self, deposit_hash: B256) {
+        self.deposit_hashes.retain(|hash| *hash != deposit_hash);
     }
 
     /// Takes the deposits queued in `transaction` before the payout it emitted.
@@ -2683,6 +2701,31 @@ mod tests {
                 .iter()
                 .all(|entry| entry.status == DepositState::Processed)
         );
+    }
+
+    #[test]
+    fn t16_callback_return_events_link_each_return_once() {
+        let (mut index, sender_tag) = index_with_batched_withdrawal();
+        let (first, second) = (B256::repeat_byte(0xe1), B256::repeat_byte(0xe2));
+        let callback_return = |deposit_hash| ZonePortal::CallbackReturn {
+            senderTag: sender_tag,
+            depositHash: deposit_hash,
+        };
+        index.apply_portal_logs(&[
+            symmetric_deposit_made(first, 1, tx(12)),
+            portal_log(callback_return(first), tx(12)),
+            symmetric_deposit_made(second, 2, tx(12)),
+            portal_log(callback_return(second), tx(12)),
+            portal_log(withdrawal_processed(sender_tag, 100, true), tx(12)),
+        ]);
+        let returns: Vec<_> = index
+            .withdrawal_status(sender_tag)
+            .unwrap()
+            .returns
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(returns, vec![first, second]);
     }
 
     #[test]

@@ -267,6 +267,9 @@ contract ZonePortal is IZonePortal {
     /// @notice Sender org of the withdrawal whose callback is running.
     /// @dev Set before the callback's relay and cleared after it; 0 at any other time.
     uint64 internal transient _callbackSenderOrg;
+    /// `notice senderTag of the withdrawal whose callback is running (TIP-1201).
+    /// `dev Set before the callback's relay and cleared after it; 0 at any other time.
+    bytes32 internal transient _callbackSenderTag;
     /// @notice Deposit-queue checkpoints (slot 29). Pruning zeroes entries, keeping indices stable.
     DepositBucket[] public depositBuckets;
 
@@ -1346,6 +1349,7 @@ contract ZonePortal is IZonePortal {
             hasMemo,
             memo
         );
+        _emitCallbackReturn(newCurrentDepositQueueHash);
     }
 
     function _deposit(
@@ -1439,6 +1443,14 @@ contract ZonePortal is IZonePortal {
             tempoRefundRecipient,
             thisDeposit
         );
+        _emitCallbackReturn(newCurrentDepositQueueHash);
+    }
+
+    /// `dev TIP-1201: names the withdrawal a deposit returns value for, when a withdrawal
+    ///      callback's receiver queues it while the portal delivers that withdrawal.
+    function _emitCallbackReturn(bytes32 depositHash) internal {
+        bytes32 senderTag = _callbackSenderTag;
+        if (senderTag != bytes32(0)) emit CallbackReturn(senderTag, depositHash);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -1850,6 +1862,7 @@ contract ZonePortal is IZonePortal {
 
         _withdrawalReentrancyStatus = CALLBACK_DEPOSIT_AVAILABLE;
         _callbackSenderOrg = senderOrg;
+        _callbackSenderTag = senderTag;
 
         // We copy whatever the messenger reverts with, so keep its errors small.
         IZoneMessenger(messenger)
@@ -1859,6 +1872,7 @@ contract ZonePortal is IZonePortal {
         // and any callback deposit are reverted together.
         _withdrawalReentrancyStatus = WITHDRAWAL_PROCESSING;
         _callbackSenderOrg = 0;
+        _callbackSenderTag = bytes32(0);
 
         // In closed access, this proves only that some deposit was appended to this portal; it does
         // not bind that deposit to the callback's token, amount, or recipient. Callback data is

@@ -586,6 +586,11 @@ interface IZonePortal {
         uint128 bouncebackFee
     );
 
+    /// @notice T16 (TIP-1201): a withdrawal callback's receiver queued a deposit into this portal
+    ///         while the portal delivered that withdrawal, returning value to the zone.
+    /// @dev senderTag is the delivered withdrawal's; depositHash is the queued deposit's.
+    event CallbackReturn(bytes32 indexed senderTag, bytes32 indexed depositHash);
+
     /// @notice A deposit bounce-back refund could not be delivered and was parked in refunds.
     /// @dev depositHash is as in DepositBounceBack.
     event DepositBounceBackPending(

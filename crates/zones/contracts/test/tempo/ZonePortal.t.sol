@@ -3949,6 +3949,68 @@ contract ZonePortalTest is BaseTest {
         );
     }
 
+    function test_callbackWithdrawal_namesEachReturnWithItsSenderTag() public {
+        uint128 amount = 500e6;
+        _fundCallbackWithdrawal(amount);
+        zoneGateway.setSplitReturn(true);
+
+        Withdrawal memory withdrawal = _withdrawal(
+            address(pathUSD),
+            alice,
+            address(zoneGateway),
+            amount,
+            bytes32(0),
+            2_000_000,
+            alice,
+            _callbackData(GatewayFlow.Redeem)
+        );
+        _enqueueWithdrawal(withdrawal);
+
+        vm.recordLogs();
+        portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+
+        bytes32[] memory deposits = new bytes32[](2);
+        uint256 made;
+        uint256 named;
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter != address(portal)) continue;
+            if (logs[i].topics[0] == IZonePortal.DepositMade.selector) {
+                deposits[made++] = logs[i].topics[1];
+            } else if (logs[i].topics[0] == IZonePortal.CallbackReturn.selector) {
+                assertEq(logs[i].topics[1], withdrawal.senderTag);
+                assertEq(logs[i].topics[2], deposits[named++]);
+            }
+        }
+        assertEq(made, 2);
+        assertEq(named, 2);
+    }
+
+    function test_callbackWithdrawal_bounceNamesNoReturn() public {
+        uint128 amount = 500e6;
+        _fundCallbackWithdrawal(amount);
+        zoneGateway.setReturnToZone(false);
+
+        Withdrawal memory withdrawal = _withdrawal(
+            address(pathUSD),
+            alice,
+            address(zoneGateway),
+            amount,
+            bytes32(0),
+            2_000_000,
+            alice,
+            _callbackData(GatewayFlow.Redeem)
+        );
+        _enqueueWithdrawal(withdrawal);
+
+        vm.recordLogs();
+        portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i; i < logs.length; ++i) {
+            assertNotEq(logs[i].topics[0], IZonePortal.CallbackReturn.selector);
+        }
+    }
+
     function test_callbackWithdrawal_failureBouncesAndAdvancesQueue() public {
         uint128 amount = 500e6;
         _fundCallbackWithdrawal(amount);
