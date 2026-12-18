@@ -51,7 +51,7 @@ use zone_precompiles::{
     ZoneOutbox as NativeZoneOutbox,
 };
 use zone_primitives::constants::{decode_l1_chain_id, decode_zone_chain_id};
-use zone_sequencer::{ZONE_CREATION_PROOFS_FILE_NAME, ZoneCreationProofs};
+use zone_sequencer::{ZONE_CREATION_PROOFS_FILE_NAME, ZoneCreationProofs, wait_until_finalized};
 
 use crate::{
     genesis_forks::{ResolvedForks, resolve_l1_forks},
@@ -666,26 +666,8 @@ pub(crate) async fn wait_for_finalized_pre_creation_anchor<P: Provider<TempoNetw
     portal: Address,
     creation_block: u64,
 ) -> eyre::Result<PreCreationAnchor> {
-    const ATTEMPTS: usize = 600;
-    const POLL_INTERVAL: Duration = Duration::from_millis(500);
-
-    for _ in 0..ATTEMPTS {
-        let finalized = provider
-            .get_header_by_number(BlockNumberOrTag::Finalized)
-            .await
-            .wrap_err("failed to fetch finalized Tempo L1 block")?
-            .ok_or_else(|| eyre!("Tempo L1 returned no finalized block"))?;
-        if finalized.number() >= creation_block {
-            return finalized_pre_creation_anchor(provider, factory, portal, Some(creation_block))
-                .await;
-        }
-        tokio::time::sleep(POLL_INTERVAL).await;
-    }
-
-    Err(eyre!(
-        "ZonePortal creation block {creation_block} was not finalized within {} seconds",
-        ATTEMPTS as u128 * POLL_INTERVAL.as_millis() / 1_000
-    ))
+    wait_until_finalized(provider, creation_block, Duration::from_secs(300)).await?;
+    finalized_pre_creation_anchor(provider, factory, portal, Some(creation_block)).await
 }
 
 /// Reads the `zoneVerifier` config of the L1 genesis at `path`.

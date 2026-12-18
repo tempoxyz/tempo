@@ -996,22 +996,14 @@ async fn zone_witnesses(
             tempo_nodes.entry(keccak256(&node)).or_insert(node);
         }
     }
-    let initial_tempo_header_rlp = initial_tempo_header_rlp.ok_or_eyre("empty witness range")?;
+    let mut tempo_state_witness = TempoStateWitness {
+        initial_tempo_header_rlp: initial_tempo_header_rlp.ok_or_eyre("empty witness range")?,
+        node_pool: tempo_nodes.into_values().collect(),
+    };
     if from == 1 {
-        let creation_proofs =
-            creation_proofs.ok_or_eyre("Zone block 1's witness needs the Zone creation proofs")?;
-        ensure!(
-            keccak256(&initial_tempo_header_rlp)
-                == creation_proofs.initial_tempo_header.hash_slow(),
-            "Zone creation proofs start at Tempo block {}, not at the genesis checkpoint {}",
-            creation_proofs.initial_tempo_header.number(),
-            inputs.initial_tempo_number
-        );
-        for node in &creation_proofs.node_pool {
-            tempo_nodes
-                .entry(keccak256(node))
-                .or_insert_with(|| node.clone());
-        }
+        creation_proofs
+            .ok_or_eyre("Zone block 1's witness needs the Zone creation proofs")?
+            .extend_witness(&mut tempo_state_witness)?;
     }
 
     Ok((
@@ -1019,10 +1011,7 @@ async fn zone_witnesses(
             node_pool: state.into_values().collect(),
             bytecodes: codes.into_values().collect(),
         },
-        TempoStateWitness {
-            initial_tempo_header_rlp,
-            node_pool: tempo_nodes.into_values().collect(),
-        },
+        tempo_state_witness,
     ))
 }
 
@@ -1290,7 +1279,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "Zone creation proofs start at Tempo block 9, not at the genesis checkpoint 10"
+            "Zone creation proofs start at Tempo block 9, not at the witness's genesis checkpoint"
         );
     }
 

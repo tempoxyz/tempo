@@ -1,6 +1,6 @@
 //! Tempo headers and portal proofs around the block that created a Zone (TIP-1210).
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use alloy_consensus::{BlockHeader as _, Sealable as _};
 use alloy_eips::BlockNumberOrTag;
@@ -18,6 +18,9 @@ use zone_spf::{TempoStateWitness, prove_portal_creation};
 
 /// Name of the [`ZoneCreationProofs`] file kept next to a Zone's `genesis.json`.
 pub const ZONE_CREATION_PROOFS_FILE_NAME: &str = "zone-creation-proofs.json";
+
+/// How often [`wait_until_finalized`] polls the finalized Tempo head.
+const FINALITY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Tempo headers `B - 1` and `B`, where `B` is the block whose `createZone` initialized a Zone's
 /// portal, with the proof nodes of the portal's `initialized` slot at both blocks and of its
@@ -130,6 +133,28 @@ impl ZoneCreationProofs {
         Ok(())
     }
 
+    /// Adds these proof nodes to `tempo_state_witness`, the Tempo state witness of a batch
+    /// starting at Zone block 1, for the SPF genesis check. The node pool stays deduplicated and
+    /// ordered by node hash.
+    ///
+    /// Fails if the witness's genesis checkpoint is not the initial header `B - 1`.
+    pub fn extend_witness(&self, tempo_state_witness: &mut TempoStateWitness) -> eyre::Result<()> {
+        ensure!(
+            keccak256(&tempo_state_witness.initial_tempo_header_rlp)
+                == self.initial_tempo_header.hash_slow(),
+            "Zone creation proofs start at Tempo block {}, not at the witness's genesis checkpoint",
+            self.initial_tempo_header.number()
+        );
+        tempo_state_witness.node_pool = std::mem::take(&mut tempo_state_witness.node_pool)
+            .into_iter()
+            .chain(self.node_pool.iter().cloned())
+            .map(|node| (keccak256(&node), node))
+            .collect::<BTreeMap<_, _>>()
+            .into_values()
+            .collect();
+        Ok(())
+    }
+
     /// Reads a file written by [`Self::save`].
     pub fn load(path: &Path) -> eyre::Result<Self> {
         let json = std::fs::read(path)
@@ -196,6 +221,32 @@ impl ZoneCreationProofs {
         }
         Ok(())
     }
+}
+
+/// Waits until Tempo block `block_number` is finalized, polling the finalized head of `provider`.
+///
+/// Fails if the block is not finalized within `timeout`, or if the provider fails.
+pub async fn wait_until_finalized(
+    provider: &impl Provider<TempoNetwork>,
+    block_number: u64,
+    timeout: Duration,
+) -> eyre::Result<()> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let finalized = provider
+                .get_header_by_number(BlockNumberOrTag::Finalized)
+                .await
+                .wrap_err("fetch finalized Tempo header")?
+                .ok_or_eyre("Tempo RPC returned no finalized header")?
+                .number();
+            if block_number <= finalized {
+                return Ok(());
+            }
+            tokio::time::sleep(FINALITY_POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .wrap_err_with(|| format!("Tempo block {block_number} was not finalized within {timeout:?}"))?
 }
 
 /// Why [`ZoneCreationProofs`] don't prove a Zone's creation.
@@ -292,6 +343,68 @@ mod tests {
             )
         );
         assert!(asserter.read_q().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_until_finalized_polls_until_the_block_is_finalized() {
+        let proofs = valid_creation_proofs();
+        let asserter = Asserter::new();
+        asserter.push_success(&Some(header_response(&proofs.initial_tempo_header)));
+        asserter.push_success(&Some(header_response(&proofs.creation_tempo_header)));
+        wait_until_finalized(&provider(&asserter), 11, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_until_finalized_times_out() {
+        let proofs = valid_creation_proofs();
+        let asserter = Asserter::new();
+        // Polled at 0ms and 500ms; the 750ms timeout ends the next sleep.
+        for _ in 0..2 {
+            asserter.push_success(&Some(header_response(&proofs.initial_tempo_header)));
+        }
+        let error = wait_until_finalized(&provider(&asserter), 11, Duration::from_millis(750))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Tempo block 11 was not finalized within 750ms"
+        );
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[test]
+    fn extend_witness_merges_deduplicated_nodes_in_hash_order() {
+        let proofs = valid_creation_proofs();
+        let block_node = Bytes::from_static(&[0xc1, 0x80]);
+        let mut tempo_state_witness = TempoStateWitness {
+            initial_tempo_header_rlp: alloy_rlp::encode(&proofs.initial_tempo_header).into(),
+            node_pool: vec![block_node.clone(), proofs.node_pool[0].clone()],
+        };
+        proofs.extend_witness(&mut tempo_state_witness).unwrap();
+        let expected = proofs
+            .node_pool
+            .iter()
+            .chain([&block_node])
+            .map(|node| (keccak256(node), node.clone()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            tempo_state_witness.node_pool,
+            expected.into_values().collect::<Vec<_>>()
+        );
+
+        let mut other_checkpoint = TempoStateWitness {
+            initial_tempo_header_rlp: alloy_rlp::encode(&proofs.creation_tempo_header).into(),
+            node_pool: Vec::new(),
+        };
+        let error = proofs.extend_witness(&mut other_checkpoint).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Zone creation proofs start at Tempo block 10, not at the witness's genesis checkpoint"
+        );
+        assert!(other_checkpoint.node_pool.is_empty());
     }
 
     #[tokio::test]

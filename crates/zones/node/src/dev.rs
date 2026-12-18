@@ -11,6 +11,7 @@ use alloy_network::{EthereumWallet, ReceiptResponse as _};
 use alloy_primitives::{Address, B256};
 use alloy_provider::{PendingTransactionBuilder, Provider, ProviderBuilder};
 use alloy_signer_local::PrivateKeySigner;
+use std::time::Duration;
 use tempo_alloy::TempoNetwork;
 use tempo_contracts::{
     precompiles::{ITIP20, PATH_USD_ADDRESS},
@@ -18,7 +19,10 @@ use tempo_contracts::{
 };
 use zone_evm::genesis::GenesisProfile;
 use zone_primitives::constants::zone_chain_id;
-use zone_sequencer::register_encryption_key;
+use zone_sequencer::{register_encryption_key, wait_until_finalized};
+
+/// How long [`provision_zone`] waits for Tempo to finalize the Zone's creation block.
+const CREATION_FINALITY_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Provisioning options for [`provision_zone`].
 #[derive(Debug)]
@@ -67,6 +71,9 @@ pub struct ProvisionedZone {
 /// registers the sequencer encryption key on the portal, and
 /// builds the canonical T16 genesis anchored at the block before the portal's creation block, so
 /// the zone replays the portal's initial `TokenEnabled` event.
+///
+/// Returns once the creation block is finalized, which the node's genesis check requires, and
+/// fails if Tempo doesn't finalize it within 5 minutes.
 pub async fn provision_zone(config: ProvisionConfig) -> eyre::Result<ProvisionedZone> {
     let ProvisionConfig {
         l1_rpc_url,
@@ -126,9 +133,11 @@ pub async fn provision_zone(config: ProvisionConfig) -> eyre::Result<Provisioned
     // Anchor at the block before the portal's creation block, as TIP-1210 requires, so the L1
     // subscriber replays the creation block, including the initial TokenEnabled event emitted by
     // the portal constructor.
-    let anchor_block_number = receipt
+    let creation_block_number = receipt
         .block_number()
-        .and_then(|creation_block| creation_block.checked_sub(1))
+        .ok_or_else(|| eyre::eyre!("createZone receipt has no block number"))?;
+    let anchor_block_number = creation_block_number
+        .checked_sub(1)
         .ok_or_else(|| eyre::eyre!("createZone receipt has no block after Tempo genesis"))?;
     let anchor_header = provider
         .get_header_by_number(anchor_block_number.into())
@@ -146,6 +155,7 @@ pub async fn provision_zone(config: ProvisionConfig) -> eyre::Result<Provisioned
     let chain_id = zone_chain_id(parent_chain_id, zone_id)?;
 
     register_encryption_key(&provider, portal, &dev_key).await?;
+    wait_until_finalized(&provider, creation_block_number, CREATION_FINALITY_TIMEOUT).await?;
 
     let mut genesis = GenesisProfile::T16
         .canonical_genesis(&anchor_header, initial_token)

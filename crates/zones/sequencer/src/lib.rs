@@ -39,6 +39,7 @@ pub mod withdrawals;
 
 pub use creation::{
     CreationProofError, GenesisCheckError, ZONE_CREATION_PROOFS_FILE_NAME, ZoneCreationProofs,
+    wait_until_finalized,
 };
 pub use encryption_key::{
     EncryptionKeyProof, encryption_key_identity, prove_encryption_key_possession,
