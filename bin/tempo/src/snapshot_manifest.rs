@@ -22,7 +22,9 @@ use reth_node_builder::NodeTypesWithDBAdapter;
 use reth_provider::providers::{BlockchainProvider, ReadOnlyConfig};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
-use tempo_chainspec::spec::{TempoChainSpec, chain_value_parser, chainspec_from_chain_id};
+use tempo_chainspec::spec::{
+    SUPPORTED_CHAINS, TempoChainSpec, chain_value_parser, chainspec_from_chain_id,
+};
 use tempo_node::node::TempoNode;
 use tempo_telemetry_util::display_duration;
 
@@ -45,7 +47,14 @@ pub(crate) struct TempoConsensusManifest {
 #[derive(Debug, Parser)]
 #[command(
     name = "snapshot-manifest",
-    about = "Generate snapshot archives and a manifest for the EL plus consensus storage."
+    about = "Generate snapshot archives and a manifest for the EL plus consensus storage.",
+    // Defer loading built-in specs until snapshot-manifest is selected.
+    defer(|cmd| cmd.mut_arg("chain_id", |arg| {
+        arg.default_value_ifs(SUPPORTED_CHAINS.iter().map(|&name| {
+            let spec = chain_value_parser(name).expect("supported chain must parse");
+            ("chain", name, spec.chain_id().to_string())
+        }))
+    }))
 )]
 pub(crate) struct Args {
     #[command(flatten)]
@@ -85,11 +94,16 @@ pub(crate) fn run(matches: &ArgMatches) -> eyre::Result<()> {
         .cloned()
         .expect("--output-dir must be set");
 
-    args.execute(&source_datadir, &output_dir)
+    let chain_id = matches
+        .get_one::<u64>("chain_id")
+        .copied()
+        .expect("--chain-id has a default");
+
+    args.execute(&source_datadir, &output_dir, chain_id)
 }
 
 impl Args {
-    fn execute(self, source_datadir: &Path, output_dir: &Path) -> eyre::Result<()> {
+    fn execute(self, source_datadir: &Path, output_dir: &Path, chain_id: u64) -> eyre::Result<()> {
         let Self {
             inner,
             skip_consensus,
@@ -103,6 +117,9 @@ impl Args {
                 "warning: deprecated flag `--skip-consensus` ignored; consensus state is always packaged"
             );
         }
+
+        // Resolve before packaging the EL, which can take hours.
+        let chainspec = resolve_chainspec(chain, chain_id)?;
 
         fs::create_dir_all(output_dir)
             .wrap_err_with(|| format!("failed to create output dir: {}", output_dir.display()))?;
@@ -123,7 +140,6 @@ impl Args {
         let manifest = read_manifest(&manifest_path)
             .wrap_err_with(|| format!("failed reading manifest: {}", manifest_path.display()))?;
 
-        let chainspec = resolve_chainspec(chain, manifest.chain_id)?;
         let consensus_dir = consensus_datadir.unwrap_or_else(|| source_datadir.join("consensus"));
         eprintln!(
             "reading snapshot consensus state. consensus dir: {}",
@@ -202,17 +218,17 @@ fn read_manifest(manifest_path: &Path) -> eyre::Result<SnapshotManifest> {
 
 fn resolve_chainspec(
     chain: Option<Arc<TempoChainSpec>>,
-    manifest_chain_id: u64,
+    chain_id: u64,
 ) -> eyre::Result<Arc<TempoChainSpec>> {
     match chain {
-        None => chainspec_from_chain_id(manifest_chain_id).ok_or_eyre(format!(
-            "unknown chain id `{manifest_chain_id}`; pass --chain explicitly"
+        None => chainspec_from_chain_id(chain_id).ok_or_eyre(format!(
+            "unknown chain id `{chain_id}`; pass --chain explicitly"
         )),
         Some(spec) => {
-            let chain_id = spec.chain_id();
+            let spec_chain_id = spec.chain_id();
             ensure!(
-                chain_id == manifest_chain_id,
-                "mismatch in --chain id `{chain_id}` and manifest chain id `{manifest_chain_id}`",
+                spec_chain_id == chain_id,
+                "mismatch in --chain id `{spec_chain_id}` and --chain-id `{chain_id}`",
             );
             Ok(spec)
         }
@@ -529,6 +545,79 @@ mod tests {
         .unwrap();
 
         assert_eq!(args.skip_consensus, Some(false));
+    }
+
+    #[test]
+    fn known_chain_sets_chain_id() {
+        for &name in SUPPORTED_CHAINS {
+            let matches = Args::command()
+                .try_get_matches_from([
+                    "tempo",
+                    "--source-datadir",
+                    "/source",
+                    "--output-dir",
+                    "/output",
+                    "--chain",
+                    name,
+                ])
+                .unwrap();
+
+            assert_eq!(
+                matches.get_one::<u64>("chain_id").copied(),
+                Some(chain_value_parser(name).unwrap().chain_id()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_chain_id_fails_before_packaging() {
+        let output = tempfile::tempdir().unwrap();
+        let output_dir = output.path().join("out");
+        let matches = Args::command()
+            .try_get_matches_from([
+                "tempo",
+                "--source-datadir",
+                "/nonexistent",
+                "--output-dir",
+                output_dir.to_str().unwrap(),
+            ])
+            .unwrap();
+
+        let err = run(&matches).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "unknown chain id `1`; pass --chain explicitly"
+        );
+        assert!(!output_dir.exists());
+    }
+
+    #[test]
+    fn mismatched_chain_id_fails_before_packaging() {
+        let output = tempfile::tempdir().unwrap();
+        let output_dir = output.path().join("out");
+        let matches = Args::command()
+            .try_get_matches_from([
+                "tempo",
+                "--source-datadir",
+                "/nonexistent",
+                "--output-dir",
+                output_dir.to_str().unwrap(),
+                "--chain",
+                "mainnet",
+                "--chain-id",
+                "42431",
+            ])
+            .unwrap();
+
+        let err = run(&matches).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "mismatch in --chain id `4217` and --chain-id `42431`"
+        );
+        assert!(!output_dir.exists());
     }
 
     #[test]
