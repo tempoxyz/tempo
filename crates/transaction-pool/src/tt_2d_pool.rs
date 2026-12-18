@@ -205,6 +205,9 @@ impl AA2dPool {
     /// base fee sub-pools.
     ///
     /// Returns the promoted transactions and the ones evicted over the subpool limits.
+    ///
+    /// Expects mined transactions to be removed already, since each lane is re-filed from its
+    /// first transaction.
     pub(crate) fn set_base_fee(&mut self, base_fee: u64) -> PoolUpdateResult {
         if self.base_fee == base_fee {
             return Default::default();
@@ -291,6 +294,12 @@ impl AA2dPool {
             if lane != Some(id.seq_id) {
                 lane = Some(id.seq_id);
                 payable = true;
+                debug_assert!(
+                    self.independent_transactions
+                        .get(&id.seq_id)
+                        .is_none_or(|head| head.transaction.hash() == tx.inner.transaction.hash()),
+                    "lane {id:?} starts below its independent transaction"
+                );
             }
             let key = EvictionKey::with_base_fee(&tx.inner, *id, self.base_fee);
             // The base fee moves no transaction in or out of the queued sub-pool.
