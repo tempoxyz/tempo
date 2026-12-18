@@ -1,5 +1,8 @@
 # Changelog
 
+## `tempo-chainspec@1.18.0`
+
+
 ## `tempo-chainspec@1.17.0`
 
 ### Minor Changes
