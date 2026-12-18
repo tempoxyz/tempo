@@ -570,6 +570,43 @@ fn signature_bytes_dispatch_on_length_then_type_byte() {
 }
 
 #[test]
+fn configurable_account_v1_hash_domains() {
+    use tempo_primitives::transaction::{
+        CONFIGURABLE_ACCOUNT_CONFIG_V1_DOMAIN, CONFIGURABLE_ACCOUNT_V1_DOMAIN,
+        configurable_account_address_v1, configurable_account_commitment_v1,
+    };
+
+    assert!(!CONFIGURABLE_ACCOUNT_V1_DOMAIN.starts_with(CONFIGURABLE_ACCOUNT_DOMAIN));
+    assert!(!CONFIGURABLE_ACCOUNT_CONFIG_V1_DOMAIN.starts_with(CONFIGURABLE_ACCOUNT_CONFIG_DOMAIN));
+
+    let owners = [(B256::repeat_byte(0x11), 1)];
+    assert_eq!(
+        configurable_account_address_v1(B256::ZERO, 1, &owners),
+        Ok(address!("e6091e72b53b08537c3668bfa1c023f4bb9c80e6"))
+    );
+    assert_eq!(
+        configurable_account_commitment_v1(B256::ZERO, 0, 1, &owners),
+        Ok(b256!(
+            "a2c3502b76a66ccfa36acd7c2373991775b1500f11e6a0dbdd8ee87aa7a387e3"
+        ))
+    );
+    assert_eq!(
+        configurable_account_commitment_v1(B256::ZERO, 0x0102030405060708, 1, &owners),
+        Ok(b256!(
+            "1c64d7542c55cdbe83c5a4a5564a39c5a7e1178909cca2171810f305ad3b397c"
+        ))
+    );
+    assert_eq!(
+        configurable_account_address_v1(
+            B256::ZERO,
+            1,
+            &[owners[0]; MAX_CONFIGURABLE_ACCOUNT_OWNERS + 1]
+        ),
+        Err(ConfigurableAccountConfigError::TooManyOwners)
+    );
+}
+
+#[test]
 fn configurable_account_hashes_follow_vectors_and_documented_layout() {
     let inner_digest = B256::repeat_byte(0x42);
 
