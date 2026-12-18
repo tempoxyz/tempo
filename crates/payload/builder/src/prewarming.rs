@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, hash_map::Entry},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -8,10 +8,12 @@ use std::{
 };
 
 use alloy_consensus::transaction::Recovered;
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256, U256};
 use reth_engine_tree::tree::{CachedStateProvider, SavedCache};
 use reth_evm::{BlockExecutorFactory, EvmEnv, EvmEnvFor, database::StateProviderDatabase};
-use reth_storage_api::{EvmStateProviderBox, StateProvider as _, StateProviderFactory};
+use reth_storage_api::{
+    EvmStateProviderBox, StateProvider as _, StateProviderBox, StateProviderFactory,
+};
 use reth_tasks::{TaskExecutor, WorkerStatefulPool};
 use reth_transaction_pool::{
     BestTransactions, PoolTransaction, error::InvalidPoolTransactionError,
@@ -37,9 +39,13 @@ pub(crate) struct BestTransactionsPrewarming {
 
 impl BestTransactionsPrewarming {
     /// Spawns prewarming for `best_txs` and returns a new [`BestTransactions`] iterator.
+    ///
+    /// `fallback_fee_tokens` lists the tokens execution may fall back to when no transaction
+    /// field or fee-manager rule selects the fee token.
     pub(crate) fn new<Txs, Provider>(
         prewarm: PrewarmingExecutionContext<Provider>,
         best_txs: Txs,
+        fallback_fee_tokens: &'static [Address],
     ) -> Self
     where
         Txs: BestTransactions<Item = BestTransaction> + 'static,
@@ -67,6 +73,8 @@ impl BestTransactionsPrewarming {
                         commands_tx,
                         prewarm,
                         next_expiring_nonce_offset: 0,
+                        fee_budget: FeeBudget::new(fallback_fee_tokens),
+                        parent_state: None,
                     },
                 );
             });
@@ -108,6 +116,21 @@ impl BestTransactionsPrewarming {
                     None
                 };
 
+                // Over-budget transactions still reach the builder, which checks fees against
+                // block state, but are not executed here.
+                let parent_state = &mut ctx.parent_state;
+                let prewarm = &ctx.prewarm;
+                let within_fee_budget = ctx.fee_budget.reserve(&tx, |token, slot| {
+                    if parent_state.is_none() {
+                        *parent_state = prewarm.parent_state();
+                    }
+                    parent_state
+                        .as_ref()?
+                        .storage(token, slot.into())
+                        .ok()
+                        .map(Option::unwrap_or_default)
+                });
+
                 let parallel = ctx.prewarm.parallel;
                 let prewarm = ctx.prewarm.clone();
                 let commands_tx = ctx.commands_tx.clone();
@@ -122,7 +145,16 @@ impl BestTransactionsPrewarming {
                 }
 
                 scope.spawn(move |_| {
-                    let tx = Self::prewarm_transaction(pool, prewarm, tx, expiring_nonce_offset);
+                    let tx = if within_fee_budget {
+                        Self::prewarm_transaction(pool, prewarm, tx, expiring_nonce_offset)
+                    } else {
+                        trace!(
+                            target: "payload_builder",
+                            tx_hash = ?tx.hash(),
+                            "Skipping prewarm for transaction over its fee budget"
+                        );
+                        PrewarmedTransaction::without_replay(tx)
+                    };
                     if let Some(transactions_tx) = transactions_tx {
                         let _ = transactions_tx.send(Some(tx));
                     }
@@ -334,6 +366,75 @@ struct BestTransactionsPrewarmingContext<Txs, Provider> {
     commands_rx: Receiver<BestTransactionsCommand>,
     prewarm: PrewarmingExecutionContext<Provider>,
     next_expiring_nonce_offset: usize,
+    fee_budget: FeeBudget,
+    /// Parent state for fee budget reads, opened on first use.
+    parent_state: Option<StateProviderBox>,
+}
+
+/// Parent-state fee balances left for the transactions prewarmed in a payload build.
+///
+/// The pool checks each transaction's fee against parent state on its own, and prewarming
+/// executes each one on parent state, so many transactions sharing one fee balance would all be
+/// prewarmed even when that balance covers only a few of them.
+#[derive(Debug)]
+struct FeeBudget {
+    /// Remaining balance per `(token, slot)`, seeded from parent state on first use.
+    remaining: HashMap<(Address, U256), U256>,
+    /// Ordered fallback fee tokens active for the block being built.
+    fallback_fee_tokens: &'static [Address],
+}
+
+impl FeeBudget {
+    fn new(fallback_fee_tokens: &'static [Address]) -> Self {
+        Self {
+            remaining: HashMap::default(),
+            fallback_fee_tokens,
+        }
+    }
+
+    /// Reserves the fee of `tx` and returns whether its fee payer can still cover it.
+    ///
+    /// `parent_balance` reads a TIP-20 balance slot from parent state. Transactions without a
+    /// cached fee balance slot, and failed reads, are allowed.
+    fn reserve(
+        &mut self,
+        tx: &BestTransaction,
+        mut parent_balance: impl FnMut(Address, U256) -> Option<U256>,
+    ) -> bool {
+        let Some((token, slot)) = tx.transaction.fee_balance_slot() else {
+            return true;
+        };
+        let fee = tx.transaction.fee_token_cost();
+        if fee.is_zero() {
+            return true;
+        }
+
+        let fallbacks = if tx.transaction.is_fallback_fee_token() {
+            self.fallback_fee_tokens
+        } else {
+            &[]
+        };
+        // TIP-20 balance slots share a layout.
+        for candidate in core::iter::once(token).chain(
+            fallbacks
+                .iter()
+                .copied()
+                .filter(|&candidate| candidate != token),
+        ) {
+            let remaining = match self.remaining.entry((candidate, slot)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => match parent_balance(candidate, slot) {
+                    Some(balance) => entry.insert(balance),
+                    None => return true,
+                },
+            };
+            if *remaining >= fee {
+                *remaining -= fee;
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Prewarmed transaction returned from [`BestTransactionsPrewarming`] iterator.
@@ -438,6 +539,11 @@ where
 
     pub(crate) fn executor(&self) -> TaskExecutor {
         self.executor.clone()
+    }
+
+    /// Opens the parent state, or returns `None` if it is unavailable.
+    fn parent_state(&self) -> Option<StateProviderBox> {
+        self.provider.state_by_block_hash(self.parent_hash).ok()
     }
 }
 
@@ -702,7 +808,7 @@ mod tests {
     ) -> TestPrewarming {
         let context = prewarming_context(executor.clone(), false);
         let prewarming =
-            BestTransactionsPrewarming::new(context, TestBestTransactions::new(txs, log));
+            BestTransactionsPrewarming::new(context, TestBestTransactions::new(txs, log), &[]);
         TestPrewarming {
             prewarming: Some(prewarming),
             executor,
@@ -1388,5 +1494,105 @@ mod tests {
         for expected in remaining {
             assert_eq!(prewarming.next().unwrap().tx.hash(), expected.hash());
         }
+    }
+
+    fn fee_paying_tx(sender: Address, fee_token: Address) -> BestTransaction {
+        let tx = TempoTransaction {
+            chain_id: 42431,
+            fee_token: Some(fee_token),
+            max_fee_per_gas: 20_000_000_000,
+            gas_limit: 100_000,
+            calls: vec![Call::new(Address::random(), Bytes::new())],
+            nonce_key: U256::ONE,
+            ..Default::default()
+        };
+        let envelope = TempoTxEnvelope::AA(tx.into_signed(Signature::test_signature().into()));
+        let pooled = TempoPooledTransaction::new(Recovered::new_unchecked(envelope, sender));
+        Arc::new(ValidPoolTransaction {
+            transaction_id: TransactionId::new(0u64.into(), 0),
+            transaction: pooled,
+            propagate: true,
+            timestamp: Instant::now(),
+            origin: TransactionOrigin::External,
+            authority_ids: None,
+        })
+    }
+
+    #[test]
+    fn fee_budget_stops_prewarming_a_shared_fee_balance_once_spent() {
+        let sender = Address::random();
+        let fee = fee_paying_tx(sender, PATH_USD_ADDRESS)
+            .transaction
+            .fee_token_cost();
+        assert!(!fee.is_zero());
+
+        let mut budget = FeeBudget::new(&[]);
+        let mut reads = 0;
+        let mut reserve = |budget: &mut FeeBudget, tx: &BestTransaction| {
+            budget.reserve(tx, |_, _| {
+                reads += 1;
+                Some(fee * U256::from(2))
+            })
+        };
+        let flood = (0..5)
+            .map(|_| fee_paying_tx(sender, PATH_USD_ADDRESS))
+            .collect::<Vec<_>>();
+        let allowed = flood
+            .iter()
+            .map(|tx| reserve(&mut budget, tx))
+            .collect::<Vec<_>>();
+        assert_eq!(allowed, [true, true, false, false, false]);
+
+        // Another fee payer has its own balance.
+        assert!(reserve(
+            &mut budget,
+            &fee_paying_tx(Address::random(), PATH_USD_ADDRESS)
+        ));
+        assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn fee_budget_allows_transactions_it_cannot_price() {
+        let mut budget = FeeBudget::new(&[]);
+        let sender = Address::random();
+        // Failed parent reads are not cached.
+        for _ in 0..2 {
+            assert!(budget.reserve(&fee_paying_tx(sender, PATH_USD_ADDRESS), |_, _| None));
+        }
+        assert!(budget.reserve(&test_payment_tx(sender, 0), |_, _| Some(U256::ZERO)));
+    }
+
+    #[test]
+    fn fee_budget_falls_back_only_for_fallback_fee_tokens() {
+        let t13 = tempo_chainspec::hardfork::TempoHardfork::T13.fallback_fee_tokens();
+        let &[path_usd, ousd] = t13 else {
+            panic!("T13 falls back to pathUSD, then OUSD");
+        };
+        let sender = Address::random();
+        let tx = |resolved| {
+            let tx = fee_paying_tx(sender, path_usd);
+            tx.transaction.set_resolved_fee_token(resolved);
+            tx
+        };
+        let fee = tx(tempo_evm::ResolvedFeeToken::Selected(path_usd))
+            .transaction
+            .fee_token_cost();
+        // pathUSD is empty and OUSD covers one fee.
+        let parent_balance =
+            |token: Address, _: U256| Some(if token == ousd { fee } else { U256::ZERO });
+
+        let mut budget = FeeBudget::new(t13);
+        assert!(!budget.reserve(
+            &tx(tempo_evm::ResolvedFeeToken::Selected(path_usd)),
+            parent_balance
+        ));
+        assert!(budget.reserve(
+            &tx(tempo_evm::ResolvedFeeToken::Fallback(path_usd)),
+            parent_balance
+        ));
+        assert!(!budget.reserve(
+            &tx(tempo_evm::ResolvedFeeToken::Fallback(path_usd)),
+            parent_balance
+        ));
     }
 }
