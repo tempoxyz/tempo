@@ -952,7 +952,10 @@ impl ZoneTestNode {
     }
 
     /// Sends `call` to the portal as its admin and returns the L1 block once the zone imports it.
-    async fn portal_admin_call<C: SolCall + Send + Sync>(&self, call: C) -> eyre::Result<u64> {
+    pub(crate) async fn portal_admin_call<C: SolCall + Send + Sync>(
+        &self,
+        call: C,
+    ) -> eyre::Result<u64> {
         let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
             .wallet(portal_admin_signer())
             .connect_provider(self.l1_provider.clone());
@@ -1248,7 +1251,7 @@ impl ZoneTestNode {
         };
 
         let mut genesis = match genesis {
-            ZoneGenesis::Template => zone_node::genesis::genesis_template()?,
+            ZoneGenesis::Template => zone_chainspec::genesis_template()?,
             ZoneGenesis::L1(block) => {
                 build_l1_anchored_genesis(&l1_http_url, portal_address, block).await?
             }
@@ -1570,7 +1573,7 @@ pub(crate) enum ZoneL1 {
 /// Where a [`ZoneTestNode`]'s genesis comes from.
 #[expect(clippy::large_enum_variant, reason = "built once per test node")]
 pub(crate) enum ZoneGenesis {
-    /// `zone_node::genesis::genesis_template()`.
+    /// `zone_chainspec::genesis_template()`.
     Template,
     /// Anchored to this block of the zone's L1. See [`build_l1_anchored_genesis`].
     L1(BlockNumberOrTag),
@@ -2388,7 +2391,7 @@ impl L1TestNode {
                             ))
                         })?;
                     }
-                    ctx.modules.replace_configured(module)?;
+                    ctx.modules.add_or_replace_configured(module)?;
                 }
                 Ok(())
             })
@@ -3886,7 +3889,7 @@ pub(crate) async fn start_local_p2p_cluster(seed_blocks: u64) -> eyre::Result<P2
 
     let chain_id = next_unique_chain_id();
     let l1_rpc_url = spawn_test_l1_rpc(1337).await?;
-    let genesis = zone_node::genesis::genesis_template()?;
+    let genesis = zone_chainspec::genesis_template()?;
     let nodes = try_join_all(configs.into_iter().enumerate().map(|(index, config)| {
         ZoneTestNode::launch(ZoneLaunch {
             l1: ZoneL1::Rpc {

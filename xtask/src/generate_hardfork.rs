@@ -5,7 +5,6 @@ use serde::Serialize;
 
 const HARDFORK_SOURCE: &str = "crates/hardfork/src/lib.rs";
 const CHAINSPEC_SOURCE: &str = "crates/chainspec/src/spec.rs";
-const FOUNDRY_CONFIG: &str = "tips/verify/foundry.toml";
 const BENCH_WORKFLOW: &str = ".github/workflows/bench.yml";
 const DEV_GENESIS: &str = "crates/chainspec/src/genesis/dev.json";
 const TEST_GENESIS: &str = "crates/node/tests/assets/test-genesis.json";
@@ -45,10 +44,7 @@ impl AddHardfork {
         if self.json {
             println!("{}", serde_json::to_string(&metadata)?);
         } else {
-            println!(
-                "Added {} plumbing; rotated Foundry profiles -> {}/{}",
-                metadata.next, metadata.current, metadata.next
-            );
+            println!("Added {} plumbing", metadata.next);
         }
         Ok(())
     }
@@ -74,10 +70,6 @@ fn add_hardfork(root: &Path, hardfork: &str) -> eyre::Result<HardforkMetadata> {
 
     let metadata = build_metadata(&variants, current, previous, hardfork);
 
-    let foundry_path = root.join(FOUNDRY_CONFIG);
-    let foundry = read(&foundry_path)?;
-    ensure_profile_pair(&foundry, current, previous)?;
-
     write(
         &hardfork_path,
         &append_hardfork_source(&hardfork_source, previous, hardfork)?,
@@ -89,11 +81,6 @@ fn add_hardfork(root: &Path, hardfork: &str) -> eyre::Result<HardforkMetadata> {
     write(
         &chainspec_path,
         &append_future_activation_asserts(&chainspec, previous, hardfork)?,
-    )?;
-
-    write(
-        &foundry_path,
-        &rotate_profiles(&foundry, previous, hardfork)?,
     )?;
 
     let bench_path = root.join(BENCH_WORKFLOW);
@@ -219,60 +206,6 @@ fn append_future_activation_asserts(
     Ok(source.replace(&previous_assert, &new_assert))
 }
 
-fn ensure_profile_pair(source: &str, current: &str, previous: &str) -> eyre::Result<()> {
-    ensure!(
-        profile_hardfork(source, "default")?.as_deref() == Some(current),
-        "default profile must use current hardfork {current}"
-    );
-    ensure!(
-        profile_hardfork(source, "next")?.as_deref() == Some(previous),
-        "next profile must use latest hardfork {previous}"
-    );
-    Ok(())
-}
-
-fn profile_hardfork(source: &str, profile: &str) -> eyre::Result<Option<String>> {
-    let header = format!("[profile.{profile}]");
-    let start = source
-        .find(&header)
-        .ok_or_else(|| eyre::eyre!("missing {header} section"))?;
-    let end = source[start + header.len()..]
-        .find("\n[")
-        .map(|offset| start + header.len() + offset)
-        .unwrap_or(source.len());
-    Ok(source[start..end].lines().find_map(|line| {
-        let value = line.trim().strip_prefix("hardfork = \"tempo:")?;
-        Some(value.strip_suffix('"')?.to_string())
-    }))
-}
-
-fn rotate_profiles(source: &str, previous: &str, hardfork: &str) -> eyre::Result<String> {
-    let source = replace_profile_hardfork(source, "default", previous)?;
-    replace_profile_hardfork(&source, "next", hardfork)
-}
-
-fn replace_profile_hardfork(source: &str, profile: &str, hardfork: &str) -> eyre::Result<String> {
-    let header = format!("[profile.{profile}]");
-    let start = source
-        .find(&header)
-        .ok_or_else(|| eyre::eyre!("missing {header} section"))?;
-    let end = source[start + header.len()..]
-        .find("\n[")
-        .map(|offset| start + header.len() + offset)
-        .unwrap_or(source.len());
-    let section = &source[start..end];
-    let old_line = section
-        .lines()
-        .find(|line| line.trim().starts_with("hardfork ="))
-        .ok_or_else(|| eyre::eyre!("missing hardfork in {header}"))?;
-    let new_line = format!("hardfork = \"tempo:{hardfork}\"");
-    let line_start = start + section.find(old_line).unwrap();
-    let line_end = line_start + old_line.len();
-    let mut output = source.to_string();
-    output.replace_range(line_start..line_end, &new_line);
-    Ok(output)
-}
-
 fn append_bench_hardfork(
     source: &str,
     variants: &[String],
@@ -380,14 +313,6 @@ mod tests {
             parse_variants(source).unwrap(),
             vec!["Genesis".to_owned(), "T0".to_owned()]
         );
-    }
-
-    #[test]
-    fn rotates_only_selected_profiles() {
-        let source = "[profile.default]\nhardfork = \"tempo:T9\"\n\n[profile.next]\nhardfork = \"tempo:T10\"\n";
-        let rotated = rotate_profiles(source, "T10", "T11").unwrap();
-        assert!(rotated.contains("[profile.default]\nhardfork = \"tempo:T10\""));
-        assert!(rotated.contains("[profile.next]\nhardfork = \"tempo:T11\""));
     }
 
     #[test]

@@ -177,6 +177,129 @@ async fn test_forced_recovery_resumes_after_leader_crash() -> eyre::Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_forced_recovery_zero_blocks() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut cluster = start_local_p2p_cluster(24).await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    for height in 1..=3 {
+        cluster.inject_block(vec![])?;
+        wait_all_at(&cluster.nodes, height, HANDOFF_TIMEOUT).await?;
+    }
+
+    let recovery_tip_height = 3;
+    let mut original_hashes = Vec::new();
+    for height in 1..=recovery_tip_height {
+        original_hashes.push(assert_same_block(&cluster.nodes, height).await?.hash);
+    }
+    let recovery_block_hash = original_hashes[(recovery_tip_height - 1) as usize];
+    let recovery_start_tempo_block = cluster.next_anchor_number();
+    assert_eq!(recovery_start_tempo_block, 4);
+
+    let crashed_leader = cluster.nodes.remove(1);
+    crashed_leader.crash();
+    cluster.publish_transition(1, 1, recovery_start_tempo_block)?;
+
+    for _ in 0..3 {
+        cluster.inject_block(vec![])?;
+    }
+    tokio::time::sleep(QUIESCENCE).await;
+    for node in &cluster.nodes {
+        assert_eq!(
+            node.provider().get_block_number().await?,
+            recovery_tip_height,
+            "a follower produced while the crashed leader still held authority"
+        );
+    }
+
+    let recovery_epoch = 2;
+    cluster.publish_transition(2, 2, 7)?;
+    let replacement_index = 2;
+    let replacement = cluster.p2p_public_keys[replacement_index].clone();
+    for node in &cluster.nodes {
+        assert!(node.leadership().install_forced_recovery(
+            recovery_epoch,
+            replacement.clone(),
+            recovery_block_hash,
+            recovery_start_tempo_block,
+        ));
+        assert_eq!(
+            node.leadership()
+                .leader_for(recovery_start_tempo_block)
+                .expect("optimistic recovery must govern immediately")
+                .leader,
+            replacement,
+        );
+        assert!(node.leadership().forced_recovery().unwrap().is_bounded());
+    }
+
+    let optimistic_zone_tip = recovery_tip_height + 2;
+    for node in &cluster.nodes {
+        node.wait_for_tempo_block_number(recovery_start_tempo_block + 2, HANDOFF_TIMEOUT)
+            .await?;
+    }
+    wait_all_at(&cluster.nodes, optimistic_zone_tip, HANDOFF_TIMEOUT).await?;
+    let replacement_producer = cluster.sequencer_signers[replacement_index].address();
+    for height in recovery_tip_height + 1..=optimistic_zone_tip {
+        assert_eq!(
+            assert_same_block(&cluster.nodes, height)
+                .await?
+                .beneficiary(),
+            replacement_producer,
+            "replacement leader C did not optimistically produce recovery block {height}"
+        );
+    }
+
+    let portal_activation_tempo_block = cluster.next_anchor_number();
+    assert_eq!(portal_activation_tempo_block, 7);
+    let portal_leader_index = 2;
+    let c_producer = cluster.sequencer_signers[portal_leader_index].address();
+    cluster.inject_block(vec![])?;
+    let portal_activation_zone_height = optimistic_zone_tip + 1;
+    wait_all_at(
+        &cluster.nodes,
+        portal_activation_zone_height,
+        HANDOFF_TIMEOUT,
+    )
+    .await?;
+
+    for (offset, expected_hash) in original_hashes.into_iter().enumerate() {
+        let height = offset as u64 + 1;
+        assert_eq!(
+            assert_same_block(&cluster.nodes, height).await?.hash,
+            expected_hash,
+            "forced recovery replaced pre-crash block {height}"
+        );
+    }
+
+    assert_eq!(
+        assert_same_block(&cluster.nodes, portal_activation_zone_height)
+            .await?
+            .beneficiary(),
+        c_producer,
+        "portal-selected leader C did not produce the transition block"
+    );
+    for node in &cluster.nodes {
+        assert!(
+            node.leadership().forced_recovery().is_none(),
+            "recovery state remained after portal activation was applied"
+        );
+    }
+
+    cluster.inject_block(vec![])?;
+    let next_height = portal_activation_zone_height + 1;
+    wait_all_at(&cluster.nodes, next_height, HANDOFF_TIMEOUT).await?;
+    assert_eq!(
+        assert_same_block(&cluster.nodes, next_height)
+            .await?
+            .beneficiary(),
+        c_producer
+    );
+    Ok(())
+}
+
 /// Planned A→B handoff at an exact activation boundary.
 ///
 /// Asserts the plan's v1 success criterion: no missing or duplicate zone height, no

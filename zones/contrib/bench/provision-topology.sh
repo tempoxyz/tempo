@@ -910,6 +910,11 @@ provision_up() {
         --gas-limit "$zone_gas_limit"
         --access-mode
     )
+    # A genesis zoneVerifier policy replaces the compiled-in PCRs; the zone copies it so its
+    # sequencer authenticates the prover with the same measurements the L1 verifies.
+    if jq -e '.config.zoneVerifier' "$patched_genesis" >/dev/null; then
+        create_zone_args+=(--l1-genesis "$patched_genesis")
+    fi
     # Access starts closed with an empty allowlist; untimed fixture setup applies the map.
     ZONE_FACTORY_OWNER_KEY="$owner_key" "$ZONES_XTASK_BIN" create-zone "${create_zone_args[@]}"
     local zone_json="$zone_dir/zone.json"

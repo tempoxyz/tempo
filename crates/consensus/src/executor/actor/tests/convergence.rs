@@ -1063,3 +1063,30 @@ fn advancing_finalized_tip_prevents_building_on_an_old_verified_branch() {
         );
     });
 }
+
+#[test_traced]
+fn a_built_pending_head_is_delivered_without_another_wakeup() {
+    deterministic::Runner::default().start(|context| async move {
+        let h = Harness::start_at_genesis(&context);
+
+        let proposal = make_block(1, 1, GENESIS);
+        let digest = proposal.digest();
+        h.execution.script_built_payload(built_payload(&proposal));
+        h.build(round(1), GENESIS)
+            .await
+            .expect("build should complete");
+        assert!(!h.execution.knows_block(digest));
+        let payloads = h.execution.new_payloads().len();
+
+        // Consensus selects the block this node built. Its body is retained,
+        // so convergence starts without a marshal fetch, and nothing else
+        // wakes the actor before the forkchoice heartbeat.
+        h.mailbox
+            .report_pending_head(round(2), (round(1).view(), digest))
+            .unwrap();
+        h.run_for(Duration::from_secs(1)).await;
+        assert_eq!(h.execution.new_payloads()[payloads..], [digest]);
+        assert_eq!(h.execution.head(), digest);
+        assert!(h.marshal.subscribe_log().is_empty());
+    });
+}

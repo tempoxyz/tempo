@@ -4,11 +4,8 @@
 //! 32-byte digest a classical signature signs in its role (TIP-1190 §2), so it verifies through
 //! the same digest-based paths as every other signature type.
 
-use alloy_primitives::{Address, B256};
-use sha3::{
-    Shake256,
-    digest::{ExtendableOutput, Update, XofReader},
-};
+use crate::transaction::tt_signature::SIGNATURE_TYPE_SLH_DSA_128S;
+use alloy_primitives::{Address, B256, keccak256};
 use slh_dsa::{Shake128s, Signature, VerifyingKey};
 
 /// Public key length of SLH-DSA-SHAKE-128s: `PK.seed || PK.root`.
@@ -17,36 +14,42 @@ pub const SLH_DSA_128S_PUBLIC_KEY_LENGTH: usize = 32;
 /// Signature length of SLH-DSA-SHAKE-128s.
 pub const SLH_DSA_128S_SIGNATURE_LENGTH: usize = 7_856;
 
-/// Domain prefix of the SLH-DSA-SHAKE-128s address derivation.
-pub const SLH_DSA_128S_ADDRESS_DOMAIN: &[u8] = b"tempo:slh-dsa:shake-128s:address:v1";
+/// Chain-neutral address-derivation domain string of SLH-DSA-SHAKE-128s (TIP-1190
+/// `ADDRESS_DOMAIN[0x06]`). It is never used as a raw prefix; derivation uses its hash
+/// [`SLH_DSA_128S_ADDRESS_DOMAIN_TAG`].
+pub const SLH_DSA_128S_ADDRESS_DOMAIN: &[u8] = b"slh-dsa-shake-128s:address:v1";
+
+/// Fixed-length address-derivation prefix of SLH-DSA-SHAKE-128s (TIP-1190 `DOMAIN_TAG[0x06]`):
+/// `keccak256(SLH_DSA_128S_ADDRESS_DOMAIN)`.
+pub const SLH_DSA_128S_ADDRESS_DOMAIN_TAG: B256 =
+    alloy_primitives::b256!("0xc58c257afeedc0f6377c8315c11091d58a20f65dfb39aa93e34c077a0cf5ad6d");
 
 /// FIPS 205 context of every `0x06` signature: empty, because the signed role digest is already
 /// domain separated (TIP-1190 §2).
 const CONTEXT: &[u8] = &[];
 
-/// The first `N` bytes of SHAKE256 over the concatenation of `parts`.
-fn shake256<const N: usize>(parts: &[&[u8]]) -> [u8; N] {
-    let mut hasher = Shake256::default();
-    for part in parts {
-        hasher.update(part);
-    }
-    let mut out = [0u8; N];
-    hasher.finalize_xof().read(&mut out);
-    out
+/// Derives the 20-byte address of an SLH-DSA-SHAKE-128s public key:
+/// `last20(keccak256(0x06 || DOMAIN_TAG[0x06] || public_key))`, where `DOMAIN_TAG[0x06]` is
+/// [`SLH_DSA_128S_ADDRESS_DOMAIN_TAG`]. The 65-byte preimage fits in one Keccak-256 block.
+pub fn derive_slh_dsa_128s_address(public_key: &B256) -> Address {
+    let mut preimage = [0u8; SLH_DSA_128S_ADDRESS_PREIMAGE_LENGTH];
+    preimage[0] = SIGNATURE_TYPE_SLH_DSA_128S;
+    preimage[1..33].copy_from_slice(SLH_DSA_128S_ADDRESS_DOMAIN_TAG.as_slice());
+    preimage[33..].copy_from_slice(public_key.as_slice());
+    Address::from_word(keccak256(preimage))
 }
 
-/// Derives the 20-byte address of an SLH-DSA-SHAKE-128s public key:
-/// `last20(SHAKE256("tempo:slh-dsa:shake-128s:address:v1" || public_key, 256))`.
-pub fn derive_slh_dsa_128s_address(public_key: &B256) -> Address {
-    Address::from_word(B256::from(shake256::<32>(&[
-        SLH_DSA_128S_ADDRESS_DOMAIN,
-        public_key.as_slice(),
-    ])))
-}
+/// Length of the SLH-DSA-SHAKE-128s address preimage `0x06 || DOMAIN_TAG[0x06] || public_key`.
+pub(crate) const SLH_DSA_128S_ADDRESS_PREIMAGE_LENGTH: usize =
+    1 + 32 + SLH_DSA_128S_PUBLIC_KEY_LENGTH;
 
 /// Whether `signature` is a pure-mode SLH-DSA-SHAKE-128s signature (FIPS 205 Algorithm 24, empty
 /// context) by `public_key` over `digest`.
 pub fn verify_slh_dsa_128s(public_key: &B256, signature: &[u8], digest: &B256) -> bool {
+    #[cfg(feature = "mock-crypto")]
+    if super::mock::verify_slh_dsa_128s(public_key, signature, digest) {
+        return true;
+    }
     let (Ok(public_key), Ok(signature)) = (
         VerifyingKey::<Shake128s>::try_from(public_key.as_slice()),
         Signature::<Shake128s>::try_from(signature),
@@ -88,6 +91,19 @@ pub mod slh_dsa_test_utils {
 mod tests {
     use super::{slh_dsa_test_utils::*, *};
     use alloc::vec::Vec;
+    use sha3::{
+        Shake256,
+        digest::{ExtendableOutput, Update, XofReader},
+    };
+
+    /// The first `N` bytes of SHAKE256 over `data`.
+    fn shake256<const N: usize>(data: &[u8]) -> [u8; N] {
+        let mut hasher = Shake256::default();
+        hasher.update(data);
+        let mut out = [0u8; N];
+        hasher.finalize_xof().read(&mut out);
+        out
+    }
 
     #[test]
     fn lengths_match_fips_205() {
@@ -135,7 +151,7 @@ mod tests {
         let oid_shake256 = [
             0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0c,
         ];
-        let prehash = shake256::<64>(&[digest.as_slice()]);
+        let prehash = shake256::<64>(digest.as_slice());
         let hash_slh_dsa = [&[0x01, 0x00][..], &oid_shake256, &prehash].concat();
         let hashed = key
             .slh_sign_internal(&[&hash_slh_dsa], None)
@@ -183,7 +199,17 @@ mod tests {
         );
     }
 
-    /// TIP-1190 address of a fixed key, computed independently with Python's hashlib.
+    /// The domain tag is the Keccak-256 hash of the domain string (TIP-1190 `DOMAIN_TAG[0x06]`).
+    #[test]
+    fn domain_tag_is_hash_of_domain() {
+        assert_eq!(
+            SLH_DSA_128S_ADDRESS_DOMAIN_TAG,
+            keccak256(SLH_DSA_128S_ADDRESS_DOMAIN)
+        );
+    }
+
+    /// TIP-1190 address of a fixed key, computed independently with @noble/hashes' keccak_256 and
+    /// cross-checked with `cast keccak`.
     #[test]
     fn address_matches_independent_derivation() {
         let pk = alloy_primitives::b256!(
@@ -191,7 +217,7 @@ mod tests {
         );
         assert_eq!(
             derive_slh_dsa_128s_address(&pk),
-            alloy_primitives::address!("0xe199bcd38e0dfc05bd6fbeb18203974ef196aa7a")
+            alloy_primitives::address!("0x8a97b83bc947e876b9ced1cc03ff115cf8246be5")
         );
     }
 }

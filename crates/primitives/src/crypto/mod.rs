@@ -13,8 +13,8 @@ pub use ed25519::verify_ed25519;
 #[cfg(any(test, feature = "test-utils"))]
 pub use ml_dsa::ml_dsa_test_utils;
 pub use ml_dsa::{
-    ML_DSA_65_ADDRESS_DOMAIN, ML_DSA_65_PUBLIC_KEY_LENGTH, ML_DSA_65_SIGNATURE_LENGTH,
-    derive_ml_dsa_65_address, verify_ml_dsa_65,
+    ML_DSA_65_ADDRESS_DOMAIN, ML_DSA_65_ADDRESS_DOMAIN_TAG, ML_DSA_65_PUBLIC_KEY_LENGTH,
+    ML_DSA_65_SIGNATURE_LENGTH, derive_ml_dsa_65_address, verify_ml_dsa_65,
 };
 pub use p256::{P256_ORDER, P256N_HALF, derive_p256_address, normalize_p256_s, verify_p256};
 #[cfg(feature = "std")]
@@ -22,8 +22,8 @@ pub use p384::{verify_p384_der, verify_p384_fixed};
 #[cfg(any(test, feature = "test-utils"))]
 pub use slh_dsa::slh_dsa_test_utils;
 pub use slh_dsa::{
-    SLH_DSA_128S_ADDRESS_DOMAIN, SLH_DSA_128S_PUBLIC_KEY_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH,
-    derive_slh_dsa_128s_address, verify_slh_dsa_128s,
+    SLH_DSA_128S_ADDRESS_DOMAIN, SLH_DSA_128S_ADDRESS_DOMAIN_TAG, SLH_DSA_128S_PUBLIC_KEY_LENGTH,
+    SLH_DSA_128S_SIGNATURE_LENGTH, derive_slh_dsa_128s_address, verify_slh_dsa_128s,
 };
 pub use webauthn::verify_webauthn;
 
@@ -78,6 +78,25 @@ pub mod post_quantum_test_utils {
                 &super::ml_dsa_test_utils::public_key(&super::ml_dsa_test_utils::signing_key(seed)),
             ),
             _ => panic!("{signature_type:?} is not post-quantum"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A secp256k1 or P256 address is `last20(keccak256(x || y))` over the 64-byte raw public key
+    /// (TIP-1190 address derivation). A PQ address preimage `T || DOMAIN_TAG[T] || pk` is never
+    /// 64 bytes long, so it never equals a classical preimage, whatever the domain tag is.
+    #[test]
+    fn pq_address_preimages_are_never_classical_public_keys() {
+        assert_eq!(slh_dsa::SLH_DSA_128S_ADDRESS_PREIMAGE_LENGTH, 65);
+        for length in [
+            slh_dsa::SLH_DSA_128S_ADDRESS_PREIMAGE_LENGTH,
+            1 + 32 + ML_DSA_65_PUBLIC_KEY_LENGTH,
+        ] {
+            assert_ne!(length, 64);
         }
     }
 }
