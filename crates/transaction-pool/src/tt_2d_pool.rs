@@ -290,6 +290,15 @@ impl AA2dPool {
             }
         }
 
+        // The keys are unique, so an unstable sort gives the same order as the stable sort in
+        // `collect`, which then only makes one pass over the sorted keys.
+        pending.sort_unstable();
+        basefee.sort_unstable();
+        queued.sort_unstable();
+        self.pending_eviction_order = pending.into_iter().collect();
+        self.basefee_eviction_order = basefee.into_iter().collect();
+        self.queued_eviction_order = queued.into_iter().collect();
+
         self.expiring_nonce_eviction_order = self
             .expiring_nonce_txs
             .values()
@@ -301,15 +310,6 @@ impl AA2dPool {
                 ExpiringNonceEvictionKey::from_pending_with_base_fee(tx, self.base_fee)
             })
             .collect();
-
-        // The keys are unique, so an unstable sort gives the same order as the stable sort in
-        // `collect`, which then only makes one pass over the sorted keys.
-        pending.sort_unstable();
-        basefee.sort_unstable();
-        queued.sort_unstable();
-        self.pending_eviction_order = pending.into_iter().collect();
-        self.basefee_eviction_order = basefee.into_iter().collect();
-        self.queued_eviction_order = queued.into_iter().collect();
 
         promoted
     }
