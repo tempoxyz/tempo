@@ -43,7 +43,7 @@ impl BestTransactionsPrewarming {
     ) -> Self
     where
         Txs: BestTransactions<Item = BestTransaction> + 'static,
-        Provider: StateProviderFactory + Clone + 'static,
+        Provider: StateProviderFactory + 'static,
     {
         let (transactions_tx, transactions_rx) = mpsc::channel();
         let (commands_tx, commands_rx) = mpsc::channel();
@@ -54,20 +54,16 @@ impl BestTransactionsPrewarming {
             invalidated: InvalidatedLanes::default(),
         };
 
-        let prewarm_executor = prewarm.executor();
         prewarm
-            .executor()
+            .executor
+            .clone()
             .spawn_blocking_named("builder-prewarm", move || {
                 Self::start_prewarming(
-                    prewarm_executor,
-                    BestTransactionsPrewarmingContext {
-                        best_txs,
-                        transactions_tx,
-                        commands_rx,
-                        commands_tx,
-                        prewarm,
-                        next_expiring_nonce_offset: 0,
-                    },
+                    &prewarm,
+                    best_txs,
+                    &transactions_tx,
+                    commands_rx,
+                    &commands_tx,
                 );
             });
 
@@ -78,52 +74,49 @@ impl BestTransactionsPrewarming {
     ///
     /// See [`BestTransactionsPrewarming`] for details.
     fn start_prewarming<Txs, Provider>(
-        executor: TaskExecutor,
-        mut ctx: BestTransactionsPrewarmingContext<Txs, Provider>,
+        prewarm: &PrewarmingExecutionContext<Provider>,
+        mut best_txs: Txs,
+        transactions_tx: &Sender<Option<PrewarmedTransaction>>,
+        commands_rx: Receiver<BestTransactionsCommand>,
+        commands_tx: &Sender<BestTransactionsCommand>,
     ) where
         Txs: BestTransactions<Item = BestTransaction>,
-        Provider: StateProviderFactory + Clone + 'static,
+        Provider: StateProviderFactory + 'static,
     {
-        let stateful_pool = WorkerStatefulPool::new(executor.prewarming_pool().clone());
+        let stateful_pool = WorkerStatefulPool::new(prewarm.executor.prewarming_pool().clone());
         let pool = &stateful_pool;
+        let mut next_expiring_nonce_offset = 0;
 
+        // Scoped jobs borrow the build environment and senders until the last worker exits.
         pool.in_place_scope(|scope| {
-            if ctx.prewarm.parallel {
-                let prewarm = ctx.prewarm.clone();
+            if prewarm.parallel {
                 scope.spawn(move |_| {
                     pool.init::<PrewarmEvmState>(|_| prewarm.evm_for_ctx());
                 });
             }
 
-            let advance = |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>| {
-                let Some(tx) = ctx.best_txs.next() else {
-                    let _ = ctx.transactions_tx.send(None);
+            let mut advance = |best_txs: &mut Txs| {
+                let Some(tx) = best_txs.next() else {
+                    let _ = transactions_tx.send(None);
                     return;
                 };
                 let expiring_nonce_offset = if tx.transaction.is_expiring_nonce() {
-                    let offset = ctx.next_expiring_nonce_offset;
-                    ctx.next_expiring_nonce_offset += 1;
+                    let offset = next_expiring_nonce_offset;
+                    next_expiring_nonce_offset += 1;
                     Some(offset)
                 } else {
                     None
                 };
 
-                let parallel = ctx.prewarm.parallel;
-                let prewarm = ctx.prewarm.clone();
-                let commands_tx = ctx.commands_tx.clone();
-                // Only parallel jobs send their result; in sequential mode the transaction is
-                // forwarded below before its prewarm job runs.
-                let transactions_tx = parallel.then(|| ctx.transactions_tx.clone());
-
-                if !parallel {
-                    let _ = ctx
-                        .transactions_tx
+                // Sequential builds can execute the transaction before prewarming finishes.
+                if !prewarm.parallel {
+                    let _ = transactions_tx
                         .send(Some(PrewarmedTransaction::without_replay(tx.clone())));
                 }
 
                 scope.spawn(move |_| {
                     let tx = Self::prewarm_transaction(pool, prewarm, tx, expiring_nonce_offset);
-                    if let Some(transactions_tx) = transactions_tx {
+                    if prewarm.parallel {
                         let _ = transactions_tx.send(Some(tx));
                     }
                     let _ = commands_tx.send(BestTransactionsCommand::Advance);
@@ -134,25 +127,21 @@ impl BestTransactionsPrewarming {
             //
             // We schedule 2x the number of threads to make sure that workers are never idle.
             for _ in 0..pool.current_num_threads() * 2 {
-                advance(&mut ctx);
+                advance(&mut best_txs);
             }
 
-            while let Ok(command) = ctx.commands_rx.recv() {
+            while let Ok(command) = commands_rx.recv() {
                 match command {
-                    BestTransactionsCommand::Advance => {
-                        advance(&mut ctx);
-                    }
+                    BestTransactionsCommand::Advance => advance(&mut best_txs),
                     BestTransactionsCommand::Invalid(invalid) => {
-                        ctx.best_txs.mark_invalid(&invalid.tx, invalid.kind);
+                        best_txs.mark_invalid(&invalid.tx, invalid.kind);
                     }
-                    BestTransactionsCommand::NoUpdates => {
-                        ctx.best_txs.no_updates();
-                    }
+                    BestTransactionsCommand::NoUpdates => best_txs.no_updates(),
                     BestTransactionsCommand::SkipBlobs(skip_blobs) => {
-                        ctx.best_txs.set_skip_blobs(skip_blobs);
+                        best_txs.set_skip_blobs(skip_blobs)
                     }
                     BestTransactionsCommand::Stop { drain_rx } => {
-                        ctx.prewarm.stop();
+                        prewarm.stop();
                         drop(drain_rx);
                         return;
                     }
@@ -168,12 +157,12 @@ impl BestTransactionsPrewarming {
     #[instrument(level = "trace", skip_all, fields(parallel = prewarm.parallel, tx_hash = ?tx.hash()))]
     fn prewarm_transaction<Provider>(
         pool: &WorkerStatefulPool,
-        prewarm: PrewarmingExecutionContext<Provider>,
+        prewarm: &PrewarmingExecutionContext<Provider>,
         tx: BestTransaction,
         expiring_nonce_offset: Option<usize>,
     ) -> PrewarmedTransaction
     where
-        Provider: StateProviderFactory + Clone + 'static,
+        Provider: StateProviderFactory + 'static,
     {
         if prewarm.parallel && !is_parallel_candidate(&tx) {
             return PrewarmedTransaction::without_replay(tx);
@@ -192,7 +181,11 @@ impl BestTransactionsPrewarming {
                 tx_env.set_expiring_nonce_idx(expiring_nonce_offset);
                 let tx_env = Recovered::new_unchecked(tx_env, tx.transaction.sender());
 
-                let result = match evm.transact(&tx_env).map(|executed| executed.detach()) {
+                let result = match evm.transact(&tx_env).map(|executed| {
+                    // Only replay needs owned state. Dropping the execution in sequential mode
+                    // lets EVM2 clear and reuse its account and storage maps.
+                    prewarm.parallel.then(|| executed.detach())
+                }) {
                     Ok(executed) => executed,
                     Err(err) => {
                         // Discard actions recorded by the failed transaction before reusing this worker.
@@ -209,10 +202,7 @@ impl BestTransactionsPrewarming {
 
                 trace!(target: "payload_builder", "Prewarmed transaction");
 
-                if !prewarm.parallel {
-                    return None;
-                }
-
+                let result = result?;
                 let actions = evm.ext().actions.take_replay()?;
                 let expiring_nonce = tx
                     .transaction
@@ -326,16 +316,6 @@ impl BestTransactions for BestTransactionsPrewarming {
     }
 }
 
-/// Context for prewarming best transactions for a payload build.
-struct BestTransactionsPrewarmingContext<Txs, Provider> {
-    best_txs: Txs,
-    transactions_tx: Sender<Option<PrewarmedTransaction>>,
-    commands_tx: Sender<BestTransactionsCommand>,
-    commands_rx: Receiver<BestTransactionsCommand>,
-    prewarm: PrewarmingExecutionContext<Provider>,
-    next_expiring_nonce_offset: usize,
-}
-
 /// Prewarmed transaction returned from [`BestTransactionsPrewarming`] iterator.
 #[derive(Debug)]
 pub(crate) struct PrewarmedTransaction {
@@ -356,7 +336,6 @@ impl StateAwarePoolTransaction for PrewarmedTransaction {
 }
 
 /// Context needed to prewarm transaction storage independently of the real builder.
-#[derive(Clone)]
 pub(crate) struct PrewarmingExecutionContext<Provider> {
     provider: Provider,
     executor: TaskExecutor,
@@ -370,7 +349,7 @@ pub(crate) struct PrewarmingExecutionContext<Provider> {
 
 impl<Provider> PrewarmingExecutionContext<Provider>
 where
-    Provider: StateProviderFactory + Clone + 'static,
+    Provider: StateProviderFactory + 'static,
 {
     pub(crate) fn new(
         provider: Provider,
@@ -434,10 +413,6 @@ where
         }
 
         Some(evm)
-    }
-
-    pub(crate) fn executor(&self) -> TaskExecutor {
-        self.executor.clone()
     }
 }
 
@@ -528,7 +503,7 @@ mod tests {
     use tempo_chainspec::TempoChainSpec;
     use tempo_evm::{TempoEvmConfig, TempoNextBlockEnvAttributes};
     use tempo_precompiles::{
-        PATH_USD_ADDRESS,
+        NONCE_PRECOMPILE_ADDRESS, PATH_USD_ADDRESS,
         storage::{StorageCtx, StorageKey, actions::StorageAction},
         tip20::{ITIP20, TIP20Token, tip20_slots},
     };
@@ -1127,6 +1102,47 @@ mod tests {
     }
 
     #[test]
+    fn sequential_prewarm_discards_writes_between_transactions() {
+        let mut context = prewarming_context(TaskExecutor::test(), false);
+        context.evm_env.block.basefee = U256::ZERO;
+        let pool = WorkerStatefulPool::new(Arc::new(WorkerPool::new(1, "prewarm-discard-test")));
+        pool.init::<PrewarmEvmState>(|_| {
+            let mut evm = context.evm_for_ctx().expect("prewarm EVM");
+            // Observe writes even though sequential prewarming never returns a replay.
+            context.evm_config.record_storage_actions(&mut evm);
+            Some(evm)
+        });
+
+        pool.install_fn(|| {
+            let tx = test_payment_tx(Address::random(), 500_000);
+            let slot = tx.transaction.nonce_key_slot().unwrap();
+            for _ in 0..2 {
+                let prewarmed = BestTransactionsPrewarming::prewarm_transaction(
+                    &pool,
+                    &context,
+                    tx.clone(),
+                    None,
+                );
+                assert!(prewarmed.replay.is_none());
+                pool.get_or_init(
+                    || context.evm_for_ctx(),
+                    |evm| {
+                        let evm = evm.as_ref().expect("prewarm EVM");
+                        assert_eq!(evm.state().loaded_accounts().count(), 0);
+                        let actions = evm.ext().actions.take().expect("enabled recorder");
+                        assert!(actions.contains(&StorageAction::Sstore(
+                            NONCE_PRECOMPILE_ADDRESS,
+                            slot,
+                            U256::ZERO,
+                            U256::ONE,
+                        )));
+                    },
+                );
+            }
+        });
+    }
+
+    #[test]
     fn failed_prewarm_clears_actions_before_same_worker_is_reused() {
         let executor = TaskExecutor::test();
         let mut context = prewarming_context(executor, true);
@@ -1153,7 +1169,7 @@ mod tests {
             let sender = Address::random();
             let failed = BestTransactionsPrewarming::prewarm_transaction(
                 &pool,
-                context.clone(),
+                &context,
                 test_payment_tx(sender, 0),
                 None,
             );
@@ -1168,7 +1184,7 @@ mod tests {
 
             let successful = BestTransactionsPrewarming::prewarm_transaction(
                 &pool,
-                context,
+                &context,
                 test_payment_tx(sender, 500_000),
                 None,
             );
@@ -1200,7 +1216,7 @@ mod tests {
             for replayed in [false, true] {
                 let prewarmed = BestTransactionsPrewarming::prewarm_transaction(
                     &pool,
-                    context.clone(),
+                    &context,
                     test_payment_tx(Address::random(), 500_000),
                     None,
                 );
