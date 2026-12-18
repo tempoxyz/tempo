@@ -17,7 +17,7 @@ use alloy_consensus::{BlockHeader, Sealable as _, Transaction as _, transaction:
 use alloy_eips::eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS};
 use alloy_network::{ReceiptResponse, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{
-    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, U64, U256, keccak256, map as alloy_map,
+    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, U64, U128, U256, keccak256, map as alloy_map,
 };
 use alloy_provider::{DynProvider, Provider};
 use alloy_rpc_types_eth::{
@@ -95,9 +95,9 @@ use zone_l1::{
 };
 use zone_sequencer::DurableBlockReader;
 
-use alloy_rpc_client::{ConnectionConfig, WebSocketConfig};
 use tempo_contracts::zones::{
-    IZoneInbox, Unauthorized, ZONE_INBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal,
+    IZoneIdentity, IZoneInbox, IZoneOutbox, Unauthorized, ZONE_IDENTITY_ADDRESS,
+    ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal,
 };
 use tempo_evm::TempoEvmEnv;
 use zone_evm::ZoneEvmConfig;
@@ -106,14 +106,15 @@ use zone_precompiles::{
     is_zone_precompile,
     zone_identity::{DelegatedRead, audit_reads},
 };
-use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
+use zone_primitives::constants::MAX_WITHDRAWAL_GAS_LIMIT;
 use zone_rpc::{
     auth::AuthContext,
     filter::LogScope,
     types::{
         ActiveLeaderInfo, AuthorizationTokenInfoResponse, BoundDecryptionKey, BoxEyreFut, BoxFut,
         DecryptionKeyCandidate, DecryptionKeyStatus, DeriveDepositAddressesRequest,
-        DeriveDepositAddressesResponse, ForceRecoveryResponse, JsonRpcError, LocalSequencerInfo,
+        DeriveDepositAddressesResponse, EstimateWithdrawalFeeRequest,
+        EstimateWithdrawalFeeResponse, ForceRecoveryResponse, JsonRpcError, LocalSequencerInfo,
         MAX_DERIVE_DEPOSIT_ADDRESSES, PeerTipInfo, SequencerInfoResponse, SequencerPeerInfo,
         SequencerProgress, SequencerReadiness, SetLeaderResponse, ZoneExecutionWitness,
         ZoneInfoResponse, internal, raw_null, raw_zero, to_raw,
@@ -1528,7 +1529,7 @@ where
             }
 
             self.enforce_authorized(&mut request, &auth)?;
-            zone_rpc::policy::enforce_registration_recipient(&request, auth.caller)?;
+            zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
 
             let Some(block) = filter_earlier_block(block) else {
                 let result = EthCall::call(
@@ -1580,7 +1581,7 @@ where
             }
 
             self.enforce_authorized(&mut request, &auth)?;
-            zone_rpc::policy::enforce_registration_recipient(&request, auth.caller)?;
+            zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
 
             let Some(block) = filter_earlier_block(block) else {
                 let result = EthCall::estimate_gas_at(
@@ -1593,12 +1594,19 @@ where
                 .map_err(map_simulation_error)?;
                 return to_raw(&result);
             };
+            let permit = self
+                .eth
+                .api
+                .acquire_owned_blocking_io()
+                .await
+                .map_err(internal)?;
             let (evm_env, block) = self.eth.api.evm_env_at(block).await?;
             let fee_payer_access = strip_fee_payer_marker(&mut request, &evm_env);
             let result = self
                 .eth
                 .api
                 .spawn_blocking_io_with_state(block, move |api, state| {
+                    let _permit = permit;
                     let (result, reads) = audit_reads(|| {
                         api.estimate_gas_with(
                             evm_env,
@@ -1649,7 +1657,7 @@ where
             self.enforce_authorized(&mut request, &auth)?;
             // Filling without a gas limit estimates gas, which simulates the call.
             if request.inner.gas.is_none() {
-                zone_rpc::policy::enforce_registration_recipient(&request, auth.caller)?;
+                zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
             }
 
             // Prefill the users request so the `fill_transaction` doesnt leak dynamic fee estimates via
@@ -1903,6 +1911,126 @@ where
         })
     }
 
+    fn zone_estimate_withdrawal_fee(
+        &self,
+        request: EstimateWithdrawalFeeRequest,
+        auth: AuthContext,
+    ) -> BoxFut<'_> {
+        Box::pin(async move {
+            let gas_limit = if let Some(data) = &request.data {
+                // Simulate the callback on Tempo at the latest block for the least gas limit it
+                // succeeds with, within 1.5%.
+                let number = self
+                    .l1_provider
+                    .get_block_number()
+                    .await
+                    .map_err(internal)?;
+                let at = BlockId::number(number);
+                let portal = ZonePortal::new(self.config.zone_portal, &self.l1_provider);
+                let identity_enforced = portal
+                    .isIdentityEnforced()
+                    .block(at)
+                    .call()
+                    .await
+                    .map_err(internal)?;
+
+                // As the outbox, the callback sees the caller's org only while ZoneIdentity is
+                // enforced.
+                let sender_org = if request.reveal_org && identity_enforced {
+                    let org_request = TempoTransactionRequest::default()
+                        .with_from(auth.caller)
+                        .with_to(ZONE_IDENTITY_ADDRESS)
+                        .with_call(&IZoneIdentity::orgOfCall {
+                            account: auth.caller,
+                        });
+                    let output =
+                        EthCall::call(&self.eth.api, org_request, None, EvmOverrides::default())
+                            .await?;
+                    IZoneIdentity::orgOfCall::abi_decode_returns(output.as_ref())
+                        .map_err(internal)?
+                } else {
+                    0
+                };
+
+                // The portal delivers a callback by calling itself, so simulate that call. The
+                // real sender tag commits to a zone transaction that doesn't exist yet and is never
+                // zero, so a nonzero placeholder prices a receiver that stores it.
+                let deliver = |gas_limit: u64| {
+                    TempoTransactionRequest::default()
+                        .with_from(self.config.zone_portal)
+                        .with_to(self.config.zone_portal)
+                        .with_call(&ZonePortal::deliverWithdrawalCall {
+                            token: request.token,
+                            target: request.to,
+                            amount: request.amount.to(),
+                            senderTag: B256::repeat_byte(0xff),
+                            senderOrg: sender_org,
+                            gasLimit: gas_limit,
+                            data: data.clone(),
+                        })
+                };
+                // Keep Tempo's error, such as code 3 with the callback's revert data.
+                let tempo_error = |error: alloy_transport::TransportError| {
+                    error.as_error_resp().map_or_else(
+                        || internal(&error),
+                        |response| JsonRpcError {
+                            code: response.code,
+                            message: response.message.to_string(),
+                            data: response.data.clone(),
+                        },
+                    )
+                };
+
+                // `eth_estimateGas` bounds the search and returns the callback's revert if it
+                // always fails.
+                let bound = self
+                    .l1_provider
+                    .estimate_gas(deliver(MAX_WITHDRAWAL_GAS_LIMIT))
+                    .block(at)
+                    .await
+                    .map_err(tempo_error)?;
+                // As reth's `eth_estimateGas`, stop within 1.5% of the least that succeeds.
+                let (mut failing, mut succeeding) = (0, bound.min(MAX_WITHDRAWAL_GAS_LIMIT));
+                while succeeding - failing > 1 && (succeeding - failing) * 1000 > succeeding * 15 {
+                    let mid = failing + (succeeding - failing) / 2;
+                    match self.l1_provider.call(deliver(mid)).block(at).await {
+                        Ok(_) => succeeding = mid,
+                        Err(error)
+                            if error
+                                .as_error_resp()
+                                .and_then(|response| response.as_revert_data())
+                                .is_some() =>
+                        {
+                            failing = mid
+                        }
+                        Err(error) => return Err(tempo_error(error)),
+                    }
+                }
+
+                succeeding
+            } else {
+                0
+            };
+
+            let fee_request = TempoTransactionRequest::default()
+                .with_to(ZONE_OUTBOX_ADDRESS)
+                .with_call(&IZoneOutbox::calculateWithdrawalFeeCall {
+                    gasLimit: gas_limit,
+                });
+            let output = EthCall::call(&self.eth.api, fee_request, None, EvmOverrides::default())
+                .await
+                .map_err(internal)?;
+            let withdrawal_fee =
+                IZoneOutbox::calculateWithdrawalFeeCall::abi_decode_returns(output.as_ref())
+                    .map_err(internal)?;
+
+            to_raw(&EstimateWithdrawalFeeResponse {
+                gas_limit: U64::from(gas_limit),
+                withdrawal_fee: U128::from(withdrawal_fee),
+            })
+        })
+    }
+
     fn zone_derive_deposit_addresses(
         &self,
         request: DeriveDepositAddressesRequest,
@@ -1957,51 +2085,69 @@ where
             })?;
             to_raw(&DeriveDepositAddressesResponse {
                 zone_block_hash: settled,
-                version: derived.0,
-                addresses: derived.1,
+                version: derived.version,
+                recipient: derived.recipient,
+                creator: derived.creator,
+                addresses: derived.addresses,
             })
         })
     }
 }
 
+/// Deposit addresses derived for one master ID, with the bindings they were derived from.
+#[derive(Debug, PartialEq, Eq)]
+struct DerivedDepositAddresses {
+    version: u8,
+    recipient: Address,
+    creator: Address,
+    addresses: Vec<Address>,
+}
+
 /// Derives TIP-1094 deposit addresses for `request` from zone state in the current storage context.
 ///
-/// The master ID must be registered to `caller`; an unregistered ID and another recipient's ID
-/// fail alike, so the method does not reveal registrations. The version defaults to the highest
-/// initialized key version and must not be below the portal's minimum.
+/// The caller must be the master ID's recipient or its nonzero creator; an unregistered ID and
+/// anyone else's ID fail alike, so the method does not reveal registrations. The version defaults
+/// to the highest initialized key version and must not be below the portal's minimum.
 fn derive_deposit_addresses(
     zone_id: u32,
     minimum_version: u8,
     caller: Address,
     request: &DeriveDepositAddressesRequest,
-) -> Result<(u8, Vec<Address>), JsonRpcError> {
-    let recipient = zone_precompiles::address_registry::ZoneAddressRegistry::new()
-        .recipient_of(request.master_id)
-        .map_err(internal)?;
-    if recipient.is_zero() || recipient != caller {
+) -> Result<DerivedDepositAddresses, JsonRpcError> {
+    let registry = zone_precompiles::address_registry::ZoneAddressRegistry::new();
+    let recipient = registry.recipient_of(request.master_id).map_err(internal)?;
+    let creator = registry.creator_of(request.master_id).map_err(internal)?;
+    if !zone_rpc::policy::is_registration_party(caller, recipient, creator) {
         return Err(JsonRpcError::invalid_params(
             "masterId is not registered to the caller",
         ));
     }
 
-    // Keys initialize in order, so the initialized versions are 1 through the first gap.
     let inbox = zone_precompiles::inbox::ZoneInbox::new();
-    let mut keys = Vec::new();
-    for version in 1..=u8::MAX {
-        match inbox.virtual_address_key(version).map_err(internal)? {
-            Some(key) => keys.push(key),
-            None => break,
+    let selected = match request.version {
+        Some(0) => None,
+        Some(version) => inbox
+            .virtual_address_key(version)
+            .map_err(internal)?
+            .map(|key| (version, key)),
+        // Keys initialize in order, so the highest initialized version is the last before the
+        // first gap.
+        None => {
+            let mut highest = None;
+            for version in 1..=u8::MAX {
+                let Some(key) = inbox.virtual_address_key(version).map_err(internal)? else {
+                    break;
+                };
+                highest = Some((version, key));
+            }
+            highest
         }
-    }
-    let highest = keys.len() as u8;
-    let version = request.version.unwrap_or(highest);
-    if version == 0 || version > highest || version < minimum_version {
+    };
+    let Some((version, key)) = selected.filter(|&(version, _)| version >= minimum_version) else {
         return Err(JsonRpcError::invalid_params(
             "address version is not initialized or is retired",
         ));
-    }
-
-    let key = keys[usize::from(version - 1)];
+    };
     let addresses = request
         .user_tags
         .iter()
@@ -2018,7 +2164,12 @@ fn derive_deposit_addresses(
             .encode()
         })
         .collect();
-    Ok((version, addresses))
+    Ok(DerivedDepositAddresses {
+        version,
+        recipient,
+        creator,
+        addresses,
+    })
 }
 
 /// Who created a filter, and whose logs it returns.
@@ -2268,24 +2419,13 @@ fn redact_block(block: &mut RpcBlock) {
     block.withdrawals = block.withdrawals.take().map(|_| Default::default());
 }
 
-pub(crate) fn rpc_connection_config(retry_connection_interval: Duration) -> ConnectionConfig {
-    ConnectionConfig::new()
-        .with_max_retries(u32::MAX)
-        .with_retry_interval(retry_connection_interval)
-        .with_ws_config(
-            WebSocketConfig::default()
-                .max_frame_size(Some(MAX_WS_FRAME_AND_MESSAGE_SIZE))
-                .max_message_size(Some(MAX_WS_FRAME_AND_MESSAGE_SIZE)),
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloy_provider::ProviderBuilder;
     use jsonrpsee::{
         Methods,
-        types::{Response, response::Success},
+        types::{ErrorCode, Response, response::Success},
     };
     use reth_provider::test_utils::MockEthProvider;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2695,7 +2835,7 @@ mod tests {
         )
         .await
         .expect_err("zone_setLeader no longer accepts runtime recovery options");
-        assert!(error.to_string().contains("Invalid params"));
+        assert_eq!(error.code(), ErrorCode::InvalidParams.code());
 
         let error = rpc_call::<ForceRecoveryResponse>(
             &module,
@@ -2873,5 +3013,90 @@ mod tests {
         let stale_ids = stale_filter_owner_ids(Vec::new(), &HashSet::new());
 
         assert!(stale_ids.is_empty());
+    }
+
+    #[test]
+    fn derivation_is_served_to_the_recipient_and_creator_only() {
+        let recipient = Address::repeat_byte(0xb0);
+        let creator = Address::repeat_byte(0xc0);
+        let other = Address::repeat_byte(0xd0);
+        crate::test_utils::with_address_key(B256::repeat_byte(0x01), || {
+            let mut registry = zone_precompiles::address_registry::ZoneAddressRegistry::new();
+            let plain = registry
+                .register_master(7, recipient, Address::ZERO, B256::ZERO)
+                .unwrap();
+            let created = registry
+                .register_master(7, recipient, creator, B256::ZERO)
+                .unwrap();
+            const NOT_REGISTERED: &str = "masterId is not registered to the caller";
+            let derive = |caller, master_id| {
+                derive_deposit_addresses(
+                    7,
+                    1,
+                    caller,
+                    &DeriveDepositAddressesRequest {
+                        master_id,
+                        user_tags: vec![1, 2],
+                        version: None,
+                    },
+                )
+            };
+
+            let by_recipient = derive(recipient, created).unwrap();
+            let by_creator = derive(creator, created).unwrap();
+            assert_eq!(by_recipient, by_creator);
+            assert_eq!(by_creator.recipient, recipient);
+            assert_eq!(by_creator.creator, creator);
+            assert_eq!(by_creator.addresses.len(), 2);
+
+            // The creator can't derive the recipient's other master IDs, nor can anyone else.
+            assert_eq!(derive(creator, plain).unwrap_err().message, NOT_REGISTERED);
+            assert_eq!(derive(other, created).unwrap_err().message, NOT_REGISTERED);
+            assert_eq!(
+                derive(Address::ZERO, plain).unwrap_err().message,
+                NOT_REGISTERED
+            );
+            let own = derive(recipient, plain).unwrap();
+            assert_eq!(own.creator, Address::ZERO);
+            assert_ne!(own.addresses, by_creator.addresses);
+        });
+    }
+
+    #[test]
+    fn derivation_uses_the_requested_or_highest_initialized_version() {
+        let recipient = Address::repeat_byte(0xb0);
+        crate::test_utils::with_address_key(B256::repeat_byte(0x01), || {
+            zone_precompiles::inbox::ZoneInbox::new()
+                .initialize_virtual_address_key_for_test(2, B256::repeat_byte(0x02))
+                .unwrap();
+            let master_id = zone_precompiles::address_registry::ZoneAddressRegistry::new()
+                .register_master(7, recipient, Address::ZERO, B256::ZERO)
+                .unwrap();
+            const UNAVAILABLE: &str = "address version is not initialized or is retired";
+            let derive = |minimum_version, version| {
+                derive_deposit_addresses(
+                    7,
+                    minimum_version,
+                    recipient,
+                    &DeriveDepositAddressesRequest {
+                        master_id,
+                        user_tags: vec![1],
+                        version,
+                    },
+                )
+            };
+
+            let highest = derive(1, None).unwrap();
+            assert_eq!(highest.version, 2);
+            assert_eq!(derive(1, Some(2)).unwrap(), highest);
+            let first = derive(1, Some(1)).unwrap();
+            assert_eq!(first.version, 1);
+            assert_ne!(first.addresses, highest.addresses);
+
+            assert_eq!(derive(1, Some(0)).unwrap_err().message, UNAVAILABLE);
+            assert_eq!(derive(1, Some(3)).unwrap_err().message, UNAVAILABLE);
+            assert_eq!(derive(2, Some(1)).unwrap_err().message, UNAVAILABLE);
+            assert_eq!(derive(3, None).unwrap_err().message, UNAVAILABLE);
+        });
     }
 }

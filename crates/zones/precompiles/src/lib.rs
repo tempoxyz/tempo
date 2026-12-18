@@ -86,6 +86,7 @@ pub mod zone_identity;
 pub mod zone_state;
 pub mod ztip20;
 
+pub use chaum_pedersen::verify as verify_chaum_pedersen;
 pub use inbox::{ADVANCE_TEMPO_HEADERS_SELECTOR, ADVANCE_TEMPO_SELECTOR, ZoneInbox};
 pub use outbox::ZoneOutbox;
 pub use storage::{L1State, L1StateError, L1StorageReader};
@@ -254,7 +255,7 @@ where
                 message,
                 gas,
                 &self.env,
-                execution::NoCallRules,
+                address_registry::ZoneAddressRegistryRules,
                 |data, caller| {
                     address_registry::ZoneAddressRegistry::new().call(&self.l1, data, caller)
                 },

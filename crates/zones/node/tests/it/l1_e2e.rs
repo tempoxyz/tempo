@@ -34,7 +34,7 @@ use tempo_contracts::{
 use tempo_precompiles::{
     PATH_USD_ADDRESS, TIP403_REGISTRY_ADDRESS,
     test_util::{TIP20Setup, TIP403Setup},
-    tip403_registry::ALLOW_ALL_POLICY_ID,
+    tip403_registry::{ALLOW_ALL_POLICY_ID, REJECT_ALL_POLICY_ID},
     zone_factory::portal,
 };
 use tempo_primitives::test_utils::{actors, signers, signers_vec};
@@ -513,8 +513,8 @@ async fn test_many_concurrent_withdrawals_are_batched() -> eyre::Result<()> {
     const WITHDRAWAL_COUNT: usize =
         ACCOUNT_COUNT as usize + REPEATED_ACCOUNT_COUNT * (WITHDRAWALS_PER_REPEATED_ACCOUNT - 1);
     const MAX_WITHDRAWALS_PER_BATCH: usize = 2;
-    // The 1.25M per-transaction overhead plus two 1M simple withdrawals.
-    const TEST_MAX_BATCH_GAS: u64 = 3_250_000;
+    // The 1.25M per-transaction overhead plus two 1.4M simple withdrawals, the T15 reservation.
+    const TEST_MAX_BATCH_GAS: u64 = 4_050_000;
     const TEST_MAX_IN_FLIGHT_BATCHES: usize = 2;
     const DEPOSIT_AMOUNT: u128 = 2_000_000;
     const WITHDRAWAL_AMOUNT: u128 = 250_000;
@@ -562,6 +562,7 @@ async fn test_many_concurrent_withdrawals_are_batched() -> eyre::Result<()> {
             max_batch_gas: TEST_MAX_BATCH_GAS,
             max_in_flight_batches: TEST_MAX_IN_FLIGHT_BATCHES,
         },
+        Duration::from_millis(500),
     )
     .await;
     let withdrawal_start_block = l1.provider().get_block_number().await?;
@@ -890,7 +891,7 @@ async fn test_closed_mode_rejects_unlisted_deposit_and_withdrawal_recipient() ->
             .await?;
         assert!(
             portal
-                .deposit_0(PATH_USD_ADDRESS, 100_000, key_index, encrypted, outsider,)
+                .deposit(PATH_USD_ADDRESS, 100_000, key_index, encrypted, outsider,)
                 .call()
                 .await
                 .is_err(),
@@ -1065,6 +1066,192 @@ async fn test_queued_plain_withdrawal_bounces_after_recipient_revocation() -> ey
         ],
     )
     .await?;
+
+    Ok(())
+}
+
+/// TIP-1150: a plain withdrawal larger than its token's withdrawal limit enters the token queue and
+/// is paid in installments by the sequencer's drain, with no other call. Drains run on the
+/// withdrawal processor's wakes, so they do not wait for its fallback poll interval.
+#[test_case::test_case(Duration::from_millis(500))]
+#[test_case::test_case(Duration::from_secs(3_600))]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_withdrawal_over_limit_is_paid_automatically_in_installments(
+    withdrawal_poll_interval: Duration,
+) -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let l1 = L1TestNode::start().await?;
+    let portal_address = l1.deploy_zone().await?;
+    let zone = ZoneTestNode::start_from_l1(&l1, portal_address).await?;
+    zone.wait_for_l2_tempo_finalized(0, L1_TIMEOUT).await?;
+
+    // Only the portal admin may set the limit.
+    let max_amount = 100_000u128;
+    let admin = l1.admin_provider();
+    let portal = ZonePortal::new(portal_address, &admin);
+    let receipt = portal
+        .setWithdrawalLimit(PATH_USD_ADDRESS, max_amount, 1)
+        .send()
+        .await?
+        .get_receipt()
+        .await?;
+    eyre::ensure!(receipt.status(), "setWithdrawalLimit reverted");
+
+    let mut account = ZoneAccount::from_l1_and_zone(&l1, &zone, portal_address);
+    let recipient = l1.admin_address();
+    let amount = 250_000u128;
+    l1.fund_user(account.address(), 2 * amount).await?;
+    account.deposit(2 * amount, L1_TIMEOUT, &zone).await?;
+    let before = l1.balance_of(PATH_USD_ADDRESS, recipient).await?;
+    let mut args = WithdrawalArgs::new(amount);
+    args.to = Some(recipient);
+    account.withdraw_with(args).await?;
+
+    let _sequencer = spawn_sequencer_with_config(
+        &l1,
+        &zone,
+        portal_address,
+        l1.dev_signer(),
+        zone_sequencer::BatchAnchorConfig::default(),
+        zone_sequencer::WithdrawalBatchLimits::default(),
+        withdrawal_poll_interval,
+    )
+    .await;
+    l1.wait_for_balance(
+        PATH_USD_ADDRESS,
+        recipient,
+        before + U256::from(amount),
+        Duration::from_secs(90),
+    )
+    .await?;
+
+    let reader = ZonePortal::new(portal_address, l1.provider());
+    let bounds = reader.queuedWithdrawals(PATH_USD_ADDRESS).call().await?;
+    assert_eq!(bounds.head, 1, "the withdrawal was queued once");
+    assert_eq!(bounds.tail, 1, "the token queue is empty");
+    let paid = reader
+        .QueuedWithdrawalPaid_filter()
+        .topic1(PATH_USD_ADDRESS)
+        .from_block(0)
+        .query()
+        .await?
+        .into_iter()
+        .map(|(event, _)| (event.paid, event.remaining))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paid,
+        [(100_000, 150_000), (100_000, 50_000), (50_000, 0)],
+        "installments of at most maxAmount, in order"
+    );
+
+    Ok(())
+}
+
+/// TIP-1150: a queued plain withdrawal whose recipient is blocked after its first installment
+/// returns its remainder to the zone at once. The sequencer's drain reads the recipient's receive
+/// policy and the token's transfer policy as the portal does, so it drains the head without
+/// waiting for capacity the head would never use.
+#[test_case::test_case(true; "by its receive policy")]
+#[test_case::test_case(false; "by the transfer policy")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_queued_withdrawal_bounces_after_recipient_is_blocked(
+    by_receive_policy: bool,
+) -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let l1 = L1TestNode::start().await?;
+    let portal_address = l1.deploy_zone().await?;
+    let zone = ZoneTestNode::start_from_l1(&l1, portal_address).await?;
+    zone.wait_for_l2_tempo_finalized(0, L1_TIMEOUT).await?;
+
+    // Capacity refills one unit a second, so the remainder would otherwise wait for hours.
+    let max_amount = 100_000u128;
+    let receipt = ZonePortal::new(portal_address, l1.admin_provider())
+        .setWithdrawalLimit(PATH_USD_ADDRESS, max_amount, max_amount as u64)
+        .mined()
+        .await?;
+    eyre::ensure!(receipt.status(), "setWithdrawalLimit reverted");
+
+    let mut account = ZoneAccount::from_l1_and_zone(&l1, &zone, portal_address);
+    let [recipient] = signers();
+    let amount = 150_000u128;
+    // The recipient is a fresh key, so fund its L1 gas too.
+    l1.fund_users([
+        (account.address(), 2 * amount),
+        (recipient.address(), amount),
+    ])
+    .await?;
+    zone.set_allowed_account(recipient.address(), true).await?;
+    account.deposit(2 * amount, L1_TIMEOUT, &zone).await?;
+    let before = l1.balance_of(PATH_USD_ADDRESS, recipient.address()).await?;
+    let mut args = WithdrawalArgs::new(amount);
+    args.to = Some(recipient.address());
+    account.withdraw_with(args).await?;
+    let zone_balance = zone
+        .balance_of(ZONE_TOKEN_ADDRESS, account.address())
+        .await?;
+
+    let _sequencer = spawn_sequencer(&l1, &zone, portal_address, l1.dev_signer()).await;
+    l1.wait_for_balance(
+        PATH_USD_ADDRESS,
+        recipient.address(),
+        before + U256::from(max_amount),
+        Duration::from_secs(90),
+    )
+    .await?;
+
+    if by_receive_policy {
+        let receipt = ITIP403Registry::new(
+            TIP403_REGISTRY_ADDRESS,
+            l1.provider_with_signer(recipient.clone()),
+        )
+        .setReceivePolicy(REJECT_ALL_POLICY_ID, ALLOW_ALL_POLICY_ID, Address::ZERO)
+        .mined()
+        .await?;
+        eyre::ensure!(receipt.status(), "setReceivePolicy reverted");
+    } else {
+        l1.set_path_usd_transfer_policy(
+            TIP403Setup::blacklist(l1.dev_address()).with_members([recipient.address()]),
+        )
+        .await?;
+    }
+    let paid = l1.balance_of(PATH_USD_ADDRESS, recipient.address()).await?;
+
+    zone.wait_for_balance(
+        ZONE_TOKEN_ADDRESS,
+        account.address(),
+        zone_balance + U256::from(amount - max_amount),
+        Duration::from_secs(60),
+    )
+    .await?;
+
+    let reader = ZonePortal::new(portal_address, l1.provider());
+    let bounds = reader.queuedWithdrawals(PATH_USD_ADDRESS).call().await?;
+    assert_eq!(
+        (bounds.head, bounds.tail),
+        (1, 1),
+        "the token queue is empty"
+    );
+    let paid_events = reader
+        .QueuedWithdrawalPaid_filter()
+        .topic1(PATH_USD_ADDRESS)
+        .from_block(0)
+        .query()
+        .await?
+        .into_iter()
+        .map(|(event, _)| (event.paid, event.remaining))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paid_events,
+        [(max_amount, amount - max_amount), (0, 0)],
+        "one installment, then the remainder bounced back"
+    );
+    assert_eq!(
+        l1.balance_of(PATH_USD_ADDRESS, recipient.address()).await?,
+        paid,
+        "the blocked recipient received nothing more"
+    );
 
     Ok(())
 }
@@ -2049,7 +2236,7 @@ async fn test_deposit_policy_failure_bounces_to_tempo_refund_recipient() -> eyre
         )
         .await?;
     let receipt = portal
-        .deposit_0(
+        .deposit(
             PATH_USD_ADDRESS,
             deposit_amount,
             key_index,
@@ -2858,7 +3045,7 @@ async fn test_deposit_old_key_during_grace_mints_after_rotation() -> eyre::Resul
     )
     .ok_or_else(|| eyre::eyre!("current-key encryption failed"))?;
     let current_receipt = portal
-        .deposit_0(
+        .deposit(
             PATH_USD_ADDRESS,
             current_amount,
             U256::ONE,
@@ -2889,7 +3076,7 @@ async fn test_deposit_old_key_during_grace_mints_after_rotation() -> eyre::Resul
     )
     .ok_or_else(|| eyre::eyre!("historical-key encryption failed"))?;
     let historical_receipt = portal
-        .deposit_0(
+        .deposit(
             PATH_USD_ADDRESS,
             historical_amount,
             U256::ZERO,
@@ -2992,7 +3179,7 @@ async fn test_deposit_blacklisted_recipient() -> eyre::Result<()> {
             .await?;
 
         let receipt = portal
-            .deposit_0(
+            .deposit(
                 PATH_USD_ADDRESS,
                 deposit_amount,
                 key_index,
@@ -3104,7 +3291,7 @@ async fn test_blacklisted_sender_transfer_rejected() -> eyre::Result<()> {
             .encrypt_deposit_for_portal(portal_address, l1.admin_address(), alice, B256::ZERO)
             .await?;
         let receipt = portal
-            .deposit_0(
+            .deposit(
                 PATH_USD_ADDRESS,
                 deposit_amount,
                 key_index,

@@ -8,6 +8,8 @@
 //! before any role-dependent task starts. A later directive replaces the outstanding one. The next
 //! applied portal transition completes it, and the first startup after that removes the file.
 //!
+//! The operator selects the shared checkpoint before starting recovery. A follower may already
+//! have backfilled past it by the time the directive arrives.
 //! The operator is trusted to send one correct directive to every node: replacement is
 //! unconditional, and a node that was down during recovery gets the survivors' file copied in.
 
@@ -226,8 +228,8 @@ fn recovery_leader(manifest: &ZoneManifest, leader: Address) -> eyre::Result<P2p
 ///
 /// The recovery block must be in the local canonical chain and already persisted, so the
 /// directive file never names a block a crash could drop before it reaches the database. Its
-/// embedded Tempo anchor and the portal epoch at that anchor fix the recovery window, so every node
-/// derives the same window from the same hash. Whether a transition already completed it is
+/// embedded Tempo anchor and the portal epoch at the first missing anchor fix the
+/// recovery window. Whether a transition already completed it is
 /// decided by the schedule when installing.
 async fn validate<P>(
     provider: &P,
@@ -263,13 +265,22 @@ where
         .history_by_block_number(recovery_zone_height)
         .and_then(|state| state.tempo_block_number())
         .map_err(|err| Error::Unavailable(err.into()))?;
+    // A handoff at the first missing anchor may have produced no blocks.
+    let recovery_start_tempo_block = recovery_anchor
+        .checked_add(1)
+        .ok_or_eyre("forced recovery Tempo anchor overflow")
+        .map_err(Error::Rejected)?;
     let portal = ZonePortal::new(portal_address, l1_provider);
-    let call = portal.leaderEpoch().block(BlockId::number(recovery_anchor));
+    let call = portal
+        .leaderEpoch()
+        .block(BlockId::number(recovery_start_tempo_block));
     let recovery_portal_epoch = tokio::time::timeout(L1_READ_TIMEOUT, call.call())
         .await
         .map_err(|_| eyre::eyre!("timed out after {L1_READ_TIMEOUT:?}"))
         .and_then(|result| result.map_err(eyre::Report::from))
-        .wrap_err_with(|| format!("failed to read portal epoch at Tempo block {recovery_anchor}"))
+        .wrap_err_with(|| {
+            format!("failed to read portal epoch at Tempo block {recovery_start_tempo_block}")
+        })
         .map_err(Error::Unavailable)?;
     Ok(Persisted {
         leader: directive.leader,
@@ -278,10 +289,7 @@ where
             .checked_add(1)
             .ok_or_eyre("forced recovery epoch overflow")
             .map_err(Error::Rejected)?,
-        recovery_start_tempo_block: recovery_anchor
-            .checked_add(1)
-            .ok_or_eyre("forced recovery Tempo anchor overflow")
-            .map_err(Error::Rejected)?,
+        recovery_start_tempo_block,
     })
 }
 
@@ -290,6 +298,24 @@ mod tests {
     use super::*;
     use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
     use zone_p2p::LeadershipState;
+
+    #[test]
+    fn recovery_spans_only_one_portal_epoch() {
+        let schedule = LeadershipSchedule::seeded(LeadershipState::new(1, peer(1), 0));
+        schedule
+            .publish(LeadershipState::new(2, peer(2), 120))
+            .unwrap();
+        schedule
+            .publish(LeadershipState::new(3, peer(4), 130))
+            .unwrap();
+        schedule
+            .publish(LeadershipState::new(4, peer(3), 150))
+            .unwrap();
+        assert!(schedule.install_forced_recovery(3, peer(3), B256::ZERO, 120));
+        assert_eq!(schedule.leader_for(120).unwrap().leader, peer(3));
+        assert_eq!(schedule.leader_for(130).unwrap().leader, peer(4));
+        assert_eq!(schedule.leader_for(150).unwrap().leader, peer(3));
+    }
 
     fn peer(seed: u64) -> P2pPeerId {
         PrivateKey::from_seed(seed).public_key()

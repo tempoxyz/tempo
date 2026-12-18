@@ -193,10 +193,20 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     fn zone_get_encryption_key(&self, auth: AuthContext) -> BoxFut<'_>;
 
     /// `zone_deriveDepositAddresses(request)` — derives TIP-1094 deposit addresses for a master
-    /// ID registered to the authenticated caller, from the last settled zone block.
+    /// ID whose recipient or creator is the authenticated caller, from the last settled zone block.
     fn zone_derive_deposit_addresses(
         &self,
         _request: crate::types::DeriveDepositAddressesRequest,
+        _auth: AuthContext,
+    ) -> BoxFut<'_> {
+        Box::pin(async { Err(JsonRpcError::method_disabled()) })
+    }
+
+    /// `zone_estimateWithdrawalFee(request)` — simulates a withdrawal's callback at the current
+    /// Tempo head and returns the callback gas limit it needs with the fees it pays.
+    fn zone_estimate_withdrawal_fee(
+        &self,
+        _request: crate::types::EstimateWithdrawalFeeRequest,
         _auth: AuthContext,
     ) -> BoxFut<'_> {
         Box::pin(async { Err(JsonRpcError::method_disabled()) })
@@ -357,6 +367,22 @@ pub async fn dispatch(
                 id,
                 method,
                 api.zone_derive_deposit_addresses(request, auth.clone())
+                    .await,
+            )
+        }
+        Method::ZoneEstimateWithdrawalFee => {
+            let (request,) = match parse_params::<(crate::types::EstimateWithdrawalFeeRequest,)>(
+                raw,
+                &id,
+                "expected [{token, to, amount, data?, revealOrg?}]",
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            api_result(
+                id,
+                method,
+                api.zone_estimate_withdrawal_fee(request, auth.clone())
                     .await,
             )
         }

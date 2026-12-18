@@ -237,6 +237,7 @@ The following table lists every privileged action and the role authorized to inv
 | `finalizeTempo(headers)` | [`TempoState`](#itempostate) (zone-side) | **`ZoneInbox` only**; static calls are rejected |
 | `setTempoGasRate(rate)` | [`ZoneOutbox`](#izoneoutbox) (zone-side) | **sequencer** or zone system caller (`address(0)`) |
 | `setMaxWithdrawalsPerBlock(limit)` | [`ZoneOutbox`](#izoneoutbox) (zone-side) | **sequencer** or zone system caller (`address(0)`) |
+| `pendingWithdrawalsCount()` / `getPendingWithdrawals()` | [`ZoneOutbox`](#izoneoutbox) (zone-side) | **zone system caller (`address(0)`) only** from T15 (or **sequencer** before T15) |
 | `finalizeWithdrawalBatch(...)` | [`ZoneOutbox`](#izoneoutbox) (zone-side) | **zone system caller (`address(0)`) only** |
 | Block production / `beneficiary` | zone | **active leader for the block's Tempo anchor** |
 
@@ -536,7 +537,7 @@ The newest deposit is always outermost, making onchain addition O(1). The zone t
 
 Before T15, at most `MAX_UNPROCESSED_DEPOSITS` (230) entries may remain queued on the portal but unprocessed by an accepted zone batch. The bound covers encrypted deposits and internal withdrawal bounce-backs because both use the same queue. Public deposits normally stop at 210 outstanding entries, reserving 20 slots for one maximum-size withdrawal batch to bounce back; one guarded withdrawal callback may consume a reserved slot when returning value through a deposit. The global bound keeps the complete deferred deposit suffix within the zone's `advanceTempo()` execution and proof budget and guarantees withdrawal progress under sustained public deposit load. Before T15, `advanceTempo()` reads the portal's `currentDepositQueueHash` from Tempo L1 at the zone's finalized checkpoint and must process deposits through the current queue head: after rebuilding the hash chain, the resulting `processedDepositQueueHash` must equal the portal's `currentDepositQueueHash`.
 
-From T15 (TIP-1171), the queue is unbounded. Each full zone block receives at most `DEPOSITS_PER_BUCKET` (230) entries after `processedDepositNumber`, ending at the queue head or the next portal checkpoint, and executes all of them. Deposits pay a congestion premium of up to `CONGESTION_MAX_FEE`; the `maxFee` overloads revert with `FeeTooHigh` above the caller's cap.
+From T15 (TIP-1171), the queue is unbounded. Each full zone block receives at most `DEPOSITS_PER_BUCKET` (230) entries after `processedDepositNumber`, ending at the queue head or the next portal checkpoint, and executes all of them. Each deposit consumes at least `DEPOSIT_GAS_FLOOR` (900,000) gas on Tempo: the portal burns the shortfall by forwarding exactly that much gas to its own `burnForwardedGas()`, which executes `INVALID` and consumes all of it, and reverts with `DepositGasFloorNotMet` if the transaction cannot pay it. Only the first deposit a withdrawal callback makes back into the portal processing that withdrawal is exempt, because the sequencer pays its gas. Every other deposit in the callback pays the floor from the callback's `gasLimit`.
 
 After a batch is accepted, the portal updates `lastSyncedTempoBlockNumber` to record how far Tempo state was synced, and updates `lastProcessedDepositNumber` from the proven `DepositQueueTransition`. Users should track deposit inclusion by deposit number: `DepositMade` emits `depositNumber`, `ZoneInbox.TempoAdvanced` emits the inbox's `lastProcessedDepositNumber`, and `ZonePortal.BatchSubmitted` emits the accepted portal value. A deposit with number `N` is processed once `lastProcessedDepositNumber >= N`.
 
@@ -581,7 +582,7 @@ The sequencer provides the ECDH shared secret alongside a proof of its correct d
 
 1. **Chaum-Pedersen proof.** The sequencer provides a zero-knowledge proof that the shared secret was correctly derived: "I know `privSeq` such that `pubSeq = privSeq * G` AND `sharedSecretPoint = privSeq * ephemeralPub`." The native inbox checks this proof using its [Chaum-Pedersen verifier](#chaum-pedersen-verification). The sequencer's public key is looked up from the onchain key history, not supplied by the sequencer, preventing key substitution.
 
-2. **AES-GCM decryption.** The native inbox derives an AES-256 key from the shared secret using HKDF-SHA256. The HKDF info string includes `tempoPortal`, `keyIndex`, `ephemeralPubkeyX`, and the public deposit `sender` for domain separation. It then performs [AES-GCM decryption](#aes-gcm-decryption) and validates the authentication tag. The plaintext is packed as `[address (20 bytes)][memo (32 bytes)][padding (12 bytes)]` totaling 64 bytes; the zone parses `(to, memo)` directly from it and uses those values for the mint. Binding the sender means replaying a payload from another account derives a different AES key and fails authentication, causing the deposit to bounce back instead of minting to the hidden recipient.
+2. **AES-GCM decryption.** The native inbox derives an AES-256 key from the shared secret using HKDF-SHA256. The HKDF info string includes `tempoPortal`, `keyIndex`, `ephemeralPubkeyX`, and the public deposit `sender` for domain separation. It then performs [AES-GCM decryption](#aes-gcm-decryption) and validates the authentication tag. The plaintext is packed as `[address (20 bytes)][memo (32 bytes)][padding (12 bytes)]` totaling 64 bytes; the zone parses `(to, memo)` directly from it and uses those values for the mint. From T15, a nonzero `memo` is credited with `mintWithMemo`, so the recipient's `TransferWithMemo` event carries it; a zero `memo` mints with `mint`. Binding the sender means replaying a payload from another account derives a different AES key and fails authentication, causing the deposit to bounce back instead of minting to the hidden recipient.
 
 If any step fails (invalid proof, GCM tag mismatch, or invalid decrypted plaintext length), the zone does **not** attempt any zone-side mint. Instead, the deposit bounces back immediately to `tempoRefundRecipient` on Tempo via the outbox (see [Deposit Failures and Bounce-Back](#deposit-failures-and-bounce-back)). Because `deposit` requires a non-zero `tempoRefundRecipient` at deposit time, this path always has a well-defined target and never stalls the deposit queue. Because `(to, memo)` are derived from the decrypted plaintext rather than supplied by the sequencer, there is no separate plaintext-mismatch check and the sequencer cannot redirect a valid ciphertext to a different recipient onchain.
 
@@ -737,7 +738,7 @@ A user withdraws by calling `requestWithdrawal(token, to, amount, memo, gasLimit
 
 From T15, a sender may call the `requestWithdrawal(..., revealTo, revealOrg)` overload with `revealOrg` set to reveal its `ZoneIdentity` org to the callback receiver. Revealing requires a callback (`gasLimit > 0`) or the request reverts with `OrgRevealRequiresCallback`. While ZoneIdentity is enforced, the outbox records the sender's org as `senderOrg`, emits `WithdrawalSenderOrg` and commits it to the withdrawal queue hash, so it is public on Tempo; the receiver reads it from `ZonePortal.callbackSenderOrg()` during the callback. Every other withdrawal carries `senderOrg = 0`, so a receiver reads 0 for a sender in org 0 and for one that did not reveal its org.
 
-Withdrawal requests are bounded before they enter the pending queue. `gasLimit` must be less than or equal to `MAX_WITHDRAWAL_GAS_LIMIT` or the request reverts with `GasLimitTooHigh`; `data.length` must be less than or equal to `MAX_CALLBACK_DATA_SIZE` (1,024 bytes) or the request reverts with `CallbackDataTooLarge`; and `revealTo`, when non-empty, must be a valid 33-byte compressed secp256k1 public key or the request reverts with `InvalidRevealTo`. The Zone EVM supplies the current transaction hash directly to the native outbox; if it is zero, the request reverts with `InvalidCurrentTxHash`, because the transaction hash is part of the authenticated-withdrawal sender tag.
+Withdrawal requests are bounded before they enter the pending queue. `gasLimit` must be less than or equal to `MAX_WITHDRAWAL_GAS_LIMIT` or the request reverts with `GasLimitTooHigh`; `data.length` must be less than or equal to `MAX_CALLBACK_DATA_SIZE` (1,024 bytes) or the request reverts with `CallbackDataTooLarge`; and `revealTo` must be empty ([TIP-1202](https://github.com/tempoxyz/tempo/pull/9882)) or the request reverts with `InvalidRevealTo`. The Zone EVM supplies the current transaction hash directly to the native outbox; if it is zero, the request reverts with `InvalidCurrentTxHash`, because the transaction hash is part of the authenticated-withdrawal sender tag.
 
 The sequencer can additionally configure `maxWithdrawalsPerBlock` on the outbox. A value of `0` means unlimited. When nonzero, only that many `requestWithdrawal` calls can be accepted in a single zone block; further requests in the same block revert with `TooManyWithdrawalsThisBlock` before any token transfer or burn. The outbox tracks the last block number counted and resets the per-block counter when `block.number` changes.
 
@@ -760,7 +761,7 @@ fee = (WITHDRAWAL_BASE_GAS + gasLimit) * tempoGasRate
 
 ### Withdrawal Batching
 
-A withdrawal batch ends with exactly one call to `finalizeWithdrawalBatch(count, blockNumber, encryptedSenders)` on the `ZoneOutbox` in the final block of that batch. The block builder includes this as the last transaction using the zone system caller (`msg.sender == address(0)`), and the `blockNumber` argument must match the current zone block number. The encrypted-senders array carries one sequencer-supplied ciphertext per finalized withdrawal for [authenticated withdrawals](#authenticated-withdrawals) (empty bytes for withdrawals without `revealTo`); `senderTag` is recomputed by the outbox from the queued withdrawal sender, transaction hash, and fallback nonce. This constructs a hash chain from pending withdrawals in LIFO order (newest to oldest), so the oldest withdrawal ends up outermost, enabling FIFO processing on Tempo:
+A withdrawal batch ends with exactly one call to `finalizeWithdrawalBatch(count, blockNumber, encryptedSenders)` on the `ZoneOutbox` in the final block of that batch. The block builder includes this as the last transaction using the zone system caller (`msg.sender == address(0)`), and the `blockNumber` argument must match the current zone block number. The encrypted-senders array contains one entry per finalized withdrawal. Each entry must be empty unless the withdrawal qualifies for [legacy encrypted sender reveal](#legacy-encrypted-sender-reveal). The outbox recomputes `senderTag` from the queued withdrawal sender, transaction hash, and fallback nonce. This constructs a hash chain from pending withdrawals in LIFO order (newest to oldest), so the oldest withdrawal ends up outermost, enabling FIFO processing on Tempo:
 
 ```
 withdrawalQueueHash = 0
@@ -792,7 +793,7 @@ The portal dequeues before executing the withdrawal, then independently requires
 
 The sequencer first packs withdrawals into transactions using a configurable per-transaction gas budget, then submits them through a queue bounded by transaction count. Transactions use consecutive nonces on the dedicated withdrawal nonce key, preserving FIFO queue transitions even when later transactions are broadcast before earlier receipts arrive. If a submission reverts or cannot be confirmed, the sequencer stops admitting new transactions, drains those already submitted, then reconciles the on-chain queue and retries its unfinished suffix.
 
-For a plain withdrawal (`gasLimit == 0`), the portal rechecks the current modes and roles before transferring directly. A failed transfer or a destination invalidated by a mode or membership change creates a withdrawal bounce-back deposit for the Zone-local `zoneFallbackRecipient`.
+For a plain withdrawal (`gasLimit == 0`), the portal rechecks the current modes and roles before transferring directly. From T15, a withdrawal with a nonzero `memo` pays out with `transferWithMemo`, so the recipient's `TransferWithMemo` event carries the memo; a zero `memo` pays out with `transfer`. A failed transfer or a destination invalidated by a mode or membership change creates a withdrawal bounce-back deposit for the Zone-local `zoneFallbackRecipient`.
 
 ### Withdrawal Callbacks
 
@@ -830,9 +831,9 @@ currentDepositQueueHash = keccak256(abi.encode(DepositType.WithdrawalBounceBack,
 
 **Zone-side handling.** The next time the sequencer calls `ZoneInbox.advanceTempo`, the inbox sees a `WithdrawalBounceBack` entry, decodes `fallbackNonce` from `to`, and calls `ZoneOutbox.consumeFallbackRecipient(fallbackNonce)`. The outbox returns and deletes the mapped recipient, after which the inbox attempts `IZoneToken.mint(zoneFallbackRecipient, amount)` wrapped in `try/catch`.
 
-If the mint succeeds, the inbox emits `WithdrawalBounceBackProcessed(zoneFallbackRecipient, token, amount)`. If it reverts, the inbox credits the Zone-local refund registry and emits `WithdrawalBounceBackPending(...)`. Either way the bounce-back deposit is fully retired.
+If the mint succeeds, the inbox emits `WithdrawalBounceBackProcessed(zoneFallbackRecipient, fallbackNonce, token, amount)`; before T15 the event has no `fallbackNonce`. If it reverts, the inbox credits the Zone-local refund registry and emits `WithdrawalBounceBackPending(...)`. Either way the bounce-back deposit is fully retired.
 
-The parked balance is exposed through `ZoneInbox.refunds(token, owner)`, which requires its immediate `msg.sender` to equal `owner` or belong to the active sequencer set. Enforcing this at the getter prevents call-forwarding contracts from exposing another account's refund balance. Owners and sequencers must query the getter directly rather than through a multicall contract.
+The parked balance is exposed through `ZoneInbox.refunds(token, owner)`, which requires its immediate `msg.sender` to equal `owner`, belong to the active sequencer set (before T15), or from T15 be `address(0)` or a `ZoneIdentity.canRead` reader for `owner`. Enforcing this at the getter prevents call-forwarding contracts from exposing another account's refund balance.
 
 The recipient claims the parked funds by calling `ZoneInbox.claimRefund(token)`. The inbox zeroes `_refunds[token][msg.sender]` and calls `IZoneToken.mint(msg.sender, amount)`; on success it emits `RefundClaimed(msg.sender, token, amount)`, on revert storage is unchanged and the user retries later.
 
@@ -848,7 +849,13 @@ senderTag = keccak256(abi.encodePacked(sender, txHash, fallbackNonce))
 
 The `txHash` is the hash of the `requestWithdrawal` transaction on the zone. Since zone transaction data is not published, `txHash` acts as a blinding factor known only to the sender and the sequencer. `fallbackNonce` is the public, monotonically increasing identifier already assigned to each user withdrawal. Including it prevents multiple withdrawals from the same private transaction from sharing a public tag. Internal deposit bounce-backs retain the canonical `keccak256(address(0) || bytes32(0))` tag.
 
-The sender can optionally specify a `revealTo` public key (compressed secp256k1, 33 bytes) when requesting the withdrawal. If provided, the sequencer encrypts `(sender, txHash)` to that key using ECDH and populates `encryptedSender` in the withdrawal struct. The wire format is `ephemeralPubKey (33 bytes) || nonce (12 bytes) || ciphertext (52 bytes) || tag (16 bytes)` totaling 113 bytes.
+New withdrawal requests must leave `revealTo` empty, so they finalize with an empty `encryptedSender`. To disclose the sender, the sender shares `txHash` with a verifier off-chain. The verifier reads the public `fallbackNonce` from the withdrawal and checks `keccak256(abi.encodePacked(sender, txHash, fallbackNonce)) == senderTag`.
+
+For callback withdrawals, `IWithdrawalReceiver.onWithdrawalReceived` receives the source zone ID, source portal, and `bytes32 senderTag` instead of a plaintext sender address.
+
+#### Legacy encrypted sender reveal
+
+Before T15, `requestWithdrawal` accepted an empty `revealTo` or a valid 33-byte compressed secp256k1 public key, and rejected other values with `InvalidRevealTo`. Pending withdrawals requested with a key before T15 still finalize with an encrypted sender after activation. The sequencer encrypts `(sender, txHash)` to that key using ECDH and populates `encryptedSender`. The wire format is `ephemeralPubKey (33 bytes) || nonce (12 bytes) || ciphertext (52 bytes) || tag (16 bytes)`, totaling 113 bytes.
 
 Unlike user-created encrypted deposits, authenticated-withdrawal sender reveals are sequencer-created data that is hashed into the withdrawal queue. To keep zone blocks deterministic, the sequencer must not use fresh randomness when producing `encryptedSender`. It first derives a purpose-specific authenticated-withdrawal HMAC key from the registered sequencer encryption private key:
 
@@ -858,14 +865,7 @@ withdrawalHmacKey = HMAC-SHA256(uint256_be(sequencerEncryptionPrivKey), "tempo-z
 
 Here, `uint256_be` is the 32-byte big-endian encoding of the private scalar. Using `withdrawalHmacKey`, the sequencer derives the ECIES ephemeral scalar deterministically from the zone id, `revealTo`, `sender`, `txHash`, and the 8-byte big-endian `fallbackNonce`, retrying with a counter if the derived value is not a valid secp256k1 scalar. It derives the AES-GCM nonce from the same context plus the resulting ephemeral public key. The same withdrawal is therefore byte-for-byte reproducible, while distinct withdrawals from one private transaction use different encryption material.
 
-Two disclosure modes are available:
-
-- **Manual reveal**: The sender shares `txHash` with a verifier off-chain. The verifier reads the public `fallbackNonce` from the withdrawal and checks `keccak256(abi.encodePacked(sender, txHash, fallbackNonce)) == senderTag`.
-- **Encrypted reveal**: The holder of the `revealTo` private key decrypts `encryptedSender` to obtain `(sender, txHash)`, reads the public `fallbackNonce`, and verifies against `senderTag`. No off-chain communication needed.
-
-During `finalizeWithdrawalBatch`, the outbox recomputes `senderTag` from the sender, `txHash`, and `fallbackNonce` stored when `requestWithdrawal` executed. The sequencer supplies only `encryptedSender`; this is trusted because a malicious sequencer could provide an incorrect ciphertext or omit it. The plaintext sender commitment remains deterministic and is covered by the same state transition checks as the rest of the withdrawal queue.
-
-For callback withdrawals, `IWithdrawalReceiver.onWithdrawalReceived` receives the source zone ID, source portal, and `bytes32 senderTag` instead of a plaintext sender address.
+The holder of the `revealTo` private key decrypts `encryptedSender` to obtain `(sender, txHash)`, reads the public `fallbackNonce`, and verifies the result against `senderTag`. The outbox checks the ciphertext length but trusts the sequencer to supply the correct ciphertext; it derives `senderTag` independently from the queued withdrawal data.
 
 ### Zone-to-Zone Transfers
 
@@ -879,7 +879,7 @@ Closed access mode requires source queue advancement but cannot prove that the c
 
 Zone transactions specify which enabled TIP-20 token to use for gas fees via a `feeToken` field. The sequencer accepts all enabled tokens as gas. Transactions use Tempo transaction semantics for fee payer, max fee per gas, and gas limit.
 
-Transaction-pool admission requires the recovered sender to hold a nonzero balance of at least one token currently enabled for the zone. This is an admission policy, not a consensus validity rule.
+When the node runs with `--txpool.require-enabled-token-balance` (off by default), transaction-pool admission requires the recovered sender or the transaction's fee payer to hold a nonzero balance of at least one token currently enabled for the zone. This is an admission policy, not a consensus validity rule.
 
 ### Block Structure
 
@@ -927,7 +927,7 @@ be recreated.
 
 Zone execution differs from standard Tempo execution in three areas. These changes are enforced at the EVM level, not just at the RPC layer, so they apply to all code paths including user transactions, `eth_call` simulations, and prover re-execution.
 
-- **Account-indexed state access control.** Every getter on a zone system contract or precompile that selects privacy-bearing state by account must authorize that account against `msg.sender`. Unless a getter explicitly defines additional legitimate readers, it reverts unless `msg.sender` is the selected account. This includes AccountKeychain key configuration and limits, TIP-20 permit nonces, Nonce Manager lanes, FeeManager preferences and collected fees, FeeAMM liquidity balances, and ZoneInbox refund balances. The `ZoneInbox.refunds` mapping is not publicly readable; its explicit `refunds(token, owner)` getter authorizes only `owner` or the sequencer. `balanceOf(account)` authorizes only the account owner; `allowance(owner, spender)` authorizes the owner or spender. From T15, TIP-20 `balanceOf`, `allowance` and permit nonces, Nonce Manager lanes, AccountKeychain getters and SignatureVerifier keychain views, storage-credit getters, `refunds` and `ReceivePolicyGuard.balanceOf` also authorize a caller that `ZoneIdentity.canRead` allows for the account, or for any party of `allowance` or of the receipt, in the state the call executes against (in the latest state for redacted RPC simulations at an earlier block): the admin of the account's org and the org's readers. An account in no org is readable only by itself. Enforcement applies to nested calls as well as direct calls.
+- **Account-indexed state access control.** Every getter on a zone system contract or precompile that selects privacy-bearing state by account must authorize that account against `msg.sender`. Unless a getter explicitly defines additional legitimate readers, it reverts unless `msg.sender` is the selected account. This includes AccountKeychain key configuration and limits, TIP-20 permit nonces, Nonce Manager lanes, FeeManager preferences and collected fees, FeeAMM liquidity balances, and ZoneInbox refund balances. The `ZoneInbox.refunds` mapping is not publicly readable; its explicit `refunds(token, owner)` getter authorizes `owner`, the sequencer (before T15), or `address(0)` (from T15). `balanceOf(account)` authorizes only the account owner; `allowance(owner, spender)` authorizes the owner or spender. From T15, TIP-20 `balanceOf`, `allowance` and permit nonces, Nonce Manager lanes, AccountKeychain getters and SignatureVerifier keychain views, storage-credit getters, `refunds` and `ReceivePolicyGuard.balanceOf` also authorize a caller that `ZoneIdentity.canRead` allows for the account, or for any party of `allowance` or of the receipt, in the state the call executes against (in the latest state for redacted RPC simulations at an earlier block): the admin of the account's org and the org's readers. An account in no org is readable only by itself. Enforcement applies to nested calls as well as direct calls.
 - **Fixed gas for transfers.** All TIP-20 transfer and approve operations charge a fixed 100,000 gas regardless of storage layout. This eliminates a side channel where variable gas costs reveal whether a recipient has previously received tokens.
 - **Contract creation disabled.** `CREATE` and `CREATE2` revert. The zone runs only predeploys and TIP-20 token precompiles. Arbitrary contract deployment would allow users to circumvent the execution-level privacy controls.
 - **No Permit2 or Multicall3.** Zone genesis omits both. Before executing each T15 block, the zone clears any code still at either address, keeping its balance, nonce, and storage, so zones created before T15 lose them at activation. Permit2's public `allowance` and `nonceBitmap` getters would expose approvals, and Multicall3 lets anyone call a TIP-20 token as Multicall3. Funds held at either address stay there.
@@ -1038,6 +1038,8 @@ Authorization token signatures follow the same format as Tempo transaction signa
 | Keychain V1 | Prefix `0x03` | Not accepted: its signing hash does not bind `user_address`. Rejected as an invalid signature. |
 | Keychain V2 | Prefix `0x04` | Wraps inner sig + `user_address` (binding it into the signing hash), authenticates as root account |
 | Configurable account | Prefix `0x05` | Owner quorum of a configurable account, authenticates as the account |
+| SLH-DSA-SHAKE-128s | Prefix `0x06` | Public key embedded in signature (TIP-1190); also accepted as a Keychain V2 access key |
+| ML-DSA-65 | Prefix `0x0a` | Public key embedded in signature (TIP-1193); also accepted as a Keychain V2 access key |
 
 Keychain keys allow session keys and scoped access keys to authenticate to the RPC with the same permissions as the root account. The zone has its own independent `AccountKeychain` instance, not mirrored from Tempo. Users must register keychain keys on the zone directly.
 
@@ -1045,9 +1047,9 @@ Keychain keys allow session keys and scoped access keys to authenticate to the R
 
 The RPC uses a default-deny model. Any method not explicitly listed returns `-32601` (method not found). Exposed methods fall into two categories:
 
-**Allowed.** `eth_chainId`, `eth_blockNumber`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_getBlockByNumber` and `eth_getBlockByHash` (without full transactions), `eth_syncing`, `eth_coinbase`, `net_version`, `net_listening`, `web3_clientVersion`, `web3_sha3`, `zone_getAuthorizationTokenInfo`, `zone_getZoneInfo`, and `zone_getEncryptionKey`.
+**Allowed.** `eth_chainId`, `eth_blockNumber`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_getBlockByNumber` and `eth_getBlockByHash` (without full transactions), `eth_syncing`, `eth_coinbase`, `net_version`, `net_listening`, `web3_clientVersion`, `web3_sha3`, `zone_getAuthorizationTokenInfo`, `zone_getZoneInfo`, `zone_getEncryptionKey`, and `zone_estimateWithdrawalFee`.
 
-**Recipient-scoped.** `zone_deriveDepositAddresses` derives TIP-1094 deposit addresses only for a master ID registered to the authenticated account, from the last settled zone block.
+**Recipient- or creator-scoped.** `zone_deriveDepositAddresses` derives TIP-1094 deposit addresses only for a master ID whose recipient or registration-named creator is the authenticated account, from the last settled zone block. The response names the master ID's recipient and creator.
 
 Fee quotes are caller-independent: `eth_gasPrice` returns the fixed T1 gas price and `eth_maxPriorityFeePerGas` returns `0`.
 
@@ -1087,7 +1089,7 @@ Sequencers and operators retrieve full block data from the unrestricted RPC on p
 
 ### Event Filtering
 
-Every log query names one account in its indexed address topics: the authenticated caller when it names the caller, and otherwise the only address its first, or else its second, indexed topic names. Queries naming no account this way are rejected. Results are restricted to TIP-20 events where that account is a relevant party:
+Every log query names one account in its indexed address topics: the authenticated caller when it names the caller, and otherwise the only address its first, or else its second, indexed topic names. A query for `MasterRegistered` alone may instead name the account in its third indexed topic, the creator; a query whose only address is the address registry and that omits topic0 asks for `MasterRegistered` alone. Queries naming no account this way are rejected. Results are restricted to events where that account is a relevant party:
 
 | Event | Relevant if |
 |-------|-------------|
@@ -1099,8 +1101,9 @@ Every log query names one account in its indexed address topics: the authenticat
 | `VirtualDepositProcessed(to, originator, depositHash, ...)` (zone inbox) | `to == account` |
 | `VirtualDepositFailed(to, originator, depositHash, ...)` (zone inbox) | `to == account` |
 | `WithdrawalRequested(withdrawalIndex, sender, ...)` (zone outbox) | `sender == account` |
+| `MasterRegistered(recipient, masterId, creator, requestHash)` (address registry) | `recipient == account` OR `creator == account` (a zero creator matches no account) |
 
-All other events (system events, configuration events) are filtered out, except `ZoneIdentity` events in org queries. The two TIP-1094 virtual deposit result events count only when the zone inbox emitted them, and `WithdrawalRequested` only when the zone outbox emitted it. The `address` filter parameter must be a zone token address, the receive-policy guard, the zone inbox, the zone outbox, the address registry, or omitted, or be only `ZoneIdentity` for an org query. The RPC server injects topic filters to restrict indexed address parameters to the account, then post-filters results as a final pass. When the account is not the caller, a caller that may not read it gets no logs, without the logs being queried (see [Method Access Control](#method-access-control)).
+All other events (system events, configuration events) are filtered out, except `ZoneIdentity` events in org queries. The two TIP-1094 virtual deposit result events count only when the zone inbox emitted them, `WithdrawalRequested` only when the zone outbox emitted it, and `MasterRegistered` only when the address registry emitted it. A creator never sees the virtual deposit result events of a master ID it created unless it is also the recipient. The `address` filter parameter must be a zone token address, the receive-policy guard, the zone inbox, the zone outbox, the address registry, or omitted, or be only `ZoneIdentity` for an org query. The RPC server injects topic filters to restrict indexed address parameters to the account, then post-filters results as a final pass. When the account is not the caller, a caller that may not read it gets no logs, without the logs being queried (see [Method Access Control](#method-access-control)).
 
 From T15, an org query has `ZoneIdentity` as its only address and names one org ID in its first, or else its second, indexed topic. It returns that org's `ZoneIdentity` events: `OrgCreated`, `OrgAdminUpdated`, `L1TargetUpdated`, `L1PolicyUpdated` and `ReaderUpdated` naming the org first, `MemberAdded` and `MemberRemoved` naming it second, and `EdgeUpdated` naming it either way. `MemberRemoved` names the org the account left. Only the org's admin and its readers at the latest block may read them, and others get no logs, without the logs being queried. They then read all of the org's history.
 
@@ -1130,7 +1133,8 @@ operator RPC transports and the authenticated redacted RPC.
 | `zone_getAuthorizationTokenInfo` | Authenticated redacted RPC only | Returns the authenticated account address and token expiry |
 | `zone_getZoneInfo` | Operator RPC and authenticated redacted RPC | Returns `zoneId`, `isAccessEnforced`, `isGatewayOpen`, `zoneTokens`, `sequencers`, `chainId`, and `tempoBlockNumber` |
 | `zone_getEncryptionKey` | Operator RPC and authenticated redacted RPC | Returns the active sequencer encryption key at the current Tempo L1 head |
-| `zone_deriveDepositAddresses` | Authenticated redacted RPC only | Returns TIP-1094 deposit addresses for the caller's master ID and up to 1024 user tags, using the registry and key versions at the zone block the portal last settled |
+| `zone_deriveDepositAddresses` | Authenticated redacted RPC only | Returns TIP-1094 deposit addresses, with the master ID's recipient and creator, for a master ID whose recipient or creator is the caller and up to 1024 user tags, using the registry and key versions at the zone block the portal last settled |
+| `zone_estimateWithdrawalFee` | Authenticated redacted RPC only | Simulates a withdrawal's callback on Tempo and returns the callback gas limit it needs with the withdrawal fee for it |
 
 `zone_getEncryptionKey` reads the active key directly from the portal at the current Tempo L1 head.
 Its response is:
@@ -1146,6 +1150,25 @@ Its response is:
 This is the portal's `encryptionKeyAtBlock` return value without additional wrapping. The key index
 uses JSON-RPC quantity encoding. Key rotation is visible immediately on L1 and does not wait for the
 Zone to process the corresponding Tempo block.
+
+`zone_estimateWithdrawalFee({ token, to, amount, data?, revealOrg? })` takes the fields of a
+`requestWithdrawal` that its callback depends on, and doesn't check what the outbox checks. Without
+`data` it estimates a plain withdrawal. With `data` it simulates the portal's `deliverWithdrawal`
+call on the latest Tempo block, with a nonzero placeholder sender tag and the caller's org only when `revealOrg` is
+set and ZoneIdentity is enforced, as the outbox does. If `eth_estimateGas` of that call fails, it returns Tempo's error,
+such as code 3 with the revert data. Otherwise it searches below that estimate for the least callback
+gas limit that succeeds, stopping within 1.5% above it. Its response is:
+
+```ts
+{
+  gasLimit: bigint, // the callback gas limit to request, or 0 for a plain withdrawal
+  withdrawalFee: bigint, // outbox calculateWithdrawalFee(gasLimit) at the Zone head
+}
+```
+
+Amounts are in units of the withdrawn token and use JSON-RPC quantity encoding. The callback runs
+and fees are charged when the withdrawal is processed, so its gas use and the charged amounts can
+differ from the estimate.
 
 There are no state-changing methods via authorization token. Withdrawals require a signed transaction submitted via `eth_sendRawTransaction`.
 
@@ -1950,7 +1973,7 @@ interface IZonePortal {
     error InvalidProofOfPossession();
     error DepositTooSmall();
     error DepositBlockCapacityExceeded(uint64 maximum); // before T15
-    error FeeTooHigh(uint128 fee, uint128 maxFee); // T15+
+    error DepositGasFloorNotMet(); // T15+
     error TokenEnablementBlockCapacityExceeded(uint64 maximum);
     error TokenMetadataTooLong();
     error GasFeeRateTooHigh();
@@ -1971,9 +1994,7 @@ interface IZonePortal {
     function FIXED_DEPOSIT_GAS() external view returns (uint64);
     function MAX_UNPROCESSED_DEPOSITS() external view returns (uint64); // before T15
     function DEPOSITS_PER_BUCKET() external view returns (uint64); // T15+
-    function DEPOSITS_PER_CONGESTION_TIER() external view returns (uint64); // T15+
-    function CONGESTION_MAX_TIER() external view returns (uint64); // T15+
-    function CONGESTION_MAX_FEE() external view returns (uint128); // T15+
+    function DEPOSIT_GAS_FLOOR() external view returns (uint256); // T15+
     function MAX_UNPROCESSED_TOKEN_ENABLEMENTS() external view returns (uint64);
     function MAX_TOKEN_METADATA_BYTES() external view returns (uint256);
     function MAX_WITHDRAWAL_GAS_LIMIT() external view returns (uint64);
@@ -2025,18 +2046,6 @@ interface IZonePortal {
         address token, uint128 amount, uint256 keyIndex,
         DepositPayload calldata encrypted, address tempoRefundRecipient
     ) external returns (bytes32 newCurrentDepositQueueHash);
-    /// @dev T15+. Reverts with FeeTooHigh if the total fee exceeds maxFee.
-    function deposit(
-        address token, uint128 amount, uint256 keyIndex,
-        DepositPayload calldata encrypted, address tempoRefundRecipient, uint128 maxFee
-    ) external returns (bytes32 newCurrentDepositQueueHash);
-    /// @dev T15+. Reverts with FeeTooHigh if the total fee exceeds maxFee.
-    function depositEncrypted(
-        address token, uint128 amount, uint256 keyIndex,
-        DepositPayload calldata encrypted, address tempoRefundRecipient, uint128 maxFee
-    ) external returns (bytes32 newCurrentDepositQueueHash);
-    /// @dev From T15, includes the congestion premium for the next block, except inside a
-    ///      withdrawal callback whose premium-exempt deposit is still unused.
     function calculateDepositFee() external view returns (uint128 fee);
     function calculateBouncebackFee() external view returns (uint128 fee);
     function bouncebackGas() external view returns (uint64);
@@ -2196,7 +2205,10 @@ interface IZoneInbox {
     ///         with `tempoRefundRecipient == address(0)`) was minted successfully to the
     ///         original `zoneFallbackRecipient` on the zone.
     event WithdrawalBounceBackProcessed(
-        address indexed zoneFallbackRecipient, address token, uint128 amount
+        address indexed zoneFallbackRecipient,
+        uint64 indexed fallbackNonce,
+        address token,
+        uint128 amount
     );
     /// @notice Emitted when the zone-side refund mint for a withdrawal-bounce-back
     ///         deposit reverted (e.g. zone TIP-403 policy forbids the recipient) and
@@ -2231,7 +2243,7 @@ interface IZoneInbox {
     // Refund registry (withdrawal bounce-back mints that reverted on the zone, e.g.
     // because the recipient was rejected by the zone-side TIP-403 policy at mint time)
     /// @notice Outstanding refundable balance for a recipient on a given token.
-    /// @dev Only callable directly by `owner` or an active sequencer.
+    /// @dev Callable by `owner`, `address(0)` or a `ZoneIdentity.canRead` reader from T15 (active sequencer before T15).
     function refunds(address token, address owner) external view returns (uint128);
     /// @notice Claim outstanding refunds in `token` for `msg.sender`. Reverts if the
     ///         underlying mint reverts (e.g. policy still forbids the recipient).

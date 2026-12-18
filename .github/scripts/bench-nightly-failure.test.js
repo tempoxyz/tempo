@@ -2,6 +2,8 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { test } = require('node:test');
+const { runInNewContext } = require('node:vm');
+const postSource = readFileSync(join(__dirname, 'bench-slack-post.js'), 'utf8');
 
 // Exercise the existing scheduled workflow's inline notification without requests.
 const workflow = readFileSync(join(__dirname, '../workflows/bench-e2e-multi-region-scheduled.yml'), 'utf8');
@@ -9,7 +11,7 @@ const step = workflow.split('      - name: Alert reth on-call\n')[1];
 const script = step.split('          script: |\n')[1]
   .split('\n').map(line => line.slice(12)).join('\n');
 const notify = new (Object.getPrototypeOf(async function () {}).constructor)(
-  'context', 'core', 'process', 'fetch', script);
+  'context', 'core', 'process', 'require', script);
 
 async function run(results = { 'bench-e2e-multi-region': 'failure' }, options = {}) {
   const calls = [];
@@ -18,22 +20,35 @@ async function run(results = { 'bench-e2e-multi-region': 'failure' }, options = 
     eventName: options.event || 'schedule',
     runId: 35810193790,
   };
+  const core = {
+    info() {},
+    getIDToken: async audience => {
+      assert.equal(audience, 'slack-notifier.tempoxyz.net');
+      if (options.missingIdentity) throw new Error('OIDC unavailable');
+      return 'oidc-token';
+    },
+  };
+  const module = { exports: {} };
+  const fetch = async (url, request) => {
+    calls.push({ url, ...request, body: JSON.parse(request.body) });
+    if (options.networkError) throw new Error('connection lost');
+    return {
+      ok: !options.httpError, status: 503,
+      json: async () => options.response || { ok: true, channel: 'C0AGD5Z83T6', ts: '1.23' },
+    };
+  };
+  runInNewContext(postSource, { module, fetch, AbortSignal });
   let error;
   try {
-    await notify(context, { info: () => {} }, {
+    await notify(context, core, {
       env: {
-        SLACK_BENCH_BOT_TOKEN: options.missingToken ? '' : 'test-token',
         GITHUB_RUN_ATTEMPT: options.attempt || '1',
         BENCH_JOB_RESULTS: JSON.stringify(Object.fromEntries(
           Object.entries(results).map(([name, result]) => [name, { result }]))),
       },
-    }, async (url, request) => {
-      calls.push({ url, ...request, body: JSON.parse(request.body) });
-      if (options.networkError) throw new Error('connection lost');
-      return {
-        ok: !options.httpError, status: 503,
-        json: async () => options.response || { ok: true, channel: 'C0AGD5Z83T6', ts: '1.23' },
-      };
+    }, name => {
+      assert.equal(name, './.github/scripts/bench-slack-post.js');
+      return module.exports;
     });
   } catch (err) { error = err; }
   return { calls, error };
@@ -48,7 +63,9 @@ for (const results of [
     const { calls, error } = await run(results);
     assert.equal(error, undefined);
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, 'https://slack.com/api/chat.postMessage');
+    assert.equal(calls[0].url, 'https://slack-notifier.tempoxyz.net/v1/messages?policy=tempo-bench-alerts');
+    assert.equal(calls[0].headers.Authorization, 'Bearer oidc-token');
+    assert.equal(calls[0].body.unfurl_media, false);
     assert.equal(calls[0].body.channel, 'C0AGD5Z83T6');
     assert.match(calls[0].body.text, /<!subteam\^S0C0784UDQF\|oncall-reth>/);
     assert.match(calls[0].body.text, /35810193790\/attempts\/1/);
@@ -83,12 +100,12 @@ test('a failed rerun links to its attempt', async () => {
 });
 
 for (const options of [
-  { missingToken: true }, { httpError: true },
+  { missingIdentity: true }, { httpError: true },
   { response: { ok: false, error: 'not_in_channel' } }, { networkError: true },
 ]) {
   test(`surfaces delivery failure without retrying: ${JSON.stringify(options)}`, async () => {
     const { calls, error } = await run(undefined, options);
     assert.ok(error);
-    assert.equal(calls.length, options.missingToken ? 0 : 1);
+    assert.equal(calls.length, options.missingIdentity ? 0 : 1);
   });
 }

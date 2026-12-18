@@ -31,7 +31,6 @@ const E2E_LOCAL_RETH_ARGS = [
     "--trusted-only"
     "--tempo.bootnodes-endpoint" "none"
     "--consensus.no-legacy-archive"
-    "--consensus.verification-mode" "deferred"
     "--engine.share-execution-cache-with-payload-builder"
     "--builder.disable-prewarming=false"
     "--rpc.max-connections" "10000"
@@ -1373,7 +1372,6 @@ def e2e-generate-summary [results_dir: string] {
         CLICKHOUSE_USER: ""
         CLICKHOUSE_PASSWORD: ""
         BENCH_VICTORIAMETRICS_URL: ""
-        SLACK_BENCH_BOT_TOKEN: ""
         SLACK_BENCH_CHANNEL: ""
     } {
         ^node .github/scripts/bench-e2e-classify.js $results_dir

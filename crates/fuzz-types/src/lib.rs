@@ -2,13 +2,18 @@
 //! that load it. They are exchanged bincode-encoded across the harness's C ABI;
 //! [`TYPED_HARNESS_SCHEMA_VERSION`] changes with their encoding.
 
-use std::collections::BTreeMap;
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    fmt::{self, Display},
+};
 
 use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use evm2::interpreter::InstrStop;
-pub use invariants_core::{Counts, Violation};
 use serde::{Deserialize, Serialize};
 use tempo_hardfork::{TempoHardfork, constants::moderato::MODERATO_CHAIN_ID};
+
+pub mod zone;
 
 /// What a C ABI function returns.
 pub type FuzzStatus = i32;
@@ -19,7 +24,7 @@ pub const FUZZ_REJECT: FuzzStatus = 0;
 pub const FUZZ_ACCEPT: FuzzStatus = 1;
 
 /// The version of these types' encoding, reported in [`TempoHarnessCapabilities`].
-pub const TYPED_HARNESS_SCHEMA_VERSION: u32 = 6;
+pub const TYPED_HARNESS_SCHEMA_VERSION: u32 = 7;
 
 /// Why an input, or part of it, did not execute.
 #[repr(u8)]
@@ -258,6 +263,41 @@ pub struct TransactionOutcome {
     pub tx_type: Option<u8>,
 }
 
+/// How one check fared, counted per subject.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Counts {
+    /// Subjects judged, zero if the check never applied (no context, a rejecting `when`, off-fork).
+    pub evaluated: u64,
+    /// Subjects whose precondition held, so the verdict asserted something.
+    pub armed: u64,
+    /// Subjects that broke the invariant.
+    pub fired: u64,
+}
+
+impl Counts {
+    /// Adds `other` to these counts.
+    pub fn add(&mut self, other: Self) {
+        self.evaluated += other.evaluated;
+        self.armed += other.armed;
+        self.fired += other.fired;
+    }
+}
+
+/// A subject that broke a check.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Violation {
+    /// The check's ID, owned only once deserialized.
+    pub id: Cow<'static, str>,
+    pub subject: String,
+    pub detail: String,
+}
+
+impl Display for Violation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {} {}", self.id, self.subject, self.detail)
+    }
+}
+
 /// A protocol invariant broken at `scope`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct InvariantFailure {
@@ -300,6 +340,8 @@ pub struct TempoExecutionOutcome {
     pub error: ErrorClass,
     /// Receipts of the blocks that applied, in order.
     pub receipts: Vec<TxReceiptOutput>,
+    /// What each block that applied commits to in its header, in order.
+    pub blocks: Vec<BlockOutput>,
     /// The state root of `final_state`. `None` for an exact pre-state, which holds only part of the
     /// state.
     pub state_root: Option<B256>,
@@ -421,6 +463,17 @@ impl ResultGas {
             self.floor_gas
         }
     }
+}
+
+/// The header commitments of a block that applied.
+#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct BlockOutput {
+    pub gas_used: u64,
+    /// The root of all the block's receipts, including those of transactions the chain's block
+    /// builder added.
+    pub receipts_root: B256,
+    /// The hash of the block access list execution built, if it built one.
+    pub bal_hash: Option<B256>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]

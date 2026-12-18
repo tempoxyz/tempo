@@ -2,7 +2,7 @@
 
 use std::{future::Future, pin::Pin};
 
-use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U256};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U128, U256};
 use alloy_rpc_types_debug::ExecutionWitness;
 use jsonrpsee::types::ErrorObjectOwned;
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -251,6 +251,39 @@ pub struct ZoneInfoResponse {
     pub tempo_block_number: U64,
 }
 
+/// Parameters of `zone_estimateWithdrawalFee`: the fields of a withdrawal its callback on Tempo
+/// depends on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EstimateWithdrawalFeeRequest {
+    /// The withdrawn TIP-20 token.
+    pub token: Address,
+    /// The Tempo recipient, which receives the callback.
+    pub to: Address,
+    /// The amount the recipient receives.
+    pub amount: U128,
+    /// The callback's data, or `None` for a plain withdrawal.
+    #[serde(default)]
+    pub data: Option<Bytes>,
+    /// Whether the withdrawal reveals the caller's org to the callback.
+    #[serde(default)]
+    pub reveal_org: bool,
+}
+
+/// Response payload for `zone_estimateWithdrawalFee`, with amounts in units of the withdrawn token.
+///
+/// The callback is simulated at the latest Tempo block and the fee is read at the zone head, so both
+/// can change by the time the withdrawal is processed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EstimateWithdrawalFeeResponse {
+    /// The callback gas limit to request: within 1.5% above the least that lets the simulated
+    /// callback succeed, or 0 for a plain withdrawal.
+    pub gas_limit: U64,
+    /// The fee the zone charges on top of the withdrawn amount for `gasLimit`.
+    pub withdrawal_fee: U128,
+}
+
 /// Most user tags one `zone_deriveDepositAddresses` call accepts.
 pub const MAX_DERIVE_DEPOSIT_ADDRESSES: usize = 1024;
 
@@ -258,7 +291,7 @@ pub const MAX_DERIVE_DEPOSIT_ADDRESSES: usize = 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeriveDepositAddressesRequest {
-    /// A TIP-1094 master ID registered to the authenticated caller.
+    /// A TIP-1094 master ID whose recipient or creator is the authenticated caller.
     pub master_id: FixedBytes<4>,
     /// User tags to derive addresses for, at most [`MAX_DERIVE_DEPOSIT_ADDRESSES`].
     pub user_tags: Vec<u16>,
@@ -275,6 +308,10 @@ pub struct DeriveDepositAddressesResponse {
     pub zone_block_hash: B256,
     /// Address key version used.
     pub version: u8,
+    /// The recipient the master ID credits.
+    pub recipient: Address,
+    /// The creator named at registration, or zero when it has none.
+    pub creator: Address,
     /// One deposit address per requested user tag, in request order.
     pub addresses: Vec<Address>,
 }
@@ -544,6 +581,7 @@ define_methods! {
     ZoneGetZoneInfo => "zone_getZoneInfo",
     ZoneGetEncryptionKey => "zone_getEncryptionKey",
     ZoneDeriveDepositAddresses => "zone_deriveDepositAddresses",
+    ZoneEstimateWithdrawalFee => "zone_estimateWithdrawalFee",
     EthGetTransactionByHash => "eth_getTransactionByHash",
     EthGetTransactionReceipt => "eth_getTransactionReceipt",
     EthGetLogs => "eth_getLogs",

@@ -40,7 +40,7 @@ alloy-transport.workspace = true
 axum.workspace = true
 bytes.workspace = true
 clap.workspace = true
-const_format.workspace = true
+const-str.workspace = true
 
 commonware-broadcast.workspace = true
 commonware-actor.workspace = true
@@ -90,9 +90,6 @@ tower.workspace = true
 tracing.workspace = true
 url.workspace = true
 
-antithesis_sdk = { workspace = true, optional = true }
-serde_json = { workspace = true, default-features = true, optional = true }
-
 [dev-dependencies]
 tempo-dkg-onchain-artifacts = { workspace = true, features = ["test-utils"] }
 tempo-precompiles = { workspace = true, features = ["test-utils"] }
@@ -112,4 +109,3 @@ tracing-subscriber.workspace = true
 
 [features]
 default = []
-fuzz = ["dep:antithesis_sdk", "antithesis_sdk/full", "dep:serde_json"]

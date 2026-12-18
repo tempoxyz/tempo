@@ -71,18 +71,20 @@ impl ZoneIdentity {
                         self.set_l1_policy(caller, call.orgId, &call.tokens, call.policy.into())
                     }),
                     setReader(call) => mutate(call, msg_sender, |caller, call| {
-                        self.set_reader(caller, call.orgId, call.reader, call.allowed)
+                        self.set_reader(caller, call.orgId, &call.readers, call.allowed)
                     }),
                     canRead(call) => view(call, |call| self.can_read(msg_sender, call.account)),
-                    orgAdmin(call) => view(call, |call| self.org_admin(call.orgId)),
+                    orgAdmin(call) => view(call, |call| {
+                        self.org_admin(msg_sender, call.orgId)
+                    }),
                     orgOf(call) => view(call, |call| {
-                        self.org_of(msg_sender, registrar()?, call.account)
+                        self.org_of(msg_sender, call.account)
                     }),
                     edge(call) => view(call, |call| {
-                        self.edge(msg_sender, registrar()?, call.fromOrg, call.toOrg, call.token)
+                        self.edge(msg_sender, call.fromOrg, call.toOrg, call.token)
                     }),
                     l1Target(call) => view(call, |call| {
-                        self.l1_target(msg_sender, registrar()?, call.orgId, call.target, call.token).map(
+                        self.l1_target(msg_sender, call.orgId, call.target, call.token).map(
                             |rules| IZoneIdentity::l1TargetReturn {
                                 depositFrom: rules.deposit_from,
                                 withdrawTo: rules.withdraw_to,
@@ -90,7 +92,7 @@ impl ZoneIdentity {
                         )
                     }),
                     l1Policy(call) => view(call, |call| {
-                        self.l1_policy(msg_sender, registrar()?, call.orgId, call.token)
+                        self.l1_policy(msg_sender, call.orgId, call.token)
                             .map(IZoneIdentity::L1Policy::from)
                     }),
                 }

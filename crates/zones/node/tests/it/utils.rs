@@ -6,7 +6,7 @@ use alloy_primitives::{Address, B256, U256, address, keccak256};
 use alloy_provider::{DynProvider, Provider, ProviderBuilder, bindings::IMulticall3};
 use alloy_rpc_types_eth::{BlockId, BlockNumberOrTag, Filter, TransactionRequest};
 use alloy_signer::SignerSync;
-use alloy_signer_local::{MnemonicBuilder, PrivateKeySigner, coins_bip39::English};
+use alloy_signer_local::{MnemonicBuilder, MnemonicKey, PrivateKeySigner};
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use commonware_codec::Encode as _;
 use commonware_cryptography::{Signer as _, ed25519::PrivateKey as Ed25519PrivateKey};
@@ -30,7 +30,7 @@ use std::{
     ops::Deref,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -105,19 +105,25 @@ pub(crate) use network::{P2pChaosNetwork, TcpChaosProxy};
 /// Atomic counter for unique zone IDs across concurrent tests.
 static NEXT_ZONE_ID: AtomicU64 = AtomicU64::new(71_000);
 
+/// Shared BIP-44 parent for the fixture's signers and dev org addresses.
+static TEST_MNEMONIC_PARENT: LazyLock<MnemonicKey> = LazyLock::new(|| {
+    MnemonicBuilder::from_phrase(TEST_MNEMONIC)
+        .build_parent_key()
+        .expect("valid test mnemonic")
+});
+
 pub(crate) fn next_unique_chain_id() -> u64 {
     zone_chain_id(1_337, NEXT_ZONE_ID.fetch_add(1, Ordering::Relaxed) as u32)
         .expect("test zone ID fits in u32")
 }
 
-/// Returns the [`TEST_MNEMONIC`] signer at a BIP-44 index. Only for fixed roles and owners.
-pub(crate) fn signer_at(index: u32) -> alloy_signer_local::PrivateKeySigner {
-    MnemonicBuilder::<English>::default()
-        .phrase(TEST_MNEMONIC)
-        .index(index)
+/// Returns the [`TEST_MNEMONIC`] signer at an unhardened BIP-44 index. Only for fixed roles and owners.
+pub(crate) fn signer_at(index: u32) -> PrivateKeySigner {
+    assert!(index < 1 << 31, "BIP-44 address index must be unhardened");
+    TEST_MNEMONIC_PARENT
+        .child(index)
         .expect("valid derivation index")
-        .build()
-        .expect("valid test mnemonic")
+        .signer()
 }
 
 pub(crate) fn l1_dev_signer() -> alloy_signer_local::PrivateKeySigner {
@@ -136,11 +142,8 @@ const DEV_ORG_EXTRA_TOKENS: [Address; 3] = [
 
 /// The first [`DEV_ORG_ACCOUNTS`] [`TEST_MNEMONIC`] accounts, derived once.
 fn dev_org_accounts() -> &'static [Address] {
-    static ACCOUNTS: std::sync::LazyLock<Vec<Address>> = std::sync::LazyLock::new(|| {
-        MnemonicBuilder::<English>::default()
-            .phrase(TEST_MNEMONIC)
-            .build_parent_key()
-            .expect("valid test mnemonic")
+    static ACCOUNTS: LazyLock<Vec<Address>> = LazyLock::new(|| {
+        TEST_MNEMONIC_PARENT
             .children()
             .take(DEV_ORG_ACCOUNTS as usize)
             .map(|signer| signer.expect("valid derivation index").address())
@@ -949,7 +952,10 @@ impl ZoneTestNode {
     }
 
     /// Sends `call` to the portal as its admin and returns the L1 block once the zone imports it.
-    async fn portal_admin_call<C: SolCall + Send + Sync>(&self, call: C) -> eyre::Result<u64> {
+    pub(crate) async fn portal_admin_call<C: SolCall + Send + Sync>(
+        &self,
+        call: C,
+    ) -> eyre::Result<u64> {
         let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
             .wallet(portal_admin_signer())
             .connect_provider(self.l1_provider.clone());
@@ -1204,6 +1210,7 @@ impl ZoneTestNode {
             deposit_allowlist,
             deposit_allowlist_relay,
             virtual_address_keys,
+            require_enabled_token_balance,
             dev_org,
         } = config;
         let tasks = Runtime::test();
@@ -1244,7 +1251,7 @@ impl ZoneTestNode {
         };
 
         let mut genesis = match genesis {
-            ZoneGenesis::Template => zone_node::genesis::genesis_template()?,
+            ZoneGenesis::Template => zone_chainspec::genesis_template()?,
             ZoneGenesis::L1(block) => {
                 build_l1_anchored_genesis(&l1_http_url, portal_address, block).await?
             }
@@ -1283,6 +1290,9 @@ impl ZoneTestNode {
                     .map(|(key, version)| (version, zone_payload::VirtualAddressKey::new(key)))
                     .collect(),
             );
+        }
+        if require_enabled_token_balance {
+            zone_node = zone_node.with_enabled_token_balance_admission();
         }
         if is_local_dummy_l1 {
             zone_node = zone_node
@@ -1505,6 +1515,8 @@ pub(crate) struct ZoneLaunch {
     pub(crate) deposit_allowlist_relay: Option<zone_node::DepositAllowlistAdmin>,
     /// TIP-1094 address keys in version order, which the sequencer initializes once T15 is active.
     pub(crate) virtual_address_keys: Vec<B256>,
+    /// Rejects pool transactions whose sender and fee payer hold no enabled zone token.
+    pub(crate) require_enabled_token_balance: bool,
     /// Installs the dev org in genesis; see [`install_dev_org`].
     pub(crate) dev_org: bool,
 }
@@ -1539,6 +1551,7 @@ impl Default for ZoneLaunch {
             deposit_allowlist: None,
             deposit_allowlist_relay: None,
             virtual_address_keys: Vec::new(),
+            require_enabled_token_balance: false,
             dev_org: true,
         }
     }
@@ -1560,7 +1573,7 @@ pub(crate) enum ZoneL1 {
 /// Where a [`ZoneTestNode`]'s genesis comes from.
 #[expect(clippy::large_enum_variant, reason = "built once per test node")]
 pub(crate) enum ZoneGenesis {
-    /// `zone_node::genesis::genesis_template()`.
+    /// `zone_chainspec::genesis_template()`.
     Template,
     /// Anchored to this block of the zone's L1. See [`build_l1_anchored_genesis`].
     L1(BlockNumberOrTag),
@@ -2642,8 +2655,6 @@ impl WithdrawalArgs {
             encrypted: args.encrypted,
             tempo_refund_recipient: args.tempo_refund_recipient,
             min_amount_out: args.min_amount_out,
-            // Tests accept any downstream deposit fee.
-            max_fee: Some(u128::MAX),
         }
         .abi_encode();
 
@@ -2804,7 +2815,7 @@ impl ZoneAccount {
         let (key_index, encrypted) = self.prepare_deposit(recipient, B256::ZERO).await?;
 
         ZonePortal::new(self.portal_address, &self.l1_provider)
-            .deposit_0(
+            .deposit(
                 PATH_USD_ADDRESS,
                 amount,
                 key_index,
@@ -2873,7 +2884,7 @@ impl ZoneAccount {
 
         let portal = ZonePortal::new(self.portal_address, &self.l1_provider);
         let receipt = portal
-            .deposit_0(token, amount, key_index, encrypted, self.address)
+            .deposit(token, amount, key_index, encrypted, self.address)
             .mined()
             .await?;
         eyre::ensure!(receipt.status(), "L1 deposit tx failed");
@@ -2959,7 +2970,7 @@ impl ZoneAccount {
 
         let (key_index, encrypted) = self.prepare_deposit(recipient, memo).await?;
         let receipt = ZonePortal::new(portal_address, &self.l1_provider)
-            .deposit_0(PATH_USD_ADDRESS, amount, key_index, encrypted, self.address)
+            .deposit(PATH_USD_ADDRESS, amount, key_index, encrypted, self.address)
             .mined()
             .await?;
         eyre::ensure!(receipt.status(), "L1 deposit tx failed");
@@ -3196,11 +3207,12 @@ pub(crate) async fn spawn_sequencer(
         sequencer_signer,
         zone_sequencer::BatchAnchorConfig::default(),
         zone_sequencer::WithdrawalBatchLimits::default(),
+        Duration::from_millis(500),
     )
     .await
 }
 
-/// Spawn the zone sequencer background tasks with custom limits.
+/// Spawn the zone sequencer background tasks with custom limits and withdrawal poll interval.
 pub(crate) async fn spawn_sequencer_with_config(
     l1: &L1TestNode,
     zone: &ZoneTestNode,
@@ -3208,6 +3220,7 @@ pub(crate) async fn spawn_sequencer_with_config(
     sequencer_signer: alloy_signer_local::PrivateKeySigner,
     batch_anchor_config: zone_sequencer::BatchAnchorConfig,
     withdrawal_batch_limits: zone_sequencer::WithdrawalBatchLimits,
+    withdrawal_poll_interval: Duration,
 ) -> zone_sequencer::ZoneSequencerHandle {
     let config = zone_sequencer::ZoneSequencerConfig {
         chain_spec: std::sync::Arc::new(zone_chainspec::ZoneChainSpec {
@@ -3217,7 +3230,7 @@ pub(crate) async fn spawn_sequencer_with_config(
         l1_rpc_url: l1.http_url().to_string(),
         retry_connection_interval: Duration::from_millis(100),
         zone_poll_interval: Duration::from_secs(1),
-        withdrawal_poll_interval: Duration::from_millis(500),
+        withdrawal_poll_interval,
         withdrawal_batch_limits,
         outbox_address: ZONE_OUTBOX_ADDRESS,
         inbox_address: ZONE_INBOX_ADDRESS,
@@ -3474,14 +3487,10 @@ fn unreachable_settlement_prover() -> eyre::Result<zone_sequencer::ProverAddress
         .collect();
     // Use a synthetic transport policy even for forks without approved enclave measurements.
     // These endpoints never serve a proof; the tests exercise NoProof fallback.
-    let pcr = "11".repeat(48);
-    let policy = serde_json::to_vec(&serde_json::json!({
-        "pcrs": { "0": [&pcr], "1": [&pcr], "2": [&pcr] }
-    }))?;
-    Ok(
-        zone_sequencer::ProverAddresses::new(unreachable, Some(&policy))?
-            .expect("hardforks are non-empty"),
-    )
+    let policy =
+        zone_chainspec::test_utils::pcr_policy(TempoHardfork::VARIANTS.iter().copied(), "11");
+    Ok(zone_sequencer::ProverAddresses::new(unreachable, &policy)?
+        .expect("hardforks are non-empty"))
 }
 
 /// Returns a loopback address for a node's P2P listener, which Commonware binds later itself.
@@ -3756,6 +3765,7 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
                         deposit_allowlist: deposit_allowlists[index].clone(),
                         deposit_allowlist_relay: None,
                         virtual_address_keys: Vec::new(),
+                        require_enabled_token_balance: false,
                         dev_org: true,
                     })
                 },
@@ -3784,6 +3794,7 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
                         .is_some_and(|setup| setup.rpc_relays_writes)
                         .then_some(allowlist_admin),
                     virtual_address_keys: Vec::new(),
+                    require_enabled_token_balance: false,
                     dev_org: true,
                 })
                 .await
@@ -3878,7 +3889,7 @@ pub(crate) async fn start_local_p2p_cluster(seed_blocks: u64) -> eyre::Result<P2
 
     let chain_id = next_unique_chain_id();
     let l1_rpc_url = spawn_test_l1_rpc(1337).await?;
-    let genesis = zone_node::genesis::genesis_template()?;
+    let genesis = zone_chainspec::genesis_template()?;
     let nodes = try_join_all(configs.into_iter().enumerate().map(|(index, config)| {
         ZoneTestNode::launch(ZoneLaunch {
             l1: ZoneL1::Rpc {
@@ -4432,10 +4443,17 @@ fn build_redacted_rpc_ctx(
 /// - A redacted RPC server on a random port
 /// - Sequencer credentials for testing access control
 pub(crate) async fn start_zone_with_redacted_rpc() -> eyre::Result<RedactedRpcTestCtx> {
+    start_zone_with_redacted_rpc_launch(ZoneLaunch::default()).await
+}
+
+/// [`start_zone_with_redacted_rpc`] with the zone launched from `launch`.
+pub(crate) async fn start_zone_with_redacted_rpc_launch(
+    launch: ZoneLaunch,
+) -> eyre::Result<RedactedRpcTestCtx> {
     let sequencer_signer = alloy_signer_local::PrivateKeySigner::random();
     let sequencer_address = sequencer_signer.address();
 
-    let zone = ZoneTestNode::start_local().await?;
+    let zone = ZoneTestNode::launch(launch).await?;
     let fixture = L1Fixture::new();
 
     fixture.seed_l1_cache(
@@ -5164,5 +5182,16 @@ impl L1Fixture {
             nonce,
             tag,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "BIP-44 address index must be unhardened")]
+    fn signer_at_rejects_first_hardened_index() {
+        signer_at(1 << 31);
     }
 }

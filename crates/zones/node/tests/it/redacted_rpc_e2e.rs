@@ -8,8 +8,9 @@
 //! - Method tier enforcement (restricted/disabled/unknown methods)
 
 use crate::utils::{
-    DEFAULT_TIMEOUT, TIP20_TX_GAS, l1_dev_signer, now_secs, start_zone_with_redacted_rpc,
-    start_zone_with_redacted_rpc_l1, start_zone_with_redacted_rpc_l1_with_encryption,
+    DEFAULT_TIMEOUT, TIP20_TX_GAS, WithdrawalArgs, ZoneLaunch, l1_dev_signer, now_secs,
+    start_zone_with_redacted_rpc, start_zone_with_redacted_rpc_l1,
+    start_zone_with_redacted_rpc_l1_with_encryption, start_zone_with_redacted_rpc_launch,
 };
 use alloy::{
     primitives::{Address, B256, TxKind, U256, address, hex},
@@ -31,8 +32,8 @@ use tempo_contracts::{
         account_keychain::IAccountKeychain::SignatureType as KeyInfoSignatureType,
     },
     zones::{
-        IZoneInbox, TEMPO_STATE_ADDRESS, TempoState, Unauthorized, ZONE_INBOX_ADDRESS,
-        ZONE_TOKEN_ADDRESS,
+        IZoneInbox, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState, Unauthorized, ZONE_INBOX_ADDRESS,
+        ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal,
     },
 };
 use tempo_precompiles::{
@@ -47,6 +48,7 @@ use tokio_tungstenite::{
     connect_async,
     tungstenite::{Message, client::IntoClientRequest},
 };
+use zone_rpc::types::EstimateWithdrawalFeeResponse;
 
 fn corrupt_token_hex(token: &str) -> String {
     let mut bytes = hex::decode(token).expect("token hex should decode");
@@ -64,10 +66,25 @@ fn signed_sponsored_raw_transaction(
     fee_payer: &PrivateKeySigner,
     chain_id: u64,
 ) -> eyre::Result<String> {
+    signed_raw_transaction_with_fee(
+        signer,
+        Some(fee_payer),
+        chain_id,
+        u128::from(TEMPO_T0_BASE_FEE),
+    )
+}
+
+/// Signs a transaction paying `max_fee_per_gas`, sponsored by `fee_payer` when given.
+fn signed_raw_transaction_with_fee(
+    signer: &PrivateKeySigner,
+    fee_payer: Option<&PrivateKeySigner>,
+    chain_id: u64,
+    max_fee_per_gas: u128,
+) -> eyre::Result<String> {
     let mut transaction = TempoTransaction {
         chain_id,
-        max_priority_fee_per_gas: u128::from(TEMPO_T0_BASE_FEE),
-        max_fee_per_gas: u128::from(TEMPO_T0_BASE_FEE),
+        max_priority_fee_per_gas: max_fee_per_gas,
+        max_fee_per_gas,
         gas_limit: 500_000,
         calls: vec![Call {
             to: TxKind::Call(signer.address()),
@@ -78,8 +95,10 @@ fn signed_sponsored_raw_transaction(
         ..Default::default()
     };
 
-    let fee_payer_hash = transaction.fee_payer_signature_hash(signer.address());
-    transaction.fee_payer_signature = Some(fee_payer.sign_hash_sync(&fee_payer_hash)?);
+    if let Some(fee_payer) = fee_payer {
+        let fee_payer_hash = transaction.fee_payer_signature_hash(signer.address());
+        transaction.fee_payer_signature = Some(fee_payer.sign_hash_sync(&fee_payer_hash)?);
+    }
 
     let signature = signer.sign_hash_sync(&transaction.signature_hash())?;
     let envelope: TempoTxEnvelope = transaction.into_signed(signature.into()).into();
@@ -372,51 +391,58 @@ async fn test_simulation_omits_fee_payer_allowance_from_out_of_gas() -> eyre::Re
     Ok(())
 }
 
-/// Pool admission requires the transaction sender to hold an enabled zone token.
+/// With `--txpool.require-enabled-token-balance`, pool admission requires the transaction sender
+/// or its fee payer to hold an enabled zone token.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_send_raw_transaction_requires_enabled_token_balance() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let mut ctx = start_zone_with_redacted_rpc_launch(ZoneLaunch {
+        require_enabled_token_balance: true,
+        ..Default::default()
+    })
+    .await?;
     let user_signer = PrivateKeySigner::random();
     let fee_payer = PrivateKeySigner::random();
-    ctx.inject_deposit(
-        PATH_USD_ADDRESS,
-        fee_payer.address(),
-        fee_payer.address(),
-        1_000_000,
-    )
-    .await?;
-    let raw = signed_sponsored_raw_transaction(&user_signer, &fee_payer, ctx.config.chain_id)?;
 
-    for method in ["eth_sendRawTransaction", "eth_sendRawTransactionSync"] {
-        let response = ctx.call_as_user(method, json!([raw]), &user_signer).await?;
-        assert_eq!(
-            response["error"]["code"].as_i64(),
-            Some(-32000),
-            "{method} should reject a sender without enabled-token balance: {response}",
-        );
-        assert_eq!(
-            response["error"]["message"].as_str(),
-            Some("sender must hold a nonzero balance of an enabled zone token"),
-            "{method} should explain why the transaction was rejected: {response}",
-        );
+    // Zero-fee transactions pass the fee check, so only the enabled-token check rejects them:
+    // a self-paid one from an unfunded sender, and one sponsored by an unfunded fee payer.
+    let self_paid_raw =
+        signed_raw_transaction_with_fee(&user_signer, None, ctx.config.chain_id, 0)?;
+    let unfunded_sponsored_raw =
+        signed_raw_transaction_with_fee(&user_signer, Some(&fee_payer), ctx.config.chain_id, 0)?;
+    for raw in [&self_paid_raw, &unfunded_sponsored_raw] {
+        for method in ["eth_sendRawTransaction", "eth_sendRawTransactionSync"] {
+            let response = ctx.call_as_user(method, json!([raw]), &user_signer).await?;
+            assert_eq!(
+                response["error"]["code"].as_i64(),
+                Some(-32000),
+                "{method} should reject a transaction when neither sender nor fee payer holds an enabled token: {response}",
+            );
+            assert_eq!(
+                response["error"]["message"].as_str(),
+                Some("sender or fee payer must hold a nonzero balance of an enabled zone token"),
+                "{method} should explain why the transaction was rejected: {response}",
+            );
+        }
     }
 
+    // A funded fee payer admits a transaction from a sender that holds nothing.
     ctx.inject_deposit(
         PATH_USD_ADDRESS,
-        user_signer.address(),
-        user_signer.address(),
+        fee_payer.address(),
+        fee_payer.address(),
         1_000_000,
     )
     .await?;
 
+    let raw = signed_sponsored_raw_transaction(&user_signer, &fee_payer, ctx.config.chain_id)?;
     let response = ctx
         .call_as_user("eth_sendRawTransaction", json!([raw]), &user_signer)
         .await?;
     assert!(
         response["result"].as_str().is_some(),
-        "funded sender transaction should be accepted: {response}",
+        "transaction sponsored by a funded fee payer should be accepted: {response}",
     );
 
     Ok(())
@@ -464,6 +490,34 @@ async fn test_send_raw_transaction_redacts_fee_payer_insufficient_funds() -> eyr
             "{method} should not return error data: {response}",
         );
     }
+
+    Ok(())
+}
+
+/// By default, pool admission accepts a sponsored transaction from a sender without balance.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_raw_transaction_accepts_unfunded_sender_by_default() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let user_signer = PrivateKeySigner::random();
+    let fee_payer = PrivateKeySigner::random();
+    ctx.inject_deposit(
+        PATH_USD_ADDRESS,
+        fee_payer.address(),
+        fee_payer.address(),
+        1_000_000,
+    )
+    .await?;
+    let raw = signed_sponsored_raw_transaction(&user_signer, &fee_payer, ctx.config.chain_id)?;
+
+    let response = ctx
+        .call_as_user("eth_sendRawTransaction", json!([raw]), &user_signer)
+        .await?;
+    assert!(
+        response["result"].as_str().is_some(),
+        "unfunded sender transaction should be accepted: {response}",
+    );
 
     Ok(())
 }
@@ -1698,6 +1752,119 @@ async fn test_zone_get_encryption_key_reads_latest_l1_key() -> eyre::Result<()> 
             "yParity": second_prefix,
             "keyIndex": "0x1",
         })
+    );
+
+    Ok(())
+}
+
+/// `zone_estimateWithdrawalFee` prices a withdrawal from the outbox with the callback gas limit it
+/// simulates on Tempo.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let ctx = start_zone_with_redacted_rpc_l1().await?;
+    let caller = ctx.l1().user_signer();
+    let zone_provider = ctx.zone.provider();
+    let outbox = IZoneOutbox::new(ZONE_OUTBOX_ADDRESS, &zone_provider);
+    let amount = 1_000_000u128;
+
+    let plain = ctx
+        .call_as_user(
+            "zone_estimateWithdrawalFee",
+            json!([{ "token": PATH_USD_ADDRESS, "to": caller.address(), "amount": U256::from(amount) }]),
+            &caller,
+        )
+        .await?;
+    assert_eq!(
+        plain["result"],
+        json!({
+            "gasLimit": "0x0",
+            "withdrawalFee": U256::from(outbox.calculateWithdrawalFee(0).call().await?),
+        }),
+        "{plain}"
+    );
+
+    let router = ctx
+        .l1()
+        .deploy_router(ctx.l1().native_zone_factory().await?)
+        .await?;
+    let callback = WithdrawalArgs::cross_zone_via_router(
+        ctx.l1(),
+        amount,
+        router,
+        ctx.portal_address(),
+        PATH_USD_ADDRESS,
+        caller.address(),
+        caller.address(),
+    )
+    .await?;
+    let mut params = json!([{
+        "token": PATH_USD_ADDRESS,
+        "to": router,
+        "amount": U256::from(amount),
+        "data": callback.data,
+    }]);
+
+    // The portal rejects a callback to an unregistered gateway, and the estimate returns that
+    // revert.
+    let rejected = ctx
+        .call_as_user("zone_estimateWithdrawalFee", params.clone(), &caller)
+        .await?;
+    assert_eq!(rejected["error"]["code"], 3, "{rejected}");
+    assert_eq!(
+        rejected["error"]["data"],
+        json!(hex::encode_prefixed(
+            ZonePortal::InvalidCallbackTarget::SELECTOR
+        )),
+        "{rejected}"
+    );
+
+    ctx.zone.set_gateway(router, true).await?;
+    // The portal pays the callback out of the zone's deposits.
+    ctx.l1().fund_user(ctx.portal_address(), amount).await?;
+
+    // The caller is in no org, so revealing it gives the callback org 0.
+    params[0]["revealOrg"] = json!(true);
+    let response = ctx
+        .call_as_user("zone_estimateWithdrawalFee", params, &caller)
+        .await?;
+    let estimate: EstimateWithdrawalFeeResponse =
+        serde_json::from_value(response["result"].clone())
+            .map_err(|err| eyre::eyre!("{err}: {response}"))?;
+    let gas_limit = estimate.gas_limit.to::<u64>();
+    assert_eq!(
+        estimate.withdrawal_fee.to::<u128>(),
+        outbox.calculateWithdrawalFee(gas_limit).call().await?
+    );
+
+    let l1_provider = ctx.l1().provider();
+    let portal = ZonePortal::new(ctx.portal_address(), &l1_provider);
+
+    // The callback succeeds with the estimated gas limit and fails with 2% less.
+    let deliver = |gas_limit| {
+        portal
+            .deliverWithdrawal(
+                PATH_USD_ADDRESS,
+                router,
+                amount,
+                B256::ZERO,
+                0,
+                gas_limit,
+                callback.data.clone(),
+            )
+            .from(ctx.portal_address())
+    };
+    deliver(gas_limit).call().await?;
+    let error = deliver(gas_limit * 98 / 100)
+        .call()
+        .await
+        .expect_err("the callback succeeded with less than the estimated gas limit");
+    assert!(
+        error
+            .as_decoded_error::<ZonePortal::CallbackRejected>()
+            .is_some(),
+        "{error}"
     );
 
     Ok(())

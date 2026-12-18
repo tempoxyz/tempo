@@ -847,15 +847,14 @@ mod tests {
 
         /// Runs `f` with key version 1 initialized and master IDs 0 → LISTED, 1 → UNLISTED.
         fn with_zone_state<R>(f: impl FnOnce() -> R) -> R {
-            use tempo_precompiles::storage::{StorageCtx, hashmap::HashMapStorageProvider};
-            let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
-            StorageCtx::enter(&mut storage, || {
-                zone_precompiles::inbox::ZoneInbox::new()
-                    .initialize_virtual_address_key_for_test(1, KEY)
-                    .unwrap();
+            crate::test_utils::with_address_key(KEY, || {
                 let mut registry = zone_precompiles::address_registry::ZoneAddressRegistry::new();
-                registry.register_master(0, LISTED, B256::ZERO).unwrap();
-                registry.register_master(0, UNLISTED, B256::ZERO).unwrap();
+                registry
+                    .register_master(0, LISTED, Address::ZERO, B256::ZERO)
+                    .unwrap();
+                registry
+                    .register_master(0, UNLISTED, Address::ZERO, B256::ZERO)
+                    .unwrap();
                 f()
             })
         }
