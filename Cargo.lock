@@ -3268,8 +3268,7 @@ dependencies = [
 [[package]]
 name = "commonware-consensus"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14831a17fec0a5925d4c607c34aeb8d9963e17ae151abb858bd12b29cf745c5a"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=0a2a1b0cada9d2a1e2fc1e7fdfc25670dc9f371d#0a2a1b0cada9d2a1e2fc1e7fdfc25670dc9f371d"
 dependencies = [
  "bytes",
  "cfg-if",
