@@ -71,7 +71,9 @@ use reth_network_api::Peers;
 use reth_node_builder::{NodeHandle, WithLaunchContext};
 use std::{sync::Arc, thread, time::Duration};
 use tempo_chainspec::spec::{DEV, TempoChainSpec};
-use tempo_consensus::{feed as consensus_feed, run_consensus_stack, run_follow_stack};
+use tempo_consensus::{
+    GossipVersion, feed as consensus_feed, run_consensus_stack, run_follow_stack,
+};
 use tempo_contracts::precompiles::{ZONE_FACTORY_ADDRESS, initial_zone_factory_config};
 use tempo_evm::consensus::TempoConsensus;
 use tempo_faucet::faucet::{TempoFaucetExt, TempoFaucetExtApiServer};
@@ -336,6 +338,7 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         tempo_node::ExecutedState,
         TempoArgs,
         Option<tempo_node::gossip::TransportHandle>,
+        Option<tempo_node::gossip_v2::TransportHandle>,
         tempo_node::Estimator,
     )>();
     let (consensus_dead_tx, mut consensus_dead_rx) = oneshot::channel();
@@ -352,7 +355,7 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
             return Ok(());
         }
 
-        let Some((node, executed_state, args, gossip_transport, estimator)) =
+        let Some((node, executed_state, args, gossip_transport, gossip_v2_transport, estimator)) =
             futures::executor::block_on(
                 shutdown_token_clone.run_until_cancelled(consensus_startup_rx),
             )
@@ -452,6 +455,7 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                     Arc::new(node),
                     cl_feed_state_clone,
                     gossip_transport,
+                    gossip_v2_transport,
                 ))
             } else {
                 Either::Right(run_consensus_stack(
@@ -461,6 +465,7 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                     executed_state,
                     cl_feed_state_clone,
                     gossip_transport,
+                    gossip_v2_transport,
                     estimator,
                 ))
             };
@@ -562,8 +567,19 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         // Register before launch because each RLPx session negotiates its
         // subprotocols during the handshake. The startup channel passes the
         // consensus half of the transport to the consensus thread.
+        let has_gossip = args.has_gossip(builder.config().dev.dev);
+        let (gossip_v2_protocol_handler, gossip_v2_transport) =
+            if has_gossip && args.consensus.offers_gossip_version(GossipVersion::V2) {
+                let (protocol_handler, transport) = tempo_node::gossip_v2::init(
+                    args.consensus.gossip_v2_transport(args.follow.is_some()),
+                    builder.task_executor(),
+                );
+                (Some(protocol_handler), Some(transport))
+            } else {
+                (None, None)
+            };
         let (gossip_protocol_handler, gossip_transport) =
-            if args.has_gossip(builder.config().dev.dev) {
+            if has_gossip && args.consensus.offers_gossip_version(GossipVersion::V1) {
                 let (protocol_handler, transport) = tempo_node::gossip::init(
                     args.consensus.gossip_transport(args.follow.is_some()),
                     builder.task_executor(),
@@ -624,8 +640,12 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
 
         let tempo_node = overrides.apply_tempo_node({
             let node = TempoNode::new(&args.node_args, validator_key);
-            match gossip_protocol_handler {
+            let node = match gossip_protocol_handler {
                 Some(protocol_handler) => node.with_finalization_cert_gossip(protocol_handler),
+                None => node,
+            };
+            match gossip_v2_protocol_handler {
+                Some(protocol_handler) => node.with_finalization_cert_gossip_v2(protocol_handler),
                 None => node,
             }
         });
@@ -758,7 +778,14 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
 
         // The receiver is only dropped when the consensus thread has already
         // exited, which `consensus_dead_rx` below reports.
-        let _ = consensus_startup_tx.send((node, executed_state, args, gossip_transport, estimator));
+        let _ = consensus_startup_tx.send((
+            node,
+            executed_state,
+            args,
+            gossip_transport,
+            gossip_v2_transport,
+            estimator,
+        ));
 
         // TODO: emit these inside a span
         let consensus_exited = tokio::select! {

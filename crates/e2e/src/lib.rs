@@ -150,6 +150,10 @@ pub struct Setup {
     /// Whether validators announce `tempo/1` and publish finalization
     /// certificates over it.
     pub with_gossip: bool,
+
+    /// Whether validators announce `tempo/2` and send finalization
+    /// certificates to the peers that ask over it.
+    pub with_gossip_v2: bool,
 }
 
 impl Setup {
@@ -169,6 +173,7 @@ impl Setup {
             proposal_return_budget: Duration::from_millis(100),
             fee_recipient: Address::ZERO,
             with_gossip: false,
+            with_gossip_v2: false,
         }
     }
 
@@ -238,6 +243,15 @@ impl Setup {
             ..self
         }
     }
+
+    /// Announces `tempo/2` on every validator so they send finalization
+    /// certificates to the devp2p peers that ask.
+    pub fn gossip_v2(self, with_gossip_v2: bool) -> Self {
+        Self {
+            with_gossip_v2,
+            ..self
+        }
+    }
 }
 
 impl Default for Setup {
@@ -264,6 +278,7 @@ pub async fn setup_validators(
         proposal_return_budget,
         fee_recipient,
         with_gossip,
+        with_gossip_v2,
         ..
     }: Setup,
 ) -> (Vec<TestingNode<Context>>, ExecutionRuntime) {
@@ -329,6 +344,8 @@ pub async fn setup_validators(
         // Validators publish but never ingest; they already receive certificates
         // over their authenticated consensus network.
         execution_config.gossip = with_gossip.then(|| execution_runtime::gossip_config(false));
+        execution_config.gossip_v2 =
+            with_gossip_v2.then(|| execution_runtime::gossip_v2_config(false));
 
         nodes.push(TestingNode::new(
             uid,

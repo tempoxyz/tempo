@@ -54,6 +54,9 @@ pub struct Config<TUpstream> {
     /// Optional `tempo/1` transport. Its receivers make this configuration single-use.
     pub gossip: Option<crate::gossip::Config>,
 
+    /// Optional `tempo/2` transport. Its receivers make this configuration single-use.
+    pub gossip_v2: Option<crate::gossip_v2::Config>,
+
     /// Feed state handle for RPC serving.
     pub feed_state: FeedStateHandle,
 
@@ -206,6 +209,25 @@ impl<TUpstream> Config<TUpstream> {
         .await
         .wrap_err("failed initializing driver actor")?;
 
+        let (gossip_v2_actor, gossip_v2_mailbox) = self
+            .gossip_v2
+            .map(|gossip_config| {
+                crate::gossip_v2::init(
+                    context.child("gossip_v2"),
+                    crate::gossip_v2::actor::Config {
+                        verify_rate: gossip_config.verify_rate,
+                        transport: gossip_config.transport,
+                        ingest: true,
+                        epoch_strategy: epoch_strategy.clone(),
+                        finalized_floor: last_finalized_height,
+                        peer_control: self.execution_node.network.clone(),
+                        driver: driver_mailbox.clone(),
+                        marshal: marshal_mailbox.clone(),
+                    },
+                )
+            })
+            .unzip();
+
         let (gossip_actor, gossip_mailbox) = self
             .gossip
             .map(|gossip_config| {
@@ -240,6 +262,8 @@ impl<TUpstream> Config<TUpstream> {
             broadcast,
             gossip_mailbox,
             gossip_actor,
+            gossip_v2_mailbox,
+            gossip_v2_actor,
             upstream: self.upstream,
         })
     }
@@ -272,6 +296,10 @@ where
     gossip_mailbox: Option<crate::gossip::Mailbox>,
     gossip_actor:
         Option<crate::gossip::Actor<TContext, driver::Mailbox, crate::gossip::NetworkPeerControl>>,
+    gossip_v2_mailbox: Option<crate::gossip_v2::Mailbox>,
+    gossip_v2_actor: Option<
+        crate::gossip_v2::Actor<TContext, driver::Mailbox, crate::gossip_v2::NetworkPeerControl>,
+    >,
     upstream: TUpstreamActor,
 }
 
@@ -300,6 +328,8 @@ where
             broadcast,
             gossip_mailbox,
             gossip_actor,
+            gossip_v2_mailbox,
+            gossip_v2_actor,
             ..
         } = self;
 
@@ -315,9 +345,15 @@ where
                         // boundary block, any certificate retry it submits must be
                         // queued after the driver update that installs its scheme.
                         driver_mailbox.to_marshal_reporter(),
-                        Reporters::<feed::Mailbox, crate::gossip::Mailbox>::from((
-                            feed_mailbox,
-                            gossip_mailbox,
+                        Reporters::<
+                            Reporters<feed::Mailbox, crate::gossip::Mailbox>,
+                            crate::gossip_v2::Mailbox,
+                        >::from((
+                            Reporters::<feed::Mailbox, crate::gossip::Mailbox>::from((
+                                feed_mailbox,
+                                gossip_mailbox,
+                            )),
+                            gossip_v2_mailbox,
                         )),
                     )),
                 )),
@@ -329,6 +365,9 @@ where
 
         if let Some(gossip_actor) = gossip_actor {
             actors.push(gossip_actor.start());
+        }
+        if let Some(gossip_v2_actor) = gossip_v2_actor {
+            actors.push(gossip_v2_actor.start());
         }
 
         // TODO: report which actor failed and why.
