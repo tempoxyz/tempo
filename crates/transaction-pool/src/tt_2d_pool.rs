@@ -697,19 +697,20 @@ impl AA2dPool {
     ///
     /// Transactions waiting for the base fee count as queued, as in reth's pool.
     pub(crate) fn pending_and_queued_txn_count(&self) -> (usize, usize) {
-        (self.pending_count, self.basefee_count + self.queued_count)
+        (self.pending_count + self.basefee_count, self.queued_count)
     }
 
     /// Returns the reported size of pending and queued transactions in bytes.
     pub(crate) fn pending_and_queued_txn_size(&self) -> (usize, usize) {
         (
-            self.pending_size.into(),
-            usize::from(self.basefee_size) + usize::from(self.queued_size),
+            usize::from(self.pending_size) + usize::from(self.basefee_size),
+            self.queued_size.into(),
         )
     }
 
     /// Returns the expiring nonce transactions that are pending, or the ones waiting for the base
     /// fee.
+    #[cfg(test)]
     fn expiring_nonce_txs_iter(
         &self,
         pending: bool,
@@ -723,37 +724,35 @@ impl AA2dPool {
     #[cfg(test)]
     fn scan_pending_and_queued_txn_count(&self) -> (usize, usize) {
         let (pending_2d, queued_2d) = self.by_id.values().fold((0, 0), |mut acc, tx| {
-            if tx.is_pending() {
+            if tx.subpool() != SubPool::Queued {
                 acc.0 += 1;
             } else {
                 acc.1 += 1;
             }
             acc
         });
-        let expiring_pending = self.expiring_nonce_txs_iter(true).count();
-        (
-            pending_2d + expiring_pending,
-            queued_2d + self.expiring_nonce_txs.len() - expiring_pending,
-        )
+        // Expiring nonce txs are always pending
+        let expiring_pending = self.expiring_nonce_txs.len();
+        (pending_2d + expiring_pending, queued_2d)
     }
 
     /// Scans the pool to recompute pending and queued transaction sizes for invariant checks.
     #[cfg(test)]
     fn scan_pending_and_queued_txn_size(&self) -> (usize, usize) {
         let (pending_2d, queued_2d) = self.by_id.values().fold((0, 0), |mut acc, tx| {
-            if tx.is_pending() {
+            if tx.subpool() != SubPool::Queued {
                 acc.0 += tx.inner.size();
             } else {
                 acc.1 += tx.inner.size();
             }
             acc
         });
-        let expiring = |pending| {
-            self.expiring_nonce_txs_iter(pending)
-                .map(AA2dStoredTransaction::size)
-                .sum::<usize>()
-        };
-        (pending_2d + expiring(true), queued_2d + expiring(false))
+        let expiring_pending = self
+            .expiring_nonce_txs
+            .values()
+            .map(AA2dStoredTransaction::size)
+            .sum::<usize>();
+        (pending_2d + expiring_pending, queued_2d)
     }
 
     /// Returns all transactions that where submitted with the given [`TransactionOrigin`]
@@ -782,10 +781,14 @@ impl AA2dPool {
         let regular = self
             .by_id
             .values()
-            .filter(move |tx| tx.is_pending() && tx.inner.transaction.origin == origin)
+            .filter(move |tx| {
+                tx.subpool() != SubPool::Queued && tx.inner.transaction.origin == origin
+            })
             .map(|tx| tx.inner.transaction.clone());
+        // Expiring nonce txs are always pending
         let expiring = self
-            .expiring_nonce_txs_iter(true)
+            .expiring_nonce_txs
+            .values()
             .filter(move |tx| tx.transaction.origin == origin)
             .map(|tx| tx.transaction.clone());
         regular.chain(expiring)
@@ -851,29 +854,26 @@ impl AA2dPool {
     pub(crate) fn queued_transactions(
         &self,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let regular_queued = self
-            .by_id
+        self.by_id
             .values()
-            .filter(|tx| !tx.is_pending())
-            .map(|tx| tx.inner.transaction.clone());
-        let expiring_queued = self
-            .expiring_nonce_txs_iter(false)
-            .map(|tx| tx.transaction.clone());
-        regular_queued.chain(expiring_queued)
+            .filter(|tx| tx.subpool() == SubPool::Queued)
+            .map(|tx| tx.inner.transaction.clone())
     }
 
     /// Returns all transactions that are pending.
     pub(crate) fn pending_transactions(
         &self,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
-        // Include both regular pending 2D nonce txs and expiring nonce txs
+        // Include both regular pending 2D nonce txs and expiring nonce txs. Transactions waiting for
+        // the base fee are reported as pending, so the stale transaction sweeps keep them.
         let regular_pending = self
             .by_id
             .values()
-            .filter(|tx| tx.is_pending())
+            .filter(|tx| tx.subpool() != SubPool::Queued)
             .map(|tx| tx.inner.transaction.clone());
         let expiring_pending = self
-            .expiring_nonce_txs_iter(true)
+            .expiring_nonce_txs
+            .values()
             .map(|tx| tx.transaction.clone());
         regular_pending.chain(expiring_pending)
     }
@@ -883,13 +883,13 @@ impl AA2dPool {
         &self,
         transactions: &mut AllPoolTransactions<TempoPooledTransaction>,
     ) {
-        transactions.pending.reserve(self.pending_count);
         transactions
-            .queued
-            .reserve(self.basefee_count + self.queued_count);
+            .pending
+            .reserve(self.pending_count + self.basefee_count);
+        transactions.queued.reserve(self.queued_count);
 
         for tx in self.by_id.values() {
-            if tx.is_pending() {
+            if tx.subpool() != SubPool::Queued {
                 transactions.pending.push(tx.inner.transaction.clone());
             } else {
                 transactions.queued.push(tx.inner.transaction.clone());
@@ -897,11 +897,8 @@ impl AA2dPool {
         }
 
         transactions.pending.extend(
-            self.expiring_nonce_txs_iter(true)
-                .map(|tx| tx.transaction.clone()),
-        );
-        transactions.queued.extend(
-            self.expiring_nonce_txs_iter(false)
+            self.expiring_nonce_txs
+                .values()
                 .map(|tx| tx.transaction.clone()),
         );
     }
@@ -917,7 +914,7 @@ impl AA2dPool {
                 continue;
             }
 
-            if tx.is_pending() {
+            if tx.subpool() != SubPool::Queued {
                 transactions.pending.push(tx.inner.transaction.clone());
             } else {
                 transactions.queued.push(tx.inner.transaction.clone());
@@ -925,12 +922,8 @@ impl AA2dPool {
         }
 
         transactions.pending.extend(
-            self.expiring_nonce_txs_iter(true)
-                .filter(|tx| tx.transaction.sender() == sender)
-                .map(|tx| tx.transaction.clone()),
-        );
-        transactions.queued.extend(
-            self.expiring_nonce_txs_iter(false)
+            self.expiring_nonce_txs
+                .values()
                 .filter(|tx| tx.transaction.sender() == sender)
                 .map(|tx| tx.transaction.clone()),
         );
@@ -2129,7 +2122,7 @@ impl AA2dPool {
             "cached sizes ({pending_size}, {queued_size}) != scanned sizes ({scanned_pending_size}, {scanned_queued_size})"
         );
 
-        // Transactions waiting for the base fee are reported as queued, with their own count
+        // Transactions waiting for the base fee are reported as pending, with their own count
         let basefee_count = basefee_2d + self.expiring_nonce_txs_iter(false).count();
         assert_eq!(
             self.basefee_count, basefee_count,
@@ -8989,8 +8982,7 @@ mod tests {
             }
         ));
 
-        assert_eq!(pool.pending_and_queued_txn_count(), (0, 2));
-        assert_eq!(pool.pending_transactions().count(), 0);
+        assert_eq!(subpool_counts(&pool), (0, 2, 0));
         assert_eq!(pool.best_transactions().count(), 0);
         // A block built at a lower base fee than the pool's still includes the lane.
         assert_eq!(
@@ -9002,7 +8994,7 @@ mod tests {
         let (promoted, discarded) = pool.set_base_fee(50);
         assert_eq!(hashes(promoted), [head, child]);
         assert!(discarded.is_empty());
-        assert_eq!(pool.pending_and_queued_txn_count(), (2, 0));
+        assert_eq!(subpool_counts(&pool), (2, 0, 0));
         assert_eq!(hashes(pool.best_transactions()), [head, child]);
         pool.assert_invariants();
     }
@@ -9022,7 +9014,6 @@ mod tests {
         let (promoted, discarded) = pool.set_base_fee(200);
         assert!(promoted.is_empty() && discarded.is_empty());
         assert_eq!(subpool_counts(&pool), (1, 2, 1));
-        assert_eq!(hashes(pool.pending_transactions()), lane[..1]);
         assert_eq!(hashes(pool.best_transactions()), lane[..1]);
         // The lane's next nonce still follows the transactions waiting for the base fee.
         let lane_txs = pool.get_pending_transactions_by_address_and_nonce_key(sender, U256::ONE);
@@ -9114,8 +9105,9 @@ mod tests {
             }
         ));
         assert_eq!(subpool_counts(&pool), (0, 1, 0));
-        assert_eq!(pool.pending_transactions().count(), 0);
-        assert_eq!(hashes(pool.queued_transactions()), [hash]);
+        // Reported as pending, so the stale transaction sweeps keep it.
+        assert_eq!(hashes(pool.pending_transactions()), [hash]);
+        assert_eq!(pool.queued_transactions().count(), 0);
         pool.assert_invariants();
 
         let (promoted, discarded) = pool.set_base_fee(50);
