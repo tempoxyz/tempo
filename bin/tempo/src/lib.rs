@@ -1082,12 +1082,13 @@ pub fn migrate_v2_to_v3(
         Keys { first: B256, last: B256 },
     }
 
-    /// Copies a dupsort table keyed by \`B256\` straight into slabs on several threads.
+    /// Copies a dupsort table keyed by `B256` straight into slabs on several threads.
     ///
     /// Storage in bloated databases sits under a handful of accounts, so splitting on the key alone
-    /// leaves most threads idle. The work is cut into ascending (key, subkey range) tasks instead;
-    /// workers pull them in order from a shared counter and each streams its tasks into a single
-    /// slab, which stays sorted because every worker sees its tasks in ascending order.
+    /// leaves most threads idle. The work is cut into ascending (key, subkey range) tasks instead,
+    /// and the tasks are split into one contiguous run per worker, balanced by an estimate of how
+    /// much data each task holds. Each worker streams its run into a single slab, so the slabs
+    /// cover disjoint key ranges and a range read only has to open the one slab holding its keys.
     fn bulk_load_table<T>(
         mdbx_db: &reth_db::DatabaseEnv,
         writer: &reth_tempodb::BulkSlabWriter,
@@ -1099,7 +1100,6 @@ pub fn migrate_v2_to_v3(
         T::SubKey: Clone + Sync,
     {
         use reth_db_api::table::Encode as _;
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
         // Each worker writes at most one slab, and a superblock holds at most 96, so this also
         // bounds how many slabs the migration leaves behind.
@@ -1141,13 +1141,58 @@ pub fn migrate_v2_to_v3(
                 tasks.push(BulkTask::Keys { first: run[0], last: run[run.len() - 1] });
             }
         }
-        let next_task = AtomicUsize::new(0);
+        // Estimate how much data each task holds: a key whose duplicates reach past the middle
+        // subkey bound is spread over all its slices, so each of them gets a full share, while a
+        // smaller key only gets a token weight on its first slice.
+        let weights: Vec<u64> = {
+            let tx = mdbx_db.tx()?;
+            let mut cursor = tx.cursor_dup_read::<T>()?;
+            let mid = bounds.len() / 2;
+            let mut weights = Vec::with_capacity(tasks.len());
+            let mut big: Option<(B256, bool)> = None;
+            for task in &tasks {
+                match task {
+                    BulkTask::Slice { key, lo, .. } => {
+                        let is_big = match big {
+                            Some((k, b)) if k == *key => b,
+                            _ => {
+                                let b = !bounds.is_empty()
+                                    && cursor
+                                        .seek_by_key_subkey(*key, bounds[mid].clone())?
+                                        .is_some();
+                                big = Some((*key, b));
+                                b
+                            }
+                        };
+                        weights.push(if is_big { 256 } else if lo.is_none() { 1 } else { 0 });
+                    }
+                    BulkTask::Keys { .. } => weights.push(1),
+                }
+            }
+            weights
+        };
+        let total_weight: u64 = weights.iter().sum::<u64>().max(1);
+        let mut runs: Vec<std::ops::Range<usize>> = Vec::with_capacity(workers);
+        {
+            let mut start = 0usize;
+            let mut acc = 0u64;
+            for (index, weight) in weights.iter().enumerate() {
+                acc += weight;
+                let target = total_weight * (runs.len() as u64 + 1) / workers as u64;
+                if acc >= target && runs.len() + 1 < workers {
+                    runs.push(start..index + 1);
+                    start = index + 1;
+                }
+            }
+            runs.push(start..tasks.len());
+        }
 
         let total = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    let (tasks, bounds, encoded_bounds, next_task) =
-                        (&tasks, &bounds, &encoded_bounds, &next_task);
+            let handles: Vec<_> = runs
+                .into_iter()
+                .map(|run| {
+                    let (tasks, bounds, encoded_bounds) = (&tasks, &bounds, &encoded_bounds);
+                    let mut next_task = run.start;
                     scope.spawn(move || -> eyre::Result<u64> {
                         let tx = mdbx_db.tx()?;
                         let mut cursor = tx.cursor_dup_read::<T>()?;
@@ -1160,8 +1205,12 @@ pub fn migrate_v2_to_v3(
                                 }
                                 let (index, entry) = match current {
                                     None => {
-                                        let index = next_task.fetch_add(1, Ordering::Relaxed);
-                                        let task = tasks.get(index)?;
+                                        let index = next_task;
+                                        if index >= run.end {
+                                            return None;
+                                        }
+                                        next_task += 1;
+                                        let task = &tasks[index];
                                         let entry = match task {
                                             BulkTask::Slice { key, lo: Some(lo), .. } => cursor
                                                 .seek_by_key_subkey(*key, bounds[*lo].clone())

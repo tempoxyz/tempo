@@ -73,9 +73,24 @@ pub struct SlabMeta {
     pub fences: std::sync::Arc<[SectorFence]>,
     /// `(table_id, key)` of the last entry in the slab, `None` for an empty slab.
     pub last_key: Option<(u8, Vec<u8>)>,
+    /// Read-only handle shared by every cursor over this slab, opened on first use, so a range
+    /// read does not open and close the file for each slab it touches.
+    pub file: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<File>>>,
 }
 
 impl SlabMeta {
+    /// Returns the shared read-only handle for this slab's file, opening it on first use.
+    pub fn shared_file(&self, context: &'static str) -> Result<std::sync::Arc<File>> {
+        if let Some(file) = self.file.get() {
+            return Ok(std::sync::Arc::clone(file));
+        }
+        let file = File::open(&self.path).map_err(|e| Error::Io {
+            errno: e.raw_os_error().unwrap_or(5),
+            context,
+        })?;
+        Ok(std::sync::Arc::clone(self.file.get_or_init(|| std::sync::Arc::new(file))))
+    }
+
     pub fn descriptor(&self) -> SlabDescriptor {
         SlabDescriptor {
             slab_id: self.slab_id,
@@ -445,6 +460,7 @@ where
         path: final_path,
         fences: fences.into(),
         last_key: None,
+        file: Default::default(),
     };
     let mut meta = meta;
     meta.last_key = meta.read_last_key()?;
@@ -506,6 +522,7 @@ pub fn open_slab(dir: &Path, expected_slab_id: u64) -> Result<(SlabMeta, Vec<(u6
         path,
         fences: fences.into(),
         last_key: None,
+        file: Default::default(),
     };
     let mut meta = meta;
     meta.last_key = meta.read_last_key()?;
@@ -622,7 +639,7 @@ pub fn decode_large_entry(
 /// verifying CRC32C on every sector read.
 #[derive(Debug)]
 pub struct SlabCursor {
-    file: File,
+    file: std::sync::Arc<File>,
     data_sectors: u32,
     next_sector: u32,
     pending: Vec<(u8, Vec<u8>, Option<Vec<u8>>)>,
@@ -636,10 +653,7 @@ pub struct SlabCursor {
 impl SlabCursor {
     /// Stream every `(table_id, key, Option<value>)` entry in the slab (used for compaction).
     pub fn open_all(meta: &SlabMeta) -> Result<Self> {
-        let file = File::open(&meta.path).map_err(|e| Error::Io {
-            errno: e.raw_os_error().unwrap_or(5),
-            context: "open slab cursor",
-        })?;
+        let file = meta.shared_file("open slab cursor")?;
         Ok(Self {
             file,
             data_sectors: meta.data_sectors,
@@ -660,10 +674,7 @@ impl SlabCursor {
         start_key: &[u8],
         end_key: Option<&[u8]>,
     ) -> Result<Self> {
-        let file = File::open(&meta.path).map_err(|e| Error::Io {
-            errno: e.raw_os_error().unwrap_or(5),
-            context: "open slab range cursor",
-        })?;
+        let file = meta.shared_file("open slab range cursor")?;
         let start_sector = meta.seek_sector(table_id, start_key);
         Ok(Self {
             file,
@@ -729,6 +740,7 @@ impl SlabCursor {
             })?;
 
         let mut sec_in_buf = 0usize;
+        let mut past_end = false;
         while sec_in_buf < batch_sectors {
             let s_off = sec_in_buf * SECTOR_SIZE;
             let sector = &buf[s_off..s_off + SECTOR_SIZE];
@@ -769,7 +781,28 @@ impl SlabCursor {
                         if pos + klen + vlen > end {
                             return Err(Error::Corrupt("packed entry body truncated"));
                         }
-                        let key = sector[pos..pos + klen].to_vec();
+                        let kslice = &sector[pos..pos + klen];
+                        // Skip entries before the range without copying them, and stop decoding
+                        // at the first one past it: a seek lands on a fence up to 64 KiB before
+                        // its key and only needs the entries from there on.
+                        if let Some(target_table) = self.filter_table {
+                            if tid < target_table
+                                || (tid == target_table && kslice < self.start_key.as_slice())
+                            {
+                                pos += klen + vlen;
+                                continue;
+                            }
+                            if tid > target_table
+                                || self
+                                    .end_key
+                                    .as_deref()
+                                    .is_some_and(|end| kslice >= end)
+                            {
+                                past_end = true;
+                                break;
+                            }
+                        }
+                        let key = kslice.to_vec();
                         let val = if (flags & ENTRY_FLAG_TOMBSTONE) != 0 {
                             None
                         } else {
@@ -780,6 +813,10 @@ impl SlabCursor {
                     }
                     sec_in_buf += 1;
                     self.next_sector += 1;
+                    if past_end {
+                        self.next_sector = self.data_sectors;
+                        break;
+                    }
                 }
                 SECTOR_MAGIC_LARGE => {
                     let total_sectors = count_or_sectors as usize;
