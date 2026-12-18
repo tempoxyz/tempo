@@ -7074,6 +7074,44 @@ mod tests {
         pool.assert_invariants();
     }
 
+    #[test]
+    fn untrusted_fee_token_fee_bump_over_queued_limit_after_base_fee_rise() {
+        let mut pool = AA2dPool::default();
+        pool.set_base_fee(100);
+        let fee_token = Address::random();
+        let tx = |sender: Address, max_fee: u128| {
+            let tx = TxBuilder::aa(sender)
+                .nonce_key(U256::ONE)
+                .fee_token(fee_token)
+                .max_priority_fee(max_fee / 10)
+                .max_fee(max_fee)
+                .build();
+            tx.set_untrusted_fee_token(fee_token);
+            Arc::new(wrap_valid_tx(tx, TransactionOrigin::External))
+        };
+        let senders: Vec<_> = (0..MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN + 1)
+            .map(|_| Address::random())
+            .collect();
+        for sender in &senders {
+            pool.add_transaction(tx(*sender, 150), 0, TempoHardfork::T1)
+                .unwrap();
+        }
+
+        // The rise keeps every transaction, leaving the token over its non-pending limit.
+        pool.set_base_fee(200);
+        assert_eq!(
+            subpool_counts(&pool),
+            (0, MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN + 1, 0)
+        );
+
+        // A fee bump that still waits for the base fee keeps its slot, a new transaction doesn't.
+        pool.add_transaction(tx(senders[0], 180), 0, TempoHardfork::T1)
+            .unwrap();
+        let added = pool.add_transaction(tx(Address::random(), 180), 0, TempoHardfork::T1);
+        assert_untrusted_fee_token_at_capacity(added, fee_token);
+        pool.assert_invariants();
+    }
+
     fn authority_limit_pool(max_txs_per_authority: usize) -> AA2dPool {
         AA2dPool::new(AA2dPoolConfig {
             max_txs_per_authority,
