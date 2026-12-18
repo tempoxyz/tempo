@@ -163,7 +163,7 @@ impl Metrics {
             ),
             dropped_locked_replacement: context.counter(
                 "dropped_locked_replacement",
-                "well-formed frames rejected while the peer's slot is being judged or quarantined",
+                "certificates dropped because the peer's slot was quarantined or a newer one took their place while it was judged",
             ),
             pushing: context.gauge(
                 "pushing",

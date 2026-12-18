@@ -564,3 +564,37 @@ fn followers_are_answered_while_other_peers_ask_all_the_time(seed: u64) {
         assert!(observations.lag(follower, 2..=ROUNDS - 4) < Duration::from_secs(3));
     }
 }
+
+/// A validator pushes to eight of its twelve followers and refuses the other
+/// four. The chain stops after one round, so no later round is announced.
+/// The four still reach that round: each asks for it when its graft is
+/// refused, and asks again when the validator has no answer left.
+#[test_matrix([0, 1, 2, 3, 5])]
+fn refused_followers_reach_the_tip_of_a_chain_that_stopped(seed: u64) {
+    deterministic::Runner::seeded(seed).start(|context| async move {
+        let mut simulation = Simulation::new(context, 13, BLS).await;
+        let validator = simulation.validator().await;
+        let mut followers = Vec::new();
+        for _ in 0..12 {
+            let follower = simulation.follower().await;
+            simulation
+                .connect(validator, follower, Duration::from_millis(20))
+                .await;
+            followers.push(follower);
+        }
+
+        simulation.produce(1..=1).await;
+        simulation.sleep(Duration::from_secs(4)).await;
+
+        for follower in followers {
+            assert_eq!(
+                simulation.latest_verified(follower),
+                Some(1),
+                "follower {follower} reached the tip",
+            );
+        }
+        let observations = simulation.finish();
+        assert_eq!(observations.penalized, []);
+        assert_eq!(observations.disconnected, []);
+    });
+}

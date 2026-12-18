@@ -726,27 +726,66 @@ fn malformed_frame_from_a_quarantined_peer_is_penalized() {
 }
 
 /// Once judgment begins, a higher-round offer cannot replace the attributed
-/// certificate or become a second verification request.
+/// certificate. It waits for the judgement and is judged next, because the
+/// peer does not send a certificate twice and no later round may follow. Of
+/// several offers the newest is kept.
 #[test_traced]
-fn higher_round_cannot_replace_a_slot_being_judged() {
+fn certificate_that_arrives_during_a_judgement_is_judged_next() {
     deterministic::Runner::default().start(|mut context| async move {
         let mut rig = start(&mut context);
         graft(&context, &mut rig, peer(1)).await;
         rig.connect(peer(2));
 
-        // Hold the judgment open while the peer offers a replacement.
+        // Hold the judgment open while the peer sends two more.
         push(&rig, peer(1), 70).await;
         wait_until(&context, || rig.sink.requests().len() == 1).await;
         push(&rig, peer(1), 71).await;
+        push(&rig, peer(1), 72).await;
         wait_until(&context, || {
             metric(&context, "gossip_dropped_locked_replacement_total") == 1
         })
         .await;
+        assert_eq!(rig.sink.requests(), vec![round(70)]);
 
+        rig.sink.answer(Ok(()));
         rig.sink.release(Ok(()));
 
-        context.sleep(Duration::from_millis(10)).await;
+        wait_until(&context, || rig.sink.requests().len() == 2).await;
+        assert_eq!(rig.sink.requests(), vec![round(70), round(72)]);
+        wait_until(&context, || metric(&context, "gossip_settled_total") == 2).await;
+        assert_eq!(metric(&context, "gossip_slots"), 0);
+        // Only marshal's durable tip is relayed.
         assert!(rig.relayed(peer(2)).is_empty());
+    });
+}
+
+/// A certificate that waits for a judgement is dropped with the judged one
+/// if that one is invalid or waits for its epoch, and if the peer disconnects.
+#[test_case(Some(Err(CertificateError::Invalid)) ; "invalid")]
+#[test_case(Some(Err(CertificateError::NeedsScheme { epoch: Epoch::new(4) })) ; "awaiting its epoch")]
+#[test_case(None ; "disconnected")]
+fn certificate_that_arrives_during_a_judgement_is_dropped(
+    outcome: Option<eyre::Result<(), CertificateError>>,
+) {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        graft(&context, &mut rig, peer(1)).await;
+
+        push(&rig, peer(1), 70).await;
+        wait_until(&context, || rig.sink.requests().len() == 1).await;
+        push(&rig, peer(1), 71).await;
+        context.sleep(Duration::from_millis(10)).await;
+
+        match outcome {
+            Some(outcome) => rig.sink.release(outcome),
+            None => {
+                rig.disconnect(peer(1));
+                context.sleep(Duration::from_millis(10)).await;
+                rig.sink.release(Ok(()));
+            }
+        }
+
+        context.sleep(Duration::from_millis(50)).await;
         assert_eq!(rig.sink.requests(), vec![round(70)]);
     });
 }
@@ -1878,23 +1917,28 @@ fn answer_and_refusal_of_one_peer_are_told_apart() {
         rig.connect(peer(1));
 
         // A refused graft, so that the peer is asked for single certificates.
+        // It leaves the first request open until just before it may be
+        // grafted again.
         say(&rig, peer(1), wire::Message::Announce(round(5))).await;
         say(&rig, peer(1), wire::Message::Choke).await;
+        wait_until(&context, || rig.relayed(peer(1)).len() == 2).await;
         context.sleep(Duration::from_millis(9_800)).await;
+        say(&rig, peer(1), wire::Message::Choke).await;
         // The request leaves 300 ms later, just after the peer may be grafted again.
         say(&rig, peer(1), wire::Message::Announce(round(6))).await;
         context.sleep(Duration::from_millis(310)).await;
         say(&rig, peer(1), wire::Message::Announce(round(7))).await;
-        wait_until(&context, || rig.relayed(peer(1)).len() == 3).await;
+        wait_until(&context, || rig.relayed(peer(1)).len() == 4).await;
         assert_eq!(
             heard(&mut rig, peer(1)),
             [
                 wire::Message::Graft,
                 wire::Message::Get { after: round(0) },
+                wire::Message::Get { after: round(0) },
                 wire::Message::Graft,
             ]
         );
-        assert_eq!(rig.deliveries(peer(1)), [Delivery::Ordered; 3]);
+        assert_eq!(rig.deliveries(peer(1)), [Delivery::Ordered; 4]);
 
         say(
             &rig,
@@ -2004,9 +2048,10 @@ fn certificate_the_driver_did_not_check_earns_no_credit() {
 /// A parent pruned for announcing instead of pushing is not grafted again for
 /// ten seconds, whether it confirms the prune or reconnects. Until then it is
 /// asked for single certificates: for the round it announced as the parent,
-/// unless it reconnected, and for the next round it announces.
-#[test_case(false => 2 ; "confirms the prune")]
-#[test_case(true => 1 ; "reconnects")]
+/// unless it reconnected, and for the next round it announces. It refuses
+/// 100 ms after each request and is asked again a second later.
+#[test_case(false => 10 ; "confirms the prune")]
+#[test_case(true => 9 ; "reconnects")]
 fn pruned_parent_is_not_grafted_again_for_ten_seconds(reconnects: bool) -> usize {
     deterministic::Runner::default().start(|mut context| async move {
         let mut rig = start(&mut context);
@@ -2223,4 +2268,69 @@ fn unconfirmed_prune_closes_the_session_it_was_sent_on() {
         assert_eq!(metric(&context, "gossip_peers"), 1);
         assert!(rig.peer_control.penalized().is_empty());
     });
+}
+
+/// A peer that refuses a graft is asked for the certificate it announced. No
+/// later round has to be announced for that.
+#[test_traced]
+fn refused_graft_is_followed_by_a_request() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        rig.sink.always(Ok(()));
+        rig.connect(peer(1));
+
+        say(&rig, peer(1), wire::Message::Announce(round(5))).await;
+        wait_until(&context, || {
+            heard(&mut rig, peer(1)) == [wire::Message::Graft]
+        })
+        .await;
+        say(&rig, peer(1), wire::Message::Choke).await;
+        wait_until(&context, || rig.relayed(peer(1)).len() == 2).await;
+        assert_eq!(
+            heard(&mut rig, peer(1)),
+            [wire::Message::Graft, wire::Message::Get { after: round(0) }]
+        );
+
+        push(&rig, peer(1), 5).await;
+        wait_until(&context, || rig.sink.requests() == [round(5)]).await;
+        context.sleep(Duration::from_secs(3)).await;
+        assert_eq!(requests_to(&mut rig, peer(1)), 1);
+        assert!(rig.peer_control.disconnected().is_empty());
+    });
+}
+
+/// A peer that refuses a request is asked again a second later, for as long
+/// as it holds a round this node lacks. No later round has to be announced
+/// for that.
+#[test_case(false => 3 ; "until it answers")]
+#[test_case(true => 1 ; "until the round is verified another way")]
+fn refused_request_is_repeated(verified_meanwhile: bool) -> usize {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        rig.sink.always(Ok(()));
+        adopt_parent(&context, &mut rig, peer(1), 5).await;
+        rig.connect(peer(2));
+
+        say(&rig, peer(2), wire::Message::Announce(round(6))).await;
+        context.sleep(Duration::from_millis(300)).await;
+        wait_until(&context, || requests_to(&mut rig, peer(2)) == 1).await;
+        say(&rig, peer(2), wire::Message::Choke).await;
+
+        if verified_meanwhile {
+            rig.tip(6);
+        } else {
+            context.sleep(Duration::from_millis(990)).await;
+            assert_eq!(requests_to(&mut rig, peer(2)), 1);
+            wait_until(&context, || requests_to(&mut rig, peer(2)) == 2).await;
+            say(&rig, peer(2), wire::Message::Choke).await;
+            context.sleep(Duration::from_secs(1)).await;
+            wait_until(&context, || requests_to(&mut rig, peer(2)) == 3).await;
+            push(&rig, peer(2), 6).await;
+            wait_until(&context, || rig.sink.requests().last() == Some(&round(6))).await;
+        }
+
+        context.sleep(Duration::from_secs(5)).await;
+        assert!(rig.peer_control.disconnected().is_empty());
+        requests_to(&mut rig, peer(2))
+    })
 }
