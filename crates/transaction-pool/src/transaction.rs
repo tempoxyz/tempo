@@ -82,6 +82,9 @@ pub struct TempoPooledTransaction {
     /// Stores `(fee_token, balance_slot)` so the payload builder's state-aware iterator
     /// can check if the fee payer's balance was modified without recomputing the keccak.
     fee_balance_slot: OnceLock<Option<(Address, U256)>>,
+    /// Fee token cached at validation when it is neither a fallback fee token nor an active
+    /// validator token, so the pool limits how many transactions pay with it.
+    untrusted_fee_token: OnceLock<Address>,
 }
 
 impl TempoPooledTransaction {
@@ -155,6 +158,7 @@ impl TempoPooledTransaction {
             key_authorization_signer_subject: OnceLock::new(),
             key_authorization_target_subject: OnceLock::new(),
             fee_balance_slot: OnceLock::new(),
+            untrusted_fee_token: OnceLock::new(),
         }
     }
 
@@ -437,6 +441,17 @@ impl TempoPooledTransaction {
         let _ = self.resolved_fee_token.set(fee_token);
     }
 
+    /// Caches the fee token as untrusted; see [`Self::untrusted_fee_token`].
+    pub(crate) fn set_untrusted_fee_token(&self, fee_token: Address) {
+        let _ = self.untrusted_fee_token.set(fee_token);
+    }
+
+    /// Returns the fee token if validation found it is neither a fallback fee token nor an active
+    /// validator token.
+    pub(crate) fn untrusted_fee_token(&self) -> Option<Address> {
+        self.untrusted_fee_token.get().copied()
+    }
+
     /// Clones this transaction while discarding validation-derived caches.
     ///
     /// Revalidation must not reuse cached state such as the resolved fee token and key expiry
@@ -457,6 +472,7 @@ impl TempoPooledTransaction {
             key_expiry: OnceLock::new(),
             resolved_fee_token: OnceLock::new(),
             key_authorization_signer_subject: OnceLock::new(),
+            untrusted_fee_token: OnceLock::new(),
         }
     }
 

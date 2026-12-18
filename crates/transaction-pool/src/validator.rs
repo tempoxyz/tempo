@@ -730,6 +730,15 @@ where
                     return TransactionValidationOutcome::Error(*transaction.hash(), Box::new(err));
                 }
             }
+
+            let fee_token = fee_token.address();
+            if !spec.fallback_fee_tokens().contains(&fee_token)
+                && !self
+                    .amm_liquidity_cache
+                    .is_active_validator_token(&fee_token)
+            {
+                transaction.set_untrusted_fee_token(fee_token);
+            }
         }
 
         // Delegate to the inner ETH validator for remaining checks
@@ -1037,7 +1046,10 @@ impl<T> ConfigureTempoPoolEvm for T where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{test_utils::TxBuilder, transaction::TempoPoolTransactionError};
+    use crate::{
+        test_utils::{MockProviderStorageExt, TxBuilder},
+        transaction::TempoPoolTransactionError,
+    };
     use alloy_consensus::{Header, SignableTransaction, Transaction, TxLegacy};
     use alloy_eips::{
         eip2930::{AccessList, AccessListItem},
@@ -1066,12 +1078,15 @@ mod tests {
     };
     use tempo_chainspec::{
         TempoChainSpec,
+        hardfork::TempoHardfork,
         spec::{MODERATO, TEMPO_T0_BASE_FEE, TEMPO_T1_TX_GAS_LIMIT_CAP},
     };
     use tempo_contracts::precompiles::{IStablecoinDEX, ITIP20, STABLECOIN_DEX_ADDRESS};
     use tempo_evm::{TempoBlockEnv, TempoEvmExt, TempoTxEnv, build_tempo_evm};
     use tempo_precompiles::{
         PATH_USD_ADDRESS,
+        storage::Handler,
+        tip_fee_manager::{TipFeeManager, amm::Pool},
         tip20::{TIP20Token, slots as tip20_slots},
     };
     use tempo_primitives::{
@@ -2244,6 +2259,67 @@ mod tests {
             }
             _ => panic!("Expected Invalid outcome with Evm error, got: {outcome:?}"),
         }
+    }
+
+    #[test_case(PATH_USD_ADDRESS, false => None)]
+    #[test_case(address!("20C0000000000000000000000000000000000002"), true => None)]
+    #[test_case(address!("20C0000000000000000000000000000000000002"), false => Some(address!("20C0000000000000000000000000000000000002")))]
+    #[tokio::test]
+    async fn caches_untrusted_fee_token(
+        fee_token: Address,
+        is_validator_token: bool,
+    ) -> Option<Address> {
+        let validator_token = address!("20C0000000000000000000000000000000000003");
+        let transaction = TxBuilder::aa(Address::random())
+            .fee_token(fee_token)
+            .build();
+        let mut validator = setup_validator(&transaction, 1);
+
+        let provider = validator.client();
+        let usd_currency_value =
+            uint!(0x5553440000000000000000000000000000000000000000000000000000000006_U256);
+        let transfer_policy_id_packed =
+            uint!(0x0000000000000000000000010000000000000000000000000000000000000000_U256);
+        let balance_slot = TIP20Token::from_address(fee_token)
+            .expect("fee token is a TIP-20 address")
+            .balances[transaction.sender()]
+        .slot();
+        provider.add_account(
+            fee_token,
+            ExtendedAccount::new(0, U256::ZERO).extend_storage([
+                (tip20_slots::CURRENCY.into(), usd_currency_value),
+                (
+                    tip20_slots::TRANSFER_POLICY_ID.into(),
+                    transfer_policy_id_packed,
+                ),
+                (balance_slot.into(), U256::from(1_000_000_000_000u64)),
+            ]),
+        );
+        provider
+            .setup_storage(TempoHardfork::default(), || {
+                let mut manager = TipFeeManager::new();
+                let reserves = Pool {
+                    reserve_user_token: 1_000_000_000_000,
+                    reserve_validator_token: 1_000_000_000_000,
+                };
+                let pool_id = manager.pool_id(fee_token, validator_token);
+                manager.pools[pool_id].write(reserves)
+            })
+            .expect("pool reserves are written");
+        validator.amm_liquidity_cache =
+            AmmLiquidityCache::with_unique_tokens(vec![if is_validator_token {
+                fee_token
+            } else {
+                validator_token
+            }]);
+
+        let outcome = validator
+            .validate_transaction(TransactionOrigin::External, transaction)
+            .await;
+        let TransactionValidationOutcome::Valid { transaction, .. } = outcome else {
+            panic!("expected a valid transaction, got {outcome:?}");
+        };
+        transaction.transaction().untrusted_fee_token()
     }
 
     #[tokio::test]
