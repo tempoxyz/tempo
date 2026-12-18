@@ -653,7 +653,10 @@ where
 
     fn on_certificate(&mut self, peer: Session, certificate: wire::Certificate) {
         let round = certificate.round();
-        let state = self.peers.get_mut(&peer).expect("peer was checked above");
+        let state = self
+            .peers
+            .get_mut(&peer)
+            .expect("on_frame checked that the peer is connected");
 
         let source = if self.config.ingest {
             state.link.on_certificate()
@@ -710,7 +713,10 @@ where
         // A certificate that arrives while the previous one is locked waits
         // for it to settle. The peer counts it as sent and would not send it
         // again, and no later round may follow to replace it.
-        let state = self.peers.get_mut(&peer).expect("peer was checked above");
+        let state = self
+            .peers
+            .get_mut(&peer)
+            .expect("on_frame checked that the peer is connected");
         let inserted = match state.slot.as_mut() {
             Some(current) => {
                 if current.state != SlotState::Ready {
@@ -781,7 +787,10 @@ where
 
         let now = self.context.current();
         let behind = self.is_behind();
-        let state = self.peers.get_mut(&peer).expect("peer was checked above");
+        let state = self
+            .peers
+            .get_mut(&peer)
+            .expect("on_frame checked that the peer is connected");
         if state.has_seen(round) {
             self.metrics.dropped_replay.inc();
             return;
@@ -911,7 +920,10 @@ where
 
         let now = self.context.current();
         let verified = self.latest_verified_round;
-        let state = self.peers.get_mut(&peer).expect("peer was checked above");
+        let state = self
+            .peers
+            .get_mut(&peer)
+            .expect("on_frame checked that the peer is connected");
         let lacking = state.holds_newer(verified);
         let grafted = !state.link.is_idle();
         match state.link.on_choke() {
@@ -949,7 +961,10 @@ where
             .values()
             .filter(|state| state.link.is_pushing())
             .count();
-        let state = self.peers.get_mut(&peer).expect("peer was checked above");
+        let state = self
+            .peers
+            .get_mut(&peer)
+            .expect("on_frame checked that the peer is connected");
         if state.link.is_pushing() {
             return;
         }
@@ -1025,7 +1040,10 @@ where
 
     fn on_get(&mut self, peer: Session, after: Round) {
         let now = self.context.current();
-        let state = self.peers.get_mut(&peer).expect("peer was checked above");
+        let state = self
+            .peers
+            .get_mut(&peer)
+            .expect("on_frame checked that the peer is connected");
         // The peer receives every certificate anyway.
         if state.link.is_pushing() {
             return;
@@ -1097,7 +1115,10 @@ where
                 .try_send(peer, CERTIFICATE, latest.certificate.clone())
                 .is_ok()
         {
-            let state = self.peers.get_mut(&peer).expect("peer was checked above");
+            let state = self
+                .peers
+                .get_mut(&peer)
+                .expect("on_frame checked that the peer is connected");
             state.seen_round = state.seen_round.max(Some(latest.round));
             state.answered_at = Some(now);
             state.waiting_since = None;
@@ -1109,7 +1130,10 @@ where
         // The peer's turn had come and only the shared limit refused it. It
         // keeps the time of its first such refusal while it keeps asking.
         if newer.is_some() && due {
-            let state = self.peers.get_mut(&peer).expect("peer was checked above");
+            let state = self
+                .peers
+                .get_mut(&peer)
+                .expect("on_frame checked that the peer is connected");
             state.waiting_since.get_or_insert(now);
         }
 
