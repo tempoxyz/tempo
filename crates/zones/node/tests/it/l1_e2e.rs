@@ -8,7 +8,7 @@ use crate::utils::{
     AllowlistSetup, ClusterConfig, DEFAULT_POLL, L1_TIMEOUT, L1TestNode, Network, PolicySeed,
     RouterCallbackArgs, RouterDepositArgs, STABLECOIN_DEX_ADDRESS, WithdrawalArgs, ZoneAccount,
     ZoneCreationConfig, ZoneGenesis, ZoneLaunch, ZoneTestNode, assert_same_block,
-    deposit_allowlist_admin, dev_account, fetch_submit_batch_call, poll_until,
+    deposit_allowlist_admin, dev_account, fetch_submit_batch_call, l1_dev_signer, poll_until,
     seed_raw_tip403_policy, seed_raw_tip403_token_policy, signer_at, spawn_sequencer,
     spawn_sequencer_with_config, start_real_p2p_cluster, wait_all_at,
 };
@@ -2707,7 +2707,8 @@ async fn test_transfer_allowlist_restricts_both_parties() -> eyre::Result<()> {
     let [bob, carol] = [dev_account(301), dev_account(302)];
     let cluster = start_real_p2p_cluster(ClusterConfig {
         deposit_allowlist: Some(AllowlistSetup {
-            seed: vec![alice.address(), bob],
+            // The dev key sets up the org transfers need.
+            seed: vec![alice.address(), bob, l1_dev_signer().address()],
             rpc_relays_writes: true,
         }),
         ..Default::default()
@@ -2716,7 +2717,9 @@ async fn test_transfer_allowlist_restricts_both_parties() -> eyre::Result<()> {
     let rpc = cluster.rpc_node();
     let (l1, leader) = (&cluster.l1, &cluster.nodes[0]);
 
-    let opt_in_block = leader.enable_transfers().await?;
+    let opt_in_block = cluster
+        .enable_transfers(vec![alice.address(), bob, carol])
+        .await?;
     let mut account = ZoneAccount::with_signer(alice.clone(), l1, leader, cluster.portal_address);
     // Alice is a fresh key, so fund her L1 gas too.
     l1.fund_user(alice.address(), 2 * AMOUNT).await?;
@@ -2884,7 +2887,8 @@ async fn test_rpc_node_mirrors_transfer_allowlist() -> eyre::Result<()> {
     // Without the admin the RPC node relays no writes but still mirrors the sequencers' list.
     let cluster = start_real_p2p_cluster(ClusterConfig {
         deposit_allowlist: Some(AllowlistSetup {
-            seed: vec![alice.address(), bob],
+            // The dev key sets up the org transfers need.
+            seed: vec![alice.address(), bob, l1_dev_signer().address()],
             rpc_relays_writes: false,
         }),
         ..Default::default()
@@ -2893,7 +2897,7 @@ async fn test_rpc_node_mirrors_transfer_allowlist() -> eyre::Result<()> {
     let rpc = cluster.rpc_node();
     let (l1, leader) = (&cluster.l1, &cluster.nodes[0]);
 
-    let opt_in_block = leader.enable_transfers().await?;
+    let opt_in_block = cluster.enable_transfers(vec![alice.address(), bob]).await?;
     let mut account = ZoneAccount::with_signer(alice.clone(), l1, leader, cluster.portal_address);
     // Alice is a fresh key, so fund her L1 gas too.
     l1.fund_user(alice.address(), 2 * AMOUNT).await?;

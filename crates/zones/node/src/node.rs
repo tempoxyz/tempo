@@ -32,7 +32,7 @@ use alloy_provider::{DynProvider, Provider as _};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolEvent as _;
 use evm2::registry::HandlerError;
-use eyre::WrapErr as _;
+use eyre::{OptionExt as _, WrapErr as _};
 use k256::SecretKey;
 use reth_chainspec::EthChainSpec;
 use reth_eth_wire_types::primitives::BasicNetworkPrimitives;
@@ -117,9 +117,82 @@ use zone_rpc::ZoneDebugApiRpcServer;
 use zone_sequencer::{
     BatchAnchorConfig, ProofCollectorConfig, ProofCollectorHandle, ProverAddresses,
     SettlementManager, SettlementProver, SettlementProverConfig, WithdrawalBatchLimits,
-    ZoneSequencerConfig, attestation::AttestationDomain, create_proof_collector,
-    spawn_settlement_prover, spawn_zone_sequencer,
+    ZoneCreationProofs, ZoneSequencerConfig, attestation::AttestationDomain,
+    create_proof_collector, spawn_settlement_prover, spawn_zone_sequencer,
 };
+
+/// TIP-1210: refuses to produce Zone block 1 on a genesis other than the canonical one, since such
+/// a block could never settle. `initial_tempo_block_number` is the Tempo block in genesis'
+/// `TempoState`, the one before the Zone's creation block; `saved_creation_proofs` replaces
+/// fetching the creation proofs from Tempo.
+///
+/// Zones created before T16 keep their genesis: they pass after fetching only the creation
+/// header (or the tip, if the checkpoint is the tip), which Tempo RPCs always serve, so neither
+/// missing nor invalid proofs fail them. Neither do Zones whose `portal` has a nonzero
+/// `blockHash` at the Tempo tip. The portal must exist at the tip.
+async fn ensure_canonical_genesis(
+    l1_provider: &DynProvider<TempoNetwork>,
+    chain_spec: &ZoneChainSpec,
+    portal: Address,
+    initial_tempo_block_number: u64,
+    saved_creation_proofs: Option<&ZoneCreationProofs>,
+) -> eyre::Result<()> {
+    let creation_block_number = initial_tempo_block_number
+        .checked_add(1)
+        .ok_or_eyre("Tempo genesis checkpoint block number overflows")?;
+    let creation_header = match l1_provider
+        .get_header_by_number(creation_block_number.into())
+        .await
+        .wrap_err_with(|| format!("fetch Tempo creation header {creation_block_number}"))?
+    {
+        Some(header) => header,
+        // The portal exists by the tip, so if the checkpoint is the tip, the portal was created
+        // at or before it, at a fork no later than the tip's.
+        None => l1_provider
+            .get_header_by_number(BlockNumberOrTag::Latest)
+            .await
+            .wrap_err("fetch Tempo tip")?
+            .ok_or_eyre("Tempo RPC returned no latest header")?,
+    };
+    if !chain_spec
+        .tempo_hardfork_at(creation_header.timestamp())
+        .is_t16()
+    {
+        return Ok(());
+    }
+    // Once batch 1 settled, the SPF already accepted this genesis, and a fresh replica can no
+    // longer fetch the creation proofs.
+    if !ZonePortal::new(portal, l1_provider)
+        .blockHash()
+        .call()
+        .await
+        .wrap_err_with(|| format!("read blockHash of portal {portal}"))?
+        .is_zero()
+    {
+        return Ok(());
+    }
+    let zone_id = chain_spec.zone_id();
+    let fetched;
+    let creation_proofs = match saved_creation_proofs {
+        Some(saved) => {
+            saved
+                .ensure_finalized(l1_provider)
+                .await
+                .wrap_err("saved Zone creation proofs are not on finalized Tempo")?;
+            saved
+        }
+        None => {
+            fetched = ZoneCreationProofs::fetch(l1_provider, zone_id, initial_tempo_block_number)
+                .await
+                .wrap_err("failed to fetch Zone creation proofs for the genesis check")?;
+            &fetched
+        }
+    };
+    creation_proofs
+        .ensure_canonical_genesis(zone_id, chain_spec, chain_spec.genesis_header())
+        .wrap_err("refusing to produce Zone block 1")?;
+    Ok(())
+}
 
 fn validate_zone_chain_id(parent_chain_id: u64, zone_id: u32, chain_id: u64) -> eyre::Result<()> {
     let expected = zone_chain_id(parent_chain_id, zone_id)?;
@@ -214,6 +287,10 @@ pub struct ZoneSequencerAddOnsConfig {
     /// Depositor and transfer allowlist enforced while leading. `None` credits every deposit and
     /// admits every transfer.
     pub deposit_allowlist: Option<DepositAllowlist>,
+    /// Saved Tempo headers and portal proofs around the Zone's creation block, used for the
+    /// genesis check before block 1 and for the first batch's witness. `None` fetches them from
+    /// the Tempo RPC when needed.
+    pub creation_proofs: Option<ZoneCreationProofs>,
 }
 
 /// Configuration for the Zone redacted RPC server extension.
@@ -674,6 +751,21 @@ where
             validate_zone_chain_id(l1_chain_id, portal_zone_id, chain_id)?;
         }
 
+        if let Some(config) = self.sequencer_config.as_ref()
+            && !self.portal_address.is_zero()
+            && ctx.node.provider().best_block_number()? == 0
+        {
+            // Boxed to keep this launch future, which tests poll on their own stack, small.
+            Box::pin(ensure_canonical_genesis(
+                &l1_provider,
+                &chain_spec,
+                self.portal_address,
+                tempo_block_number,
+                config.creation_proofs.as_ref(),
+            ))
+            .await?;
+        }
+
         let last_operational = latest_import.l1_num_hash;
         let start = DepositQueuePosition::find(
             &l1_provider,
@@ -942,6 +1034,10 @@ where
                 zone_id: genesis_zone_id,
                 chain_spec: evm_chain_spec,
                 prover_addresses,
+                creation_proofs: self
+                    .sequencer_config
+                    .as_ref()
+                    .and_then(|config| config.creation_proofs.clone()),
             };
             // Repair a pre-existing canonical tail before admitting new blocks or starting
             // settlement.
@@ -2156,11 +2252,23 @@ mod tests {
     use super::*;
     use alloy_consensus::{SignableTransaction, TxEip1559};
     use alloy_primitives::{B256, Bytes, Signature, TxKind, U256};
+    use alloy_provider::ProviderBuilder;
+    use alloy_transport::mock::Asserter;
     use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
     use reth_chainspec::EthChainSpec;
     use reth_primitives_traits::Recovered;
+    use tempo_alloy::rpc::TempoHeaderResponse;
+    use tempo_precompiles::zone_factory::portal_address;
     use tempo_primitives::transaction::{Call, TempoTransaction};
+    use test_case::test_case;
     use zone_chainspec::tempo_chain_spec_for_l1;
+    use zone_sequencer::{
+        CreationProofError, GenesisCheckError,
+        test_utils::{
+            CREATION_TIMESTAMP, ZONE_ID, chain_spec, creation_proofs, header_response,
+            valid_creation_proofs,
+        },
+    };
 
     fn pooled_transaction(envelope: TempoTxEnvelope, sender: Address) -> TempoPooledTransaction {
         TempoPooledTransaction::new(Recovered::new_unchecked(envelope, sender))
@@ -2189,6 +2297,120 @@ mod tests {
 
         assert!(tempo_chain_spec_for_l1(31318).is_none());
         assert!(tempo_chain_spec_for_l1(31319).is_none());
+    }
+
+    #[test_case(None)]
+    #[test_case(Some(creation_proofs(None, U256::ZERO)))]
+    #[tokio::test]
+    async fn genesis_check_passes_zones_created_before_t16_on_their_creation_header(
+        saved_creation_proofs: Option<ZoneCreationProofs>,
+    ) {
+        let creation_proofs = valid_creation_proofs();
+        let asserter = Asserter::new();
+        asserter.push_success(&Some(header_response(
+            &creation_proofs.creation_tempo_header,
+        )));
+        let l1_provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+            .connect_mocked_client(asserter.clone())
+            .erased();
+
+        ensure_canonical_genesis(
+            &l1_provider,
+            &chain_spec(CREATION_TIMESTAMP + 1),
+            portal_address(ZONE_ID),
+            creation_proofs.initial_tempo_header.number(),
+            saved_creation_proofs.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn genesis_check_takes_the_creation_fork_from_the_tip_when_the_checkpoint_is_the_tip() {
+        let creation_proofs = valid_creation_proofs();
+        let asserter = Asserter::new();
+        asserter.push_success(&None::<TempoHeaderResponse>);
+        asserter.push_success(&Some(header_response(
+            &creation_proofs.initial_tempo_header,
+        )));
+        let l1_provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+            .connect_mocked_client(asserter.clone())
+            .erased();
+
+        ensure_canonical_genesis(
+            &l1_provider,
+            &chain_spec(CREATION_TIMESTAMP),
+            portal_address(ZONE_ID),
+            creation_proofs.initial_tempo_header.number(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn genesis_check_rejects_invalid_creation_proofs_of_a_t16_zone() {
+        let saved_creation_proofs = creation_proofs(None, U256::ZERO);
+        let creation = header_response(&saved_creation_proofs.creation_tempo_header);
+        let asserter = Asserter::new();
+        // The creation header, the unsettled portal's `blockHash`, then the finalized head and
+        // the canonical creation header.
+        asserter.push_success(&Some(creation.clone()));
+        asserter.push_success(&B256::ZERO);
+        for _ in 0..2 {
+            asserter.push_success(&Some(creation.clone()));
+        }
+        let l1_provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+            .connect_mocked_client(asserter.clone())
+            .erased();
+
+        let error = ensure_canonical_genesis(
+            &l1_provider,
+            &chain_spec(CREATION_TIMESTAMP),
+            portal_address(ZONE_ID),
+            saved_creation_proofs.initial_tempo_header.number(),
+            Some(&saved_creation_proofs),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "refusing to produce Zone block 1");
+        assert!(matches!(
+            error.downcast_ref::<GenesisCheckError>(),
+            Some(GenesisCheckError::CreationProofs(
+                CreationProofError::Unproven(zone_spf::Error::InvalidPortalCreationTransition)
+            ))
+        ));
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[test_case(None)]
+    #[test_case(Some(creation_proofs(None, U256::ZERO)))]
+    #[tokio::test]
+    async fn genesis_check_skips_t16_zones_whose_first_batch_settled(
+        saved_creation_proofs: Option<ZoneCreationProofs>,
+    ) {
+        let creation_proofs = valid_creation_proofs();
+        let asserter = Asserter::new();
+        asserter.push_success(&Some(header_response(
+            &creation_proofs.creation_tempo_header,
+        )));
+        asserter.push_success(&B256::repeat_byte(1));
+        let l1_provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+            .connect_mocked_client(asserter.clone())
+            .erased();
+
+        ensure_canonical_genesis(
+            &l1_provider,
+            &chain_spec(CREATION_TIMESTAMP),
+            portal_address(ZONE_ID),
+            creation_proofs.initial_tempo_header.number(),
+            saved_creation_proofs.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert!(asserter.read_q().is_empty());
     }
 
     #[test]

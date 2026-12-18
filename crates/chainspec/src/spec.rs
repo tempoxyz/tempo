@@ -499,11 +499,12 @@ mod tests {
     use reth_cli::chainspec::ChainSpecParser as _;
     use tempo_primitives::Header;
 
-    /// `dev.json` and the node test genesis activate T15 at genesis, which skips the T15 runtime
-    /// upgrade, so their portal implementation must already be the current T15 runtime.
+    /// `dev.json` and the node test genesis activate T16 at genesis, which skips the T16 runtime
+    /// upgrade, so their shared Zone runtimes must already be the current T16 runtimes.
     #[test]
-    fn genesis_portal_runtime_matches_t15_runtime() {
-        let impl_address = tempo_contracts::precompiles::ZONE_PORTAL_IMPL_ADDRESS;
+    fn genesis_zone_runtimes_match_t16_runtimes() {
+        let [_, runtimes @ ..] =
+            tempo_contracts::precompiles::t16_zone_factory_state(Default::default());
         for (name, json) in [
             ("dev.json", include_str!("./genesis/dev.json")),
             (
@@ -512,12 +513,14 @@ mod tests {
             ),
         ] {
             let genesis: Genesis = serde_json::from_str(json).unwrap();
-            let code = genesis.alloc[&impl_address].code.clone().unwrap();
-            assert_eq!(
-                code,
-                tempo_contracts::zones::T15_ZONE_PORTAL_RUNTIME,
-                "{name} holds a stale T15 portal runtime"
-            );
+            for runtime in &runtimes {
+                assert_eq!(
+                    genesis.alloc[&runtime.address].code.as_ref(),
+                    Some(&runtime.code),
+                    "{name} holds a stale T16 runtime at {}",
+                    runtime.address
+                );
+            }
         }
     }
 
@@ -552,13 +555,13 @@ mod tests {
         assert_eq!(history.code.as_ref(), Some(&HISTORY_STORAGE_CODE));
     }
 
-    /// `tempo node --dev` must ship the same T15 ZonePortal runtime that T15 activation installs,
+    /// `tempo node --dev` must ship the same T16 ZonePortal runtime that T16 activation installs,
     /// so zone sequencers against it encode withdrawals for the portal it actually runs.
     #[test]
     #[cfg(feature = "cli")]
-    fn dev_genesis_installs_current_t15_zone_portal() {
+    fn dev_genesis_installs_current_t16_zone_portal() {
         use tempo_contracts::{
-            precompiles::ZONE_PORTAL_IMPL_ADDRESS, zones::T15_ZONE_PORTAL_RUNTIME,
+            precompiles::ZONE_PORTAL_IMPL_ADDRESS, zones::T16_ZONE_PORTAL_RUNTIME,
         };
 
         let chainspec = super::TempoChainSpecParser::parse("dev")
@@ -571,8 +574,8 @@ mod tests {
 
         assert_eq!(
             portal.code.as_ref(),
-            Some(&T15_ZONE_PORTAL_RUNTIME),
-            "regenerate dev.json after changing the T15 ZonePortal runtime"
+            Some(&T16_ZONE_PORTAL_RUNTIME),
+            "regenerate dev.json after changing the T16 ZonePortal runtime"
         );
     }
 

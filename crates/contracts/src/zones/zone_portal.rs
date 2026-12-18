@@ -199,6 +199,9 @@ crate::sol! {
             uint64 lastProcessedEnabledTokenCount
         );
 
+        /// TIP-1210: emitted once, when `verifyGenesis` sets `genesisVerified`. Active from T16.
+        event GenesisVerified();
+
         event WithdrawalProcessed(
             address indexed to,
             bytes32 indexed senderTag,
@@ -285,6 +288,7 @@ crate::sol! {
         error NotPendingAdmin();
         error InvalidProof();
         error InvalidTempoBlockNumber();
+        error GenesisAlreadyVerified();
         error NotFactory();
         error NotSelf();
         error AlreadyInitialized();
@@ -447,6 +451,13 @@ crate::sol! {
             bytes[] calldata signatures
         ) external;
 
+        /// TIP-1210: whether every accepted batch is reproduced from the zone's canonical genesis.
+        /// Active from T16.
+        function genesisVerified() external view returns (bool);
+        /// TIP-1210: sets `genesisVerified` with a history proof. Active from T16.
+        function verifyGenesis(uint64 anchorBlockNumber, bytes32 anchorBlockHash, bytes calldata proof)
+            external;
+
         function enableToken(address token) external;
         function pauseDeposits(address token) external;
         function resumeDeposits(address token) external;
@@ -530,6 +541,14 @@ crate::sol! {
             ZonePortal.TokenEnablementTransition calldata tokenEnablementTransition,
             bytes32 withdrawalQueueHash,
             bytes calldata verifierConfig,
+            bytes calldata proof
+        ) external view returns (bool);
+
+        /// TIP-1210 history proof for the canonical portal of `zoneId`. Active from T16.
+        function verifyGenesis(
+            uint32 zoneId,
+            uint64 anchorBlockNumber,
+            bytes32 anchorBlockHash,
             bytes calldata proof
         ) external view returns (bool);
     }

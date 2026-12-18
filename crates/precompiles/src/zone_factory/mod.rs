@@ -366,6 +366,7 @@ mod tests {
     use portal::PortalTokenConfig;
     use tempo_chainspec::hardfork::TempoHardfork;
     use tempo_contracts::precompiles::ZonePortalCapability;
+    use test_case::test_case;
 
     const OWNER: Address = Address::with_last_byte(0x11);
     const ADMIN: Address = Address::with_last_byte(0x22);
@@ -629,6 +630,34 @@ mod tests {
             })?;
         }
         Ok(())
+    }
+
+    #[test_case(TempoHardfork::T15 => false)]
+    #[test_case(TempoHardfork::T16 => true)]
+    fn create_zone_sets_genesis_verified_from_t16(hardfork: TempoHardfork) -> bool {
+        with_storage(hardfork, || -> eyre::Result<bool> {
+            TIP20Setup::path_usd(ADMIN).apply()?;
+            let mut factory = factory_with_owner(OWNER)?;
+            let created = factory.create_zone(
+                OWNER,
+                IZoneFactory::createZoneCall {
+                    params: create_params(PATH_USD_ADDRESS),
+                },
+            )?;
+
+            let genesis_verified = ZonePortalStorage::new(created.portal)
+                .genesis_verified
+                .read()?;
+            // The bit is packed after `zoneId` and `messenger` in slot 15.
+            assert_eq!(
+                StorageCtx.sload(created.portal, U256::from(15))?,
+                U256::from(created.zoneId)
+                    | (U256::from_be_slice(ZONE_MESSENGER_ADDRESS.as_slice()) << 32)
+                    | (U256::from(genesis_verified) << 192)
+            );
+            Ok(genesis_verified)
+        })
+        .unwrap()
     }
 
     #[test]

@@ -18,11 +18,13 @@ use tracing_subscriber::EnvFilter;
 use zone_chainspec::ZoneChainSpec;
 use zone_primitives::constants::zone_chain_id;
 use zone_prover::{
-    DEFAULT_MAX_REQUEST_BYTES, ErrorCode, NITRO_VERIFIER_CONFIG_V1, PROTOCOL_VERSION, ProofBundle,
-    ProverConnection, TrustedChainSpecs, VerifyRequest, VerifyResponse,
-    attested_transport::AttestedServer, nitro_batch_attestation_hash, request_error_response,
+    DEFAULT_MAX_REQUEST_BYTES, ErrorCode, GenesisRequest, GenesisResponse,
+    NITRO_VERIFIER_CONFIG_V1, PROTOCOL_VERSION, ProofBundle, ProverConnection, ProverRequest,
+    ProverResponse, TrustedChainSpecs, VerifyRequest, VerifyResponse,
+    attested_transport::AttestedServer, nitro_batch_attestation_hash,
+    nitro_genesis_attestation_hash, request_error_response,
 };
-use zone_spf::{BatchOutput, PublicInputs, SpfConfig, prove_zone_batch};
+use zone_spf::{BatchOutput, HistoryItem, HistoryReplay, SpfConfig, prove_zone_batch};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -140,12 +142,16 @@ impl Cli {
 
 #[derive(Debug, Args)]
 struct Timeouts {
-    /// Deadline for receiving one complete logical request.
+    /// Deadline for receiving one request frame. A history witness streams one frame per item.
     #[arg(long = "request-timeout-secs", env = "SPF_REQUEST_TIMEOUT_SECS", default_value = "300", value_parser = non_zero_secs)]
     request: Duration,
     /// Deadline for writing one complete logical response.
     #[arg(long = "response-timeout-secs", env = "SPF_RESPONSE_TIMEOUT_SECS", default_value = "300", value_parser = non_zero_secs)]
     response: Duration,
+    /// Deadline for receiving a whole history witness after its genesis request. Bounds how long
+    /// one history proof holds the enclave, which serves one connection at a time.
+    #[arg(long = "genesis-timeout-secs", env = "SPF_GENESIS_TIMEOUT_SECS", default_value = "14400", value_parser = non_zero_secs)]
+    genesis: Duration,
 }
 
 fn non_zero_secs(value: &str) -> Result<Duration, String> {
@@ -272,11 +278,11 @@ async fn handle_connection<T>(
     };
     let mut connection = ProverConnection::new(stream, maximum);
     let started = Instant::now();
-    let request: VerifyRequest = match timed(connection.receive(), timeouts.request).await {
+    let request = match timed(connection.receive_request(), timeouts.request).await {
         Some(Ok(Some(request))) => request,
         Some(Err(error)) => {
             timed(
-                connection.send(request_error_response(&error)),
+                connection.send(request_error_response::<BatchOutput>(&error)),
                 timeouts.response,
             )
             .await;
@@ -289,8 +295,20 @@ async fn handle_connection<T>(
         None => return,
     };
     let request_bytes = connection.last_received_bytes().unwrap_or_default();
-    let response = process_request(request, specs);
-    if let Some(Ok(response_bytes)) = timed(connection.send(response), timeouts.response).await {
+    let sent = match request {
+        ProverRequest::Verify(request) => {
+            let response = process_request(*request, specs);
+            timed(connection.send(response), timeouts.response).await
+        }
+        ProverRequest::Genesis(request) => {
+            let Some(response) = prove_genesis(&mut connection, request, specs, timeouts).await
+            else {
+                return;
+            };
+            timed(connection.send(response), timeouts.response).await
+        }
+    };
+    if let Some(Ok(response_bytes)) = sent {
         info!(
             request_bytes,
             response_bytes,
@@ -331,46 +349,24 @@ fn process_request(request: VerifyRequest, specs: &TrustedChainSpecs) -> VerifyR
         };
     }
 
-    let tempo_chain_id = request.witness.public_inputs.parent_chain_id;
-    let Some(tempo_spec) = specs.resolve(tempo_chain_id) else {
-        return VerifyResponse::Error {
-            version: PROTOCOL_VERSION,
-            request_id: Some(request.request_id),
-            code: ErrorCode::UnsupportedChain,
-            message: format!("unsupported Tempo chain ID {tempo_chain_id}"),
-        };
-    };
-    let zone_chain_id = match zone_chain_id(tempo_chain_id, request.witness.public_inputs.zone_id) {
-        Ok(chain_id) => chain_id,
-        Err(error) => {
-            return VerifyResponse::Error {
-                version: PROTOCOL_VERSION,
-                request_id: Some(request.request_id),
-                code: ErrorCode::VerificationFailed,
-                message: error.to_string(),
-            };
-        }
-    };
-    let mut zone_genesis = tempo_spec.inner.genesis.clone();
-    zone_genesis.config.chain_id = zone_chain_id;
-    let zone_spec = match ZoneChainSpec::from_genesis_with_l1(zone_genesis, tempo_spec.as_ref()) {
-        Ok(spec) => spec,
-        Err(error) => {
-            return VerifyResponse::Error {
-                version: PROTOCOL_VERSION,
-                request_id: Some(request.request_id),
-                code: ErrorCode::UnsupportedChain,
-                message: error.to_string(),
-            };
-        }
-    };
-    let config = SpfConfig::new(Arc::new(zone_spec));
-
     let public_inputs = request.witness.public_inputs.clone();
+    let config = match spf_config(specs, public_inputs.parent_chain_id, public_inputs.zone_id) {
+        Ok(config) => config,
+        Err((code, message)) => {
+            return VerifyResponse::Error {
+                version: PROTOCOL_VERSION,
+                request_id: Some(request.request_id),
+                code,
+                message,
+            };
+        }
+    };
+
     match prove_zone_batch(&config, request.witness) {
-        Ok(output) => match build_proof_bundle(&public_inputs, &output, |digest| {
-            nitro_attestation(digest.as_slice(), None)
-        }) {
+        Ok(output) => match build_proof_bundle(
+            nitro_batch_attestation_hash(&public_inputs, &output),
+            |digest| nitro_attestation(digest.as_slice(), None),
+        ) {
             Ok(proof_bundle) => VerifyResponse::Ok {
                 version: PROTOCOL_VERSION,
                 request_id: request.request_id,
@@ -393,15 +389,118 @@ fn process_request(request: VerifyRequest, specs: &TrustedChainSpecs) -> VerifyR
     }
 }
 
-fn build_proof_bundle<F>(
-    public_inputs: &PublicInputs,
-    output: &BatchOutput,
-    attestor: F,
-) -> Result<ProofBundle, String>
+/// Replays the history witness streamed after `request` and attests its anchor. Returns `None`
+/// when the connection closes, a frame times out, or the genesis deadline passes before the
+/// witness ends.
+async fn prove_genesis<IO>(
+    connection: &mut ProverConnection<IO>,
+    request: GenesisRequest,
+    specs: &TrustedChainSpecs,
+    timeouts: &Timeouts,
+) -> Option<GenesisResponse>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let GenesisRequest {
+        version,
+        request_id,
+        parent_chain_id,
+        zone_id,
+    } = request;
+    let error = |code, message| GenesisResponse::Error {
+        version: PROTOCOL_VERSION,
+        request_id: Some(request_id.clone()),
+        code,
+        message,
+    };
+    if version != PROTOCOL_VERSION {
+        return Some(error(
+            ErrorCode::UnsupportedVersion,
+            format!("unsupported protocol version {version}; expected {PROTOCOL_VERSION}"),
+        ));
+    }
+    let config = match spf_config(specs, parent_chain_id, zone_id) {
+        Ok(config) => config,
+        Err((code, message)) => return Some(error(code, message)),
+    };
+
+    let started = Instant::now();
+    let mut replay = HistoryReplay::new(config);
+    loop {
+        // Replaying items between frames counts towards the deadline too.
+        let remaining = timeouts.genesis.saturating_sub(started.elapsed());
+        let item = match timed(
+            connection.receive::<Option<HistoryItem>>(),
+            timeouts.request.min(remaining),
+        )
+        .await?
+        {
+            Ok(Some(Some(item))) => item,
+            Ok(Some(None)) => break,
+            Ok(None) => {
+                warn!("connection closed before the history witness ended");
+                return None;
+            }
+            Err(receive_error) => {
+                let mut response = request_error_response(&receive_error);
+                if let ProverResponse::Error { request_id: id, .. } = &mut response {
+                    *id = Some(request_id);
+                }
+                return Some(response);
+            }
+        };
+        replay = match replay.apply(item) {
+            Ok(replay) => replay,
+            Err(spf_error) => {
+                return Some(error(ErrorCode::VerificationFailed, spf_error.to_string()));
+            }
+        };
+    }
+
+    Some(match replay.finish() {
+        Ok(output) => match build_proof_bundle(
+            nitro_genesis_attestation_hash(parent_chain_id, zone_id, &output),
+            |digest| nitro_attestation(digest.as_slice(), None),
+        ) {
+            Ok(proof_bundle) => GenesisResponse::Ok {
+                version: PROTOCOL_VERSION,
+                request_id,
+                output: Box::new(output),
+                proof_bundle,
+            },
+            Err(message) => error(ErrorCode::AttestationUnavailable, message),
+        },
+        Err(spf_error) => error(ErrorCode::VerificationFailed, spf_error.to_string()),
+    })
+}
+
+/// Builds the verifier's configuration for Zone `zone_id` of the trusted Tempo chain
+/// `parent_chain_id`, or the protocol error that rejects the request.
+fn spf_config(
+    specs: &TrustedChainSpecs,
+    parent_chain_id: u64,
+    zone_id: u32,
+) -> Result<SpfConfig, (ErrorCode, String)> {
+    let tempo_spec = specs.resolve(parent_chain_id).ok_or_else(|| {
+        (
+            ErrorCode::UnsupportedChain,
+            format!("unsupported Tempo chain ID {parent_chain_id}"),
+        )
+    })?;
+    let zone_chain_id = zone_chain_id(parent_chain_id, zone_id)
+        .map_err(|error| (ErrorCode::VerificationFailed, error.to_string()))?;
+    let mut zone_genesis = tempo_spec.inner.genesis.clone();
+    zone_genesis.config.chain_id = zone_chain_id;
+    let zone_spec = ZoneChainSpec::from_genesis_with_l1(zone_genesis, tempo_spec.as_ref())
+        .map_err(|error| (ErrorCode::UnsupportedChain, error.to_string()))?;
+    Ok(SpfConfig::new(Arc::new(zone_spec)))
+}
+
+/// Attests `digest` as Nitro `user_data` with `attestor`.
+fn build_proof_bundle<F>(digest: alloy_primitives::B256, attestor: F) -> Result<ProofBundle, String>
 where
     F: FnOnce(alloy_primitives::B256) -> Result<Vec<u8>, String>,
 {
-    let digest = nitro_batch_attestation_hash(public_inputs, output);
     let document = attestor(digest)?;
     Ok(ProofBundle {
         verifier_config: NITRO_VERIFIER_CONFIG_V1.into(),
@@ -448,10 +547,8 @@ mod tests {
     use alloy_primitives::{B256, Bytes};
     use reth_trie_common::EMPTY_ROOT_HASH;
     use tempo_primitives::TempoHeader;
-    use zone_spf::{
-        BatchWitness, BlockTransition, DepositQueueTransition, LastBatchCommitment, PublicInputs,
-        TempoStateWitness, TokenEnablementTransition, ZoneStateWitness,
-    };
+    use test_case::test_case;
+    use zone_spf::{BatchWitness, PublicInputs, TempoStateWitness, ZoneStateWitness};
 
     use super::*;
 
@@ -496,48 +593,131 @@ mod tests {
     }
 
     #[test]
-    fn binds_the_canonical_digest_into_the_proof_bundle() {
-        let public_inputs = empty_witness().public_inputs;
-        let output = BatchOutput {
-            next_zone_height: 14,
-            block_transition: BlockTransition {
-                prevBlockHash: B256::with_last_byte(1),
-                nextBlockHash: B256::with_last_byte(2),
-            },
-            deposit_queue_transition: DepositQueueTransition {
-                prevProcessedHash: B256::with_last_byte(3),
-                nextProcessedHash: B256::with_last_byte(4),
-                prevDepositNumber: 5,
-                nextDepositNumber: 6,
-            },
-            token_enablement_transition: TokenEnablementTransition {
-                prevProcessedTokenCount: 7,
-                nextProcessedTokenCount: 8,
-            },
-            withdrawal_queue_hash: B256::with_last_byte(9),
-            last_batch_commitment: LastBatchCommitment {
-                withdrawal_batch_index: 10,
-            },
-        };
-        let expected_digest = nitro_batch_attestation_hash(&public_inputs, &output);
+    fn binds_the_digest_into_the_proof_bundle() {
+        let digest = B256::with_last_byte(1);
         let document = vec![0xd2, 0x84, 0x43];
 
-        let bundle = build_proof_bundle(&public_inputs, &output, |digest| {
-            assert_eq!(digest, expected_digest);
+        let bundle = build_proof_bundle(digest, |attested| {
+            assert_eq!(attested, digest);
             Ok(document.clone())
         })
         .unwrap();
 
         assert_eq!(bundle.verifier_config.as_ref(), NITRO_VERIFIER_CONFIG_V1);
         assert_eq!(bundle.proof.as_ref(), document);
+    }
 
-        let mut other_height = output;
-        other_height.next_zone_height += 1;
-        build_proof_bundle(&public_inputs, &other_height, |digest| {
-            assert_ne!(digest, expected_digest);
-            Ok(document)
-        })
-        .unwrap();
+    /// Streams `frames` after a genesis request for Zone 1 of `parent_chain_id`, then closes the
+    /// connection, and returns the error code of the response, if any.
+    #[test_case(PROTOCOL_VERSION + 1, 42_431, vec![] => Some(ErrorCode::UnsupportedVersion) ; "unsupported version")]
+    #[test_case(PROTOCOL_VERSION, 99, vec![] => Some(ErrorCode::UnsupportedChain) ; "unsupported chain")]
+    #[test_case(PROTOCOL_VERSION, 42_431, vec![Some(HistoryItem::TempoHeader(Bytes::from_static(&[0x01])))] => Some(ErrorCode::VerificationFailed) ; "rejected item")]
+    #[test_case(PROTOCOL_VERSION, 42_431, vec![None] => Some(ErrorCode::VerificationFailed) ; "rejected history")]
+    #[test_case(PROTOCOL_VERSION, 42_431, vec![] => None ; "unfinished stream")]
+    #[tokio::test]
+    async fn answers_a_genesis_request(
+        version: u16,
+        parent_chain_id: u64,
+        frames: Vec<Option<HistoryItem>>,
+    ) -> Option<ErrorCode> {
+        let maximum = 1024 * 1024;
+        let (client, server) = tokio::io::duplex(maximum);
+        let mut client = ProverConnection::new(client, maximum);
+        for frame in frames {
+            client.send(frame).await.unwrap();
+        }
+        drop(client);
+        let request = GenesisRequest {
+            version,
+            request_id: "genesis-test".into(),
+            parent_chain_id,
+            zone_id: 1,
+        };
+
+        let response = prove_genesis(
+            &mut ProverConnection::new(server, maximum),
+            request,
+            &TrustedChainSpecs::default(),
+            &test_timeouts(),
+        )
+        .await?;
+        let GenesisResponse::Error {
+            request_id, code, ..
+        } = response
+        else {
+            panic!("expected an error response");
+        };
+        assert_eq!(request_id.as_deref(), Some("genesis-test"));
+        Some(code)
+    }
+
+    #[tokio::test]
+    async fn rejects_a_malformed_history_frame() {
+        let maximum = 1024 * 1024;
+        let (client, server) = tokio::io::duplex(maximum);
+        let mut client = ProverConnection::new(client, maximum);
+        client.send("not a history item").await.unwrap();
+        let request = GenesisRequest {
+            version: PROTOCOL_VERSION,
+            request_id: "malformed-test".into(),
+            parent_chain_id: 42_431,
+            zone_id: 1,
+        };
+
+        let response = prove_genesis(
+            &mut ProverConnection::new(server, maximum),
+            request,
+            &TrustedChainSpecs::default(),
+            &test_timeouts(),
+        )
+        .await;
+
+        assert!(matches!(
+            response,
+            Some(GenesisResponse::Error {
+                request_id: Some(id),
+                code: ErrorCode::MalformedRequest,
+                ..
+            }) if id == "malformed-test"
+        ));
+    }
+
+    #[tokio::test]
+    async fn stops_waiting_for_history_at_the_genesis_deadline() {
+        let maximum = 1024 * 1024;
+        let (client, server) = tokio::io::duplex(maximum);
+        let request = GenesisRequest {
+            version: PROTOCOL_VERSION,
+            request_id: "deadline-test".into(),
+            parent_chain_id: 42_431,
+            zone_id: 1,
+        };
+        let timeouts = Timeouts {
+            genesis: Duration::from_millis(100),
+            ..test_timeouts()
+        };
+
+        // The client stays connected without sending the witness.
+        let started = Instant::now();
+        let response = prove_genesis(
+            &mut ProverConnection::new(server, maximum),
+            request,
+            &TrustedChainSpecs::default(),
+            &timeouts,
+        )
+        .await;
+
+        assert!(response.is_none());
+        assert!(started.elapsed() < timeouts.request);
+        drop(client);
+    }
+
+    fn test_timeouts() -> Timeouts {
+        Timeouts {
+            request: Duration::from_secs(5),
+            response: Duration::from_secs(5),
+            genesis: Duration::from_secs(5),
+        }
     }
 
     #[test]

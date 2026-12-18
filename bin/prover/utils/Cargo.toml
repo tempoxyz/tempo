@@ -18,6 +18,7 @@ zone-precompiles = { workspace = true, features = ["std"] }
 zone-primitives.workspace = true
 zone-prover.workspace = true
 zone-rpc.workspace = true
+zone-sequencer.workspace = true
 zone-spf.workspace = true
 
 tempo-alloy.workspace = true

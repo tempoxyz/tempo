@@ -3,16 +3,18 @@
 #![allow(clippy::too_many_arguments)]
 
 use alloy::{
+    consensus::BlockHeader as _,
     network::primitives::ReceiptResponse,
     primitives::{Address, TxHash},
     providers::{DynProvider, Provider, ProviderBuilder},
     sol_types::{SolCall as _, SolEvent as _},
 };
+use alloy_eips::BlockNumberOrTag;
 use alloy_rpc_types_eth::BlockId;
-use eyre::{WrapErr as _, ensure, eyre};
+use eyre::{OptionExt as _, WrapErr as _, ensure, eyre};
 use std::path::PathBuf;
 use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt};
-use tempo_chainspec::{cli::TempoHardforkArgs, spec::TEMPO_T0_BASE_FEE};
+use tempo_chainspec::cli::TempoHardforkArgs;
 use tempo_contracts::{
     precompiles::ITIP403Registry,
     zones::{
@@ -23,8 +25,11 @@ use tempo_precompiles::{PATH_USD_ADDRESS, TIP403_REGISTRY_ADDRESS};
 use zone_primitives::constants::zone_chain_id;
 
 use crate::{
-    generate_zone_genesis::wait_for_finalized_pre_creation_anchor,
-    genesis_forks::resolve_l1_forks,
+    generate_zone_genesis::{
+        GenesisSource, ensure_canonical_genesis_options, genesis_source,
+        wait_for_finalized_pre_creation_anchor,
+    },
+    genesis_forks::{ResolvedForks, resolve_l1_forks},
     safe::{SafeProposal, verify_safe, write_safe_proposal},
     zone_utils::{MODERATO_ZONE_FACTORY, parse_private_key, write_owner_only},
 };
@@ -122,13 +127,15 @@ pub(crate) struct CreateZone {
     #[arg(long, value_name = "TX_HASH")]
     creation_tx: Option<TxHash>,
 
-    /// Base fee per gas for the zone L2.
-    #[arg(long, default_value_t = TEMPO_T0_BASE_FEE.into())]
-    base_fee_per_gas: u128,
+    /// Base fee per gas for the zone L2 [default: `TEMPO_T0_BASE_FEE`]. Rejected for zones
+    /// created from T16, whose genesis is canonical.
+    #[arg(long)]
+    base_fee_per_gas: Option<u128>,
 
-    /// Genesis block gas limit for the zone L2.
-    #[arg(long, default_value_t = 30_000_000)]
-    gas_limit: u64,
+    /// Genesis block gas limit for the zone L2 [default: 30000000]. Rejected for zones created
+    /// from T16.
+    #[arg(long)]
+    gas_limit: Option<u64>,
 
     /// Parent L1 genesis whose `zoneVerifier` PCRs the zone genesis copies. Omit it when the L1
     /// uses the compiled-in PCRs.
@@ -221,7 +228,9 @@ impl CreateZone {
             .connect(&self.l1_rpc_url)
             .await
             .wrap_err("failed connecting to Tempo L1 RPC")?;
-        resolve_l1_forks(&provider, &self.forks).await?;
+        let forks = resolve_l1_forks(&provider, &self.forks).await?;
+        self.ensure_genesis_options_allowed(&provider, &forks)
+            .await?;
         let factory = ZoneFactory::new(self.zone_factory, &provider);
         let owner = factory
             .owner()
@@ -281,6 +290,33 @@ impl CreateZone {
         );
         println!("After execution, finish with the execution transaction hash:");
         println!("  {}", finish_command(std::env::args()));
+        Ok(())
+    }
+
+    /// Fails if a genesis option is set while `forks` has T16 active at the Tempo head, before
+    /// anything is sent: the Zone, created in a later block, gets the canonical genesis, which
+    /// rejects them.
+    async fn ensure_genesis_options_allowed(
+        &self,
+        provider: &impl Provider<TempoNetwork>,
+        forks: &ResolvedForks,
+    ) -> eyre::Result<()> {
+        let options = [
+            ("--base-fee-per-gas", self.base_fee_per_gas.is_some()),
+            ("--gas-limit", self.gas_limit.is_some()),
+        ];
+        if options.iter().all(|&(_, set)| !set) {
+            return Ok(());
+        }
+        let head_timestamp = provider
+            .get_header_by_number(BlockNumberOrTag::Latest)
+            .await
+            .wrap_err("failed reading the Tempo L1 head")?
+            .ok_or_eyre("Tempo L1 returned no head header")?
+            .timestamp();
+        if forks.hardfork_at(head_timestamp)?.is_t16() {
+            ensure_canonical_genesis_options(&options)?;
+        }
         Ok(())
     }
 
@@ -480,6 +516,8 @@ impl CreateZone {
                 .wrap_err("failed connecting to Tempo L1 RPC")?
                 .erased();
             let forks = resolve_l1_forks(&provider, &self.forks).await?;
+            self.ensure_genesis_options_allowed(&provider, &forks)
+                .await?;
             let receipt = self.send_create_zone(&provider, signer_address).await?;
             (provider, receipt, forks)
         };
@@ -551,6 +589,10 @@ impl CreateZone {
             "Using pre-creation block {} (hash: {}) as genesis anchor",
             anchor.block_number, anchor.hash
         );
+        let source =
+            genesis_source(&provider, &forks, zone_id, anchor.block_number, anchor.rlp).await?;
+        // Zones created from T16 get the canonical genesis, which fixes everything below.
+        let setup = matches!(source, GenesisSource::Setup { .. });
 
         let genesis_cmd = crate::generate_zone_genesis::GenerateZoneGenesis {
             output: self.output.clone(),
@@ -560,17 +602,18 @@ impl CreateZone {
             tempo_portal: None,
             zone_factory: self.zone_factory,
             l1_rpc_url: None,
-            default_fee_token: self.initial_token,
+            default_fee_token: setup.then_some(self.initial_token),
             tempo_genesis_header_rlp: None,
             admin: self.admin,
             sequencer: Some(leader),
-            with_createx: true,
-            with_safe_deployer: true,
-            with_create2_factory: true,
+            with_createx: setup,
+            with_safe_deployer: setup,
+            with_create2_factory: setup,
+            creation_proofs: None,
             l1_genesis: self.l1_genesis.clone(),
             forks: self.forks,
         };
-        genesis_cmd.generate(forks, anchor.rlp).await?;
+        genesis_cmd.generate(forks, source).await?;
 
         // Write zone.json with deployment metadata for downstream tooling (e.g. `just zone-up`).
         let zone_json = serde_json::json!({
@@ -663,8 +706,11 @@ fn shell_quote(arg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy::primitives::address;
+    use alloy::{primitives::address, transports::mock::Asserter};
     use clap::Parser;
+    use tempo_alloy::rpc::TempoHeaderResponse;
+    use tempo_chainspec::hardfork::TempoHardfork;
+    use test_case::test_case;
 
     fn test_command() -> CreateZone {
         CreateZone {
@@ -688,8 +734,8 @@ mod tests {
             safe_address: None,
             safe_output: None,
             creation_tx: None,
-            base_fee_per_gas: 1,
-            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1),
+            gas_limit: None,
             l1_genesis: None,
             forks: TempoHardforkArgs::default(),
         }
@@ -816,6 +862,39 @@ mod tests {
         let mut event = created_event(&command);
         event.sequencers.reverse();
         assert!(command.ensure_requested_zone(&event).is_err());
+    }
+
+    #[test_case(TempoHardfork::T15, &["--gas-limit", "1"] => Ok(()))]
+    #[test_case(TempoHardfork::T16, &[] => Ok(()))]
+    #[test_case(TempoHardfork::T16, &["--gas-limit", "1"] => Err("--gas-limit is not allowed: a portal created from T16 has a canonical genesis".to_owned()))]
+    #[test_case(TempoHardfork::T16, &["--base-fee-per-gas", "1"] => Err("--base-fee-per-gas is not allowed: a portal created from T16 has a canonical genesis".to_owned()))]
+    #[tokio::test]
+    async fn genesis_options_are_rejected_once_t16_is_active_at_the_head(
+        head_fork: TempoHardfork,
+        extra: &[&str],
+    ) -> Result<(), String> {
+        let command = parse(&[&["--private-key", "unused"], extra].concat()).unwrap();
+        let forks = ResolvedForks::offline(&TempoHardforkArgs {
+            hardfork: Some(head_fork),
+            ..Default::default()
+        })
+        .unwrap();
+        let asserter = Asserter::new();
+        let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+            .connect_mocked_client(asserter.clone());
+        // Only a set option needs the head.
+        if !extra.is_empty() {
+            asserter.push_success(&Some(TempoHeaderResponse {
+                inner: Default::default(),
+                timestamp_millis: 0,
+            }));
+        }
+        let result = command
+            .ensure_genesis_options_allowed(&provider, &forks)
+            .await
+            .map_err(|error| error.to_string());
+        assert!(asserter.read_q().is_empty());
+        result
     }
 
     #[test]

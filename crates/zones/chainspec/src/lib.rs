@@ -271,7 +271,35 @@ mod tests {
     #[cfg(feature = "cli")]
     use reth_cli::chainspec::ChainSpecParser;
     use tempo_chainspec::spec::{DEV, MODERATO, PRESTO};
-    use zone_primitives::constants::zone_chain_id;
+    use tempo_contracts::precompiles::PATH_USD_ADDRESS;
+    use zone_precompiles::{ZONE_FEE_MANAGER_ADDRESS, zone_fee_manager};
+    use zone_primitives::constants::{
+        TEMPO_STATE_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, zone_chain_id,
+    };
+
+    #[test]
+    fn template_has_native_system_account_markers() {
+        let genesis = genesis_template().unwrap();
+        for address in [TEMPO_STATE_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS] {
+            assert_eq!(
+                genesis.alloc[&address].code.as_ref().unwrap().as_ref(),
+                &[0xef]
+            );
+        }
+    }
+
+    #[test]
+    fn template_has_default_fee_token() {
+        let genesis = genesis_template().unwrap();
+        let fee_manager_storage = genesis.alloc[&ZONE_FEE_MANAGER_ADDRESS]
+            .storage
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            fee_manager_storage[&B256::from(zone_fee_manager::slots::DEFAULT_FEE_TOKEN)],
+            PATH_USD_ADDRESS.into_word(),
+        );
+    }
 
     fn dev_zone_spec(zone_id: u32) -> ZoneChainSpec {
         let mut genesis = DEV.genesis().clone();

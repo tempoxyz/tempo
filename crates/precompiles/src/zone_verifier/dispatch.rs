@@ -28,6 +28,8 @@ impl Precompile for ZoneVerifier {
             |call| match call {
                 IZoneVerifier::IZoneVerifierCalls {
                     verify(call) => view(call, |call| self.verify(msg_sender, call)),
+                    #[schedule(since = T16)]
+                    verifyGenesis(call) => view(call, |call| self.verify_genesis(msg_sender, call)),
                 }
             }
         )
@@ -37,13 +39,18 @@ impl Precompile for ZoneVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::with_storage;
+    use crate::test_util::{revert_bytes, with_storage};
 
-    use alloy::primitives::{B256, Bytes, U256};
-    use tempo_chainspec::hardfork::TempoHardfork;
-    use tempo_contracts::zones::{
-        BlockTransition, DepositQueueTransition, TokenEnablementTransition,
+    use alloy::{
+        primitives::{B256, Bytes, U256},
+        sol_types::SolError,
     };
+    use tempo_chainspec::hardfork::TempoHardfork;
+    use tempo_contracts::{
+        precompiles::UnknownFunctionSelector,
+        zones::{BlockTransition, DepositQueueTransition, TokenEnablementTransition},
+    };
+    use test_case::test_case;
 
     fn call(proof: Vec<u8>) -> IZoneVerifier::verifyCall {
         IZoneVerifier::verifyCall {
@@ -112,6 +119,29 @@ mod tests {
             let output = ZoneVerifier::new().call(&calldata, portal).unwrap();
             assert!(!IZoneVerifier::verifyCall::abi_decode_returns(output.bytes()).unwrap());
         });
+    }
+
+    #[test_case(TempoHardfork::T15 => false)]
+    #[test_case(TempoHardfork::T16 => true)]
+    fn verify_genesis_is_dispatched_from_t16(spec: TempoHardfork) -> bool {
+        let call = IZoneVerifier::verifyGenesisCall {
+            zoneId: 1,
+            anchorBlockNumber: 1,
+            anchorBlockHash: B256::ZERO,
+            proof: Bytes::new(),
+        };
+        let portal = crate::zone_factory::portal_address(call.zoneId);
+        with_storage(spec, || {
+            let result = ZoneVerifier::new().call(&call.abi_encode(), portal);
+            let Ok(output) = result else {
+                let unknown = UnknownFunctionSelector::abi_decode(revert_bytes(&result)).unwrap();
+                assert_eq!(unknown.selector, IZoneVerifier::verifyGenesisCall::SELECTOR);
+                return false;
+            };
+            // An empty proof is never accepted.
+            assert!(!IZoneVerifier::verifyGenesisCall::abi_decode_returns(output.bytes()).unwrap());
+            true
+        })
     }
 
     #[test]

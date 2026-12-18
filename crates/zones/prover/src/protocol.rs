@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use tempo_contracts::zones::ZONE_VERIFIER_ADDRESS;
 pub use tempo_contracts::{
     precompiles::{NITRO_VERIFIER_CONFIG_V1, NO_PROOF_FALLBACK_VERIFIER},
-    zones::NitroBatchAttestation,
+    zones::{NitroBatchAttestation, NitroGenesisAttestation},
 };
-use zone_spf::{BatchOutput, BatchWitness, PublicInputs};
+use zone_spf::{BatchOutput, BatchWitness, HistoryOutput, PublicInputs};
 
 /// Current version of the prover request and response wire format.
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -127,14 +127,48 @@ pub struct VerifyRequest {
     pub witness: BatchWitness,
 }
 
+/// First frame of a request to attest a Zone's history with a [`NitroGenesisAttestation`]
+/// (TIP-1210).
+///
+/// It is followed by one frame per [`zone_spf::HistoryItem`] of the history witness, each
+/// encoded as `Some(item)`, and a final `None` frame. The prover replays each item as it
+/// arrives, so the stream may take as long as the replay; only each frame is time-bounded.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenesisRequest {
+    /// Wire-format version expected by the sender.
+    pub version: u16,
+    /// Caller-selected identifier echoed in the corresponding response.
+    pub request_id: String,
+    /// Tempo chain the Zone settles to.
+    pub parent_chain_id: u64,
+    /// Zone whose history is proven.
+    pub zone_id: u32,
+}
+
+/// The first frame of any request the prover serves.
+#[derive(Clone, Debug)]
+pub enum ProverRequest {
+    /// Verify one batch, answered with a [`VerifyResponse`].
+    Verify(Box<VerifyRequest>),
+    /// Attest a Zone's history, answered with a [`GenesisResponse`].
+    Genesis(GenesisRequest),
+}
+
 /// Result of processing a [`VerifyRequest`].
+pub type VerifyResponse = ProverResponse<BatchOutput>;
+
+/// Result of processing a [`GenesisRequest`].
+pub type GenesisResponse = ProverResponse<HistoryOutput>;
+
+/// Result of processing a request whose stateless proof function outputs a `T`.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(
     rename_all = "snake_case",
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
-pub enum VerifyResponse {
+pub enum ProverResponse<T> {
     /// The witness was verified successfully.
     #[serde(rename = "ok")]
     Ok {
@@ -143,7 +177,7 @@ pub enum VerifyResponse {
         /// Identifier copied from the request.
         request_id: String,
         /// Output produced by the Zone stateless proof function.
-        output: Box<BatchOutput>,
+        output: Box<T>,
         /// Nitro proof material returned by the attesting prover.
         proof_bundle: ProofBundle,
     },
@@ -211,6 +245,25 @@ pub fn nitro_batch_attestation_hash(public_inputs: &PublicInputs, output: &Batch
         verifierConfigHash: NITRO_VERIFIER_CONFIG_V1_HASH,
     };
     attestation.eip712_hash_struct()
+}
+
+/// Construct the exact digest a history proof commits as Nitro attestation `user_data`.
+///
+/// `ZoneVerifier.verifyGenesis` checks it for the Zone `zone_id` of the Tempo chain
+/// `parent_chain_id`, and `ZonePortal.verifyGenesis` checks the anchor against EIP-2935.
+pub fn nitro_genesis_attestation_hash(
+    parent_chain_id: u64,
+    zone_id: u32,
+    output: &HistoryOutput,
+) -> B256 {
+    NitroGenesisAttestation {
+        parentChainId: alloy_primitives::U256::from(parent_chain_id),
+        verifier: ZONE_VERIFIER_ADDRESS,
+        zoneId: zone_id,
+        anchorBlockNumber: output.anchor_block_number,
+        anchorBlockHash: output.anchor_block_hash,
+    }
+    .eip712_hash_struct()
 }
 
 #[cfg(test)]
@@ -335,6 +388,21 @@ mod tests {
             nitro_batch_attestation_hash(&public_inputs, &output),
             alloy_primitives::b256!(
                 "0x1a703e80dd395e4720d1c88c877ed9f7d77c03052a985133b25cbf3e2b745b9d"
+            ),
+        );
+    }
+
+    #[test]
+    fn genesis_attestation_hash_matches_the_verifier_golden_vector() {
+        let output = HistoryOutput {
+            anchor_block_number: 10,
+            anchor_block_hash: B256::with_last_byte(11),
+        };
+
+        assert_eq!(
+            nitro_genesis_attestation_hash(42_431, 12, &output),
+            alloy_primitives::b256!(
+                "0xd1b60eef7e4af7733a42b8a23e6c1dcd55549ab380474e893c3dc216352a3bc2"
             ),
         );
     }

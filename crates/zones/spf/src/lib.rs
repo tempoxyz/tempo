@@ -20,10 +20,16 @@ use zone_primitives::constants::{
 };
 
 mod execution;
+mod genesis;
+mod history;
 mod mpt;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_utils;
 mod types;
 
 pub use execution::database::{TempoWitnessDatabase, WitnessDatabase, WitnessDatabaseError};
+pub use genesis::prove_portal_creation;
+pub use history::{HistoryBatch, HistoryItem, HistoryOutput, HistoryReplay, ReceiptProof};
 pub use mpt::StatelessSparseTrieError;
 pub use types::*;
 
@@ -32,7 +38,8 @@ pub use types::*;
 /// `config` is trusted network configuration chosen by the verifier. Every
 /// other value is prover supplied and must be validated against witness-backed
 /// execution. The prover launches with TIP-1096, so every batch must end at a full
-/// block's withdrawal finalization boundary.
+/// block's withdrawal finalization boundary. A batch starting at Zone block 1 must execute on
+/// the Zone's TIP-1210 canonical genesis.
 pub fn prove_zone_batch(config: &SpfConfig, witness: BatchWitness) -> Result<BatchOutput, Error> {
     // The parent header is the committed starting point for this batch. Its
     // hash binds the witness to the previously submitted Zone block, and its
@@ -50,6 +57,9 @@ pub fn prove_zone_batch(config: &SpfConfig, witness: BatchWitness) -> Result<Bat
             expected: configured_chain_id,
             actual: expected_chain_id,
         });
+    }
+    if witness.zone_blocks[0].number == 1 {
+        genesis::check_first_batch_genesis(config, &witness)?;
     }
 
     // The Zone database is backed by the parent state root and the supplied
@@ -516,6 +526,26 @@ pub enum Error {
         slot: Option<B256>,
         block_number: u64,
     },
+    /// The Tempo proofs show the portal initialized at the initial Tempo header, or not
+    /// initialized at the first Tempo header Zone block 1 imports.
+    #[error("Zone portal was not created in the first Tempo block imported by Zone block 1")]
+    InvalidPortalCreationTransition,
+    /// The parent of Zone block 1 is not the canonical genesis, or no genesis profile covers the
+    /// Tempo fork that created the Zone.
+    #[error("parent header is not the Zone's canonical genesis")]
+    NonCanonicalGenesis,
+    /// A replayed batch's outputs differ from its `BatchSubmitted` log or the log is not proven,
+    /// or the last replayed batch differs from the portal at the history cutoff.
+    #[error("replayed Zone history differs from the portal's")]
+    HistoryMismatch,
+    /// The history cutoff is missing or repeated, or its child Tempo block is not streamed or is
+    /// before T16.
+    #[error("invalid history cutoff")]
+    InvalidHistoryCutoff,
+    /// A history batch is not anchored at the latest streamed Tempo header, or the block of its
+    /// log was already passed or not streamed before the next batch or the end of the stream.
+    #[error("Tempo block {block_number} is not proven by the history's header chain")]
+    UnprovenHistoryHeader { block_number: u64 },
     /// A batch must execute at least one Zone block.
     #[error("zone batch contains no blocks")]
     EmptyZoneBatch,
@@ -1454,8 +1484,9 @@ mod tests {
     #[test]
     fn binds_the_initial_tempo_checkpoint_before_block_execution() {
         let mut witness = minimal_batch_witness();
+        witness.parent_header.inner.number = 1;
         witness.zone_blocks.push(ZoneBlock {
-            number: 1,
+            number: 2,
             parent_hash: witness.parent_header.hash_slow(),
             timestamp: 0,
             timestamp_millis_part: 0,

@@ -23,6 +23,7 @@ pub mod abi {
 }
 
 pub mod attestation;
+mod creation;
 mod encryption_key;
 mod metrics;
 pub mod monitor;
@@ -32,8 +33,14 @@ mod prover;
 mod prover_config;
 pub mod settlement;
 mod settlement_manager;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_utils;
 pub mod withdrawals;
 
+pub use creation::{
+    CreationProofError, GenesisCheckError, ZONE_CREATION_PROOFS_FILE_NAME, ZoneCreationProofs,
+    wait_until_finalized,
+};
 pub use encryption_key::{
     EncryptionKeyProof, encryption_key_identity, prove_encryption_key_possession,
     register_encryption_key,

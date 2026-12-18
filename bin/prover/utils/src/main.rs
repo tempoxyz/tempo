@@ -33,6 +33,7 @@ use zone_prover::{
     VerifyResponse, attested_transport::RemoteProverConfig,
 };
 use zone_rpc::types::ZoneExecutionWitness;
+use zone_sequencer::ZoneCreationProofs;
 use zone_spf::{
     BatchOutput, BatchWitness, PublicInputs, SpfConfig, TempoImport, TempoStateWitness,
     VirtualAddressKeyInit, ZoneBlock, ZoneStateWitness, prove_zone_batch,
@@ -70,7 +71,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Generate and locally validate an SPF batch witness.
-    GenerateInput(GenerateInputArgs),
+    GenerateInput(Box<GenerateInputArgs>),
     /// Send a saved witness to a prover and save its output and proof.
     Prove(ProveArgs),
     /// Verify a saved proof against the native L1 verifier using eth_call.
@@ -133,6 +134,13 @@ struct GenerateInputArgs {
     /// Stop waiting for `--zone-block-count` after this many seconds.
     #[arg(long, value_name = "SECONDS", requires = "zone_block_count")]
     wait_timeout: Option<u64>,
+
+    /// Tempo headers and portal proofs around the Zone's creation block, as written next to
+    /// `genesis.json` by `create-zone` or `generate-zone-genesis`. A batch starting at Zone
+    /// block 1 carries their proofs. Without it, they are fetched from the Tempo RPC, which serves
+    /// them only for recent blocks unless it is an archive node.
+    #[arg(long, value_name = "PATH")]
+    creation_proofs: Option<PathBuf>,
 
     /// Write the complete JSON witness to this path.
     #[arg(long, short)]
@@ -202,7 +210,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     init_tracing(&cli.log_filter)?;
     match cli.command {
-        Command::GenerateInput(args) => generate_input(args).await,
+        Command::GenerateInput(args) => generate_input(*args).await,
         Command::Prove(args) => prove(args).await,
         Command::Verify(args) => verify::run(args).await,
     }
@@ -340,9 +348,22 @@ async fn generate_input(args: GenerateInputArgs) -> Result<()> {
     timings.record("batch extraction", started, ());
 
     let started = start_phase("Zone and Tempo state witnesses");
-    let (zone_state_witness, tempo_state_witness) =
+    let (zone_state_witness, mut tempo_state_witness) =
         zone_witnesses(&zone_provider, from_block, to_block).await?;
     let initial_tempo_header = decode_tempo_header(&tempo_state_witness.initial_tempo_header_rlp)?;
+    if from_block == 1 {
+        let creation_proofs = match &args.creation_proofs {
+            Some(path) => ZoneCreationProofs::load(path)?,
+            None => ZoneCreationProofs::fetch(
+                &tempo_provider,
+                discovery.zone_id,
+                initial_tempo_header.number(),
+            )
+            .await
+            .wrap_err("fetch Zone creation proofs for the first batch")?,
+        };
+        creation_proofs.extend_witness(&mut tempo_state_witness)?;
+    }
     timings.record("Zone and Tempo state witnesses", started, ());
 
     let final_tempo_header = extracted
@@ -1620,7 +1641,7 @@ mod tests {
         let Command::GenerateInput(args) = Cli::try_parse_from(args)?.command else {
             unreachable!("generate-input was requested");
         };
-        Ok(args)
+        Ok(*args)
     }
 
     #[test]

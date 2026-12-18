@@ -4512,6 +4512,99 @@ contract ZonePortalTest is BaseTest {
     }
 
     /*//////////////////////////////////////////////////////////////
+                         GENESIS VERIFICATION
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev Clears `genesisVerified` (slot 15, byte 24), as on a portal created before T16.
+    function _clearGenesisVerified() internal {
+        bytes32 slot = bytes32(uint256(15));
+        uint256 word = uint256(vm.load(address(portal), slot));
+        vm.store(address(portal), slot, bytes32(word & ~(uint256(0xff) << 192)));
+        assertFalse(portal.genesisVerified());
+    }
+
+    function test_genesisVerified_isSetAtCreationAfterZoneIdAndMessenger() public view {
+        assertTrue(portal.genesisVerified());
+        uint256 word = uint256(vm.load(address(portal), bytes32(uint256(15))));
+        assertEq(uint32(word), testZoneId);
+        assertEq(address(uint160(word >> 32)), ZONE_MESSENGER_ADDRESS);
+        assertEq(word >> 192, 1);
+    }
+
+    function test_verifyGenesis_revertsIfAlreadyVerified() public {
+        vm.roll(block.number + 10);
+        uint64 anchorBlockNumber = uint64(block.number - 1);
+        bytes32 anchorBlockHash = getBlockHash(anchorBlockNumber);
+
+        vm.expectRevert(IZonePortal.GenesisAlreadyVerified.selector);
+        portal.verifyGenesis(anchorBlockNumber, anchorBlockHash, "proof");
+    }
+
+    function test_verifyGenesis_setsBitOnceAndEmits() public {
+        _clearGenesisVerified();
+        vm.roll(block.number + 10);
+        uint64 anchorBlockNumber = uint64(block.number - 1);
+        bytes32 anchorBlockHash = getBlockHash(anchorBlockNumber);
+
+        vm.expectCall(
+            ZONE_VERIFIER_ADDRESS,
+            abi.encodeCall(
+                IVerifier.verifyGenesis,
+                (testZoneId, anchorBlockNumber, anchorBlockHash, bytes("proof"))
+            )
+        );
+        vm.expectEmit(true, true, true, true, address(portal));
+        emit IZonePortal.GenesisVerified();
+        // Anyone can submit a history proof.
+        vm.prank(alice);
+        portal.verifyGenesis(anchorBlockNumber, anchorBlockHash, "proof");
+        assertTrue(portal.genesisVerified());
+
+        vm.expectRevert(IZonePortal.GenesisAlreadyVerified.selector);
+        portal.verifyGenesis(anchorBlockNumber, anchorBlockHash, "proof");
+    }
+
+    function test_verifyGenesis_revertsIfVerifierRejectsProof() public {
+        _clearGenesisVerified();
+        vm.roll(block.number + 10);
+        uint64 anchorBlockNumber = uint64(block.number - 1);
+        bytes32 anchorBlockHash = getBlockHash(anchorBlockNumber);
+        vm.mockCall(
+            ZONE_VERIFIER_ADDRESS,
+            abi.encodeWithSelector(IVerifier.verifyGenesis.selector),
+            abi.encode(false)
+        );
+
+        vm.expectRevert(IZonePortal.InvalidProof.selector);
+        portal.verifyGenesis(anchorBlockNumber, anchorBlockHash, "proof");
+        assertFalse(portal.genesisVerified());
+    }
+
+    function test_verifyGenesis_revertsForAnchorNotInHistory() public {
+        _clearGenesisVerified();
+        vm.roll(block.number + BLOCKHASH_HISTORY_WINDOW + 10);
+        uint64 current = uint64(block.number);
+        uint64 recent = current - 1;
+        uint64 expired = uint64(block.number - BLOCKHASH_HISTORY_WINDOW - 1);
+        bytes32 recentHash = getBlockHash(recent);
+        assertTrue(recentHash != bytes32(0));
+
+        uint64[4] memory anchorBlockNumbers = [current + 1, current, expired, recent];
+        bytes32[4] memory anchorBlockHashes = [
+            recentHash,
+            recentHash,
+            recentHash,
+            // Not the hash EIP-2935 stores for `recent`.
+            recentHash ^ bytes32(uint256(1))
+        ];
+        for (uint256 i; i < anchorBlockNumbers.length; ++i) {
+            vm.expectRevert(IZonePortal.InvalidTempoBlockNumber.selector);
+            portal.verifyGenesis(anchorBlockNumbers[i], anchorBlockHashes[i], "proof");
+        }
+        assertFalse(portal.genesisVerified());
+    }
+
+    /*//////////////////////////////////////////////////////////////
                DEPOSIT QUEUE PREV HASH VALIDATION TESTS
     //////////////////////////////////////////////////////////////*/
 

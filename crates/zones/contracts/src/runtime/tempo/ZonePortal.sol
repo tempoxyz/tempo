@@ -189,6 +189,8 @@ contract ZonePortal is IZonePortal {
     uint32 public zoneId;
     /// @notice Fixed callback messenger assigned during initialization.
     address public messenger;
+    /// @inheritdoc IZonePortal
+    bool public genesisVerified;
     address public verifier;
     bool internal _initialized;
 
@@ -312,6 +314,8 @@ contract ZonePortal is IZonePortal {
         _initialized = true;
         zoneId = _zoneId;
         messenger = _messenger;
+        // This runtime is installed at T16, from which `createZone` sets the bit.
+        genesisVerified = true;
         admin = _admin;
         verifier = _verifier;
         _isAccessEnforced = accessEnforced;
@@ -2060,25 +2064,15 @@ contract ZonePortal is IZonePortal {
         if (recentTempoBlockNumber == 0) {
             // Direct mode: read tempoBlockNumber hash from EIP-2935
             anchorBlockNumber = tempoBlockNumber;
-            if (tempoBlockNumber > block.number) {
-                revert InvalidTempoBlockNumber();
-            }
-
-            anchorBlockHash = getBlockHash(tempoBlockNumber);
         } else {
             // Ancestry mode: read recentTempoBlockNumber hash, proof verifies ancestry chain
             if (recentTempoBlockNumber <= tempoBlockNumber) {
                 revert InvalidTempoBlockNumber();
             }
-            if (recentTempoBlockNumber > block.number) {
-                revert InvalidTempoBlockNumber();
-            }
 
             anchorBlockNumber = recentTempoBlockNumber;
-            anchorBlockHash = getBlockHash(recentTempoBlockNumber);
         }
-
-        if (anchorBlockHash == bytes32(0)) revert InvalidTempoBlockNumber();
+        anchorBlockHash = _anchorBlockHash(anchorBlockNumber);
 
         // The certificate binds every value that affects settlement, rather than only the
         // zone block hash. A leader therefore cannot reuse signatures for this block with a
@@ -2177,6 +2171,34 @@ contract ZonePortal is IZonePortal {
             lastProcessedDepositNumber,
             lastProcessedEnabledTokenCount
         );
+    }
+
+    /// @inheritdoc IZonePortal
+    function verifyGenesis(
+        uint64 anchorBlockNumber,
+        bytes32 anchorBlockHash,
+        bytes calldata proof
+    )
+        external
+    {
+        if (genesisVerified) revert GenesisAlreadyVerified();
+        if (_anchorBlockHash(anchorBlockNumber) != anchorBlockHash) {
+            revert InvalidTempoBlockNumber();
+        }
+        if (!IVerifier(verifier).verifyGenesis(zoneId, anchorBlockNumber, anchorBlockHash, proof)) {
+            revert InvalidProof();
+        }
+
+        genesisVerified = true;
+        emit GenesisVerified();
+    }
+
+    /// @dev Returns the EIP-2935 hash of a past Tempo block, reverting with
+    ///      InvalidTempoBlockNumber if the block is in the future or outside the history window.
+    function _anchorBlockHash(uint64 blockNumber) internal view returns (bytes32 hash) {
+        if (blockNumber > block.number) revert InvalidTempoBlockNumber();
+        hash = getBlockHash(blockNumber);
+        if (hash == bytes32(0)) revert InvalidTempoBlockNumber();
     }
 
     /// @dev Advances settlement, then prunes.

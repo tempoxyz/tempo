@@ -49,6 +49,7 @@ itertools.workspace = true
 rand_08.workspace = true
 rand.workspace = true
 rayon.workspace = true
+reth-chainspec.workspace = true
 reth-db.workspace = true
 reth-db-api.workspace = true
 reth-provider.workspace = true
@@ -62,6 +63,7 @@ tokio.workspace = true
 
 tempo-alloy.workspace = true
 
+zone-evm.workspace = true
 zone-primitives.workspace = true
 zone-precompiles = { workspace = true, features = ["std"] }
 zone-p2p.workspace = true
@@ -79,7 +81,10 @@ rustls = { version = "0.23", features = ["aws-lc-rs"] }
 [dev-dependencies]
 base64.workspace = true
 zone-chainspec = { workspace = true, features = ["test-utils"] }
+zone-sequencer = { workspace = true, features = ["test-utils"] }
+zone-spf.workspace = true
 tempfile.workspace = true
+test-case.workspace = true
 
 [[bin]]
 name = "tempo-zone-xtask"

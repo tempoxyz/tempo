@@ -39,4 +39,11 @@ contract VerifierTest is Test {
         assertTrue(ok);
     }
 
+    /// @notice Verifies the stub verifier accepts arbitrary history proofs.
+    function test_verifyGenesis_returnsTrue() public {
+        Verifier verifier = new Verifier();
+
+        assertTrue(verifier.verifyGenesis(1, 1, bytes32("anchor"), "proof"));
+    }
+
 }

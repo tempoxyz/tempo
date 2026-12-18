@@ -193,6 +193,7 @@ just create-zone my-zone alphausd
 This creates `generated/my-zone/` containing:
 - **`genesis.json`** — Zone L2 genesis state (system contracts, fee token, chain ID, etc.)
 - **`zone.json`** — Deployment metadata (portal address, zone ID, anchor block, `zoneFactory`, public `admin` / `sequencer` addresses, and optional saved keys/router metadata)
+- **`zone-creation-proofs.json`** — For portals created from T16 only: the Tempo headers and portal proofs the canonical genesis is derived from. Keep it until batch 1 settles and pass it to the sequencer with `--sequencer.creation-proofs`
 
 This initial token controls the first L1 TIP-20 the portal accepts and mirrors onto the zone. The zone's fee token in genesis remains `pathUSD`.
 
@@ -960,6 +961,7 @@ cast code 0x5A4d000000000000000000000000000000000000 --rpc-url "$ETH_RPC_URL"
 | `--sequencer-key-file` | (required for sequencing) | Owner-readable file or FIFO containing the sequencer private key |
 | `--sequencer.enable-prover` | false | Require Nitro-attested SPF validation before settlement; requires a sequencer and is rejected on `rpc_only` P2P followers |
 | `--sequencer.prover-address` | (optional) | Repeatable `HARDFORK=HOST:PORT` assignment selected by the live L1 fork; missing forks stop proving and the readiness gauge flags current/next-72-hour gaps. Each endpoint is authenticated with its fork's PCRs from the Zone genesis `zoneVerifier` field, or the compiled-in ones if it sets none |
+| `--sequencer.creation-proofs` | (optional) | `zone-creation-proofs.json` written by `create-zone` or `generate-zone-genesis` for a portal created from T16. The sequencer checks its genesis against it before block 1, and the first batch's witness carries its proofs. Without it, both fetch the proofs from the Tempo RPC, which serves them only for recent blocks |
 | `--deposits.allowlist` | false | Bounce deposits whose L1 sender or zone recipient is missing from `<datadir>/deposit-allowlist.json`, and reject zone transfers unless both parties are listed; see [Sequencer deposit allowlist](#sequencer-deposit-allowlist) |
 | `--deposits.allowlist.admin` | (required with `--deposits.allowlist`) | Address whose EIP-712 signatures authorize `zoneAdmin` allowlist writes; on an `rpc_only` follower, enables relaying them to the sequencers |
 | `--deposit-decryption-keys-file` | (optional) | File containing additional historical or pre-provisioned deposit decryption keys, one hex key per line |
@@ -980,6 +982,7 @@ cast code 0x5A4d000000000000000000000000000000000000 --rpc-url "$ETH_RPC_URL"
 | `SEQUENCER_KEY` | For short-lived tooling | Sequencer private key for `just create-zone` and xtasks; not accepted by the node |
 | `SEQUENCER_KEY_FILE` | For sequencing | Owner-readable file or FIFO containing the sequencer private key |
 | `SEQUENCER_ENABLE_PROVER` | No | Require Nitro-attested SPF validation before settlement; sequencers only |
+| `SEQUENCER_CREATION_PROOFS` | No | Same as `--sequencer.creation-proofs` |
 | `SEQUENCER_PROVER_ADDRESS` | No | Comma-separated `HARDFORK=HOST:PORT` assignments; see the [prover upgrade runbook](../bin/prover/enclave/README.md#upgrading-across-an-l1-hardfork) |
 | `DEPOSITS_ALLOWLIST` | No | Same as `--deposits.allowlist` |
 | `DEPOSITS_ALLOWLIST_ADMIN` | With `DEPOSITS_ALLOWLIST` | Same as `--deposits.allowlist.admin` |

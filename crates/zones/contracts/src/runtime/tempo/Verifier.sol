@@ -37,4 +37,19 @@ contract Verifier is IVerifier {
         return true;
     }
 
+    /// @inheritdoc IVerifier
+    function verifyGenesis(
+        uint32,
+        uint64,
+        bytes32,
+        bytes calldata
+    )
+        external
+        pure
+        override
+        returns (bool)
+    {
+        return true;
+    }
+
 }
