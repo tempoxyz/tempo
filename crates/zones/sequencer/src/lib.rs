@@ -231,9 +231,15 @@ async fn connect_l1_provider(
         .wallet(signer)
         .connect_client(client)
         .erased();
-    let l1_chain = Chain::from_id(provider.get_chain_id().await?);
+    let l1_chain = match provider.get_chain_id().await {
+        Ok(chain_id) => Some(Chain::from_id(chain_id)),
+        Err(error) => {
+            tracing::warn!(%error, "Failed to fetch L1 chain ID; keeping the default poll interval");
+            None
+        }
+    };
     if !provider.client().is_local()
-        && let Some(avg_block_time) = l1_chain.average_blocktime_hint()
+        && let Some(avg_block_time) = l1_chain.and_then(|chain| chain.average_blocktime_hint())
     {
         provider
             .client()
@@ -342,6 +348,32 @@ mod tests {
             connections.load(Ordering::SeqCst) >= 2,
             "provider should have opened a replacement WSS connection"
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn l1_provider_connects_when_chain_id_lookup_exhausts_reissues() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+
+        // Every connection closes after reading `eth_chainId` without answering it, so the lookup
+        // can only end with Alloy giving up after its reissue limit.
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(stream).await.unwrap();
+                ws.next().await;
+            }
+        });
+
+        timeout(
+            Duration::from_secs(10),
+            connect_l1_provider(&url, Duration::from_millis(10), PrivateKeySigner::random()),
+        )
+        .await
+        .unwrap()
+        .expect("chain ID lookup only tunes polling and must not fail startup");
 
         server.abort();
     }
