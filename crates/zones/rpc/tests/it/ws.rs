@@ -11,7 +11,11 @@ use tempo_contracts::precompiles::account_keychain::IAccountKeychain::{
     KeyInfo, SignatureType as KeyInfoSignatureType,
 };
 use tempo_primitives::transaction::tt_signature::{KeychainSignature, TempoSignature};
-use tokio::sync::Notify;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::Notify,
+};
 use tokio_tungstenite::{connect_async, tungstenite};
 use zone_rpc::{
     RedactedRpcConfig,
@@ -43,6 +47,8 @@ struct MockZoneRpcApi {
     log_subscriptions_fail: bool,
     blocking_rpc_started: Option<Arc<Notify>>,
     commitments: Mutex<HashMap<Address, B256>>,
+    /// Length of the string `zone_getEncryptionKey` returns, or `0` for an error.
+    large_result_len: usize,
 }
 
 impl MockZoneRpcApi {
@@ -65,6 +71,7 @@ impl MockZoneRpcApi {
             log_subscriptions_fail: false,
             blocking_rpc_started: None,
             commitments: Mutex::default(),
+            large_result_len: 0,
         }
     }
 
@@ -87,6 +94,7 @@ impl MockZoneRpcApi {
             log_subscriptions_fail: false,
             blocking_rpc_started: None,
             commitments: Mutex::default(),
+            large_result_len: 0,
         }
     }
 
@@ -98,6 +106,7 @@ impl MockZoneRpcApi {
             log_subscriptions_fail: false,
             blocking_rpc_started: None,
             commitments: Mutex::default(),
+            large_result_len: 0,
         }
     }
 
@@ -276,7 +285,13 @@ impl ZoneRpcApi for MockZoneRpcApi {
     }
 
     fn zone_get_encryption_key(&self, _auth: zone_rpc::auth::AuthContext) -> BoxFut<'_> {
-        Box::pin(async { Err(zone_rpc::types::JsonRpcError::internal("not implemented")) })
+        let len = self.large_result_len;
+        Box::pin(async move {
+            if len == 0 {
+                return Err(zone_rpc::types::JsonRpcError::internal("not implemented"));
+            }
+            zone_rpc::types::to_raw(&"x".repeat(len))
+        })
     }
 }
 
@@ -298,16 +313,17 @@ impl TestContext {
     }
 
     async fn start_shared(api: Arc<MockZoneRpcApi>) -> Self {
-        Self::start_shared_with_max_response_size(api, 160 * 1024 * 1024).await
+        Self::start_shared_with_limits(api, 160 * 1024 * 1024, 500).await
     }
 
     async fn start_with_max_response_size(api: MockZoneRpcApi, max_response_size: usize) -> Self {
-        Self::start_shared_with_max_response_size(Arc::new(api), max_response_size).await
+        Self::start_shared_with_limits(Arc::new(api), max_response_size, 500).await
     }
 
-    async fn start_shared_with_max_response_size(
+    async fn start_shared_with_limits(
         api: Arc<MockZoneRpcApi>,
         max_response_size: usize,
+        max_connections: u32,
     ) -> Self {
         let signer = PrivateKeySigner::random();
         let config = RedactedRpcConfig {
@@ -316,6 +332,7 @@ impl TestContext {
             chain_id: CHAIN_ID,
             max_auth_token_validity: zone_rpc::auth::DEFAULT_MAX_AUTH_TOKEN_VALIDITY,
             max_response_size,
+            max_connections,
             zone_portal: Address::ZERO,
         };
         let addr = start_redacted_rpc(config, api).await.unwrap();
@@ -336,6 +353,16 @@ impl TestContext {
 
     fn ws_url(&self) -> String {
         format!("ws://{}", self.addr)
+    }
+
+    /// Send an authenticated JSON-RPC request over HTTP.
+    fn http_request(&self, body: String) -> impl Future<Output = reqwest::Response> + 'static {
+        let request = reqwest::Client::new()
+            .post(format!("http://{}", self.addr))
+            .header("x-authorization-token", self.build_token())
+            .body(body)
+            .send();
+        async move { request.await.expect("http request failed") }
     }
 }
 
@@ -381,6 +408,56 @@ async fn connect_with_token(
         .unwrap();
 
     connect_async(req).await.map(|(ws, _)| ws)
+}
+
+/// Send an HTTP request over a raw TCP connection that declares `content_length` but writes only
+/// `body`, without reading the response.
+async fn raw_http_request(
+    addr: std::net::SocketAddr,
+    token: Option<&str>,
+    content_length: usize,
+    body: &str,
+) -> TcpStream {
+    let token = token
+        .map(|token| format!("x-authorization-token: {token}\r\n"))
+        .unwrap_or_default();
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "POST / HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\n\
+                 content-length: {content_length}\r\n{token}\r\n{body}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    stream
+}
+
+/// Read the status line of the HTTP response on `stream`.
+async fn read_status_line(stream: &mut TcpStream) -> String {
+    let mut response = Vec::new();
+    while !response.windows(2).any(|window| window == b"\r\n") {
+        let mut buf = [0; 256];
+        let read = stream.read(&mut buf).await.unwrap();
+        assert_ne!(read, 0, "connection closed before the status line");
+        response.extend_from_slice(&buf[..read]);
+    }
+    let response = String::from_utf8(response).unwrap();
+    response.lines().next().unwrap().to_string()
+}
+
+/// Read the next text message on `ws`, skipping pings, as a JSON-RPC response.
+async fn next_text_response(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+) -> Value {
+    loop {
+        match ws.next().await.expect("session closed").unwrap() {
+            tungstenite::Message::Ping(_) => continue,
+            message => return parse_response(message),
+        }
+    }
 }
 
 /// Parse a JSON-RPC response from a WS text message.
@@ -551,6 +628,202 @@ async fn ws_batch_response_limit_is_aggregate() {
         resp["error"]["data"],
         format!("Exceeded max limit of {max_response_size}")
     );
+}
+
+const TOO_MANY_CONNECTIONS: &str = "Too many connections. Please try again later.";
+
+#[tokio::test]
+async fn http_reads_request_bodies_without_a_permit() {
+    let ctx =
+        TestContext::start_shared_with_limits(Arc::new(MockZoneRpcApi::default()), 1 << 20, 1)
+            .await;
+
+    // An unauthenticated request is rejected before its body is read.
+    let mut unauthenticated = raw_http_request(ctx.addr, None, 100, "").await;
+    assert_eq!(
+        read_status_line(&mut unauthenticated).await,
+        "HTTP/1.1 401 Unauthorized"
+    );
+
+    // A stalled body holds no permit, so the only permit still serves another request.
+    let mut stalled = raw_http_request(ctx.addr, Some(&ctx.build_token()), 100, "{").await;
+    let response = ctx.http_request(jsonrpc("eth_blockNumber", 1)).await;
+    assert_eq!(response.status(), 200);
+    let response: Value = response.json().await.unwrap();
+    assert_eq!(response["result"], "0x42");
+
+    // The stalled body times out.
+    tokio::time::pause();
+    assert_eq!(
+        read_status_line(&mut stalled).await,
+        "HTTP/1.1 408 Request Timeout"
+    );
+}
+
+#[tokio::test]
+async fn http_requests_hold_their_permit_until_they_time_out() {
+    let started = Arc::new(Notify::new());
+    let api = MockZoneRpcApi {
+        blocking_rpc_started: Some(started.clone()),
+        ..Default::default()
+    };
+    let ctx = TestContext::start_shared_with_limits(Arc::new(api), 1 << 20, 1).await;
+
+    let blocked = tokio::spawn(ctx.http_request(jsonrpc_with_params(
+        "eth_sendRawTransactionSync",
+        json!(["0x00"]),
+        1,
+    )));
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("blocking RPC was not dispatched");
+    let response = ctx.http_request(jsonrpc("eth_blockNumber", 2)).await;
+    assert_eq!(response.status(), 429);
+    assert_eq!(response.text().await.unwrap(), TOO_MANY_CONNECTIONS);
+
+    tokio::time::pause();
+    let response: Value = blocked.await.unwrap().json().await.unwrap();
+    assert_eq!(response["error"]["code"], -32603);
+    assert_eq!(response["error"]["message"], "request timed out");
+    let response = ctx.http_request(jsonrpc("eth_blockNumber", 3)).await;
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn http_responses_hold_their_permit_until_written() {
+    let api = MockZoneRpcApi {
+        large_result_len: 16 << 20,
+        ..Default::default()
+    };
+    let ctx = TestContext::start_shared_with_limits(Arc::new(api), 32 << 20, 1).await;
+
+    // The client never reads its response, so the server's writes stall.
+    let body = jsonrpc("zone_getEncryptionKey", 1);
+    let _unread = raw_http_request(ctx.addr, Some(&ctx.build_token()), body.len(), &body).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while ctx
+            .http_request(jsonrpc("eth_blockNumber", 2))
+            .await
+            .status()
+            != 429
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the unread response did not take the permit");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let response = ctx.http_request(jsonrpc("eth_blockNumber", 3)).await;
+    assert_eq!(response.status(), 429);
+
+    // The stalled connection is closed, which releases the permit.
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    let response = ctx.http_request(jsonrpc("eth_blockNumber", 4)).await;
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn http_and_ws_have_separate_connection_limits() {
+    let ctx =
+        TestContext::start_shared_with_limits(Arc::new(MockZoneRpcApi::default()), 1 << 20, 1)
+            .await;
+    let mut ws = connect_with_header(&ctx).await;
+
+    // The session holds the only WebSocket permit; HTTP requests have their own.
+    let response = ctx.http_request(jsonrpc("eth_blockNumber", 1)).await;
+    assert_eq!(response.status(), 200);
+    let err = connect_with_token(&ctx.ws_url(), ctx.addr, &ctx.build_token())
+        .await
+        .expect_err("a second session exceeds the connection limit");
+    let tungstenite::Error::Http(response) = err else {
+        panic!("expected HTTP error, got {err:?}");
+    };
+    assert_eq!(response.status(), 429);
+    assert_eq!(
+        response.body().as_deref(),
+        Some(TOO_MANY_CONNECTIONS.as_bytes())
+    );
+
+    // Closing the session releases its permit.
+    ws.close(None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while connect_with_token(&ctx.ws_url(), ctx.addr, &ctx.build_token())
+            .await
+            .is_err()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for the closed session to release its permit");
+}
+
+#[tokio::test]
+async fn ws_closes_sessions_that_stop_answering_pings() {
+    let ctx =
+        TestContext::start_shared_with_limits(Arc::new(MockZoneRpcApi::default()), 1 << 20, 1)
+            .await;
+    // A client that never reads never answers the server's pings.
+    let _silent = connect_with_header(&ctx).await;
+
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    connect_with_token(&ctx.ws_url(), ctx.addr, &ctx.build_token())
+        .await
+        .expect("the idle session released its permit");
+}
+
+#[tokio::test]
+async fn ws_pings_keep_sessions_open() {
+    let ctx = TestContext::start(MockZoneRpcApi::default()).await;
+    let mut ws = connect_with_header(&ctx).await;
+
+    // Reading answers each ping, which keeps the session open past the idle timeout.
+    tokio::time::pause();
+    for _ in 0..3 {
+        let message = tokio::time::timeout(Duration::from_secs(60), ws.next())
+            .await
+            .expect("timed out waiting for a ping")
+            .expect("session closed")
+            .unwrap();
+        assert!(
+            matches!(message, tungstenite::Message::Ping(_)),
+            "{message:?}"
+        );
+    }
+    ws.send(tungstenite::Message::Text(
+        jsonrpc("eth_blockNumber", 1).into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(next_text_response(&mut ws).await["result"], "0x42");
+}
+
+#[tokio::test]
+async fn ws_calls_time_out() {
+    let started = Arc::new(Notify::new());
+    let api = MockZoneRpcApi {
+        blocking_rpc_started: Some(started.clone()),
+        ..Default::default()
+    };
+    let ctx = TestContext::start(api).await;
+    let mut ws = connect_with_header(&ctx).await;
+
+    ws.send(tungstenite::Message::Text(
+        jsonrpc_with_params("eth_sendRawTransactionSync", json!(["0x00"]), 1).into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("blocking RPC was not dispatched");
+
+    tokio::time::pause();
+    let response = next_text_response(&mut ws).await;
+    assert_eq!(response["id"], 1);
+    assert_eq!(response["error"]["code"], -32603);
+    assert_eq!(response["error"]["message"], "request timed out");
 }
 
 #[tokio::test]

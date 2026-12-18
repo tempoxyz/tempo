@@ -7,17 +7,33 @@
 
 use axum::{
     Router,
-    body::Bytes,
-    extract::State,
+    body::{Body, Bytes},
+    extract::{FromRequest, Request, State},
     http::{HeaderMap, StatusCode, header},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
-use std::{io, sync::Arc, time::Instant};
+use metrics::Counter;
+use std::{
+    convert::Infallible,
+    future::Future,
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+    time::{Duration, Instant},
+};
 use tempo_contracts::precompiles::account_keychain::IAccountKeychain::{
     KeyInfo, SignatureType as KeyInfoSignatureType,
 };
 use tempo_primitives::transaction::tt_signature::TempoSignature;
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpListener, TcpStream},
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::Sleep,
+};
 use tracing::info;
 
 use crate::{
@@ -25,13 +41,23 @@ use crate::{
     config::RedactedRpcConfig,
     error::{AuthError, AuthenticateError},
     handlers::{self, ZoneRpcApi},
-    metrics::{RedactedRpcAuthMetrics, RedactedRpcCallMetrics},
+    metrics::{RedactedRpcAuthMetrics, RedactedRpcCallMetrics, RedactedRpcConnectionMetrics},
     types::{JsonRpcError, JsonRpcRequest, JsonRpcResponse},
     ws::handle_ws_upgrade,
 };
 
 /// Maximum number of requests in a single JSON-RPC batch.
 pub(crate) const MAX_BATCH_SIZE: usize = 100;
+/// Deadline for reading and dispatching an HTTP request, and for each WebSocket call.
+///
+/// Longer than reth's default `rpc.send-raw-transaction-sync-timeout` (30s), so
+/// `eth_sendRawTransactionSync` reports its own timeout first.
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a write to a connection may make no progress before the connection is closed.
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Size of the chunks an HTTP response body is handed to hyper in, so its permit is held until
+/// hyper has buffered the last one.
+const RESPONSE_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Shared state for the redacted RPC server.
 #[derive(Clone)]
@@ -42,6 +68,12 @@ pub struct RpcState {
     pub api: Arc<dyn ZoneRpcApi>,
     /// Authentication failure metric for the redacted RPC.
     auth_metrics: RedactedRpcAuthMetrics,
+    /// Permits for in-flight HTTP requests, held from dispatch until the response is buffered.
+    http_permits: Arc<Semaphore>,
+    /// Permits for open WebSocket sessions, separate from HTTP like reth's HTTP and WS servers.
+    pub(crate) ws_permits: Arc<Semaphore>,
+    /// Connection limit metrics for the redacted RPC.
+    pub(crate) connection_metrics: RedactedRpcConnectionMetrics,
 }
 
 /// Start the redacted zone RPC server.
@@ -51,12 +83,16 @@ pub struct RpcState {
 pub async fn start_redacted_rpc(
     config: RedactedRpcConfig,
     api: Arc<dyn ZoneRpcApi>,
-) -> eyre::Result<std::net::SocketAddr> {
+) -> eyre::Result<SocketAddr> {
     let listen_addr = config.listen_addr;
+    let max_connections = config.max_connections as usize;
     let state = Arc::new(RpcState {
         config,
         api,
         auth_metrics: RedactedRpcAuthMetrics::default(),
+        http_permits: Arc::new(Semaphore::new(max_connections)),
+        ws_permits: Arc::new(Semaphore::new(max_connections)),
+        connection_metrics: RedactedRpcConnectionMetrics::default(),
     });
 
     let app = Router::new()
@@ -64,13 +100,13 @@ pub async fn start_redacted_rpc(
         .route("/", get(handle_ws_upgrade))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(listen_addr).await?;
+    let listener = TcpListener::bind(listen_addr).await?;
     let local_addr = listener.local_addr()?;
 
     info!(target: "zone::rpc", %local_addr, "Starting redacted zone RPC server");
 
     tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, app).await {
+        if let Err(err) = axum::serve(WriteStallListener(listener), app).await {
             tracing::error!(target: "zone::rpc", %err, "Redacted RPC server failed");
         }
     });
@@ -81,16 +117,48 @@ pub async fn start_redacted_rpc(
 /// Pre-serialized JSON-RPC response body.
 pub(crate) struct RpcResult(String);
 
-impl IntoResponse for RpcResult {
-    fn into_response(self) -> axum::response::Response {
-        ([(header::CONTENT_TYPE, "application/json")], self.0).into_response()
-    }
-}
-
 impl RpcResult {
     fn single(response: JsonRpcResponse, max_response_size: usize) -> Self {
         Self(serialize_response_with_limit(response, max_response_size))
     }
+
+    /// HTTP response whose body holds `permit` until hyper has buffered its last chunk, so a
+    /// client that stops reading keeps its permit instead of parking the body without one.
+    fn into_response_holding(self, permit: OwnedSemaphorePermit) -> Response {
+        let len = self.0.len();
+        let chunks = futures::stream::unfold(
+            (Bytes::from(self.0), permit),
+            |(mut body, permit)| async move {
+                (!body.is_empty()).then(|| {
+                    let chunk = body.split_to(body.len().min(RESPONSE_CHUNK_SIZE));
+                    (Ok::<_, Infallible>(chunk), (body, permit))
+                })
+            },
+        );
+        (
+            [
+                (header::CONTENT_TYPE, "application/json".to_string()),
+                (header::CONTENT_LENGTH, len.to_string()),
+            ],
+            Body::from_stream(chunks),
+        )
+            .into_response()
+    }
+}
+
+/// Takes a permit from `permits`, or returns the `429` reth's RPC server sends past
+/// `rpc.max-connections` and counts it in `rejected`.
+pub(crate) fn try_acquire_permit(
+    permits: &Arc<Semaphore>,
+    rejected: &Counter,
+) -> Result<OwnedSemaphorePermit, (StatusCode, &'static str)> {
+    permits.clone().try_acquire_owned().map_err(|_| {
+        rejected.increment(1);
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many connections. Please try again later.",
+        )
+    })
 }
 
 fn serialize_response(response: JsonRpcResponse) -> String {
@@ -260,11 +328,15 @@ pub(crate) async fn dispatch_request(
 }
 
 /// Main HTTP RPC handler — authenticates, dispatches, returns response.
+///
+/// The caller is authenticated from the headers before the body is read, and the body is read
+/// before a permit is taken, so slow or unauthenticated senders hold no permit.
 async fn handle_rpc(
     State(state): State<Arc<RpcState>>,
     headers: HeaderMap,
-    body: Bytes,
-) -> impl IntoResponse {
+    request: Request,
+) -> Response {
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
     let auth = match authenticate(&headers, &state.config, state.api.as_ref()).await {
         Ok(auth) => auth,
         Err(e) => {
@@ -276,6 +348,14 @@ async fn handle_rpc(
         }
     };
 
+    let body = match tokio::time::timeout_at(deadline, Bytes::from_request(request, &state)).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(rejection)) => return rejection.into_response(),
+        Err(_) => {
+            state.connection_metrics.timed_out_total.increment(1);
+            return StatusCode::REQUEST_TIMEOUT.into_response();
+        }
+    };
     let body_str = match std::str::from_utf8(&body) {
         Ok(s) => s,
         Err(_) => {
@@ -283,14 +363,30 @@ async fn handle_rpc(
         }
     };
 
-    process_rpc_text(
-        body_str,
-        &auth,
-        state.api.as_ref(),
-        state.config.max_response_size,
+    let permit = match try_acquire_permit(
+        &state.http_permits,
+        &state.connection_metrics.http_rejected_total,
+    ) {
+        Ok(permit) => permit,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let max_response_size = state.config.max_response_size;
+    let result = tokio::time::timeout_at(
+        deadline,
+        process_rpc_text(body_str, &auth, state.api.as_ref(), max_response_size),
     )
     .await
-    .into_response()
+    .unwrap_or_else(|_| {
+        state.connection_metrics.timed_out_total.increment(1);
+        RpcResult::single(
+            JsonRpcResponse::error(
+                serde_json::Value::Null,
+                JsonRpcError::internal("request timed out"),
+            ),
+            max_response_size,
+        )
+    });
+    result.into_response_holding(permit)
 }
 
 /// Authenticate the request using the `X-Authorization-Token` header.
@@ -428,6 +524,104 @@ pub(crate) fn validate_keychain_key_info(key_info: &KeyInfo) -> Result<(), Authe
     Ok(())
 }
 
+/// TCP listener whose connections close once a write stalls for [`WRITE_STALL_TIMEOUT`], so a
+/// client that stops reading releases its HTTP permit or WebSocket session.
+struct WriteStallListener(TcpListener);
+
+impl axum::serve::Listener for WriteStallListener {
+    type Io = WriteStallStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, addr) = axum::serve::Listener::accept(&mut self.0).await;
+        (
+            WriteStallStream {
+                stream,
+                stalled: None,
+            },
+            addr,
+        )
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
+/// TCP stream whose writes fail with [`io::ErrorKind::TimedOut`] after making no progress for
+/// [`WRITE_STALL_TIMEOUT`].
+struct WriteStallStream {
+    stream: TcpStream,
+    /// Started when a write first returns `Pending`, cleared when one makes progress.
+    stalled: Option<Pin<Box<Sleep>>>,
+}
+
+impl WriteStallStream {
+    fn poll_progress<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        if poll.is_ready() {
+            self.stalled = None;
+            return poll;
+        }
+        let stalled = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(WRITE_STALL_TIMEOUT)));
+        ready!(stalled.as_mut().poll(cx));
+        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl AsyncRead for WriteStallStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for WriteStallStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.stream).poll_write(cx, buf);
+        this.poll_progress(cx, poll)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.stream).poll_write_vectored(cx, bufs);
+        this.poll_progress(cx, poll)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.stream).poll_flush(cx);
+        this.poll_progress(cx, poll)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.stream).poll_shutdown(cx);
+        this.poll_progress(cx, poll)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -558,6 +752,7 @@ mod tests {
             chain_id: CHAIN_ID,
             max_auth_token_validity: crate::auth::DEFAULT_MAX_AUTH_TOKEN_VALIDITY,
             max_response_size: 160 * 1024 * 1024,
+            max_connections: 500,
             zone_portal: PORTAL,
         }
     }

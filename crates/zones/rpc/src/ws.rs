@@ -32,15 +32,16 @@ use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
 };
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::{
     auth::{self, AuthContext, AuthError, AuthSigner},
     error::AuthenticateError,
     handlers::ZoneRpcApi,
     server::{
-        MAX_BATCH_SIZE, RpcState, append_batch_response, authenticate_token, dispatch_request,
-        ensure_not_retired_root, serialize_response_with_limit, validate_keychain_key_info,
+        MAX_BATCH_SIZE, REQUEST_TIMEOUT, RpcState, append_batch_response, authenticate_token,
+        dispatch_request, ensure_not_retired_root, serialize_response_with_limit,
+        try_acquire_permit, validate_keychain_key_info,
     },
     subscription::WsSubscriptionStream,
     types::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, to_raw},
@@ -52,6 +53,11 @@ const MAX_WS_MESSAGE_SIZE: usize = 1 << 20;
 const MAX_WS_OUTBOUND_QUEUE: usize = 1024;
 /// Maximum number of active or pending subscriptions per WebSocket session.
 const MAX_WS_SUBSCRIPTIONS: usize = 32;
+/// Interval at which the server pings each WebSocket session.
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a session may wait for its next frame, including the pongs to
+/// [`WS_PING_INTERVAL`] pings, before it is closed.
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 type NotificationTx = mpsc::Sender<String>;
 type CloseSessionTx = watch::Sender<bool>;
@@ -370,7 +376,18 @@ async fn dispatch_ws_request(
         "eth_unsubscribe" => {
             WsDispatchResult::response_only(handle_unsubscribe(req, session).await)
         }
-        _ => WsDispatchResult::response_only(dispatch_request(req, auth, state.api.as_ref()).await),
+        _ => {
+            let response = tokio::time::timeout(
+                REQUEST_TIMEOUT,
+                dispatch_request(req, auth, state.api.as_ref()),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                state.connection_metrics.timed_out_total.increment(1);
+                JsonRpcResponse::error(req.id.clone(), JsonRpcError::internal("request timed out"))
+            });
+            WsDispatchResult::response_only(response)
+        }
     }
 }
 
@@ -528,7 +545,8 @@ fn ensure_signed_configuration(
     }
 }
 
-/// WebSocket upgrade handler — authenticates via header or `?token=` query param.
+/// WebSocket upgrade handler — authenticates via header or `?token=` query param, then takes a
+/// WebSocket session permit held until the session ends.
 pub(crate) async fn handle_ws_upgrade(
     State(state): State<Arc<RpcState>>,
     headers: HeaderMap,
@@ -553,9 +571,19 @@ pub(crate) async fn handle_ws_upgrade(
             return (e.status_code(), "").into_response();
         }
     };
+    let permit = match try_acquire_permit(
+        &state.ws_permits,
+        &state.connection_metrics.ws_rejected_total,
+    ) {
+        Ok(permit) => permit,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     ws.max_message_size(MAX_WS_MESSAGE_SIZE)
-        .on_upgrade(move |socket| handle_ws_session(socket, auth, state))
+        .on_upgrade(move |socket| async move {
+            handle_ws_session(socket, auth, state).await;
+            drop(permit);
+        })
         .into_response()
 }
 
@@ -570,8 +598,19 @@ async fn handle_ws_session(
     let (notifications, mut outbound) = mpsc::channel::<String>(MAX_WS_OUTBOUND_QUEUE);
     let (close_session, close_session_rx) = watch::channel(false);
     let writer = tokio::spawn(async move {
-        while let Some(message) = outbound.recv().await {
-            if ws_sender.send(Message::Text(message.into())).await.is_err() {
+        let mut ping = tokio::time::interval_at(
+            tokio::time::Instant::now() + WS_PING_INTERVAL,
+            WS_PING_INTERVAL,
+        );
+        loop {
+            let message = tokio::select! {
+                message = outbound.recv() => match message {
+                    Some(message) => Message::Text(message.into()),
+                    None => break,
+                },
+                _ = ping.tick() => Message::Ping(Default::default()),
+            };
+            if ws_sender.send(message).await.is_err() {
                 break;
             }
         }
@@ -609,7 +648,12 @@ async fn handle_ws_session(
     };
     let handle_messages = async {
         loop {
-            let text = match ws_receiver.next().await {
+            let Ok(message) = tokio::time::timeout(WS_IDLE_TIMEOUT, ws_receiver.next()).await
+            else {
+                debug!(target: "zone::rpc", "ws session idle, closing");
+                break;
+            };
+            let text = match message {
                 Some(Ok(Message::Text(text))) => text,
                 Some(Ok(Message::Binary(bytes))) => match std::str::from_utf8(&bytes) {
                     Ok(text) => text.into(),
@@ -631,7 +675,8 @@ async fn handle_ws_session(
                     }
                 },
                 Some(Ok(Message::Close(_))) | None => break,
-                Some(Ok(_)) => continue, // Ping/Pong handled by axum
+                // Pings are answered by axum; pongs only reset the idle timeout.
+                Some(Ok(_)) => continue,
                 Some(Err(err)) => {
                     warn!(target: "zone::rpc", %err, "ws recv error");
                     break;
