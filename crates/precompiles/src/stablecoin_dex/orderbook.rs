@@ -699,11 +699,12 @@ pub fn tick_to_price(tick: i16) -> u32 {
 /// # Errors
 /// - `TickOutOfBounds` — price is outside `[MIN_PRICE, MAX_PRICE]`
 pub fn price_to_tick(price: u32) -> Result<i16> {
+    // i64 so prices near `u32::MAX` can't overflow; truncating to i16 matches the old wrapping output
+    let tick = (i64::from(price) - i64::from(PRICE_SCALE)) as i16;
     if !(MIN_PRICE..=MAX_PRICE).contains(&price) {
-        let invalid_tick = (price as i32 - PRICE_SCALE as i32) as i16;
-        return Err(StablecoinDEXError::tick_out_of_bounds(invalid_tick).into());
+        return Err(StablecoinDEXError::tick_out_of_bounds(tick).into());
     }
-    Ok((price as i32 - PRICE_SCALE as i32) as i16)
+    Ok(tick)
 }
 
 /// Validates that a tick is aligned to [`TICK_SPACING`].
