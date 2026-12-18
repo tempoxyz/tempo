@@ -1,7 +1,4 @@
-//! ZoneIdentity across the T14 to T15 transition: the predeploy appears at T15, the registrar and
-//! org admins configure orgs through zone transactions, and once the portal admin's L1 config turns
-//! enforcement on, org edges gate transfers and each org's Tempo targets gate deposits and
-//! withdrawals. An org's admin and readers read its members' private state and its own events.
+//! ZoneIdentity policy across the T14 to T15 transition and through settlement on a local L1.
 
 use alloy::network::Ethereum;
 use alloy_consensus::BlockHeader as _;
@@ -19,23 +16,25 @@ use tempo_contracts::{
     precompiles::ITIP20,
     zones::{
         IZoneIdentity, IZoneOutbox, Unauthorized, ZONE_IDENTITY_ADDRESS, ZONE_OUTBOX_ADDRESS,
-        ZoneIdentityError,
+        ZoneIdentityError, ZonePortal,
     },
 };
 use tempo_precompiles::PATH_USD_ADDRESS;
+use tempo_primitives::transaction::calc_gas_balance_spending;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
 use zone_chainspec::{ZoneChainSpec, test_utils::set_tempo_fork};
 
 use crate::utils::{
-    DEFAULT_TIMEOUT, L1Fixture, WITHDRAWAL_TX_GAS, ZoneTestNode, build_auth_token, now_secs,
-    signer_at, start_local_zone_with_fixture_and_withdrawal_batch_interval, start_redacted_rpc_url,
+    DEFAULT_TIMEOUT, L1_TIMEOUT, L1Fixture, L1TestNode, WITHDRAWAL_TX_GAS, ZoneAccount, ZoneLaunch,
+    ZoneTestNode, build_auth_token, now_secs, signer_at, spawn_sequencer,
+    start_local_zone_with_fixture_and_withdrawal_batch_interval, start_redacted_rpc_url,
 };
 
 /// A WebSocket connection to the redacted RPC.
 type RedactedWs =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// pathUSD each zone account receives before T15, for fees and transfers.
+/// pathUSD used to fund an account for fees and transfers.
 const FUNDING: u128 = 100_000_000;
 
 /// A zone account with a provider that signs as it.
@@ -73,6 +72,25 @@ impl Party {
             .gas_limit(WITHDRAWAL_TX_GAS)
             .gas_price(u128::from(TEMPO_T0_BASE_FEE));
         Ok(self.provider.send_transaction(request).await?)
+    }
+
+    /// Waits for the live zone to mine the call and returns the pathUSD spent on gas.
+    async fn execute(&self, to: Address, call: impl SolCall) -> eyre::Result<U256> {
+        let receipt = self
+            .send(to, call)
+            .await?
+            .with_timeout(Some(L1_TIMEOUT))
+            .get_receipt()
+            .await?;
+        eyre::ensure!(
+            receipt.status(),
+            "zone call to {to} reverted: {:?}",
+            receipt.transaction_hash
+        );
+        Ok(calc_gas_balance_spending(
+            receipt.gas_used,
+            receipt.effective_gas_price,
+        ))
     }
 
     async fn transfer(
@@ -178,7 +196,7 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     // A zone block takes the later of its L1 header's timestamp and the wall clock, so an L1 header
     // stamped at activation moves the zone to T15 without waiting for the wall clock.
     let activation = now_secs() + 3600;
-    let mut genesis = zone_node::genesis::genesis_template()?;
+    let mut genesis = zone_chainspec::genesis_template()?;
     set_tempo_fork(&mut genesis, TempoHardfork::T15, activation);
     genesis.config.chain_id = zone_primitives::constants::zone_chain_id(1_337, 1515)?;
     let spec = ZoneChainSpec::from_genesis(genesis.clone())?;
@@ -314,8 +332,8 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
             .await?;
         assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
     }
-    for (org, admin) in org_admins {
-        assert_eq!(registrar.identity().orgAdmin(org).call().await?, admin);
+    for (org, admin) in [(org_a, &admin_a), (org_b, &admin_b)] {
+        assert_eq!(admin.identity().orgAdmin(org).call().await?, admin.address);
     }
     // Only the registrar creates orgs.
     let create = IZoneIdentity::createOrgCall {
@@ -340,7 +358,7 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
     }
     assert_eq!(alice.identity().orgOf(alice.address).call().await?, org_a);
-    // Membership is private to the account, its org's admin and the registrar.
+    // Membership is private to the account and its org's admin and readers.
     let org_of = IZoneIdentity::orgOfCall {
         account: alice.address,
     };
@@ -1117,6 +1135,153 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     assert_eq!(
         read(161, "eth_getBalance", alice.address, "latest").await?,
         read(163, "eth_getBalance", alice.address, "latest").await?
+    );
+    Ok(())
+}
+
+/// Bob starts unfunded, so his withdrawal and fees must come from the cross-org transfer.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cross_org_deposit_transfer_and_settlement() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+    let l1 = L1TestNode::start_at_t15().await?;
+    let portal = l1.deploy_zone().await?;
+    let zone = ZoneTestNode::launch(ZoneLaunch {
+        dev_org: false,
+        ..ZoneLaunch::from_l1(&l1, portal)
+    })
+    .await?;
+    zone.wait_for_l2_tempo_finalized(0, L1_TIMEOUT).await?;
+    let registrar = Party::new(&zone, 160);
+    let admin_a = Party::new(&zone, 161);
+    let admin_b = Party::new(&zone, 162);
+    let alice = Party::new(&zone, 163);
+    let bob = Party::new(&zone, 164);
+    let offramp = signer_at(168).address();
+    // The closed portal and the withdrawing org must both allow the off-ramp.
+    zone.set_allowed_account(offramp, true).await?;
+    let mut depositor = ZoneAccount::from_l1_and_zone(&l1, &zone, portal);
+    l1.fund_user(depositor.address(), 5 * FUNDING).await?;
+
+    // Bootstrap gas before enforcing org policy, without a privileged genesis org.
+    for party in [&registrar, &admin_a, &admin_b] {
+        depositor
+            .deposit_to(party.address, FUNDING, L1_TIMEOUT, &zone)
+            .await?;
+    }
+    let configure = async |enforced| {
+        zone.portal_admin_call(ZonePortal::setIdentityConfigCall {
+            registrar: registrar.address,
+            enforced,
+        })
+        .await
+    };
+    configure(false).await?;
+    let (org_a, org_b) = (1, 2);
+    for (org, admin, member, target, inbound) in [
+        (org_a, &admin_a, alice.address, depositor.address(), true),
+        (org_b, &admin_b, bob.address, offramp, false),
+    ] {
+        registrar
+            .execute(
+                ZONE_IDENTITY_ADDRESS,
+                IZoneIdentity::createOrgCall {
+                    admin: admin.address,
+                },
+            )
+            .await?;
+        assert_eq!(admin.identity().orgAdmin(org).call().await?, admin.address);
+        admin
+            .execute(
+                ZONE_IDENTITY_ADDRESS,
+                IZoneIdentity::addMembersCall {
+                    orgId: org,
+                    accounts: vec![member],
+                },
+            )
+            .await?;
+        admin
+            .execute(
+                ZONE_IDENTITY_ADDRESS,
+                IZoneIdentity::setL1TargetCall {
+                    orgId: org,
+                    target,
+                    tokens: vec![PATH_USD_ADDRESS],
+                    depositFrom: inbound,
+                    withdrawTo: !inbound,
+                },
+            )
+            .await?;
+    }
+    let edge = || IZoneIdentity::setEdgeCall {
+        fromOrg: org_a,
+        toOrg: org_b,
+        tokens: vec![PATH_USD_ADDRESS],
+        allowed: true,
+    };
+    admin_a.execute(ZONE_IDENTITY_ADDRESS, edge()).await?;
+    configure(true).await?;
+    assert_eq!(
+        depositor
+            .deposit_to(alice.address, FUNDING, L1_TIMEOUT, &zone)
+            .await?,
+        U256::from(FUNDING)
+    );
+    assert_transfer(&zone, alice.address, bob.address, false).await?;
+    admin_b.execute(ZONE_IDENTITY_ADDRESS, edge()).await?;
+    let sent = U256::from(FUNDING / 2);
+    let transfer_gas = alice
+        .execute(
+            PATH_USD_ADDRESS,
+            ITIP20::transferCall {
+                to: bob.address,
+                amount: sent,
+            },
+        )
+        .await?;
+    assert_eq!(
+        zone.balance_of(PATH_USD_ADDRESS, alice.address).await?,
+        U256::from(FUNDING) - sent - transfer_gas
+    );
+    assert_eq!(zone.balance_of(PATH_USD_ADDRESS, bob.address).await?, sent);
+
+    let approval_gas = bob
+        .execute(
+            PATH_USD_ADDRESS,
+            ITIP20::approveCall {
+                spender: ZONE_OUTBOX_ADDRESS,
+                amount: U256::MAX,
+            },
+        )
+        .await?;
+    let fee = IZoneOutbox::new(ZONE_OUTBOX_ADDRESS, zone.provider())
+        .calculateWithdrawalFee(0)
+        .call()
+        .await?;
+    let payout = FUNDING / 4;
+    let before = l1.balance_of(PATH_USD_ADDRESS, offramp).await?;
+    let withdrawal_gas = bob
+        .execute(
+            ZONE_OUTBOX_ADDRESS,
+            IZoneOutbox::requestWithdrawal_0Call {
+                token: PATH_USD_ADDRESS,
+                to: offramp,
+                amount: payout,
+                memo: B256::ZERO,
+                gasLimit: 0,
+                zoneFallbackRecipient: bob.address,
+                data: Bytes::new(),
+                revealTo: Bytes::new(),
+            },
+        )
+        .await?;
+    let _sequencer = spawn_sequencer(&l1, &zone, portal, l1.dev_signer()).await;
+    let paid = l1
+        .wait_for_withdrawal_on_l1(portal, offramp, before, payout, L1_TIMEOUT)
+        .await?;
+    assert_eq!(paid, before + U256::from(payout));
+    assert_eq!(
+        zone.balance_of(PATH_USD_ADDRESS, bob.address).await?,
+        sent - approval_gas - U256::from(payout + fee) - withdrawal_gas
     );
     Ok(())
 }

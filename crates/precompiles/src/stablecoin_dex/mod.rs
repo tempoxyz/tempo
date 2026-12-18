@@ -18,6 +18,7 @@ pub use orderbook::{
     base_to_quote, quote_to_base, step_exact_in, step_exact_out, taker_output, tick_to_price,
     validate_order_terms, validate_tick_spacing,
 };
+use tempo_chainspec::constants::moderato::MODERATO_CHAIN_ID;
 use tempo_contracts::precompiles::PATH_USD_ADDRESS;
 pub use tempo_contracts::precompiles::{IStablecoinDEX, StablecoinDEXError, StablecoinDEXEvents};
 
@@ -33,7 +34,7 @@ use crate::{
     tip20_factory::TIP20Factory,
     tip403_registry::{AuthRole, TIP403Registry, is_policy_lookup_error},
 };
-use alloy::primitives::{Address, B256, U256, map::AddressSet};
+use alloy::primitives::{Address, B256, U256, address, map::AddressSet};
 use tempo_precompiles_macros::contract;
 use tempo_primitives::TempoAddressExt;
 
@@ -1028,7 +1029,23 @@ impl StablecoinDEX {
         mut level: TickLevel,
         taker: Address,
     ) -> Result<Option<(TickLevel, Order)>> {
-        debug_assert_eq!(order.book_key(), book_key);
+        // Moderato's AlphaUSD, BetaUSD and ThetaUSD books against pathUSD hold ghost orders (see
+        // `step_exact_in`), which read back as empty orders with a zero book key.
+        // TODO: remove the Moderato exception once testnet is regenesised.
+        debug_assert!(
+            order.book_key() == book_key
+                || self.storage.chain_id() == MODERATO_CHAIN_ID
+                    && [
+                        address!("0x20c0000000000000000000000000000000000001"),
+                        address!("0x20c0000000000000000000000000000000000002"),
+                        address!("0x20c0000000000000000000000000000000000003"),
+                    ]
+                    .into_iter()
+                    .any(|base| compute_book_key(base, PATH_USD_ADDRESS) == book_key),
+            "order {} belongs to book {}, not {book_key}",
+            order.order_id(),
+            order.book_key()
+        );
 
         let orderbook = self.books[book_key].read()?;
         let fill_amount = order.remaining();
@@ -1123,25 +1140,6 @@ impl StablecoinDEX {
                     .tick_level_handler(tick, order.is_bid())
                     .read()?;
                 let new_order = self.orders[new_level.links.head].read_in_book(book_key)?;
-                #[cfg(feature = "fuzz")]
-                antithesis_sdk::assert_always_or_unreachable!(
-                    new_order.tick() == tick
-                        && new_order.is_bid() == order.is_bid()
-                        && if order.is_bid() {
-                            tick < order.tick()
-                        } else {
-                            tick > order.tick()
-                        },
-                    "DEX swap advances to a worse tick whose head order rests there",
-                    &serde_json::json!({
-                        "filled_tick": order.tick(),
-                        "next_tick": tick,
-                        "is_bid": order.is_bid(),
-                        "head_order_id": new_order.order_id().to_string(),
-                        "head_order_tick": new_order.tick(),
-                        "head_order_is_bid": new_order.is_bid(),
-                    })
-                );
 
                 Some((new_level, new_order))
             }
@@ -1164,22 +1162,6 @@ impl StablecoinDEX {
                 .write(level)?;
 
             let new_order = self.orders[order.next()].read_in_book(book_key)?;
-            #[cfg(feature = "fuzz")]
-            antithesis_sdk::assert_always_or_unreachable!(
-                new_order.tick() == order.tick()
-                    && new_order.is_bid() == order.is_bid()
-                    && new_order.remaining() > 0,
-                "DEX next order in a tick level rests at the same tick and side with liquidity left",
-                &serde_json::json!({
-                    "filled_order_id": order.order_id().to_string(),
-                    "tick": order.tick(),
-                    "is_bid": order.is_bid(),
-                    "next_order_id": new_order.order_id().to_string(),
-                    "next_order_tick": new_order.tick(),
-                    "next_order_is_bid": new_order.is_bid(),
-                    "next_order_remaining": new_order.remaining().to_string(),
-                })
-            );
             storage_credits.credit_slots(new_order.maker(), credits);
 
             Some((level, new_order))

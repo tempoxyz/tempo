@@ -37,7 +37,6 @@ zone-checker = { workspace = true, optional = true }
 # reth
 reth-chain-state.workspace = true
 reth-chainspec = { workspace = true, default-features = true }
-reth-consensus.workspace = true
 reth-eth-wire-types.workspace = true
 reth-ethereum = { workspace = true, features = ["cli", "node"], optional = true }
 reth-evm = { workspace = true, features = ["witness"] }
@@ -77,7 +76,7 @@ alloy-network.workspace = true
 alloy-primitives.workspace = true
 alloy-provider = { workspace = true, features = ["ws"] }
 alloy-rlp.workspace = true
-alloy-rpc-client = { workspace = true, default-features = true }
+alloy-rpc-client = { workspace = true, default-features = true, optional = true }
 alloy-transport.workspace = true
 reqwest.workspace = true
 alloy-rpc-types-engine.workspace = true
@@ -100,7 +99,6 @@ metrics.workspace = true
 parking_lot.workspace = true
 serde = { workspace = true, features = ["alloc"] }
 serde_json = { workspace = true, default-features = true }
-antithesis_sdk = { workspace = true, optional = true }
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -139,12 +137,6 @@ url = "2"
 
 [features]
 default = []
-fuzz = [
-  "dep:antithesis_sdk",
-  "antithesis_sdk/full",
-  "zone-checker?/fuzz",
-  "zone-sequencer/fuzz",
-]
 asm-keccak = [
   "alloy/asm-keccak",
   "alloy-primitives/asm-keccak",
@@ -157,6 +149,7 @@ asm-keccak = [
   "reth-evm/asm-keccak",
 ]
 cli = [
+  "dep:alloy-rpc-client",
   "dep:reth-cli-commands",
   "dep:reth-db-api",
   "dep:reth-trie",
@@ -192,7 +185,6 @@ test-utils = [
   "reth-trie?/test-utils",
   "reth-trie-db?/test-utils",
   "reth-chainspec/test-utils",
-  "reth-consensus/test-utils",
   "reth-ethereum?/test-utils",
   "reth-node-builder/test-utils",
   "reth-payload-builder/test-utils",

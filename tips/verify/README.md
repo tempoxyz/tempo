@@ -1,49 +1,15 @@
-# Tempo Specs
+# TIP Reference Contracts
 
-This directory contains Solidity spec verification tests and fuzz harnesses for Tempo's native precompile contracts.
+Solidity reference implementations for TIPs:
 
-`TempoTest.t.sol` assumes the Tempo precompiles already exist in the EVM and fails fast if they are missing.
+- [TIP-1034](../tip-1034.md): `TIP20ChannelReserve`.
+- [TIP-1091](../tip-1091.md): `ZoneFactory` and its `IZone` interfaces.
 
-## Profiles
+`lib/tempo-std` also provides the Solidity interfaces that `cargo xtask check-abi` compares against the Rust precompile ABIs.
 
-The checked-in `foundry.toml` uses two profiles, which default to the Tempo T6 hardfork and run against a Tempo-native EVM with enabled Rust precompiles:
-
-- `default`: config for standard Foundry build/fmt/ABI tasks. Lighter optimizer and fuzz/invariant settings, for quicker output.
-- `fuzz500`: config for extended invariant runs.
-
-## Running Tests
-
-Tests require a Tempo-capable `forge` binary.
-
-Run the full suite:
+## Building
 
 ```bash
 cd tips/verify
-forge test
-```
-
-Run with verbose output:
-
-```bash
-forge test -vvv
-```
-
-Run a specific test:
-
-```bash
-forge test --match-test test_mint
-```
-
-Use the lighter CI profile when you want to match CI settings locally:
-
-```bash
-cd tips/verify
-FOUNDRY_PROFILE=fuzz500 forge test -vvv
-```
-
-If you frequently want the extended invariant profile by default, set it in your shell:
-
-```bash
-export FOUNDRY_PROFILE=fuzz500
-forge test
+forge build
 ```

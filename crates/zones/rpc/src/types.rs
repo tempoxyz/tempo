@@ -2,7 +2,7 @@
 
 use std::{future::Future, pin::Pin};
 
-use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U256};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U128, U256};
 use alloy_rpc_types_debug::ExecutionWitness;
 use jsonrpsee::types::ErrorObjectOwned;
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -249,6 +249,39 @@ pub struct ZoneInfoResponse {
     pub chain_id: U64,
     /// The latest Tempo block imported into the zone.
     pub tempo_block_number: U64,
+}
+
+/// Parameters of `zone_estimateWithdrawalFee`: the fields of a withdrawal its callback on Tempo
+/// depends on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EstimateWithdrawalFeeRequest {
+    /// The withdrawn TIP-20 token.
+    pub token: Address,
+    /// The Tempo recipient, which receives the callback.
+    pub to: Address,
+    /// The amount the recipient receives.
+    pub amount: U128,
+    /// The callback's data, or `None` for a plain withdrawal.
+    #[serde(default)]
+    pub data: Option<Bytes>,
+    /// Whether the withdrawal reveals the caller's org to the callback.
+    #[serde(default)]
+    pub reveal_org: bool,
+}
+
+/// Response payload for `zone_estimateWithdrawalFee`, with amounts in units of the withdrawn token.
+///
+/// The callback is simulated at the latest Tempo block and the fee is read at the zone head, so both
+/// can change by the time the withdrawal is processed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EstimateWithdrawalFeeResponse {
+    /// The callback gas limit to request: within 1.5% above the least that lets the simulated
+    /// callback succeed, or 0 for a plain withdrawal.
+    pub gas_limit: U64,
+    /// The fee the zone charges on top of the withdrawn amount for `gasLimit`.
+    pub withdrawal_fee: U128,
 }
 
 /// Most user tags one `zone_deriveDepositAddresses` call accepts.
@@ -548,6 +581,7 @@ define_methods! {
     ZoneGetZoneInfo => "zone_getZoneInfo",
     ZoneGetEncryptionKey => "zone_getEncryptionKey",
     ZoneDeriveDepositAddresses => "zone_deriveDepositAddresses",
+    ZoneEstimateWithdrawalFee => "zone_estimateWithdrawalFee",
     EthGetTransactionByHash => "eth_getTransactionByHash",
     EthGetTransactionReceipt => "eth_getTransactionReceipt",
     EthGetLogs => "eth_getLogs",

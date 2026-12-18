@@ -516,9 +516,11 @@ where
                 self.pending_head.height,
             );
 
+            // State updates run first; the scheduler only fills the engine
+            // slot, so it sees every walk or task they made ready.
             self.update_verifications();
-            self.start_next_execution_task();
             self.update_block_fetches();
+            self.start_next_execution_task();
             self.update_fcu_heartbeat_timer();
 
             select! {
@@ -940,19 +942,6 @@ where
                 target.head.1, target.head.0, target.finalized.1, target.finalized.0,
             )
         };
-        #[cfg(feature = "fuzz")]
-        if let Some(Ok(updated)) = &response {
-            antithesis_sdk::assert_always!(
-                !updated.is_invalid(),
-                "Execution layer never rejects a consensus forkchoice update as invalid",
-                &serde_json::json!({
-                    "head_height": target.head.0.get(),
-                    "head_digest": target.head.1.to_string(),
-                    "finalized_height": target.finalized.0.get(),
-                    "status": updated.payload_status.to_string(),
-                })
-            );
-        }
         let accepted = match response {
             // No update was submitted because the execution layer is ahead
             // of tracked finality.
@@ -1050,16 +1039,6 @@ where
         debug_assert!(
             block.height() >= self.delivered_finalized_tip.1,
             "finalized blocks are delivered in height order",
-        );
-        #[cfg(feature = "fuzz")]
-        antithesis_sdk::assert_always!(
-            !matches!(status, Ok(PayloadStatusEnum::Invalid { .. })),
-            "Execution layer never rejects a finalized block as invalid",
-            &serde_json::json!({
-                "height": block.height().get(),
-                "digest": block.digest().to_string(),
-                "status": format!("{status:?}"),
-            })
         );
         match status {
             Ok(PayloadStatusEnum::Valid) => {}
@@ -1414,26 +1393,6 @@ where
     fn record_finalized_tip(&mut self, round: Round, height: Height, digest: Digest) {
         self.record_convergence_target(round, (round.view(), digest));
         if round > self.network_finalized_tip.0 {
-            #[cfg(feature = "fuzz")]
-            {
-                let (_, previous_height, previous_digest) = self.network_finalized_tip;
-                let details = serde_json::json!({
-                    "round": round.to_string(),
-                    "digest": digest.to_string(),
-                    "previous_digest": previous_digest.to_string(),
-                });
-                antithesis_sdk::assert_always_greater_than_or_equal_to!(
-                    height.get(),
-                    previous_height.get(),
-                    "Finalized height never decreases as finalized rounds advance",
-                    &details
-                );
-                antithesis_sdk::assert_always!(
-                    height != previous_height || digest == previous_digest,
-                    "Finalized block never conflicts with an earlier finalized block at the same height",
-                    &details
-                );
-            }
             if digest != self.network_finalized_tip.2 {
                 self.pending_head.executed = None;
             }
@@ -1552,19 +1511,10 @@ where
         }
     }
 
-    /// Keeps the pending head's body fetch and convergence walk in step with
-    /// the pending head. Convergence does not run while a build is queued or
-    /// running: the build delivers the same parent itself. Verifications are
-    /// not consulted here; they only take precedence at the engine slot, in
-    /// [`Self::start_next_execution_task`], and a body both walks need is
-    /// subscribed for once by the marshal actor.
+    /// Keeps a fetch open for the pending head only while it needs delivery
+    /// and the convergence walk does not yet have its body.
     fn update_block_fetches(&mut self) {
-        let building = self
-            .execution_task
-            .as_ref()
-            .is_some_and(|task| matches!(task.task_type, ExecutionTaskType::Build))
-            || self.pending_build.is_some();
-        if building || !self.needs_head_delivery() {
+        if !self.needs_head_delivery() {
             self.pending_head_fetch = OptionFuture::none();
             return;
         }
@@ -1747,36 +1697,22 @@ where
         // A build proposes for its round; it goes before verifications.
         if let Some((_, cause, build)) = self.pending_build.take() {
             let parent = build.context.parent.1;
-            let parent_round = Round::new(build.context.round.epoch(), build.context.parent.0);
-            let (finalized_round, _, finalized_digest) = self.network_finalized_tip;
-            // A certified parent must be the finalized tip or come from
-            // a later round. Decide eligibility before starting its fetch.
-            if parent == finalized_digest || parent_round > finalized_round {
-                let target = self.local_state.update_finalized(
-                    self.delivered_finalized_tip.1,
-                    self.delivered_finalized_tip.2,
-                );
-                let fut = execute_build(
-                    self.execution_node.clone(),
-                    self.marshal.clone(),
-                    cause,
-                    target,
-                    build,
-                    self.built_blocks.get(&parent).cloned(),
-                )
-                .map(ExecutionTaskOutcome::Build);
-                self.set_execution_task(ExecutionTask::new(ExecutionTaskType::Build, fut));
-                return;
-            } else {
-                warn!(
-                    parent: &cause,
-                    %parent,
-                    %parent_round,
-                    %finalized_round,
-                    %finalized_digest,
-                    "dropping build whose parent is stale relative to finality",
-                );
-            }
+            let target = self.local_state.update_finalized(
+                self.delivered_finalized_tip.1,
+                self.delivered_finalized_tip.2,
+            );
+            let fut = execute_build(
+                self.execution_node.clone(),
+                self.marshal.clone(),
+                cause,
+                target,
+                self.network_finalized_tip,
+                build,
+                self.built_blocks.get(&parent).cloned(),
+            )
+            .map(ExecutionTaskOutcome::Build);
+            self.set_execution_task(ExecutionTask::new(ExecutionTaskType::Build, fut));
+            return;
         }
 
         // Only the verification holding the ancestry slot probes.
@@ -2541,6 +2477,7 @@ async fn execute_build(
     marshal: impl Marshal,
     cause: Span,
     mut target: LocalState,
+    (finalized_round, _, finalized_digest): (Round, Height, Digest),
     build: Box<Build>,
     retained_parent: Option<Digested<Block>>,
 ) -> BuildOutcome {
@@ -2553,6 +2490,18 @@ async fn execute_build(
     let mut attributes = *attributes;
     let parent_digest = context.parent.1;
     let parent_round = Round::new(context.round.epoch(), context.parent.0);
+    // A certified parent must be the finalized tip or come from a later round.
+    if parent_digest != finalized_digest && parent_round <= finalized_round {
+        warn!(
+            %parent_round,
+            %finalized_round,
+            %finalized_digest,
+            "build parent is stale relative to finality",
+        );
+        return BuildOutcome::Aborted {
+            delivery_attempted: false,
+        };
+    }
     let block = select! {
         biased;
 

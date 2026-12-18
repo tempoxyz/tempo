@@ -2,7 +2,7 @@
 name = "tempo-primitives"
 description = "Tempo primitive types"
 
-version = "1.16.0"
+version = "1.17.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -59,7 +59,6 @@ commonware-cryptography.workspace = true
 p256 = { workspace = true, features = ["ecdsa"] }
 ml-dsa.workspace = true
 sha2.workspace = true
-sha3.workspace = true
 slh-dsa.workspace = true
 
 [dev-dependencies]
@@ -68,6 +67,7 @@ reth-codecs.workspace = true
 proptest.workspace = true
 test-case.workspace = true
 proptest-arbitrary-interop.workspace = true
+sha3.workspace = true
 alloy-consensus = { workspace = true, features = ["arbitrary"] }
 alloy-primitives = { workspace = true, features = [
 	"arbitrary",
