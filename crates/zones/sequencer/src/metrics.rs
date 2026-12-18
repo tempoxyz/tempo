@@ -178,6 +178,9 @@ pub(crate) struct QueuedWithdrawalDrainMetrics {
     /// Number of token drains that failed to send, confirm, or reverted.
     pub(crate) drains_failed_total: Counter,
 
+    /// Number of times a drain pass skipped a token because its earlier drain was still in flight.
+    pub(crate) drains_skipped_total: Counter,
+
     /// Number of chunked token queue reads (bounds or heads) that failed or timed out.
     pub(crate) queue_reads_failed_total: Counter,
 }
