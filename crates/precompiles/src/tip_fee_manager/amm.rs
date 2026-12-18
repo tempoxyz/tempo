@@ -262,8 +262,9 @@ impl TipFeeManager {
 
     /// Mints LP tokens by depositing validator-token into a pool.
     ///
-    /// On first deposit the pool is initialized with equal reserves and [`MIN_LIQUIDITY`] is
-    /// permanently locked. Subsequent deposits mint pro-rata to existing supply. Both tokens
+    /// On first deposit the whole amount goes to the validator-token reserve, the LP share is half
+    /// the deposit minus [`MIN_LIQUIDITY`], and [`MIN_LIQUIDITY`] is permanently locked.
+    /// Subsequent deposits mint pro-rata to existing supply. Both tokens
     /// must be distinct, USD-denominated TIP-20s.
     ///
     /// NOTE: Validators who also provide liquidity have an information advantage over non-validator
