@@ -86,7 +86,7 @@ const UNDO_DEPTH: u64 = 256;
 const MAX_DATABASE_SIZE: usize = 1 << 40;
 /// Version of the stored rows' layout. Bump it whenever a map's key, value or meaning changes, so
 /// that [`StatusIndex::open`] clears an index written in another layout.
-const SCHEMA_VERSION: u64 = 2;
+const SCHEMA_VERSION: u64 = 3;
 
 type RwTx = <DatabaseEnv as Database>::TXMut;
 
@@ -354,9 +354,28 @@ impl BlockWriter<'_> {
                         event.lastProcessedDepositNumber,
                     )?;
                 }
+            } else if *topic0 == ZonePortal::RefundClaimed::SIGNATURE_HASH {
+                if let Some(event) = decode::<ZonePortal::RefundClaimed>(&log.inner) {
+                    self.claim(&event, log.transaction_hash)?;
+                }
             } else if let Some(payout) = Payout::decode(&log.inner) {
                 let transaction = log.transaction_hash;
                 let returned = returns.take(transaction);
+                if let Payout::Parked {
+                    recipient,
+                    token,
+                    amount,
+                    ..
+                } = payout
+                {
+                    // Every parking credits the balance, whether or not the index links it, so
+                    // a claim empties the balance only when the portal's is empty too.
+                    let mut parked = self
+                        .get::<ParkedRefunds>(&(token, recipient))?
+                        .unwrap_or_default();
+                    parked.balance = parked.balance.saturating_add(amount);
+                    self.put::<ParkedRefunds>(&(token, recipient), &parked)?;
+                }
                 let queue_payment = logs
                     .next_if(|next| {
                         next.topic0() == Some(&ZonePortal::QueuedWithdrawalPaid::SIGNATURE_HASH)
@@ -674,10 +693,16 @@ impl BlockWriter<'_> {
                 withdrawal.paid = amount;
                 withdrawal.record(transaction);
             }
-            Payout::Parked { fee, .. } => {
+            Payout::Parked {
+                recipient,
+                token,
+                fee,
+                ..
+            } => {
                 withdrawal.state = WithdrawalState::Parked;
                 withdrawal.fee = Some(fee);
                 withdrawal.record(transaction);
+                self.park(token, recipient, index)?;
             }
             Payout::Queued {
                 token, queue_index, ..
@@ -727,9 +752,15 @@ impl BlockWriter<'_> {
                 withdrawal.fee = Some(withdrawal.fee.unwrap_or_default().saturating_add(fee));
                 withdrawal.paid = withdrawal.paid.saturating_add(amount);
             }
-            Payout::Parked { fee, .. } => {
+            Payout::Parked {
+                recipient,
+                token,
+                fee,
+                ..
+            } => {
                 withdrawal.fee = Some(withdrawal.fee.unwrap_or_default().saturating_add(fee));
                 withdrawal.state = WithdrawalState::Parked;
+                self.park(token, recipient, index)?;
             }
             Payout::Queued { .. } => return Ok(()),
         }
@@ -741,6 +772,43 @@ impl BlockWriter<'_> {
             }
         }
         self.finish(index, &withdrawal)
+    }
+
+    /// Adds refund `index` to the refunds parked in `recipient`'s balance of `token`.
+    fn park(&mut self, token: Address, recipient: Address, index: u64) -> Result<(), Error> {
+        let mut parked = self
+            .get::<ParkedRefunds>(&(token, recipient))?
+            .unwrap_or_default();
+        parked.refunds.push(index);
+        self.put::<ParkedRefunds>(&(token, recipient), &parked)
+    }
+
+    /// Applies a `claimRefund`. A claim that empties the recipient's balance of the token claims
+    /// every refund parked into it; a partial claim, which a token's outflow limit can cap, leaves
+    /// them `parked`, since the balance does not say which of them it paid.
+    fn claim(
+        &mut self,
+        event: &ZonePortal::RefundClaimed,
+        transaction: Option<B256>,
+    ) -> Result<(), Error> {
+        let key = (event.token, event.recipient);
+        let Some(mut parked) = self.get::<ParkedRefunds>(&key)? else {
+            return Ok(());
+        };
+        parked.balance = parked.balance.saturating_sub(event.amount);
+        if parked.balance != 0 {
+            return self.put::<ParkedRefunds>(&key, &parked);
+        }
+        for index in parked.refunds {
+            if let Some(mut withdrawal) = self.get::<Withdrawals>(&index)?
+                && withdrawal.state == WithdrawalState::Parked
+            {
+                withdrawal.state = WithdrawalState::Claimed;
+                withdrawal.record(transaction);
+                self.put::<Withdrawals>(&index, &withdrawal)?;
+            }
+        }
+        self.delete::<ParkedRefunds>(&key)
     }
 
     /// Stores a withdrawal a payout changed, dropping what one that reached a terminal status no
@@ -851,6 +919,18 @@ maps! {
     SettledThrough = 9: () => u64;
     /// The index's [`SCHEMA_VERSION`], written only by [`StatusIndex::clear`].
     SchemaVersion = 10: () => u64;
+    /// A recipient's balance in the portal's refund registry for a token, and the refunds parked
+    /// into it since it was last emptied, by `(token, recipient)`.
+    ParkedRefunds = 11: (Address, Address) => Parked;
+}
+
+/// What a recipient's parked balance of a token holds.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct Parked {
+    /// The portal's `refunds[token][recipient]`, from its parking and claim events.
+    balance: u128,
+    /// The `withdrawalIndex`es of the refunds parked into it since it was last emptied.
+    refunds: Vec<u64>,
 }
 
 /// The `withdrawalIndex`es `first..end`. Each is one withdrawal, so they cannot overflow.
@@ -2430,6 +2510,42 @@ mod tests {
         assert_eq!(status.status, WithdrawalState::Parked);
         assert_eq!((status.fee, status.paid), (Some(U128::ZERO), U128::ZERO));
         assert_eq!(status.tempo_transactions, vec![tx(6)]);
+    }
+
+    fn claimed(recipient: Address, amount: u128) -> ZonePortal::RefundClaimed {
+        ZonePortal::RefundClaimed {
+            recipient,
+            token: TOKEN,
+            amount,
+        }
+    }
+
+    #[test]
+    fn claim_that_empties_the_balance_claims_its_parked_refunds() {
+        let (mut index, deposit_hash) = index_with_batched_refund();
+        index.apply_portal_logs(&[portal_log(parked(REFUND_TO, 97, 3), tx(5))]);
+        assert_eq!(refund(&index, deposit_hash).status, WithdrawalState::Parked);
+
+        // A claim capped by the outflow limit does not say which refunds it paid.
+        index.apply_portal_logs(&[portal_log(claimed(REFUND_TO, 40), tx(6))]);
+        assert_eq!(refund(&index, deposit_hash).status, WithdrawalState::Parked);
+
+        index.apply_portal_logs(&[portal_log(claimed(REFUND_TO, 57), tx(7))]);
+        let status = refund(&index, deposit_hash);
+        assert_eq!(status.status, WithdrawalState::Claimed);
+        assert_eq!(status.tempo_transactions, vec![tx(7), tx(5)]);
+    }
+
+    #[test]
+    fn claim_leaves_refunds_parked_while_an_unlinked_parking_remains() {
+        let (mut index, deposit_hash) = index_with_batched_refund();
+        index.apply_portal_logs(&[
+            portal_log(parked(REFUND_TO, 97, 3), tx(5)),
+            // A parking of a refund the index has no record of still credits the balance.
+            portal_log(parked(REFUND_TO, 50, 0), tx(6)),
+            portal_log(claimed(REFUND_TO, 97), tx(7)),
+        ]);
+        assert_eq!(refund(&index, deposit_hash).status, WithdrawalState::Parked);
     }
 
     #[test]

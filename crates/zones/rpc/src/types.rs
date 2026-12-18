@@ -364,6 +364,9 @@ pub enum WithdrawalState {
     Processed,
     /// A refund Tempo could not deliver, now in the portal's refund registry.
     Parked,
+    /// A parked refund its recipient claimed with `claimRefund`, by a claim that emptied its
+    /// balance of the token.
+    Claimed,
     /// A user withdrawal that failed on Tempo and returned to the Zone as `bounceBack`.
     Failed,
 }
