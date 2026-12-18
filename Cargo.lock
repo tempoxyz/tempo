@@ -17257,6 +17257,7 @@ dependencies = [
  "test-case",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "zone-chainspec",
  "zone-l1",
  "zone-precompiles",
@@ -17303,6 +17304,7 @@ dependencies = [
  "tower",
  "tracing",
  "url",
+ "zeroize",
  "zone-precompiles",
  "zone-primitives",
 ]
@@ -17517,6 +17519,7 @@ dependencies = [
  "tempo-primitives",
  "test-case",
  "thiserror 2.0.21",
+ "zeroize",
  "zone-primitives",
 ]
 
