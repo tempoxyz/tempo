@@ -3,9 +3,13 @@ use crate::{abi::DepositType, subscriber::L1SubscriberError};
 use alloy_consensus::{Header, ReceiptWithBloom, Sealable as _, TxReceipt as _};
 use alloy_primitives::{Bloom, Bytes, address};
 use alloy_provider::ProviderBuilder;
+use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::{Header as RpcHeader, TransactionReceipt};
 use alloy_sol_types::SolEvent;
-use alloy_transport::mock::Asserter;
+use alloy_transport::{
+    TransportFut,
+    mock::{Asserter, MockTransport},
+};
 use k256::{AffinePoint, ProjectivePoint, Scalar};
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use serde::Deserialize;
@@ -13,6 +17,7 @@ use std::{collections::HashSet, time::Duration};
 use tempo_alloy::rpc::{TempoHeaderResponse, TempoTransactionReceipt};
 use tempo_contracts::precompiles::{ITIP20, TIP403_REGISTRY_ADDRESS};
 use tempo_primitives::{TempoReceipt, TempoTxType};
+use tower::ServiceExt as _;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -166,6 +171,22 @@ fn test_subscriber_with_checkpoint(checkpoint: NumHash) -> L1Subscriber<MockEthP
 
 fn test_subscriber(block_number: u64) -> L1Subscriber<MockEthProvider> {
     test_subscriber_with_checkpoint(NumHash::new(block_number, B256::with_last_byte(1)))
+}
+
+/// L1 provider that answers the queued `asserter` responses and never answers later requests.
+pub(crate) fn stalling_l1_provider(asserter: Asserter) -> DynProvider<TempoNetwork> {
+    let transport = MockTransport::new(asserter.clone()).map_future(
+        move |response: TransportFut<'static>| -> TransportFut<'static> {
+            if asserter.read_q().is_empty() {
+                Box::pin(futures::future::pending())
+            } else {
+                response
+            }
+        },
+    );
+    ProviderBuilder::new_with_network::<TempoNetwork>()
+        .connect_client(RpcClient::new(transport, true))
+        .erased()
 }
 
 #[tokio::test]
@@ -909,6 +930,35 @@ async fn test_subscribe_block_headers_falls_back_to_http_block_filter() {
         .expect("HTTP block filter stream should remain open");
 
     assert!(asserter.read_q().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_subscribe_block_headers_times_out_on_unanswered_request() {
+    let Err(err) = test_subscriber(10)
+        .subscribe_block_headers(&stalling_l1_provider(Asserter::new()))
+        .await
+    else {
+        panic!("an unanswered block filter request must time out");
+    };
+    assert!(err.should_retry());
+    assert_eq!(err.to_string(), "L1 block filter request timed out");
+}
+
+#[test_case::test_case(0 => "L1 finalized header request timed out")]
+#[test_case::test_case(1 => "L1 header request timed out for block 11")]
+#[test_case::test_case(2 => format!("L1 receipts request timed out for block 11 ({})", make_test_header(11).hash_slow()))]
+#[tokio::test(start_paused = true)]
+async fn test_sync_to_finalized_times_out_on_unanswered_request(answered: usize) -> String {
+    let asserter = Asserter::new();
+    for _ in 0..answered {
+        asserter.push_success(&Some(header_response(make_test_header(11))));
+    }
+    let err = test_subscriber(10)
+        .sync_to_finalized(&stalling_l1_provider(asserter), 11)
+        .await
+        .expect_err("an unanswered L1 request must time out");
+    assert!(err.should_retry());
+    err.to_string()
 }
 
 #[tokio::test]

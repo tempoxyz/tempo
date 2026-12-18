@@ -2,7 +2,8 @@ use crate::queue::PendingDeposits;
 
 use super::*;
 use crate::{
-    EncryptionKeyRing, L1StateCache, metrics::L1SubscriberMetrics, state::EnabledTokenRegistry,
+    EncryptionKeyRing, L1StateCache, metrics::L1SubscriberMetrics, rpc::with_timeout,
+    state::EnabledTokenRegistry,
 };
 use eyre::{OptionExt as _, WrapErr as _};
 use futures::stream;
@@ -15,6 +16,10 @@ use tempo_contracts::precompiles::{
 use tempo_primitives::is_tip20_prefix;
 
 use std::collections::BTreeMap;
+
+/// Timeout for each header and receipts request of a pipelined L1 block fetch, which can queue
+/// behind other in-flight receipt responses near the WS message size limit on the same socket.
+const BLOCK_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Maximum number of authenticated L1 blocks the subscriber may retain ahead of the Zone
 /// consumer's imported Tempo checkpoint (approximately one hour at Tempo's 500ms block time).
@@ -664,7 +669,13 @@ where
         &self,
         provider: &DynProvider<TempoNetwork>,
     ) -> Result<HeaderStream, L1SubscriberError> {
-        match provider.subscribe_blocks().await {
+        match with_timeout(
+            crate::rpc::TIMEOUT,
+            provider.subscribe_blocks(),
+            "L1 newHeads subscription timed out",
+        )
+        .await
+        {
             Ok(subscription) => {
                 info!("Using WebSocket newHeads notifications");
                 Ok(Box::pin(subscription.into_stream().map(|_| ())))
@@ -675,7 +686,12 @@ where
                     .is_some_and(|transport| transport.is_pubsub_unavailable()) =>
             {
                 info!("Pubsub unavailable, using HTTP block filter polling");
-                let mut watcher = provider.watch_blocks().await?;
+                let mut watcher = with_timeout(
+                    crate::rpc::TIMEOUT,
+                    provider.watch_blocks(),
+                    "L1 block filter request timed out",
+                )
+                .await?;
                 watcher.set_poll_interval(HTTP_POLL_INTERVAL);
                 Ok(Box::pin(watcher.into_stream().filter_map(
                     |hashes| async move { (!hashes.is_empty()).then_some(()) },
@@ -731,12 +747,15 @@ where
         &self,
         l1_provider: &impl Provider<TempoNetwork>,
     ) -> Result<u64, L1SubscriberError> {
-        Ok(l1_provider
-            .get_header_by_number(BlockNumberOrTag::Finalized)
-            .await
-            .inspect_err(|_| self.subscriber_metrics.fetch_failures.increment(1))?
-            .map(|header| header.number())
-            .ok_or_eyre("L1 finalized block is not available")?)
+        Ok(with_timeout(
+            crate::rpc::TIMEOUT,
+            l1_provider.get_header_by_number(BlockNumberOrTag::Finalized),
+            "L1 finalized header request timed out",
+        )
+        .await
+        .inspect_err(|_| self.subscriber_metrics.fetch_failures.increment(1))?
+        .map(|header| header.number())
+        .ok_or_eyre("L1 finalized block is not available")?)
     }
 
     /// Synchronize all missing blocks through the current finalized L1 head.
@@ -964,7 +983,12 @@ where
                     let fetch_failures = &subscriber_metrics.fetch_failures;
                     let header_resp =
                         async {
-                            let header = provider.get_header_by_number(block_number.into()).await?;
+                            let header = with_timeout(
+                                BLOCK_FETCH_TIMEOUT,
+                                provider.get_header_by_number(block_number.into()),
+                                &format!("L1 header request timed out for block {block_number}"),
+                            )
+                            .await?;
                             Ok::<_, L1SubscriberError>(header.ok_or_eyre(format!(
                                 "L1 header not found for block {block_number}"
                             ))?)
@@ -1221,12 +1245,15 @@ async fn fetch_and_verify_receipts_for_header(
 ) -> Result<Vec<tempo_alloy::rpc::TempoTransactionReceipt>, L1SubscriberError> {
     let block_number = block.number;
     let block_hash = block.hash;
-    let receipts = provider
-        .get_block_receipts(BlockId::hash(block_hash))
-        .await?
-        .ok_or_eyre(format!(
-            "no receipts for block {block_number} ({block_hash})"
-        ))?;
+    let receipts = with_timeout(
+        BLOCK_FETCH_TIMEOUT,
+        provider.get_block_receipts(BlockId::hash(block_hash)),
+        &format!("L1 receipts request timed out for block {block_number} ({block_hash})"),
+    )
+    .await?
+    .ok_or_eyre(format!(
+        "no receipts for block {block_number} ({block_hash})"
+    ))?;
     verify_receipts_against_header(
         block,
         expected_receipts_root,
