@@ -760,6 +760,17 @@ provision_up() {
 
     local localnet_dir="$state_a_root/localnet"
     local patched_genesis="$state_a_root/tempo-genesis.json"
+    if [[ -n "${ZONES_BENCH_ZONE_VERIFIER:-}" ]]; then
+        # Run with a zoneVerifier policy (a JSON list of hardfork entries, as in the genesis
+        # config) without touching the cached snapshot genesis, whose hash its manifests pin. The
+        # policy is chain config only, so the genesis block hash the L1 databases hold is unchanged.
+        # The L1 nodes validate the policy at startup.
+        require_file "$ZONES_BENCH_ZONE_VERIFIER"
+        local verifier_genesis="$control_root/tempo-genesis.json"
+        jq --slurpfile policy "$ZONES_BENCH_ZONE_VERIFIER" '.config.zoneVerifier = $policy[0]' \
+            "$patched_genesis" >"$verifier_genesis"
+        patched_genesis="$verifier_genesis"
+    fi
     local l1_a_db="$state_a_root/l1-a"
     local l1_b_db="$state_b_root/l1-b"
     local zone_db="$zone_state_root/zone"
@@ -910,9 +921,9 @@ provision_up() {
         --gas-limit "$zone_gas_limit"
         --access-mode
     )
-    # A genesis zoneVerifier policy replaces the compiled-in PCRs; the zone copies it so its
-    # sequencer authenticates the prover with the same measurements the L1 verifies.
-    if jq -e '.config.zoneVerifier' "$patched_genesis" >/dev/null; then
+    # A zoneVerifier policy replaces the compiled-in PCRs. The zone copies it so its sequencer
+    # authenticates the prover with the same measurements the L1 verifies.
+    if [[ -n "${ZONES_BENCH_ZONE_VERIFIER:-}" ]]; then
         create_zone_args+=(--l1-genesis "$patched_genesis")
     fi
     # Access starts closed with an empty allowlist; untimed fixture setup applies the map.
