@@ -491,11 +491,11 @@ contract TIP20ChannelReserve is ITIP20ChannelReserve {
             ? descriptor.authorizedSigner
             : descriptor.payer;
 
-        try ISignatureVerifier(SIGNATURE_VERIFIER_PRECOMPILE)
-            .verify(expectedSigner, digest, signature) returns (
-            bool valid
+        // `recover`, not `verify`: `verify` accepts keychain signatures, which vouchers reject (TIP-1168).
+        try ISignatureVerifier(SIGNATURE_VERIFIER_PRECOMPILE).recover(digest, signature) returns (
+            address signer
         ) {
-            return valid;
+            return signer == expectedSigner;
         } catch (bytes memory reason) {
             // An empty reason is out of gas or a system failure, not an invalid signature.
             if (reason.length == 0) revert();
