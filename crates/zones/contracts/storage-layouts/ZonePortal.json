@@ -153,6 +153,14 @@
       "type": "t_address"
     },
     {
+      "astId": 6338,
+      "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
+      "label": "genesisVerified",
+      "offset": 24,
+      "slot": "15",
+      "type": "t_bool"
+    },
+    {
       "astId": 6302,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "verifier",

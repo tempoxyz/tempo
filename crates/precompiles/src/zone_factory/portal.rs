@@ -105,6 +105,9 @@ pub struct ZonePortalStorage {
     withdrawal_reentrancy_status: U256,
     zone_id: u32,
     messenger: Address,
+    /// TIP-1210 write-once bit, packed into slot 15 after `messenger`: every batch the portal
+    /// accepted is reproduced from the Zone's canonical genesis.
+    genesis_verified: bool,
     verifier: Address,
     initialized: bool,
     sequencer_set_version: u64,
@@ -195,6 +198,10 @@ impl ZonePortalStorage {
         self.rpc_url.write(params.rpcUrl.clone())?;
         self.zone_id.write(zone_id)?;
         self.messenger.write(ZONE_MESSENGER_ADDRESS)?;
+        // From T16 the SPF only attests a first batch on the canonical genesis.
+        if self.storage.spec().is_t16() {
+            self.genesis_verified.write(true)?;
+        }
         self.verifier.write(ZONE_VERIFIER_ADDRESS)?;
         self.initialized.write(true)?;
         self.sequencer_threshold.write(params.threshold)?;
@@ -225,5 +232,46 @@ impl ZonePortalStorage {
             self.role[*account].write(u8::from(ZonePortalRole::Account))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::storage_conformance::{
+        RustStorageSlot, SolidityStorageLayout, compare_slots,
+    };
+
+    /// TIP-1210 proves these slots from Tempo state, so they must stay put in the native handlers
+    /// and in the Solidity runtime's checked-in layout.
+    #[test]
+    fn genesis_proof_slots_match_solidity_layout() {
+        assert_eq!(
+            (slots::INITIALIZED, slots::INITIALIZED_OFFSET),
+            (U256::from(16), 20)
+        );
+        assert_eq!(slots::ENABLED_TOKENS, U256::from(7));
+        assert_eq!(
+            (slots::GENESIS_VERIFIED, slots::GENESIS_VERIFIED_OFFSET),
+            (U256::from(15), 24)
+        );
+
+        let solidity: SolidityStorageLayout = serde_json::from_str(include_str!(
+            "../../../zones/contracts/storage-layouts/ZonePortal.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            compare_slots(
+                &solidity,
+                &[
+                    RustStorageSlot::new("_initialized", slots::INITIALIZED)
+                        .with_offset(slots::INITIALIZED_OFFSET),
+                    RustStorageSlot::new("_enabledTokens", slots::ENABLED_TOKENS),
+                    RustStorageSlot::new("genesisVerified", slots::GENESIS_VERIFIED)
+                        .with_offset(slots::GENESIS_VERIFIED_OFFSET),
+                ],
+            ),
+            Ok(())
+        );
     }
 }

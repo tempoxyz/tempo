@@ -39,4 +39,17 @@ contract MockVerifier is IVerifier {
         return shouldAccept;
     }
 
+    function verifyGenesis(
+        uint32, // zoneId
+        uint64, // anchorBlockNumber
+        bytes32, // anchorBlockHash
+        bytes calldata // proof
+    )
+        external
+        view
+        returns (bool)
+    {
+        return shouldAccept;
+    }
+
 }

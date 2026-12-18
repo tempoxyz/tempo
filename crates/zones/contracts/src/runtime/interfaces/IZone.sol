@@ -385,6 +385,24 @@ interface IVerifier {
         view
         returns (bool);
 
+    /// @notice Verify a TIP-1210 history proof for a zone's portal
+    /// @dev The proof attests that every batch the portal accepted up to a cutoff is reproduced
+    ///      from the zone's canonical genesis, over one Tempo header chain ending at the anchor.
+    ///      Returns false for any proof that is not a valid attestation of these inputs.
+    /// @param zoneId Unique identifier of the zone whose history is being verified
+    /// @param anchorBlockNumber Tempo block that ends the proven header chain
+    /// @param anchorBlockHash Hash of anchorBlockNumber (from EIP-2935)
+    /// @param proof TEE attestation
+    function verifyGenesis(
+        uint32 zoneId,
+        uint64 anchorBlockNumber,
+        bytes32 anchorBlockHash,
+        bytes calldata proof
+    )
+        external
+        view
+        returns (bool);
+
 }
 
 /// @title IZoneFactory
@@ -508,6 +526,9 @@ interface IZonePortal {
         uint64 lastProcessedDepositNumber,
         uint64 lastProcessedEnabledTokenCount
     );
+
+    /// @notice Emitted once, when `verifyGenesis` sets `genesisVerified`.
+    event GenesisVerified();
 
     event WithdrawalProcessed(
         address indexed to,
@@ -667,6 +688,7 @@ interface IZonePortal {
     error NotPendingAdmin();
     error InvalidProof();
     error InvalidTempoBlockNumber();
+    error GenesisAlreadyVerified();
     error CallbackRejected();
     error TransferFailed();
     error ReentrantWithdrawal();
@@ -1146,6 +1168,22 @@ interface IZonePortal {
         bytes calldata proof,
         uint256 zoneHeight,
         bytes[] calldata signatures
+    )
+        external;
+
+    /// @notice Whether every batch this portal accepted is reproduced from the zone's canonical
+    ///         genesis (TIP-1210).
+    /// @dev Write-once: set when the portal is created from T16, or by `verifyGenesis`.
+    function genesisVerified() external view returns (bool);
+
+    /// @notice Set `genesisVerified` with a TIP-1210 history proof. Permissionless.
+    /// @dev Reverts with GenesisAlreadyVerified if the bit is set, with InvalidTempoBlockNumber
+    ///      unless anchorBlockHash is the EIP-2935 hash of anchorBlockNumber, and with InvalidProof
+    ///      if the verifier rejects the proof. Emits GenesisVerified.
+    function verifyGenesis(
+        uint64 anchorBlockNumber,
+        bytes32 anchorBlockHash,
+        bytes calldata proof
     )
         external;
 

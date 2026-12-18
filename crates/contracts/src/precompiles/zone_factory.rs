@@ -1,7 +1,7 @@
 use crate::zones::{
     T13_ZONE_MESSENGER_RUNTIME, T13_ZONE_PORTAL_RUNTIME, T13_ZONE_VERIFIER_RUNTIME,
-    T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME, ZONE_MESSENGER_RUNTIME, ZONE_PORTAL_RUNTIME,
-    ZONE_VERIFIER_RUNTIME,
+    T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME, T16_ZONE_PORTAL_RUNTIME,
+    T16_ZONE_VERIFIER_RUNTIME, ZONE_MESSENGER_RUNTIME, ZONE_PORTAL_RUNTIME, ZONE_VERIFIER_RUNTIME,
 };
 use alloy_primitives::{Address, Bytes, FixedBytes, U256, address, fixed_bytes};
 
@@ -124,6 +124,18 @@ pub fn t15_zone_factory_state(owner: Address) -> [InitialZoneFactoryAccount; 4] 
         verifier,
         messenger,
     ]
+}
+
+/// Returns the native ZoneFactory state with the T16 shared runtimes.
+///
+/// T16 replaces the portal and verifier runtimes with TIP-1210's `genesisVerified` bit and
+/// `verifyGenesis`; the messenger keeps its T13 code. Calls to the verifier run the native
+/// precompile from T13, so its runtime only mirrors the Solidity reference.
+pub fn t16_zone_factory_state(owner: Address) -> [InitialZoneFactoryAccount; 4] {
+    let [factory, mut portal, mut verifier, messenger] = t15_zone_factory_state(owner);
+    portal.code = T16_ZONE_PORTAL_RUNTIME;
+    verifier.code = T16_ZONE_VERIFIER_RUNTIME;
+    [factory, portal, verifier, messenger]
 }
 
 crate::sol! {
