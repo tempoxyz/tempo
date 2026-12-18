@@ -87,7 +87,6 @@ tempo-contracts.workspace = true
 tempo-primitives = { workspace = true, features = ["reth"] }
 tempo-dkg-onchain-artifacts.workspace = true
 reth-cli-commands.workspace = true
-reth-discv5.workspace = true
 reth-network-api.workspace = true
 reth-cli-runner.workspace = true
 reth-cli-util.workspace = true
@@ -154,6 +153,7 @@ default = ["asm-keccak", "jemalloc", "otlp", "keccak-cache-global"]
 # Fuzz and DST builds (Rift).
 fuzz = [
 	"alloy-primitives/map-fixed-hash",
+	"tempo-evm/fuzz",
 	"tempo-precompiles/fuzz",
 	"reth-db/fuzz",
 	"reth-trie/fuzz",
