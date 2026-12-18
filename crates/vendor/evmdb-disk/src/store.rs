@@ -5,7 +5,10 @@
 use crate::{
     batch_io::{ActiveIoBackend, BatchIoReader, MAX_IO_BATCH_SIZE},
     index::{FingerprintIndex, SlabLocation, key_hash},
-    l0::{ForkId, ForkOverlayStack, KvOpt, L0Memtable, L0RangeSource, LookupState, OrdTable},
+    l0::{
+        DirtyPrefixes, ForkId, ForkOverlayStack, KvOpt, L0Memtable, L0RangeSource, LookupState,
+        OrdTable,
+    },
     slab::{
         SectorLookup, SlabCursor, SlabEntry, SlabMeta, decode_large_entry, lookup_in_sector,
         open_slab, slab_path, write_slab,
@@ -217,6 +220,23 @@ impl Run {
             .partition_point(|s| s.last().is_none_or(|last| last < (table, key)))
     }
 
+    fn seek(
+        &self,
+        table: u8,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<Option<(SlabEntry, SlabCursor)>> {
+        let pos = self.start(table, start);
+        let Some(slab) = self
+            .files
+            .get(pos)
+            .filter(|s| s.may_overlap(table, start, end))
+        else {
+            return Ok(None);
+        };
+        SlabCursor::seek(slab, table, start, end)
+    }
+
     fn open(&self, table: u8, start: &[u8], end: Option<&[u8]>) -> Result<Option<MergeSource>> {
         let pos = self.start(table, start);
         let Some(slab) = self
@@ -242,6 +262,7 @@ impl Run {
 /// reader drops its view.
 #[derive(Debug)]
 pub struct ReadSnapshot {
+    dirty_prefixes: Option<Arc<DirtyPrefixes>>,
     memtables: Vec<BTreeMap<u8, OrdTable>>,
     runs: Arc<Vec<Run>>,
 }
@@ -277,6 +298,31 @@ impl ReadSnapshot {
     /// Seek in `[start, end)`, keeping the winning slab cursor when it can
     /// supply subsequent rows without consulting the other layers.
     pub fn seek(&self, table: u8, start: &[u8], end: Option<&[u8]>) -> Result<Option<Seek>> {
+        // A clean interval can be read directly from the base. Its end is
+        // also a hard stop for the cursor: the next interval may be dirty.
+        if let Some(prefix) = self
+            .dirty_prefixes
+            .as_ref()
+            .and_then(|filter| filter.clean_through(table, start))
+            && let Some(base) = self.runs.last()
+        {
+            let mut stop = prefix_exclusive_end(&prefix);
+            if let Some(end) = end
+                && stop.as_deref().is_none_or(|bound| end < bound)
+            {
+                stop = Some(end.to_vec());
+            }
+            if let Some(((_, key, Some(value)), mut cursor)) =
+                base.seek(table, start, stop.as_deref())?
+            {
+                cursor.stop_at(stop);
+                return Ok(Some(Seek {
+                    key,
+                    value,
+                    tail: Some(cursor),
+                }));
+            }
+        }
         let mut tail = None;
         let mut best: Option<KvOpt> = None;
         for tables in &self.memtables {
@@ -300,16 +346,7 @@ impl ReadSnapshot {
             if limit.is_some_and(|e| e <= start) {
                 break;
             }
-            let pos = run.start(table, start);
-            let Some(slab) = run
-                .files
-                .get(pos)
-                .filter(|slab| slab.may_overlap(table, start, limit))
-            else {
-                continue;
-            };
-            let Some(((_, key, value), mut cursor)) = SlabCursor::seek(slab, table, start, limit)?
-            else {
+            let Some(((_, key, value), mut cursor)) = run.seek(table, start, limit)? else {
                 continue;
             };
 
@@ -467,11 +504,43 @@ impl EvmdbDiskStore {
         // Crash-recovery cleanup: remove orphaned *.tmp files or unreferenced *.slab files.
         cleanup_orphaned_files(&dir_path, &active_ids);
 
+        // Migration puts the two large storage tables in the base and
+        // checkpoints the smaller tables separately. Exclude a table if
+        // any pre-existing L1 run contains a row for it, even a tombstone.
+        // All later L1 writes pass through the tracked memtable.
+        let mut imported = [0u64; 256];
+        if let Some((base, newer)) = index.runs.split_last()
+            && base.level == 2
+            && newer.last().is_none_or(|run| run.level != 2)
+        {
+            for file in base.files.iter() {
+                if let (Some((first, _)), Some((last, _))) = (file.first(), file.last())
+                    && first == last
+                {
+                    let n = &mut imported[usize::from(first)];
+                    *n = n
+                        .checked_add(file.entry_count)
+                        .ok_or(Error::Corrupt("base row count overflow"))?;
+                }
+            }
+            for (table, count) in (0..=u8::MAX).zip(&mut imported) {
+                if *count < DirtyPrefixes::MIN_ROWS {
+                    continue;
+                }
+                for run in newer {
+                    if run.seek(table, &[], None)?.is_some() {
+                        *count = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        let filter = DirtyPrefixes::new(imported).map(Arc::new);
         let inner = Arc::new(StoreInner {
             dir: dir_path,
             config: config.clone(),
             l0: RwLock::new(L0State {
-                active: Arc::new(L0Memtable::new()),
+                active: Arc::new(L0Memtable::tracking(filter)),
                 frozen: VecDeque::new(),
                 next_frozen_id: 1,
             }),
@@ -587,7 +656,20 @@ impl EvmdbDiskStore {
             .map_err(|_| Error::Corrupt("index read lock poisoned"))?
             .runs
             .clone();
-        Ok(ReadSnapshot { memtables, runs })
+        // Multiple overlapping base runs still need a merge. A pristine
+        // base has no newer layer to skip.
+        let dirty_prefixes = if runs.iter().filter(|run| run.level == 2).count() == 1
+            && (runs.len() > 1 || memtables.iter().any(|tables| !tables.is_empty()))
+        {
+            l0.active.dirty_prefixes.clone()
+        } else {
+            None
+        };
+        Ok(ReadSnapshot {
+            dirty_prefixes,
+            memtables,
+            runs,
+        })
     }
 
     /// Bytes buffered in the active (not yet frozen) L0 memtable.
@@ -1478,7 +1560,8 @@ fn freeze_active_l0(inner: &StoreInner) -> Result<(u64, Arc<L0Memtable>)> {
         .l0
         .write()
         .map_err(|_| Error::Corrupt("L0 write lock poisoned"))?;
-    let frozen_mem = core::mem::replace(&mut guard.active, Arc::new(L0Memtable::new()));
+    let next = Arc::new(L0Memtable::tracking(guard.active.dirty_prefixes.clone()));
+    let frozen_mem = core::mem::replace(&mut guard.active, next);
     let id = guard.next_frozen_id;
     guard.next_frozen_id += 1;
     guard.frozen.push_back(FrozenL0 {
@@ -2126,6 +2209,96 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn clean_prefix_stops_before_changes_to_the_next_interval() {
+        let dir = fresh_dir("changed_prefixes");
+        let config = StoreConfig {
+            o_direct: false,
+            l1_compaction_trigger: 0,
+            ..Default::default()
+        };
+        // Four keys per 16-bit interval, all under the same account.
+        let key = |i: u32| {
+            let mut k = vec![0xff; 32];
+            k.extend_from_slice(&((i / 4) << 16 | (i % 4)).to_be_bytes());
+            k
+        };
+        let (mut sb, file) = DiskSuperblock::load_or_create(&dir).unwrap();
+        for table in [1u8, 2] {
+            let rows = (0..16_384).map(|i| (table, key(i), Some(vec![table])));
+            let slab = write_slab(&dir, u64::from(table), 2, 0, rows).unwrap();
+            sb.slabs.push(slab.meta.descriptor());
+        }
+        sb.next_slab_id = 3;
+        sb.generation += 1;
+        sb.write_slot_and_sync(&file).unwrap();
+        drop(file);
+
+        // Reopen with a checkpoint that brackets table 1 but only shadows
+        // table 2. The filter must not skip the old tombstone.
+        let store = EvmdbDiskStore::open_with_config(&dir, config.clone()).unwrap();
+        store.put(0, key(0), vec![9]).unwrap();
+        store.delete(2, key(4)).unwrap();
+        store
+            .flush_checkpoint(1, H256([1; 32]), H256([2; 32]), 1)
+            .unwrap();
+        drop(store);
+        let store = EvmdbDiskStore::open_with_config(&dir, config.clone()).unwrap();
+        let before = store.snapshot().unwrap();
+        let filter = before.dirty_prefixes.as_ref().expect("table 1 is pristine");
+        assert!(filter.clean_through(1, &key(0)).is_some());
+        assert!(filter.clean_through(2, &key(4)).is_none());
+        assert_eq!(
+            before.first(2, &key(4), None).unwrap(),
+            Some((key(5), vec![2]))
+        );
+
+        let mut tail = before
+            .seek(1, &key(2), None)
+            .unwrap()
+            .unwrap()
+            .tail
+            .unwrap();
+        assert_eq!(tail.next_entry().unwrap(), Some((1, key(3), Some(vec![1]))));
+        assert!(tail.next_entry().unwrap().is_none());
+        let fork = store.create_fork(None).unwrap();
+        store.put_fork(fork, 1, key(4), None).unwrap();
+        store.promote_fork(fork).unwrap();
+        store
+            .flush_checkpoint(2, H256([3; 32]), H256([4; 32]), 2)
+            .unwrap();
+        store
+            .put_batch([(1, key(5), Some(vec![5])), (1, key(8), Some(vec![8]))])
+            .unwrap();
+        let after = store.snapshot().unwrap();
+        assert_eq!(
+            after.first(1, &key(4), None).unwrap(),
+            Some((key(5), vec![5]))
+        );
+        assert_eq!(
+            after.first(1, &key(8), None).unwrap(),
+            Some((key(8), vec![8]))
+        );
+        assert_eq!(
+            before.first(1, &key(4), None).unwrap(),
+            Some((key(4), vec![1]))
+        );
+
+        store
+            .flush_checkpoint(3, H256([5; 32]), H256([6; 32]), 3)
+            .unwrap();
+        drop(store);
+        let store = EvmdbDiskStore::open_with_config(&dir, config).unwrap();
+        let reopened = store.snapshot().unwrap();
+        assert!(reopened.dirty_prefixes.is_none());
+        assert_eq!(
+            reopened.first(1, &key(4), None).unwrap(),
+            Some((key(5), vec![5]))
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

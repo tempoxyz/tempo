@@ -1,5 +1,6 @@
-//! 256-shard multi-block coalescing L0 memtable and EngineTree ForkOverlay stack.
+//! Coalescing L0 memtable and EngineTree fork overlays.
 
+use crate::index::key_hash;
 use core::ops::Bound;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -48,16 +49,67 @@ fn entry_ram_bytes_arc(key_len: usize, val: &Option<Arc<[u8]>>) -> u64 {
     1 + key_len as u64 + val.as_ref().map_or(0, |v| v.len() as u64)
 }
 
-/// Coalescing DRAM write buffer keyed by `(table_id: u8, key: Vec<u8>) -> Option<Vec<u8>>`.
-///
-/// `None` encodes an explicit tombstone. Repeated writes to the same key across multiple
-/// blocks coalesce in RAM before ever touching NVMe.
-///
-/// Each table is a persistent ordered map, so `range_source` hands out an O(1) snapshot that a
-/// range scan consumes lazily (seeks that only need the first entry no longer copy and sort
-/// the whole tail of the table).
+/// Prefixes touched after opening an immutable base. Every insertion and
+/// tombstone sets a bit before the write becomes visible. Collisions and
+/// later writes can send old readers through the merge, never past a write.
 #[derive(Debug)]
+pub(crate) struct DirtyPrefixes {
+    words: Box<[AtomicU64]>,
+    // The last byte of the prefix groups keys by 16 to 24 bits after
+    // the account. Skip tables that already have updates when we open.
+    masks: [Option<u8>; 256],
+}
+
+impl DirtyPrefixes {
+    /// Smaller tables use the ordinary merge instead of allocating a filter.
+    pub(crate) const MIN_ROWS: u64 = 1 << 14;
+
+    /// Track imported tables with no older L1 data. Return `None` if none
+    /// has enough rows to benefit from skipping the newer layers.
+    pub(crate) fn new(rows: [u64; 256]) -> Option<Self> {
+        let largest = rows.iter().copied().max()?;
+        if largest < Self::MIN_ROWS {
+            return None;
+        }
+        // At most 8 MiB per store. As the filter fills, more reads fall
+        // back to checking all the layers.
+        let bits = largest.min(1 << 26).next_power_of_two();
+        let words = (0..bits / 64).map(|_| AtomicU64::new(0)).collect();
+        let masks = rows.map(|count| {
+            (count >= Self::MIN_ROWS).then(|| {
+                // Use 16 prefix bits for a million slots, then one more
+                // bit each time the table doubles, up to 24 bits.
+                let suffix_bits = count.ilog2().clamp(20, 28) - 20;
+                u8::MAX >> suffix_bits
+            })
+        });
+        Some(Self { words, masks })
+    }
+
+    fn bit(&self, table: u8, key: &[u8]) -> Option<(&AtomicU64, u64, [u8; 35])> {
+        let mask = self.masks[usize::from(table)]?;
+        let mut prefix = *key.first_chunk::<35>()?;
+        prefix[34] |= mask;
+        let hash = key_hash(table, &prefix);
+        let index = (hash >> 6) as usize % self.words.len();
+        Some((&self.words[index], 1 << (hash & 63), prefix))
+    }
+
+    /// Last 35-byte prefix in this clean interval. Return `None` if the key
+    /// is too short or a newer layer might contain a row in the interval.
+    pub(crate) fn clean_through(&self, table: u8, key: &[u8]) -> Option<[u8; 35]> {
+        let (word, bit, prefix) = self.bit(table, key)?;
+        (word.load(Ordering::Relaxed) & bit == 0).then_some(prefix)
+    }
+}
+
+/// Coalescing write buffer with one persistent ordered map per table.
+/// `None` marks a deletion. Snapshots retain the old map roots, so a reader
+/// can stream a range without copying the table or blocking the writer.
+#[derive(Debug, Default)]
 pub struct L0Memtable {
+    /// Shared across active and frozen memtables for the life of the store.
+    pub(crate) dirty_prefixes: Option<Arc<DirtyPrefixes>>,
     tables: RwLock<BTreeMap<u8, OrdTable>>,
     dirty_bytes: AtomicU64,
     entry_count: AtomicUsize,
@@ -65,20 +117,16 @@ pub struct L0Memtable {
     coalesced_writes: AtomicU64,
 }
 
-impl Default for L0Memtable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl L0Memtable {
     pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Start a new memtable without forgetting changes already flushed to L1.
+    pub(crate) fn tracking(dirty_prefixes: Option<Arc<DirtyPrefixes>>) -> Self {
         Self {
-            tables: RwLock::new(BTreeMap::new()),
-            dirty_bytes: AtomicU64::new(0),
-            entry_count: AtomicUsize::new(0),
-            total_writes: AtomicU64::new(0),
-            coalesced_writes: AtomicU64::new(0),
+            dirty_prefixes,
+            ..Self::default()
         }
     }
 
@@ -86,6 +134,12 @@ impl L0Memtable {
     ///
     /// Returns `true` if this write coalesced over an existing dirty entry in L0.
     pub fn put(&self, table_id: u8, key: Vec<u8>, value: Option<Vec<u8>>) -> Result<bool> {
+        if let Some(filter) = &self.dirty_prefixes
+            && let Some((word, bit, _)) = filter.bit(table_id, &key)
+        {
+            // The table lock publishes this bit along with the new row.
+            word.fetch_or(bit, Ordering::Relaxed);
+        }
         let new_bytes = entry_ram_bytes(key.len(), &value);
         let key_len = key.len();
         let key: Arc<[u8]> = Arc::from(key);
