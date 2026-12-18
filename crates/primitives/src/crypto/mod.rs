@@ -10,11 +10,8 @@ mod slh_dsa;
 mod webauthn;
 
 pub use ed25519::verify_ed25519;
-<<<<<<< 5c0a37d11fff8236c24c89c47b545f5afb6fbcaf
 #[cfg(feature = "std")]
 pub use ml_dsa::MlDsa65Backend;
-=======
->>>>>>> 219201e020fd82f7d04711e4c48dffd91071e2e6
 #[cfg(any(test, feature = "test-utils"))]
 pub use ml_dsa::ml_dsa_test_utils;
 pub use ml_dsa::{

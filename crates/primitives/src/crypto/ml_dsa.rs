@@ -73,7 +73,6 @@ fn verify_with_aws_lc(public_key: &[u8], signature: &[u8], digest: &B256) -> boo
         .is_ok()
 }
 
-<<<<<<< 5c0a37d11fff8236c24c89c47b545f5afb6fbcaf
 /// The aws-lc ML-DSA arithmetic backend this CPU runs. aws-lc picks it at runtime.
 #[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,8 +122,6 @@ impl MlDsa65Backend {
     }
 }
 
-=======
->>>>>>> 219201e020fd82f7d04711e4c48dffd91071e2e6
 #[cfg(any(test, not(feature = "std")))]
 fn verify_with_ml_dsa(public_key: &[u8], signature: &[u8], digest: &B256) -> bool {
     use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
