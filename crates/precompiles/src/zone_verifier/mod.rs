@@ -45,8 +45,12 @@ impl ZoneVerifier {
 
         match call.verifierConfig.as_ref() {
             MODE_NITRO_V1 if !call.proof.is_empty() => {}
-            // Allow temporary rollout fallback. A later hardfork will remove `NoProof` mode.
-            mode => return Ok(matches!(mode, MODE_NO_PROOF) && call.proof.is_empty()),
+            // `NoProof` is a temporary rollout fallback, disabled from T16.
+            mode => {
+                return Ok(matches!(mode, MODE_NO_PROOF)
+                    && call.proof.is_empty()
+                    && !self.storage.spec().is_t16());
+            }
         }
 
         let block_timestamp = self.storage.timestamp().saturating_to::<u64>();
@@ -271,6 +275,18 @@ mod tests {
                     .unwrap()
             );
         });
+    }
+
+    #[test_case(TempoHardfork::T13 => true)]
+    #[test_case(TempoHardfork::T15 => true)]
+    #[test_case(TempoHardfork::T16 => false)]
+    fn no_proof_is_disabled_from_t16(hardfork: TempoHardfork) -> bool {
+        with_storage(hardfork, || {
+            let mut candidate = call();
+            candidate.verifierConfig = Bytes::from_static(MODE_NO_PROOF);
+            let portal = portal_address(candidate.zoneId);
+            ZoneVerifier::new().verify(portal, candidate).unwrap()
+        })
     }
 
     #[test]

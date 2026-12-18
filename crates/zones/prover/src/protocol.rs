@@ -32,7 +32,7 @@ pub enum VerifierMode {
     /// Nitro verification using a non-empty attestation document.
     #[default]
     NitroV1,
-    /// Temporary fallback verification requiring an empty proof.
+    /// Temporary fallback verification requiring an empty proof, rejected from T16.
     NoProof,
 }
 
