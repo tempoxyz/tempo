@@ -623,7 +623,8 @@ pub struct StoredBlockProof {
 }
 
 impl StoredBlockProof {
-    fn validate(&self) -> Result<()> {
+    /// Rejects an unsupported format version or a genesis proof.
+    pub fn validate(&self) -> Result<()> {
         ensure!(
             self.format_version == FORMAT_VERSION,
             "unsupported proof format version {}",
