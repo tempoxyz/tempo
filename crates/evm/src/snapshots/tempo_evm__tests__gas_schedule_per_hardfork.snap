@@ -1,0 +1,123 @@
+---
+source: crates/evm/src/lib.rs
+expression: snapshot
+---
+Genesis:
+  tx_gas_limit_cap: 16777216
+  tx_total_gas_cap: 4294967295
+  max_code_size: 24576
+  max_initcode_size: 49152
+  memory_limit: 104857600
+  features: EvmFeatures(67108347)
+  general_gas_limit: None
+  existing_nonce_key_gas: 5000
+  new_nonce_key_gas: 22100
+  ExpByte: 50
+  ExtcodecopyPerWord: 3
+  CopyPerWord: 3
+  Logdata: 8
+  Logtopic: 375
+  McopyPerWord: 3
+  Keccak256PerWord: 6
+  MemoryLinearCost: 3
+  MemoryQuadraticReduction: 512
+  InitcodePerWord: 2
+  Create: 32000
+  CallStipendReduction: 64
+  TransferValueCost: 9000
+  ColdAccountAdditionalCost: 2500
+  NewAccountCost: 25000
+  WarmStorageReadCost: 100
+  SstoreStatic: 100
+  SstoreSetWithoutLoadCost: 19900
+  SstoreResetWithoutColdLoadCost: 2800
+  SstoreClearingSlotRefund: 4800
+  SelfdestructRefund: 0
+  CallStipend: 2300
+  MaxRefundQuotient: 5
+  ColdStorageAdditionalCost: 2000
+  ColdStorageCost: 2100
+  NewAccountCostForSelfdestruct: 25000
+  CodeDepositCost: 200
+  TxEip7702PerEmptyAccountCost: 25000
+  TxTokenNonZeroByteMultiplier: 4
+  TxTokenCost: 4
+  TxFloorCostPerToken: 10
+  TxFloorCostBase: 21000
+  TxFloorZeroByteMultiplier: 1
+  TxAccessListAddressCost: 2400
+  TxAccessListStorageKeyCost: 1900
+  TxAccessListFloorByteMultiplier: 0
+  TxBaseStipend: 21000
+  TxCreateCost: 32000
+  TxInitcodeCost: 2
+  SstoreSetRefund: 19900
+  SstoreResetRefund: 2800
+  TxEip7702AuthRefund: 12500
+  SstoreSetState: 0
+  NewAccountState: 0
+  CodeDepositState: 0
+  CreateState: 0
+  TxEip7702PerAuthState: 0
+  TxValueCost: 0
+  TxCreateAccessCost: 0
+  Custom0: 0
+  Custom1: 0
+  Custom2: 0
+  Custom3: 0
+  Custom4: 0
+  Custom5: 0
+  Custom6: 0
+  Custom7: 0
+T0:
+  unchanged
+T1:
+  general_gas_limit: None -> Some(30000000)
+  Create: 32000 -> 500000
+  NewAccountCost: 25000 -> 250000
+  SstoreSetWithoutLoadCost: 19900 -> 250000
+  NewAccountCostForSelfdestruct: 25000 -> 250000
+  CodeDepositCost: 200 -> 1000
+  TxEip7702PerEmptyAccountCost: 25000 -> 12500
+  TxCreateCost: 32000 -> 500000
+  TxEip7702AuthRefund: 12500 -> 0
+T1A:
+  tx_gas_limit_cap: 16777216 -> 30000000
+T1B:
+  unchanged
+T1C:
+  unchanged
+T2:
+  existing_nonce_key_gas: 5000 -> 5200
+  new_nonce_key_gas: 22100 -> 22300
+T3:
+  unchanged
+T4:
+  unchanged
+T5:
+  unchanged
+T6:
+  unchanged
+T7:
+  SstoreSetWithoutLoadCost: 250000 -> 5000
+  SstoreClearingSlotRefund: 4800 -> 0
+  MaxRefundQuotient: 5 -> 1
+  SstoreSetRefund: 19900 -> 5000
+T8:
+  unchanged
+T9:
+  unchanged
+T10:
+  unchanged
+T11:
+  unchanged
+T12:
+  unchanged
+T13:
+  unchanged
+T14:
+  unchanged
+T15:
+  unchanged
+T16:
+  unchanged
