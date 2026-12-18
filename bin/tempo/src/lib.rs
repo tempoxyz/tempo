@@ -383,13 +383,26 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         });
 
         // aws-lc picks its ML-DSA-65 backend at runtime. Only x86-64 with AVX2 is tested.
-        #[cfg(target_arch = "x86_64")]
-        let untested_ml_dsa_backend =
-            (!std::arch::is_x86_feature_detected!("avx2")).then_some("portable C");
-        #[cfg(target_arch = "aarch64")]
-        let untested_ml_dsa_backend = Some("AArch64 NEON");
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        let untested_ml_dsa_backend = Some("portable C");
+        // An aws-lc CPU capability override can force a different backend, so treat it as
+        // untested too.
+        let untested_ml_dsa_backend = if std::env::var_os("OPENSSL_ia32cap").is_some()
+            || std::env::var_os("OPENSSL_armcap").is_some()
+        {
+            Some("unknown (aws-lc CPU capability override set)")
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            {
+                (!std::arch::is_x86_feature_detected!("avx2")).then_some("portable C")
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                Some("AArch64 NEON")
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                Some("portable C")
+            }
+        };
         if let Some(backend) = untested_ml_dsa_backend {
             warn!(
                 backend,
