@@ -1,8 +1,8 @@
 //! Privacy-enforced log filtering for the zone's redacted RPC.
 //!
 //! Each query returns one scope the caller may read: an account's whitelisted TIP-20,
-//! receipt-recovery, TIP-1094 virtual deposit result and withdrawal request logs, where it is in an
-//! eligible indexed topic or, for `TransferBlocked`, a stakeholder in the claim receipt, or an
+//! receipt-recovery, deposit result, withdrawal bounce-back and withdrawal request logs, where it is
+//! in an eligible indexed topic or, for `TransferBlocked`, a stakeholder in the claim receipt, or an
 //! org's `ZoneIdentity` events. This prevents users from observing other users' activity.
 
 use alloy_consensus::TxReceipt;
@@ -15,6 +15,7 @@ use tempo_contracts::{
     precompiles::{IReceivePolicyGuard, ITIP20, RECEIVE_POLICY_GUARD_ADDRESS},
     zones::{
         IZoneAddressRegistry, IZoneIdentity, IZoneInbox, IZoneOutbox,
+        LegacyWithdrawalBounceBackProcessed, WithdrawalBounceBackProcessed,
         ZONE_ADDRESS_REGISTRY_ADDRESS, ZONE_IDENTITY_ADDRESS, ZONE_INBOX_ADDRESS,
         ZONE_OUTBOX_ADDRESS,
     },
@@ -53,8 +54,28 @@ pub const MASTER_REGISTERED_TOPIC: B256 = IZoneAddressRegistry::MasterRegistered
 /// `ZoneOutbox.WithdrawalRequested`, served to its sender.
 pub const WITHDRAWAL_REQUESTED_TOPIC: B256 = IZoneOutbox::WithdrawalRequested::SIGNATURE_HASH;
 
+/// `ZoneInbox.DepositProcessed`, served to its recipient (topic3).
+pub const DEPOSIT_PROCESSED_TOPIC: B256 = IZoneInbox::DepositProcessed::SIGNATURE_HASH;
+
+/// `ZoneInbox.DepositFailed`, served to its sender (topic2).
+pub const DEPOSIT_FAILED_TOPIC: B256 = IZoneInbox::DepositFailed::SIGNATURE_HASH;
+
+/// `ZoneInbox.WithdrawalBounceBackProcessed` without `fallbackNonce`, served to its zone fallback
+/// recipient (topic1).
+pub const LEGACY_WITHDRAWAL_BOUNCE_BACK_PROCESSED_TOPIC: B256 =
+    LegacyWithdrawalBounceBackProcessed::SIGNATURE_HASH;
+
+/// `ZoneInbox.WithdrawalBounceBackProcessed` with `fallbackNonce`, served to its zone fallback
+/// recipient (topic1).
+pub const WITHDRAWAL_BOUNCE_BACK_PROCESSED_TOPIC: B256 =
+    WithdrawalBounceBackProcessed::SIGNATURE_HASH;
+
+/// `ZoneInbox.WithdrawalBounceBackPending`, served to its zone fallback recipient (topic1).
+pub const WITHDRAWAL_BOUNCE_BACK_PENDING_TOPIC: B256 =
+    IZoneInbox::WithdrawalBounceBackPending::SIGNATURE_HASH;
+
 /// All event topic hashes exposed by the redacted RPC.
-pub const WHITELISTED_TOPICS: [B256; 10] = [
+pub const WHITELISTED_TOPICS: [B256; 15] = [
     TRANSFER_TOPIC,
     APPROVAL_TOPIC,
     TRANSFER_WITH_MEMO_TOPIC,
@@ -65,25 +86,45 @@ pub const WHITELISTED_TOPICS: [B256; 10] = [
     VIRTUAL_DEPOSIT_FAILED_TOPIC,
     MASTER_REGISTERED_TOPIC,
     WITHDRAWAL_REQUESTED_TOPIC,
+    DEPOSIT_PROCESSED_TOPIC,
+    DEPOSIT_FAILED_TOPIC,
+    LEGACY_WITHDRAWAL_BOUNCE_BACK_PROCESSED_TOPIC,
+    WITHDRAWAL_BOUNCE_BACK_PROCESSED_TOPIC,
+    WITHDRAWAL_BOUNCE_BACK_PENDING_TOPIC,
 ];
 
-const VIRTUAL_DEPOSIT_TOPICS: [B256; 2] = [
+/// Zone inbox events served to the account in topic1.
+const INBOX_ACCOUNT_IN_TOPIC1: [B256; 5] = [
     VIRTUAL_DEPOSIT_PROCESSED_TOPIC,
     VIRTUAL_DEPOSIT_FAILED_TOPIC,
+    LEGACY_WITHDRAWAL_BOUNCE_BACK_PROCESSED_TOPIC,
+    WITHDRAWAL_BOUNCE_BACK_PROCESSED_TOPIC,
+    WITHDRAWAL_BOUNCE_BACK_PENDING_TOPIC,
 ];
 
-/// Events whose topic2 can name the account: two-party events and `WithdrawalRequested`'s sender.
-const ACCOUNT_IN_TOPIC2: [B256; 5] = [
+/// Events whose topic2 can name the account: two-party events, `WithdrawalRequested`'s sender and
+/// `DepositFailed`'s sender.
+const ACCOUNT_IN_TOPIC2: [B256; 6] = [
     TRANSFER_TOPIC,
     APPROVAL_TOPIC,
     TRANSFER_WITH_MEMO_TOPIC,
     TRANSFER_BLOCKED_TOPIC,
     WITHDRAWAL_REQUESTED_TOPIC,
+    DEPOSIT_FAILED_TOPIC,
 ];
 
 /// Events whose topic1 never names the account.
-const NO_ACCOUNT_IN_TOPIC1: [B256; 2] = [TRANSFER_BLOCKED_TOPIC, WITHDRAWAL_REQUESTED_TOPIC];
-const ACCOUNT_SCOPED_FILTER_ERROR: &str = "private log filter must name the caller, or one other account, in topic1 or topic2, or in topic3 for MasterRegistered";
+const NO_ACCOUNT_IN_TOPIC1: [B256; 4] = [
+    TRANSFER_BLOCKED_TOPIC,
+    WITHDRAWAL_REQUESTED_TOPIC,
+    DEPOSIT_PROCESSED_TOPIC,
+    DEPOSIT_FAILED_TOPIC,
+];
+
+/// Events whose topic3 names the account: `MasterRegistered`'s creator and `DepositProcessed`'s
+/// recipient.
+const ACCOUNT_IN_TOPIC3: [B256; 2] = [MASTER_REGISTERED_TOPIC, DEPOSIT_PROCESSED_TOPIC];
+const ACCOUNT_SCOPED_FILTER_ERROR: &str = "private log filter must name the caller, or one other account, in topic1 or topic2, or in topic3 for MasterRegistered or DepositProcessed";
 
 /// `ZoneIdentity` events that name an org in topic1.
 const ORG_IN_TOPIC1: [B256; 6] = [
@@ -144,6 +185,11 @@ impl LogScope {
 /// - **VirtualDepositProcessed / VirtualDepositFailed**: topic1 (recipient), only when emitted by
 ///   the zone inbox. The originator is not eligible: the event names the recipient behind the
 ///   deposit address it paid.
+/// - **WithdrawalBounceBackProcessed (both versions) / WithdrawalBounceBackPending**: topic1 (zone
+///   fallback recipient), only when emitted by the zone inbox.
+/// - **DepositProcessed**: topic3 (recipient), only when emitted by the zone inbox. The sender is
+///   not eligible: the event names the recipient it credited.
+/// - **DepositFailed**: topic2 (sender), only when emitted by the zone inbox.
 /// - **MasterRegistered**: topic1 (recipient) or topic3 (creator), only when emitted by the zone
 ///   address registry. A zero creator matches no caller.
 /// - **WithdrawalRequested**: topic2 (sender), only when emitted by the zone outbox.
@@ -159,8 +205,16 @@ pub fn is_caller_eligible(log: &Log, caller: &Address) -> bool {
         return is_transfer_blocked_caller_eligible(log, caller);
     }
 
-    if VIRTUAL_DEPOSIT_TOPICS.contains(topic0) {
+    if INBOX_ACCOUNT_IN_TOPIC1.contains(topic0) {
         return log.address() == ZONE_INBOX_ADDRESS && topics.get(1) == Some(&caller_word);
+    }
+
+    if *topic0 == DEPOSIT_FAILED_TOPIC {
+        return log.address() == ZONE_INBOX_ADDRESS && topics.get(2) == Some(&caller_word);
+    }
+
+    if *topic0 == DEPOSIT_PROCESSED_TOPIC {
+        return log.address() == ZONE_INBOX_ADDRESS && topics.get(3) == Some(&caller_word);
     }
 
     if *topic0 == WITHDRAWAL_REQUESTED_TOPIC {
@@ -324,8 +378,8 @@ pub fn scope_filter(filter: &mut Filter) {
     }
 }
 
-/// Scopes a filter to one account: `caller` if topic1, topic2 or (for `MasterRegistered`) topic3
-/// names it, else their only address.
+/// Scopes a filter to one account: `caller` if topic1, topic2 or (for `MasterRegistered` and
+/// `DepositProcessed`) topic3 names it, else their only address.
 fn scope_filter_to_account(filter: &mut Filter, caller: &Address) -> Result<Address, JsonRpcError> {
     // The address registry emits only `MasterRegistered`, so a registry-only query without topic0
     // asks for it, and its creator topic3 scopes like a recipient topic1.
@@ -350,14 +404,15 @@ fn scope_filter_to_account(filter: &mut Filter, caller: &Address) -> Result<Addr
         let account = Address::from_word(*word);
         (account.into_word() == *word).then_some(account)
     };
-    // topic3 names a creator only in `MasterRegistered`; in other events it is data such as a memo,
-    // so it scopes only a filter that asks for `MasterRegistered` alone.
-    let master_registered_only =
-        filter.topics[0].len() == 1 && filter.topics[0].contains(&MASTER_REGISTERED_TOPIC);
+    // topic3 names an account only in `MasterRegistered` and `DepositProcessed`; in other events
+    // it is data such as a memo, so it scopes only a filter that asks for those events alone.
+    let topic3_names_account = filter.topics[0]
+        .iter()
+        .all(|topic| ACCOUNT_IN_TOPIC3.contains(topic));
     let mut candidates = [
         (1, named(1)),
         (2, named(2)),
-        (3, named(3).filter(|_| master_registered_only)),
+        (3, named(3).filter(|_| topic3_names_account)),
     ];
     // Positions naming the caller come first, so the caller's own filters keep their meaning.
     candidates.sort_by_key(|(_, account)| *account != Some(*caller));
@@ -368,7 +423,7 @@ fn scope_filter_to_account(filter: &mut Filter, caller: &Address) -> Result<Addr
             .filter(|topic| match position {
                 1 => !NO_ACCOUNT_IN_TOPIC1.contains(topic),
                 2 => ACCOUNT_IN_TOPIC2.contains(topic),
-                _ => *topic == MASTER_REGISTERED_TOPIC,
+                _ => ACCOUNT_IN_TOPIC3.contains(topic),
             })
             .collect::<Vec<_>>();
         if !topic0.is_empty() {
@@ -969,9 +1024,13 @@ mod tests {
             caller
         );
 
-        assert!(!filter.topics[0].contains(&TRANSFER_BLOCKED_TOPIC));
-        assert!(!filter.topics[0].contains(&WITHDRAWAL_REQUESTED_TOPIC));
-        assert_eq!(filter.topics[0].len(), WHITELISTED_TOPICS.len() - 2);
+        for topic in NO_ACCOUNT_IN_TOPIC1 {
+            assert!(!filter.topics[0].contains(&topic));
+        }
+        assert_eq!(
+            filter.topics[0].len(),
+            WHITELISTED_TOPICS.len() - NO_ACCOUNT_IN_TOPIC1.len()
+        );
         assert_eq!(filter.topics[1], FilterSet::from(caller_topic));
         assert_eq!(filter.topics[2], FilterSet::from(other_topic));
     }
@@ -1299,6 +1358,148 @@ mod tests {
             .event_signature(WITHDRAWAL_REQUESTED_TOPIC)
             .topic1(caller.into_word());
         assert!(scope_filter_to_account(&mut by_topic1, &caller).is_err());
+    }
+
+    // ---------------------------------------------------------------
+    // Deposit results and withdrawal bounce-backs
+    // ---------------------------------------------------------------
+
+    const SENDER: Address = Address::with_last_byte(1);
+    const RECIPIENT: Address = Address::with_last_byte(2);
+
+    fn inbox_log(emitter: Address, data: LogData) -> Log {
+        let mut log = make_log(emitter, Vec::new());
+        log.inner.data = data;
+        log
+    }
+
+    fn deposit_processed() -> LogData {
+        IZoneInbox::DepositProcessed {
+            depositHash: B256::repeat_byte(0xd0),
+            sender: SENDER,
+            to: RECIPIENT,
+            token: address!("0x20c0000000000000000000000000000000000001"),
+            amount: 500,
+            memo: B256::repeat_byte(0x33),
+        }
+        .encode_log_data()
+    }
+
+    fn deposit_failed() -> LogData {
+        IZoneInbox::DepositFailed {
+            depositHash: B256::repeat_byte(0xd1),
+            sender: SENDER,
+            token: address!("0x20c0000000000000000000000000000000000001"),
+            amount: 500,
+        }
+        .encode_log_data()
+    }
+
+    fn legacy_bounce_back_processed() -> LogData {
+        LegacyWithdrawalBounceBackProcessed {
+            zoneFallbackRecipient: RECIPIENT,
+            token: address!("0x20c0000000000000000000000000000000000001"),
+            amount: 500,
+        }
+        .encode_log_data()
+    }
+
+    fn bounce_back_processed() -> LogData {
+        WithdrawalBounceBackProcessed {
+            zoneFallbackRecipient: RECIPIENT,
+            fallbackNonce: 1,
+            token: address!("0x20c0000000000000000000000000000000000001"),
+            amount: 500,
+        }
+        .encode_log_data()
+    }
+
+    fn bounce_back_pending() -> LogData {
+        IZoneInbox::WithdrawalBounceBackPending {
+            zoneFallbackRecipient: RECIPIENT,
+            token: address!("0x20c0000000000000000000000000000000000001"),
+            amount: 500,
+        }
+        .encode_log_data()
+    }
+
+    #[test_case(deposit_processed(), RECIPIENT => true)]
+    #[test_case(deposit_processed(), SENDER => false)]
+    #[test_case(deposit_failed(), SENDER => true)]
+    #[test_case(deposit_failed(), RECIPIENT => false)]
+    #[test_case(legacy_bounce_back_processed(), RECIPIENT => true)]
+    #[test_case(legacy_bounce_back_processed(), SENDER => false)]
+    #[test_case(bounce_back_processed(), RECIPIENT => true)]
+    #[test_case(bounce_back_processed(), SENDER => false)]
+    #[test_case(bounce_back_pending(), RECIPIENT => true)]
+    #[test_case(bounce_back_pending(), SENDER => false)]
+    fn inbox_results_are_visible_to_the_account_they_name(data: LogData, account: Address) -> bool {
+        let spoofed = inbox_log(Address::with_last_byte(0xee), data.clone());
+        assert!(!is_log_visible(&spoofed, &account), "only inbox logs count");
+        is_log_visible(&inbox_log(ZONE_INBOX_ADDRESS, data), &account)
+    }
+
+    #[test]
+    fn filter_receipt_logs_serves_deposit_processed_to_its_recipient_only() {
+        let log = inbox_log(ZONE_INBOX_ADDRESS, deposit_processed());
+        let to_recipient = filter_receipt_logs(make_receipt(RECIPIENT, vec![log.clone()]));
+        assert_eq!(to_recipient.inner.logs().len(), 1);
+        let to_sender = filter_receipt_logs(make_receipt(SENDER, vec![log]));
+        assert!(to_sender.inner.logs().is_empty());
+    }
+
+    #[test_case(DEPOSIT_PROCESSED_TOPIC, 3 => Ok(FilterSet::from(DEPOSIT_PROCESSED_TOPIC)))]
+    #[test_case(DEPOSIT_PROCESSED_TOPIC, 2 => Err(ACCOUNT_SCOPED_FILTER_ERROR.to_string()))]
+    #[test_case(DEPOSIT_PROCESSED_TOPIC, 1 => Err(ACCOUNT_SCOPED_FILTER_ERROR.to_string()))]
+    #[test_case(DEPOSIT_FAILED_TOPIC, 2 => Ok(FilterSet::from(DEPOSIT_FAILED_TOPIC)))]
+    #[test_case(DEPOSIT_FAILED_TOPIC, 1 => Err(ACCOUNT_SCOPED_FILTER_ERROR.to_string()))]
+    #[test_case(DEPOSIT_FAILED_TOPIC, 3 => Err(ACCOUNT_SCOPED_FILTER_ERROR.to_string()))]
+    #[test_case(LEGACY_WITHDRAWAL_BOUNCE_BACK_PROCESSED_TOPIC, 1 => Ok(FilterSet::from(LEGACY_WITHDRAWAL_BOUNCE_BACK_PROCESSED_TOPIC)))]
+    #[test_case(WITHDRAWAL_BOUNCE_BACK_PROCESSED_TOPIC, 1 => Ok(FilterSet::from(WITHDRAWAL_BOUNCE_BACK_PROCESSED_TOPIC)))]
+    #[test_case(WITHDRAWAL_BOUNCE_BACK_PROCESSED_TOPIC, 2 => Err(ACCOUNT_SCOPED_FILTER_ERROR.to_string()))]
+    #[test_case(WITHDRAWAL_BOUNCE_BACK_PENDING_TOPIC, 1 => Ok(FilterSet::from(WITHDRAWAL_BOUNCE_BACK_PENDING_TOPIC)))]
+    fn scope_filter_to_account_scopes_inbox_results_to_their_account_topic(
+        topic0: B256,
+        position: usize,
+    ) -> Result<FilterSet<B256>, String> {
+        let member = Address::with_last_byte(2);
+        let mut filter = Filter::default().event_signature(topic0);
+        filter.topics[position] = FilterSet::from(member.into_word());
+
+        let account = scope_filter_to_account(&mut filter, &Address::with_last_byte(1))
+            .map_err(|err| err.message)?;
+
+        assert_eq!(account, member);
+        assert_eq!(filter.topics[position], FilterSet::from(member.into_word()));
+        Ok(filter.topics[0].clone())
+    }
+
+    #[test]
+    fn scope_filter_to_account_scopes_topic3_for_master_registered_and_deposit_processed() {
+        let caller = Address::with_last_byte(1);
+        let mut filter = Filter::default()
+            .event_signature(vec![MASTER_REGISTERED_TOPIC, DEPOSIT_PROCESSED_TOPIC]);
+        filter.topics[3] = FilterSet::from(caller.into_word());
+
+        assert_eq!(
+            scope_filter_to_account(&mut filter, &caller).unwrap(),
+            caller
+        );
+        assert_eq!(
+            filter.topics[0],
+            FilterSet::from(vec![MASTER_REGISTERED_TOPIC, DEPOSIT_PROCESSED_TOPIC])
+        );
+
+        // Adding an event whose topic3 is data removes topic3 as an account position.
+        let mut mixed = Filter::default()
+            .event_signature(vec![DEPOSIT_PROCESSED_TOPIC, TRANSFER_WITH_MEMO_TOPIC]);
+        mixed.topics[3] = FilterSet::from(caller.into_word());
+        assert_eq!(
+            scope_filter_to_account(&mut mixed, &caller)
+                .unwrap_err()
+                .message,
+            ACCOUNT_SCOPED_FILTER_ERROR
+        );
     }
 
     fn org_word(org: u64) -> B256 {
