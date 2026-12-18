@@ -41,15 +41,32 @@ impl SignatureVerifier {
         Ok(signer)
     }
 
-    /// Returns whether `signer` produced `signature` over `hash`, for `verify`.
+    /// Returns whether `account` approves `hash` under its current state: the one check for any
+    /// account and signature type, correct even after it migrates or changes owners (TIP-1168).
     ///
-    /// From T16, `false` when `signer` is retired; a mismatching signer returns `false` without
-    /// reading its account.
-    pub fn verify(&self, signer: Address, hash: B256, signature: &[u8]) -> Result<bool> {
-        if self.recover_unchecked(hash, signature)? != signer {
-            return Ok(false);
+    /// From T16, by signature type, including the routed checks' reverts:
+    /// - primitive: recovers to `account`, and `account` isn't retired
+    ///   ([`StorageCtx::is_retired`](crate::storage::StorageCtx::is_retired)), whose account access
+    ///   is charged only when the signature recovers to `account`
+    /// - keychain: as `verifyKeychainAdmin`
+    /// - configurable account: as `verifyConfigurableAccount`
+    ///
+    /// Before T16, only checks that a primitive `signature` recovers to `account`.
+    pub fn verify(&self, account: Address, hash: B256, signature: &[u8]) -> Result<bool> {
+        if !self.storage.spec().is_t16() {
+            return Ok(self.recover_unchecked(hash, signature)? == account);
         }
-        Ok(!(self.storage.spec().is_t16() && self.storage.is_retired(signer)?))
+        match self.decode_signature(signature)? {
+            TempoSignature::Primitive(primitive) => Ok(self.recover_primitive(hash, &primitive)?
+                == account
+                && !self.storage.is_retired(account)?),
+            sig @ TempoSignature::Keychain(_) => {
+                self.verify_keychain_admin_signature(account, hash, &sig)
+            }
+            TempoSignature::ConfigurableAccount(configurable) => Ok(self
+                .verify_configurable_signature(account, hash, &configurable)?
+                .is_some()),
+        }
     }
 
     /// Recovers the signer of a primitive signature without the retirement check.
@@ -85,7 +102,7 @@ impl SignatureVerifier {
     /// (TIP-1190) or ML-DSA (TIP-1193), signing the same keychain signing hash as classical
     /// signatures.
     pub fn verify_keychain(&self, account: Address, hash: B256, signature: &[u8]) -> Result<bool> {
-        let sig = self.decode_keychain_signature(signature)?;
+        let sig = self.decode_signature(signature)?;
         if self.storage.spec().is_t14()
             && let Some(keychain_sig) = sig.as_keychain()
             && let Some(delegate) = keychain_sig.signature.as_configurable_account()
@@ -130,8 +147,17 @@ impl SignatureVerifier {
         hash: B256,
         signature: &[u8],
     ) -> Result<bool> {
-        let sig = self.decode_keychain_signature(signature)?;
-        let recovered = self.recover_keychain_key(hash, &sig)?;
+        let sig = self.decode_signature(signature)?;
+        self.verify_keychain_admin_signature(account, hash, &sig)
+    }
+
+    fn verify_keychain_admin_signature(
+        &self,
+        account: Address,
+        hash: B256,
+        sig: &TempoSignature,
+    ) -> Result<bool> {
+        let recovered = self.recover_keychain_key(hash, sig)?;
         if recovered.account != account || self.storage.is_retired_root(recovered.key_id)? {
             return Ok(false);
         }
@@ -171,9 +197,9 @@ impl SignatureVerifier {
         }
     }
 
-    /// Decodes a `verifyKeychain` or `verifyKeychainAdmin` signature. A signature type not active
-    /// at this fork is malformed.
-    fn decode_keychain_signature(&self, signature: &[u8]) -> Result<TempoSignature> {
+    /// Decodes a `verify`, `verifyKeychain` or `verifyKeychainAdmin` signature. A signature type
+    /// not active at this fork is malformed.
+    fn decode_signature(&self, signature: &[u8]) -> Result<TempoSignature> {
         let sig = TempoSignature::from_bytes(signature)
             .map_err(|_| SignatureVerifierError::invalid_format())?;
         if !sig.is_active_at(self.storage.spec()) {

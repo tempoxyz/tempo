@@ -3286,7 +3286,7 @@ fn retired_root_signatures_still_recover_and_keychain_format_is_unchanged() {
     let verify = Call::new(
         SIGNATURE_VERIFIER_ADDRESS,
         ISignatureVerifier::verifyCall {
-            signer: account,
+            account,
             hash,
             signature: raw,
         }
