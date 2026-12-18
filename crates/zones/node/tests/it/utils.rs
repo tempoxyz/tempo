@@ -2391,7 +2391,7 @@ impl L1TestNode {
                             ))
                         })?;
                     }
-                    ctx.modules.replace_configured(module)?;
+                    ctx.modules.add_or_replace_configured(module)?;
                 }
                 Ok(())
             })
