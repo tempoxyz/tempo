@@ -1621,7 +1621,7 @@ where
 
     fn on_canonical_state_change(&self, mut update: CanonicalStateUpdate<'_, Self::Block>) {
         // Keep the delayed pool's base fee in sync with the Reth pool's block info. Reth only
-        // calls `set_block_info` at startup and after deep reorgs, so without this it would keep
+        // calls `set_block_info` at startup, so without this it would keep
         // ordering its eviction set against a stale base fee once the fee starts moving. The
         // maintenance task updates the AA 2D pool's base fee after the block's nonce changes.
         let pending_basefee = update.pending_block_base_fee;
