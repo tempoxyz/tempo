@@ -1,6 +1,8 @@
 //! ZoneIdentity policy across the T14 to T15 transition and through settlement on a local L1.
 
-use alloy::network::{Ethereum, EthereumWallet, TransactionBuilder as _};
+use alloy::network::{
+    Ethereum, EthereumWallet, NetworkTransactionBuilder as _, TransactionBuilder as _,
+};
 use alloy_consensus::BlockHeader as _;
 use alloy_eips::eip2718::Encodable2718 as _;
 use alloy_primitives::{Address, B256, Bytes, U256};
