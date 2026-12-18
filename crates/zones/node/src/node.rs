@@ -2032,6 +2032,7 @@ where
         let aa_2d_config = AA2dPoolConfig {
             price_bump_config: pool_config.price_bumps,
             pending_limit: pool_config.pending_limit,
+            basefee_limit: pool_config.basefee_limit,
             queued_limit: pool_config.queued_limit,
             max_txs_per_authority: pool_config.max_account_slots,
             ..Default::default()
