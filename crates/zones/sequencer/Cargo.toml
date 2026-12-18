@@ -18,6 +18,7 @@ tempo-contracts = { workspace = true, features = ["std", "serde", "rpc"] }
 tempo-precompiles.workspace = true
 tempo-primitives.workspace = true
 zone-chainspec.workspace = true
+zone-evm.workspace = true
 zone-l1.workspace = true
 zone-p2p.workspace = true
 zone-prover.workspace = true
@@ -30,6 +31,7 @@ reth-chainspec.workspace = true
 reth-metrics.workspace = true
 reth-primitives-traits.workspace = true
 reth-storage-api.workspace = true
+reth-trie-common = { workspace = true, optional = true }
 
 # alloy
 alloy-chains.workspace = true
@@ -55,6 +57,7 @@ serde = { workspace = true, features = ["alloc", "rc"] }
 serde_json = { workspace = true, default-features = true }
 schnellru.workspace = true
 tempfile.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
@@ -63,8 +66,23 @@ tracing.workspace = true
 jsonrpsee.workspace = true
 proptest.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
+reth-trie-common.workspace = true
 serde_json = { workspace = true, default-features = true }
 test-case.workspace = true
 tokio-tungstenite.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 zone-chainspec = { workspace = true, features = ["test-utils"] }
+
+[features]
+test-utils = [
+  "dep:reth-trie-common",
+  "reth-chain-state/test-utils",
+  "reth-chainspec/test-utils",
+  "reth-primitives-traits/test-utils",
+  "reth-provider/test-utils",
+  "reth-trie-common?/test-utils",
+  "tempo-alloy/test-utils",
+  "tempo-precompiles/test-utils",
+  "tempo-primitives/test-utils",
+  "zone-chainspec/test-utils",
+]

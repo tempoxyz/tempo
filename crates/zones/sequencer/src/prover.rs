@@ -45,9 +45,9 @@ use zone_spf::{
 };
 
 use crate::{
-    BatchAnchor, BatchData, PreparedBatch, ProverAddresses, ZoneSequencerProvider,
-    metrics::ProverMetrics, proofs::ProofCollectorHandle, prover_config::active_l1_hardfork,
-    settlement::BatchSubmitError,
+    BatchAnchor, BatchData, PreparedBatch, ProverAddresses, ZoneCreationProofs,
+    ZoneSequencerProvider, metrics::ProverMetrics, proofs::ProofCollectorHandle,
+    prover_config::active_l1_hardfork, settlement::BatchSubmitError,
 };
 
 /// Number of candidates allowed to wait behind the active validation.
@@ -65,6 +65,9 @@ pub struct SettlementProverConfig {
     pub chain_spec: Arc<ZoneChainSpec>,
     /// Authenticated remote Nitro prover endpoints, routed by the live L1 hardfork.
     pub prover_addresses: ProverAddresses,
+    /// Saved Tempo headers and portal proofs around the Zone's creation block. `None` fetches
+    /// them from the Tempo RPC when building the first batch's witness.
+    pub creation_proofs: Option<ZoneCreationProofs>,
 }
 
 /// Validation worker whose attested proofs gate L1 settlement.
@@ -435,9 +438,28 @@ async fn build_witness<P: ZoneSequencerProvider>(
         .zone_inputs_duration_seconds
         .record(started.elapsed().as_secs_f64());
 
+    let creation_proofs = match (from, &context.config.creation_proofs) {
+        (1, Some(saved)) => Some(saved.clone()),
+        (1, None) => Some(
+            ZoneCreationProofs::fetch(
+                &context.l1_provider,
+                context.config.zone_id,
+                zone_inputs.initial_tempo_number,
+            )
+            .await
+            .wrap_err("fetch Zone creation proofs for the first batch")?,
+        ),
+        _ => None,
+    };
+
     let started = Instant::now();
-    let (zone_state_witness, tempo_state_witness) =
-        zone_witnesses(proofs, &zone_inputs, expected_next_hash).await?;
+    let (zone_state_witness, tempo_state_witness) = zone_witnesses(
+        proofs,
+        &zone_inputs,
+        expected_next_hash,
+        creation_proofs.as_ref(),
+    )
+    .await?;
     metrics
         .zone_witness_duration_seconds
         .record(started.elapsed().as_secs_f64());
@@ -893,10 +915,13 @@ fn decode_tempo_header(encoded: &[u8]) -> Result<TempoHeader> {
     alloy_rlp::decode_exact(encoded).context("decode Tempo header RLP")
 }
 
+/// Assembles the Zone and Tempo state witnesses of `inputs`. A range starting at block 1 also
+/// carries `creation_proofs`, which the SPF genesis check reads, and fails without them.
 async fn zone_witnesses(
     proofs: &ProofCollectorHandle,
     inputs: &ZoneInputs,
     tip_hash: B256,
+    creation_proofs: Option<&ZoneCreationProofs>,
 ) -> Result<(ZoneStateWitness, TempoStateWitness)> {
     let from = inputs
         .blocks
@@ -971,6 +996,23 @@ async fn zone_witnesses(
             tempo_nodes.entry(keccak256(&node)).or_insert(node);
         }
     }
+    let initial_tempo_header_rlp = initial_tempo_header_rlp.ok_or_eyre("empty witness range")?;
+    if from == 1 {
+        let creation_proofs =
+            creation_proofs.ok_or_eyre("Zone block 1's witness needs the Zone creation proofs")?;
+        ensure!(
+            keccak256(&initial_tempo_header_rlp)
+                == creation_proofs.initial_tempo_header.hash_slow(),
+            "Zone creation proofs start at Tempo block {}, not at the genesis checkpoint {}",
+            creation_proofs.initial_tempo_header.number(),
+            inputs.initial_tempo_number
+        );
+        for node in &creation_proofs.node_pool {
+            tempo_nodes
+                .entry(keccak256(node))
+                .or_insert_with(|| node.clone());
+        }
+    }
 
     Ok((
         ZoneStateWitness {
@@ -978,7 +1020,7 @@ async fn zone_witnesses(
             bytecodes: codes.into_values().collect(),
         },
         TempoStateWitness {
-            initial_tempo_header_rlp: initial_tempo_header_rlp.ok_or_eyre("empty witness range")?,
+            initial_tempo_header_rlp,
             node_pool: tempo_nodes.into_values().collect(),
         },
     ))
@@ -1140,6 +1182,7 @@ fn witness_size(witness: &BatchWitness) -> usize {
 mod tests {
     use super::*;
     use alloy_consensus::Header as ConsensusHeader;
+    use test_case::test_case;
     use zone_rpc::types::ZoneExecutionWitness;
     use zone_spf::{
         BlockTransition, DepositQueueTransition, LastBatchCommitment, TokenEnablementTransition,
@@ -1175,6 +1218,7 @@ mod tests {
             &ProofCollectorHandle::answering(witness),
             &inputs,
             B256::repeat_byte(3),
+            None,
         )
         .await
         .expect("ancestor headers must not prevent witness collection");
@@ -1185,6 +1229,68 @@ mod tests {
         assert_eq!(
             tempo_state.initial_tempo_header_rlp,
             initial_tempo_header_rlp
+        );
+    }
+
+    #[test_case(false)]
+    #[test_case(true)]
+    #[tokio::test]
+    async fn block_one_witness_carries_creation_proofs(checkpoint_only: bool) {
+        let creation = crate::test_utils::valid_creation_proofs();
+        let tempo_node = Bytes::from_static(&[0xc1, 0x80]);
+        let witness = ZoneExecutionWitness {
+            block_number: 1,
+            block_hash: B256::repeat_byte(1),
+            initial_tempo_header: creation.initial_tempo_header.clone(),
+            tempo_state: vec![tempo_node.clone()],
+            ..Default::default()
+        };
+        let mut block = zone_block(1);
+        if checkpoint_only {
+            // Block 1 makes no Tempo reads, so its own witness proves nothing.
+            block.tempo_import = TempoImport::CheckpointOnly {
+                headers_rlp: vec![alloy_rlp::encode(&creation.creation_tempo_header).into()],
+            };
+        }
+        let inputs = ZoneInputs {
+            parent_header: TempoHeader::default(),
+            blocks: vec![block],
+            initial_tempo_number: creation.initial_tempo_header.inner.number,
+            initial_tempo_hash: creation.initial_tempo_header.hash_slow(),
+        };
+        let handle = ProofCollectorHandle::answering(witness);
+
+        let (_, tempo_state) =
+            zone_witnesses(&handle, &inputs, B256::repeat_byte(1), Some(&creation))
+                .await
+                .unwrap();
+        let expected = creation
+            .node_pool
+            .iter()
+            .chain([&tempo_node])
+            .map(|node| (keccak256(node), node.clone()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            tempo_state.node_pool,
+            expected.into_values().collect::<Vec<_>>()
+        );
+
+        let error = zone_witnesses(&handle, &inputs, B256::repeat_byte(1), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Zone block 1's witness needs the Zone creation proofs"
+        );
+
+        let mut shifted = creation.clone();
+        shifted.initial_tempo_header.inner.number -= 1;
+        let error = zone_witnesses(&handle, &inputs, B256::repeat_byte(1), Some(&shifted))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Zone creation proofs start at Tempo block 9, not at the genesis checkpoint 10"
         );
     }
 

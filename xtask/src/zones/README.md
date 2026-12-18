@@ -13,6 +13,8 @@ Subcommands currently supported:
   `set-allowed-account`, `set-gateway`: ZonePortal admin calls, signed by `ADMIN_KEY` or
   written as Safe proposals.
 - `generate-zone-genesis`: generates a Zone L2 genesis file.
+- `generate-zone-genesis-snapshot`: writes the TIP-1210 genesis profile snapshot for `--fork`
+  and checks that the compiled-in profile builds the same genesis as the setup steps.
 - `pause-portal`: pauses new deposits, Zone block production, and L1 withdrawal processing for 30 days.
 
 `create-zone` derives Tempo fork activations from its L1 RPC before sending any
@@ -32,6 +34,15 @@ unsupported forks, inconsistent schedules, or fork overrides abort generation.
 If an upgrade occurs between the schedule and head reads, retry generation.
 `--l1-rpc-url` can also be combined with `--tempo-portal` to derive a pre-creation
 anchor, or with `--tempo-genesis-header-rlp` to supply the anchor explicitly.
+
+For a portal created from T16 (by the L1 schedule), `create-zone` and
+`generate-zone-genesis --tempo-portal` write the TIP-1210 canonical genesis and, next
+to it, `zone-creation-proofs.json`: the Tempo headers and portal proofs around the
+creation block. Keep that file until batch 1 settles and pass it to the sequencer with
+`--sequencer.creation-proofs`; `generate-zone-genesis --creation-proofs <path>`
+regenerates the genesis from it once the RPC no longer serves the proofs. Options that
+change the genesis (`--gas-limit`, `--base-fee-per-gas`, `--default-fee-token`,
+`--with-*`, `--tempo-genesis-header-rlp`) are rejected for these portals.
 
 Fork settings are persisted in `genesis.json`; restarting nodes does not fetch
 a new schedule. L1 upgrades not present in the snapshot require a coordinated

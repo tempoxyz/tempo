@@ -35,6 +35,7 @@ use zone_checker::{CheckerConfig, CheckerExEx, CheckerMode};
 use zone_sequencer::{
     BatchAnchorConfig, DEFAULT_MAX_IN_FLIGHT_WITHDRAWAL_BATCHES, DEFAULT_MAX_WITHDRAWAL_BATCH_GAS,
     HardforkProverAddress, MAX_WITHDRAWAL_BATCH_GAS, ProverAddresses, WithdrawalBatchLimits,
+    ZoneCreationProofs,
 };
 
 const MAX_LOGS_PER_RESPONSE: u64 = 1_000_000;
@@ -468,6 +469,11 @@ async fn configure_sequencing(
                 max_in_flight_batches: args.withdrawal_max_in_flight_batches,
             },
             deposit_allowlist,
+            creation_proofs: args
+                .creation_proofs
+                .as_deref()
+                .map(ZoneCreationProofs::load)
+                .transpose()?,
         });
     }
     if rpc_only && let Some(address) = args.deposit_allowlist_admin {
@@ -820,6 +826,18 @@ pub struct ZoneArgs {
     /// Enables durable witness persistence.
     #[arg(long = "sequencer.enable-prover", env = "SEQUENCER_ENABLE_PROVER")]
     pub enable_prover: bool,
+
+    /// Tempo headers and portal proofs around the Zone's creation block, as written next to
+    /// `genesis.json` by `create-zone` or `generate-zone-genesis`. Before block 1 the sequencer
+    /// checks its genesis against them, and the first batch's witness carries their proofs.
+    /// Without it, both fetch the proofs from the Tempo RPC, which serves them only for recent
+    /// blocks.
+    #[arg(
+        long = "sequencer.creation-proofs",
+        env = "SEQUENCER_CREATION_PROOFS",
+        value_name = "PATH"
+    )]
+    pub creation_proofs: Option<PathBuf>,
 
     /// Route to an immutable prover release for each exact live L1 hardfork. Repeat per hardfork.
     #[arg(

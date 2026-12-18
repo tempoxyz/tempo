@@ -32,7 +32,7 @@ use alloy_provider::{DynProvider, Provider as _};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolEvent as _;
 use evm2::registry::HandlerError;
-use eyre::WrapErr as _;
+use eyre::{OptionExt as _, WrapErr as _};
 use k256::SecretKey;
 use reth_chainspec::EthChainSpec;
 use reth_eth_wire_types::primitives::BasicNetworkPrimitives;
@@ -117,9 +117,51 @@ use zone_rpc::ZoneDebugApiRpcServer;
 use zone_sequencer::{
     BatchAnchorConfig, ProofCollectorConfig, ProofCollectorHandle, ProverAddresses,
     SettlementManager, SettlementProver, SettlementProverConfig, WithdrawalBatchLimits,
-    ZoneSequencerConfig, attestation::AttestationDomain, create_proof_collector,
-    spawn_settlement_prover, spawn_zone_sequencer,
+    ZoneCreationProofs, ZoneSequencerConfig, attestation::AttestationDomain,
+    create_proof_collector, spawn_settlement_prover, spawn_zone_sequencer,
 };
+
+/// TIP-1210: refuses to produce Zone block 1 on a genesis other than the canonical one, since such
+/// a block could never settle. `initial_tempo_block_number` is the Tempo block in genesis'
+/// `TempoState`; `saved_creation_proofs` replaces fetching the creation proofs from Tempo.
+///
+/// Zones created before T16 keep their genesis, and none created by the Tempo tip is a T16 Zone
+/// unless T16 is active at the tip, so those pass without fetching anything else.
+async fn ensure_canonical_genesis(
+    l1_provider: &DynProvider<TempoNetwork>,
+    chain_spec: &ZoneChainSpec,
+    initial_tempo_block_number: u64,
+    saved_creation_proofs: Option<&ZoneCreationProofs>,
+) -> eyre::Result<()> {
+    let tip = l1_provider
+        .get_header_by_number(BlockNumberOrTag::Latest)
+        .await?
+        .ok_or_eyre("Tempo RPC returned no latest header")?;
+    if !chain_spec.tempo_hardfork_at(tip.timestamp()).is_t16() {
+        return Ok(());
+    }
+    let zone_id = chain_spec.zone_id();
+    let fetched;
+    let creation_proofs = match saved_creation_proofs {
+        Some(saved) => {
+            saved
+                .ensure_finalized(l1_provider)
+                .await
+                .wrap_err("saved Zone creation proofs are not on finalized Tempo")?;
+            saved
+        }
+        None => {
+            fetched = ZoneCreationProofs::fetch(l1_provider, zone_id, initial_tempo_block_number)
+                .await
+                .wrap_err("failed to fetch Zone creation proofs for the genesis check")?;
+            &fetched
+        }
+    };
+    creation_proofs
+        .ensure_canonical_genesis(zone_id, chain_spec, chain_spec.genesis_header())
+        .wrap_err("refusing to produce Zone block 1")?;
+    Ok(())
+}
 
 fn validate_zone_chain_id(parent_chain_id: u64, zone_id: u32, chain_id: u64) -> eyre::Result<()> {
     let expected = zone_chain_id(parent_chain_id, zone_id)?;
@@ -214,6 +256,10 @@ pub struct ZoneSequencerAddOnsConfig {
     /// Depositor and transfer allowlist enforced while leading. `None` credits every deposit and
     /// admits every transfer.
     pub deposit_allowlist: Option<DepositAllowlist>,
+    /// Saved Tempo headers and portal proofs around the Zone's creation block, used for the
+    /// genesis check before block 1 and for the first batch's witness. `None` fetches them from
+    /// the Tempo RPC when needed.
+    pub creation_proofs: Option<ZoneCreationProofs>,
 }
 
 /// Configuration for the Zone redacted RPC server extension.
@@ -674,6 +720,20 @@ where
             validate_zone_chain_id(l1_chain_id, portal_zone_id, chain_id)?;
         }
 
+        if let Some(config) = self.sequencer_config.as_ref()
+            && !self.portal_address.is_zero()
+            && ctx.node.provider().best_block_number()? == 0
+        {
+            // Boxed to keep this launch future, which tests poll on their own stack, small.
+            Box::pin(ensure_canonical_genesis(
+                &l1_provider,
+                &chain_spec,
+                tempo_block_number,
+                config.creation_proofs.as_ref(),
+            ))
+            .await?;
+        }
+
         let last_operational = latest_import.l1_num_hash;
         let start = DepositQueuePosition::find(
             &l1_provider,
@@ -942,6 +1002,10 @@ where
                 zone_id: genesis_zone_id,
                 chain_spec: evm_chain_spec,
                 prover_addresses,
+                creation_proofs: self
+                    .sequencer_config
+                    .as_ref()
+                    .and_then(|config| config.creation_proofs.clone()),
             };
             // Repair a pre-existing canonical tail before admitting new blocks or starting
             // settlement.

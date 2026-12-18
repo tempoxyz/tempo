@@ -47,11 +47,11 @@ use tempo_contracts::{
         account_keychain::IAccountKeychain::{
             IAccountKeychainInstance, KeyRestrictions, SignatureType as KeyInfoSignatureType,
         },
-        t15_zone_factory_state,
+        t15_zone_factory_state, t16_zone_factory_state,
     },
     zones::{
-        DepositPayload, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState, ZONE_OUTBOX_ADDRESS,
-        ZONE_TOKEN_ADDRESS, ZoneFactory,
+        DepositPayload, IZoneIdentity, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState,
+        ZONE_IDENTITY_ADDRESS, ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZoneFactory,
         ZonePortal::{self, Role as PortalRole},
         submitBatchCall,
     },
@@ -73,6 +73,7 @@ use tempo_primitives::TempoHeader;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 use zone_chainspec::{ZoneChainSpec, test_utils::set_tempo_fork};
+use zone_evm::genesis::GenesisProfile;
 use zone_l1::{
     Deposit, DepositQueue, EnabledToken, EncryptionKeyRotation, L1BlockTracker, L1Deposit,
     L1PortalEvents, L1StateCache, encryption_key_address, state::EnabledTokenRegistry,
@@ -297,8 +298,19 @@ pub(crate) fn forge_bytecode(contract: &str) -> eyre::Result<alloy_primitives::B
     ))
 }
 
-fn install_native_zone_factory(genesis: &mut Genesis, owner: Address) -> eyre::Result<()> {
-    for account in t15_zone_factory_state(owner) {
+/// Installs the native ZoneFactory with the shared Zone runtimes of `fork`, the fork active at the
+/// L1's genesis.
+fn install_native_zone_factory(
+    genesis: &mut Genesis,
+    owner: Address,
+    fork: TempoHardfork,
+) -> eyre::Result<()> {
+    let runtimes = if fork.is_t16() {
+        t16_zone_factory_state(owner)
+    } else {
+        t15_zone_factory_state(owner)
+    };
+    for account in runtimes {
         let storage = account
             .storage
             .map(|(slot, value)| BTreeMap::from([(slot.into(), value.into())]));
@@ -312,7 +324,8 @@ fn install_native_zone_factory(genesis: &mut Genesis, owner: Address) -> eyre::R
     }
 
     // The native verifier shadows its Solidity stub. Run that same stub at an ordinary
-    // address and redirect only submitBatch's proof call; certificate domains stay canonical.
+    // address and redirect only the proof calls of submitBatch and, from T16, verifyGenesis;
+    // certificate domains stay canonical.
     let mock_verifier = genesis.alloc[&ZONE_VERIFIER_ADDRESS].clone();
     genesis.alloc.insert(
         address!("000000000000000000000000000000000000beef"),
@@ -320,18 +333,23 @@ fn install_native_zone_factory(genesis: &mut Genesis, owner: Address) -> eyre::R
     );
     let portal = genesis.alloc.get_mut(&ZONE_PORTAL_IMPL_ADDRESS).unwrap();
     let mut code = portal.code.as_ref().unwrap().to_vec();
-    // (2**160 - 1) & sload(16): this unique sequence loads the proof-call target.
+    // (2**160 - 1) & sload(16): this sequence loads the proof-call target, once per proof call.
     // Replace PUSH1 0x10; SLOAD with PUSH2 0xBEEF, preserving all jump offsets.
     const VERIFIER_LOAD: [u8; 11] = alloy_primitives::hex!("60018060a01b0360105416");
-    let mut matches = code
+    let offsets = code
         .windows(VERIFIER_LOAD.len())
         .enumerate()
-        .filter_map(|(offset, bytes)| (bytes == VERIFIER_LOAD).then_some(offset));
-    let offset = matches
-        .next()
-        .ok_or_else(|| eyre::eyre!("portal verifier load changed"))?;
-    eyre::ensure!(matches.next().is_none(), "ambiguous portal verifier load");
-    code[offset + 7..offset + 10].copy_from_slice(&[0x61, 0xbe, 0xef]);
+        .filter_map(|(offset, bytes)| (bytes == VERIFIER_LOAD).then_some(offset))
+        .collect::<Vec<_>>();
+    let proof_calls = if fork.is_t16() { 2 } else { 1 };
+    eyre::ensure!(
+        offsets.len() == proof_calls,
+        "portal verifier loads changed: expected {proof_calls}, found {}",
+        offsets.len()
+    );
+    for offset in offsets {
+        code[offset + 7..offset + 10].copy_from_slice(&[0x61, 0xbe, 0xef]);
+    }
     portal.code = Some(code.into());
 
     // The native factory requires the initial token's TIP-403 policy binding to exist.
@@ -1335,6 +1353,7 @@ impl ZoneTestNode {
                     withdrawal_poll_interval: Duration::from_secs(5),
                     withdrawal_batch_limits: Default::default(),
                     deposit_allowlist: deposit_allowlist.clone(),
+                    creation_proofs: None,
                 });
             }
         }
@@ -2134,17 +2153,20 @@ impl L1TestNode {
         sequencer: Address,
         config: ZoneCreationConfig,
     ) -> eyre::Result<Address> {
-        self.create_zone_with_admin_sequencers_and_config(
-            factory_address,
-            admin,
-            vec![sequencer],
-            1,
-            config,
-        )
-        .await
+        let (portal, _) = self
+            .create_zone_with_admin_sequencers_and_config(
+                factory_address,
+                admin,
+                vec![sequencer],
+                1,
+                config,
+            )
+            .await?;
+        Ok(portal)
     }
 
-    /// Create a zone with an explicit on-chain settlement signer set and threshold.
+    /// Create a zone with an explicit on-chain settlement signer set and threshold. Returns the
+    /// portal and the L1 block that created it, whose parent anchors the zone's canonical genesis.
     pub(crate) async fn create_zone_with_admin_sequencers_and_config(
         &self,
         factory_address: Address,
@@ -2152,7 +2174,7 @@ impl L1TestNode {
         sequencers: Vec<Address>,
         threshold: u8,
         config: ZoneCreationConfig,
-    ) -> eyre::Result<Address> {
+    ) -> eyre::Result<(Address, u64)> {
         let receipt = self
             .dev_provider()
             .send_transaction(create_zone_request(
@@ -2165,7 +2187,10 @@ impl L1TestNode {
             .await?
             .get_receipt()
             .await?;
-        zone_created_portal(&receipt)
+        let creation_block = receipt
+            .block_number
+            .ok_or_eyre("createZone receipt has no block number")?;
+        Ok((zone_created_portal(&receipt)?, creation_block))
     }
 
     /// Deploy the SwapAndDepositRouter contract on L1 from the Foundry artifact.
@@ -2350,7 +2375,9 @@ impl L1TestNode {
         if let Some(fork) = latest_fork {
             set_tempo_fork(&mut genesis, fork, 0);
         }
-        install_native_zone_factory(&mut genesis, l1_dev_signer().address())?;
+        // `test-genesis.json` activates every fork at genesis.
+        let genesis_fork = latest_fork.unwrap_or(TempoHardfork::T16);
+        install_native_zone_factory(&mut genesis, l1_dev_signer().address(), genesis_fork)?;
         let chain_spec = TempoChainSpec::from_genesis(genesis);
 
         let mut node_config = NodeConfig::new(Arc::new(chain_spec))
@@ -2525,7 +2552,9 @@ pub(crate) async fn build_l1_anchored_genesis(
             .call()
             .await?
     };
-    let (mut genesis, _) = zone_node::genesis::l1_anchored_genesis(l1_header, default_fee_token)?;
+    let mut genesis = GenesisProfile::T16
+        .canonical_genesis(l1_header, default_fee_token)
+        .genesis;
     if !portal_address.is_zero()
         && !l1_provider
             .get_code_at(portal_address)
@@ -3393,6 +3422,83 @@ impl RealP2pCluster {
             .as_ref()
             .expect("this cluster was started without a deposit allowlist")
     }
+
+    /// Opens pathUSD transfers among `members` on the Zone, whose canonical genesis holds no org.
+    ///
+    /// The dev key becomes the portal's identity registrar, funds itself with a deposit, and puts
+    /// `members` in one org it administers, open to itself and to every Tempo address. The portal
+    /// then enforces ZoneIdentity. Returns that L1 block once the leader imports it. A deposit
+    /// allowlist must list the dev key.
+    pub(crate) async fn enable_transfers(&self, members: Vec<Address>) -> eyre::Result<u64> {
+        /// The org the registrar creates first.
+        const ORG: u64 = 1;
+        /// pathUSD the registrar deposits for Zone gas.
+        const REGISTRAR_FUNDING: u128 = 100_000_000;
+
+        let leader = &self.nodes[0];
+        let registrar = l1_dev_signer();
+        leader
+            .portal_admin_call(ZonePortal::setIdentityConfigCall {
+                registrar: registrar.address(),
+                enforced: false,
+            })
+            .await?;
+        let mut account =
+            ZoneAccount::with_signer(registrar.clone(), &self.l1, leader, self.portal_address);
+        account
+            .deposit(REGISTRAR_FUNDING, L1_TIMEOUT, leader)
+            .await?;
+        let tokens = vec![PATH_USD_ADDRESS];
+        let calls = [
+            IZoneIdentity::createOrgCall {
+                admin: registrar.address(),
+            }
+            .abi_encode(),
+            IZoneIdentity::addMembersCall {
+                orgId: ORG,
+                accounts: members,
+            }
+            .abi_encode(),
+            IZoneIdentity::setEdgeCall {
+                fromOrg: ORG,
+                toOrg: ORG,
+                tokens: tokens.clone(),
+                allowed: true,
+            }
+            .abi_encode(),
+            IZoneIdentity::setL1PolicyCall {
+                orgId: ORG,
+                tokens,
+                policy: IZoneIdentity::L1Policy {
+                    openDeposit: true,
+                    openWithdrawal: true,
+                },
+            }
+            .abi_encode(),
+        ];
+        for input in calls {
+            // New ZoneIdentity slots cost far more than a TIP-20 transfer's usual limit.
+            let receipt = account
+                .l2_provider()
+                .send_transaction(
+                    TransactionRequest::default()
+                        .to(ZONE_IDENTITY_ADDRESS)
+                        .input(input.into())
+                        .gas_limit(WITHDRAWAL_TX_GAS)
+                        .gas_price(u128::from(TEMPO_T0_BASE_FEE)),
+                )
+                .await?
+                .with_timeout(Some(L1_TIMEOUT))
+                .get_receipt()
+                .await?;
+            eyre::ensure!(
+                receipt.status(),
+                "ZoneIdentity setup reverted (tx: {})",
+                receipt.transaction_hash
+            );
+        }
+        leader.enable_transfers().await
+    }
 }
 
 /// Configuration for [`start_real_p2p_cluster`]. Defaults to three direct nodes, 4-block batches.
@@ -3616,7 +3722,7 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
         .map(|key| key.parse::<PrivateKeySigner>().expect("valid test signer"));
 
     let factory = l1.native_zone_factory().await?;
-    let portal_address = l1
+    let (portal_address, creation_block) = l1
         .create_zone_with_admin_sequencers_and_config(
             factory,
             l1.admin_address(),
@@ -3646,8 +3752,14 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
 
     let portal = ZonePortal::new(portal_address, l1.provider());
     let zone_id = portal.zoneId().call().await?;
-    let mut genesis =
-        build_l1_anchored_genesis(l1.http_url(), portal_address, BlockNumberOrTag::Latest).await?;
+    // Sequencers refuse to build on anything but the canonical genesis, anchored at the block
+    // before the portal's creation.
+    let mut genesis = build_l1_anchored_genesis(
+        l1.http_url(),
+        portal_address,
+        BlockNumberOrTag::Number(creation_block - 1),
+    )
+    .await?;
     if without_l1_proofs {
         // Keep the Zone before T15, where a block may become canonical without its witness.
         set_tempo_fork(&mut genesis, TempoHardfork::T15, u64::MAX);
@@ -3766,7 +3878,9 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
                         deposit_allowlist_relay: None,
                         virtual_address_keys: Vec::new(),
                         require_enabled_token_balance: false,
-                        dev_org: true,
+                        // Sequencers refuse a genesis that is not canonical; see
+                        // [`RealP2pCluster::enable_transfers`] for the org transfers need.
+                        dev_org: false,
                     })
                 },
             )),
@@ -3795,7 +3909,7 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
                         .then_some(allowlist_admin),
                     virtual_address_keys: Vec::new(),
                     require_enabled_token_balance: false,
-                    dev_org: true,
+                    dev_org: false,
                 })
                 .await
                 .map(Some)

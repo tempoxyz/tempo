@@ -12,7 +12,7 @@ use alloy_rpc_types_eth::BlockId;
 use eyre::{WrapErr as _, ensure, eyre};
 use std::path::PathBuf;
 use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt};
-use tempo_chainspec::{cli::TempoHardforkArgs, spec::TEMPO_T0_BASE_FEE};
+use tempo_chainspec::cli::TempoHardforkArgs;
 use tempo_contracts::{
     precompiles::ITIP403Registry,
     zones::{
@@ -23,7 +23,9 @@ use tempo_precompiles::{PATH_USD_ADDRESS, TIP403_REGISTRY_ADDRESS};
 use zone_primitives::constants::zone_chain_id;
 
 use crate::{
-    generate_zone_genesis::wait_for_finalized_pre_creation_anchor,
+    generate_zone_genesis::{
+        GenesisSource, genesis_source, wait_for_finalized_pre_creation_anchor,
+    },
     genesis_forks::resolve_l1_forks,
     safe::{SafeProposal, verify_safe, write_safe_proposal},
     zone_utils::{MODERATO_ZONE_FACTORY, parse_private_key, write_owner_only},
@@ -122,13 +124,15 @@ pub(crate) struct CreateZone {
     #[arg(long, value_name = "TX_HASH")]
     creation_tx: Option<TxHash>,
 
-    /// Base fee per gas for the zone L2.
-    #[arg(long, default_value_t = TEMPO_T0_BASE_FEE.into())]
-    base_fee_per_gas: u128,
+    /// Base fee per gas for the zone L2 [default: `TEMPO_T0_BASE_FEE`]. Rejected for zones
+    /// created from T16, whose genesis is canonical.
+    #[arg(long)]
+    base_fee_per_gas: Option<u128>,
 
-    /// Genesis block gas limit for the zone L2.
-    #[arg(long, default_value_t = 30_000_000)]
-    gas_limit: u64,
+    /// Genesis block gas limit for the zone L2 [default: 30000000]. Rejected for zones created
+    /// from T16.
+    #[arg(long)]
+    gas_limit: Option<u64>,
 
     /// Parent L1 genesis whose `zoneVerifier` PCRs the zone genesis copies. Omit it when the L1
     /// uses the compiled-in PCRs.
@@ -551,6 +555,10 @@ impl CreateZone {
             "Using pre-creation block {} (hash: {}) as genesis anchor",
             anchor.block_number, anchor.hash
         );
+        let source =
+            genesis_source(&provider, &forks, zone_id, anchor.block_number, anchor.rlp).await?;
+        // Zones created from T16 get the canonical genesis, which fixes everything below.
+        let setup = matches!(source, GenesisSource::Setup { .. });
 
         let genesis_cmd = crate::generate_zone_genesis::GenerateZoneGenesis {
             output: self.output.clone(),
@@ -560,17 +568,18 @@ impl CreateZone {
             tempo_portal: None,
             zone_factory: self.zone_factory,
             l1_rpc_url: None,
-            default_fee_token: self.initial_token,
+            default_fee_token: setup.then_some(self.initial_token),
             tempo_genesis_header_rlp: None,
             admin: self.admin,
             sequencer: Some(leader),
-            with_createx: true,
-            with_safe_deployer: true,
-            with_create2_factory: true,
+            with_createx: setup,
+            with_safe_deployer: setup,
+            with_create2_factory: setup,
+            creation_proofs: None,
             l1_genesis: self.l1_genesis.clone(),
             forks: self.forks,
         };
-        genesis_cmd.generate(forks, anchor.rlp).await?;
+        genesis_cmd.generate(forks, source).await?;
 
         // Write zone.json with deployment metadata for downstream tooling (e.g. `just zone-up`).
         let zone_json = serde_json::json!({
@@ -688,8 +697,8 @@ mod tests {
             safe_address: None,
             safe_output: None,
             creation_tx: None,
-            base_fee_per_gas: 1,
-            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1),
+            gas_limit: None,
             l1_genesis: None,
             forks: TempoHardforkArgs::default(),
         }

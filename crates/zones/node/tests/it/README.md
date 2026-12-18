@@ -73,10 +73,11 @@ Starts an in-process Tempo L1 dev node via `L1TestNode::start()`, then connects
 a zone node via `ZoneTestNode::start_from_l1()`. The `L1Subscriber` receives
 real blocks over WebSocket.
 
-The default L1 starts at T13. Its genesis copies the bundled Solidity verifier
-stub to `0xBEEF` and patches the shared portal bytecode's proof-call target to use
-that address. The patch preserves code length and requires a unique matching
-instruction sequence. Portal state, certificate domains, native precompiles, and
+The default L1 activates every fork through T16 at genesis. Its genesis copies the
+bundled Solidity verifier stub to `0xBEEF` and patches the shared portal bytecode's
+proof-call targets (`submitBatch` and, from T16, `verifyGenesis`) to use that address.
+The patch preserves code length and requires exactly one matching instruction sequence
+per proof call. Portal state, certificate domains, native precompiles, and
 prewarming retain their normal behavior.
 
 The T12-to-T13 migration-and-settlement test instead creates its portal in genesis
@@ -88,14 +89,15 @@ Other tests continue creating their zones through real factory transactions.
 
 **Genesis patching in `start_from_l1()`:**
 
-The zone's `TempoState` genesis must be anchored to the L1's current state.
-`start_from_l1()` fetches the L1's latest header and patches the bundled genesis
-template (`crates/zones/chainspec/assets/zone-dev-genesis.json`, via `zone_chainspec::genesis_template`):
+The zone's genesis must be anchored to the L1's current state. `start_from_l1()` fetches the
+L1's latest header and builds the canonical T16 genesis from it and the portal's initial token
+(`zone_evm::genesis::GenesisProfile::T16`), which writes `tempoBlockHash` and `tempoBlockNumber` into
+`TempoState` and the default fee token into `ZoneFeeManager`.
 
-1. **Slot 0** (`tempoBlockHash`): Set to `keccak256(rlp(l1_header))`
-2. **Slot 7** (packed `uint64` fields): Low 64 bits set to `l1_header.number`
-   - Layout: `(tempoBlockNumber:u64, tempoGasLimit:u64, tempoGasUsed:u64, tempoTimestamp:u64)`
-   - Only `tempoBlockNumber` is currently patched; other fields retain genesis defaults
+Sequencers launched by `start_real_p2p_cluster()` refuse to produce block 1 unless their genesis
+is the portal's canonical genesis, so the cluster anchors genesis at the block before the portal's
+creation and installs no dev org. Tests that move funds within the zone open transfers with
+`RealP2pCluster::enable_transfers`, which sets up an org through ZoneIdentity transactions.
 
 ## Test Inventory
 
@@ -145,8 +147,5 @@ template (`crates/zones/chainspec/assets/zone-dev-genesis.json`, via `zone_chain
 
 ## Known Issues / Improvements
 
-- **Slot 7 partial patch:** `start_from_l1()` only patches `tempoBlockNumber` in
-  the packed slot 7. Should also patch `tempoGasLimit`, `tempoGasUsed`, and
-  `tempoTimestamp` from the anchor header for full consistency.
 - **Event assertions:** Some tests query events from block 0 and assume ordering.
   Filter by sender/recipient/amount for robustness.

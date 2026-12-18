@@ -455,7 +455,7 @@ fn init_migration_portal(genesis: &mut Genesis, activation: u64) -> eyre::Result
     Ok(portal_address)
 }
 
-fn batch_from_output(height: u64, tempo_number: u64, output: &BatchOutput) -> BatchData {
+pub(crate) fn batch_from_output(height: u64, tempo_number: u64, output: &BatchOutput) -> BatchData {
     BatchData {
         zone_height: height,
         tempo_block_number: tempo_number,
