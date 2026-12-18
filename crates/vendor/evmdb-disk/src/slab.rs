@@ -76,6 +76,10 @@ pub struct SlabMeta {
     /// Read-only handle shared by every cursor over this slab, opened on first use, so a range
     /// read does not open and close the file for each slab it touches.
     pub file: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<File>>>,
+    /// Whether every data sector is a packed sector, i.e. the slab has no multi-sector large
+    /// entries whose continuation sectors could be mistaken for packed ones. Seeks binary search
+    /// sectors between fences only when this holds.
+    pub all_packed: bool,
 }
 
 impl SlabMeta {
@@ -461,6 +465,7 @@ where
         fences: fences.into(),
         last_key: None,
         file: Default::default(),
+        all_packed: every_sector_starts_an_entry(&index_entries, data_sectors),
     };
     let mut meta = meta;
     meta.last_key = meta.read_last_key()?;
@@ -468,6 +473,24 @@ where
         meta,
         index_entries,
     })
+}
+
+/// Whether every one of `data_sectors` sectors is the start sector of some entry, which holds
+/// exactly when no entry spans several sectors: a large entry's continuation sectors start none.
+fn every_sector_starts_an_entry(index_entries: &[(u64, u32)], data_sectors: u32) -> bool {
+    let mut seen = vec![0u64; (data_sectors as usize).div_ceil(64)];
+    let mut distinct = 0u32;
+    for &(_, sector) in index_entries {
+        if sector >= data_sectors {
+            return false;
+        }
+        let (word, bit) = ((sector / 64) as usize, sector % 64);
+        if seen[word] & (1 << bit) == 0 {
+            seen[word] |= 1 << bit;
+            distinct += 1;
+        }
+    }
+    distinct == data_sectors
 }
 
 /// Open an existing immutable slab, verify header + trailer CRC32C, and return its
@@ -523,6 +546,7 @@ pub fn open_slab(dir: &Path, expected_slab_id: u64) -> Result<(SlabMeta, Vec<(u6
         fences: fences.into(),
         last_key: None,
         file: Default::default(),
+        all_packed: every_sector_starts_an_entry(&index_entries, hdr.data_sectors),
     };
     let mut meta = meta;
     meta.last_key = meta.read_last_key()?;
@@ -635,11 +659,72 @@ pub fn decode_large_entry(
     Ok((tid, key, val))
 }
 
+/// Narrows a seek from the fence at `fence_sector` to the last sector before the next fence whose
+/// first entry is at or before `(table_id, start_key)`, by binary search over single sectors.
+///
+/// Only valid for slabs whose data sectors are all packed sectors, each starting with an entry.
+fn seek_within_fence(
+    meta: &SlabMeta,
+    file: &File,
+    fence_sector: u32,
+    table_id: u8,
+    start_key: &[u8],
+) -> Result<u32> {
+    let next_fence = meta.fences.partition_point(|f| f.sector_idx <= fence_sector);
+    let window_end = meta
+        .fences
+        .get(next_fence)
+        .map_or(meta.data_sectors, |f| f.sector_idx)
+        .min(meta.data_sectors);
+    let (mut lo, mut hi) = (fence_sector, window_end);
+    let mut sector = [0u8; SECTOR_SIZE];
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        let offset = (SLAB_HEADER_BYTES as u64) + (mid as u64) * (SECTOR_SIZE as u64);
+        file.read_exact_at(&mut sector, offset).map_err(|e| Error::Io {
+            errno: e.raw_os_error().unwrap_or(5),
+            context: "slab seek probe read",
+        })?;
+        let stored_crc = u32::from_le_bytes([sector[0], sector[1], sector[2], sector[3]]);
+        let actual_crc = crc32c(&sector[4..SECTOR_SIZE]);
+        if stored_crc != actual_crc {
+            return Err(Error::ChecksumMismatch {
+                expected: stored_crc,
+                actual: actual_crc,
+            });
+        }
+        let magic = u16::from_le_bytes([sector[4], sector[5]]);
+        let count = u16::from_le_bytes([sector[6], sector[7]]);
+        let used = u32::from_le_bytes([sector[8], sector[9], sector[10], sector[11]]) as usize;
+        let pos = SECTOR_HEADER_BYTES;
+        if magic != SECTOR_MAGIC_PACKED || count == 0 || used > SECTOR_SIZE || pos + ENTRY_HEADER_BYTES > used {
+            // Not the layout this search relies on; scan the whole window instead.
+            return Ok(fence_sector);
+        }
+        let tid = sector[pos];
+        let klen = u16::from_le_bytes([sector[pos + 2], sector[pos + 3]]) as usize;
+        let key_start = pos + ENTRY_HEADER_BYTES;
+        if key_start + klen > used {
+            return Err(Error::Corrupt("packed entry truncated"));
+        }
+        let first = (tid, &sector[key_start..key_start + klen]);
+        if first <= (table_id, start_key) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo)
+}
+
 /// Streaming sequential cursor over all or a range of entries in an immutable slab,
 /// verifying CRC32C on every sector read.
 #[derive(Debug)]
 pub struct SlabCursor {
     file: std::sync::Arc<File>,
+    /// Sectors the next refill reads; starts small after a seek and doubles up to 64.
+    batch_sectors: usize,
+    buf: Vec<u8>,
     data_sectors: u32,
     next_sector: u32,
     pending: Vec<(u8, Vec<u8>, Option<Vec<u8>>)>,
@@ -656,6 +741,8 @@ impl SlabCursor {
         let file = meta.shared_file("open slab cursor")?;
         Ok(Self {
             file,
+            batch_sectors: 64,
+            buf: Vec::new(),
             data_sectors: meta.data_sectors,
             next_sector: 0,
             pending: Vec::new(),
@@ -675,9 +762,14 @@ impl SlabCursor {
         end_key: Option<&[u8]>,
     ) -> Result<Self> {
         let file = meta.shared_file("open slab range cursor")?;
-        let start_sector = meta.seek_sector(table_id, start_key);
+        let mut start_sector = meta.seek_sector(table_id, start_key);
+        if meta.all_packed && start_sector < meta.data_sectors {
+            start_sector = seek_within_fence(meta, &file, start_sector, table_id, start_key)?;
+        }
         Ok(Self {
             file,
+            batch_sectors: 4,
+            buf: Vec::new(),
             data_sectors: meta.data_sectors,
             next_sector: start_sector,
             pending: Vec::new(),
@@ -729,11 +821,19 @@ impl SlabCursor {
 
         // Read up to 64 sectors (32 KiB) sequentially per refill for high scan throughput.
         let rem = (self.data_sectors - self.next_sector) as usize;
-        let batch_sectors = rem.min(64);
-        let mut buf = vec![0u8; batch_sectors * SECTOR_SIZE];
+        let batch_sectors = rem.min(self.batch_sectors);
+        self.batch_sectors = (self.batch_sectors * 2).min(64);
+        let mut buf = core::mem::take(&mut self.buf);
+        buf.resize(batch_sectors * SECTOR_SIZE, 0);
+        let res = self.refill_from(&mut buf, batch_sectors);
+        self.buf = buf;
+        res
+    }
+
+    fn refill_from(&mut self, buf: &mut [u8], batch_sectors: usize) -> Result<()> {
         let offset = (SLAB_HEADER_BYTES as u64) + (self.next_sector as u64) * (SECTOR_SIZE as u64);
         self.file
-            .read_exact_at(&mut buf, offset)
+            .read_exact_at(buf, offset)
             .map_err(|e| Error::Io {
                 errno: e.raw_os_error().unwrap_or(5),
                 context: "slab cursor read",
