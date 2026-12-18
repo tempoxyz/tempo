@@ -17,7 +17,8 @@ use alloy_consensus::{BlockHeader, Sealable as _, Transaction as _, transaction:
 use alloy_eips::eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS};
 use alloy_network::{ReceiptResponse, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{
-    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, U64, U256, keccak256, map as alloy_map,
+    Address, B256, BlockNumber, Bloom, Bytes, KECCAK256_EMPTY, U64, U256, keccak256,
+    map as alloy_map,
 };
 use alloy_provider::{DynProvider, Provider};
 use alloy_rpc_types_eth::{
@@ -56,9 +57,7 @@ use reth_rpc_eth_types::{
     logs_utils,
 };
 use reth_rpc_server_types::constants::DEFAULT_MAX_PROOF_SLOTS;
-use reth_storage_api::{
-    BlockNumReader, BlockReaderIdExt, StateProvider as _, StateProviderFactory,
-};
+use reth_storage_api::{BlockNumReader, BlockReaderIdExt, StateProviderFactory};
 use reth_trie_common::{ExecutionWitnessMode, HashedPostState, HashedStorage};
 use tempo_alloy::{
     TempoNetwork,
@@ -77,7 +76,7 @@ use tempo_contracts::precompiles::{
 };
 use tempo_node::rpc::{
     TempoForkScheduleApiServer as _, TempoForkScheduleRpc, error::TempoEthApiError,
-    strip_fee_payer_marker,
+    estimate_gas_at_with,
 };
 use tempo_primitives::{
     TempoHeader, TempoPrimitives, TempoTxEnvelope,
@@ -1032,27 +1031,34 @@ fn filter_earlier_block(block: Option<BlockId>) -> Option<BlockId> {
     block.filter(|block| !block.is_latest() && !block.is_pending())
 }
 
-/// How `ZoneIdentity` reads made during a simulation are checked.
+/// An authorized simulation: where it runs and how `ZoneIdentity` reads made during it are checked.
 #[derive(Clone, Copy)]
-enum ReadAudit {
-    /// Non-delegated simulation at `latest` / `pending`: precompiles check `ZoneIdentity` inline.
-    None,
-    /// Earlier-block simulation as the caller: verify every delegated read still holds at latest.
-    Historical,
-    /// Delegated simulation as `from`: verify reads at latest and refuse transitive reads by `from`.
-    Delegated(Address),
+enum Simulation {
+    /// As the caller at `latest` / `pending`: precompiles check `ZoneIdentity` inline.
+    Current(BlockId),
+    /// As the caller at an earlier block: every delegated read must still hold at latest.
+    Historical(BlockId),
+    /// As `from`, pinned to block `latest`, where `canRead` allowed the caller to read it.
+    Delegated { from: Address, latest: BlockNumber },
 }
 
-impl ReadAudit {
+impl Simulation {
+    fn block(self) -> BlockId {
+        match self {
+            Self::Current(block) | Self::Historical(block) => block,
+            Self::Delegated { latest, .. } => latest.into(),
+        }
+    }
+
     fn run<E, P, T>(self, provider: &P, f: impl FnOnce() -> Result<T, E>) -> Result<T, JsonRpcError>
     where
         E: FromRevert + AsEthApiError + Into<ErrorObjectOwned>,
         P: BlockReaderIdExt + StateProviderFactory + ChainSpecProvider<ChainSpec: TempoHardforks>,
     {
         let simulated = match self {
-            Self::None => return f().map_err(map_simulation_error),
-            Self::Historical => None,
-            Self::Delegated(from) => Some(from),
+            Self::Current(_) => return f().map_err(map_simulation_error),
+            Self::Historical(_) => None,
+            Self::Delegated { from, .. } => Some(from),
         };
         let (result, reads) = audit_reads(f);
         let unauthorized =
@@ -1303,7 +1309,7 @@ where
         block: Option<BlockId>,
         state_override: Option<StateOverride>,
         auth: &AuthContext,
-    ) -> Result<(BlockId, ReadAudit), JsonRpcError> {
+    ) -> Result<Simulation, JsonRpcError> {
         if state_override.is_some() {
             return Err(JsonRpcError::invalid_params("state overrides not allowed"));
         }
@@ -1317,8 +1323,8 @@ where
         };
         if from == auth.caller {
             return Ok(match filter_earlier_block(block) {
-                Some(block) => (block, ReadAudit::Historical),
-                None => (block.unwrap_or_default(), ReadAudit::None),
+                Some(block) => Simulation::Historical(block),
+                None => Simulation::Current(block.unwrap_or_default()),
             });
         }
         if from.is_zero() || !zone_rpc::policy::is_delegated_simulation_request(request) {
@@ -1332,43 +1338,26 @@ where
                 "delegated simulations only support latest or pending block",
             ));
         }
-        Ok((latest.into(), ReadAudit::Delegated(from)))
+        Ok(Simulation::Delegated { from, latest })
     }
 
-    async fn estimate_gas_with_audit(
+    async fn estimate_gas_for(
         &self,
-        mut request: TempoTransactionRequest,
-        block: BlockId,
-        audit: ReadAudit,
+        request: TempoTransactionRequest,
+        simulation: Simulation,
     ) -> Result<U256, JsonRpcError>
     where
         Api::Evm: ConfigureEvm<BlockExecutorFactory: BlockExecutorFactory<EvmEnv = TempoEvmEnv>>,
     {
-        let permit = self
-            .eth
-            .api
-            .acquire_owned_blocking_io()
-            .await
-            .map_err(internal)?;
-        let (evm_env, block) = self.eth.api.evm_env_at(block).await?;
-        let fee_payer_access = strip_fee_payer_marker(&mut request, &evm_env);
-        let result = self
-            .eth
-            .api
-            .spawn_blocking_io_with_state(block, move |api, state| {
-                let _permit = permit;
-                Ok(audit.run(api.provider(), || {
-                    api.estimate_gas_with(
-                        evm_env,
-                        request,
-                        state.into_evm_state_provider(),
-                        EvmOverrides::default(),
-                    )
-                }))
-            })
-            .await
-            .map_err(map_simulation_error)??;
-        Ok(result.saturating_add(U256::from(fee_payer_access)))
+        estimate_gas_at_with(
+            &self.eth.api,
+            request,
+            simulation.block(),
+            EvmOverrides::default(),
+            move |api, estimate| simulation.run(api.provider(), estimate),
+        )
+        .await
+        .map_err(map_simulation_error)?
     }
 
     /// `scope`'s redacted logs from `query` if `reader` may read them, else none, unqueried.
@@ -1609,7 +1598,7 @@ where
         auth: AuthContext,
     ) -> BoxFut<'_> {
         Box::pin(async move {
-            let (block, audit) =
+            let simulation =
                 self.authorize_simulation(&mut request, block, state_override, &auth)?;
             zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
             let api = self.eth.api.clone();
@@ -1619,12 +1608,12 @@ where
                 .api
                 .spawn_with_call_at(
                     request,
-                    block,
+                    simulation.block(),
                     EvmOverrides::default(),
                     move |db, evm_env, tx_env| {
                         let _permit = permit;
                         // `block` is resolved by now, so reads are never checked at an older block.
-                        Ok(audit.run(api.provider(), || api.transact(db, evm_env, tx_env)))
+                        Ok(simulation.run(api.provider(), || api.transact(db, evm_env, tx_env)))
                     },
                 )
                 .await
@@ -1645,10 +1634,10 @@ where
         auth: AuthContext,
     ) -> BoxFut<'_> {
         Box::pin(async move {
-            let (block, audit) =
+            let simulation =
                 self.authorize_simulation(&mut request, block, state_override, &auth)?;
             zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
-            let gas = self.estimate_gas_with_audit(request, block, audit).await?;
+            let gas = self.estimate_gas_for(request, simulation).await?;
             to_raw(&gas)
         })
     }
@@ -1684,19 +1673,20 @@ where
         auth: AuthContext,
     ) -> BoxFut<'_> {
         Box::pin(async move {
-            let (block, audit) = self.authorize_simulation(&mut request, None, None, &auth)?;
+            let simulation = self.authorize_simulation(&mut request, None, None, &auth)?;
 
             // Prefill the users request so `fill_transaction` doesn't leak dynamic fee estimates via
             // missing fee fields.
             apply_public_fee_policy(&mut request);
 
-            // Filling without a gas limit estimates gas, so run estimation under the read audit first.
+            // Filling without a gas limit estimates gas; delegated fills must estimate under the
+            // read audit first, while non-delegated fills keep reth's `fill_transaction` ordering.
             if request.inner.gas.is_none() {
                 zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
-                let gas = self
-                    .estimate_gas_with_audit(request.clone(), block, audit)
-                    .await?;
-                request.inner.gas = Some(gas.saturating_to());
+                if !matches!(simulation, Simulation::Current(_)) {
+                    let gas = self.estimate_gas_for(request.clone(), simulation).await?;
+                    request.inner.gas = Some(gas.saturating_to());
+                }
             }
 
             let result = EthTransactions::fill_transaction(&self.eth.api, request)
