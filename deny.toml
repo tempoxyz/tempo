@@ -104,6 +104,7 @@ exceptions = [
   { allow = ["MPL-2.0"], name = "bitmaps" },
   { allow = ["MPL-2.0"], name = "imbl" },
   { allow = ["MPL-2.0"], name = "imbl-sized-chunks" },
+  { allow = ["MPL-2.0"], name = "option-ext" },
   # Fuzzing only: libFuzzer is bundled under NCSA (crates/nitro-attestation/fuzz).
   { allow = ["NCSA"], name = "libfuzzer-sys" },
 ]
@@ -127,6 +128,7 @@ allow-git = [
   "https://github.com/awslabs/shuttle",
   "https://github.com/paradigmxyz/reth",
   "https://github.com/paradigmxyz/reth-core",
+  "https://github.com/paradigmxyz/rust-rocksdb",
   "https://github.com/sigp/discv5",
   "https://github.com/TheDan64/inkwell",
 ]

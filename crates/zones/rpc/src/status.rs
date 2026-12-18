@@ -61,24 +61,6 @@ use crate::types::{
     DepositState, DepositStatus, MAX_STATUS_TEMPO_TRANSACTIONS, WithdrawalState, WithdrawalStatus,
 };
 
-alloy_sol_types::sol! {
-    /// TIP-1196 (T15): a deposit with a symmetric encrypted payload was queued. The Zone inbox
-    /// reports its outcome with `DepositProcessed` or `DepositFailed`, as for `DepositMade`.
-    #[derive(Debug)]
-    event SymmetricDepositMade(
-        bytes32 indexed newCurrentDepositQueueHash,
-        address indexed sender,
-        address token,
-        uint128 netAmount,
-        uint128 fee,
-        bytes32 c0,
-        bytes32 c1,
-        bytes32 tag,
-        address tempoRefundRecipient,
-        uint64 depositNumber
-    );
-}
-
 /// Applied blocks whose journal the index keeps. A Zone reorg deeper than this is not expected; the
 /// follower rebuilds the index from genesis if one happens.
 const UNDO_DEPTH: u64 = 256;
@@ -301,8 +283,8 @@ impl BlockWriter<'_> {
                         EntryKind::Deposit,
                     )
                 })
-            } else if *topic0 == SymmetricDepositMade::SIGNATURE_HASH {
-                decode::<SymmetricDepositMade>(&log.inner).map(|event| {
+            } else if *topic0 == ZonePortal::SymmetricDepositMade::SIGNATURE_HASH {
+                decode::<ZonePortal::SymmetricDepositMade>(&log.inner).map(|event| {
                     (
                         event.newCurrentDepositQueueHash,
                         event.depositNumber,
@@ -1652,7 +1634,7 @@ mod tests {
         transaction: B256,
     ) -> alloy_rpc_types_eth::Log {
         portal_log(
-            SymmetricDepositMade {
+            ZonePortal::SymmetricDepositMade {
                 newCurrentDepositQueueHash: deposit_hash,
                 sender: USER,
                 token: TOKEN,

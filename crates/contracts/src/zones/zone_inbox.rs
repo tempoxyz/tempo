@@ -4,8 +4,8 @@ pub use IZoneInbox::{
     ChaumPedersenProof, DecryptionData, DepositFailed_0 as LegacyDepositFailed,
     DepositFailed_1 as DepositFailed, DepositFailureReason, DepositType, EnabledToken,
     IZoneInboxErrors as ZoneInboxError, IZoneInboxEvents as ZoneInboxEvent, QueuedDeposit,
-    TempoAdvanced_0 as LegacyTempoAdvanced, TempoAdvanced_1 as TempoAdvanced, VirtualDeposit,
-    WithdrawalBounceBackDeposit,
+    SymmetricDeposit, SymmetricOpening, SymmetricPayload, TempoAdvanced_0 as LegacyTempoAdvanced,
+    TempoAdvanced_1 as TempoAdvanced, VirtualDeposit, WithdrawalBounceBackDeposit,
     WithdrawalBounceBackPending_0 as LegacyWithdrawalBounceBackPending,
     WithdrawalBounceBackPending_1 as WithdrawalBounceBackPending,
     WithdrawalBounceBackProcessed_0 as LegacyWithdrawalBounceBackProcessed,
@@ -43,6 +43,38 @@ crate::sol! {
             Deposit,
             /// TIP-1094 transfer to a zone deposit address. Active from T15.
             ZoneVirtual,
+            /// TIP-1196 deposit with a symmetric encrypted payload. Active from T15.
+            SymmetricDeposit,
+        }
+
+        /// TIP-1196 hidden payload: AES-256-CBC ciphertext of `salt || recipient || memo` and a
+        /// blinded keccak256 commitment to the recipient and memo.
+        struct SymmetricPayload {
+            bytes32 c0;
+            bytes32 c1;
+            bytes32 tag;
+        }
+
+        /// TIP-1196 queue payload for a deposit with a symmetric encrypted payload.
+        struct SymmetricDeposit {
+            address token;
+            address sender;
+            /// Net of the portal deposit fee.
+            uint128 amount;
+            address tempoRefundRecipient;
+            SymmetricPayload payload;
+        }
+
+        /// TIP-1196 sequencer opening for one `SymmetricDeposit`, in deposit order.
+        /// `opened == false` bounces the deposit and requires every other field to be zero.
+        #[derive(Default)]
+        struct SymmetricOpening {
+            bool opened;
+            /// Proof-covered; not checked by the inbox.
+            uint32 keyVersion;
+            bytes32 blind;
+            address recipient;
+            bytes32 memo;
         }
 
         /// Why an encrypted deposit failed and was bounced back.
@@ -206,6 +238,9 @@ crate::sol! {
         error InvalidTokenEnablementHash();
         error MissingDecryptionData();
         error ExtraDecryptionData();
+        error MissingSymmetricOpening();
+        error ExtraSymmetricOpening();
+        error InvalidSymmetricOpening();
         error InvalidSharedSecretProof();
         error Unauthorized();
         error NoRefund();
@@ -225,6 +260,14 @@ crate::sol! {
             bytes calldata header,
             QueuedDeposit[] calldata deposits,
             DecryptionData[] calldata decryptions,
+            EnabledToken[] calldata enabledTokens
+        ) external;
+        /// TIP-1196: `advanceTempo` with one opening per `SymmetricDeposit` entry. Active from T15.
+        function advanceTempo(
+            bytes calldata header,
+            QueuedDeposit[] calldata deposits,
+            DecryptionData[] calldata decryptions,
+            SymmetricOpening[] calldata symmetricOpenings,
             EnabledToken[] calldata enabledTokens
         ) external;
         /// Advance only the authenticated Tempo checkpoint. A block opened by this call may not
@@ -311,6 +354,53 @@ impl WithdrawalBounceBackDeposit {
     ) -> LegacyWithdrawalBounceBackPending {
         LegacyWithdrawalBounceBackPending {
             zoneFallbackRecipient: fallback_recipient,
+            token: self.token,
+            amount: self.amount,
+        }
+    }
+}
+
+impl SymmetricDeposit {
+    /// Build the event emitted after a successfully processed TIP-1196 deposit.
+    pub fn processed_event(
+        &self,
+        deposit_hash: B256,
+        recipient: Address,
+        memo: B256,
+    ) -> ZoneInboxEvent {
+        ZoneInboxEvent::deposit_processed(
+            deposit_hash,
+            self.sender,
+            recipient,
+            self.token,
+            self.amount,
+            memo,
+        )
+    }
+
+    /// Build the event emitted after a bounced TIP-1196 deposit. `to` is zero when the
+    /// sequencer did not open it.
+    pub fn failed_event(
+        &self,
+        deposit_hash: B256,
+        to: Address,
+        reason: DepositFailureReason,
+    ) -> DepositFailed {
+        DepositFailed {
+            depositHash: deposit_hash,
+            sender: self.sender,
+            to,
+            token: self.token,
+            amount: self.amount,
+            reason,
+        }
+    }
+
+    /// Build the pre-T16 event emitted after a bounced TIP-1196 deposit.
+    pub fn legacy_failed_event(&self, deposit_hash: B256) -> LegacyDepositFailed {
+        LegacyDepositFailed {
+            depositHash: deposit_hash,
+            sender: self.sender,
             token: self.token,
             amount: self.amount,
         }

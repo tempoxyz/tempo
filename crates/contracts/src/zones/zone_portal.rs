@@ -89,6 +89,14 @@ crate::sol! {
             bytes16 tag;
         }
 
+        /// TIP-1196 symmetric encrypted payload: AES-256-CBC ciphertext of
+        /// `salt || recipient || memo` and a blinded commitment to the recipient and memo.
+        struct SymmetricPayload {
+            bytes32 c0;
+            bytes32 c1;
+            bytes32 tag;
+        }
+
         /// User deposit stored in the queue.
         struct Deposit {
             address token;
@@ -159,6 +167,20 @@ crate::sol! {
             bytes32 memo
         );
         event AddressVersionsRetired(uint8 minimumVersion);
+
+        /// TIP-1196: a deposit with a symmetric encrypted payload was queued.
+        event SymmetricDepositMade(
+            bytes32 indexed newCurrentDepositQueueHash,
+            address indexed sender,
+            address token,
+            uint128 netAmount,
+            uint128 fee,
+            bytes32 c0,
+            bytes32 c1,
+            bytes32 tag,
+            address tempoRefundRecipient,
+            uint64 depositNumber
+        );
 
         /// Event emitted when a new TIP-20 token is enabled for bridging.
         /// Includes token metadata so the zone can create a matching TIP-20.
@@ -490,6 +512,14 @@ crate::sol! {
             uint128 amount,
             uint256 keyIndex,
             DepositPayload calldata encrypted,
+            address tempoRefundRecipient
+        ) external returns (bytes32 newCurrentDepositQueueHash);
+
+        /// TIP-1196: deposit with a symmetric encrypted payload. Active from T15.
+        function depositSymmetric(
+            address token,
+            uint128 amount,
+            SymmetricPayload calldata payload,
             address tempoRefundRecipient
         ) external returns (bytes32 newCurrentDepositQueueHash);
 

@@ -91,7 +91,7 @@ tempo-dkg-onchain-artifacts = { workspace = true, features = ["test-utils"] }
 tempo-precompiles = { workspace = true, features = ["test-utils"] }
 tempo-primitives = { workspace = true, features = ["arbitrary", "test-utils"] }
 test-case.workspace = true
-tikv-jemallocator = "0.6.1"
+tikv-jemallocator = "0.7"
 
 [features]
 default = ["rpc", "engine"]
