@@ -1,8 +1,6 @@
 //! TIP-1210 history proof: replays every batch a Zone's portal accepted up to a cutoff, from the
 //! Zone's canonical genesis, against the portal's `BatchSubmitted` logs on one Tempo header chain.
 
-use std::collections::BTreeMap;
-
 use alloy_consensus::{BlockHeader as _, ReceiptWithBloom, TxReceipt as _};
 use alloy_eips::eip2718::Decodable2718 as _;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
@@ -21,8 +19,9 @@ use crate::{
 /// One element of a history proof's witness, which is read as a stream in Tempo chain order.
 ///
 /// The stream is one Tempo header chain ending at the anchor. Each batch follows the header it is
-/// anchored at, the block of its log is streamed at or after it, and the cutoff follows the cutoff
-/// header `C`.
+/// anchored at, the block of its log is streamed at or after it and before the next batch, and the
+/// cutoff follows the cutoff header `C`. A batch's anchor may follow its `tempo_block_number`, so
+/// it can always be streamed after the block of the previous batch's log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(
@@ -90,8 +89,8 @@ pub struct HistoryOutput {
 
 /// Incremental replay of a Zone's history proof over a stream of [`HistoryItem`]s.
 ///
-/// Keeps only the latest header, the receipt proofs waiting for their header and the last
-/// replayed batch, so memory doesn't grow with the length of the header chain. Feed every item to
+/// Keeps only the latest header, the last batch's receipt proof until its header streams and the
+/// last replayed batch, so memory doesn't grow with the length of the stream. Feed every item to
 /// [`Self::apply`] in stream order, then call [`Self::finish`].
 #[derive(Debug)]
 pub struct HistoryReplay {
@@ -99,8 +98,8 @@ pub struct HistoryReplay {
     tip: Option<ChainTip>,
     /// Number of headers streamed so far: the position of the next one in header chain errors.
     header_count: usize,
-    /// Receipt proofs of replayed batches, keyed by the number of the block that proves them.
-    pending_receipts: BTreeMap<u64, Vec<ReceiptProof>>,
+    /// Receipt proof of the last replayed batch while the header of its block isn't streamed.
+    pending_receipt: Option<ReceiptProof>,
     last_batch: Option<ReplayedBatch>,
     cutoff: Cutoff,
 }
@@ -112,7 +111,7 @@ impl HistoryReplay {
             config,
             tip: None,
             header_count: 0,
-            pending_receipts: BTreeMap::new(),
+            pending_receipt: None,
             last_batch: None,
             cutoff: Cutoff::Unset,
         }
@@ -125,15 +124,16 @@ impl HistoryReplay {
     ///   must start from batch `i - 1`'s block hash (zero for batch 1, which therefore starts at
     ///   Zone block 1 on the canonical genesis), and its outputs must equal the one log with
     ///   `withdrawalBatchIndex == i` the portal emitted in its receipt. The receipt is proven when
-    ///   the header of its block is streamed.
+    ///   the header of its block is streamed, which must happen before batch `i + 1`.
     /// - The cutoff reads the portal's slots at the latest header.
     ///
     /// Fails with the errors of [`prove_zone_batch`], with the `TempoAncestry*` errors when a
     /// header doesn't extend the chain, [`Error::UnprovenHistoryHeader`] when a batch's anchor is
-    /// not the latest header or its log's block was already passed, [`Error::HistoryMismatch`]
-    /// when a batch's outputs differ from its log or a receipt proof is invalid,
-    /// [`Error::InvalidHistoryCutoff`] for a second cutoff, a cutoff before any header or a child
-    /// of `C` before T16, and [`Error::MissingTempoStorage`] when the portal proof is incomplete.
+    /// not the latest header, its log's block was already passed or the previous batch's log's
+    /// block isn't streamed yet, [`Error::HistoryMismatch`] when a batch's outputs differ from its
+    /// log or a receipt proof is invalid, [`Error::InvalidHistoryCutoff`] for a second cutoff, a
+    /// cutoff before any header or a child of `C` before T16, and [`Error::MissingTempoStorage`]
+    /// when the portal proof is incomplete.
     /// After an error the replay is consumed.
     pub fn apply(mut self, item: HistoryItem) -> Result<Self, Error> {
         match item {
@@ -155,9 +155,7 @@ impl HistoryReplay {
         let Cutoff::Proven(portal) = self.cutoff else {
             return Err(Error::InvalidHistoryCutoff);
         };
-        if let Some(&block_number) = self.pending_receipts.keys().next() {
-            return Err(Error::UnprovenHistoryHeader { block_number });
-        }
+        self.ensure_receipt_proven()?;
         let last_batch = self.last_batch.ok_or(Error::HistoryMismatch)?;
         let output = &last_batch.output;
         let replayed = PortalCheckpoint {
@@ -203,10 +201,9 @@ impl HistoryReplay {
                 });
             }
         }
-        for receipt_proof in self
-            .pending_receipts
-            .remove(&header.number())
-            .unwrap_or_default()
+        if let Some(receipt_proof) = self
+            .pending_receipt
+            .take_if(|receipt_proof| receipt_proof.block_number == header.number())
         {
             verify_receipt(&header, &receipt_proof)?;
         }
@@ -230,6 +227,7 @@ impl HistoryReplay {
     }
 
     fn replay_batch(&mut self, batch: HistoryBatch) -> Result<(), Error> {
+        self.ensure_receipt_proven()?;
         let HistoryBatch { witness, log } = batch;
         let public_inputs = &witness.public_inputs;
         let tip = self
@@ -266,10 +264,7 @@ impl HistoryReplay {
         if log.block_number == tip.header.number() {
             verify_receipt(&tip.header, &log)?;
         } else {
-            self.pending_receipts
-                .entry(log.block_number)
-                .or_default()
-                .push(log);
+            self.pending_receipt = Some(log);
         }
 
         let output = prove_zone_batch(&self.config, witness)?;
@@ -291,6 +286,17 @@ impl HistoryReplay {
             tempo_block_number,
         });
         Ok(())
+    }
+
+    /// Fails with [`Error::UnprovenHistoryHeader`] while the last batch's receipt waits for the
+    /// header of its block.
+    fn ensure_receipt_proven(&self) -> Result<(), Error> {
+        match &self.pending_receipt {
+            Some(receipt_proof) => Err(Error::UnprovenHistoryHeader {
+                block_number: receipt_proof.block_number,
+            }),
+            None => Ok(()),
+        }
     }
 
     fn prove_cutoff(&mut self, portal_proof: Vec<Bytes>) -> Result<(), Error> {
@@ -427,6 +433,8 @@ fn verify_receipt(header: &TempoHeader, receipt_proof: &ReceiptProof) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use alloy_consensus::{Header, Sealable as _};
     use alloy_eips::eip2718::Encodable2718 as _;
@@ -538,16 +546,16 @@ mod tests {
             }
         }
 
-        /// The witness stream: the imported headers, each followed by the batch importing it, one
-        /// block per log, the cutoff `C` and its child, the anchor.
+        /// The witness stream: the imported headers, each batch anchored at the latest header and
+        /// followed by the block of its log, the cutoff `C` and its child, the anchor.
         fn stream(&self) -> Vec<HistoryItem> {
-            let mut items = vec![HistoryItem::TempoHeader(encode(&self.imported_headers[0]))];
-            let mut parent = self.imported_headers.last().unwrap().clone();
-            let mut log_headers = Vec::new();
-            for (header, (witness, event)) in self.imported_headers[1..]
+            let mut items: Vec<_> = self
+                .imported_headers
                 .iter()
-                .zip(self.batches.iter().zip(&self.events))
-            {
+                .map(|header| HistoryItem::TempoHeader(encode(header)))
+                .collect();
+            let mut chain = self.imported_headers.clone();
+            for (witness, event) in self.batches.iter().zip(&self.events) {
                 let data = if event.withdrawalBatchIndex == 1 {
                     LegacyBatchSubmitted {
                         withdrawalBatchIndex: event.withdrawalBatchIndex,
@@ -562,24 +570,19 @@ mod tests {
                     event.encode_log_data()
                 };
                 let (receipts_root, log) = receipt_proof(self.emitter, data);
-                parent = child(&parent, EMPTY_ROOT_HASH, receipts_root);
-                log_headers.push(parent.clone());
+                let log_header = child(chain.last().unwrap(), EMPTY_ROOT_HASH, receipts_root);
                 items.extend([
-                    HistoryItem::TempoHeader(encode(header)),
                     HistoryItem::Batch(Box::new(HistoryBatch {
-                        witness: witness.clone(),
+                        witness: anchor_at(witness.clone(), &chain),
                         log: ReceiptProof {
-                            block_number: parent.number(),
+                            block_number: log_header.number(),
                             ..log
                         },
                     })),
+                    HistoryItem::TempoHeader(encode(&log_header)),
                 ]);
+                chain.push(log_header);
             }
-            items.extend(
-                log_headers
-                    .iter()
-                    .map(|header| HistoryItem::TempoHeader(encode(header))),
-            );
 
             let mut storage = MemoryStorage::default();
             let slots = ZonePortalStorage::new(self.config.portal());
@@ -596,7 +599,7 @@ mod tests {
                 self.portal.last_synced_tempo_block_number,
             );
             let (state_root, portal_proof) = portal_state(self.config.portal(), &storage, None);
-            let cutoff = child(&parent, state_root, EMPTY_ROOT_HASH);
+            let cutoff = child(chain.last().unwrap(), state_root, EMPTY_ROOT_HASH);
             items.extend([
                 HistoryItem::TempoHeader(encode(&cutoff)),
                 HistoryItem::Cutoff { portal_proof },
@@ -693,6 +696,19 @@ mod tests {
             }
         }
         header
+    }
+
+    /// `witness` anchored at the last of `headers`, a chain through its `tempo_block_number`.
+    fn anchor_at(mut witness: BatchWitness, headers: &[TempoHeader]) -> BatchWitness {
+        let anchor = headers.last().unwrap();
+        witness.public_inputs.anchor_block_number = anchor.number();
+        witness.public_inputs.anchor_block_hash = anchor.hash_slow();
+        witness.tempo_ancestry_headers = headers
+            .iter()
+            .filter(|header| header.number() > witness.public_inputs.tempo_block_number)
+            .map(encode)
+            .collect();
+        witness
     }
 
     /// The child of `parent`, one second later.
@@ -793,20 +809,20 @@ mod tests {
         );
     }
 
-    /// The stream of [`History::new(2)`] is `[H_init, B, batch 1, B + 1, batch 2, log 1 block,
+    /// The stream of [`History::new(2)`] is `[H_init, B, B + 1, batch 1, log 1 block, batch 2,
     /// log 2 block, C, cutoff, child of C]`.
-    #[test_case(|items| items.swap(1, 2) => Err(Error::UnprovenHistoryHeader { block_number: 10 }) ; "batch before its anchor")]
-    #[test_case(|items| batch_at(items, 4).log.block_number = 10 => Err(Error::UnprovenHistoryHeader { block_number: 10 }) ; "log block already streamed")]
-    #[test_case(|items| batch_at(items, 4).log.block_number = 100 => Err(Error::UnprovenHistoryHeader { block_number: 100 }) ; "log block never streamed")]
-    #[test_case(|items| batch_at(items, 4).log.block_number = 11 => Err(Error::HistoryMismatch) ; "log not in anchor block")]
-    #[test_case(|items| batch_at(items, 4).log.transaction_index = 1 => Err(Error::HistoryMismatch) ; "invalid receipt proof")]
-    #[test_case(|items| batch_at(items, 4).log.receipt = Bytes::from_static(&[0x02]) => Err(Error::HistoryMismatch) ; "undecodable receipt")]
+    #[test_case(|items| items.swap(2, 3) => Err(Error::UnprovenHistoryHeader { block_number: 11 }) ; "batch before its anchor")]
+    #[test_case(|items| batch_at(items, 5).log.block_number = 10 => Err(Error::UnprovenHistoryHeader { block_number: 10 }) ; "log block already streamed")]
+    #[test_case(|items| batch_at(items, 5).log.block_number = 100 => Err(Error::UnprovenHistoryHeader { block_number: 100 }) ; "log block never streamed")]
+    #[test_case(|items| batch_at(items, 5).log.block_number = 12 => Err(Error::HistoryMismatch) ; "log not in anchor block")]
+    #[test_case(|items| batch_at(items, 5).log.transaction_index = 1 => Err(Error::HistoryMismatch) ; "invalid receipt proof")]
+    #[test_case(|items| batch_at(items, 5).log.receipt = Bytes::from_static(&[0x02]) => Err(Error::HistoryMismatch) ; "undecodable receipt")]
     #[test_case(|items| drop(items.remove(8)) => Err(Error::InvalidHistoryCutoff) ; "missing cutoff")]
     #[test_case(|items| items.insert(8, items[8].clone()) => Err(Error::InvalidHistoryCutoff) ; "repeated cutoff")]
     #[test_case(|items| items.insert(0, items[8].clone()) => Err(Error::InvalidHistoryCutoff) ; "cutoff before any header")]
     #[test_case(|items| drop(items.pop()) => Err(Error::InvalidHistoryCutoff) ; "cutoff without child")]
-    #[test_case(|items| drop(items.remove(5)) => Err(Error::TempoAncestryHeaderNumberMismatch { index: 3, expected: 12, actual: 13 }) ; "skipped header")]
-    #[test_case(|items| items[5] = HistoryItem::TempoHeader(Bytes::from_static(&[0x01])) => Err(Error::TempoAncestryHeaderDecoding { index: 3 }) ; "undecodable header")]
+    #[test_case(|items| drop(items.remove(6)) => Err(Error::TempoAncestryHeaderNumberMismatch { index: 4, expected: 13, actual: 14 }) ; "skipped header")]
+    #[test_case(|items| items[6] = HistoryItem::TempoHeader(Bytes::from_static(&[0x01])) => Err(Error::TempoAncestryHeaderDecoding { index: 4 }) ; "undecodable header")]
     fn rejects_a_malformed_stream(
         tamper: fn(&mut Vec<HistoryItem>),
     ) -> Result<HistoryOutput, Error> {
@@ -845,15 +861,15 @@ mod tests {
     fn rejects_headers_off_the_chain() {
         let history = History::new(2);
         let mut items = history.stream();
-        let mut forked = header_at(&items, 5);
+        let mut forked = header_at(&items, 6);
         forked.inner.extra_data = Bytes::from_static(b"fork");
-        let parent = header_at(&items, 5).hash_slow();
-        items[5] = HistoryItem::TempoHeader(encode(&forked));
+        let parent = header_at(&items, 6).hash_slow();
+        items[6] = HistoryItem::TempoHeader(encode(&forked));
 
         assert_eq!(
             prove(&history.config, items),
             Err(Error::TempoAncestryParentHashMismatch {
-                index: 4,
+                index: 5,
                 expected: forked.hash_slow(),
                 actual: parent,
             })
@@ -866,15 +882,28 @@ mod tests {
     fn rejects_a_batch_that_does_not_extend_the_previous_one() {
         let history = History::new(2);
         let mut items = history.stream();
-        let anchor = &history.imported_headers[2];
-        let batch = batch_at(&mut items, 4);
-        batch.witness = history.batches[0].clone();
-        batch.witness.public_inputs.anchor_block_number = anchor.number();
-        batch.witness.public_inputs.anchor_block_hash = anchor.hash_slow();
-        batch.witness.tempo_ancestry_headers = vec![encode(anchor)];
-        batch.witness.public_inputs.expected_withdrawal_batch_index = 1;
+        let headers = [header_at(&items, 2), header_at(&items, 4)];
+        batch_at(&mut items, 5).witness = anchor_at(history.batches[0].clone(), &headers);
 
         assert_eq!(prove(&history.config, items), Err(Error::HistoryMismatch));
+    }
+
+    /// Batch 2 anchored at its own Tempo block, streamed before the block of batch 1's log.
+    #[test]
+    fn rejects_a_batch_while_the_previous_log_is_unproven() {
+        let history = History::new(2);
+        let mut items = history.stream();
+        let log_block = header_at(&items, 4).number();
+        let batch = items.remove(5);
+        items.insert(4, batch);
+        batch_at(&mut items, 4).witness = history.batches[1].clone();
+
+        assert_eq!(
+            prove(&history.config, items),
+            Err(Error::UnprovenHistoryHeader {
+                block_number: log_block,
+            })
+        );
     }
 
     #[test_case(CREATION_TIMESTAMP => Err(Error::HistoryMismatch))]

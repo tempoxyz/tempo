@@ -543,7 +543,7 @@ pub enum Error {
     #[error("invalid history cutoff")]
     InvalidHistoryCutoff,
     /// A history batch is not anchored at the latest streamed Tempo header, or the block of its
-    /// log was already passed or never streamed.
+    /// log was already passed or not streamed before the next batch or the end of the stream.
     #[error("Tempo block {block_number} is not proven by the history's header chain")]
     UnprovenHistoryHeader { block_number: u64 },
     /// A batch must execute at least one Zone block.
