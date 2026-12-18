@@ -574,8 +574,8 @@ impl AA2dPool {
         // Record metrics
         self.metrics.inc_inserted();
 
-        for (moved_id, moved_tx, from) in moved {
-            self.move_subpool(moved_id, &moved_tx, from);
+        for (moved_id, moved_tx, from) in &moved {
+            self.move_subpool(*moved_id, moved_tx, *from);
         }
 
         let key = EvictionKey::with_base_fee(&tx.inner, tx_id, self.base_fee);
@@ -595,10 +595,12 @@ impl AA2dPool {
                 self.metrics.inc_promoted(promoted.len());
             }
 
-            // Notify active BestAA2dTransactions iterators about new pending transactions.
+            // Notify active BestAA2dTransactions iterators about the transactions that are no
+            // longer behind a nonce gap, including the ones waiting for the base fee: an
+            // iterator treats a transaction whose ancestor it doesn't hold as a lane head.
             self.notify_new_pending(&tx.inner);
-            for promoted_tx in &promoted {
-                self.notify_new_pending(promoted_tx);
+            for (_, moved_tx, _) in &moved {
+                self.notify_new_pending(&moved_tx.inner);
             }
 
             return Ok(AddedTransaction::Pending(AddedPendingTransaction {
@@ -612,6 +614,9 @@ impl AA2dPool {
         // Iterators built at a lower base fee may include it; they check their own base fee.
         if subpool == SubPool::BaseFee {
             self.notify_new_pending(&tx.inner);
+            for (_, moved_tx, _) in &moved {
+                self.notify_new_pending(&moved_tx.inner);
+            }
         }
 
         let queued_reason = match subpool {
@@ -7485,6 +7490,22 @@ mod tests {
         assert!(!pool.contains(&tx3_hash));
         assert_eq!(pool.pending_and_queued_txn_count(), (1, 0));
         pool.assert_invariants();
+    }
+
+    #[test]
+    fn live_iterator_skips_lane_behind_transaction_below_base_fee() {
+        let mut pool = AA2dPool::default();
+        pool.set_base_fee(20);
+        let sender = Address::random();
+        let mut best = pool.best_transactions();
+        // Nonce 1 waits behind a gap, nonce 0 fills it below the base fee, nonce 2 pays it.
+        for (nonce, max_fee) in [(1, 30), (0, 10), (2, 30)] {
+            add_with_max_fee(&mut pool, sender, nonce, max_fee)
+                .1
+                .unwrap();
+        }
+        pool.assert_invariants();
+        assert_eq!(best.next().map(|tx| tx.nonce()), None);
     }
 
     #[test]
