@@ -1615,10 +1615,7 @@ where
 
     fn set_block_info(&self, info: BlockInfo) {
         self.reth_pool.set_block_info(info);
-        let (promoted, discarded) = self.aa_2d_pool.write().set_base_fee(info.pending_basefee);
-        self.reth_pool
-            .inner()
-            .notify_on_transaction_updates(promoted, discarded);
+        // The maintenance task updates the AA 2D pool's base fee after each block's nonce changes.
         self.delayed_pool.write().set_base_fee(info.pending_basefee);
     }
 
@@ -2490,15 +2487,11 @@ mod tests {
     #[test]
     fn base_fee_drop_reports_promoted_aa_2d_transactions() {
         let pool = create_test_pool(create_provider_with_tip());
-        let block_info = pool.block_info();
         let tx = TxBuilder::aa(Address::random())
             .nonce_key(U256::ONE)
             .build();
         let max_fee = u64::try_from(tx.max_fee_per_gas()).unwrap();
-        pool.set_block_info(BlockInfo {
-            pending_basefee: max_fee + 1,
-            ..block_info
-        });
+        pool.notify_aa_pool_on_state_updates(&AddressMap::default(), max_fee + 1);
         let mut events = pool.all_transactions_event_listener();
 
         let (hash, result) = add_aa_2d(&pool, tx);

@@ -1548,10 +1548,10 @@ impl AA2dPool {
     /// first one in a later sub-pool.
     ///
     /// A lane's pending transactions come before the ones waiting for the base fee, which come
-    /// before its queued ones, and they are usually a
-    /// contiguous nonce run, so whether a nonce is in the run changes once along the lane. This finds
-    /// that change with an exponential search from `id` followed by a binary search, in
-    /// `O(log n)` lookups instead of walking the run, which made evicting a long lane quadratic.
+    /// before its queued ones, and they are usually a contiguous nonce run, so whether a nonce is
+    /// in the run changes once along the lane. This finds that change with an exponential search
+    /// from `id` followed by a binary search, in `O(log n)` lookups instead of walking the run,
+    /// which made evicting a long lane quadratic.
     ///
     /// The pending run can skip a nonce gap: a transaction added with an older state nonce, such
     /// as after a reorg, is pending in front of a gap that pending transactions follow. The search
