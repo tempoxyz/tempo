@@ -382,10 +382,17 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
             consensus_dir: consensus_storage.clone(),
         });
 
-        let ml_dsa_backend = tempo_primitives::crypto::MlDsa65Backend::detect();
-        if !ml_dsa_backend.is_supported() {
+        // aws-lc picks its ML-DSA-65 backend at runtime. Only x86-64 with AVX2 is tested.
+        #[cfg(target_arch = "x86_64")]
+        let untested_ml_dsa_backend =
+            (!std::arch::is_x86_feature_detected!("avx2")).then_some("portable C");
+        #[cfg(target_arch = "aarch64")]
+        let untested_ml_dsa_backend = Some("AArch64 NEON");
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let untested_ml_dsa_backend = Some("portable C");
+        if let Some(backend) = untested_ml_dsa_backend {
             warn!(
-                backend = ml_dsa_backend.as_str(),
+                backend,
                 "ML-DSA-65 signatures are verified on an aws-lc code path that is currently \
                  untested and unsupported; only x86-64 with AVX2 is tested",
             );
