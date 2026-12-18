@@ -310,7 +310,7 @@ impl L1StoragePrewarmer {
         provider: L1StateProvider,
         l1_block_number: u64,
     ) -> (Self, impl Future<Output = ()> + Send + 'static) {
-        // Bounded by the lookahead's txs, each paying `L1_COMMITMENT_READ_GAS` per read.
+        // Bounded by the lookahead's txs, each paying `L1_READ_GAS` per read.
         let (fetches, mut accounts) = mpsc::unbounded_channel();
         let reader = Self {
             provider: provider.clone(),

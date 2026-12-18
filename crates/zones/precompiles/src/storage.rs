@@ -17,6 +17,7 @@ use evm2::{
     precompiles::PrecompileError,
 };
 use parking_lot::Mutex;
+use tempo_chainspec::constants::gas::L1_READ_GAS;
 use tempo_precompiles::{
     error::TempoPrecompileError, storage::vec::VecHandler,
     zone_factory::ZonePortalStorage as ZonePortal,
@@ -208,6 +209,8 @@ impl<P: L1StorageReader> L1State<P> {
         let key = (account, slot);
         let gas_cost = if self.access_set.lock().contains(&key) {
             WARM_STORAGE_READ_COST
+        } else if StorageCtx.spec().is_t16() {
+            COLD_SLOAD_COST + L1_READ_GAS
         } else {
             COLD_SLOAD_COST
         };
@@ -379,7 +382,11 @@ impl<P: L1StorageReader> StorageOps for L1Storage<'_, P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::{MockL1Reader, test_context, test_storage_provider};
+    use crate::test_utils::{
+        MockL1Reader, test_context, test_context_with_hardfork, test_storage_provider,
+    };
+    use tempo_chainspec::hardfork::TempoHardfork;
+    use test_case::test_case;
 
     fn read(l1: &L1State<MockL1Reader>, anchor: u64) -> Result<B256, L1StateError> {
         l1.read_l1_storage_unmetered(Address::ZERO, B256::ZERO, anchor)
@@ -422,9 +429,13 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn metered_l1_reads_are_cold_once_per_account_slot() -> eyre::Result<()> {
-        let mut ctx = test_context();
+    #[test_case(TempoHardfork::T15, COLD_SLOAD_COST)]
+    #[test_case(TempoHardfork::T16, COLD_SLOAD_COST + L1_READ_GAS)]
+    fn metered_l1_reads_are_cold_once_per_account_slot(
+        spec: TempoHardfork,
+        cold: u64,
+    ) -> eyre::Result<()> {
+        let mut ctx = test_context_with_hardfork(spec);
         let mut storage = test_storage_provider(&mut ctx, u64::MAX, false);
         let l1 = L1State::new(MockL1Reader::default(), Address::ZERO);
         let clone = l1.clone();
@@ -441,18 +452,23 @@ mod tests {
 
         assert_eq!(
             storage.gas_used() - gas_before,
-            COLD_SLOAD_COST + WARM_STORAGE_READ_COST + COLD_SLOAD_COST
+            2 * cold + WARM_STORAGE_READ_COST
         );
         Ok(())
     }
 
-    #[test]
-    fn metered_l1_reads_charge_before_provider_fetch() -> eyre::Result<()> {
-        let mut ctx = test_context();
+    #[test_case(TempoHardfork::T15, COLD_SLOAD_COST)]
+    #[test_case(TempoHardfork::T16, COLD_SLOAD_COST + L1_READ_GAS)]
+    fn metered_l1_reads_charge_before_provider_fetch(
+        spec: TempoHardfork,
+        cold: u64,
+    ) -> eyre::Result<()> {
+        let mut ctx = test_context_with_hardfork(spec);
 
         let cold_reader = MockL1Reader::default();
         let cold_l1 = L1State::new(cold_reader.clone(), Address::ZERO);
-        let mut cold_storage = test_storage_provider(&mut ctx, COLD_SLOAD_COST - 1, false);
+        cold_l1.advance_anchor(9, 10)?;
+        let mut cold_storage = test_storage_provider(&mut ctx, cold - 1, false);
         let cold_slot = Slot::<B256>::new(U256::ZERO, Address::ZERO);
         assert!(matches!(
             StorageCtx::enter(&mut cold_storage, || cold_l1.read_l1(&cold_slot)),
@@ -464,11 +480,8 @@ mod tests {
         let warm_reader = MockL1Reader::default();
         let warm_l1 = L1State::new(warm_reader.clone(), Address::ZERO);
         warm_l1.advance_anchor(9, 10).unwrap();
-        let mut warm_storage = test_storage_provider(
-            &mut ctx,
-            COLD_SLOAD_COST + WARM_STORAGE_READ_COST - 1,
-            false,
-        );
+        let mut warm_storage =
+            test_storage_provider(&mut ctx, cold + WARM_STORAGE_READ_COST - 1, false);
         let warm_slot = Slot::<B256>::new(U256::ZERO, Address::ZERO);
         let result = StorageCtx::enter(&mut warm_storage, || {
             warm_l1.read_l1(&warm_slot)?;

@@ -128,10 +128,9 @@ pub mod gas {
     /// T2 adds 2 warm SLOADs for the extended nonce key lookup.
     pub const TEMPO_T2_NEW_NONCE_KEY_GAS: u64 = TEMPO_T1_NEW_NONCE_KEY_GAS + 2 * WARM_SLOAD;
 
-    /// TIP-1154 gas for a zone's first read of an account's Tempo configuration commitment in a
-    /// transaction, on top of the account access when an EVM load reads it, so a batch's Tempo
-    /// witness stays within the prover's budget.
-    pub const L1_COMMITMENT_READ_GAS: u64 = 10_000;
+    /// Zone surcharge for cold L1 reads. Applies to account configuration commitments from T14
+    /// (TIP-1154) and metered L1 storage reads in zone precompiles from T16.
+    pub const L1_READ_GAS: u64 = 10_000;
 
     #[cfg(test)]
     mod tests {
