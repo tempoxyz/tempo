@@ -1,8 +1,7 @@
 //! Compact 8 B/slot open-addressed DRAM fingerprint directory.
 //!
-//! Maps `(table_id, key)` via 64-bit `key_hash` to candidate `(slab_id, sector_idx)`
-//! locations with zero disk index reads and 1.00x 512 B `O_DIRECT` NVMe read on cold
-//! point lookups.
+//! Probe this directory for checkpoint rows. Imported base slabs use the
+//! page directory instead. Always compare full keys on a candidate page.
 
 use tempodb_primitives::{Error, Refusal, Result, fast_hash64};
 
@@ -12,7 +11,7 @@ pub const MAX_SEGMENT_SLABS: usize = 1023;
 const SLAB_SLOT_SHIFT: u32 = 54;
 const FP_SHIFT: u32 = 32;
 const FP_MASK: u64 = 0x003F_FFFF; // 22 bits
-const SECTOR_MASK: u64 = 0xFFFF_FFFF; // 32 bits (up to 2 TiB per slab at 512 B/sector)
+const SECTOR_MASK: u64 = 0xFFFF_FFFF; // 32 bits (up to 16 TiB per slab at 4 KiB/sector)
 const EMPTY_SLOT: u64 = 0;
 
 /// Compute the canonical 64-bit hash for `(table_id, key)`.
@@ -189,15 +188,11 @@ impl IndexSegment {
 /// Each 64-bit slot packs:
 /// - bits `[63..54]` (10 bits): 1-based active `slab_slot` (`0` = empty)
 /// - bits `[53..32]` (22 bits): low 22-bit hash fingerprint
-/// - bits `[31..0]`  (32 bits): 512-byte data sector index within the slab
+/// - bits `[31..0]`  (32 bits): 4 KiB data sector index within the slab
 ///
-/// On `open()` and after L1->L2 compaction, all active slabs are consolidated into a
-/// single tightly-sized segment (~8-10 B/live entry). Incremental L1 flushes either fill
-/// spare headroom or append a small segment until the next compaction consolidates them.
-///
-/// Lookup preserves all matching `(bucket, fp22)` candidates ordered by recency
-/// (`level ASC`, `slab_id DESC`), so fingerprint collisions never lose keys while cold
-/// lookups still execute in 1.00x 512 B `O_DIRECT` NVMe read.
+/// Each incremental checkpoint adds a segment. On reopen, the store
+/// consolidates the surviving L1 segments. Probes return all matching
+/// fingerprints in priority order so collisions don't hide older values.
 #[derive(Debug, Clone)]
 pub struct FingerprintIndex {
     segments: Vec<IndexSegment>,

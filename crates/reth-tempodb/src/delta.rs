@@ -1,7 +1,7 @@
 //! Per-transaction write overlay and merged forward/reverse iterators over `EvmdbDiskStore`.
 //!
 //! All tables (Normal, FixedDup, GenericDup) share a single unified sorted byte representation
-//! (`evmdb_key -> Option<evmdb_val>`), so transaction overlays, MVCC undo deltas, and on-disk
+//! (`evmdb_key -> Option<evmdb_val>`), so transaction overlays and on-disk
 //! `EvmdbDiskStore::RangeIter` merge cleanly in one code path.
 
 use std::{
@@ -9,8 +9,11 @@ use std::{
     ops::Bound,
 };
 
-use evmdb_disk::RangeIter;
+use evmdb_disk::{RangeIter, l0::KvOpt};
 use reth_db_api::DatabaseError;
+
+/// A key and its live value, in the order the table codec stores them.
+pub(crate) type EncodedRow = (Vec<u8>, Vec<u8>);
 
 /// Per-table uncommitted writes inside a single `TempoDbTxMut`.
 #[derive(Debug, Default, Clone)]
@@ -47,7 +50,7 @@ impl TableOverlay {
         &self,
         start: &[u8],
         end: Option<&[u8]>,
-    ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    ) -> Vec<KvOpt> {
         let range = match end {
             Some(e) => self
                 .writes
@@ -86,136 +89,47 @@ impl TxWriteOverlay {
     }
 }
 
-type MemIter = std::vec::IntoIter<(Vec<u8>, Option<Vec<u8>>)>;
-
-/// Streaming 3-tier merged forward iterator:
-///   Tier 0: uncommitted `TxWriteOverlay` (highest priority)
-///   Tier 1: MVCC `Undo` entries for pinned older readers
-///   Tier 2: `EvmdbDiskStore::RangeIter` (L0 + L1/L2 slabs)
+/// Merge the uncommitted writes with a pinned view, letting writes (including
+/// tombstones) take precedence. Don't advance the disk cursor until needed.
+#[derive(Debug)]
 pub(crate) struct MergedForwardIter {
-    t0: Option<MemIter>,
-    t0_peek: Option<(Vec<u8>, Option<Vec<u8>>)>,
-    t1: Option<MemIter>,
-    t1_peek: Option<(Vec<u8>, Option<Vec<u8>>)>,
-    t2: Option<RangeIter>,
-    t2_peek: Option<(Vec<u8>, Vec<u8>)>,
-    failed: bool,
-}
-
-impl std::fmt::Debug for MergedForwardIter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MergedForwardIter")
-            .field("has_t0", &self.t0.is_some())
-            .field("has_t1", &self.t1.is_some())
-            .field("has_t2", &self.t2.is_some())
-            .finish()
-    }
+    changes: std::iter::Peekable<std::vec::IntoIter<KvOpt>>,
+    disk: Option<std::iter::Peekable<RangeIter>>,
 }
 
 impl MergedForwardIter {
-    pub(crate) fn new(
-        overlay: Option<Vec<(Vec<u8>, Option<Vec<u8>>)>>,
-        undo: Option<Vec<(Vec<u8>, Option<Vec<u8>>)>>,
-        disk: Option<RangeIter>,
-    ) -> Result<Self, DatabaseError> {
-        let mut t0 = overlay.map(IntoIterator::into_iter);
-        let t0_peek = t0.as_mut().and_then(Iterator::next);
-
-        let mut t1 = undo.map(IntoIterator::into_iter);
-        let t1_peek = t1.as_mut().and_then(Iterator::next);
-
-        let mut t2 = disk;
-        let t2_peek = match t2.as_mut().and_then(Iterator::next) {
-            Some(Ok(kv)) => Some(kv),
-            Some(Err(e)) => {
-                return Err(DatabaseError::Other(format!("evmdb-disk scan failed: {e}")));
-            }
-            None => None,
-        };
-
-        Ok(Self {
-            t0,
-            t0_peek,
-            t1,
-            t1_peek,
-            t2,
-            t2_peek,
-            failed: false,
-        })
-    }
-
-    /// Fast-path single-tier constructor directly wrapping `EvmdbDiskStore::RangeIter`.
-    pub(crate) fn disk_only(disk: RangeIter) -> Result<Self, DatabaseError> {
-        Self::new(None, None, Some(disk))
-    }
-
-    pub(crate) fn next_pair(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>, DatabaseError> {
-        if self.failed {
-            return Ok(None);
+    pub(crate) fn new(changes: Vec<KvOpt>, disk: Option<RangeIter>) -> Self {
+        Self {
+            changes: changes.into_iter().peekable(),
+            disk: disk.map(Iterator::peekable),
         }
+    }
+
+    pub(crate) fn next_pair(&mut self) -> Result<Option<EncodedRow>, DatabaseError> {
         loop {
-            // Pick the smallest key among the three tiers.
-            let min_key: Option<&[u8]> = [
-                self.t0_peek.as_ref().map(|(k, _)| k.as_slice()),
-                self.t1_peek.as_ref().map(|(k, _)| k.as_slice()),
-                self.t2_peek.as_ref().map(|(k, _)| k.as_slice()),
-            ]
-            .into_iter()
-            .flatten()
-            .min();
-
-            let Some(min_k) = min_key else {
-                return Ok(None);
-            };
-            let min_k_owned = min_k.to_vec();
-
-            let mut winner: Option<Option<Vec<u8>>> = None;
-
-            if self
-                .t0_peek
-                .as_ref()
-                .is_some_and(|(k, _)| k.as_slice() == min_k_owned.as_slice())
-            {
-                let (_, v) = self.t0_peek.take().expect("checked");
-                self.t0_peek = self.t0.as_mut().and_then(Iterator::next);
-                winner = Some(v);
-            }
-
-            if self
-                .t1_peek
-                .as_ref()
-                .is_some_and(|(k, _)| k.as_slice() == min_k_owned.as_slice())
-            {
-                let (_, v) = self.t1_peek.take().expect("checked");
-                self.t1_peek = self.t1.as_mut().and_then(Iterator::next);
-                if winner.is_none() {
-                    winner = Some(v);
-                }
-            }
-
-            if self
-                .t2_peek
-                .as_ref()
-                .is_some_and(|(k, _)| k.as_slice() == min_k_owned.as_slice())
-            {
-                let (_, v) = self.t2_peek.take().expect("checked");
-                self.t2_peek = match self.t2.as_mut().and_then(Iterator::next) {
-                    Some(Ok(kv)) => Some(kv),
-                    Some(Err(e)) => {
-                        self.failed = true;
-                        return Err(DatabaseError::Other(format!("evmdb-disk scan failed: {e}")));
+            if let Some(disk) = &mut self.disk {
+                match (self.changes.peek(), disk.peek()) {
+                    (Some((k, _)), Some(Ok((dk, _)))) if k <= dk => {
+                        if k == dk {
+                            disk.next()
+                                .transpose()
+                                .map_err(|e| DatabaseError::Other(format!("scan evmdb: {e}")))?;
+                        }
                     }
-                    None => None,
-                };
-                if winner.is_none() {
-                    winner = Some(Some(v));
+                    (_, Some(_)) => {
+                        return disk
+                            .next()
+                            .transpose()
+                            .map_err(|e| DatabaseError::Other(format!("scan evmdb: {e}")));
+                    }
+                    (_, None) => {}
                 }
             }
-
-            if let Some(Some(val)) = winner {
-                return Ok(Some((min_k_owned, val)));
+            match self.changes.next() {
+                Some((key, Some(value))) => return Ok(Some((key, value))),
+                Some((_, None)) => continue,
+                None => return Ok(None),
             }
-            // Winner was a tombstone (None) -> continue to next key.
         }
     }
 }

@@ -1,26 +1,26 @@
-//! Immutable sorted 512 B sector-aligned CRC32C data slabs.
-//!
-//! File layout (`slab_<slab_id:016x>.slab`, total length a multiple of 4096 B):
-//! - `[0..4096]`: 4 KiB Slab Header Page with CRC32C.
-//! - `[4096..key_index_offset]`: 512 B data sectors, each independently CRC32C-protected:
-//!   - `0xE501` packed sector: holds multiple sorted `(table_id, key, Option<value>)` entries
-//!     within 512 B so every cold point lookup takes 1.00x 512 B `O_DIRECT` NVMe read.
-//!   - `0xE502` large-entry span: holds a single entry exceeding 500 B across contiguous
-//!     512 B sectors, with both sector-0 CRC32C and full-payload CRC32C.
-//! - `[key_index_offset..file_size]`: Compact reopen trailer containing `(key_hash, sector_idx)`
-//!   pairs + 64 KiB block fences + trailer CRC32C.
+//! Immutable EVMDB slabs. A 4 KiB header precedes CRC32C-protected data pages.
+//! Entries larger than a page occupy a contiguous span with a second checksum.
+//! The trailer holds the first key of each page or span. For L1, it also holds
+//! the fingerprints needed to rule out point misses across overlapping slabs.
 
-use crate::index::key_hash;
-use crate::superblock::{SlabDescriptor, sync_dir};
-use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
-use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
-use tempodb_primitives::{Error, PAGE_SIZE, Result, SECTOR_SIZE, crc32c};
+use crate::{
+    index::key_hash,
+    packed,
+    superblock::{SlabDescriptor, sync_dir},
+};
+use memmap2::Mmap;
+use std::{
+    fs::{File, OpenOptions},
+    io::{BufWriter, Write},
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tempodb_primitives::{Error, PAGE_SIZE, Result, crc32c};
 
 pub const SLAB_MAGIC: [u8; 8] = *b"EVMDSLB1";
 pub const SLAB_TRAILER_MAGIC: [u8; 8] = *b"EVMDTRL1";
-pub const SLAB_VERSION: u32 = 1;
+pub const SLAB_VERSION: u32 = 3;
 pub const SLAB_HEADER_BYTES: usize = PAGE_SIZE;
 
 pub const SECTOR_HEADER_BYTES: usize = 12;
@@ -28,9 +28,8 @@ pub const SECTOR_MAGIC_PACKED: u16 = 0xE501;
 pub const SECTOR_MAGIC_LARGE: u16 = 0xE502;
 pub const ENTRY_HEADER_BYTES: usize = 8;
 pub const ENTRY_FLAG_TOMBSTONE: u8 = 0x01;
-pub const MAX_PACKED_ENTRY_BYTES: usize = SECTOR_SIZE - SECTOR_HEADER_BYTES; // 500 B
+pub const MAX_PACKED_ENTRY_BYTES: usize = packed::MAX_ENTRY;
 const LARGE_ENTRY_PREFIX_BYTES: usize = 16; // 12 B sector header + 4 B full_crc32c
-const FENCE_STRIDE_SECTORS: u32 = 128; // 1 fence per 64 KiB of data sectors
 
 /// Decoded table-scoped entry (`None` value = tombstone).
 pub type SlabEntry = (u8, Vec<u8>, Option<Vec<u8>>);
@@ -56,6 +55,62 @@ pub struct SectorFence {
     pub first_key: Vec<u8>,
 }
 
+/// On large contracts, searching the whole directory touches a dozen or more
+/// unrelated cache lines. The two bytes after the shared prefix narrow that
+/// search to one bucket. Full key comparisons still decide the result.
+#[derive(Debug)]
+struct BucketIndex {
+    table: u8,
+    prefix: Vec<u8>,
+    offsets: Box<[u32]>,
+}
+
+impl BucketIndex {
+    const BUCKETS: usize = 1 << 16;
+
+    fn build(fences: &[SectorFence]) -> Arc<[Self]> {
+        let mut indexes = Vec::new();
+        let mut base = 0;
+        for group in fences.chunk_by(|a, b| {
+            a.table_id == b.table_id && a.first_key.get(..32) == b.first_key.get(..32)
+        }) {
+            let first = &group[0];
+            let last = &group[group.len() - 1];
+            if group.len() >= Self::BUCKETS / 4 && first.first_key.len() >= 32 {
+                let shared = first
+                    .first_key
+                    .iter()
+                    .zip(&last.first_key)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let prefix = first.first_key[..shared].to_vec();
+                let mut offsets = Vec::with_capacity(Self::BUCKETS + 1);
+                for (i, f) in group.iter().enumerate() {
+                    let bucket = Self::bucket(&f.first_key[shared..]);
+                    if offsets.len() <= bucket {
+                        // A slab has at most u32::MAX pages, and at most one fence per page.
+                        offsets.resize(bucket + 1, (base + i) as u32);
+                    }
+                }
+                offsets.resize(Self::BUCKETS + 1, (base + group.len()) as u32);
+                indexes.push(Self {
+                    table: first.table_id,
+                    prefix,
+                    offsets: offsets.into_boxed_slice(),
+                });
+            }
+            base += group.len();
+        }
+        indexes.into()
+    }
+
+    fn bucket(bytes: &[u8]) -> usize {
+        let first = bytes.first().copied().unwrap_or_default();
+        let second = bytes.get(1).copied().unwrap_or_default();
+        usize::from(u16::from_be_bytes([first, second]))
+    }
+}
+
 /// Lightweight in-RAM metadata for an open immutable slab.
 #[derive(Debug, Clone)]
 pub struct SlabMeta {
@@ -68,33 +123,33 @@ pub struct SlabMeta {
     pub key_index_offset: u64,
     pub key_index_bytes: u64,
     pub path: PathBuf,
-    /// Shared so cloning a `SlabMeta` (done on every range scan) does not deep-copy
-    /// every fence key.
-    pub fences: std::sync::Arc<[SectorFence]>,
+    /// Every pinned reader shares the same directory.
+    pub fences: Arc<[SectorFence]>,
     /// `(table_id, key)` of the last entry in the slab, `None` for an empty slab.
     pub last_key: Option<(u8, Vec<u8>)>,
-    /// Read-only handle shared by every cursor over this slab, opened on first use, so a range
-    /// read does not open and close the file for each slab it touches.
-    pub file: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<File>>>,
-    /// Whether every data sector is a packed sector, i.e. the slab has no multi-sector large
-    /// entries whose continuation sectors could be mistaken for packed ones. Seeks binary search
-    /// sectors between fences only when this holds.
-    pub all_packed: bool,
+    /// The mapping pins the inode even after compaction unlinks the path.
+    pages: Arc<Mmap>,
+    buckets: Arc<[BucketIndex]>,
+}
+
+fn map_slab(file: &File) -> Result<Arc<Mmap>> {
+    // SAFETY: Writers finish a temporary file and rename it into place. Once
+    // published a slab is never modified or truncated, only unlinked.
+    let pages = unsafe { Mmap::map(file) }.map_err(|e| Error::Io {
+        errno: e.raw_os_error().unwrap_or(5),
+        context: "map immutable slab",
+    })?;
+    // A random balance lookup shouldn't read the next 128 KiB of unrelated slots.
+    pages
+        .advise(memmap2::Advice::Random)
+        .map_err(|e| Error::Io {
+            errno: e.raw_os_error().unwrap_or(5),
+            context: "set random access on slab",
+        })?;
+    Ok(Arc::new(pages))
 }
 
 impl SlabMeta {
-    /// Returns the shared read-only handle for this slab's file, opening it on first use.
-    pub fn shared_file(&self, context: &'static str) -> Result<std::sync::Arc<File>> {
-        if let Some(file) = self.file.get() {
-            return Ok(std::sync::Arc::clone(file));
-        }
-        let file = File::open(&self.path).map_err(|e| Error::Io {
-            errno: e.raw_os_error().unwrap_or(5),
-            context,
-        })?;
-        Ok(std::sync::Arc::clone(self.file.get_or_init(|| std::sync::Arc::new(file))))
-    }
-
     pub fn descriptor(&self) -> SlabDescriptor {
         SlabDescriptor {
             slab_id: self.slab_id,
@@ -107,7 +162,16 @@ impl SlabMeta {
         }
     }
 
-    /// Find the starting record-aligned data sector for seeking to `(table_id, start_key)`.
+    pub(crate) fn first(&self) -> Option<(u8, &[u8])> {
+        self.fences
+            .first()
+            .map(|f| (f.table_id, f.first_key.as_slice()))
+    }
+
+    pub(crate) fn last(&self) -> Option<(u8, &[u8])> {
+        self.last_key.as_ref().map(|(t, key)| (*t, key.as_slice()))
+    }
+
     /// Whether the slab may hold entries of `table_id` within `[start_key, end_key)`.
     ///
     /// Bulk-loaded slabs each cover a narrow key range of a single table, so most of them can be
@@ -140,31 +204,40 @@ impl SlabMeta {
         Ok(last)
     }
 
+    pub(crate) fn index_bytes(&self) -> usize {
+        std::mem::size_of_val(self.fences.as_ref())
+            + self
+                .fences
+                .iter()
+                .map(|f| f.first_key.capacity())
+                .sum::<usize>()
+            + self
+                .buckets
+                .iter()
+                .map(|b| std::mem::size_of_val(b.offsets.as_ref()) + b.prefix.capacity())
+                .sum::<usize>()
+    }
+
+    /// Page that can hold the key, or the first page for a key before this slab.
     pub fn seek_sector(&self, table_id: u8, start_key: &[u8]) -> u32 {
-        if self.fences.is_empty() {
-            return 0;
-        }
-        // Binary search for the last fence <= (table_id, start_key).
-        let mut lo = 0usize;
-        let mut hi = self.fences.len();
-        while lo < hi {
-            let mid = lo + ((hi - lo) >> 1);
-            let f = &self.fences[mid];
-            let cmp = f
-                .table_id
-                .cmp(&table_id)
-                .then_with(|| f.first_key.as_slice().cmp(start_key));
-            if cmp != core::cmp::Ordering::Greater {
-                lo = mid + 1;
-            } else {
-                hi = mid;
+        let mut start = 0;
+        let mut end = self.fences.len();
+        for index in self.buckets.iter() {
+            if index.table == table_id
+                && let Some(suffix) = start_key.strip_prefix(index.prefix.as_slice())
+            {
+                let bucket = BucketIndex::bucket(suffix);
+                start = index.offsets[bucket] as usize;
+                end = index.offsets[bucket + 1] as usize;
+                break;
             }
         }
-        if lo == 0 {
-            0
-        } else {
-            self.fences[lo - 1].sector_idx
-        }
+        let after = start
+            + self.fences[start..end]
+                .partition_point(|f| (f.table_id, f.first_key.as_slice()) <= (table_id, start_key));
+        self.fences
+            .get(after.saturating_sub(1))
+            .map_or(0, |f| f.sector_idx)
     }
 }
 
@@ -175,10 +248,10 @@ pub struct WrittenSlab {
     pub index_entries: Vec<(u64, u32)>,
 }
 
-/// Outcome of inspecting a single 512 B data sector read from NVMe.
+/// Outcome of inspecting a single 4 KiB data sector read from NVMe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SectorLookup {
-    /// Exact `(table_id, key)` found inside this 512 B packed sector (`None` = tombstone).
+    /// Exact `(table_id, key)` found inside this 4 KiB packed sector (`None` = tombstone).
     Found(Option<Vec<u8>>),
     /// Key not present in this packed sector (fingerprint collision; probe next candidate).
     NotFound,
@@ -191,7 +264,7 @@ pub enum SectorLookup {
 }
 
 /// Write a sorted sequence of `(table_id, key, Option<value>)` entries into an immutable
-/// 512 B sector-aligned CRC32C slab file, `fsync` the file, atomically rename into place,
+/// 4 KiB sector-aligned CRC32C slab file, `fsync` the file, atomically rename into place,
 /// and `fsync` the parent directory.
 pub fn write_slab<I>(
     dir: &Path,
@@ -227,40 +300,23 @@ where
 
     let mut index_entries: Vec<(u64, u32)> = Vec::new();
     let mut fences: Vec<SectorFence> = Vec::new();
-    let mut last_fence_sector: Option<u32> = None;
-
-    let mut cur_sector = [0u8; SECTOR_SIZE];
-    let mut cur_pos: usize = SECTOR_HEADER_BYTES;
-    let mut cur_count: u16 = 0;
+    let mut page = packed::Builder::new();
     let mut data_sectors: u32 = 0;
     let mut entry_count: u64 = 0;
-
     let mut prev_key: Option<(u8, Vec<u8>)> = None;
-
-    let flush_packed_sector = |writer: &mut BufWriter<File>,
-                               sector: &mut [u8; SECTOR_SIZE],
-                               pos: &mut usize,
-                               count: &mut u16,
-                               data_sectors: &mut u32|
+    let flush = |writer: &mut BufWriter<File>,
+                 page: &mut packed::Builder,
+                 data_sectors: &mut u32|
      -> Result<()> {
-        if *count == 0 {
-            return Ok(());
+        if !page.is_empty() {
+            writer.write_all(page.finish()).map_err(|e| Error::Io {
+                errno: e.raw_os_error().unwrap_or(5),
+                context: "write packed slab page",
+            })?;
+            *data_sectors = data_sectors
+                .checked_add(1)
+                .ok_or(Error::InvalidConfig("slab exceeds u32::MAX pages"))?;
         }
-        sector[*pos..SECTOR_SIZE].fill(0);
-        sector[4..6].copy_from_slice(&SECTOR_MAGIC_PACKED.to_le_bytes());
-        sector[6..8].copy_from_slice(&count.to_le_bytes());
-        sector[8..12].copy_from_slice(&(*pos as u32).to_le_bytes());
-        let crc = crc32c(&sector[4..SECTOR_SIZE]);
-        sector[0..4].copy_from_slice(&crc.to_le_bytes());
-        writer.write_all(sector).map_err(|e| Error::Io {
-            errno: e.raw_os_error().unwrap_or(5),
-            context: "write packed slab sector",
-        })?;
-        *data_sectors = data_sectors
-            .checked_add(1)
-            .ok_or(Error::InvalidConfig("slab exceeds u32::MAX sectors"))?;
-        *pos = SECTOR_HEADER_BYTES;
-        *count = 0;
         Ok(())
     };
 
@@ -287,65 +343,41 @@ where
         } else {
             0
         };
-        let hash = key_hash(table_id, &key);
-
+        let sector_idx;
         if encoded_len <= MAX_PACKED_ENTRY_BYTES {
-            if cur_count > 0 && cur_pos + encoded_len > SECTOR_SIZE {
-                flush_packed_sector(
-                    &mut writer,
-                    &mut cur_sector,
-                    &mut cur_pos,
-                    &mut cur_count,
-                    &mut data_sectors,
-                )?;
+            let mut first = page.is_empty();
+            if !page.push(table_id, flags, &key, val_slice) {
+                flush(&mut writer, &mut page, &mut data_sectors)?;
+                first = true;
+                if !page.push(table_id, flags, &key, val_slice) {
+                    return Err(Error::InvalidInput("packed row exceeds an empty page"));
+                }
             }
-            let sector_idx = data_sectors;
-            if cur_count == 0
-                && last_fence_sector.is_none_or(|prev| sector_idx - prev >= FENCE_STRIDE_SECTORS)
-            {
+            sector_idx = data_sectors;
+            if first {
                 fences.push(SectorFence {
                     sector_idx,
                     table_id,
                     first_key: key.clone(),
                 });
-                last_fence_sector = Some(sector_idx);
             }
-            encode_entry_into(
-                &mut cur_sector[cur_pos..cur_pos + encoded_len],
-                table_id,
-                flags,
-                &key,
-                val_slice,
-            );
-            cur_pos += encoded_len;
-            cur_count += 1;
-            index_entries.push((hash, sector_idx));
         } else {
-            // Flush any open packed sector first so large entry starts on a 512 B boundary.
-            flush_packed_sector(
-                &mut writer,
-                &mut cur_sector,
-                &mut cur_pos,
-                &mut cur_count,
-                &mut data_sectors,
-            )?;
-
+            flush(&mut writer, &mut page, &mut data_sectors)?;
             let total_bytes = LARGE_ENTRY_PREFIX_BYTES + encoded_len;
-            let total_sectors = total_bytes.div_ceil(SECTOR_SIZE);
+            let total_sectors = total_bytes.div_ceil(PAGE_SIZE);
             if total_sectors > u16::MAX as usize {
-                return Err(Error::InvalidInput("large slab entry exceeds 32 MiB"));
+                return Err(Error::InvalidInput(
+                    "large slab entry exceeds u16::MAX pages",
+                ));
             }
-            let start_sector = data_sectors;
-            if last_fence_sector.is_none_or(|prev| start_sector - prev >= FENCE_STRIDE_SECTORS) {
-                fences.push(SectorFence {
-                    sector_idx: start_sector,
-                    table_id,
-                    first_key: key.clone(),
-                });
-                last_fence_sector = Some(start_sector);
-            }
+            sector_idx = data_sectors;
+            fences.push(SectorFence {
+                sector_idx,
+                table_id,
+                first_key: key.clone(),
+            });
 
-            let mut buf = vec![0u8; total_sectors * SECTOR_SIZE];
+            let mut buf = vec![0u8; total_sectors * PAGE_SIZE];
             encode_entry_into(
                 &mut buf[LARGE_ENTRY_PREFIX_BYTES..LARGE_ENTRY_PREFIX_BYTES + encoded_len],
                 table_id,
@@ -359,7 +391,7 @@ where
             buf[6..8].copy_from_slice(&(total_sectors as u16).to_le_bytes());
             buf[8..12].copy_from_slice(&(encoded_len as u32).to_le_bytes());
             buf[12..16].copy_from_slice(&full_crc.to_le_bytes());
-            let sec0_crc = crc32c(&buf[4..SECTOR_SIZE]);
+            let sec0_crc = crc32c(&buf[4..PAGE_SIZE]);
             buf[0..4].copy_from_slice(&sec0_crc.to_le_bytes());
 
             writer.write_all(&buf).map_err(|e| Error::Io {
@@ -369,35 +401,17 @@ where
             data_sectors = data_sectors
                 .checked_add(total_sectors as u32)
                 .ok_or(Error::InvalidConfig("slab exceeds u32::MAX sectors"))?;
-            index_entries.push((hash, start_sector));
+        }
+        if level != 2 {
+            index_entries.push((key_hash(table_id, &key), sector_idx));
         }
 
         entry_count += 1;
         prev_key = Some((table_id, key));
     }
 
-    // Flush final packed sector if non-empty.
-    flush_packed_sector(
-        &mut writer,
-        &mut cur_sector,
-        &mut cur_pos,
-        &mut cur_count,
-        &mut data_sectors,
-    )?;
-
-    // Pad data region to a 4 KiB page boundary before writing the reopen trailer.
-    let data_end = (SLAB_HEADER_BYTES as u64) + (data_sectors as u64) * (SECTOR_SIZE as u64);
-    let key_index_offset = align_up_u64(data_end, PAGE_SIZE as u64);
-    let data_pad = (key_index_offset - data_end) as usize;
-    if data_pad > 0 {
-        let zeros = [0u8; PAGE_SIZE];
-        writer
-            .write_all(&zeros[..data_pad])
-            .map_err(|e| Error::Io {
-                errno: e.raw_os_error().unwrap_or(5),
-                context: "pad slab data region",
-            })?;
-    }
+    flush(&mut writer, &mut page, &mut data_sectors)?;
+    let key_index_offset = SLAB_HEADER_BYTES as u64 + u64::from(data_sectors) * PAGE_SIZE as u64;
 
     // Encode compact reopen trailer: magic + counts + (hash, sector_idx)* + fences* + crc32c.
     let trailer = encode_trailer(&index_entries, &fences);
@@ -443,7 +457,6 @@ where
         errno: e.raw_os_error().unwrap_or(5),
         context: "fsync slab file",
     })?;
-    drop(file);
 
     // Atomic rename into final immutable path + fsync parent directory.
     std::fs::rename(&tmp_path, &final_path).map_err(|e| Error::Io {
@@ -462,35 +475,15 @@ where
         key_index_offset,
         key_index_bytes,
         path: final_path,
+        buckets: BucketIndex::build(&fences),
         fences: fences.into(),
-        last_key: None,
-        file: Default::default(),
-        all_packed: every_sector_starts_an_entry(&index_entries, data_sectors),
+        last_key: prev_key,
+        pages: map_slab(&file)?,
     };
-    let mut meta = meta;
-    meta.last_key = meta.read_last_key()?;
     Ok(WrittenSlab {
         meta,
         index_entries,
     })
-}
-
-/// Whether every one of `data_sectors` sectors is the start sector of some entry, which holds
-/// exactly when no entry spans several sectors: a large entry's continuation sectors start none.
-fn every_sector_starts_an_entry(index_entries: &[(u64, u32)], data_sectors: u32) -> bool {
-    let mut seen = vec![0u64; (data_sectors as usize).div_ceil(64)];
-    let mut distinct = 0u32;
-    for &(_, sector) in index_entries {
-        if sector >= data_sectors {
-            return false;
-        }
-        let (word, bit) = ((sector / 64) as usize, sector % 64);
-        if seen[word] & (1 << bit) == 0 {
-            seen[word] |= 1 << bit;
-            distinct += 1;
-        }
-    }
-    distinct == data_sectors
 }
 
 /// Open an existing immutable slab, verify header + trailer CRC32C, and return its
@@ -521,7 +514,13 @@ pub fn open_slab(dir: &Path, expected_slab_id: u64) -> Result<(SlabMeta, Vec<(u6
     if hdr.slab_id != expected_slab_id {
         return Err(Error::Corrupt("slab header slab_id mismatch"));
     }
-    if hdr.key_index_offset + hdr.key_index_bytes > file_size {
+    if hdr.key_index_offset
+        != SLAB_HEADER_BYTES as u64 + u64::from(hdr.data_sectors) * PAGE_SIZE as u64
+        || hdr
+            .key_index_offset
+            .checked_add(hdr.key_index_bytes)
+            .is_none_or(|end| end > file_size)
+    {
         return Err(Error::Corrupt("slab trailer extends past EOF"));
     }
 
@@ -531,7 +530,19 @@ pub fn open_slab(dir: &Path, expected_slab_id: u64) -> Result<(SlabMeta, Vec<(u6
             errno: e.raw_os_error().unwrap_or(5),
             context: "read slab trailer",
         })?;
-    let (index_entries, fences) = decode_trailer(&trailer, hdr.entry_count)?;
+    let hashes = if hdr.level == 2 { 0 } else { hdr.entry_count };
+    let (index_entries, fences) = decode_trailer(&trailer, hashes)?;
+    if hdr.data_sectors != 0 && fences.first().is_none_or(|f| f.sector_idx != 0)
+        || fences
+            .last()
+            .is_some_and(|f| f.sector_idx >= hdr.data_sectors)
+        || fences.windows(2).any(|pair| {
+            pair[0].sector_idx >= pair[1].sector_idx
+                || (pair[0].table_id, &pair[0].first_key) >= (pair[1].table_id, &pair[1].first_key)
+        })
+    {
+        return Err(Error::Corrupt("invalid slab page directory"));
+    }
 
     let meta = SlabMeta {
         slab_id: hdr.slab_id,
@@ -543,70 +554,32 @@ pub fn open_slab(dir: &Path, expected_slab_id: u64) -> Result<(SlabMeta, Vec<(u6
         key_index_offset: hdr.key_index_offset,
         key_index_bytes: hdr.key_index_bytes,
         path,
+        buckets: BucketIndex::build(&fences),
         fences: fences.into(),
         last_key: None,
-        file: Default::default(),
-        all_packed: every_sector_starts_an_entry(&index_entries, hdr.data_sectors),
+        pages: map_slab(&file)?,
     };
     let mut meta = meta;
     meta.last_key = meta.read_last_key()?;
     Ok((meta, index_entries))
 }
 
-/// Inspect a single 512 B data sector read from disk, verifying its CRC32C checksum first.
+/// Inspect a single 4 KiB data sector read from disk, verifying its CRC32C checksum first.
 pub fn lookup_in_sector(
-    sector: &[u8; SECTOR_SIZE],
+    sector: &[u8; PAGE_SIZE],
     table_id: u8,
     key: &[u8],
 ) -> Result<SectorLookup> {
-    let stored_crc = u32::from_le_bytes([sector[0], sector[1], sector[2], sector[3]]);
-    let actual_crc = crc32c(&sector[4..SECTOR_SIZE]);
-    if stored_crc != actual_crc {
-        return Err(Error::ChecksumMismatch {
-            expected: stored_crc,
-            actual: actual_crc,
-        });
-    }
-
-    let magic = u16::from_le_bytes([sector[4], sector[5]]);
-    let count_or_sectors = u16::from_le_bytes([sector[6], sector[7]]);
-    let used_or_payload = u32::from_le_bytes([sector[8], sector[9], sector[10], sector[11]]);
-
+    let (magic, count_or_sectors, used_or_payload) = page_header(sector)?;
     match magic {
         SECTOR_MAGIC_PACKED => {
-            let end = used_or_payload as usize;
-            if !(SECTOR_HEADER_BYTES..=SECTOR_SIZE).contains(&end) {
-                return Err(Error::Corrupt(
-                    "packed slab sector used_bytes out of bounds",
-                ));
-            }
-            let mut pos = SECTOR_HEADER_BYTES;
-            for _ in 0..count_or_sectors {
-                if pos + ENTRY_HEADER_BYTES > end {
-                    return Err(Error::Corrupt("packed slab entry header truncated"));
+            let layout = packed::Layout::decode(count_or_sectors, used_or_payload)?;
+            let i = layout.lower_bound(sector, table_id, key)?;
+            if i < layout.count {
+                let row = layout.row(sector, i)?;
+                if row.compare(table_id, key).is_eq() {
+                    return Ok(SectorLookup::Found(row.value()));
                 }
-                let tid = sector[pos];
-                let flags = sector[pos + 1];
-                let klen = u16::from_le_bytes([sector[pos + 2], sector[pos + 3]]) as usize;
-                let vlen = u32::from_le_bytes([
-                    sector[pos + 4],
-                    sector[pos + 5],
-                    sector[pos + 6],
-                    sector[pos + 7],
-                ]) as usize;
-                pos += ENTRY_HEADER_BYTES;
-                if pos + klen + vlen > end {
-                    return Err(Error::Corrupt("packed slab entry body truncated"));
-                }
-                let kslice = &sector[pos..pos + klen];
-                if tid == table_id && kslice == key {
-                    if (flags & ENTRY_FLAG_TOMBSTONE) != 0 {
-                        return Ok(SectorLookup::Found(None));
-                    }
-                    let vslice = &sector[pos + klen..pos + klen + vlen];
-                    return Ok(SectorLookup::Found(Some(vslice.to_vec())));
-                }
-                pos += klen + vlen;
             }
             Ok(SectorLookup::NotFound)
         }
@@ -659,308 +632,152 @@ pub fn decode_large_entry(
     Ok((tid, key, val))
 }
 
-/// Narrows a seek from the fence at `fence_sector` to the last sector before the next fence whose
-/// first entry is at or before `(table_id, start_key)`, by binary search over single sectors.
-///
-/// Only valid for slabs whose data sectors are all packed sectors, each starting with an entry.
-fn seek_within_fence(
-    meta: &SlabMeta,
-    file: &File,
-    fence_sector: u32,
-    table_id: u8,
-    start_key: &[u8],
-) -> Result<u32> {
-    let next_fence = meta.fences.partition_point(|f| f.sector_idx <= fence_sector);
-    let window_end = meta
-        .fences
-        .get(next_fence)
-        .map_or(meta.data_sectors, |f| f.sector_idx)
-        .min(meta.data_sectors);
-    let (mut lo, mut hi) = (fence_sector, window_end);
-    let mut sector = [0u8; SECTOR_SIZE];
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        let offset = (SLAB_HEADER_BYTES as u64) + (mid as u64) * (SECTOR_SIZE as u64);
-        file.read_exact_at(&mut sector, offset).map_err(|e| Error::Io {
-            errno: e.raw_os_error().unwrap_or(5),
-            context: "slab seek probe read",
-        })?;
-        let stored_crc = u32::from_le_bytes([sector[0], sector[1], sector[2], sector[3]]);
-        let actual_crc = crc32c(&sector[4..SECTOR_SIZE]);
-        if stored_crc != actual_crc {
-            return Err(Error::ChecksumMismatch {
-                expected: stored_crc,
-                actual: actual_crc,
-            });
-        }
-        let magic = u16::from_le_bytes([sector[4], sector[5]]);
-        let count = u16::from_le_bytes([sector[6], sector[7]]);
-        let used = u32::from_le_bytes([sector[8], sector[9], sector[10], sector[11]]) as usize;
-        let pos = SECTOR_HEADER_BYTES;
-        if magic != SECTOR_MAGIC_PACKED || count == 0 || used > SECTOR_SIZE || pos + ENTRY_HEADER_BYTES > used {
-            // Not the layout this search relies on; scan the whole window instead.
-            return Ok(fence_sector);
-        }
-        let tid = sector[pos];
-        let klen = u16::from_le_bytes([sector[pos + 2], sector[pos + 3]]) as usize;
-        let key_start = pos + ENTRY_HEADER_BYTES;
-        if key_start + klen > used {
-            return Err(Error::Corrupt("packed entry truncated"));
-        }
-        let first = (tid, &sector[key_start..key_start + klen]);
-        if first <= (table_id, start_key) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
+fn page_header(page: &[u8; PAGE_SIZE]) -> Result<(u16, u16, u32)> {
+    let stored = u32::from_le_bytes([page[0], page[1], page[2], page[3]]);
+    let actual = crc32c(&page[4..]);
+    if stored != actual {
+        return Err(Error::ChecksumMismatch {
+            expected: stored,
+            actual,
+        });
     }
-    Ok(lo)
+    let magic = u16::from_le_bytes([page[4], page[5]]);
+    let count = u16::from_le_bytes([page[6], page[7]]);
+    let used = u32::from_le_bytes([page[8], page[9], page[10], page[11]]);
+    Ok((magic, count, used))
 }
 
-/// Streaming sequential cursor over all or a range of entries in an immutable slab,
-/// verifying CRC32C on every sector read.
+/// A seek reads one page and copies out only the requested rows. Once positioned,
+/// a cursor can walk the rest of the page without another read or checksum.
 #[derive(Debug)]
 pub struct SlabCursor {
-    file: std::sync::Arc<File>,
-    /// Sectors the next refill reads; starts small after a seek and doubles up to 64.
-    batch_sectors: usize,
-    buf: Vec<u8>,
+    pages: Arc<Mmap>,
+    offset: usize,
+    layout: packed::Layout,
+    row: usize,
     data_sectors: u32,
     next_sector: u32,
-    pending: Vec<(u8, Vec<u8>, Option<Vec<u8>>)>,
-    pending_idx: usize,
     filter_table: Option<u8>,
-    start_key: Vec<u8>,
+    start_key: Option<Vec<u8>>,
     end_key: Option<Vec<u8>>,
     done: bool,
 }
 
 impl SlabCursor {
-    /// Stream every `(table_id, key, Option<value>)` entry in the slab (used for compaction).
+    /// Stream every entry in the slab, including tombstones.
     pub fn open_all(meta: &SlabMeta) -> Result<Self> {
-        let file = meta.shared_file("open slab cursor")?;
         Ok(Self {
-            file,
-            batch_sectors: 64,
-            buf: Vec::new(),
+            pages: meta.pages.clone(),
+            offset: 0,
+            layout: packed::Layout::default(),
+            row: 0,
             data_sectors: meta.data_sectors,
             next_sector: 0,
-            pending: Vec::new(),
-            pending_idx: 0,
             filter_table: None,
-            start_key: Vec::new(),
+            start_key: None,
             end_key: None,
             done: meta.data_sectors == 0,
         })
     }
 
-    /// Stream entries in `table_id` within `[start_key, end_key)`, seeking via in-RAM fences.
+    /// Read a single table in [start_key, end_key).
     pub fn open_range(
         meta: &SlabMeta,
         table_id: u8,
         start_key: &[u8],
         end_key: Option<&[u8]>,
     ) -> Result<Self> {
-        let file = meta.shared_file("open slab range cursor")?;
-        let mut start_sector = meta.seek_sector(table_id, start_key);
-        if meta.all_packed && start_sector < meta.data_sectors {
-            start_sector = seek_within_fence(meta, &file, start_sector, table_id, start_key)?;
-        }
         Ok(Self {
-            file,
-            batch_sectors: 4,
-            buf: Vec::new(),
-            data_sectors: meta.data_sectors,
-            next_sector: start_sector,
-            pending: Vec::new(),
-            pending_idx: 0,
+            next_sector: meta.seek_sector(table_id, start_key),
             filter_table: Some(table_id),
-            start_key: start_key.to_vec(),
-            end_key: end_key.map(|e| e.to_vec()),
-            done: start_sector >= meta.data_sectors,
+            start_key: Some(start_key.to_vec()),
+            end_key: end_key.map(<[u8]>::to_vec),
+            ..Self::open_all(meta)?
         })
     }
 
-    /// Advance and return the next matching `(table_id, key, Option<value>)`.
+    /// Advance to the next matching row. A missing value is a tombstone, not EOF.
     pub fn next_entry(&mut self) -> Result<Option<SlabEntry>> {
-        loop {
-            while self.pending_idx < self.pending.len() {
-                let entry = core::mem::take(&mut self.pending[self.pending_idx]);
-                self.pending_idx += 1;
-                if let Some(target_table) = self.filter_table {
-                    if entry.0 < target_table {
+        while !self.done {
+            if self.row < self.layout.count {
+                let page = self.pages[self.offset..]
+                    .first_chunk()
+                    .ok_or(Error::Corrupt("truncated packed page"))?;
+                let row = self.layout.row(page, self.row)?;
+                self.row += 1;
+                if let Some(table) = self.filter_table {
+                    if row.table < table {
                         continue;
                     }
-                    if entry.0 > target_table {
-                        self.done = true;
-                        return Ok(None);
-                    }
-                    if entry.1.as_slice() < self.start_key.as_slice() {
-                        continue;
-                    }
-                    if let Some(ref end) = self.end_key
-                        && entry.1.as_slice() >= end.as_slice()
+                    if row.table != table
+                        || self
+                            .end_key
+                            .as_deref()
+                            .is_some_and(|end| !row.compare(table, end).is_lt())
                     {
                         self.done = true;
                         return Ok(None);
                     }
                 }
-                return Ok(Some(entry));
+                return Ok(Some(row.to_entry()));
             }
-            if self.done || self.next_sector >= self.data_sectors {
+            if self.next_sector >= self.data_sectors {
                 self.done = true;
-                return Ok(None);
+                break;
             }
-            self.refill()?;
-        }
-    }
-
-    fn refill(&mut self) -> Result<()> {
-        self.pending.clear();
-        self.pending_idx = 0;
-
-        // Read up to 64 sectors (32 KiB) sequentially per refill for high scan throughput.
-        let rem = (self.data_sectors - self.next_sector) as usize;
-        let batch_sectors = rem.min(self.batch_sectors);
-        self.batch_sectors = (self.batch_sectors * 2).min(64);
-        let mut buf = core::mem::take(&mut self.buf);
-        buf.resize(batch_sectors * SECTOR_SIZE, 0);
-        let res = self.refill_from(&mut buf, batch_sectors);
-        self.buf = buf;
-        res
-    }
-
-    fn refill_from(&mut self, buf: &mut [u8], batch_sectors: usize) -> Result<()> {
-        let offset = (SLAB_HEADER_BYTES as u64) + (self.next_sector as u64) * (SECTOR_SIZE as u64);
-        self.file
-            .read_exact_at(buf, offset)
-            .map_err(|e| Error::Io {
-                errno: e.raw_os_error().unwrap_or(5),
-                context: "slab cursor read",
-            })?;
-
-        let mut sec_in_buf = 0usize;
-        let mut past_end = false;
-        while sec_in_buf < batch_sectors {
-            let s_off = sec_in_buf * SECTOR_SIZE;
-            let sector = &buf[s_off..s_off + SECTOR_SIZE];
-            let stored_crc = u32::from_le_bytes([sector[0], sector[1], sector[2], sector[3]]);
-            let actual_crc = crc32c(&sector[4..SECTOR_SIZE]);
-            if stored_crc != actual_crc {
-                return Err(Error::ChecksumMismatch {
-                    expected: stored_crc,
-                    actual: actual_crc,
-                });
-            }
-            let magic = u16::from_le_bytes([sector[4], sector[5]]);
-            let count_or_sectors = u16::from_le_bytes([sector[6], sector[7]]);
-            let used_or_payload =
-                u32::from_le_bytes([sector[8], sector[9], sector[10], sector[11]]);
-
+            self.offset = SLAB_HEADER_BYTES + self.next_sector as usize * PAGE_SIZE;
+            let page = self.pages[self.offset..]
+                .first_chunk()
+                .ok_or(Error::Corrupt("truncated slab page"))?;
+            let (magic, count, used) = page_header(page)?;
             match magic {
                 SECTOR_MAGIC_PACKED => {
-                    let end = used_or_payload as usize;
-                    if !(SECTOR_HEADER_BYTES..=SECTOR_SIZE).contains(&end) {
-                        return Err(Error::Corrupt("packed sector used_bytes invalid"));
-                    }
-                    let mut pos = SECTOR_HEADER_BYTES;
-                    for _ in 0..count_or_sectors {
-                        if pos + ENTRY_HEADER_BYTES > end {
-                            return Err(Error::Corrupt("packed entry truncated"));
-                        }
-                        let tid = sector[pos];
-                        let flags = sector[pos + 1];
-                        let klen = u16::from_le_bytes([sector[pos + 2], sector[pos + 3]]) as usize;
-                        let vlen = u32::from_le_bytes([
-                            sector[pos + 4],
-                            sector[pos + 5],
-                            sector[pos + 6],
-                            sector[pos + 7],
-                        ]) as usize;
-                        pos += ENTRY_HEADER_BYTES;
-                        if pos + klen + vlen > end {
-                            return Err(Error::Corrupt("packed entry body truncated"));
-                        }
-                        let kslice = &sector[pos..pos + klen];
-                        // Skip entries before the range without copying them, and stop decoding
-                        // at the first one past it: a seek lands on a fence up to 64 KiB before
-                        // its key and only needs the entries from there on.
-                        if let Some(target_table) = self.filter_table {
-                            if tid < target_table
-                                || (tid == target_table && kslice < self.start_key.as_slice())
-                            {
-                                pos += klen + vlen;
-                                continue;
-                            }
-                            if tid > target_table
-                                || self
-                                    .end_key
-                                    .as_deref()
-                                    .is_some_and(|end| kslice >= end)
-                            {
-                                past_end = true;
-                                break;
-                            }
-                        }
-                        let key = kslice.to_vec();
-                        let val = if (flags & ENTRY_FLAG_TOMBSTONE) != 0 {
-                            None
-                        } else {
-                            Some(sector[pos + klen..pos + klen + vlen].to_vec())
-                        };
-                        self.pending.push((tid, key, val));
-                        pos += klen + vlen;
-                    }
-                    sec_in_buf += 1;
                     self.next_sector += 1;
-                    if past_end {
-                        self.next_sector = self.data_sectors;
-                        break;
-                    }
+                    self.layout = packed::Layout::decode(count, used)?;
+                    self.row = match (self.filter_table, self.start_key.take()) {
+                        (Some(table), Some(start)) => {
+                            self.layout.lower_bound(page, table, &start)?
+                        }
+                        _ => 0,
+                    };
                 }
                 SECTOR_MAGIC_LARGE => {
-                    let total_sectors = count_or_sectors as usize;
-                    if total_sectors < 2
-                        || self.next_sector as usize + total_sectors > self.data_sectors as usize
-                    {
+                    if count < 2 || u32::from(count) > self.data_sectors - self.next_sector {
                         return Err(Error::Corrupt("large entry sector span out of bounds"));
                     }
-                    let full_crc =
-                        u32::from_le_bytes([sector[12], sector[13], sector[14], sector[15]]);
-                    let entry = if sec_in_buf + total_sectors <= batch_sectors {
-                        decode_large_entry(
-                            &buf[s_off..s_off + total_sectors * SECTOR_SIZE],
-                            used_or_payload,
-                            full_crc,
-                        )?
-                    } else {
-                        let mut large_buf = vec![0u8; total_sectors * SECTOR_SIZE];
-                        let abs_off = (SLAB_HEADER_BYTES as u64)
-                            + (self.next_sector as u64) * (SECTOR_SIZE as u64);
-                        self.file
-                            .read_exact_at(&mut large_buf, abs_off)
-                            .map_err(|e| Error::Io {
-                                errno: e.raw_os_error().unwrap_or(5),
-                                context: "slab cursor read large entry",
-                            })?;
-                        decode_large_entry(&large_buf, used_or_payload, full_crc)?
-                    };
-                    self.pending.push(entry);
-                    self.next_sector += total_sectors as u32;
-                    if sec_in_buf + total_sectors <= batch_sectors {
-                        sec_in_buf += total_sectors;
-                    } else {
-                        break;
+                    let full_crc = u32::from_le_bytes([page[12], page[13], page[14], page[15]]);
+                    let span =
+                        &self.pages[self.offset..self.offset + usize::from(count) * PAGE_SIZE];
+                    self.next_sector += u32::from(count);
+                    let entry = decode_large_entry(span, used, full_crc)?;
+                    if let Some(table) = self.filter_table {
+                        if entry.0 < table
+                            || (entry.0 == table
+                                && self
+                                    .start_key
+                                    .as_ref()
+                                    .is_some_and(|start| entry.1 < *start))
+                        {
+                            continue;
+                        }
+                        if entry.0 > table
+                            || self.end_key.as_ref().is_some_and(|end| entry.1 >= *end)
+                        {
+                            self.done = true;
+                            return Ok(None);
+                        }
+                        self.start_key = None;
                     }
+                    return Ok(Some(entry));
                 }
-                _ => return Err(Error::Corrupt("unknown slab sector magic in cursor")),
+                _ => return Err(Error::Corrupt("unknown slab page magic")),
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
-fn encode_entry_into(dst: &mut [u8], table_id: u8, flags: u8, key: &[u8], val: &[u8]) {
+pub(super) fn encode_entry_into(dst: &mut [u8], table_id: u8, flags: u8, key: &[u8], val: &[u8]) {
     dst[0] = table_id;
     dst[1] = flags;
     dst[2..4].copy_from_slice(&(key.len() as u16).to_le_bytes());
@@ -1102,10 +919,11 @@ fn decode_trailer(
     }
     let fence_count = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
     let mut o = 20usize;
-    let index_bytes = (count as usize)
+    let index_bytes = usize::try_from(count)
+        .map_err(|_| Error::Corrupt("slab index too large"))?
         .checked_mul(12)
         .ok_or(Error::Corrupt("slab trailer index overflow"))?;
-    if o + index_bytes > crc_off {
+    if index_bytes > crc_off - o {
         return Err(Error::Corrupt("slab trailer index truncated"));
     }
     let mut index_entries = Vec::with_capacity(count as usize);
@@ -1123,6 +941,9 @@ fn decode_trailer(
         let sec = u32::from_le_bytes([buf[o + 8], buf[o + 9], buf[o + 10], buf[o + 11]]);
         index_entries.push((hash, sec));
         o += 12;
+    }
+    if fence_count > (crc_off - o) / 7 {
+        return Err(Error::Corrupt("invalid slab fence count"));
     }
     let mut fences = Vec::with_capacity(fence_count);
     for _ in 0..fence_count {
@@ -1144,6 +965,9 @@ fn decode_trailer(
             first_key,
         });
     }
+    if o != crc_off {
+        return Err(Error::Corrupt("trailing slab index bytes"));
+    }
     Ok((index_entries, fences))
 }
 
@@ -1158,6 +982,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sparse_prefix_buckets_agree_with_full_directory_search() {
+        let dir = std::env::temp_dir().join(format!("slab_buckets_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut slab = write_slab(&dir, 1, 2, 0, [(1, vec![1], Some(vec![1]))])
+            .unwrap()
+            .meta;
+        let mut fences = Vec::new();
+        for account in [1, 4] {
+            for i in 0..20_000u32 {
+                let mut first_key = vec![account; 32];
+                first_key.extend_from_slice(&(i * 190_003).to_be_bytes());
+                fences.push(SectorFence {
+                    sector_idx: fences.len() as u32,
+                    table_id: 1,
+                    first_key,
+                });
+            }
+        }
+        slab.buckets = BucketIndex::build(&fences);
+        slab.fences = fences.into();
+        assert_eq!(slab.buckets.len(), 2);
+        for f in slab.fences.iter().step_by(13) {
+            let mut key = f.first_key.clone();
+            key[35] ^= 0x80;
+            for needle in [
+                f.first_key.as_slice(),
+                &key,
+                &key[..32],
+                &key[..33],
+                &key[..34],
+            ] {
+                let pos = slab
+                    .fences
+                    .partition_point(|f| f.first_key.as_slice() <= needle);
+                assert_eq!(slab.seek_sector(1, needle) as usize, pos.saturating_sub(1));
+            }
+        }
+        assert_eq!(slab.seek_sector(0, &[1; 32]), 0);
+        assert_eq!(slab.seek_sector(2, &[]), 39_999);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn slab_write_reopen_large_value_and_crc_corruption() {
         let dir = std::env::temp_dir().join(format!(
             "evmdb_disk_slab_test_{}_{}",
@@ -1167,7 +1034,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let big_code = vec![0x60u8; 6_500]; // spans 13 sectors
+        let big_code = vec![0x60u8; 6_500]; // spans two pages
         let entries = vec![
             (0u8, b"acc_001".to_vec(), Some(b"balance_100".to_vec())),
             (0u8, b"acc_002".to_vec(), None), // tombstone
@@ -1196,7 +1063,7 @@ mod tests {
             .write(true)
             .open(&reopened.path)
             .unwrap();
-        let mut sec = [0u8; SECTOR_SIZE];
+        let mut sec = [0u8; PAGE_SIZE];
         f.read_exact_at(&mut sec, SLAB_HEADER_BYTES as u64).unwrap();
         assert_eq!(
             lookup_in_sector(&sec, 0, b"acc_001").unwrap(),
@@ -1209,8 +1076,12 @@ mod tests {
         ));
 
         // Write corrupted sector to disk and verify cursor detects corruption too.
+        drop(cursor);
+        drop(reopened);
+        drop(written);
         f.write_all_at(&sec, SLAB_HEADER_BYTES as u64).unwrap();
         drop(f);
+        let (reopened, _) = open_slab(&dir, 7).unwrap();
         let mut cursor_corrupt = SlabCursor::open_all(&reopened).unwrap();
         assert!(matches!(
             cursor_corrupt.next_entry(),

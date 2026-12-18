@@ -1,6 +1,5 @@
-//! Read-only (`TempoDbCursorRO`) and read-write (`TempoDbCursorRW`) cursors over
-//! `evmdb-disk::EvmdbDiskStore` with full MDBX `DUPSORT` parity, streaming forward `RangeIter`
-//! caching, and 1.00x 512 B `O_DIRECT` point lookups for `seek_exact` / `seek_by_key_subkey`.
+//! Read and write cursors over a pinned EVMDB snapshot. Writers also see
+//! their transaction's uncommitted inserts, updates and tombstones.
 
 use std::{
     marker::PhantomData,
@@ -21,11 +20,11 @@ use reth_db_api::{
 
 use crate::{
     codec::{
-        TableId, TableSchema, bump_byte_at, is_trie_table_type, min_end_bound, next_lex_key,
+        TableId, TableSchema, is_trie_table_type, min_end_bound, next_lex_key,
         prefix_exclusive_end, table_bounds,
     },
-    delta::{MergedForwardIter, TableOverlay, TxWriteOverlay},
-    env::TempoDbEnv,
+    delta::{EncodedRow, MergedForwardIter, TableOverlay, TxWriteOverlay},
+    env::{TempoDbEnv, Version},
 };
 
 /// Active cursor position expressed in encoded `evmdb_key` space.
@@ -66,54 +65,15 @@ fn decode_val<T: Table>(
     Ok(T::Value::decompress(&v)?)
 }
 
-/// Finds the first live entry in `[start, end)`, using a narrowed subkey bucket probe when L0
-/// is large to avoid copying tens of thousands of L0 entries on `seek_by_key_subkey` misses.
-fn first_in_range_smart(
-    env: &TempoDbEnv,
-    read_version: u64,
-    overlay: Option<&TableOverlay>,
-    disk_tid: u8,
-    start: &[u8],
-    end: Option<&[u8]>,
-    subkey_byte_offset: Option<usize>,
-) -> Result<Option<(Vec<u8>, Vec<u8>)>, DatabaseError> {
-    if let Some(sk_off) = subkey_byte_offset
-        && start.len() > sk_off
-        && env.store().telemetry().l0_bytes > 16 * 1024
-    {
-        if let Some(narrow_end) = bump_byte_at(start, sk_off) {
-            let eff_end = min_end_bound(Some(narrow_end), end.map(|e| e.to_vec()));
-            let mut it =
-                env.mvcc_scan_forward(read_version, overlay, disk_tid, start, eff_end.as_deref())?;
-            if let Some(pair) = it.next_pair()? {
-                return Ok(Some(pair));
-            }
-            // Narrow bucket was empty; resume only from eff_end to end.
-            if let Some(resume) = eff_end {
-                if end.is_some_and(|e| resume.as_slice() >= e) {
-                    return Ok(None);
-                }
-                let mut it2 =
-                    env.mvcc_scan_forward(read_version, overlay, disk_tid, &resume, end)?;
-                return it2.next_pair();
-            }
-            return Ok(None);
-        }
-    }
-
-    let mut it = env.mvcc_scan_forward(read_version, overlay, disk_tid, start, end)?;
-    it.next_pair()
-}
-
 /// Returns the last live `(dk, dv)` in `[start, end)` with byte-prefix narrowing on large tables.
 fn last_in_range(
     env: &TempoDbEnv,
-    read_version: u64,
+    read_version: &Version,
     overlay: Option<&TableOverlay>,
     disk_tid: u8,
     start: &[u8],
     end: Option<&[u8]>,
-) -> Result<Option<(Vec<u8>, Vec<u8>)>, DatabaseError> {
+) -> Result<Option<EncodedRow>, DatabaseError> {
     if let Some(e) = end
         && start >= e
     {
@@ -308,7 +268,7 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
 
 fn has_any(
     env: &TempoDbEnv,
-    read_version: u64,
+    read_version: &Version,
     overlay: Option<&TableOverlay>,
     disk_tid: u8,
     start: &[u8],
@@ -325,12 +285,12 @@ fn has_any(
 
 fn scan_take_last(
     env: &TempoDbEnv,
-    read_version: u64,
+    read_version: &Version,
     overlay: Option<&TableOverlay>,
     disk_tid: u8,
     start: &[u8],
     end: Option<&[u8]>,
-) -> Result<Option<(Vec<u8>, Vec<u8>)>, DatabaseError> {
+) -> Result<Option<EncodedRow>, DatabaseError> {
     let mut it = env.mvcc_scan_forward(read_version, overlay, disk_tid, start, end)?;
     let mut last = None;
     while let Some(pair) = it.next_pair()? {
@@ -341,7 +301,7 @@ fn scan_take_last(
 
 fn point_get_with_overlay(
     env: &TempoDbEnv,
-    read_version: u64,
+    read_version: &Version,
     overlay: Option<&TableOverlay>,
     disk_tid: u8,
     dk: &[u8],
@@ -361,7 +321,7 @@ fn point_get_with_overlay(
 
 pub struct TempoDbCursorRO<T: Table> {
     env: TempoDbEnv,
-    read_version: u64,
+    read_version: Arc<Version>,
     disk_tid: u8,
     custom_prefix: Vec<u8>,
     schema: TableSchema,
@@ -377,13 +337,13 @@ impl<T: Table> std::fmt::Debug for TempoDbCursorRO<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TempoDbCursorRO")
             .field("table", &T::NAME)
-            .field("read_version", &self.read_version)
+            .field("read_version", &self.read_version.number)
             .finish()
     }
 }
 
 impl<T: Table> TempoDbCursorRO<T> {
-    pub(crate) fn new(env: TempoDbEnv, read_version: u64) -> Self {
+    pub(crate) fn new(env: TempoDbEnv, read_version: Arc<Version>) -> Self {
         let id = TableId::for_table::<T>();
         Self {
             env,
@@ -405,7 +365,7 @@ impl<T: Table> TempoDbCursorRO<T> {
     }
 
     #[inline]
-    fn set_pos(&mut self, found: Option<(Vec<u8>, Vec<u8>)>) -> PairResult<T> {
+    fn set_pos(&mut self, found: Option<EncodedRow>) -> PairResult<T> {
         match found {
             Some((dk, dv)) => {
                 let decoded = decode_pair::<T>(self.schema, self.custom_prefix.len(), &dk, &dv)?;
@@ -421,14 +381,10 @@ impl<T: Table> TempoDbCursorRO<T> {
         start: &[u8],
         end: Option<&[u8]>,
         dup_bounded: bool,
-    ) -> Result<Option<(Vec<u8>, Vec<u8>)>, DatabaseError> {
-        let mut iter = self.env.mvcc_scan_forward(
-            self.read_version,
-            None,
-            self.disk_tid,
-            start,
-            end,
-        )?;
+    ) -> Result<Option<EncodedRow>, DatabaseError> {
+        let mut iter =
+            self.env
+                .mvcc_scan_forward(&self.read_version, None, self.disk_tid, start, end)?;
         let first = iter.next_pair()?;
         if first.is_some() {
             self.active_iter = Some(iter);
@@ -456,7 +412,7 @@ impl<T: Table> DbCursorRO<T> for TempoDbCursorRO<T> {
                 .encode_key_prefix(&self.custom_prefix, encoded.as_ref());
             let found = self
                 .env
-                .mvcc_get(self.read_version, self.disk_tid, &dk)?
+                .mvcc_get(&self.read_version, self.disk_tid, &dk)?
                 .map(|dv| (dk, dv));
             return self.set_pos(found);
         }
@@ -510,7 +466,7 @@ impl<T: Table> DbCursorRO<T> for TempoDbCursorRO<T> {
                 let (table_start, _) = table_bounds(&self.custom_prefix);
                 let found = last_in_range(
                     &self.env,
-                    self.read_version,
+                    &self.read_version,
                     None,
                     self.disk_tid,
                     &table_start,
@@ -526,7 +482,7 @@ impl<T: Table> DbCursorRO<T> for TempoDbCursorRO<T> {
         let (start, end) = table_bounds(&self.custom_prefix);
         let found = last_in_range(
             &self.env,
-            self.read_version,
+            &self.read_version,
             None,
             self.disk_tid,
             &start,
@@ -596,7 +552,7 @@ impl<T: DupSort> DbDupCursorRO<T> for TempoDbCursorRO<T> {
         };
         let found = last_in_range(
             &self.env,
-            self.read_version,
+            &self.read_version,
             None,
             self.disk_tid,
             &prefix,
@@ -651,7 +607,7 @@ impl<T: DupSort> DbDupCursorRO<T> for TempoDbCursorRO<T> {
         let end = prefix_exclusive_end(&prefix);
         let found = last_in_range(
             &self.env,
-            self.read_version,
+            &self.read_version,
             None,
             self.disk_tid,
             &prefix,
@@ -706,84 +662,33 @@ impl<T: DupSort> DbDupCursorRO<T> for TempoDbCursorRO<T> {
         let ek = key.encode();
         let es = subkey.encode();
 
-        // Fast path 0: L0-only DupSort prefix cache (zero SlabCursor / zero disk I/O for
-        // contracts with no on-disk slab entries, e.g. NONCE_PRECOMPILE expiring nonces).
-        if matches!(self.schema, TableSchema::FixedDup { .. }) && self.custom_prefix.is_empty() {
-            let start_dk = self
-                .schema
-                .encode_key_subkey(&self.custom_prefix, ek.as_ref(), es.as_ref());
-            if let Some(cached) = self.env.try_l0_only_dup_seek(
-                self.read_version,
-                None,
-                self.disk_tid,
-                ek.as_ref(),
-                &start_dk,
-            ) {
-                return match cached {
-                    Some((dk, dv)) => {
-                        let decoded =
-                            decode_val::<T>(self.schema, self.custom_prefix.len(), &dk, &dv)?;
-                        self.pos = CursorPos::At { dk, dv };
-                        Ok(Some(decoded))
-                    }
-                    None => Ok(None),
-                };
-            }
-        }
-
-        // Fast path 1: 1.00x 512 B O_DIRECT NVMe point lookup for fixed-schema DupSort tables!
-        if let Some(point_dk) =
-            self.schema
-                .fixed_dup_point_key(&self.custom_prefix, ek.as_ref(), es.as_ref())
-            && let Some(dv) = self
-                .env
-                .mvcc_get(self.read_version, self.disk_tid, &point_dk)?
-        {
-            let decoded = decode_val::<T>(self.schema, self.custom_prefix.len(), &point_dk, &dv)?;
-            self.pos = CursorPos::At { dk: point_dk, dv };
-            return Ok(Some(decoded));
-        }
-
-        // Exact key missed -> MDBX MDB_GET_BOTH_RANGE fallback (first entry >= subkey for key).
         let prefix = self
             .schema
             .encode_key_prefix(&self.custom_prefix, ek.as_ref());
-        let start =
-            self.schema
-                .encode_key_subkey(&self.custom_prefix, ek.as_ref(), es.as_ref());
+        let start = self
+            .schema
+            .encode_key_subkey(&self.custom_prefix, ek.as_ref(), es.as_ref());
         let end = prefix_exclusive_end(&prefix);
-        let sk_offset = match self.schema {
-            TableSchema::FixedDup { key_len, .. } => Some(self.custom_prefix.len() + key_len),
-            _ => None,
+        let cached = if matches!(self.schema, TableSchema::FixedDup { .. }) {
+            self.env
+                .inner
+                .hot
+                .get_state(self.read_version.number, self.disk_tid, &start)
+        } else {
+            None
         };
-        let found = first_in_range_smart(
-            &self.env,
-            self.read_version,
-            None,
-            self.disk_tid,
-            &start,
-            end.as_deref(),
-            sk_offset,
-        )?;
-        match found {
-            Some((dk, dv)) => {
-                let decoded = decode_val::<T>(self.schema, self.custom_prefix.len(), &dk, &dv)?;
-                self.pos = CursorPos::At { dk, dv };
-                Ok(Some(decoded))
-            }
-            None => {
-                if matches!(self.schema, TableSchema::FixedDup { .. })
-                    && self.custom_prefix.is_empty()
-                {
-                    self.env.maybe_mark_dup_prefix_empty_on_disk(
-                        self.read_version,
-                        self.disk_tid,
-                        ek.as_ref(),
-                    );
-                }
-                Ok(None)
-            }
-        }
+        let found = if let Some(value) = cached {
+            Some((start, value))
+        } else {
+            self.env.first(
+                &self.read_version,
+                None,
+                self.disk_tid,
+                &start,
+                end.as_deref(),
+            )?
+        };
+        self.set_pos(found).map(|row| row.map(|(_, value)| value))
     }
 
     fn walk_dup(
@@ -824,12 +729,12 @@ struct DupMissGapCache {
     /// Lower bound (encoded `evmdb_key`) known to have NO live entries before `next_existing`.
     gap_start_dk: Vec<u8>,
     /// Next live `(dk, dv)` for `key_prefix`, or `None` if no entries exist `>= gap_start_dk`.
-    next_existing: Option<(Vec<u8>, Vec<u8>)>,
+    next_existing: Option<EncodedRow>,
 }
 
 pub struct TempoDbCursorRW<T: Table> {
     env: TempoDbEnv,
-    base_version: u64,
+    base_version: Arc<Version>,
     overlay: Arc<RwLock<TxWriteOverlay>>,
     disk_tid: u8,
     custom_prefix: Vec<u8>,
@@ -843,7 +748,7 @@ impl<T: Table> std::fmt::Debug for TempoDbCursorRW<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TempoDbCursorRW")
             .field("table", &T::NAME)
-            .field("base_version", &self.base_version)
+            .field("base_version", &self.base_version.number)
             .finish()
     }
 }
@@ -851,7 +756,7 @@ impl<T: Table> std::fmt::Debug for TempoDbCursorRW<T> {
 impl<T: Table> TempoDbCursorRW<T> {
     pub(crate) fn new(
         env: TempoDbEnv,
-        base_version: u64,
+        base_version: Arc<Version>,
         overlay: Arc<RwLock<TxWriteOverlay>>,
     ) -> Self {
         let id = TableId::for_table::<T>();
@@ -869,7 +774,7 @@ impl<T: Table> TempoDbCursorRW<T> {
     }
 
     #[inline]
-    fn set_pos(&mut self, found: Option<(Vec<u8>, Vec<u8>)>) -> PairResult<T> {
+    fn set_pos(&mut self, found: Option<EncodedRow>) -> PairResult<T> {
         match found {
             Some((dk, dv)) => {
                 let decoded = decode_pair::<T>(self.schema, self.custom_prefix.len(), &dk, &dv)?;
@@ -918,7 +823,7 @@ impl<T: Table> DbCursorRO<T> for TempoDbCursorRW<T> {
         let (start, end) = table_bounds(&self.custom_prefix);
         let found = self.with_overlay(|tbl, _| {
             let mut it = self.env.mvcc_scan_forward(
-                self.base_version,
+                &self.base_version,
                 tbl,
                 self.disk_tid,
                 &start,
@@ -937,7 +842,7 @@ impl<T: Table> DbCursorRO<T> for TempoDbCursorRW<T> {
                 .encode_key_prefix(&self.custom_prefix, encoded.as_ref());
             let found = self.with_overlay(|tbl, _| {
                 Ok::<_, DatabaseError>(
-                    point_get_with_overlay(&self.env, self.base_version, tbl, self.disk_tid, &dk)?
+                    point_get_with_overlay(&self.env, &self.base_version, tbl, self.disk_tid, &dk)?
                         .map(|dv| (dk, dv)),
                 )
             })?;
@@ -950,7 +855,7 @@ impl<T: Table> DbCursorRO<T> for TempoDbCursorRW<T> {
         let end = prefix_exclusive_end(&prefix);
         let found = self.with_overlay(|tbl, _| {
             let mut it = self.env.mvcc_scan_forward(
-                self.base_version,
+                &self.base_version,
                 tbl,
                 self.disk_tid,
                 &prefix,
@@ -969,7 +874,7 @@ impl<T: Table> DbCursorRO<T> for TempoDbCursorRW<T> {
         let (_, table_end) = table_bounds(&self.custom_prefix);
         let found = self.with_overlay(|tbl, _| {
             let mut it = self.env.mvcc_scan_forward(
-                self.base_version,
+                &self.base_version,
                 tbl,
                 self.disk_tid,
                 &start,
@@ -989,7 +894,7 @@ impl<T: Table> DbCursorRO<T> for TempoDbCursorRW<T> {
         let (_, table_end) = table_bounds(&self.custom_prefix);
         let found = self.with_overlay(|tbl, _| {
             let mut it = self.env.mvcc_scan_forward(
-                self.base_version,
+                &self.base_version,
                 tbl,
                 self.disk_tid,
                 &start,
@@ -1009,7 +914,7 @@ impl<T: Table> DbCursorRO<T> for TempoDbCursorRW<T> {
                 let found = self.with_overlay(|tbl, _| {
                     last_in_range(
                         &self.env,
-                        self.base_version,
+                        &self.base_version,
                         tbl,
                         self.disk_tid,
                         &table_start,
@@ -1026,7 +931,7 @@ impl<T: Table> DbCursorRO<T> for TempoDbCursorRW<T> {
         let found = self.with_overlay(|tbl, _| {
             last_in_range(
                 &self.env,
-                self.base_version,
+                &self.base_version,
                 tbl,
                 self.disk_tid,
                 &start,
@@ -1042,7 +947,7 @@ impl<T: Table> DbCursorRO<T> for TempoDbCursorRW<T> {
         };
         let found = self.with_overlay(|tbl, _| {
             Ok::<_, DatabaseError>(
-                point_get_with_overlay(&self.env, self.base_version, tbl, self.disk_tid, dk)?
+                point_get_with_overlay(&self.env, &self.base_version, tbl, self.disk_tid, dk)?
                     .map(|dv| (dk.clone(), dv)),
             )
         })?;
@@ -1106,7 +1011,7 @@ impl<T: DupSort> DbDupCursorRO<T> for TempoDbCursorRW<T> {
         let found = self.with_overlay(|tbl, _| {
             last_in_range(
                 &self.env,
-                self.base_version,
+                &self.base_version,
                 tbl,
                 self.disk_tid,
                 &prefix,
@@ -1134,7 +1039,7 @@ impl<T: DupSort> DbDupCursorRO<T> for TempoDbCursorRW<T> {
         }
         let found = self.with_overlay(|tbl, _| {
             let mut it = self.env.mvcc_scan_forward(
-                self.base_version,
+                &self.base_version,
                 tbl,
                 self.disk_tid,
                 &start,
@@ -1160,7 +1065,7 @@ impl<T: DupSort> DbDupCursorRO<T> for TempoDbCursorRW<T> {
         let found = self.with_overlay(|tbl, _| {
             last_in_range(
                 &self.env,
-                self.base_version,
+                &self.base_version,
                 tbl,
                 self.disk_tid,
                 &prefix,
@@ -1200,7 +1105,7 @@ impl<T: DupSort> DbDupCursorRO<T> for TempoDbCursorRW<T> {
         }
         let found = self.with_overlay(|tbl, _| {
             let mut it = self.env.mvcc_scan_forward(
-                self.base_version,
+                &self.base_version,
                 tbl,
                 self.disk_tid,
                 &next_prefix,
@@ -1223,61 +1128,13 @@ impl<T: DupSort> DbDupCursorRO<T> for TempoDbCursorRW<T> {
         let ek = key.encode();
         let es = subkey.encode();
 
-        // Fast path 0: L0-only DupSort prefix cache (avoids SlabCursor scans in write_state /
-        // write_hashed_state for L0-only contracts like NONCE_PRECOMPILE).
-        if matches!(self.schema, TableSchema::FixedDup { .. }) && self.custom_prefix.is_empty() {
-            let start_dk = self
-                .schema
-                .encode_key_subkey(&self.custom_prefix, ek.as_ref(), es.as_ref());
-            let cached_opt = self.with_overlay(|tbl, _| {
-                self.env.try_l0_only_dup_seek(
-                    self.base_version,
-                    tbl,
-                    self.disk_tid,
-                    ek.as_ref(),
-                    &start_dk,
-                )
-            });
-            if let Some(cached) = cached_opt {
-                return match cached {
-                    Some((dk, dv)) => {
-                        let decoded =
-                            decode_val::<T>(self.schema, self.custom_prefix.len(), &dk, &dv)?;
-                        self.pos = CursorPos::At { dk, dv };
-                        Ok(Some(decoded))
-                    }
-                    None => Ok(None),
-                };
-            }
-        }
-
-        // Fast path 1: 1.00x 512 B O_DIRECT point lookup for fixed-schema DupSort tables.
-        if let Some(point_dk) =
-            self.schema
-                .fixed_dup_point_key(&self.custom_prefix, ek.as_ref(), es.as_ref())
-        {
-            let hit = self.with_overlay(|tbl, _| {
-                point_get_with_overlay(&self.env, self.base_version, tbl, self.disk_tid, &point_dk)
-            })?;
-            if let Some(dv) = hit {
-                let decoded =
-                    decode_val::<T>(self.schema, self.custom_prefix.len(), &point_dk, &dv)?;
-                self.pos = CursorPos::At { dk: point_dk, dv };
-                return Ok(Some(decoded));
-            }
-        }
-
         let prefix = self
             .schema
             .encode_key_prefix(&self.custom_prefix, ek.as_ref());
-        let start =
-            self.schema
-                .encode_key_subkey(&self.custom_prefix, ek.as_ref(), es.as_ref());
+        let start = self
+            .schema
+            .encode_key_subkey(&self.custom_prefix, ek.as_ref(), es.as_ref());
         let end = prefix_exclusive_end(&prefix);
-        let sk_offset = match self.schema {
-            TableSchema::FixedDup { key_len, .. } => Some(self.custom_prefix.len() + key_len),
-            _ => None,
-        };
 
         // Check sorted-miss gap cache (avoids repeated range scans during sorted write_state loops).
         let (found, epoch) = self.with_overlay(|tbl, write_epoch| {
@@ -1294,14 +1151,12 @@ impl<T: DupSort> DbDupCursorRO<T> for TempoDbCursorRW<T> {
                     _ => {}
                 }
             }
-            let res = first_in_range_smart(
-                &self.env,
-                self.base_version,
+            let res = self.env.first(
+                &self.base_version,
                 tbl,
                 self.disk_tid,
                 &start,
                 end.as_deref(),
-                sk_offset,
             )?;
             Ok((res, write_epoch))
         })?;
@@ -1319,18 +1174,7 @@ impl<T: DupSort> DbDupCursorRO<T> for TempoDbCursorRW<T> {
                 self.pos = CursorPos::At { dk, dv };
                 Ok(Some(decoded))
             }
-            None => {
-                if matches!(self.schema, TableSchema::FixedDup { .. })
-                    && self.custom_prefix.is_empty()
-                {
-                    self.env.maybe_mark_dup_prefix_empty_on_disk(
-                        self.base_version,
-                        self.disk_tid,
-                        ek.as_ref(),
-                    );
-                }
-                Ok(None)
-            }
+            None => Ok(None),
         }
     }
 
@@ -1394,7 +1238,7 @@ impl<T: Table> DbCursorRW<T> for TempoDbCursorRW<T> {
 
         let exists = self.with_overlay(|tbl, _| {
             Ok::<_, DatabaseError>(
-                point_get_with_overlay(&self.env, self.base_version, tbl, self.disk_tid, &dk)?
+                point_get_with_overlay(&self.env, &self.base_version, tbl, self.disk_tid, &dk)?
                     .is_some(),
             )
         })?;
@@ -1429,7 +1273,7 @@ impl<T: Table> DbCursorRW<T> for TempoDbCursorRW<T> {
         let last = self.with_overlay(|tbl, _| {
             last_in_range(
                 &self.env,
-                self.base_version,
+                &self.base_version,
                 tbl,
                 self.disk_tid,
                 &start,
@@ -1490,7 +1334,7 @@ impl<T: DupSort> DbDupCursorRW<T> for TempoDbCursorRW<T> {
         let end = prefix_exclusive_end(&prefix);
         let to_delete = self.with_overlay(|tbl, _| {
             let mut it = self.env.mvcc_scan_forward(
-                self.base_version,
+                &self.base_version,
                 tbl,
                 self.disk_tid,
                 &prefix,
@@ -1525,7 +1369,7 @@ impl<T: DupSort> DbDupCursorRW<T> for TempoDbCursorRW<T> {
         let last = self.with_overlay(|tbl, _| {
             last_in_range(
                 &self.env,
-                self.base_version,
+                &self.base_version,
                 tbl,
                 self.disk_tid,
                 &start,

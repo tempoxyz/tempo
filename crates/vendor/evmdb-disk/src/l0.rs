@@ -36,7 +36,7 @@ pub struct L0Entry {
 
 /// Shared-structure ordered map: cloning is O(1), so range scans can snapshot a table and
 /// stream it lazily instead of copying every entry in `[start, end)` up front.
-type OrdTable = imbl::OrdMap<Arc<[u8]>, Option<Arc<[u8]>>>;
+pub(crate) type OrdTable = imbl::OrdMap<Arc<[u8]>, Option<Arc<[u8]>>>;
 
 #[inline]
 fn entry_ram_bytes(key_len: usize, val: &Option<Vec<u8>>) -> u64 {
@@ -159,19 +159,15 @@ impl L0Memtable {
                 _ => return Ok(None),
             }
         };
-        let mut src = L0RangeSource {
-            map: snapshot,
-            next_start: Some(start.to_vec()),
-            next_inclusive: true,
-            end: end.map(<[u8]>::to_vec),
-            buf: VecDeque::new(),
-            batch: L0RangeSource::FIRST_BATCH,
-        };
-        src.refill();
-        if src.buf.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(src))
+        Ok(L0RangeSource::new(snapshot, start, end))
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<BTreeMap<u8, OrdTable>> {
+        let tables = self
+            .tables
+            .read()
+            .map_err(|_| Error::Corrupt("L0 read lock poisoned"))?;
+        Ok(tables.clone())
     }
 
     /// Collect all entries in `table_id` within `[start, end)` sorted ascending by key.
@@ -251,8 +247,21 @@ pub struct L0RangeSource {
 }
 
 impl L0RangeSource {
-    const FIRST_BATCH: usize = 8;
+    const FIRST_BATCH: usize = 2;
     const MAX_BATCH: usize = 1024;
+
+    pub(crate) fn new(map: OrdTable, start: &[u8], end: Option<&[u8]>) -> Option<Self> {
+        let mut src = Self {
+            map,
+            next_start: Some(start.to_vec()),
+            next_inclusive: true,
+            end: end.map(<[u8]>::to_vec),
+            buf: VecDeque::new(),
+            batch: Self::FIRST_BATCH,
+        };
+        src.refill();
+        (!src.buf.is_empty()).then_some(src)
+    }
 
     fn refill(&mut self) {
         let Some(start) = self.next_start.take() else {

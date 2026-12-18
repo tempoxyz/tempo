@@ -2,27 +2,34 @@
 //! multi-get, background non-blocking flush, leveled L1->L2 compaction with tombstone GC,
 //! and k-way streaming range/prefix iteration.
 
-use crate::batch_io::{ActiveIoBackend, BatchIoReader, MAX_IO_BATCH_SIZE};
-use crate::index::{FingerprintIndex, SlabLocation, key_hash};
-use crate::l0::{ForkId, ForkOverlayStack, KvOpt, L0Memtable, L0RangeSource, LookupState};
-use crate::slab::{
-    SectorLookup, SlabCursor, SlabEntry, SlabMeta, decode_large_entry, lookup_in_sector, open_slab,
-    slab_path, write_slab,
+use crate::{
+    batch_io::{ActiveIoBackend, BatchIoReader, MAX_IO_BATCH_SIZE},
+    index::{FingerprintIndex, SlabLocation, key_hash},
+    l0::{ForkId, ForkOverlayStack, KvOpt, L0Memtable, L0RangeSource, LookupState, OrdTable},
+    slab::{
+        SectorLookup, SlabCursor, SlabEntry, SlabMeta, decode_large_entry, lookup_in_sector,
+        open_slab, slab_path, write_slab,
+    },
+    superblock::{DiskSuperblock, SlabDescriptor, sync_dir},
 };
-use crate::superblock::{DiskSuperblock, SlabDescriptor, sync_dir};
 use core::cmp::{Ordering as CmpOrdering, Reverse};
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
-use std::fs::File;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
-use std::thread::JoinHandle;
-use tempodb_primitives::{Error, H256, Result, SECTOR_SIZE};
+use std::{
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque},
+    fs::File,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread::JoinHandle,
+};
+use tempodb_primitives::{Error, H256, PAGE_SIZE, Result};
 
 /// Configuration for `EvmdbDiskStore`.
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
-    /// Maximum 512 B `O_DIRECT` reads fired per single `io_uring` submission (default: 4096).
+    /// Maximum 4 KiB `O_DIRECT` reads fired per single `io_uring` submission (default: 4096).
     pub max_batch_size: usize,
     /// Use `O_DIRECT` when opening slab files (default: true).
     pub o_direct: bool,
@@ -132,13 +139,183 @@ struct DiskMetadata {
     slab_hashes: HashMap<u64, Vec<(u64, u32)>>,
 }
 
+/// The base is sorted into disjoint ranges during import. One separator per
+/// page replaces a fingerprint and a retained hash for every base row. L1
+/// slabs overlap, so we still use fingerprints to skip unchanged keys there.
+#[derive(Debug, Default)]
+struct DiskIndex {
+    changes: FingerprintIndex,
+    runs: Arc<Vec<Run>>,
+    directory_bytes: usize,
+}
+
+impl DiskIndex {
+    fn add(&mut self, slab: &SlabMeta) {
+        self.directory_bytes += slab.index_bytes();
+        if slab.entry_count == 0 {
+            return;
+        }
+
+        let runs = Arc::make_mut(&mut self.runs);
+        // Only join base slabs if *all* ranges are disjoint. Otherwise two
+        // overlapping files must be consulted in slab-id order.
+        if slab.level == 2
+            && runs.iter().filter(|r| r.level == 2).count() == 1
+            && let Some(run) = runs.last_mut()
+        {
+            let next = run
+                .files
+                .partition_point(|file| file.first() < slab.first());
+            let left = next == 0 || run.files[next - 1].last() < slab.first();
+            let right = next == run.files.len() || slab.last() < run.files[next].first();
+            if left && right {
+                Arc::make_mut(&mut run.files).insert(next, Arc::new(slab.clone()));
+                return;
+            }
+            let separate = run.files.clone();
+            runs.pop();
+            runs.extend(separate.iter().map(|file| Run {
+                level: file.level,
+                files: Arc::new(vec![file.clone()]),
+            }));
+        }
+        runs.push(Run {
+            level: slab.level,
+            files: Arc::new(vec![Arc::new(slab.clone())]),
+        });
+        runs.sort_unstable_by_key(|r| (r.level, Reverse(r.files[0].slab_id)));
+    }
+
+    fn candidates(&self, table_id: u8, key: &[u8], out: &mut Vec<SlabLocation>) {
+        self.changes.lookup_into(key_hash(table_id, key), out);
+        for run in self.runs.iter().filter(|r| r.level == 2) {
+            let pos = run.start(table_id, key);
+            if let Some(slab) = run.files.get(pos)
+                && slab.first().is_some_and(|first| first <= (table_id, key))
+            {
+                out.push(SlabLocation {
+                    slab_id: slab.slab_id,
+                    level: slab.level,
+                    sector_idx: slab.seek_sector(table_id, key),
+                });
+            }
+        }
+    }
+}
+
+/// Sorted, disjoint slabs. Advancing past the last row of one opens the
+/// next. A short seek doesn't touch all remaining files of a large contract.
+#[derive(Clone, Debug)]
+struct Run {
+    level: u8,
+    files: Arc<Vec<Arc<SlabMeta>>>,
+}
+
+impl Run {
+    fn start(&self, table: u8, key: &[u8]) -> usize {
+        self.files
+            .partition_point(|s| s.last().is_none_or(|last| last < (table, key)))
+    }
+
+    fn open(&self, table: u8, start: &[u8], end: Option<&[u8]>) -> Result<Option<MergeSource>> {
+        let pos = self.start(table, start);
+        let Some(slab) = self
+            .files
+            .get(pos)
+            .filter(|s| s.may_overlap(table, start, end))
+        else {
+            return Ok(None);
+        };
+        let current = SlabCursor::open_range(slab, table, start, end)?;
+        Ok(Some(MergeSource::Slab {
+            current,
+            files: self.files.clone(),
+            next: pos + 1,
+            table,
+            end: end.map(<[u8]>::to_vec),
+        }))
+    }
+}
+
+/// Immutable view of the memtables and mapped slabs at a transaction boundary.
+/// A checkpoint may unlink an old slab, but its pages stay valid until the last
+/// reader drops its view.
+#[derive(Debug)]
+pub struct ReadSnapshot {
+    memtables: Vec<BTreeMap<u8, OrdTable>>,
+    runs: Arc<Vec<Run>>,
+}
+
+impl ReadSnapshot {
+    /// Find the first visible row in [start, end), breaking ties in favor of
+    /// the most recent layer. A tombstone also hides older copies of the key.
+    pub fn first(
+        &self,
+        table: u8,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let mut best: Option<KvOpt> = None;
+        for tables in &self.memtables {
+            let Some((key, value)) = tables.get(&table).and_then(|m| m.get_next(start)) else {
+                continue;
+            };
+            if end.is_some_and(|e| key.as_ref() >= e)
+                || best
+                    .as_ref()
+                    .is_some_and(|(k, _)| k.as_slice() <= key.as_ref())
+            {
+                continue;
+            }
+            best = Some((key.to_vec(), value.as_deref().map(<[u8]>::to_vec)));
+            if key.as_ref() == start {
+                break;
+            }
+        }
+        for run in self.runs.iter() {
+            let limit = best.as_ref().map(|(k, _)| k.as_slice()).or(end);
+            if limit.is_some_and(|e| e <= start) {
+                break;
+            }
+            if let Some(mut src) = run.open(table, start, limit)?
+                && let Some(row) = src.next_entry()?
+            {
+                best = Some(row);
+            }
+        }
+        match best {
+            Some((key, Some(value))) => Ok(Some((key, value))),
+            Some((_, None)) => self.scan_range(table, start, end)?.next().transpose(),
+            None => Ok(None),
+        }
+    }
+
+    /// Return a stable iterator over live rows in [start, end).
+    pub fn scan_range(&self, table: u8, start: &[u8], end: Option<&[u8]>) -> Result<RangeIter> {
+        let mut sources = Vec::new();
+        for layer in &self.memtables {
+            if let Some(map) = layer.get(&table)
+                && let Some(src) = L0RangeSource::new(map.clone(), start, end)
+            {
+                sources.push(MergeSource::L0(src));
+            }
+        }
+        for run in self.runs.iter() {
+            if let Some(source) = run.open(table, start, end)? {
+                sources.push(source);
+            }
+        }
+        RangeIter::new(sources)
+    }
+}
+
 #[derive(Debug)]
 struct StoreInner {
     dir: PathBuf,
     config: StoreConfig,
     l0: RwLock<L0State>,
     forks: RwLock<ForkOverlayStack>,
-    index: RwLock<FingerprintIndex>,
+    index: RwLock<DiskIndex>,
     meta: Mutex<DiskMetadata>,
     /// Serializes superblock-mutating flush jobs in submission order.
     flush_serial: Mutex<()>,
@@ -211,9 +388,13 @@ impl EvmdbDiskStore {
         let total_entries: usize = superblock
             .slabs
             .iter()
+            .filter(|s| s.level != 2)
             .map(|s| s.entry_count as usize)
             .sum();
-        let mut index = FingerprintIndex::with_capacity(total_entries.max(64));
+        let mut index = DiskIndex {
+            changes: FingerprintIndex::with_capacity(total_entries.max(64)),
+            ..Default::default()
+        };
         let mut slabs = HashMap::with_capacity(superblock.slabs.len());
         let mut slab_hashes = HashMap::with_capacity(superblock.slabs.len());
         let io = BatchIoReader::new(config.max_batch_size, config.o_direct);
@@ -221,10 +402,13 @@ impl EvmdbDiskStore {
         let mut active_ids = HashSet::with_capacity(superblock.slabs.len());
         for desc in &superblock.slabs {
             let (meta, entries) = open_slab(&dir_path, desc.slab_id)?;
-            if meta.entry_count != desc.entry_count {
+            if meta.entry_count != desc.entry_count || meta.level != desc.level {
                 return Err(Error::Corrupt("slab entry_count differs from superblock"));
             }
-            index.insert_slab_entries(meta.slab_id, meta.level, &entries)?;
+            index
+                .changes
+                .insert_slab_entries(meta.slab_id, meta.level, &entries)?;
+            index.add(&meta);
             io.register_slab(meta.slab_id, meta.path.clone())?;
             active_ids.insert(meta.slab_id);
             slab_hashes.insert(meta.slab_id, entries);
@@ -334,6 +518,29 @@ impl EvmdbDiskStore {
         self.inner.io.active_backend()
     }
 
+    /// Pin the state for a reader. The caller must serialize this with writes;
+    /// freezing a memtable and publishing its slab may proceed concurrently.
+    pub fn snapshot(&self) -> Result<ReadSnapshot> {
+        let l0 = self
+            .inner
+            .l0
+            .read()
+            .map_err(|_| Error::Corrupt("L0 read lock poisoned"))?;
+        let mut memtables = Vec::with_capacity(1 + l0.frozen.len());
+        memtables.push(l0.active.snapshot()?);
+        for frozen in l0.frozen.iter().rev() {
+            memtables.push(frozen.mem.snapshot()?);
+        }
+        let runs = self
+            .inner
+            .index
+            .read()
+            .map_err(|_| Error::Corrupt("index read lock poisoned"))?
+            .runs
+            .clone();
+        Ok(ReadSnapshot { memtables, runs })
+    }
+
     /// Bytes buffered in the active (not yet frozen) L0 memtable.
     pub fn active_l0_bytes(&self) -> u64 {
         self.inner
@@ -355,7 +562,12 @@ impl EvmdbDiskStore {
             })
             .unwrap_or(0);
         let active_slabs = self.inner.meta.lock().map(|m| m.slabs.len()).unwrap_or(0);
-        let index_bytes = self.inner.index.read().map(|i| i.ram_bytes()).unwrap_or(0);
+        let index_bytes = self
+            .inner
+            .index
+            .read()
+            .map(|i| i.changes.ram_bytes() + i.directory_bytes)
+            .unwrap_or(0);
         let t = &self.inner.telemetry;
         TelemetrySnapshot {
             cold_reads: t.cold_reads.load(Ordering::Relaxed),
@@ -567,8 +779,8 @@ impl EvmdbDiskStore {
     // Point Reads & Batched O_DIRECT Multi-Get / Prewarm
     // =========================================================================
 
-    /// Point lookup for `(table_id, key)`: checks active L0 -> frozen L0s -> DRAM
-    /// fingerprint index -> 1.00x 512 B `O_DIRECT` NVMe read.
+    /// Look up a key in the active and frozen memtables, then the checkpoint
+    /// and base pages, newest first. A tombstone stops the search.
     pub fn get(&self, table_id: u8, key: &[u8]) -> Result<Option<Vec<u8>>> {
         if let Some(hit) = self.lookup_l0_chain(table_id, key)? {
             self.inner.telemetry.l0_hits.fetch_add(1, Ordering::Relaxed);
@@ -582,7 +794,6 @@ impl EvmdbDiskStore {
             .read()
             .map_err(|_| Error::Corrupt("slab_gc_lock read poisoned"))?;
 
-        let hash = key_hash(table_id, key);
         let mut cands = Vec::with_capacity(2);
         {
             let index = self
@@ -590,7 +801,7 @@ impl EvmdbDiskStore {
                 .index
                 .read()
                 .map_err(|_| Error::Corrupt("index read lock poisoned"))?;
-            index.lookup_into(hash, &mut cands);
+            index.candidates(table_id, key, &mut cands);
         }
         if cands.is_empty() {
             return Ok(None);
@@ -605,7 +816,7 @@ impl EvmdbDiskStore {
             self.inner
                 .telemetry
                 .cold_read_bytes
-                .fetch_add(SECTOR_SIZE as u64, Ordering::Relaxed);
+                .fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
 
             match lookup_in_sector(&sector, table_id, key)? {
                 SectorLookup::Found(val_opt) => return Ok(val_opt),
@@ -627,7 +838,7 @@ impl EvmdbDiskStore {
     }
 
     /// Batched multi-get / prewarm: resolves L0/overlay hits in RAM, gathers cold misses via
-    /// the DRAM fingerprint index, and fires up to 4096 512 B `O_DIRECT` reads in ONE batched
+    /// the page and fingerprint indexes, and issues up to 4096 page reads in a batched
     /// `UringIo` submission (with automatic `PreadIo` fallback).
     pub fn get_batch(&self, keys: &[(u8, &[u8])]) -> Result<Vec<Option<Vec<u8>>>> {
         self.get_batch_internal(None, keys)
@@ -771,8 +982,7 @@ impl EvmdbDiskStore {
                 .map_err(|_| Error::Corrupt("index read lock poisoned"))?;
             for key_idx in cold_indices {
                 let (tid, k) = keys[key_idx];
-                let h = key_hash(tid, k);
-                index.lookup_into(h, &mut scratch);
+                index.candidates(tid, k, &mut scratch);
                 if !scratch.is_empty() {
                     let cand_start = cand_pool.len();
                     cand_pool.extend_from_slice(&scratch);
@@ -790,7 +1000,7 @@ impl EvmdbDiskStore {
         // Phase 4: fire ONE batched zero-copy UringIo O_DIRECT submission for Round 0
         // (and rare collision fallback rounds if any key hits a 42+ bit fingerprint collision).
         let mut io_reqs: Vec<(u64, u32)> = Vec::with_capacity(pending.len());
-        let mut large_followups: Vec<(usize, SlabLocation, [u8; SECTOR_SIZE], u16, u32, u32)> =
+        let mut large_followups: Vec<(usize, SlabLocation, [u8; PAGE_SIZE], u16, u32, u32)> =
             Vec::new();
         while !pending.is_empty() {
             io_reqs.clear();
@@ -847,7 +1057,7 @@ impl EvmdbDiskStore {
             self.inner
                 .telemetry
                 .cold_read_bytes
-                .fetch_add(count * (SECTOR_SIZE as u64), Ordering::Relaxed);
+                .fetch_add(count * (PAGE_SIZE as u64), Ordering::Relaxed);
 
             // Resolve any multi-sector large entries outside the ThreadIoState borrow.
             for (req_i, loc, sector0, total_sectors, payload_bytes, full_crc) in
@@ -908,11 +1118,11 @@ impl EvmdbDiskStore {
     fn read_full_large_span(
         &self,
         loc: SlabLocation,
-        sector0: &[u8; SECTOR_SIZE],
+        sector0: &[u8; PAGE_SIZE],
         total_sectors: u16,
     ) -> Result<Vec<u8>> {
         let rem_sectors = (total_sectors as usize).saturating_sub(1);
-        let mut span = Vec::with_capacity((total_sectors as usize) * SECTOR_SIZE);
+        let mut span = Vec::with_capacity((total_sectors as usize) * PAGE_SIZE);
         span.extend_from_slice(sector0);
         if rem_sectors > 0 {
             let tail =
@@ -1023,33 +1233,16 @@ impl EvmdbDiskStore {
             }
         }
 
-        // Remaining priorities: active slabs ordered newest-first (level ASC, slab_id DESC).
-        {
-            let _gc_guard = self
-                .inner
-                .slab_gc_lock
-                .read()
-                .map_err(|_| Error::Corrupt("slab_gc_lock read poisoned"))?;
-            let mut slab_metas: Vec<SlabMeta> = {
-                let meta = self
-                    .inner
-                    .meta
-                    .lock()
-                    .map_err(|_| Error::Corrupt("meta lock poisoned"))?;
-                meta.slabs
-                    .values()
-                    .filter(|sm| sm.may_overlap(table_id, start, end))
-                    .cloned()
-                    .collect()
-            };
-            slab_metas.sort_unstable_by(|a, b| {
-                a.level
-                    .cmp(&b.level)
-                    .then_with(|| b.slab_id.cmp(&a.slab_id))
-            });
-            for sm in slab_metas {
-                let cursor = SlabCursor::open_range(&sm, table_id, start, end)?;
-                sources.push(MergeSource::Slab(cursor));
+        let runs = self
+            .inner
+            .index
+            .read()
+            .map_err(|_| Error::Corrupt("index read lock poisoned"))?
+            .runs
+            .clone();
+        for run in runs.iter() {
+            if let Some(source) = run.open(table_id, start, end)? {
+                sources.push(source);
             }
         }
 
@@ -1335,7 +1528,8 @@ fn execute_flush(
             .index
             .write()
             .map_err(|_| Error::Corrupt("index write lock poisoned"))?;
-        index.push_prebuilt(segment);
+        index.changes.push_prebuilt(segment);
+        index.add(&written.meta);
     }
 
     let generation = {
@@ -1441,7 +1635,7 @@ fn execute_compaction(inner: &StoreInner) -> Result<Option<CompactionStats>> {
             .map_err(|_| Error::Corrupt("meta lock poisoned"))?;
 
         let mut surviving_descs: Vec<SlabDescriptor> = Vec::new();
-        let mut total_entries = live_entries as usize;
+        let mut total_entries = 0usize;
         for desc in &meta.superblock.slabs {
             if !compacted_ids.contains(&desc.slab_id) {
                 surviving_descs.push(*desc);
@@ -1452,17 +1646,26 @@ fn execute_compaction(inner: &StoreInner) -> Result<Option<CompactionStats>> {
             surviving_descs.push(w.meta.descriptor());
         }
 
-        // Build consolidated 1-segment FingerprintIndex.
-        let mut new_index = FingerprintIndex::with_capacity(total_entries.max(64));
-        if let Some(ref w) = written_opt {
-            new_index.insert_slab_entries(w.meta.slab_id, 2, &w.index_entries)?;
+        let mut new_index = DiskIndex {
+            changes: FingerprintIndex::with_capacity(total_entries.max(64)),
+            ..Default::default()
+        };
+        if let Some(w) = &written_opt {
+            new_index.add(&w.meta);
         }
         for desc in &surviving_descs {
             if Some(desc.slab_id) == output_slab_id {
                 continue;
             }
             if let Some(entries) = meta.slab_hashes.get(&desc.slab_id) {
-                new_index.insert_slab_entries(desc.slab_id, desc.level, entries)?;
+                new_index
+                    .changes
+                    .insert_slab_entries(desc.slab_id, desc.level, entries)?;
+                new_index.add(
+                    meta.slabs
+                        .get(&desc.slab_id)
+                        .ok_or(Error::Corrupt("missing surviving slab"))?,
+                );
             }
         }
 
@@ -1710,7 +1913,13 @@ fn prefix_exclusive_end(prefix: &[u8]) -> Option<Vec<u8>> {
 enum MergeSource {
     Memory(std::vec::IntoIter<(Vec<u8>, Option<Vec<u8>>)>),
     L0(L0RangeSource),
-    Slab(SlabCursor),
+    Slab {
+        current: SlabCursor,
+        files: Arc<Vec<Arc<SlabMeta>>>,
+        next: usize,
+        table: u8,
+        end: Option<Vec<u8>>,
+    },
 }
 
 impl MergeSource {
@@ -1718,7 +1927,25 @@ impl MergeSource {
         match self {
             Self::Memory(it) => Ok(it.next()),
             Self::L0(src) => Ok(src.next_entry()),
-            Self::Slab(cur) => Ok(cur.next_entry()?.map(|(_, k, v)| (k, v))),
+            Self::Slab {
+                current,
+                files,
+                next,
+                table,
+                end,
+            } => loop {
+                if let Some((_, k, v)) = current.next_entry()? {
+                    return Ok(Some((k, v)));
+                }
+                let Some(slab) = files
+                    .get(*next)
+                    .filter(|s| s.may_overlap(*table, &[], end.as_deref()))
+                else {
+                    return Ok(None);
+                };
+                *current = SlabCursor::open_range(slab, *table, &[], end.as_deref())?;
+                *next += 1;
+            },
         }
     }
 }

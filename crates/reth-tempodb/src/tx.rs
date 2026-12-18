@@ -1,10 +1,7 @@
 //! Read-only (`TempoDbTx`) and read-write (`TempoDbTxMut`) MVCC transactions backed by
 //! `evmdb-disk::EvmdbDiskStore`.
 
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, atomic::Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 
 use parking_lot::RwLock;
 use reth_db_api::{
@@ -19,31 +16,35 @@ use crate::{
     },
     cursor::{TempoDbCursorRO, TempoDbCursorRW},
     delta::TxWriteOverlay,
-    env::{TempoDbEnv, UndoDelta, WriterPermit},
+    env::{TempoDbEnv, Version, WriterPermit},
 };
 
 pub struct TempoDbTx {
     env: TempoDbEnv,
-    read_version: u64,
+    read_version: Arc<Version>,
 }
 
 impl std::fmt::Debug for TempoDbTx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TempoDbTx")
-            .field("read_version", &self.read_version)
+            .field("read_version", &self.read_version.number)
             .finish()
     }
 }
 
 impl TempoDbTx {
-    pub(crate) fn new(env: TempoDbEnv, read_version: u64) -> Self {
+    pub(crate) fn new(env: TempoDbEnv, read_version: Arc<Version>) -> Self {
         Self { env, read_version }
     }
 
     #[inline]
     fn get_decompressed<T: Table>(&self, key: &[u8]) -> Result<Option<T::Value>, DatabaseError> {
         if let Some(Tables::Bytecodes) = T::TABLE
-            && let Some(bytes) = self.env.inner.hot.get_bytecode(self.read_version, key)
+            && let Some(bytes) = self
+                .env
+                .inner
+                .hot
+                .get_bytecode(self.read_version.number, key)
         {
             return Ok(Some(T::Value::decompress(&bytes)?));
         }
@@ -55,12 +56,15 @@ impl TempoDbTx {
 
         if !T::DUPSORT {
             let dk = schema.encode_key_prefix(&custom_prefix, key);
-            let raw = self.env.mvcc_get(self.read_version, disk_tid, &dk)?;
+            let raw = self.env.mvcc_get(&self.read_version, disk_tid, &dk)?;
             if let Some(bytes) = raw {
                 if let Some(Tables::Bytecodes) = T::TABLE
-                    && self.env.inner.hot.is_current(self.read_version)
+                    && self.env.inner.hot.is_current(self.read_version.number)
                 {
-                    self.env.inner.hot.insert_bytecode(key, &bytes);
+                    self.env
+                        .inner
+                        .hot
+                        .insert_bytecode(self.read_version.number, key, &bytes);
                 }
                 return Ok(Some(T::Value::decompress(&bytes)?));
             }
@@ -71,7 +75,7 @@ impl TempoDbTx {
         let prefix = schema.encode_key_prefix(&custom_prefix, key);
         let end = prefix_exclusive_end(&prefix);
         let mut iter = self.env.mvcc_scan_forward(
-            self.read_version,
+            &self.read_version,
             None,
             disk_tid,
             &prefix,
@@ -89,7 +93,7 @@ impl TempoDbTx {
 
 impl Drop for TempoDbTx {
     fn drop(&mut self) {
-        self.env.unregister_reader(self.read_version);
+        self.env.unregister_reader(self.read_version.number);
     }
 }
 
@@ -116,11 +120,17 @@ impl DbTx for TempoDbTx {
     fn abort(self) {}
 
     fn cursor_read<T: Table>(&self) -> Result<Self::Cursor<T>, DatabaseError> {
-        Ok(TempoDbCursorRO::new(self.env.clone(), self.read_version))
+        Ok(TempoDbCursorRO::new(
+            self.env.clone(),
+            self.read_version.clone(),
+        ))
     }
 
     fn cursor_dup_read<T: DupSort>(&self) -> Result<Self::DupCursor<T>, DatabaseError> {
-        Ok(TempoDbCursorRO::new(self.env.clone(), self.read_version))
+        Ok(TempoDbCursorRO::new(
+            self.env.clone(),
+            self.read_version.clone(),
+        ))
     }
 
     fn entries<T: Table>(&self) -> Result<usize, DatabaseError> {
@@ -129,7 +139,7 @@ impl DbTx for TempoDbTx {
         let custom_prefix = id.custom_prefix();
         let (start, end) = table_bounds(&custom_prefix);
         let mut iter = self.env.mvcc_scan_forward(
-            self.read_version,
+            &self.read_version,
             None,
             disk_tid,
             &start,
@@ -147,7 +157,7 @@ impl DbTx for TempoDbTx {
 
 pub struct TempoDbTxMut {
     env: TempoDbEnv,
-    base_version: u64,
+    base_version: Arc<Version>,
     overlay: Arc<RwLock<TxWriteOverlay>>,
     _permit: WriterPermit,
 }
@@ -155,13 +165,13 @@ pub struct TempoDbTxMut {
 impl std::fmt::Debug for TempoDbTxMut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TempoDbTxMut")
-            .field("base_version", &self.base_version)
+            .field("base_version", &self.base_version.number)
             .finish()
     }
 }
 
 impl TempoDbTxMut {
-    pub(crate) fn new(env: TempoDbEnv, base_version: u64, permit: WriterPermit) -> Self {
+    pub(crate) fn new(env: TempoDbEnv, base_version: Arc<Version>, permit: WriterPermit) -> Self {
         Self {
             env,
             base_version,
@@ -192,7 +202,7 @@ impl TempoDbTxMut {
                     }
                 }
             }
-            let raw = self.env.mvcc_get(self.base_version, disk_tid, &dk)?;
+            let raw = self.env.mvcc_get(&self.base_version, disk_tid, &dk)?;
             return match raw {
                 Some(bytes) => Ok(Some(T::Value::decompress(&bytes)?)),
                 None => Ok(None),
@@ -204,7 +214,7 @@ impl TempoDbTxMut {
         let ov = self.overlay.read();
         let tbl_ov = ov.table(disk_tid, &custom_prefix);
         let mut iter = self.env.mvcc_scan_forward(
-            self.base_version,
+            &self.base_version,
             tbl_ov,
             disk_tid,
             &prefix,
@@ -253,7 +263,10 @@ impl DbTx for TempoDbTxMut {
         let tables = std::mem::take(&mut ov.tables);
         drop(ov);
 
-        let new_version = base_version + 1;
+        let new_version = base_version
+            .number
+            .checked_add(1)
+            .ok_or_else(|| DatabaseError::Other("evmdb version overflow".into()))?;
         let bytecodes_tid = Tables::Bytecodes as u8;
 
         // Materialize all mutations (expanding cleared tables into explicit tombstones).
@@ -298,73 +311,33 @@ impl DbTx for TempoDbTxMut {
             return Ok(());
         }
 
-        // Apply atomically under undo_log write lock so pinned older readers keep exact snapshot isolation.
         {
-            let mut undo_guard = env.inner.undo_log.write();
-            if env.has_older_readers(base_version) {
-                let mut undo_tables: BTreeMap<u8, BTreeMap<Vec<u8>, Option<Vec<u8>>>> =
-                    BTreeMap::new();
-                for (tid, dk, _) in &batch {
-                    let prev = env
-                        .inner
-                        .store
-                        .get(*tid, dk)
-                        .map_err(|e| {
-                            DatabaseError::Other(format!("evmdb-disk mvcc undo read failed: {e}"))
-                        })?;
-                    undo_tables
-                        .entry(*tid)
-                        .or_default()
-                        .entry(dk.clone())
-                        .or_insert(prev);
-                }
-                undo_guard.push_back(UndoDelta {
-                    version: new_version,
-                    tables: undo_tables,
-                });
-            }
-
-            {
-                let mut l0_dup = env.inner.l0_only_dup.write();
-                if !l0_dup.is_empty() {
-                    for (tid, dk, dv) in &batch {
-                        if let Some(klen) = TempoDbEnv::fixed_dup_key_len_for_tid(*tid)
-                            && dk.len() >= klen
-                            && let Some(map) = l0_dup.get_mut(&(*tid, dk[..klen].to_vec()))
-                        {
-                            match dv {
-                                Some(v) => {
-                                    map.insert(dk.clone(), v.clone());
-                                }
-                                None => {
-                                    map.remove(dk);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            env.inner.hot.apply_commit_batch(&cleared_tids, &batch);
-
+            let _publication = env.inner.publication.write();
+            env.inner
+                .hot
+                .apply_commit_batch(new_version, &cleared_tids, &batch);
             env.inner
                 .store
                 .put_batch(batch)
                 .map_err(|e| DatabaseError::Other(format!("evmdb-disk commit failed: {e}")))?;
-
             if bytecodes_cleared {
                 env.inner.hot.clear();
             }
             for (k, v) in &bytecodes_updates {
                 match v {
-                    Some(bytes) => env.inner.hot.insert_bytecode(k, bytes),
+                    Some(bytes) => env.inner.hot.insert_bytecode(new_version, k, bytes),
                     None => env.inner.hot.clear(),
                 }
             }
-            env.inner.hot.set_version(new_version);
-            env.inner
-                .current_version
-                .store(new_version, Ordering::Release);
+            let disk = env
+                .inner
+                .store
+                .snapshot()
+                .map_err(|e| DatabaseError::Other(format!("snapshot evmdb commit: {e}")))?;
+            *env.inner.head.write() = Arc::new(Version {
+                number: new_version,
+                disk,
+            });
         }
 
         let total_commits = env.inner.commits.fetch_add(1, Ordering::Relaxed) + 1;
@@ -379,7 +352,7 @@ impl DbTx for TempoDbTxMut {
     fn cursor_read<T: Table>(&self) -> Result<Self::Cursor<T>, DatabaseError> {
         Ok(TempoDbCursorRW::new(
             self.env.clone(),
-            self.base_version,
+            self.base_version.clone(),
             self.overlay.clone(),
         ))
     }
@@ -387,7 +360,7 @@ impl DbTx for TempoDbTxMut {
     fn cursor_dup_read<T: DupSort>(&self) -> Result<Self::DupCursor<T>, DatabaseError> {
         Ok(TempoDbCursorRW::new(
             self.env.clone(),
-            self.base_version,
+            self.base_version.clone(),
             self.overlay.clone(),
         ))
     }
@@ -400,7 +373,7 @@ impl DbTx for TempoDbTxMut {
         let ov = self.overlay.read();
         let tbl_ov = ov.table(disk_tid, &custom_prefix);
         let mut iter = self.env.mvcc_scan_forward(
-            self.base_version,
+            &self.base_version,
             tbl_ov,
             disk_tid,
             &start,
@@ -485,7 +458,7 @@ impl DbTxMut for TempoDbTxMut {
             let ov = self.overlay.read();
             let tbl_ov = ov.table(disk_tid, &custom_prefix);
             let mut iter = self.env.mvcc_scan_forward(
-                self.base_version,
+                &self.base_version,
                 tbl_ov,
                 disk_tid,
                 &prefix,
@@ -523,7 +496,7 @@ impl DbTxMut for TempoDbTxMut {
     fn cursor_write<T: Table>(&self) -> Result<Self::CursorMut<T>, DatabaseError> {
         Ok(TempoDbCursorRW::new(
             self.env.clone(),
-            self.base_version,
+            self.base_version.clone(),
             self.overlay.clone(),
         ))
     }
@@ -531,7 +504,7 @@ impl DbTxMut for TempoDbTxMut {
     fn cursor_dup_write<T: DupSort>(&self) -> Result<Self::DupCursorMut<T>, DatabaseError> {
         Ok(TempoDbCursorRW::new(
             self.env.clone(),
-            self.base_version,
+            self.base_version.clone(),
             self.overlay.clone(),
         ))
     }
@@ -555,7 +528,7 @@ impl TempoDbTxMut {
                 }
             }
         }
-        self.env.mvcc_get(self.base_version, disk_tid, dk)
+        self.env.mvcc_get(&self.base_version, disk_tid, dk)
     }
 
     fn point_exists(

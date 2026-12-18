@@ -1,6 +1,6 @@
 [package]
 name = "evmdb-disk"
-description = "Vendored copy of gakonst/evmdb@6299f86 crates/evmdb-disk with a cheap-clone SlabMeta"
+description = "EVMDB disk store with 4 KiB pages and pinned read snapshots"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -11,3 +11,4 @@ tempodb-primitives = { git = "https://github.com/gakonst/evmdb", rev = "6299f86c
 tempodb-io = { git = "https://github.com/gakonst/evmdb", rev = "6299f86ce1a873a00dd3fd1da385c715d9cb7039" }
 tempodb-pages = { git = "https://github.com/gakonst/evmdb", rev = "6299f86ce1a873a00dd3fd1da385c715d9cb7039" }
 imbl = "7"
+memmap2.workspace = true

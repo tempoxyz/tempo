@@ -1,10 +1,7 @@
-//! `TempoDbEnv`: Zero-MDBX reth `Database` implementation backed by real on-disk
-//! `evmdb-disk::EvmdbDiskStore` (256-shard L0 coalescing DRAM buffer -> immutable 512 B
-//! `O_DIRECT` CRC32C slabs + 8 B/slot DRAM `FingerprintIndex` + batched `io_uring` +
-//! Zero-WAL Option B dual-slot `evmdb.superblock` enforcing `static_file_tip >= checkpoint_block`).
+//! Transaction snapshots, checkpointing, and batched prewarm for EVMDB.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::BTreeMap,
     ops::{Bound, RangeInclusive},
     path::{Path, PathBuf},
     sync::{
@@ -15,7 +12,7 @@ use std::{
 
 use alloy_primitives::{Address, B256, U256, keccak256};
 use evmdb_disk::{
-    ActiveIoBackend, CheckpointReceipt, CompactionStats, EvmdbDiskStore, FlushHandle,
+    ActiveIoBackend, CheckpointReceipt, CompactionStats, EvmdbDiskStore, FlushHandle, ReadSnapshot,
     SUPERBLOCK_FILENAME, StoreConfig, TelemetrySnapshot,
 };
 use metrics::Label;
@@ -30,8 +27,8 @@ use reth_primitives_traits::{Account, StorageEntry};
 use tempodb_primitives::H256;
 
 use crate::{
-    codec::{TableSchema, prefix_exclusive_end},
-    delta::{MergedForwardIter, TableOverlay},
+    codec::next_lex_key,
+    delta::{EncodedRow, MergedForwardIter, TableOverlay},
     hot_cache::HotStateCache,
     tx::{TempoDbTx, TempoDbTxMut},
 };
@@ -44,8 +41,8 @@ pub const DEFAULT_MAX_L0_BYTES: u64 = 64 * 1024 * 1024;
 pub struct TempoDbConfig {
     /// Underlying `evmdb-disk::EvmdbDiskStore` configuration (`O_DIRECT`, batch size, compaction).
     pub store: StoreConfig,
-    /// Under `--storage.v3`, writes to `AccountsTrie` and `StoragesTrie` are NO-OPs
-    /// (zero trie DB writes). Defaults to `true`.
+    /// Omit trie nodes when using an external root calculator. The node
+    /// overrides the library default (`true`) to keep incremental reth roots.
     pub skip_trie_writes: bool,
     /// Maximum dirty L0 bytes before automatically flushing an immutable L1 slab (`0` disables).
     /// Defaults to 64 MiB.
@@ -112,13 +109,13 @@ pub struct OptionBRecoveryStatus {
     pub replay_range: Option<RangeInclusive<u64>>,
 }
 
-/// MVCC undo delta capturing pre-mutation values for pinned older readers.
+/// Readers share one view until the next commit. A commit publishes the new
+/// view after applying the entire batch. Old readers keep the old map roots
+/// instead of asking the writer to look up and log every overwritten value.
 #[derive(Debug)]
-pub(crate) struct UndoDelta {
-    /// Transaction version introduced by the commit that created this undo record.
-    pub(crate) version: u64,
-    /// Per `disk_table_id` map of `evmdb_key -> previous Option<evmdb_val>` BEFORE `version`.
-    pub(crate) tables: BTreeMap<u8, BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+pub(crate) struct Version {
+    pub(crate) number: u64,
+    pub(crate) disk: ReadSnapshot,
 }
 
 pub(crate) struct WriterGate {
@@ -170,15 +167,13 @@ pub(crate) struct TempoDbInner {
     pub(crate) store: Arc<EvmdbDiskStore>,
     pub(crate) config: TempoDbConfig,
     pub(crate) hot: HotStateCache,
-    /// MVCC undo log (oldest -> newest) retained ONLY while older readers are pinned.
-    pub(crate) undo_log: RwLock<VecDeque<UndoDelta>>,
-    /// Exact in-RAM mirror for `FixedDup` primary keys verified to have ZERO entries in on-disk
-    /// slabs (e.g. `NONCE_PRECOMPILE` before flush). Cleared on every checkpoint flush.
-    pub(crate) l0_only_dup: RwLock<HashMap<(u8, Vec<u8>), BTreeMap<Vec<u8>, Vec<u8>>>>,
+    pub(crate) head: RwLock<Arc<Version>>,
+    /// A prewarm reads the live store, not a pinned view. Don't promote
+    /// partial writes to the cache while a batch is being applied.
+    pub(crate) publication: RwLock<()>,
     /// Serializes write transactions (matching MDBX single-writer MVCC semantics)
     /// while readers never acquire this lock.
     pub(crate) write_gate: WriterGate,
-    pub(crate) current_version: AtomicU64,
     pub(crate) active_readers: Mutex<BTreeMap<u64, usize>>,
     pub(crate) commits: AtomicU64,
     pub(crate) checkpoints: AtomicU64,
@@ -192,7 +187,7 @@ impl std::fmt::Debug for TempoDbInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TempoDbInner")
             .field("path", &self.path)
-            .field("version", &self.current_version.load(Ordering::Relaxed))
+            .field("version", &self.head.read().number)
             .field("checkpoint_block", &self.store.checkpoint_block())
             .field("skip_trie_writes", &self.config.skip_trie_writes)
             .finish()
@@ -225,7 +220,7 @@ pub struct TempoDbEnv {
 impl TempoDbEnv {
     /// Opens or creates an on-disk `TempoDbEnv` at `path` with default `--storage.v3` config.
     ///
-    /// Creates `evmdb.superblock` and immutable 512 B `O_DIRECT` `slab_*.slab` files —
+    /// Creates `evmdb.superblock` and immutable 4 KiB `slab_*.slab` files —
     /// ZERO `mdbx.dat`, ZERO `tempodb.wal`, ZERO full-DB `tempodb.ckpt`.
     pub fn open(path: impl AsRef<Path>) -> eyre::Result<Self> {
         Self::open_with_config(path, TempoDbConfig::default())
@@ -240,13 +235,15 @@ impl TempoDbEnv {
         let flush_on_drop = config.flush_on_drop;
         let inner = Arc::new(TempoDbInner {
             path: dir,
+            head: RwLock::new(Arc::new(Version {
+                number: initial_version,
+                disk: store.snapshot()?,
+            })),
             store: Arc::new(store),
             config,
             hot: HotStateCache::new(initial_version),
-            undo_log: RwLock::new(VecDeque::new()),
-            l0_only_dup: RwLock::new(HashMap::new()),
+            publication: RwLock::new(()),
             write_gate: WriterGate::new(),
-            current_version: AtomicU64::new(initial_version),
             active_readers: Mutex::new(BTreeMap::new()),
             commits: AtomicU64::new(0),
             checkpoints: AtomicU64::new(0),
@@ -341,7 +338,7 @@ impl TempoDbEnv {
     /// Synchronous Zero-WAL Option B checkpoint flush.
     ///
     /// Enforces the Static Files = WAL invariant (`checkpoint_block <= static_file_tip`),
-    /// freezes L0 into an immutable sorted 512 B `O_DIRECT` L1 slab, `fsync`s slab + dir,
+    /// freezes L0 into an immutable sorted 4 KiB L1 slab, `fsync`s slab + dir,
     /// updates the DRAM `FingerprintIndex`, and atomically flips `evmdb.superblock`.
     pub fn flush_checkpoint(
         &self,
@@ -350,6 +347,7 @@ impl TempoDbEnv {
         state_root: B256,
         static_file_tip: u64,
     ) -> eyre::Result<CheckpointReceipt> {
+        let _publication = self.inner.publication.write();
         // Let queued background flushes land first so slab ids stay in write order.
         self.wait_pending_flush()
             .map_err(|e| eyre::eyre!("evmdb-disk background flush failed: {e}"))?;
@@ -357,7 +355,6 @@ impl TempoDbEnv {
             .store
             .wait_background()
             .map_err(|e| eyre::eyre!("evmdb-disk wait_background failed: {e}"))?;
-        self.inner.l0_only_dup.write().clear();
         let receipt = self
             .inner
             .store
@@ -368,7 +365,7 @@ impl TempoDbEnv {
                 static_file_tip,
             )
             .map_err(|e| eyre::eyre!("evmdb-disk flush_checkpoint failed: {e}"))?;
-        self.inner.l0_only_dup.write().clear();
+        self.refresh_snapshot()?;
         self.inner.checkpoints.fetch_add(1, Ordering::Relaxed);
         Ok(receipt)
     }
@@ -381,7 +378,7 @@ impl TempoDbEnv {
         state_root: B256,
         static_file_tip: u64,
     ) -> eyre::Result<FlushHandle> {
-        self.inner.l0_only_dup.write().clear();
+        let _publication = self.inner.publication.write();
         let handle = self
             .inner
             .store
@@ -409,18 +406,29 @@ impl TempoDbEnv {
     /// Synchronously compacts all active L1 + L2 slabs into a single bottom-level L2 slab,
     /// reclaiming tombstones and obsolete slab files.
     pub fn compact(&self) -> eyre::Result<Option<CompactionStats>> {
-        self.inner
-            .store
-            .compact_l1_to_l2()
-            .map_err(|e| eyre::eyre!("evmdb-disk compact_l1_to_l2 failed: {e}"))
+        let _publication = self.inner.publication.write();
+        let stats = self.inner.store.compact_l1_to_l2()?;
+        self.refresh_snapshot()?;
+        Ok(stats)
+    }
+
+    // A manual flush or compaction changes the physical layers but not the
+    // transaction number. Release the old view even if no more writes follow.
+    fn refresh_snapshot(&self) -> eyre::Result<()> {
+        let disk = self.inner.store.snapshot()?;
+        let mut head = self.inner.head.write();
+        *head = Arc::new(Version {
+            number: head.number,
+            disk,
+        });
+        Ok(())
     }
 
     /// Waits for all queued background flush and compaction jobs to finish.
     pub fn wait_background(&self) -> eyre::Result<()> {
-        self.inner
-            .store
-            .wait_background()
-            .map_err(|e| eyre::eyre!("evmdb-disk wait_background failed: {e}"))
+        let _publication = self.inner.publication.write();
+        self.inner.store.wait_background()?;
+        self.refresh_snapshot()
     }
 
     /// Evaluates Option B crash recovery status comparing persisted `checkpoint_block` `C`
@@ -569,20 +577,20 @@ impl TempoDbEnv {
             reqs.push((stor_tid, k.as_slice()));
         }
 
-        let ver_before = self.inner.current_version.load(Ordering::Acquire);
+        let published = self.inner.publication.read();
+        let version = self.inner.head.read().number;
         let raw = self
             .inner
             .store
             .prewarm(&reqs)
             .map_err(|e| eyre::eyre!("evmdb-disk prewarm failed: {e}"))?;
-        if self.inner.current_version.load(Ordering::Acquire) == ver_before {
-            self.inner.hot.put_state_batch(
-                ver_before,
-                reqs.iter()
-                    .zip(raw.iter())
-                    .filter_map(|(&(tid, k), v)| v.as_ref().map(|b| (tid, k.to_vec(), b.clone()))),
-            );
-        }
+        self.inner.hot.put_state_batch(
+            version,
+            reqs.iter()
+                .zip(raw.iter())
+                .filter_map(|(&(tid, k), v)| v.as_ref().map(|b| (tid, k.to_vec(), b.clone()))),
+        );
+        drop(published);
 
         let mut accts = Vec::with_capacity(addrs.len());
         for item in &raw[..addrs.len()] {
@@ -646,20 +654,20 @@ impl TempoDbEnv {
             reqs.push((stor_tid, k.as_slice()));
         }
 
-        let ver_before = self.inner.current_version.load(Ordering::Acquire);
+        let published = self.inner.publication.read();
+        let version = self.inner.head.read().number;
         let raw = self
             .inner
             .store
             .prewarm(&reqs)
             .map_err(|e| eyre::eyre!("evmdb-disk prewarm_hashed_state failed: {e}"))?;
-        if self.inner.current_version.load(Ordering::Acquire) == ver_before {
-            self.inner.hot.put_state_batch(
-                ver_before,
-                reqs.iter()
-                    .zip(raw.iter())
-                    .filter_map(|(&(tid, k), v)| v.as_ref().map(|b| (tid, k.to_vec(), b.clone()))),
-            );
-        }
+        self.inner.hot.put_state_batch(
+            version,
+            reqs.iter()
+                .zip(raw.iter())
+                .filter_map(|(&(tid, k), v)| v.as_ref().map(|b| (tid, k.to_vec(), b.clone()))),
+        );
+        drop(published);
 
         let mut accts = Vec::with_capacity(addrs.len());
         for item in &raw[..addrs.len()] {
@@ -695,163 +703,104 @@ impl TempoDbEnv {
     // Internal MVCC Helpers
     // =========================================================================
 
-    pub(crate) fn register_reader(&self) -> u64 {
-        let mut readers = self.inner.active_readers.lock();
-        let ver = self.inner.current_version.load(Ordering::Acquire);
-        *readers.entry(ver).or_insert(0) += 1;
-        ver
-    }
-
     pub(crate) fn unregister_reader(&self, txnid: u64) {
-        let oldest_remaining = {
-            let mut readers = self.inner.active_readers.lock();
-            if let Some(count) = readers.get_mut(&txnid) {
-                *count -= 1;
-                if *count == 0 {
-                    readers.remove(&txnid);
-                }
-            }
-            readers.keys().next().copied()
-        };
-
-        let mut undo = self.inner.undo_log.write();
-        match oldest_remaining {
-            None => undo.clear(),
-            Some(oldest) => {
-                while undo.front().is_some_and(|d| d.version <= oldest) {
-                    undo.pop_front();
-                }
+        let mut readers = self.inner.active_readers.lock();
+        if let Some(count) = readers.get_mut(&txnid) {
+            *count -= 1;
+            if *count == 0 {
+                readers.remove(&txnid);
             }
         }
     }
 
-    pub(crate) fn has_older_readers(&self, committed_before_version: u64) -> bool {
-        self.inner
-            .active_readers
-            .lock()
-            .keys()
-            .next()
-            .is_some_and(|&min_v| min_v <= committed_before_version)
-    }
-
-    /// Snapshot-isolated point lookup at `read_version` for an encoded `evmdb_key`.
     pub(crate) fn mvcc_get(
         &self,
-        read_version: u64,
-        disk_tid: u8,
-        dk: &[u8],
+        view: &Version,
+        table: u8,
+        key: &[u8],
     ) -> Result<Option<Vec<u8>>, DatabaseError> {
-        // Fast path when reader is at latest committed version: check bounded read-through cache
-        // first, then hit EvmdbDiskStore (L0 -> DRAM FingerprintIndex -> 512 B O_DIRECT NVMe).
-        if self.inner.current_version.load(Ordering::Acquire) == read_version {
-            if let Some(hit) = self.inner.hot.get_state(read_version, disk_tid, dk) {
-                return Ok(Some(hit));
-            }
-            let val = self
-                .inner
-                .store
-                .get(disk_tid, dk)
-                .map_err(|e| DatabaseError::Other(format!("evmdb-disk get failed: {e}")))?;
-            if self.inner.current_version.load(Ordering::Acquire) == read_version {
-                if let Some(ref bytes) = val {
-                    self.inner
-                        .hot
-                        .put_state(read_version, disk_tid, dk.to_vec(), bytes.clone());
-                }
-                return Ok(val);
-            }
+        if let Some(hit) = self.inner.hot.get_state(view.number, table, key) {
+            return Ok(Some(hit));
         }
-
-        // Snapshot path: check earliest undo delta with version > read_version.
-        let undo = self.inner.undo_log.read();
-        for delta in undo.iter() {
-            if delta.version <= read_version {
-                continue;
-            }
-            if let Some(prev) = delta.tables.get(&disk_tid).and_then(|t| t.get(dk)) {
-                return Ok(prev.clone());
-            }
+        let row = view
+            .disk
+            .first(table, key, Some(&next_lex_key(key)))
+            .map_err(|e| DatabaseError::Other(format!("read evmdb table {table}: {e}")))?;
+        if let Some((key, value)) = row {
+            self.inner
+                .hot
+                .put_state(view.number, table, key, value.clone());
+            Ok(Some(value))
+        } else {
+            Ok(None)
         }
-        // Key has not been mutated since read_version; read from store under shared undo lock.
-        self.inner
-            .store
-            .get(disk_tid, dk)
-            .map_err(|e| DatabaseError::Other(format!("evmdb-disk get failed: {e}")))
     }
 
-    /// Snapshot-isolated forward iterator over `[start, end)` at `read_version`, optionally
-    /// layered beneath an uncommitted `TableOverlay`.
+    /// Look up one successor without materializing the rest of a transaction's writes.
+    pub(crate) fn first(
+        &self,
+        view: &Version,
+        overlay: Option<&TableOverlay>,
+        table: u8,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<Option<EncodedRow>, DatabaseError> {
+        let read = |from: &[u8], until: Option<&[u8]>| {
+            view.disk
+                .first(table, from, until)
+                .map_err(|e| DatabaseError::Other(format!("seek evmdb table {table}: {e}")))
+        };
+        let Some(writes) = overlay else {
+            return read(start, end);
+        };
+        let mut lower = start;
+        let mut after;
+        for (k, v) in writes
+            .writes
+            .range::<[u8], _>((Bound::Included(start), Bound::Unbounded))
+        {
+            if end.is_some_and(|e| k.as_slice() >= e) {
+                break;
+            }
+            if !writes.cleared
+                && lower < k.as_slice()
+                && let Some(row) = read(lower, Some(k))?
+            {
+                return Ok(Some(row));
+            }
+            if let Some(value) = v {
+                return Ok(Some((k.clone(), value.clone())));
+            }
+            after = next_lex_key(k);
+            lower = &after;
+        }
+        if writes.cleared {
+            return Ok(None);
+        }
+        read(lower, end)
+    }
+
     pub(crate) fn mvcc_scan_forward(
         &self,
-        read_version: u64,
+        view: &Version,
         overlay: Option<&TableOverlay>,
-        disk_tid: u8,
+        table: u8,
         start: &[u8],
         end: Option<&[u8]>,
     ) -> Result<MergedForwardIter, DatabaseError> {
-        if let Some(ov) = overlay {
-            let ov_vec = ov.collect_range(start, end);
-            if ov.cleared {
-                return MergedForwardIter::new(Some(ov_vec), None, None);
-            }
-            let (undo_vec, disk_iter) =
-                self.open_undo_and_disk_scan(read_version, disk_tid, start, end)?;
-            return MergedForwardIter::new(Some(ov_vec), undo_vec, Some(disk_iter));
-        }
-
-        let (undo_vec, disk_iter) =
-            self.open_undo_and_disk_scan(read_version, disk_tid, start, end)?;
-        if undo_vec.is_none() {
-            MergedForwardIter::disk_only(disk_iter)
-        } else {
-            MergedForwardIter::new(None, undo_vec, Some(disk_iter))
-        }
-    }
-
-    fn open_undo_and_disk_scan(
-        &self,
-        read_version: u64,
-        disk_tid: u8,
-        start: &[u8],
-        end: Option<&[u8]>,
-    ) -> Result<(Option<Vec<(Vec<u8>, Option<Vec<u8>>)>>, evmdb_disk::RangeIter), DatabaseError> {
-        let undo = self.inner.undo_log.read();
-        let disk_iter = self
-            .inner
-            .store
-            .scan_range(disk_tid, start, end)
-            .map_err(|e| DatabaseError::Other(format!("evmdb-disk scan_range failed: {e}")))?;
-
-        let cur = self.inner.current_version.load(Ordering::Acquire);
-        if cur == read_version || undo.is_empty() {
-            return Ok((None, disk_iter));
-        }
-
-        let mut merged_undo: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
-        for delta in undo.iter() {
-            if delta.version <= read_version {
-                continue;
-            }
-            if let Some(tbl) = delta.tables.get(&disk_tid) {
-                let range = match end {
-                    Some(e) => {
-                        tbl.range::<[u8], _>((Bound::Included(start), Bound::Excluded(e)))
-                    }
-                    None => tbl.range::<[u8], _>((Bound::Included(start), Bound::Unbounded)),
-                };
-                for (k, v) in range {
-                    merged_undo.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-            }
-        }
-        drop(undo);
-
-        let undo_vec = if merged_undo.is_empty() {
+        let changes = overlay
+            .map(|ov| ov.collect_range(start, end))
+            .unwrap_or_default();
+        let disk = if overlay.is_some_and(|ov| ov.cleared) {
             None
         } else {
-            Some(merged_undo.into_iter().collect())
+            Some(
+                view.disk
+                    .scan_range(table, start, end)
+                    .map_err(|e| DatabaseError::Other(format!("scan evmdb table {table}: {e}")))?,
+            )
         };
-        Ok((undo_vec, disk_iter))
+        Ok(MergedForwardIter::new(changes, disk))
     }
 
     /// Waits for the automatic background flush started by [`Self::maybe_auto_checkpoint`],
@@ -883,7 +832,6 @@ impl TempoDbEnv {
             let cp_block = self.inner.store.checkpoint_block();
             let cp_hash = self.inner.store.checkpoint_hash();
             let cp_root = self.inner.store.state_root();
-            self.inner.l0_only_dup.write().clear();
             let handle = self
                 .inner
                 .store
@@ -896,163 +844,6 @@ impl TempoDbEnv {
         }
         Ok(())
     }
-
-    /// Fixed key length for standard `FixedDup` tables (returns `None` for other tables).
-    #[inline]
-    pub(crate) fn fixed_dup_key_len_for_tid(disk_tid: u8) -> Option<usize> {
-        if disk_tid == (Tables::PlainStorageState as u8) {
-            Some(20)
-        } else if disk_tid == (Tables::HashedStorages as u8) {
-            Some(32)
-        } else if disk_tid == (Tables::StorageChangeSets as u8) {
-            Some(28)
-        } else if disk_tid == (Tables::AccountChangeSets as u8) {
-            Some(8)
-        } else {
-            None
-        }
-    }
-
-    /// Attempts to answer `seek_by_key_subkey` from `l0_only_dup` when `read_version` is latest
-    /// and `(disk_tid, key_prefix)` is known to have zero on-disk slab entries.
-    ///
-    /// Returns `Some(result)` if answered from the L0-only cache, or `None` if the key prefix
-    /// may have entries in on-disk slabs.
-    pub(crate) fn try_l0_only_dup_seek(
-        &self,
-        read_version: u64,
-        overlay: Option<&TableOverlay>,
-        disk_tid: u8,
-        key_prefix: &[u8],
-        start_dk: &[u8],
-    ) -> Option<Option<(Vec<u8>, Vec<u8>)>> {
-        if self.inner.current_version.load(Ordering::Acquire) != read_version {
-            return None;
-        }
-        let undo = self.inner.undo_log.read();
-        if self.inner.current_version.load(Ordering::Acquire) != read_version {
-            return None;
-        }
-        let cache = self.inner.l0_only_dup.read();
-        let base_map = cache.get(&(disk_tid, key_prefix.to_vec()))?;
-
-        // Fast path: no overlay (RO cursor or untouched table in RW tx).
-        let Some(ov) = overlay else {
-            let found = base_map
-                .range::<[u8], _>((Bound::Included(start_dk), Bound::Unbounded))
-                .next()
-                .map(|(k, v)| (k.clone(), v.clone()));
-            drop(cache);
-            drop(undo);
-            return Some(found);
-        };
-
-        let end = prefix_exclusive_end(key_prefix);
-        if ov.cleared {
-            let range = match end.as_deref() {
-                Some(e) => ov
-                    .writes
-                    .range::<[u8], _>((Bound::Included(start_dk), Bound::Excluded(e))),
-                None => ov
-                    .writes
-                    .range::<[u8], _>((Bound::Included(start_dk), Bound::Unbounded)),
-            };
-            for (k, v) in range {
-                if let Some(val) = v {
-                    return Some(Some((k.clone(), val.clone())));
-                }
-            }
-            return Some(None);
-        }
-
-        // Merge overlay range and base_map range to find the first live key >= start_dk.
-        let mut ov_iter = match end.as_deref() {
-            Some(e) => ov
-                .writes
-                .range::<[u8], _>((Bound::Included(start_dk), Bound::Excluded(e))),
-            None => ov
-                .writes
-                .range::<[u8], _>((Bound::Included(start_dk), Bound::Unbounded)),
-        };
-        let mut base_iter = base_map.range::<[u8], _>((Bound::Included(start_dk), Bound::Unbounded));
-        let mut o_next = ov_iter.next();
-        let mut b_next = base_iter.next();
-        loop {
-            match (o_next, b_next) {
-                (None, None) => return Some(None),
-                (Some((ok, ov_val)), None) => {
-                    if let Some(v) = ov_val {
-                        return Some(Some((ok.clone(), v.clone())));
-                    }
-                    o_next = ov_iter.next();
-                }
-                (None, Some((bk, bv))) => {
-                    return Some(Some((bk.clone(), bv.clone())));
-                }
-                (Some((ok, ov_val)), Some((bk, bv))) => match ok.cmp(bk) {
-                    std::cmp::Ordering::Less => {
-                        if let Some(v) = ov_val {
-                            return Some(Some((ok.clone(), v.clone())));
-                        }
-                        o_next = ov_iter.next();
-                    }
-                    std::cmp::Ordering::Equal => {
-                        if let Some(v) = ov_val {
-                            return Some(Some((ok.clone(), v.clone())));
-                        }
-                        o_next = ov_iter.next();
-                        b_next = base_iter.next();
-                    }
-                    std::cmp::Ordering::Greater => {
-                        return Some(Some((bk.clone(), bv.clone())));
-                    }
-                },
-            }
-        }
-    }
-
-    /// Marks `(disk_tid, key_prefix)` as having ZERO on-disk entries after verifying emptiness
-    /// under the shared undo lock so future misses never re-open `SlabCursor`.
-    pub(crate) fn maybe_mark_dup_prefix_empty_on_disk(
-        &self,
-        read_version: u64,
-        disk_tid: u8,
-        key_prefix: &[u8],
-    ) {
-        if self.inner.current_version.load(Ordering::Acquire) != read_version {
-            return;
-        }
-        let undo = self.inner.undo_log.read();
-        if self.inner.current_version.load(Ordering::Acquire) != read_version {
-            return;
-        }
-        let end = prefix_exclusive_end(key_prefix);
-        if let Ok(mut it) = self
-            .inner
-            .store
-            .scan_range(disk_tid, key_prefix, end.as_deref())
-            && it.next().is_none()
-        {
-            self.inner
-                .l0_only_dup
-                .write()
-                .entry((disk_tid, key_prefix.to_vec()))
-                .or_default();
-        }
-        drop(undo);
-    }
-
-    /// Helper used by `TableSchema::FixedDup` to compute exclusive prefix bounds.
-    #[allow(dead_code)]
-    pub(crate) fn dup_key_bounds(
-        schema: TableSchema,
-        custom_prefix: &[u8],
-        key: &[u8],
-    ) -> (Vec<u8>, Option<Vec<u8>>) {
-        let p = schema.encode_key_prefix(custom_prefix, key);
-        let end = prefix_exclusive_end(&p);
-        (p, end)
-    }
 }
 
 impl Database for TempoDbEnv {
@@ -1060,13 +851,15 @@ impl Database for TempoDbEnv {
     type TXMut = TempoDbTxMut;
 
     fn tx(&self) -> Result<Self::TX, DatabaseError> {
-        let read_version = self.register_reader();
+        let mut readers = self.inner.active_readers.lock();
+        let read_version = self.inner.head.read().clone();
+        *readers.entry(read_version.number).or_default() += 1;
         Ok(TempoDbTx::new(self.clone(), read_version))
     }
 
     fn tx_mut(&self) -> Result<Self::TXMut, DatabaseError> {
         let permit = WriterPermit::acquire(self.inner.clone());
-        let base_version = self.inner.current_version.load(Ordering::Acquire);
+        let base_version = self.inner.head.read().clone();
         Ok(TempoDbTxMut::new(self.clone(), base_version, permit))
     }
 
@@ -1079,7 +872,7 @@ impl Database for TempoDbEnv {
     }
 
     fn last_txnid(&self) -> Option<u64> {
-        Some(self.inner.current_version.load(Ordering::Acquire))
+        Some(self.inner.head.read().number)
     }
 }
 

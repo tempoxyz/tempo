@@ -1,10 +1,5 @@
-//! Lightweight `tempodb_hot::CodeCache` + bounded read-through cache for `TempoDbEnv`.
-//!
-//! Cold reads go through `evmdb-disk::EvmdbDiskStore` (512 B `O_DIRECT` NVMe slabs via `io_uring`).
-//! Promoting just-read state entries into a strictly bounded (64K-entry) read-through cache
-//! eliminates redundant QD=1 NVMe re-reads when Reth's `write_state` / `write_hashed_state`
-//! probes the exact same slots 10 ms later in the same block, while keeping memory strictly
-//! bounded and 100% MVCC-consistent.
+//! Bounded cache for bytecode and current state. Older readers bypass it
+//! and use the snapshot they pinned when they opened their transaction.
 
 use std::{
     collections::HashMap,
@@ -62,16 +57,12 @@ impl HotStateCache {
     }
 
     #[inline]
-    pub(crate) fn set_version(&self, new_version: u64) {
-        self.version.store(new_version, Ordering::Release);
-    }
-
-    #[inline]
-    pub(crate) fn insert_bytecode(&self, key: &[u8], val: &[u8]) {
-        if key.len() == 32 {
-            let mut h = [0u8; 32];
-            h.copy_from_slice(key);
-            let _ = self.code_cache.write().insert(H256(h), val);
+    pub(crate) fn insert_bytecode(&self, version: u64, key: &[u8], val: &[u8]) {
+        let mut cache = self.code_cache.write();
+        if self.is_current(version)
+            && let Ok(hash) = <[u8; 32]>::try_from(key)
+        {
+            let _ = cache.insert(H256(hash), val);
         }
     }
 
@@ -143,13 +134,16 @@ impl HotStateCache {
         }
     }
 
-    /// Applies committed mutations atomically (called under `undo_log.write()` before bumping version).
+    /// Retire the old version before updating the cache. No reader can see
+    /// the new version until the writer publishes its snapshot.
     pub(crate) fn apply_commit_batch(
         &self,
+        version: u64,
         cleared_tids: &[u8],
         batch: &[(u8, Vec<u8>, Option<Vec<u8>>)],
     ) {
         let mut guard = self.read_cache.write();
+        self.version.store(version, Ordering::Release);
         if !cleared_tids.is_empty() && !guard.is_empty() {
             guard.retain(|(tid, _), _| !cleared_tids.contains(tid));
         }

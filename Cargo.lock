@@ -5122,6 +5122,7 @@ name = "evmdb-disk"
 version = "0.1.0"
 dependencies = [
  "imbl",
+ "memmap2",
  "tempodb-io",
  "tempodb-pages",
  "tempodb-primitives",

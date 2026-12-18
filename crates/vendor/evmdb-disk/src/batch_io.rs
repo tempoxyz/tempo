@@ -2,7 +2,7 @@
 //!
 //! Uses one `UringIo` (or `PreadIo`) engine per calling thread so Linux
 //! `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN` rings run with zero
-//! cross-thread contention and never hit `-EEXIST`. Fires up to 4096 512 B `O_DIRECT`
+//! cross-thread contention and never hit `-EEXIST`. Fires up to 4096 4 KiB `O_DIRECT`
 //! reads in ONE batched `submit_and_wait` submission.
 
 use crate::slab::SLAB_HEADER_BYTES;
@@ -13,9 +13,9 @@ use std::thread::ThreadId;
 use tempodb_io::{Completion, FileId, IoEngine, IoOp, PreadIo};
 #[cfg(target_os = "linux")]
 use tempodb_io::{UringConfig, UringIo};
-use tempodb_primitives::{Error, PAGE_SIZE, Result, SECTOR_SIZE};
+use tempodb_primitives::{Error, PAGE_SIZE, Result};
 
-/// Maximum single-submission batch depth for 512 B `O_DIRECT` reads.
+/// Maximum single-submission batch depth for 4 KiB `O_DIRECT` reads.
 pub const MAX_IO_BATCH_SIZE: usize = 4096;
 /// Number of fixed file slots per `UringIo` / `PreadIo` instance.
 const SLOTS_PER_BANK: usize = 16;
@@ -195,7 +195,7 @@ impl ThreadIoState {
         mut visitor: F,
     ) -> Result<()>
     where
-        F: FnMut(usize, &[u8; SECTOR_SIZE]) -> Result<()>,
+        F: FnMut(usize, &[u8; PAGE_SIZE]) -> Result<()>,
     {
         if requests.is_empty() {
             return Ok(());
@@ -242,7 +242,7 @@ impl ThreadIoState {
         visitor: &mut F,
     ) -> Result<()>
     where
-        F: FnMut(usize, &[u8; SECTOR_SIZE]) -> Result<()>,
+        F: FnMut(usize, &[u8; PAGE_SIZE]) -> Result<()>,
     {
         let bank = &mut self.banks[bank_idx];
         let max_chunk = bank.engine.buf_count();
@@ -253,10 +253,15 @@ impl ThreadIoState {
             for j in 0..chunk {
                 let (_, fid, sector_idx, _) = items[offset + j];
                 let byte_off =
-                    (SLAB_HEADER_BYTES as u64) + (sector_idx as u64) * (SECTOR_SIZE as u64);
+                    (SLAB_HEADER_BYTES as u64) + (sector_idx as u64) * (PAGE_SIZE as u64);
                 // Store j as OpId so out-of-order CQEs map directly back to items[offset + j] and buf_idx j.
-                self.ops_scratch
-                    .push(IoOp::read_subpage(j as u64, fid, byte_off, j as u16));
+                self.ops_scratch.push(IoOp::read(
+                    j as u64,
+                    fid,
+                    byte_off,
+                    PAGE_SIZE as u32,
+                    j as u16,
+                ));
             }
             self.cqes_scratch
                 .resize(chunk, Completion { id: 0, res: 0 });
@@ -274,20 +279,20 @@ impl ThreadIoState {
                 if cqe.res < 0 {
                     return Err(Error::Io {
                         errno: -cqe.res,
-                        context: "batch_io read_subpage",
+                        context: "batch_io read page",
                     });
                 }
-                if cqe.res as usize != SECTOR_SIZE {
+                if cqe.res as usize != PAGE_SIZE {
                     return Err(Error::Io {
                         errno: 5,
-                        context: "batch_io short 512B read",
+                        context: "batch_io short 4 KiB read",
                     });
                 }
                 let j = cqe.id as usize;
                 let dst_idx = items[offset + j].3;
-                let sector_ref: &[u8; SECTOR_SIZE] = bank.engine.buf(j as u16)[..SECTOR_SIZE]
+                let sector_ref: &[u8; PAGE_SIZE] = bank.engine.buf(j as u16)[..PAGE_SIZE]
                     .try_into()
-                    .map_err(|_| Error::Corrupt("fixed buffer smaller than 512 B"))?;
+                    .map_err(|_| Error::Corrupt("fixed buffer smaller than 4 KiB"))?;
                 visitor(dst_idx, sector_ref)?;
             }
             offset += chunk;
@@ -307,10 +312,9 @@ impl ThreadIoState {
     ) -> Result<Vec<u8>> {
         let (b_idx, fid) = self.ensure_slab_open(slab_id, active_paths, batch_size, o_direct)?;
         let bank = &mut self.banks[b_idx];
-        let total_bytes = sector_count * SECTOR_SIZE;
+        let total_bytes = sector_count * PAGE_SIZE;
         let mut out = vec![0u8; total_bytes];
         let max_chunk_ops = bank.engine.buf_count();
-        let sectors_per_slot = PAGE_SIZE / SECTOR_SIZE; // 8
 
         let mut sec_done = 0usize;
         while sec_done < sector_count {
@@ -318,14 +322,13 @@ impl ThreadIoState {
             let mut slot_lens = Vec::new();
             let mut slot = 0usize;
             while sec_done < sector_count && slot < max_chunk_ops {
-                let take_secs = (sector_count - sec_done).min(sectors_per_slot);
-                let len = (take_secs * SECTOR_SIZE) as u32;
+                let len = PAGE_SIZE as u32;
                 let byte_off = (SLAB_HEADER_BYTES as u64)
-                    + ((start_sector as u64) + (sec_done as u64)) * (SECTOR_SIZE as u64);
+                    + ((start_sector as u64) + (sec_done as u64)) * (PAGE_SIZE as u64);
                 self.ops_scratch
                     .push(IoOp::read(slot as u64, fid, byte_off, len, slot as u16));
-                slot_lens.push((sec_done * SECTOR_SIZE, len as usize));
-                sec_done += take_secs;
+                slot_lens.push((sec_done * PAGE_SIZE, len as usize));
+                sec_done += 1;
                 slot += 1;
             }
             let n_ops = self.ops_scratch.len();
@@ -433,11 +436,11 @@ impl BatchIoReader {
         Ok(guard.backend)
     }
 
-    /// Zero-copy batched 512 B `O_DIRECT` read: invokes `visitor(req_idx, sector)` directly
+    /// Zero-copy batched 4 KiB `O_DIRECT` read: invokes `visitor(req_idx, sector)` directly
     /// on the `UringIo` DMA buffer slots with zero intermediate sector allocation or memcpy.
     pub fn visit_sectors_batch<F>(&self, requests: &[(u64, u32)], visitor: F) -> Result<()>
     where
-        F: FnMut(usize, &[u8; SECTOR_SIZE]) -> Result<()>,
+        F: FnMut(usize, &[u8; PAGE_SIZE]) -> Result<()>,
     {
         if requests.is_empty() {
             return Ok(());
@@ -459,10 +462,10 @@ impl BatchIoReader {
         )
     }
 
-    /// Read a batch of `(slab_id, sector_idx)` 512 B sectors in ONE batched `io_uring`
+    /// Read a batch of `(slab_id, sector_idx)` 4 KiB sectors in ONE batched `io_uring`
     /// `O_DIRECT` submission (up to `max_batch_size` = 4096 ops per submit).
-    pub fn read_sectors_batch(&self, requests: &[(u64, u32)]) -> Result<Vec<[u8; SECTOR_SIZE]>> {
-        let mut out = vec![[0u8; SECTOR_SIZE]; requests.len()];
+    pub fn read_sectors_batch(&self, requests: &[(u64, u32)]) -> Result<Vec<[u8; PAGE_SIZE]>> {
+        let mut out = vec![[0u8; PAGE_SIZE]; requests.len()];
         self.visit_sectors_batch(requests, |idx, sec| {
             out[idx] = *sec;
             Ok(())
@@ -470,9 +473,9 @@ impl BatchIoReader {
         Ok(out)
     }
 
-    /// Read a single 512 B sector via the calling thread's `O_DIRECT` engine.
-    pub fn read_sector(&self, slab_id: u64, sector_idx: u32) -> Result<[u8; SECTOR_SIZE]> {
-        let mut out = [0u8; SECTOR_SIZE];
+    /// Read a single 4 KiB sector via the calling thread's `O_DIRECT` engine.
+    pub fn read_sector(&self, slab_id: u64, sector_idx: u32) -> Result<[u8; PAGE_SIZE]> {
+        let mut out = [0u8; PAGE_SIZE];
         self.visit_sectors_batch(&[(slab_id, sector_idx)], |_, sec| {
             out = *sec;
             Ok(())

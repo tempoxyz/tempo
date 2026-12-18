@@ -981,9 +981,8 @@ const NODE_MAX_L0_BYTES: u64 = 1024 * 1024 * 1024;
 /// Without compaction every checkpoint flush adds a slab and a superblock holds at most 96, so L0
 /// is flushed at 1 GiB rather than 64 MiB.
 ///
-/// Slab files are read with buffered I/O unless `TEMPO_STORAGE_V3_O_DIRECT=1` is set: the store
-/// reads single 512 B sectors, which `O_DIRECT` rejects with `EINVAL` on devices with 4 KiB
-/// logical blocks.
+/// Transaction cursors map immutable 4 KiB pages. `TEMPO_STORAGE_V3_O_DIRECT=1` selects
+/// direct I/O for raw and batched prewarm requests, not for cursor reads.
 fn storage_v3_node_config() -> reth_tempodb::TempoDbConfig {
     let o_direct = std::env::var("TEMPO_STORAGE_V3_O_DIRECT").is_ok_and(|v| v == "1");
     reth_tempodb::TempoDbConfig::default()
@@ -997,9 +996,8 @@ fn storage_v3_node_config() -> reth_tempodb::TempoDbConfig {
 /// (`--storage.v3`) directory at `evmdb_dir`, leaving `static_files/`, `rocksdb/`, and
 /// `db/mdbx.dat` completely untouched.
 ///
-/// Streams all canonical state, history, changeset, header/body/tx/receipt, and metadata tables
-/// while skipping `AccountsTrie` and `StoragesTrie` (zero trie DB under `--storage.v3`), then
-/// flushes an immutable slab checkpoint and dual-slot CRC32C `evmdb.superblock`.
+/// Copies the packed trie tables along with the hashed state so reth can compute
+/// incremental roots. Publishes the directory only after the checkpoint is durable.
 pub fn migrate_v2_to_v3(
     mdbx_dir: &std::path::Path,
     evmdb_dir: &std::path::Path,
@@ -1354,7 +1352,7 @@ pub fn migrate_v2_to_v3(
         )
     })?;
 
-    // Stream canonical state tables (zero AccountsTrie / StoragesTrie writes).
+    // The smaller tables go through the normal write path.
     let plain_accounts = stream_table::<tables::PlainAccountState>(&mdbx_tx, &tempodb)
         .wrap_err("failed migrating PlainAccountState")?;
     let plain_storages = stream_table::<tables::PlainStorageState>(&mdbx_tx, &tempodb)
@@ -2193,7 +2191,7 @@ mod tests {
             transaction::{DbTx, DbTxMut},
         };
         use reth_primitives_traits::{Account, StorageEntry};
-        use reth_trie_common::{BranchNodeCompact, Nibbles, StoredNibbles};
+        use reth_trie_common::{BranchNodeCompact, PackedStorageTrieEntry, PackedStoredNibbles};
 
         let tmp = tempfile::tempdir().unwrap();
         let mdbx_dir = tmp.path().join("db");
@@ -2204,6 +2202,12 @@ mod tests {
         let addr = Address::repeat_byte(0x42);
         let hashed_addr = alloy_primitives::keccak256(addr);
         let slot = B256::with_last_byte(7);
+        let account_path = PackedStoredNibbles::from(vec![1, 2]);
+        let branch = BranchNodeCompact::new(3, 1, 1, vec![B256::repeat_byte(0xcd)], None);
+        let storage_node = PackedStorageTrieEntry {
+            nibbles: vec![4, 5, 6].into(),
+            node: branch.clone(),
+        };
         let acct = Account {
             nonce: 9,
             balance: U256::from(123_456u64),
@@ -2237,11 +2241,10 @@ mod tests {
                 },
             )
             .unwrap();
-            tx.put::<tables::AccountsTrie>(
-                StoredNibbles(Nibbles::from_nibbles_unchecked([1, 2])),
-                BranchNodeCompact::new(0, 0, 0, Vec::new(), None),
-            )
-            .unwrap();
+            tx.put::<tables::PackedAccountsTrie>(account_path.clone(), branch.clone())
+                .unwrap();
+            tx.put::<tables::PackedStoragesTrie>(hashed_addr, storage_node.clone())
+                .unwrap();
             tx.put::<tables::CanonicalHeaders>(5, B256::repeat_byte(0xaa))
                 .unwrap();
             tx.commit().unwrap();
@@ -2250,7 +2253,7 @@ mod tests {
 
         super::migrate_v2_to_v3(&mdbx_dir, &evmdb_dir, &static_files_dir).unwrap();
 
-        // Verify evmdb.superblock exists, mdbx.dat is untouched, state matches, and trie DB is empty.
+        // The source stays intact and both trie tables survive the import.
         assert!(evmdb_dir.join(reth_tempodb::SUPERBLOCK_FILENAME).exists());
         assert_eq!(
             std::fs::metadata(mdbx_dir.join("mdbx.dat")).unwrap().len(),
@@ -2271,7 +2274,20 @@ mod tests {
             cur.seek_by_key_subkey(addr, slot).unwrap().unwrap().value,
             U256::from(999u64)
         );
-        assert_eq!(ro.entries::<tables::AccountsTrie>().unwrap(), 0);
-        assert_eq!(ro.entries::<tables::StoragesTrie>().unwrap(), 0);
+        assert_eq!(
+            ro.get::<tables::PackedAccountsTrie>(account_path).unwrap(),
+            Some(branch)
+        );
+        assert_eq!(
+            ro.get::<tables::PackedStoragesTrie>(hashed_addr).unwrap(),
+            Some(storage_node)
+        );
+        assert_eq!(
+            ro.get::<tables::HashedStorages>(hashed_addr).unwrap(),
+            Some(StorageEntry {
+                key: alloy_primitives::keccak256(slot),
+                value: U256::from(999u64),
+            })
+        );
     }
 }

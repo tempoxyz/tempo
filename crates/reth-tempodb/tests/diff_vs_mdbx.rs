@@ -676,8 +676,8 @@ fn sign_tip20_tx(
     let tx = TempoTransaction {
         chain_id,
         fee_token: Some(PATH_USD_ADDRESS),
-        max_priority_fee_per_gas: TEMPO_T1_BASE_FEE as u128,
-        max_fee_per_gas: (TEMPO_T1_BASE_FEE as u128) * 2,
+        max_priority_fee_per_gas: u128::from(TEMPO_T1_BASE_FEE),
+        max_fee_per_gas: u128::from(TEMPO_T1_BASE_FEE) * 2,
         gas_limit: 500_000,
         calls: vec![Call {
             to: TxKind::Call(PATH_USD_ADDRESS),
@@ -720,11 +720,27 @@ where
 
 #[test]
 fn real_tempo_node_genesis_exec_state_root_and_restart_vs_mdbx() {
+    compare_tempo_roots(TempoDbConfig::default());
+}
+
+#[test]
+fn incremental_reth_roots_and_checkpoints_match_mdbx() {
+    compare_tempo_roots(
+        TempoDbConfig::default()
+            .with_skip_trie_writes(false)
+            .with_o_direct(false)
+            .with_checkpoint_interval_commits(2)
+            .with_l1_compaction_trigger(0),
+    );
+}
+
+fn compare_tempo_roots(config: TempoDbConfig) {
     let dir_mdbx = TempDir::new().unwrap();
     let dir_tdb = TempDir::new().unwrap();
 
     let mdbx_db = open_mdbx(&dir_mdbx.path().join("db"));
-    let tdb_env = Arc::new(TempoDbEnv::open(&dir_tdb.path().join("db")).unwrap());
+    let tdb_env =
+        Arc::new(TempoDbEnv::open_with_config(dir_tdb.path().join("db"), config.clone()).unwrap());
 
     let mdbx_factory = make_provider_factory(mdbx_db, dir_mdbx.path());
     let tdb_factory = make_provider_factory(tdb_env.clone(), dir_tdb.path());
@@ -882,7 +898,7 @@ fn real_tempo_node_genesis_exec_state_root_and_restart_vs_mdbx() {
                 .unwrap();
             let r3_root = parallel_root.apply_hashed_post_state(&hashed).unwrap();
 
-            let mut hdr = header_template.clone();
+            let mut hdr = header_template;
             hdr.inner.state_root = root;
             hdr.inner.gas_used = output.result.gas_used;
             let sealed = SealedBlock::seal_slow(TempoBlock {
@@ -939,7 +955,8 @@ fn real_tempo_node_genesis_exec_state_root_and_restart_vs_mdbx() {
         "TempoDbEnv must never create mdbx.dat"
     );
 
-    let tdb_reopened = Arc::new(TempoDbEnv::open(&dir_tdb.path().join("db")).unwrap());
+    let tdb_reopened =
+        Arc::new(TempoDbEnv::open_with_config(dir_tdb.path().join("db"), config).unwrap());
     let tdb_factory2 = make_provider_factory(tdb_reopened, dir_tdb.path());
     let tdb_provider2 = BlockchainProvider::new(tdb_factory2).unwrap();
 

@@ -1,16 +1,10 @@
-//! Physical-limit on-disk NVMe KV & slab store for evmdb (zero external crates).
+//! EVMDB stores sorted rows in immutable, checksummed 4 KiB pages.
+//! Imported slabs use a sparse page directory. Overlapping checkpoint
+//! slabs also index individual keys for batched reads.
 //!
-//! Architecture:
-//! - `l0`: 256-shard multi-block coalescing DRAM memtable + EngineTree `ForkOverlayStack`.
-//! - `slab`: Immutable sorted 512 B sector-aligned CRC32C data slabs + streaming `SlabCursor`.
-//! - `index`: Compact 8 B/slot open-addressed DRAM `FingerprintIndex` (0 disk index reads,
-//!   1.00x 512 B `O_DIRECT` NVMe read per cold lookup).
-//! - `batch_io`: Per-thread batched `io_uring` `O_DIRECT` reader (up to 4096 512 B reads in
-//!   one submission) with automatic `PreadIo` fallback.
-//! - `superblock`: Dual-slot 4 KiB CRC32C `evmdb.superblock` with torn-write recovery.
-//! - `store`: Zero-WAL Option B checkpointer (`checkpoint_block <= static_file_tip`),
-//!   background non-blocking flush, leveled L1->L2 compaction with tombstone GC, and
-//!   k-way streaming range/prefix iterators.
+//! A reader pins the current runs and the ordered maps of unflushed writes.
+//! Compaction unlinks obsolete files only after publishing the new superblock.
+//! Existing cursors can still read from their mappings.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
@@ -18,6 +12,7 @@
 pub mod batch_io;
 pub mod index;
 pub mod l0;
+mod packed;
 pub mod slab;
 pub mod store;
 pub mod superblock;
@@ -32,8 +27,8 @@ pub use slab::{
     WrittenSlab, lookup_in_sector, open_slab, slab_filename, slab_path, write_slab,
 };
 pub use store::{
-    CheckpointReceipt, CompactionStats, EvmdbDiskStore, FlushHandle, RangeIter, StoreConfig,
-    TelemetrySnapshot,
+    CheckpointReceipt, CompactionStats, EvmdbDiskStore, FlushHandle, RangeIter, ReadSnapshot,
+    StoreConfig, TelemetrySnapshot,
 };
 pub use superblock::{
     DISK_SUPERBLOCK_MAGIC, DISK_SUPERBLOCK_VERSION, DiskSuperblock, MAX_SUPERBLOCK_SLABS,

@@ -1,10 +1,5 @@
-//! Table ID mapping and order-preserving key/value encoding for `evmdb-disk`.
-//!
-//! Fixed-schema `DUPSORT` tables (`PlainStorageState`, `HashedStorages`, `StorageChangeSets`,
-//! `AccountChangeSets`) pack `[key || subkey]` into the `evmdb-disk` key and store only the
-//! remaining value tail in the `evmdb-disk` value. This preserves exact MDBX `DUPSORT`
-//! lexicographical ordering while enabling 1.00x 512 B `O_DIRECT` point lookups and batched
-//! `io_uring` prewarm via `EvmdbDiskStore::get` / `get_batch`.
+//! Order-preserving table keys for EVMDB. A fixed-width duplicate key
+//! includes its subkey so a cursor can seek by account and slot together.
 
 use reth_db_api::{Tables, table::Table};
 
@@ -224,29 +219,6 @@ impl TableSchema {
         }
     }
 
-    /// Returns the exact `evmdb_key` for an exact `O_DIRECT` point lookup on `FixedDup`.
-    #[inline]
-    pub(crate) fn fixed_dup_point_key(
-        self,
-        custom_prefix: &[u8],
-        key: &[u8],
-        subkey: &[u8],
-    ) -> Option<Vec<u8>> {
-        match self {
-            Self::FixedDup {
-                key_len,
-                subkey_len,
-            } if key.len() == key_len && subkey.len() == subkey_len => {
-                let mut dk = Vec::with_capacity(custom_prefix.len() + key_len + subkey_len);
-                dk.extend_from_slice(custom_prefix);
-                dk.extend_from_slice(key);
-                dk.extend_from_slice(subkey);
-                Some(dk)
-            }
-            _ => None,
-        }
-    }
-
     /// Returns the encoded `evmdb_key` prefix matching all duplicates of `key` extracted from an
     /// existing encoded `evmdb_key`.
     pub(crate) fn dup_prefix_of_disk_key(
@@ -365,21 +337,6 @@ pub(crate) fn min_end_bound(a: Option<Vec<u8>>, b: Option<Vec<u8>>) -> Option<Ve
         (None, Some(y)) => Some(y),
         (None, None) => None,
     }
-}
-
-/// Computes a narrowed exclusive upper bound bumping byte `idx` of `key` (for subkey bucket probes).
-pub(crate) fn bump_byte_at(key: &[u8], idx: usize) -> Option<Vec<u8>> {
-    if idx >= key.len() {
-        return None;
-    }
-    for i in (0..=idx).rev() {
-        if key[i] < 0xFF {
-            let mut end = key[..=i].to_vec();
-            end[i] += 1;
-            return Some(end);
-        }
-    }
-    None
 }
 
 /// Encodes a reth table entry into the `(disk table id, key, value)` triple stored in
