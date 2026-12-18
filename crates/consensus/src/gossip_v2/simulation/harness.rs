@@ -188,7 +188,6 @@ impl CertificateMailbox for Driver {
 struct Control {
     node: usize,
     observations: Arc<Mutex<Observations>>,
-    disconnects: mpsc::UnboundedSender<(usize, usize)>,
 }
 
 impl PeerControl for Control {
@@ -197,14 +196,6 @@ impl PeerControl for Control {
             .lock()
             .penalized
             .push((self.node, node_of(peer)));
-    }
-
-    fn disconnect(&self, peer: B512) {
-        let pair = (self.node, node_of(peer));
-        self.observations.lock().disconnected.push(pair);
-        self.disconnects
-            .send(pair)
-            .expect("the scenario outlives its nodes");
     }
 }
 
@@ -303,10 +294,10 @@ pub(super) struct Simulation {
     nodes: Vec<Node>,
     generation: u64,
     observations: Arc<Mutex<Observations>>,
-    /// Hands each node's requests to close a connection to the scenario.
-    disconnects: mpsc::UnboundedSender<(usize, usize)>,
-    /// Each `(node, peer)` connection a node asked to close.
-    to_disconnect: mpsc::UnboundedReceiver<(usize, usize)>,
+    /// Hands each node's requests to close a session to the scenario.
+    disconnects: mpsc::UnboundedSender<(usize, Session)>,
+    /// Each session a node asked to close.
+    to_disconnect: mpsc::UnboundedReceiver<(usize, Session)>,
     /// The latest round the validators produced, for adversaries to follow.
     views: watch::Sender<u64>,
     certificate: (wire::Scheme, usize),
@@ -391,32 +382,45 @@ impl Simulation {
         });
 
         let observations = Arc::clone(&self.observations);
+        let closed = Arc::clone(&self.observations);
+        let disconnects = self.disconnects.clone();
         let sender = Mutex::new(sender);
-        let sender = TransportSender::new(move |peer, _delivery, frame: Bytes| {
-            {
-                let mut observations = observations.lock();
-                match wire::decode(&frame) {
-                    Ok(wire::Message::Finalization(_)) => {
-                        *observations.sent.entry(node).or_default() += 1
+        let sender = TransportSender::new(
+            move |peer, _delivery, frame: Bytes| {
+                {
+                    let mut observations = observations.lock();
+                    match wire::decode(&frame) {
+                        Ok(wire::Message::Finalization(_)) => {
+                            *observations.sent.entry(node).or_default() += 1
+                        }
+                        Ok(wire::Message::Get { .. }) => {
+                            *observations.requested.entry(node).or_default() += 1
+                        }
+                        Ok(wire::Message::Graft) => {
+                            observations.grafted.entry(node).or_default().push(peer)
+                        }
+                        _ => {}
                     }
-                    Ok(wire::Message::Get { .. }) => {
-                        *observations.requested.entry(node).or_default() += 1
-                    }
-                    Ok(wire::Message::Graft) => {
-                        observations.grafted.entry(node).or_default().push(peer)
-                    }
-                    _ => {}
                 }
-            }
-            let mut payload = IoBufs::from(frame.0);
-            payload.prepend(peer.generation.encode().into());
-            sender.lock().send(
-                Recipients::One(identity(node_of(peer.peer_id))),
-                payload,
-                false,
-            );
-            Ok(())
-        });
+                let mut payload = IoBufs::from(frame.0);
+                payload.prepend(peer.generation.encode().into());
+                sender.lock().send(
+                    Recipients::One(identity(node_of(peer.peer_id))),
+                    payload,
+                    false,
+                );
+                Ok(())
+            },
+            move |peer| {
+                closed
+                    .lock()
+                    .disconnected
+                    .push((node, node_of(peer.peer_id)));
+                disconnects
+                    .send((node, peer))
+                    .expect("the scenario outlives its nodes");
+            },
+        );
 
         self.nodes.push(Node {
             events: Some(events),
@@ -516,7 +520,6 @@ impl Simulation {
         Control {
             node,
             observations: Arc::clone(&self.observations),
-            disconnects: self.disconnects.clone(),
         }
     }
 
@@ -694,9 +697,15 @@ impl Simulation {
         }
     }
 
+    /// Closes the sessions that nodes asked to close. A session the nodes
+    /// have already replaced stays up, as it does on a real connection.
     async fn apply_disconnects(&mut self) {
-        while let Ok((a, b)) = self.to_disconnect.try_recv() {
-            self.disconnect(a, b).await;
+        while let Ok((node, peer)) = self.to_disconnect.try_recv() {
+            let other = node_of(peer.peer_id);
+            let current = self.nodes[node].neighbors.lock().get(&other).copied();
+            if current == Some(peer) {
+                self.disconnect(node, other).await;
+            }
         }
     }
 

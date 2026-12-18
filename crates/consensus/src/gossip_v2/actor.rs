@@ -329,7 +329,7 @@ pub(crate) struct Config<K, P, M = crate::alias::marshal::Mailbox> {
     pub(crate) epoch_strategy: FixedEpocher,
     /// Finalized height processed before marshal starts reporting updates.
     pub(crate) finalized_floor: Height,
-    /// Reputation and connection control for peers that misbehave.
+    /// Reputation of peers that misbehave.
     pub(crate) peer_control: P,
     /// Capability used to verify and process inbound peer certificates.
     pub(crate) driver: K,
@@ -1484,8 +1484,11 @@ where
         self.metrics.penalties.inc();
     }
 
+    /// Closes the connection behind `peer` and leaves the peer's reputation
+    /// alone. The peer may connect again, and a connection it has already
+    /// replaced this one with stays up.
     fn disconnect(&mut self, peer: Session) {
-        self.config.peer_control.disconnect(peer.peer_id);
+        self.config.transport.sender.close(peer);
         self.metrics.disconnects.inc();
     }
 }

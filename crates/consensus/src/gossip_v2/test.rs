@@ -161,24 +161,40 @@ impl CertificateMailbox for StubSink {
 #[derive(Clone, Default)]
 struct StubMarshal {
     finalizations: Arc<Mutex<HashMap<u64, wire::Certificate>>>,
+    /// Keeps the next lookup waiting until the test lets it go on.
+    gate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
 }
 
 impl StubMarshal {
     fn insert(&self, height: Height, certificate: wire::Certificate) {
         self.finalizations.lock().insert(height.get(), certificate);
     }
+
+    /// Makes the next lookup wait, which keeps the actor from handling
+    /// anything else, until the returned sender is used or dropped.
+    fn hold(&self) -> oneshot::Sender<()> {
+        let (release, gate) = oneshot::channel();
+        *self.gate.lock() = Some(gate);
+        release
+    }
 }
 
 impl Marshal for StubMarshal {
     async fn get_finalization(&self, height: Height) -> Option<wire::Certificate> {
+        let gate = self.gate.lock().take();
+        if let Some(gate) = gate {
+            let _ = gate.await;
+        }
         self.finalizations.lock().get(&height.get()).cloned()
     }
 }
 
+/// Records the peers the actor penalized and the sessions it closed. The
+/// session stays connected until the test disconnects it.
 #[derive(Clone, Default)]
 struct StubPeerControl {
     penalized: Arc<Mutex<Vec<B512>>>,
-    disconnected: Arc<Mutex<Vec<B512>>>,
+    closed: Arc<Mutex<Vec<Session>>>,
 }
 
 impl StubPeerControl {
@@ -186,18 +202,24 @@ impl StubPeerControl {
         self.penalized.lock().clone()
     }
 
+    /// The peers whose sessions the actor closed.
     fn disconnected(&self) -> Vec<B512> {
-        self.disconnected.lock().clone()
+        self.closed
+            .lock()
+            .iter()
+            .map(|session| session.peer_id)
+            .collect()
+    }
+
+    /// The sessions the actor closed.
+    fn closed(&self) -> Vec<Session> {
+        self.closed.lock().clone()
     }
 }
 
 impl PeerControl for StubPeerControl {
     fn penalize(&self, peer: B512) {
         self.penalized.lock().push(peer);
-    }
-
-    fn disconnect(&self, peer: B512) {
-        self.disconnected.lock().push(peer);
     }
 }
 
@@ -334,23 +356,30 @@ fn start_with(context: &mut deterministic::Context, verify_rate: NonZeroU32, ing
     let routes = Arc::new(Mutex::new(
         HashMap::<Session, mpsc::Sender<SentFrame>>::new(),
     ));
-    let sender = TransportSender::new({
-        let routes = Arc::clone(&routes);
-        move |peer, delivery, frame| {
-            let Some(outbound) = routes.lock().get(&peer).cloned() else {
-                return Err(mpsc::error::TrySendError::Closed(frame));
-            };
-            match outbound.try_send((delivery, frame)) {
-                Ok(()) => Ok(()),
-                Err(mpsc::error::TrySendError::Full((_, frame))) => {
-                    Err(mpsc::error::TrySendError::Full(frame))
-                }
-                Err(mpsc::error::TrySendError::Closed((_, frame))) => {
-                    Err(mpsc::error::TrySendError::Closed(frame))
+    let peer_control = StubPeerControl::default();
+    let sender = TransportSender::new(
+        {
+            let routes = Arc::clone(&routes);
+            move |peer, delivery, frame| {
+                let Some(outbound) = routes.lock().get(&peer).cloned() else {
+                    return Err(mpsc::error::TrySendError::Closed(frame));
+                };
+                match outbound.try_send((delivery, frame)) {
+                    Ok(()) => Ok(()),
+                    Err(mpsc::error::TrySendError::Full((_, frame))) => {
+                        Err(mpsc::error::TrySendError::Full(frame))
+                    }
+                    Err(mpsc::error::TrySendError::Closed((_, frame))) => {
+                        Err(mpsc::error::TrySendError::Closed(frame))
+                    }
                 }
             }
-        }
-    });
+        },
+        {
+            let closed = Arc::clone(&peer_control.closed);
+            move |session| closed.lock().push(session)
+        },
+    );
     let transport = gossip_v2::TransportHandle {
         control: control_rx,
         frames: frames_rx,
@@ -359,7 +388,6 @@ fn start_with(context: &mut deterministic::Context, verify_rate: NonZeroU32, ing
 
     let sink = StubSink::new();
     let marshal = StubMarshal::default();
-    let peer_control = StubPeerControl::default();
     let (actor, mailbox) = super::init(
         context.child("gossip"),
         super::actor::Config {
@@ -2156,5 +2184,43 @@ fn refusing_announcer_does_not_shield_a_parent_that_never_delivers() {
         assert_eq!(answered, 3);
         assert!(rig.peer_control.penalized().is_empty());
         assert!(rig.peer_control.disconnected().is_empty());
+    });
+}
+
+/// A parent that was pruned and does not confirm is disconnected. The
+/// disconnect names the session the prune was sent on. A connection the peer
+/// opened meanwhile stays up, also when the actor learns of it only after the
+/// time to confirm has passed.
+#[test_traced]
+fn unconfirmed_prune_closes_the_session_it_was_sent_on() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        adopt_parent(&context, &mut rig, peer(1), 5).await;
+        let pruned = rig.session(peer(1));
+
+        say(&rig, peer(1), wire::Message::Announce(round(6))).await;
+        context.sleep(Duration::from_millis(300)).await;
+        wait_until(&context, || {
+            heard(&mut rig, peer(1)).last() == Some(&wire::Message::Prune)
+        })
+        .await;
+
+        // The actor is busy while the peer connects again and the time to
+        // confirm the prune passes.
+        let release = rig.marshal.hold();
+        rig.tip(6);
+        context.sleep(Duration::from_millis(10)).await;
+        rig.disconnect(peer(1));
+        rig.connect(peer(1));
+        let replacement = rig.session(peer(1));
+        assert_ne!(replacement, pruned);
+        context.sleep(Duration::from_secs(2)).await;
+        drop(release);
+
+        wait_until(&context, || !rig.peer_control.closed().is_empty()).await;
+        context.sleep(Duration::from_millis(10)).await;
+        assert_eq!(rig.peer_control.closed(), [pruned]);
+        assert_eq!(metric(&context, "gossip_peers"), 1);
+        assert!(rig.peer_control.penalized().is_empty());
     });
 }

@@ -2,7 +2,8 @@
 //!
 //! Consensus sees one [`Session`] per connected [`PeerId`]. Both directions
 //! carry the session so that a frame queued before a disconnect cannot affect
-//! a new subscription.
+//! a new subscription. Consensus also closes a connection by its session, so
+//! that a decision about one connection cannot end the one that replaced it.
 //!
 //! A session is backed by exactly one RLPx connection. The messages of
 //! `tempo/2` are requests and their answers, which have to arrive once and in
@@ -102,9 +103,9 @@ pub struct Session {
 /// Events for the consensus-facing logical peer.
 ///
 /// The coordinator emits [`PeerEvent::Up`] when it accepts a connection and
-/// [`PeerEvent::Down`] when that connection disappears. A second connection
-/// from the same peer replaces the session: `Down` for the old one, then `Up`
-/// for its own.
+/// [`PeerEvent::Down`] when that connection disappears or the consensus layer
+/// closes its session. A second connection from the same peer replaces the
+/// session: `Down` for the old one, then `Up` for its own.
 ///
 /// These events use an unbounded channel because losing lifecycle events would
 /// leave stale peer state.
@@ -112,7 +113,8 @@ pub struct Session {
 pub enum PeerEvent {
     /// The logical peer became available for inbound and outbound traffic.
     Up(Session),
-    /// The session's connection is gone, or another connection replaced it.
+    /// The session's connection is gone, another connection replaced it, or
+    /// the consensus layer closed it.
     Down(Session),
 }
 
@@ -150,21 +152,26 @@ pub enum Delivery {
 
 type SendResult = Result<(), mpsc::error::TrySendError<Bytes>>;
 type SendFrame = dyn Fn(Session, Delivery, Bytes) -> SendResult + Send + Sync;
+type CloseSession = dyn Fn(Session) + Send + Sync;
 
-/// Allows sending frames to the specified peers.
+/// Allows sending frames to the specified peers and closing their sessions.
 #[derive(Clone)]
 pub struct TransportSender {
     send: Arc<SendFrame>,
+    close: Arc<CloseSession>,
 }
 
 impl TransportSender {
-    /// Creates a sender backed by a session-routing function.
-    pub fn new<F>(send: F) -> Self
+    /// Creates a sender backed by a session-routing function and a function
+    /// that closes a session.
+    pub fn new<F, C>(send: F, close: C) -> Self
     where
         F: Fn(Session, Delivery, Bytes) -> SendResult + Send + Sync + 'static,
+        C: Fn(Session) + Send + Sync + 'static,
     {
         Self {
             send: Arc::new(send),
+            close: Arc::new(close),
         }
     }
 
@@ -175,6 +182,16 @@ impl TransportSender {
     /// routed. Only frames marked [`Delivery::Latest`] can replace one another.
     pub fn try_send(&self, session: Session, delivery: Delivery, frame: Bytes) -> SendResult {
         (self.send)(session, delivery, frame)
+    }
+
+    /// Closes the connection that backs `session`.
+    ///
+    /// The request names the session and not the peer. If the peer has
+    /// connected again by the time the request is applied, the new session is
+    /// left alone. The request is never dropped, and [`PeerEvent::Down`]
+    /// follows unless the session already ended.
+    pub fn close(&self, session: Session) {
+        (self.close)(session)
     }
 }
 
@@ -251,7 +268,7 @@ fn build(config: Config) -> (GossipProtocol, TransportCoordinator, TransportHand
         received: FrameBytes::new("received"),
         sent: FrameBytes::new("sent"),
     });
-    let sender = TransportSender::new({
+    let sender = TransportSender::new(
         move |session, delivery, frame| match outbound_tx.try_send((session, delivery, frame)) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full((_, _, frame))) => {
@@ -260,8 +277,14 @@ fn build(config: Config) -> (GossipProtocol, TransportCoordinator, TransportHand
             Err(mpsc::error::TrySendError::Closed((_, _, frame))) => {
                 Err(mpsc::error::TrySendError::Closed(frame))
             }
-        }
-    });
+        },
+        {
+            let commands = shared.commands.clone();
+            move |session| {
+                let _ = commands.send(ConnectionCommand::Close { session });
+            }
+        },
+    );
     let protocol = GossipProtocol { shared };
     let coordinator = TransportCoordinator {
         commands: commands_rx,
@@ -390,6 +413,7 @@ impl TransportCoordinator {
                 registration,
             } => self.register(peer, id, registration),
             ConnectionCommand::Unregister { peer, id } => self.unregister(peer, id),
+            ConnectionCommand::Close { session } => self.close(session),
         }
     }
 
@@ -432,6 +456,22 @@ impl TransportCoordinator {
         let _ = self.peer_events.send(PeerEvent::Down(id.session(peer)));
     }
 
+    /// Ends `session` because the consensus layer asked for it.
+    ///
+    /// Dropping the queue of the session ends its connection's stream, and
+    /// reth then closes the RLPx connection that carried it. The peer's
+    /// current session is looked up here, where sessions are replaced, so a
+    /// request for a session that a later connection replaced closes nothing.
+    fn close(&mut self, session: Session) {
+        let known = self.peers.len();
+        self.unregister(session.peer_id, ConnectionId(session.generation));
+        if self.peers.len() < known {
+            self.metrics.closed_sessions.increment(1);
+        } else {
+            self.metrics.dropped_stale_close.increment(1);
+        }
+    }
+
     fn on_outbound(&mut self, (session, delivery, frame): (Session, Delivery, Bytes)) {
         let Some(peer) = self
             .peers
@@ -455,6 +495,10 @@ enum ConnectionCommand {
     Unregister {
         peer: PeerId,
         id: ConnectionId,
+    },
+    /// The consensus layer closes a session.
+    Close {
+        session: Session,
     },
 }
 
@@ -613,8 +657,9 @@ impl ConnectionHandler for GossipProtocolHandler {
 /// A physical connection polled by reth.
 ///
 /// Its frames are discarded until the coordinator registers it. An invalid
-/// frame, or a later connection from the same peer, ends this satellite stream
-/// and therefore the containing RLPx connection.
+/// frame, a later connection from the same peer, or the consensus layer
+/// closing the session ends this satellite stream and therefore the containing
+/// RLPx connection.
 pub struct Connection<S = ProtocolConnection> {
     /// The session this connection backs, named after its ID.
     session: Session,
@@ -929,6 +974,10 @@ struct GossipMetrics {
     waited_channel_full: Counter,
     /// Sessions ended because their peer opened another connection.
     replaced_sessions: Counter,
+    /// Sessions the consensus layer closed.
+    closed_sessions: Counter,
+    /// Requests to close a session that had already ended.
+    dropped_stale_close: Counter,
     /// RLPx connections closed because they fell behind the ordered queue.
     closed_slow_reader: Counter,
 }
@@ -1406,6 +1455,63 @@ mod tests {
         assert!(
             matches!(transport.control.try_recv(), Ok(PeerEvent::Down(session)) if session == new)
         );
+    }
+
+    /// The consensus layer decides to close a session while the peer connects
+    /// again. Whichever the coordinator sees first, only the session that was
+    /// named ends.
+    #[tokio::test]
+    async fn closing_a_session_leaves_its_replacement_connected() {
+        let (handler, mut coordinator, mut transport) = build_protocol(test_config());
+        let peer = PeerId::with_last_byte(10);
+        let mut first = connection(&handler, peer, stream::pending::<BytesMut>());
+        let command = coordinator.commands.recv().await.unwrap();
+        coordinator.on_command(command);
+        assert!(register(&mut first).await);
+        let old = take_up(&mut transport, peer);
+
+        let mut second = connection(&handler, peer, stream::pending::<BytesMut>());
+        let command = coordinator.commands.recv().await.unwrap();
+        coordinator.on_command(command);
+        assert!(register(&mut second).await);
+        assert!(
+            matches!(transport.control.try_recv(), Ok(PeerEvent::Down(session)) if session == old)
+        );
+        let new = take_up(&mut transport, peer);
+
+        // The request for the replaced session arrives after the replacement.
+        transport.sender.close(old);
+        let command = coordinator.commands.recv().await.unwrap();
+        coordinator.on_command(command);
+        assert!(matches!(
+            transport.control.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(futures::poll!(second.next()).is_pending());
+        let get = wire::encode(&wire::Message::Get { after: round(1) });
+        coordinator.route(&transport, new, Delivery::Ordered, get.clone());
+        assert_eq!(next_outbound(&mut second).await, get);
+
+        // Naming the current session ends its connection.
+        transport.sender.close(new);
+        let command = coordinator.commands.recv().await.unwrap();
+        coordinator.on_command(command);
+        assert!(
+            matches!(transport.control.try_recv(), Ok(PeerEvent::Down(session)) if session == new)
+        );
+        assert!(second.next().await.is_none());
+        assert!(coordinator.peers.is_empty());
+
+        // The connections report their own end without a second event.
+        drop(first);
+        drop(second);
+        while let Ok(command) = coordinator.commands.try_recv() {
+            coordinator.on_command(command);
+        }
+        assert!(matches!(
+            transport.control.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     /// A connection that goes away before it registers leaves no session.
