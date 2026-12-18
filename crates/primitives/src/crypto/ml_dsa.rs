@@ -73,6 +73,58 @@ fn verify_with_aws_lc(public_key: &[u8], signature: &[u8], digest: &B256) -> boo
         .is_ok()
 }
 
+<<<<<<< 5c0a37d11fff8236c24c89c47b545f5afb6fbcaf
+/// The aws-lc ML-DSA arithmetic backend this CPU runs. aws-lc picks it at runtime.
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MlDsa65Backend {
+    /// x86-64 with AVX2, the only tested and supported path.
+    X86_64Avx2,
+    /// AArch64 NEON.
+    Aarch64Neon,
+    /// Portable C, used on x86-64 without AVX2 and on other architectures.
+    PortableC,
+}
+
+#[cfg(feature = "std")]
+impl MlDsa65Backend {
+    /// Detects the backend aws-lc selects on this CPU.
+    pub fn detect() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                Self::X86_64Avx2
+            } else {
+                Self::PortableC
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            Self::Aarch64Neon
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            Self::PortableC
+        }
+    }
+
+    /// Whether this backend is tested and supported.
+    pub const fn is_supported(self) -> bool {
+        matches!(self, Self::X86_64Avx2)
+    }
+
+    /// Short name for logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64Avx2 => "x86-64 AVX2",
+            Self::Aarch64Neon => "AArch64 NEON",
+            Self::PortableC => "portable C",
+        }
+    }
+}
+
+=======
+>>>>>>> 219201e020fd82f7d04711e4c48dffd91071e2e6
 #[cfg(any(test, not(feature = "std")))]
 fn verify_with_ml_dsa(public_key: &[u8], signature: &[u8], digest: &B256) -> bool {
     use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};

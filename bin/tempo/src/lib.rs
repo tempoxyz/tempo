@@ -382,6 +382,15 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
             consensus_dir: consensus_storage.clone(),
         });
 
+        let ml_dsa_backend = tempo_primitives::crypto::MlDsa65Backend::detect();
+        if !ml_dsa_backend.is_supported() {
+            warn!(
+                backend = ml_dsa_backend.as_str(),
+                "ML-DSA-65 signatures are verified on an aws-lc code path that is currently \
+                 untested and unsupported; only x86-64 with AVX2 is tested",
+            );
+        }
+
         if !args.has_consensus_engine(node.config.dev.dev) {
             return futures::executor::block_on(async move {
                 shutdown_token_clone.cancelled().await;
