@@ -109,6 +109,9 @@ struct StubClientInner {
     connected: AtomicBool,
     subscriptions: AtomicUsize,
     subscription_plans: Mutex<VecDeque<SubscriptionPlan>>,
+    latest_finalization: Mutex<Option<CertifiedBlock>>,
+    fail_latest_finalization: AtomicBool,
+    latest_finalization_reads: AtomicUsize,
     block_reads: AtomicUsize,
     finalization_reads: AtomicUsize,
 }
@@ -207,8 +210,22 @@ impl StubClient {
             });
     }
 
+    pub(super) fn set_latest_finalization(&self, block: CertifiedBlock) {
+        self.inner.latest_finalization.lock().replace(block);
+    }
+
+    pub(super) fn fail_latest_finalization(&self) {
+        self.inner
+            .fail_latest_finalization
+            .store(true, Ordering::SeqCst);
+    }
+
     pub(super) fn subscriptions(&self) -> usize {
         self.inner.subscriptions.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn latest_finalization_reads(&self) -> usize {
+        self.inner.latest_finalization_reads.load(Ordering::SeqCst)
     }
 
     pub(super) fn block_reads(&self) -> usize {
@@ -238,6 +255,18 @@ impl UpstreamClient for StubClient {
             plan.result
         }
         .boxed()
+    }
+
+    fn get_latest_finalization(&self) -> BoxFuture<'static, eyre::Result<Option<CertifiedBlock>>> {
+        self.inner
+            .latest_finalization_reads
+            .fetch_add(1, Ordering::SeqCst);
+        let result = if self.inner.fail_latest_finalization.load(Ordering::SeqCst) {
+            Err(eyre::eyre!("latest finalization request failed"))
+        } else {
+            Ok(self.inner.latest_finalization.lock().clone())
+        };
+        async move { result }.boxed()
     }
 
     fn get_finalization(
