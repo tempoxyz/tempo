@@ -1737,6 +1737,203 @@ mod runtime_tests {
         }
     }
 
+    /// Runs the default fee hooks with a gas tracker and records the gas each call uses.
+    ///
+    /// The handler runs the fee hooks unmetered, so this is the only way to observe their cost.
+    #[derive(Debug, Default)]
+    struct MeteredFeeManager(std::sync::Mutex<Vec<u64>>);
+
+    impl MeteredFeeManager {
+        fn metered<R>(&self, ctx: crate::ProtocolFeeContext<'_, '_>, f: impl FnOnce() -> R) -> R {
+            let gas_params = ctx.host.version().gas_params;
+            let (result, gas) =
+                StorageCtx::enter_evm_without_tip1060_accounting_with_gas_limit_and_gas_params(
+                    ctx.host,
+                    u64::MAX,
+                    0,
+                    gas_params,
+                    f,
+                );
+            self.0.lock().unwrap().push(gas.spent());
+            result
+        }
+    }
+
+    impl crate::ProtocolFeeManager for MeteredFeeManager {
+        fn collect_fee_pre_tx(
+            &self,
+            ctx: crate::ProtocolFeeContext<'_, '_>,
+            fee_payer: Address,
+            user_token: Address,
+            max_amount: U256,
+            beneficiary: Address,
+            skip_liquidity_check: bool,
+        ) -> tempo_precompiles::error::Result<Address> {
+            self.metered(ctx, || {
+                TipFeeManager::new().collect_fee_pre_tx(
+                    fee_payer,
+                    user_token,
+                    max_amount,
+                    beneficiary,
+                    skip_liquidity_check,
+                )
+            })
+        }
+
+        fn collect_fee_post_tx(
+            &self,
+            ctx: crate::ProtocolFeeContext<'_, '_>,
+            fee_payer: Address,
+            actual_spending: U256,
+            refund_amount: U256,
+            fee_token: Address,
+            beneficiary: Address,
+        ) -> tempo_precompiles::error::Result<U256> {
+            self.metered(ctx, || {
+                TipFeeManager::new().collect_fee_post_tx(
+                    fee_payer,
+                    actual_spending,
+                    refund_amount,
+                    fee_token,
+                    beneficiary,
+                )
+            })
+        }
+    }
+
+    /// The fee hooks run outside the transaction's gas meter, so their storage work is unpaid.
+    /// This pins that work for each fee path. If it grows, decide how it is paid for before
+    /// updating the numbers.
+    #[test]
+    fn fee_hook_storage_gas_is_bounded() {
+        let sender = Address::repeat_byte(0x01);
+        let balance = U256::from(1_000_000_000_000u64);
+        let gas_price = 1_000_000_000u64;
+
+        let mut evm = configured_evm(TempoHardfork::latest(), 0, false, InMemoryDB::default());
+        evm.set_block(TempoBlockEnv {
+            beneficiary: Address::repeat_byte(0x03),
+            basefee: U256::from(gas_price),
+            gas_limit: U256::from(30_000_000),
+            ..Default::default()
+        });
+
+        // Same token layout as test_tip20_full_evm_storage_actions: PATH_USD is the validator
+        // token, HOP1 swaps through one pool and HOP2 through two.
+        let (one_hop, two_hop) = StorageCtx::enter_evm_without_tip1060_accounting(&mut evm, || {
+            TIP20Setup::path_usd(sender)
+                .with_issuer(sender)
+                .with_mint(sender, balance)
+                .apply()?;
+            let one_hop = TIP20Setup::create("OneHop", "HOP1", sender)
+                .with_salt(B256::ZERO)
+                .with_issuer(sender)
+                .with_mint(sender, balance)
+                .apply()?
+                .address();
+            let two_hop = TIP20Setup::create("TwoHop", "HOP2", sender)
+                .with_salt(B256::repeat_byte(0x01))
+                .quote_token(one_hop)
+                .with_issuer(sender)
+                .with_mint(sender, balance)
+                .apply()?
+                .address();
+            let liquidity = 500_000_000_000u128;
+            TipFeeManager::new().mint(
+                sender,
+                one_hop,
+                PATH_USD_ADDRESS,
+                U256::from(liquidity),
+                sender,
+            )?;
+            StorageCtx.sstore(
+                TIP_FEE_MANAGER_ADDRESS,
+                U256::from_be_bytes::<32>(PoolKey::new(two_hop, one_hop).get_id().into())
+                    .mapping_slot(fee_manager_slots::POOLS),
+                Pool {
+                    reserve_user_token: 0,
+                    reserve_validator_token: liquidity,
+                }
+                .encode_to_slot()?,
+            )?;
+            Ok::<_, TempoPrecompileError>((one_hop, two_hop))
+        })
+        .unwrap();
+        evm.state_mut().commit_transaction();
+        evm.state_mut().clear_transaction_state();
+
+        let hooks = std::sync::Arc::new(MeteredFeeManager::default());
+        evm.ext_mut().fee_manager = hooks.clone();
+
+        // Two transactions per fee path: the first creates fee bookkeeping slots, the second
+        // shows the steady-state cost. Each path gets its own beneficiary so its first
+        // transaction also makes the first collected-fee write.
+        let fee_tokens = [
+            PATH_USD_ADDRESS,
+            PATH_USD_ADDRESS,
+            one_hop,
+            one_hop,
+            two_hop,
+            two_hop,
+        ];
+        for (nonce, fee_token) in fee_tokens.into_iter().enumerate() {
+            evm.set_block(TempoBlockEnv {
+                beneficiary: Address::repeat_byte(0x10 + (nonce / 2) as u8),
+                ..*evm.block()
+            });
+            let tx = TempoTransaction {
+                chain_id: 1,
+                fee_token: Some(fee_token),
+                max_priority_fee_per_gas: gas_price.into(),
+                max_fee_per_gas: gas_price.into(),
+                gas_limit: 1_000_000,
+                calls: vec![Call::new(
+                    PATH_USD_ADDRESS,
+                    ITIP20::transferCall {
+                        to: Address::repeat_byte(0x02),
+                        amount: U256::from(100),
+                    }
+                    .abi_encode(),
+                )],
+                nonce: nonce as u64,
+                ..Default::default()
+            };
+            let tx: TempoTxEnv = Recovered::new_unchecked(
+                TempoTxEnvelope::AA(AASigned::new_unhashed(
+                    tx,
+                    TempoSignature::Primitive(PrimitiveSignature::Secp256k1(
+                        alloy_primitives::Signature::test_signature(),
+                    )),
+                )),
+                sender,
+            )
+            .into();
+            let result = evm.transact_detach(tx).unwrap();
+            assert!(result.result.status, "paying fees in {fee_token} failed");
+            evm.commit_source(&result.pending_state);
+        }
+
+        // (pre_tx, post_tx) gas for each transaction above.
+        let gas: Vec<_> = hooks
+            .0
+            .lock()
+            .unwrap()
+            .chunks(2)
+            .map(|c| (c[0], c[1]))
+            .collect();
+        assert_eq!(
+            gas,
+            [
+                (14_400, 9_656),  // validator token, first
+                (14_400, 7_456),  // validator token, second
+                (18_800, 12_656), // one hop, first
+                (16_600, 10_456), // one hop, second
+                (25_300, 15_656), // two hops, first
+                (23_100, 13_456), // two hops, second
+            ]
+        );
+    }
+
     // ==================== TIP-1000 EVM Configuration Tests ====================
 
     /// Test that TempoEvm applies custom gas params through the production EVM factory.
