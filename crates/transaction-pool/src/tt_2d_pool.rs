@@ -213,9 +213,11 @@ impl AA2dPool {
         let previous_base_fee = std::mem::replace(&mut self.base_fee, base_fee);
         // Active `BestAA2dTransactions` iterators need no update: they hold every lane and skip
         // the transactions below their own base fee.
-        let promoted = self.rebuild_subpools(previous_base_fee);
+        let mut promoted = self.rebuild_subpools(previous_base_fee);
         self.independent_transactions.on_new_base_fee(base_fee);
         let discarded = self.discard();
+        // Only report promotions that survived the eviction.
+        promoted.retain(|tx| self.by_hash.contains_key(tx.hash()));
 
         if !promoted.is_empty() {
             self.metrics.inc_promoted(promoted.len());
@@ -581,6 +583,11 @@ impl AA2dPool {
             }));
         }
 
+        // Iterators built at a lower base fee may include it; they check their own base fee.
+        if subpool == SubPool::BaseFee {
+            self.notify_new_pending(&tx.inner);
+        }
+
         let queued_reason = match subpool {
             SubPool::BaseFee if can_pay_base_fee(&transaction, self.base_fee) => {
                 QueuedReason::ParkedAncestors
@@ -695,7 +702,7 @@ impl AA2dPool {
 
     /// Returns how many pending and queued transactions are in the pool.
     ///
-    /// Transactions waiting for the base fee count as queued, as in reth's pool.
+    /// Transactions waiting for the base fee count as pending.
     pub(crate) fn pending_and_queued_txn_count(&self) -> (usize, usize) {
         (self.pending_count + self.basefee_count, self.queued_count)
     }
