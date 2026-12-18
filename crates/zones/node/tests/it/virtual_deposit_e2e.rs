@@ -214,15 +214,20 @@ async fn test_transfer_to_zone_deposit_address_fits_recommended_gas_limit() -> e
         .get_transaction_count(sender_address)
         .pending()
         .await?;
-    try_join_all((nonce..nonce + fillers).map(|nonce| {
-        let transfer = l1_token.transfer(to, amount).gas(GAS_LIMIT).nonce(nonce);
-        async move {
-            let receipt = transfer.send().await?.get_receipt().await?;
-            eyre::ensure!(receipt.status(), "filler transfer failed");
-            Ok(())
-        }
-    }))
-    .await?;
+    // Sent in batches, so the pool never holds more transactions that wait for a nonce or the
+    // base fee than its limit for the fee token.
+    let nonces = nonce..nonce + fillers;
+    for start in nonces.clone().step_by(32) {
+        try_join_all((start..nonces.end.min(start + 32)).map(|nonce| {
+            let transfer = l1_token.transfer(to, amount).gas(GAS_LIMIT).nonce(nonce);
+            async move {
+                let receipt = transfer.send().await?.get_receipt().await?;
+                eyre::ensure!(receipt.status(), "filler transfer failed");
+                Ok(())
+            }
+        }))
+        .await?;
+    }
     assert_eq!(portal.depositCount().call().await?, last_in_bucket - 1);
     let credits = IStorageCredits::new(STORAGE_CREDITS_ADDRESS, l1.provider());
     assert_eq!(credits.balanceOf(portal_address).call().await?, 0);
