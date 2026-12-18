@@ -1213,7 +1213,7 @@ mod tests {
         let tx = TempoTxEnv::from(Recovered::new_unchecked(
             TempoTxEnvelope::Eip1559(Signed::new_unchecked(
                 tx,
-                alloy_primitives::Signature::test_signature(),
+                Signature::test_signature(),
                 B256::ZERO,
             )),
             payer,
