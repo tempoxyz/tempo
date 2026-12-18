@@ -38,7 +38,7 @@ use tempo_chainspec::{
 };
 use tempo_evm::{
     FeePaymentError, TempoEvm, TempoEvmConfig, TempoEvmEnv, TempoEvmTypes, TempoInvalidTransaction,
-    TempoStateAccess, fee_token_inference_target,
+    TempoStateAccess, fee_token_inference_target, transaction_error::ConfigurableAccountError,
 };
 use tempo_precompiles::{
     configurable_account::CONFIGURABLE_ACCOUNT_CODE_HASH,
@@ -585,6 +585,22 @@ where
             return TransactionValidationOutcome::Invalid(
                 transaction,
                 InvalidPoolTransactionError::other(err),
+            );
+        }
+
+        // Reject an inactive fee payer signature type before building the transaction environment,
+        // which verifies the fee payer signature.
+        if transaction.inner().as_aa().is_some_and(|aa| {
+            aa.tx()
+                .fee_payer_signature
+                .as_ref()
+                .is_some_and(|signature| !signature.is_active_at(spec))
+        }) {
+            return TransactionValidationOutcome::Invalid(
+                transaction,
+                InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(
+                    ConfigurableAccountError::InactiveSignatureType.into(),
+                )),
             );
         }
 
@@ -1618,7 +1634,7 @@ mod tests {
             nonce_key: U256::ZERO,
             nonce: 0,
             fee_token: Some(PATH_USD_ADDRESS),
-            fee_payer_signature: Some(Signature::new(U256::ZERO, U256::ZERO, false)),
+            fee_payer_signature: Some(Signature::new(U256::ZERO, U256::ZERO, false).into()),
             ..Default::default()
         };
 
@@ -1648,6 +1664,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_slh_dsa_fee_payer_rejected_pre_t16_before_verification() {
+        use tempo_evm::transaction_error::ConfigurableAccountError;
+        use tempo_primitives::transaction::{FeePayerSignature, SlhDsa128sSignature};
+
+        let sender = Address::random();
+        // A garbage SLH-DSA signature: the pre-T16 gate must reject it before verifying it.
+        let fee_payer_signature = FeePayerSignature::try_from(PrimitiveSignature::SlhDsa128s(
+            Box::new(SlhDsa128sSignature {
+                public_key: B256::repeat_byte(0x11),
+                signature: alloy_primitives::FixedBytes::repeat_byte(0x22),
+            }),
+        ))
+        .unwrap();
+        let tx = TempoTransaction {
+            chain_id: MODERATO.chain_id(),
+            max_priority_fee_per_gas: 1_000_000_000,
+            max_fee_per_gas: 20_000_000_000,
+            gas_limit: 1_000_000,
+            calls: vec![Call::new(Address::random(), Bytes::new())],
+            fee_token: Some(PATH_USD_ADDRESS),
+            fee_payer_signature: Some(fee_payer_signature),
+            ..Default::default()
+        };
+        let envelope: TempoTxEnvelope = tx.into_signed(Signature::test_signature().into()).into();
+        let transaction = TempoPooledTransaction::new(
+            reth_primitives_traits::Recovered::new_unchecked(envelope, sender),
+        );
+        let validator = setup_validator(&transaction, u64::MAX);
+
+        let outcome = validator
+            .validate_transaction(TransactionOrigin::External, transaction)
+            .await;
+
+        match outcome {
+            TransactionValidationOutcome::Invalid(ref transaction, ref err) => {
+                assert!(matches!(
+                    err.downcast_other_ref::<TempoPoolTransactionError>(),
+                    Some(TempoPoolTransactionError::Evm(error))
+                        if matches!(
+                            error.external_ref::<TempoInvalidTransaction>(),
+                            Some(TempoInvalidTransaction::ConfigurableAccount(
+                                ConfigurableAccountError::InactiveSignatureType
+                            ))
+                        )
+                ));
+                assert!(transaction.cached_tx_env().is_none());
+            }
+            _ => panic!("Expected Invalid outcome with InactiveSignatureType, got: {outcome:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn test_self_sponsored_fee_payer_rejected() {
         let signer = PrivateKeySigner::random();
         let sender = signer.address();
@@ -1661,7 +1729,7 @@ mod tests {
             nonce_key: U256::ZERO,
             nonce: 0,
             fee_token: Some(PATH_USD_ADDRESS),
-            fee_payer_signature: Some(Signature::new(U256::ZERO, U256::ZERO, false)),
+            fee_payer_signature: Some(Signature::new(U256::ZERO, U256::ZERO, false).into()),
             ..Default::default()
         };
 
@@ -1669,7 +1737,8 @@ mod tests {
         tx.fee_payer_signature = Some(
             signer
                 .sign_hash_sync(&fee_payer_hash)
-                .expect("fee payer signing should succeed"),
+                .expect("fee payer signing should succeed")
+                .into(),
         );
 
         let signed = tx.into_signed(Signature::test_signature().into());

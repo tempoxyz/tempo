@@ -8,7 +8,10 @@ use core::num::NonZeroU64;
 use serde::{Deserialize, Serialize};
 use tempo_primitives::{
     AASigned, SignatureType, TempoTransaction, TempoTxEnvelope,
-    transaction::{Call, SignedKeyAuthorization, TempoSignedAuthorization, TempoTypedTransaction},
+    transaction::{
+        Call, FeePayerSignature, SignedKeyAuthorization, TempoSignedAuthorization,
+        TempoTypedTransaction,
+    },
 };
 
 use super::ConfigurableAccountSimulationSpec;
@@ -112,7 +115,7 @@ pub struct TempoTransactionRequest {
     /// Fee payer signature for sponsored transactions.
     /// The sponsor signs fee_payer_signature_hash(sender) to commit to paying gas.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fee_payer_signature: Option<alloy_primitives::Signature>,
+    pub fee_payer_signature: Option<FeePayerSignature>,
 }
 
 impl TempoTransactionRequest {
@@ -276,13 +279,13 @@ impl TempoTransactionRequest {
     }
 
     /// Set the fee payer signature for sponsored transactions.
-    pub fn set_fee_payer_signature(&mut self, signature: alloy_primitives::Signature) {
-        self.fee_payer_signature = Some(signature);
+    pub fn set_fee_payer_signature(&mut self, signature: impl Into<FeePayerSignature>) {
+        self.fee_payer_signature = Some(signature.into());
     }
 
     /// Builder-pattern method for setting fee payer signature.
-    pub fn with_fee_payer_signature(mut self, signature: alloy_primitives::Signature) -> Self {
-        self.fee_payer_signature = Some(signature);
+    pub fn with_fee_payer_signature(mut self, signature: impl Into<FeePayerSignature>) -> Self {
+        self.fee_payer_signature = Some(signature.into());
         self
     }
 
@@ -771,7 +774,7 @@ mod tests {
         request.inner.to = Some(address!("0x86A2EE8FAf9A840F7a2c64CA3d51209F9A02081D").into());
 
         let tx = request.build_aa().expect("should build transaction");
-        assert_eq!(tx.fee_payer_signature, Some(sig));
+        assert_eq!(tx.fee_payer_signature, Some(sig.into()));
     }
 
     #[test]
@@ -780,7 +783,7 @@ mod tests {
         let tx = TempoTransaction {
             chain_id: 1,
             nonce: 0,
-            fee_payer_signature: Some(sig),
+            fee_payer_signature: Some(sig.into()),
             valid_before: None,
             valid_after: None,
             gas_limit: 21000,
@@ -798,7 +801,7 @@ mod tests {
         };
 
         let request: TempoTransactionRequest = tx.into();
-        assert_eq!(request.fee_payer_signature, Some(sig));
+        assert_eq!(request.fee_payer_signature, Some(sig.into()));
     }
 
     #[test]

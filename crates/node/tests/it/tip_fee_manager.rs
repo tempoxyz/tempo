@@ -402,11 +402,9 @@ async fn test_fee_payer_tx() -> eyre::Result<()> {
         gas_limit: 1_000_000,
         calls: vec![Call::new(Address::ZERO, alloy_primitives::Bytes::new())],
         // Placeholder so `skip_fee_token = true` when computing signature_hash
-        fee_payer_signature: Some(Signature::new(
-            Default::default(),
-            Default::default(),
-            false,
-        )),
+        fee_payer_signature: Some(
+            Signature::new(Default::default(), Default::default(), false).into(),
+        ),
         ..Default::default()
     };
 
@@ -422,7 +420,7 @@ async fn test_fee_payer_tx() -> eyre::Result<()> {
         .sign_hash_sync(&tx.fee_payer_signature_hash(user.address()))
         .unwrap();
 
-    tx.fee_payer_signature = Some(fee_payer_signature);
+    tx.fee_payer_signature = Some(fee_payer_signature.into());
 
     let tx: TempoTxEnvelope = tx.into_signed(user_signature.into()).into();
 
