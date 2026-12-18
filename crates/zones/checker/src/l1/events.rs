@@ -180,18 +180,40 @@ fn decode_portal_event(log: &Log, block: u64) -> eyre::Result<Option<L1PortalEve
                 amount: e.amount,
             }
         }
-        ZonePortal::DepositBounceBack::SIGNATURE_HASH => {
-            let e = decode_event::<ZonePortal::DepositBounceBack>(log, "DepositBounceBack", block)?;
+        ZonePortal::DepositBounceBack_0::SIGNATURE_HASH => {
+            let e =
+                decode_event::<ZonePortal::DepositBounceBack_0>(log, "DepositBounceBack_0", block)?;
             L1PortalEvent::DepositBounceBack {
                 token: e.token,
                 amount: e.amount,
                 bounceback_fee: e.bouncebackFee,
             }
         }
-        ZonePortal::DepositBounceBackPending::SIGNATURE_HASH => {
-            let e = decode_event::<ZonePortal::DepositBounceBackPending>(
+        ZonePortal::DepositBounceBack_1::SIGNATURE_HASH => {
+            let e =
+                decode_event::<ZonePortal::DepositBounceBack_1>(log, "DepositBounceBack_1", block)?;
+            L1PortalEvent::DepositBounceBack {
+                token: e.token,
+                amount: e.amount,
+                bounceback_fee: e.bouncebackFee,
+            }
+        }
+        ZonePortal::DepositBounceBackPending_0::SIGNATURE_HASH => {
+            let e = decode_event::<ZonePortal::DepositBounceBackPending_0>(
                 log,
-                "DepositBounceBackPending",
+                "DepositBounceBackPending_0",
+                block,
+            )?;
+            L1PortalEvent::DepositBounceBackPending {
+                token: e.token,
+                amount: e.amount,
+                bounceback_fee: e.bouncebackFee,
+            }
+        }
+        ZonePortal::DepositBounceBackPending_1::SIGNATURE_HASH => {
+            let e = decode_event::<ZonePortal::DepositBounceBackPending_1>(
+                log,
+                "DepositBounceBackPending_1",
                 block,
             )?;
             L1PortalEvent::DepositBounceBackPending {
@@ -264,6 +286,10 @@ fn decode_portal_event(log: &Log, block: u64) -> eyre::Result<Option<L1PortalEve
         }
         ZonePortal::QueuedWithdrawalPaid::SIGNATURE_HASH => {
             ignored!(ZonePortal::QueuedWithdrawalPaid, "QueuedWithdrawalPaid")
+        }
+        // Names the withdrawal a deposit returns value for; the deposit has its own event.
+        ZonePortal::CallbackReturn::SIGNATURE_HASH => {
+            ignored!(ZonePortal::CallbackReturn, "CallbackReturn")
         }
         ZonePortal::LeaderUpdated::SIGNATURE_HASH => {
             ignored!(ZonePortal::LeaderUpdated, "LeaderUpdated")
@@ -391,7 +417,7 @@ mod tests {
         .encode_log_data())
     }
     fn deposit_bounce() -> alloy_rpc_types_eth::Log {
-        log(ZonePortal::DepositBounceBack {
+        log(ZonePortal::DepositBounceBack_0 {
             tempoRefundRecipient: Address::repeat_byte(13),
             token: Address::repeat_byte(14),
             amount: 300,
@@ -399,12 +425,32 @@ mod tests {
         }
         .encode_log_data())
     }
+    fn linked_deposit_bounce() -> alloy_rpc_types_eth::Log {
+        log(ZonePortal::DepositBounceBack_1 {
+            depositHash: B256::repeat_byte(19),
+            tempoRefundRecipient: Address::repeat_byte(13),
+            token: Address::repeat_byte(14),
+            amount: 301,
+            bouncebackFee: 6,
+        }
+        .encode_log_data())
+    }
     fn pending() -> alloy_rpc_types_eth::Log {
-        log(ZonePortal::DepositBounceBackPending {
+        log(ZonePortal::DepositBounceBackPending_0 {
             tempoRefundRecipient: Address::repeat_byte(15),
             token: Address::repeat_byte(16),
             amount: 200,
             bouncebackFee: 3,
+        }
+        .encode_log_data())
+    }
+    fn linked_pending() -> alloy_rpc_types_eth::Log {
+        log(ZonePortal::DepositBounceBackPending_1 {
+            depositHash: B256::repeat_byte(20),
+            tempoRefundRecipient: Address::repeat_byte(15),
+            token: Address::repeat_byte(16),
+            amount: 201,
+            bouncebackFee: 4,
         }
         .encode_log_data())
     }
@@ -467,6 +513,46 @@ mod tests {
         assert!(matches!(
             events[6],
             L1PortalEvent::RefundClaimed { amount: 42, .. }
+        ));
+    }
+
+    #[test]
+    fn decodes_both_deposit_bounce_back_versions() {
+        let events = collect(&[receipt(
+            true,
+            B256::ZERO,
+            vec![
+                deposit_bounce(),
+                linked_deposit_bounce(),
+                pending(),
+                linked_pending(),
+            ],
+        )])
+        .unwrap();
+        assert!(matches!(
+            events[..],
+            [
+                L1PortalEvent::DepositBounceBack {
+                    amount: 300,
+                    bounceback_fee: 5,
+                    ..
+                },
+                L1PortalEvent::DepositBounceBack {
+                    amount: 301,
+                    bounceback_fee: 6,
+                    ..
+                },
+                L1PortalEvent::DepositBounceBackPending {
+                    amount: 200,
+                    bounceback_fee: 3,
+                    ..
+                },
+                L1PortalEvent::DepositBounceBackPending {
+                    amount: 201,
+                    bounceback_fee: 4,
+                    ..
+                },
+            ]
         ));
     }
 

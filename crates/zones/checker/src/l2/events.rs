@@ -500,8 +500,16 @@ fn decode_inbox(log: &Log, block: u64) -> eyre::Result<Option<ReceiptEvent>> {
                 },
             })
         }
-        IZoneInbox::DepositFailed::SIGNATURE_HASH => {
-            let event = decode_event::<IZoneInbox::DepositFailed>(log, "DepositFailed", block)?;
+        IZoneInbox::DepositFailed_0::SIGNATURE_HASH => {
+            let event = decode_event::<IZoneInbox::DepositFailed_0>(log, "DepositFailed_0", block)?;
+            ReceiptEvent::Action(L2BridgeAction::Deposit {
+                token: event.token,
+                amount: U256::from(event.amount),
+                result: DepositResult::Failed,
+            })
+        }
+        IZoneInbox::DepositFailed_1::SIGNATURE_HASH => {
+            let event = decode_event::<IZoneInbox::DepositFailed_1>(log, "DepositFailed_1", block)?;
             ReceiptEvent::Action(L2BridgeAction::Deposit {
                 token: event.token,
                 amount: U256::from(event.amount),
@@ -568,10 +576,23 @@ fn decode_inbox(log: &Log, block: u64) -> eyre::Result<Option<ReceiptEvent>> {
                 status: WithdrawalBounceBackStatus::Processed,
             })
         }
-        IZoneInbox::WithdrawalBounceBackPending::SIGNATURE_HASH => {
-            let event = decode_event::<IZoneInbox::WithdrawalBounceBackPending>(
+        IZoneInbox::WithdrawalBounceBackPending_0::SIGNATURE_HASH => {
+            let event = decode_event::<IZoneInbox::WithdrawalBounceBackPending_0>(
                 log,
-                "WithdrawalBounceBackPending",
+                "WithdrawalBounceBackPending_0",
+                block,
+            )?;
+            ReceiptEvent::Action(L2BridgeAction::WithdrawalBounceBack {
+                recipient: event.zoneFallbackRecipient,
+                token: event.token,
+                amount: U256::from(event.amount),
+                status: WithdrawalBounceBackStatus::Pending,
+            })
+        }
+        IZoneInbox::WithdrawalBounceBackPending_1::SIGNATURE_HASH => {
+            let event = decode_event::<IZoneInbox::WithdrawalBounceBackPending_1>(
+                log,
+                "WithdrawalBounceBackPending_1",
                 block,
             )?;
             ReceiptEvent::Action(L2BridgeAction::WithdrawalBounceBack {
@@ -678,6 +699,15 @@ fn decode_outbox(
         }
         IZoneOutbox::WithdrawalSenderOrg::SIGNATURE_HASH => {
             decode_event::<IZoneOutbox::WithdrawalSenderOrg>(log, "WithdrawalSenderOrg", block)?;
+            return Ok(None);
+        }
+        // A bounce-back's depositHash moves no funds; its WithdrawalRequested carries the amounts.
+        IZoneOutbox::DepositBounceBackRequested::SIGNATURE_HASH => {
+            decode_event::<IZoneOutbox::DepositBounceBackRequested>(
+                log,
+                "DepositBounceBackRequested",
+                block,
+            )?;
             return Ok(None);
         }
         IZoneOutbox::TempoGasRateUpdated::SIGNATURE_HASH => {
@@ -808,11 +838,22 @@ mod tests {
             ),
             event_log(
                 ZONE_INBOX_ADDRESS,
-                IZoneInbox::DepositFailed {
+                IZoneInbox::DepositFailed_0 {
                     depositHash: B256::repeat_byte(0xd1),
                     sender: Address::ZERO,
                     token: token_b,
                     amount: 300,
+                },
+            ),
+            event_log(
+                ZONE_INBOX_ADDRESS,
+                IZoneInbox::DepositFailed_1 {
+                    depositHash: B256::repeat_byte(0xd2),
+                    sender: Address::ZERO,
+                    to: recipient_a,
+                    token: token_b,
+                    amount: 301,
+                    reason: IZoneInbox::DepositFailureReason::MintFailed,
                 },
             ),
             event_log(
@@ -834,10 +875,19 @@ mod tests {
             ),
             event_log(
                 ZONE_INBOX_ADDRESS,
-                IZoneInbox::WithdrawalBounceBackPending {
+                IZoneInbox::WithdrawalBounceBackPending_0 {
                     zoneFallbackRecipient: Address::ZERO,
                     token: token_b,
                     amount: 888,
+                },
+            ),
+            event_log(
+                ZONE_INBOX_ADDRESS,
+                IZoneInbox::WithdrawalBounceBackPending_1 {
+                    zoneFallbackRecipient: Address::ZERO,
+                    fallbackNonce: 2,
+                    token: token_b,
+                    amount: 889,
                 },
             ),
             event_log(
@@ -879,6 +929,13 @@ mod tests {
                     fallbackNonce: 0,
                     data: Default::default(),
                     revealTo: Default::default(),
+                },
+            ),
+            event_log(
+                ZONE_OUTBOX_ADDRESS,
+                IZoneOutbox::DepositBounceBackRequested {
+                    withdrawalIndex: 3,
+                    depositHash: B256::repeat_byte(0xd1),
                 },
             ),
             event_log(
@@ -937,33 +994,41 @@ mod tests {
 
         assert_eq!(events.l1_anchor().unwrap().tempo_block_number, 100);
         assert_eq!(events.transfers.len(), 5);
-        assert_eq!(events.actions.len(), 7);
+        assert_eq!(events.actions.len(), 9);
         assert!(matches!(events.actions[0], L2BridgeAction::Deposit {
             token, amount, result: DepositResult::Processed { .. }
         } if token == token_a && amount == U256::from(500)));
         assert!(matches!(events.actions[1], L2BridgeAction::Deposit {
             token, amount, result: DepositResult::Failed
         } if token == token_b && amount == U256::from(300)));
+        assert!(matches!(events.actions[2], L2BridgeAction::Deposit {
+            token, amount, result: DepositResult::Failed
+        } if token == token_b && amount == U256::from(301)));
         assert!(
-            matches!(events.actions[2], L2BridgeAction::WithdrawalBounceBack {
+            matches!(events.actions[3], L2BridgeAction::WithdrawalBounceBack {
             token, amount, status: WithdrawalBounceBackStatus::Processed, ..
         } if token == token_a && amount == U256::from(777))
         );
         assert!(
-            matches!(events.actions[3], L2BridgeAction::WithdrawalBounceBack {
+            matches!(events.actions[4], L2BridgeAction::WithdrawalBounceBack {
             token, amount, status: WithdrawalBounceBackStatus::Pending, ..
         } if token == token_b && amount == U256::from(888))
         );
-        assert!(matches!(events.actions[4], L2BridgeAction::RefundClaimed {
+        assert!(
+            matches!(events.actions[5], L2BridgeAction::WithdrawalBounceBack {
+            token, amount, status: WithdrawalBounceBackStatus::Pending, ..
+        } if token == token_b && amount == U256::from(889))
+        );
+        assert!(matches!(events.actions[6], L2BridgeAction::RefundClaimed {
             token, amount, ..
         } if token == token_a && amount == U256::from(42)));
         assert!(
-            matches!(events.actions[5], L2BridgeAction::WithdrawalRequested {
+            matches!(events.actions[7], L2BridgeAction::WithdrawalRequested {
             withdrawal_index: 3, origin: WithdrawalOrigin::DepositBounceBack, token, principal, fee,
         } if token == token_a && principal == U256::from(1000) && fee.is_zero())
         );
         assert!(
-            matches!(events.actions[6], L2BridgeAction::WithdrawalRequested {
+            matches!(events.actions[8], L2BridgeAction::WithdrawalRequested {
             withdrawal_index: 4, origin: WithdrawalOrigin::User { sender, sender_tag }, token, principal, fee,
         } if sender == Address::repeat_byte(0x44) && token == token_b
             && principal == U256::from(2000) && fee == U256::from(75)

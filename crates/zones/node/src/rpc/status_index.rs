@@ -542,7 +542,7 @@ mod tests {
                         amount: 100,
                         callbackSuccess: true,
                     }),
-                    portal_log(ZonePortal::DepositBounceBack {
+                    portal_log(ZonePortal::DepositBounceBack_0 {
                         tempoRefundRecipient: REFUND_TO,
                         token: TOKEN,
                         amount: 97,

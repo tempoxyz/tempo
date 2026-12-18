@@ -27,6 +27,7 @@ import {
     Withdrawal,
     WithdrawalBounceBackDeposit,
     WithdrawalLimit,
+    ZERO_SENDER_TAG,
     ZONE_FACTORY_ADDRESS,
     ZONE_PORTAL_IMPL_ADDRESS,
     ZONE_PORTAL_PREFIX
@@ -268,6 +269,9 @@ contract ZonePortal is IZonePortal {
     /// @notice Sender org of the withdrawal whose callback is running.
     /// @dev Set before the callback's relay and cleared after it; 0 at any other time.
     uint64 internal transient _callbackSenderOrg;
+    /// `notice senderTag of the withdrawal whose callback is running (TIP-1201).
+    /// `dev Set before the callback's relay and cleared after it; 0 at any other time.
+    bytes32 internal transient _callbackSenderTag;
     /// @notice Deposit-queue checkpoints (slot 29). Pruning zeroes entries, keeping indices stable.
     DepositBucket[] public depositBuckets;
 
@@ -1347,6 +1351,7 @@ contract ZonePortal is IZonePortal {
             hasMemo,
             memo
         );
+        _emitCallbackReturn(newCurrentDepositQueueHash);
     }
 
     /// @inheritdoc IZonePortal
@@ -1387,6 +1392,7 @@ contract ZonePortal is IZonePortal {
             tempoRefundRecipient,
             thisDeposit
         );
+        _emitCallbackReturn(newCurrentDepositQueueHash);
     }
 
     /// @dev Checks shared by `deposit` and `depositSymmetric`, in their original order.
@@ -1485,6 +1491,14 @@ contract ZonePortal is IZonePortal {
             tempoRefundRecipient,
             thisDeposit
         );
+        _emitCallbackReturn(newCurrentDepositQueueHash);
+    }
+
+    /// `dev TIP-1201: names the withdrawal a deposit returns value for, when a withdrawal
+    ///      callback's receiver queues it while the portal delivers that withdrawal.
+    function _emitCallbackReturn(bytes32 depositHash) internal {
+        bytes32 senderTag = _callbackSenderTag;
+        if (senderTag != bytes32(0)) emit CallbackReturn(senderTag, depositHash);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -1585,7 +1599,12 @@ contract ZonePortal is IZonePortal {
             uint128 bouncebackFee = calculateBouncebackFee();
             if (bouncebackFee > amount) bouncebackFee = amount;
             (bool refunded, uint128 collectedFee) = _processDepositBounceBack(
-                withdrawal.token, withdrawal.to, amount, amount, bouncebackFee
+                _depositHash(withdrawal.senderTag),
+                withdrawal.token,
+                withdrawal.to,
+                amount,
+                amount,
+                bouncebackFee
             );
             return refunded ? 0 : amount - collectedFee;
         }
@@ -1601,10 +1620,11 @@ contract ZonePortal is IZonePortal {
         address _token = withdrawal.token;
         QueuedWithdrawals storage tokenQueue = _queuedWithdrawals[_token];
         uint64 queueIndex = tokenQueue.tail;
-        // A deposit bounce-back's payout emits no senderTag and carries no memo, so its record
-        // leaves those slots empty.
+        // A deposit bounce-back's record keeps its depositHash as senderTag for its payout events,
+        // and leaves memo empty since its payout carries none.
         bool isUserWithdrawal = withdrawal.fallbackNonce != 0;
-        bytes32 senderTag = isUserWithdrawal ? withdrawal.senderTag : bytes32(0);
+        bytes32 senderTag =
+            isUserWithdrawal ? withdrawal.senderTag : _depositHash(withdrawal.senderTag);
         tokenQueue.entries[queueIndex] = QueuedWithdrawal({
             to: withdrawal.to,
             fallbackNonce: withdrawal.fallbackNonce,
@@ -1717,8 +1737,9 @@ contract ZonePortal is IZonePortal {
                 bouncebackFee = calculateBouncebackFee();
                 if (bouncebackFee > pay) bouncebackFee = pay;
             }
-            (bool refunded, uint128 collectedFee) =
-                _processDepositBounceBack(token, to, pay, remaining, bouncebackFee);
+            (bool refunded, uint128 collectedFee) = _processDepositBounceBack(
+                entry.senderTag, token, to, pay, remaining, bouncebackFee
+            );
             if (!refunded) {
                 // The whole remainder is parked, which consumes no capacity. Only the fee left.
                 newAvailable = available - collectedFee;
@@ -1757,7 +1778,7 @@ contract ZonePortal is IZonePortal {
         uint64 fallbackNonce = entry.fallbackNonce;
         if (fallbackNonce == 0) {
             refunds[token][to] += remaining;
-            emit DepositBounceBackPending(to, token, remaining, 0);
+            emit DepositBounceBackPending(entry.senderTag, to, token, remaining, 0);
         } else {
             _bounceWithdrawal(token, to, entry.senderTag, remaining, fallbackNonce);
         }
@@ -1889,6 +1910,7 @@ contract ZonePortal is IZonePortal {
 
         _withdrawalReentrancyStatus = CALLBACK_DEPOSIT_AVAILABLE;
         _callbackSenderOrg = senderOrg;
+        _callbackSenderTag = senderTag;
 
         // We copy whatever the messenger reverts with, so keep its errors small.
         IZoneMessenger(messenger)
@@ -1898,6 +1920,7 @@ contract ZonePortal is IZonePortal {
         // and any callback deposit are reverted together.
         _withdrawalReentrancyStatus = WITHDRAWAL_PROCESSING;
         _callbackSenderOrg = 0;
+        _callbackSenderTag = bytes32(0);
 
         // In closed access, this proves only that some deposit was appended to this portal; it does
         // not bind that deposit to the callback's token, amount, or recipient. Callback data is
@@ -1912,9 +1935,11 @@ contract ZonePortal is IZonePortal {
     /// @dev Refunds amount of a deposit bounce-back (all of it, or one payment of a queued one),
     ///      charging bouncebackFee (at most amount) to the admin. If the refund cannot be
     ///      delivered, parks remaining, the entry's whole unpaid amount, less the fee in refunds.
+    /// @param depositHash The refunded deposit's ID for the refund events, or 0 if it has none.
     /// @return refunded True if the refund was delivered.
     /// @return collectedFee Fee the admin received.
     function _processDepositBounceBack(
+        bytes32 depositHash,
         address _token,
         address to,
         uint128 amount,
@@ -1934,12 +1959,18 @@ contract ZonePortal is IZonePortal {
         refunded = _isAllowed(to) && _tryTransfer(_token, to, refundAmount);
 
         if (refunded) {
-            emit DepositBounceBack(to, _token, refundAmount, collectedFee);
+            emit DepositBounceBack(depositHash, to, _token, refundAmount, collectedFee);
         } else {
             uint128 parked = remaining - collectedFee;
             refunds[_token][to] += parked;
-            emit DepositBounceBackPending(to, _token, parked, collectedFee);
+            emit DepositBounceBackPending(depositHash, to, _token, parked, collectedFee);
         }
+    }
+
+    /// @dev A deposit bounce-back's depositHash: its senderTag, or 0 for the zero-sender tag of a
+    ///      bounce-back the zone enqueued without one.
+    function _depositHash(bytes32 senderTag) internal pure returns (bytes32) {
+        return senderTag == ZERO_SENDER_TAG ? bytes32(0) : senderTag;
     }
 
     /// @inheritdoc IZonePortal

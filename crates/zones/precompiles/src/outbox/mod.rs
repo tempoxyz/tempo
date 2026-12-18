@@ -6,10 +6,10 @@ mod tests;
 
 use alloc::vec::Vec;
 
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, U256};
 use tempo_contracts::zones::{
-    IZoneOutbox, Withdrawal, ZoneDepositAddress, ZoneOutboxError, ZoneOutboxEvent,
-    ZonePortal::Role, ZonePortalError,
+    DepositBounceBackRequested, IZoneOutbox, Withdrawal, ZoneDepositAddress, ZoneOutboxError,
+    ZoneOutboxEvent, ZonePortal::Role, ZonePortalError,
 };
 use tempo_precompiles::{
     Result as TempoResult,
@@ -159,6 +159,12 @@ impl ZoneOutbox {
                 pending.sender_org,
             ))?;
         }
+        if let Some(deposit_hash) = pending.deposit_hash() {
+            self.emit_event(DepositBounceBackRequested {
+                withdrawalIndex: index,
+                depositHash: deposit_hash,
+            })?;
+        }
 
         self.pending_withdrawals.push(pending)?;
         self.next_withdrawal_index.write(
@@ -299,16 +305,20 @@ impl ZoneOutbox {
         Ok(())
     }
 
+    /// Enqueues a deposit bounce-back for the Inbox. From T16 the Inbox passes the deposit's
+    /// `depositHash`, which becomes the bounce-back's `senderTag`; without it the bounce-back
+    /// keeps the zero-sender tag.
     pub(crate) fn enqueue_deposit_bounce_back(
         &mut self,
         caller: Address,
         call: IZoneOutbox::enqueueDepositBounceBackCall,
+        deposit_hash: Option<B256>,
     ) -> ZoneResult<()> {
         if caller != ZONE_INBOX_ADDRESS {
             return Err(ZoneOutboxError::only_zone_inbox().into());
         }
 
-        self.enqueue(PendingWithdrawal::from_bounce_back(call), 0)
+        self.enqueue(PendingWithdrawal::from_bounce_back(call, deposit_hash), 0)
     }
 
     pub(crate) fn consume_fallback_recipient(
@@ -463,10 +473,16 @@ impl ZoneOutbox {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Storable)]
 struct PendingWithdrawal {
     token: Address,
+    /// Bytes 0..12 of a deposit bounce-back's `depositHash`, in the unused tail of `token`'s slot.
+    deposit_hash_head: FixedBytes<12>,
     sender: Address,
     tx_hash: B256,
     to: Address,
+    /// Bytes 12..24 of a deposit bounce-back's `depositHash`, in the unused tail of `to`'s slot.
+    deposit_hash_mid: FixedBytes<12>,
     amount: u128,
+    /// Bytes 24..32 of a deposit bounce-back's `depositHash`, beside `amount`.
+    deposit_hash_tail: FixedBytes<8>,
     memo: B256,
     gas_limit: u64,
     fallback_nonce: u64,
@@ -495,16 +511,36 @@ impl PendingWithdrawal {
             callback_data: call.data,
             reveal_to: call.revealTo,
             sender_org,
+            ..Default::default()
         }
     }
 
-    fn from_bounce_back(call: IZoneOutbox::enqueueDepositBounceBackCall) -> Self {
+    fn from_bounce_back(
+        call: IZoneOutbox::enqueueDepositBounceBackCall,
+        deposit_hash: Option<B256>,
+    ) -> Self {
+        let deposit_hash = deposit_hash.unwrap_or_default();
         Self {
             token: call.token,
+            deposit_hash_head: FixedBytes::from_slice(&deposit_hash[..12]),
             to: call.tempoRefundRecipient,
+            deposit_hash_mid: FixedBytes::from_slice(&deposit_hash[12..24]),
             amount: call.amount,
+            deposit_hash_tail: FixedBytes::from_slice(&deposit_hash[24..]),
             ..Default::default()
         }
+    }
+
+    /// The `depositHash` of a deposit bounce-back enqueued from T16, or `None` for a user
+    /// withdrawal or an earlier bounce-back. `depositHash` values are keccak outputs, never zero.
+    ///
+    /// It is split across slots the bounce-back already writes, so tagging it creates no storage.
+    fn deposit_hash(&self) -> Option<B256> {
+        let mut deposit_hash = B256::ZERO;
+        deposit_hash[..12].copy_from_slice(self.deposit_hash_head.as_slice());
+        deposit_hash[12..24].copy_from_slice(self.deposit_hash_mid.as_slice());
+        deposit_hash[24..].copy_from_slice(self.deposit_hash_tail.as_slice());
+        (!deposit_hash.is_zero()).then_some(deposit_hash)
     }
 
     fn requested_event(&self, index: u64, fee: u128) -> ZoneOutboxEvent {
@@ -537,7 +573,9 @@ impl PendingWithdrawal {
             .into());
         }
 
-        let sender_tag = Withdrawal::sender_tag(self.sender, self.tx_hash, self.fallback_nonce);
+        let sender_tag = self.deposit_hash().unwrap_or_else(|| {
+            Withdrawal::sender_tag(self.sender, self.tx_hash, self.fallback_nonce)
+        });
         Ok(Withdrawal {
             token: self.token,
             senderTag: sender_tag,
@@ -558,7 +596,7 @@ impl From<PendingWithdrawal> for IZoneOutbox::PendingWithdrawal {
         Self {
             token: pending.token,
             sender: pending.sender,
-            txHash: pending.tx_hash,
+            txHash: pending.deposit_hash().unwrap_or(pending.tx_hash),
             to: pending.to,
             amount: pending.amount,
             memo: pending.memo,

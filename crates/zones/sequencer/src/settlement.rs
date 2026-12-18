@@ -1805,7 +1805,8 @@ pub(crate) async fn fetch_finalized_batch_boundaries<P: ZoneSequencerProvider>(
 /// The submitted hash and index come from the supplied `BatchFinalized` event.
 /// Withdrawal structs are reconstructed from `WithdrawalRequested` logs in the
 /// same block: every non-empty withdrawal batch is finalized in the block that
-/// contains its requests.
+/// contains its requests. A deposit bounce-back enqueued from T16 takes its
+/// `senderTag` from the `DepositBounceBackRequested` log with its withdrawal index.
 pub(crate) async fn fetch_finalized_batch<P: ZoneSequencerProvider>(
     zone_provider: &P,
     outbox_address: Address,
@@ -1814,9 +1815,24 @@ pub(crate) async fn fetch_finalized_batch<P: ZoneSequencerProvider>(
     let (block, receipts) = block_with_receipts(zone_provider, target.block_number)?;
     let mut requests = Vec::new();
     let mut sender_orgs = std::collections::HashMap::new();
+    let mut deposit_hashes = std::collections::HashMap::new();
     for (tx, receipt) in block.body.transactions.iter().zip(&receipts) {
         for log in receipt.logs() {
             if log.address != outbox_address {
+                continue;
+            }
+            if log.topics().first()
+                == Some(&IZoneOutbox::DepositBounceBackRequested::SIGNATURE_HASH)
+            {
+                let event = IZoneOutbox::DepositBounceBackRequested::decode_log(log)
+                    .map_err(|err| {
+                        eyre::eyre!(
+                            "invalid DepositBounceBackRequested log in zone block {}: {err}",
+                            target.block_number
+                        )
+                    })?
+                    .data;
+                deposit_hashes.insert(event.withdrawalIndex, event.depositHash);
                 continue;
             }
             if log.topics().first() == Some(&IZoneOutbox::WithdrawalSenderOrg::SIGNATURE_HASH) {
@@ -1884,13 +1900,28 @@ pub(crate) async fn fetch_finalized_batch<P: ZoneSequencerProvider>(
             let sender_org = sender_orgs
                 .remove(&event.withdrawalIndex)
                 .unwrap_or_default();
-            abi::Withdrawal::from_requested_event(&event, tx_hash, encrypted_sender, sender_org)
+            let mut withdrawal = abi::Withdrawal::from_requested_event(
+                &event,
+                tx_hash,
+                encrypted_sender,
+                sender_org,
+            );
+            if let Some(deposit_hash) = deposit_hashes.remove(&event.withdrawalIndex) {
+                withdrawal.senderTag = deposit_hash;
+            }
+            withdrawal
         })
         .collect::<Vec<_>>();
 
     if !sender_orgs.is_empty() {
         return Err(eyre::eyre!(
             "WithdrawalSenderOrg without a matching WithdrawalRequested in zone block {}",
+            target.block_number
+        ));
+    }
+    if !deposit_hashes.is_empty() {
+        return Err(eyre::eyre!(
+            "DepositBounceBackRequested without a matching WithdrawalRequested in zone block {}",
             target.block_number
         ));
     }
@@ -1984,8 +2015,10 @@ fn backward_log_query_start(hi: u64, floor: u64) -> u64 {
 mod tests {
     use super::*;
     use crate::abi::{self, legacySubmitBatchCall, submitBatchCall};
-    use alloy_consensus::{Header as ConsensusHeader, Sealable as _};
-    use alloy_primitives::{B256, address};
+    use alloy_consensus::{
+        Header as ConsensusHeader, Sealable as _, SignableTransaction as _, TxLegacy,
+    };
+    use alloy_primitives::{B256, Log, Signature, address};
     use alloy_provider::ProviderBuilder;
     use alloy_rpc_types_eth::Header as RpcHeader;
     use alloy_sol_types::SolValue;
@@ -1993,7 +2026,9 @@ mod tests {
     use proptest::prelude::*;
     use reth_provider::test_utils::MockEthProvider;
     use tempo_alloy::rpc::TempoHeaderResponse;
-    use tempo_primitives::{Block, TempoHeader, TempoPrimitives};
+    use tempo_primitives::{
+        Block, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope, TempoTxType,
+    };
     use zone_chainspec::test_utils::set_tempo_fork;
 
     fn mock_l1(asserter: Asserter) -> DynProvider<TempoNetwork> {
@@ -3291,5 +3326,157 @@ mod tests {
 
         let result = resolve_pending_slots(5, 6, &events, &slot_withdrawals, corrupted_hash);
         assert!(result.is_err());
+    }
+
+    /// A zone block holding `requests` in one transaction and a finalizing transaction whose
+    /// `BatchFinalized` commits to `queue_hash`.
+    fn finalized_batch_block(
+        requests: Vec<Log>,
+        queue_hash: B256,
+    ) -> (MockEthProvider<TempoPrimitives>, FinalizedBatchLog) {
+        let count = requests
+            .iter()
+            .filter(|log| log.topics()[0] == IZoneOutbox::WithdrawalRequested::SIGNATURE_HASH)
+            .count();
+        let request_tx =
+            TempoTxEnvelope::Legacy(TxLegacy::default().into_signed(Signature::test_signature()));
+        let finalize_tx = TempoTxEnvelope::Legacy(
+            TxLegacy {
+                input: IZoneOutbox::finalizeWithdrawalBatchCall {
+                    count: U256::from(count),
+                    blockNumber: 7,
+                    encryptedSenders: vec![Bytes::new(); count],
+                }
+                .abi_encode()
+                .into(),
+                ..Default::default()
+            }
+            .into_signed(Signature::test_signature()),
+        );
+        let target = FinalizedBatchLog {
+            block_number: 7,
+            tx_index: 1,
+            log_index: 0,
+            tx_hash: *finalize_tx.tx_hash(),
+            withdrawal_queue_hash: queue_hash,
+            withdrawal_batch_index: 1,
+        };
+        let receipt = |logs| TempoReceipt {
+            tx_type: TempoTxType::Legacy,
+            success: true,
+            cumulative_gas_used: 0,
+            logs,
+        };
+        let finalized = Log {
+            address: abi::ZONE_OUTBOX_ADDRESS,
+            data: IZoneOutbox::BatchFinalized {
+                withdrawalQueueHash: queue_hash,
+                withdrawalBatchIndex: 1,
+            }
+            .encode_log_data(),
+        };
+        let provider = MockEthProvider::<TempoPrimitives>::new();
+        let mut header = TempoHeader::default();
+        header.inner.number = 7;
+        provider.add_block(
+            B256::repeat_byte(7),
+            Block {
+                header,
+                body: alloy_consensus::BlockBody {
+                    transactions: vec![request_tx, finalize_tx],
+                    ..Default::default()
+                },
+            },
+        );
+        provider.add_receipts(7, vec![receipt(requests), receipt(vec![finalized])]);
+        (provider, target)
+    }
+
+    fn bounce_back_request(withdrawal_index: u64, amount: u128) -> Log {
+        Log {
+            address: abi::ZONE_OUTBOX_ADDRESS,
+            data: IZoneOutbox::WithdrawalRequested {
+                withdrawalIndex: withdrawal_index,
+                sender: Address::ZERO,
+                token: address!("0x20c0000000000000000000000000000000000000"),
+                to: Address::with_last_byte(0xb0),
+                amount,
+                fee: 0,
+                memo: B256::ZERO,
+                gasLimit: 0,
+                fallbackNonce: 0,
+                data: Bytes::new(),
+                revealTo: Bytes::new(),
+            }
+            .encode_log_data(),
+        }
+    }
+
+    fn deposit_hash_log(withdrawal_index: u64, deposit_hash: B256) -> Log {
+        Log {
+            address: abi::ZONE_OUTBOX_ADDRESS,
+            data: IZoneOutbox::DepositBounceBackRequested {
+                withdrawalIndex: withdrawal_index,
+                depositHash: deposit_hash,
+            }
+            .encode_log_data(),
+        }
+    }
+
+    /// A T16 bounce-back takes its `senderTag` from `DepositBounceBackRequested`, and one
+    /// without that log keeps the zero-sender tag, so the rebuilt batch matches its queue hash.
+    #[tokio::test]
+    async fn fetch_finalized_batch_tags_bounce_backs_with_their_deposit_hash() {
+        let deposit_hash = B256::repeat_byte(0xdd);
+        let zero_sender_tag = abi::Withdrawal::sender_tag(Address::ZERO, B256::ZERO, 0);
+        let withdrawal = |sender_tag, amount| abi::Withdrawal {
+            token: address!("0x20c0000000000000000000000000000000000000"),
+            senderTag: sender_tag,
+            to: Address::with_last_byte(0xb0),
+            amount,
+            memo: B256::ZERO,
+            gasLimit: 0,
+            fallbackNonce: 0,
+            callbackData: Bytes::new(),
+            encryptedSender: Bytes::new(),
+            senderOrg: 0,
+        };
+        let expected = vec![
+            withdrawal(deposit_hash, 100),
+            withdrawal(zero_sender_tag, 200),
+        ];
+        let (provider, target) = finalized_batch_block(
+            vec![
+                bounce_back_request(0, 100),
+                deposit_hash_log(0, deposit_hash),
+                bounce_back_request(1, 200),
+            ],
+            abi::Withdrawal::queue_hash(&expected),
+        );
+
+        let batch = fetch_finalized_batch(&provider, abi::ZONE_OUTBOX_ADDRESS, &target)
+            .await
+            .unwrap();
+        assert_eq!(batch.withdrawals, expected);
+    }
+
+    #[tokio::test]
+    async fn fetch_finalized_batch_rejects_an_unmatched_deposit_hash() {
+        let (provider, target) = finalized_batch_block(
+            vec![
+                bounce_back_request(0, 100),
+                deposit_hash_log(5, B256::repeat_byte(0xdd)),
+            ],
+            B256::ZERO,
+        );
+
+        let error = fetch_finalized_batch(&provider, abi::ZONE_OUTBOX_ADDRESS, &target)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("DepositBounceBackRequested without a matching WithdrawalRequested")
+        );
     }
 }

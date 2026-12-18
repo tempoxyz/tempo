@@ -7,7 +7,9 @@ pub use ZonePortal::{
     submitBatch_1Call as submitBatchCall,
 };
 
-use super::{IZoneOutbox, ZoneInboxEvent};
+use super::{
+    DepositFailed, DepositFailureReason, IZoneOutbox, LegacyDepositFailed, ZoneInboxEvent,
+};
 #[cfg(feature = "rpc")]
 use alloc::format;
 use alloy_primitives::{Address, B256, Bytes, keccak256};
@@ -244,12 +246,34 @@ crate::sol! {
             uint128 bouncebackFee
         );
 
+        /// T16 refund event with the refunded deposit's `depositHash`, zero when unlinked.
+        event DepositBounceBack(
+            bytes32 indexed depositHash,
+            address indexed tempoRefundRecipient,
+            address token,
+            uint128 amount,
+            uint128 bouncebackFee
+        );
+
         event DepositBounceBackPending(
             address indexed tempoRefundRecipient,
             address token,
             uint128 amount,
             uint128 bouncebackFee
         );
+
+        /// T16 parked-refund event with the refunded deposit's `depositHash`, zero when unlinked.
+        event DepositBounceBackPending(
+            bytes32 indexed depositHash,
+            address indexed tempoRefundRecipient,
+            address token,
+            uint128 amount,
+            uint128 bouncebackFee
+        );
+
+        /// T16: a withdrawal callback's receiver queued a deposit into the portal while the
+        /// portal delivered that withdrawal.
+        event CallbackReturn(bytes32 indexed senderTag, bytes32 indexed depositHash);
 
         event RefundClaimed(address indexed recipient, address indexed token, uint128 amount);
 
@@ -831,9 +855,32 @@ impl Deposit {
         )
     }
 
-    /// Build the event emitted after a failed deposit.
-    pub fn failed_event(&self, deposit_hash: B256) -> ZoneInboxEvent {
-        ZoneInboxEvent::deposit_failed(deposit_hash, self.sender, self.token, self.amount)
+    /// Build the event emitted after a failed deposit. `to` is zero when the payload does not
+    /// decrypt.
+    pub fn failed_event(
+        &self,
+        deposit_hash: B256,
+        to: Address,
+        reason: DepositFailureReason,
+    ) -> DepositFailed {
+        DepositFailed {
+            depositHash: deposit_hash,
+            sender: self.sender,
+            to,
+            token: self.token,
+            amount: self.amount,
+            reason,
+        }
+    }
+
+    /// Build the pre-T16 event emitted after a failed deposit.
+    pub fn legacy_failed_event(&self, deposit_hash: B256) -> LegacyDepositFailed {
+        LegacyDepositFailed {
+            depositHash: deposit_hash,
+            sender: self.sender,
+            token: self.token,
+            amount: self.amount,
+        }
     }
 }
 

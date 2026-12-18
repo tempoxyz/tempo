@@ -47,7 +47,7 @@ use tempo_contracts::{
         account_keychain::IAccountKeychain::{
             IAccountKeychainInstance, KeyRestrictions, SignatureType as KeyInfoSignatureType,
         },
-        t15_zone_factory_state,
+        t15_zone_factory_state, t16_zone_factory_state,
     },
     zones::{
         DepositPayload, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState, ZONE_OUTBOX_ADDRESS,
@@ -297,8 +297,19 @@ pub(crate) fn forge_bytecode(contract: &str) -> eyre::Result<alloy_primitives::B
     ))
 }
 
-fn install_native_zone_factory(genesis: &mut Genesis, owner: Address) -> eyre::Result<()> {
-    for account in t15_zone_factory_state(owner) {
+/// Installs the native factory with the shared runtimes of the latest fork active at genesis,
+/// T16 unless `latest_fork` is earlier.
+fn install_native_zone_factory(
+    genesis: &mut Genesis,
+    owner: Address,
+    latest_fork: Option<TempoHardfork>,
+) -> eyre::Result<()> {
+    let accounts = if latest_fork.is_none_or(|fork| fork.is_t16()) {
+        t16_zone_factory_state(owner)
+    } else {
+        t15_zone_factory_state(owner)
+    };
+    for account in accounts {
         let storage = account
             .storage
             .map(|(slot, value)| BTreeMap::from([(slot.into(), value.into())]));
@@ -2373,7 +2384,7 @@ impl L1TestNode {
         if let Some(fork) = latest_fork {
             set_tempo_fork(&mut genesis, fork, 0);
         }
-        install_native_zone_factory(&mut genesis, l1_dev_signer().address())?;
+        install_native_zone_factory(&mut genesis, l1_dev_signer().address(), latest_fork)?;
         let chain_spec = TempoChainSpec::from_genesis(genesis);
 
         let mut node_config = NodeConfig::new(Arc::new(chain_spec))

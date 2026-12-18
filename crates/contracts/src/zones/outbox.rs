@@ -1,8 +1,8 @@
 //! `ZoneOutbox` — deployed on the Zone L2.
 
 pub use IZoneOutbox::{
-    IZoneOutboxErrors as ZoneOutboxError, IZoneOutboxEvents as ZoneOutboxEvent, LastBatch,
-    PendingWithdrawal, StaticCallNotAllowed,
+    DepositBounceBackRequested, IZoneOutboxErrors as ZoneOutboxError,
+    IZoneOutboxEvents as ZoneOutboxEvent, LastBatch, PendingWithdrawal, StaticCallNotAllowed,
 };
 
 crate::sol! {
@@ -17,6 +17,8 @@ crate::sol! {
         struct PendingWithdrawal {
             address token;
             address sender;
+            /// The requesting transaction's hash. For a deposit bounce-back enqueued from T16, its
+            /// deposit's `depositHash`, which becomes the withdrawal's `senderTag`.
             bytes32 txHash;
             address to;
             uint128 amount;
@@ -45,6 +47,10 @@ crate::sol! {
 
         /// Emitted after `WithdrawalRequested` when the withdrawal reveals an org other than 0.
         event WithdrawalSenderOrg(uint64 indexed withdrawalIndex, uint64 senderOrg);
+
+        /// Emitted from T16 after a deposit bounce-back's `WithdrawalRequested`, with the
+        /// `depositHash` of the deposit it refunds, which is also its `senderTag`.
+        event DepositBounceBackRequested(uint64 indexed withdrawalIndex, bytes32 depositHash);
 
         event BatchFinalized(bytes32 indexed withdrawalQueueHash, uint64 withdrawalBatchIndex);
         event TempoGasRateUpdated(uint128 tempoGasRate);

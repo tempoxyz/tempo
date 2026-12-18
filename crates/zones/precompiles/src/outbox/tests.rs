@@ -1,7 +1,7 @@
 use super::*;
 
 use alloy_primitives::{Bytes, address};
-use alloy_sol_types::{SolCall, SolInterface};
+use alloy_sol_types::{SolCall, SolEvent, SolInterface};
 use evm2::precompiles::PrecompileHalt;
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::zones::IZoneOutbox as ZoneOutboxAbi;
@@ -351,6 +351,119 @@ fn enqueue_bounce_back_is_inbox_only() -> eyre::Result<()> {
     env.request_withdrawal(ALICE, withdrawal(1, BOB, 0))?;
     assert_eq!(env.pending_withdrawals()[1].fallbackNonce, 1);
     assert_eq!(last_fallback_nonce(&mut env)?, 1);
+    Ok(())
+}
+
+/// A bounce-back's `depositHash` fills unused bytes of slots it already writes, so every other
+/// field keeps its pre-T16 location.
+#[test]
+fn pending_withdrawal_deposit_hash_fills_existing_slots() {
+    use super::__packing_pending_withdrawal as layout;
+
+    let location = |loc: tempo_precompiles::storage::packing::FieldLocation| {
+        (loc.offset_slots, loc.offset_bytes, loc.size)
+    };
+    assert_eq!(
+        [
+            layout::TOKEN_LOC,
+            layout::SENDER_LOC,
+            layout::TX_HASH_LOC,
+            layout::TO_LOC,
+            layout::AMOUNT_LOC,
+            layout::MEMO_LOC,
+            layout::GAS_LIMIT_LOC,
+            layout::FALLBACK_NONCE_LOC,
+            layout::SENDER_ORG_LOC,
+            layout::CALLBACK_DATA_LOC,
+            layout::REVEAL_TO_LOC,
+        ]
+        .map(location),
+        [
+            (0, 0, 20),
+            (1, 0, 20),
+            (2, 0, 32),
+            (3, 0, 20),
+            (4, 0, 16),
+            (5, 0, 32),
+            (6, 0, 8),
+            (6, 8, 8),
+            (6, 16, 8),
+            (7, 0, 32),
+            (8, 0, 32),
+        ]
+    );
+    assert_eq!(
+        [
+            layout::DEPOSIT_HASH_HEAD_LOC,
+            layout::DEPOSIT_HASH_MID_LOC,
+            layout::DEPOSIT_HASH_TAIL_LOC,
+        ]
+        .map(location),
+        [(0, 20, 12), (3, 20, 12), (4, 16, 8)]
+    );
+    assert_eq!(layout::SLOT_COUNT, 9);
+}
+
+/// A T16 bounce-back finalizes with its deposit's `depositHash` as `senderTag` and announces it
+/// in `DepositBounceBackRequested`; an untagged one keeps the zero-sender tag.
+#[test]
+fn tagged_bounce_back_finalizes_with_deposit_hash_as_sender_tag() -> eyre::Result<()> {
+    let deposit_hash = B256::repeat_byte(0xdd);
+    let mut env = ZoneSpec {
+        hardfork: TempoHardfork::T16,
+        ..spec()
+    }
+    .apply()?;
+    env.with_storage(|| {
+        let mut outbox = ZoneOutbox::new();
+        let call = |amount| ZoneOutboxAbi::enqueueDepositBounceBackCall {
+            token: PATH_USD_ADDRESS,
+            amount,
+            tempoRefundRecipient: BOB,
+        };
+        outbox.enqueue_deposit_bounce_back(ZONE_INBOX_ADDRESS, call(100), Some(deposit_hash))?;
+        outbox.enqueue_deposit_bounce_back(ZONE_INBOX_ADDRESS, call(200), None)
+    })?;
+
+    let requested = env
+        .ctx
+        .logs()
+        .iter()
+        .filter_map(|log| DepositBounceBackRequested::decode_log(log).ok())
+        .map(|log| log.data)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        requested,
+        [DepositBounceBackRequested {
+            withdrawalIndex: 0,
+            depositHash: deposit_hash,
+        }]
+    );
+    let pending = env.pending_withdrawals();
+    assert_eq!(pending[0].txHash, deposit_hash);
+    assert_eq!(pending[1].txHash, B256::ZERO);
+
+    let bounce_back = |sender_tag, amount| Withdrawal {
+        token: PATH_USD_ADDRESS,
+        senderTag: sender_tag,
+        to: BOB,
+        amount,
+        memo: B256::ZERO,
+        gasLimit: 0,
+        fallbackNonce: 0,
+        callbackData: Bytes::new(),
+        encryptedSender: Bytes::new(),
+        senderOrg: 0,
+    };
+    let zero_sender_tag = Withdrawal::sender_tag(Address::ZERO, B256::ZERO, 0);
+    let output = env.finalize_batch(2)?;
+    assert_eq!(
+        ZoneOutboxAbi::finalizeWithdrawalBatchCall::abi_decode_returns(&output.bytes)?,
+        Withdrawal::queue_hash(&[
+            bounce_back(deposit_hash, 100),
+            bounce_back(zero_sender_tag, 200)
+        ])
+    );
     Ok(())
 }
 

@@ -10,6 +10,7 @@ import {
     QueuedWithdrawal,
     Withdrawal,
     WithdrawalBounceBackDeposit,
+    ZERO_SENDER_TAG,
     ZONE_FACTORY_ADDRESS,
     ZONE_PORTAL_IMPL_ADDRESS
 } from "../../src/runtime/interfaces/IZone.sol";
@@ -156,6 +157,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         w.callbackData = "cb";
     }
 
+    /// @dev A deposit bounce-back whose senderTag is its deposit's depositHash.
     function _depositBounceBack(uint128 amount) internal view returns (Withdrawal memory w) {
         w = _plain(address(pathUSD), alice, amount);
         w.fallbackNonce = 0;
@@ -247,7 +249,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         QueuedWithdrawal memory record = _record(token, index);
         assertEq(record.to, w.to, "record.to");
         assertEq(record.fallbackNonce, w.fallbackNonce, "record.fallbackNonce");
-        assertEq(record.senderTag, w.fallbackNonce == 0 ? bytes32(0) : w.senderTag, "senderTag");
+        assertEq(record.senderTag, w.senderTag, "senderTag");
         assertEq(record.remaining, remaining, "record.remaining");
         assertEq(record.memo, w.fallbackNonce == 0 ? bytes32(0) : w.memo, "record.memo");
     }
@@ -276,12 +278,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
     function _expectQueued(address token, uint64 queueIndex, Withdrawal memory w) internal {
         vm.expectEmit(address(portal));
         emit IZonePortal.WithdrawalQueued(
-            token,
-            queueIndex,
-            w.to,
-            w.amount,
-            w.fallbackNonce == 0 ? bytes32(0) : w.senderTag,
-            w.fallbackNonce
+            token, queueIndex, w.to, w.amount, w.senderTag, w.fallbackNonce
         );
     }
 
@@ -566,16 +563,48 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         assertTrue(_record(address(pathUSD), 0).partlyPaid);
     }
 
-    function test_depositBounceBack_queuedWithoutSenderTag() public {
+    function test_depositBounceBack_queuedWithDepositHash() public {
         _setLimit(address(pathUSD), MAX, PERIOD);
         Withdrawal memory w = _depositBounceBack(5000e6);
         assertTrue(w.senderTag != bytes32(0));
 
         _settle(_one(w));
         vm.expectEmit(address(portal));
-        emit IZonePortal.WithdrawalQueued(address(pathUSD), 0, alice, 5000e6, bytes32(0), 0);
+        emit IZonePortal.WithdrawalQueued(address(pathUSD), 0, alice, 5000e6, w.senderTag, 0);
+        portal.processWithdrawals(_one(w), bytes32(0));
+        assertEq(_record(address(pathUSD), 0).senderTag, w.senderTag);
+    }
+
+    function test_depositBounceBack_zeroSenderTagQueuedUnlinked() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        Withdrawal memory w = _depositBounceBack(2500e6);
+        w.senderTag = ZERO_SENDER_TAG;
+
+        _settle(_one(w));
+        vm.expectEmit(address(portal));
+        emit IZonePortal.WithdrawalQueued(address(pathUSD), 0, alice, 2500e6, bytes32(0), 0);
         portal.processWithdrawals(_one(w), bytes32(0));
         assertEq(_record(address(pathUSD), 0).senderTag, bytes32(0));
+
+        vm.expectEmit(address(portal));
+        emit IZonePortal.DepositBounceBack(bytes32(0), alice, address(pathUSD), MAX, 0);
+        _processQueued(address(pathUSD));
+    }
+
+    /// @dev A record queued before T16 stores a zero senderTag, so its payouts stay unlinked.
+    function test_depositBounceBack_preForkRecordPaysUnlinked() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        Withdrawal memory w = _depositBounceBack(2500e6);
+        _withdraw(_one(w));
+        bytes32 queue = keccak256(abi.encode(address(pathUSD), QUEUED_WITHDRAWALS_SLOT));
+        bytes32 entries = bytes32(uint256(queue) + 1);
+        bytes32 senderTagSlot = bytes32(uint256(keccak256(abi.encode(uint256(0), entries))) + 1);
+        assertEq(vm.load(address(portal), senderTagSlot), w.senderTag);
+        vm.store(address(portal), senderTagSlot, bytes32(0));
+
+        vm.expectEmit(address(portal));
+        emit IZonePortal.DepositBounceBack(bytes32(0), alice, address(pathUSD), MAX, 0);
+        _processQueued(address(pathUSD));
     }
 
     function test_depositBounceBack_withinCapacityTakesCapacity() public {
@@ -1012,14 +1041,14 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         _processQueued(address(pathUSD));
         _skip(PERIOD);
 
-        // Three slots for a plain withdrawal, two for a deposit bounce-back. Capacity is zero
-        // before and after, so only the records change the credit balance.
+        // Three slots for a plain withdrawal or a deposit bounce-back with a depositHash. Capacity
+        // is zero before and after, so only the records change the credit balance.
         uint64 creditsBefore = StdPrecompiles.STORAGE_CREDITS.balanceOf(address(portal));
         assertEq(_processQueued(address(pathUSD)), 3);
         for (uint256 i; i < 3; ++i) {
             _assertRecordDeleted(address(pathUSD), i);
         }
-        assertEq(StdPrecompiles.STORAGE_CREDITS.balanceOf(address(portal)) - creditsBefore, 8);
+        assertEq(StdPrecompiles.STORAGE_CREDITS.balanceOf(address(portal)) - creditsBefore, 9);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -1254,18 +1283,20 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         portal.setBouncebackGas(100_000);
         vm.fee(1e12 * 100); // fee = 100_000 * 100 = 10e6
         _setLimit(address(pathUSD), MAX, PERIOD);
-        _withdraw(_one(_depositBounceBack(2500e6)));
+        Withdrawal memory w = _depositBounceBack(2500e6);
+        _withdraw(_one(w));
         uint256 adminBefore = pathUSD.balanceOf(admin);
 
+        // Every installment carries the same depositHash.
         vm.expectEmit(address(portal));
-        emit IZonePortal.DepositBounceBack(alice, address(pathUSD), MAX - 10e6, 10e6);
+        emit IZonePortal.DepositBounceBack(w.senderTag, alice, address(pathUSD), MAX - 10e6, 10e6);
         vm.expectEmit(address(portal));
         emit IZonePortal.QueuedWithdrawalPaid(address(pathUSD), 0, MAX, 1500e6);
         _processQueued(address(pathUSD));
 
         _skip(10_000);
         vm.expectEmit(address(portal));
-        emit IZonePortal.DepositBounceBack(alice, address(pathUSD), MAX, 0);
+        emit IZonePortal.DepositBounceBack(w.senderTag, alice, address(pathUSD), MAX, 0);
         _processQueued(address(pathUSD));
         _skip(10_000);
         assertEq(_processQueued(address(pathUSD)), 1);
@@ -1279,12 +1310,13 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         portal.setBouncebackGas(1_000_000);
         vm.fee(1e12 * 2000); // fee = 2000e6 > MAX
         _setLimit(address(pathUSD), MAX, PERIOD);
-        _withdraw(_one(_depositBounceBack(5000e6)));
+        Withdrawal memory w = _depositBounceBack(5000e6);
+        _withdraw(_one(w));
         uint256 adminBefore = pathUSD.balanceOf(admin);
 
         // The fee is capped at the first payment, which a full capacity always covers.
         vm.expectEmit(address(portal));
-        emit IZonePortal.DepositBounceBack(alice, address(pathUSD), 0, MAX);
+        emit IZonePortal.DepositBounceBack(w.senderTag, alice, address(pathUSD), 0, MAX);
         _processQueued(address(pathUSD));
         for (uint256 i; i < 4; ++i) {
             _skip(PERIOD);
@@ -1302,7 +1334,8 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         vm.fee(1e12 * 1000); // fee = 100e6
         _setLimit(address(pathUSD), MAX, PERIOD);
         // Use up capacity, then queue a bounce-back behind it.
-        _withdraw(_two(_plain(address(pathUSD), bob, MAX), _depositBounceBack(2000e6)));
+        Withdrawal memory w = _depositBounceBack(2000e6);
+        _withdraw(_two(_plain(address(pathUSD), bob, MAX), w));
         _skip(500); // covers the fee, not a full payment
 
         assertEq(_processQueued(address(pathUSD)), 0);
@@ -1312,7 +1345,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
 
         _skip(500);
         vm.expectEmit(address(portal));
-        emit IZonePortal.DepositBounceBack(alice, address(pathUSD), MAX - 100e6, 100e6);
+        emit IZonePortal.DepositBounceBack(w.senderTag, alice, address(pathUSD), MAX - 100e6, 100e6);
         _processQueued(address(pathUSD));
         assertEq(_remaining(address(pathUSD), 0), 1000e6);
         assertTrue(_record(address(pathUSD), 0).partlyPaid);
@@ -1323,7 +1356,8 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         portal.setBouncebackGas(100_000);
         vm.fee(1e12 * 100); // fee = 10e6
         _setLimit(address(pathUSD), MAX, PERIOD);
-        _withdraw(_one(_depositBounceBack(1500e6)));
+        Withdrawal memory w = _depositBounceBack(1500e6);
+        _withdraw(_one(w));
         uint256 adminBefore = pathUSD.balanceOf(admin);
 
         // The admin cannot receive the fee: the first payment refunds all of it.
@@ -1331,7 +1365,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
             address(pathUSD), abi.encodeCall(pathUSD.transfer, (admin, 10e6)), "blocked"
         );
         vm.expectEmit(address(portal));
-        emit IZonePortal.DepositBounceBack(alice, address(pathUSD), MAX, 0);
+        emit IZonePortal.DepositBounceBack(w.senderTag, alice, address(pathUSD), MAX, 0);
         _processQueued(address(pathUSD));
         vm.clearMockedCalls();
         assertTrue(_record(address(pathUSD), 0).partlyPaid);
@@ -1339,7 +1373,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         // The fee is not retried on a later payment.
         _skip(PERIOD);
         vm.expectEmit(address(portal));
-        emit IZonePortal.DepositBounceBack(alice, address(pathUSD), 500e6, 0);
+        emit IZonePortal.DepositBounceBack(w.senderTag, alice, address(pathUSD), 500e6, 0);
         assertEq(_processQueued(address(pathUSD)), 1);
         assertEq(pathUSD.balanceOf(admin), adminBefore);
         assertEq(pathUSD.balanceOf(alice), 1500e6);
@@ -1580,7 +1614,8 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
 
     function test_parkedRefund_tokenQueueUsesNoCapacity() public {
         _setLimit(address(pathUSD), MAX, PERIOD);
-        _withdraw(_one(_depositBounceBack(2500e6)));
+        Withdrawal memory w = _depositBounceBack(2500e6);
+        _withdraw(_one(w));
         _processQueued(address(pathUSD));
         assertEq(pathUSD.balanceOf(alice), MAX);
 
@@ -1588,7 +1623,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         _disallow(alice);
         _skip(PERIOD);
         vm.expectEmit(address(portal));
-        emit IZonePortal.DepositBounceBackPending(alice, address(pathUSD), 1500e6, 0);
+        emit IZonePortal.DepositBounceBackPending(w.senderTag, alice, address(pathUSD), 1500e6, 0);
         vm.expectEmit(address(portal));
         emit IZonePortal.QueuedWithdrawalPaid(address(pathUSD), 0, 0, 0);
         assertEq(_processQueued(address(pathUSD)), 1);
@@ -1605,12 +1640,15 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         portal.setBouncebackGas(100_000);
         vm.fee(1e12 * 100); // fee = 10e6
         _setLimit(address(pathUSD), MAX, PERIOD);
-        _withdraw(_two(_plain(address(pathUSD), bob, MAX), _depositBounceBack(2500e6)));
+        Withdrawal memory w = _depositBounceBack(2500e6);
+        _withdraw(_two(_plain(address(pathUSD), bob, MAX), w));
         _disallow(alice);
         _skip(PERIOD);
 
         vm.expectEmit(address(portal));
-        emit IZonePortal.DepositBounceBackPending(alice, address(pathUSD), 2490e6, 10e6);
+        emit IZonePortal.DepositBounceBackPending(
+            w.senderTag, alice, address(pathUSD), 2490e6, 10e6
+        );
         vm.expectEmit(address(portal));
         emit IZonePortal.QueuedWithdrawalPaid(address(pathUSD), 0, 10e6, 0);
         assertEq(_processQueued(address(pathUSD)), 1);
@@ -1807,7 +1845,8 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         _withdraw(
             _two(_plain(address(pathUSD), bob, MAX), _plain(address(pathUSD), charlie, 500e6))
         );
-        _withdraw(_one(_depositBounceBack(300e6)));
+        Withdrawal memory refund = _depositBounceBack(300e6);
+        _withdraw(_one(refund));
         assertEq(_available(address(pathUSD)), 0);
         _pausePathUSD();
         uint64 depositsBefore = portal.depositCount();
@@ -1820,6 +1859,10 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
             address(pathUSD),
             500e6,
             false
+        );
+        vm.expectEmit(address(portal));
+        emit IZonePortal.DepositBounceBackPending(
+            refund.senderTag, alice, address(pathUSD), 300e6, 0
         );
         assertEq(_processQueued(address(pathUSD)), 2);
 

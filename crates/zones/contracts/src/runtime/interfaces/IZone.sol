@@ -147,6 +147,13 @@ struct VirtualDeposit {
     bytes32 memo; // Zero when hasMemo is false
 }
 
+/// @notice Why the ZoneInbox failed an encrypted deposit and bounced it back
+enum DepositFailureReason {
+    InvalidCiphertext, // The payload did not decrypt
+    IdentityRejected, // The recipient's org does not accept the sender
+    MintFailed // The mint to the recipient reverted
+}
+
 struct WithdrawalBounceBackDeposit {
     address token; // TIP-20 token being deposited
     address to;
@@ -265,6 +272,10 @@ struct Withdrawal {
     uint64 senderOrg; // sender's ZoneIdentity org if revealed (0 = not revealed, org 0 or bounce-back)
 }
 
+// senderTag of a deposit bounce-back without a depositHash: the tag of a zero sender and zero
+// transaction hash.
+bytes32 constant ZERO_SENDER_TAG = keccak256(abi.encodePacked(address(0), bytes32(0)));
+
 /// @notice A withdrawal as hashed before T15, without `senderOrg`.
 /// @dev Withdrawals in org 0 keep this encoding in the queue hash chain, so withdrawals queued
 ///      before T15 dequeue unchanged.
@@ -283,7 +294,7 @@ struct LegacyWithdrawal {
 struct PendingWithdrawal {
     address token; // TIP-20 token being withdrawn
     address sender; // who initiated the withdrawal on the zone
-    bytes32 txHash; // hash of the zone transaction that requested the withdrawal
+    bytes32 txHash; // requesting zone transaction's hash; a deposit bounce-back's depositHash
     address to; // Tempo recipient
     uint128 amount; // amount to send to recipient (excludes fee)
     bytes32 memo; // user-provided context
@@ -506,7 +517,7 @@ struct QueuedWithdrawal {
     address to; // Tempo recipient
     uint64 fallbackNonce; // 0 for a deposit bounce-back
     bool partlyPaid; // a deposit bounce-back's first payment was made and its fee attempted
-    bytes32 senderTag; // 0 for a deposit bounce-back
+    bytes32 senderTag; // a deposit bounce-back's depositHash, 0 if unlinked or queued before T16
     uint128 remaining; // amount not yet paid
     bytes32 memo; // the plain withdrawal's memo, paid with each installment; 0 for a bounce-back
 }
@@ -607,12 +618,30 @@ interface IZonePortal {
     /// @notice TIP-1094: the admin raised the minimum accepted address key version
     event AddressVersionsRetired(uint8 minimumVersion);
 
+    /// @notice A deposit bounce-back refund was delivered.
+    /// @dev depositHash is the refunded deposit's ID, the bounce-back's senderTag, or 0 for a
+    ///      bounce-back without one.
     event DepositBounceBack(
-        address indexed tempoRefundRecipient, address token, uint128 amount, uint128 bouncebackFee
+        bytes32 indexed depositHash,
+        address indexed tempoRefundRecipient,
+        address token,
+        uint128 amount,
+        uint128 bouncebackFee
     );
 
+    /// @notice T16 (TIP-1201): a withdrawal callback's receiver queued a deposit into this portal
+    ///         while the portal delivered that withdrawal, returning value to the zone.
+    /// @dev senderTag is the delivered withdrawal's; depositHash is the queued deposit's.
+    event CallbackReturn(bytes32 indexed senderTag, bytes32 indexed depositHash);
+
+    /// @notice A deposit bounce-back refund could not be delivered and was parked in refunds.
+    /// @dev depositHash is as in DepositBounceBack.
     event DepositBounceBackPending(
-        address indexed tempoRefundRecipient, address token, uint128 amount, uint128 bouncebackFee
+        bytes32 indexed depositHash,
+        address indexed tempoRefundRecipient,
+        address token,
+        uint128 amount,
+        uint128 bouncebackFee
     );
 
     /// @notice Emitted when a recipient claims a previously-parked bounce-back refund.
@@ -679,7 +708,7 @@ interface IZonePortal {
 
     /// @notice Emitted when a main-queue entry is appended to its token queue as a record.
     /// @dev (token, queueIndex) identifies the record. senderTag is the record's: the entry's for a
-    ///      plain withdrawal, 0 for a deposit bounce-back.
+    ///      plain withdrawal, and a deposit bounce-back's depositHash (0 if it has none).
     event WithdrawalQueued(
         address indexed token,
         uint256 indexed queueIndex,
@@ -1325,9 +1354,15 @@ interface IZoneInbox {
         bytes32 memo
     );
 
-    /// @notice Emitted when a deposit fails (invalid ciphertext, funds returned to sender)
+    /// @notice Emitted when a deposit fails and is bounced back to its refund recipient
+    /// @dev to is the decrypted recipient, or address(0) when the payload does not decrypt.
     event DepositFailed(
-        bytes32 indexed depositHash, address indexed sender, address token, uint128 amount
+        bytes32 indexed depositHash,
+        address indexed sender,
+        address indexed to,
+        address token,
+        uint128 amount,
+        DepositFailureReason reason
     );
 
     event DepositRejected(
@@ -1347,7 +1382,10 @@ interface IZoneInbox {
     );
 
     event WithdrawalBounceBackPending(
-        address indexed zoneFallbackRecipient, address token, uint128 amount
+        address indexed zoneFallbackRecipient,
+        uint64 indexed fallbackNonce,
+        address token,
+        uint128 amount
     );
 
     event RefundClaimed(address indexed recipient, address indexed token, uint128 amount);
@@ -1512,6 +1550,10 @@ interface IZoneOutbox {
 
     /// @notice Emitted after `WithdrawalRequested` when the withdrawal reveals an org other than 0.
     event WithdrawalSenderOrg(uint64 indexed withdrawalIndex, uint64 senderOrg);
+
+    /// @notice Emitted after a deposit bounce-back's `WithdrawalRequested` with the depositHash of
+    ///         the deposit it refunds, which is also its senderTag.
+    event DepositBounceBackRequested(uint64 indexed withdrawalIndex, bytes32 depositHash);
 
     event TempoGasRateUpdated(uint128 tempoGasRate);
 

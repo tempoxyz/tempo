@@ -153,7 +153,10 @@ impl Deposit {
             .from_block(from_block);
         let failed_filter = Filter::new()
             .address(ZONE_INBOX_ADDRESS)
-            .event_signature(IZoneInbox::DepositFailed::SIGNATURE_HASH)
+            .event_signature(vec![
+                IZoneInbox::DepositFailed_0::SIGNATURE_HASH,
+                IZoneInbox::DepositFailed_1::SIGNATURE_HASH,
+            ])
             .from_block(from_block);
 
         loop {
@@ -178,19 +181,25 @@ impl Deposit {
 
             let logs = l2.get_logs(&failed_filter).await.unwrap_or_default();
             for log in &logs {
-                if let Ok(event) = IZoneInbox::DepositFailed::decode_log(&log.inner)
-                    && event.data.sender == sender
-                    && event.data.token == self.token
-                    && event.data.amount == self.amount
+                let failed = IZoneInbox::DepositFailed_1::decode_log(&log.inner)
+                    .map(|event| (event.data.sender, event.data.token, event.data.amount))
+                    .or_else(|_| {
+                        IZoneInbox::DepositFailed_0::decode_log(&log.inner)
+                            .map(|event| (event.data.sender, event.data.token, event.data.amount))
+                    });
+                if let Ok((event_sender, token, amount)) = failed
+                    && event_sender == sender
+                    && token == self.token
+                    && amount == self.amount
                 {
                     let block = log.block_number.unwrap_or(0);
                     println!(
                         "WARNING: Deposit FAILED on L2 (block {block}). \
                          Funds returned to sender."
                     );
-                    println!("  Token:  {}", event.data.token);
-                    println!("  Sender: {}", event.data.sender);
-                    println!("  Amount: {}", event.data.amount);
+                    println!("  Token:  {token}");
+                    println!("  Sender: {event_sender}");
+                    println!("  Amount: {amount}");
                     return Ok(());
                 }
             }

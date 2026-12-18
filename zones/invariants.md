@@ -57,6 +57,7 @@ for auditors, invariant/fuzz test authors, and production monitoring.
 | `TEMPO-ZONE-DEPOSIT-NUMBER-MONOTONIC` | `depositCount` and `processedDepositNumber` are monotonic and match the number of queue entries enqueued or proven processed | 🟢 | User deposit status can be wrong and deposits may be skipped or double-counted |
 | `TEMPO-ZONE-DEPOSIT-PROCESSED-PREFIX` | The inbox processes only a prefix of the portal queue, oldest first, and never skips, reorders, or duplicates deposits | 🔴 | Users receive wrong mints/refunds or deposits become unprovable |
 | `TEMPO-ZONE-DEPOSIT-FAIL-BOUNCEBACK` | Any rejected deposit, invalid encryption, or failed mint enqueues exactly one deposit bounce-back withdrawal | 🔴 | Failed deposits can be lost, duplicated, or stuck |
+| `TEMPO-ZONE-DEPOSIT-BOUNCEBACK-TAG` | From T16, a deposit bounce-back's `senderTag` is its deposit's `depositHash`, and every `DepositBounceBack`, `DepositBounceBackPending` and queued record for it carries that value, or `bytes32(0)` for the zero-sender tag | 🟢 | Refunds on Tempo cannot be matched to their deposits |
 | `TEMPO-ZONE-DEPOSIT-REJECTION-NO-MINT` | A rejected user deposit never mints zone tokens and still advances the deposit queue | 🔴 | Sequencer rejection can create unbacked mints or stall deposits |
 
 ### Deposit Encryption and Keys

@@ -11,14 +11,19 @@
 //! queue entry's `depositHash` and `depositNumber`, and the inbox's `TempoAdvanced` reports the
 //! numbers it processed. An entry is processed when the inbox credits it, which a withdrawal
 //! bounce-back always is, and failed otherwise. The inbox enqueues one deposit bounce-back per
-//! failed entry, in queue order, so the k-th bounce-back requested in an `advanceTempo` is the
-//! refund of its k-th failed entry.
+//! failed entry. From T16 the outbox's `DepositBounceBackRequested` names the `depositHash` of each
+//! bounce-back's deposit, which links the two directly. Earlier bounce-backs name none, and are
+//! enqueued in queue order, so the k-th of them requested in an `advanceTempo` is the refund of its
+//! k-th failed entry not linked by `depositHash`.
 //!
 //! The portal pays accepted batches in order, and each `processWithdrawals` entry ends in exactly
 //! one of `WithdrawalProcessed`, `DepositBounceBack`, `DepositBounceBackPending` and
-//! `WithdrawalQueued`, so each such event pays the oldest unpaid withdrawal. A token-queue payment
-//! emits the same events immediately followed by `QueuedWithdrawalPaid`, which names its record by
-//! `(token, queueIndex)`.
+//! `WithdrawalQueued`, so each such event pays the oldest unpaid withdrawal. From T16, a refund's
+//! events carry its deposit's nonzero `depositHash`, which names the withdrawal they pay directly;
+//! refunds enqueued before T16 carry zero, or no `depositHash` before the portal's T16 events, and
+//! are matched by that order. A token-queue payment emits the same events immediately followed by
+//! `QueuedWithdrawalPaid`, which names its record by `(token, queueIndex)`. A user withdrawal's
+//! return to the Zone is linked by the `fallbackNonce` the portal's `WithdrawalBounceBack` carries.
 //!
 //! The outbox numbers withdrawals consecutively and `finalizeWithdrawalBatch` takes every pending
 //! one, so each batch is the `withdrawalIndex` range after the previous batch's, and the portal pays
@@ -28,7 +33,7 @@
 //! writes, so the index can unwind to any of its last 256 applied blocks after a Zone reorg.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ops::RangeInclusive,
     path::Path,
 };
@@ -46,8 +51,9 @@ use reth_db::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempo_contracts::zones::{
-    BatchSubmitted, IZoneInbox, IZoneOutbox, LegacyBatchSubmitted, LegacyTempoAdvanced,
-    TempoAdvanced, Withdrawal, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, ZonePortal,
+    BatchSubmitted, DepositBounceBackRequested, IZoneInbox, IZoneOutbox, LegacyBatchSubmitted,
+    LegacyTempoAdvanced, TempoAdvanced, Withdrawal, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS,
+    ZonePortal,
 };
 use tracing::warn;
 
@@ -301,6 +307,19 @@ impl BlockWriter<'_> {
                 returns.push(log.transaction_hash, deposit_hash);
                 continue;
             }
+            if *topic0 == ZonePortal::CallbackReturn::SIGNATURE_HASH {
+                // From T16 the portal names the withdrawal each callback return belongs to.
+                if let Some(event) = decode::<ZonePortal::CallbackReturn>(&log.inner) {
+                    returns.remove(event.depositHash);
+                    if let Some(index) = self.get::<SenderTags>(&event.senderTag)?
+                        && let Some(mut withdrawal) = self.get::<Withdrawals>(&index)?
+                    {
+                        withdrawal.returns.push(event.depositHash);
+                        self.put::<Withdrawals>(&index, &withdrawal)?;
+                    }
+                }
+                continue;
+            }
             if *topic0 == ZonePortal::WithdrawalBounceBack::SIGNATURE_HASH {
                 if let Some(event) = decode::<ZonePortal::WithdrawalBounceBack>(&log.inner) {
                     self.observe_entry(
@@ -371,6 +390,7 @@ impl BlockWriter<'_> {
     fn apply_zone_receipt(&mut self, transaction_hash: B256, logs: &[Log]) -> Result<(), Error> {
         let mut credited = HashSet::new();
         let mut bounce_backs = Vec::new();
+        let mut deposit_hashes = HashMap::new();
         let mut advanced = None;
         for log in logs {
             let Some(topic0) = log.topics().first() else {
@@ -401,6 +421,12 @@ impl BlockWriter<'_> {
                         }
                         self.request_withdrawal(transaction_hash, &event)?;
                     }
+                } else if *topic0 == DepositBounceBackRequested::SIGNATURE_HASH {
+                    if let Some(event) = decode::<DepositBounceBackRequested>(log)
+                        && !event.depositHash.is_zero()
+                    {
+                        deposit_hashes.insert(event.withdrawalIndex, event.depositHash);
+                    }
                 } else if *topic0 == IZoneOutbox::BatchFinalized::SIGNATURE_HASH
                     && let Some(event) = decode::<IZoneOutbox::BatchFinalized>(log)
                 {
@@ -410,7 +436,7 @@ impl BlockWriter<'_> {
             }
         }
         if let Some((last, count)) = advanced {
-            self.process_entries(last, count, &credited, &bounce_backs)?;
+            self.process_entries(last, count, &credited, &bounce_backs, &deposit_hashes)?;
         }
         Ok(())
     }
@@ -467,13 +493,17 @@ impl BlockWriter<'_> {
     }
 
     /// Records the outcomes of the `count` entries an `advanceTempo` processed through `last`, and
-    /// links each failed one to the deposit bounce-back it enqueued, in queue order.
+    /// links each failed one to the deposit bounce-back it enqueued, by `withdrawalIndex` in
+    /// `bounce_backs`: by the `depositHash` that `deposit_hashes` gives the bounce-back from T16,
+    /// and otherwise in queue order among the bounce-backs and failed entries no `depositHash`
+    /// names.
     fn process_entries(
         &mut self,
         last: u64,
         count: U256,
         credited: &HashSet<B256>,
         bounce_backs: &[u64],
+        deposit_hashes: &HashMap<u64, B256>,
     ) -> Result<(), Error> {
         let Some(first) = u64::try_from(count)
             .ok()
@@ -506,32 +536,58 @@ impl BlockWriter<'_> {
             }
             self.put::<Deposits>(&deposit_hash, &deposit)?;
         }
+        let mut unlinked = Vec::new();
+        for &index in bounce_backs {
+            match deposit_hashes.get(&index) {
+                Some(&deposit_hash) => self.link_refund(deposit_hash, index)?,
+                None => unlinked.push(index),
+            }
+        }
         // Without every entry of the range, the k-th bounce-back cannot be tied to a deposit.
         if !complete {
             return Ok(());
         }
-        if failed.len() != bounce_backs.len() {
+        failed.retain(|deposit_hash| !deposit_hashes.values().any(|hash| hash == deposit_hash));
+        if failed.len() != unlinked.len() {
             warn!(
                 target: "zone::rpc::status",
                 failed = failed.len(),
-                bounce_backs = bounce_backs.len(),
+                bounce_backs = unlinked.len(),
                 "deposit bounce-backs do not match failed deposits"
             );
             return Ok(());
         }
-        for (deposit_hash, &index) in failed.into_iter().zip(bounce_backs) {
-            if let Some(mut withdrawal) = self.get::<Withdrawals>(&index)?
-                && let Some(mut deposit) = self.get::<Deposits>(&deposit_hash)?
-            {
-                withdrawal.id = Some(deposit_hash);
-                deposit.outcome = DepositOutcome::Failed {
-                    refund: Some(index),
-                };
-                self.put::<Withdrawals>(&index, &withdrawal)?;
-                self.put::<Deposits>(&deposit_hash, &deposit)?;
-            }
+        for (deposit_hash, index) in failed.into_iter().zip(unlinked) {
+            self.link_refund(deposit_hash, index)?;
         }
         Ok(())
+    }
+
+    /// Records deposit bounce-back `index` as the refund of the deposit with `deposit_hash`, if
+    /// the index knows both and the deposit was not credited. `index` must be a deposit
+    /// bounce-back's.
+    fn link_refund(&mut self, deposit_hash: B256, index: u64) -> Result<(), Error> {
+        let (Some(mut withdrawal), Some(mut deposit)) = (
+            self.get::<Withdrawals>(&index)?,
+            self.get::<Deposits>(&deposit_hash)?,
+        ) else {
+            return Ok(());
+        };
+        if matches!(deposit.outcome, DepositOutcome::Processed) {
+            warn!(
+                target: "zone::rpc::status",
+                %deposit_hash,
+                index,
+                "deposit bounce-back names a credited deposit"
+            );
+            return Ok(());
+        }
+        withdrawal.id = Some(deposit_hash);
+        deposit.outcome = DepositOutcome::Failed {
+            refund: Some(index),
+        };
+        self.put::<Withdrawals>(&index, &withdrawal)?;
+        self.put::<Deposits>(&deposit_hash, &deposit)
     }
 
     fn accept_batch(&mut self, batch_index: u64, last_deposit_number: u64) -> Result<(), Error> {
@@ -557,43 +613,70 @@ impl BlockWriter<'_> {
         self.put::<Unpaid>(&(), &unpaid)
     }
 
-    /// Applies a `processWithdrawals` entry's outcome to the oldest unpaid withdrawal.
+    /// Applies a `processWithdrawals` entry's outcome to the unpaid withdrawal it pays: the refund
+    /// of the deposit its `depositHash` names, or else the oldest unpaid withdrawal.
     fn pay_entry(
         &mut self,
         payout: Payout,
         transaction: Option<B256>,
         returns: Vec<B256>,
     ) -> Result<(), Error> {
+        let linked = match payout.deposit_hash() {
+            Some(deposit_hash) => match self.get::<Deposits>(&deposit_hash)? {
+                Some(DepositRecord {
+                    outcome: DepositOutcome::Failed { refund },
+                    ..
+                }) => refund,
+                _ => None,
+            },
+            None => None,
+        };
         let mut unpaid = self.get::<Unpaid>(&())?.unwrap_or_default();
-        let index = unpaid.first;
-        let withdrawal = if index < unpaid.end {
+        // The portal pays in order, so the linked refund is the oldest unpaid withdrawal unless the
+        // index missed earlier payouts. Those are dropped from the payout order with it, so later
+        // payouts keep matching by order.
+        let index = linked.unwrap_or(unpaid.first);
+        let withdrawal = if (unpaid.first..unpaid.end).contains(&index) {
             let Some(withdrawal) = self.get::<Withdrawals>(&index)? else {
                 // A withdrawal whose request did not decode still takes its place in payout order.
                 warn!(target: "zone::rpc::status", index, "payout of a withdrawal the index has no record of");
-                unpaid.first += 1;
+                unpaid.first = index + 1;
                 return self.put::<Unpaid>(&(), &unpaid);
             };
             Some(withdrawal)
         } else {
             None
         };
-        // The index sees every withdrawal from genesis, so a payout that does not match the oldest
-        // unpaid one means the index and the portal disagree.
+        // The index sees every withdrawal from genesis, so a payout that does not match the
+        // withdrawal it pays means the index and the portal disagree.
         let Some(mut withdrawal) =
             withdrawal.filter(|withdrawal| withdrawal.matches_entry(&payout))
         else {
-            warn!(target: "zone::rpc::status", index, ?payout, "payout matches no unpaid withdrawal");
+            warn!(
+                target: "zone::rpc::status",
+                index,
+                linked = linked.is_some(),
+                ?payout,
+                "payout matches no unpaid withdrawal"
+            );
             metrics::counter!("zone_status_unmatched_payouts_total").increment(1);
             return Ok(());
         };
-        unpaid.first += 1;
+        if index != unpaid.first {
+            warn!(
+                target: "zone::rpc::status",
+                skipped = index - unpaid.first,
+                "refund event pays a withdrawal behind unpaid ones"
+            );
+        }
+        unpaid.first = index + 1;
         self.put::<Unpaid>(&(), &unpaid)?;
         match payout {
             Payout::Withdrawn { success, .. } => {
                 if success {
                     withdrawal.state = WithdrawalState::Processed;
                     withdrawal.paid = withdrawal.amount;
-                    withdrawal.returns = returns;
+                    withdrawal.returns.extend(returns);
                 } else {
                     withdrawal.state = WithdrawalState::Failed;
                 }
@@ -1039,6 +1122,11 @@ impl Returns {
         self.deposit_hashes.push(deposit_hash);
     }
 
+    /// Drops a deposit that a `CallbackReturn` already linked.
+    fn remove(&mut self, deposit_hash: B256) {
+        self.deposit_hashes.retain(|hash| *hash != deposit_hash);
+    }
+
     /// Takes the deposits queued in `transaction` before the payout it emitted.
     fn take(&mut self, transaction: Option<B256>) -> Vec<B256> {
         let deposit_hashes = std::mem::take(&mut self.deposit_hashes);
@@ -1066,14 +1154,16 @@ impl WithdrawalRecord {
                 token,
                 amount,
                 fee,
+                ..
             }
             | Payout::Parked {
                 recipient,
                 token,
                 amount,
                 fee,
+                ..
             } => {
-                self.is_refund_to(recipient)
+                self.is_refund_to(recipient, payout.deposit_hash())
                     && token == self.token
                     && amount.checked_add(fee) == Some(self.amount)
             }
@@ -1085,11 +1175,16 @@ impl WithdrawalRecord {
                 fallback_nonce,
                 ..
             } => {
-                token == self.token
+                let owner = if fallback_nonce == 0 {
+                    self.is_refund_to(to, payout.deposit_hash())
+                } else {
+                    self.is_user(sender_tag)
+                };
+                owner
+                    && fallback_nonce == self.fallback_nonce
+                    && token == self.token
                     && to == self.to
                     && amount == self.amount
-                    && fallback_nonce == self.fallback_nonce
-                    && (fallback_nonce == 0 || self.id == Some(sender_tag))
             }
         }
     }
@@ -1105,7 +1200,7 @@ impl WithdrawalRecord {
             }
             | Payout::Parked {
                 recipient, token, ..
-            } => self.is_refund_to(recipient) && token == self.token,
+            } => self.is_refund_to(recipient, payout.deposit_hash()) && token == self.token,
             Payout::Queued { .. } => false,
         }
     }
@@ -1114,8 +1209,13 @@ impl WithdrawalRecord {
         self.fallback_nonce != 0 && self.id == Some(sender_tag)
     }
 
-    fn is_refund_to(&self, recipient: Address) -> bool {
-        self.fallback_nonce == 0 && self.to == recipient
+    /// Whether this is a deposit bounce-back to `recipient` that a payout naming `deposit_hash`
+    /// can pay: one linked to that deposit, or one linked to none. A payout naming no deposit can
+    /// pay any.
+    fn is_refund_to(&self, recipient: Address, deposit_hash: Option<B256>) -> bool {
+        self.fallback_nonce == 0
+            && self.to == recipient
+            && deposit_hash.is_none_or(|deposit_hash| self.id.is_none_or(|id| id == deposit_hash))
     }
 
     /// Records a Tempo transaction that paid, parked or failed this withdrawal.
@@ -1142,21 +1242,26 @@ enum Payout {
         amount: u128,
         success: bool,
     },
-    /// `DepositBounceBack`: a refund of `amount`, after `fee`.
+    /// `DepositBounceBack`: a refund of `amount`, after `fee`, of the deposit with
+    /// `deposit_hash`, or `None` if the event names none.
     Refunded {
         recipient: Address,
         token: Address,
         amount: u128,
         fee: u128,
+        deposit_hash: Option<B256>,
     },
-    /// `DepositBounceBackPending`: `amount` of a refund parked, after `fee`.
+    /// `DepositBounceBackPending`: `amount` of a refund parked, after `fee`, of the deposit with
+    /// `deposit_hash`, or `None` if the event names none.
     Parked {
         recipient: Address,
         token: Address,
         amount: u128,
         fee: u128,
+        deposit_hash: Option<B256>,
     },
-    /// `WithdrawalQueued`: an entry appended to a token queue.
+    /// `WithdrawalQueued`: an entry appended to a token queue. A deposit bounce-back's
+    /// `sender_tag` is its deposit's `depositHash` from T16, and zero when it names none.
     Queued {
         token: Address,
         queue_index: U256,
@@ -1168,9 +1273,11 @@ enum Payout {
 }
 
 impl Payout {
-    /// Decodes `log` if it is one of the four payout events.
+    /// Decodes `log` if it is one of the payout events, in any version.
     fn decode(log: &Log) -> Option<Self> {
         let topic0 = log.topics().first()?;
+        // From T16 a refund event names its deposit, or zero for a refund enqueued before T16.
+        let named = |deposit_hash: B256| (!deposit_hash.is_zero()).then_some(deposit_hash);
         if *topic0 == ZonePortal::WithdrawalProcessed::SIGNATURE_HASH {
             let event = decode::<ZonePortal::WithdrawalProcessed>(log)?;
             Some(Self::Withdrawn {
@@ -1179,21 +1286,41 @@ impl Payout {
                 amount: event.amount,
                 success: event.callbackSuccess,
             })
-        } else if *topic0 == ZonePortal::DepositBounceBack::SIGNATURE_HASH {
-            let event = decode::<ZonePortal::DepositBounceBack>(log)?;
+        } else if *topic0 == ZonePortal::DepositBounceBack_0::SIGNATURE_HASH {
+            let event = decode::<ZonePortal::DepositBounceBack_0>(log)?;
             Some(Self::Refunded {
                 recipient: event.tempoRefundRecipient,
                 token: event.token,
                 amount: event.amount,
                 fee: event.bouncebackFee,
+                deposit_hash: None,
             })
-        } else if *topic0 == ZonePortal::DepositBounceBackPending::SIGNATURE_HASH {
-            let event = decode::<ZonePortal::DepositBounceBackPending>(log)?;
+        } else if *topic0 == ZonePortal::DepositBounceBack_1::SIGNATURE_HASH {
+            let event = decode::<ZonePortal::DepositBounceBack_1>(log)?;
+            Some(Self::Refunded {
+                recipient: event.tempoRefundRecipient,
+                token: event.token,
+                amount: event.amount,
+                fee: event.bouncebackFee,
+                deposit_hash: named(event.depositHash),
+            })
+        } else if *topic0 == ZonePortal::DepositBounceBackPending_0::SIGNATURE_HASH {
+            let event = decode::<ZonePortal::DepositBounceBackPending_0>(log)?;
             Some(Self::Parked {
                 recipient: event.tempoRefundRecipient,
                 token: event.token,
                 amount: event.amount,
                 fee: event.bouncebackFee,
+                deposit_hash: None,
+            })
+        } else if *topic0 == ZonePortal::DepositBounceBackPending_1::SIGNATURE_HASH {
+            let event = decode::<ZonePortal::DepositBounceBackPending_1>(log)?;
+            Some(Self::Parked {
+                recipient: event.tempoRefundRecipient,
+                token: event.token,
+                amount: event.amount,
+                fee: event.bouncebackFee,
+                deposit_hash: named(event.depositHash),
             })
         } else if *topic0 == ZonePortal::WithdrawalQueued::SIGNATURE_HASH {
             let event = decode::<ZonePortal::WithdrawalQueued>(log)?;
@@ -1207,6 +1334,19 @@ impl Payout {
             })
         } else {
             None
+        }
+    }
+
+    /// The `depositHash` of the deposit whose refund this payout pays, if it names one.
+    fn deposit_hash(&self) -> Option<B256> {
+        match *self {
+            Self::Refunded { deposit_hash, .. } | Self::Parked { deposit_hash, .. } => deposit_hash,
+            Self::Queued {
+                sender_tag,
+                fallback_nonce: 0,
+                ..
+            } if !sender_tag.is_zero() => Some(sender_tag),
+            Self::Withdrawn { .. } | Self::Queued { .. } => None,
         }
     }
 }
@@ -1347,6 +1487,9 @@ mod tests {
     use super::*;
     use alloy_primitives::{Bytes, address};
     use serde_json::json;
+    use tempo_contracts::zones::{
+        DepositFailed, DepositFailureReason, LegacyDepositFailed, WithdrawalBounceBackPending,
+    };
 
     const PORTAL: Address = address!("0x0000000000000000000000000000000000000a11");
     const TOKEN: Address = address!("0x20c0000000000000000000000000000000000001");
@@ -1553,8 +1696,9 @@ mod tests {
         }
     }
 
-    fn refunded(recipient: Address, amount: u128, fee: u128) -> ZonePortal::DepositBounceBack {
-        ZonePortal::DepositBounceBack {
+    /// A refund event of a portal before T16, which names no deposit.
+    fn refunded(recipient: Address, amount: u128, fee: u128) -> ZonePortal::DepositBounceBack_0 {
+        ZonePortal::DepositBounceBack_0 {
             tempoRefundRecipient: recipient,
             token: TOKEN,
             amount,
@@ -1562,8 +1706,45 @@ mod tests {
         }
     }
 
-    fn parked(recipient: Address, amount: u128, fee: u128) -> ZonePortal::DepositBounceBackPending {
-        ZonePortal::DepositBounceBackPending {
+    /// A parked-refund event of a portal before T16, which names no deposit.
+    fn parked(
+        recipient: Address,
+        amount: u128,
+        fee: u128,
+    ) -> ZonePortal::DepositBounceBackPending_0 {
+        ZonePortal::DepositBounceBackPending_0 {
+            tempoRefundRecipient: recipient,
+            token: TOKEN,
+            amount,
+            bouncebackFee: fee,
+        }
+    }
+
+    /// A T16 refund event naming `deposit_hash`, zero for a refund enqueued before T16.
+    fn refunded_for(
+        deposit_hash: B256,
+        recipient: Address,
+        amount: u128,
+        fee: u128,
+    ) -> ZonePortal::DepositBounceBack_1 {
+        ZonePortal::DepositBounceBack_1 {
+            depositHash: deposit_hash,
+            tempoRefundRecipient: recipient,
+            token: TOKEN,
+            amount,
+            bouncebackFee: fee,
+        }
+    }
+
+    /// A T16 parked-refund event naming `deposit_hash`, zero for a refund enqueued before T16.
+    fn parked_for(
+        deposit_hash: B256,
+        recipient: Address,
+        amount: u128,
+        fee: u128,
+    ) -> ZonePortal::DepositBounceBackPending_1 {
+        ZonePortal::DepositBounceBackPending_1 {
+            depositHash: deposit_hash,
             tempoRefundRecipient: recipient,
             token: TOKEN,
             amount,
@@ -1632,11 +1813,37 @@ mod tests {
     fn deposit_failed(deposit_hash: B256) -> Log {
         zone_log(
             ZONE_INBOX_ADDRESS,
-            IZoneInbox::DepositFailed {
+            LegacyDepositFailed {
                 depositHash: deposit_hash,
                 sender: USER,
                 token: TOKEN,
                 amount: 100,
+            },
+        )
+    }
+
+    /// A T16 `DepositFailed`, which names the recipient and reason.
+    fn deposit_failed_t16(deposit_hash: B256) -> Log {
+        zone_log(
+            ZONE_INBOX_ADDRESS,
+            DepositFailed {
+                depositHash: deposit_hash,
+                sender: USER,
+                to: RECIPIENT,
+                token: TOKEN,
+                amount: 100,
+                reason: DepositFailureReason::MintFailed,
+            },
+        )
+    }
+
+    /// The T16 outbox event naming the deposit that bounce-back `index` refunds.
+    fn bounce_back_requested(index: u64, deposit_hash: B256) -> Log {
+        zone_log(
+            ZONE_OUTBOX_ADDRESS,
+            DepositBounceBackRequested {
+                withdrawalIndex: index,
+                depositHash: deposit_hash,
             },
         )
     }
@@ -1843,6 +2050,338 @@ mod tests {
         assert_eq!(parked_refund.status, WithdrawalState::Parked);
         assert_eq!(parked_refund.fee, Some(U128::from(3)));
         assert_eq!(parked_refund.paid, U128::ZERO);
+    }
+
+    /// An index with one deposit that failed from T16, `depositHash` 0x01..01, whose 100-unit
+    /// refund to [`REFUND_TO`] names it and is in batch 1, accepted on Tempo.
+    fn index_with_batched_t16_refund() -> (TestIndex, B256) {
+        let deposit_hash = B256::repeat_byte(1);
+        let mut index = TestIndex::new();
+        index.apply_portal_logs(&[deposit_made(deposit_hash, 1)]);
+        index.apply_zone_receipt(
+            tx(1),
+            &[
+                requested(0, Address::ZERO, REFUND_TO, 100, 0),
+                bounce_back_requested(0, deposit_hash),
+                deposit_failed_t16(deposit_hash),
+                advanced(1, 1),
+            ],
+        );
+        index.apply_zone_receipt(tx(2), &[batch_finalized(1)]);
+        index.apply_portal_logs(&[batch_submitted(1, 1)]);
+        (index, deposit_hash)
+    }
+
+    #[test]
+    fn t16_refunds_link_by_deposit_hash() {
+        let (credited, failed, unresolved) = (
+            B256::repeat_byte(1),
+            B256::repeat_byte(2),
+            B256::repeat_byte(3),
+        );
+        let mut index = TestIndex::new();
+        index.apply_portal_logs(&[
+            deposit_made(credited, 1),
+            deposit_made(failed, 2),
+            virtual_deposit_made(unresolved, 3),
+        ]);
+        // Each bounce-back names its deposit, so they link out of queue order, where matching by
+        // order would swap them.
+        index.apply_zone_receipt(
+            tx(1),
+            &[
+                deposit_processed(credited),
+                requested(0, Address::ZERO, USER, 100, 0),
+                bounce_back_requested(0, unresolved),
+                requested(1, Address::ZERO, REFUND_TO, 100, 0),
+                bounce_back_requested(1, failed),
+                deposit_failed_t16(failed),
+                advanced(3, 3),
+            ],
+        );
+        assert_eq!(index.deposit_status(credited).unwrap().refund, None);
+        assert_eq!(refund(&index, failed).id, failed);
+        assert_eq!(refund(&index, unresolved).id, unresolved);
+        assert_eq!(index.withdrawal_status(failed), None);
+
+        index.apply_zone_receipt(tx(2), &[batch_finalized(1)]);
+        index.apply_portal_logs(&[batch_submitted(1, 3)]);
+        index.apply_portal_logs(&[
+            portal_log(parked_for(unresolved, USER, 97, 3), tx(5)),
+            portal_log(refunded_for(failed, REFUND_TO, 97, 3), tx(5)),
+        ]);
+        let paid = refund(&index, failed);
+        assert_eq!(
+            (paid.status, paid.fee, paid.paid),
+            (
+                WithdrawalState::Processed,
+                Some(U128::from(3)),
+                U128::from(97)
+            )
+        );
+        assert_eq!(paid.tempo_transactions, vec![tx(5)]);
+        let parked = refund(&index, unresolved);
+        assert_eq!(
+            (parked.status, parked.fee, parked.paid),
+            (WithdrawalState::Parked, Some(U128::from(3)), U128::ZERO)
+        );
+        assert_eq!(parked.tempo_transactions, vec![tx(5)]);
+    }
+
+    #[test]
+    fn t16_refund_links_by_deposit_hash_when_its_range_is_incomplete() {
+        let deposit_hash = B256::repeat_byte(2);
+        let mut index = TestIndex::new();
+        // The index never saw deposit 1.
+        index.apply_portal_logs(&[deposit_made(deposit_hash, 2)]);
+        index.apply_zone_receipt(
+            tx(1),
+            &[
+                requested(0, Address::ZERO, REFUND_TO, 100, 0),
+                bounce_back_requested(0, B256::repeat_byte(1)),
+                requested(1, Address::ZERO, REFUND_TO, 100, 0),
+                bounce_back_requested(1, deposit_hash),
+                deposit_failed_t16(deposit_hash),
+                advanced(2, 2),
+            ],
+        );
+        assert_eq!(refund(&index, deposit_hash).id, deposit_hash);
+
+        index.apply_zone_receipt(tx(2), &[batch_finalized(1)]);
+        index.apply_portal_logs(&[batch_submitted(1, 2)]);
+        // The refund of the unknown deposit pays its bounce-back, which no deposit is linked to.
+        index.apply_portal_logs(&[portal_log(
+            refunded_for(B256::repeat_byte(1), REFUND_TO, 97, 3),
+            tx(5),
+        )]);
+        assert_eq!(
+            refund(&index, deposit_hash).status,
+            WithdrawalState::Batched
+        );
+        index.apply_portal_logs(&[portal_log(
+            refunded_for(deposit_hash, REFUND_TO, 97, 3),
+            tx(6),
+        )]);
+        let status = refund(&index, deposit_hash);
+        assert_eq!(status.status, WithdrawalState::Processed);
+        assert_eq!(status.tempo_transactions, vec![tx(6)]);
+    }
+
+    #[test]
+    fn t16_queued_refund_is_processed_after_its_last_installment() {
+        let (mut index, deposit_hash) = index_with_batched_t16_refund();
+        index.apply_portal_logs(&[portal_log(
+            queued(0, REFUND_TO, 100, deposit_hash, 0),
+            tx(5),
+        )]);
+        let status = refund(&index, deposit_hash);
+        assert_eq!((status.status, status.fee), (WithdrawalState::Queued, None));
+
+        index.apply_portal_logs(&[
+            portal_log(refunded_for(deposit_hash, REFUND_TO, 37, 3), tx(6)),
+            portal_log(queue_paid(0, 40, 60), tx(6)),
+        ]);
+        // A payment of its record that names another deposit is not its payment.
+        index.apply_portal_logs(&[
+            portal_log(refunded_for(B256::repeat_byte(9), REFUND_TO, 60, 0), tx(7)),
+            portal_log(queue_paid(0, 60, 0), tx(7)),
+        ]);
+        let status = refund(&index, deposit_hash);
+        assert_eq!(
+            (status.status, status.fee, status.paid),
+            (WithdrawalState::Queued, Some(U128::from(3)), U128::from(37))
+        );
+
+        index.apply_portal_logs(&[
+            portal_log(refunded_for(deposit_hash, REFUND_TO, 60, 0), tx(8)),
+            portal_log(queue_paid(0, 60, 0), tx(8)),
+        ]);
+        let status = refund(&index, deposit_hash);
+        assert_eq!(
+            (status.status, status.fee, status.paid),
+            (
+                WithdrawalState::Processed,
+                Some(U128::from(3)),
+                U128::from(97)
+            )
+        );
+        assert_eq!(status.tempo_transactions, vec![tx(8), tx(6)]);
+    }
+
+    #[test]
+    fn t16_queued_refund_returned_without_payout_is_parked() {
+        let (mut index, deposit_hash) = index_with_batched_t16_refund();
+        index.apply_portal_logs(&[
+            portal_log(queued(0, REFUND_TO, 100, deposit_hash, 0), tx(5)),
+            portal_log(parked_for(deposit_hash, REFUND_TO, 100, 0), tx(6)),
+            portal_log(queue_paid(0, 0, 0), tx(6)),
+        ]);
+        let status = refund(&index, deposit_hash);
+        assert_eq!(status.status, WithdrawalState::Parked);
+        assert_eq!((status.fee, status.paid), (Some(U128::ZERO), U128::ZERO));
+        assert_eq!(status.tempo_transactions, vec![tx(6)]);
+    }
+
+    #[test]
+    fn refunds_link_exactly_once_across_t16_activation() {
+        let (before, paid_after, tagged) = (
+            B256::repeat_byte(1),
+            B256::repeat_byte(2),
+            B256::repeat_byte(3),
+        );
+        let mut index = TestIndex::new();
+        index.apply_portal_logs(&[
+            deposit_made(before, 1),
+            deposit_made(paid_after, 2),
+            deposit_made(tagged, 3),
+        ]);
+        // Bounce-backs enqueued before T16 name no deposit and link by queue order.
+        index.apply_zone_receipt(
+            tx(1),
+            &[
+                requested(0, Address::ZERO, REFUND_TO, 100, 0),
+                deposit_failed(before),
+                requested(1, Address::ZERO, REFUND_TO, 100, 0),
+                deposit_failed(paid_after),
+                advanced(2, 2),
+            ],
+        );
+        // From T16 they name their deposit.
+        index.apply_zone_receipt(
+            tx(2),
+            &[
+                requested(2, Address::ZERO, REFUND_TO, 100, 0),
+                bounce_back_requested(2, tagged),
+                deposit_failed_t16(tagged),
+                advanced(3, 1),
+            ],
+        );
+        index.apply_zone_receipt(tx(3), &[batch_finalized(1)]);
+        index.apply_portal_logs(&[batch_submitted(1, 3)]);
+
+        // The portal pays the first refund before T16 and the others after it, where a refund
+        // enqueued before T16 names zero. All have the same recipient and amounts.
+        index.apply_portal_logs(&[
+            // A refund naming a deposit the index does not know never pays one linked to another
+            // deposit.
+            portal_log(refunded_for(B256::repeat_byte(9), REFUND_TO, 97, 3), tx(4)),
+            portal_log(refunded(REFUND_TO, 97, 3), tx(5)),
+            portal_log(refunded_for(B256::ZERO, REFUND_TO, 97, 3), tx(6)),
+            portal_log(refunded_for(tagged, REFUND_TO, 97, 3), tx(7)),
+            // A second refund naming the paid deposit pays nothing.
+            portal_log(refunded_for(tagged, REFUND_TO, 97, 3), tx(8)),
+        ]);
+        for (deposit_hash, transaction) in [(before, tx(5)), (paid_after, tx(6)), (tagged, tx(7))] {
+            let status = refund(&index, deposit_hash);
+            assert_eq!(status.id, deposit_hash);
+            assert_eq!(status.status, WithdrawalState::Processed);
+            assert_eq!(status.tempo_transactions, vec![transaction]);
+            assert_eq!(status.tempo_transaction_count, U64::from(1));
+        }
+    }
+
+    #[test]
+    fn t16_refund_paid_ahead_of_unpaid_withdrawals_drops_them_from_payout_order() {
+        let deposit_hash = B256::repeat_byte(1);
+        let sender_tag = Withdrawal::sender_tag(USER, tx(1), 1);
+        let mut index = TestIndex::new();
+        index.apply_portal_logs(&[deposit_made(deposit_hash, 1)]);
+        index.apply_zone_receipt(
+            tx(1),
+            &[
+                requested(0, USER, RECIPIENT, 100, 1),
+                requested(1, Address::ZERO, REFUND_TO, 100, 0),
+                bounce_back_requested(1, deposit_hash),
+                deposit_failed_t16(deposit_hash),
+                advanced(1, 1),
+            ],
+        );
+        index.apply_zone_receipt(tx(2), &[batch_finalized(1)]);
+        index.apply_portal_logs(&[batch_submitted(1, 1)]);
+
+        // The index missed the user withdrawal's payout, so the refund's event pays past it.
+        index.apply_portal_logs(&[
+            portal_log(refunded_for(deposit_hash, REFUND_TO, 97, 3), tx(5)),
+            portal_log(withdrawal_processed(sender_tag, 100, true), tx(6)),
+        ]);
+        assert_eq!(
+            refund(&index, deposit_hash).status,
+            WithdrawalState::Processed
+        );
+        assert_eq!(
+            index.withdrawal_status(sender_tag).unwrap().status,
+            WithdrawalState::Batched
+        );
+    }
+
+    #[test]
+    fn bounce_backs_without_deposit_hash_skip_deposits_linked_by_hash() {
+        let (tagged, untagged) = (B256::repeat_byte(1), B256::repeat_byte(2));
+        let mut index = TestIndex::new();
+        index.apply_portal_logs(&[deposit_made(tagged, 1), deposit_made(untagged, 2)]);
+        // Queue order alone would give the first bounce-back to deposit 1.
+        index.apply_zone_receipt(
+            tx(1),
+            &[
+                requested(0, Address::ZERO, REFUND_TO, 100, 0),
+                requested(1, Address::ZERO, USER, 100, 0),
+                bounce_back_requested(1, tagged),
+                advanced(2, 2),
+            ],
+        );
+        index.apply_zone_receipt(tx(2), &[batch_finalized(1)]);
+        index.apply_portal_logs(&[
+            batch_submitted(1, 2),
+            portal_log(refunded(REFUND_TO, 97, 3), tx(5)),
+            portal_log(parked_for(tagged, USER, 97, 3), tx(6)),
+        ]);
+        assert_eq!(refund(&index, untagged).status, WithdrawalState::Processed);
+        assert_eq!(refund(&index, tagged).status, WithdrawalState::Parked);
+    }
+
+    #[test]
+    fn t16_held_withdrawal_return_links_by_fallback_nonce() {
+        let (mut index, sender_tag) = index_with_batched_withdrawal();
+        let bounce_back = B256::repeat_byte(0xbb);
+        index.apply_portal_logs(&[
+            portal_log(
+                ZonePortal::WithdrawalBounceBack {
+                    newCurrentDepositQueueHash: bounce_back,
+                    fallbackNonce: 1,
+                    token: TOKEN,
+                    amount: 100,
+                    depositNumber: 4,
+                },
+                tx(9),
+            ),
+            portal_log(withdrawal_processed(sender_tag, 100, false), tx(9)),
+        ]);
+        index.apply_zone_receipt(
+            tx(10),
+            &[
+                zone_log(
+                    ZONE_INBOX_ADDRESS,
+                    WithdrawalBounceBackPending {
+                        zoneFallbackRecipient: USER,
+                        fallbackNonce: 1,
+                        token: TOKEN,
+                        amount: 100,
+                    },
+                ),
+                advanced(4, 1),
+            ],
+        );
+        let expected = DepositStatus {
+            id: bounce_back,
+            deposit_number: U64::from(4),
+            status: DepositState::Processed,
+            settled: false,
+            refund: None,
+        };
+        let status = index.withdrawal_status(sender_tag).unwrap();
+        assert_eq!(status.status, WithdrawalState::Failed);
+        assert_eq!(status.bounce_back.as_deref(), Some(&expected));
+        assert_eq!(index.deposit_status(bounce_back), Some(expected));
     }
 
     #[test]
@@ -2144,6 +2683,31 @@ mod tests {
                 .iter()
                 .all(|entry| entry.status == DepositState::Processed)
         );
+    }
+
+    #[test]
+    fn t16_callback_return_events_link_each_return_once() {
+        let (mut index, sender_tag) = index_with_batched_withdrawal();
+        let (first, second) = (B256::repeat_byte(0xe1), B256::repeat_byte(0xe2));
+        let callback_return = |deposit_hash| ZonePortal::CallbackReturn {
+            senderTag: sender_tag,
+            depositHash: deposit_hash,
+        };
+        index.apply_portal_logs(&[
+            symmetric_deposit_made(first, 1, tx(12)),
+            portal_log(callback_return(first), tx(12)),
+            symmetric_deposit_made(second, 2, tx(12)),
+            portal_log(callback_return(second), tx(12)),
+            portal_log(withdrawal_processed(sender_tag, 100, true), tx(12)),
+        ]);
+        let returns: Vec<_> = index
+            .withdrawal_status(sender_tag)
+            .unwrap()
+            .returns
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(returns, vec![first, second]);
     }
 
     #[test]
