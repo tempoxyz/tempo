@@ -252,12 +252,12 @@ where
         let mut network = NetworkManager::builder(config).await?;
         if let Some(gossip) = self.gossip {
             let gossip = gossip.install();
-            network.network_mut().add_rlpx_sub_protocol(gossip);
+            network.network_mut().add_rlpx_sub_protocol(gossip)?;
         }
         if let Some(gossip_v2) = self.gossip_v2 {
             network
                 .network_mut()
-                .add_rlpx_sub_protocol(gossip_v2.install());
+                .add_rlpx_sub_protocol(gossip_v2.install())?;
         }
 
         let handle = ctx.start_network(network, pool);
