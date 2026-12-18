@@ -344,10 +344,8 @@ pub(crate) async fn authenticate_token(
             let key_id = keychain_signature
                 .key_id(&token.digest)
                 .map_err(|_| AuthError::InvalidSignature)?;
-            let (key_info, commitment) = tokio::try_join!(
-                api.get_keychain_key(caller, key_id),
-                api.get_config_commitment(key_id),
-            )?;
+            let (key_info, commitment) =
+                api.get_keychain_key_and_commitment(caller, key_id).await?;
             validate_keychain_key_info(&key_info)?;
             let signature_type: KeyInfoSignatureType =
                 keychain_signature.signature.signature_type().into();
@@ -493,7 +491,11 @@ mod tests {
     }
 
     impl ZoneRpcApi for TestApi {
-        fn get_keychain_key(&self, account: Address, key_id: Address) -> BoxEyreFut<'_, KeyInfo> {
+        fn get_keychain_key_and_commitment(
+            &self,
+            account: Address,
+            key_id: Address,
+        ) -> BoxEyreFut<'_, (KeyInfo, Option<B256>)> {
             let key_info = self
                 .key_infos
                 .lock()
@@ -506,7 +508,8 @@ mod tests {
                     enforceLimits: false,
                     isRevoked: false,
                 });
-            Box::pin(async move { Ok(key_info) })
+            let commitment = Self::get_config_commitment(self, key_id);
+            Box::pin(async move { Ok((key_info, commitment.await?)) })
         }
 
         fn get_config_commitment(&self, account: Address) -> BoxEyreFut<'_, Option<B256>> {
