@@ -210,14 +210,8 @@ impl AA2dPool {
             return Default::default();
         }
 
-        let previous_base_fee = std::mem::replace(&mut self.base_fee, base_fee);
-        // Active `BestAA2dTransactions` iterators need no update: they hold every lane and skip
-        // the transactions below their own base fee.
-        let mut promoted = self.rebuild_subpools(previous_base_fee);
-        self.independent_transactions.on_new_base_fee(base_fee);
+        let promoted = self.apply_base_fee(base_fee);
         let discarded = self.discard();
-        // Only report promotions that survived the eviction.
-        promoted.retain(|tx| self.by_hash.contains_key(tx.hash()));
 
         if !promoted.is_empty() {
             self.metrics.inc_promoted(promoted.len());
@@ -225,6 +219,38 @@ impl AA2dPool {
         self.update_metrics();
 
         (promoted, discarded)
+    }
+
+    /// Moves transactions between the pending and base fee sub-pools for `base_fee`, returning the
+    /// promoted ones.
+    fn apply_base_fee(
+        &mut self,
+        base_fee: u64,
+    ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
+        if self.base_fee == base_fee {
+            return Vec::new();
+        }
+        let previous_base_fee = std::mem::replace(&mut self.base_fee, base_fee);
+        // Active `BestAA2dTransactions` iterators need no update: they hold every lane and skip
+        // the transactions below their own base fee.
+        let promoted = self.rebuild_subpools(previous_base_fee);
+        self.independent_transactions.on_new_base_fee(base_fee);
+        promoted
+    }
+
+    /// Drops the promoted transactions that are no longer pending.
+    fn retain_pending(
+        &self,
+        promoted: &mut Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
+    ) {
+        promoted.retain(|tx| {
+            if tx.transaction.is_expiring_nonce() {
+                return can_pay_base_fee(tx, self.base_fee);
+            }
+            self.by_id
+                .get(&tx.transaction.lane_transaction_id())
+                .is_some_and(|stored| stored.is_pending())
+        });
     }
 
     /// Rebuilds the sub-pools and their eviction orders for the current base fee, returning the
@@ -1735,6 +1761,7 @@ impl AA2dPool {
     pub(crate) fn on_state_updates(
         &mut self,
         state: &AddressMap<BundleAccount>,
+        base_fee: u64,
     ) -> StateUpdateResult {
         self.state_update_nonce_changes.clear();
         self.state_update_included_expiring_nonce_hashes.clear();
@@ -1771,7 +1798,7 @@ impl AA2dPool {
             }
         }
 
-        let (promoted, mut mined) = self.on_nonce_changes_iter(changes.drain());
+        let (mut promoted, mut mined) = self.on_nonce_changes_iter(changes.drain());
 
         // Remove included expiring nonce transactions
         for expiring_nonce_hash in included_expiring_nonce_hashes.drain(..) {
@@ -1782,6 +1809,10 @@ impl AA2dPool {
         self.state_update_nonce_changes = changes;
         self.state_update_included_expiring_nonce_hashes = included_expiring_nonce_hashes;
 
+        // The next block's base fee moves lanes once their mined transactions are removed, and
+        // before the limits are enforced. A rise can park transactions just promoted.
+        promoted.extend(self.apply_base_fee(base_fee));
+        self.retain_pending(&mut promoted);
         let discarded = self.discard();
 
         // Record metrics for all changes
@@ -7163,7 +7194,7 @@ mod tests {
             .push(B256::random());
 
         let state = AddressMap::default();
-        let (promoted, mined, discarded) = pool.on_state_updates(&state);
+        let (promoted, mined, discarded) = pool.on_state_updates(&state, pool.base_fee());
 
         assert!(promoted.is_empty());
         assert!(mined.is_empty());
@@ -7219,7 +7250,7 @@ mod tests {
             BundleAccount::new(None, None, storage, AccountStatus::Changed),
         );
 
-        let (promoted, mined, discarded) = pool.on_state_updates(&state);
+        let (promoted, mined, discarded) = pool.on_state_updates(&state, pool.base_fee());
 
         assert!(promoted.is_empty(), "tx2 was already pending");
         assert_eq!(mined.len(), 2, "tx0 and tx1 should be mined");
@@ -7263,7 +7294,7 @@ mod tests {
             );
         }
 
-        let (promoted, removed, discarded) = pool.on_state_updates(&state);
+        let (promoted, removed, discarded) = pool.on_state_updates(&state, pool.base_fee());
 
         let hashes = |txs: &[Arc<ValidPoolTransaction<TempoPooledTransaction>>]| {
             txs.iter().map(|tx| *tx.hash()).collect::<Vec<_>>()
@@ -7381,7 +7412,7 @@ mod tests {
             BundleAccount::new(None, None, storage, AccountStatus::Changed),
         );
 
-        let (promoted, mined, discarded) = pool.on_state_updates(&state);
+        let (promoted, mined, discarded) = pool.on_state_updates(&state, pool.base_fee());
 
         assert_eq!(mined.len(), 2, "tx0 and tx1 should be mined");
         assert!(promoted.is_empty());
@@ -7442,7 +7473,7 @@ mod tests {
             BundleAccount::new(None, None, storage, AccountStatus::Changed),
         );
 
-        let (promoted, mined, discarded) = pool.on_state_updates(&state);
+        let (promoted, mined, discarded) = pool.on_state_updates(&state, pool.base_fee());
 
         assert_eq!(promoted.len(), 2);
         assert!(promoted.iter().any(|tx| tx.hash() == &tx2_hash));
@@ -7453,6 +7484,41 @@ mod tests {
         assert!(pool.contains(&tx2_hash));
         assert!(!pool.contains(&tx3_hash));
         assert_eq!(pool.pending_and_queued_txn_count(), (1, 0));
+        pool.assert_invariants();
+    }
+
+    #[test]
+    fn on_state_updates_applies_base_fee_after_nonce_changes() {
+        let mut pool = AA2dPool::default();
+        pool.set_base_fee(100);
+        let sender = Address::random();
+        let lane = [(1, 150), (2, 300)].map(|(nonce, max_fee)| {
+            let (hash, added) = add_with_max_fee(&mut pool, sender, nonce, max_fee);
+            added.unwrap();
+            hash
+        });
+        assert_eq!(subpool_counts(&pool), (0, 0, 2));
+
+        let tx = TxBuilder::aa(sender).nonce_key(U256::ONE).build();
+        let mut storage = HashMap::default();
+        storage.insert(
+            tx.nonce_key_slot().unwrap(),
+            StorageSlot::new_changed(U256::ZERO, U256::from(1u64)),
+        );
+        let state = AddressMap::from_iter([(
+            NONCE_PRECOMPILE_ADDRESS,
+            BundleAccount::new(None, None, storage, AccountStatus::Changed),
+        )]);
+
+        // The nonce change fills the gap, but the new base fee leaves the lane waiting.
+        let (promoted, _, discarded) = pool.on_state_updates(&state, 200);
+        assert!(promoted.is_empty() && discarded.is_empty());
+        assert_eq!(subpool_counts(&pool), (0, 2, 0));
+        pool.assert_invariants();
+
+        let (promoted, discarded) = pool.set_base_fee(150);
+        assert_eq!(hashes(promoted), lane);
+        assert!(discarded.is_empty());
         pool.assert_invariants();
     }
 
@@ -8086,7 +8152,7 @@ mod tests {
             BundleAccount::new(None, None, storage, AccountStatus::Changed),
         );
 
-        let (promoted, mined, discarded) = pool.on_state_updates(&state);
+        let (promoted, mined, discarded) = pool.on_state_updates(&state, pool.base_fee());
 
         assert!(promoted.is_empty());
         assert_eq!(mined.len(), 1);

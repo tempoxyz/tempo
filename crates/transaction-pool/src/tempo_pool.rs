@@ -201,13 +201,10 @@ where
         state: &AddressMap<BundleAccount>,
         pending_base_fee: u64,
     ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let mut aa_2d_pool = self.aa_2d_pool.write();
-        let (mut promoted, mined, mut discarded) = aa_2d_pool.on_state_updates(state);
-        // The base fee moves lanes only after their mined transactions are removed.
-        let (fee_promoted, fee_discarded) = aa_2d_pool.set_base_fee(pending_base_fee);
-        drop(aa_2d_pool);
-        promoted.extend(fee_promoted);
-        discarded.extend(fee_discarded);
+        let (promoted, mined, discarded) = self
+            .aa_2d_pool
+            .write()
+            .on_state_updates(state, pending_base_fee);
         // Note: mined transactions are notified via the Reth pool's canonical state updates
         self.reth_pool
             .inner()
