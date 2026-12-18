@@ -61,6 +61,24 @@ use crate::types::{
     DepositState, DepositStatus, MAX_STATUS_TEMPO_TRANSACTIONS, WithdrawalState, WithdrawalStatus,
 };
 
+alloy_sol_types::sol! {
+    /// TIP-1196 (T15): a deposit with a symmetric encrypted payload was queued. The Zone inbox
+    /// reports its outcome with `DepositProcessed` or `DepositFailed`, as for `DepositMade`.
+    #[derive(Debug)]
+    event SymmetricDepositMade(
+        bytes32 indexed newCurrentDepositQueueHash,
+        address indexed sender,
+        address token,
+        uint128 netAmount,
+        uint128 fee,
+        bytes32 c0,
+        bytes32 c1,
+        bytes32 tag,
+        address tempoRefundRecipient,
+        uint64 depositNumber
+    );
+}
+
 /// Applied blocks whose journal the index keeps. A Zone reorg deeper than this is not expected; the
 /// follower rebuilds the index from genesis if one happens.
 const UNDO_DEPTH: u64 = 256;
@@ -68,7 +86,7 @@ const UNDO_DEPTH: u64 = 256;
 const MAX_DATABASE_SIZE: usize = 1 << 40;
 /// Version of the stored rows' layout. Bump it whenever a map's key, value or meaning changes, so
 /// that [`StatusIndex::open`] clears an index written in another layout.
-const SCHEMA_VERSION: u64 = 1;
+const SCHEMA_VERSION: u64 = 2;
 
 type RwTx = <DatabaseEnv as Database>::TXMut;
 
@@ -266,27 +284,48 @@ impl BlockWriter<'_> {
     fn apply_portal_logs(&mut self, logs: &[alloy_rpc_types_eth::Log]) -> Result<(), Error> {
         let portal = self.portal;
         let mut logs = logs.iter().filter(|log| log.address() == portal).peekable();
+        // Deposits queued in a transaction since its last payout. A callback withdrawal's receiver
+        // deposits into the portal before the portal emits the withdrawal's `WithdrawalProcessed`,
+        // and only the sequencer's `processWithdrawals` delivers callbacks, so these are the
+        // returns of the next successful withdrawal in the same transaction.
+        let mut returns = Returns::default();
         while let Some(log) = logs.next() {
             let Some(topic0) = log.topic0() else {
                 continue;
             };
-            if *topic0 == ZonePortal::DepositMade::SIGNATURE_HASH {
-                if let Some(event) = decode::<ZonePortal::DepositMade>(&log.inner) {
-                    self.observe_entry(
+            let deposit = if *topic0 == ZonePortal::DepositMade::SIGNATURE_HASH {
+                decode::<ZonePortal::DepositMade>(&log.inner).map(|event| {
+                    (
                         event.newCurrentDepositQueueHash,
                         event.depositNumber,
                         EntryKind::Deposit,
-                    )?;
-                }
+                    )
+                })
+            } else if *topic0 == SymmetricDepositMade::SIGNATURE_HASH {
+                decode::<SymmetricDepositMade>(&log.inner).map(|event| {
+                    (
+                        event.newCurrentDepositQueueHash,
+                        event.depositNumber,
+                        EntryKind::Deposit,
+                    )
+                })
             } else if *topic0 == ZonePortal::VirtualDepositMade::SIGNATURE_HASH {
-                if let Some(event) = decode::<ZonePortal::VirtualDepositMade>(&log.inner) {
-                    self.observe_entry(
+                decode::<ZonePortal::VirtualDepositMade>(&log.inner).map(|event| {
+                    (
                         event.newCurrentDepositQueueHash,
                         event.depositNumber,
                         EntryKind::Virtual,
-                    )?;
-                }
-            } else if *topic0 == ZonePortal::WithdrawalBounceBack::SIGNATURE_HASH {
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some((deposit_hash, number, kind)) = deposit {
+                self.observe_entry(deposit_hash, number, kind)?;
+                returns.push(log.transaction_hash, deposit_hash);
+                continue;
+            }
+            if *topic0 == ZonePortal::WithdrawalBounceBack::SIGNATURE_HASH {
                 if let Some(event) = decode::<ZonePortal::WithdrawalBounceBack>(&log.inner) {
                     self.observe_entry(
                         event.newCurrentDepositQueueHash,
@@ -317,14 +356,16 @@ impl BlockWriter<'_> {
                 }
             } else if let Some(payout) = Payout::decode(&log.inner) {
                 let transaction = log.transaction_hash;
+                let returned = returns.take(transaction);
                 let queue_payment = logs
                     .next_if(|next| {
                         next.topic0() == Some(&ZonePortal::QueuedWithdrawalPaid::SIGNATURE_HASH)
                     })
                     .and_then(|next| decode::<ZonePortal::QueuedWithdrawalPaid>(&next.inner));
                 match queue_payment {
+                    // A token queue pays plain withdrawals and refunds, which return nothing.
                     Some(paid) => self.pay_queued(&paid, payout, transaction)?,
-                    None => self.pay_entry(payout, transaction)?,
+                    None => self.pay_entry(payout, transaction, returned)?,
                 }
             }
         }
@@ -430,6 +471,7 @@ impl BlockWriter<'_> {
                 transactions: VecDeque::new(),
                 transaction_count: 0,
                 bounce_back: None,
+                returns: Vec::new(),
             },
         )?;
         // The outbox numbers withdrawals consecutively, so this cannot overflow.
@@ -559,7 +601,12 @@ impl BlockWriter<'_> {
 
     /// Applies a `processWithdrawals` entry's outcome to the unpaid withdrawal it pays: the refund
     /// of the deposit its `depositHash` names, or else the oldest unpaid withdrawal.
-    fn pay_entry(&mut self, payout: Payout, transaction: Option<B256>) -> Result<(), Error> {
+    fn pay_entry(
+        &mut self,
+        payout: Payout,
+        transaction: Option<B256>,
+        returns: Vec<B256>,
+    ) -> Result<(), Error> {
         let linked = match payout.deposit_hash() {
             Some(deposit_hash) => match self.get::<Deposits>(&deposit_hash)? {
                 Some(DepositRecord {
@@ -615,6 +662,7 @@ impl BlockWriter<'_> {
                 if success {
                     withdrawal.state = WithdrawalState::Processed;
                     withdrawal.paid = withdrawal.amount;
+                    withdrawal.returns = returns;
                 } else {
                     withdrawal.state = WithdrawalState::Failed;
                 }
@@ -978,6 +1026,36 @@ struct WithdrawalRecord {
     transaction_count: u64,
     /// `depositHash` of a failed user withdrawal's return to the Zone.
     bounce_back: Option<B256>,
+    /// `depositHash`es of the deposits a successful callback made back into the portal, in
+    /// order.
+    returns: Vec<B256>,
+}
+
+/// The deposits queued in one Tempo transaction since its last payout.
+#[derive(Debug, Default)]
+struct Returns {
+    transaction: Option<B256>,
+    deposit_hashes: Vec<B256>,
+}
+
+impl Returns {
+    fn push(&mut self, transaction: Option<B256>, deposit_hash: B256) {
+        if transaction.is_none() || self.transaction != transaction {
+            self.transaction = transaction;
+            self.deposit_hashes.clear();
+        }
+        self.deposit_hashes.push(deposit_hash);
+    }
+
+    /// Takes the deposits queued in `transaction` before the payout it emitted.
+    fn take(&mut self, transaction: Option<B256>) -> Vec<B256> {
+        let deposit_hashes = std::mem::take(&mut self.deposit_hashes);
+        if transaction.is_some() && self.transaction == transaction {
+            deposit_hashes
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 impl WithdrawalRecord {
@@ -1245,6 +1323,12 @@ fn withdrawal_response(
             .transpose()?,
         None => None,
     };
+    let mut returns = Vec::with_capacity(withdrawal.returns.len());
+    for &deposit_hash in &withdrawal.returns {
+        if let Some(deposit) = get::<Deposits>(tx, &deposit_hash)? {
+            returns.push(deposit_response(tx, deposit_hash, &deposit)?);
+        }
+    }
     Ok(WithdrawalStatus {
         id,
         status: withdrawal.state,
@@ -1255,6 +1339,7 @@ fn withdrawal_response(
         tempo_transactions: withdrawal.transactions.iter().copied().collect(),
         tempo_transaction_count: U64::from(withdrawal.transaction_count),
         bounce_back,
+        returns,
     })
 }
 
@@ -1460,6 +1545,28 @@ mod tests {
                 depositNumber: number,
             },
             tx(0xd0),
+        )
+    }
+
+    fn symmetric_deposit_made(
+        deposit_hash: B256,
+        number: u64,
+        transaction: B256,
+    ) -> alloy_rpc_types_eth::Log {
+        portal_log(
+            SymmetricDepositMade {
+                newCurrentDepositQueueHash: deposit_hash,
+                sender: USER,
+                token: TOKEN,
+                netAmount: 100,
+                fee: 1,
+                c0: B256::ZERO,
+                c1: B256::ZERO,
+                tag: B256::ZERO,
+                tempoRefundRecipient: REFUND_TO,
+                depositNumber: number,
+            },
+            transaction,
         )
     }
 
@@ -1828,6 +1935,7 @@ mod tests {
             tempo_transactions: Vec::new(),
             tempo_transaction_count: U64::ZERO,
             bounce_back: None,
+            returns: Vec::new(),
         };
         let status = index.deposit_status(failed).unwrap();
         assert_eq!(status.status, DepositState::Failed);
@@ -2211,6 +2319,7 @@ mod tests {
             tempo_transactions: Vec::new(),
             tempo_transaction_count: U64::ZERO,
             bounce_back: None,
+            returns: Vec::new(),
         };
         assert_eq!(index.withdrawal_status(sender_tag), Some(expected.clone()));
 
@@ -2367,6 +2476,126 @@ mod tests {
     }
 
     #[test]
+    fn queued_user_withdrawal_paid_in_part_then_bounced_keeps_what_it_paid() {
+        let (mut index, sender_tag) = index_with_batched_withdrawal();
+        let bounce_back = B256::repeat_byte(0xbb);
+        index.apply_portal_logs(&[
+            portal_log(queued(3, RECIPIENT, 100, sender_tag, 1), tx(9)),
+            portal_log(withdrawal_processed(sender_tag, 30, true), tx(10)),
+            portal_log(queue_paid(3, 30, 70), tx(10)),
+            portal_log(
+                ZonePortal::WithdrawalBounceBack {
+                    newCurrentDepositQueueHash: bounce_back,
+                    fallbackNonce: 1,
+                    token: TOKEN,
+                    amount: 70,
+                    depositNumber: 4,
+                },
+                tx(11),
+            ),
+            portal_log(withdrawal_processed(sender_tag, 70, false), tx(11)),
+            portal_log(queue_paid(3, 0, 0), tx(11)),
+        ]);
+        let status = index.withdrawal_status(sender_tag).unwrap();
+        assert_eq!(
+            (status.status, status.paid),
+            (WithdrawalState::Failed, U128::from(30))
+        );
+        assert_eq!(status.tempo_transactions, vec![tx(11), tx(10)]);
+        assert_eq!(status.bounce_back.map(|entry| entry.id), Some(bounce_back));
+    }
+
+    #[test]
+    fn symmetric_deposits_are_tracked_like_encrypted_deposits() {
+        let deposit_hash = B256::repeat_byte(5);
+        let mut index = TestIndex::new();
+        index.apply_portal_logs(&[symmetric_deposit_made(deposit_hash, 1, tx(0xd2))]);
+        assert_eq!(
+            index.deposit_status(deposit_hash).unwrap().status,
+            DepositState::Pending
+        );
+        index.apply_zone_receipt(tx(1), &[deposit_processed(deposit_hash), advanced(1, 1)]);
+        assert_eq!(
+            index.deposit_status(deposit_hash).unwrap().status,
+            DepositState::Processed
+        );
+    }
+
+    #[test]
+    fn deposits_a_callback_makes_are_its_returns() {
+        let (mut index, sender_tag) = index_with_batched_withdrawal();
+        let (earlier, first, second) = (
+            B256::repeat_byte(0xe0),
+            B256::repeat_byte(0xe1),
+            B256::repeat_byte(0xe2),
+        );
+        index.apply_portal_logs(&[
+            // Queued by a user in another transaction of the same Tempo block.
+            symmetric_deposit_made(earlier, 1, tx(0xd2)),
+            symmetric_deposit_made(first, 2, tx(12)),
+            symmetric_deposit_made(second, 3, tx(12)),
+            portal_log(withdrawal_processed(sender_tag, 100, true), tx(12)),
+        ]);
+        let returns: Vec<_> = index
+            .withdrawal_status(sender_tag)
+            .unwrap()
+            .returns
+            .into_iter()
+            .map(|entry| (entry.id, entry.status))
+            .collect();
+        assert_eq!(
+            returns,
+            vec![
+                (first, DepositState::Pending),
+                (second, DepositState::Pending)
+            ]
+        );
+
+        index.apply_zone_receipt(
+            tx(1),
+            &[
+                deposit_processed(earlier),
+                deposit_processed(first),
+                deposit_processed(second),
+                advanced(3, 3),
+            ],
+        );
+        let status = index.withdrawal_status(sender_tag).unwrap();
+        assert!(
+            status
+                .returns
+                .iter()
+                .all(|entry| entry.status == DepositState::Processed)
+        );
+    }
+
+    #[test]
+    fn deposits_before_a_failed_or_queued_payout_are_no_returns() {
+        let mut index = TestIndex::new();
+        index.apply_zone_receipt(
+            tx(7),
+            &[
+                requested(0, USER, RECIPIENT, 100, 1),
+                requested(1, USER, RECIPIENT, 100, 2),
+                requested(2, USER, RECIPIENT, 100, 3),
+            ],
+        );
+        index.apply_zone_receipt(tx(8), &[batch_finalized(1)]);
+        index.apply_portal_logs(&[batch_submitted(1, 0)]);
+        let tags = [1, 2, 3].map(|nonce| Withdrawal::sender_tag(USER, tx(7), nonce));
+        index.apply_portal_logs(&[
+            symmetric_deposit_made(B256::repeat_byte(0xe0), 1, tx(12)),
+            portal_log(withdrawal_processed(tags[0], 100, false), tx(12)),
+            portal_log(withdrawal_processed(tags[1], 100, true), tx(12)),
+            symmetric_deposit_made(B256::repeat_byte(0xe1), 2, tx(12)),
+            portal_log(queued(0, RECIPIENT, 100, tags[2], 3), tx(12)),
+        ]);
+        for tag in tags {
+            assert_eq!(index.withdrawal_status(tag).unwrap().returns, Vec::new());
+        }
+    }
+
+    #[test]
     fn payouts_of_unknown_withdrawals_are_skipped() {
         let (mut index, sender_tag) = index_with_batched_withdrawal();
         // Payouts that do not match the oldest unpaid withdrawal are skipped.
@@ -2496,6 +2725,7 @@ mod tests {
                     "tempoTransactions": [],
                     "tempoTransactionCount": "0x0",
                     "bounceBack": null,
+                    "returns": [],
                 },
             })
         );

@@ -341,6 +341,10 @@ pub struct WithdrawalStatus {
     pub tempo_transaction_count: U64,
     /// A failed user withdrawal's return to the Zone, by its `depositHash`.
     pub bounce_back: Option<Box<DepositStatus>>,
+    /// The deposits a successful callback withdrawal's receiver made back into the portal while
+    /// the portal delivered it, in order, each by its `depositHash`. Empty for any other
+    /// withdrawal and for refunds.
+    pub returns: Vec<DepositStatus>,
 }
 
 /// Most Tempo transactions a [`WithdrawalStatus`] lists.
