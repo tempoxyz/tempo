@@ -2334,3 +2334,49 @@ fn refused_request_is_repeated(verified_meanwhile: bool) -> usize {
         requests_to(&mut rig, peer(2))
     })
 }
+
+/// When more peers are due an answer than the limit allows, the answers go to
+/// the requests that arrive first. The last answer of each second is kept for
+/// the peer that was refused for longest, so a peer whose requests always
+/// arrive after those of four others is answered in its turn.
+#[test_traced]
+fn peer_that_always_asks_last_is_answered_in_turn() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        for id in 1..=5 {
+            rig.connect(peer(id));
+        }
+
+        // 20 rounds in 14 seconds.
+        for view in 5..=24 {
+            rig.publish(view);
+            context.sleep(Duration::from_millis(10)).await;
+            let get = wire::Message::Get {
+                after: round(view - 1),
+            };
+            for id in 1..=4 {
+                say(&rig, peer(id), get.clone()).await;
+            }
+            context.sleep(Duration::from_millis(100)).await;
+            say(&rig, peer(5), get).await;
+            context.sleep(Duration::from_millis(590)).await;
+            // Read the answers so the peers' queues do not fill.
+            for id in 1..=5 {
+                let _ = rig.relayed(peer(id));
+            }
+        }
+
+        let answers = |rig: &mut Rig, id| {
+            heard(rig, peer(id))
+                .iter()
+                .filter(|message| matches!(message, wire::Message::Finalization(_)))
+                .count()
+        };
+        let answered = [1, 2, 3, 4, 5].map(|id| answers(&mut rig, id));
+        assert!(
+            answered.iter().all(|answers| *answers >= 3),
+            "answers per peer: {answered:?}",
+        );
+        assert_eq!(answered.iter().sum::<usize>(), 20);
+    });
+}

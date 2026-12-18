@@ -598,3 +598,41 @@ fn refused_followers_reach_the_tip_of_a_chain_that_stopped(seed: u64) {
         assert_eq!(observations.disconnected, []);
     });
 }
+
+/// A validator pushes to eight of its 25 followers and answers two requests
+/// a second from the others. One of them is on a slower link, so its requests
+/// always arrive after theirs. It is still answered in its turn.
+#[test_matrix([0, 1])]
+fn follower_on_a_slower_link_is_answered_in_turn(seed: u64) {
+    const ROUNDS: u64 = 40;
+    deterministic::Runner::seeded(seed).start(|context| async move {
+        let mut simulation = Simulation::new(context, 26, BLS).await;
+        let validator = simulation.validator().await;
+        for _ in 0..24 {
+            let follower = simulation.follower().await;
+            simulation
+                .connect(validator, follower, Duration::from_millis(10))
+                .await;
+        }
+        let slow = simulation.follower().await;
+        simulation
+            .connect(validator, slow, Duration::from_millis(80))
+            .await;
+
+        simulation.produce(1..=ROUNDS).await;
+        let observations = simulation.finish();
+
+        // Seventeen followers share the two answers a second, so each of
+        // them verifies a few of the rounds.
+        let verified = observations
+            .verified
+            .get(&slow)
+            .map_or(0, |rounds| rounds.len());
+        assert!(
+            verified > 0,
+            "the follower on the slower link verified no round"
+        );
+        assert_eq!(observations.penalized, []);
+        assert_eq!(observations.disconnected, []);
+    });
+}

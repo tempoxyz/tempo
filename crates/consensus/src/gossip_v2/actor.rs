@@ -27,6 +27,11 @@
 //! a round this node lacks. A follower therefore reaches the latest round
 //! also when no later round is announced.
 //!
+//! A node answers [`ANSWERS_PER_SECOND`] requests across all peers. The last
+//! of them in each second is kept for the peer that this limit has refused
+//! for longest, so that a peer whose requests always arrive after those of
+//! others is still answered in its turn.
+//!
 //! Peers are not trusted, and a round is only a claim until the driver has
 //! verified its certificate. A claim changes what this node knows about the
 //! peer that made it. Which peer is the parent, and whether a round still has
@@ -198,6 +203,10 @@ struct Peer {
     /// Requests to the peer since the driver last verified a certificate it
     /// sent.
     misses: u32,
+    /// When this node first refused a request of the peer only because the
+    /// limit shared by all peers was spent. Kept until the peer is answered,
+    /// is pushed to, or stops asking for [`ASKING_FOR`].
+    waiting_since: Option<SystemTime>,
 }
 
 impl Peer {
@@ -216,6 +225,7 @@ impl Peer {
             firsts: 0,
             ask_at: None,
             misses: 0,
+            waiting_since: None,
         }
     }
 
@@ -257,6 +267,12 @@ impl Peer {
     fn holds_newer(&self, verified: Round) -> bool {
         self.seen_round
             .is_some_and(|seen| seen > verified && self.sent_round.is_none_or(|sent| seen > sent))
+    }
+
+    /// Whether the peer sent a request that a certificate could answer within
+    /// the last [`ASKING_FOR`].
+    fn is_asking(&self, now: SystemTime) -> bool {
+        self.asked_at.is_some_and(|asked| asked + ASKING_FOR > now)
     }
 
     /// Offers a certificate if the peer has not seen its round or a later one.
@@ -858,6 +874,7 @@ where
         }
 
         state.link.push();
+        state.waiting_since = None;
         state.pushed_ticket = self.next_pushed_ticket;
         self.next_pushed_ticket += 1;
         if let Some(latest) = &self.latest {
@@ -928,10 +945,14 @@ where
             .latest
             .as_ref()
             .filter(|latest| latest.round > after && !state.has_seen(latest.round));
+        // A peer that stopped asking, or holds what this node has, gives up
+        // its place among the peers that wait.
+        if newer.is_none() || !state.is_asking(now) {
+            state.waiting_since = None;
+        }
         if newer.is_some() {
             state.asked_at = Some(now);
         }
-        let answered_at = state.answered_at;
 
         while self
             .answers
@@ -946,12 +967,33 @@ where
         let asking = self
             .peers
             .values()
-            .filter(|state| state.asked_at.is_some_and(|asked| asked + ASKING_FOR > now))
+            .filter(|state| state.is_asking(now))
             .count();
         let every =
             ANSWER_EVERY.max(Duration::from_secs(asking as u64) / ANSWERS_PER_SECOND as u32);
-        let allowed = self.answers.len() < ANSWERS_PER_SECOND
-            && answered_at.is_none_or(|answered| answered + every <= now);
+        let is_due = |state: &Peer| {
+            state
+                .answered_at
+                .is_none_or(|answered| answered + every <= now)
+        };
+        let due = is_due(&self.peers[&peer]);
+
+        // Equal shares do not decide who is answered when more peers are due
+        // than there are answers. The peers whose requests arrive first would
+        // take every answer, and a peer on a slower link none. The last answer
+        // of each second therefore goes to the peer that has been due and
+        // refused for longest, when that peer asks. Ties go to the smaller key
+        // so that a run repeats exactly.
+        let first_in_line = self
+            .peers
+            .iter()
+            .filter(|(_, state)| state.is_asking(now) && is_due(state))
+            .filter_map(|(peer, state)| Some((state.waiting_since?, *peer)))
+            .min()
+            .map(|(_, peer)| peer);
+        let kept_for_another = self.answers.len() + 1 == ANSWERS_PER_SECOND
+            && first_in_line.is_some_and(|first| first != peer);
+        let allowed = self.answers.len() < ANSWERS_PER_SECOND && due && !kept_for_another;
 
         if let Some(latest) = newer.filter(|_| allowed)
             && self
@@ -964,9 +1006,17 @@ where
             let state = self.peers.get_mut(&peer).expect("peer was checked above");
             state.seen_round = state.seen_round.max(Some(latest.round));
             state.answered_at = Some(now);
+            state.waiting_since = None;
             self.answers.push_back(now);
             self.metrics.requests_answered.inc();
             return;
+        }
+
+        // The peer's turn had come and only the shared limit refused it. It
+        // keeps the time of its first such refusal while it keeps asking.
+        if newer.is_some() && due {
+            let state = self.peers.get_mut(&peer).expect("peer was checked above");
+            state.waiting_since.get_or_insert(now);
         }
 
         // Every request is answered, so the peer knows not to wait.
