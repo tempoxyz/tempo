@@ -24,6 +24,7 @@ pub use tempo_contracts::precompiles::{IStablecoinDEX, StablecoinDEXError, Stabl
 
 use crate::{
     STABLECOIN_DEX_ADDRESS,
+    account_keychain::AccountKeychain,
     error::{Result, TempoPrecompileError},
     stablecoin_dex::orderbook::{
         Fill, MAX_PRICE, MIN_PRICE, compute_book_key, walk_resting_orders,
@@ -335,6 +336,11 @@ impl StablecoinDEX {
         tip20.ensure_transfer_authorized(sender, self.address)?;
 
         let user_balance = self.balance_of(sender, token)?;
+        // TIP-20 meters only the remainder pulled from the wallet.
+        let internal = user_balance.min(amount);
+        if self.storage.spec().is_t16() && internal != 0 {
+            AccountKeychain::new().authorize_transfer(sender, token, U256::from(internal))?;
+        }
         if user_balance >= amount {
             // When fully covered by internal balance, TIP-20 transferFrom won't run,
             // so we must check the pause state ourselves (spec: T4+).
@@ -1849,12 +1855,13 @@ mod tests {
         sol_types::{SolEvent, SolInterface},
     };
     use tempo_chainspec::hardfork::TempoHardfork;
-    use tempo_contracts::precompiles::TIP20Error;
+    use tempo_contracts::precompiles::{AccountKeychainError, TIP20Error};
 
     use crate::{
+        account_keychain::{KeyRestrictions, getRemainingLimitCall},
         error::TempoPrecompileError,
         storage::{ContractStorage, StorageCtx, hashmap::HashMapStorageProvider},
-        test_util::{DexSetup, TIP20Setup, TIP403Setup},
+        test_util::{DexSetup, KeychainSetup, TIP20Setup, TIP403Setup},
         tip20::PAUSE_ROLE,
         tip403_registry::{ITIP403Registry, TIP403Registry},
     };
@@ -1864,6 +1871,51 @@ mod tests {
     use crate::{STABLECOIN_DEX_ADDRESS, test_util::with_storage};
     use proptest::prelude::*;
     use test_case::test_case;
+
+    #[test_case(TempoHardfork::T15, MIN_ORDER_AMOUNT, MIN_ORDER_AMOUNT; "pre_t16")]
+    #[test_case(TempoHardfork::T16, MIN_ORDER_AMOUNT, 0; "internal")]
+    #[test_case(TempoHardfork::T16, MIN_ORDER_AMOUNT / 2, 0; "mixed")]
+    #[test_case(TempoHardfork::T16, 0, 0; "wallet")]
+    fn dex_access_key_spending(
+        spec: TempoHardfork,
+        internal: u128,
+        remaining: u128,
+    ) -> eyre::Result<()> {
+        with_storage(spec, || {
+            let [admin, maker, key] = actors();
+            let mut exchange = StablecoinDEX::initialized()?;
+            let amount = MIN_ORDER_AMOUNT;
+            let (token, _) = DexSetup::new(admin).trader(maker, amount).apply()?;
+            exchange.set_balance(maker, token, internal)?;
+            let keychain = KeychainSetup::new(maker)
+                .key(
+                    key,
+                    KeyRestrictions::unrestricted().limit(token, U256::from(amount), 0),
+                )
+                .acting_as(key)
+                .apply()?;
+
+            let order = exchange.place(maker, token, amount, false, 0)?;
+            assert_eq!(
+                keychain.get_remaining_limit(getRemainingLimitCall {
+                    account: maker,
+                    keyId: key,
+                    token
+                })?,
+                U256::from(remaining)
+            );
+
+            exchange.cancel(maker, order)?;
+            if spec.is_t16() {
+                assert_eq!(
+                    exchange.place(maker, token, amount, false, 0),
+                    Err(AccountKeychainError::spending_limit_exceeded().into())
+                );
+                assert_eq!(exchange.balance_of(maker, token)?, amount);
+            }
+            Ok(())
+        })
+    }
 
     #[test]
     fn test_t8_book_index_state_is_one_based() -> eyre::Result<()> {
