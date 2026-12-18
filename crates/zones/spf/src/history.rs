@@ -451,10 +451,10 @@ mod tests {
         WitnessDatabase,
         execution::evm::{BlockReplayContext, execute_zone_block, next_block_execution_context},
         genesis::tests::{
-            CREATION_TIMESTAMP, MemoryStorage, ZONE_ID, batch_witness, config,
-            created_portal_state, encode, full_import, portal_state, tempo_chain, trie, zone_block,
-            zone_state_witness,
+            CREATION_TIMESTAMP, ZONE_ID, batch_witness, config, created_portal_state, encode,
+            full_import, tempo_chain, zone_block, zone_state_witness,
         },
+        test_utils::{MemoryStorage, portal_state, trie},
     };
 
     /// A Zone created in Tempo block `B` that settled one-block batches: batch `i` is Zone block

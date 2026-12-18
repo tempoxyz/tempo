@@ -16,6 +16,7 @@ use std::{
 use tempo_alloy::TempoNetwork;
 use tempo_chainspec::{
     cli::TempoHardforkArgs,
+    hardfork::TempoHardfork,
     spec::TEMPO_T0_BASE_FEE,
     zone_verifier::{self, PcrPolicy},
 };
@@ -41,6 +42,7 @@ use tempo_precompiles::{
     tip20::{ISSUER_ROLE, ITIP20, TIP20Token},
     tip20_factory::TIP20Factory,
     tip403_registry::TIP403Registry,
+    zone_factory::portal_address,
 };
 use tempo_primitives::TempoHeader;
 use zone_evm::genesis::GenesisProfile;
@@ -165,10 +167,20 @@ impl GenerateZoneGenesis {
                 creation_proofs.ensure_finalized(provider).await?;
                 GenesisSource::Canonical(Box::new(creation_proofs))
             }
-            (None, Some(header_rlp), None, _) => GenesisSource::Setup {
-                header_rlp: const_hex::decode(header_rlp)
-                    .wrap_err("failed to decode hex string")?,
-            },
+            (None, header_rlp, None, provider) => {
+                if let Some(provider) = provider {
+                    let (_, zone_id) = decode_zone_chain_id(self.chain_id)?;
+                    ensure_setup_genesis_allowed(provider, &forks, self.zone_factory, zone_id)
+                        .await?;
+                }
+                let header_rlp = match header_rlp {
+                    Some(header_rlp) => {
+                        const_hex::decode(header_rlp).wrap_err("failed to decode hex string")?
+                    }
+                    None => alloy_rlp::encode(TempoHeader::default()),
+                };
+                GenesisSource::Setup { header_rlp }
+            }
             (None, None, Some(portal), Some(provider)) => {
                 let anchor =
                     finalized_pre_creation_anchor(provider, self.zone_factory, portal, None)
@@ -176,9 +188,6 @@ impl GenerateZoneGenesis {
                 let (_, zone_id) = decode_zone_chain_id(self.chain_id)?;
                 genesis_source(provider, &forks, zone_id, anchor.block_number, anchor.rlp).await?
             }
-            (None, None, None, _) => GenesisSource::Setup {
-                header_rlp: alloy_rlp::encode(TempoHeader::default()),
-            },
             _ => unreachable!("clap validates genesis anchor arguments"),
         };
         self.generate(forks, source).await
@@ -256,23 +265,14 @@ impl GenerateZoneGenesis {
         forks: &ResolvedForks,
         creation_proofs: &ZoneCreationProofs,
     ) -> eyre::Result<Genesis> {
-        for (flag, set) in [
+        ensure_canonical_genesis_options(&[
             ("--base-fee-per-gas", self.base_fee_per_gas.is_some()),
             ("--gas-limit", self.gas_limit.is_some()),
             ("--default-fee-token", self.default_fee_token.is_some()),
-            (
-                "--tempo-genesis-header-rlp",
-                self.tempo_genesis_header_rlp.is_some(),
-            ),
             ("--with-createx", self.with_createx),
             ("--with-safe-deployer", self.with_safe_deployer),
             ("--with-create2-factory", self.with_create2_factory),
-        ] {
-            ensure!(
-                !set,
-                "{flag} is not allowed: a portal created from T16 has a canonical genesis"
-            );
-        }
+        ])?;
         let (_, zone_id) = decode_zone_chain_id(self.chain_id)?;
         let initial_token = creation_proofs
             .verify(zone_id)
@@ -282,10 +282,12 @@ impl GenerateZoneGenesis {
             creation_fork.is_t16(),
             "portal was created at {creation_fork}, before T16, so it has no canonical genesis"
         );
-        let profile = GenesisProfile::allowed(creation_fork)
-            .first()
-            .ok_or_eyre(format!("no genesis profile covers {creation_fork}"))?;
-        let mut genesis = profile
+        // `GenesisProfile::allowed` is exactly `[T16]` from T16.
+        debug_assert_eq!(
+            GenesisProfile::allowed(creation_fork),
+            [GenesisProfile::T16]
+        );
+        let mut genesis = GenesisProfile::T16
             .canonical_genesis(&creation_proofs.initial_tempo_header, initial_token)
             .genesis;
         genesis.config.chain_id = self.chain_id;
@@ -457,6 +459,18 @@ pub(crate) enum GenesisSource {
     Canonical(Box<ZoneCreationProofs>),
 }
 
+/// Fails on the first of `options`, `(flag, set)` pairs, that is set: options that change the
+/// genesis don't apply to a portal created from T16, whose genesis is canonical.
+pub(crate) fn ensure_canonical_genesis_options(options: &[(&str, bool)]) -> eyre::Result<()> {
+    for &(flag, set) in options {
+        ensure!(
+            !set,
+            "{flag} is not allowed: a portal created from T16 has a canonical genesis"
+        );
+    }
+    Ok(())
+}
+
 /// Returns the genesis source of Zone `zone_id`, whose portal was created in the block after
 /// the finalized pre-creation anchor `anchor_block_number` with RLP `anchor_rlp`. Fetches the
 /// creation proofs if the portal was created from T16 by `forks`.
@@ -467,6 +481,27 @@ pub(crate) async fn genesis_source<P: Provider<TempoNetwork>>(
     anchor_block_number: u64,
     anchor_rlp: Vec<u8>,
 ) -> eyre::Result<GenesisSource> {
+    if !creation_fork(provider, forks, anchor_block_number)
+        .await?
+        .is_t16()
+    {
+        return Ok(GenesisSource::Setup {
+            header_rlp: anchor_rlp,
+        });
+    }
+    let creation_proofs = ZoneCreationProofs::fetch(provider, zone_id, anchor_block_number)
+        .await
+        .wrap_err("failed to fetch Zone creation proofs")?;
+    Ok(GenesisSource::Canonical(Box::new(creation_proofs)))
+}
+
+/// Returns the fork `forks` schedules at the Tempo block after `anchor_block_number`: the
+/// creation fork of a portal created in that block.
+async fn creation_fork<P: Provider<TempoNetwork>>(
+    provider: &P,
+    forks: &ResolvedForks,
+    anchor_block_number: u64,
+) -> eyre::Result<TempoHardfork> {
     let creation_block = anchor_block_number
         .checked_add(1)
         .ok_or_eyre("Tempo anchor block number overflows")?;
@@ -476,15 +511,35 @@ pub(crate) async fn genesis_source<P: Provider<TempoNetwork>>(
         .wrap_err_with(|| format!("failed to fetch Tempo creation header {creation_block}"))?
         .ok_or_else(|| eyre!("Tempo creation header {creation_block} was not found"))?
         .timestamp();
-    if !forks.hardfork_at(creation_timestamp)?.is_t16() {
-        return Ok(GenesisSource::Setup {
-            header_rlp: anchor_rlp,
-        });
-    }
-    let creation_proofs = ZoneCreationProofs::fetch(provider, zone_id, anchor_block_number)
+    forks.hardfork_at(creation_timestamp)
+}
+
+/// Fails if the portal of Zone `zone_id` exists on Tempo and was created from T16 by `forks`:
+/// the setup steps would write a genesis other than its canonical one, which can never settle.
+async fn ensure_setup_genesis_allowed<P: Provider<TempoNetwork>>(
+    provider: &P,
+    forks: &ResolvedForks,
+    factory: Address,
+    zone_id: u32,
+) -> eyre::Result<()> {
+    let portal = portal_address(zone_id);
+    if provider
+        .get_code_at(portal)
         .await
-        .wrap_err("failed to fetch Zone creation proofs")?;
-    Ok(GenesisSource::Canonical(Box::new(creation_proofs)))
+        .wrap_err_with(|| format!("failed to fetch code for portal {portal}"))?
+        .is_empty()
+    {
+        return Ok(());
+    }
+    let anchor = finalized_pre_creation_anchor(provider, factory, portal, None).await?;
+    let creation_fork = creation_fork(provider, forks, anchor.block_number).await?;
+    ensure!(
+        !creation_fork.is_t16(),
+        "portal {portal} of Zone {zone_id} was created at {creation_fork}, so its genesis is \
+         canonical; use --tempo-portal {portal}, or --creation-proofs with its saved \
+         {ZONE_CREATION_PROOFS_FILE_NAME}"
+    );
+    Ok(())
 }
 
 pub(crate) struct PreCreationAnchor {
@@ -710,17 +765,20 @@ mod tests {
     use super::*;
     use alloy::{
         consensus::Sealable as _, primitives::U256, rpc::types::EIP1186AccountProofResponse,
-        transports::mock::Asserter,
+        sol_types::SolEvent as _, transports::mock::Asserter,
     };
     use clap::Parser;
     use reth_chainspec::EthChainSpec as _;
     use tempo_alloy::rpc::TempoHeaderResponse;
     use tempo_chainspec::{TempoHardfork, TempoHardforks};
+    use tempo_contracts::zones::ZoneFactory;
     use test_case::test_case;
     use zone_chainspec::ZoneChainSpec;
     use zone_sequencer::{
         CreationProofError,
-        test_utils::{INITIAL_TOKEN, ZONE_ID, creation_proofs, valid_creation_proofs},
+        test_utils::{
+            INITIAL_TOKEN, ZONE_ID, creation_proofs, header_response, valid_creation_proofs,
+        },
     };
 
     /// Parses a command for Zone [`ZONE_ID`] on parent chain 4217 with the offline `hardfork`.
@@ -744,16 +802,6 @@ mod tests {
             .chain(extra.iter().copied()),
         )
         .unwrap()
-    }
-
-    fn header_response(header: &TempoHeader) -> TempoHeaderResponse {
-        let mut response = TempoHeaderResponse {
-            inner: Default::default(),
-            timestamp_millis: header.timestamp() * 1000,
-        };
-        response.inner.inner = header.clone();
-        response.inner.hash = header.hash_slow();
-        response
     }
 
     #[tokio::test]
@@ -789,7 +837,6 @@ mod tests {
     #[test_case(&["--gas-limit", "30000000"], "--gas-limit")]
     #[test_case(&["--base-fee-per-gas", "1"], "--base-fee-per-gas")]
     #[test_case(&["--default-fee-token", "0x20c0000000000000000000000000000000000000"], "--default-fee-token")]
-    #[test_case(&["--tempo-genesis-header-rlp", "0xc0"], "--tempo-genesis-header-rlp")]
     #[test_case(&["--with-createx"], "--with-createx")]
     #[test_case(&["--with-safe-deployer"], "--with-safe-deployer")]
     #[test_case(&["--with-create2-factory"], "--with-create2-factory")]
@@ -894,6 +941,91 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(source, GenesisSource::Canonical(fetched) if *fetched == creation_proofs));
+        assert!(asserter.read_q().is_empty());
+    }
+
+    /// Answers the RPC calls of [`ensure_setup_genesis_allowed`] for Zone [`ZONE_ID`], whose
+    /// portal `factory` created in the creation header of [`valid_creation_proofs`].
+    fn push_created_portal(asserter: &Asserter, factory: Address) {
+        let creation_proofs = valid_creation_proofs();
+        let initial = &creation_proofs.initial_tempo_header;
+        let creation = &creation_proofs.creation_tempo_header;
+        let portal = portal_address(ZONE_ID);
+        let code = Bytes::from_static(&[0x60]);
+        let created = ZoneFactory::ZoneCreated {
+            zoneId: ZONE_ID,
+            portal,
+            initialToken: INITIAL_TOKEN,
+            accessMode: false,
+            gatewayMode: false,
+            admin: Address::ZERO,
+            sequencers: Vec::new(),
+            threshold: 1,
+            verifier: Address::ZERO,
+        };
+        let log = alloy::rpc::types::Log {
+            inner: alloy::primitives::Log {
+                address: factory,
+                data: created.encode_log_data(),
+            },
+            block_number: Some(creation.number()),
+            block_hash: Some(creation.hash_slow()),
+            ..Default::default()
+        };
+        // The portal has code at the head.
+        asserter.push_success(&code);
+        // Pre-creation anchor: the finalized head, the portal at it, its Zone ID, its
+        // ZoneCreated log and block, the portal before and at creation, and the anchor header.
+        asserter.push_success(&Some(header_response(creation)));
+        asserter.push_success(&code);
+        asserter.push_success(&Bytes::from(U256::from(ZONE_ID).to_be_bytes_vec()));
+        asserter.push_success(&vec![log]);
+        asserter.push_success(&Some(header_response(creation)));
+        asserter.push_success(&Bytes::new());
+        asserter.push_success(&code);
+        asserter.push_success(&Some(header_response(initial)));
+        // The creation header, for the creation fork.
+        asserter.push_success(&Some(header_response(creation)));
+    }
+
+    #[test_case("T15" => Ok(()))]
+    #[test_case("T16" => Err(format!(
+        "portal {} of Zone {ZONE_ID} was created at T16, so its genesis is canonical; use \
+         --tempo-portal {0}, or --creation-proofs with its saved {ZONE_CREATION_PROOFS_FILE_NAME}",
+        portal_address(ZONE_ID)
+    )))]
+    #[tokio::test]
+    async fn setup_genesis_is_refused_for_a_portal_created_from_t16(
+        hardfork: &str,
+    ) -> Result<(), String> {
+        let asserter = Asserter::new();
+        let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+            .connect_mocked_client(asserter.clone());
+        let command = zone_command(Path::new("/unused"), hardfork, &[]);
+        let forks = ResolvedForks::offline(&command.forks).unwrap();
+        push_created_portal(&asserter, command.zone_factory);
+        let result = ensure_setup_genesis_allowed(&provider, &forks, command.zone_factory, ZONE_ID)
+            .await
+            .map_err(|error| error.to_string());
+        assert!(asserter.read_q().is_empty());
+        result
+    }
+
+    #[tokio::test]
+    async fn setup_genesis_is_allowed_without_a_portal() {
+        let asserter = Asserter::new();
+        let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+            .connect_mocked_client(asserter.clone());
+        let command = zone_command(Path::new("/unused"), "T16", &[]);
+        asserter.push_success(&Bytes::new());
+        ensure_setup_genesis_allowed(
+            &provider,
+            &ResolvedForks::offline(&command.forks).unwrap(),
+            command.zone_factory,
+            ZONE_ID,
+        )
+        .await
+        .unwrap();
         assert!(asserter.read_q().is_empty());
     }
 

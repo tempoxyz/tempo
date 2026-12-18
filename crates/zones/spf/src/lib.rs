@@ -23,6 +23,8 @@ mod execution;
 mod genesis;
 mod history;
 mod mpt;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_utils;
 mod types;
 
 pub use execution::database::{TempoWitnessDatabase, WitnessDatabase, WitnessDatabaseError};

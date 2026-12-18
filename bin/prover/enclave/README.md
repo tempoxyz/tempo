@@ -83,6 +83,10 @@ one `Some(zone_spf::HistoryItem)` frame per witness item and a final `None` fram
 its own request deadline. The enclave replays items as they arrive and answers with a
 `zone_prover::GenesisResponse` as soon as the replay fails or the stream ends; `ok` includes the
 attested anchor, and `proofBundle.proof` is the attestation `ZonePortal.verifyGenesis` takes.
+`--genesis-timeout-secs` (`SPF_GENESIS_TIMEOUT_SECS`, default 14400) bounds the whole replay; past
+it the enclave closes the connection without a response. A history replay occupies the enclave for
+its whole duration, and no batch is proven meanwhile, so run history proofs on a dedicated prover
+instance rather than on one a sequencer settles through.
 
 After successful SPF execution, the enclave derives the canonical Zone batch digest and asks the
 Nitro Secure Module to place it in the signed attestation document's `user_data`. A successful

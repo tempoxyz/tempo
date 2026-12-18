@@ -1,12 +1,19 @@
 //! Zone creation proof fixtures.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
-use alloy_consensus::{Header, Sealable as _, constants::KECCAK_EMPTY};
-use alloy_primitives::{Address, B256, Bytes, U256, address, keccak256};
-use reth_trie_common::{EMPTY_ROOT_HASH, HashBuilder, Nibbles, TrieAccount, proof::ProofRetainer};
-use tempo_precompiles::zone_factory::{portal_address, zone_portal_slots};
+use alloy_consensus::{BlockHeader as _, Header, Sealable as _, constants::EMPTY_ROOT_HASH};
+use alloy_primitives::{Address, B256, U256, address, keccak256};
+use tempo_alloy::rpc::TempoHeaderResponse;
+use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork, spec::DEV};
+use tempo_precompiles::{
+    storage::StorageOps as _,
+    zone_factory::{portal_address, zone_portal_slots},
+};
 use tempo_primitives::TempoHeader;
+use zone_chainspec::ZoneChainSpec;
+use zone_primitives::constants::zone_chain_id;
+use zone_spf::test_utils::{MemoryStorage, portal_state};
 
 use crate::{ZoneCreationProofs, creation::portal_slots};
 
@@ -30,9 +37,17 @@ pub fn creation_proofs(before: Option<U256>, after: U256) -> ZoneCreationProofs 
     let portal = portal_address(ZONE_ID);
     let (initialized, initial_token) = portal_slots(portal);
     let mut node_pool = BTreeMap::new();
-    let mut state = |storage: Option<Vec<(B256, U256)>>| {
-        let (root, nodes) = match storage {
-            Some(storage) => portal_state(portal, storage),
+    let mut state = |words: Option<Vec<(B256, U256)>>| {
+        let (root, nodes) = match words {
+            Some(words) => {
+                let mut storage = MemoryStorage::default();
+                for (slot, word) in words.into_iter().filter(|(_, word)| !word.is_zero()) {
+                    storage
+                        .store(slot.into(), word)
+                        .expect("memory storage is infallible");
+                }
+                portal_state(portal, &storage, None)
+            }
             None => (EMPTY_ROOT_HASH, Vec::new()),
         };
         for node in nodes {
@@ -76,41 +91,26 @@ pub fn valid_creation_proofs() -> ZoneCreationProofs {
     creation_proofs(None, initialized_word())
 }
 
-fn portal_state(portal: Address, storage: Vec<(B256, U256)>) -> (B256, Vec<Bytes>) {
-    let (storage_root, mut nodes) = trie(
-        storage
-            .into_iter()
-            .filter(|(_, value)| !value.is_zero())
-            .map(|(slot, value)| (keccak256(slot), alloy_rlp::encode(value)))
-            .collect(),
-    );
-    let account = TrieAccount {
-        nonce: 1,
-        storage_root,
-        code_hash: KECCAK_EMPTY,
-        ..Default::default()
-    };
-    let (root, account_nodes) = trie(vec![(keccak256(portal), alloy_rlp::encode(account))]);
-    nodes.extend(account_nodes);
-    (root, nodes)
+/// Returns the RPC response for `header`.
+pub fn header_response(header: &TempoHeader) -> TempoHeaderResponse {
+    TempoHeaderResponse {
+        inner: alloy_rpc_types_eth::Header {
+            hash: header.hash_slow(),
+            inner: header.clone(),
+            ..Default::default()
+        },
+        timestamp_millis: header.timestamp() * 1000,
+    }
 }
 
-fn trie(mut leaves: Vec<(B256, Vec<u8>)>) -> (B256, Vec<Bytes>) {
-    if leaves.is_empty() {
-        return (EMPTY_ROOT_HASH, Vec::new());
-    }
-    leaves.sort_unstable_by_key(|(key, _)| *key);
-    let targets = leaves.iter().map(|(key, _)| Nibbles::unpack(key)).collect();
-    let mut builder = HashBuilder::default().with_proof_retainer(ProofRetainer::new(targets));
-    for (key, value) in leaves {
-        builder.add_leaf(Nibbles::unpack(key), &value);
-    }
-    let root = builder.root();
-    let nodes = builder
-        .take_proof_nodes()
-        .into_nodes_sorted()
-        .into_iter()
-        .map(|(_, node)| node)
-        .collect();
-    (root, nodes)
+/// Returns the chain spec of Zone [`ZONE_ID`] on the Tempo dev chain, with T16 at
+/// `t16_activation`.
+pub fn chain_spec(t16_activation: u64) -> Arc<ZoneChainSpec> {
+    let mut genesis = DEV.inner.genesis.clone();
+    zone_chainspec::test_utils::set_tempo_fork(&mut genesis, TempoHardfork::T16, t16_activation);
+    genesis.config.chain_id =
+        zone_chain_id(genesis.config.chain_id, ZONE_ID).expect("dev chain ID fits a Zone chain ID");
+    Arc::new(ZoneChainSpec {
+        inner: Arc::new(TempoChainSpec::from_genesis(genesis)),
+    })
 }

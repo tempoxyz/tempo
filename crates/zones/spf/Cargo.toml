@@ -46,6 +46,18 @@ test-case.workspace = true
 
 [features]
 default = ["serde"]
+test-utils = [
+    "reth-chainspec/test-utils",
+    "reth-evm/test-utils",
+    "reth-evm-ethereum/test-utils",
+    "reth-primitives-traits/test-utils",
+    "reth-trie-common/test-utils",
+    "reth-trie-sparse/test-utils",
+    "tempo-precompiles/test-utils",
+    "tempo-primitives/test-utils",
+    "zone-chainspec/test-utils",
+    "zone-precompiles/test-utils",
+]
 serde = [
     "dep:serde",
     "alloy-primitives/serde",

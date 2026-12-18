@@ -168,18 +168,19 @@ impl ZoneCreationProofs {
     }
 
     /// Checks that `genesis_header` is the canonical genesis of Zone `zone_id`, whose Tempo fork
-    /// schedule is `chain_spec`. Zones created before T16 keep their genesis and always pass.
+    /// schedule is `chain_spec`. Zones created before T16 keep their genesis and always pass,
+    /// without verifying the proofs.
     pub fn ensure_canonical_genesis(
         &self,
         zone_id: u32,
         chain_spec: &ZoneChainSpec,
         genesis_header: &TempoHeader,
     ) -> Result<(), GenesisCheckError> {
-        let initial_token = self.verify(zone_id)?;
         let creation_fork = chain_spec.tempo_hardfork_at(self.creation_tempo_header.timestamp());
         if !creation_fork.is_t16() {
             return Ok(());
         }
+        let initial_token = self.verify(zone_id)?;
         let expected = GenesisProfile::allowed(creation_fork)
             .iter()
             .map(|profile| {
@@ -237,23 +238,97 @@ pub(crate) fn portal_slots(portal: Address) -> (B256, B256) {
 mod tests {
     use super::*;
     use crate::test_utils::{
-        CREATION_TIMESTAMP, INITIAL_TOKEN, ZONE_ID, creation_proofs, initialized_word,
-        valid_creation_proofs,
+        CREATION_TIMESTAMP, INITIAL_TOKEN, ZONE_ID, chain_spec, creation_proofs, header_response,
+        initialized_word, valid_creation_proofs,
     };
     use alloy_primitives::U256;
-    use std::sync::Arc;
-    use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
+    use alloy_provider::ProviderBuilder;
+    use alloy_rpc_types_eth::EIP1186AccountProofResponse;
+    use alloy_transport::mock::Asserter;
 
-    fn chain_spec(t16_activation: u64) -> Arc<ZoneChainSpec> {
-        let mut genesis = tempo_chainspec::spec::DEV.inner.genesis.clone();
-        zone_chainspec::test_utils::set_tempo_fork(
-            &mut genesis,
-            TempoHardfork::T16,
-            t16_activation,
+    fn provider(asserter: &Asserter) -> impl Provider<TempoNetwork> {
+        ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter.clone())
+    }
+
+    /// Returns a header with the number of `header` but another hash.
+    fn sibling(header: &TempoHeader) -> TempoHeader {
+        let mut sibling = header.clone();
+        sibling.inner.extra_data = Bytes::from_static(b"sibling");
+        sibling
+    }
+
+    #[tokio::test]
+    async fn ensure_finalized_rejects_an_unfinalized_creation_block() {
+        let proofs = valid_creation_proofs();
+        let asserter = Asserter::new();
+        asserter.push_success(&Some(header_response(&proofs.initial_tempo_header)));
+        let error = proofs
+            .ensure_finalized(&provider(&asserter))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Zone creation block 11 is not finalized (finalized: 10)"
         );
-        Arc::new(ZoneChainSpec {
-            inner: Arc::new(TempoChainSpec::from_genesis(genesis)),
-        })
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ensure_finalized_rejects_a_non_canonical_creation_header() {
+        let proofs = valid_creation_proofs();
+        let canonical = sibling(&proofs.creation_tempo_header);
+        let asserter = Asserter::new();
+        asserter.push_success(&Some(header_response(&proofs.creation_tempo_header)));
+        asserter.push_success(&Some(header_response(&canonical)));
+        let error = proofs
+            .ensure_finalized(&provider(&asserter))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Zone creation header 11 is not the canonical Tempo block {}",
+                canonical.hash_slow()
+            )
+        );
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_a_header_that_does_not_hash_to_its_block_hash() {
+        let proofs = valid_creation_proofs();
+        let mut response = header_response(&proofs.initial_tempo_header);
+        response.hash = B256::repeat_byte(1);
+        let asserter = Asserter::new();
+        asserter.push_success(&Some(response));
+        let error = ZoneCreationProofs::fetch(&provider(&asserter), ZONE_ID, 10)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Tempo RPC returned an inconsistent header for block 10"
+        );
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_a_creation_header_that_is_not_the_child() {
+        let proofs = valid_creation_proofs();
+        let mut creation = proofs.creation_tempo_header.clone();
+        creation.inner.parent_hash = B256::repeat_byte(1);
+        let asserter = Asserter::new();
+        asserter.push_success(&Some(header_response(&proofs.initial_tempo_header)));
+        asserter.push_success(&EIP1186AccountProofResponse::default());
+        asserter.push_success(&Some(header_response(&creation)));
+        asserter.push_success(&EIP1186AccountProofResponse::default());
+        let error = ZoneCreationProofs::fetch(&provider(&asserter), ZONE_ID, 10)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Tempo block 11 is not the child of block 10"
+        );
+        assert!(asserter.read_q().is_empty());
     }
 
     #[test]
@@ -351,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn genesis_check_requires_valid_creation_proofs() {
+    fn genesis_check_requires_valid_creation_proofs_only_from_t16() {
         let proofs = creation_proofs(None, U256::ZERO);
         let canonical = GenesisProfile::T16
             .canonical_genesis(&proofs.initial_tempo_header, INITIAL_TOKEN)
@@ -362,6 +437,11 @@ mod tests {
                 CreationProofError::Unproven(zone_spf::Error::InvalidPortalCreationTransition)
             ))
         ));
+
+        // A Zone created before T16 passes without its proofs being verified.
+        proofs
+            .ensure_canonical_genesis(ZONE_ID, &chain_spec(CREATION_TIMESTAMP + 1), &canonical)
+            .unwrap();
     }
 
     #[test]

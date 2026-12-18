@@ -3,13 +3,15 @@
 #![allow(clippy::too_many_arguments)]
 
 use alloy::{
+    consensus::BlockHeader as _,
     network::primitives::ReceiptResponse,
     primitives::{Address, TxHash},
     providers::{DynProvider, Provider, ProviderBuilder},
     sol_types::{SolCall as _, SolEvent as _},
 };
+use alloy_eips::BlockNumberOrTag;
 use alloy_rpc_types_eth::BlockId;
-use eyre::{WrapErr as _, ensure, eyre};
+use eyre::{OptionExt as _, WrapErr as _, ensure, eyre};
 use std::path::PathBuf;
 use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt};
 use tempo_chainspec::cli::TempoHardforkArgs;
@@ -24,9 +26,10 @@ use zone_primitives::constants::zone_chain_id;
 
 use crate::{
     generate_zone_genesis::{
-        GenesisSource, genesis_source, wait_for_finalized_pre_creation_anchor,
+        GenesisSource, ensure_canonical_genesis_options, genesis_source,
+        wait_for_finalized_pre_creation_anchor,
     },
-    genesis_forks::resolve_l1_forks,
+    genesis_forks::{ResolvedForks, resolve_l1_forks},
     safe::{SafeProposal, verify_safe, write_safe_proposal},
     zone_utils::{MODERATO_ZONE_FACTORY, parse_private_key, write_owner_only},
 };
@@ -225,7 +228,9 @@ impl CreateZone {
             .connect(&self.l1_rpc_url)
             .await
             .wrap_err("failed connecting to Tempo L1 RPC")?;
-        resolve_l1_forks(&provider, &self.forks).await?;
+        let forks = resolve_l1_forks(&provider, &self.forks).await?;
+        self.ensure_genesis_options_allowed(&provider, &forks)
+            .await?;
         let factory = ZoneFactory::new(self.zone_factory, &provider);
         let owner = factory
             .owner()
@@ -285,6 +290,33 @@ impl CreateZone {
         );
         println!("After execution, finish with the execution transaction hash:");
         println!("  {}", finish_command(std::env::args()));
+        Ok(())
+    }
+
+    /// Fails if a genesis option is set while `forks` has T16 active at the Tempo head, before
+    /// anything is sent: the Zone, created in a later block, gets the canonical genesis, which
+    /// rejects them.
+    async fn ensure_genesis_options_allowed(
+        &self,
+        provider: &impl Provider<TempoNetwork>,
+        forks: &ResolvedForks,
+    ) -> eyre::Result<()> {
+        let options = [
+            ("--base-fee-per-gas", self.base_fee_per_gas.is_some()),
+            ("--gas-limit", self.gas_limit.is_some()),
+        ];
+        if options.iter().all(|&(_, set)| !set) {
+            return Ok(());
+        }
+        let head_timestamp = provider
+            .get_header_by_number(BlockNumberOrTag::Latest)
+            .await
+            .wrap_err("failed reading the Tempo L1 head")?
+            .ok_or_eyre("Tempo L1 returned no head header")?
+            .timestamp();
+        if forks.hardfork_at(head_timestamp)?.is_t16() {
+            ensure_canonical_genesis_options(&options)?;
+        }
         Ok(())
     }
 
@@ -484,6 +516,8 @@ impl CreateZone {
                 .wrap_err("failed connecting to Tempo L1 RPC")?
                 .erased();
             let forks = resolve_l1_forks(&provider, &self.forks).await?;
+            self.ensure_genesis_options_allowed(&provider, &forks)
+                .await?;
             let receipt = self.send_create_zone(&provider, signer_address).await?;
             (provider, receipt, forks)
         };
@@ -672,8 +706,11 @@ fn shell_quote(arg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy::primitives::address;
+    use alloy::{primitives::address, transports::mock::Asserter};
     use clap::Parser;
+    use tempo_alloy::rpc::TempoHeaderResponse;
+    use tempo_chainspec::hardfork::TempoHardfork;
+    use test_case::test_case;
 
     fn test_command() -> CreateZone {
         CreateZone {
@@ -825,6 +862,39 @@ mod tests {
         let mut event = created_event(&command);
         event.sequencers.reverse();
         assert!(command.ensure_requested_zone(&event).is_err());
+    }
+
+    #[test_case(TempoHardfork::T15, &["--gas-limit", "1"] => Ok(()))]
+    #[test_case(TempoHardfork::T16, &[] => Ok(()))]
+    #[test_case(TempoHardfork::T16, &["--gas-limit", "1"] => Err("--gas-limit is not allowed: a portal created from T16 has a canonical genesis".to_owned()))]
+    #[test_case(TempoHardfork::T16, &["--base-fee-per-gas", "1"] => Err("--base-fee-per-gas is not allowed: a portal created from T16 has a canonical genesis".to_owned()))]
+    #[tokio::test]
+    async fn genesis_options_are_rejected_once_t16_is_active_at_the_head(
+        head_fork: TempoHardfork,
+        extra: &[&str],
+    ) -> Result<(), String> {
+        let command = parse(&[&["--private-key", "unused"], extra].concat()).unwrap();
+        let forks = ResolvedForks::offline(&TempoHardforkArgs {
+            hardfork: Some(head_fork),
+            ..Default::default()
+        })
+        .unwrap();
+        let asserter = Asserter::new();
+        let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+            .connect_mocked_client(asserter.clone());
+        // Only a set option needs the head.
+        if !extra.is_empty() {
+            asserter.push_success(&Some(TempoHeaderResponse {
+                inner: Default::default(),
+                timestamp_millis: 0,
+            }));
+        }
+        let result = command
+            .ensure_genesis_options_allowed(&provider, &forks)
+            .await
+            .map_err(|error| error.to_string());
+        assert!(asserter.read_q().is_empty());
+        result
     }
 
     #[test]

@@ -42,7 +42,8 @@ creation block. Keep that file until batch 1 settles and pass it to the sequence
 `--sequencer.creation-proofs`; `generate-zone-genesis --creation-proofs <path>`
 regenerates the genesis from it once the RPC no longer serves the proofs. Options that
 change the genesis (`--gas-limit`, `--base-fee-per-gas`, `--default-fee-token`,
-`--with-*`, `--tempo-genesis-header-rlp`) are rejected for these portals.
+`--with-*`) are rejected for these portals. With `--l1-rpc-url`, `generate-zone-genesis`
+also refuses `--tempo-genesis-header-rlp` or no anchor for the Zone of such a portal.
 
 Fork settings are persisted in `genesis.json`; restarting nodes does not fetch
 a new schedule. L1 upgrades not present in the snapshot require a coordinated

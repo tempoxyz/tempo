@@ -203,4 +203,5 @@ test-utils = [
   "zone-precompiles/test-utils",
   "tempo-alloy/test-utils",
   "zone-sequencer/test-utils",
+  "zone-spf/test-utils",
 ]

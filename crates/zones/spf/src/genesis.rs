@@ -151,9 +151,7 @@ pub(crate) mod tests {
     use alloy_consensus::{Header, Sealable as _};
     use alloy_primitives::{B256, keccak256};
     use reth_chainspec::EthChainSpec as _;
-    use reth_trie_common::{
-        EMPTY_ROOT_HASH, HashBuilder, Nibbles, TrieAccount, proof::ProofRetainer,
-    };
+    use reth_trie_common::{EMPTY_ROOT_HASH, TrieAccount};
     use tempo_chainspec::{TempoChainSpec, alloy_genesis::GenesisAccount, spec::DEV};
     use tempo_precompiles::{
         PATH_USD_ADDRESS,
@@ -166,28 +164,16 @@ pub(crate) mod tests {
     use zone_precompiles::{ZONE_FEE_MANAGER_ADDRESS, zone_fee_manager};
     use zone_primitives::constants::zone_chain_id;
 
-    use crate::{PublicInputs, TempoImport, ZoneBlock, ZoneStateWitness, prove_zone_batch};
+    use crate::{
+        PublicInputs, TempoImport, ZoneBlock, ZoneStateWitness, prove_zone_batch,
+        test_utils::{MemoryStorage, portal_state, trie},
+    };
 
     pub(crate) const ZONE_ID: u32 = 1;
     /// Number of the Tempo block `B` that creates the portal.
     pub(crate) const CREATION_BLOCK: u64 = 10;
     /// Timestamp of `B`. Every later Tempo block is one second later.
     pub(crate) const CREATION_TIMESTAMP: u64 = 1_000;
-
-    /// In-memory storage of one account, written through generated storage handlers.
-    #[derive(Default)]
-    pub(crate) struct MemoryStorage(BTreeMap<U256, U256>);
-
-    impl StorageOps for MemoryStorage {
-        fn store(&mut self, slot: U256, value: U256) -> tempo_precompiles::Result<()> {
-            self.0.insert(slot, value);
-            Ok(())
-        }
-
-        fn load(&self, slot: U256) -> tempo_precompiles::Result<U256> {
-            Ok(self.0.get(&slot).copied().unwrap_or_default())
-        }
-    }
 
     /// The verifier's config as the prover image builds it: the Tempo genesis with the Zone's
     /// chain ID, on a Tempo schedule that activates T16 at `t16_time`.
@@ -203,29 +189,6 @@ pub(crate) mod tests {
         SpfConfig::new(Arc::new(
             ZoneChainSpec::from_genesis_with_l1(genesis, &tempo).unwrap(),
         ))
-    }
-
-    /// Returns the root of the trie over `leaves` and its proof nodes for `targets`.
-    pub(crate) fn trie<K: AsRef<[u8]> + Ord>(
-        leaves: BTreeMap<K, Vec<u8>>,
-        targets: &[K],
-    ) -> (B256, Vec<Bytes>) {
-        if leaves.is_empty() {
-            return (EMPTY_ROOT_HASH, Vec::new());
-        }
-        let retainer = ProofRetainer::new(targets.iter().map(Nibbles::unpack).collect());
-        let mut builder = HashBuilder::default().with_proof_retainer(retainer);
-        for (key, value) in &leaves {
-            builder.add_leaf(Nibbles::unpack(key), value);
-        }
-        let root = builder.root();
-        let nodes = builder
-            .take_proof_nodes()
-            .into_nodes_sorted()
-            .into_iter()
-            .map(|(_, node)| node)
-            .collect();
-        (root, nodes)
     }
 
     /// Tempo state right after `createZone` initialized `portal` with `initial_token`, with the
@@ -253,38 +216,6 @@ pub(crate) mod tests {
             &storage,
             (!prove_initial_token).then_some(first.slot()),
         )
-    }
-
-    /// The Tempo state root holding only `portal` with `storage`, with the proof nodes of every
-    /// slot but `unproven_slot`.
-    pub(crate) fn portal_state(
-        portal: Address,
-        storage: &MemoryStorage,
-        unproven_slot: Option<U256>,
-    ) -> (B256, Vec<Bytes>) {
-        let leaves = storage
-            .0
-            .iter()
-            .map(|(slot, value)| (keccak256(B256::from(*slot)), alloy_rlp::encode(value)))
-            .collect();
-        let targets = storage
-            .0
-            .keys()
-            .filter(|slot| Some(**slot) != unproven_slot)
-            .map(|slot| keccak256(B256::from(*slot)))
-            .collect::<Vec<_>>();
-        let (storage_root, mut nodes) = trie(leaves, &targets);
-        let account = TrieAccount {
-            storage_root,
-            ..Default::default()
-        };
-        let address_key = keccak256(portal);
-        let (state_root, account_nodes) = trie(
-            BTreeMap::from([(address_key, alloy_rlp::encode(account))]),
-            &[address_key],
-        );
-        nodes.extend(account_nodes);
-        (state_root, nodes)
     }
 
     /// A Tempo chain from `H_init` (`CREATION_BLOCK - 1`) with the given state roots.

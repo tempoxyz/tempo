@@ -148,6 +148,10 @@ struct Timeouts {
     /// Deadline for writing one complete logical response.
     #[arg(long = "response-timeout-secs", env = "SPF_RESPONSE_TIMEOUT_SECS", default_value = "300", value_parser = non_zero_secs)]
     response: Duration,
+    /// Deadline for receiving a whole history witness after its genesis request. Bounds how long
+    /// one history proof holds the enclave, which serves one connection at a time.
+    #[arg(long = "genesis-timeout-secs", env = "SPF_GENESIS_TIMEOUT_SECS", default_value = "14400", value_parser = non_zero_secs)]
+    genesis: Duration,
 }
 
 fn non_zero_secs(value: &str) -> Result<Duration, String> {
@@ -386,7 +390,8 @@ fn process_request(request: VerifyRequest, specs: &TrustedChainSpecs) -> VerifyR
 }
 
 /// Replays the history witness streamed after `request` and attests its anchor. Returns `None`
-/// when the connection closes or a frame times out before the witness ends.
+/// when the connection closes, a frame times out, or the genesis deadline passes before the
+/// witness ends.
 async fn prove_genesis<IO>(
     connection: &mut ProverConnection<IO>,
     request: GenesisRequest,
@@ -419,11 +424,14 @@ where
         Err((code, message)) => return Some(error(code, message)),
     };
 
+    let started = Instant::now();
     let mut replay = HistoryReplay::new(config);
     loop {
+        // Replaying items between frames counts towards the deadline too.
+        let remaining = timeouts.genesis.saturating_sub(started.elapsed());
         let item = match timed(
             connection.receive::<Option<HistoryItem>>(),
-            timeouts.request,
+            timeouts.request.min(remaining),
         )
         .await?
         {
@@ -674,10 +682,41 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn stops_waiting_for_history_at_the_genesis_deadline() {
+        let maximum = 1024 * 1024;
+        let (client, server) = tokio::io::duplex(maximum);
+        let request = GenesisRequest {
+            version: PROTOCOL_VERSION,
+            request_id: "deadline-test".into(),
+            parent_chain_id: 42_431,
+            zone_id: 1,
+        };
+        let timeouts = Timeouts {
+            genesis: Duration::from_millis(100),
+            ..test_timeouts()
+        };
+
+        // The client stays connected without sending the witness.
+        let started = Instant::now();
+        let response = prove_genesis(
+            &mut ProverConnection::new(server, maximum),
+            request,
+            &TrustedChainSpecs::default(),
+            &timeouts,
+        )
+        .await;
+
+        assert!(response.is_none());
+        assert!(started.elapsed() < timeouts.request);
+        drop(client);
+    }
+
     fn test_timeouts() -> Timeouts {
         Timeouts {
             request: Duration::from_secs(5),
             response: Duration::from_secs(5),
+            genesis: Duration::from_secs(5),
         }
     }
 
