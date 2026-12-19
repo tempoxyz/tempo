@@ -278,22 +278,19 @@ mod tests {
     }
 
     #[test]
-    fn no_proof_is_rejected_from_t16() {
+    fn no_proof_requires_pre_t16_canonical_portal_and_empty_proof() {
+        let mut candidate = call();
+        candidate.verifierConfig = Bytes::from_static(MODE_NO_PROOF);
+        let portal = portal_address(candidate.zoneId);
         with_storage(TempoHardfork::T16, || {
-            let mut candidate = call();
-            candidate.verifierConfig = Bytes::from_static(MODE_NO_PROOF);
-            let portal = portal_address(candidate.zoneId);
-            assert!(!ZoneVerifier::new().verify(portal, candidate).unwrap());
+            assert!(
+                !ZoneVerifier::new()
+                    .verify(portal, candidate.clone())
+                    .unwrap()
+            );
         });
-    }
-
-    #[test]
-    fn no_proof_requires_canonical_portal_and_empty_proof() {
         with_storage(TempoHardfork::T13, || {
             let verifier = ZoneVerifier::new();
-            let mut candidate = call();
-            candidate.verifierConfig = Bytes::from_static(MODE_NO_PROOF);
-            let portal = portal_address(candidate.zoneId);
             assert!(verifier.verify(portal, candidate.clone()).unwrap());
             assert!(!verifier.verify(Address::ZERO, candidate.clone()).unwrap());
             candidate.proof = Bytes::from_static(&[1]);
