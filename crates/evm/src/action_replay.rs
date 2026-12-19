@@ -17,7 +17,7 @@ use tempo_precompiles::{
     NONCE_PRECOMPILE_ADDRESS,
     configurable_account::CONFIGURABLE_ACCOUNT_CODE,
     nonce::NonceManager,
-    storage::{StorageAction, account_config_commitment},
+    storage::{FeeHook, StorageAction, account_config_commitment},
     tip_fee_manager::amm::{Pool, compute_amount_out},
 };
 use tempo_primitives::account::encode_config_commitment;
@@ -120,6 +120,8 @@ impl TempoBlockExecutor<'_> {
         let db = self.inner.evm_mut().overlay_db_mut();
         // Config commitments per account, as (before the tx, current).
         let mut commitments = AddressMap::<(B256, B256)>::default();
+        // Fee hooks run without metered gas or TIP-1060 accounting.
+        let mut in_fee_hook = false;
         for action in actions {
             // Expiring nonces are handled above
             if is_expiring_nonce && action.address() == NONCE_PRECOMPILE_ADDRESS {
@@ -155,6 +157,11 @@ impl TempoBlockExecutor<'_> {
                     let value = current
                         .checked_add(delta)
                         .ok_or(StorageActionReplayError::Overflow)?;
+                    // Recording turns zero crossings into `Sstore` because their storage gas
+                    // differs, so a metered delta that crosses zero here cannot replay.
+                    if !in_fee_hook && current.is_zero() != value.is_zero() {
+                        return Err(StorageActionReplayError::ActionConflict.into());
+                    }
                     self.replay_state.sstore(address, key, value)?;
                 }
                 StorageAction::Sdec(address, key, sload_value, delta) => {
@@ -164,6 +171,9 @@ impl TempoBlockExecutor<'_> {
                     let value = current
                         .checked_sub(delta)
                         .ok_or(StorageActionReplayError::Underflow)?;
+                    if !in_fee_hook && current.is_zero() != value.is_zero() {
+                        return Err(StorageActionReplayError::ActionConflict.into());
+                    }
                     self.replay_state.sstore(address, key, value)?;
                 }
                 StorageAction::FeeAmmSwap(key, sload_value, amount_in) => {
@@ -185,7 +195,7 @@ impl TempoBlockExecutor<'_> {
                         .map_err(|_| StorageActionReplayError::ActionConflict)?;
                     self.replay_state.sstore(action.address(), key, value)?;
                 }
-                StorageAction::Marker(_) => {}
+                StorageAction::Marker(hook) => in_fee_hook = hook != FeeHook::End,
                 StorageAction::FeeAmmLiquidityCheck(
                     key,
                     sload_value,
@@ -718,6 +728,7 @@ mod tests {
     use std::sync::Arc;
     use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
     use tempo_primitives::TempoTxEnvelope;
+    use test_case::test_case;
 
     fn empty_evm(database: InMemoryDB) -> TempoEvm<'static> {
         build_tempo_evm(
@@ -982,6 +993,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test_case(true, 10, 1, None => Ok(2))]
+    #[test_case(true, 10, 0, None => Err(StorageActionReplayError::ActionConflict))]
+    #[test_case(false, 10, 2, None => Ok(1))]
+    #[test_case(false, 10, 1, None => Err(StorageActionReplayError::ActionConflict))]
+    #[test_case(true, 10, 0, Some(true) => Ok(1))]
+    #[test_case(false, 10, 1, Some(true) => Ok(0))]
+    #[test_case(true, 10, 0, Some(false) => Err(StorageActionReplayError::ActionConflict))]
+    fn delta_replays_only_without_zero_crossing(
+        increment: bool,
+        recorded: u64,
+        current: u64,
+        inside_fee_hook: Option<bool>,
+    ) -> Result<u64, StorageActionReplayError> {
+        let token = Address::repeat_byte(0x42);
+        let slot = U256::from(7);
+        let chainspec = test_chainspec();
+        let mut executor = executor_with_storage(&chainspec, token, slot, U256::from(current));
+        let action = if increment {
+            StorageAction::Sinc(token, slot, U256::from(recorded), U256::ONE)
+        } else {
+            StorageAction::Sdec(token, slot, U256::from(recorded), U256::ONE)
+        };
+        let start = StorageAction::Marker(FeeHook::PostTx {
+            refund: U256::ZERO,
+            log: 0,
+        });
+        let end = StorageAction::Marker(FeeHook::End);
+        let actions = match inside_fee_hook {
+            None => vec![action],
+            Some(true) => vec![start, action, end],
+            Some(false) => vec![start, end, action],
+        };
+        let state = executor
+            .replay_actions(&[], actions, None)
+            .map_err(|err| StorageActionReplayError::from_block_execution_error(&err).unwrap())?;
+        let value = state
+            .account_changes()
+            .find(|changes| changes.address == token)
+            .and_then(|changes| changes.storage.slots.get(&slot).map(|slot| slot.value))
+            .unwrap();
+        assert_eq!(value.original, U256::from(current));
+        Ok(value.current.to())
     }
 
     #[test]
