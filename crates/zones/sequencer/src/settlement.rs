@@ -80,7 +80,7 @@ pub enum BatchSubmitError {
         current: TempoHardfork,
     },
     /// The batch uses the `NoProof` verifier, which the active L1 hardfork rejects.
-    NoProofDisabled(TempoHardfork),
+    NoProofDisabled,
     Other(eyre::Report),
 }
 
@@ -101,11 +101,8 @@ impl fmt::Display for BatchSubmitError {
                 formatter,
                 "prover hardfork changed from {proved} to {current}; regenerate the proof"
             ),
-            Self::NoProofDisabled(current) => {
-                write!(
-                    formatter,
-                    "{current} rejects the NoProof verifier; prove the batch"
-                )
+            Self::NoProofDisabled => {
+                formatter.write_str("T16 rejects the NoProof verifier; prove the batch")
             }
             Self::Other(error) => error.fmt(formatter),
         }
@@ -116,9 +113,9 @@ impl std::error::Error for BatchSubmitError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::PreparedAnchorInvalid(error) | Self::Other(error) => Some(error.as_ref()),
-            Self::PortalAdvanced
-            | Self::ProverHardforkChanged { .. }
-            | Self::NoProofDisabled(_) => None,
+            Self::PortalAdvanced | Self::ProverHardforkChanged { .. } | Self::NoProofDisabled => {
+                None
+            }
         }
     }
 }
@@ -395,7 +392,6 @@ impl BatchSubmitter {
     ///
     /// `verifier_mode` sets `verifierConfig`, which the certificate must commit to. A supplied
     /// proof must match the mode's shape; without one, an empty proof is left to the verifier.
-    /// `NoProof` fails with [`BatchSubmitError::NoProofDisabled`] once L1 reaches T16.
     ///
     /// Returns the `BatchSubmitted` event decoded from the confirmed receipt.
     #[instrument(skip_all, fields(
@@ -425,7 +421,7 @@ impl BatchSubmitter {
             });
         }
         if verifier_mode == VerifierMode::NoProof && active.is_t16() {
-            return Err(BatchSubmitError::NoProofDisabled(active));
+            return Err(BatchSubmitError::NoProofDisabled);
         }
         let settlement_abi = SettlementAbi::from_hardfork(active);
         let batch = &prepared.batch;

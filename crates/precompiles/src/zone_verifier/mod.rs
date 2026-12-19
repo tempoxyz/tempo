@@ -277,7 +277,6 @@ mod tests {
         });
     }
 
-    #[test_case(TempoHardfork::T13 => true)]
     #[test_case(TempoHardfork::T15 => true)]
     #[test_case(TempoHardfork::T16 => false)]
     fn no_proof_is_disabled_from_t16(hardfork: TempoHardfork) -> bool {

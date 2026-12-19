@@ -682,12 +682,13 @@ impl<P: ZoneSequencerProvider> BatchPreparer<P> {
                 {
                     return Err(BatchSubmitError::ProverHardforkChanged { proved, current });
                 }
-                let hardfork = active_l1_hardfork(
+                if active_l1_hardfork(
                     self.batch_submitter.l1_provider(),
                     self.config.chain_spec.as_ref(),
                 )
-                .await?;
-                if hardfork.is_t16() {
+                .await?
+                .is_t16()
+                {
                     return Err(match cause {
                         Some(cause) => cause
                             .wrap_err("Nitro proving failed and T16 disables the NoProof fallback"),
@@ -879,7 +880,7 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
                     return Err(error.into());
                 }
                 // L1 reached T16 after this batch chose `NoProof`; rebuild it with a Nitro proof.
-                Err(error @ BatchSubmitError::NoProofDisabled(_)) => return Err(error.into()),
+                Err(error @ BatchSubmitError::NoProofDisabled) => return Err(error.into()),
                 Err(BatchSubmitError::Other(error)) => {
                     self.metrics
                         .batch_submit_latency_seconds
@@ -1349,7 +1350,7 @@ mod tests {
 
         assert!(matches!(
             error.downcast_ref::<BatchSubmitError>(),
-            Some(BatchSubmitError::NoProofDisabled(TempoHardfork::T16))
+            Some(BatchSubmitError::NoProofDisabled)
         ));
         assert!(l1.read_q().is_empty());
     }
