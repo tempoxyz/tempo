@@ -674,14 +674,26 @@ impl<P: ZoneSequencerProvider> BatchPreparer<P> {
                 (VerifierMode::NitroV1, Some(proof), certificate)
             }
             ControlFlow::Break(cause) => {
-                if let Some(cause) = cause {
-                    // Only a prover hardfork change skips the fallback (requires re-proving).
-                    if matches!(
-                        cause.downcast_ref::<BatchSubmitError>(),
-                        Some(BatchSubmitError::ProverHardforkChanged { .. })
-                    ) {
-                        return Err(cause.downcast().expect("checked above"));
+                // A prover hardfork change skips the fallback (requires re-proving).
+                if let Some(&BatchSubmitError::ProverHardforkChanged { proved, current }) =
+                    cause.as_ref().and_then(|cause| cause.downcast_ref())
+                {
+                    return Err(BatchSubmitError::ProverHardforkChanged { proved, current });
+                }
+                if active_l1_hardfork(
+                    self.batch_submitter.l1_provider(),
+                    self.config.chain_spec.as_ref(),
+                )
+                .await?
+                .is_t16()
+                {
+                    return Err(match cause {
+                        Some(cause) => cause.wrap_err("T16 disables the NoProof fallback"),
+                        None => eyre::eyre!("T16 requires a settlement prover"),
                     }
+                    .into());
+                }
+                if let Some(cause) = cause {
                     warn!(error = ?cause, "Settling batch with the `NoProof` verifier fallback");
                     self.metrics.batch_no_proof_fallback_total.increment(1);
                 }
@@ -862,6 +874,7 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
                     self.metrics.prover_hardfork_rebuild_total.increment(1);
                     return Err(error.into());
                 }
+                Err(error @ BatchSubmitError::NoProofDisabled) => return Err(error.into()),
                 Err(BatchSubmitError::Other(error)) => {
                     self.metrics
                         .batch_submit_latency_seconds
@@ -1159,10 +1172,11 @@ mod tests {
     fn test_monitor(
         l1: Asserter,
         zone_provider: TestZoneProvider,
+        latest_fork: TempoHardfork,
     ) -> ZoneMonitor<TestZoneProvider> {
         let portal_address = Address::repeat_byte(0x11);
         let mut genesis = tempo_chainspec::spec::DEV.inner.genesis.clone();
-        set_tempo_fork(&mut genesis, TempoHardfork::T13, 1_000);
+        set_tempo_fork(&mut genesis, latest_fork, 1_000);
         let config = ZoneMonitorConfig {
             chain_spec: Arc::new(zone_chainspec::ZoneChainSpec {
                 inner: Arc::new(tempo_chainspec::TempoChainSpec::from_genesis(genesis)),
@@ -1237,10 +1251,11 @@ mod tests {
     #[tokio::test]
     async fn proof_verification_failure_enters_no_proof_submission_path() {
         let l1 = Asserter::new();
-        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new());
+        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new(), TempoHardfork::T13);
         monitor.settlement_prover = Some(SettlementProver::fixed(Err(eyre::eyre!(
             "execution reverted: out of gas"
         ))));
+        l1.push_success(&mock_l1_header(1_000));
         for _ in 0..MAX_RETRIES {
             l1.push_failure_msg("portal read failed");
         }
@@ -1265,7 +1280,8 @@ mod tests {
 
     #[tokio::test]
     async fn prover_hardfork_change_skips_no_proof_fallback() {
-        let mut monitor = test_monitor(Asserter::new(), TestZoneProvider::new());
+        let mut monitor =
+            test_monitor(Asserter::new(), TestZoneProvider::new(), TempoHardfork::T13);
         let expected = BatchSubmitError::ProverHardforkChanged {
             proved: TempoHardfork::T13,
             current: TempoHardfork::T14,
@@ -1281,6 +1297,57 @@ mod tests {
         assert_eq!(error.to_string(), expected_msg);
     }
 
+    #[test_case::test_case(
+        Some(eyre::eyre!("invalid proof")),
+        "T16 disables the NoProof fallback: invalid proof" ;
+        "proving failure"
+    )]
+    #[test_case::test_case(
+        None,
+        "T16 requires a settlement prover" ;
+        "unconfigured prover"
+    )]
+    #[tokio::test]
+    async fn t16_fails_instead_of_no_proof_fallback(
+        proving_error: Option<eyre::Report>,
+        expected: &str,
+    ) {
+        let l1 = Asserter::new();
+        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new(), TempoHardfork::T16);
+        monitor.settlement_prover = proving_error.map(|error| SettlementProver::fixed(Err(error)));
+        l1.push_success(&mock_l1_header(1_000));
+
+        let Err(BatchSubmitError::Other(error)) = monitor
+            .batch_preparer()
+            .prepare_artifacts(11, prepared(test_batch_data()), Vec::new())
+            .await
+        else {
+            panic!("T16 must not prepare a NoProof batch");
+        };
+        assert_eq!(format!("{error:#}"), expected);
+        assert!(l1.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn t16_rejects_no_proof_submission_without_retrying() {
+        let l1 = Asserter::new();
+        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new(), TempoHardfork::T16);
+        let batch = test_batch_data();
+        l1.push_success(&abi_encode_b256(batch.prev_block_hash));
+        l1.push_success(&mock_l1_header(1_000));
+
+        let error = monitor
+            .submit_ready_batch(ready_batch(batch))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error.downcast_ref::<BatchSubmitError>(),
+            Some(BatchSubmitError::NoProofDisabled)
+        ));
+        assert!(l1.read_q().is_empty());
+    }
+
     #[tokio::test]
     async fn unconfigured_prover_collects_no_proof_quorum() {
         assert_no_proof_quorum(None).await;
@@ -1294,7 +1361,7 @@ mod tests {
 
     async fn assert_no_proof_quorum(proof: Option<eyre::Result<SettlementProof>>) {
         let l1 = Asserter::new();
-        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new());
+        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new(), TempoHardfork::T13);
         let proof_tx = proof.map(|proof| {
             let (tx, rx) = tokio::sync::oneshot::channel();
             monitor.settlement_prover = Some(SettlementProver::fixed_after(async move {
@@ -1328,8 +1395,7 @@ mod tests {
             },
             timestamp_millis: 0,
         };
-        // `NoProof` prepares once. A configured prover also prepares a Nitro certificate first.
-        for _ in 0..(1 + usize::from(proof_tx.is_some())) {
+        let push_certificate_reads = || {
             l1.push_success(&mock_l1_header(1_000));
             l1.push_success(&abi_encode_multicall(vec![
                 abi_encode_u64(1),
@@ -1339,7 +1405,13 @@ mod tests {
             ]));
             l1.push_success(&serde_json::json!("0x7b"));
             l1.push_success(&header);
+        };
+        // A prover's Nitro certificate reads come first, then the fallback's hardfork read.
+        if proof_tx.is_some() {
+            push_certificate_reads();
         }
+        l1.push_success(&mock_l1_header(1_000));
+        push_certificate_reads();
 
         let task = tokio::spawn(async move {
             monitor
@@ -1385,9 +1457,10 @@ mod tests {
     #[tokio::test]
     async fn validation_failure_enters_no_proof_submission_path() {
         let l1 = Asserter::new();
-        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new());
+        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new(), TempoHardfork::T13);
         monitor.settlement_prover =
             Some(SettlementProver::fixed(Err(eyre::eyre!("invalid proof"))));
+        l1.push_success(&mock_l1_header(1_000));
         for _ in 0..MAX_RETRIES {
             l1.push_failure_msg("portal read failed");
         }
@@ -1413,7 +1486,7 @@ mod tests {
     #[tokio::test]
     async fn submission_error_invalidates_pipeline_on_hardfork_change() {
         let l1 = Asserter::new();
-        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new());
+        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new(), TempoHardfork::T13);
         let batch = BatchData {
             zone_height: 20,
             tempo_block_number: 123,
@@ -1513,7 +1586,7 @@ mod tests {
             abi_encode_u64(7),
         ]));
 
-        let monitor = test_monitor(l1.clone(), zone);
+        let monitor = test_monitor(l1.clone(), zone, TempoHardfork::T13);
         let old_cursor = monitor.preparation_cursor;
         let old_last_submitted = monitor.submitted_zone_block();
         monitor.withdrawal_store.lock().add_withdrawal(
@@ -1551,7 +1624,7 @@ mod tests {
         let portal_hash = B256::with_last_byte(7);
         l1.push_success(&abi_encode_b256(portal_hash));
 
-        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new());
+        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new(), TempoHardfork::T13);
         let old_cursor = monitor.preparation_cursor;
         let batch_data = BatchData {
             zone_height: 20,

@@ -11,7 +11,7 @@
 //! Proof validation is **skipped** by the pre-T13 stub verifier. When a settlement prover is
 //! configured, submissions normally carry its Nitro NSM attestation, but may use `NoProof` when
 //! proving fails, the verifier rejects a proof, or its simulation fails. Without a prover,
-//! submissions use `NoProof` with an empty proof.
+//! submissions use `NoProof` with an empty proof. From T16, `NoProof` is rejected.
 //!
 //! # Anchor modes
 //!
@@ -78,6 +78,7 @@ pub enum BatchSubmitError {
         proved: TempoHardfork,
         current: TempoHardfork,
     },
+    NoProofDisabled,
     Other(eyre::Report),
 }
 
@@ -98,6 +99,9 @@ impl fmt::Display for BatchSubmitError {
                 formatter,
                 "prover hardfork changed from {proved} to {current}; regenerate the proof"
             ),
+            Self::NoProofDisabled => {
+                formatter.write_str("T16 rejects the NoProof verifier; prove the batch")
+            }
             Self::Other(error) => error.fmt(formatter),
         }
     }
@@ -107,7 +111,9 @@ impl std::error::Error for BatchSubmitError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::PreparedAnchorInvalid(error) | Self::Other(error) => Some(error.as_ref()),
-            Self::PortalAdvanced | Self::ProverHardforkChanged { .. } => None,
+            Self::PortalAdvanced | Self::ProverHardforkChanged { .. } | Self::NoProofDisabled => {
+                None
+            }
         }
     }
 }
@@ -411,6 +417,9 @@ impl BatchSubmitter {
                 proved,
                 current: active,
             });
+        }
+        if verifier_mode == VerifierMode::NoProof && active.is_t16() {
+            return Err(BatchSubmitError::NoProofDisabled);
         }
         let settlement_abi = SettlementAbi::from_hardfork(active);
         let batch = &prepared.batch;

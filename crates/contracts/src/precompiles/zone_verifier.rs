@@ -4,7 +4,7 @@ pub use crate::zones::IZoneVerifier;
 
 /// Canonical one-byte configuration selecting the first Nitro-backed verifier policy.
 pub const NITRO_VERIFIER_CONFIG_V1: &[u8] = &[1];
-/// Canonical one-byte configuration selecting temporary proofless fallback settlement.
+/// Canonical one-byte configuration selecting proofless fallback settlement, rejected from T16.
 pub const NO_PROOF_FALLBACK_VERIFIER: &[u8] = &[2];
 
 crate::sol! {
