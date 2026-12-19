@@ -11,8 +11,7 @@
 //! Proof validation is **skipped** by the pre-T13 stub verifier. When a settlement prover is
 //! configured, submissions normally carry its Nitro NSM attestation, but may use `NoProof` when
 //! proving fails, the verifier rejects a proof, or its simulation fails. Without a prover,
-//! submissions use `NoProof` with an empty proof. From T16, `NoProof` is rejected and every
-//! submission requires a Nitro proof.
+//! submissions use `NoProof` with an empty proof. From T16, `NoProof` is rejected.
 //!
 //! # Anchor modes
 //!

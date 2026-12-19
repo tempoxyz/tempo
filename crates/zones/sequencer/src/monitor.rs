@@ -634,8 +634,6 @@ impl<P: ZoneSequencerProvider> BatchPreparer<P> {
     }
 
     /// Prepare the proof and certificate selected by the live L1 verifier policy.
-    ///
-    /// Before T16 a failed or unconfigured prover falls back to `NoProof`; from T16 it fails.
     async fn prepare_artifacts(
         &self,
         from: u64,
@@ -1175,7 +1173,6 @@ mod tests {
         (U256::ZERO, values).abi_encode_params().into()
     }
 
-    /// Builds a monitor whose L1 activates `latest_fork` at timestamp 1,000.
     fn test_monitor(
         l1: Asserter,
         zone_provider: TestZoneProvider,
@@ -1413,8 +1410,7 @@ mod tests {
             l1.push_success(&serde_json::json!("0x7b"));
             l1.push_success(&header);
         };
-        // A configured prover prepares a Nitro certificate first. The fallback then reads the L1
-        // hardfork and prepares the `NoProof` certificate.
+        // A prover's Nitro certificate reads come first, then the fallback's hardfork read.
         if proof_tx.is_some() {
             push_certificate_reads();
         }
