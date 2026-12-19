@@ -517,3 +517,8 @@ inkwell = { git = "https://github.com/TheDan64/inkwell", rev = "c9d9734ae17dbaf1
 # reth-trie-db = { path = "../reth/crates/trie/db" }
 # reth-trie-parallel = { path = "../reth/crates/trie/parallel" }
 # reth-trie-sparse = { path = "../reth/crates/trie/sparse" }
+
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "739c4a26de15e9137143a5ed710723a3eec59a8d" }
+evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "739c4a26de15e9137143a5ed710723a3eec59a8d" }
+evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "739c4a26de15e9137143a5ed710723a3eec59a8d" }
+evm2-macros = { git = "https://github.com/alloy-rs/evm2", rev = "739c4a26de15e9137143a5ed710723a3eec59a8d" }
