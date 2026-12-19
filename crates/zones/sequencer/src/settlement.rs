@@ -79,7 +79,6 @@ pub enum BatchSubmitError {
         proved: TempoHardfork,
         current: TempoHardfork,
     },
-    /// The batch uses the `NoProof` verifier, which the active L1 hardfork rejects.
     NoProofDisabled,
     Other(eyre::Report),
 }
