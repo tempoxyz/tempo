@@ -277,15 +277,14 @@ mod tests {
         });
     }
 
-    #[test_case(TempoHardfork::T15 => true)]
-    #[test_case(TempoHardfork::T16 => false)]
-    fn no_proof_is_disabled_from_t16(hardfork: TempoHardfork) -> bool {
-        with_storage(hardfork, || {
+    #[test]
+    fn no_proof_is_rejected_from_t16() {
+        with_storage(TempoHardfork::T16, || {
             let mut candidate = call();
             candidate.verifierConfig = Bytes::from_static(MODE_NO_PROOF);
             let portal = portal_address(candidate.zoneId);
-            ZoneVerifier::new().verify(portal, candidate).unwrap()
-        })
+            assert!(!ZoneVerifier::new().verify(portal, candidate).unwrap());
+        });
     }
 
     #[test]

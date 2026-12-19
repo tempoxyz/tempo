@@ -688,11 +688,8 @@ impl<P: ZoneSequencerProvider> BatchPreparer<P> {
                 .is_t16()
                 {
                     return Err(match cause {
-                        Some(cause) => cause
-                            .wrap_err("Nitro proving failed and T16 disables the NoProof fallback"),
-                        None => eyre::eyre!(
-                            "no settlement prover is configured and T16 disables the NoProof fallback"
-                        ),
+                        Some(cause) => cause.wrap_err("T16 disables the NoProof fallback"),
+                        None => eyre::eyre!("T16 requires a settlement prover"),
                     }
                     .into());
                 }
@@ -1302,12 +1299,12 @@ mod tests {
 
     #[test_case::test_case(
         Some(eyre::eyre!("invalid proof")),
-        "Nitro proving failed and T16 disables the NoProof fallback: invalid proof" ;
+        "T16 disables the NoProof fallback: invalid proof" ;
         "proving failure"
     )]
     #[test_case::test_case(
         None,
-        "no settlement prover is configured and T16 disables the NoProof fallback" ;
+        "T16 requires a settlement prover" ;
         "unconfigured prover"
     )]
     #[tokio::test]
