@@ -277,21 +277,15 @@ mod tests {
         });
     }
 
-    #[test]
-    fn no_proof_requires_pre_t16_canonical_portal_and_empty_proof() {
-        let mut candidate = call();
-        candidate.verifierConfig = Bytes::from_static(MODE_NO_PROOF);
-        let portal = portal_address(candidate.zoneId);
-        with_storage(TempoHardfork::T16, || {
-            assert!(
-                !ZoneVerifier::new()
-                    .verify(portal, candidate.clone())
-                    .unwrap()
-            );
-        });
-        with_storage(TempoHardfork::T13, || {
+    #[test_case(TempoHardfork::T15 => true)]
+    #[test_case(TempoHardfork::T16 => false)]
+    fn no_proof_requires_canonical_portal_and_empty_proof(hardfork: TempoHardfork) -> bool {
+        with_storage(hardfork, || {
             let verifier = ZoneVerifier::new();
-            assert!(verifier.verify(portal, candidate.clone()).unwrap());
+            let mut candidate = call();
+            candidate.verifierConfig = Bytes::from_static(MODE_NO_PROOF);
+            let portal = portal_address(candidate.zoneId);
+            let accepted = verifier.verify(portal, candidate.clone()).unwrap();
             assert!(!verifier.verify(Address::ZERO, candidate.clone()).unwrap());
             candidate.proof = Bytes::from_static(&[1]);
             assert!(!verifier.verify(portal, candidate.clone()).unwrap());
@@ -300,7 +294,8 @@ mod tests {
                 candidate.verifierConfig = Bytes::copy_from_slice(config);
                 assert!(!verifier.verify(portal, candidate.clone()).unwrap());
             }
-        });
+            accepted
+        })
     }
 
     #[test_case(MAX_FUTURE_SKEW_MILLIS => true)]
