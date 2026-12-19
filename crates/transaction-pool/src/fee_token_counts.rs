@@ -11,15 +11,15 @@ use reth_transaction_pool::SubPool;
 /// fallback fee token nor an active validator token.
 ///
 /// Bounds how many pooled transactions the token's admin can invalidate with a single state change,
-/// such as a pause or a transfer policy change. Nodes that skip the FeeAMM liquidity check don't
-/// classify fee tokens, so they apply no limit.
+/// such as a pause or a transfer policy change.
 pub(crate) const MAX_TXS_PER_UNTRUSTED_FEE_TOKEN: usize = 256;
 
 /// Maximum number of transactions that are not pending among the
 /// [`MAX_TXS_PER_UNTRUSTED_FEE_TOKEN`] paying with the same untrusted fee token, so transactions
 /// waiting for the base fee or behind a nonce gap can't take every slot.
 ///
-/// Transactions that a base fee rise moves out of pending are kept over this limit.
+/// A base fee rise that would exceed it removes the transactions it would move out of pending,
+/// along with the rest of their lanes.
 pub(crate) const MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN: usize = 64;
 
 /// Number of transactions per untrusted fee token; see
@@ -45,20 +45,23 @@ impl UntrustedFeeTokenCounts {
     ) -> Option<Address> {
         let fee_token = transaction.untrusted_fee_token()?;
         let mut count = self.0.get(&fee_token).copied().unwrap_or_default();
-        // A replacement that keeps a non-pending slot non-pending doesn't add to the count, even
-        // when a base fee rise left the token over the limit.
-        let mut replaced_non_pending = false;
         if let Some(replaced) = replaced
             && replaced.transaction().untrusted_fee_token() == Some(fee_token)
         {
             count.total -= 1;
-            replaced_non_pending = replaced.subpool() != SubPool::Pending;
+            count.non_pending -= usize::from(replaced.subpool() != SubPool::Pending);
         }
         (count.total >= MAX_TXS_PER_UNTRUSTED_FEE_TOKEN
-            || !pending
-                && !replaced_non_pending
-                && count.non_pending >= MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN)
+            || !pending && count.non_pending >= MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN)
             .then_some(fee_token)
+    }
+
+    /// Returns `true` if the untrusted fee token of `transaction` has no non-pending slot left.
+    pub(crate) fn non_pending_full(&self, transaction: &TempoPooledTransaction) -> bool {
+        transaction
+            .untrusted_fee_token()
+            .and_then(|fee_token| self.0.get(&fee_token))
+            .is_some_and(|count| count.non_pending >= MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN)
     }
 
     /// Counts `transaction` in `subpool` against its untrusted fee token, if any.
@@ -87,7 +90,7 @@ impl UntrustedFeeTokenCounts {
     /// Moves `transaction` from the `from` sub-pool to `to`.
     ///
     /// Returns `false` if it became queued with its token over the non-pending limit, so the caller
-    /// must remove it. A move to the base fee sub-pool is always kept.
+    /// must remove it. Moves to the base fee sub-pool are checked with [`Self::non_pending_full`].
     pub(crate) fn moved(
         &mut self,
         transaction: &TempoPooledTransaction,
