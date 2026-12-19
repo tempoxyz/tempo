@@ -69,9 +69,9 @@ pub(super) fn post_tx_fee(actions: &[StorageAction]) -> Option<PostTxFee<'_>> {
 /// Whether a fee hook wrote `slot` of `address`.
 pub(super) fn fee_wrote(actions: &[StorageAction], address: Address, slot: U256) -> bool {
     fee_hooks(actions).any(|(_, actions)| {
-        actions
-            .iter()
-            .any(|action| written_slot(action) == Some((address, slot)))
+        StorageAction::with_rollbacks(actions).any(|(action, rolled_back)| {
+            !rolled_back && written_slot(&action) == Some((address, slot))
+        })
     })
 }
 
@@ -86,7 +86,9 @@ fn written_slot(action: &StorageAction) -> Option<(Address, U256)> {
         | StorageAction::FeeTokenBalanceCheck(..)
         | StorageAction::FeeAmmLiquidityCheck(..)
         | StorageAction::ConfigCommitment(..)
-        | StorageAction::Marker(_) => None,
+        | StorageAction::Marker(_)
+        | StorageAction::RollbackStart
+        | StorageAction::RollbackEnd => None,
     }
 }
 
@@ -98,15 +100,16 @@ pub(super) fn fee_hook_slot_change(
     slot: U256,
 ) -> Option<(U256, U256)> {
     let mut change: Option<(U256, U256)> = None;
-    for action in actions {
-        if written_slot(action) != Some((address, slot)) {
+    for (action, rolled_back) in StorageAction::with_rollbacks(actions) {
+        if rolled_back || written_slot(&action) != Some((address, slot)) {
             continue;
         }
-        let (before, after) = match *action {
+        let (before, after) = match action {
             StorageAction::Sstore(_, _, before, after) => (before, after),
             StorageAction::Sinc(_, _, before, delta) => (before, before.checked_add(delta)?),
             StorageAction::Sdec(_, _, before, delta) => (before, before.checked_sub(delta)?),
-            StorageAction::FeeAmmSwap(_, before, amount_in) => {
+            // Recompute the swap rather than trust the post-value the checked execution recorded.
+            StorageAction::FeeAmmSwap(_, before, amount_in, _) => {
                 let mut pool = Pool::decode_from_slot(before);
                 pool.apply_swap(amount_in, compute_amount_out(amount_in).ok()?)
                     .ok()?;
@@ -128,6 +131,7 @@ pub(super) fn fee_hook_slot_change(
 mod tests {
     use super::*;
     use tempo_contracts::precompiles::TIP_FEE_MANAGER_ADDRESS;
+    use tempo_precompiles::tip_fee_manager::amm::{Pool, compute_amount_out};
 
     #[test]
     fn fee_hook_writes_require_continuity() {
@@ -164,7 +168,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             fee_hook_slot_change(
-                &[StorageAction::FeeAmmSwap(slot, old, amount)],
+                // A wrong recorded post-value must not become the derived change.
+                &[StorageAction::FeeAmmSwap(slot, old, amount, U256::from(1))],
                 TIP_FEE_MANAGER_ADDRESS,
                 slot,
             ),
@@ -211,6 +216,54 @@ mod tests {
         assert_eq!(
             [1, 3].map(|slot| fee_wrote(failed, address, U256::from(slot))),
             [true, false]
+        );
+    }
+
+    #[test]
+    fn failed_hook_and_rolled_back_writes_are_not_fee_writes() {
+        let address = Address::repeat_byte(1);
+        let write = |slot: u64, after: u64| {
+            StorageAction::Sstore(address, U256::from(slot), U256::ZERO, U256::from(after))
+        };
+        let pre = StorageAction::Marker(FeeHook::PreTx {
+            payer: address,
+            token: address,
+            amount: U256::from(10),
+        });
+        let post = StorageAction::Marker(FeeHook::PostTx {
+            refund: U256::from(4),
+            log: 0,
+        });
+        // The pre-tx hook fails after a reverted checkpoint; the post-tx hook returns.
+        let actions = [
+            pre,
+            StorageAction::RollbackStart,
+            write(1, 1),
+            StorageAction::RollbackEnd,
+            post,
+            StorageAction::RollbackStart,
+            write(2, 5),
+            StorageAction::RollbackEnd,
+            write(2, 7),
+            StorageAction::Marker(FeeHook::End),
+        ];
+        assert!(!fee_wrote(&actions, address, U256::from(1)));
+        assert!(fee_wrote(&actions, address, U256::from(2)));
+        let hooks = fee_hooks(&actions)
+            .map(|(hook, _)| hook)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            hooks,
+            [FeeHook::PostTx {
+                refund: U256::from(4),
+                log: 0
+            }]
+        );
+        // Without a returned pre-tx hook there is no settled fee.
+        assert!(post_tx_fee(&actions).is_none());
+        assert_eq!(
+            fee_hook_slot_change(&actions[5..9], address, U256::from(2)),
+            Some((U256::ZERO, U256::from(7)))
         );
     }
 }

@@ -1106,6 +1106,7 @@ mod runtime_tests {
         hardfork: TempoHardfork,
     ) {
         let mut storage_state = StorageState::default();
+        let mut rollbacks = Vec::new();
 
         for action in actions {
             match *action {
@@ -1151,7 +1152,7 @@ mod runtime_tests {
                     });
                     storage_state.reconstructed.insert(key, value);
                 }
-                StorageAction::FeeAmmSwap(slot, sload_value, amount_in) => {
+                StorageAction::FeeAmmSwap(slot, sload_value, amount_in, value) => {
                     let key = (action.address(), slot);
                     let current =
                         storage_state.apply_sload_value(key, sload_value, "FeeAmmSwap", hardfork);
@@ -1166,11 +1167,28 @@ mod runtime_tests {
                             action.address()
                         )
                     });
-                    storage_state
-                        .reconstructed
-                        .insert(key, pool.encode_to_slot().unwrap());
+                    let reconstructed = pool.encode_to_slot().unwrap();
+                    assert_eq!(
+                        reconstructed,
+                        value,
+                        "FeeAmmSwap recorded value mismatch for {:?}:{slot:?} on {hardfork:?}",
+                        action.address()
+                    );
+                    storage_state.reconstructed.insert(key, reconstructed);
                 }
                 StorageAction::Marker(_) => {}
+                StorageAction::RollbackStart => {
+                    rollbacks.push(storage_state.reconstructed.clone());
+                }
+                StorageAction::RollbackEnd => {
+                    let saved = rollbacks.pop().expect("unbalanced RollbackEnd");
+                    for (key, value) in &mut storage_state.reconstructed {
+                        *value = saved
+                            .get(key)
+                            .copied()
+                            .unwrap_or_else(|| storage_state.first_loads[key]);
+                    }
+                }
                 StorageAction::FeeAmmLiquidityCheck(
                     slot,
                     sload_value,
@@ -1299,14 +1317,16 @@ mod runtime_tests {
                         labels.slot(address, slot)
                     )
                 }
-                StorageAction::FeeAmmSwap(slot, sload_value, amount_in) => {
+                StorageAction::FeeAmmSwap(slot, sload_value, amount_in, value) => {
                     format!(
-                        "FeeAmmSwap({}, {}, {sload_value}, {amount_in})",
+                        "FeeAmmSwap({}, {}, {sload_value}, {amount_in}, {value})",
                         labels.address(action.address()),
                         labels.slot(action.address(), slot),
                     )
                 }
                 StorageAction::Marker(marker) => format!("FeeHook::{marker:?}"),
+                StorageAction::RollbackStart => "RollbackStart".to_string(),
+                StorageAction::RollbackEnd => "RollbackEnd".to_string(),
                 StorageAction::FeeAmmLiquidityCheck(
                     slot,
                     slot_value,
