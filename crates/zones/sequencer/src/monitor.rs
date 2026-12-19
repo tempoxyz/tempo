@@ -877,7 +877,6 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
                     self.metrics.prover_hardfork_rebuild_total.increment(1);
                     return Err(error.into());
                 }
-                // L1 reached T16 after this batch chose `NoProof`; rebuild it with a Nitro proof.
                 Err(error @ BatchSubmitError::NoProofDisabled) => return Err(error.into()),
                 Err(BatchSubmitError::Other(error)) => {
                     self.metrics
