@@ -2,7 +2,8 @@
 //!
 //! `SignatureVerifier` remains the source of truth for signature verification. Before forwarding a
 //! call to Tempo, `SignatureVerifierRules` applies only zone-specific checks: from T15, keychain
-//! views are privacy-gated like the `AccountKeychain` getters they read through.
+//! views are privacy-gated like the `AccountKeychain` getters they read through, and from T16 so is
+//! `verify` with a keychain signature, which reads the same admin status (TIP-1168).
 //!
 //! Accepted calldata and callers are forwarded unchanged to Tempo.
 
@@ -10,6 +11,7 @@ use alloy_primitives::Address;
 use alloy_sol_types::SolInterface;
 use tempo_contracts::precompiles::ISignatureVerifier::ISignatureVerifierCalls;
 use tempo_precompiles::dispatch::abi_decoder_config_for_spec;
+use tempo_primitives::transaction::tt_signature::TempoSignature;
 
 use crate::{
     execution::{CallCheck, CallRules},
@@ -43,6 +45,14 @@ impl CallRules for SignatureVerifierRules {
             ISignatureVerifierCalls::verifyKeychainAdmin(call) => {
                 check_caller(caller, &[call.account])
             }
+            // From T16, a keychain signature reveals what `verifyKeychainAdmin` does.
+            ISignatureVerifierCalls::verify(call)
+                if spec.is_t16()
+                    && TempoSignature::from_bytes(&call.signature)
+                        .is_ok_and(|signature| signature.is_keychain()) =>
+            {
+                check_caller(caller, &[call.account])
+            }
             // Stateless, or read only the account's public configuration commitment.
             ISignatureVerifierCalls::recover(_)
             | ISignatureVerifierCalls::verify(_)
@@ -54,10 +64,11 @@ impl CallRules for SignatureVerifierRules {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::{B256, Bytes};
+    use alloy_primitives::{B256, Bytes, Signature};
     use alloy_sol_types::SolCall;
     use tempo_chainspec::hardfork::TempoHardfork;
     use tempo_contracts::precompiles::ISignatureVerifier;
+    use tempo_primitives::transaction::tt_signature::{KeychainSignature, PrimitiveSignature};
     use test_case::test_case;
 
     use crate::{
@@ -91,6 +102,42 @@ mod tests {
             };
             assert!(admits(owner) && admits(admin));
             admits(outsider)
+        })
+    }
+
+    #[test_case(TempoHardfork::T15, true => true ; "t15_keychain")]
+    #[test_case(TempoHardfork::T16, true => false ; "t16_keychain")]
+    #[test_case(TempoHardfork::T16, false => true ; "t16_primitive")]
+    fn verify_with_a_keychain_signature_follows_account_read_rules_from_t16(
+        spec: TempoHardfork,
+        keychain: bool,
+    ) -> bool {
+        let [owner, outsider] = [0x11, 0x33].map(Address::repeat_byte);
+        let primitive = PrimitiveSignature::Secp256k1(Signature::test_signature());
+        let signature = if keychain {
+            TempoSignature::Keychain(KeychainSignature::new(owner, primitive))
+        } else {
+            TempoSignature::Primitive(primitive)
+        };
+        let data = ISignatureVerifier::verifyCall {
+            account: owner,
+            hash: B256::ZERO,
+            signature: signature.to_bytes(),
+        }
+        .abi_encode();
+
+        let mut ctx = test_context();
+        ctx.cfg.spec = spec;
+        let mut storage = test_storage_provider(&mut ctx, u64::MAX, false);
+        StorageCtx::enter(&mut storage, || {
+            assert!(matches!(
+                SignatureVerifierRules.admit(&data, owner),
+                CallCheck::Continue
+            ));
+            matches!(
+                SignatureVerifierRules.admit(&data, outsider),
+                CallCheck::Continue
+            )
         })
     }
 }

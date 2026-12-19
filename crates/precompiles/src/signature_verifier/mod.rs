@@ -26,9 +26,53 @@ impl SignatureVerifier {
         self.__initialize()
     }
 
-    /// `recover`: from T15 also accepts SLH-DSA (TIP-1190) and ML-DSA (TIP-1193) signatures over
-    /// `hash`.
+    /// Recovers the signer of a primitive signature for `recover`.
+    ///
+    /// From T15 also accepts SLH-DSA (TIP-1190) and ML-DSA (TIP-1193) signatures over `hash`.
+    ///
+    /// From T16, reverts with `RootKeyRetired` when the recovered address is retired
+    /// ([`StorageCtx::is_retired`](crate::storage::StorageCtx::is_retired)), after charging its
+    /// account access.
     pub fn recover(&self, hash: B256, signature: &[u8]) -> Result<Address> {
+        let signer = self.recover_unchecked(hash, signature)?;
+        if self.storage.spec().is_t16() && self.storage.is_retired(signer)? {
+            return Err(SignatureVerifierError::root_key_retired(signer).into());
+        }
+        Ok(signer)
+    }
+
+    /// Returns whether `account` approves `hash` under its current state: the one check for any
+    /// account and signature type, correct even after it migrates or changes owners (TIP-1168).
+    ///
+    /// From T16, by signature type, including the routed checks' reverts:
+    /// - primitive: recovers to `account`, and `account` isn't retired
+    ///   ([`StorageCtx::is_retired`](crate::storage::StorageCtx::is_retired)), whose account access
+    ///   is charged only when the signature recovers to `account`
+    /// - keychain: as `verifyKeychainAdmin`
+    /// - configurable account: as `verifyConfigurableAccount`
+    ///
+    /// Before T16, only checks that a primitive `signature` recovers to `account`.
+    pub fn verify(&self, account: Address, hash: B256, signature: &[u8]) -> Result<bool> {
+        if !self.storage.spec().is_t16() {
+            return Ok(self.recover_unchecked(hash, signature)? == account);
+        }
+        match self.decode_signature(signature)? {
+            TempoSignature::Primitive(primitive) => Ok(self.recover_primitive(hash, &primitive)?
+                == account
+                && !self.storage.is_retired(account)?),
+            sig @ TempoSignature::Keychain(_) => {
+                self.verify_keychain_admin_signature(account, hash, &sig)
+            }
+            TempoSignature::ConfigurableAccount(configurable) => Ok(self
+                .verify_configurable_signature(account, hash, &configurable)?
+                .is_some()),
+        }
+    }
+
+    /// Recovers the signer of a primitive signature without the retirement check.
+    ///
+    /// Only for protocol code that applies its own signer rules, such as channel vouchers.
+    pub(crate) fn recover_unchecked(&self, hash: B256, signature: &[u8]) -> Result<Address> {
         // Parse and validate signature (handles size checks + type disambiguation).
         let sig = PrimitiveSignature::from_bytes(signature)
             .map_err(|_| SignatureVerifierError::invalid_format())?;
@@ -58,7 +102,7 @@ impl SignatureVerifier {
     /// (TIP-1190) or ML-DSA (TIP-1193), signing the same keychain signing hash as classical
     /// signatures.
     pub fn verify_keychain(&self, account: Address, hash: B256, signature: &[u8]) -> Result<bool> {
-        let sig = self.decode_keychain_signature(signature)?;
+        let sig = self.decode_signature(signature)?;
         if self.storage.spec().is_t14()
             && let Some(keychain_sig) = sig.as_keychain()
             && let Some(delegate) = keychain_sig.signature.as_configurable_account()
@@ -103,8 +147,17 @@ impl SignatureVerifier {
         hash: B256,
         signature: &[u8],
     ) -> Result<bool> {
-        let sig = self.decode_keychain_signature(signature)?;
-        let recovered = self.recover_keychain_key(hash, &sig)?;
+        let sig = self.decode_signature(signature)?;
+        self.verify_keychain_admin_signature(account, hash, &sig)
+    }
+
+    fn verify_keychain_admin_signature(
+        &self,
+        account: Address,
+        hash: B256,
+        sig: &TempoSignature,
+    ) -> Result<bool> {
+        let recovered = self.recover_keychain_key(hash, sig)?;
         if recovered.account != account || self.storage.is_retired_root(recovered.key_id)? {
             return Ok(false);
         }
@@ -144,9 +197,9 @@ impl SignatureVerifier {
         }
     }
 
-    /// Decodes a `verifyKeychain` or `verifyKeychainAdmin` signature. A signature type not active
-    /// at this fork is malformed.
-    fn decode_keychain_signature(&self, signature: &[u8]) -> Result<TempoSignature> {
+    /// Decodes a `verify`, `verifyKeychain` or `verifyKeychainAdmin` signature. A signature type
+    /// not active at this fork is malformed.
+    fn decode_signature(&self, signature: &[u8]) -> Result<TempoSignature> {
         let sig = TempoSignature::from_bytes(signature)
             .map_err(|_| SignatureVerifierError::invalid_format())?;
         if !sig.is_active_at(self.storage.spec()) {

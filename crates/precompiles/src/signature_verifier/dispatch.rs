@@ -41,9 +41,7 @@ impl Precompile for SignatureVerifier {
             |call| match call {
                 ISignatureVerifier::ISignatureVerifierCalls {
                     recover(call) => view(call, |c| self.recover(c.hash, &c.signature)),
-                    verify(call) => view(call, |c| {
-                        self.recover(c.hash, &c.signature).map(|sig| sig == c.signer)
-                    }),
+                    verify(call) => view(call, |c| self.verify(c.account, c.hash, &c.signature)),
                     #[schedule(since = T6)]
                     verifyKeychain(call) => view(call, |c| {
                         self.verify_keychain(c.account, c.hash, &c.signature)
@@ -206,7 +204,7 @@ mod tests {
             let sig = signer.sign_hash_sync(&hash)?;
 
             let calldata = ISignatureVerifier::verifyCall {
-                signer: signer.address(),
+                account: signer.address(),
                 hash,
                 signature: sig.as_bytes().into(),
             }
@@ -227,7 +225,7 @@ mod tests {
             let sig = signer.sign_hash_sync(&hash)?;
 
             let calldata = ISignatureVerifier::verifyCall {
-                signer: Address::random(),
+                account: Address::random(),
                 hash,
                 signature: sig.as_bytes().into(),
             }
@@ -434,7 +432,7 @@ mod tests {
             sig.extend_from_slice(&[0u8; MAX_WEBAUTHN_SIGNATURE_LENGTH]);
 
             let calldata = ISignatureVerifier::verifyCall {
-                signer: Address::ZERO,
+                account: Address::ZERO,
                 hash: B256::ZERO,
                 signature: sig.into(),
             }
@@ -499,9 +497,9 @@ mod tests {
                 owner
             );
 
-            for (signer, expected) in [(owner, true), (Address::random(), false)] {
+            for (account, expected) in [(owner, true), (Address::random(), false)] {
                 let calldata = ISignatureVerifier::verifyCall {
-                    signer,
+                    account,
                     hash,
                     signature: signature.clone(),
                 }
