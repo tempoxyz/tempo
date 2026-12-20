@@ -62,12 +62,6 @@ const KEY_AUTH_PER_LIMIT_GAS: u64 = 22_000;
 /// Rounded buffer for each extra LOG3/no-data event emitted by key authorizations.
 const KEY_AUTH_EXTRA_EVENT_BUFFER: u64 = 1_500;
 
-/// Intrinsic gas for expiring nonce replay protection from T16 (TIP-1173).
-///
-/// The set lives outside EVM state: the charge covers an in-memory lookup and insert plus the
-/// transaction's share of rehashing its bucket path and the set trie when the block commits.
-const EXPIRING_NONCE_GAS_T16: u64 = 15_000;
-
 /// Counts the scope storage rows that pay the dynamic SSTORE-set path for the active spec.
 ///
 /// T3 charges for all persisted scope rows. T4 narrows this to rows
@@ -399,7 +393,8 @@ fn nonce_intrinsic_gas(host: &Evm<'_, TempoEvmTypes>, aa: &TempoAaTx) -> (u64, u
     let params = &host.version().gas_params;
 
     if tx.nonce_key == TEMPO_EXPIRING_NONCE_KEY && spec.is_t16() {
-        (EXPIRING_NONCE_GAS_T16, 0)
+        // TIP-1173: expiring nonces no longer write to EVM storage.
+        (0, 0)
     } else if tx.nonce_key == TEMPO_EXPIRING_NONCE_KEY && spec.is_t1() {
         (EXPIRING_NONCE_GAS, 0)
     } else if spec.is_t1() && tx.nonce == 0 {

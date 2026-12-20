@@ -1659,6 +1659,23 @@ fn test_2d_nonce_gas_in_intrinsic_gas(spec: TempoHardfork) {
     }
 }
 
+#[test_case(TempoHardfork::T15, 34_000)]
+#[test_case(TempoHardfork::T16, 21_000)]
+fn test_expiring_nonce_intrinsic_gas_by_fork(spec: TempoHardfork, expected: u64) {
+    let (regular, state, _) = intrinsic(
+        spec,
+        TempoTransaction {
+            nonce_key: TEMPO_EXPIRING_NONCE_KEY,
+            calls: vec![Call::new(Address::ZERO, Bytes::new())],
+            ..Default::default()
+        },
+        secp256k1_signature(),
+    )
+    .unwrap();
+
+    assert_eq!((regular, state), (expected, 0));
+}
+
 /// Test that T1 hardfork correctly charges 250k gas for nonce == 0.
 ///
 /// This test validates [TIP-1000]'s requirement:
