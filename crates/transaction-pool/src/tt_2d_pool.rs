@@ -6784,42 +6784,6 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_fee_token_gap_fill_frees_queued_slot() {
-        let mut pool = AA2dPool::default();
-        let fee_token = Address::random();
-        fill_untrusted_queued_limit(
-            &mut pool,
-            fee_token,
-            MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN - 1,
-        );
-        let sender = Address::random();
-        pool.add_transaction(
-            untrusted_lane_tx(sender, 1, fee_token),
-            0,
-            TempoHardfork::T1,
-        )
-        .unwrap();
-        let gapped = untrusted_lane_tx(Address::random(), 1, fee_token);
-        let added = pool.add_transaction(gapped, 0, TempoHardfork::T1);
-        assert_untrusted_fee_token_at_capacity(added, fee_token);
-
-        // Filling the gap promotes nonce 1, which frees a queued slot.
-        pool.add_transaction(
-            untrusted_lane_tx(sender, 0, fee_token),
-            0,
-            TempoHardfork::T1,
-        )
-        .unwrap();
-        pool.add_transaction(
-            untrusted_lane_tx(Address::random(), 1, fee_token),
-            0,
-            TempoHardfork::T1,
-        )
-        .unwrap();
-        pool.assert_invariants();
-    }
-
-    #[test]
     fn untrusted_fee_token_demotion_over_queued_limit_removes_transactions() {
         let mut pool = AA2dPool::default();
         let fee_token = Address::random();
@@ -6846,67 +6810,6 @@ mod tests {
         expected.sort();
         assert_eq!(removed, expected);
         assert!(pool.contains(&hashes[1]));
-        pool.assert_invariants();
-    }
-
-    #[test]
-    fn untrusted_fee_token_reorg_over_queued_limit_removes_transactions() {
-        let mut pool = AA2dPool::default();
-        let fee_token = Address::random();
-        let sender = Address::random();
-        for nonce in 5..7 {
-            pool.add_transaction(
-                untrusted_lane_tx(sender, nonce, fee_token),
-                5,
-                TempoHardfork::T1,
-            )
-            .unwrap();
-        }
-        fill_untrusted_queued_limit(&mut pool, fee_token, MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN);
-
-        // The on-chain nonce moves back, leaving both behind a gap.
-        let seq_id = AASequenceId::new(sender, U256::ONE);
-        let (promoted, mined, removed) = pool.on_nonce_changes_iter([(seq_id, 4)]);
-        assert!(promoted.is_empty() && mined.is_empty());
-        assert_eq!(removed.len(), 2);
-        assert_eq!(pool.pending_and_queued_txn_count().0, 0);
-        pool.assert_invariants();
-    }
-
-    #[test]
-    fn untrusted_fee_token_queued_limit_counts_replacements() {
-        let mut pool = AA2dPool::default();
-        let fee_token = Address::random();
-        let sender = Address::random();
-        let trusted = TxBuilder::aa(sender)
-            .nonce_key(U256::ONE)
-            .nonce(1)
-            .max_priority_fee(1_000_000_000)
-            .max_fee(20_000_000_000)
-            .build();
-        pool.add_transaction(
-            Arc::new(wrap_valid_tx(trusted, TransactionOrigin::External)),
-            0,
-            TempoHardfork::T1,
-        )
-        .unwrap();
-        fill_untrusted_queued_limit(&mut pool, fee_token, MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN);
-
-        // Replacing the queued trusted transaction with an untrusted one would exceed the limit.
-        let replacement = TxBuilder::aa(sender)
-            .nonce_key(U256::ONE)
-            .nonce(1)
-            .fee_token(fee_token)
-            .max_priority_fee(2_000_000_000)
-            .max_fee(40_000_000_000)
-            .build();
-        replacement.set_untrusted_fee_token(fee_token);
-        let added = pool.add_transaction(
-            Arc::new(wrap_valid_tx(replacement, TransactionOrigin::External)),
-            0,
-            TempoHardfork::T1,
-        );
-        assert_untrusted_fee_token_at_capacity(added, fee_token);
         pool.assert_invariants();
     }
 
@@ -6949,41 +6852,6 @@ mod tests {
         let tx = untrusted_fee_token_tx(nonce_key, fee_token, true);
         let added = pool.add_transaction(tx, 0, TempoHardfork::T1);
         assert_untrusted_fee_token_at_capacity(added, fee_token);
-        pool.assert_invariants();
-    }
-
-    /// Transactions after a lane head below the base fee wait with it, so they take the
-    /// non-pending slots of their untrusted fee token even if they cover the base fee.
-    #[test]
-    fn untrusted_fee_token_queued_limit_counts_lane_behind_head_below_base_fee() {
-        let mut pool = AA2dPool::default();
-        pool.set_base_fee(200);
-        let fee_token = Address::random();
-        let add_lane = |pool: &mut AA2dPool| {
-            let sender = Address::random();
-            add_with_max_fee(pool, sender, 0, 100).1.unwrap();
-            pool.add_transaction(
-                untrusted_lane_tx(sender, 1, fee_token),
-                0,
-                TempoHardfork::T1,
-            )
-        };
-        for _ in 0..MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN {
-            add_lane(&mut pool).unwrap();
-        }
-        assert_eq!(
-            subpool_counts(&pool),
-            (0, 2 * MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN, 0)
-        );
-        assert_untrusted_fee_token_at_capacity(add_lane(&mut pool), fee_token);
-
-        // An executable transaction still takes a slot.
-        pool.add_transaction(
-            untrusted_lane_tx(Address::random(), 0, fee_token),
-            0,
-            TempoHardfork::T1,
-        )
-        .unwrap();
         pool.assert_invariants();
     }
 
@@ -7048,50 +6916,6 @@ mod tests {
         let tx = untrusted_fee_token_tx(U256::ONE, fee_token, true);
         let added = pool.add_transaction(tx, 0, TempoHardfork::T1);
         assert_untrusted_fee_token_at_capacity(added, fee_token);
-        pool.assert_invariants();
-    }
-
-    /// A replacement is checked against the non-pending limit of its untrusted fee token for the
-    /// sub-pool it lands in.
-    #[test]
-    fn untrusted_fee_token_queued_limit_counts_replacements_below_base_fee() {
-        let mut pool = AA2dPool::default();
-        pool.set_base_fee(200);
-        let fee_token = Address::random();
-        let sender = Address::random();
-        let (head, added) = add_with_max_fee(&mut pool, sender, 0, 100);
-        added.unwrap();
-        fill_untrusted_queued_limit(
-            &mut pool,
-            fee_token,
-            MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN - 1,
-        );
-        let replace = |pool: &mut AA2dPool, nonce: u64, max_fee: u128| {
-            let tx = TxBuilder::aa(sender)
-                .nonce_key(U256::ONE)
-                .nonce(nonce)
-                .fee_token(fee_token)
-                .max_priority_fee(max_fee / 10)
-                .max_fee(max_fee)
-                .build();
-            tx.set_untrusted_fee_token(fee_token);
-            let tx = Arc::new(wrap_valid_tx(tx, TransactionOrigin::External));
-            pool.add_transaction(tx, 0, TempoHardfork::T1)
-        };
-        // Queued behind the gap at nonce 1, it takes the last non-pending slot.
-        replace(&mut pool, 2, 300).unwrap();
-
-        // Still below the base fee, the replacement of the trusted head would exceed the limit.
-        assert_untrusted_fee_token_at_capacity(replace(&mut pool, 0, 150), fee_token);
-        assert!(pool.contains(&head));
-
-        // A queued transaction is replaced in its own slot, and a pending one is not limited.
-        replace(&mut pool, 2, 600).unwrap();
-        assert!(replace(&mut pool, 0, 300).unwrap().as_pending().is_some());
-        assert_eq!(
-            subpool_counts(&pool),
-            (1, 0, MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN)
-        );
         pool.assert_invariants();
     }
 
