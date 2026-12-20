@@ -464,16 +464,6 @@ impl AA2dPool {
                     .by_id
                     .get(&AA2dTransactionId::new(tx_id.seq_id, tx_id.nonce - 1))
                     .is_some_and(|tx| tx.is_pending()));
-        if let Some(fee_token) = self.txs_by_untrusted_fee_token.at_capacity(
-            &transaction.transaction,
-            pending,
-            self.by_id.get(&tx_id).map(Arc::as_ref),
-        ) {
-            return Err(PoolError::new(
-                *transaction.hash(),
-                PoolErrorKind::SpammerExceededCapacity(fee_token),
-            ));
-        }
 
         // At the per-authority limit, the on-chain nonce of a lane whose transactions wait behind
         // a gap is still added, which makes them executable, in place of the lane's highest nonce.
@@ -502,11 +492,27 @@ impl AA2dPool {
                 at_capacity.peek().is_some()
                     && at_capacity.all(|authority| freed.contains(&Some(authority)))
             });
-            let highest = highest.map(|(id, _)| *id);
-            highest.and_then(|id| self.remove_transaction_by_id(&id))
+            highest.map(|(id, _)| *id)
         } else {
             None
         };
+
+        // A replaced or evicted transaction frees its slot.
+        if let Some(fee_token) = self.txs_by_untrusted_fee_token.at_capacity(
+            &transaction.transaction,
+            pending,
+            self.by_id
+                .get(&tx_id)
+                .or(evicted.and_then(|id| self.by_id.get(&id)))
+                .map(Arc::as_ref),
+        ) {
+            return Err(PoolError::new(
+                *transaction.hash(),
+                PoolErrorKind::SpammerExceededCapacity(fee_token),
+            ));
+        }
+
+        let evicted = evicted.and_then(|id| self.remove_transaction_by_id(&id));
         if evicted.is_some() {
             self.metrics.inc_removed(1);
         }
@@ -7086,6 +7092,36 @@ mod tests {
             subpool_counts(&pool),
             (1, 0, MAX_QUEUED_TXS_PER_UNTRUSTED_FEE_TOKEN)
         );
+        pool.assert_invariants();
+    }
+
+    /// At the per-authority limit, filling a nonce gap in place of the lane's highest nonce keeps
+    /// the untrusted fee token's count when both pay with it.
+    #[test]
+    fn untrusted_fee_token_limit_counts_authority_limit_gap_fill() {
+        let mut pool = authority_limit_pool(2);
+        let fee_token = Address::random();
+        let sender = Address::random();
+        let lane = [1, 2].map(|nonce| untrusted_lane_tx(sender, nonce, fee_token));
+        let lane_hashes = lane.each_ref().map(|tx| *tx.hash());
+        for tx in lane {
+            pool.add_transaction(tx, 0, TempoHardfork::T1).unwrap();
+        }
+        for _ in 2..MAX_TXS_PER_UNTRUSTED_FEE_TOKEN {
+            let tx = untrusted_fee_token_tx(U256::ZERO, fee_token, true);
+            pool.add_transaction(tx, 0, TempoHardfork::T1).unwrap();
+        }
+
+        let added = pool
+            .add_transaction(
+                untrusted_lane_tx(sender, 0, fee_token),
+                0,
+                TempoHardfork::T1,
+            )
+            .unwrap();
+        let added = added.as_pending().unwrap();
+        assert_eq!(hashes(added.promoted.clone()), [lane_hashes[0]]);
+        assert_eq!(hashes(added.discarded.clone()), [lane_hashes[1]]);
         pool.assert_invariants();
     }
 
