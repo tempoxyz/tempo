@@ -521,10 +521,12 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
     // before engine calls fail.
     let cancel_consensus = shutdown_token.clone().drop_guard();
     let launcher_token = shutdown_token.clone();
+    // Separate from `shutdown_token`, so that consensus keeps running while RPC drains.
+    let signal_token = CancellationToken::new();
     cli.run_with_components::<TempoNode>(components, async move |builder, args| {
         let _cancel_consensus = cancel_consensus;
         tokio::spawn({
-            let token = launcher_token.clone();
+            let token = signal_token.clone();
             async move {
                 match shutdown_signal().await {
                     Ok(()) => info!("received shutdown signal"),
@@ -640,7 +642,7 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         let NodeHandle {
             node,
             node_exit_future,
-        } = match launch_unless_cancelled(&launcher_token, tempo_node_launcher::launch(builder
+        } = match launch_unless_cancelled(&signal_token, tempo_node_launcher::launch(builder
             .node(tempo_node)
             .apply(|mut builder: WithLaunchContext<_>| {
                 // Uncertified follower mode: set debug RPC when certification is off
@@ -772,7 +774,7 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                 tracing::info!("consensus node exited");
                 true
             }
-            () = launcher_token.cancelled() => false,
+            () = signal_token.cancelled() => false,
         };
         // Drain RPC while the engine still runs, so in-flight calls are answered instead of reset.
         if rpc_server_handle.clone().stop().is_ok()
