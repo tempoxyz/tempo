@@ -343,7 +343,8 @@ async fn test_block_building_more_txs_than_fit() -> eyre::Result<()> {
 
     // Create many transactions to test handling of large transaction pools
     // Use multiple payment senders to avoid per-account in-flight limit
-    let num_payment_senders: usize = 30; // Use 30 different wallets for payment txs
+    // Every transaction pays with the same untrusted fee token, so they must fit its pool limit.
+    let num_payment_senders: usize = 20; // Use 20 different wallets for payment txs
     let payment_txs_per_sender: usize = 10; // Each sends 10 txs (within in-flight limit)
     let num_payment_txs = num_payment_senders * payment_txs_per_sender;
     let num_non_payment_txs: usize = 30;
