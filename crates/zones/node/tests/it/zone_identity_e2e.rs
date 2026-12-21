@@ -1089,11 +1089,19 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     assert_eq!(body["result"], serde_json::json!(submitted_tx), "{body}");
     let submitted = PendingTransactionBuilder::new(alice.provider.root().clone(), submitted_tx);
     assert_eq!(mine(&mut fixture, &zone, vec![submitted]).await?, [true]);
+    // Alice's provider caches her nonce, which the reader's submission just used.
+    let alice = Party::new(&zone, 163);
     assert_eq!(filter_changes().await?, [submitted_tx]);
-    let Some(Ok(Message::Text(notification))) = next_ws_message(&mut reader_ws).await? else {
-        eyre::bail!("expected a log notification");
+    // `polled_tx` emits more than one matching log, and only its first was consumed above.
+    let notification = loop {
+        let Some(Ok(Message::Text(notification))) = next_ws_message(&mut reader_ws).await? else {
+            eyre::bail!("expected a log notification");
+        };
+        let notification = serde_json::from_str::<serde_json::Value>(&notification)?;
+        if notification["params"]["result"]["transactionHash"] != serde_json::json!(polled_tx) {
+            break notification;
+        }
     };
-    let notification = serde_json::from_str::<serde_json::Value>(&notification)?;
     assert_eq!(
         notification["params"]["result"]["transactionHash"],
         serde_json::json!(submitted_tx),

@@ -1690,6 +1690,11 @@ where
                 .await
                 .map_err(map_send_raw_transaction_error)?;
 
+            // Read access may have been revoked while waiting for inclusion.
+            if self.read_access(auth.caller, receipt.from())?.is_none() {
+                return Err(JsonRpcError::transaction_rejected());
+            }
+
             receipt = zone_rpc::filter::filter_receipt_logs(receipt);
 
             to_raw(&receipt)
