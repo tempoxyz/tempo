@@ -13,7 +13,7 @@
 ### Patch Changes
 
 - The T15 `ZonePortal` runtime's `calculateDepositFee()` returns the operational fee alone inside a withdrawal callback whose premium-exempt deposit is still unused, matching what that deposit is charged. The T15 runtime and the dev genesis that embeds it are regenerated. (by @0xrusowsky, [#9514](https://github.com/tempoxyz/tempo/pull/9514))
-- Added portal transfer opt-in controls, contract bindings, and the T15 portal runtime. Updated development genesis bytecode and hardened zone transfer admission checks. (by @adityapk00, [#8549](https://github.com/tempoxyz/tempo/pull/8549))
+- Added portal transfer opt-in controls, contract bindings, and the T15 portal runtime. Updated development genesis bytecode and hardened zone transfer admission checks. The opt-in controls (`transfersEnabled`, `setTransfersEnabled`, `TransfersEnabledUpdated`) were removed again before this release ([#9752](https://github.com/tempoxyz/tempo/pull/9752)). (by @adityapk00, [#8549](https://github.com/tempoxyz/tempo/pull/8549))
 - Moved function-local `use`s to module scope. No public API or behavior changes. (by @joshieDo, [#8920](https://github.com/tempoxyz/tempo/pull/8920))
 - Added the `T15` hardfork with no public-network activation; dev and test genesis activate it at genesis. (by Alexey Shekhirin, [#8706](https://github.com/tempoxyz/tempo/pull/8706))
 - Added the `T16` hardfork with no public-network activation; dev and test genesis activate it at genesis. (by Alexey Shekhirin, [#8706](https://github.com/tempoxyz/tempo/pull/8706))
@@ -23,6 +23,8 @@
 - `ZonePortal.retireAddressVersionsBelow` now reverts once the `AccessPolicy` abdication takes effect, as TIP-1094 specifies. The T15 runtime and the dev genesis that embeds it are regenerated. (by @Rjected, [#9865](https://github.com/tempoxyz/tempo/pull/9865))
 
 ## `tempo-chainspec@1.16.0`
+
+_Tagged but not published to crates.io; these changes first shipped in `1.17.0`._
 
 ### Minor Changes
 
@@ -42,8 +44,11 @@
 
 ## `tempo-chainspec@1.10.1`
 
+_Tagged but not published to crates.io; these changes first shipped in `1.11.0`._
 
 ## `tempo-chainspec@1.10.0`
+
+_Tagged but not published to crates.io; these changes first shipped in `1.11.0`._
 
 ### Minor Changes
 
@@ -51,8 +56,11 @@
 
 ## `tempo-chainspec@1.9.1`
 
+_Tagged but not published to crates.io; these changes first shipped in `1.11.0`._
 
 ## `tempo-chainspec@1.9.0`
+
+_Tagged but not published to crates.io; these changes first shipped in `1.11.0`._
 
 ### Minor Changes
 
