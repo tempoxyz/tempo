@@ -14,7 +14,10 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: write
+      id-token: write # secure-runner
     steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
       - name: Request the standard PR image build
         env:
           GH_TOKEN: ${{ github.token }}
