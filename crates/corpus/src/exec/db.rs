@@ -4,10 +4,7 @@ use crate::{
     code,
     types::{Change, CodeChange, Delta, InfoChange, Input},
 };
-use alloy_primitives::{
-    Address, B256, Bytes, KECCAK256_EMPTY, U256,
-    map::{AddressMap, AddressSet, B256Set},
-};
+use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
 use evm2::{
     bytecode::Bytecode,
     evm::{AccountInfo, Database},
@@ -16,7 +13,7 @@ use evm2::{
 use parking_lot::Mutex;
 use schnellru::{ByLength, LruMap};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     sync::{Arc, LazyLock},
 };
@@ -54,10 +51,10 @@ fn analyzed(hash: B256) -> Result<Bytecode, Missing> {
 /// Changes applied on top of an input's pre-state, such as earlier transactions' deltas.
 #[derive(Clone, Debug, Default)]
 pub struct Overlay {
-    accounts: AddressMap<Option<AccountInfo>>,
+    accounts: HashMap<Address, Option<AccountInfo>>,
     storage: HashMap<(Address, U256), U256>,
-    wiped: AddressSet,
-    code: B256Set,
+    wiped: HashSet<Address>,
+    code: HashSet<B256>,
 }
 
 /// The canonical state before an input's block, plus applied deltas. Executors read it by

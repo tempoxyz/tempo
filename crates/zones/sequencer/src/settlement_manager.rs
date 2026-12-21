@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use alloy_primitives::{Address, B256, U256, keccak256, map::B256Map};
+use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_provider::{DynProvider, Provider as _};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolValue as _;
@@ -294,7 +294,7 @@ fn settlement_attestation(
 
 #[derive(Clone, Default)]
 struct PendingSettlements {
-    senders: Arc<Mutex<B256Map<Weak<mpsc::UnboundedSender<SignedSettlementAttestation>>>>>,
+    senders: Arc<Mutex<HashMap<B256, Weak<mpsc::UnboundedSender<SignedSettlementAttestation>>>>>,
 }
 
 impl PendingSettlements {

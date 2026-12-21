@@ -4,7 +4,7 @@
 //! Execution output is discarded; only L1 reads populate the cache shared with canonical execution.
 
 use crate::builder::build_advance_tempo_tx_owned;
-use alloy_primitives::{Address, B256, map::AddressSet};
+use alloy_primitives::{Address, B256, map::HashSet};
 use futures::{
     FutureExt as _, StreamExt as _,
     future::{AbortHandle, Abortable, ready},
@@ -326,7 +326,7 @@ impl L1StoragePrewarmer {
         };
         let task = async move {
             let provider = &provider;
-            let mut fetched = AddressSet::default();
+            let mut fetched = HashSet::<Address>::default();
             stream::poll_fn(move |cx| accounts.poll_recv(cx))
                 .filter(move |account| ready(fetched.insert(*account)))
                 .for_each_concurrent(MAX_COMMITMENT_FETCHES, |account| async move {

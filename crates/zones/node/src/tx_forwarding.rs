@@ -1,9 +1,12 @@
 //! Raw transaction propagation and replica pool admission.
 
-use std::time::Duration;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use alloy_eips::eip2718::Encodable2718 as _;
-use alloy_primitives::map::{B256Map, B256Set};
+use alloy_primitives::B256;
 use reth_transaction_pool::{
     NewTransactionEvent, PoolTransaction, TransactionOrigin, TransactionPool, error::PoolErrorKind,
 };
@@ -38,7 +41,7 @@ pub(crate) async fn forward_new_transactions<P>(
     P: TransactionPool<Transaction = TempoPooledTransaction>,
 {
     // Retry state is bounded by live txpool membership and pruned on each reconciliation tick.
-    let mut retry_at = B256Map::default();
+    let mut retry_at = HashMap::new();
     let mut reconciliation = tokio::time::interval(RECONCILIATION_INTERVAL);
     reconciliation.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -112,13 +115,13 @@ fn try_queue_transaction(
 fn reconcile_txpool<P>(
     pool: &P,
     commands: &mpsc::Sender<P2pCommand>,
-    retry_at: &mut B256Map<Instant>,
+    retry_at: &mut HashMap<B256, Instant>,
 ) -> bool
 where
     P: TransactionPool<Transaction = TempoPooledTransaction>,
 {
     let mut transactions = pool.get_transactions_by_origin(TransactionOrigin::Local);
-    let live_hashes: B256Set = transactions.iter().map(|tx| *tx.hash()).collect();
+    let live_hashes: HashSet<_> = transactions.iter().map(|tx| *tx.hash()).collect();
     retry_at.retain(|hash, _| live_hashes.contains(hash));
 
     // Always give transactions discovered by the pool scan their first forwarding attempt before
@@ -200,10 +203,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{collections::HashMap, time::Duration};
 
     use alloy_eips::eip2718::Encodable2718 as _;
-    use alloy_primitives::{Address, B256, TxKind, map::B256Map};
+    use alloy_primitives::{Address, B256, TxKind};
     use alloy_signer::SignerSync as _;
     use alloy_signer_local::PrivateKeySigner;
     use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
@@ -406,7 +409,7 @@ mod tests {
             .iter()
             .take(transactions.len() - 1)
             .map(|transaction| (*transaction.hash(), tokio::time::Instant::now()))
-            .collect::<B256Map<_>>();
+            .collect::<HashMap<_, _>>();
         let (commands, mut command_rx) = tokio::sync::mpsc::channel(1);
 
         assert!(reconcile_txpool(&pool, &commands, &mut retry_at));

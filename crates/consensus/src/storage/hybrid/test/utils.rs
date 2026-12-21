@@ -20,7 +20,7 @@ use std::{
 };
 
 use alloy_consensus::{Header, Sealable as _};
-use alloy_primitives::{B256, map::B256Map};
+use alloy_primitives::B256;
 use commonware_consensus::Heightable as _;
 use commonware_runtime::{Clock, Metrics, Spawner, Storage, buffer::paged::CacheRef};
 use commonware_storage::{archive::prunable, translator::TwoCap};
@@ -98,9 +98,9 @@ pub(in crate::storage) fn make_chain(start: u64, count: usize) -> Vec<Block> {
 #[derive(Clone, Default)]
 pub(in crate::storage::hybrid) struct StubProvider {
     by_number: Arc<Mutex<HashMap<u64, Block>>>,
-    by_hash: Arc<Mutex<B256Map<Block>>>,
+    by_hash: Arc<Mutex<HashMap<B256, Block>>>,
     headers_by_number: Arc<Mutex<HashMap<u64, TempoHeader>>>,
-    headers_by_hash: Arc<Mutex<B256Map<TempoHeader>>>,
+    headers_by_hash: Arc<Mutex<HashMap<B256, TempoHeader>>>,
     fail: Arc<AtomicBool>,
     /// Reth's finalized block height. `None` means reth has not yet
     /// finalized anything (fresh chain). Drives [`Hybrid`]'s cache

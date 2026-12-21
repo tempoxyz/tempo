@@ -13,10 +13,7 @@ use crate::utils::{
     spawn_sequencer_with_config, start_real_p2p_cluster, wait_all_at,
 };
 use alloy::{
-    primitives::{
-        Address, B256, Bytes, U256,
-        map::{AddressMap, B256Map},
-    },
+    primitives::{Address, B256, Bytes, U256},
     providers::Provider,
     signers::SignerSync as _,
     sol_types::{SolCall, SolStruct as _},
@@ -25,7 +22,7 @@ use alloy_consensus::Transaction;
 use eyre::WrapErr as _;
 use futures::future::try_join_all;
 use k256::{AffinePoint, ProjectivePoint, Scalar};
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 use tempo_alloy::test_utils::CallBuilderExt;
 use tempo_contracts::{
     precompiles::{ITIP20, ITIP403Registry, ITIP403Registry::PolicyType},
@@ -627,9 +624,8 @@ async fn test_many_concurrent_withdrawals_are_batched() -> eyre::Result<()> {
         "each requested withdrawal should be processed exactly once"
     );
 
-    let mut withdrawals_per_recipient =
-        AddressMap::with_capacity_and_hasher(ACCOUNT_COUNT as usize, Default::default());
-    let mut withdrawals_per_transaction = B256Map::default();
+    let mut withdrawals_per_recipient = HashMap::with_capacity(ACCOUNT_COUNT as usize);
+    let mut withdrawals_per_transaction = HashMap::new();
 
     for (event, log) in processed {
         assert_eq!(event.token, PATH_USD_ADDRESS);

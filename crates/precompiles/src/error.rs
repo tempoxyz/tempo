@@ -4,11 +4,14 @@
 //! ABI-selector-based decoder registry for mapping raw revert bytes back to
 //! typed error variants.
 
-use std::sync::{Arc, LazyLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+};
 
 use crate::{storage_credits::StorageCreditsErr, tip20::TIP20Error};
 use alloy::{
-    primitives::{Bytes, FixedBytes, U256, map::SelectorMap},
+    primitives::{Bytes, FixedBytes, Selector, U256},
     sol_types::{Panic, PanicKind, SolError, SolInterface},
 };
 use evm2::{
@@ -426,13 +429,14 @@ pub struct DecodedTempoPrecompileError<'a> {
 }
 
 /// Maps ABI error selectors to their decoder functions.
-pub type TempoPrecompileErrorRegistry = SelectorMap<
+pub type TempoPrecompileErrorRegistry = HashMap<
+    Selector,
     Box<dyn for<'a> Fn(&'a [u8]) -> Option<DecodedTempoPrecompileError<'a>> + Send + Sync>,
 >;
 
 /// Builds a [`TempoPrecompileErrorRegistry`] mapping every known error selector to its decoder.
 pub fn error_decoder_registry() -> TempoPrecompileErrorRegistry {
-    let mut registry = TempoPrecompileErrorRegistry::default();
+    let mut registry: TempoPrecompileErrorRegistry = HashMap::new();
     add_errors_to_registry(&mut registry, TempoPrecompileError::StablecoinDEX);
     add_errors_to_registry(&mut registry, TempoPrecompileError::TIP20);
     add_errors_to_registry(&mut registry, TempoPrecompileError::TIP20Factory);
@@ -575,7 +579,7 @@ mod tests {
 
     #[test]
     fn test_add_errors_to_registry_populates_registry() {
-        let mut registry = TempoPrecompileErrorRegistry::default();
+        let mut registry: TempoPrecompileErrorRegistry = HashMap::new();
 
         assert!(registry.is_empty());
 

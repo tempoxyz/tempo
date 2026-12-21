@@ -13,10 +13,7 @@ use alloy_consensus::{
     transaction::{Recovered, TxHashRef},
 };
 use alloy_eip7928::bal::Bal;
-use alloy_primitives::{
-    Address, B256, Bytes, U256,
-    map::{AddressMap, B256Map},
-};
+use alloy_primitives::{Address, B256, Bytes, U256};
 use bincode::Options;
 use evm2::evm::Database;
 use eyre::{OptionExt, WrapErr};
@@ -30,7 +27,10 @@ use reth_execution_types::StateUpdate;
 use reth_primitives_traits::{Account, RecoveredBlock};
 use reth_trie_common::bundle_state::{AccountInfoRevert, BundleState, RevertToSlot};
 use serde::de::DeserializeOwned;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 use tempo_evm::{ExecutorState, TempoBlockExecutor, TempoEvmConfig};
 use tempo_precompiles::storage::StorageAction;
 use tempo_primitives::{Block, TempoPrimitives, TempoTxEnvelope};
@@ -62,7 +62,7 @@ fn drain(updates: &Updates) -> Vec<StateUpdate> {
 
 /// Converts committed updates into ordered stored commits. New code comes from `contracts`
 /// or the shared code cache.
-fn delta(updates: Vec<StateUpdate>, contracts: &B256Map<Bytes>) -> eyre::Result<Delta> {
+fn delta(updates: Vec<StateUpdate>, contracts: &HashMap<B256, Bytes>) -> eyre::Result<Delta> {
     let mut delta = Delta::default();
     for update in updates {
         let mut commit = BTreeMap::new();
@@ -88,7 +88,7 @@ fn delta(updates: Vec<StateUpdate>, contracts: &B256Map<Bytes>) -> eyre::Result<
     Ok(delta)
 }
 
-fn contracts(bundle: &BundleState) -> B256Map<Bytes> {
+fn contracts(bundle: &BundleState) -> HashMap<B256, Bytes> {
     bundle
         .contracts
         .iter()
@@ -379,12 +379,12 @@ pub fn verify_changesets(
     number: u64,
 ) -> eyre::Result<()> {
     let reverts = bundle.reverts.last().ok_or_eyre("missing block reverts")?;
-    let mut accounts: AddressMap<Option<Account>> = changeset
+    let mut accounts: HashMap<Address, Option<Account>> = changeset
         .accounts
         .iter()
         .map(|(address, info)| (Address::from(*address), info.as_ref().map(|i| i.account())))
         .collect();
-    let mut storage: AddressMap<B256Map<U256>> = AddressMap::default();
+    let mut storage: HashMap<Address, HashMap<B256, U256>> = HashMap::new();
     for ((address, key), value) in &changeset.storage {
         storage
             .entry(Address::from(*address))

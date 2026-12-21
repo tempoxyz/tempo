@@ -613,7 +613,7 @@ mod tests {
         handlers::ZoneRpcApi,
         types::{BoxEyreFut, BoxFut, JsonRpcError, JsonRpcResponse, to_raw},
     };
-    use alloy_primitives::{Address, B256, Bytes, map::AddressMap};
+    use alloy_primitives::{Address, B256, Bytes};
     use axum::http::StatusCode;
     use p256::{ecdsa::SigningKey as P256SigningKey, elliptic_curve::rand_core::OsRng};
     use parking_lot::Mutex;
@@ -721,7 +721,7 @@ mod tests {
     #[derive(Default)]
     struct TestApi {
         key_infos: Mutex<HashMap<(Address, Address), KeyInfo>>,
-        commitments: Mutex<AddressMap<B256>>,
+        commitments: Mutex<HashMap<Address, B256>>,
         /// Whether the zone has not activated configurable accounts yet.
         before_t14: bool,
     }

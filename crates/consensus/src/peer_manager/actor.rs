@@ -422,7 +422,7 @@ mod tests {
     };
 
     use alloy_consensus::Header;
-    use alloy_primitives::{Address as AlloyAddress, B256, Keccak256, U256, map::AddressMap};
+    use alloy_primitives::{Address as AlloyAddress, B256, Keccak256, U256};
     use commonware_actor::Feedback;
     use commonware_codec::Encode as _;
     use commonware_cryptography::{
@@ -615,7 +615,7 @@ mod tests {
             Ok(())
         })?;
 
-        let mut storage_by_account = AddressMap::<Vec<(B256, U256)>>::default();
+        let mut storage_by_account = HashMap::<AlloyAddress, Vec<(B256, U256)>>::new();
         for (address, slot, value) in storage.into_storage() {
             storage_by_account
                 .entry(address)

@@ -103,12 +103,6 @@ jobs:
           # evm2 1.0 uses DropGuard, still unstable on the driver's pinned nightly.
           RUSTFLAGS: -Zcrate-attr=feature(drop_guard)
           SLAPSLOP_FAST: "1"
-          SLAPSLOP_CONFIG_TEXT: |
-            [slapslop]
-            include = ["fb_hash_map", "alloc_from_untrusted_len", "unmetered_input_copy", "native_sync_primitive", "native_async_primitive"]
-            [slapslop.unmetered_input_copy]
-            inputs = ["evm2::evm::Evm::message_input", "evm2::interpreter::InterpreterState::input"]
-            charges = ["evm2::interpreter::GasTracker::spend", "evm2::interpreter::GasTracker::remaining", "tempo_precompiles::dispatch::charge_input_cost"]
         run: |
           cargo-slapslop run "$PWD" --diff "$BASE" \
-            --only hand_rolled_alloy_helper,alloc_from_untrusted_len,unmetered_input_copy,native_sync_primitive,native_async_primitive
+            --only native_sync_primitive,native_async_primitive

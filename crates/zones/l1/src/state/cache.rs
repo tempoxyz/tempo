@@ -19,15 +19,12 @@
 //! - The [`L1StateProvider`](super::provider::L1StateProvider) writes RPC-fetched values on
 //!   cache miss, tagged with the block number that was requested.
 
-use alloy_primitives::{
-    Address, B256,
-    map::{AddressMap, AddressSet},
-};
+use alloy_primitives::{Address, B256, map::AddressSet};
 use derive_more::Deref;
 use parking_lot::Mutex;
 use schnellru::{Limiter, LruMap};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::RangeInclusive,
     sync::Arc,
 };
@@ -73,7 +70,7 @@ pub struct L1StateCacheInner {
     /// Bounded per-slot and per-account-commitment value histories, promoted as a unit on access.
     slots: LruMap<CacheKey, BTreeMap<u64, B256>, ByVersionCount>,
     /// Per-address block heights that prevent reuse across possible mutations.
-    invalidations: AddressMap<BTreeSet<u64>>,
+    invalidations: HashMap<Address, BTreeSet<u64>>,
     /// Total number of retained mutation barriers.
     invalidation_count: usize,
     /// Maximum number of mutation barriers retained before resetting.
@@ -97,7 +94,7 @@ impl L1StateCacheInner {
     fn with_limits(max_versions: usize, max_invalidations: usize) -> Self {
         Self {
             slots: LruMap::new(ByVersionCount::new(max_versions)),
-            invalidations: AddressMap::default(),
+            invalidations: HashMap::new(),
             invalidation_count: 0,
             max_invalidations,
             coverage: 0..=0,

@@ -4,10 +4,9 @@ use super::*;
 use crate::{
     EncryptionKeyRing, L1StateCache, metrics::L1SubscriberMetrics, state::EnabledTokenRegistry,
 };
-use alloy_primitives::map::AddressSet;
 use eyre::{OptionExt as _, WrapErr as _};
 use futures::stream;
-use std::ops::RangeInclusive;
+use std::{collections::HashSet, ops::RangeInclusive};
 use tempo_contracts::precompiles::{
     CONFIGURABLE_ACCOUNT_ADDRESS, IConfigurableAccount,
     ITIP20::{PauseStateUpdate, TransferPolicyUpdate},
@@ -486,7 +485,7 @@ const HTTP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis
 
 type L1ProcessedEvents = (
     L1PortalEvents,
-    AddressSet,
+    HashSet<Address>,
     Option<Vec<alloy_primitives::Log>>,
 );
 
@@ -1109,7 +1108,7 @@ where
         let block_number = block.number;
         let portal_address = self.config.portal_address;
         let mut portal_events = L1PortalEvents::default();
-        let mut invalidated = AddressSet::default();
+        let mut invalidated = HashSet::new();
         let mut portal_logs = self.config.retain_portal_evidence.then(Vec::new);
 
         for receipt in receipts {
@@ -1203,7 +1202,11 @@ where
     }
 
     /// Update the L1 state cache anchor to the latest ingested finalized block.
-    pub(crate) fn update_l1_state_anchor(&self, number: u64, invalidated_accounts: &AddressSet) {
+    pub(crate) fn update_l1_state_anchor(
+        &self,
+        number: u64,
+        invalidated_accounts: &HashSet<Address>,
+    ) {
         self.l1_state_cache
             .lock()
             .invalidate_and_set_anchor(number, invalidated_accounts.iter().copied());
