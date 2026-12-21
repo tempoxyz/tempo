@@ -215,21 +215,22 @@ fn is_log_visible(log: &Log, account: &Address) -> bool {
     log.topic0().is_some_and(|t| WHITELISTED_TOPICS.contains(t)) && is_caller_eligible(log, account)
 }
 
-/// Renumbers ordering fields on a sequence of logs so that
-/// `(transactionHash, logIndex)` is stable and per-tx, without leaking
+/// Redacts the ordering and transaction fields of a sequence of logs, without leaking
 /// how many other logs preceded them.
 ///
 /// `logIndex` restarts at `0` for each new tx and increments for each
 /// subsequent log within that same tx.
 /// `transactionIndex` is always zeroed to hide ordering within the block.
+/// `transactionHash` is cleared on every log except `WithdrawalRequested`, whose sender needs it
+/// to derive the withdrawal's `senderTag`.
 #[derive(Default)]
-pub struct LogOrderingRedactor {
+pub struct LogRedactor {
     current_tx: Option<B256>,
     next_index: u64,
 }
 
-impl LogOrderingRedactor {
-    /// Redact the ordering fields of a single already-visible log.
+impl LogRedactor {
+    /// Redact the ordering and transaction fields of a single already-visible log.
     pub fn redact(&mut self, mut log: Log) -> Log {
         if self.current_tx != log.transaction_hash {
             self.current_tx = log.transaction_hash;
@@ -238,13 +239,16 @@ impl LogOrderingRedactor {
         log.transaction_index = Some(0);
         log.log_index = Some(self.next_index);
         self.next_index += 1;
+        if log.topic0() != Some(&WITHDRAWAL_REQUESTED_TOPIC) {
+            log.transaction_hash = None;
+        }
         log
     }
 }
 
-/// Filters logs to `scope`'s, renumbering the `log_index` via [`LogOrderingRedactor`].
+/// Filters logs to `scope`'s, renumbering the `log_index` via [`LogRedactor`].
 pub fn filter_logs(logs: Vec<Log>, scope: LogScope) -> Vec<Log> {
-    let mut redactor = LogOrderingRedactor::default();
+    let mut redactor = LogRedactor::default();
     logs.into_iter()
         .filter(|log| scope.includes(log))
         .map(|log| redactor.redact(log))
@@ -805,21 +809,38 @@ mod tests {
             ordering,
             vec![
                 // tx A: renumbered 0, 1 among the caller's visible logs.
-                (Some(tx_a), Some(0), Some(0)),
-                (Some(tx_a), Some(0), Some(1)),
+                (None, Some(0), Some(0)),
+                (None, Some(0), Some(1)),
                 // tx B: restarts at 0.
-                (Some(tx_b), Some(0), Some(0)),
+                (None, Some(0), Some(0)),
             ]
         );
+    }
+
+    #[test_case(ZONE_OUTBOX_ADDRESS, WITHDRAWAL_REQUESTED_TOPIC => Some(B256::with_last_byte(0xaa)))]
+    #[test_case(Address::ZERO, TRANSFER_TOPIC => None)]
+    #[test_case(Address::ZERO, APPROVAL_TOPIC => None)]
+    fn redact_keeps_tx_hash_only_on_withdrawal_requested(
+        emitter: Address,
+        topic0: B256,
+    ) -> Option<B256> {
+        let caller = Address::with_last_byte(1);
+        let other = Address::with_last_byte(2);
+        let log = make_log_in_tx(
+            emitter,
+            vec![topic0, other.into_word(), caller.into_word()],
+            B256::with_last_byte(0xaa),
+            3,
+        );
+        filter_logs(vec![log], LogScope::Account(caller))[0].transaction_hash
     }
 
     #[test]
     fn log_ordering_is_consistent_between_batch_and_stream() {
         // The same visible logs numbered once via `filter_logs` (the batch
-        // `eth_getLogs` path) and once by driving `LogOrderingRedactor` a log at a
+        // `eth_getLogs` path) and once by driving `LogRedactor` a log at a
         // time (the `eth_subscribe("logs")` stream path) must agree, so a log's
-        // `(transactionHash, logIndex)` is identical regardless of which RPC
-        // surfaced it.
+        // redacted fields are identical regardless of which RPC surfaced it.
         let caller = Address::with_last_byte(1);
         let other = Address::with_last_byte(2);
         let tx_a = B256::with_last_byte(0xaa);
@@ -849,7 +870,7 @@ mod tests {
         let batch = filter_logs(visible.clone(), LogScope::Account(caller));
 
         // Mirror the WS stream: filter, then feed survivors one at a time.
-        let mut redactor = LogOrderingRedactor::default();
+        let mut redactor = LogRedactor::default();
         let streamed: Vec<Log> = visible
             .into_iter()
             .filter(|log| is_log_visible(log, &caller))
