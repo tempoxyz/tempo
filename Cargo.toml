@@ -249,6 +249,7 @@ reth-cli-commands = { git = "https://github.com/paradigmxyz/reth", rev = "68bff6
 reth-cli-runner = { git = "https://github.com/paradigmxyz/reth", rev = "68bff693a84f95b57159ba9f8a4e4e108e5f1aae" }
 reth-cli-util = { git = "https://github.com/paradigmxyz/reth", rev = "68bff693a84f95b57159ba9f8a4e4e108e5f1aae" }
 reth-codecs = { version = "0.9.0", default-features = false, features = ["account-ext"] }
+reth-concurrency = { git = "https://github.com/paradigmxyz/reth", rev = "68bff693a84f95b57159ba9f8a4e4e108e5f1aae" }
 reth-consensus = { git = "https://github.com/paradigmxyz/reth", rev = "68bff693a84f95b57159ba9f8a4e4e108e5f1aae" }
 reth-consensus-common = { git = "https://github.com/paradigmxyz/reth", rev = "68bff693a84f95b57159ba9f8a4e4e108e5f1aae" }
 reth-db = { git = "https://github.com/paradigmxyz/reth", rev = "68bff693a84f95b57159ba9f8a4e4e108e5f1aae" }
