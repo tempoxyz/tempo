@@ -35,7 +35,9 @@ env:
 jobs:
   rpc-tests:
     name: rpc-tests (${{ matrix.network }})
-    runs-on: runs-on=${{ github.run_id }}-rpc-tests-${{ github.run_attempt }}-${{ strategy.job-index }}/runner=16cpu-linux-x64/family=m8i/volume=180gb:gp3:250mbs:8000iops
+    runs-on: runs-on=${{ github.run_id }}-rpc-tests-${{ github.run_attempt }}-${{ strategy.job-index }}/runner=16cpu-linux-x64/family=m8i/volume=180gb:gp3:250mbs:8000iops/extras=s3-cache
+    env:
+      CARGO_INCREMENTAL: "0"
     timeout-minutes: 30
     permissions:
       id-token: write
@@ -53,6 +55,11 @@ jobs:
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           deploy-on-self-hosted-vm: true
+
+      - name: Configure RunsOn cache
+        uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670 # v2.7.1
+        with:
+          remote_cache: sccache
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
