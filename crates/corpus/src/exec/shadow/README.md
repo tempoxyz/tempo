@@ -22,9 +22,10 @@ includes a watched address, including internal reads and newly created contracts
 
 `--shadow-report PATH` writes JSON before `--fail-on-findings` takes effect. Each block
 counts once in `blocks` and once per watched address touched in `contracts`. All zeros
-mean no coverage. A transaction finding or incomplete comparison applies only to
-addresses that transaction read or changed canonically. Multiple touches take the
-worst verdict. Pre- and post-block differences apply to the changed addresses.
+mean no coverage. State differences count at the changed address, including writes
+only the candidate made. A transaction finding or incomplete comparison also applies
+to watched addresses that transaction read or changed canonically. Each address takes
+its worst verdict. Skipped header checks count as expected for all watched addresses.
 A failed block boundary affects all watched addresses in that block. Uncaptured
 state is inconclusive and other execution failures are findings.
 

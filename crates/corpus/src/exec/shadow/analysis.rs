@@ -25,7 +25,8 @@ pub(super) const MAX_SAMPLES: usize = 8;
 #[derive(Debug, Default)]
 pub(super) struct Report {
     pub unexplained: usize,
-    issues: BTreeMap<Address, (ReplayOutcome, Boundary)>,
+    header_checks_skipped: bool,
+    outcomes: BTreeMap<Address, (ReplayOutcome, Boundary)>,
     pub expected: BTreeMap<&'static str, usize>,
     pub boundaries_evaluated: usize,
     pub boundaries_not_evaluated: usize,
@@ -45,7 +46,7 @@ impl Report {
         let mut worst = covered;
         for (address, outcome) in watched {
             *outcome = self
-                .issues
+                .outcomes
                 .get(address)
                 .map_or(covered, |&(issue, _)| covered.max(issue));
             worst = worst.max(*outcome);
@@ -59,6 +60,8 @@ impl Report {
             ReplayOutcome::Findings
         } else if self.boundaries_not_evaluated > 0 {
             outcome.max(ReplayOutcome::Inconclusive)
+        } else if !self.expected.is_empty() {
+            outcome.max(ReplayOutcome::Expected)
         } else {
             outcome
         }
@@ -73,7 +76,7 @@ impl Report {
             ReplayOutcome::Findings
         } else if evidence.pre_block.is_none() || evidence.post_block.is_none() {
             ReplayOutcome::Inconclusive
-        } else if !self.expected.is_empty() {
+        } else if self.header_checks_skipped {
             ReplayOutcome::Expected
         } else {
             ReplayOutcome::Match
@@ -86,6 +89,7 @@ impl Report {
         evidence: &Evidence,
         rules: &[&Expectation],
         block: &RecoveredBlock<Block>,
+        watched: &BTreeMap<Address, ReplayOutcome>,
     ) -> Self {
         let mut report = Self::default();
         // The candidate's verdict on a skipped header check is assumed, so it counts as expected.
@@ -93,12 +97,14 @@ impl Report {
             .iter()
             .filter(|rule| matches!(rule.check, Check::SkipHeaderChecks))
         {
+            report.header_checks_skipped = true;
             *report.expected.entry(rule.id).or_default() += 1;
         }
         let base_fee = block.header().base_fee_per_gas();
         let context = |boundary| Context {
             boundary,
             evidence,
+            watched,
             base_fee,
             tx: match boundary {
                 Boundary::Transaction(index) => block.body().transactions.get(index),
@@ -161,14 +167,15 @@ impl Report {
     fn attribute(&mut self, evidence: &Evidence, index: usize, outcome: ReplayOutcome) {
         if let Some(touched) = evidence.touched.get(&index) {
             for &address in touched {
-                let issue = self
-                    .issues
-                    .entry(address)
-                    .or_insert((outcome, Boundary::Transaction(index)));
-                if outcome > issue.0 {
-                    *issue = (outcome, Boundary::Transaction(index));
-                }
+                self.attribute_address(address, Boundary::Transaction(index), outcome);
             }
+        }
+    }
+
+    fn attribute_address(&mut self, address: Address, boundary: Boundary, outcome: ReplayOutcome) {
+        let current = self.outcomes.entry(address).or_insert((outcome, boundary));
+        if outcome > current.0 {
+            *current = (outcome, boundary);
         }
     }
 
@@ -193,17 +200,18 @@ impl Report {
         let rule_id = rules
             .iter()
             .find_map(|rule| rule.accepts(ctx, &field).map(|()| rule.id));
-        match rule_id {
-            Some(id) => *self.expected.entry(id).or_default() += 1,
-            None => {
-                self.unexplained += 1;
-                if matches!(ctx.boundary, Boundary::PreBlock | Boundary::PostBlock)
-                    && let Some(address) = field.address
-                {
-                    self.issues
-                        .insert(address, (ReplayOutcome::Findings, ctx.boundary));
-                }
-            }
+        let outcome = if let Some(id) = rule_id {
+            *self.expected.entry(id).or_default() += 1;
+            ReplayOutcome::Expected
+        } else {
+            self.unexplained += 1;
+            ReplayOutcome::Findings
+        };
+        // A candidate can write an address that the canonical transaction never reached.
+        if let Some(address) = field.address
+            && ctx.watched.contains_key(&address)
+        {
+            self.attribute_address(address, ctx.boundary, outcome);
         }
         // Rank by metadata before formatting: only retained samples allocate strings.
         let key = (rule_id.is_some(), ctx.boundary, field);

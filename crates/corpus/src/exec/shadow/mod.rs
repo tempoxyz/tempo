@@ -102,7 +102,7 @@ impl ShadowReplayer {
         self.replay_watched(input, block, executed, &mut BTreeMap::new())
     }
 
-    /// Reports transaction issues only for addresses those transactions accessed canonically.
+    /// Reports state differences at watched addresses and transaction issues at canonical accesses.
     /// Pass the watched subset of the block witness. Each value receives its verdict, and
     /// the worst is returned. An empty map compares the whole block as in [`Self::replay`].
     /// A skipped block returns `None` and leaves the map unchanged.
@@ -125,7 +125,7 @@ impl ShadowReplayer {
             .iter()
             .any(|rule| matches!(rule.check, Check::SkipHeaderChecks));
         let evidence = self.execute(input, block, executed, check_header, watched)?;
-        let report = Report::analyze(&evidence, &rules, block);
+        let report = Report::analyze(&evidence, &rules, block, watched);
         let outcome = report.watched_outcome(&evidence, watched);
         if matches!(outcome, ReplayOutcome::Match | ReplayOutcome::Expected) {
             debug!(target: "shadow_replay", ?outcome, ?report, "Shadow replay completed without findings");
