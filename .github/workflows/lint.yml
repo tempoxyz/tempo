@@ -55,7 +55,7 @@ jobs:
     name: clippy
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: depot-ubuntu-latest-32
+    runs-on: runs-on=${{ github.run_id }}-clippy-${{ github.run_attempt }}/runner=32cpu-linux-x64/family=m8i/volume=200gb:gp3:250mbs:8000iops
     timeout-minutes: 60
     env:
       # Limit peak memory while linting the combined Tempo and Zones workspace.
@@ -66,6 +66,8 @@ jobs:
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          deploy-on-self-hosted-vm: true
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -149,7 +151,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true' && github.repository == 'tempoxyz/tempo'
     name: docs
-    runs-on: depot-ubuntu-latest-32
+    runs-on: runs-on=${{ github.run_id }}-docs-${{ github.run_attempt }}/runner=32cpu-linux-x64/family=m8i/volume=200gb:gp3:250mbs:8000iops
     timeout-minutes: 30
     permissions:
       contents: read
@@ -158,6 +160,8 @@ jobs:
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          deploy-on-self-hosted-vm: true
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

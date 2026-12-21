@@ -35,7 +35,7 @@ env:
 jobs:
   rpc-tests:
     name: rpc-tests (${{ matrix.network }})
-    runs-on: depot-ubuntu-latest-16
+    runs-on: runs-on=${{ github.run_id }}-rpc-tests-${{ github.run_attempt }}-${{ strategy.job-index }}/runner=16cpu-linux-x64/family=m8i/volume=180gb:gp3:250mbs:8000iops
     timeout-minutes: 30
     permissions:
       id-token: write
@@ -51,6 +51,8 @@ jobs:
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          deploy-on-self-hosted-vm: true
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
