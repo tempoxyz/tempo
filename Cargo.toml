@@ -39,6 +39,7 @@ members = [
   "crates/contracts",
   "crates/telemetry-util",
   "crates/transaction-pool",
+  "crates/transaction-pool-core",
   "crates/state-bloat",
   "xtask",
   "bin/tempo-zone",
@@ -240,6 +241,7 @@ tempo-contracts = { path = "crates/contracts", default-features = false, feature
 zone-primitives = { path = "crates/zones/primitives", default-features = false }
 tempo-telemetry-util = { path = "crates/telemetry-util", default-features = false }
 tempo-transaction-pool = { path = "crates/transaction-pool", default-features = false }
+tempo-transaction-pool-core = { path = "crates/transaction-pool-core" }
 tempo-validator-config = { path = "crates/validator-config", default-features = false }
 
 reth-basic-payload-builder = { git = "https://github.com/paradigmxyz/reth", rev = "68bff693a84f95b57159ba9f8a4e4e108e5f1aae" }
@@ -369,6 +371,7 @@ criterion = { package = "codspeed-criterion-compat", version = "4.6.0" }
 dashmap = "6"
 dirs-next = "2.0.0"
 derive_more = { version = "2.1.1", default-features = false }
+vstd = "=0.0.0-2026-12-20-0236"
 
 eyre = "0.6.12"
 futures = "0.3.31"

@@ -1,4 +1,7 @@
-use crate::tt_2d_pool::{AA2dTransactionId, AASequenceId};
+use crate::{
+    footprint::StateKey,
+    tt_2d_pool::{AA2dTransactionId, AASequenceId},
+};
 use alloy_consensus::{
     BlobTransactionValidationError, Transaction, crypto::RecoveryError, transaction::TxHashRef,
 };
@@ -82,6 +85,8 @@ pub struct TempoPooledTransaction {
     /// Stores `(fee_token, balance_slot)` so the payload builder's state-aware iterator
     /// can check if the fee payer's balance was modified without recomputing the keccak.
     fee_balance_slot: OnceLock<Option<(Address, U256)>>,
+    /// State read by the validation that admitted this transaction, when the pool records it.
+    footprint: OnceLock<Box<[StateKey]>>,
 }
 
 impl TempoPooledTransaction {
@@ -155,6 +160,7 @@ impl TempoPooledTransaction {
             key_authorization_signer_subject: OnceLock::new(),
             key_authorization_target_subject: OnceLock::new(),
             fee_balance_slot: OnceLock::new(),
+            footprint: OnceLock::new(),
         }
     }
 
@@ -454,10 +460,23 @@ impl TempoPooledTransaction {
             key_authorization_target_subject: self.key_authorization_target_subject.clone(),
             // Discard state-dependent caches before revalidation.
             fee_balance_slot: OnceLock::new(),
+            footprint: OnceLock::new(),
             key_expiry: OnceLock::new(),
             resolved_fee_token: OnceLock::new(),
             key_authorization_signer_subject: OnceLock::new(),
         }
+    }
+
+    /// Stores the state read by the validation that admitted this transaction.
+    pub(crate) fn set_footprint(&self, reads: Vec<StateKey>) {
+        let _ = self.footprint.set(reads.into_boxed_slice());
+    }
+
+    /// Returns the state read by the validation that admitted this transaction.
+    ///
+    /// `None` when the pool does not record reads.
+    pub(crate) fn footprint(&self) -> Option<&[StateKey]> {
+        self.footprint.get().map(|reads| &**reads)
     }
 
     /// Returns the fee token cached during transaction validation, if available.

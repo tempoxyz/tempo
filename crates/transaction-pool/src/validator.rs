@@ -1,6 +1,7 @@
 use crate::{
     AddressFilter,
     amm::AmmLiquidityCache,
+    footprint::{FootprintMode, RecordingDb},
     metrics::ValidationMetrics,
     state_cache::{StateCache, StateCacheDb},
     transaction::{TempoPoolTransactionError, TempoPooledTransaction},
@@ -103,6 +104,8 @@ pub struct TempoTransactionValidator<Client, EvmConfig = TempoEvmConfig> {
     pub(crate) amm_liquidity_cache: AmmLiquidityCache,
     /// Whether to skip the FeeAMM liquidity check during pool admission.
     pub(crate) disable_fee_amm_check: bool,
+    /// How the pool uses the state reads recorded during validation.
+    footprint_mode: FootprintMode,
     /// Minimum fee cap accepted by this chain's pool.
     minimum_fee_cap: u128,
     /// Addresses checked during pool admission; see [`AddressFilter`] for what it checks.
@@ -157,6 +160,7 @@ where
             max_tempo_authorizations,
             amm_liquidity_cache,
             disable_fee_amm_check: false,
+            footprint_mode: FootprintMode::Off,
             minimum_fee_cap: u128::from(TEMPO_T7_BASE_FEE_FLOOR),
             address_filter: AddressFilter::default(),
             cached_evm_env: parking_lot::RwLock::new(evm_env),
@@ -171,6 +175,17 @@ where
     pub const fn with_disable_fee_amm_check(mut self, disable: bool) -> Self {
         self.disable_fee_amm_check = disable;
         self
+    }
+
+    /// Configures how the pool uses the state reads recorded during validation.
+    pub const fn with_footprint_mode(mut self, mode: FootprintMode) -> Self {
+        self.footprint_mode = mode;
+        self
+    }
+
+    /// Returns how the pool uses the state reads recorded during validation.
+    pub const fn footprint_mode(&self) -> FootprintMode {
+        self.footprint_mode
     }
 
     /// Sets the minimum fee cap for chains with a custom protocol fee policy.
@@ -431,12 +446,6 @@ where
                     break;
                 }
             };
-            let db = StateCacheDb::new(
-                &cached_state,
-                StateProviderDatabase::new(
-                    (&state_provider as &dyn StateProvider).into_evm_state_provider(),
-                ),
-            );
             let mut evm_env = self
                 .cached_evm_env
                 .read()
@@ -444,17 +453,41 @@ where
                 .with_nonce_check_disabled();
             evm_env.version.features.remove(EvmFeatures::BASE_FEE_CHECK);
 
+            let record_reads = self.footprint_mode != FootprintMode::Off;
+            let reads = RefCell::new(Vec::new());
+            let new_evm = || {
+                let db = RecordingDb::new(
+                    record_reads.then_some(&reads),
+                    StateCacheDb::new(
+                        &cached_state,
+                        StateProviderDatabase::new(
+                            (&state_provider as &dyn StateProvider).into_evm_state_provider(),
+                        ),
+                    ),
+                );
+                let mut evm = self.inner.evm_config().evm_with_env(db, evm_env.clone());
+                evm.ext_mut().skip_valid_after_check = true;
+                evm.ext_mut().skip_liquidity_check = true;
+                evm
+            };
+
             // Reuse the configured EVM and its loaded reads for every transaction of this epoch.
-            let mut evm = self.inner.evm_config().evm_with_env(db, evm_env);
-            evm.ext_mut().skip_valid_after_check = true;
-            evm.ext_mut().skip_liquidity_check = true;
+            let mut evm = new_evm();
 
             for (tag, origin, transaction) in transactions.by_ref() {
-                on_outcome(
-                    tag,
-                    admission_epoch,
-                    self.validate_one_with_evm(origin, transaction, &mut evm),
-                );
+                if record_reads {
+                    // An EVM that has loaded nothing sends every read of this transaction to
+                    // the database, where it is recorded.
+                    evm = new_evm();
+                    reads.borrow_mut().clear();
+                }
+                let outcome = self.validate_one_with_evm(origin, transaction, &mut evm);
+                if record_reads
+                    && let TransactionValidationOutcome::Valid { transaction, .. } = &outcome
+                {
+                    transaction.transaction().set_footprint(reads.take());
+                }
+                on_outcome(tag, admission_epoch, outcome);
                 if *self.admission_epoch.read_recursive() != admission_epoch {
                     break;
                 }
@@ -1037,7 +1070,9 @@ impl<T> ConfigureTempoPoolEvm for T where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{test_utils::TxBuilder, transaction::TempoPoolTransactionError};
+    use crate::{
+        footprint::StateKey, test_utils::TxBuilder, transaction::TempoPoolTransactionError,
+    };
     use alloy_consensus::{Header, SignableTransaction, Transaction, TxLegacy};
     use alloy_eips::{
         eip2930::{AccessList, AccessListItem},
@@ -1314,6 +1349,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test_case(FootprintMode::Off => None)]
+    #[test_case(FootprintMode::Shadow => Some(true))]
+    #[tokio::test]
+    async fn records_validation_reads(mode: FootprintMode) -> Option<bool> {
+        let transaction = TxBuilder::aa(Address::random()).build();
+        let sender = transaction.sender();
+        let fee_balance = StateKey::Storage(
+            PATH_USD_ADDRESS,
+            TIP20Token::from_address(PATH_USD_ADDRESS)
+                .expect("PATH_USD_ADDRESS is a valid TIP20 token")
+                .balances[sender]
+                .slot(),
+        );
+        let validator = setup_validator(&transaction, 1).with_footprint_mode(mode);
+
+        let outcome = validator
+            .validate_transaction(TransactionOrigin::External, transaction)
+            .await;
+
+        let TransactionValidationOutcome::Valid { transaction, .. } = outcome else {
+            panic!("expected a valid outcome, got {outcome:?}")
+        };
+        transaction
+            .transaction()
+            .footprint()
+            .map(|reads| reads.contains(&StateKey::Account(sender)) && reads.contains(&fee_balance))
     }
 
     #[test]

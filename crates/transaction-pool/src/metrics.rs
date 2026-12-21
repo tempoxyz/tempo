@@ -78,6 +78,19 @@ impl AA2dPoolMetrics {
 #[derive(Metrics, Clone)]
 #[metrics(scope = "transaction_pool.maintenance")]
 pub struct TempoPoolMaintenanceMetrics {
+    /// Number of transactions whose recorded validation reads are tracked.
+    pub footprint_tracked: Gauge,
+
+    /// Number of transactions whose recorded validation reads a block changed.
+    pub footprint_stale: Counter,
+
+    /// Number of tracked transactions the invalidation scan evicted although none of their
+    /// recorded validation reads changed.
+    pub footprint_unflagged_evictions: Counter,
+
+    /// Time spent updating the footprint tracker in seconds.
+    pub footprint_update_duration_seconds: Histogram,
+
     /// Total time spent processing a block update in seconds.
     pub block_update_duration_seconds: Histogram,
 

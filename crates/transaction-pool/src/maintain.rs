@@ -1,8 +1,11 @@
 //! Transaction pool maintenance tasks.
 
 use crate::{
-    RevokedKeys, SpendingLimitUpdates, TempoTransactionPool, metrics::TempoPoolMaintenanceMetrics,
-    transaction::TempoPooledTransaction, validator::ConfigureTempoPoolEvm,
+    RevokedKeys, SpendingLimitUpdates, TempoTransactionPool,
+    footprint::{FootprintMode, FootprintTracker, changed_state_keys},
+    metrics::TempoPoolMaintenanceMetrics,
+    transaction::TempoPooledTransaction,
+    validator::ConfigureTempoPoolEvm,
 };
 use alloy_primitives::{
     Address, B256, KECCAK256_EMPTY, Log, TxHash,
@@ -599,6 +602,9 @@ where
 
     let amm_cache = pool.amm_liquidity_cache();
 
+    let footprint_mode = pool.footprint_mode();
+    let mut footprints = (footprint_mode != FootprintMode::Off).then(FootprintTracker::new);
+
     let mut revalidation_queue = RevalidationQueue::default();
     // The batch being revalidated. The next one starts once it finishes.
     let mut revalidation = Fuse::terminated();
@@ -713,6 +719,43 @@ where
         let mut removed_this_iteration: B256Set = tip.transaction_hashes().copied().collect();
 
         let mut revalidate_txs = Vec::new();
+
+        // Find the transactions whose recorded validation reads this update changed. On a
+        // reorg, changes the orphaned blocks made count too.
+        if let Some(footprints) = &mut footprints {
+            let footprint_start = Instant::now();
+            let all_txs = all_txs.get_or_insert_with(|| pool.all_transactions());
+            footprints.sync(
+                all_txs
+                    .iter()
+                    .map(|tx| (*tx.hash(), tx.transaction.footprint())),
+            );
+            let stale: Vec<TxHash> = footprints
+                .on_state_change(
+                    iter::once(bundle_state)
+                        .chain(
+                            orphaned
+                                .as_ref()
+                                .map(|old| old.execution_outcome().state().state()),
+                        )
+                        .flat_map(changed_state_keys),
+                )
+                .into_iter()
+                .filter(|hash| !removed_this_iteration.contains(hash))
+                .collect();
+            metrics.footprint_stale.increment(stale.len() as u64);
+            debug!(target: "txpool", count = stale.len(), "Transactions with changed validation reads");
+            if footprint_mode == FootprintMode::Enforce && !stale.is_empty() {
+                let transactions = pool.remove_transactions(stale);
+                for tx in &transactions {
+                    removed_this_iteration.insert(*tx.hash());
+                }
+                revalidate_txs.extend(transactions);
+            }
+            metrics
+                .footprint_update_duration_seconds
+                .record(footprint_start.elapsed());
+        }
 
         // Refresh implicit fee-token choices before eviction checks the cached token.
         let hashes: Vec<TxHash> = {
@@ -885,6 +928,17 @@ where
         metrics
             .transactions_invalidated
             .increment(evicted.len() as u64);
+        if let Some(footprints) = &footprints {
+            // Still tracked here means none of the transaction's recorded reads changed.
+            let unflagged = evicted
+                .iter()
+                .filter(|tx| footprints.contains(tx.hash()))
+                .count();
+            metrics
+                .footprint_unflagged_evictions
+                .increment(unflagged as u64);
+            metrics.footprint_tracked.set(footprints.len() as f64);
+        }
         removed_txs.push(evicted);
         metrics
             .invalidation_eviction_duration_seconds

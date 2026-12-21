@@ -5,6 +5,7 @@
 use crate::{
     amm::AmmLiquidityCache,
     delayed_pool::{self, DelayedPool, DelayedPoolConfig},
+    footprint::FootprintMode,
     metrics::AdmissionMetrics,
     ordering::TempoTipOrdering,
     transaction::{TempoPoolTransactionError, TempoPooledTransaction},
@@ -146,6 +147,11 @@ where
     /// Obtains a clone of the shared [`AmmLiquidityCache`].
     pub fn amm_liquidity_cache(&self) -> AmmLiquidityCache {
         self.reth_pool.validator().validator().amm_liquidity_cache()
+    }
+
+    /// Returns how the pool uses the state reads recorded during validation.
+    pub(crate) fn footprint_mode(&self) -> FootprintMode {
+        self.reth_pool.validator().validator().footprint_mode()
     }
 
     /// Returns the best transactions whose time bounds and keychain key expiry permit inclusion

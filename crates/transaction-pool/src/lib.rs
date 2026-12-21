@@ -21,6 +21,7 @@ pub use tempo_pool::{TempoTransactionPool, TempoTransactionPoolExt};
 pub mod amm;
 pub mod best;
 pub mod delayed_pool;
+pub mod footprint;
 pub mod maintain;
 pub mod metrics;
 pub mod ordering;
