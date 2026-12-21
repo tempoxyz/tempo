@@ -36,7 +36,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{num::NonZeroU64, sync::Arc};
 use tempo_chainspec::{
-    TempoChainSpec, constants::gas::L1_COMMITMENT_READ_GAS, gas_params::apply_zone, spec::DEV,
+    TempoChainSpec, constants::gas::L1_READ_GAS, gas_params::apply_zone, spec::DEV,
 };
 use tempo_contracts::precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, AccountKeychainError, ISignatureVerifier, ITIP20ChannelReserve,
@@ -4442,7 +4442,7 @@ fn zones_charge_the_sender_read_instead_of_registering() {
     let calls = vec![Call::new(Address::repeat_byte(0x44), Bytes::new())];
     let gas = tempo_gas_params(TempoHardfork::T14);
     let cold_access = gas.get(GasId::WarmStorageReadCost) + gas.cold_account_additional_cost();
-    let reads = cold_access + 2 * L1_COMMITMENT_READ_GAS;
+    let reads = cold_access + 2 * L1_READ_GAS;
 
     let mut local = Fixture::with_parent(false);
     let local_primitive = local.run(&local.primitive(3, calls.clone()));
@@ -4505,8 +4505,7 @@ fn zone_commitment_reads_are_charged_once_per_read_account() {
     let cold_access = gas.get(GasId::WarmStorageReadCost) + gas.cold_account_additional_cost();
     assert_eq!(
         access_list_entry,
-        tempo_gas_params(TempoHardfork::T14).get(GasId::TxAccessListAddressCost)
-            + L1_COMMITMENT_READ_GAS
+        tempo_gas_params(TempoHardfork::T14).get(GasId::TxAccessListAddressCost) + L1_READ_GAS
     );
 
     let base = run(vec![], vec![contract]);
