@@ -3,10 +3,7 @@
 use std::time::Duration;
 
 use alloy_eips::eip2718::Encodable2718 as _;
-use alloy_primitives::{
-    B256,
-    map::{B256Map, B256Set},
-};
+use alloy_primitives::map::{B256Map, B256Set};
 use reth_transaction_pool::{
     NewTransactionEvent, PoolTransaction, TransactionOrigin, TransactionPool, error::PoolErrorKind,
 };

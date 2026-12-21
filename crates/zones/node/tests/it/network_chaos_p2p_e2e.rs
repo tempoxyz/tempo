@@ -8,7 +8,7 @@ use std::{collections::HashSet, time::Duration};
 use alloy::{
     consensus::BlockHeader as _,
     eips::{BlockId, BlockNumberOrTag},
-    primitives::{Address, B256, U256},
+    primitives::{Address, B256, U256, map::B256Set},
     providers::Provider as _,
 };
 use alloy_eips::eip2935::HISTORY_SERVE_WINDOW;
@@ -260,7 +260,7 @@ async fn assert_batch_history_is_canonical(
     eyre::ensure!(!events.is_empty(), "no batches were submitted");
 
     let mut indices = HashSet::with_capacity(events.len());
-    let mut hashes = HashSet::with_capacity(events.len());
+    let mut hashes = B256Set::with_capacity_and_hasher(events.len(), Default::default());
     for (offset, (event, _)) in events.iter().enumerate() {
         eyre::ensure!(
             indices.insert(event.withdrawalBatchIndex),
@@ -1376,7 +1376,7 @@ async fn check_force_recovery(handoff: bool) -> eyre::Result<()> {
         },
     )
     .await?;
-    let mut tip_hashes = HashSet::new();
+    let mut tip_hashes = B256Set::default();
     for &index in &survivors {
         let block = cluster.nodes[index]
             .provider()

@@ -2,7 +2,7 @@ use alloy::{
     consensus::BlockHeader,
     eips::{BlockHashOrNumber, BlockNumberOrTag},
     network::{Network, primitives::HeaderResponse},
-    primitives::B256,
+    primitives::{B256, map::B256Map},
     providers::{DynProvider, Provider, ProviderBuilder},
     rpc::client::BatchRequest,
 };
@@ -195,7 +195,7 @@ struct BlockCache {
     /// Blocks ordered by number.
     by_number: BTreeMap<u64, CachedBlock>,
     /// Hash -> block number index.
-    by_hash: HashMap<B256, u64>,
+    by_hash: B256Map<u64>,
     capacity: u64,
 }
 
@@ -203,7 +203,7 @@ impl BlockCache {
     fn new(capacity: u64) -> Self {
         Self {
             by_number: BTreeMap::new(),
-            by_hash: HashMap::new(),
+            by_hash: B256Map::default(),
             capacity,
         }
     }

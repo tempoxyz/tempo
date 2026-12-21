@@ -5,7 +5,7 @@
 //! update hashed state, trie, and block-0 history without rebuilding unrelated bloat state.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -13,7 +13,7 @@ use std::{
 };
 
 use alloy_genesis::{Genesis, GenesisAccount};
-use alloy_primitives::{Address, B256, U256, keccak256};
+use alloy_primitives::{Address, B256, U256, keccak256, map::AddressMap};
 use clap::Parser;
 use eyre::{ensure, eyre};
 use reth_chainspec::EthChainSpec;
@@ -408,7 +408,7 @@ where
                 ),
             )
         })
-        .collect::<HashMap<_, _>>();
+        .collect::<AddressMap<_>>();
     zero_destroyed_account_storage(
         &DatabaseHashedCursorFactory::new(provider_rw.tx_ref()),
         &destroyed_accounts,
