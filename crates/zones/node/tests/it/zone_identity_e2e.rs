@@ -1,7 +1,10 @@
 //! ZoneIdentity policy across the T14 to T15 transition and through settlement on a local L1.
 
-use alloy::network::Ethereum;
+use alloy::network::{
+    Ethereum, EthereumWallet, NetworkTransactionBuilder as _, TransactionBuilder as _,
+};
 use alloy_consensus::BlockHeader as _;
+use alloy_eips::eip2718::Encodable2718 as _;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_provider::{DynProvider, PendingTransactionBuilder, Provider, ProviderBuilder};
 use alloy_rpc_types_eth::{Log, TransactionRequest};
@@ -272,6 +275,70 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         .call(can_read_request.clone().into())
         .await?;
     assert!(before.is_empty(), "ZoneIdentity must not exist before T15");
+
+    let chain_id = zone.provider().get_chain_id().await?;
+    let config = zone_node::rpc::RedactedRpcConfig {
+        listen_addr: ([127, 0, 0, 1], 0).into(),
+        zone_id: 0,
+        chain_id,
+        max_auth_token_validity: zone_node::rpc::auth::DEFAULT_MAX_AUTH_TOKEN_VALIDITY,
+        max_response_size: 16 * 1024 * 1024,
+        zone_portal: Address::ZERO,
+    };
+    let redacted = start_redacted_rpc_url(&zone, config).await?;
+    let rpc = async |index: u32, method: &str, params: serde_json::Value| {
+        let token = build_auth_token(&signer_at(index), 0, chain_id);
+        eyre::Ok(
+            reqwest::Client::new()
+                .post(redacted.as_str())
+                .header("x-authorization-token", token)
+                .json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": method,
+                    "params": params,
+                    "id": 1
+                }))
+                .send()
+                .await?
+                .json::<serde_json::Value>()
+                .await?,
+        )
+    };
+    let signed_by_alice = async || {
+        let transfer = ITIP20::transferCall {
+            to: carol.address,
+            amount: U256::ONE,
+        };
+        let envelope = TransactionRequest::default()
+            .to(PATH_USD_ADDRESS)
+            .input(Bytes::from(transfer.abi_encode()).into())
+            .nonce(
+                alice
+                    .provider
+                    .get_transaction_count(alice.address)
+                    .pending()
+                    .await?,
+            )
+            .gas_limit(WITHDRAWAL_TX_GAS)
+            .gas_price(u128::from(TEMPO_T0_BASE_FEE))
+            .with_chain_id(chain_id)
+            .build(&EthereumWallet::from(signer_at(163)))
+            .await?;
+        eyre::Ok((*envelope.tx_hash(), Bytes::from(envelope.encoded_2718())))
+    };
+    let assert_submit_rejected = async |index: u32, raw: &Bytes| {
+        for method in ["eth_sendRawTransaction", "eth_sendRawTransactionSync"] {
+            let body = rpc(index, method, serde_json::json!([raw])).await?;
+            assert_eq!(body["error"]["code"], -32003, "{method} as {index}: {body}");
+            assert_eq!(
+                body["error"]["message"], "Transaction rejected",
+                "{method} as {index}: {body}"
+            );
+        }
+        eyre::Ok(())
+    };
+    // Before T15 nobody but the sender may submit.
+    assert_submit_rejected(170, &signed_by_alice().await?.1).await?;
 
     // Approve the outbox while transfers need no edge, for the withdrawals below.
     let approve = alice
@@ -560,34 +627,6 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         assert_eq!(reader.identity().canRead(account).call().await?, allowed);
     }
 
-    let chain_id = zone.provider().get_chain_id().await?;
-    let config = zone_node::rpc::RedactedRpcConfig {
-        listen_addr: ([127, 0, 0, 1], 0).into(),
-        zone_id: 0,
-        chain_id,
-        max_auth_token_validity: zone_node::rpc::auth::DEFAULT_MAX_AUTH_TOKEN_VALIDITY,
-        max_response_size: 16 * 1024 * 1024,
-        zone_portal: Address::ZERO,
-    };
-    let redacted = start_redacted_rpc_url(&zone, config).await?;
-    let rpc = async |index: u32, method: &str, params: serde_json::Value| {
-        let token = build_auth_token(&signer_at(index), 0, chain_id);
-        eyre::Ok(
-            reqwest::Client::new()
-                .post(redacted.as_str())
-                .header("x-authorization-token", token)
-                .json(&serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": method,
-                    "params": params,
-                    "id": 1
-                }))
-                .send()
-                .await?
-                .json::<serde_json::Value>()
-                .await?,
-        )
-    };
     let read = async |index: u32, method: &str, account: Address, block: &str| {
         let body = rpc(index, method, serde_json::json!([account, block])).await?;
         eyre::Ok(serde_json::from_value::<U256>(body["result"].clone())?)
@@ -1048,6 +1087,59 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         "eth_fillTransaction 2-hop read as Bob: {fill_two_hop}"
     );
 
+    // A reader submits a transaction its member signed; anyone else is refused.
+    let (submitted_tx, raw) = signed_by_alice().await?;
+    assert_submit_rejected(162, &raw).await?;
+    let body = rpc(170, "eth_sendRawTransaction", serde_json::json!([raw])).await?;
+    assert_eq!(body["result"], serde_json::json!(submitted_tx), "{body}");
+    let submitted = PendingTransactionBuilder::new(alice.provider.root().clone(), submitted_tx);
+    assert_eq!(mine(&mut fixture, &zone, vec![submitted]).await?, [true]);
+    assert_eq!(filter_changes().await?, [submitted_tx]);
+    // `polled_tx` emits more than one matching log, and only its first was consumed above.
+    let notification = loop {
+        let Some(Ok(Message::Text(notification))) = next_ws_message(&mut reader_ws).await? else {
+            eyre::bail!("expected a log notification");
+        };
+        let notification = serde_json::from_str::<serde_json::Value>(&notification)?;
+        if notification["params"]["result"]["transactionHash"] != serde_json::json!(polled_tx) {
+            break notification;
+        }
+    };
+    assert_eq!(
+        notification["params"]["result"]["transactionHash"],
+        serde_json::json!(submitted_tx),
+        "{notification}"
+    );
+    // A sync submission returns the receipt once a block includes the transaction.
+    let (synced_tx, raw) = signed_by_alice().await?;
+    let (body, _) = tokio::try_join!(
+        rpc(170, "eth_sendRawTransactionSync", serde_json::json!([raw])),
+        async {
+            tokio::time::timeout(DEFAULT_TIMEOUT, async {
+                while zone
+                    .provider()
+                    .get_transaction_by_hash(synced_tx)
+                    .await?
+                    .is_none()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                eyre::Ok(())
+            })
+            .await??;
+            mine(&mut fixture, &zone, vec![]).await
+        },
+    )?;
+    assert_eq!(
+        body["result"]["transactionHash"],
+        serde_json::json!(synced_tx),
+        "{body}"
+    );
+    assert_eq!(body["result"]["status"], "0x1", "{body}");
+    assert_eq!(filter_changes().await?, [synced_tx]);
+    // Alice's provider caches her nonce, which the reader's submissions just used.
+    let alice = Party::new(&zone, 163);
+
     // Removing the reader revokes its reads of every block.
     let remove_reader = IZoneIdentity::setReaderCall {
         orgId: org_a,
@@ -1078,6 +1170,8 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     assert_tx(before_reader_tx, 161, true).await?;
     assert_eq!(alice_logs(170).await?, []);
     assert!(org_events(170, &readers_of_a).await?.is_empty());
+    // It also revokes the right to submit for A's members.
+    assert_submit_rejected(170, &signed_by_alice().await?.1).await?;
     assert_eq!(
         org_events(161, &readers_of_a).await?,
         [auditor_updated.clone(), auditor_updated]
