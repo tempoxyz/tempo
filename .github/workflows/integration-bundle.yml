@@ -17,16 +17,8 @@ concurrency:
   group: integration-bundle-${{ inputs.sha }}-${{ inputs.hardfork }}
 
 jobs:
-  # The build needs OIDC for secure-runner. Give it a distinct signing identity.
-  build:
-    if: github.ref == 'refs/heads/main' && github.repository == 'tempoxyz/tempo'
-    permissions:
-      contents: read
-      id-token: write
-    uses: $/.github/workflows/build-integration-bundle.yml
-
   publish:
-    needs: build
+    if: github.ref == 'refs/heads/main' && github.repository == 'tempoxyz/tempo'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -35,31 +27,39 @@ jobs:
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: bundle
-          path: bundle
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-      - name: Publish and sign the integration bundle
+      # Only copy candidate binaries. The isolated script runner generates genesis.
+      - name: Publish and sign the RPC bundle
         env:
           SHA: ${{ inputs.sha }}
           FORK: ${{ inputs.hardfork }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          [[ $SHA =~ ^[0-9a-f]{40}$ && $FORK =~ ^T[0-9]+$ ]] || exit 1
+          verified_image() {
+            local repo="ghcr.io/tempoxyz/$1"
+            docker buildx imagetools inspect "$repo:sha-${SHA:0:7}" --format '{{json .}}' |
+              jq -er --arg sha "$SHA" --arg repo "$repo" '
+                select((.image["linux/amd64"] // .image).config.Labels["org.opencontainers.image.revision"] == $sha)
+                | $repo + "@" + .manifest.digest'
+          }
+          node=$(verified_image tempo)
+          xtask=$(verified_image tempo-xtask)
           tag="ghcr.io/tempoxyz/tempo-integration:run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           docker build --label "org.opencontainers.image.source=https://github.com/tempoxyz/tempo" \
             --label "org.opencontainers.image.revision=$SHA" \
-            --label "xyz.tempo.hardfork=$FORK" --label "xyz.tempo.foundry=$(cat bundle/foundry.ref)" \
-            --label "xyz.tempo.node=$(cat bundle/tempo.ref)" -t "$tag" bundle -f - <<'DOCKER'
+            --label "xyz.tempo.hardfork=$FORK" --label "xyz.tempo.node=$node" --label "xyz.tempo.xtask=$xtask" \
+            --build-context "node=docker-image://$node" --build-context "xtask=docker-image://$xtask" \
+            -t "$tag" - <<'DOCKER'
           FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
           RUN apt-get update && apt-get install -y --no-install-recommends git curl jq ca-certificates libudev1 && rm -rf /var/lib/apt/lists/*
-          COPY --chmod=755 forge tempo /usr/local/bin/
-          COPY genesis.json /genesis.json
+          COPY --from=node /usr/local/bin/tempo /usr/local/bin/tempo
+          COPY --from=xtask /usr/local/bin/tempo-xtask /usr/local/bin/tempo-xtask
           USER ubuntu
           WORKDIR /home/ubuntu
           DOCKER
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$tag"
           ref=$(docker inspect -f '{{index .RepoDigests 0}}' "$tag")
           cosign sign --yes "$ref"
