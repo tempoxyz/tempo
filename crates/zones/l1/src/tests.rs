@@ -1,7 +1,7 @@
 use super::*;
 use crate::{abi::DepositType, subscriber::L1SubscriberError};
 use alloy_consensus::{Header, ReceiptWithBloom, Sealable as _, TxReceipt as _};
-use alloy_primitives::{Bloom, Bytes, address};
+use alloy_primitives::{Bloom, Bytes, address, map::AddressSet};
 use alloy_provider::ProviderBuilder;
 use alloy_rpc_types_eth::{Header as RpcHeader, TransactionReceipt};
 use alloy_sol_types::SolEvent;
@@ -9,7 +9,7 @@ use alloy_transport::mock::Asserter;
 use k256::{AffinePoint, ProjectivePoint, Scalar};
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use serde::Deserialize;
-use std::{collections::HashSet, time::Duration};
+use std::time::Duration;
 use tempo_alloy::rpc::{TempoHeaderResponse, TempoTransactionReceipt};
 use tempo_contracts::precompiles::{ITIP20, TIP403_REGISTRY_ADDRESS};
 use tempo_primitives::{TempoReceipt, TempoTxType};
@@ -431,7 +431,7 @@ fn subscriber_applies_state_and_records_observation() {
         cache.invalidate_and_set_anchor(9, []);
         cache.set(cached_address, cached_slot, 9, cached_value);
     }
-    subscriber.update_l1_state_anchor(10, &HashSet::new());
+    subscriber.update_l1_state_anchor(10, &AddressSet::default());
     subscriber.block_tracker.record(anchor).unwrap();
 
     assert_eq!(
@@ -485,7 +485,7 @@ fn token_pause_update_refreshes_cached_token_state() {
             ..Default::default()
         });
     let (_, invalidated, _) = subscriber.extract_events(block, &[receipt]).unwrap();
-    assert_eq!(invalidated, HashSet::from([token]));
+    assert_eq!(invalidated, AddressSet::from_iter([token]));
 
     subscriber.update_l1_state_anchor(block.number, &invalidated);
     assert_eq!(
@@ -763,7 +763,7 @@ fn update_l1_state_anchor_applies_raw_mutations_before_publishing_coverage() {
         .lock()
         .set(stable_account, stable_slot, 10, stable_value);
 
-    subscriber.update_l1_state_anchor(10, &HashSet::new());
+    subscriber.update_l1_state_anchor(10, &AddressSet::default());
     assert_eq!(
         subscriber
             .l1_state_cache
@@ -772,7 +772,7 @@ fn update_l1_state_anchor_applies_raw_mutations_before_publishing_coverage() {
         Some(value)
     );
 
-    subscriber.update_l1_state_anchor(11, &HashSet::from([TIP403_REGISTRY_ADDRESS]));
+    subscriber.update_l1_state_anchor(11, &AddressSet::from_iter([TIP403_REGISTRY_ADDRESS]));
     let mut cache = subscriber.l1_state_cache.lock();
     assert_eq!(
         cache.get(stable_account, stable_slot, 11),

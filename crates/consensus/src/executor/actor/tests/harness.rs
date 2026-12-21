@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-use alloy_primitives::{B256, Bytes, U256};
+use alloy_primitives::{B256, Bytes, U256, map::B256Map};
 use alloy_rpc_types_engine::{
     ForkchoiceState, ForkchoiceUpdated, PayloadId, PayloadStatus, PayloadStatusEnum,
 };
@@ -155,10 +155,10 @@ impl ForkchoiceStateExt for ForkchoiceState {
 
 struct ElState {
     /// Blocks known to the execution layer: hash -> (height, parent hash).
-    blocks: HashMap<B256, (u64, B256)>,
+    blocks: B256Map<(u64, B256)>,
     /// Disconnected payloads. Accepting their missing ancestor connects them,
     /// like Reth's engine tree, without another newPayload for each descendant.
-    buffered: HashMap<B256, (u64, B256)>,
+    buffered: B256Map<(u64, B256)>,
     /// The canonical index: height -> hash, derived from accepted
     /// forkchoice updates (plus seeded history).
     canonical: BTreeMap<u64, B256>,
@@ -267,7 +267,7 @@ struct FakeExecutionInner {
     /// Payloads to auto-deliver to the next registered build jobs.
     scripted_builds: Mutex<VecDeque<TempoBuiltPayload>>,
     /// Blocks servable through `block_by_digest`.
-    bodies: Mutex<HashMap<B256, Block>>,
+    bodies: Mutex<B256Map<Block>>,
     /// The durable tip. Follows the head of every accepted FCU and seeded
     /// block unless persistence is manual.
     durable: watch::Sender<Option<BlockNumHash>>,
@@ -310,8 +310,8 @@ impl FakeExecution {
             inner: Arc::new(FakeExecutionInner {
                 genesis,
                 state: Mutex::new(ElState {
-                    blocks: HashMap::from([(genesis, (0, B256::ZERO))]),
-                    buffered: HashMap::new(),
+                    blocks: B256Map::from_iter([(genesis, (0, B256::ZERO))]),
+                    buffered: B256Map::default(),
                     canonical: BTreeMap::from([(0, genesis)]),
                     head: genesis,
                     finalized: None,
@@ -330,7 +330,7 @@ impl FakeExecution {
                 payload_receivers: Mutex::new(HashMap::new()),
                 canceled_payload_jobs: Mutex::new(Vec::new()),
                 scripted_builds: Mutex::new(VecDeque::new()),
-                bodies: Mutex::new(HashMap::from([(
+                bodies: Mutex::new(B256Map::from_iter([(
                     genesis,
                     Block::from_execution_block_unchecked(SealedBlock::new_unchecked(
                         TempoBlock::default(),

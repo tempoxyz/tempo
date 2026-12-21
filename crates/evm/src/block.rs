@@ -1206,7 +1206,10 @@ mod tests {
         eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
     };
     use alloy_primitives::{
-        Bytes, Keccak256, Log, Signature, TxKind, address, bytes::BytesMut, keccak256,
+        Bytes, Keccak256, Log, Signature, TxKind, address,
+        bytes::BytesMut,
+        keccak256,
+        map::{AddressMap, U256Map},
     };
     use alloy_rlp::Encodable;
     use commonware_codec::Encode as _;
@@ -1222,12 +1225,9 @@ mod tests {
         interpreter::Host as _,
     };
     use reth_chainspec::{EthChainSpec, EthereumHardfork, ForkCondition};
-    use std::{
-        collections::HashMap,
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicBool, Ordering},
-        },
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     };
     use tempo_chainspec::{TempoChainSpec, TempoHardfork, spec::DEV};
     use tempo_contracts::{
@@ -1613,7 +1613,7 @@ mod tests {
         );
     }
 
-    type Accounts = HashMap<Address, HashMap<U256, U256>>;
+    type Accounts = AddressMap<U256Map<U256>>;
 
     /// Returns the storage of a ValidatorConfigV2 initialized at height 0 with `validator` as its
     /// only active validator, and the next network identity rotation at `rotation_epoch`.
@@ -1660,7 +1660,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let mut accounts = Accounts::new();
+        let mut accounts = Accounts::default();
         for (address, slot, value) in storage.into_storage() {
             accounts.entry(address).or_default().insert(slot, value);
         }
@@ -1873,7 +1873,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let mut accounts = HashMap::<Address, HashMap<U256, U256>>::new();
+        let mut accounts = Accounts::default();
         for (address, slot, value) in storage.into_storage() {
             accounts.entry(address).or_default().insert(slot, value);
         }

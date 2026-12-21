@@ -13,10 +13,12 @@ use crate::{
     tip403_registry::TIP403Registry,
 };
 use alloy::{
-    primitives::{Address, B256, IntoLogData, keccak256, map::AddressSet},
+    primitives::{
+        Address, B256, IntoLogData, keccak256,
+        map::{AddressMap, AddressSet},
+    },
     sol_types::SolValue,
 };
-use std::collections::HashMap;
 use tempo_contracts::precompiles::{
     IZoneFactory, ZONE_MESSENGER_ADDRESS, ZONE_VERIFIER_ADDRESS, ZoneFactoryError,
     ZoneFactoryEvent, ZoneInfo, ZonePortalEvent, ZonePortalRole,
@@ -203,7 +205,7 @@ impl ZoneFactory {
             .into_log_data(),
         )?;
 
-        let mut emitted_roles = HashMap::new();
+        let mut emitted_roles = AddressMap::default();
         for gateway in &call.params.zoneGateways {
             let previous = emitted_roles
                 .insert(*gateway, ZonePortalRole::CallbackGateway)

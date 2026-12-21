@@ -12,7 +12,7 @@ use alloy::consensus::Transaction;
 use alloy_eips::BlockId;
 use alloy_primitives::{
     Address, B256,
-    map::{HashMap, HashSet},
+    map::{AddressSet, HashMap},
 };
 use alloy_rpc_types_eth::{Log, ReceiptWithBloom, state::EvmOverrides};
 pub use consensus::{TempoConsensusApiServer, TempoConsensusRpc};
@@ -698,7 +698,7 @@ where
                 r.receipt.success && r.tx.kind().is_create() && !is_protocol_nonce(r.tx.nonce_key())
             })
             .map(|r| r.tx.signer())
-            .collect::<HashSet<_>>();
+            .collect::<AddressSet>();
         let Some(block_hash) = receipts.first().map(|r| r.meta.block_hash) else {
             return Ok(HashMap::default());
         };

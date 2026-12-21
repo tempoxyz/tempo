@@ -9,7 +9,7 @@ use super::{
     fees::{fee_hook_slot_change, post_tx_fee},
 };
 use alloy_consensus::Transaction as _;
-use alloy_primitives::{Address, B256, U256, keccak256};
+use alloy_primitives::{Address, B256, U256, keccak256, map::AddressSet};
 use eyre::{OptionExt as _, WrapErr as _};
 use serde::{Deserialize, Deserializer, de::Error as _};
 use std::collections::HashSet;
@@ -220,7 +220,7 @@ fn parse(candidate: TempoHardfork, json: &'static str) -> eyre::Result<Rules> {
         previous = fork;
         let check = match rule {
             Rule::RuntimeUpgrade { accounts, .. } => {
-                let mut addresses = HashSet::new();
+                let mut addresses = AddressSet::default();
                 if let Some(upgrade) = accounts
                     .iter()
                     .find(|upgrade| !addresses.insert(upgrade.address))

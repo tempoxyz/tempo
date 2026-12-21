@@ -2692,7 +2692,7 @@ mod tests {
     use super::*;
     use crate::test_utils::{TxBuilder, sponsor, wrap_valid_tx};
     use alloy_eips::eip2930::AccessList;
-    use alloy_primitives::{Address, Bytes, Signature, U256};
+    use alloy_primitives::{Address, Bytes, Signature, U256, map::B256Set};
     use alloy_signer_local::PrivateKeySigner;
     use evm2::evm::AccountInfo;
     use reth_primitives_traits::Recovered;
@@ -4386,14 +4386,14 @@ mod tests {
 
         let pending: Vec<_> = pool.pending_transactions().collect();
         assert_eq!(pending.len(), 3);
-        let pending_hashes: HashSet<_> = pending.iter().map(|tx| *tx.hash()).collect();
+        let pending_hashes: B256Set = pending.iter().map(|tx| *tx.hash()).collect();
         assert!(pending_hashes.contains(&tx0_hash));
         assert!(pending_hashes.contains(&tx1_hash));
         assert!(pending_hashes.contains(&tx2_hash));
 
         let queued: Vec<_> = pool.queued_transactions().collect();
         assert_eq!(queued.len(), 3);
-        let queued_hashes: HashSet<_> = queued.iter().map(|tx| *tx.hash()).collect();
+        let queued_hashes: B256Set = queued.iter().map(|tx| *tx.hash()).collect();
         assert!(queued_hashes.contains(&tx5_hash));
         assert!(queued_hashes.contains(&tx6_hash));
         assert!(queued_hashes.contains(&tx7_hash));
@@ -4418,15 +4418,14 @@ mod tests {
             .unwrap();
         }
 
-        let expected_pending: HashSet<_> =
-            pool.pending_transactions().map(|tx| *tx.hash()).collect();
-        let expected_queued: HashSet<_> = pool.queued_transactions().map(|tx| *tx.hash()).collect();
+        let expected_pending: B256Set = pool.pending_transactions().map(|tx| *tx.hash()).collect();
+        let expected_queued: B256Set = pool.queued_transactions().map(|tx| *tx.hash()).collect();
 
         let mut transactions = AllPoolTransactions::default();
         pool.append_all_transactions(&mut transactions);
 
-        let pending_hashes: HashSet<_> = transactions.pending.iter().map(|tx| *tx.hash()).collect();
-        let queued_hashes: HashSet<_> = transactions.queued.iter().map(|tx| *tx.hash()).collect();
+        let pending_hashes: B256Set = transactions.pending.iter().map(|tx| *tx.hash()).collect();
+        let queued_hashes: B256Set = transactions.queued.iter().map(|tx| *tx.hash()).collect();
 
         assert_eq!(pending_hashes, expected_pending);
         assert_eq!(queued_hashes, expected_queued);
@@ -4459,11 +4458,14 @@ mod tests {
         let mut transactions = AllPoolTransactions::default();
         pool.append_all_transactions_by_sender(sender, &mut transactions);
 
-        let pending_hashes: HashSet<_> = transactions.pending.iter().map(|tx| *tx.hash()).collect();
-        let queued_hashes: HashSet<_> = transactions.queued.iter().map(|tx| *tx.hash()).collect();
+        let pending_hashes: B256Set = transactions.pending.iter().map(|tx| *tx.hash()).collect();
+        let queued_hashes: B256Set = transactions.queued.iter().map(|tx| *tx.hash()).collect();
 
-        assert_eq!(pending_hashes, HashSet::from([pending_hash, expiring_hash]));
-        assert_eq!(queued_hashes, HashSet::from([queued_hash]));
+        assert_eq!(
+            pending_hashes,
+            B256Set::from_iter([pending_hash, expiring_hash])
+        );
+        assert_eq!(queued_hashes, B256Set::from_iter([queued_hash]));
     }
 
     #[test]
@@ -6525,7 +6527,7 @@ mod tests {
             InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported);
         best.mark_invalid(&first, error);
 
-        let mut remaining_hashes = HashSet::new();
+        let mut remaining_hashes = B256Set::default();
         for tx in best {
             remaining_hashes.insert(*tx.hash());
         }
@@ -8496,7 +8498,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut yielded = HashSet::new();
+        let mut yielded = B256Set::default();
         for tx in best {
             yielded.insert(*tx.hash());
         }
@@ -8619,7 +8621,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut yielded = HashSet::new();
+        let mut yielded = B256Set::default();
         for tx in best {
             yielded.insert(*tx.hash());
         }

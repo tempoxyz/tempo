@@ -1,4 +1,4 @@
-use alloy::primitives::{Address, B256, Bytes, LogData, U256};
+use alloy::primitives::{Address, B256, Bytes, LogData, U256, map::AddressMap};
 use evm2::{
     SpecId,
     bytecode::Bytecode,
@@ -26,7 +26,7 @@ use crate::{
 pub struct HashMapStorageProvider {
     internals: HashMap<(Address, U256), U256>,
     transient: HashMap<(Address, U256), U256>,
-    accounts: HashMap<Address, AccountInfo>,
+    accounts: AddressMap<AccountInfo>,
     fail_on_sload: Option<(Address, U256)>,
     chain_id: u64,
     block_env: TempoBlockEnv,
@@ -43,17 +43,17 @@ pub struct HashMapStorageProvider {
     snapshots: Vec<Snapshot>,
 
     /// Emitted events keyed by contract address.
-    pub events: HashMap<Address, Vec<LogData>>,
+    pub events: AddressMap<Vec<LogData>>,
 }
 
 /// Snapshot of mutable state for checkpoint/revert support.
 ///
 /// PERF: naive cloning strategy due to its limited usage.
 struct Snapshot {
-    accounts: HashMap<Address, AccountInfo>,
+    accounts: AddressMap<AccountInfo>,
     internals: HashMap<(Address, U256), U256>,
     transient: HashMap<(Address, U256), U256>,
-    events: HashMap<Address, Vec<LogData>>,
+    events: AddressMap<Vec<LogData>>,
 }
 
 impl HashMapStorageProvider {
@@ -67,9 +67,9 @@ impl HashMapStorageProvider {
         Self {
             internals: HashMap::new(),
             transient: HashMap::new(),
-            accounts: HashMap::new(),
+            accounts: AddressMap::default(),
             fail_on_sload: None,
-            events: HashMap::new(),
+            events: AddressMap::default(),
             snapshots: Vec::new(),
             chain_id,
             block_env: TempoBlockEnv {

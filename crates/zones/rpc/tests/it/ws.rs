@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, map::AddressMap};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use futures::{SinkExt, StreamExt, stream};
@@ -42,7 +42,7 @@ struct MockZoneRpcApi {
     /// Log subscriptions fail after their first log, as when the reader's access is revoked.
     log_subscriptions_fail: bool,
     blocking_rpc_started: Option<Arc<Notify>>,
-    commitments: Mutex<HashMap<Address, B256>>,
+    commitments: Mutex<AddressMap<B256>>,
 }
 
 impl MockZoneRpcApi {
