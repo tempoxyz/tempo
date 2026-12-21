@@ -16,16 +16,14 @@ than a finding.
 
 ## Watching contracts
 
-Use `--shadow-last N` instead of explicit bounds or a block list to verify up to the
-last N published blocks. Repeat `--shadow-contract` or pass comma-separated addresses
-to run the candidate only on blocks whose canonical account witness includes a watched
-address. This includes internal reads and newly created contracts.
+`--shadow-last N` selects up to the last N published blocks. Repeat `--shadow-contract`
+or supply comma-separated addresses to shadow only blocks whose canonical witness
+includes a watched address, including internal reads and newly created contracts.
 
 `--shadow-report PATH` writes JSON before `--fail-on-findings` takes effect. Each block
-counts once in `blocks` and once per watched address it touches in `contracts`. Both
-record matched, expected, inconclusive, findings and skipped counts. All zeros mean
-no coverage. Warnings identify the block and addresses, though an unrelated transaction
-in the same block may have caused the finding.
+counts once in `blocks` and once per watched address touched in `contracts`. All zeros
+mean no coverage. A warning identifies affected blocks and addresses, but another
+transaction in the block may have caused the finding.
 
 ## Execution model
 

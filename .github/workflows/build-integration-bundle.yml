@@ -1,13 +1,5 @@
 name: Build integration bundle
-on:
-  workflow_call:
-    inputs:
-      sha:
-        required: true
-        type: string
-      hardfork:
-        required: true
-        type: string
+on: workflow_call
 
 permissions:
   contents: read
@@ -26,10 +18,10 @@ jobs:
           sparse-checkout: .github/scripts
       - name: Build from public inputs
         env:
-          SHA: ${{ inputs.sha }}
-          FORK: ${{ inputs.hardfork }}
+          SHA: ${{ github.event.inputs.sha }}
+          FORK: ${{ github.event.inputs.hardfork }}
           # The v1.19.4 SDK predates the signature variants required by newer Forge revisions.
-          FOUNDRY: ${{ inputs.sha == '4483e2a3c7d87cc35847c39718f9dc3caab64337' && '7e9e2740e85ab076821adba4d380313834a821f0' || '5089e4998c5f32f7b9333d111f36724db208cb00' }}
+          FOUNDRY: ${{ github.event.inputs.sha == '4483e2a3c7d87cc35847c39718f9dc3caab64337' && '7e9e2740e85ab076821adba4d380313834a821f0' || '5089e4998c5f32f7b9333d111f36724db208cb00' }}
         run: |
           set -euo pipefail
           [[ $SHA =~ ^[0-9a-f]{40}$ && $FORK =~ ^T[0-9]+$ ]] || exit 1
