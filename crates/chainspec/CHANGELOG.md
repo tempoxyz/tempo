@@ -1,5 +1,12 @@
 # Changelog
 
+## `tempo-chainspec@1.18.0`
+
+### Patch Changes
+
+- Raised the minimum `alloy-primitives`, `alloy-sol-types` and `alloy-json-abi` to 1.8.1 ([#9972](https://github.com/tempoxyz/tempo/pull/9972)). (by @0xrusowsky, [#10054](https://github.com/tempoxyz/tempo/pull/10054))
+- Added the TIP-1196 symmetric encrypted deposit bindings: `ZonePortal.depositSymmetric`, the `SymmetricDepositMade` event, the `SymmetricDeposit` queue entry, and the T15 `advanceTempo` overload that carries sequencer `SymmetricOpening`s. The legacy overload's bindings are renamed from `IZoneInbox::advanceTempoCall` to `IZoneInbox::advanceTempo_0Call` (and the `IZoneInboxCalls::advanceTempo` variant to `advanceTempo_0`). The dev genesis that embeds the T15 `ZonePortal` runtime is regenerated. (by @Rjected, [#9861](https://github.com/tempoxyz/tempo/pull/9861))
+
 ## `tempo-chainspec@1.17.0`
 
 ### Minor Changes

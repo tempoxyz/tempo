@@ -1,5 +1,15 @@
 # Changelog
 
+## `tempo-contracts@1.18.0`
+
+### Minor Changes
+
+- Added the TIP-1196 symmetric encrypted deposit bindings: `ZonePortal.depositSymmetric`, the `SymmetricDepositMade` event, the `SymmetricDeposit` queue entry, and the T15 `advanceTempo` overload that carries sequencer `SymmetricOpening`s. The legacy overload's bindings are renamed from `IZoneInbox::advanceTempoCall` to `IZoneInbox::advanceTempo_0Call` (and the `IZoneInboxCalls::advanceTempo` variant to `advanceTempo_0`). The dev genesis that embeds the T15 `ZonePortal` runtime is regenerated. (by @Rjected, [#9861](https://github.com/tempoxyz/tempo/pull/9861))
+
+### Patch Changes
+
+- Raised the minimum `alloy-primitives`, `alloy-sol-types` and `alloy-json-abi` to 1.8.1 ([#9972](https://github.com/tempoxyz/tempo/pull/9972)). (by @0xrusowsky, [#10054](https://github.com/tempoxyz/tempo/pull/10054))
+
 ## `tempo-contracts@1.17.0`
 
 ### Minor Changes
