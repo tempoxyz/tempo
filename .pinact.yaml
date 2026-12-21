@@ -12,4 +12,4 @@ rules:
   - ignore: true
     conditions:
       - expr: |
-          ActionName == "tempoxyz/tempo/.github/workflows/slapslop-check.yml" && ActionVersion == "e166c5985edfa05f90e253ea6527b77f58314105"
+          ActionName == "tempoxyz/tempo/.github/workflows/slapslop-check.yml" && ActionVersion == "de344aa73199dc0a67597d672f1f23a4570e5173"
