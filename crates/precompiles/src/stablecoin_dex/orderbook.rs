@@ -700,7 +700,8 @@ pub fn tick_to_price(tick: i16) -> u32 {
 /// - `TickOutOfBounds` — price is outside `[MIN_PRICE, MAX_PRICE]`
 pub fn price_to_tick(price: u32) -> Result<i16> {
     if !(MIN_PRICE..=MAX_PRICE).contains(&price) {
-        let invalid_tick = (price as i32 - PRICE_SCALE as i32) as i16;
+        // A price of 2^31 or more wraps to a negative i32; keep the release build's wrapping result.
+        let invalid_tick = (price as i32).wrapping_sub(PRICE_SCALE as i32) as i16;
         return Err(StablecoinDEXError::tick_out_of_bounds(invalid_tick).into());
     }
     Ok((price as i32 - PRICE_SCALE as i32) as i16)
