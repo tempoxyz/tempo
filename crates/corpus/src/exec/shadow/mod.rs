@@ -22,11 +22,11 @@ mod fees;
 
 use super::{
     block::{self, Executed},
-    db::{Missing, View},
+    db::{Keys, Missing, Recording, View},
 };
-use crate::types::{Input, Transaction};
+use crate::types::{Delta, Input, Transaction};
 use alloy_consensus::BlockHeader as _;
-use alloy_primitives::{B256, U256, keccak256};
+use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_rlp::{encode_list, list_length};
 use alloy_sol_types::SolEvent as _;
 use analysis::{Report, StepChanges};
@@ -36,7 +36,10 @@ use eyre::OptionExt as _;
 use reth_chainspec::ForkCondition;
 use reth_evm::{BlockExecutionError, InternalBlockExecutionError};
 use reth_primitives_traits::RecoveredBlock;
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tempo_chainspec::{
     hardfork::TempoHardfork,
     spec::{TempoChainSpec, TempoHardforks as _},
@@ -47,8 +50,8 @@ use tempo_precompiles::storage::StorageAction;
 use tempo_primitives::{Block, TempoReceipt};
 use tracing::{debug, warn};
 
-/// Result of replaying one canonical block under candidate hardfork rules.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Shadow verdicts in increasing order of severity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ReplayOutcome {
     /// All boundaries matched without differences.
     Match,
@@ -96,6 +99,20 @@ impl ShadowReplayer {
         block: &RecoveredBlock<Block>,
         executed: &Executed,
     ) -> eyre::Result<Option<ReplayOutcome>> {
+        self.replay_watched(input, block, executed, &mut BTreeMap::new())
+    }
+
+    /// Reports transaction issues only for addresses those transactions accessed canonically.
+    /// Pass the watched subset of the block witness. Each value receives its verdict, and
+    /// the worst is returned. An empty map compares the whole block as in [`Self::replay`].
+    /// A skipped block returns `None` and leaves the map unchanged.
+    pub fn replay_watched(
+        &self,
+        input: &Arc<Input>,
+        block: &RecoveredBlock<Block>,
+        executed: &Executed,
+        watched: &mut BTreeMap<Address, ReplayOutcome>,
+    ) -> eyre::Result<Option<ReplayOutcome>> {
         let canonical = self
             .real_config
             .chain_spec()
@@ -107,11 +124,11 @@ impl ShadowReplayer {
         let check_header = !rules
             .iter()
             .any(|rule| matches!(rule.check, Check::SkipHeaderChecks));
-        let evidence = self.execute(input, block, executed, check_header)?;
+        let evidence = self.execute(input, block, executed, check_header, watched)?;
         let report = Report::analyze(&evidence, &rules, block);
-        let outcome = report.outcome(&evidence);
+        let outcome = report.watched_outcome(&evidence, watched);
         if matches!(outcome, ReplayOutcome::Match | ReplayOutcome::Expected) {
-            debug!(target: "shadow_replay", ?outcome, ?report, "Shadow replay compared all boundaries");
+            debug!(target: "shadow_replay", ?outcome, ?report, "Shadow replay completed without findings");
             return Ok(Some(outcome));
         }
 
@@ -147,6 +164,7 @@ impl ShadowReplayer {
         block: &RecoveredBlock<Block>,
         executed: &Executed,
         check_header: bool,
+        watched: &BTreeMap<Address, ReplayOutcome>,
     ) -> eyre::Result<Evidence> {
         let phases = input
             .phases
@@ -185,19 +203,41 @@ impl ShadowReplayer {
                 )
             };
             let tx = match run(&self.shadow_config, &shadow) {
-                Err(error) => TxEvidence::Failed(error),
                 Ok((candidate, _)) if candidate == *record => TxEvidence::Same,
-                Ok((candidate, shadow_actions)) => {
-                    let (canonical, real_actions) = run(&self.real_config, &real)?;
+                Err(error) if watched.is_empty() => TxEvidence::Failed(error),
+                result => {
+                    let (canonical, real_actions) = if watched.is_empty() {
+                        run(&self.real_config, &real)?
+                    } else {
+                        // A candidate can revert before reaching a canonical internal call.
+                        let mut keys = Keys::default();
+                        let db = Recording {
+                            inner: &real,
+                            keys: &mut keys,
+                        };
+                        let replay = block::run_standalone_recording(
+                            &self.real_config,
+                            block,
+                            db,
+                            record.ordinal,
+                            index,
+                            &record.before,
+                        )?;
+                        evidence.record_touches(index, keys, &record.delta, watched);
+                        replay
+                    };
                     eyre::ensure!(
                         canonical == *record,
                         "canonical transaction {} differs from its verified record",
                         record.ordinal
                     );
-                    TxEvidence::Differs(Box::new(Arms {
-                        real: ObservedTx::new(&real, canonical, real_actions)?,
-                        shadow: ObservedTx::new(&shadow, candidate, shadow_actions)?,
-                    }))
+                    match result {
+                        Err(error) => TxEvidence::Failed(error),
+                        Ok((candidate, shadow_actions)) => TxEvidence::Differs(Box::new(Arms {
+                            real: ObservedTx::new(&real, canonical, real_actions)?,
+                            shadow: ObservedTx::new(&shadow, candidate, shadow_actions)?,
+                        })),
+                    }
                 }
             };
             evidence.txs.push(tx);
@@ -318,11 +358,32 @@ struct Failure {
 struct Evidence {
     pre_block: Option<Arms<StepChanges>>,
     txs: Vec<TxEvidence>,
+    touched: BTreeMap<usize, BTreeSet<Address>>,
     post_block: Option<Arms<StepChanges>>,
     failure: Option<Failure>,
 }
 
 impl Evidence {
+    fn record_touches(
+        &mut self,
+        index: usize,
+        mut keys: Keys,
+        delta: &Delta,
+        watched: &BTreeMap<Address, ReplayOutcome>,
+    ) {
+        keys.accounts
+            .extend(keys.storage.into_iter().map(|(address, _)| address));
+        for commit in &delta.0 {
+            keys.accounts
+                .extend(commit.keys().copied().map(Address::from));
+        }
+        keys.accounts
+            .retain(|address| watched.contains_key(address));
+        if !keys.accounts.is_empty() {
+            self.touched.insert(index, keys.accounts);
+        }
+    }
+
     fn fail(mut self, boundary: Boundary, error: eyre::Report) -> Self {
         self.failure = Some(Failure { boundary, error });
         self

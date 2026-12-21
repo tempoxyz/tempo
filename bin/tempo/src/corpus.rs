@@ -154,8 +154,8 @@ impl ReplayCommand {
                     let Some(replayer) = &replayer else {
                         return Ok(());
                     };
-                    report.replay(block.number(), &input.accounts, || {
-                        replayer.replay(input, block, executed)
+                    report.replay(block.number(), &input.accounts, |watched| {
+                        replayer.replay_watched(input, block, executed, watched)
                     })
                 },
             )?;
@@ -187,43 +187,32 @@ impl ShadowReport {
         &self,
         number: u64,
         accounts: &BTreeMap<[u8; 20], Option<Info>>,
-        replay: impl FnOnce() -> eyre::Result<Option<ReplayOutcome>>,
+        replay: impl FnOnce(
+            &mut BTreeMap<Address, ReplayOutcome>,
+        ) -> eyre::Result<Option<ReplayOutcome>>,
     ) -> eyre::Result<()> {
-        let contracts = &self.contracts;
-        if accounts.len() < contracts.len() {
-            let touched = accounts
-                .keys()
-                .filter_map(|key| contracts.get_key_value(key));
-            self.replay_touched(number, touched, replay)
+        let mut watched = BTreeMap::new();
+        if accounts.len() < self.contracts.len() {
+            for key in accounts.keys() {
+                if self.contracts.contains_key(key) {
+                    watched.insert(Address::from(*key), ReplayOutcome::Match);
+                }
+            }
         } else {
-            let touched = contracts
-                .iter()
-                .filter(|(address, _)| accounts.contains_key(&address.into_array()));
-            self.replay_touched(number, touched, replay)
+            for address in self.contracts.keys() {
+                if accounts.contains_key(&address.into_array()) {
+                    watched.insert(*address, ReplayOutcome::Match);
+                }
+            }
         }
-    }
-
-    fn replay_touched<'a>(
-        &self,
-        number: u64,
-        touched: impl Iterator<Item = (&'a Address, &'a Counts)>,
-        replay: impl FnOnce() -> eyre::Result<Option<ReplayOutcome>>,
-    ) -> eyre::Result<()> {
-        let mut touched = touched.peekable();
-        if !self.contracts.is_empty() && touched.peek().is_none() {
+        if !self.contracts.is_empty() && watched.is_empty() {
             return Ok(());
         }
-        let outcome =
-            replay().wrap_err_with(|| format!("shadow replay failed at block {number}"))?;
+        let outcome = replay(&mut watched)
+            .wrap_err_with(|| format!("shadow replay failed at block {number}"))?;
         self.blocks.record(outcome);
-        for (address, counts) in touched {
-            counts.record(outcome);
-            if matches!(
-                outcome,
-                Some(ReplayOutcome::Findings | ReplayOutcome::Inconclusive)
-            ) {
-                warn!(target: "shadow_replay", block_number = number, %address, ?outcome, "Shadow block touched watched contract");
-            }
+        for (address, verdict) in watched {
+            self.contracts[&address].record(outcome.map(|_| verdict));
         }
         Ok(())
     }
@@ -306,17 +295,27 @@ mod tests {
     fn shadow_counts_a_shared_block_once_and_reports_each_contract() -> eyre::Result<()> {
         let mut accounts = BTreeMap::new();
         let unfiltered = ShadowReport::default();
-        unfiltered.replay(1, &accounts, || Ok(None))?;
+        unfiltered.replay(1, &accounts, |_| Ok(None))?;
         assert_eq!(unfiltered.blocks.skipped.into_inner(), 1);
 
         let a = Address::repeat_byte(1);
         let b = Address::repeat_byte(2);
-        let report = ShadowReport::new([a, b, a]);
-        report.replay(0, &accounts, || unreachable!())?;
+        let c = Address::repeat_byte(3);
+        let report = ShadowReport::new([a, b, a, c]);
+        report.replay(0, &accounts, |_| unreachable!())?;
         accounts.insert(a.into_array(), None);
-        report.replay(1, &accounts, || Ok(Some(ReplayOutcome::Inconclusive)))?;
+        report.replay(1, &accounts, |watched| {
+            assert_eq!(watched.len(), 1);
+            watched.insert(a, ReplayOutcome::Inconclusive);
+            Ok(Some(ReplayOutcome::Inconclusive))
+        })?;
         accounts.insert(b.into_array(), None);
-        report.replay(2, &accounts, || Ok(Some(ReplayOutcome::Findings)))?;
+        accounts.insert(c.into_array(), None);
+        report.replay(2, &accounts, |watched| {
+            watched.insert(a, ReplayOutcome::Findings);
+            watched.insert(b, ReplayOutcome::Findings);
+            Ok(Some(ReplayOutcome::Findings))
+        })?;
 
         let file = NamedTempFile::new()?;
         let err = report
@@ -332,6 +331,9 @@ mod tests {
         let b_counts = &json["contracts"][format!("{b:#x}")];
         assert_eq!(b_counts["inconclusive"], 0);
         assert_eq!(b_counts["findings"], 1);
+        let c_counts = &json["contracts"][format!("{c:#x}")];
+        assert_eq!(c_counts["matched"], 1);
+        assert_eq!(c_counts["findings"], 0);
         Ok(())
     }
 

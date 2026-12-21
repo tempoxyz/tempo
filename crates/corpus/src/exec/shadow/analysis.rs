@@ -25,6 +25,7 @@ pub(super) const MAX_SAMPLES: usize = 8;
 #[derive(Debug, Default)]
 pub(super) struct Report {
     pub unexplained: usize,
+    issues: BTreeMap<Address, (ReplayOutcome, usize)>,
     pub expected: BTreeMap<&'static str, usize>,
     pub boundaries_evaluated: usize,
     pub boundaries_not_evaluated: usize,
@@ -32,6 +33,32 @@ pub(super) struct Report {
 }
 
 impl Report {
+    pub(super) fn watched_outcome(
+        &self,
+        evidence: &Evidence,
+        watched: &mut BTreeMap<Address, ReplayOutcome>,
+    ) -> ReplayOutcome {
+        if watched.is_empty() {
+            return self.outcome(evidence);
+        }
+        let covered = if evidence.pre_block.is_none() {
+            ReplayOutcome::Inconclusive
+        } else if self.expected.is_empty() {
+            ReplayOutcome::Match
+        } else {
+            ReplayOutcome::Expected
+        };
+        let mut worst = covered;
+        for (address, outcome) in watched {
+            *outcome = self
+                .issues
+                .get(address)
+                .map_or(covered, |&(issue, _)| issue);
+            worst = worst.max(*outcome);
+        }
+        worst
+    }
+
     pub(super) fn outcome(&self, evidence: &Evidence) -> ReplayOutcome {
         // A shadow arm that read uncaptured state was not compared, which is not a finding.
         if self.unexplained > 0
@@ -80,6 +107,7 @@ impl Report {
             report.boundaries_evaluated += 1;
         }
         for (index, tx) in evidence.txs.iter().enumerate() {
+            let before = report.unexplained;
             let ctx = context(Boundary::Transaction(index));
             match tx {
                 TxEvidence::Same => {}
@@ -95,7 +123,10 @@ impl Report {
                     diff.record_values("receipt_logs", real_logs, shadow_logs);
                     report.record_state_diffs(&ctx, &real.changes, &shadow.changes, rules);
                 }
-                TxEvidence::Failed(error) if uncaptured(error) => continue,
+                TxEvidence::Failed(error) if uncaptured(error) => {
+                    report.attribute(evidence, index, ReplayOutcome::Inconclusive);
+                    continue;
+                }
                 TxEvidence::Failed(error) => report.record(
                     &ctx,
                     Field {
@@ -109,6 +140,9 @@ impl Report {
                     &[],
                 ),
             }
+            if report.unexplained > before {
+                report.attribute(evidence, index, ReplayOutcome::Findings);
+            }
             report.boundaries_evaluated += 1;
         }
         if let Some(Arms { real, shadow }) = &evidence.post_block {
@@ -119,6 +153,17 @@ impl Report {
         report.boundaries_not_evaluated =
             block.body().transactions.len() + 2 - report.boundaries_evaluated;
         report
+    }
+
+    fn attribute(&mut self, evidence: &Evidence, index: usize, outcome: ReplayOutcome) {
+        if let Some(touched) = evidence.touched.get(&index) {
+            for &address in touched {
+                let issue = self.issues.entry(address).or_insert((outcome, index));
+                if outcome > issue.0 {
+                    *issue = (outcome, index);
+                }
+            }
+        }
     }
 
     fn record<V: Debug + Eq>(

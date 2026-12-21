@@ -290,6 +290,10 @@ mod tests {
         },
         *,
     };
+    use crate::{
+        exec::db::Keys,
+        types::{Change, Delta},
+    };
     use alloy_primitives::{Address, Bytes, KECCAK256_EMPTY, Signature};
     use evm2::evm::AccountInfo;
     use tempo_contracts::{
@@ -501,7 +505,7 @@ mod tests {
             pre_block: Some(Arms::default()),
             txs: (0..txs).map(|_| TxEvidence::Same).collect(),
             post_block: Some(Arms::default()),
-            failure: None,
+            ..Default::default()
         }
     }
 
@@ -695,6 +699,12 @@ mod tests {
         let report = Report::analyze(&evidence, &[], &block(2));
         assert_eq!(report.boundaries_not_evaluated, 4);
         assert_eq!(report.outcome(&evidence), ReplayOutcome::Inconclusive);
+        let mut watched = [(Address::ZERO, ReplayOutcome::Match)].into();
+        assert_eq!(
+            report.watched_outcome(&evidence, &mut watched),
+            ReplayOutcome::Inconclusive
+        );
+        assert_eq!(watched[&Address::ZERO], ReplayOutcome::Inconclusive);
     }
 
     #[test]
@@ -728,6 +738,57 @@ mod tests {
     }
 
     #[test]
+    fn only_canonical_touches_inherit_transaction_issues() {
+        let read = Address::repeat_byte(1);
+        let removed = Address::repeat_byte(2);
+        let slot = Address::repeat_byte(3);
+        let rejected = Address::repeat_byte(5);
+        let mut watched = [read, removed, slot, rejected, Address::ZERO]
+            .map(|address| (address, ReplayOutcome::Match))
+            .into();
+        let mut evidence = evidence(4);
+        differs(&mut evidence, 0, [21_000, 21_000]).shadow.outcome = (1, "Revert".into());
+        let keys = Keys {
+            accounts: [read, Address::repeat_byte(4)].into(),
+            ..Default::default()
+        };
+        let change = Change {
+            info: None,
+            created: false,
+            storage: Default::default(),
+            code: None,
+        };
+        let delta = Delta(vec![[(removed.into_array(), change)].into()]);
+        evidence.record_touches(0, keys, &delta, &watched);
+        evidence.txs[2] = TxEvidence::Failed(missing_account());
+        let keys = Keys {
+            accounts: [read, rejected].into(),
+            storage: [(slot, U256::ZERO)].into(),
+            ..Default::default()
+        };
+        evidence.record_touches(2, keys, &Delta::default(), &watched);
+        evidence.txs[3] = TxEvidence::Failed(eyre::eyre!("rejected"));
+        evidence.touched.insert(3, [rejected].into());
+
+        let report = Report::analyze(&evidence, &[], &block(4));
+        assert_eq!(report.outcome(&evidence), ReplayOutcome::Findings);
+        assert_eq!(
+            report.watched_outcome(&evidence, &mut watched),
+            ReplayOutcome::Findings
+        );
+        assert_eq!(watched[&read], ReplayOutcome::Findings);
+        assert_eq!(watched[&removed], ReplayOutcome::Findings);
+        assert_eq!(watched[&slot], ReplayOutcome::Inconclusive);
+        assert_eq!(watched[&rejected], ReplayOutcome::Findings);
+        assert_eq!(watched[&Address::ZERO], ReplayOutcome::Match);
+        watched.retain(|address, _| *address == Address::ZERO);
+        assert_eq!(
+            report.watched_outcome(&evidence, &mut watched),
+            ReplayOutcome::Match
+        );
+    }
+
+    #[test]
     fn sampling_does_not_truncate_counts() {
         let mut evidence = evidence(20);
         for index in 0..20 {
@@ -735,7 +796,13 @@ mod tests {
                 .shadow
                 .output_hash = B256::repeat_byte(1);
         }
+        evidence.touched.insert(19, [Address::ZERO].into());
         let report = Report::analyze(&evidence, &[], &block(20));
+        let mut watched = [(Address::ZERO, ReplayOutcome::Match)].into();
+        assert_eq!(
+            report.watched_outcome(&evidence, &mut watched),
+            ReplayOutcome::Findings
+        );
         assert_eq!(report.unexplained, 20);
         assert_eq!(report.samples.len(), MAX_SAMPLES);
         assert_eq!(report.boundaries_evaluated, 22);

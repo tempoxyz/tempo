@@ -22,8 +22,12 @@ includes a watched address, including internal reads and newly created contracts
 
 `--shadow-report PATH` writes JSON before `--fail-on-findings` takes effect. Each block
 counts once in `blocks` and once per watched address touched in `contracts`. All zeros
-mean no coverage. A warning identifies affected blocks and addresses, but another
-transaction in the block may have caused the finding.
+mean no coverage. A transaction finding or incomplete comparison applies only to
+addresses that transaction read or changed canonically. Multiple touches take the
+worst verdict. If pre-block execution fails, coverage is inconclusive.
+
+With a filter, the worst watched verdict determines the block count and strict exit
+status. Unfiltered replay still reports every transaction and both block boundaries.
 
 ## Execution model
 

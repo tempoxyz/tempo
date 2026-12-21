@@ -241,12 +241,12 @@ pub fn run_standalone<E: Evm>(
 pub fn run_standalone_recording(
     config: &TempoEvmConfig,
     block: &RecoveredBlock<Block>,
-    view: &View<'_>,
+    db: impl Database,
     ordinal: u64,
     index: usize,
     before: &[u8],
 ) -> eyre::Result<(Transaction, Vec<StorageAction>)> {
-    let executor = executor(config, view, block, true)?;
+    let executor = executor(config, db, block, true)?;
     standalone::<TempoEvmConfig>(executor, block, ordinal, index, before)
 }
 
