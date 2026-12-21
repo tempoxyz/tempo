@@ -961,7 +961,11 @@ fn apply_key_authorization(
 fn apply_one_authorization(
     host: &mut Evm<'_, TempoEvmTypes>,
     authorization: &tempo_primitives::transaction::TempoSignedAuthorization,
+    spec: TempoHardfork,
 ) -> HandlerResult<Option<bool>> {
+    if spec.is_t0() && authorization.signature().is_keychain() {
+        return Ok(None);
+    }
     if !authorization.chain_id.is_zero()
         && authorization.chain_id != U256::from(host.version().chain_id)
     {
@@ -991,15 +995,23 @@ fn apply_one_authorization(
     Ok(Some(refund_eligible))
 }
 
-/// Returns the prepaid state gas for an authorization, including the nonce-zero surcharge.
+/// Adds a skipped authorization's prepaid state gas, including the nonce-zero surcharge.
 /// Callers must gate state refunds on T17 and EIP-8037.
-fn authorization_state_gas(version: &Version, nonce: u64) -> HandlerResult<u64> {
+fn add_authorization_refund(
+    state_refund: &mut u64,
+    version: &Version,
+    nonce: u64,
+) -> HandlerResult<()> {
     let params = &version.gas_params;
     let account_state = params.new_account_state_gas();
-    account_state
-        .checked_add(params.get(GasId::TxEip7702PerAuthState))
-        .and_then(|state| state.checked_add(if nonce == 0 { account_state } else { 0 }))
-        .ok_or_else(|| HandlerError::Fatal("authorization state refund exceeds prepaid gas".into()))
+    *state_refund = state_refund
+        .checked_add(account_state)
+        .and_then(|refund| refund.checked_add(params.get(GasId::TxEip7702PerAuthState)))
+        .and_then(|refund| refund.checked_add(if nonce == 0 { account_state } else { 0 }))
+        .ok_or_else(|| {
+            HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
+        })?;
+    Ok(())
 }
 
 fn apply_authorization_list(
@@ -1013,27 +1025,12 @@ fn apply_authorization_list(
     let mut regular_refund = 0u64;
 
     for authorization in authorizations {
-        let applied = if spec.is_t0() && authorization.signature().is_keychain() {
-            None
-        } else {
-            apply_one_authorization(host, authorization)?
-        };
-        let Some(refund_eligible) = applied else {
-            if refund_state_gas {
-                state_refund = state_refund
-                    .checked_add(authorization_state_gas(
-                        host.version(),
-                        authorization.nonce,
-                    )?)
-                    .ok_or_else(|| {
-                        HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
-                    })?;
+        match apply_one_authorization(host, authorization, spec)? {
+            Some(true) => regular_refund = regular_refund.saturating_add(regular_per_auth),
+            None if refund_state_gas => {
+                add_authorization_refund(&mut state_refund, host.version(), authorization.nonce)?;
             }
-            continue;
-        };
-
-        if refund_eligible {
-            regular_refund = regular_refund.saturating_add(regular_per_auth);
+            _ => {}
         }
     }
 

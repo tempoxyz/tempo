@@ -661,14 +661,11 @@ fn execute_eip7702(
                 .account(&authority)?
                 .set_delegation(*authorization.address());
         } else {
-            state_refund = state_refund
-                .checked_add(super::authorization_state_gas(
-                    host.version(),
-                    authorization.nonce(),
-                )?)
-                .ok_or_else(|| {
-                    HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
-                })?;
+            super::add_authorization_refund(
+                &mut state_refund,
+                host.version(),
+                authorization.nonce(),
+            )?;
         }
     }
     let initial_state_gas = initial_state_gas.checked_sub(state_refund).ok_or_else(|| {
