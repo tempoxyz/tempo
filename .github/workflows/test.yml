@@ -205,6 +205,7 @@ jobs:
     runs-on: runs-on=${{ github.run_id }}-test-${{ github.run_attempt }}-${{ strategy.job-index }}/runner=32cpu-linux-x64/family=m8i/volume=200gb:gp3:250mbs:8000iops/extras=s3-cache
     env:
       CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
     timeout-minutes: 30
     permissions:
       id-token: write
@@ -218,11 +219,6 @@ jobs:
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           deploy-on-self-hosted-vm: true
-
-      - name: Configure RunsOn cache
-        uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670 # v2.7.1
-        with:
-          remote_cache: sccache
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -263,6 +259,7 @@ jobs:
         partition: [1, 2, 3, 4]
     env:
       CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
       # Set to 8 MiB because some tests run into stack overflows with jemalloc
       RUST_MIN_STACK: 8388608
     steps:
@@ -270,11 +267,6 @@ jobs:
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           deploy-on-self-hosted-vm: true
-
-      - name: Configure RunsOn cache
-        uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670 # v2.7.1
-        with:
-          remote_cache: sccache
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -322,6 +314,7 @@ jobs:
     runs-on: runs-on=${{ github.run_id }}-jit-${{ github.run_attempt }}/runner=16cpu-linux-x64/family=m8i/volume=180gb:gp3:250mbs:8000iops/extras=s3-cache
     env:
       CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
     timeout-minutes: 30
     permissions:
       id-token: write
@@ -331,11 +324,6 @@ jobs:
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           deploy-on-self-hosted-vm: true
-
-      - name: Configure RunsOn cache
-        uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670 # v2.7.1
-        with:
-          remote_cache: sccache
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
