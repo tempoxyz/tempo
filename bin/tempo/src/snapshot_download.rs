@@ -318,14 +318,30 @@ fn extract_zstd_tar_archive(archive_path: &Path, target_dir: &Path) -> eyre::Res
     let decoder = zstd::stream::read::Decoder::new(file)?;
     let mut archive = tar::Archive::new(decoder);
     archive.set_overwrite(false);
-    // `Archive::unpack` delegates each member to `Entry::unpack_in`, which skips
-    // paths that would escape `target_dir` and validates link targets.
-    archive.unpack(target_dir).wrap_err_with(|| {
-        format!(
-            "failed to extract consensus archive into {}",
-            target_dir.display()
-        )
-    })
+    let target_dir = target_dir.canonicalize()?;
+    let mut directories = Vec::new();
+    for entry in archive.entries()? {
+        let mut entry = entry.wrap_err("failed to read consensus archive entry")?;
+        match entry.header().entry_type() {
+            tar::EntryType::Link => bail!("hard links are not supported"),
+            tar::EntryType::Symlink => bail!("symlinks are not supported"),
+            tar::EntryType::Directory => directories.push(entry),
+            _ => {
+                entry
+                    .unpack_in(&target_dir)
+                    .wrap_err("failed to extract consensus archive entry")?;
+            }
+        }
+    }
+
+    // Match `Archive::unpack`: apply restrictive directory permissions after descendants.
+    directories.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+    for mut directory in directories {
+        directory
+            .unpack_in(&target_dir)
+            .wrap_err("failed to extract consensus archive directory")?;
+    }
+    Ok(())
 }
 
 #[tracing::instrument(parent = None, skip_all, fields(path = %target.display(), force), err)]
@@ -376,7 +392,7 @@ fn move_consensus_directory(source: &Path, target: &Path, force: bool) -> eyre::
 /// Verify the staged consensus archive before installing it.
 ///
 /// Every top-level entry must be a snapshot storage partition directory holding
-/// only regular files, every file must be listed in the manifest with a matching
+/// only regular files. Every file must be listed in the manifest with a matching
 /// size and checksum, and every listed file must be present. Structural checks
 /// run before a file is hashed, and nothing here follows symlinks.
 #[tracing::instrument(skip_all, fields(path = %root.display()), err)]
@@ -443,8 +459,9 @@ fn verify_consensus_directory(
     Ok(())
 }
 
-/// Verify one staged partition file: it must be a regular file listed in the
-/// manifest with the listed size and checksum. Removes its manifest entry.
+/// Verify one staged partition file: it must be a regular file with no other hard
+/// links, checked on unix only, listed in the manifest with the listed size and
+/// checksum. Removes its manifest entry.
 fn verify_consensus_output_file(
     root: &Path,
     file: &fs::DirEntry,
@@ -869,7 +886,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn install_consensus_archive_rejects_staged_symlinks_and_redirected_driver_storage() {
         for redirect in [false, true] {
@@ -906,15 +922,7 @@ mod tests {
                 .await
                 .unwrap_err();
 
-            let error = format!("{error:#}");
-            let alias_error = "failed to verify consensus snapshot file engine-finalizations-by-height-metadata/alias: not a regular file";
-            assert!(
-                error == alias_error
-                    || (redirect
-                        && error
-                            == "unsupported consensus snapshot partition: engine_driver_states_metadata"),
-                "{error}",
-            );
+            assert_eq!(error.root_cause().to_string(), "symlinks are not supported");
             assert_eq!(
                 fs::read(target.path().join("existing")).unwrap(),
                 b"existing"
@@ -1147,7 +1155,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn install_consensus_archive_preserves_hard_links() {
+    async fn install_consensus_archive_rejects_hard_links() {
         let target = tempfile::tempdir().unwrap();
         let original = "engine-finalizations-by-height-metadata/00";
         let alias = "engine-finalizations-by-height-metadata/01";
@@ -1166,19 +1174,15 @@ mod tests {
         let archive = write_test_archive(&bytes);
         let loaded = loaded_test_archive(&archive, &[(original, b"abc"), (alias, b"abc")]);
 
-        install_consensus_archive(target.path(), &loaded, false)
+        let error = install_consensus_archive(target.path(), &loaded, false)
             .await
-            .unwrap();
-
-        assert_eq!(fs::read(target.path().join(original)).unwrap(), b"abc");
-        assert_eq!(fs::read(target.path().join(alias)).unwrap(), b"abc");
-        #[cfg(unix)]
+            .unwrap_err();
         assert_eq!(
-            std::os::unix::fs::MetadataExt::ino(
-                &fs::metadata(target.path().join(original)).unwrap()
-            ),
-            std::os::unix::fs::MetadataExt::ino(&fs::metadata(target.path().join(alias)).unwrap()),
+            error.root_cause().to_string(),
+            "hard links are not supported"
         );
+        assert!(!target.path().join(original).exists());
+        assert!(!target.path().join(alias).exists());
     }
 
     #[tokio::test]

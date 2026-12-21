@@ -10,8 +10,7 @@ workflow; this does not establish that embedded runtime bytecode is up to date.
 `zones-contracts.yml` covers `crates/zones/contracts`: builds and deployment sizes,
 formatting, tests, symbolic properties, coverage thresholds, and the ZonePortal
 storage-layout compatibility check. The latter is now part of the contracts
-success gate. Root `.gitmodules` owns the imported Solidity dependencies. Tempo's
-`specs.yml` still tests `tips/verify` with its own Foundry/Tempo revisions.
+success gate. Root `.gitmodules` owns the imported Solidity dependencies.
 
 ## Workspace and CI
 

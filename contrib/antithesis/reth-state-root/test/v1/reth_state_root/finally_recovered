@@ -1,2 +1,0 @@
-#!/bin/sh
-exec reth-state-root-commands finally_recovered

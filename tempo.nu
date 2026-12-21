@@ -3230,50 +3230,16 @@ def wait-for-rpc [url: string, max_attempts: int = 120] {
 # ============================================================================
 
 const COV_DIR = "coverage"
-const INVARIANT_DIR = "tips/verify"
 
-# Find a local tempo-foundry checkout for coverage runs.
-def find-tempo-foundry [] {
-    let env_path = (if "TEMPO_FOUNDRY_PATH" in $env { $env.TEMPO_FOUNDRY_PATH } else { "" })
-    if $env_path != "" and ($env_path | path exists) {
-        return ($env_path | path expand)
-    }
-    let sibling = ("../tempo-foundry" | path expand)
-    if ($sibling | path exists) and (($sibling | path join "Cargo.toml") | path exists) {
-        return $sibling
-    }
-    let parent = ("../../tempo-foundry" | path expand)
-    if ($parent | path exists) and (($parent | path join "Cargo.toml") | path exists) {
-        return $parent
-    }
-    ""
-}
-
-# Get LLVM tools bin directory for the active Rust toolchain
-def get-llvm-bin-dir [] {
-    let sysroot = (rustc --print sysroot | str trim)
-    let host = (rustc -vV | lines | where { |l| $l starts-with "host:" } | first | split row " " | get 1)
-    $"($sysroot)/lib/rustlib/($host)/bin"
-}
-
-# Run coverage: collects from unit tests, integration tests, Solidity invariant
-# fuzz tests (with merged Rust precompile coverage), and/or a live localnet.
-#
-# When --invariants is used, coverage from forge (which exercises Rust precompiles)
-# is merged with cargo test coverage via llvm-profdata, matching CI behavior.
+# Run coverage: collects from unit tests, integration tests, and/or a live localnet.
 #
 # Examples:
 #   nu tempo.nu coverage --tests                           # unit + integration tests only
-#   nu tempo.nu coverage --invariants                      # forge invariant fuzz (Rust precompile coverage)
-#   nu tempo.nu coverage --tests --invariants              # merged: cargo tests + forge invariants
 #   nu tempo.nu coverage --live --preset tip20             # live node + bench traffic only
 #   nu tempo.nu coverage --tests --live --preset tip20     # all combined
 #   nu tempo.nu coverage --live --script /path/to/test.sh  # live node + external script
 def "main coverage" [
     --tests                                # Include unit + integration test coverage
-    --invariants                           # Run Solidity invariant fuzz tests (builds instrumented forge)
-    --invariant-profile: string = "ci"     # Foundry profile for invariants (ci, fuzz500, default)
-    --invariant-contract: string = ""      # Run only a specific invariant contract (e.g. TempoTransactionInvariantTest)
     --live                                 # Include live node coverage (runs localnet + traffic)
     --preset: string = ""                  # Txgen preset name for live mode
     --script: string = ""                  # External script to run against live node (instead of bench)
@@ -3284,14 +3250,8 @@ def "main coverage" [
     --open                                 # Open HTML report in browser
     --reset                                # Wipe localnet data before live run
 ] {
-    if not $tests and not $live and not $invariants {
-        print "Error: specify at least one of --tests, --invariants, or --live"
-        exit 1
-    }
-
-    if $invariants and $live {
-        print "Error: --invariants and --live cannot be combined yet"
-        print "  Run them separately and merge reports manually"
+    if not $tests and not $live {
+        print "Error: specify at least one of --tests or --live"
         exit 1
     }
 
@@ -3315,302 +3275,125 @@ def "main coverage" [
     print "=== Tempo Coverage ==="
     mkdir $COV_DIR
 
-    if $invariants {
-        # =================================================================
-        # Manual instrumentation path (merges forge + cargo profdata)
-        # Matches CI: specs.yml → coverage.yml pipeline
-        # =================================================================
-        let foundry_dir = (find-tempo-foundry)
-        if $foundry_dir == "" {
-            print "Error: could not find tempo-foundry repository."
-            print ""
-            print "Either:"
-            print "  1. Clone as sibling: git clone git@github.com:tempoxyz/tempo-foundry.git ../tempo-foundry"
-            print "  2. Set TEMPO_FOUNDRY_PATH=/path/to/tempo-foundry"
-            exit 1
-        }
-        print $"Using tempo-foundry at: ($foundry_dir)"
+    print "Cleaning previous coverage data..."
+    cargo llvm-cov clean --workspace
 
-        let profraw_dir = ([$env.PWD $COV_DIR "profraw"] | path join)
-        rm -rf $profraw_dir
-        mkdir $profraw_dir
-
-        # Step 1: Cargo tests with -C instrument-coverage (if --tests)
-        if $tests {
-            print ""
-            print "--- Running unit + integration tests (instrumented) ---"
-            with-env {
-                RUSTFLAGS: "-C instrument-coverage"
-                LLVM_PROFILE_FILE: $"($profraw_dir)/cargo-%p-%m.profraw"
-                RUSTC_WRAPPER: ""
-            } {
-                cargo test --workspace --exclude tempo-e2e
-            }
-            print "Tests complete."
-        }
-
-        # Step 2: Build tempo-foundry forge with coverage instrumentation
-        # Patch tempo-foundry to use local tempo checkout so source paths match
-        # in the merged profdata. Uses .cargo/config.toml patch override.
+    # Step 1: Unit + integration tests
+    if $tests {
         print ""
-        print "--- Building tempo-foundry forge (instrumented) ---"
-        print "This may take a while on first run..."
-        let tempo_root = ($env.PWD | path expand)
-        let foundry_cargo_dir = ($foundry_dir | path join ".cargo")
-        let foundry_cargo_config = ($foundry_cargo_dir | path join "config.toml")
-        let had_existing_config = ($foundry_cargo_config | path exists)
-        let existing_config = (if $had_existing_config { open --raw $foundry_cargo_config } else { "" })
-        let foundry_cargo_lock = ($foundry_dir | path join "Cargo.lock")
-        let existing_lock = (if ($foundry_cargo_lock | path exists) { open --raw $foundry_cargo_lock } else { "" })
+        print "--- Running unit + integration tests (instrumented) ---"
+        cargo llvm-cov --no-report test --workspace
+        print "Tests complete."
+    }
 
-        # Append patch overrides pointing tempo deps at local checkout
-        let patch_block = $"
+    # Step 2: Live node coverage
+    if $live {
+        print ""
+        print "--- Running live node coverage ---"
 
-# AUTO-GENERATED by tempo.nu coverage --invariants -- do not commit
-[patch.'https://github.com/tempoxyz/tempo']
-tempo-alloy = { path = '($tempo_root)/crates/alloy' }
-tempo-contracts = { path = '($tempo_root)/crates/contracts' }
-tempo-evm = { path = '($tempo_root)/crates/evm' }
-tempo-chainspec = { path = '($tempo_root)/crates/chainspec' }
-tempo-primitives = { path = '($tempo_root)/crates/primitives' }
-tempo-precompiles = { path = '($tempo_root)/crates/precompiles' }
-"
-        mkdir $foundry_cargo_dir
-        $"($existing_config)($patch_block)" | save -f $foundry_cargo_config
+        # Generate genesis if needed
+        let genesis_path = $"($LOCALNET_DIR)/genesis.json"
+        let needs_genesis = $reset or (not ($genesis_path | path exists))
+        if $needs_genesis {
+            rm -rf $LOCALNET_DIR
+            mkdir $LOCALNET_DIR
+            print $"Generating genesis with ($accounts) accounts..."
+            cargo run -p tempo-xtask -- generate-genesis --output $LOCALNET_DIR -a $accounts --no-dkg-in-genesis
+        }
 
-        try {
-            do {
-                cd $foundry_dir
-                # Update Cargo.lock to resolve patched crate versions
-                cargo update
-                with-env { RUSTFLAGS: "-C instrument-coverage", RUSTC_WRAPPER: "" } {
-                    cargo build --bin forge --profile release
+        # Build node args
+        let datadir = $"($LOCALNET_DIR)/reth-cov"
+        let log_dir = $"($LOCALNET_DIR)/logs-cov"
+        rm -rf $datadir
+        let args = (build-base-args $genesis_path $datadir $log_dir "0.0.0.0" 8545 9001)
+            | append (build-dev-args)
+            | append ["--log.stdout.filter" "warn"]
+
+        # Build + run instrumented binary via cargo llvm-cov run (backgrounds itself)
+        print "Building and starting instrumented tempo node..."
+        let node_args_str = ($args | str join " ")
+        job spawn {
+            bash -c $"cargo llvm-cov run --no-report --bin tempo -- ($node_args_str)"
+        }
+
+        # Wait for node (generous timeout since cargo llvm-cov run compiles first)
+        sleep 5sec
+        print "Waiting for node to be ready (this includes compile time)..."
+        wait-for-rpc "http://localhost:8545" 600
+        print "Node ready!"
+
+        # Run traffic against the node
+        if $script != "" {
+            print $"Running script: ($script)"
+            try {
+                with-env { ETH_RPC_URL: "http://localhost:8545" } {
+                    bash $script
                 }
+            } catch {
+                print "Script finished (or failed)."
             }
-        } catch { |e|
-            # Restore original config and lock before propagating error
-            if $had_existing_config {
-                $existing_config | save -f $foundry_cargo_config
-            } else {
-                rm -f $foundry_cargo_config
-            }
-            if $existing_lock != "" {
-                $existing_lock | save -f $foundry_cargo_lock
-            }
-            print $"Error building forge: ($e)"
-            exit 1
-        }
-
-        # Restore original .cargo/config.toml and Cargo.lock
-        if $had_existing_config {
-            $existing_config | save -f $foundry_cargo_config
         } else {
-            rm -f $foundry_cargo_config
-        }
-        if $existing_lock != "" {
-            $existing_lock | save -f $foundry_cargo_lock
-        }
-
-        let forge_bin = $"($foundry_dir)/target/release/forge"
-        print $"Forge binary: ($forge_bin)"
-
-        # Step 3: Run invariant tests collecting profraw
-        print ""
-        print $"--- Running Solidity invariant fuzz tests \(profile: ($invariant_profile)\) ---"
-        let forge_args = ["test" "--fail-fast" "--show-progress" "-vv"]
-            | append (if $invariant_contract != "" { ["--match-contract" $invariant_contract] } else { [] })
-
-        do {
-            cd $"($env.PWD)/($INVARIANT_DIR)"
-            with-env {
-                LLVM_PROFILE_FILE: $"($profraw_dir)/forge-%p-%m.profraw"
-                FOUNDRY_PROFILE: $invariant_profile
-            } {
-                run-external $forge_bin ...($forge_args)
-            }
-        }
-        print "Invariant tests complete."
-
-        # Step 4: Merge profraw → profdata and generate report
-        print ""
-        print "--- Merging coverage data ---"
-        let llvm_bin = (get-llvm-bin-dir)
-
-        let profraw_files = (glob $"($profraw_dir)/*.profraw")
-        if ($profraw_files | length) == 0 {
-            print "Error: no profraw files found"
-            exit 1
-        }
-        print $"Found ($profraw_files | length) profraw files"
-
-        let profdata_path = $"($COV_DIR)/merged.profdata"
-        run-external $"($llvm_bin)/llvm-profdata" "merge" "-sparse" ...$profraw_files "-o" $profdata_path
-
-        # Collect object files (instrumented binaries)
-        mut objects: list<string> = [$forge_bin]
-        if $tests {
-            let test_bins = (bash -c "find target/debug/deps -type f -executable ! -name '*.d' ! -name '*.rmeta' 2>/dev/null" | lines | where { |l| $l != "" })
-            $objects = ($objects | append $test_bins)
-        }
-
-        let object_flags = ($objects | each { |o| ["--object" $o] } | flatten)
-        let ignore_flags = [
-            "--ignore-filename-regex=/rustc/"
-            "--ignore-filename-regex=\\.cargo/"
-            "--ignore-filename-regex=\\.rustup/"
-            "--ignore-filename-regex=tempo-foundry/"
-            "--ignore-filename-regex=library/"
-        ]
-
-        print $"--- Generating ($format) coverage report ---"
-
-        if $format == "html" or $format == "lcov" {
-            let lcov_path = $"($COV_DIR)/coverage.lcov"
-            run-external $"($llvm_bin)/llvm-cov" "export" "--format=lcov" $"--instr-profile=($profdata_path)" ...$object_flags ...$ignore_flags o> $lcov_path
-
-            if $format == "html" {
-                let html_dir = $"($COV_DIR)/html"
-                genhtml $lcov_path --output-directory $html_dir --title "Tempo Precompiles Coverage" --legend
-                print $"Report saved to ($html_dir)/index.html"
-                if $open {
-                    xdg-open $"($html_dir)/index.html"
+            let txgen = (txgen-resolve-binaries)
+            print "Running txgen bench..."
+            try {
+                let bench_result = (txgen-run-preset-pipeline
+                    --txgen-tempo-bin $txgen.txgen_tempo_bin
+                    --txgen-bench-bin $txgen.txgen_bench_bin
+                    --preset-path $live_preset_path
+                    --generate-rpc-url "http://localhost:8545"
+                    --submit-rpc-url "http://localhost:8545"
+                    --metrics-url ["http://127.0.0.1:9001/metrics"]
+                    --report-path "report.json"
+                    --tps $tps
+                    --duration $duration
+                    --accounts $accounts
+                    --max-concurrent-requests 100
+                    --build-profile "coverage"
+                    --benchmark-mode "coverage"
+                    --bloat-token-count ($TIP20_TOKEN_IDS | length))
+                if not $bench_result.ok {
+                    print "Bench finished (or interrupted)."
                 }
-            } else {
-                print $"LCOV report saved to ($lcov_path)"
+            } catch { |e|
+                print $"Bench finished (or interrupted): ($e.msg)"
             }
-        } else if $format == "json" {
-            let json_path = $"($COV_DIR)/coverage.json"
-            run-external $"($llvm_bin)/llvm-cov" "export" $"--instr-profile=($profdata_path)" ...$object_flags ...$ignore_flags o> $json_path
-            print $"JSON report saved to ($json_path)"
-        } else {
-            # text
-            run-external $"($llvm_bin)/llvm-cov" "report" $"--instr-profile=($profdata_path)" ...$object_flags ...$ignore_flags
         }
 
+        # Graceful shutdown (SIGINT so profraw gets written)
+        print "Stopping instrumented node (SIGINT for profraw flush)..."
+        let pids = (find-tempo-pids)
+        for pid in $pids {
+            kill -s 2 $pid
+        }
+        sleep 3sec
+        print "Node stopped."
+    }
+
+    # Generate report
+    print ""
+    print $"--- Generating ($format) coverage report ---"
+    let output_flag = if $format == "html" {
+        ["--html" "--output-dir" $COV_DIR]
+    } else if $format == "lcov" {
+        ["--lcov" "--output-path" $"($COV_DIR)/lcov.info"]
+    } else if $format == "json" {
+        ["--json" "--output-path" $"($COV_DIR)/coverage.json"]
     } else {
-        # =================================================================
-        # Existing cargo llvm-cov path (--tests and/or --live, no --invariants)
-        # =================================================================
-        print "Cleaning previous coverage data..."
-        cargo llvm-cov clean --workspace
+        ["--text"]
+    }
 
-        # Step 1: Unit + integration tests
-        if $tests {
-            print ""
-            print "--- Running unit + integration tests (instrumented) ---"
-            cargo llvm-cov --no-report test --workspace
-            print "Tests complete."
+    let report_cmd = ["cargo" "llvm-cov" "report"] | append $output_flag
+    run-external ($report_cmd | first) ...($report_cmd | skip 1)
+
+    if $format == "html" {
+        print $"Report saved to ($COV_DIR)/index.html"
+        if $open {
+            xdg-open $"($COV_DIR)/index.html"
         }
-
-        # Step 2: Live node coverage
-        if $live {
-            print ""
-            print "--- Running live node coverage ---"
-
-            # Generate genesis if needed
-            let genesis_path = $"($LOCALNET_DIR)/genesis.json"
-            let needs_genesis = $reset or (not ($genesis_path | path exists))
-            if $needs_genesis {
-                rm -rf $LOCALNET_DIR
-                mkdir $LOCALNET_DIR
-                print $"Generating genesis with ($accounts) accounts..."
-                cargo run -p tempo-xtask -- generate-genesis --output $LOCALNET_DIR -a $accounts --no-dkg-in-genesis
-            }
-
-            # Build node args
-            let datadir = $"($LOCALNET_DIR)/reth-cov"
-            let log_dir = $"($LOCALNET_DIR)/logs-cov"
-            rm -rf $datadir
-            let args = (build-base-args $genesis_path $datadir $log_dir "0.0.0.0" 8545 9001)
-                | append (build-dev-args)
-                | append ["--log.stdout.filter" "warn"]
-
-            # Build + run instrumented binary via cargo llvm-cov run (backgrounds itself)
-            print "Building and starting instrumented tempo node..."
-            let node_args_str = ($args | str join " ")
-            job spawn {
-                bash -c $"cargo llvm-cov run --no-report --bin tempo -- ($node_args_str)"
-            }
-
-            # Wait for node (generous timeout since cargo llvm-cov run compiles first)
-            sleep 5sec
-            print "Waiting for node to be ready (this includes compile time)..."
-            wait-for-rpc "http://localhost:8545" 600
-            print "Node ready!"
-
-            # Run traffic against the node
-            if $script != "" {
-                print $"Running script: ($script)"
-                try {
-                    with-env { ETH_RPC_URL: "http://localhost:8545" } {
-                        bash $script
-                    }
-                } catch {
-                    print "Script finished (or failed)."
-                }
-            } else {
-                let txgen = (txgen-resolve-binaries)
-                print "Running txgen bench..."
-                try {
-                    let bench_result = (txgen-run-preset-pipeline
-                        --txgen-tempo-bin $txgen.txgen_tempo_bin
-                        --txgen-bench-bin $txgen.txgen_bench_bin
-                        --preset-path $live_preset_path
-                        --generate-rpc-url "http://localhost:8545"
-                        --submit-rpc-url "http://localhost:8545"
-                        --metrics-url ["http://127.0.0.1:9001/metrics"]
-                        --report-path "report.json"
-                        --tps $tps
-                        --duration $duration
-                        --accounts $accounts
-                        --max-concurrent-requests 100
-                        --build-profile "coverage"
-                        --benchmark-mode "coverage"
-                        --bloat-token-count ($TIP20_TOKEN_IDS | length))
-                    if not $bench_result.ok {
-                        print "Bench finished (or interrupted)."
-                    }
-                } catch { |e|
-                    print $"Bench finished (or interrupted): ($e.msg)"
-                }
-            }
-
-            # Graceful shutdown (SIGINT so profraw gets written)
-            print "Stopping instrumented node (SIGINT for profraw flush)..."
-            let pids = (find-tempo-pids)
-            for pid in $pids {
-                kill -s 2 $pid
-            }
-            sleep 3sec
-            print "Node stopped."
-        }
-
-        # Generate report
-        print ""
-        print $"--- Generating ($format) coverage report ---"
-        let output_flag = if $format == "html" {
-            ["--html" "--output-dir" $COV_DIR]
-        } else if $format == "lcov" {
-            ["--lcov" "--output-path" $"($COV_DIR)/lcov.info"]
-        } else if $format == "json" {
-            ["--json" "--output-path" $"($COV_DIR)/coverage.json"]
-        } else {
-            ["--text"]
-        }
-
-        let report_cmd = ["cargo" "llvm-cov" "report"] | append $output_flag
-        run-external ($report_cmd | first) ...($report_cmd | skip 1)
-
-        if $format == "html" {
-            print $"Report saved to ($COV_DIR)/index.html"
-            if $open {
-                xdg-open $"($COV_DIR)/index.html"
-            }
-        } else if $format == "lcov" {
-            print $"LCOV report saved to ($COV_DIR)/lcov.info"
-        } else if $format == "json" {
-            print $"JSON report saved to ($COV_DIR)/coverage.json"
-        }
+    } else if $format == "lcov" {
+        print $"LCOV report saved to ($COV_DIR)/lcov.info"
+    } else if $format == "json" {
+        print $"JSON report saved to ($COV_DIR)/coverage.json"
     }
 
     print ""
@@ -3679,9 +3462,6 @@ def main [] {
     print ""
     print "Coverage flags:"
     print "  --tests                  Include unit + integration test coverage"
-    print "  --invariants             Run Solidity invariant fuzz tests (merged Rust precompile coverage)"
-    print "  --invariant-profile <P>  Foundry profile for invariants (ci, fuzz500, default; default: ci)"
-    print "  --invariant-contract <C> Run only a specific invariant contract"
     print "  --live                   Include live node coverage (runs localnet + traffic)"
     print "  --preset <P>             Txgen preset name for live mode"
     print "  --script <PATH>          External script to run against live node (instead of bench)"
@@ -3703,9 +3483,6 @@ def main [] {
     print "  nu tempo.nu bench --preset tip20 --tps 20000 --duration 60"
     print "  nu tempo.nu bench --preset tip20 --tps 5000 --samply --reset"
     print "  nu tempo.nu coverage --tests                              # unit + integration tests"
-    print "  nu tempo.nu coverage --invariants                         # forge invariant fuzz (precompile coverage)"
-    print "  nu tempo.nu coverage --tests --invariants                 # merged: cargo + forge coverage"
-    print "  nu tempo.nu coverage --invariants --invariant-profile fuzz500  # deeper fuzz run"
     print "  nu tempo.nu coverage --live --preset tip20 --open         # live tx coverage"
     print "  nu tempo.nu coverage --live --script /path/to/test.sh     # live + external script"
     print "  nu tempo.nu coverage --tests --live --preset tip20        # everything merged"

@@ -663,7 +663,7 @@ impl<'a> TempoBlockExecutor<'a> {
 
     /// Pre-validate a transaction before execution, returning whether it is a system transaction.
     ///
-    /// Reject reserved subblock nonces and restrict system transactions to explicitly
+    /// Reject reserved subblock nonces before T16 and restrict system transactions to explicitly
     /// allowed actions, since they bypass regular block gas limit checks.
     pub(crate) fn validate_tx_pre_execution(
         &self,
@@ -671,7 +671,7 @@ impl<'a> TempoBlockExecutor<'a> {
     ) -> Result<bool, BlockValidationError> {
         if tx.is_system_tx() {
             self.validate_system_tx(tx).map(|()| true)
-        } else if tx.has_sub_block_nonce_key_prefix() {
+        } else if !self.evm().config_spec_id().is_t16() && tx.has_sub_block_nonce_key_prefix() {
             Err(BlockValidationError::msg(
                 "subblock transactions are not supported",
             ))
@@ -2406,7 +2406,7 @@ mod tests {
     #[test]
     fn test_subblock_nonce_rejected_before_execution_and_commit() {
         let chainspec = DEV.clone();
-        for spec in [TempoHardfork::T3, TempoHardfork::T4, TempoHardfork::T11] {
+        for spec in [TempoHardfork::T3, TempoHardfork::T4, TempoHardfork::T15] {
             let mut db = InMemoryDB::default();
             let mut executor = TestExecutorBuilder::default()
                 .with_spec(spec)
@@ -2428,6 +2428,17 @@ mod tests {
             );
             assert_eq!(err.to_string(), "subblock transactions are not supported");
         }
+    }
+
+    #[test]
+    fn test_subblock_nonce_allowed_from_t16() {
+        let chainspec = DEV.clone();
+        let mut db = InMemoryDB::default();
+        let executor = TestExecutorBuilder::default()
+            .with_spec(TempoHardfork::T16)
+            .build(&mut db, &chainspec);
+        let tx = create_subblock_tx();
+        assert!(!executor.validate_tx_pre_execution(&tx).unwrap());
     }
 
     #[test]

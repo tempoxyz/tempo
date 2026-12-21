@@ -601,20 +601,21 @@ fn a_later_build_waits_for_canceled_verification_delivery() {
         drop(verify);
         h.run_for(Duration::from_millis(50)).await;
 
-        // A later build waits for the EL response, then looks up its parent.
+        // Convergence can fetch the parent while the build waits for the EL.
         let proposal = make_block(2, 2, d1);
         h.execution.script_built_payload(built_payload(&proposal));
         let build = h.build(round(2), d1);
-        h.run_for(Duration::from_millis(10)).await;
+        h.wait_until(|| h.marshal.open_subscriptions() == vec![(d1, round(1))])
+            .await;
         assert_eq!(h.execution.new_payloads(), vec![d1]);
-        assert!(h.marshal.subscribe_log().is_empty());
         release_validation
             .send(())
             .expect("delivery must still be waiting for the EL");
         build.await.expect("build should complete");
         h.wait_until(|| h.execution.head() == d1).await;
         assert_eq!(h.execution.new_payloads(), vec![d1, d1]);
-        assert!(h.marshal.subscribe_log().is_empty());
+        assert_eq!(h.marshal.subscribe_log(), vec![(d1, round(1))]);
+        assert!(h.marshal.open_subscriptions().is_empty());
     });
 }
 

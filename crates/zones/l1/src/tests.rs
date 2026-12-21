@@ -2,6 +2,7 @@ use super::*;
 use crate::{abi::DepositType, subscriber::L1SubscriberError};
 use alloy_consensus::{Header, ReceiptWithBloom, Sealable as _, TxReceipt as _};
 use alloy_primitives::{Bloom, Bytes, address};
+use alloy_provider::ProviderBuilder;
 use alloy_rpc_types_eth::{Header as RpcHeader, TransactionReceipt};
 use alloy_sol_types::SolEvent;
 use alloy_transport::mock::Asserter;
@@ -867,6 +868,26 @@ async fn test_follow_finalized_uses_new_heads_to_sync_missing_finalized_range() 
     assert!(asserter.read_q().is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn test_follow_finalized_times_out_on_silent_stream() {
+    let asserter = Asserter::new();
+    let l1_provider =
+        ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter.clone());
+    asserter.push_success(&Some(header_response(make_test_header(10))));
+    asserter.push_success(&Some(header_response(make_test_header(10))));
+
+    let err = test_subscriber(10)
+        .follow_finalized(&l1_provider, Box::pin(futures::stream::pending()))
+        .await
+        .expect_err("silent header stream must time out");
+    assert!(err.should_retry());
+    assert!(
+        err.to_string()
+            .contains("waiting for L1 head notification timed out")
+    );
+    assert!(asserter.read_q().is_empty());
+}
+
 #[tokio::test]
 async fn test_subscribe_block_headers_falls_back_to_http_block_filter() {
     let subscriber = test_subscriber(10);
@@ -1524,6 +1545,7 @@ fn amounts<'a>(deposits: impl IntoIterator<Item = &'a L1Deposit>) -> Vec<u128> {
             L1Deposit::WithdrawalBounceBack(deposit) => deposit.amount,
             L1Deposit::Deposit(deposit) => deposit.amount,
             L1Deposit::ZoneVirtual(deposit) => deposit.amount,
+            L1Deposit::Symmetric(deposit) => deposit.amount,
         })
         .collect()
 }
