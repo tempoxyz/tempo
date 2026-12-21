@@ -1,5 +1,11 @@
 # Changelog
 
+## `tempo-alloy@1.18.0`
+
+### Patch Changes
+
+- Raised the minimum `alloy-primitives`, `alloy-sol-types` and `alloy-json-abi` to 1.8.1 ([#9972](https://github.com/tempoxyz/tempo/pull/9972)). (by @0xrusowsky, [#10054](https://github.com/tempoxyz/tempo/pull/10054))
+
 ## `tempo-alloy@1.17.0`
 
 ### Minor Changes
