@@ -3,7 +3,7 @@ use super::*;
 mod regressions;
 use crate::{
     FeeTokenResolver, ProtocolFeeContext, ProtocolFeeManager, ResolvedFeeToken, TempoBlockEnv,
-    TempoEvmExt, TempoEvmTx, TempoFeeManager, TempoStateAccess, tempo_tx_registry,
+    TempoEvmConfig, TempoEvmExt, TempoEvmTx, TempoFeeManager, TempoStateAccess, tempo_tx_registry,
 };
 use alloy_consensus::{SignableTransaction, transaction::Recovered};
 use alloy_primitives::{B256, Bytes, Signature};
@@ -17,13 +17,15 @@ use evm2::{
     interpreter::gas::WARM_STORAGE_READ_COST,
 };
 use proptest::prelude::*;
+use reth_evm::ConfigureEvm;
+use tempo_chainspec::TempoChainSpec;
 use tempo_contracts::precompiles::{AccountKeychainError, IFeeManager};
 use tempo_precompiles::{
     NONCE_PRECOMPILE_ADDRESS, PATH_USD_ADDRESS,
     test_util::{FeeAmmSetup, KeychainSetup, TIP20Setup},
 };
 use tempo_primitives::{
-    AASigned, TempoSignature, TempoTransaction,
+    AASigned, TempoHeader, TempoSignature, TempoTransaction,
     subblock::TEMPO_SUBBLOCK_NONCE_KEY_PREFIX,
     transaction::{
         Call, CallScope, KeyAuthorization, KeychainSignature, SelectorRule, SignatureType,
@@ -1659,21 +1661,44 @@ fn test_2d_nonce_gas_in_intrinsic_gas(spec: TempoHardfork) {
     }
 }
 
-#[test_case(TempoHardfork::T15, 34_000)]
-#[test_case(TempoHardfork::T16, 21_000)]
-fn test_expiring_nonce_intrinsic_gas_by_fork(spec: TempoHardfork, expected: u64) {
-    let (regular, state, _) = intrinsic(
-        spec,
+#[test_case(TempoHardfork::T15, 99, 34_000)]
+#[test_case(TempoHardfork::T16, 100, 23_100)]
+#[test_case(TempoHardfork::T16, 399, 23_100)]
+#[test_case(TempoHardfork::T16, 400, 21_000)]
+fn test_expiring_nonce_intrinsic_gas_by_fork(spec: TempoHardfork, timestamp: u64, expected: u64) {
+    let mut chain_spec = TempoChainSpec::moderato();
+    chain_spec.inner.hardforks.insert(
+        TempoHardfork::T16,
+        reth_chainspec::ForkCondition::Timestamp(100),
+    );
+    let config = TempoEvmConfig::new(Arc::new(chain_spec));
+    let env = config
+        .evm_env(&TempoHeader {
+            inner: alloy_consensus::Header {
+                timestamp,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    let mut evm = test_evm(spec);
+    evm.set_block(env.block);
+
+    let tx = aa_env(
         TempoTransaction {
             nonce_key: TEMPO_EXPIRING_NONCE_KEY,
             calls: vec![Call::new(Address::ZERO, Bytes::new())],
             ..Default::default()
         },
         secp256k1_signature(),
-    )
-    .unwrap();
-
-    assert_eq!((regular, state), (expected, 0));
+    );
+    let aa = tx.as_aa().unwrap();
+    let (regular, state, _) = intrinsic_gas(&evm, aa).unwrap();
+    let (nonce_gas, nonce_state_gas) = nonce_intrinsic_gas(&evm, aa);
+    assert_eq!(
+        (regular + nonce_gas, state + nonce_state_gas),
+        (expected, 0)
+    );
 }
 
 /// Test that T1 hardfork correctly charges 250k gas for nonce == 0.

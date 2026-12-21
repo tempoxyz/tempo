@@ -173,9 +173,11 @@ impl TempoEvmConfig {
     fn resolved_env(
         &self,
         tempo_spec: tempo_chainspec::hardfork::TempoHardfork,
-        block: BlockEnv<TempoEvmTypes>,
+        mut block: BlockEnv<TempoEvmTypes>,
         blob_params: Option<BlobParams>,
     ) -> TempoEvmEnv {
+        block.ext.t16_activation_timestamp =
+            expiring_nonces::t16_activation_timestamp(self.chain_spec.as_ref());
         let config = tempo_execution_config(tempo_spec, self.chain_spec.chain().id());
         let mut version = *config.version();
         version.tx_gas_limit_cap = tempo_spec.tx_gas_limit_cap().unwrap_or(u64::MAX);
@@ -325,6 +327,7 @@ impl ConfigureEvm for TempoEvmConfig {
                     .epoch_length()
                     .unwrap_or(NonZeroU64::MIN),
                 proposer_public_key: header.consensus_context.map(|ctx| ctx.proposer),
+                ..Default::default()
             },
             _non_exhaustive: (),
         };
@@ -368,6 +371,7 @@ impl ConfigureEvm for TempoEvmConfig {
                     .epoch_length()
                     .unwrap_or(NonZeroU64::MIN),
                 proposer_public_key: attributes.consensus_context.map(|ctx| ctx.proposer),
+                ..Default::default()
             },
             _non_exhaustive: (),
         };

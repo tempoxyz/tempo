@@ -31,6 +31,9 @@ pub struct TempoBlockExt {
     /// `tempo-evm`) is skipped. That check only applies from T15 onwards, so
     /// in practice it is skipped only for blocks executed outside consensus.
     pub proposer_public_key: Option<PublicKey>,
+    /// Scheduled T16 activation time in seconds, used to price the frozen nonce lookup.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub t16_activation_timestamp: Option<u64>,
 }
 
 impl Default for TempoBlockExt {
@@ -39,6 +42,7 @@ impl Default for TempoBlockExt {
             timestamp_millis_part: 0,
             epoch_length: NonZeroU64::MIN,
             proposer_public_key: None,
+            t16_activation_timestamp: None,
         }
     }
 }

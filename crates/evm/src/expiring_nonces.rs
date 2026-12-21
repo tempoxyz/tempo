@@ -1434,15 +1434,20 @@ pub fn t16_activation_window(
     timestamp: u64,
     spec: TempoHardfork,
 ) -> bool {
-    if !spec.is_t16() {
-        return false;
-    }
-    match chain_spec.tempo_fork_activation(TempoHardfork::T16) {
-        reth_chainspec::ForkCondition::Timestamp(activation) => {
+    spec.is_t16()
+        && t16_activation_timestamp(chain_spec).is_some_and(|activation| {
             in_activation_window(activation, timestamp, spec.expiring_nonce_max_expiry_secs())
-        }
-        // Not scheduled by timestamp: active from genesis, so nothing predates it.
-        _ => false,
+        })
+}
+
+/// Returns the T16 activation timestamp for a timestamp-based schedule.
+pub(crate) fn t16_activation_timestamp(
+    chain_spec: &impl tempo_chainspec::spec::TempoHardforks,
+) -> Option<u64> {
+    match chain_spec.tempo_fork_activation(TempoHardfork::T16) {
+        reth_chainspec::ForkCondition::Timestamp(activation) => Some(activation),
+        // An activation without a timestamp has no frozen nonce window.
+        _ => None,
     }
 }
 

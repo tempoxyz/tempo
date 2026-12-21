@@ -11,7 +11,7 @@ pub use self::config::{
 use self::config::{TempoFeeContext, TempoHandlerHooks};
 use crate::{
     ExecutionContext, FeePaymentError, TempoAaTx, TempoInvalidTransaction, TempoTxEnv,
-    transaction_error::ConfigurableAccountError,
+    expiring_nonces::in_activation_window, transaction_error::ConfigurableAccountError,
 };
 use alloy_eips::eip7623::tokens_in_calldata;
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, TxKind, U256, map::AddressSet};
@@ -26,7 +26,7 @@ use evm2::{
         validate_priority_fee, validate_tx_gas_limit_cap, warm_access_list,
     },
     evm::handler::{GasSettlement, TxHandlerHooks},
-    interpreter::{GasTracker, InstrStop, MessageResult},
+    interpreter::{GasTracker, InstrStop, MessageResult, gas::COLD_SLOAD_COST},
     precompiles::PrecompileError,
     registry::{HandlerError, HandlerResult, TxRequest},
     version::{GasId, GasParams},
@@ -393,8 +393,26 @@ fn nonce_intrinsic_gas(host: &Evm<'_, TempoEvmTypes>, aa: &TempoAaTx) -> (u64, u
     let params = &host.version().gas_params;
 
     if tx.nonce_key == TEMPO_EXPIRING_NONCE_KEY && spec.is_t16() {
-        // TIP-1173: expiring nonces no longer write to EVM storage.
-        (0, 0)
+        // Retain the legacy cold-read component only while the frozen slot is consulted.
+        let block = host.block();
+        let reads_frozen_slot = block
+            .ext
+            .t16_activation_timestamp
+            .is_some_and(|activation| {
+                in_activation_window(
+                    activation,
+                    block.timestamp.saturating_to::<u64>(),
+                    spec.expiring_nonce_max_expiry_secs(),
+                )
+            });
+        (
+            if reads_frozen_slot {
+                u64::from(COLD_SLOAD_COST)
+            } else {
+                0
+            },
+            0,
+        )
     } else if tx.nonce_key == TEMPO_EXPIRING_NONCE_KEY && spec.is_t1() {
         (EXPIRING_NONCE_GAS, 0)
     } else if spec.is_t1() && tx.nonce == 0 {
