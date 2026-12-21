@@ -1,0 +1,22 @@
+name: Build compatibility candidate
+on:
+  pull_request:
+    types: [labeled]
+
+permissions: {}
+jobs:
+  dispatch:
+    if: >-
+      github.event.label.name == 'compat' &&
+      github.repository == 'tempoxyz/tempo' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Request the standard PR image build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh workflow run docker.yml --repo "$GITHUB_REPOSITORY" --ref main -f pr_number="$PR" -f compat=true

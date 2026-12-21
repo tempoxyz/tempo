@@ -21,6 +21,10 @@ on:
         description: "Tag nightly"
         type: boolean
         default: false
+      compat:
+        description: Build the corpus image and request an advisory ecosystem run
+        type: boolean
+        default: false
       pr_number:
         description: "Build this open PR number and tag pr-<number> (blank builds the selected ref)"
         type: string
@@ -361,7 +365,7 @@ jobs:
             ${{ steps.meta-tempo-fuzz.outputs.bake-file }}
             ${{ steps.hold-tags.outputs.bake-file }}
           # pre-release/* candidates also build tempo-fuzz, which the release gate's corpus replay runs.
-          targets: ${{ ((inputs.pr_number == '' && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/heads/pre-release/'))) || github.event.inputs.nightly == 'true') && 'nightly' || 'default' }}
+          targets: ${{ ((inputs.pr_number == '' && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/heads/pre-release/'))) || github.event.inputs.nightly == 'true' || inputs.compat) && 'nightly' || 'default' }}
           project: 0c6tg19qsp
           push: true
           no-cache: ${{ inputs.pr_number == '' && startsWith(github.ref, 'refs/tags/tempo/v') }}
@@ -639,6 +643,7 @@ jobs:
           EVENTS_CERT: ${{ secrets.EVENTS_CERT }}
           RUNNER_TEMP: ${{ runner.temp }}
           GH_REPO: ${{ github.repository }}
+          COMPAT: ${{ inputs.compat || false }}
           SHORT_SHA: ${{ needs.build-and-push.outputs.short_sha }}
           COMMIT_SHA: ${{ needs.build-and-push.outputs.sha }}
           BRANCH_NAME: ${{ needs.build-and-push.outputs.branch }}
@@ -658,6 +663,7 @@ jobs:
               \"event\": \"registry_package\",
               \"data\": {
                 \"tag\": \"sha-${SHORT_SHA}\",
+                \"compat\": ${COMPAT},
                 \"sha\": \"${COMMIT_SHA}\",
                 \"branch\": \"${BRANCH_NAME}\"
               }

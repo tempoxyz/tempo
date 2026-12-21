@@ -14,6 +14,23 @@ anything else, such as a precompile account its pre-block setup deploys, fails a
 with an `uncaptured` error. That boundary is not compared, so the block is `Inconclusive` rather
 than a finding.
 
+## Watching contracts
+
+Use `--shadow-last N` to scan up to the last N published blocks of the full corpus.
+It cannot be combined with a block list or explicit bounds. Pass `--shadow-contract`
+repeatedly or use a comma-separated address list. Canonical verification still covers the
+entire selected range. Only blocks whose account witness contains a watched address run
+the candidate. This includes internal reads and contracts created in the block. Without
+a filter every verified block runs the candidate.
+
+`--shadow-report PATH` writes JSON after successful replay, before applying
+`--fail-on-findings`. The `blocks` object records matched, expected, inconclusive, findings
+and skipped counts. The `contracts` object maps each watched address to the same counters.
+A block touching two watched addresses counts once overall and once for each address.
+Warnings identify the block number and addresses for findings and incomplete comparisons.
+Attribution is block-level. A finding could be in an unrelated transaction in the same block.
+Zero counts mean no coverage.
+
 ## Execution model
 
 The canonical side of every comparison is the block's verified corpus record: its pre- and
