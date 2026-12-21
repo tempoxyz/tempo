@@ -1,0 +1,78 @@
+name: SlapSlop check
+
+on: workflow_call
+
+permissions: {}
+
+jobs:
+  slapslop:
+    # Enforce this here, not just in the caller: STS trusts this workflow by commit.
+    if: >-
+      github.repository == 'tempoxyz/tempo' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+        github.actor != 'dependabot[bot]'))
+    runs-on: depot-ubuntu-latest-32
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CARGO_BUILD_JOBS: 16
+      CARGO_HTTP_TIMEOUT: "180"
+      SOURCE_DATE_EPOCH: "1700000000"
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - name: Get short-lived artifact access
+        id: sts
+        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          scope: tempoxyz/slapslop
+          policy: tempo-slapslop
+          ttl: 5m
+      - name: Install pinned SlapSlop (645b6c9)
+        env:
+          GH_TOKEN: ${{ steps.sts.outputs.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          gh run download 50797194015 --repo tempoxyz/slapslop --name slapslop-x86_64-unknown-linux-gnu
+          archive=slapslop-dev-645b6c9-x86_64-unknown-linux-gnu.tar.gz
+          echo "935b1f26da5c6d87b33bf15b20738e3dc86dd8769c60266ceaa8b57196e1e433  $archive" | sha256sum -c -
+          tar -xzf "$archive"
+          echo "$RUNNER_TEMP/slapslop-dev-645b6c9-x86_64-unknown-linux-gnu/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          toolchain: nightly-2026-08-20
+          components: llvm-tools-preview, rustc-dev, clippy
+      - name: Install LLVM for JIT targets
+        run: .github/scripts/install_llvm.sh
+      - uses: $/.github/actions/native-libs
+        with:
+          cargo-args: --workspace --all-features
+      - uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          prefix-key: slapslop-645b6c9
+          cache-bin: false
+          cache-targets: false
+          cache-directories: ~/.cache/slapslop/tempo/target-single
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Check new Rust lines
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          # evm2 1.0 uses DropGuard, still unstable on the driver's pinned nightly.
+          RUSTFLAGS: -Zcrate-attr=feature(drop_guard)
+          SLAPSLOP_FAST: "1"
+          SLAPSLOP_CONFIG_TEXT: |
+            [slapslop]
+            include = ["fb_hash_map", "alloc_from_untrusted_len", "unmetered_input_copy", "native_sync_primitive", "native_async_primitive"]
+            [slapslop.unmetered_input_copy]
+            inputs = ["evm2::evm::Evm::message_input", "evm2::interpreter::InterpreterState::input"]
+            charges = ["evm2::interpreter::GasTracker::spend", "evm2::interpreter::GasTracker::remaining", "tempo_precompiles::dispatch::charge_input_cost"]
+        run: |
+          cargo-slapslop run "$PWD" --diff "$BASE" \
+            --only hand_rolled_alloy_helper,alloc_from_untrusted_len,unmetered_input_copy,native_sync_primitive,native_async_primitive
