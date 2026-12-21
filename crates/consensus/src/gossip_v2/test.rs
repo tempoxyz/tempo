@@ -603,7 +603,8 @@ fn settled_certificate_is_not_optimistically_relayed() {
 }
 
 /// Quarantine is sticky until marshal processes the required boundary. Time
-/// and replacement offers cannot cause another verification or peer penalty.
+/// and later offers cannot cause another verification or peer penalty. Of the
+/// later offers the newest is kept.
 #[test_traced]
 fn certificate_awaiting_scheme_is_held_without_retrying() {
     deterministic::Runner::default().start(|mut context| async move {
@@ -621,7 +622,7 @@ fn certificate_awaiting_scheme_is_held_without_retrying() {
         push(&rig, peer(1), 12).await;
         push(&rig, peer(1), 13).await;
         wait_until(&context, || {
-            metric(&context, "gossip_dropped_locked_replacement_total") == 2
+            metric(&context, "gossip_dropped_locked_replacement_total") == 1
         })
         .await;
 
@@ -760,9 +761,8 @@ fn certificate_that_arrives_during_a_judgement_is_judged_next() {
 }
 
 /// A certificate that waits for a judgement is dropped with the judged one
-/// if that one is invalid or waits for its epoch, and if the peer disconnects.
+/// if that one is invalid, and if the peer disconnects.
 #[test_case(Some(Err(CertificateError::Invalid)) ; "invalid")]
-#[test_case(Some(Err(CertificateError::NeedsScheme { epoch: Epoch::new(4) })) ; "awaiting its epoch")]
 #[test_case(None ; "disconnected")]
 fn certificate_that_arrives_during_a_judgement_is_dropped(
     outcome: Option<eyre::Result<(), CertificateError>>,
@@ -787,6 +787,80 @@ fn certificate_that_arrives_during_a_judgement_is_dropped(
 
         context.sleep(Duration::from_millis(50)).await;
         assert_eq!(rig.sink.requests(), vec![round(70)]);
+    });
+}
+
+/// A certificate that follows one that waits for its epoch waits with it and
+/// is judged after it, whether it arrived during the judgement or during the
+/// wait. The peer does not send a certificate twice and no later round may
+/// follow.
+#[test_case(true ; "arrived during the judgement")]
+#[test_case(false ; "arrived during the wait")]
+fn certificate_that_follows_one_awaiting_its_epoch_is_judged_after_it(during_judgement: bool) {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        graft(&context, &mut rig, peer(1)).await;
+
+        push(&rig, peer(1), 70).await;
+        wait_until(&context, || rig.sink.requests().len() == 1).await;
+        if during_judgement {
+            push(&rig, peer(1), 71).await;
+            context.sleep(Duration::from_millis(10)).await;
+        }
+        rig.sink.release(Err(CertificateError::NeedsScheme {
+            epoch: Epoch::new(4),
+        }));
+        wait_until(&context, || metric(&context, "gossip_quarantined") == 1).await;
+        if !during_judgement {
+            // It was on its way when the follower pruned the peer.
+            push(&rig, peer(1), 71).await;
+        }
+        context.sleep(Duration::from_millis(50)).await;
+        assert_eq!(rig.sink.requests(), vec![round(70)]);
+
+        rig.sink.answer(Ok(()));
+        rig.sink.answer(Ok(()));
+        rig.exit_epoch(Epoch::new(3));
+
+        wait_until(&context, || rig.sink.requests().len() == 3).await;
+        assert_eq!(rig.sink.requests(), vec![round(70), round(70), round(71)]);
+        wait_until(&context, || {
+            metric(&context, "gossip_latest_verified_view") == 71
+        })
+        .await;
+        assert_eq!(metric(&context, "gossip_slots"), 0);
+        assert!(rig.peer_control.penalized().is_empty());
+    });
+}
+
+/// The durable tip can pass a certificate that waits for its epoch. The
+/// certificate that followed it is of a later round and is judged.
+#[test_traced]
+fn certificate_that_follows_a_stale_quarantine_is_judged() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        graft(&context, &mut rig, peer(1)).await;
+        rig.sink.answer(Err(CertificateError::NeedsScheme {
+            epoch: Epoch::new(4),
+        }));
+
+        push(&rig, peer(1), 11).await;
+        wait_until(&context, || metric(&context, "gossip_quarantined") == 1).await;
+        push(&rig, peer(1), 12).await;
+        context.sleep(Duration::from_millis(50)).await;
+        assert_eq!(rig.sink.requests(), vec![round(11)]);
+
+        rig.sink.answer(Ok(()));
+        rig.tip(11);
+
+        wait_until(&context, || rig.sink.requests().len() == 2).await;
+        assert_eq!(rig.sink.requests(), vec![round(11), round(12)]);
+        wait_until(&context, || {
+            metric(&context, "gossip_latest_verified_view") == 12
+        })
+        .await;
+        assert_eq!(metric(&context, "gossip_quarantined"), 0);
+        assert!(rig.peer_control.penalized().is_empty());
     });
 }
 
@@ -1773,6 +1847,73 @@ fn quarantine_stops_the_flow_of_certificates() {
         say(&rig, peer(2), wire::Message::Announce(round(13))).await;
         wait_until(&context, || !rig.relayed(peer(2)).is_empty()).await;
         assert_eq!(heard(&mut rig, peer(2)), [wire::Message::Graft]);
+    });
+}
+
+/// While a certificate waits for its epoch the follower sets aside what its
+/// peers announce and drops the requests that are due. Once the wait is over
+/// it follows up the rounds its peers hold, because no later round may be
+/// announced: the first peer becomes its parent and the others are asked.
+#[test_case(false ; "announced during the wait")]
+#[test_case(true ; "announced before the wait")]
+fn rounds_set_aside_while_awaiting_an_epoch_are_followed_up(before: bool) {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        rig.connect(peer(1));
+        rig.connect(peer(2));
+        rig.connect(peer(3));
+        say(&rig, peer(1), wire::Message::Announce(round(11))).await;
+        wait_until(&context, || !rig.relayed(peer(1)).is_empty()).await;
+        if before {
+            // The request for it is due after the wait has begun.
+            say(&rig, peer(2), wire::Message::Announce(round(12))).await;
+            say(&rig, peer(3), wire::Message::Announce(round(12))).await;
+        }
+
+        rig.sink.answer(Err(CertificateError::NeedsScheme {
+            epoch: Epoch::new(4),
+        }));
+        push(&rig, peer(1), 11).await;
+        wait_until(&context, || rig.relayed(peer(1)).len() == 2).await;
+        assert_eq!(
+            heard(&mut rig, peer(1)),
+            [wire::Message::Graft, wire::Message::Prune]
+        );
+        // The chain stops at the next round. The pruned peer announces it.
+        say(&rig, peer(1), wire::Message::Choke).await;
+        say(&rig, peer(1), wire::Message::Announce(round(12))).await;
+        if !before {
+            say(&rig, peer(2), wire::Message::Announce(round(12))).await;
+            say(&rig, peer(3), wire::Message::Announce(round(12))).await;
+        }
+        context.sleep(Duration::from_secs(1)).await;
+        assert_eq!(rig.relayed(peer(1)).len(), 2);
+        assert!(rig.relayed(peer(2)).is_empty());
+        assert!(rig.relayed(peer(3)).is_empty());
+
+        rig.sink.answer(Ok(()));
+        rig.exit_epoch(Epoch::new(3));
+        wait_until(&context, || rig.relayed(peer(1)).len() == 3).await;
+        assert_eq!(rig.sink.requests(), vec![round(11), round(11)]);
+        assert_eq!(heard(&mut rig, peer(1)).last(), Some(&wire::Message::Graft));
+        assert!(rig.relayed(peer(2)).is_empty());
+
+        // The new parent does not deliver, so another peer is asked.
+        context.sleep(Duration::from_millis(300)).await;
+        wait_until(&context, || !rig.relayed(peer(2)).is_empty()).await;
+        assert_eq!(
+            heard(&mut rig, peer(2)),
+            [wire::Message::Get { after: round(11) }]
+        );
+
+        rig.sink.answer(Ok(()));
+        push(&rig, peer(2), 12).await;
+        wait_until(&context, || {
+            metric(&context, "gossip_latest_verified_view") == 12
+        })
+        .await;
+        assert!(rig.peer_control.penalized().is_empty());
+        assert!(rig.peer_control.disconnected().is_empty());
     });
 }
 

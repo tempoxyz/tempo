@@ -1,6 +1,8 @@
 //! Runs real gossip actors on a deterministic network. The harness simulates
 //! block storage, certificate verification and peer control. A valid certificate
 //! takes a fixed time to verify and becomes durable as soon as the driver accepts it.
+//! A scenario can leave a follower without the scheme for later rounds, as a
+//! follower is that has not processed the last block of an epoch.
 //! Link latency and bandwidth determine when each frame arrives. The network
 //! carries an extra eight bytes per frame to identify the session. Certificate
 //! byte counts include only the gossip frame.
@@ -16,7 +18,7 @@ use commonware_codec::Encode as _;
 use commonware_consensus::{
     Reporter as _,
     marshal::Update,
-    types::{Epoch, FixedEpocher, Height, Round, View},
+    types::{Epoch, Epocher as _, FixedEpocher, Height, Round, View},
 };
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_p2p::{
@@ -26,7 +28,7 @@ use commonware_p2p::{
 use commonware_runtime::{
     Clock as _, IoBufs, Metrics as _, Quota, Spawner as _, Supervisor as _, deterministic,
 };
-use commonware_utils::{NZU32, NZUsize, probability};
+use commonware_utils::{Acknowledgement as _, NZU32, NZUsize, acknowledgement::Exact, probability};
 use parking_lot::Mutex;
 use rand::Rng as _;
 use tempo_node::gossip_v2::{
@@ -39,7 +41,7 @@ use tokio::{
 
 use crate::{
     consensus::Digest,
-    follow::test_utils::EPOCH_LENGTH,
+    follow::test_utils::{EPOCH_LENGTH, make_block},
     gossip_v2::{self, CertificateError, CertificateMailbox, Marshal, PublishOnlySink},
 };
 
@@ -74,7 +76,8 @@ fn node_of(key: B512) -> usize {
     u64::from_be_bytes(key[56..].try_into().expect("slice has 8 bytes")) as usize
 }
 
-/// All scenarios use epoch zero.
+/// All scenarios use epoch zero. A follower that lacks a scheme is told that
+/// the round needs the scheme of the next epoch.
 pub(super) fn round(view: u64) -> Round {
     Round::new(Epoch::zero(), View::new(view))
 }
@@ -280,6 +283,11 @@ struct Node {
     events: Option<mpsc::UnboundedSender<PeerEvent>>,
     /// Reports durable tips of a validator to its actor.
     mailbox: Option<gossip_v2::Mailbox>,
+    /// Reports the blocks a follower processed to its actor.
+    blocks: Option<gossip_v2::Mailbox>,
+    /// The first view whose certificate the follower's driver has no scheme
+    /// for, if it lacks one.
+    scheme_missing_from: Arc<Mutex<Option<u64>>>,
     archive: Archive,
     /// The current session with each neighbor.
     neighbors: Arc<Mutex<BTreeMap<usize, Session>>>,
@@ -425,6 +433,8 @@ impl Simulation {
         self.nodes.push(Node {
             events: Some(events),
             mailbox: None,
+            blocks: None,
+            scheme_missing_from: Arc::default(),
             archive: Archive::default(),
             neighbors,
         });
@@ -478,9 +488,11 @@ impl Simulation {
             },
         );
         actor.start();
+        self.nodes[node].blocks = Some(mailbox.clone());
 
         let observations = Arc::clone(&self.observations);
         let durable = self.nodes[node].archive.clone();
+        let scheme_missing_from = Arc::clone(&self.nodes[node].scheme_missing_from);
         self.context
             .child("driver")
             .spawn(move |context| async move {
@@ -489,6 +501,12 @@ impl Simulation {
                     let view = certificate.round().view().get();
                     if view <= latest {
                         let _ = response.send(Ok(()));
+                        continue;
+                    }
+                    if scheme_missing_from.lock().is_some_and(|from| view >= from) {
+                        let _ = response.send(Err(CertificateError::NeedsScheme {
+                            epoch: Epoch::new(1),
+                        }));
                         continue;
                     }
                     context.sleep(VERIFY_TIME).await;
@@ -584,6 +602,30 @@ impl Simulation {
     /// Advances the simulation without producing new rounds.
     pub(super) async fn sleep(&self, duration: Duration) {
         self.context.sleep(duration).await;
+    }
+
+    /// Leaves `follower` without the scheme for the views from `view` on.
+    pub(super) fn withhold_scheme(&self, follower: usize, view: u64) {
+        *self.nodes[follower].scheme_missing_from.lock() = Some(view);
+    }
+
+    /// Has `follower` process the last block of the first epoch, which gives
+    /// it the scheme it lacked.
+    pub(super) fn install_scheme(&mut self, follower: usize) {
+        let node = &mut self.nodes[follower];
+        *node.scheme_missing_from.lock() = None;
+        let boundary = FixedEpocher::new(EPOCH_LENGTH)
+            .last(Epoch::zero())
+            .expect("fixed epoch strategy supports every epoch");
+        let (acknowledgement, _acknowledged) = Exact::handle();
+        let _ = node
+            .blocks
+            .as_mut()
+            .expect("the node is a follower")
+            .report(Update::Block(
+                make_block(boundary.get(), None).into(),
+                acknowledgement,
+            ));
     }
 
     /// The latest view the follower has verified, if it has verified any.

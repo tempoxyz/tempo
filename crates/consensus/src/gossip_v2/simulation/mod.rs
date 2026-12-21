@@ -636,3 +636,52 @@ fn follower_on_a_slower_link_is_answered_in_turn(seed: u64) {
         assert_eq!(observations.disconnected, []);
     });
 }
+
+/// A follower gets the scheme of a new epoch late. The certificate of the
+/// epoch's first round waits for the scheme, and the follower prunes its
+/// parent. The chain stops two rounds later, so no later round is announced.
+/// Once the follower has the scheme it still reaches the tip.
+///
+/// On the fast links the pruned parent only announces the two rounds. On the
+/// slow links it pushes one or both of them before the prune reaches it, and
+/// would not send those again.
+#[test_matrix([0, 1, 2], [20, 600])]
+fn follower_that_gets_a_scheme_late_reaches_the_tip_of_a_chain_that_stopped(
+    seed: u64,
+    latency: u64,
+) {
+    const TIP: u64 = 10;
+    deterministic::Runner::seeded(seed).start(|context| async move {
+        let mut simulation = Simulation::new(context, 3, BLS).await;
+        let validator = simulation.validator().await;
+        let relay = simulation.follower().await;
+        let late = simulation.follower().await;
+        let latency = Duration::from_millis(latency);
+        simulation
+            .connect(validator, relay, Duration::from_millis(20))
+            .await;
+        simulation.connect(validator, late, latency).await;
+        simulation.connect(relay, late, latency).await;
+        simulation.withhold_scheme(late, TIP - 2);
+
+        simulation.produce(1..=TIP).await;
+        simulation.sleep(Duration::from_secs(3)).await;
+        assert_eq!(simulation.latest_verified(relay), Some(TIP));
+        assert_eq!(
+            simulation.latest_verified(late),
+            Some(TIP - 3),
+            "the follower waits for the scheme",
+        );
+
+        simulation.install_scheme(late);
+        simulation.sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            simulation.latest_verified(late),
+            Some(TIP),
+            "the follower reached the tip",
+        );
+        let observations = simulation.finish();
+        assert_eq!(observations.penalized, []);
+        assert_eq!(observations.disconnected, []);
+    });
+}

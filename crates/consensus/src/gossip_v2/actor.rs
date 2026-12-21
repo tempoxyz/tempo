@@ -180,6 +180,14 @@ struct Peer {
     told_round: Option<Round>,
     /// Pending inbound certificate work, kept until it settles or the peer disconnects.
     slot: Option<Slot>,
+    /// A certificate that followed the one in the slot while the driver judged
+    /// that one or it waited for its epoch.
+    ///
+    /// The peer sent it and will not send it again, so dropping it would lose
+    /// the round until a later one arrives. Of several the newest is kept,
+    /// which bounds the memory to one more frame for each peer whose slot is
+    /// locked.
+    successor: Option<Successor>,
     /// What this node and the peer asked of each other.
     link: Link,
     /// Orders the peers this node pushes to by when it began.
@@ -216,6 +224,7 @@ impl Peer {
             sent_round: None,
             told_round: None,
             slot: None,
+            successor: None,
             link: Link::default(),
             pushed_ticket: 0,
             asked_at: None,
@@ -349,10 +358,9 @@ struct Pending {
 
 type PendingJudgement = (Pending, Option<eyre::Result<(), CertificateError>>);
 
-/// The newest certificate a peer sent while the driver judged its previous
-/// one.
+/// The newest certificate a peer sent while its previous one was being judged
+/// or waited for its epoch.
 struct Successor {
-    peer: Session,
     certificate: wire::Certificate,
     id: CertificateId,
     receipt: Receipt,
@@ -416,7 +424,7 @@ where
         regraft_at: BTreeMap::new(),
         latest: None,
         pending: OptionFuture::none(),
-        successor: None,
+        deferred: false,
         budget_wakeup: OptionFuture::none(),
         latest_verified_round: Round::zero(),
         next_ready_ticket: 0,
@@ -453,14 +461,12 @@ pub(crate) struct Actor<TContext: Clock, K, P, M = crate::alias::marshal::Mailbo
     latest: Option<Published>,
 
     pending: OptionFuture<BoxFuture<'static, PendingJudgement>>,
-    /// A certificate that followed the one the driver is judging, from the
-    /// same session.
+    /// Whether a certificate has waited for its epoch since this node last
+    /// followed up what its peers hold.
     ///
-    /// The peer sent it and will not send it again, so dropping it would lose
-    /// the round until a later one arrives. The driver judges one certificate
-    /// at a time, so this holds at most one more, which bounds the memory to
-    /// one frame.
-    successor: Option<Successor>,
+    /// During the wait this node asks no peer for anything, so the rounds
+    /// that peers announce meanwhile are followed up once the wait is over.
+    deferred: bool,
     budget_wakeup: OptionFuture<futures::future::BoxFuture<'static, ()>>,
 
     /// Highest verified round learned from driver judgment or a durable marshal tip.
@@ -534,6 +540,13 @@ where
 
                 Some(frame) = self.config.transport.frames.recv() => self.on_frame(frame),
             }
+
+            // The certificates that waited are judged first, so that only
+            // the rounds they leave open are asked for.
+            if self.deferred && self.pending.is_none() && !self.is_behind() {
+                self.deferred = false;
+                self.resume();
+            }
         }
     }
 
@@ -568,7 +581,6 @@ where
             }
             PeerEvent::Down(peer) => {
                 if self.peers.remove(&peer).is_some() {
-                    self.successor.take_if(|successor| successor.peer == peer);
                     if self.parent.take_if(|parent| parent.peer == peer).is_some() {
                         self.metrics.parent_changed(false);
                     }
@@ -659,32 +671,29 @@ where
         // settled or removed. This prevents a peer from replacing a quarantined
         // certificate before the missing scheme arrives and verification can retry.
         //
-        // A certificate that arrives while the driver judges the previous one
-        // waits for that judgement. The peer counts it as sent and would not
-        // send it again, and no later round may follow to replace it.
+        // A certificate that arrives while the previous one is locked waits
+        // for it to settle. The peer counts it as sent and would not send it
+        // again, and no later round may follow to replace it.
         let state = self.peers.get_mut(&peer).expect("peer was checked above");
         let inserted = match state.slot.as_mut() {
             Some(current) => {
-                if current.state == SlotState::Judging {
+                if current.state != SlotState::Ready {
                     let successor = Successor {
-                        peer,
                         certificate,
                         id,
                         receipt,
                     };
-                    if self.successor.replace(successor).is_some() {
+                    if state.successor.replace(successor).is_some() {
                         self.metrics.dropped_locked_replacement.inc();
                     }
-                    return;
-                }
-                if current.state != SlotState::Ready {
-                    self.metrics.dropped_locked_replacement.inc();
                     return;
                 }
 
                 current.certificate = certificate;
                 current.id = id;
                 current.receipt = receipt;
+                // Older than the certificate that now fills the slot.
+                state.successor = None;
                 false
             }
             None => {
@@ -754,6 +763,13 @@ where
         }
 
         self.metrics.announced(round, now);
+        self.follow_up(peer, now);
+    }
+
+    /// Follows up a round that `peer` holds and this node lacks: grafts the
+    /// peer if this node has no parent, and otherwise arranges to ask it.
+    fn follow_up(&mut self, peer: Session, now: SystemTime) {
+        let state = self.peers.get(&peer).expect("the peer is connected");
         let graftable = state.is_usable() && self.may_graft(peer.peer_id, now);
         if self.parent.is_none() && graftable {
             self.graft(peer, now);
@@ -768,10 +784,35 @@ where
         // The parent announces only while it does not push, which a graft
         // that has not reached it explains. If its certificate still does not
         // follow, the parent is pruned.
-        let state = self.peers.get_mut(&peer).expect("peer was checked above");
+        let state = self.peers.get_mut(&peer).expect("the peer is connected");
         let at = now + RESCUE_AFTER;
         state.ask_at = Some(state.ask_at.map_or(at, |earlier| earlier.min(at)));
         self.schedule_rescue();
+    }
+
+    /// Follows up the rounds that peers hold and this node lacks, once no
+    /// certificate waits for its epoch any more.
+    ///
+    /// During the wait this node set aside what peers announced and dropped
+    /// the requests that were due, and it pruned its parent. No later round
+    /// may be announced, so nothing else would have it ask for those rounds.
+    ///
+    /// A peer grafted since the wait ended pushes what it holds, and what it
+    /// announced before does not count against it.
+    fn resume(&mut self) {
+        let now = self.context.current();
+        let verified = self.latest_verified_round;
+        let holders: Vec<Session> = self
+            .peers
+            .iter()
+            .filter(|(_, state)| {
+                state.holds_newer(verified) && state.link.is_idle() && !state.is_silent()
+            })
+            .map(|(peer, _)| *peer)
+            .collect();
+        for peer in holders {
+            self.follow_up(peer, now);
+        }
     }
 
     /// Asks `peer` to push every certificate and makes it the parent.
@@ -1258,6 +1299,9 @@ where
                 };
                 debug_assert_eq!(round, certificate.round());
                 self.advance_latest_verified_round(round);
+                // The tip may have freed a slot for the certificate that
+                // followed a stale one.
+                self.try_dispatch();
                 self.publish(certificate);
             }
             Message::FinalizedBlock { height } => {
@@ -1359,18 +1403,31 @@ where
             .set(round.view().get() as i64);
 
         // Verified progress settles pending work from every peer at this round or below.
-        for state in self.peers.values_mut() {
-            if state
-                .slot
-                .as_ref()
-                .is_some_and(|slot| slot.certificate.round() <= round)
+        let mut waited = Vec::new();
+        for (peer, state) in &mut self.peers {
+            if let Some(slot) = &state.slot
+                && slot.certificate.round() <= round
             {
+                // No judgement will settle a certificate that waited for its
+                // epoch, so the one that followed it is queued here. The one
+                // that followed a certificate being judged waits for that
+                // judgement.
+                if matches!(slot.state, SlotState::NeedsScheme(_)) {
+                    waited.push(*peer);
+                }
                 state.slot = None;
             }
             // What the peer announced is verified.
             if state.seen_round.is_none_or(|seen| seen <= round) {
                 state.ask_at = None;
             }
+        }
+        for peer in waited {
+            let successor = self
+                .peers
+                .get_mut(&peer)
+                .and_then(|state| state.successor.take());
+            self.promote(peer, successor);
         }
         self.update_slot_metrics();
     }
@@ -1450,7 +1507,10 @@ where
     fn on_judged(&mut self, pending: Pending, result: Option<eyre::Result<(), CertificateError>>) {
         // Kept only if this judgement shows the session to deliver valid
         // certificates or leaves that open.
-        let successor = self.successor.take();
+        let successor = self
+            .peers
+            .get_mut(&pending.peer)
+            .and_then(|state| state.successor.take());
         let Some(result) = result else {
             // No result will arrive. Settle the frame so the actor does not send
             // the same slot again on every loop and consume the full budget.
@@ -1479,7 +1539,7 @@ where
                 }
                 self.advance_latest_verified_round(pending.round);
                 self.metrics.settled.inc();
-                self.promote(successor);
+                self.promote(pending.peer, successor);
             }
             Err(CertificateError::Invalid) => {
                 self.metrics.invalid.inc();
@@ -1506,7 +1566,7 @@ where
                 // this certificate, so its sender delivered nothing.
                 self.advance_latest_verified_round(pending.round);
                 self.metrics.dropped_stale.inc();
-                self.promote(successor);
+                self.promote(pending.peer, successor);
             }
             Err(CertificateError::NeedsScheme { epoch }) => {
                 // A missing scheme is provisional because the sender may be
@@ -1514,10 +1574,16 @@ where
                 // with this judgement, so check the retained watermark after
                 // quarantining instead of relying only on the update.
                 self.metrics.needs_scheme.inc();
-                if successor.is_some() {
-                    self.metrics.dropped_locked_replacement.inc();
+                if self.quarantine(&pending, epoch) {
+                    // The certificate that followed needs the same scheme or
+                    // a later one, so it waits with this one.
+                    if let Some(state) = self.peers.get_mut(&pending.peer) {
+                        state.successor = successor;
+                    }
+                } else {
+                    // The round was verified another way during the judgement.
+                    self.promote(pending.peer, successor);
                 }
-                self.quarantine(&pending, epoch);
                 self.release_quarantines(self.latest_processed_epoch);
                 // Later certificates would wait for the same epoch, so stop
                 // receiving them until this one is judged.
@@ -1528,13 +1594,13 @@ where
         }
     }
 
-    /// Queues the certificate that followed a judged one for its own
-    /// judgement, behind the certificates that already wait.
+    /// Queues the certificate that followed a settled one of `peer` for its
+    /// own judgement, behind the certificates that already wait.
     ///
     /// It is dropped if the session ended, if its round was verified in the
     /// meantime, or if the peer has sent a newer certificate since the slot of
-    /// the judged one was cleared.
-    fn promote(&mut self, successor: Option<Successor>) {
+    /// the settled one was cleared.
+    fn promote(&mut self, peer: Session, successor: Option<Successor>) {
         let Some(successor) = successor else {
             return;
         };
@@ -1542,7 +1608,7 @@ where
             self.metrics.dropped_stale.inc();
             return;
         }
-        let Some(state) = self.peers.get_mut(&successor.peer) else {
+        let Some(state) = self.peers.get_mut(&peer) else {
             return;
         };
         if state.slot.is_some() {
@@ -1592,6 +1658,7 @@ where
         for (peer, state) in &mut self.peers {
             if state.slot.as_ref().is_some_and(|slot| slot.id == id) {
                 state.slot = None;
+                state.successor = None;
                 removed.push(*peer);
             }
         }
@@ -1599,16 +1666,18 @@ where
         removed
     }
 
-    fn quarantine(&mut self, pending: &Pending, required: Epoch) {
+    /// Holds the judged certificate until its epoch is reached. Returns
+    /// `false` if its slot was cleared or refilled during the judgement.
+    fn quarantine(&mut self, pending: &Pending, required: Epoch) -> bool {
         let Some(slot) = self
             .peers
             .get_mut(&pending.peer)
             .and_then(|state| state.slot.as_mut())
         else {
-            return;
+            return false;
         };
         if slot.id != pending.id || slot.state != SlotState::Judging {
-            return;
+            return false;
         }
 
         debug!(
@@ -1618,7 +1687,9 @@ where
             "quarantining certificate until marshal processes its epoch boundary",
         );
         slot.state = SlotState::NeedsScheme(required);
+        self.deferred = true;
         self.update_slot_metrics();
+        true
     }
 
     fn update_slot_metrics(&self) {
