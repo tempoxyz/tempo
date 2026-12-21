@@ -772,7 +772,7 @@ async fn test_eth_estimate_gas_invalid_fee_payer_signature() -> eyre::Result<()>
                 max_priority_fee_per_gas: Some(max_fee_per_gas.min(1)),
                 ..Default::default()
             },
-            fee_payer_signature: Some(signature),
+            fee_payer_signature: Some(signature.into()),
             ..Default::default()
         };
         let provider = provider.clone();

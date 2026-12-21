@@ -342,10 +342,10 @@ mod tests {
         );
 
         let signature = Signature::test_signature();
-        request.fee_payer_signature = Some(signature);
+        request.fee_payer_signature = Some(signature.into());
         assert_eq!(
             request_for_gas_estimation(&request).fee_payer_signature,
-            Some(signature)
+            Some(signature.into())
         );
     }
 

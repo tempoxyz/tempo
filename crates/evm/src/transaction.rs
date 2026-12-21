@@ -923,7 +923,7 @@ mod tests {
     fn test_fee_payer_invalid_signature_rejected() {
         let tx_env = aa_env(
             TempoTransaction {
-                fee_payer_signature: Some(Signature::new(U256::ZERO, U256::ZERO, false)),
+                fee_payer_signature: Some(Signature::new(U256::ZERO, U256::ZERO, false).into()),
                 ..Default::default()
             },
             SIGNER,
@@ -957,7 +957,7 @@ mod tests {
 
         let with_signature = aa_env(
             TempoTransaction {
-                fee_payer_signature: Some(Signature::test_signature()),
+                fee_payer_signature: Some(Signature::test_signature().into()),
                 ..Default::default()
             },
             SIGNER,
@@ -1225,13 +1225,14 @@ mod tests {
         let sponsor = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x22)).unwrap();
         let mut transaction = TempoTransaction {
             gas_limit: 1_000_000,
-            fee_payer_signature: Some(Signature::test_signature()),
+            fee_payer_signature: Some(Signature::test_signature().into()),
             ..Default::default()
         };
         transaction.fee_payer_signature = Some(
             sponsor
                 .sign_hash_sync(&transaction.fee_payer_signature_hash(SIGNER))
-                .unwrap(),
+                .unwrap()
+                .into(),
         );
         let env = aa_env(transaction, SIGNER);
         assert_eq!(env.fee_payer().unwrap(), sponsor.address());

@@ -345,7 +345,8 @@ pub(crate) fn sponsor(
     signed.tx_mut().fee_payer_signature = Some(
         fee_payer
             .sign_hash_sync(&fee_payer_hash)
-            .expect("fee payer signing should succeed"),
+            .expect("fee payer signing should succeed")
+            .into(),
     );
     TempoPooledTransaction::new(Recovered::new_unchecked(
         TempoTxEnvelope::AA(signed),
