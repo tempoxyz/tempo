@@ -33,6 +33,7 @@ impl L1BlockDeposits {
             prepared.header = next.header;
             prepared.queued_deposits.extend(next.queued_deposits);
             prepared.decryptions.extend(next.decryptions);
+            prepared.symmetric_openings.extend(next.symmetric_openings);
             prepared.recipients.extend(next.recipients);
             prepared.enabled_tokens.extend(next.enabled_tokens);
         }
@@ -102,6 +103,16 @@ impl L1BlockDeposits {
             }
         }
 
+        // Every symmetric deposit starts unopened; the sequencer opens them with
+        // [`PreparedL1Block::open_symmetric_deposits`].
+        let symmetric_openings = vec![
+            abi::SymmetricOpening::default();
+            queued_deposits
+                .iter()
+                .filter(|queued| queued.depositType == abi::DepositType::SymmetricDeposit)
+                .count()
+        ];
+
         let enabled_tokens: Vec<_> = self
             .events
             .enabled_tokens
@@ -125,6 +136,7 @@ impl L1BlockDeposits {
             queued_deposits,
             decryptions,
             recipients,
+            symmetric_openings,
             enabled_tokens,
             follows_checkpoint_blocks: false,
         })
@@ -149,6 +161,10 @@ pub struct PreparedL1Block {
     /// and the deposit is refunded anyway. Filled by `prepare` for the leader's deposit allowlist.
     #[serde(skip)]
     pub recipients: Vec<Option<Address>>,
+    /// TIP-1196 opening of every symmetric deposit in `queued_deposits`, in order. `prepare`
+    /// leaves each unopened; [`Self::open_symmetric_deposits`] fills them in.
+    #[serde(skip)]
+    pub symmetric_openings: Vec<abi::SymmetricOpening>,
     /// Tokens newly enabled for bridging in this block.
     #[serde(skip)]
     pub enabled_tokens: Vec<abi::EnabledToken>,
@@ -156,6 +172,48 @@ pub struct PreparedL1Block {
     /// Such a block closes the settlement batch containing that prefix, and signals a batch boundary.
     #[serde(skip)]
     pub follows_checkpoint_blocks: bool,
+}
+
+impl PreparedL1Block {
+    /// Opens every symmetric deposit with `keys`, trying each held key version newest first.
+    ///
+    /// An opened deposit whose depositor or recipient `admits` rejects is given the canonical
+    /// unopened opening instead, so the inbox bounces it to its refund recipient.
+    pub fn open_symmetric_deposits(
+        &mut self,
+        keys: &dyn crate::SymmetricKeyService,
+        admits: impl Fn(Address, Address) -> bool,
+    ) -> eyre::Result<crate::SymmetricOpeningCounts> {
+        let mut counts = crate::SymmetricOpeningCounts::default();
+        let mut openings = Vec::with_capacity(self.symmetric_openings.len());
+        for queued in &self.queued_deposits {
+            if queued.depositType != abi::DepositType::SymmetricDeposit {
+                continue;
+            }
+            let deposit = abi::SymmetricDeposit::abi_decode(&queued.depositData)
+                .map_err(|err| eyre::eyre!("decode queued symmetric deposit: {err}"))?;
+            let opening = keys.open(&deposit.payload);
+            crate::symmetric_keys::record_opening(&opening);
+            if !opening.opened {
+                counts.unopened += 1;
+                openings.push(opening);
+            } else if admits(deposit.sender, opening.recipient) {
+                counts.opened += 1;
+                openings.push(opening);
+            } else {
+                counts.withheld += 1;
+                openings.push(abi::SymmetricOpening::default());
+            }
+        }
+        eyre::ensure!(
+            openings.len() == self.symmetric_openings.len(),
+            "{} symmetric deposits but {} openings",
+            openings.len(),
+            self.symmetric_openings.len()
+        );
+        self.symmetric_openings = openings;
+        Ok(counts)
+    }
 }
 
 /// ABI-encode a single queue entry and, for user deposits, derive the decryption data the on-chain

@@ -38,7 +38,9 @@ pub use token::{TempoToken, TempoTokenApiServer};
 
 use crate::rpc::error::TempoEthApiError;
 use alloy::primitives::{U256, uint};
+use evm2::registry::HandlerError;
 use reth_chainspec::{EthChainSpec, EthereumHardforks, Hardforks};
+use reth_errors::{BlockExecutionError, BlockValidationError};
 use reth_ethereum::tasks::{
     Runtime,
     pool::{BlockingTaskGuard, BlockingTaskPool},
@@ -71,7 +73,8 @@ use reth_rpc_eth_types::{
 };
 use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt};
 use tempo_evm::{
-    FeeTokenResolver, TempoEvmEnv, TempoEvmTypes, TempoStateAccess, account_access_gas,
+    FeeTokenResolver, TempoEvmEnv, TempoEvmTypes, TempoInvalidTransaction, TempoStateAccess,
+    account_access_gas,
 };
 use tempo_primitives::{
     TEMPO_GAS_PRICE_SCALING_FACTOR, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope,
@@ -295,7 +298,12 @@ where
                     return Err(SignError::NoAccount.into_eth_err());
                 };
                 let slot = NonceManager::new().nonces[from][nonce_key].slot();
+                let permit = self
+                    .acquire_owned_blocking_io()
+                    .await
+                    .map_err(|_| EthApiError::InternalEthError)?;
                 self.spawn_blocking_io(move |this| {
+                    let _permit = permit;
                     let on_chain_nonce: u64 = this
                         .latest_state()?
                         .storage(NONCE_PRECOMPILE_ADDRESS, slot.into())
@@ -392,9 +400,12 @@ where
         evm_env: &EvmEnvFor<Self::Evm>,
         tx_env: &TxEnvFor<Self::Evm>,
     ) -> Result<u64, Self::Error> {
-        let fee_payer = tx_env
-            .fee_payer()
-            .map_err(|_| Self::Error::from_eth_err(EthApiError::InvalidTransactionSignature))?;
+        // A fee payer signature that does not recover is the sponsor's error, not the sender's.
+        let fee_payer = tx_env.fee_payer().map_err(|_| {
+            TempoEthApiError::from(BlockExecutionError::from(BlockValidationError::other(
+                HandlerError::external(TempoInvalidTransaction::InvalidFeePayerSignature),
+            )))
+        })?;
 
         let actions = StorageActions::disabled();
         let fee_token_balance = match self.evm_config().resolve_fee_token(
@@ -449,27 +460,13 @@ impl<N> EstimateCall for TempoEthApi<N>
 where
     N: TempoEthApiBounds,
 {
-    /// Estimates gas for `request`, which `eth_estimateGas` and `eth_fillTransaction` both use.
-    ///
-    /// From T14 a fee payer signature costs one cold account access: the fee payer's account is
-    /// read to check its root key. A request carrying [`FEE_PAYER_SIGNATURE_MARKER`] is sponsored
-    /// by a fee payer that is not known yet, so the estimate adds that access on top of the
-    /// unsponsored estimate and keeps a request gas limit as a bound on the total. Before T14 the
-    /// marker is not handled and the request is estimated as it is.
     async fn estimate_gas_at(
         &self,
-        mut request: RpcTxReq<Self::NetworkTypes>,
+        request: RpcTxReq<Self::NetworkTypes>,
         at: BlockId,
         overrides: EvmOverrides,
     ) -> Result<U256, Self::Error> {
-        let (evm_env, at) = self.evm_env_at(at).await?;
-        let fee_payer_access = strip_fee_payer_marker(&mut request, &evm_env);
-        let estimate = self
-            .spawn_blocking_io_with_state(at, move |this, state| {
-                this.estimate_gas_with(evm_env, request, state.into_evm_state_provider(), overrides)
-            })
-            .await?;
-        Ok(estimate.saturating_add(U256::from(fee_payer_access)))
+        estimate_gas_at_with(self, request, at, overrides, |_, estimate| estimate()).await?
     }
 }
 
@@ -820,9 +817,60 @@ where
     }
 }
 
+/// Estimates gas for `request` at `at`, running the underlying `estimate_gas_with` call through
+/// `run`.
+///
+/// From T14 a fee payer signature costs one cold account access: the fee payer's account is read to
+/// check its root key. A request carrying [`FEE_PAYER_SIGNATURE_MARKER`] is sponsored by a fee payer
+/// that is not known yet, so the estimate adds that access on top of the unsponsored estimate and
+/// keeps a request gas limit as a bound on the total. Before T14 the marker is not handled and the
+/// request is estimated as it is.
+#[allow(clippy::manual_async_fn)] // Explicit `+ Send` avoids rustc's RPITIT Send check on `StateProviderBox`.
+pub fn estimate_gas_at_with<Api, E>(
+    api: &Api,
+    mut request: TempoTransactionRequest,
+    at: BlockId,
+    overrides: EvmOverrides,
+    run: impl FnOnce(Api, Box<dyn FnOnce() -> Result<U256, Api::Error>>) -> Result<U256, E>
+    + Send
+    + 'static,
+) -> impl Future<Output = Result<Result<U256, E>, Api::Error>> + Send
+where
+    Api: EstimateCall + SpawnBlocking + EthApiTypes<NetworkTypes = TempoNetwork>,
+    Api::Evm: ConfigureEvm<BlockExecutorFactory: BlockExecutorFactory<EvmEnv = TempoEvmEnv>>,
+    E: Send + 'static,
+{
+    async move {
+        let permit = api
+            .acquire_owned_blocking_io()
+            .await
+            .map_err(|_| Api::Error::from_eth_err(EthApiError::InternalEthError))?;
+        let (evm_env, at) = api.evm_env_at(at).await?;
+        let fee_payer_access = strip_fee_payer_marker(&mut request, &evm_env);
+        let result = api
+            .spawn_blocking_io_with_state(at, move |api, state| {
+                let _permit = permit;
+                let estimate_api = api.clone();
+                Ok(run(
+                    api,
+                    Box::new(move || {
+                        estimate_api.estimate_gas_with(
+                            evm_env,
+                            request,
+                            state.into_evm_state_provider(),
+                            overrides,
+                        )
+                    }),
+                ))
+            })
+            .await?;
+        Ok(result.map(|estimate| estimate.saturating_add(U256::from(fee_payer_access))))
+    }
+}
+
 /// Strips a T14+ [`FEE_PAYER_SIGNATURE_MARKER`] from `request` and lowers its gas limit to match.
 /// Returns the fee payer's access gas to add to the estimate, or zero.
-pub fn strip_fee_payer_marker(request: &mut TempoTransactionRequest, evm_env: &TempoEvmEnv) -> u64 {
+fn strip_fee_payer_marker(request: &mut TempoTransactionRequest, evm_env: &TempoEvmEnv) -> u64 {
     if request.fee_payer_signature != Some(FEE_PAYER_SIGNATURE_MARKER) || !evm_env.spec.is_t14() {
         return 0;
     }

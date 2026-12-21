@@ -2,7 +2,7 @@
 
 use std::{future::Future, pin::Pin};
 
-use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U256};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U128, U256};
 use alloy_rpc_types_debug::ExecutionWitness;
 use jsonrpsee::types::ErrorObjectOwned;
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -242,6 +242,39 @@ pub struct ZoneInfoResponse {
     pub tempo_block_number: U64,
 }
 
+/// Parameters of `zone_estimateWithdrawalFee`: the fields of a withdrawal its callback on Tempo
+/// depends on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EstimateWithdrawalFeeRequest {
+    /// The withdrawn TIP-20 token.
+    pub token: Address,
+    /// The Tempo recipient, which receives the callback.
+    pub to: Address,
+    /// The amount the recipient receives.
+    pub amount: U128,
+    /// The callback's data, or `None` for a plain withdrawal.
+    #[serde(default)]
+    pub data: Option<Bytes>,
+    /// Whether the withdrawal reveals the caller's org to the callback.
+    #[serde(default)]
+    pub reveal_org: bool,
+}
+
+/// Response payload for `zone_estimateWithdrawalFee`, with amounts in units of the withdrawn token.
+///
+/// The callback is simulated at the latest Tempo block and the fee is read at the zone head, so both
+/// can change by the time the withdrawal is processed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EstimateWithdrawalFeeResponse {
+    /// The callback gas limit to request: within 1.5% above the least that lets the simulated
+    /// callback succeed, or 0 for a plain withdrawal.
+    pub gas_limit: U64,
+    /// The fee the zone charges on top of the withdrawn amount for `gasLimit`.
+    pub withdrawal_fee: U128,
+}
+
 /// Most user tags one `zone_deriveDepositAddresses` call accepts.
 pub const MAX_DERIVE_DEPOSIT_ADDRESSES: usize = 1024;
 
@@ -272,6 +305,54 @@ pub struct DeriveDepositAddressesResponse {
     pub creator: Address,
     /// One deposit address per requested user tag, in request order.
     pub addresses: Vec<Address>,
+}
+
+/// Most codes one `zone_issueDepositCodes` call issues.
+pub const MAX_ISSUE_DEPOSIT_CODES: u16 = 256;
+
+/// Parameters of `zone_issueDepositCodes` (TIP-1196).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IssueDepositCodesRequest {
+    /// Zone address the codes credit.
+    pub recipient: Address,
+    /// Memo the codes credit with; zero for none.
+    pub memo: B256,
+    /// Number of codes, 1 to [`MAX_ISSUE_DEPOSIT_CODES`].
+    pub count: u16,
+    /// Entropy mixed into each salt. Defaults to zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_entropy: Option<B256>,
+}
+
+/// One TIP-1196 deposit code. A payer needs `(c0, c1, tag)`; `blind` lets the caller check `tag`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DepositCode {
+    /// First ciphertext word.
+    pub c0: B256,
+    /// Second ciphertext word.
+    pub c1: B256,
+    /// Commitment to the zone chain ID, blind, recipient and memo.
+    pub tag: B256,
+    /// Blinding value the caller recomputes `tag` from. Not to be published.
+    pub blind: B256,
+}
+
+/// Result of `zone_issueDepositCodes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueDepositCodesResponse {
+    /// The zone ID.
+    pub zone_id: u32,
+    /// The zone chain ID every `tag` commits to.
+    pub chain_id: u64,
+    /// Key version the codes were issued under.
+    pub key_version: u32,
+    /// Planned retirement of `key_version`, in unix seconds.
+    pub expires_at: u64,
+    /// The issued codes, in request order.
+    pub codes: Vec<DepositCode>,
 }
 
 /// Local view of one sequencer node for `zone_getSequencerInfo`.
@@ -539,6 +620,8 @@ define_methods! {
     ZoneGetZoneInfo => "zone_getZoneInfo",
     ZoneGetEncryptionKey => "zone_getEncryptionKey",
     ZoneDeriveDepositAddresses => "zone_deriveDepositAddresses",
+    ZoneEstimateWithdrawalFee => "zone_estimateWithdrawalFee",
+    ZoneIssueDepositCodes => "zone_issueDepositCodes",
     EthGetTransactionByHash => "eth_getTransactionByHash",
     EthGetTransactionReceipt => "eth_getTransactionReceipt",
     EthGetLogs => "eth_getLogs",

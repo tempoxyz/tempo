@@ -9,6 +9,7 @@
 
 use std::{future::Future, sync::atomic::Ordering, time::Duration};
 
+use alloy_eips::BlockId;
 use alloy_network::ReceiptResponse as _;
 use alloy_primitives::{Address, U256};
 use alloy_provider::Provider;
@@ -22,7 +23,9 @@ use super::{
     PROCESS_WITHDRAWAL_CONFIRM_TIMEOUT, PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS, WithdrawalProcessor,
     bound_l1_fees,
 };
-use tempo_contracts::precompiles::{ITIP20, ITIP403Registry, TIP403_REGISTRY_ADDRESS};
+use tempo_contracts::precompiles::{
+    ADDRESS_REGISTRY_ADDRESS, IAddressRegistry, ITIP20, ITIP403Registry, TIP403_REGISTRY_ADDRESS,
+};
 
 use crate::{
     abi::ZonePortal, metrics::QueuedWithdrawalDrainMetrics,
@@ -32,12 +35,13 @@ use crate::{
 /// Planner-only gas reserved per record a drain may complete, on top of
 /// [`PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS`].
 ///
-/// Foundry traces of the T15 portal, with cold accounts and no TIP-1060 storage credits, used at
-/// most 1,114,430 gas for a drain of one record (a plain withdrawal bounced back to the zone whose
-/// deposit-queue append creates the first deposit checkpoint, four slots), 1,667,482 for two (that
-/// bounce-back, then a deposit bounce-back whose fee creates the admin's token balance and whose
-/// refund creates its recipient's), and at most 284,162 for each later record paid to a recipient
-/// whose token balance was zero. `test_gas_drainsFitQueuedEntryReservation` in
+/// Foundry traces of the T15 portal, with cold accounts, no TIP-1060 storage credits and whitelist
+/// transfer and receive policies for its recipient policy checks to read, used at most 1,127,709
+/// gas for a drain of one record (a plain withdrawal bounced back to the zone whose deposit-queue
+/// append creates the first deposit checkpoint, four slots), 1,692,762 for two (that bounce-back,
+/// then a deposit bounce-back whose fee creates the admin's token balance and whose refund creates
+/// its recipient's), and at most 298,641 for each later record paid to a recipient whose token
+/// balance was zero. `test_gas_drainsFitQueuedEntryReservation` in
 /// `crates/zones/contracts` checks drains against this allowance. Records are created in TIP-1060
 /// `Refund` mode, so storage the drain creates is charged upfront whatever credits the portal
 /// holds. A token's first drain also pays the one-off 250,000 `NewAccountCost` for nonce 0 of its
@@ -74,7 +78,8 @@ struct TokenQueue {
     /// sender. The portal then returns its records without capacity.
     blocked: bool,
     /// Whether the head is a plain withdrawal whose recipient now fails the portal's recipient
-    /// role checks. The portal then returns it to the zone without capacity.
+    /// role checks, the token's transfer policy or the recipient's receive policy. The portal then
+    /// returns it to the zone without capacity.
     head_undeliverable: bool,
 }
 
@@ -117,8 +122,8 @@ impl WithdrawalProcessor {
     /// Reads every enabled token's queue and, unless the portal is paused, sends one
     /// `processQueuedWithdrawals` for each token [`should_drain`] selects. Queues are read
     /// [`QUEUE_READ_CHUNK`] tokens at a time, each read within [`QUEUE_READ_TIMEOUT`], and each
-    /// chunk's selected tokens are drained, each within [`DRAIN_TIMEOUT`], before the next chunk is
-    /// read. A failed or timed-out read or drain skips only its own tokens.
+    /// chunk's selected tokens are drained concurrently, each within [`DRAIN_TIMEOUT`], before the
+    /// next chunk is read. A failed or timed-out read or drain skips only its own tokens.
     ///
     /// Returns whether some token's drain completed a full batch.
     async fn drain_token_queues_once(&self) -> eyre::Result<bool> {
@@ -215,25 +220,35 @@ impl WithdrawalProcessor {
             .collect())
     }
 
-    /// Reads the limit, head record, pause flag and sender authorization of each queue in
-    /// `backlogs`.
+    /// Reads the limit, head record, pause flag, sender authorization and head recipient checks
+    /// of each queue in `backlogs`.
     async fn read_token_queue_heads(
         &self,
         backlogs: &[(Address, u64, u64)],
     ) -> eyre::Result<Vec<TokenQueue>> {
+        // Pin every read to one block so a drain decision never mixes state from before and after
+        // a policy or role change that lands between batches.
+        let block = BlockId::number(self.provider.get_block_number().await?);
         let mut limits = self
             .provider
             .multicall()
-            .dynamic::<ZonePortal::withdrawalLimitCall>();
+            .dynamic::<ZonePortal::withdrawalLimitCall>()
+            .block(block);
         let mut heads = self
             .provider
             .multicall()
-            .dynamic::<ZonePortal::queuedWithdrawalAtCall>();
-        let mut paused = self.provider.multicall().dynamic::<ITIP20::pausedCall>();
+            .dynamic::<ZonePortal::queuedWithdrawalAtCall>()
+            .block(block);
+        let mut paused = self
+            .provider
+            .multicall()
+            .dynamic::<ITIP20::pausedCall>()
+            .block(block);
         let mut policies = self
             .provider
             .multicall()
-            .dynamic::<ITIP20::transferPolicyIdCall>();
+            .dynamic::<ITIP20::transferPolicyIdCall>()
+            .block(block);
         for &(token, head, _) in backlogs {
             let tip20 = ITIP20::new(token, &self.provider);
             limits = limits.add_dynamic(self.portal.withdrawalLimit(token));
@@ -246,15 +261,16 @@ impl WithdrawalProcessor {
             async { eyre::Ok(heads.aggregate().await?) },
             async { eyre::Ok(paused.aggregate().await?) },
             async { eyre::Ok(policies.aggregate().await?) },
-            async { eyre::Ok(self.portal.isAccessEnforced().call().await?) },
-            async { eyre::Ok(self.portal.isGatewayOpen().call().await?) },
+            async { eyre::Ok(self.portal.isAccessEnforced().block(block).call().await?) },
+            async { eyre::Ok(self.portal.isGatewayOpen().block(block).call().await?) },
         )?;
         let registry = ITIP403Registry::new(TIP403_REGISTRY_ADDRESS, &self.provider);
         let mut senders = self
             .provider
             .multicall()
-            .dynamic::<ITIP403Registry::isAuthorizedSenderCall>();
-        for policy in policies {
+            .dynamic::<ITIP403Registry::isAuthorizedSenderCall>()
+            .block(block);
+        for &policy in &policies {
             senders =
                 senders.add_dynamic(registry.isAuthorizedSender(policy, *self.portal.address()));
         }
@@ -262,11 +278,20 @@ impl WithdrawalProcessor {
         let mut accounts = self
             .provider
             .multicall()
-            .dynamic::<ZonePortal::hasRoleCall>();
+            .dynamic::<ZonePortal::hasRoleCall>()
+            .block(block);
         let mut gateways = self
             .provider
             .multicall()
-            .dynamic::<ZonePortal::hasRoleCall>();
+            .dynamic::<ZonePortal::hasRoleCall>()
+            .block(block);
+        // Each head recipient resolved from a virtual address, as the policy lookups below take it.
+        let address_registry = IAddressRegistry::new(ADDRESS_REGISTRY_ADDRESS, &self.provider);
+        let mut resolved = self
+            .provider
+            .multicall()
+            .dynamic::<IAddressRegistry::resolveRecipientCall>()
+            .block(block);
         for record in &heads {
             accounts =
                 accounts.add_dynamic(self.portal.hasRole(record.to, ZonePortal::Role::Account));
@@ -274,26 +299,61 @@ impl WithdrawalProcessor {
                 self.portal
                     .hasRole(record.to, ZonePortal::Role::CallbackGateway),
             );
+            resolved = resolved.add_dynamic(address_registry.resolveRecipient(record.to));
         }
-        let (authorized, accounts, gateways) = tokio::try_join!(
+        let (authorized, accounts, gateways, resolved) = tokio::try_join!(
             async { eyre::Ok(senders.try_aggregate(false).await?) },
             async { eyre::Ok(accounts.aggregate().await?) },
             async { eyre::Ok(gateways.aggregate().await?) },
+            async { eyre::Ok(resolved.try_aggregate(false).await?) },
+        )?;
+        // Each head recipient's receive policy and its authorization under the token's transfer
+        // policy.
+        let mut receivers = self
+            .provider
+            .multicall()
+            .dynamic::<ITIP403Registry::validateReceivePolicyCall>()
+            .block(block);
+        let mut recipients = self
+            .provider
+            .multicall()
+            .dynamic::<ITIP403Registry::isAuthorizedRecipientCall>()
+            .block(block);
+        for ((&(token, ..), &policy), resolved) in backlogs.iter().zip(&policies).zip(&resolved) {
+            let receiver = resolved.as_ref().copied().unwrap_or_default();
+            receivers = receivers.add_dynamic(registry.validateReceivePolicy(
+                token,
+                *self.portal.address(),
+                receiver,
+            ));
+            recipients = recipients.add_dynamic(registry.isAuthorizedRecipient(policy, receiver));
+        }
+        let (receivable, recipients) = tokio::try_join!(
+            async { eyre::Ok(receivers.try_aggregate(false).await?) },
+            async { eyre::Ok(recipients.try_aggregate(false).await?) },
         )?;
         // A lookup that reverts, such as for a policy type the registry no longer decodes, counts
         // as unauthorized, as it does in the portal, so it never fails the whole chunk's read.
         let authorized = authorized
             .into_iter()
             .map(|authorized| authorized.unwrap_or(false));
+        let receivable = resolved
+            .iter()
+            .zip(receivable.into_iter().zip(recipients))
+            .map(|(resolved, (receivable, recipient))| {
+                resolved.is_ok()
+                    && recipient.unwrap_or(false)
+                    && receivable.is_ok_and(|receivable| receivable.authorized)
+            });
         Ok(backlogs
             .iter()
             .zip(limits.into_iter().zip(heads))
             .zip(paused.into_iter().zip(authorized))
-            .zip(accounts.into_iter().zip(gateways))
+            .zip(accounts.into_iter().zip(gateways).zip(receivable))
             .map(
                 |(
                     ((&(token, head, tail), (limit, record)), (paused, authorized)),
-                    (is_account, is_gateway),
+                    ((is_account, is_gateway), receivable),
                 )| TokenQueue {
                     token,
                     head,
@@ -304,12 +364,13 @@ impl WithdrawalProcessor {
                     head_exists: record.to != Address::ZERO || record.remaining != 0,
                     blocked: paused || !authorized,
                     head_undeliverable: record.fallbackNonce != 0
-                        && !can_receive_plain_withdrawal(
-                            access_enforced,
-                            gateway_open,
-                            is_account,
-                            is_gateway,
-                        ),
+                        && !(receivable
+                            && can_receive_plain_withdrawal(
+                                access_enforced,
+                                gateway_open,
+                                is_account,
+                                is_gateway,
+                            )),
                 },
             )
             .collect())
@@ -382,33 +443,32 @@ async fn within<T>(
         .map_err(|_| eyre::eyre!("timed out after {} seconds", timeout.as_secs()))?
 }
 
-/// Runs `drain` for each of `queues` in order, each within [`DRAIN_TIMEOUT`]. A drain that fails
-/// or times out is counted and logged, and the next queue still runs.
+/// Runs `drain` for all of `queues` concurrently, each within [`DRAIN_TIMEOUT`], so a slow token
+/// never delays another token's drain. Each token sends on its own nonce lane, so the drains don't
+/// contend for nonces. A drain that fails or times out is counted and logged.
 ///
 /// Returns whether some drain completed a full batch.
 async fn drain_each<'a, F, Fut>(
     queues: &'a [TokenQueue],
     metrics: &QueuedWithdrawalDrainMetrics,
-    mut drain: F,
+    drain: F,
 ) -> bool
 where
-    F: FnMut(&'a TokenQueue) -> Fut,
+    F: Fn(&'a TokenQueue) -> Fut,
     Fut: Future<Output = eyre::Result<bool>>,
 {
-    let mut rescan = false;
-    for queue in queues {
+    let drain = &drain;
+    let drains = queues.iter().map(|queue| async move {
         let error = match tokio::time::timeout(DRAIN_TIMEOUT, drain(queue)).await {
-            Ok(Ok(full)) => {
-                rescan |= full;
-                continue;
-            }
+            Ok(Ok(full)) => return full,
             Ok(Err(error)) => error,
             Err(_) => eyre::eyre!("drain timed out after {} seconds", DRAIN_TIMEOUT.as_secs()),
         };
         metrics.drains_failed_total.increment(1);
         warn!(token = %queue.token, head = queue.head, tail = queue.tail, %error, "Failed to drain token queue");
-    }
-    rescan
+        false
+    });
+    futures::future::join_all(drains).await.contains(&true)
 }
 
 /// Counts the records of `token` that a drain's receipt shows completed: `QueuedWithdrawalPaid`
@@ -432,8 +492,9 @@ fn completed_records(logs: &[alloy_rpc_types_eth::Log], portal: Address, token: 
 /// whichever is smaller. A deposit bounce-back's fee is capped at that payment. A token that is
 /// paused, or whose transfer policy does not authorize the portal as sender, is drained at once,
 /// since the portal then returns its records to the zone or to refunds without capacity. So is a
-/// plain withdrawal head whose recipient fails the recipient role checks, which the portal returns
-/// to the zone without capacity. A head deleted since the bounds were read is skipped.
+/// plain withdrawal head whose recipient fails the recipient role checks, the token's transfer
+/// policy or the recipient's receive policy, which the portal returns to the zone without
+/// capacity. A head deleted since the bounds were read is skipped.
 fn should_drain(queue: &TokenQueue) -> bool {
     queue.head < queue.tail
         && queue.head_exists
@@ -487,11 +548,16 @@ fn reported_pending_entries(last: u64, pending: u64, complete: bool) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::withdrawals::{DEFAULT_MAX_WITHDRAWAL_BATCH_GAS, MAX_WITHDRAWAL_BATCH_GAS};
-    use alloy_primitives::address;
+    use crate::withdrawals::{
+        DEFAULT_MAX_WITHDRAWAL_BATCH_GAS, MAX_WITHDRAWAL_BATCH_GAS, SharedWithdrawalStore,
+        tests::{abi_encode_multicall, test_processor},
+    };
+    use alloy_primitives::{B256, Bytes, U64, address};
 
-    use alloy_sol_types::SolEvent;
-    use std::cell::RefCell;
+    use alloy_sol_types::{SolEvent, SolValue};
+    use alloy_transport::mock::Asserter;
+    use std::{cell::RefCell, sync::Arc};
+    use tokio::sync::Notify;
 
     const TOKEN: Address = address!("0x20c0000000000000000000000000000000000001");
     const OTHER_TOKEN: Address = address!("0x20c0000000000000000000000000000000000002");
@@ -606,6 +672,80 @@ mod tests {
         // Gateway enforcement rejects callback gateways.
         assert!(!can_receive_plain_withdrawal(false, false, false, true));
         assert!(can_receive_plain_withdrawal(false, true, false, true));
+    }
+
+    /// The head read mirrors `ZonePortal._isAuthorizedRecipient`: a plain withdrawal head is
+    /// undeliverable once its recipient fails to resolve, the token's transfer policy rejects the
+    /// resolved recipient, or the recipient's receive policy rejects the token from the portal.
+    /// `None` is a policy lookup that reverted, which counts as a rejection.
+    #[test_case::test_case(true, Some(true), Some(true), false; "authorized recipient")]
+    #[test_case::test_case(false, Some(true), Some(true), true; "recipient that fails to resolve")]
+    #[test_case::test_case(true, Some(false), Some(true), true; "transfer policy rejects")]
+    #[test_case::test_case(true, None, Some(true), true; "transfer policy lookup reverts")]
+    #[test_case::test_case(true, Some(true), Some(false), true; "receive policy rejects")]
+    #[test_case::test_case(true, Some(true), None, true; "receive policy lookup reverts")]
+    #[tokio::test]
+    async fn head_read_mirrors_the_portal_recipient_policy_checks(
+        resolves: bool,
+        recipient: Option<bool>,
+        receivable: Option<bool>,
+        head_undeliverable: bool,
+    ) {
+        let one = |value: Vec<u8>| abi_encode_multicall(vec![value.into()]);
+        let lookup = |value: Option<Vec<u8>>| -> Bytes {
+            vec![(value.is_some(), Bytes::from(value.unwrap_or_default()))]
+                .abi_encode()
+                .into()
+        };
+        let l1 = Asserter::new();
+        l1.push_success(&U64::from(7));
+        // The limit, head record, pause flag and transfer policy, then the portal's enforcement
+        // flags: an open portal with no capacity left for the head.
+        l1.push_success(&one((1_000u128, 1_000u64, 0u128).abi_encode()));
+        l1.push_success(&one(ZonePortal::QueuedWithdrawal {
+            to: Address::repeat_byte(0xaa),
+            fallbackNonce: 1,
+            partlyPaid: false,
+            senderTag: B256::ZERO,
+            remaining: 1_500,
+            memo: B256::ZERO,
+        }
+        .abi_encode()));
+        l1.push_success(&one(false.abi_encode()));
+        l1.push_success(&one(2u64.abi_encode()));
+        l1.push_success(&Bytes::from(false.abi_encode()));
+        l1.push_success(&Bytes::from(true.abi_encode()));
+        // The portal's sender authorization, the recipient's two roles and its resolution.
+        l1.push_success(&lookup(Some(true.abi_encode())));
+        l1.push_success(&one(false.abi_encode()));
+        l1.push_success(&one(false.abi_encode()));
+        l1.push_success(&lookup(
+            resolves.then(|| Address::repeat_byte(0xbb).abi_encode()),
+        ));
+        // The recipient's receive policy, then the transfer policy's recipient authorization.
+        l1.push_success(&lookup(
+            receivable.map(|authorized| (authorized, U256::ZERO).abi_encode()),
+        ));
+        l1.push_success(&lookup(recipient.map(|authorized| authorized.abi_encode())));
+        let processor = test_processor(
+            l1.clone(),
+            SharedWithdrawalStore::new(),
+            Arc::new(Notify::new()),
+        );
+
+        let queues = processor
+            .read_token_queue_heads(&[(TOKEN, 3, 5)])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            queues,
+            [TokenQueue {
+                head_undeliverable,
+                ..queue(1_000, 0, 1_500)
+            }]
+        );
+        assert!(l1.read_q().is_empty());
     }
 
     #[test]
@@ -766,8 +906,8 @@ mod tests {
         assert_eq!(completed_records(&[], PORTAL, TOKEN), 0);
     }
 
-    /// A drain that never finishes is abandoned at [`DRAIN_TIMEOUT`], and the next token still
-    /// drains.
+    /// A drain that never finishes is abandoned at [`DRAIN_TIMEOUT`], and the next token drains
+    /// without waiting for it.
     #[tokio::test(start_paused = true)]
     async fn timed_out_drain_lets_the_next_token_run() {
         let queues = [
@@ -786,14 +926,14 @@ mod tests {
                 if queue.token == TOKEN {
                     std::future::pending::<()>().await;
                 }
-                drained.borrow_mut().push(queue.token);
+                drained.borrow_mut().push((queue.token, start.elapsed()));
                 Ok(true)
             }
         })
         .await;
 
         assert!(rescan);
-        assert_eq!(drained.into_inner(), vec![OTHER_TOKEN]);
+        assert_eq!(drained.into_inner(), vec![(OTHER_TOKEN, Duration::ZERO)]);
         assert_eq!(start.elapsed(), DRAIN_TIMEOUT);
     }
 

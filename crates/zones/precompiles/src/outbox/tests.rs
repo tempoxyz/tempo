@@ -3,6 +3,7 @@ use super::*;
 use alloy_primitives::{Bytes, address};
 use alloy_sol_types::{SolCall, SolInterface};
 use evm2::precompiles::PrecompileHalt;
+use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::zones::IZoneOutbox as ZoneOutboxAbi;
 use tempo_precompiles::{
     PATH_USD_ADDRESS,
@@ -130,6 +131,34 @@ fn pending_withdrawal_getters_require_sequencer_or_system(calldata: Vec<u8>) -> 
     );
 
     Ok(())
+}
+
+#[test_case(TempoHardfork::T14, ZoneOutboxAbi::pendingWithdrawalsCountCall {}.abi_encode() => true)]
+#[test_case(TempoHardfork::T14, ZoneOutboxAbi::getPendingWithdrawalsCall {}.abi_encode() => true)]
+#[test_case(TempoHardfork::T15, ZoneOutboxAbi::pendingWithdrawalsCountCall {}.abi_encode() => false)]
+#[test_case(TempoHardfork::T15, ZoneOutboxAbi::getPendingWithdrawalsCall {}.abi_encode() => false)]
+fn pending_withdrawal_getters_require_zero_caller_from_t15(
+    hardfork: TempoHardfork,
+    calldata: Vec<u8>,
+) -> bool {
+    let mut env = ZoneSpec { hardfork, ..spec() }.apply().unwrap();
+    assert!(
+        env.call(Address::ZERO, ZONE_OUTBOX_ADDRESS, &calldata)
+            .unwrap()
+            .is_success()
+    );
+    assert_revert(
+        env.call(ALICE, ZONE_OUTBOX_ADDRESS, &calldata),
+        ZoneOutboxError::only_sequencer(),
+    );
+
+    let output = env.call(SEQUENCER, ZONE_OUTBOX_ADDRESS, calldata).unwrap();
+    if output.is_revert() {
+        assert_eq!(output.bytes, ZoneOutboxError::only_sequencer().abi_encode());
+        false
+    } else {
+        true
+    }
 }
 
 #[test]
@@ -890,6 +919,36 @@ fn withdrawals_to_deposit_addresses_are_rejected_from_t15() -> eyre::Result<()> 
     assert_revert(
         env.request_withdrawal(ALICE, call.clone()),
         ZoneOutboxError::invalid_withdrawal_recipient(),
+    );
+    assert!(env.pending_withdrawals().is_empty());
+
+    let mut legacy = spec().apply()?;
+    assert!(legacy.request_withdrawal(ALICE, call)?.is_success());
+    Ok(())
+}
+
+/// From T15 (TIP-1202) a withdrawal cannot name a `revealTo` key, even a valid one.
+#[test]
+fn reveal_to_keys_are_rejected_from_t15() -> eyre::Result<()> {
+    let call = ZoneOutboxAbi::requestWithdrawal_0Call {
+        revealTo: alloy_primitives::bytes!(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        ),
+        ..withdrawal(1, BOB, 1)
+    };
+
+    let mut env = ZoneSpec {
+        hardfork: TempoHardfork::T15,
+        ..spec()
+    }
+    .apply()?;
+    assert_revert(
+        env.request_withdrawal(ALICE, call.clone()),
+        ZoneOutboxError::invalid_reveal_to(),
+    );
+    assert_revert(
+        env.request_withdrawal_revealing_org(ALICE, call.clone()),
+        ZoneOutboxError::invalid_reveal_to(),
     );
     assert!(env.pending_withdrawals().is_empty());
 

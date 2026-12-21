@@ -97,9 +97,6 @@ struct TokenEnablementTransition {
 struct DepositBucket {
     /// Queue hash through the checkpoint entry
     bytes32 hash;
-    /// Reserved for the entry weight appended since bootstrap, through the checkpoint entry.
-    /// Zero while every entry weighs one unit.
-    uint64 cumulativeWeight;
 }
 
 /// @notice Deposit type discriminator for the unified deposit queue
@@ -107,7 +104,36 @@ struct DepositBucket {
 enum DepositType {
     WithdrawalBounceBack, // Internal withdrawal bounce-back entry
     Deposit, // User deposit with hidden recipient and memo
-    ZoneVirtual // TIP-1094 TIP-20 transfer to a zone deposit address (T15)
+    ZoneVirtual, // TIP-1094 TIP-20 transfer to a zone deposit address (T15)
+    SymmetricDeposit // TIP-1196 deposit with a symmetric encrypted payload (T15)
+}
+
+/// @notice TIP-1196 hidden payload: AES-256-CBC ciphertext of `salt || recipient || memo` and a
+///         blinded keccak256 commitment to the recipient and memo.
+struct SymmetricPayload {
+    bytes32 c0;
+    bytes32 c1;
+    bytes32 tag;
+}
+
+/// @notice TIP-1196 queue entry for a deposit with a symmetric encrypted payload
+/// @dev The zone credits only a recipient whose sequencer opening hashes to `payload.tag`.
+struct SymmetricDeposit {
+    address token; // TIP-20 token being deposited
+    address sender; // Depositor
+    uint128 amount; // Net of the deposit fee
+    address tempoRefundRecipient; // Tempo recipient for a failed-deposit refund
+    SymmetricPayload payload;
+}
+
+/// @notice TIP-1196 sequencer opening for one SymmetricDeposit, in deposit order
+/// @dev `opened == false` bounces the deposit and requires every other field to be zero.
+struct SymmetricOpening {
+    bool opened;
+    uint32 keyVersion; // Proof-covered; not checked by the inbox
+    bytes32 blind;
+    address recipient;
+    bytes32 memo;
 }
 
 /// @notice TIP-1094 queue entry for a TIP-20 transfer to a zone deposit address
@@ -264,7 +290,7 @@ struct PendingWithdrawal {
     uint64 gasLimit; // max gas for IWithdrawalReceiver callback (0 = no callback)
     uint64 fallbackNonce; // resolves to the zone bounce-back recipient in ZoneOutbox
     bytes callbackData; // calldata for IWithdrawalReceiver (if gasLimit > 0)
-    bytes revealTo; // optional compressed secp256k1 pubkey for sender reveal encryption
+    bytes revealTo; // optional compressed secp256k1 pubkey for sender reveal encryption; empty from T15
 }
 
 /*//////////////////////////////////////////////////////////////
@@ -319,11 +345,9 @@ address constant ZONE_OUTBOX = 0x1c00000000000000000000000000000000000002;
 //   slot 28: lastProcessedEnabledTokenCount (uint64) + tokenEnablementCursorInitialized (bool)
 //            + _identityRegistrar (address) + _identityEnforced (bool) [packed]
 //   slot 29: depositBuckets (DepositBucket[])
-//   slot 30: depositWeight (uint64) + settledDepositWeight (uint64) + depositPriceBlock (uint64)
-//            + depositPriceTier (uint64) [packed]
-//   slot 31: depositBucketBase (uint64) + nextDepositBucketToPrune (uint64) [packed]
-//   slot 32: _withdrawalLimits (mapping(address => WithdrawalLimit))
-//   slot 33: _queuedWithdrawals (mapping(address => QueuedWithdrawals))
+//   slot 30: depositBucketBase (uint64) + nextDepositBucketToPrune (uint64) [packed]
+//   slot 31: _withdrawalLimits (mapping(address => WithdrawalLimit))
+//   slot 32: _queuedWithdrawals (mapping(address => QueuedWithdrawals))
 //
 // These constants are the single source of truth for cross-domain reads.
 // ZoneInbox and ZoneOutbox use them to read portal state via
@@ -566,6 +590,20 @@ interface IZonePortal {
         bytes32 memo
     );
 
+    /// @notice TIP-1196: a deposit with a symmetric encrypted payload was queued
+    event SymmetricDepositMade(
+        bytes32 indexed newCurrentDepositQueueHash,
+        address indexed sender,
+        address token,
+        uint128 netAmount,
+        uint128 fee,
+        bytes32 c0,
+        bytes32 c1,
+        bytes32 tag,
+        address tempoRefundRecipient,
+        uint64 depositNumber
+    );
+
     /// @notice TIP-1094: the admin raised the minimum accepted address key version
     event AddressVersionsRetired(uint8 minimumVersion);
 
@@ -683,7 +721,7 @@ interface IZonePortal {
     error InvalidCiphertextLength(uint256 actual, uint256 expected);
     error InvalidProofOfPossession();
     error DepositTooSmall();
-    error FeeTooHigh(uint128 fee, uint128 maxFee);
+    error DepositGasFloorNotMet();
     error TokenEnablementBlockCapacityExceeded(uint64 maximum);
     error TokenMetadataTooLong();
     error GasFeeRateTooHigh();
@@ -738,14 +776,8 @@ interface IZonePortal {
     /// @notice Checkpoints one pruning run may delete.
     function DEPOSIT_BUCKETS_PRUNED_PER_CALL() external view returns (uint64);
 
-    /// @notice Unsettled queue entries per congestion price tier.
-    function DEPOSITS_PER_CONGESTION_TIER() external view returns (uint64);
-
-    /// @notice Price tiers over which the congestion premium rises to its cap.
-    function CONGESTION_MAX_TIER() external view returns (uint64);
-
-    /// @notice Maximum congestion premium on a deposit, in token units.
-    function CONGESTION_MAX_FEE() external view returns (uint128);
+    /// @notice Gas a user deposit consumes inside the portal, at least.
+    function DEPOSIT_GAS_FLOOR() external view returns (uint256);
 
     /// @notice Maximum token enablements that may remain outstanding on this portal.
     function MAX_UNPROCESSED_TOKEN_ENABLEMENTS() external view returns (uint64);
@@ -794,10 +826,23 @@ interface IZonePortal {
         external
         returns (bytes32 newCurrentDepositQueueHash);
 
+    /// @notice TIP-1196: deposit with a symmetric encrypted payload (T15+).
+    /// @dev Same access, fee, pause, enablement and refund-recipient checks as `deposit`. The
+    ///      payload is not checked. Consumes at least DEPOSIT_GAS_FLOOR gas, as `deposit` does.
+    function depositSymmetric(
+        address token,
+        uint128 amount,
+        SymmetricPayload calldata payload,
+        address tempoRefundRecipient
+    )
+        external
+        returns (bytes32 newCurrentDepositQueueHash);
+
     /// @notice TIP-1094: lowest address key version still accepted (at least 1).
     function minimumAddressVersion() external view returns (uint8);
 
-    /// @notice TIP-1094: raise the minimum accepted address key version. Only the admin.
+    /// @notice TIP-1094: raise the minimum accepted address key version. Only the admin, until
+    ///         the AccessPolicy abdication takes effect.
     function retireAddressVersionsBelow(uint8 minimumVersion) external;
 
     /// @notice Whether the zone enforces ZoneIdentity org edges.
@@ -846,17 +891,8 @@ interface IZonePortal {
     /// @notice First checkpoint index not yet pruned.
     function nextDepositBucketToPrune() external view returns (uint64);
 
-    /// @notice Tempo block whose first append or settlement fixed `depositPriceTier`.
-    function depositPriceBlock() external view returns (uint64);
-
-    /// @notice Tier charged in `depositPriceBlock`: its start tier, lowered by settlement.
-    function depositPriceTier() external view returns (uint64);
-
     /// @notice Checkpoint `index`, zeroed once pruned. Reverts if `index` is out of range.
-    function depositBuckets(uint256 index)
-        external
-        view
-        returns (bytes32 hash, uint64 cumulativeWeight);
+    function depositBuckets(uint256 index) external view returns (bytes32 hash);
 
     function lastSyncedTempoBlockNumber() external view returns (uint64);
 
@@ -1035,11 +1071,7 @@ interface IZonePortal {
     /// @param _bouncebackGas Gas amount used in the Tempo-side bounce-back fee calculation
     function setBouncebackGas(uint64 _bouncebackGas) external;
 
-    /// @notice Total deposit fee from the current state: operational fee plus congestion premium.
-    /// @dev Exact for the next block, and never below a later deposit's fee in the current block.
-    ///      Inside a withdrawal callback whose deposit is still unused, returns the operational fee
-    ///      alone, which is what that premium-exempt deposit is charged.
-    ///      Re-read it after that deposit: later deposits in the same callback pay the premium.
+    /// @notice Deposit fee in zone token units: `FIXED_DEPOSIT_GAS * zoneGasRate`.
     function calculateDepositFee() external view returns (uint128 fee);
 
     /// @notice Calculate the reserved Tempo-side fee for a failed-deposit bounce-back
@@ -1069,18 +1101,6 @@ interface IZonePortal {
         external
         returns (bytes32 newCurrentDepositQueueHash);
 
-    /// @notice Alias for the `depositEncrypted` overload with `maxFee`.
-    function deposit(
-        address token,
-        uint128 amount,
-        uint256 keyIndex,
-        DepositPayload calldata encrypted,
-        address tempoRefundRecipient,
-        uint128 maxFee
-    )
-        external
-        returns (bytes32 newCurrentDepositQueueHash);
-
     /// @notice Deposit with encrypted recipient and memo
     /// @dev The encrypted payload contains (to, memo) encrypted to the sequencer's key
     ///      at the specified keyIndex. The user must specify which key they encrypted to,
@@ -1097,20 +1117,6 @@ interface IZonePortal {
         uint256 keyIndex,
         DepositPayload calldata encrypted,
         address tempoRefundRecipient
-    )
-        external
-        returns (bytes32 newCurrentDepositQueueHash);
-
-    /// @notice Deposit with a cap on the total fee.
-    /// @param maxFee Most the caller accepts to pay: operational fee plus congestion premium.
-    /// @dev Reverts with `FeeTooHigh` above `maxFee`. Other overloads cap at the operational fee.
-    function depositEncrypted(
-        address token,
-        uint128 amount,
-        uint256 keyIndex,
-        DepositPayload calldata encrypted,
-        address tempoRefundRecipient,
-        uint128 maxFee
     )
         external
         returns (bytes32 newCurrentDepositQueueHash);
@@ -1384,6 +1390,9 @@ interface IZoneInbox {
     error InvalidWithdrawalBounceBack();
     error MissingDecryptionData();
     error ExtraDecryptionData();
+    error MissingSymmetricOpening();
+    error ExtraSymmetricOpening();
+    error InvalidSymmetricOpening();
     error NoRefund();
     error InvalidSharedSecretProof();
     error Unauthorized();
@@ -1432,6 +1441,19 @@ interface IZoneInbox {
         bytes calldata header,
         QueuedDeposit[] calldata deposits,
         DecryptionData[] calldata decryptions,
+        EnabledToken[] calldata enabledTokens
+    )
+        external;
+
+    /// @notice TIP-1196 (T15+): `advanceTempo` with one SymmetricOpening per SymmetricDeposit
+    ///         entry, in deposit order.
+    /// @dev An opened entry whose commitment does not match reverts with InvalidSymmetricOpening;
+    ///      an unopened entry is bounced to its refund recipient.
+    function advanceTempo(
+        bytes calldata header,
+        QueuedDeposit[] calldata deposits,
+        DecryptionData[] calldata decryptions,
+        SymmetricOpening[] calldata symmetricOpenings,
         EnabledToken[] calldata enabledTokens
     )
         external;

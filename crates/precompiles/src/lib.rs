@@ -16,7 +16,6 @@ pub mod account_keychain;
 pub mod address_registry;
 pub mod configurable_account;
 pub mod current_committee;
-pub mod gas_burn;
 pub mod nonce;
 pub mod receive_policy_guard;
 pub mod signature_verifier;
@@ -40,7 +39,6 @@ use crate::{
     address_registry::AddressRegistry,
     configurable_account::ConfigurableAccount,
     current_committee::CurrentCommittee,
-    gas_burn::GasBurn,
     nonce::NonceManager,
     receive_policy_guard::ReceivePolicyGuard,
     signature_verifier::SignatureVerifier,
@@ -83,9 +81,9 @@ use evm2::{
 
 pub use tempo_contracts::precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, ADDRESS_REGISTRY_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS,
-    CURRENT_COMMITTEE_ADDRESS, DEFAULT_FEE_TOKEN, GAS_BURN_ADDRESS, NONCE_PRECOMPILE_ADDRESS,
-    PATH_USD_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS,
-    STABLECOIN_DEX_ADDRESS, STORAGE_CREDITS_ADDRESS, SYSTEM_PRECOMPILES, TIP_FEE_MANAGER_ADDRESS,
+    CURRENT_COMMITTEE_ADDRESS, DEFAULT_FEE_TOKEN, NONCE_PRECOMPILE_ADDRESS, PATH_USD_ADDRESS,
+    RECEIVE_POLICY_GUARD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS, STABLECOIN_DEX_ADDRESS,
+    STORAGE_CREDITS_ADDRESS, SYSTEM_PRECOMPILES, TIP_FEE_MANAGER_ADDRESS,
     TIP20_CHANNEL_RESERVE_ADDRESS, TIP20_FACTORY_ADDRESS, TIP403_REGISTRY_ADDRESS,
     VALIDATOR_CONFIG_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS, ZONE_FACTORY_ADDRESS,
     ZONE_MESSENGER_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS, ZONE_VERIFIER_ADDRESS,
@@ -277,8 +275,6 @@ impl<T: EvmTypesHost, B> TempoPrecompiles<T, B> {
             StorageCredits::new().call(calldata, caller)
         } else if address == CURRENT_COMMITTEE_ADDRESS {
             CurrentCommittee::new().call(calldata, caller)
-        } else if address == GAS_BURN_ADDRESS {
-            GasBurn::new().call(calldata, caller)
         } else if address == ZONE_FACTORY_ADDRESS {
             ZoneFactory::new().call(calldata, caller)
         } else if address == ZONE_VERIFIER_ADDRESS {
@@ -376,30 +372,40 @@ where
     }
 }
 
-/// Asserts that `result` is a reverted output whose bytes decode to `expected_error`.
-/// The storage layout of the Tempo precompile at `address`, `None` for any other address and for
-/// storage credits, which keys its slots by account rather than by field.
-pub fn storage_layout(address: Address) -> Option<&'static [FieldLayout]> {
+/// How a Tempo precompile lays out its persistent storage slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageLayout {
+    /// Solidity-compatible fields at fixed slots and hashed mappings or dynamic arrays.
+    Fields(&'static [FieldLayout]),
+    /// Slots keyed directly by left-padded account address holding a low-order `value_bytes` value.
+    AddressKeyed { value_bytes: usize },
+}
+
+/// The storage layout of the Tempo precompile at `address`, or `None` for any other address.
+pub fn storage_layout(address: Address) -> Option<StorageLayout> {
+    use StorageLayout::{AddressKeyed, Fields};
+
     Some(match address {
-        TIP20_FACTORY_ADDRESS => tip20_factory::slots::FIELDS,
-        TIP20_CHANNEL_RESERVE_ADDRESS => tip20_channel_reserve::slots::FIELDS,
-        ADDRESS_REGISTRY_ADDRESS => address_registry::slots::FIELDS,
-        TIP403_REGISTRY_ADDRESS => tip403_registry::slots::FIELDS,
-        TIP_FEE_MANAGER_ADDRESS => tip_fee_manager::slots::FIELDS,
-        STABLECOIN_DEX_ADDRESS => stablecoin_dex::slots::FIELDS,
-        NONCE_PRECOMPILE_ADDRESS => nonce::slots::FIELDS,
-        CONFIGURABLE_ACCOUNT_ADDRESS => configurable_account::slots::FIELDS,
-        VALIDATOR_CONFIG_ADDRESS => validator_config::slots::FIELDS,
-        ACCOUNT_KEYCHAIN_ADDRESS => account_keychain::slots::FIELDS,
-        VALIDATOR_CONFIG_V2_ADDRESS => validator_config_v2::slots::FIELDS,
-        SIGNATURE_VERIFIER_ADDRESS => signature_verifier::slots::FIELDS,
-        RECEIVE_POLICY_GUARD_ADDRESS => receive_policy_guard::slots::FIELDS,
-        STORAGE_CREDITS_ADDRESS => return None,
-        CURRENT_COMMITTEE_ADDRESS => current_committee::slots::FIELDS,
-        GAS_BURN_ADDRESS => gas_burn::slots::FIELDS,
-        ZONE_FACTORY_ADDRESS => zone_factory::slots::FIELDS,
-        ZONE_VERIFIER_ADDRESS => zone_verifier::slots::FIELDS,
-        _ if address.is_tip20() => tip20::slots::FIELDS,
+        TIP20_FACTORY_ADDRESS => Fields(tip20_factory::slots::FIELDS),
+        TIP20_CHANNEL_RESERVE_ADDRESS => Fields(tip20_channel_reserve::slots::FIELDS),
+        ADDRESS_REGISTRY_ADDRESS => Fields(address_registry::slots::FIELDS),
+        TIP403_REGISTRY_ADDRESS => Fields(tip403_registry::slots::FIELDS),
+        TIP_FEE_MANAGER_ADDRESS => Fields(tip_fee_manager::slots::FIELDS),
+        STABLECOIN_DEX_ADDRESS => Fields(stablecoin_dex::slots::FIELDS),
+        NONCE_PRECOMPILE_ADDRESS => Fields(nonce::slots::FIELDS),
+        CONFIGURABLE_ACCOUNT_ADDRESS => Fields(configurable_account::slots::FIELDS),
+        VALIDATOR_CONFIG_ADDRESS => Fields(validator_config::slots::FIELDS),
+        ACCOUNT_KEYCHAIN_ADDRESS => Fields(account_keychain::slots::FIELDS),
+        VALIDATOR_CONFIG_V2_ADDRESS => Fields(validator_config_v2::slots::FIELDS),
+        SIGNATURE_VERIFIER_ADDRESS => Fields(signature_verifier::slots::FIELDS),
+        RECEIVE_POLICY_GUARD_ADDRESS => Fields(receive_policy_guard::slots::FIELDS),
+        STORAGE_CREDITS_ADDRESS => AddressKeyed {
+            value_bytes: size_of::<u64>(),
+        },
+        CURRENT_COMMITTEE_ADDRESS => Fields(current_committee::slots::FIELDS),
+        ZONE_FACTORY_ADDRESS => Fields(zone_factory::slots::FIELDS),
+        ZONE_VERIFIER_ADDRESS => Fields(zone_verifier::slots::FIELDS),
+        _ if address.is_tip20() => Fields(tip20::slots::FIELDS),
         _ => return None,
     })
 }
@@ -443,7 +449,7 @@ mod tests {
         registry::TxRegistry,
     };
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use tempo_contracts::precompiles::{IGasBurn, ITIP20, UnknownFunctionSelector};
+    use tempo_contracts::precompiles::{ITIP20, UnknownFunctionSelector};
     use tempo_primitives::{TempoBlockEnv, TempoBlockExt};
     use test_case::test_case;
 
@@ -546,16 +552,18 @@ mod tests {
     }
 
     #[test]
-    fn test_every_system_precompile_but_storage_credits_has_a_storage_layout() {
+    fn test_every_system_precompile_has_a_storage_layout() {
         for (address, _) in SYSTEM_PRECOMPILES {
-            let layout = storage_layout(*address);
-            assert_eq!(
-                layout.is_some(),
-                *address != STORAGE_CREDITS_ADDRESS,
-                "{address}"
-            );
+            assert!(storage_layout(*address).is_some(), "{address}");
         }
-        assert_eq!(storage_layout(PATH_USD_ADDRESS), Some(tip20::slots::FIELDS));
+        assert_eq!(
+            storage_layout(STORAGE_CREDITS_ADDRESS),
+            Some(StorageLayout::AddressKeyed { value_bytes: 8 })
+        );
+        assert_eq!(
+            storage_layout(PATH_USD_ADDRESS),
+            Some(StorageLayout::Fields(tip20::slots::FIELDS))
+        );
         assert_eq!(storage_layout(Address::ZERO), None);
     }
 
@@ -1312,72 +1320,5 @@ mod tests {
         let p256_addr = Address::from_word(U256::from(256).into());
 
         test_tempo_precompiles(spec).contains(&p256_addr)
-    }
-
-    #[test_case(TempoHardfork::T14 => false)]
-    #[test_case(TempoHardfork::T15 => true)]
-    fn test_gas_burn_registered_from_t15(spec: TempoHardfork) -> bool {
-        test_tempo_precompiles(spec).contains(&GAS_BURN_ADDRESS)
-    }
-
-    /// Returns the gas spent by a successful `burnGas(amount)` call given `gas_limit`, or `None`
-    /// when it runs out of gas. The 36 bytes of calldata pay a 60 gas input cost on top of `amount`.
-    #[test_case(MessageKind::Call, 1_000_000, U256::ZERO => Some(60))]
-    #[test_case(MessageKind::Call, 1_000_000, U256::from(999_940) => Some(1_000_000))]
-    #[test_case(MessageKind::Call, 1_000_000, U256::from(999_941) => None)]
-    #[test_case(MessageKind::Call, 1_000_000, U256::from(u64::MAX) + U256::ONE => None)]
-    #[test_case(MessageKind::Call, 60, U256::ZERO => Some(60))]
-    #[test_case(MessageKind::Call, 59, U256::ZERO => None)]
-    #[test_case(MessageKind::StaticCall, 1_000_000, U256::ZERO => Some(60))]
-    #[test_case(MessageKind::StaticCall, 1_000_000, U256::from(999_940) => Some(1_000_000))]
-    #[test_case(MessageKind::StaticCall, 1_000_000, U256::from(999_941) => None)]
-    fn test_gas_burn_consumes_requested_gas(
-        kind: MessageKind,
-        gas_limit: u64,
-        amount: U256,
-    ) -> Option<u64> {
-        let input = IGasBurn::burnGasCall { amount }.abi_encode();
-        gas_burn_spent(kind, gas_limit, input)
-    }
-
-    /// Calldata pays the input cost of 30 gas per word, so trailing bytes past the `burnGas`
-    /// arguments pay for their copy.
-    #[test_case(1_000_000, 32 => Some(90))]
-    #[test_case(1_000_000, 1 => Some(60))]
-    #[test_case(89, 32 => None)]
-    fn test_gas_burn_charges_input_cost_for_trailing_bytes(
-        gas_limit: u64,
-        trailing: usize,
-    ) -> Option<u64> {
-        let mut input = IGasBurn::burnGasCall { amount: U256::ZERO }.abi_encode();
-        input.resize(input.len() + trailing, 0);
-        gas_burn_spent(MessageKind::Call, gas_limit, input)
-    }
-
-    /// Returns the gas spent by a successful call to GasBurn with `input`, or `None` when it runs
-    /// out of gas.
-    fn gas_burn_spent(kind: MessageKind, gas_limit: u64, input: Vec<u8>) -> Option<u64> {
-        let mut evm = test_evm(TempoHardfork::T15, false);
-        let message = Message::<TestTypes> {
-            kind,
-            gas_limit,
-            destination: GAS_BURN_ADDRESS,
-            call_target: GAS_BURN_ADDRESS,
-            code_address: GAS_BURN_ADDRESS,
-            input: Bytes::from(input).into(),
-            ..Default::default()
-        };
-        let mut gas = GasTracker::new(gas_limit);
-        let result = test_tempo_precompiles(TempoHardfork::T15)
-            .execute(&mut evm, &message, &mut gas)
-            .expect("GasBurn is registered from T15");
-        match result {
-            Ok(output) => {
-                assert!(output.bytes().is_empty());
-                Some(gas.spent())
-            }
-            Err(PrecompileError::Halt(PrecompileHalt::OutOfGas)) => None,
-            Err(other) => panic!("unexpected burnGas result: {other:?}"),
-        }
     }
 }

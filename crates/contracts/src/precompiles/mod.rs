@@ -3,7 +3,6 @@ pub mod address_registry;
 pub mod common_errors;
 pub mod configurable_account;
 pub mod current_committee;
-pub mod gas_burn;
 pub mod nonce;
 pub mod receive_policy_guard;
 pub mod signature_verifier;
@@ -24,7 +23,6 @@ pub use address_registry::*;
 pub use common_errors::*;
 pub use configurable_account::*;
 pub use current_committee::*;
-pub use gas_burn::*;
 pub use nonce::*;
 pub use receive_policy_guard::*;
 pub use signature_verifier::*;
@@ -68,8 +66,6 @@ pub const CURRENT_COMMITTEE_ADDRESS: Address =
     address!("0xC077E00000000000000000000000000000000000");
 pub const CONFIGURABLE_ACCOUNT_ADDRESS: Address =
     address!("AACC000000000000000000000000000000000000");
-/// TIP-1189 GasBurn precompile.
-pub const GAS_BURN_ADDRESS: Address = address!("0xa7E6a50000000000000000000000000000000000");
 
 /// Fixed system precompile addresses and corresponding activation hardfork
 pub const SYSTEM_PRECOMPILES: &[(Address, TempoHardfork)] = &[
@@ -90,5 +86,4 @@ pub const SYSTEM_PRECOMPILES: &[(Address, TempoHardfork)] = &[
     (ZONE_FACTORY_ADDRESS, TempoHardfork::T10),
     (ZONE_VERIFIER_ADDRESS, TempoHardfork::T13),
     (CONFIGURABLE_ACCOUNT_ADDRESS, TempoHardfork::T14),
-    (GAS_BURN_ADDRESS, TempoHardfork::T15),
 ];

@@ -282,7 +282,7 @@ function notificationContext(context) {
   const actor = process.env.BENCH_ACTOR;
   return {
     repo, actor, prNumber: process.env.BENCH_PR,
-    actorSlackId: loadSlackUsers()[actor],
+    actorSlackId: loadSlackUsers()[process.env.BENCH_SLACK_ACTOR || actor],
     jobUrl: process.env.BENCH_JOB_URL || `${context.serverUrl}/${repo}/actions/runs/${context.runId}`,
   };
 }

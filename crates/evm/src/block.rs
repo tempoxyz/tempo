@@ -29,7 +29,7 @@ use tempo_chainspec::{
 };
 use tempo_contracts::precompiles::{
     ADDRESS_REGISTRY_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, CURRENT_COMMITTEE_ADDRESS,
-    GAS_BURN_ADDRESS, ICurrentCommittee, INITIAL_FACTORY_OWNER, InitialZoneFactoryAccount,
+    ICurrentCommittee, INITIAL_FACTORY_OWNER, InitialZoneFactoryAccount,
     RECEIVE_POLICY_GUARD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS, STORAGE_CREDITS_ADDRESS,
     TIP20_CHANNEL_RESERVE_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS, initial_zone_factory_state,
     t13_zone_factory_state, t14_zone_factory_state, t15_zone_factory_state,
@@ -663,7 +663,7 @@ impl<'a> TempoBlockExecutor<'a> {
 
     /// Pre-validate a transaction before execution, returning whether it is a system transaction.
     ///
-    /// Reject reserved subblock nonces and restrict system transactions to explicitly
+    /// Reject reserved subblock nonces before T16 and restrict system transactions to explicitly
     /// allowed actions, since they bypass regular block gas limit checks.
     pub(crate) fn validate_tx_pre_execution(
         &self,
@@ -671,7 +671,7 @@ impl<'a> TempoBlockExecutor<'a> {
     ) -> Result<bool, BlockValidationError> {
         if tx.is_system_tx() {
             self.validate_system_tx(tx).map(|()| true)
-        } else if tx.has_sub_block_nonce_key_prefix() {
+        } else if !self.evm().config_spec_id().is_t16() && tx.has_sub_block_nonce_key_prefix() {
             Err(BlockValidationError::msg(
                 "subblock transactions are not supported",
             ))
@@ -897,9 +897,6 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         }
         if self.evm().config_spec_id().is_t14() {
             self.deploy_precompile_at_boundary(CONFIGURABLE_ACCOUNT_ADDRESS, &[])?;
-        }
-        if self.evm().config_spec_id().is_t15() {
-            self.deploy_precompile_at_boundary(GAS_BURN_ADDRESS, &[])?;
         }
         // Chains starting at a runtime-upgrade fork supply its runtime code in genesis. Preserve
         // those allocations (including locally compiled contracts on test chains). Chains that
@@ -2409,7 +2406,7 @@ mod tests {
     #[test]
     fn test_subblock_nonce_rejected_before_execution_and_commit() {
         let chainspec = DEV.clone();
-        for spec in [TempoHardfork::T3, TempoHardfork::T4, TempoHardfork::T11] {
+        for spec in [TempoHardfork::T3, TempoHardfork::T4, TempoHardfork::T15] {
             let mut db = InMemoryDB::default();
             let mut executor = TestExecutorBuilder::default()
                 .with_spec(spec)
@@ -2431,6 +2428,17 @@ mod tests {
             );
             assert_eq!(err.to_string(), "subblock transactions are not supported");
         }
+    }
+
+    #[test]
+    fn test_subblock_nonce_allowed_from_t16() {
+        let chainspec = DEV.clone();
+        let mut db = InMemoryDB::default();
+        let executor = TestExecutorBuilder::default()
+            .with_spec(TempoHardfork::T16)
+            .build(&mut db, &chainspec);
+        let tx = create_subblock_tx();
+        assert!(!executor.validate_tx_pre_execution(&tx).unwrap());
     }
 
     #[test]
@@ -3058,25 +3066,6 @@ mod tests {
         assert!(!info.is_empty_code_hash());
     }
 
-    #[test_case(TempoHardfork::T14 => false)]
-    #[test_case(TempoHardfork::T15 => true)]
-    fn test_apply_pre_execution_deploys_gas_burn_code_from_t15(spec: TempoHardfork) -> bool {
-        let chainspec = Arc::new(TempoChainSpec::from_genesis(DEV.genesis().clone()));
-        let mut db = InMemoryDB::default();
-        let mut executor = TestExecutorBuilder::default()
-            .with_parent_beacon_block_root(B256::ZERO)
-            .with_spec(spec)
-            .build(&mut db, &chainspec);
-
-        executor.apply_pre_execution_changes().unwrap();
-        executor
-            .evm()
-            .state()
-            .overlay_db()
-            .account_info(&GAS_BURN_ADDRESS)
-            .is_some_and(|info| !info.is_empty_code_hash())
-    }
-
     #[test]
     fn test_pre_t3_does_not_deploy_signature_verifier_code() {
         // Moderato does not have T4 active (no t3Time set), so the code should NOT be deployed.
@@ -3178,7 +3167,7 @@ mod tests {
                 .extra_fields
                 .insert_value("t13Time".into(), activation)
                 .unwrap();
-            for fork in ["t14Time", "t15Time"] {
+            for fork in ["t14Time", "t15Time", "t16Time"] {
                 genesis
                     .config
                     .extra_fields
@@ -3255,10 +3244,12 @@ mod tests {
         expected_runtimes: [Bytes; 3],
     ) {
         let mut genesis = DEV.genesis().clone();
-        genesis
-            .config
-            .extra_fields
-            .insert("t15Time".into(), serde_json::Value::Null);
+        for fork in ["t15Time", "t16Time"] {
+            genesis
+                .config
+                .extra_fields
+                .insert(fork.into(), serde_json::Value::Null);
+        }
         for (key, activation) in [("t13Time", t13_activation), ("t14Time", t14_activation)] {
             genesis
                 .config
@@ -3320,6 +3311,10 @@ mod tests {
                 .insert_value(fork.into(), activation)
                 .unwrap();
         }
+        genesis
+            .config
+            .extra_fields
+            .insert("t16Time".into(), serde_json::Value::Null);
         let chainspec = Arc::new(TempoChainSpec::from_genesis(genesis));
         let mut db = InMemoryDB::default();
         let mut executor = TestExecutorBuilder::default()

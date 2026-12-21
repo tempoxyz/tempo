@@ -7,7 +7,7 @@ use reth_provider::ChainSpecProvider;
 use reth_storage_api::{BlockReaderIdExt, StateProviderFactory};
 use tempo_chainspec::TempoHardforks;
 use tempo_evm::TempoStateAccess as _;
-use tempo_precompiles::storage::StorageActions;
+use tempo_precompiles::storage::{Handler as _, StorageActions};
 use zone_precompiles::zone_identity::{DelegatedRead, ReadScope, ZoneIdentity};
 use zone_rpc::filter::LogScope;
 
@@ -57,7 +57,8 @@ where
 
 /// `reader` and those of `accounts` whose data `canRead` lets `reader` read at the latest block.
 ///
-/// Checks every account against one `ZoneIdentity` state, so cost grows with distinct accounts only.
+/// Finds the orgs `reader` may read before looking at `accounts`, so for a reader of no org the
+/// reads, and so the latency, don't depend on who else is in the block.
 pub(super) fn readable_accounts<P>(
     provider: &P,
     reader: Address,
@@ -72,9 +73,20 @@ where
         return Ok(readable);
     }
     identity_allows(provider, |identity| {
-        for account in others {
-            if identity.can_read(reader, account)? {
-                readable.insert(account);
+        let mut orgs = Vec::new();
+        for org in 1..=identity.org_count.read()? {
+            if identity.allows_read(&DelegatedRead {
+                reader,
+                scope: ReadScope::Orgs(vec![org]),
+            })? {
+                orgs.push(org);
+            }
+        }
+        if !orgs.is_empty() {
+            for account in others {
+                if orgs.contains(&identity.members[account].read()?) {
+                    readable.insert(account);
+                }
             }
         }
         Ok(true)
