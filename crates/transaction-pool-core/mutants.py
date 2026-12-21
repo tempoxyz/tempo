@@ -1,6 +1,6 @@
 import subprocess, re, sys, shutil, os
-src='src/lib.rs'
-orig=open(src).read()
+import glob
+files={f:open(f).read() for f in sorted(glob.glob('src/*.rs'))}
 M=[
  ("put skips indexing a footprint key", "            index_add(&mut self.index, k, id);\n", "            // index_add(&mut self.index, k, id);\n"),
  ("take leaves index entries behind", "            index_remove(&mut self.index, k, id);\n", "            // index_remove(&mut self.index, k, id);\n"),
@@ -37,9 +37,11 @@ runtime = len(sys.argv)>1 and sys.argv[1]=='runtime'
 rows=[]
 try:
     for name,a,b in M:
-        if orig.count(a)!=1:
-            print(name,'| SETUP ERROR: pattern count %d'%orig.count(a),flush=True); continue
-        open(src,'w').write(orig.replace(a,b))
+        hits=[f for f,c in files.items() if c.count(a)==1]
+        if len(hits)!=1 or sum(c.count(a) for c in files.values())!=1:
+            print(name,'| SETUP ERROR: pattern not unique',flush=True); continue
+        src=hits[0]
+        open(src,'w').write(files[src].replace(a,b))
         r=subprocess.run(['./verify.sh'],capture_output=True,text=True)
         txt=r.stdout+r.stderr
         m=re.search(r'verification results:: (\d+) verified, (\d+) errors',txt)
@@ -55,5 +57,6 @@ try:
             elif re.search(r'test result: FAILED',tt) or 'panicked' in tt: t='caught'
             else: t='missed'
         rows.append((name,v,t)); print(name,'|',v,'|',t,flush=True)
+        open(src,'w').write(files[src])
 finally:
-    open(src,'w').write(orig)
+    for f,c in files.items(): open(f,'w').write(c)

@@ -3,6 +3,14 @@
 The validity layer of a transaction pool, verified with [Verus](https://github.com/verus-lang/verus)
 against a naive pool.
 
+## Layout
+
+- src/spec.rs: the specification. The file to review.
+- src/pool.rs: the indexed pool, with each operation's contract and proof.
+- src/index.rs, src/recorder.rs, src/state.rs: the index, the read recorder, an in-memory state.
+- src/lemmas.rs: helper lemmas. Proof only.
+- src/example.rs: a validator proved to meet the footprint rule.
+
 ## Spec
 
 The pool is a map from id to transaction.
@@ -26,8 +34,9 @@ For any validity predicate, with Pool::inv as the invariant:
 On top of that:
 
 - Pool::add and Pool::on_block equal naive_add and naive_on_block.
-- Pool::add_recorded admits a transaction validated elsewhere iff its recorded reads still hold.
-- Pool::take_stale removes exactly the transactions whose recorded reads no longer hold.
+- Pool::add_recorded and Pool::take_stale equal naive_add_recorded and naive_take_stale: a
+  transaction validated elsewhere is admitted iff its recorded reads still hold, and a state
+  change removes exactly the transactions whose recorded reads no longer hold.
 - FeeValidator (nonce, fee balance, any of N liquidity pools, with early exits) meets the
   Validator contract, including the footprint rule.
 
