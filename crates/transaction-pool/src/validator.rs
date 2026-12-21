@@ -38,7 +38,7 @@ use tempo_chainspec::{
 };
 use tempo_evm::{
     FeePaymentError, TempoEvm, TempoEvmConfig, TempoEvmEnv, TempoEvmTypes, TempoInvalidTransaction,
-    TempoStateAccess, fee_token_inference_target,
+    TempoStateAccess, expiring_nonces::t16_activation_window, fee_token_inference_target,
 };
 use tempo_precompiles::{
     configurable_account::CONFIGURABLE_ACCOUNT_CODE_HASH,
@@ -124,8 +124,7 @@ pub struct TempoTransactionValidator<Client, EvmConfig = TempoEvmConfig> {
     /// opening the state it validated against, and admission inserts, under the read lock, only
     /// outcomes reported with the current value.
     pub(crate) admission_epoch: RwLock<u64>,
-    /// T16+ (TIP-1173): the node's expiring nonce sets. Expiring nonce replays are checked
-    /// against the set at the validated tip instead of the frozen `expiringNonceSeen` slot.
+    /// T16+ (TIP-1173): the node's expiring nonce sets, checked against the validated tip.
     expiring_nonce_sets: Option<tempo_evm::expiring_nonces::ExpiringNonceSets>,
 }
 
@@ -171,7 +170,7 @@ where
         }
     }
 
-    /// Checks expiring nonce replays against `sets` from T16 (TIP-1173).
+    /// Also checks expiring nonce replays against `sets` from T16 (TIP-1173).
     pub fn with_expiring_nonce_sets(
         mut self,
         sets: tempo_evm::expiring_nonces::ExpiringNonceSets,
@@ -180,20 +179,36 @@ where
         self
     }
 
-    /// T16+ (TIP-1173): returns whether `transaction`'s expiring nonce entry is already in the
-    /// set at the cached tip. Returns `false` when the tip's set is not known yet; the block
-    /// executor still rejects the replay.
+    /// Checks a T16+ expiring-nonce transaction against the cached tip's set and, during the
+    /// activation window, the frozen `expiringNonceSeen` slot in the validation state.
     fn is_expiring_nonce_replay(
         &self,
         transaction: &TempoPooledTransaction,
+        evm: &mut TempoEvm<'_>,
         spec: TempoHardfork,
-    ) -> bool {
-        let Some(sets) = self.expiring_nonce_sets.as_ref() else {
-            return false;
-        };
-        let tip_hash = self.cached_state.read().0;
-        sets.authoritative(tip_hash)
-            .is_some_and(|set| set.contains_tx(transaction.inner(), transaction.sender(), spec))
+    ) -> tempo_precompiles::Result<bool> {
+        if let Some(sets) = &self.expiring_nonce_sets {
+            let tip_hash = self.cached_state.read().0;
+            if sets
+                .authoritative(tip_hash)
+                .is_some_and(|set| set.contains_tx(transaction.inner(), transaction.sender(), spec))
+            {
+                return Ok(true);
+            }
+        }
+
+        let timestamp = evm.block().timestamp.saturating_to::<u64>();
+        if !t16_activation_window(self.inner.client().chain_spec().as_ref(), timestamp, spec) {
+            return Ok(false);
+        }
+
+        evm.overlay_db_mut()
+            .with_read_only_storage_ctx(spec, StorageActions::disabled(), || {
+                NonceManager::new().is_expiring_nonce_seen(
+                    transaction.precomputed_expiring_nonce_hash(),
+                    timestamp,
+                )
+            })
     }
 
     /// Configures whether to skip the FeeAMM liquidity check during pool admission.
@@ -664,13 +679,21 @@ where
                 "successful Tempo handler did not resolve a fee token".into(),
             );
         };
-        if spec.is_t16() && self.is_expiring_nonce_replay(&transaction, spec) {
-            return TransactionValidationOutcome::Invalid(
-                transaction,
-                InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(
-                    HandlerError::from(TempoInvalidTransaction::ExpiringNonceReplay),
-                )),
-            );
+        if spec.is_t16() && transaction.is_expiring_nonce() {
+            match self.is_expiring_nonce_replay(&transaction, evm, spec) {
+                Ok(true) => {
+                    return TransactionValidationOutcome::Invalid(
+                        transaction,
+                        InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(
+                            HandlerError::from(TempoInvalidTransaction::ExpiringNonceReplay),
+                        )),
+                    );
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    return TransactionValidationOutcome::Error(*transaction.hash(), Box::new(err));
+                }
+            }
         }
 
         // Once this TIP-20 is created, execution pays with it instead of the cached fallback.
@@ -1305,6 +1328,64 @@ mod tests {
         validator.on_new_head_block(&mock_block);
 
         validator
+    }
+
+    #[test_case(101, 125 => true)]
+    #[test_case(125, 125 => false)]
+    #[test_case(400, 401 => false)]
+    fn frozen_expiring_nonce_pool_check(timestamp: u64, frozen_expiry: u64) -> bool {
+        let spec = TempoHardfork::T16;
+        let mut chainspec = TempoChainSpec::moderato();
+        chainspec
+            .inner
+            .hardforks
+            .extend([(spec, reth_chainspec::ForkCondition::Timestamp(100))]);
+        let provider = MockEthProvider::<TempoPrimitives>::new().with_chain_spec(chainspec);
+        let block = create_mock_block(timestamp);
+        provider.add_block(
+            block.hash(),
+            Block {
+                header: block.header().clone(),
+                ..Default::default()
+            },
+        );
+        let inner = EthTransactionValidatorBuilder::new(
+            provider.clone(),
+            TempoEvmConfig::new(provider.chain_spec()),
+        )
+        .build(InMemoryBlobStore::default());
+        let validator = TempoTransactionValidator::new(
+            inner,
+            DEFAULT_AA_VALID_AFTER_MAX_SECS,
+            DEFAULT_MAX_TEMPO_AUTHORIZATIONS,
+            AmmLiquidityCache::new(provider).unwrap(),
+        );
+
+        let tx = TxBuilder::aa(Address::repeat_byte(0x55))
+            .nonce_key(TEMPO_EXPIRING_NONCE_KEY)
+            .valid_before(frozen_expiry)
+            .build();
+        let mut db = InMemoryDB::default();
+        db.insert_account_storage(
+            &tempo_precompiles::NONCE_PRECOMPILE_ADDRESS,
+            &tx.expiring_nonce_slot().unwrap(),
+            &U256::from(frozen_expiry),
+        );
+        let mut evm = build_tempo_evm(
+            spec,
+            MODERATO.chain_id(),
+            TempoBlockEnv {
+                timestamp: U256::from(timestamp),
+                ..Default::default()
+            },
+            db,
+            NoPrecompiles::default(),
+            TempoEvmExt::default(),
+        );
+
+        validator
+            .is_expiring_nonce_replay(&tx, &mut evm, spec)
+            .unwrap()
     }
 
     #[test]
