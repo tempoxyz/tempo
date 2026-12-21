@@ -1,9 +1,10 @@
 # Integration checks
 
-Apply the `compat` label to an open, same-repository PR to test its head against
-the released node. Reapply it after pushing changes. Nightly and release builds
-run automatically. [integration-list](https://github.com/tempoxyz/integration-list)
-owns the protocol manifests and runs the tests on isolated GitHub-hosted runners.
+Apply the `compat` label to an open, same-repository PR to build its images
+and request a check against the release. Reapply it after pushing changes.
+PR, nightly and release checks require the external [workflows](https://github.com/tempoxyz/workflows)
+pipeline to consume the build event and dispatch tests in
+[integration-list](https://github.com/tempoxyz/integration-list).
 
 ## Build a signed bundle
 

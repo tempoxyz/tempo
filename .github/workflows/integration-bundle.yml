@@ -16,69 +16,17 @@ permissions: {}
 concurrency:
   group: integration-bundle-${{ inputs.sha }}-${{ inputs.hardfork }}
 
-env:
-  SHA: ${{ inputs.sha }}
-  FORK: ${{ inputs.hardfork }}
-  # The v1.19.4 SDK predates the signature variants required by newer Forge revisions.
-  FOUNDRY: ${{ inputs.sha == '4483e2a3c7d87cc35847c39718f9dc3caab64337' && '7e9e2740e85ab076821adba4d380313834a821f0' || '5089e4998c5f32f7b9333d111f36724db208cb00' }}
-
 jobs:
+  # The build needs OIDC for secure-runner. Give it a distinct signing identity.
   build:
     if: github.ref == 'refs/heads/main' && github.repository == 'tempoxyz/tempo'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 100
     permissions:
       contents: read
-      id-token: write # secure-runner
-    steps:
-      - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/scripts
-      - name: Fetch public build inputs
-        run: |
-          set -euo pipefail
-          [[ $SHA =~ ^[0-9a-f]{40}$ && $FORK =~ ^T[0-9]+$ ]]
-          git init foundry
-          git -C foundry fetch --depth 1 https://github.com/foundry-rs/foundry.git "$FOUNDRY"
-          git -C foundry checkout --detach "$FOUNDRY"
-          mkdir bundle
-          for name in tempo tempo-xtask; do
-            ref="ghcr.io/tempoxyz/$name:sha-${SHA:0:7}"
-            docker pull "$ref"
-            test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$ref")" = "$SHA"
-            docker inspect -f '{{index .RepoDigests 0}}' "$ref" > "bundle/$name.ref"
-          done
-          docker run --rm -v "$PWD/bundle:/out" "$(cat bundle/tempo-xtask.ref)" \
-            generate-genesis --no-dkg-in-genesis --accounts 10 --hardfork "$FORK" --output /out
-          id=$(docker create "$(cat bundle/tempo.ref)")
-          docker cp "$id:/usr/local/bin/tempo" bundle/tempo
-          docker rm "$id"
-      - name: Build Forge against the candidate
-        working-directory: foundry
-        env:
-          RUSTUP_TOOLCHAIN: "1.100.0"
-        run: |
-          set -euo pipefail
-          curl -fsS --max-time 60 --retry 3 "https://raw.githubusercontent.com/tempoxyz/tempo/$SHA/Cargo.lock" -o ../tempo.lock
-          python3 ../.github/scripts/pin-integration-forge.py ../tempo.lock "$SHA"
-          sudo apt-get update && sudo apt-get install -y libudev-dev
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          cargo metadata --format-version 1 | jq -e --arg sha "$SHA" '
-            [.packages[].source | strings | select(startswith("git+https://github.com/tempoxyz/tempo?"))]
-            | length > 0 and all(endswith("#" + $sha))'
-          CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-            cargo build --locked --release --bin forge
-          cp target/release/forge ../bundle/
-          FOUNDRY_HARDFORK="tempo:$FORK" target/release/forge config --json |
-            jq -e --arg fork "tempo:$FORK" '.hardfork == $fork and .network == "tempo"'
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: bundle
-          path: bundle/
-          retention-days: 1
+      id-token: write
+    uses: $/.github/workflows/build-integration-bundle.yml
+    with:
+      sha: ${{ inputs.sha }}
+      hardfork: ${{ inputs.hardfork }}
 
   publish:
     needs: build
@@ -97,6 +45,8 @@ jobs:
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Publish and sign the integration bundle
         env:
+          SHA: ${{ inputs.sha }}
+          FORK: ${{ inputs.hardfork }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -104,7 +54,7 @@ jobs:
           tag="ghcr.io/tempoxyz/tempo-integration:run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           docker build --label "org.opencontainers.image.source=https://github.com/tempoxyz/tempo" \
             --label "org.opencontainers.image.revision=$SHA" \
-            --label "xyz.tempo.hardfork=$FORK" --label "xyz.tempo.foundry=$FOUNDRY" \
+            --label "xyz.tempo.hardfork=$FORK" --label "xyz.tempo.foundry=$(cat bundle/foundry.ref)" \
             --label "xyz.tempo.node=$(cat bundle/tempo.ref)" -t "$tag" bundle -f - <<'DOCKER'
           FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
           RUN apt-get update && apt-get install -y --no-install-recommends git curl jq ca-certificates libudev1 && rm -rf /var/lib/apt/lists/*
