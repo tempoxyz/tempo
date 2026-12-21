@@ -45,7 +45,11 @@ jobs:
           [[ $SHA =~ ^[0-9a-f]{40}$ && $FORK =~ ^T[0-9]+$ ]] || exit 1
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           revision="sha-${SHA:0:7}"
-          if [[ $COMPAT == true ]]; then revision="compat-sha-$SHA"; fi
+          prefix=""
+          if [[ $COMPAT == true ]]; then
+            revision="compat-sha-$SHA"
+            prefix=compat-
+          fi
           resolve_image() {
             local repo="ghcr.io/tempoxyz/$1" digest
             digest=$(docker buildx imagetools inspect "$repo:$revision" --format '{{json .Manifest}}' |
@@ -71,9 +75,9 @@ jobs:
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/docker.yml" \
               --source-ref refs/heads/main --predicate-type https://tempo.xyz/attestations/compat/v1
           fi
-          tag="ghcr.io/tempoxyz/tempo-integration:run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          tag="ghcr.io/tempoxyz/tempo-integration:${prefix}run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           docker build --label "org.opencontainers.image.source=https://github.com/tempoxyz/tempo" \
-            --label "org.opencontainers.image.revision=$SHA" \
+            --label "org.opencontainers.image.revision=$SHA" --label "xyz.tempo.compat=$COMPAT" \
             --label "xyz.tempo.hardfork=$FORK" --label "xyz.tempo.node=$node" --label "xyz.tempo.xtask=$xtask" \
             --build-context "node=docker-image://$node" --build-context "xtask=docker-image://$xtask" \
             -t "$tag" - <<'DOCKER'
@@ -86,5 +90,5 @@ jobs:
           DOCKER
           docker push "$tag"
           ref=$(docker inspect -f '{{index .RepoDigests 0}}' "$tag")
-          cosign sign --yes "$ref"
+          cosign sign --yes -a "compat=$COMPAT" "$ref"
           echo "$ref" >> "$GITHUB_STEP_SUMMARY"

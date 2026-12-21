@@ -41,8 +41,9 @@ for (const [workflow, prefix] of [
       .map(line => line.replace(/^ {12}/, '')).join('\n');
     const requests = [{ number: '' }, { number: '123' }];
     if (workflow === 'docker.yml') {
-      requests.push({ number: '123', compat: true }, { number: '', compat: true },
-        { number: '123', compat: true, nightly: true });
+      const compat = 'b'.repeat(40);
+      requests.push({ number: '123', compat }, { number: '', compat },
+        { number: '123', compat, nightly: true }, { number: '123', compat: 'a'.repeat(40) });
     }
     for (const branch of ['main', 'feature/nested', 'v1.2.3', '123/merge']) {
       for (const { number, compat, nightly } of requests) {
@@ -50,7 +51,7 @@ for (const [workflow, prefix] of [
         let lookups = 0;
         const summary = { addHeading() { return this; }, addTable() { return this; }, async write() {} };
         const result = vm.runInNewContext(`(async () => {${script}\n})()`, {
-          process: { env: { PR_NUMBER: number, BRANCH_NAME: branch, COMPAT: String(compat), NIGHTLY: String(nightly) } },
+          process: { env: { PR_NUMBER: number, BRANCH_NAME: branch, COMPAT_SHA: compat, NIGHTLY: String(nightly) } },
           context: { payload: {}, ref: `refs/heads/${branch}`, sha: 'a'.repeat(40), repo: { owner: 'tempoxyz', repo: 'tempo' } },
           core: { setOutput: (key, value) => { outputs[key] = value; }, summary },
           github: { rest: { pulls: { get: async () => {
@@ -62,6 +63,10 @@ for (const [workflow, prefix] of [
         });
         if (compat && (branch !== 'main' || !number || nightly)) {
           await assert.rejects(result, /Compat requires/);
+          continue;
+        }
+        if (compat && compat !== 'b'.repeat(40)) {
+          await assert.rejects(result, /PR head changed/);
           continue;
         }
         await result;
@@ -79,7 +84,7 @@ for (const [workflow, prefix] of [
     const build = fs.readFileSync(path.join(__dirname, '../workflows', workflow), 'utf8');
     const concurrency = build.split('\nconcurrency:\n')[1].split('\n\n')[0];
     const group = workflow === 'docker.yml'
-      ? "format('pr-{0}{1}', inputs.pr_number, inputs.compat && '-compat' || '')"
+      ? "format('pr-{0}{1}', inputs.pr_number, inputs.compat_sha && format('-compat-{0}', inputs.compat_sha) || '')"
       : "format('pr-{0}', inputs.pr_number)";
     assert.equal(concurrency, [
       `  group: ${prefix}-` + "${{ inputs.pr_number && " + group + " || format('run-{0}', github.run_id) }}",
@@ -142,7 +147,7 @@ function fixture(options = {}) {
   const pr = {
     state: options.state || 'open',
     user: { login: 'pr-author' },
-    head: { repo: options.deleted ? null : { full_name: options.repo || 'tempoxyz/tempo' } },
+    head: { sha: 'b'.repeat(40), repo: options.deleted ? null : { full_name: options.repo || 'tempoxyz/tempo' } },
   };
   const record = (method, result, error) => async args => {
     events.push(method);
@@ -157,7 +162,10 @@ function fixture(options = {}) {
       payload: {
         sender: { login: options.label ? 'labeler' : 'comment-author' },
         repository: { default_branch: 'main' },
-        ...(options.label ? { label: { name: options.label }, number: 123, pull_request: pr } : {
+        ...(options.label ? {
+          label: { name: options.label }, number: 123,
+          pull_request: { ...pr, head: { ...pr.head, sha: options.labeledSha ?? pr.head.sha } },
+        } : {
           comment: { id: 321, body: command, user: { login: 'comment-author' } },
           issue: { number: 123, pull_request: options.issue ? undefined : {} },
         }),
@@ -304,8 +312,14 @@ test('compat checks the labeler and PR author before dispatching on main', async
   const { args } = f.calls.find(c => c.method === 'dispatch');
   assert.equal(args.workflow_id, 'docker.yml');
   assert.equal(args.ref, 'main');
-  assert.deepEqual({ ...args.inputs }, { pr_number: '123', compat: 'true' });
+  assert.deepEqual({ ...args.inputs }, { pr_number: '123', compat_sha: 'b'.repeat(40) });
   assert.equal(f.commentCalls.length, 0);
+});
+
+test('compat rejects a push between labeling and dispatch', async () => {
+  const f = fixture({ label: 'compat', labeledSha: 'a'.repeat(40) });
+  await assert.rejects(f.run(), /PR head changed/);
+  assert.ok(!f.calls.some(c => c.method === 'dispatch'));
 });
 
 for (const options of [{ permission: 'triage' }, { commenterStatus: 403 }, { authorStatus: 403 }, { repo: 'fork/tempo' }]) {

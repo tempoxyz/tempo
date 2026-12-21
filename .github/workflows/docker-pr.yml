@@ -146,8 +146,14 @@ jobs:
             // Run trusted workflow code from the default branch. The build
             // workflow resolves pr_number to an exact head SHA before checkout.
             const inputs = { pr_number: String(number) };
-            if (compat) inputs.compat = 'true';
-            else inputs.request_id = process.env.REQUEST_ID;
+            if (compat) {
+              inputs.compat_sha = context.payload.pull_request.head.sha;
+              if (!inputs.compat_sha || inputs.compat_sha !== pr.head.sha) {
+                throw new Error('PR head changed. Reapply the compat label.');
+              }
+            } else {
+              inputs.request_id = process.env.REQUEST_ID;
+            }
             if (command === '/docker nightly') inputs.nightly = 'true';
             // After this point the request may have queued a build even if the
             // API response is lost. Only the serialized reporter edits its receipt.

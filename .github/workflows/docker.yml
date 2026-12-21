@@ -1,5 +1,5 @@
 name: Docker Build
-run-name: "${{ inputs.pr_number && format('Docker PR #{0}{1}{2}', inputs.pr_number, inputs.nightly && ' nightly' || inputs.compat && ' compat' || '', inputs.request_id && format(' (request {0})', inputs.request_id) || '') || '' }}"
+run-name: "${{ inputs.pr_number && format('Docker PR #{0}{1}{2}', inputs.pr_number, inputs.nightly && ' nightly' || inputs.compat_sha && ' compat' || '', inputs.request_id && format(' (request {0})', inputs.request_id) || '') || '' }}"
 
 permissions: {}
 
@@ -21,10 +21,10 @@ on:
         description: "Tag nightly"
         type: boolean
         default: false
-      compat:
-        description: Build the corpus image and request an advisory integration check
-        type: boolean
-        default: false
+      compat_sha:
+        description: Full PR head SHA for an advisory integration check
+        type: string
+        default: ""
       pr_number:
         description: "Build this open PR number and tag pr-<number> (blank builds the selected ref)"
         type: string
@@ -38,9 +38,9 @@ on:
   schedule:
     - cron: "5 9 * * *"
 
-# Regular and nightly requests replace each other. Compat requests only replace compat.
+# Regular and nightly requests replace each other. Compat requests only replace builds of the same PR revision.
 concurrency:
-  group: docker-build-${{ inputs.pr_number && format('pr-{0}{1}', inputs.pr_number, inputs.compat && '-compat' || '') || format('run-{0}', github.run_id) }}
+  group: docker-build-${{ inputs.pr_number && format('pr-{0}{1}', inputs.pr_number, inputs.compat_sha && format('-compat-{0}', inputs.compat_sha) || '') || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number != '' }}
 
 env:
@@ -87,14 +87,14 @@ jobs:
         env:
           BUILD_TAG: ${{ (github.event_name == 'merge_group' || github.event_name == 'pull_request_target') && format('ci-{0}-{1}', github.run_id, github.run_attempt) || '' }}
           PR_NUMBER: ${{ inputs.pr_number }}
-          COMPAT: ${{ inputs.compat || false }}
+          COMPAT_SHA: ${{ inputs.compat_sha }}
           NIGHTLY: ${{ inputs.nightly || false }}
           BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
         with:
           script: |
             const number = process.env.PR_NUMBER || '';
-            const compat = process.env.COMPAT === 'true';
-            if (compat && (!number || context.ref !== 'refs/heads/main' || process.env.NIGHTLY === 'true')) {
+            const compatSha = process.env.COMPAT_SHA;
+            if (compatSha && (!number || context.ref !== 'refs/heads/main' || process.env.NIGHTLY === 'true')) {
               throw new Error('Compat requires a PR build dispatched on main without nightly tags');
             }
             const pullRequest = context.payload.pull_request;
@@ -120,6 +120,9 @@ jobs:
                 throw new Error('PR image publishing only supports branches in this repository, not forks');
               }
               sha = pr.head.sha;
+              if (compatSha && sha !== compatSha) {
+                throw new Error('PR head changed. Reapply the compat label.');
+              }
               branch = pr.head.ref;
               if (!/^[0-9a-f]{40}$/.test(sha)) {
                 throw new Error('PR head did not resolve to a commit SHA');
@@ -129,7 +132,7 @@ jobs:
             core.setOutput('image_tag', process.env.BUILD_TAG);
             core.setOutput('sha', sha);
             core.setOutput('short_sha', sha.slice(0, 7));
-            core.setOutput('revision_tag', compat ? `compat-sha-${sha}` : `sha-${sha.slice(0, 7)}`);
+            core.setOutput('revision_tag', compatSha ? `compat-sha-${sha}` : `sha-${sha.slice(0, 7)}`);
             core.setOutput('branch', branch);
             core.setOutput('revision_label', (number || pullRequest) ? `org.opencontainers.image.revision=${sha}` : '');
             await core.summary
@@ -202,7 +205,7 @@ jobs:
             type=edge,branch=main,enable=${{ inputs.pr_number == '' }}
             type=raw,value=${{ steps.source.outputs.revision_tag }},priority=100,enable=${{ steps.source.outputs.image_tag == '' }}
             type=raw,value=${{ steps.source.outputs.image_tag }},priority=50,enable=${{ steps.source.outputs.image_tag != '' }}
-            type=raw,value=pr-${{ inputs.pr_number }},enable=${{ inputs.pr_number != '' && !inputs.compat }}
+            type=raw,value=pr-${{ inputs.pr_number }},enable=${{ inputs.pr_number != '' && !inputs.compat_sha }}
 
       - name: Docker metadata for tempo-devnet
         id: meta-tempo-devnet
@@ -226,7 +229,7 @@ jobs:
             type=edge,branch=main,enable=${{ inputs.pr_number == '' }}
             type=raw,value=${{ steps.source.outputs.revision_tag }},priority=100,enable=${{ steps.source.outputs.image_tag == '' }}
             type=raw,value=${{ steps.source.outputs.image_tag }},priority=50,enable=${{ steps.source.outputs.image_tag != '' }}
-            type=raw,value=pr-${{ inputs.pr_number }},enable=${{ inputs.pr_number != '' && !inputs.compat }}
+            type=raw,value=pr-${{ inputs.pr_number }},enable=${{ inputs.pr_number != '' && !inputs.compat_sha }}
 
       - name: Docker metadata for tempo-localnet
         id: meta-tempo-localnet
@@ -250,7 +253,7 @@ jobs:
             type=edge,branch=main,enable=${{ inputs.pr_number == '' }}
             type=raw,value=${{ steps.source.outputs.revision_tag }},priority=100,enable=${{ steps.source.outputs.image_tag == '' }}
             type=raw,value=${{ steps.source.outputs.image_tag }},priority=50,enable=${{ steps.source.outputs.image_tag != '' }}
-            type=raw,value=pr-${{ inputs.pr_number }},enable=${{ inputs.pr_number != '' && !inputs.compat }}
+            type=raw,value=pr-${{ inputs.pr_number }},enable=${{ inputs.pr_number != '' && !inputs.compat_sha }}
 
       - name: Docker metadata for tempo-xtask
         id: meta-tempo-xtask
@@ -274,7 +277,7 @@ jobs:
             type=edge,branch=main,enable=${{ inputs.pr_number == '' }}
             type=raw,value=${{ steps.source.outputs.revision_tag }},priority=100,enable=${{ steps.source.outputs.image_tag == '' }}
             type=raw,value=${{ steps.source.outputs.image_tag }},priority=50,enable=${{ steps.source.outputs.image_tag != '' }}
-            type=raw,value=pr-${{ inputs.pr_number }},enable=${{ inputs.pr_number != '' && !inputs.compat }}
+            type=raw,value=pr-${{ inputs.pr_number }},enable=${{ inputs.pr_number != '' && !inputs.compat_sha }}
 
       - name: Docker metadata for tempo-fuzz
         id: meta-tempo-fuzz
@@ -373,7 +376,7 @@ jobs:
             ${{ steps.meta-tempo-fuzz.outputs.bake-file }}
             ${{ steps.hold-tags.outputs.bake-file }}
           # Both release and compat checks replay the corpus with tempo-fuzz.
-          targets: ${{ ((inputs.pr_number == '' && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/heads/pre-release/'))) || github.event.inputs.nightly == 'true' || inputs.compat) && 'nightly' || 'default' }}
+          targets: ${{ ((inputs.pr_number == '' && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/heads/pre-release/'))) || github.event.inputs.nightly == 'true' || inputs.compat_sha) && 'nightly' || 'default' }}
           project: 0c6tg19qsp
           push: true
           no-cache: ${{ inputs.pr_number == '' && startsWith(github.ref, 'refs/tags/tempo/v') }}
@@ -646,14 +649,14 @@ jobs:
 
       # Bind the PR revision to the push receipts without giving PR images release provenance.
       - name: Record compat bundle inputs
-        if: inputs.compat
+        if: inputs.compat_sha
         env:
           SHA: ${{ needs.build-and-push.outputs.sha }}
           NODE: ${{ needs.build-and-push.outputs.node_digest }}
           XTASK: ${{ needs.build-and-push.outputs.xtask_digest }}
         run: printf '%s\n' "$SHA" "$NODE" "$XTASK" > compat-images
       - name: Attest compat bundle inputs
-        if: inputs.compat
+        if: inputs.compat_sha
         uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4.1.0
         with:
           subject-path: compat-images
@@ -670,7 +673,7 @@ jobs:
           EVENTS_CERT: ${{ secrets.EVENTS_CERT }}
           RUNNER_TEMP: ${{ runner.temp }}
           GH_REPO: ${{ github.repository }}
-          COMPAT: ${{ inputs.compat || false }}
+          COMPAT: ${{ inputs.compat_sha != '' }}
           REVISION_TAG: ${{ needs.build-and-push.outputs.revision_tag }}
           COMMIT_SHA: ${{ needs.build-and-push.outputs.sha }}
           BRANCH_NAME: ${{ needs.build-and-push.outputs.branch }}
