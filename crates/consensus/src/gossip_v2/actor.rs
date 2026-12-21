@@ -27,10 +27,13 @@
 //! a round this node lacks. A follower therefore reaches the latest round
 //! also when no later round is announced.
 //!
-//! A node answers [`ANSWERS_PER_SECOND`] requests across all peers. The last
-//! of them in each second is kept for the peer that this limit has refused
-//! for longest, so that a peer whose requests always arrive after those of
-//! others is still answered in its turn.
+//! A node answers [`ANSWERS_PER_SECOND`] requests a second across all peers
+//! and saves up as many while none arrive. The last answer it has is kept for
+//! the peer that this limit has refused for longest, so that a peer whose
+//! requests always arrive after those of others is still answered in its
+//! turn. That peer keeps its place for [`ASKING_FOR`], which is long enough
+//! for it to ask again over a slow link, and the answers this node earns
+//! meanwhile go to the other peers.
 //!
 //! Peers are not trusted, and a round is only a claim until the driver has
 //! verified its certificate. A claim changes what this node knows about the
@@ -41,7 +44,7 @@
 //! hold for every signature scheme.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     num::NonZeroU32,
     time::{Duration, SystemTime},
 };
@@ -120,8 +123,16 @@ const REGRAFT_AFTER: Duration = Duration::from_secs(10);
 /// Shortest time between two answers to the requests of one peer.
 const ANSWER_EVERY: Duration = Duration::from_secs(1);
 
-/// Requests answered per second across all peers.
+/// Requests answered per second across all peers, and the answers a node
+/// saves up while no request takes them.
+///
+/// Saved answers let a node keep one for a peer that waits without answering
+/// the others less. After a pause it can give this many answers at once
+/// before it is back to one every [`ANSWER_INTERVAL`].
 const ANSWERS_PER_SECOND: usize = 2;
+
+/// Time in which a node earns one answer.
+const ANSWER_INTERVAL: Duration = Duration::from_millis(1_000 / ANSWERS_PER_SECOND as u64);
 
 /// How long this node waits before it asks a peer again that refused a
 /// request and still holds a round this node lacks.
@@ -132,11 +143,14 @@ const ANSWERS_PER_SECOND: usize = 2;
 const ASK_AGAIN_AFTER: Duration = ANSWER_EVERY;
 
 /// How long after its last request a peer counts among the peers that share
-/// [`ANSWERS_PER_SECOND`].
+/// [`ANSWERS_PER_SECOND`], and keeps its place among those that wait.
 ///
-/// A follower that depends on requests sends one per round, so a few rounds
-/// keep it counted.
-const ASKING_FOR: Duration = Duration::from_secs(2);
+/// A refused peer asks again [`ASK_AGAIN_AFTER`] after the refusal reaches
+/// it, and a request to another peer can put that off by [`RESCUE_AFTER`].
+/// Its requests are therefore up to 1.3 seconds and a round trip apart. Four
+/// seconds cover a round trip of [`CHOKE_WITHIN`]. A connection with a longer
+/// one is closed when a prune crosses it.
+const ASKING_FOR: Duration = Duration::from_secs(4);
 
 /// Hash of the scheme and the exact certificate bytes, used to match duplicate
 /// peer slots.
@@ -431,7 +445,7 @@ where
         parent: None,
         rescued_at: None,
         delivered_round: Round::zero(),
-        answers: VecDeque::new(),
+        answers_full_at: SystemTime::UNIX_EPOCH,
         next_pushed_ticket: 0,
         rotated_at: None,
         deadline: OptionFuture::none(),
@@ -483,8 +497,9 @@ pub(crate) struct Actor<TContext: Clock, K, P, M = crate::alias::marshal::Mailbo
     /// Highest round of a certificate that a peer delivered and the driver
     /// verified. A round that a peer only claims never moves it.
     delivered_round: Round,
-    /// When this node answered its latest requests, oldest first.
-    answers: VecDeque<SystemTime>,
+    /// When this node has saved up [`ANSWERS_PER_SECOND`] answers again. Every
+    /// answer puts that off by [`ANSWER_INTERVAL`].
+    answers_full_at: SystemTime,
     /// Next available ticket to assign to a peer this node starts pushing to.
     next_pushed_ticket: u64,
     /// When this node last stopped pushing to a peer to make room.
@@ -995,13 +1010,16 @@ where
             state.asked_at = Some(now);
         }
 
-        while self
-            .answers
-            .front()
-            .is_some_and(|answered| *answered + Duration::from_secs(1) <= now)
-        {
-            self.answers.pop_front();
-        }
+        // The answers this node has saved up. Each one it gave since it had
+        // them all takes [`ANSWER_INTERVAL`] to earn back.
+        let missing = self
+            .answers_full_at
+            .duration_since(now)
+            .unwrap_or_default()
+            .as_nanos()
+            .div_ceil(ANSWER_INTERVAL.as_nanos()) as usize;
+        let saved = ANSWERS_PER_SECOND.saturating_sub(missing);
+
         // The answers are shared equally between the peers that ask. First
         // come, first served would let the peers that ask most often take
         // every answer.
@@ -1022,9 +1040,10 @@ where
         // Equal shares do not decide who is answered when more peers are due
         // than there are answers. The peers whose requests arrive first would
         // take every answer, and a peer on a slower link none. The last answer
-        // of each second therefore goes to the peer that has been due and
-        // refused for longest, when that peer asks. Ties go to the smaller key
-        // so that a run repeats exactly.
+        // this node has therefore goes to the peer that has been due and
+        // refused for longest, when that peer asks. Until then the others are
+        // answered from what this node earns, so the wait costs no answer.
+        // Ties go to the smaller key so that a run repeats exactly.
         let first_in_line = self
             .peers
             .iter()
@@ -1032,9 +1051,8 @@ where
             .filter_map(|(peer, state)| Some((state.waiting_since?, *peer)))
             .min()
             .map(|(_, peer)| peer);
-        let kept_for_another = self.answers.len() + 1 == ANSWERS_PER_SECOND
-            && first_in_line.is_some_and(|first| first != peer);
-        let allowed = self.answers.len() < ANSWERS_PER_SECOND && due && !kept_for_another;
+        let kept_for_another = first_in_line.is_some_and(|first| first != peer);
+        let allowed = due && saved > usize::from(kept_for_another);
 
         if let Some(latest) = newer.filter(|_| allowed)
             && self
@@ -1048,7 +1066,7 @@ where
             state.seen_round = state.seen_round.max(Some(latest.round));
             state.answered_at = Some(now);
             state.waiting_since = None;
-            self.answers.push_back(now);
+            self.answers_full_at = self.answers_full_at.max(now) + ANSWER_INTERVAL;
             self.metrics.requests_answered.inc();
             return;
         }

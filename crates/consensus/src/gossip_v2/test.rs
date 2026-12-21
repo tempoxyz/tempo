@@ -1205,6 +1205,68 @@ fn requests_share_a_budget_across_peers() {
     });
 }
 
+/// A node that was not asked for a while has two answers saved up, and no
+/// more. It earns the next ones half a second apart, and each goes to the
+/// peer that has waited longest.
+#[test_traced]
+fn node_saves_up_two_answers_and_earns_one_every_half_second() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        for id in 1..=4 {
+            rig.connect(peer(id));
+        }
+        context.sleep(Duration::from_secs(10)).await;
+        rig.publish(5);
+        let get = wire::Message::Get { after: round(4) };
+        let answered =
+            |context: &deterministic::Context| metric(context, "gossip_requests_answered_total");
+        let refused =
+            |context: &deterministic::Context| metric(context, "gossip_requests_refused_total");
+
+        for id in 1..=3 {
+            say(&rig, peer(id), get.clone()).await;
+        }
+        wait_until(&context, || rig.relayed(peer(3)).len() == 2).await;
+        assert_eq!((answered(&context), refused(&context)), (2, 1));
+
+        // Nothing is earned yet.
+        context.sleep(Duration::from_millis(250)).await;
+        say(&rig, peer(4), get.clone()).await;
+        wait_until(&context, || rig.relayed(peer(4)).len() == 2).await;
+        assert_eq!((answered(&context), refused(&context)), (2, 2));
+
+        // The first answer earned goes to the peer refused first.
+        context.sleep(Duration::from_millis(300)).await;
+        say(&rig, peer(4), get.clone()).await;
+        say(&rig, peer(3), get.clone()).await;
+        wait_until(&context, || rig.relayed(peer(3)).len() == 3).await;
+        assert_eq!((answered(&context), refused(&context)), (3, 3));
+
+        context.sleep(Duration::from_millis(550)).await;
+        say(&rig, peer(4), get).await;
+        wait_until(&context, || rig.relayed(peer(4)).len() == 4).await;
+        assert_eq!((answered(&context), refused(&context)), (4, 3));
+
+        assert_eq!(
+            heard(&mut rig, peer(3)),
+            [
+                wire::Message::Announce(round(5)),
+                wire::Message::Choke,
+                wire::Message::Finalization(rig.certificate(5)),
+            ]
+        );
+        assert_eq!(
+            heard(&mut rig, peer(4)),
+            [
+                wire::Message::Announce(round(5)),
+                wire::Message::Choke,
+                wire::Message::Choke,
+                wire::Message::Finalization(rig.certificate(5)),
+            ]
+        );
+    });
+}
+
 /// A request that nothing newer can answer is refused, not left open.
 #[test_case(None)]
 #[test_case(Some(5))]
@@ -2477,9 +2539,9 @@ fn refused_request_is_repeated(verified_meanwhile: bool) -> usize {
 }
 
 /// When more peers are due an answer than the limit allows, the answers go to
-/// the requests that arrive first. The last answer of each second is kept for
+/// the requests that arrive first. The last answer the node has is kept for
 /// the peer that was refused for longest, so a peer whose requests always
-/// arrive after those of four others is answered in its turn.
+/// arrive after those of four others is answered as often as they are.
 #[test_traced]
 fn peer_that_always_asks_last_is_answered_in_turn() {
     deterministic::Runner::default().start(|mut context| async move {
@@ -2514,10 +2576,57 @@ fn peer_that_always_asks_last_is_answered_in_turn() {
                 .count()
         };
         let answered = [1, 2, 3, 4, 5].map(|id| answers(&mut rig, id));
+        assert_eq!(answered, [5; 5]);
+    });
+}
+
+/// A peer on a slow link asks again long after it was refused: a second after
+/// the refusal reaches it, which is three seconds after its last request when
+/// the round trip takes two. It keeps its place among the peers that wait and
+/// is answered in its turn, while six others ask for every round.
+#[test_traced]
+fn peer_that_asks_every_three_seconds_is_answered_in_turn() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        for id in 1..=7 {
+            rig.connect(peer(id));
+        }
+
+        // 48 rounds in 24 seconds.
+        for view in 5..=52 {
+            rig.publish(view);
+            context.sleep(Duration::from_millis(10)).await;
+            let get = wire::Message::Get {
+                after: round(view - 1),
+            };
+            for id in 1..=6 {
+                say(&rig, peer(id), get.clone()).await;
+            }
+            context.sleep(Duration::from_millis(100)).await;
+            if view % 6 == 0 {
+                say(&rig, peer(7), get).await;
+            }
+            context.sleep(Duration::from_millis(390)).await;
+            // Read the answers so the peers' queues do not fill.
+            for id in 1..=7 {
+                let _ = rig.relayed(peer(id));
+            }
+        }
+
+        let answers = |rig: &mut Rig, id| {
+            heard(rig, peer(id))
+                .iter()
+                .filter(|message| matches!(message, wire::Message::Finalization(_)))
+                .count()
+        };
+        let answered = [1, 2, 3, 4, 5, 6, 7].map(|id| answers(&mut rig, id));
+        // It asked eight times.
+        assert!(answered[6] >= 3, "answers per peer: {answered:?}");
+        // The answer kept for it was not taken from the others: seven peers
+        // share two answers a second, so each is answered every 3.5 seconds.
         assert!(
-            answered.iter().all(|answers| *answers >= 3),
+            answered[..6].iter().all(|answers| *answers >= 6),
             "answers per peer: {answered:?}",
         );
-        assert_eq!(answered.iter().sum::<usize>(), 20);
     });
 }

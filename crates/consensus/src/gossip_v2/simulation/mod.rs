@@ -602,8 +602,11 @@ fn refused_followers_reach_the_tip_of_a_chain_that_stopped(seed: u64) {
 /// A validator pushes to eight of its 25 followers and answers two requests
 /// a second from the others. One of them is on a slower link, so its requests
 /// always arrive after theirs. It is still answered in its turn.
-#[test_matrix([0, 1])]
-fn follower_on_a_slower_link_is_answered_in_turn(seed: u64) {
+///
+/// Over the slowest link a refusal and the next request take a second each to
+/// arrive, so the follower asks every three seconds.
+#[test_matrix([0, 2], [80, 1_000])]
+fn follower_on_a_slower_link_is_answered_in_turn(seed: u64, latency: u64) {
     const ROUNDS: u64 = 40;
     deterministic::Runner::seeded(seed).start(|context| async move {
         let mut simulation = Simulation::new(context, 26, BLS).await;
@@ -616,7 +619,7 @@ fn follower_on_a_slower_link_is_answered_in_turn(seed: u64) {
         }
         let slow = simulation.follower().await;
         simulation
-            .connect(validator, slow, Duration::from_millis(80))
+            .connect(validator, slow, Duration::from_millis(latency))
             .await;
 
         simulation.produce(1..=ROUNDS).await;
