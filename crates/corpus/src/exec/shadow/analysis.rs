@@ -25,7 +25,7 @@ pub(super) const MAX_SAMPLES: usize = 8;
 #[derive(Debug, Default)]
 pub(super) struct Report {
     pub unexplained: usize,
-    issues: BTreeMap<Address, (ReplayOutcome, usize)>,
+    issues: BTreeMap<Address, (ReplayOutcome, Boundary)>,
     pub expected: BTreeMap<&'static str, usize>,
     pub boundaries_evaluated: usize,
     pub boundaries_not_evaluated: usize,
@@ -41,34 +41,37 @@ impl Report {
         if watched.is_empty() {
             return self.outcome(evidence);
         }
-        let covered = if evidence.pre_block.is_none() {
-            ReplayOutcome::Inconclusive
-        } else if self.expected.is_empty() {
-            ReplayOutcome::Match
-        } else {
-            ReplayOutcome::Expected
-        };
+        let covered = self.boundary_outcome(evidence);
         let mut worst = covered;
         for (address, outcome) in watched {
             *outcome = self
                 .issues
                 .get(address)
-                .map_or(covered, |&(issue, _)| issue);
+                .map_or(covered, |&(issue, _)| covered.max(issue));
             worst = worst.max(*outcome);
         }
         worst
     }
 
     pub(super) fn outcome(&self, evidence: &Evidence) -> ReplayOutcome {
-        // A shadow arm that read uncaptured state was not compared, which is not a finding.
-        if self.unexplained > 0
-            || evidence
-                .failure
-                .as_ref()
-                .is_some_and(|failure| !uncaptured(&failure.error))
-        {
+        let outcome = self.boundary_outcome(evidence);
+        if self.unexplained > 0 {
             ReplayOutcome::Findings
         } else if self.boundaries_not_evaluated > 0 {
+            outcome.max(ReplayOutcome::Inconclusive)
+        } else {
+            outcome
+        }
+    }
+
+    fn boundary_outcome(&self, evidence: &Evidence) -> ReplayOutcome {
+        if evidence
+            .failure
+            .as_ref()
+            .is_some_and(|failure| !uncaptured(&failure.error))
+        {
+            ReplayOutcome::Findings
+        } else if evidence.pre_block.is_none() || evidence.post_block.is_none() {
             ReplayOutcome::Inconclusive
         } else if !self.expected.is_empty() {
             ReplayOutcome::Expected
@@ -158,9 +161,12 @@ impl Report {
     fn attribute(&mut self, evidence: &Evidence, index: usize, outcome: ReplayOutcome) {
         if let Some(touched) = evidence.touched.get(&index) {
             for &address in touched {
-                let issue = self.issues.entry(address).or_insert((outcome, index));
+                let issue = self
+                    .issues
+                    .entry(address)
+                    .or_insert((outcome, Boundary::Transaction(index)));
                 if outcome > issue.0 {
-                    *issue = (outcome, index);
+                    *issue = (outcome, Boundary::Transaction(index));
                 }
             }
         }
@@ -189,7 +195,15 @@ impl Report {
             .find_map(|rule| rule.accepts(ctx, &field).map(|()| rule.id));
         match rule_id {
             Some(id) => *self.expected.entry(id).or_default() += 1,
-            None => self.unexplained += 1,
+            None => {
+                self.unexplained += 1;
+                if matches!(ctx.boundary, Boundary::PreBlock | Boundary::PostBlock)
+                    && let Some(address) = field.address
+                {
+                    self.issues
+                        .insert(address, (ReplayOutcome::Findings, ctx.boundary));
+                }
+            }
         }
         // Rank by metadata before formatting: only retained samples allocate strings.
         let key = (rule_id.is_some(), ctx.boundary, field);

@@ -24,7 +24,9 @@ includes a watched address, including internal reads and newly created contracts
 counts once in `blocks` and once per watched address touched in `contracts`. All zeros
 mean no coverage. A transaction finding or incomplete comparison applies only to
 addresses that transaction read or changed canonically. Multiple touches take the
-worst verdict. If pre-block execution fails, coverage is inconclusive.
+worst verdict. Pre- and post-block differences apply to the changed addresses.
+A failed block boundary affects all watched addresses in that block. Uncaptured
+state is inconclusive and other execution failures are findings.
 
 With a filter, the worst watched verdict determines the block count and strict exit
 status. Unfiltered replay still reports every transaction and both block boundaries.

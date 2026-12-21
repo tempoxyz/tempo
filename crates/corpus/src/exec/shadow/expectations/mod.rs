@@ -707,6 +707,40 @@ mod tests {
         assert_eq!(watched[&Address::ZERO], ReplayOutcome::Inconclusive);
     }
 
+    #[test_case(missing_account() => ReplayOutcome::Inconclusive)]
+    #[test_case(eyre::eyre!("rejected") => ReplayOutcome::Findings)]
+    fn watched_post_block_failure(error: eyre::Report) -> ReplayOutcome {
+        let mut evidence = evidence(1);
+        evidence.post_block = None;
+        let evidence = evidence.fail(Boundary::PostBlock, error);
+        let report = Report::analyze(&evidence, &[], &block(1));
+        let mut watched = [(Address::ZERO, ReplayOutcome::Match)].into();
+        let outcome = report.watched_outcome(&evidence, &mut watched);
+        assert_eq!(outcome, report.outcome(&evidence));
+        assert_eq!(watched[&Address::ZERO], outcome);
+        outcome
+    }
+
+    #[test]
+    fn block_changes_only_affect_the_changed_address() {
+        let mut evidence = evidence(1);
+        let other = Address::repeat_byte(1);
+        let mut watched = [
+            (Address::ZERO, ReplayOutcome::Match),
+            (other, ReplayOutcome::Match),
+        ]
+        .into();
+        evidence.post_block.as_mut().unwrap().shadow =
+            changes(Address::ZERO, code_change(None, B256::repeat_byte(1)));
+        let report = Report::analyze(&evidence, &[], &block(1));
+        assert_eq!(
+            report.watched_outcome(&evidence, &mut watched),
+            ReplayOutcome::Findings
+        );
+        assert_eq!(watched[&Address::ZERO], ReplayOutcome::Findings);
+        assert_eq!(watched[&other], ReplayOutcome::Match);
+    }
+
     #[test]
     fn rejected_shadow_tx_does_not_hide_later_transaction_findings() {
         let mut evidence = evidence(2);
