@@ -1,4 +1,4 @@
-name: Build compatibility candidate
+name: Request integration checks
 on:
   pull_request:
     types: [labeled]

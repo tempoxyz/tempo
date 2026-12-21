@@ -1080,6 +1080,9 @@ pub mod tests {
         fn coverage_rejects_block_and_ordinal_gaps(start in 1u64..1_000_000, count in 2usize..64, size in 0u64..100) {
             let expected = catalog(start, count, size);
             prop_assert!(expected.validate().is_ok());
+            let mut reversed = expected.clone();
+            reversed.cursor.next = start - 1;
+            prop_assert_eq!(reversed.validate().unwrap_err().to_string(), "invalid published cursor");
             let mut sealed = expected.clone();
             sealed.seal().unwrap();
             let encoded = serde_json::to_vec(&sealed).unwrap();

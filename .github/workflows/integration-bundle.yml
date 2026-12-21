@@ -1,5 +1,5 @@
-name: Ecosystem bundle
-run-name: Ecosystem ${{ inputs.sha }} on ${{ inputs.hardfork }}
+name: Integration bundle
+run-name: Integration ${{ inputs.sha }} on ${{ inputs.hardfork }}
 on:
   workflow_dispatch:
     inputs:
@@ -14,8 +14,7 @@ on:
 
 permissions: {}
 concurrency:
-  group: ecosystem-${{ inputs.sha }}-${{ inputs.hardfork }}
-  cancel-in-progress: false
+  group: integration-bundle-${{ inputs.sha }}-${{ inputs.hardfork }}
 
 env:
   SHA: ${{ inputs.sha }}
@@ -59,17 +58,17 @@ jobs:
           docker rm "$id"
       - name: Build Forge against the candidate
         working-directory: foundry
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.0"
         run: |
           set -euo pipefail
           curl -fsS --max-time 60 --retry 3 "https://raw.githubusercontent.com/tempoxyz/tempo/$SHA/Cargo.lock" -o ../tempo.lock
-          python3 ../.github/scripts/pin-ecosystem-forge.py ../tempo.lock "$SHA"
+          python3 ../.github/scripts/pin-integration-forge.py ../tempo.lock "$SHA"
           sudo apt-get update && sudo apt-get install -y libudev-dev
-          rustup toolchain install 1.100.0 --profile minimal
-          export RUSTUP_TOOLCHAIN=1.100.0
-          cargo metadata --format-version 1 > "$RUNNER_TEMP/metadata.json"
-          jq -e --arg sha "$SHA" '
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo metadata --format-version 1 | jq -e --arg sha "$SHA" '
             [.packages[].source | strings | select(startswith("git+https://github.com/tempoxyz/tempo?"))]
-            | length > 0 and all(endswith("#" + $sha))' "$RUNNER_TEMP/metadata.json"
+            | length > 0 and all(endswith("#" + $sha))'
           CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
             cargo build --locked --release --bin forge
           cp target/release/forge ../bundle/
@@ -96,14 +95,13 @@ jobs:
           name: bundle
           path: bundle
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-      - name: Publish and sign the immutable lane image
+      - name: Publish and sign the integration bundle
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          repo=ghcr.io/tempoxyz/tempo-ecosystem
-          tag="$repo:run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          tag="ghcr.io/tempoxyz/tempo-integration:run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           docker build --label "org.opencontainers.image.source=https://github.com/tempoxyz/tempo" \
             --label "org.opencontainers.image.revision=$SHA" \
             --label "xyz.tempo.hardfork=$FORK" --label "xyz.tempo.foundry=$FOUNDRY" \

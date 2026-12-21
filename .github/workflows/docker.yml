@@ -22,7 +22,7 @@ on:
         type: boolean
         default: false
       compat:
-        description: Build the corpus image and request an advisory ecosystem run
+        description: Build the corpus image and request an advisory integration check
         type: boolean
         default: false
       pr_number:
@@ -364,7 +364,7 @@ jobs:
             ${{ steps.meta-tempo-xtask.outputs.bake-file }}
             ${{ steps.meta-tempo-fuzz.outputs.bake-file }}
             ${{ steps.hold-tags.outputs.bake-file }}
-          # pre-release/* candidates also build tempo-fuzz, which the release gate's corpus replay runs.
+          # Both release and compat checks replay the corpus with tempo-fuzz.
           targets: ${{ ((inputs.pr_number == '' && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/heads/pre-release/'))) || github.event.inputs.nightly == 'true' || inputs.compat) && 'nightly' || 'default' }}
           project: 0c6tg19qsp
           push: true
@@ -430,7 +430,7 @@ jobs:
             tags_var="${target^^}_TAGS"
             tags_var="${tags_var//-/_}"
             digest="$(jq -r --arg target "$target" '.[$target]["containerimage.digest"] // empty' <<< "$BUILD_METADATA")"
-            # tempo-fuzz is built only with the nightly and for pre-release/* candidates.
+            # Only nightly, pre-release and compat builds include tempo-fuzz.
             if [ "$target" = tempo-fuzz ] && [ -z "$digest" ]; then
               continue
             fi
