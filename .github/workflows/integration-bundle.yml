@@ -44,8 +44,11 @@ jobs:
                 select((.image["linux/amd64"] // .image).config.Labels["org.opencontainers.image.revision"] == $sha)
                 | $repo + "@" + .manifest.digest'
           }
-          node=$(verified_image tempo)
+          verified_image tempo > "$RUNNER_TEMP/node" &
+          node_pid=$!
           xtask=$(verified_image tempo-xtask)
+          wait "$node_pid"
+          node=$(<"$RUNNER_TEMP/node")
           tag="ghcr.io/tempoxyz/tempo-integration:run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           docker build --label "org.opencontainers.image.source=https://github.com/tempoxyz/tempo" \
             --label "org.opencontainers.image.revision=$SHA" \

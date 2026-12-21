@@ -168,7 +168,7 @@ impl ReplayCommand {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(Default, serde::Serialize)]
 struct ShadowReport {
     blocks: Counts,
     contracts: BTreeMap<Address, Counts>,
@@ -176,13 +176,11 @@ struct ShadowReport {
 
 impl ShadowReport {
     fn new(contracts: impl IntoIterator<Item = Address>) -> Self {
-        Self {
-            contracts: contracts
-                .into_iter()
-                .map(|address| (address, Counts::default()))
-                .collect(),
-            blocks: Counts::default(),
+        let mut report = Self::default();
+        for address in contracts {
+            report.contracts.entry(address).or_default();
         }
+        report
     }
 
     fn replay(
@@ -191,11 +189,27 @@ impl ShadowReport {
         accounts: &BTreeMap<[u8; 20], Option<Info>>,
         replay: impl FnOnce() -> eyre::Result<Option<ReplayOutcome>>,
     ) -> eyre::Result<()> {
-        let mut touched = self
-            .contracts
-            .iter()
-            .filter(|(address, _)| accounts.contains_key(&address.into_array()))
-            .peekable();
+        let contracts = &self.contracts;
+        if accounts.len() < contracts.len() {
+            let touched = accounts
+                .keys()
+                .filter_map(|key| contracts.get_key_value(key));
+            self.replay_touched(number, touched, replay)
+        } else {
+            let touched = contracts
+                .iter()
+                .filter(|(address, _)| accounts.contains_key(&address.into_array()));
+            self.replay_touched(number, touched, replay)
+        }
+    }
+
+    fn replay_touched<'a>(
+        &self,
+        number: u64,
+        touched: impl Iterator<Item = (&'a Address, &'a Counts)>,
+        replay: impl FnOnce() -> eyre::Result<Option<ReplayOutcome>>,
+    ) -> eyre::Result<()> {
+        let mut touched = touched.peekable();
         if !self.contracts.is_empty() && touched.peek().is_none() {
             return Ok(());
         }
@@ -266,14 +280,14 @@ struct Counts {
 
 impl Counts {
     fn record(&self, outcome: Option<ReplayOutcome>) {
-        let count = match outcome {
+        match outcome {
             Some(ReplayOutcome::Match) => &self.matched,
             Some(ReplayOutcome::Expected) => &self.expected,
             Some(ReplayOutcome::Inconclusive) => &self.inconclusive,
             Some(ReplayOutcome::Findings) => &self.findings,
             None => &self.skipped,
-        };
-        count.fetch_add(1, Ordering::Relaxed);
+        }
+        .fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -291,13 +305,13 @@ mod tests {
     #[test]
     fn shadow_counts_a_shared_block_once_and_reports_each_contract() -> eyre::Result<()> {
         let mut accounts = BTreeMap::new();
-        let unfiltered = ShadowReport::new([]);
+        let unfiltered = ShadowReport::default();
         unfiltered.replay(1, &accounts, || Ok(None))?;
         assert_eq!(unfiltered.blocks.skipped.into_inner(), 1);
 
         let a = Address::repeat_byte(1);
         let b = Address::repeat_byte(2);
-        let report = ShadowReport::new([a, b]);
+        let report = ShadowReport::new([a, b, a]);
         report.replay(0, &accounts, || unreachable!())?;
         accounts.insert(a.into_array(), None);
         report.replay(1, &accounts, || Ok(Some(ReplayOutcome::Inconclusive)))?;
@@ -315,8 +329,9 @@ mod tests {
         let json: serde_json::Value = serde_json::from_reader(file)?;
         assert_eq!(json["blocks"]["findings"], 1);
         assert_eq!(json["contracts"][format!("{a:#x}")], json["blocks"]);
-        assert_eq!(json["contracts"][format!("{b:#x}")]["inconclusive"], 0);
-        assert_eq!(json["contracts"][format!("{b:#x}")]["findings"], 1);
+        let b_counts = &json["contracts"][format!("{b:#x}")];
+        assert_eq!(b_counts["inconclusive"], 0);
+        assert_eq!(b_counts["findings"], 1);
         Ok(())
     }
 
