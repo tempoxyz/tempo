@@ -456,7 +456,8 @@ where
                         liquidity_count += 1;
                         continue;
                     }
-                    Err(_) => continue,
+                    // The remaining checks don't read liquidity.
+                    Err(_) => {}
                 }
             }
 
