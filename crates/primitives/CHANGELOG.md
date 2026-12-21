@@ -23,7 +23,7 @@
 - Added `signers` and `signers_vec` to `tempo_primitives::test_utils`: private-key signers drawn from the same seeded test RNG as `actors` and `amounts`. (by @0xrusowsky, [#9326](https://github.com/tempoxyz/tempo/pull/9326))
 - Added `TempoSignature::intrinsic_verification_gas()` and exposed the gas costs for expiring nonces and keychain validation as `EXPIRING_NONCE_GAS` and `KEYCHAIN_VALIDATION_GAS`. (by @0xrusowsky, [#9945](https://github.com/tempoxyz/tempo/pull/9945))
 - Added TIP-1190 SLH-DSA-SHAKE-128s access keys from T15. A key of type `SlhDsa128` (keychain `SignatureType` 4) is granted inline or with `authorizeKey`, and signs the same digest a classical key signs: Keychain V2 transactions over `keccak256(0x04 || S || user_address)` and `verifyKeychain` messages over `keccak256(0x04 || hash || account)`; its key id is the SLH-DSA address. A V1 keychain signature still rejects SLH-DSA. Configurable delegates' SLH-DSA owner approvals sign the configurable account digest of the same keychain hash, and key authorizations accept a standalone SLH-DSA root signature, or SLH-DSA owner approvals of a configurable grant, over the authorization's signature hash. Before T15 every SLH-DSA access-key form is rejected with `InactiveSignatureType`. Gas estimation models an SLH-DSA access key under a Keychain V2 signature. (by Tanishk Goyal, [#9781](https://github.com/tempoxyz/tempo/pull/9781))
-- Added TIP-1190 SLH-DSA-SHAKE-128s owner approvals for configurable accounts from T15: signature type `0x06` (`PrimitiveSignature::SlhDsa128s`, `0x06 || public_key || signature`, 7,889 bytes), accepted as a configurable account owner approval and as a standalone transaction signature, but not inside a keychain signature, a 7702 authorization or a payment-channel voucher. The owner is `last20(SHAKE256("tempo:slh-dsa:shake-128s:address:v1" || public_key, 256))`. SLH-DSA signatures are pure-mode FIPS 205 with an empty context over the same 32-byte digest a classical signature signs in that role: the TIP-1107 owner-approval digest for configurable account approvals, the transaction signing hash for a standalone sender, and `hash` for `ISignatureVerifier.recover`/`verify`. Verification costs 128,000 gas plus the calldata of the whole encoding. `configurableAccountSimulation` approvals accept `keyType: "slhDsa128"` (alias `"slhDsa"`) for gas estimation. A top-level `keyType` of SLH-DSA estimates a standalone SLH-DSA sender. (by Tanishk Goyal, [#9781](https://github.com/tempoxyz/tempo/pull/9781))
+- Added TIP-1190 SLH-DSA-SHAKE-128s owner approvals for configurable accounts from T15: signature type `0x06` (`PrimitiveSignature::SlhDsa128s`, `0x06 || public_key || signature`, 7,889 bytes), accepted as a configurable account owner approval and as a standalone transaction signature. Other entries in this release also accept it as a Keychain V2 access key ([#9781](https://github.com/tempoxyz/tempo/pull/9781)) and in 7702 authorizations and payment-channel vouchers ([#9866](https://github.com/tempoxyz/tempo/pull/9866)); a V1 keychain signature never accepts it. The owner is `last20(SHAKE256("tempo:slh-dsa:shake-128s:address:v1" || public_key, 256))`. SLH-DSA signatures are pure-mode FIPS 205 with an empty context over the same 32-byte digest a classical signature signs in that role: the TIP-1107 owner-approval digest for configurable account approvals, the transaction signing hash for a standalone sender, and `hash` for `ISignatureVerifier.recover`/`verify`. Verification costs 128,000 gas plus the calldata of the whole encoding. `configurableAccountSimulation` approvals accept `keyType: "slhDsa128"` (alias `"slhDsa"`) for gas estimation. A top-level `keyType` of SLH-DSA estimates a standalone SLH-DSA sender. (by Tanishk Goyal, [#9781](https://github.com/tempoxyz/tempo/pull/9781))
 - Added `TempoEvmKind`, the kind of Tempo EVM (L1 or zone), which fixes the protocol rules that differ between Tempo and its zones. `TempoEvmExt::new(kind, fee_manager)` replaces `TempoEvmExt::with_fee_manager`, and `PrecompileStorageProvider::kind` replaces `set_revert_blocked_inbound` and `revert_blocked_inbound`. Blocked TIP-1028 inbounds now revert in every storage context over a zone EVM, not only inside zone precompile calls from T15; before T15 no zone path could reach a blocked inbound, so historical execution is unchanged. `TIP20Token::mint_with_role` is removed: TIP-20 mints on zones authorize recipients with TIP-403 `Recipient` from T13 on their own. (by @0xrusowsky, [#8987](https://github.com/tempoxyz/tempo/pull/8987))
 - Added TIP-1094 zone deposit addresses to the T15 `ZonePortal` runtime and bindings: `depositVirtual`, `retireAddressVersionsBelow` and `minimumAddressVersion`, the `VirtualDepositMade` and `AddressVersionsRetired` events, and the `InvalidVirtualDeposit`, `AddressVersionRetired` and `InvalidVersionRetirement` errors. Added the zone address registry (`IZoneAddressRegistry`, `MasterRegistered`), the inbox `initializeVirtualAddressKey` call with the `VirtualDepositProcessed`, `VirtualDepositFailed` and `VirtualAddressKeyInitialized` events, and the outbox `InvalidWithdrawalRecipient` error. `TempoAddressExt::is_valid_master` now takes the hardfork and rejects zone deposit addresses from T15. (by @Rjected, [#8864](https://github.com/tempoxyz/tempo/pull/8864))
 
@@ -39,6 +39,7 @@
 
 ## `tempo-primitives@1.16.0`
 
+_Tagged but not published to crates.io; these changes first shipped in `1.17.0`._
 
 ## `tempo-primitives@1.11.0`
 
@@ -49,8 +50,11 @@
 
 ## `tempo-primitives@1.10.1`
 
+_Tagged but not published to crates.io; these changes first shipped in `1.11.0`._
 
 ## `tempo-primitives@1.10.0`
+
+_Tagged but not published to crates.io; these changes first shipped in `1.11.0`._
 
 ### Minor Changes
 
@@ -58,11 +62,15 @@
 
 ## `tempo-primitives@1.9.1`
 
+_Tagged but not published to crates.io; these changes first shipped in `1.11.0`._
+
 ### Patch Changes
 
 - Moved `SYSTEM_PRECOMPILES` from `tempo-precompiles` to `tempo-contracts` and replaced the `is_precompile_address` function with an `is_precompile` method on the `TempoAddressExt` trait in `tempo-primitives`. (by @DerekCofausper, [#6535](https://github.com/tempoxyz/tempo/pull/6535))
 
 ## `tempo-primitives@1.9.0`
+
+_Tagged but not published to crates.io; these changes first shipped in `1.11.0`._
 
 ### Minor Changes
 
@@ -70,7 +78,6 @@
 - Updates `tempo-alloy` to depend on and re-export `tempo-hardfork` instead of `tempo-chainspec`. (by @DerekCofausper, [#6480](https://github.com/tempoxyz/tempo/pull/6480))
 
 ## `tempo-primitives@1.8.1`
-
 
 ## `tempo-primitives@1.8.0`
 
@@ -83,7 +90,6 @@
 - Reject channel reserve payment-lane calls with malformed Tempo signature encodings. (by @DerekCofausper, [#4650](https://github.com/tempoxyz/tempo/pull/4650))
 
 ## `tempo-primitives@1.7.3`
-
 
 ## `tempo-primitives@1.7.2`
 
