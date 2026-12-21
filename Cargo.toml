@@ -142,7 +142,7 @@ incremental = true
 inherits = "profiling"
 lto = "off"
 debug-assertions = false
-overflow-checks = true
+overflow-checks = false
 
 [profile.bench]
 inherits = "maxperf"
