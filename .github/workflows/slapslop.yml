@@ -23,4 +23,4 @@ jobs:
       contents: read
       id-token: write
     # STS checks the reusable workflow commit, not the PR-controlled caller.
-    uses: tempoxyz/tempo/.github/workflows/slapslop-check.yml@de344aa73199dc0a67597d672f1f23a4570e5173 # zizmor: ignore[self-repository] STS requires the immutable revision.
+    uses: tempoxyz/tempo/.github/workflows/slapslop-check.yml@78950902103ed516ed769eee9c46718aa646236a # zizmor: ignore[self-repository] STS requires the immutable revision.
