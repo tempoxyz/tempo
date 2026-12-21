@@ -1,28 +1,32 @@
-name: Docker Build from PR Comment
-run-name: "Docker build for PR #${{ github.event.issue.number }} requested by ${{ github.actor }}"
+name: Docker Build Request
+run-name: "Docker build for PR #${{ github.event.issue.number || github.event.number }} requested by ${{ github.actor }}"
 
 on:
   issue_comment:
     types: [created]
+  # Authorize labels on the default branch without checking out PR code.
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    types: [labeled]
 
 permissions: {}
 
 concurrency:
-  group: docker-pr-comment-${{ github.event.comment.id }}
+  group: docker-pr-request-${{ github.event.comment.id || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   dispatch:
     outputs:
       run-id: ${{ steps.build.outputs.run-id }}
-    # Each new comment is one request. Post another command to retry, rather
-    # than rerunning a dispatcher that may already have queued a build.
+    # A rerun could duplicate a build that was already queued.
     if: >-
       github.repository == 'tempoxyz/tempo' &&
       github.run_attempt == 1 &&
-      github.event.issue.pull_request &&
-      contains(github.event.comment.body, '/docker')
+      ((github.event.issue.pull_request && contains(github.event.comment.body, '/docker')) ||
+       (github.event_name == 'pull_request_target' && github.event.label.name == 'compat' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       id-token: write
       pull-requests: write
@@ -36,12 +40,13 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const command = context.payload.comment.body.trim();
-            core.setOutput('recognized', ['/docker', '/docker nightly', '/docker profiling'].includes(command));
+            const { comment, label } = context.payload;
+            core.setOutput('recognized', label?.name === 'compat' ||
+              ['/docker', '/docker nightly', '/docker profiling'].includes(comment?.body.trim()));
 
       - name: Confirm Docker command receipt
         id: receipt
-        if: steps.command.outputs.recognized == 'true'
+        if: steps.command.outputs.recognized == 'true' && github.event_name == 'issue_comment'
         continue-on-error: true
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
@@ -79,15 +84,15 @@ jobs:
               }
             };
 
-            const commenter = context.payload.comment.user.login;
-            if (!await checkMembership(commenter)) {
-              core.setFailed(`@${commenter} is not a member of ${org}`);
+            const requester = context.payload.sender.login;
+            if (!await checkMembership(requester)) {
+              core.setFailed(`@${requester} is not a member of ${org}`);
               return;
             }
 
             const { data: pr } = await github.rest.pulls.get({
               ...context.repo,
-              pull_number: context.payload.issue.number,
+              pull_number: context.payload.issue?.number ?? context.payload.number,
             });
             const prAuthor = pr.user.login;
             const updatePR =
@@ -100,7 +105,7 @@ jobs:
               core.setFailed(`PR author @${prAuthor} is not a member of ${org}`);
             }
 
-      - name: Queue Docker build from comment
+      - name: Queue Docker build
         id: build
         if: steps.command.outputs.recognized == 'true'
         env:
@@ -116,19 +121,21 @@ jobs:
               '/docker nightly': 'docker.yml',
               '/docker profiling': 'docker-profiling.yml',
             };
-            const command = context.payload.comment.body.trim();
-            if (!context.payload.issue.pull_request || !Object.hasOwn(workflows, command) || process.env.GITHUB_RUN_ATTEMPT !== '1') return;
-            const workflow = workflows[command];
+            const { comment, issue, label, sender } = context.payload;
+            const command = comment?.body.trim();
+            const compat = label?.name === 'compat';
+            if (!compat && (!issue?.pull_request || !Object.hasOwn(workflows, command))) return;
+            const workflow = compat ? 'docker.yml' : workflows[command];
 
             const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({
               ...context.repo,
-              username: context.payload.comment.user.login,
+              username: sender.login,
             });
             if (!['write', 'maintain', 'admin'].includes(access.permission)) {
               throw new Error('Docker builds require repository write access');
             }
 
-            const number = context.payload.issue.number;
+            const number = issue?.number ?? context.payload.number;
             const { data: pr } = await github.rest.pulls.get({
               ...context.repo,
               pull_number: number,
@@ -138,7 +145,9 @@ jobs:
             }
             // Run trusted workflow code from the default branch. The build
             // workflow resolves pr_number to an exact head SHA before checkout.
-            const inputs = { pr_number: String(number), request_id: process.env.REQUEST_ID };
+            const inputs = { pr_number: String(number) };
+            if (compat) inputs.compat = 'true';
+            else inputs.request_id = process.env.REQUEST_ID;
             if (command === '/docker nightly') inputs.nightly = 'true';
             // After this point the request may have queued a build even if the
             // API response is lost. Only the serialized reporter edits its receipt.
@@ -156,7 +165,6 @@ jobs:
             await core.summary
               .addHeading(`Docker build queued for PR #${number}`)
               .addLink('Open build', run.html_url)
-              .addRaw('\n\nPost a new command comment to request another build. Edits and new commits alone do not trigger builds.\n')
               .write();
 
       - name: Update Docker request receipt

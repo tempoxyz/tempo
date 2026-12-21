@@ -7,6 +7,10 @@ on:
         description: Full Tempo revision with published node and xtask images
         required: true
         type: string
+      compat:
+        description: Use an advisory PR build
+        type: boolean
+        default: false
       hardfork:
         description: Reviewed Tempo hardfork
         required: true
@@ -14,7 +18,7 @@ on:
 
 permissions: {}
 concurrency:
-  group: integration-bundle-${{ inputs.sha }}-${{ inputs.hardfork }}
+  group: integration-bundle-${{ inputs.compat }}-${{ inputs.sha }}-${{ inputs.hardfork }}
 
 jobs:
   publish:
@@ -22,6 +26,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
+      attestations: read
       packages: write
       id-token: write
     steps:
@@ -32,23 +37,40 @@ jobs:
       - name: Publish and sign the RPC bundle
         env:
           SHA: ${{ inputs.sha }}
+          COMPAT: ${{ inputs.compat }}
           FORK: ${{ inputs.hardfork }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           [[ $SHA =~ ^[0-9a-f]{40}$ && $FORK =~ ^T[0-9]+$ ]] || exit 1
-          verified_image() {
-            local repo="ghcr.io/tempoxyz/$1"
-            docker buildx imagetools inspect "$repo:sha-${SHA:0:7}" --format '{{json .}}' |
-              jq -er --arg sha "$SHA" --arg repo "$repo" '
-                select((.image["linux/amd64"] // .image).config.Labels["org.opencontainers.image.revision"] == $sha)
-                | $repo + "@" + .manifest.digest'
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          revision="sha-${SHA:0:7}"
+          if [[ $COMPAT == true ]]; then revision="compat-sha-$SHA"; fi
+          resolve_image() {
+            local repo="ghcr.io/tempoxyz/$1" digest
+            digest=$(docker buildx imagetools inspect "$repo:$revision" --format '{{json .Manifest}}' |
+              jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))') || return 1
+            if [[ $COMPAT != true ]]; then
+              gh attestation verify "oci://$repo@$digest" --repo "$GITHUB_REPOSITORY" \
+                --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/attest-images.yml" \
+                --source-digest "$SHA" --signer-digest "$SHA" --format json |
+                jq -e --arg repo "$repo" --arg digest "${digest#sha256:}" 'any(.[].verificationResult;
+                  (.signature.certificate.buildConfigURI | test("^https://github[.]com/tempoxyz/tempo/[.]github/workflows/docker[.]yml@refs/(heads/(main|(rc|pre-release)/.+)|tags/tempo/v.+)$")) and
+                  any(.statement.subject[]; .name == $repo and .digest.sha256 == $digest))' >/dev/null || return 1
+            fi
+            echo "$repo@$digest"
           }
-          verified_image tempo > "$RUNNER_TEMP/node" &
+          resolve_image tempo > "$RUNNER_TEMP/node" &
           node_pid=$!
-          xtask=$(verified_image tempo-xtask)
+          xtask=$(resolve_image tempo-xtask)
           wait "$node_pid"
           node=$(<"$RUNNER_TEMP/node")
+          if [[ $COMPAT == true ]]; then
+            printf '%s\n' "$SHA" "${node#*@}" "${xtask#*@}" > compat-images
+            gh attestation verify compat-images --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/docker.yml" \
+              --source-ref refs/heads/main --predicate-type https://tempo.xyz/attestations/compat/v1
+          fi
           tag="ghcr.io/tempoxyz/tempo-integration:run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           docker build --label "org.opencontainers.image.source=https://github.com/tempoxyz/tempo" \
             --label "org.opencontainers.image.revision=$SHA" \
@@ -62,7 +84,6 @@ jobs:
           USER ubuntu
           WORKDIR /home/ubuntu
           DOCKER
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$tag"
           ref=$(docker inspect -f '{{index .RepoDigests 0}}' "$tag")
           cosign sign --yes "$ref"

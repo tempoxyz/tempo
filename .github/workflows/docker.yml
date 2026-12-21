@@ -1,5 +1,5 @@
 name: Docker Build
-run-name: "${{ inputs.pr_number && format('Docker PR #{0}{1}{2}', inputs.pr_number, inputs.nightly && ' nightly' || '', inputs.request_id && format(' (request {0})', inputs.request_id) || '') || '' }}"
+run-name: "${{ inputs.pr_number && format('Docker PR #{0}{1}{2}', inputs.pr_number, inputs.nightly && ' nightly' || inputs.compat && ' compat' || '', inputs.request_id && format(' (request {0})', inputs.request_id) || '') || '' }}"
 
 permissions: {}
 
@@ -38,10 +38,9 @@ on:
   schedule:
     - cron: "5 9 * * *"
 
-# A new PR build replaces the previous one, including requests to tag nightly.
-# Non-PR builds have unique groups and do not cancel each other.
+# Regular and nightly requests replace each other. Compat requests only replace compat.
 concurrency:
-  group: docker-build-${{ inputs.pr_number && format('pr-{0}', inputs.pr_number) || format('run-{0}', github.run_id) }}
+  group: docker-build-${{ inputs.pr_number && format('pr-{0}{1}', inputs.pr_number, inputs.compat && '-compat' || '') || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number != '' }}
 
 env:
@@ -55,10 +54,12 @@ jobs:
     outputs:
       tempo_image_tag: ${{ steps.source.outputs.image_tag || steps.meta-tempo.outputs.version }}
       image_refs: ${{ steps.image-refs.outputs.image_refs }}
+      node_digest: ${{ steps.image-refs.outputs.tempo }}
+      xtask_digest: ${{ steps.image-refs.outputs.tempo-xtask }}
       deferred_tags: ${{ steps.held-tags.outputs.deferred_tags }}
       hold: ${{ steps.hold-tags.outputs.hold }}
       sha: ${{ steps.source.outputs.sha }}
-      short_sha: ${{ steps.source.outputs.short_sha }}
+      revision_tag: ${{ steps.source.outputs.revision_tag }}
       branch: ${{ steps.source.outputs.branch }}
     if: ${{ (github.event_name != 'schedule' || github.repository == 'tempoxyz/tempo') && !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository != 'tempoxyz/tempo') }}
     # Compilation runs on the Depot builders; this runner only waits on bake.
@@ -86,10 +87,16 @@ jobs:
         env:
           BUILD_TAG: ${{ (github.event_name == 'merge_group' || github.event_name == 'pull_request_target') && format('ci-{0}-{1}', github.run_id, github.run_attempt) || '' }}
           PR_NUMBER: ${{ inputs.pr_number }}
+          COMPAT: ${{ inputs.compat || false }}
+          NIGHTLY: ${{ inputs.nightly || false }}
           BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
         with:
           script: |
             const number = process.env.PR_NUMBER || '';
+            const compat = process.env.COMPAT === 'true';
+            if (compat && (!number || context.ref !== 'refs/heads/main' || process.env.NIGHTLY === 'true')) {
+              throw new Error('Compat requires a PR build dispatched on main without nightly tags');
+            }
             const pullRequest = context.payload.pull_request;
             // PR builds use the submitted commit, not GitHub's temporary merge commit.
             let sha = pullRequest?.head.sha || context.sha;
@@ -122,6 +129,7 @@ jobs:
             core.setOutput('image_tag', process.env.BUILD_TAG);
             core.setOutput('sha', sha);
             core.setOutput('short_sha', sha.slice(0, 7));
+            core.setOutput('revision_tag', compat ? `compat-sha-${sha}` : `sha-${sha.slice(0, 7)}`);
             core.setOutput('branch', branch);
             core.setOutput('revision_label', (number || pullRequest) ? `org.opencontainers.image.revision=${sha}` : '');
             await core.summary
@@ -192,9 +200,9 @@ jobs:
             type=raw,value=stable,enable=${{ inputs.pr_number == '' && startsWith(github.ref, 'refs/tags/tempo/v') }}
             type=raw,value=latest,enable=${{ inputs.pr_number == '' && '{{is_default_branch}}' || 'false' }}
             type=edge,branch=main,enable=${{ inputs.pr_number == '' }}
-            type=raw,value=sha-${{ steps.source.outputs.short_sha }},priority=100,enable=${{ steps.source.outputs.image_tag == '' }}
+            type=raw,value=${{ steps.source.outputs.revision_tag }},priority=100,enable=${{ steps.source.outputs.image_tag == '' }}
             type=raw,value=${{ steps.source.outputs.image_tag }},priority=50,enable=${{ steps.source.outputs.image_tag != '' }}
-            type=raw,value=pr-${{ inputs.pr_number }},enable=${{ inputs.pr_number != '' }}
+            type=raw,value=pr-${{ inputs.pr_number }},enable=${{ inputs.pr_number != '' && !inputs.compat }}
 
       - name: Docker metadata for tempo-devnet
         id: meta-tempo-devnet
@@ -216,9 +224,9 @@ jobs:
             type=raw,value=stable,enable=${{ inputs.pr_number == '' && startsWith(github.ref, 'refs/tags/tempo/v') }}
             type=raw,value=latest,enable=${{ inputs.pr_number == '' && '{{is_default_branch}}' || 'false' }}
             type=edge,branch=main,enable=${{ inputs.pr_number == '' }}
-            type=raw,value=sha-${{ steps.source.outputs.short_sha }},priority=100,enable=${{ steps.source.outputs.image_tag == '' }}
+            type=raw,value=${{ steps.source.outputs.revision_tag }},priority=100,enable=${{ steps.source.outputs.image_tag == '' }}
             type=raw,value=${{ steps.source.outputs.image_tag }},priority=50,enable=${{ steps.source.outputs.image_tag != '' }}
-            type=raw,value=pr-${{ inputs.pr_number }},enable=${{ inputs.pr_number != '' }}
+            type=raw,value=pr-${{ inputs.pr_number }},enable=${{ inputs.pr_number != '' && !inputs.compat }}
 
       - name: Docker metadata for tempo-localnet
         id: meta-tempo-localnet
@@ -240,9 +248,9 @@ jobs:
             type=raw,value=stable,enable=${{ inputs.pr_number == '' && startsWith(github.ref, 'refs/tags/tempo/v') }}
             type=raw,value=latest,enable=${{ inputs.pr_number == '' && '{{is_default_branch}}' || 'false' }}
             type=edge,branch=main,enable=${{ inputs.pr_number == '' }}
-            type=raw,value=sha-${{ steps.source.outputs.short_sha }},priority=100,enable=${{ steps.source.outputs.image_tag == '' }}
+            type=raw,value=${{ steps.source.outputs.revision_tag }},priority=100,enable=${{ steps.source.outputs.image_tag == '' }}
             type=raw,value=${{ steps.source.outputs.image_tag }},priority=50,enable=${{ steps.source.outputs.image_tag != '' }}
-            type=raw,value=pr-${{ inputs.pr_number }},enable=${{ inputs.pr_number != '' }}
+            type=raw,value=pr-${{ inputs.pr_number }},enable=${{ inputs.pr_number != '' && !inputs.compat }}
 
       - name: Docker metadata for tempo-xtask
         id: meta-tempo-xtask
@@ -264,9 +272,9 @@ jobs:
             type=raw,value=stable,enable=${{ inputs.pr_number == '' && startsWith(github.ref, 'refs/tags/tempo/v') }}
             type=raw,value=latest,enable=${{ inputs.pr_number == '' && '{{is_default_branch}}' || 'false' }}
             type=edge,branch=main,enable=${{ inputs.pr_number == '' }}
-            type=raw,value=sha-${{ steps.source.outputs.short_sha }},priority=100,enable=${{ steps.source.outputs.image_tag == '' }}
+            type=raw,value=${{ steps.source.outputs.revision_tag }},priority=100,enable=${{ steps.source.outputs.image_tag == '' }}
             type=raw,value=${{ steps.source.outputs.image_tag }},priority=50,enable=${{ steps.source.outputs.image_tag != '' }}
-            type=raw,value=pr-${{ inputs.pr_number }},enable=${{ inputs.pr_number != '' }}
+            type=raw,value=pr-${{ inputs.pr_number }},enable=${{ inputs.pr_number != '' && !inputs.compat }}
 
       - name: Docker metadata for tempo-fuzz
         id: meta-tempo-fuzz
@@ -282,7 +290,7 @@ jobs:
           # replay; the floating fuzz tag moves only with the nightly.
           tags: |
             type=raw,value=fuzz,enable=${{ (inputs.pr_number == '' && github.event_name == 'schedule') || github.event.inputs.nightly == 'true' }}
-            type=raw,value=sha-${{ steps.source.outputs.short_sha }}-fuzz
+            type=raw,value=${{ steps.source.outputs.revision_tag }}-fuzz
 
       - name: Log in to Container Registry
         uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
@@ -438,6 +446,7 @@ jobs:
               echo "No image digest for $target in build metadata" >&2
               exit 1
             fi
+            echo "$target=$digest" >> "$GITHUB_OUTPUT"
             while IFS= read -r repo; do
               [ -n "$repo" ] && refs+=("$repo@$digest")
             done < <(sed -n 's/:[^:/]*$//p' <<< "${!tags_var}" | sort -u)
@@ -482,7 +491,7 @@ jobs:
           TEMPO_DEVNET_TAGS: ${{ steps.meta-tempo-devnet.outputs.tags }}
           TEMPO_LOCALNET_TAGS: ${{ steps.meta-tempo-localnet.outputs.tags }}
           TEMPO_XTASK_TAGS: ${{ steps.meta-tempo-xtask.outputs.tags }}
-          SHORT_SHA: ${{ steps.source.outputs.short_sha }}
+          REVISION_TAG: ${{ steps.source.outputs.revision_tag }}
           COMMIT_SHA: ${{ steps.source.outputs.sha }}
           BRANCH_NAME: ${{ steps.source.outputs.branch }}
           BUILD_OUTCOME: ${{ steps.build-and-push.outcome }}
@@ -513,7 +522,7 @@ jobs:
             echo "| Workflow run | [run #${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |"
             echo "| Workflow run ID | [\`${{ github.run_id }}\`](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |"
             echo "| Job summary | [Build and Push Docker Images](${job_url}) |"
-            echo "| Short SHA tag | \`sha-${SHORT_SHA}\` |"
+            echo "| Revision tag | \`${REVISION_TAG}\` |"
             echo "| Build | \`${BUILD_OUTCOME:-unknown}\` |"
             echo
             echo "## Images"
@@ -627,11 +636,29 @@ jobs:
     needs: [build-and-push, attest, tag-images]
     if: ${{ !cancelled() && needs.build-and-push.result == 'success' && (needs.attest.result == 'success' || needs.attest.result == 'skipped') && (needs.tag-images.result == 'success' || needs.tag-images.result == 'skipped') && github.repository == 'tempoxyz/tempo' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
+      attestations: write
       id-token: write # secure-runner
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+
+      # Bind the PR revision to the push receipts without giving PR images release provenance.
+      - name: Record compat bundle inputs
+        if: inputs.compat
+        env:
+          SHA: ${{ needs.build-and-push.outputs.sha }}
+          NODE: ${{ needs.build-and-push.outputs.node_digest }}
+          XTASK: ${{ needs.build-and-push.outputs.xtask_digest }}
+        run: printf '%s\n' "$SHA" "$NODE" "$XTASK" > compat-images
+      - name: Attest compat bundle inputs
+        if: inputs.compat
+        uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4.1.0
+        with:
+          subject-path: compat-images
+          predicate-type: https://tempo.xyz/attestations/compat/v1
+          predicate: '{}'
 
       # Network E2E dispatches its own suite; the generic event starts three others.
       - name: Publish event (sha tag)
@@ -644,7 +671,7 @@ jobs:
           RUNNER_TEMP: ${{ runner.temp }}
           GH_REPO: ${{ github.repository }}
           COMPAT: ${{ inputs.compat || false }}
-          SHORT_SHA: ${{ needs.build-and-push.outputs.short_sha }}
+          REVISION_TAG: ${{ needs.build-and-push.outputs.revision_tag }}
           COMMIT_SHA: ${{ needs.build-and-push.outputs.sha }}
           BRANCH_NAME: ${{ needs.build-and-push.outputs.branch }}
         run: |
@@ -662,7 +689,7 @@ jobs:
               \"repository\": \"${GH_REPO}\",
               \"event\": \"registry_package\",
               \"data\": {
-                \"tag\": \"sha-${SHORT_SHA}\",
+                \"tag\": \"${REVISION_TAG}\",
                 \"compat\": ${COMPAT},
                 \"sha\": \"${COMMIT_SHA}\",
                 \"branch\": \"${BRANCH_NAME}\"
