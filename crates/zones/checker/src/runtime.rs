@@ -4,8 +4,7 @@ use std::{collections::BTreeSet, future::Future, time::Duration};
 
 use alloy_consensus::BlockHeader as _;
 use alloy_eips::BlockNumHash;
-use alloy_provider::{DynProvider, Provider as _, ProviderBuilder};
-use alloy_rpc_client::{ConnectionConfig, RpcClient, WebSocketConfig};
+use alloy_provider::DynProvider;
 use futures::{StreamExt as _, TryStreamExt as _, future};
 use reth_chainspec::ChainSpecProvider;
 use reth_exex::{ExExContext, ExExHead, ExExNotification};
@@ -15,7 +14,6 @@ use reth_storage_api::{BlockHashReader as _, StateProviderFactory};
 use tempo_alloy::TempoNetwork;
 use tempo_chainspec::spec::TempoHardforks;
 use tempo_primitives::{TempoPrimitives, TempoReceipt};
-use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
 
 use crate::{
     AttemptError, CheckerConfig,
@@ -205,28 +203,15 @@ where
 }
 
 async fn connect(url: &str) -> eyre::Result<DynProvider<TempoNetwork>> {
-    let provider = retry_transient(
+    retry_transient(
         || async {
-            let client = RpcClient::builder()
-                .connect_with_config(url, rpc_connection_config())
+            zone_l1::rpc::connect_provider(url, None)
                 .await
-                .map_err(classify_rpc_error)?;
-            Ok(ProviderBuilder::new_with_network::<TempoNetwork>()
-                .connect_client(client)
-                .erased())
+                .map_err(classify_rpc_error)
         },
         "Tempo RPC connection",
     )
-    .await?;
-    Ok(provider)
-}
-
-fn rpc_connection_config() -> ConnectionConfig {
-    ConnectionConfig::new().with_ws_config(
-        WebSocketConfig::default()
-            .max_frame_size(Some(MAX_WS_FRAME_AND_MESSAGE_SIZE))
-            .max_message_size(Some(MAX_WS_FRAME_AND_MESSAGE_SIZE)),
-    )
+    .await
 }
 
 /// Retry transient failures up to the acquisition bound.

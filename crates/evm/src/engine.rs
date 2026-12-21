@@ -39,7 +39,20 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
         let mut conversion_cost = 0;
 
         for (idx, tx) in block.body().transactions.iter().enumerate() {
-            conversion_cost += recovery_cost(tx);
+            // Sender recovery also verifies the owner approvals of the inline key authorization.
+            conversion_cost +=
+                tx.as_aa().map_or(1, |aa| {
+                    aa.signature()
+                        .primitive_signatures()
+                        .iter()
+                        .chain(aa.tx().key_authorization.iter().flat_map(|authorization| {
+                            authorization.signature().primitive_signatures()
+                        }))
+                        .map(|signature| {
+                            (signature.base_verification_gas() / SECP256K1_VERIFY_GAS) as usize
+                        })
+                        .sum()
+                });
             if tx.is_expiring_nonce() {
                 transactions.push((idx, Some(expiring_nonce_idx)));
                 expiring_nonce_idx += 1;
@@ -60,24 +73,6 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
             conversion_cost,
         ))
     }
-}
-
-/// Signature recovery cost of `tx`, in secp256k1 recoveries: its signature and the owner
-/// approvals of its inline key authorization, which sender recovery also verifies.
-fn recovery_cost(tx: &TempoTxEnvelope) -> usize {
-    tx.as_aa().map_or(1, |aa| {
-        let grant = aa
-            .tx()
-            .key_authorization
-            .as_ref()
-            .map(|authorization| authorization.signature().primitive_signatures());
-        aa.signature()
-            .primitive_signatures()
-            .iter()
-            .chain(grant.into_iter().flatten())
-            .map(|signature| (signature.base_verification_gas() / SECP256K1_VERIFY_GAS) as usize)
-            .sum()
-    })
 }
 
 /// A [`reth_evm::execute::ExecutableTxFor`] implementation that contains a pointer to the

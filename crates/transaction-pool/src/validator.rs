@@ -665,6 +665,17 @@ where
         // Cache the resolved fee token from EVM validation for pool maintenance.
         transaction.set_resolved_fee_token(fee_token);
 
+        // Execution debits this token even when it is resolved from state and the transaction
+        // does not name it.
+        if self.address_filter.contains(&fee_token.address()) {
+            return TransactionValidationOutcome::Invalid(
+                transaction,
+                InvalidPoolTransactionError::other(TempoPoolTransactionError::AddressCheck {
+                    address: fee_token.address(),
+                }),
+            );
+        }
+
         // Pool-only key-expiry checks: reject keychain txs whose key expires too soon
         // (within AA_VALID_BEFORE_MIN_SECS of tip timestamp) or at or before `valid_after`,
         // since such a transaction can never execute.
@@ -1388,6 +1399,34 @@ mod tests {
                     err.downcast_other_ref::<TempoPoolTransactionError>(),
                     Some(TempoPoolTransactionError::AddressCheck { address })
                         if *address == authority
+                ));
+            }
+            _ => panic!("Expected Invalid outcome with address check error, got: {outcome:?}"),
+        }
+    }
+
+    #[test_case(Some(PATH_USD_ADDRESS))]
+    #[test_case(None)]
+    #[tokio::test]
+    async fn address_filter_checks_resolved_fee_token(fee_token: Option<Address>) {
+        let mut builder = TxBuilder::aa(Address::random());
+        if let Some(fee_token) = fee_token {
+            builder = builder.fee_token(fee_token);
+        }
+        let transaction = builder.build();
+        let validator = setup_validator(&transaction, 1)
+            .with_address_filter(AddressFilter::new([PATH_USD_ADDRESS]));
+
+        let outcome = validator
+            .validate_transaction(TransactionOrigin::External, transaction)
+            .await;
+
+        match outcome {
+            TransactionValidationOutcome::Invalid(_, ref err) => {
+                assert!(matches!(
+                    err.downcast_other_ref::<TempoPoolTransactionError>(),
+                    Some(TempoPoolTransactionError::AddressCheck { address })
+                        if *address == PATH_USD_ADDRESS
                 ));
             }
             _ => panic!("Expected Invalid outcome with address check error, got: {outcome:?}"),

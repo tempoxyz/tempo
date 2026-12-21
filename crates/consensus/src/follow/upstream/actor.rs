@@ -21,7 +21,9 @@ use rand_08::Rng as _;
 use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_primitives_traits::{SealedBlock, SealedOrRecoveredBlock};
 use tempo_alloy::TempoNetwork;
-use tempo_node::rpc::consensus::{CertifiedBlock, Event, Query, TempoConsensusApiClient};
+use tempo_node::rpc::consensus::{
+    CertifiedBlock, ErrorCode, Event, Query, TempoConsensusApiClient,
+};
 use tempo_primitives::{TempoHeader, TempoTxEnvelope};
 use tempo_telemetry_util::display_duration;
 use tokio::{
@@ -544,10 +546,20 @@ async fn get_finalization(
     client: RootProvider<TempoNetwork>,
     height: Height,
 ) -> eyre::Result<Option<CertifiedBlock>> {
-    TempoConsensusApiClient::get_finalization(&client, Query::Height(height.get()))
-        .await
-        .map(Some)
-        .wrap_err("failed getting finalization")
+    match TempoConsensusApiClient::get_finalization(&client, Query::Height(height.get())).await {
+        Ok(block) => Ok(Some(block)),
+        Err(error)
+            if error.as_error_resp().is_some_and(|response| {
+                response.code == ErrorCode::ServiceUnavailable as i64
+                    && matches!(response.try_data_as::<String>(), Some(Ok(data)) if data == "certificate")
+            }) =>
+        {
+            // A block finalized through a descendant may not have its own certificate.
+            warn!("upstream has no finalization certificate at this height");
+            Ok(None)
+        }
+        Err(error) => Err(error).wrap_err("failed getting finalization"),
+    }
 }
 
 /// Fetches a full consensus block from the upstream node.
@@ -586,14 +598,59 @@ async fn get_block(
 mod tests {
     use super::{super::ingress::Message, *};
     use alloy_primitives::B256;
+    use alloy_transport::TransportError;
     use commonware_runtime::{Runner as _, deterministic};
+    use jsonrpsee::types::ErrorObjectOwned;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use test_case::test_case;
 
     struct DropGuard(Arc<AtomicBool>);
 
     impl Drop for DropGuard {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test_case(ErrorCode::ServiceUnavailable as i32, "certificate", true)]
+    #[test_case(ErrorCode::ServiceUnavailable as i32, "block", false)]
+    #[test_case(-32603, "certificate", false)]
+    #[tokio::test]
+    async fn finalization_lookup_handles_missing_certificate(code: i32, data: &str, missing: bool) {
+        let mut module = jsonrpsee::RpcModule::new(());
+        let error = ErrorObjectOwned::owned(code, "finalization lookup failed", Some(data));
+        module
+            .register_method("consensus_getFinalization", move |_, _| {
+                Err::<CertifiedBlock, _>(error.clone())
+            })
+            .unwrap();
+        let server = jsonrpsee::server::Server::builder()
+            .build("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = server.local_addr().unwrap();
+        let _handle = server.start(module);
+
+        let connector = WebSocketConnector::new(format!("ws://{addr}").parse().unwrap());
+        let (_, client) = connector.connect(0).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.unwrap().get_finalization(Height::new(1)),
+        )
+        .await
+        .unwrap();
+
+        if missing {
+            assert!(result.unwrap().is_none());
+        } else {
+            let error = result.unwrap_err();
+            let response = error
+                .downcast_ref::<TransportError>()
+                .unwrap()
+                .as_error_resp()
+                .unwrap();
+            assert_eq!(response.code, i64::from(code));
+            assert_eq!(response.try_data_as::<String>().unwrap().unwrap(), data);
         }
     }
 
