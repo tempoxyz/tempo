@@ -1,4 +1,4 @@
-//! The index from state key to the transactions that read it.
+//! The lists of transactions that read each key.
 
 #[cfg(verus_keep_ghost)]
 use crate::lemmas::lemma_push_to_set;

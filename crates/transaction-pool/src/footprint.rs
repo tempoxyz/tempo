@@ -10,10 +10,10 @@ use reth_evm::{
     cached::{AccountInfo, Bytecode},
 };
 use reth_trie_common::bundle_state::BundleAccount;
-use std::{cell::RefCell, marker::PhantomData};
-use tempo_transaction_pool_core::{External, Key, MapState, Pool, Read, StateReader, TxId};
+use std::cell::RefCell;
+use tempo_transaction_pool_core::{FootprintIndex, Key, TxId};
 
-/// Interned keys below this count are never swept.
+/// Below this many keys, keys no transaction reads are kept.
 const MIN_KEY_SWEEP_THRESHOLD: usize = 1024;
 
 /// How the pool uses the reads recorded during validation.
@@ -79,16 +79,13 @@ impl<DB: Database> Database for RecordingDb<'_, DB> {
     }
 }
 
-/// Maps recorded reads onto the verified footprint index.
+/// Finds the pooled transactions that read state a block changed.
 ///
-/// The index works on integer keys and values. Each [`StateKey`] read by a tracked transaction
-/// is interned to a key, and a key's value is the number of the update that last changed it, so
-/// a recorded read holds exactly while its key has not changed since.
+/// The verified [`FootprintIndex`] works on integer keys and ids, so each [`StateKey`] read by
+/// a tracked transaction is given a key and each tracked transaction an id.
 pub(crate) struct FootprintTracker {
     /// Verified index from key to the transactions that read it.
-    index: Pool<External<TxHash>>,
-    /// The update that last changed each key; absent keys read as zero.
-    versions: MapState,
+    index: FootprintIndex,
     /// Keys of the state read by tracked transactions.
     keys: HashMap<StateKey, Key>,
     /// Index ids of tracked transactions.
@@ -99,24 +96,19 @@ pub(crate) struct FootprintTracker {
     last_key: Key,
     /// Next index id to hand out.
     next_id: TxId,
-    /// Number of state changes applied.
-    update: u64,
-    /// Interned key count at which keys no transaction reads are dropped.
+    /// Key count at which keys no transaction reads are dropped.
     sweep_at: usize,
 }
 
 impl FootprintTracker {
     pub(crate) fn new() -> Self {
-        let versions = MapState::new();
         Self {
-            index: Pool::new(External(PhantomData), &versions),
-            versions,
+            index: FootprintIndex::new(),
             keys: HashMap::default(),
             ids: B256Map::default(),
             hashes: HashMap::default(),
             last_key: 0,
             next_id: 0,
-            update: 0,
             sweep_at: MIN_KEY_SWEEP_THRESHOLD,
         }
     }
@@ -164,63 +156,50 @@ impl FootprintTracker {
     }
 
     fn track(&mut self, hash: TxHash, footprint: &[StateKey]) {
-        let reads = footprint
+        let keys = footprint
             .iter()
             .map(|state_key| {
-                let key = *self.keys.entry(*state_key).or_insert_with(|| {
+                *self.keys.entry(*state_key).or_insert_with(|| {
                     self.last_key += 1;
                     self.last_key
-                });
-                Read::Eq {
-                    key,
-                    val: self.versions.get(key),
-                }
+                })
             })
             .collect();
         let id = self.next_id;
         self.next_id += 1;
-        // The reads were just stamped with the current versions, so they hold.
-        let added = self.index.add_recorded(id, hash, reads, &self.versions);
+        // The id is fresh, so the index takes it.
+        let added = self.index.add(id, keys);
         debug_assert!(added);
         self.ids.insert(hash, id);
         self.hashes.insert(id, hash);
     }
 
-    /// Applies a state change and returns the tracked transactions that read any of the
-    /// `changed` state. They are no longer tracked.
+    /// Returns the tracked transactions that read any of the `changed` state. They are no
+    /// longer tracked.
     pub(crate) fn on_state_change(
         &mut self,
         changed: impl IntoIterator<Item = StateKey>,
     ) -> Vec<TxHash> {
-        self.update += 1;
-        let mut changed_keys = Vec::new();
-        for state_key in changed {
-            if let Some(key) = self.keys.get(&state_key) {
-                self.versions.set(*key, self.update);
-                changed_keys.push(*key);
-            }
-        }
-        if self.keys.len() > self.sweep_at {
-            // Dropping a key resets its version, which the index must see as a change.
-            self.keys.retain(|_, key| {
-                let read = self.index.has_deps(*key);
-                if !read {
-                    self.versions.unset(*key);
-                    changed_keys.push(*key);
-                }
-                read
-            });
-            self.sweep_at = (self.keys.len() * 2).max(MIN_KEY_SWEEP_THRESHOLD);
-        }
-        self.index
-            .take_stale(&changed_keys, &self.versions)
+        // State no tracked transaction read has no key and no readers.
+        let changed_keys: Vec<Key> = changed
+            .into_iter()
+            .filter_map(|state_key| self.keys.get(&state_key).copied())
+            .collect();
+        let stale = self
+            .index
+            .take_stale(&changed_keys)
             .into_iter()
             .filter_map(|id| {
                 let hash = self.hashes.remove(&id)?;
                 self.ids.remove(&hash);
                 Some(hash)
             })
-            .collect()
+            .collect();
+        if self.keys.len() > self.sweep_at {
+            self.keys.retain(|_, key| self.index.has_readers(*key));
+            self.sweep_at = (self.keys.len() * 2).max(MIN_KEY_SWEEP_THRESHOLD);
+        }
+        stale
     }
 }
 
