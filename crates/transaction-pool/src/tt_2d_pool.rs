@@ -812,7 +812,16 @@ impl AA2dPool {
     #[expect(clippy::mutable_key_type)]
     pub(crate) fn best_transactions_with_base_fee(&self, base_fee: u64) -> BestAA2dTransactions {
         let expiring_nonce_order = if base_fee == self.base_fee {
-            self.expiring_nonce_eviction_order.clone()
+            // Keys that cannot pay the base fee sort first and are never yielded, so skip them.
+            // Cloning is cheaper than collecting when there is nothing to skip.
+            match self.expiring_nonce_eviction_order.first() {
+                Some(first) if *first.priority() == Priority::None => self
+                    .expiring_nonce_eviction_order
+                    .range(EvictionOrderKey::new(Priority::Value(0), u64::MAX)..)
+                    .cloned()
+                    .collect(),
+                _ => self.expiring_nonce_eviction_order.clone(),
+            }
         } else {
             self.expiring_nonce_txs
                 .values()
@@ -6747,6 +6756,40 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(hashes, vec![valid_hash]);
+    }
+
+    #[test]
+    fn test_best_transactions_skips_unpayable_expiring_nonce_keys() {
+        let mut pool = AA2dPool::default();
+        let base_fee = TEMPO_T1_BASE_FEE + 10_000_000_000;
+        pool.set_base_fee(base_fee);
+
+        let underpriced = (0..3).map(|_| {
+            TxBuilder::aa(Address::random())
+                .nonce_key(U256::MAX)
+                .max_fee(u128::from(base_fee - 1))
+                .build()
+        });
+        // Pays exactly the base fee, so its key is the lowest payable one, `Priority::Value(0)`.
+        let valid = TxBuilder::aa(Address::random())
+            .nonce_key(U256::MAX)
+            .max_fee(u128::from(base_fee))
+            .build();
+        let valid_hash = *valid.hash();
+        for tx in underpriced.chain([valid]) {
+            pool.add_transaction(
+                Arc::new(wrap_valid_tx(tx, TransactionOrigin::Local)),
+                0,
+                TempoHardfork::T1,
+            )
+            .unwrap();
+        }
+
+        let best = pool.best_transactions();
+
+        assert_eq!(pool.expiring_nonce_eviction_order.len(), 4);
+        assert_eq!(best.expiring_nonce_order.len(), 1);
+        assert_eq!(best.map(|tx| *tx.hash()).collect::<Vec<_>>(), [valid_hash]);
     }
 
     #[test]

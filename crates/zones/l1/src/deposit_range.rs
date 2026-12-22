@@ -56,6 +56,7 @@ impl DepositQueuePosition {
                     DepositMade::SIGNATURE_HASH,
                     WithdrawalBounceBack::SIGNATURE_HASH,
                     VirtualDepositMade::SIGNATURE_HASH,
+                    SymmetricDepositMade::SIGNATURE_HASH,
                 ])
                 .select(from..=to)
                 .chunked()
@@ -68,6 +69,7 @@ impl DepositQueuePosition {
                     ZonePortalEvents::DepositMade(event) => event.depositNumber,
                     ZonePortalEvents::WithdrawalBounceBack(event) => event.depositNumber,
                     ZonePortalEvents::VirtualDepositMade(event) => event.depositNumber,
+                    ZonePortalEvents::SymmetricDepositMade(event) => event.depositNumber,
                     // TODO: match against forced exits when added
                     _ => continue,
                 };
@@ -135,6 +137,7 @@ pub fn range_len(
 mod tests {
     use super::*;
     use alloy_primitives::Bytes;
+    use alloy_provider::ProviderBuilder;
     use alloy_sol_types::SolCall as _;
     use alloy_transport::mock::Asserter;
     use test_case::test_case;

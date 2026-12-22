@@ -31,8 +31,8 @@ pub mod version;
 pub mod state_bloat;
 
 pub use deposit_allowlist::{
-    DepositAllowlist, DepositAllowlistAdmin, DepositAllowlistError, DepositAllowlistSnapshot,
-    SequencerAllowlistStatus,
+    DepositAdmission, DepositAllowlist, DepositAllowlistAdmin, DepositAllowlistError,
+    DepositAllowlistSnapshot, SequencerAllowlistStatus,
 };
 pub use engine::{EngineExit, ProductionPermit, ZoneEngine};
 pub use node::{ZoneExecutorBuilder, ZoneNode, ZoneRedactedRpcConfig, ZoneSequencerAddOnsConfig};

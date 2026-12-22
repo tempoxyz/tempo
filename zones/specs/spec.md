@@ -588,6 +588,8 @@ If any step fails (invalid proof, GCM tag mismatch, or invalid decrypted plainte
 
 Every encrypted deposit must be processed with exactly one `DecryptionData` entry, consumed in deposit order. The inbox always performs the Chaum-Pedersen and AES-GCM verification; missing or extra decryption entries make `advanceTempo()` revert. There is no sequencer-supplied accept/reject decision.
 
+**Exception: TIP-1196 symmetric deposits.** From T15, a `SymmetricDeposit` entry is opened by the sequencer instead: each one takes exactly one `SymmetricOpening`, consumed in deposit order independently of `decryptions`. With `opened = false` (every other field zero) the deposit bounces to `tempoRefundRecipient` without a mint, and the inbox cannot check whether the ciphertext could have been opened, so the sequencer can bounce a symmetric deposit. An opened entry must match the deposit's tag over the zone chain ID, blind, recipient and memo or `advanceTempo()` reverts, so the sequencer still cannot redirect one. ECIES deposits keep the rule above.
+
 The Chaum-Pedersen proof also prevents griefing. Without it, a user could submit garbage ciphertext that the sequencer cannot decrypt and cannot prove invalid, blocking the chain. The proof lets the sequencer demonstrate correct shared secret derivation, and the GCM tag failure then proves the ciphertext itself was invalid.
 
 ```mermaid
@@ -1051,6 +1053,8 @@ The RPC uses a default-deny model. Any method not explicitly listed returns `-32
 
 **Recipient- or creator-scoped.** `zone_deriveDepositAddresses` derives TIP-1094 deposit addresses only for a master ID whose recipient or registration-named creator is the authenticated account, from the last settled zone block. The response names the master ID's recipient and creator.
 
+**Unauthenticated.** `zone_issueDepositCodes` issues up to 256 TIP-1196 symmetric deposit codes for a recipient and memo. It is the only method served without an authorization token, over HTTP only, and the node rate-limits those requests per client IP (IPv6 by /64) under a global cap. A depositor checks each code's tag against the requested recipient and memo before using it. Once the issuance key version's planned expiry has passed, the node refuses to issue codes (internal error) until the operator rotates the issuance version; held versions, expired or not, still open deposits.
+
 Fee quotes are caller-independent: `eth_gasPrice` returns the fixed T1 gas price and `eth_maxPriorityFeePerGas` returns `0`.
 
 **Readable accounts.** A caller may read an account's balance, nonce, the transactions it sent and its logs, at any block or `pending`, when it is the account or, from T15, when `ZoneIdentity.canRead` allows it at the latest block. Removing a reader or replacing an org admin therefore also revokes their reads of earlier blocks. Replacing an org admin keeps the org's readers. Data the caller may not read gets the same response as missing data.
@@ -1059,9 +1063,9 @@ Fee quotes are caller-independent: `eth_gasPrice` returns the fixed T1 gas price
 
 - `eth_getBalance`, `eth_getTransactionCount`: return `0x0` for accounts the caller may not read (no error, to avoid leaking account existence).
 - `eth_getTransactionByHash`, `eth_getTransactionReceipt`: return `null` if the caller may not read the sender. A receipt's logs are filtered as for the sender.
-- `eth_sendRawTransaction`, `eth_sendRawTransactionSync`: reject if the transaction sender does not match the authenticated account.
-- `eth_fillTransaction`: fills but does not sign an unsigned transaction, with the same authenticated `from` enforcement as simulation methods.
-- `eth_call`, `eth_estimateGas`: `from` must equal the authenticated account. Account-indexed reads are then protected by the execution-level access controls described in [Privacy Modifications](#privacy-modifications), including for nested calls. At a block other than `latest` or `pending`, the call fails with `Unauthorized()` if it makes a read through `ZoneIdentity.canRead` that the latest block denies, like the methods above, even a read that would not revert, such as `canRead` itself. State override sets and block override objects are rejected.
+- `eth_sendRawTransaction`, `eth_sendRawTransactionSync`: reject unless the caller may read the transaction sender, so the sender or, from T15, its org's admin or readers can submit it. A sync receipt's logs are filtered as for the sender.
+- `eth_fillTransaction`: fills but does not sign an unsigned transaction, with the same authenticated `from` enforcement as `eth_call` / `eth_estimateGas`.
+- `eth_call`, `eth_estimateGas`: `from` must equal the authenticated account or, from T15, a readable member allowed by `ZoneIdentity.canRead` at the latest block when no target is `ZoneIdentity` (all other targets are safe; `ZoneIdentity` could otherwise impersonate org admins and reveal other orgs). Delegated simulations reject non-marker `feePayerSignature` values, only allow `latest` or `pending` (pinned to the checked block; other blocks are rejected with `-32602`), and fail with `Unauthorized()` if the simulated sender makes a delegated read through `ZoneIdentity.canRead`, so delegation is never transitive. Account-indexed reads are then protected by the execution-level access controls described in [Privacy Modifications](#privacy-modifications), including for nested calls. At a block other than `latest` or `pending`, the call fails with `Unauthorized()` if it makes a read through `ZoneIdentity.canRead` that the latest block denies, like the methods above, even a read that would not revert, such as `canRead` itself. State override sets and block override objects are rejected.
 - `eth_getLogs`, `eth_getFilterLogs`, `eth_getFilterChanges`: filtered to TIP-20 and withdrawal request events where one account the caller may read is a relevant party, or to the `ZoneIdentity` events of one org the caller may read (see [Event Filtering](#event-filtering)).
 - `eth_newFilter`, `eth_newBlockFilter`, `eth_uninstallFilter`: allowed. Only the account that created a filter can poll or uninstall it. A log filter is scoped to one account or org like `eth_getLogs`, and read access is rechecked on every poll.
 
@@ -1135,6 +1139,7 @@ operator RPC transports and the authenticated redacted RPC.
 | `zone_getEncryptionKey` | Operator RPC and authenticated redacted RPC | Returns the active sequencer encryption key at the current Tempo L1 head |
 | `zone_deriveDepositAddresses` | Authenticated redacted RPC only | Returns TIP-1094 deposit addresses, with the master ID's recipient and creator, for a master ID whose recipient or creator is the caller and up to 1024 user tags, using the registry and key versions at the zone block the portal last settled |
 | `zone_estimateWithdrawalFee` | Authenticated redacted RPC only | Simulates a withdrawal's callback on Tempo and returns the callback gas limit it needs with the withdrawal fee for it |
+| `zone_issueDepositCodes` | Redacted RPC, unauthenticated and rate-limited | Returns 1 to 256 TIP-1196 symmetric deposit codes (`c0`, `c1`, `tag`, `blind`) for a recipient and memo under the current issuance key version, with the zone ID, zone chain ID, key version and its planned expiry. Refuses once that expiry has passed. Disabled when the node has no symmetric deposit key file |
 
 `zone_getEncryptionKey` reads the active key directly from the portal at the current Tempo L1 head.
 Its response is:
@@ -1178,8 +1183,8 @@ Authentication failures are HTTP errors with an empty body, not JSON-RPC errors:
 
 | Code | Message | When |
 |------|---------|------|
-| `-32003` | Transaction rejected | Sender mismatch on `eth_sendRawTransaction` |
-| `-32004` | Account mismatch | `from` mismatch on `eth_call` / `eth_estimateGas` |
+| `-32003` | Transaction rejected | Caller may not read the sender on `eth_sendRawTransaction` |
+| `-32004` | Account mismatch | Unauthorized `from` or disallowed delegated simulation on `eth_call` / `eth_estimateGas` / `eth_fillTransaction` |
 | `-32005` | Sequencer only | Full block transactions require the unrestricted operator RPC |
 | `-32006` | Method disabled | WebSocket subscription kind is not available on zones |
 | `-32601` | Method not found | Method is not exposed by the redacted RPC allowlist |

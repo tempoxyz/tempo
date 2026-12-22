@@ -1,7 +1,10 @@
 //! ZoneIdentity policy across the T14 to T15 transition and through settlement on a local L1.
 
-use alloy::network::Ethereum;
+use alloy::network::{
+    Ethereum, EthereumWallet, NetworkTransactionBuilder as _, TransactionBuilder as _,
+};
 use alloy_consensus::BlockHeader as _;
+use alloy_eips::eip2718::Encodable2718 as _;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_provider::{DynProvider, PendingTransactionBuilder, Provider, ProviderBuilder};
 use alloy_rpc_types_eth::{Log, TransactionRequest};
@@ -273,6 +276,70 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         .await?;
     assert!(before.is_empty(), "ZoneIdentity must not exist before T15");
 
+    let chain_id = zone.provider().get_chain_id().await?;
+    let config = zone_node::rpc::RedactedRpcConfig {
+        listen_addr: ([127, 0, 0, 1], 0).into(),
+        zone_id: 0,
+        chain_id,
+        max_auth_token_validity: zone_node::rpc::auth::DEFAULT_MAX_AUTH_TOKEN_VALIDITY,
+        max_response_size: 16 * 1024 * 1024,
+        zone_portal: Address::ZERO,
+    };
+    let redacted = start_redacted_rpc_url(&zone, config).await?;
+    let rpc = async |index: u32, method: &str, params: serde_json::Value| {
+        let token = build_auth_token(&signer_at(index), 0, chain_id);
+        eyre::Ok(
+            reqwest::Client::new()
+                .post(redacted.as_str())
+                .header("x-authorization-token", token)
+                .json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": method,
+                    "params": params,
+                    "id": 1
+                }))
+                .send()
+                .await?
+                .json::<serde_json::Value>()
+                .await?,
+        )
+    };
+    let signed_by_alice = async || {
+        let transfer = ITIP20::transferCall {
+            to: carol.address,
+            amount: U256::ONE,
+        };
+        let envelope = TransactionRequest::default()
+            .to(PATH_USD_ADDRESS)
+            .input(Bytes::from(transfer.abi_encode()).into())
+            .nonce(
+                alice
+                    .provider
+                    .get_transaction_count(alice.address)
+                    .pending()
+                    .await?,
+            )
+            .gas_limit(WITHDRAWAL_TX_GAS)
+            .gas_price(u128::from(TEMPO_T0_BASE_FEE))
+            .with_chain_id(chain_id)
+            .build(&EthereumWallet::from(signer_at(163)))
+            .await?;
+        eyre::Ok((*envelope.tx_hash(), Bytes::from(envelope.encoded_2718())))
+    };
+    let assert_submit_rejected = async |index: u32, raw: &Bytes| {
+        for method in ["eth_sendRawTransaction", "eth_sendRawTransactionSync"] {
+            let body = rpc(index, method, serde_json::json!([raw])).await?;
+            assert_eq!(body["error"]["code"], -32003, "{method} as {index}: {body}");
+            assert_eq!(
+                body["error"]["message"], "Transaction rejected",
+                "{method} as {index}: {body}"
+            );
+        }
+        eyre::Ok(())
+    };
+    // Before T15 nobody but the sender may submit.
+    assert_submit_rejected(170, &signed_by_alice().await?.1).await?;
+
     // Approve the outbox while transfers need no edge, for the withdrawals below.
     let approve = alice
         .send(
@@ -332,8 +399,8 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
             .await?;
         assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
     }
-    for (org, admin) in org_admins {
-        assert_eq!(registrar.identity().orgAdmin(org).call().await?, admin);
+    for (org, admin) in [(org_a, &admin_a), (org_b, &admin_b)] {
+        assert_eq!(admin.identity().orgAdmin(org).call().await?, admin.address);
     }
     // Only the registrar creates orgs.
     let create = IZoneIdentity::createOrgCall {
@@ -358,7 +425,7 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
     }
     assert_eq!(alice.identity().orgOf(alice.address).call().await?, org_a);
-    // Membership is private to the account, its org's admin and the registrar.
+    // Membership is private to the account and its org's admin and readers.
     let org_of = IZoneIdentity::orgOfCall {
         account: alice.address,
     };
@@ -560,34 +627,6 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         assert_eq!(reader.identity().canRead(account).call().await?, allowed);
     }
 
-    let chain_id = zone.provider().get_chain_id().await?;
-    let config = zone_node::rpc::RedactedRpcConfig {
-        listen_addr: ([127, 0, 0, 1], 0).into(),
-        zone_id: 0,
-        chain_id,
-        max_auth_token_validity: zone_node::rpc::auth::DEFAULT_MAX_AUTH_TOKEN_VALIDITY,
-        max_response_size: 16 * 1024 * 1024,
-        zone_portal: Address::ZERO,
-    };
-    let redacted = start_redacted_rpc_url(&zone, config).await?;
-    let rpc = async |index: u32, method: &str, params: serde_json::Value| {
-        let token = build_auth_token(&signer_at(index), 0, chain_id);
-        eyre::Ok(
-            reqwest::Client::new()
-                .post(redacted.as_str())
-                .header("x-authorization-token", token)
-                .json(&serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": method,
-                    "params": params,
-                    "id": 1
-                }))
-                .send()
-                .await?
-                .json::<serde_json::Value>()
-                .await?,
-        )
-    };
     let read = async |index: u32, method: &str, account: Address, block: &str| {
         let body = rpc(index, method, serde_json::json!([account, block])).await?;
         eyre::Ok(serde_json::from_value::<U256>(body["result"].clone())?)
@@ -838,6 +877,269 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         assert_call(method, 162, &before_reader, &allowance, false).await?;
     }
 
+    // A reader or org admin simulates as a member it can read, at latest/pending only.
+    let transfer_to_carol = (
+        PATH_USD_ADDRESS,
+        Bytes::from(
+            ITIP20::transferCall {
+                to: carol.address,
+                amount: U256::from(1),
+            }
+            .abi_encode(),
+        ),
+    );
+    let withdraw_to_offramp = (
+        ZONE_OUTBOX_ADDRESS,
+        Bytes::from(withdraw(offramp).abi_encode()),
+    );
+    let pending_withdrawals = (
+        ZONE_OUTBOX_ADDRESS,
+        Bytes::from(IZoneOutbox::getPendingWithdrawalsCall {}.abi_encode()),
+    );
+    let simulate_as =
+        async |method: &str, index: u32, from: Address, (to, input): &(Address, Bytes)| {
+            let call = serde_json::json!({ "from": from, "to": to, "input": input });
+            rpc(index, method, serde_json::json!([call, "latest"])).await
+        };
+    for method in ["eth_call", "eth_estimateGas"] {
+        for call in [&balance, &transfer_to_carol, &withdraw_to_offramp] {
+            for (index, code) in [(170, None), (161, None), (162, Some(-32004))] {
+                let body = simulate_as(method, index, alice.address, call).await?;
+                assert_eq!(
+                    body["error"]["code"].as_i64(),
+                    code,
+                    "{method} as Alice by signer {index}: {body}"
+                );
+            }
+        }
+        // ZoneIdentity stays bound to the authenticated caller.
+        let body = simulate_as(method, 170, alice.address, &can_read).await?;
+        assert_eq!(
+            body["error"]["code"].as_i64(),
+            Some(-32004),
+            "{method} ZoneIdentity as Alice: {body}"
+        );
+        // System-only outbox views revert inside the precompile without RPC selector matching.
+        let only_sequencer = Bytes::from(IZoneOutbox::OnlySequencer::SELECTOR).to_string();
+        let body = simulate_as(method, 170, alice.address, &pending_withdrawals).await?;
+        assert_eq!(
+            body["error"]["data"].as_str(),
+            Some(only_sequencer.as_str()),
+            "{method} system-only outbox view as Alice: {body}"
+        );
+        // A real feePayerSignature on a delegated simulation is rejected with -32004.
+        let sponsored = serde_json::json!({
+            "from": alice.address,
+            "to": withdraw_to_offramp.0,
+            "input": withdraw_to_offramp.1,
+            "feePayerSignature": { "r": "0x1", "s": "0x1", "v": "0x1b" },
+        });
+        let body = rpc(170, method, serde_json::json!([sponsored, "latest"])).await?;
+        assert_eq!(
+            body["error"]["code"].as_i64(),
+            Some(-32004),
+            "{method} sponsored delegated simulation as Alice: {body}"
+        );
+        // Delegated simulations allow pending and reject earlier blocks with -32602.
+        let delegated_balance = serde_json::json!({
+            "from": alice.address,
+            "to": balance.0,
+            "input": balance.1,
+        });
+        let pending_body = rpc(
+            170,
+            method,
+            serde_json::json!([delegated_balance, "pending"]),
+        )
+        .await?;
+        assert!(
+            pending_body.get("error").is_none(),
+            "{method} pending delegated simulation as Alice: {pending_body}"
+        );
+        let historical_body = rpc(
+            170,
+            method,
+            serde_json::json!([delegated_balance, &before_reader]),
+        )
+        .await?;
+        assert_eq!(
+            historical_body["error"]["code"].as_i64(),
+            Some(-32602),
+            "{method} historical delegated simulation as Alice: {historical_body}"
+        );
+        // Unauthorized callers still get -32004 Account mismatch at historical blocks.
+        let unauth_historical = rpc(
+            162,
+            method,
+            serde_json::json!([delegated_balance, &before_reader]),
+        )
+        .await?;
+        assert_eq!(
+            unauth_historical["error"]["code"].as_i64(),
+            Some(-32004),
+            "{method} unauthorized historical simulation as Alice: {unauth_historical}"
+        );
+    }
+    // eth_fillTransaction uses the same delegated simulation policy as eth_estimateGas.
+    for call in [&transfer_to_carol, &withdraw_to_offramp] {
+        for (index, code) in [(170, None), (161, None), (162, Some(-32004))] {
+            let body = rpc(
+                index,
+                "eth_fillTransaction",
+                serde_json::json!([{ "from": alice.address, "to": call.0, "input": call.1 }]),
+            )
+            .await?;
+            assert_eq!(
+                body["error"]["code"].as_i64(),
+                code,
+                "eth_fillTransaction as Alice by signer {index}: {body}"
+            );
+        }
+    }
+    let fill_identity = rpc(
+        170,
+        "eth_fillTransaction",
+        serde_json::json!([{ "from": alice.address, "to": can_read.0, "input": can_read.1 }]),
+    )
+    .await?;
+    assert_eq!(fill_identity["error"]["code"].as_i64(), Some(-32004));
+    let fill_sponsored = rpc(
+        170,
+        "eth_fillTransaction",
+        serde_json::json!([{
+            "from": alice.address,
+            "to": withdraw_to_offramp.0,
+            "input": withdraw_to_offramp.1,
+            "feePayerSignature": { "r": "0x1", "s": "0x1", "v": "0x1b" },
+        }]),
+    )
+    .await?;
+    assert_eq!(fill_sponsored["error"]["code"].as_i64(), Some(-32004));
+
+    // Simulating as Bob, admin of org C, never grants transitive read access to org C's members.
+    let erin = Party::new(&zone, 171);
+    fixture.seed_no_commitment(erin.address);
+    let create = IZoneIdentity::createOrgCall { admin: bob.address };
+    let pending = registrar.send(ZONE_IDENTITY_ADDRESS, create).await?;
+    assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
+    let org_c = org_b + 1;
+    let add_erin = IZoneIdentity::addMembersCall {
+        orgId: org_c,
+        accounts: vec![erin.address],
+    };
+    let pending = bob.send(ZONE_IDENTITY_ADDRESS, add_erin).await?;
+    assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
+    let balance_of = |account| {
+        let call = ITIP20::balanceOfCall { account };
+        (PATH_USD_ADDRESS, Bytes::from(call.abi_encode()))
+    };
+    let balance_of_bob = balance_of(bob.address);
+    let balance_of_erin = balance_of(erin.address);
+    let policy_of_c = (
+        ZONE_IDENTITY_ADDRESS,
+        Bytes::from(
+            IZoneIdentity::l1PolicyCall {
+                orgId: org_c,
+                token: PATH_USD_ADDRESS,
+            }
+            .abi_encode(),
+        ),
+    );
+    for method in ["eth_call", "eth_estimateGas"] {
+        // Bob directly reads Erin, and reader 170 reads Bob's own balance via delegated from.
+        for (index, call) in [(164, &balance_of_erin), (170, &balance_of_bob)] {
+            let body = simulate_as(method, index, bob.address, call).await?;
+            assert!(
+                body.get("error").is_none(),
+                "{method} as Bob by signer {index}: {body}"
+            );
+        }
+        // Disallowed ZoneIdentity target returns -32004.
+        let body = simulate_as(method, 170, bob.address, &policy_of_c).await?;
+        assert_eq!(
+            body["error"]["code"].as_i64(),
+            Some(-32004),
+            "{method} ZoneIdentity as Bob: {body}"
+        );
+        // 2-hop read of Erin via Bob is rejected with Unauthorized().
+        for index in [170, 161] {
+            let body = simulate_as(method, index, bob.address, &balance_of_erin).await?;
+            assert_eq!(
+                body["error"]["data"].as_str(),
+                Some(unauthorized.as_str()),
+                "{method} 2-hop read as Bob by signer {index}: {body}"
+            );
+        }
+    }
+    let fill_two_hop = rpc(
+        170,
+        "eth_fillTransaction",
+        serde_json::json!([{
+            "from": bob.address,
+            "to": balance_of_erin.0,
+            "input": balance_of_erin.1,
+        }]),
+    )
+    .await?;
+    assert_eq!(
+        fill_two_hop["error"]["data"].as_str(),
+        Some(unauthorized.as_str()),
+        "eth_fillTransaction 2-hop read as Bob: {fill_two_hop}"
+    );
+
+    // A reader submits a transaction its member signed; anyone else is refused.
+    let (submitted_tx, raw) = signed_by_alice().await?;
+    assert_submit_rejected(162, &raw).await?;
+    let body = rpc(170, "eth_sendRawTransaction", serde_json::json!([raw])).await?;
+    assert_eq!(body["result"], serde_json::json!(submitted_tx), "{body}");
+    let submitted = PendingTransactionBuilder::new(alice.provider.root().clone(), submitted_tx);
+    assert_eq!(mine(&mut fixture, &zone, vec![submitted]).await?, [true]);
+    assert_eq!(filter_changes().await?, [submitted_tx]);
+    // `polled_tx` emits more than one matching log, and only its first was consumed above.
+    let notification = loop {
+        let Some(Ok(Message::Text(notification))) = next_ws_message(&mut reader_ws).await? else {
+            eyre::bail!("expected a log notification");
+        };
+        let notification = serde_json::from_str::<serde_json::Value>(&notification)?;
+        if notification["params"]["result"]["transactionHash"] != serde_json::json!(polled_tx) {
+            break notification;
+        }
+    };
+    assert_eq!(
+        notification["params"]["result"]["transactionHash"],
+        serde_json::json!(submitted_tx),
+        "{notification}"
+    );
+    // A sync submission returns the receipt once a block includes the transaction.
+    let (synced_tx, raw) = signed_by_alice().await?;
+    let (body, _) = tokio::try_join!(
+        rpc(170, "eth_sendRawTransactionSync", serde_json::json!([raw])),
+        async {
+            tokio::time::timeout(DEFAULT_TIMEOUT, async {
+                while zone
+                    .provider()
+                    .get_transaction_by_hash(synced_tx)
+                    .await?
+                    .is_none()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                eyre::Ok(())
+            })
+            .await??;
+            mine(&mut fixture, &zone, vec![]).await
+        },
+    )?;
+    assert_eq!(
+        body["result"]["transactionHash"],
+        serde_json::json!(synced_tx),
+        "{body}"
+    );
+    assert_eq!(body["result"]["status"], "0x1", "{body}");
+    assert_eq!(filter_changes().await?, [synced_tx]);
+    // Alice's provider caches her nonce, which the reader's submissions just used.
+    let alice = Party::new(&zone, 163);
+
     // Removing the reader revokes its reads of every block.
     let remove_reader = IZoneIdentity::setReaderCall {
         orgId: org_a,
@@ -846,35 +1148,38 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     };
     let pending = admin_a.send(ZONE_IDENTITY_ADDRESS, remove_reader).await?;
     assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
+    // The revoked reader's subscription closes its session in the revoking block, before any later
+    // log matches its filter.
+    loop {
+        match next_ws_message(&mut reader_ws).await? {
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+            Some(Ok(_)) => {}
+        }
+    }
     assert_history(&before_reader, false).await?;
+    let revoked = simulate_as("eth_call", 170, alice.address, &balance).await?;
+    assert_eq!(revoked["error"]["code"].as_i64(), Some(-32004));
+    let revoked_fill = rpc(
+        170,
+        "eth_fillTransaction",
+        serde_json::json!([{ "from": alice.address, "to": transfer_to_carol.0, "input": transfer_to_carol.1 }]),
+    )
+    .await?;
+    assert_eq!(revoked_fill["error"]["code"].as_i64(), Some(-32004));
     assert_tx(before_reader_tx, 170, false).await?;
     assert_tx(before_reader_tx, 161, true).await?;
     assert_eq!(alice_logs(170).await?, []);
     assert!(org_events(170, &readers_of_a).await?.is_empty());
+    // It also revokes the right to submit for A's members.
+    assert_submit_rejected(170, &signed_by_alice().await?.1).await?;
     assert_eq!(
         org_events(161, &readers_of_a).await?,
         [auditor_updated.clone(), auditor_updated]
     );
     let to_carol = alice.transfer(carol.address, 1).await?;
-    let revoked_tx = *to_carol.tx_hash();
     assert_eq!(mine(&mut fixture, &zone, vec![to_carol]).await?, [true]);
     assert_eq!(filter_changes().await?, Vec::<B256>::new());
-    // The revoked reader's subscription closes its session at the first log it may no longer
-    // read, without delivering it; a new subscription is refused.
-    loop {
-        match next_ws_message(&mut reader_ws).await? {
-            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-            Some(Ok(Message::Text(text))) => {
-                let message = serde_json::from_str::<serde_json::Value>(&text)?;
-                assert_ne!(
-                    message["params"]["result"]["transactionHash"],
-                    serde_json::json!(revoked_tx),
-                    "{message}"
-                );
-            }
-            Some(Ok(_)) => {}
-        }
-    }
+    // A new subscription is refused.
     let mut reader_ws = connect_ws().await?;
     reader_ws.send(Message::Text(subscribe.into())).await?;
     let Some(Ok(Message::Text(response))) = next_ws_message(&mut reader_ws).await? else {
@@ -970,10 +1275,7 @@ async fn test_cross_org_deposit_transfer_and_settlement() -> eyre::Result<()> {
                 },
             )
             .await?;
-        assert_eq!(
-            registrar.identity().orgAdmin(org).call().await?,
-            admin.address
-        );
+        assert_eq!(admin.identity().orgAdmin(org).call().await?, admin.address);
         admin
             .execute(
                 ZONE_IDENTITY_ADDRESS,
