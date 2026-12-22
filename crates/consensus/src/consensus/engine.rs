@@ -2,7 +2,11 @@
 //!
 //! [`alto`]: https://github.com/commonwarexyx/alto
 
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    num::{NonZeroU32, NonZeroUsize},
+    sync::Arc,
+    time::Duration,
+};
 
 use commonware_broadcast::buffered;
 use commonware_consensus::{
@@ -15,21 +19,22 @@ use commonware_cryptography::{
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_p2p::{AddressableManager, Blocker, Receiver, Sender};
+use commonware_parallel::Sequential;
 use commonware_runtime::{
-    BufferPooler, Clock, ContextCell, Handle, Metrics, Network, Spawner, Storage,
-    buffer::paged::CacheRef, spawn_cell,
+    Clock, ContextCell, Handle, Metrics, Network, Spawner, Storage, buffer::paged::CacheRef,
+    spawn_cell,
 };
+use commonware_utils::NZDuration;
 use eyre::{OptionExt as _, WrapErr as _, ensure};
 use rand_core::{CryptoRng, Rng};
 use tempo_node::TempoFullNode;
 use tracing::info;
 
 use crate::{
-    VerificationMode, alias, config,
-    consensus::application,
+    alias,
+    consensus::{application, estimator},
     dkg,
     epoch::{self, SchemeProvider},
-    network::limit_channel,
     peer_manager, storage,
 };
 
@@ -64,9 +69,8 @@ pub struct Builder<TBlocker, TPeerManager> {
     pub share: Option<Share>,
 
     pub mailbox_size: NonZeroUsize,
+    pub max_peers: NonZeroU32,
     pub deque_size: usize,
-    pub max_message_size: u32,
-    pub verification_mode: VerificationMode,
 
     /// Maximum time to wait for the leader's proposal before timing out a view.
     ///
@@ -79,12 +83,8 @@ pub struct Builder<TBlocker, TPeerManager> {
     /// Leader inactivity window after which a view is skipped early. Must
     /// exceed `time_to_collect_notarizations` and `time_to_retry_nullify_broadcast`.
     pub inactive_time_before_leader_skip: Duration,
-    /// Local proposal return budget after reserving network propagation time.
-    ///
-    /// The leader uses this window for proposal preparation, payload building,
-    /// and pacing after commonware has fetched the parent.
-    pub proposal_return_budget: Duration,
-    /// Proposal budget estimator that records local validation feedback.
+    /// Proposal pacing with learned network reservations and shared execution feedback.
+    /// Allowances pace returns, not time out required payload work.
     pub estimator: tempo_payload_types::Estimator,
     pub fcu_heartbeat_interval: Duration,
 
@@ -119,8 +119,7 @@ where
             + Spawner
             + Storage
             + Metrics
-            + Network
-            + BufferPooler,
+            + Network,
     {
         let execution_node = self
             .execution_node
@@ -145,40 +144,25 @@ where
             "using public ed25519 verifying key derived from provided private ed25519 signing key",
         );
 
-        let page_cache_ref = CacheRef::from_pooler(
-            &context,
+        let page_cache_ref = CacheRef::new(
             storage::BUFFER_POOL_PAGE_SIZE,
             storage::BUFFER_POOL_CAPACITY,
         );
 
         let scheme_provider = SchemeProvider::new();
 
-        // The executor acknowledges finalized blocks only once the execution
-        // layer durably persisted them, which reth does in batches. Reth holds
-        // up to `persistence_backpressure_threshold + memory_block_buffer_target`
-        // unpersisted canonical blocks in memory before it stops processing
-        // engine requests, so marshal may dispatch as many unacknowledged
-        // blocks. Acknowledgements cannot stall with the queue full: reth's
-        // config validation requires this depth to exceed
-        // `persistence_threshold`, which must be crossed for reth to persist
-        // at all, and that in turn to exceed
-        // `memory_block_buffer_target + num_state_masking_blocks`, by which
-        // the durable frontier trails the head after a persistence run.
-        let engine_args = &execution_node.config.engine;
-        let max_pending_acks = engine_args
-            .persistence_backpressure_threshold()
-            .checked_add(engine_args.memory_block_buffer_target())
-            .and_then(|acks| usize::try_from(acks).ok())
-            .and_then(NonZeroUsize::new)
-            .ok_or_eyre("execution layer persistence settings yield no valid marshal ack depth")?;
+        let max_pending_acks = alias::marshal::max_pending_acks(&execution_node)?;
 
+        // Boxed because marshal's init future is deeply nested: inlining it into
+        // callers such as tempo-e2e's `TestingNode::start_inner` makes computing
+        // their layout exceed rustc's default query depth (recursion limit 128).
         let alias::marshal::Initialized {
             actor: marshal,
             mailbox: marshal_mailbox,
             finalized_floor,
             finalized_tip,
             finalized_tip_certificate,
-        } = alias::marshal::init(
+        } = Box::pin(alias::marshal::init(
             context.child("marshal"),
             page_cache_ref.clone(),
             execution_node.clone(),
@@ -194,9 +178,19 @@ where
                 epoch_strategy: epoch_strategy.clone(),
                 scheme_provider: scheme_provider.clone(),
             },
-        )
+        ))
         .await
         .wrap_err("failed to initialize marshal")?;
+
+        let (peer_manager, peer_manager_mailbox) = peer_manager::init(
+            context.child("peer_manager"),
+            peer_manager::Config {
+                execution_node: execution_node.clone(),
+                oracle: self.peer_manager.clone(),
+                epoch_strategy: epoch_strategy.clone(),
+                max_peers: self.max_peers,
+            },
+        );
 
         let (executor, executor_mailbox) = crate::executor::init(
             context.child("executor"),
@@ -207,20 +201,10 @@ where
                 marshal: marshal_mailbox.clone(),
                 fcu_heartbeat_interval: self.fcu_heartbeat_interval,
                 public_key: Some(self.signer.public_key()),
+                finalized_reporter: peer_manager_mailbox.clone(),
             },
         )
         .wrap_err("failed initialization executor actor")?;
-
-        let (peer_manager, peer_manager_mailbox) = peer_manager::init(
-            context.child("peer_manager"),
-            peer_manager::Config {
-                execution_node: execution_node.clone(),
-                oracle: self.peer_manager.clone(),
-                epoch_strategy: epoch_strategy.clone(),
-                finalized_tip: (finalized_tip.1, finalized_tip.2),
-            },
-        )
-        .wrap_err("failed initializing peer manager")?;
 
         let (broadcast, broadcast_mailbox) = buffered::Engine::new(
             context.child("broadcast"),
@@ -231,6 +215,8 @@ where
                 peer_provider: peer_manager_mailbox.clone(),
                 priority: true,
                 codec_config: (),
+                blocker: self.blocker.clone(),
+                strategy: Sequential,
             },
         );
 
@@ -242,8 +228,8 @@ where
             peer_provider: peer_manager_mailbox.clone(),
             mailbox_size: self.mailbox_size,
             blocker: self.blocker.clone(),
-            timeout: Duration::from_secs(2),
-            fetch_retry_timeout: Duration::from_millis(100),
+            fetch_timeout: NZDuration!(Duration::from_secs(2)),
+            fetch_retry_delay: Duration::from_millis(100),
             priority_requests: false,
             priority_responses: false,
         };
@@ -287,17 +273,24 @@ where
                 network_identity: self.network_identity,
                 scheme_provider: scheme_provider.clone(),
                 last_finalized_height: finalized_floor,
-                mailbox_size: self.mailbox_size,
                 marshal: marshal_mailbox.clone(),
                 namespace: crate::config::NAMESPACE.to_vec(),
                 me: self.signer.clone(),
+                blocker: self.blocker.clone(),
                 partition_prefix: format!("{}_dkg_manager", self.partition_prefix),
             },
         )
         .await
         .wrap_err("failed initializing dkg manager")?;
 
-        let application = application::Inner::new(application::Config {
+        // Registered under the application's context to keep the metric names.
+        let estimator_metrics = estimator::Metrics::init(&context.child("application"));
+        let estimator_reporter = estimator::Reporter::new(
+            self.estimator.clone(),
+            epoch_strategy.clone(),
+            estimator_metrics.clone(),
+        );
+        let inner = application::Inner::new(application::Config {
             context: context.child("application"),
             public_key: self.signer.public_key(),
             executor: executor_mailbox.clone(),
@@ -306,17 +299,15 @@ where
                 node: execution_node.clone(),
                 executed_state: self.executed_state.clone(),
             },
-            proposal_return_budget: self.proposal_return_budget,
             estimator: self.estimator.clone(),
+            estimator_metrics,
             epoch_strategy: epoch_strategy.clone(),
         });
-        let application = application::Factory::new(
-            &context,
-            application,
+        let application = application::Application::new(
+            context.child("application"),
+            inner,
             marshal_mailbox.clone(),
             epoch_strategy.clone(),
-            execution_node.chain_spec(),
-            self.verification_mode,
         );
 
         let epoch_manager_config = epoch::manager::Config {
@@ -339,7 +330,6 @@ where
 
         Ok(Engine {
             context: ContextCell::new(context),
-            max_message_size: self.max_message_size,
 
             broadcast,
             broadcast_mailbox,
@@ -353,10 +343,10 @@ where
             resolver_config,
             marshal,
 
+            estimator_reporter,
             epoch_manager_config,
 
             peer_manager,
-            peer_manager_mailbox,
 
             feed,
             feed_mailbox,
@@ -368,33 +358,30 @@ where
 
 pub struct Engine<TContext, TBlocker, TPeerManager>
 where
-    TContext: BufferPooler
-        + Clock
-        + governor::clock::Clock
-        + Rng
-        + CryptoRng
-        + Metrics
-        + Network
-        + Spawner
-        + Storage,
+    TContext:
+        Clock + governor::clock::Clock + Rng + CryptoRng + Metrics + Network + Spawner + Storage,
     TBlocker: Blocker<PublicKey = PublicKey>,
     TPeerManager: AddressableManager<PublicKey = PublicKey>,
 {
     context: ContextCell<TContext>,
-    max_message_size: u32,
 
     /// broadcasts messages to and caches messages from untrusted peers.
-    // XXX: alto calls this `buffered`. That's confusing. We call it `broadcast`.
-    broadcast: buffered::Engine<TContext, PublicKey, Block, peer_manager::Mailbox>,
+    broadcast:
+        buffered::Engine<TContext, PublicKey, Block, peer_manager::Mailbox, TBlocker, Sequential>,
     broadcast_mailbox: buffered::Mailbox<PublicKey, Block>,
 
-    dkg_manager: dkg::manager::Actor<TContext>,
+    dkg_manager: dkg::manager::Actor<TContext, TBlocker>,
     dkg_manager_mailbox: dkg::manager::Mailbox,
 
     /// Responsible for keeping the consensus layer state and execution layer
     /// states in sync. Drives the chain state of the execution layer by sending
     /// forkchoice-updates.
-    executor: crate::executor::Actor<TContext, Arc<TempoFullNode>, crate::alias::marshal::Mailbox>,
+    executor: crate::executor::Actor<
+        TContext,
+        Arc<TempoFullNode>,
+        crate::alias::marshal::Mailbox,
+        peer_manager::Mailbox,
+    >,
     executor_mailbox: crate::executor::Mailbox,
 
     /// Resolver config that will be passed to the marshal actor upon start.
@@ -404,10 +391,12 @@ where
     /// local node.
     marshal: crate::alias::marshal::Actor<TContext>,
 
+    /// Feeds finalized blocks from marshal into the proposal estimator.
+    estimator_reporter: estimator::Reporter,
+
     epoch_manager_config: epoch::manager::Config<TContext, TBlocker>,
 
     peer_manager: peer_manager::Actor<TContext, TPeerManager, TempoFullNode>,
-    peer_manager_mailbox: peer_manager::Mailbox,
 
     feed: crate::feed::Actor<TContext>,
     feed_mailbox: crate::feed::Mailbox,
@@ -424,15 +413,8 @@ where
 
 impl<TContext, TBlocker, TPeerManager> Engine<TContext, TBlocker, TPeerManager>
 where
-    TContext: BufferPooler
-        + Clock
-        + governor::clock::Clock
-        + Rng
-        + CryptoRng
-        + Metrics
-        + Network
-        + Spawner
-        + Storage,
+    TContext:
+        Clock + governor::clock::Clock + Rng + CryptoRng + Metrics + Network + Spawner + Storage,
     TBlocker: Blocker<PublicKey = PublicKey> + Sync,
     TPeerManager: AddressableManager<PublicKey = PublicKey> + Sync,
 {
@@ -503,43 +485,6 @@ where
             impl Receiver<PublicKey = PublicKey>,
         ),
     ) -> eyre::Result<()> {
-        let context = &*self.context;
-        let votes_channel = limit_channel(
-            context,
-            votes_channel,
-            config::VOTES_CHANNEL_IDENT,
-            self.max_message_size,
-        );
-        let certificates_channel = limit_channel(
-            context,
-            certificates_channel,
-            config::CERTIFICATES_CHANNEL_IDENT,
-            self.max_message_size,
-        );
-        let resolver_channel = limit_channel(
-            context,
-            resolver_channel,
-            config::RESOLVER_CHANNEL_IDENT,
-            self.max_message_size,
-        );
-        let broadcast_channel = limit_channel(
-            context,
-            broadcast_channel,
-            config::BROADCASTER_CHANNEL_IDENT,
-            self.max_message_size,
-        );
-        let marshal_channel = limit_channel(
-            context,
-            marshal_channel,
-            config::MARSHAL_CHANNEL_IDENT,
-            self.max_message_size,
-        );
-        let dkg_channel = limit_channel(
-            context,
-            dkg_channel,
-            config::DKG_CHANNEL_IDENT,
-            self.max_message_size,
-        );
         let peer_manager = self.peer_manager.start();
 
         let broadcast = self.broadcast.start(broadcast_channel);
@@ -555,21 +500,19 @@ where
             self.executor_mailbox,
             Reporters::from((
                 self.dkg_manager_mailbox,
-                Reporters::from((
-                    self.peer_manager_mailbox,
-                    Reporters::<_, crate::feed::Mailbox, crate::gossip::Mailbox>::from((
-                        self.feed_mailbox,
-                        self.gossip_mailbox,
-                    )),
+                Reporters::<crate::feed::Mailbox, crate::gossip::Mailbox>::from((
+                    self.feed_mailbox,
+                    self.gossip_mailbox,
                 )),
             )),
         ));
 
         let marshal = self.marshal.start(
-            Reporters::from((self.epoch_manager_config.application.clone(), reporters)),
+            Reporters::from((self.estimator_reporter, reporters)),
             self.broadcast_mailbox,
             resolver,
         );
+
         let (epoch_manager, epoch_manager_mailbox) = epoch::manager::init(
             self.context.child("epoch_manager"),
             self.epoch_manager_config,

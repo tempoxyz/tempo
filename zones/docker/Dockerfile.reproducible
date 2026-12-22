@@ -2,8 +2,8 @@
 #
 # Reproducible build of the canonical Linux x86_64 `tempo-zone` binary.
 
-ARG RUST_TOOLCHAIN=1.96.0
-FROM rust:${RUST_TOOLCHAIN}-bookworm@sha256:64d9b7f60e3abb08d477cad983d0a3743acc53a19369ba4482510184c9c807e5 AS reproducible-builder-base
+ARG RUST_TOOLCHAIN=1.100.0
+FROM rust:${RUST_TOOLCHAIN}-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS reproducible-builder-base
 
 ARG SOURCE_DATE_EPOCH
 ARG GIT_SHA
@@ -39,6 +39,7 @@ COPY . .
 
 ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
     VERGEN_GIT_SHA=${GIT_SHA} \
+    VERGEN_IDEMPOTENT=0 \
     LC_ALL=C \
     TZ=UTC \
     JEMALLOC_OVERRIDE=/usr/lib/x86_64-linux-gnu/libjemalloc.a \
@@ -68,8 +69,8 @@ COPY --from=prover-builder /app/target/x86_64-unknown-linux-gnu/zones-reproducib
 # Files the layer creates or changes take SOURCE_DATE_EPOCH as their time: BuildKit's
 # rewrite-timestamp only clamps times after it, and a builder clock running behind the
 # commit time would otherwise leave builder-dependent times in the image.
-FROM debian:bookworm-slim@sha256:4724b8cc51e33e398f0e2e15e18d5ec2851ff0c2280647e1310bc1642182655d AS reproducible-runtime-base
-ARG DEBIAN_SNAPSHOT=20260501T000000Z
+FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS reproducible-runtime-base
+ARG DEBIAN_SNAPSHOT=20261216T000000Z
 ARG SOURCE_DATE_EPOCH
 RUN case "$SOURCE_DATE_EPOCH" in ''|*[!0-9]*) echo "SOURCE_DATE_EPOCH must be numeric" >&2; exit 1;; esac && \
     started="$(date +%s)" && \
@@ -81,6 +82,7 @@ RUN case "$SOURCE_DATE_EPOCH" in ''|*[!0-9]*) echo "SOURCE_DATE_EPOCH must be nu
         >> /etc/apt/sources.list && \
     rm -f /etc/apt/sources.list.d/debian.sources && \
     apt-get -o Acquire::Check-Valid-Until=false update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/* /var/log/* /var/cache/ldconfig/aux-cache && \

@@ -6,23 +6,30 @@ use alloy::{
 };
 use alloy_eips::BlockNumberOrTag;
 use alloy_rpc_types_eth::BlockId;
-use eyre::{WrapErr as _, ensure, eyre};
-use reth_evm::{
-    Evm as _,
-    revm::{DatabaseCommit, context::JournalTr, state::AccountInfo},
+use evm2::{bytecode::Bytecode, evm::AccountInfo};
+use eyre::{OptionExt as _, WrapErr as _, ensure, eyre};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
 };
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use tempo_alloy::TempoNetwork;
-use tempo_chainspec::{cli::TempoHardforkArgs, spec::TEMPO_T0_BASE_FEE};
+use tempo_chainspec::{
+    cli::TempoHardforkArgs,
+    spec::TEMPO_T0_BASE_FEE,
+    zone_verifier::{self, PcrPolicy},
+};
 use tempo_contracts::{
-    ARACHNID_CREATE2_FACTORY_ADDRESS, CREATEX_ADDRESS, MULTICALL3_ADDRESS, SAFE_DEPLOYER_ADDRESS,
-    contracts::{CreateX, Multicall3, SafeDeployer},
-    zones::{TEMPO_STATE_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, ZonePortal},
+    CREATEX_ADDRESS, SAFE_DEPLOYER_ADDRESS,
+    contracts::{CreateX, SafeDeployer},
+    zones::{
+        TEMPO_STATE_ADDRESS, ZONE_FACTORY_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS,
+        ZonePortal,
+    },
 };
 use tempo_evm::genesis::{
-    GenesisEvm, create_genesis_evm, deploy_arachnid_create2_factory, deploy_permit2,
-    ethereum_chain_config, genesis_account, genesis_evm_env, predeployed_contract,
-    with_genesis_storage,
+    GenesisEvm, create_genesis_evm, deploy_arachnid_create2_factory, ethereum_chain_config,
+    genesis_account, genesis_evm_env, predeployed_contract, with_genesis_storage,
 };
 use tempo_precompiles::{
     PATH_USD_ADDRESS, TIP20_FACTORY_ADDRESS,
@@ -40,6 +47,7 @@ use zone_precompiles::{
     TempoState as NativeTempoState, ZoneFeeManager, ZoneInbox as NativeZoneInbox,
     ZoneOutbox as NativeZoneOutbox,
 };
+use zone_primitives::constants::decode_l1_chain_id;
 
 use crate::{
     genesis_forks::{ResolvedForks, resolve_l1_forks},
@@ -70,6 +78,10 @@ pub(crate) struct GenerateZoneGenesis {
     )]
     pub(crate) tempo_portal: Option<Address>,
 
+    /// ZoneFactory that created `--tempo-portal`, used to find its ZoneCreated event.
+    #[arg(long, env = "ZONE_FACTORY", default_value_t = ZONE_FACTORY_ADDRESS)]
+    pub(crate) zone_factory: Address,
+
     /// Tempo L1 RPC URL used to inherit fork activations and optionally derive the anchor.
     #[arg(long, required_unless_present = "hardfork")]
     pub(crate) l1_rpc_url: Option<String>,
@@ -99,10 +111,13 @@ pub(crate) struct GenerateZoneGenesis {
     pub(crate) with_safe_deployer: bool,
 
     /// Include Arachnid CREATE2 factory in genesis.
-    /// The factory is always used internally to deploy Permit2; this flag
-    /// controls whether it remains in the final genesis state.
     #[arg(long)]
     pub(crate) with_create2_factory: bool,
+
+    /// Parent L1 genesis whose `zoneVerifier` PCRs the zone copies, so its sequencer authenticates
+    /// the provers the L1 accepts. Omit it when the L1 uses the compiled-in PCRs.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) l1_genesis: Option<PathBuf>,
 
     #[command(flatten)]
     pub(crate) forks: TempoHardforkArgs,
@@ -130,7 +145,7 @@ impl GenerateZoneGenesis {
                 const_hex::decode(header_rlp).wrap_err("failed to decode hex string")?
             }
             (None, Some(portal), Some(provider)) => {
-                finalized_pre_creation_anchor(provider, portal, None)
+                finalized_pre_creation_anchor(provider, self.zone_factory, portal, None)
                     .await?
                     .rlp
             }
@@ -158,16 +173,21 @@ impl GenerateZoneGenesis {
         let timestamp = anchor.timestamp();
         let mut evm = setup_zone_evm(self.chain_id, self.gas_limit, &forks, timestamp)?;
 
-        evm.db_mut().insert_account_info(
-            DEPLOYER,
-            AccountInfo::from_balance(U256::from(1_000_000_000_000_000_000_000u128)),
+        evm.overlay_db_mut().insert_account_info(
+            &DEPLOYER,
+            AccountInfo {
+                balance: U256::from(1_000_000_000_000_000_000_000u128),
+                ..Default::default()
+            },
         );
 
         // Initialize all precompiles and deploy standard contracts to match the
         // L1 genesis setup. The zone EVM uses the same TempoEvmFactory, so all
         // precompiles must be initialized for user transactions to work correctly.
-        deploy_arachnid_create2_factory(&mut evm);
-        deploy_permit2(&mut evm)?;
+        // Zones omit Permit2 and Multicall3, which T15 removes from existing zones.
+        if self.with_create2_factory {
+            deploy_arachnid_create2_factory(&mut evm);
+        }
 
         with_genesis_storage(&mut evm, || {
             // Required for fee token transfer checks.
@@ -209,10 +229,7 @@ impl GenerateZoneGenesis {
             NativeZoneOutbox::new().initialize()
         })?;
 
-        let native_state = evm.ctx_mut().journaled_state.finalize();
-        evm.db_mut().commit(native_state);
-
-        let db = evm.db_mut();
+        let db = evm.overlay_db();
         for (name, addr) in [
             ("TempoState", TEMPO_STATE_ADDRESS),
             ("ZoneInbox", ZONE_INBOX_ADDRESS),
@@ -222,8 +239,13 @@ impl GenerateZoneGenesis {
                 .cache
                 .accounts
                 .get(&addr)
+                .and_then(Option::as_ref)
                 .ok_or_else(|| eyre!("{name} not found at {addr}"))?;
-            let has_code = account.info.code.as_ref().is_some_and(|c| !c.is_empty());
+            let has_code = db
+                .cache
+                .contracts
+                .get(&account.code_hash)
+                .is_some_and(|c| !c.is_empty());
             if !has_code {
                 return Err(eyre!("{name} has no code at {addr}"));
             }
@@ -234,12 +256,22 @@ impl GenerateZoneGenesis {
             .accounts
             .iter()
             .filter(|(addr, _)| **addr != DEPLOYER && **addr != TIP20_FACTORY_ADDRESS)
-            .filter(|(addr, _)| {
-                self.with_create2_factory || **addr != ARACHNID_CREATE2_FACTORY_ADDRESS
-            })
+            .filter_map(|(address, account)| account.as_ref().map(|account| (address, account)))
             .map(|(address, account)| {
-                let storage = account.storage.iter().map(|(key, val)| (*key, *val));
-                (*address, genesis_account(&account.info, storage))
+                let storage = db
+                    .cache
+                    .storage
+                    .get(address)
+                    .into_iter()
+                    .flat_map(|storage| storage.slots.iter())
+                    .map(|(key, val)| (*key, *val));
+                let mut account_genesis = genesis_account(account, storage);
+                account_genesis.code = db
+                    .cache
+                    .contracts
+                    .get(&account.code_hash)
+                    .map(Bytecode::original_bytes);
+                (*address, account_genesis)
             })
             .collect();
 
@@ -252,7 +284,6 @@ impl GenerateZoneGenesis {
 
         // Deploy standard utility contracts matching L1 genesis.
         for (address, code, enabled) in [
-            (MULTICALL3_ADDRESS, &Multicall3::DEPLOYED_BYTECODE, true),
             (
                 CREATEX_ADDRESS,
                 &CreateX::DEPLOYED_BYTECODE,
@@ -271,6 +302,15 @@ impl GenerateZoneGenesis {
 
         let mut chain_config = ethereum_chain_config(self.chain_id);
         forks.write_to(&mut chain_config);
+        if let Some(path) = &self.l1_genesis {
+            let parent_chain_id = decode_l1_chain_id(self.chain_id)?;
+            let pcrs = l1_zone_verifier(path, parent_chain_id)?;
+            PcrPolicy::for_chain(&pcrs, parent_chain_id, |fork| forks.is_scheduled(fork))
+                .wrap_err("invalid L1 zoneVerifier PCRs")?;
+            chain_config
+                .extra_fields
+                .insert(zone_verifier::GENESIS_KEY.to_owned(), pcrs);
+        }
 
         let mut genesis = Genesis::default()
             .with_timestamp(timestamp)
@@ -313,6 +353,7 @@ pub(crate) struct PreCreationAnchor {
 
 pub(crate) async fn finalized_pre_creation_anchor<P: Provider<TempoNetwork>>(
     provider: &P,
+    factory: Address,
     portal: Address,
     expected_creation_block: Option<u64>,
 ) -> eyre::Result<PreCreationAnchor> {
@@ -356,6 +397,7 @@ pub(crate) async fn finalized_pre_creation_anchor<P: Provider<TempoNetwork>>(
     // portal was deployed in exactly that block.
     let creation_block = find_zone_deployment_block(
         provider,
+        factory,
         zone_id,
         portal,
         expected_creation_block.unwrap_or(0),
@@ -423,6 +465,7 @@ pub(crate) async fn finalized_pre_creation_anchor<P: Provider<TempoNetwork>>(
 
 pub(crate) async fn wait_for_finalized_pre_creation_anchor<P: Provider<TempoNetwork>>(
     provider: &P,
+    factory: Address,
     portal: Address,
     creation_block: u64,
 ) -> eyre::Result<PreCreationAnchor> {
@@ -436,7 +479,8 @@ pub(crate) async fn wait_for_finalized_pre_creation_anchor<P: Provider<TempoNetw
             .wrap_err("failed to fetch finalized Tempo L1 block")?
             .ok_or_else(|| eyre!("Tempo L1 returned no finalized block"))?;
         if finalized.number() >= creation_block {
-            return finalized_pre_creation_anchor(provider, portal, Some(creation_block)).await;
+            return finalized_pre_creation_anchor(provider, factory, portal, Some(creation_block))
+                .await;
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
@@ -447,6 +491,30 @@ pub(crate) async fn wait_for_finalized_pre_creation_anchor<P: Provider<TempoNetw
     ))
 }
 
+/// Reads the `zoneVerifier` config of the L1 genesis at `path`.
+fn l1_zone_verifier(path: &Path, parent_chain_id: u64) -> eyre::Result<serde_json::Value> {
+    let genesis: Genesis = serde_json::from_slice(
+        &std::fs::read(path).wrap_err_with(|| format!("failed reading {}", path.display()))?,
+    )
+    .wrap_err_with(|| format!("failed parsing L1 genesis {}", path.display()))?;
+    ensure!(
+        genesis.config.chain_id == parent_chain_id,
+        "L1 genesis {} has chain ID {}, but the zone's parent chain ID is {parent_chain_id}",
+        path.display(),
+        genesis.config.chain_id
+    );
+    genesis
+        .config
+        .extra_fields
+        .get(zone_verifier::GENESIS_KEY)
+        .cloned()
+        .ok_or_eyre(format!(
+            "L1 genesis {} has no {} config",
+            path.display(),
+            zone_verifier::GENESIS_KEY
+        ))
+}
+
 fn setup_zone_evm(
     chain_id: u64,
     gas_limit: u64,
@@ -454,10 +522,9 @@ fn setup_zone_evm(
     timestamp: u64,
 ) -> eyre::Result<GenesisEvm> {
     let mut env = genesis_evm_env(chain_id);
-    env.cfg_env.spec = forks.hardfork_at(timestamp)?;
-    env.block_env.inner.timestamp = U256::from(timestamp);
-    env.cfg_env.tx_gas_limit_cap = Some(u64::MAX);
-    env.block_env.inner.gas_limit = gas_limit;
+    env.spec = forks.hardfork_at(timestamp)?;
+    env.block_env.timestamp = U256::from(timestamp);
+    env.block_env.gas_limit = U256::from(gas_limit);
     Ok(create_genesis_evm(env))
 }
 
@@ -525,7 +592,7 @@ mod tests {
                 "--admin".to_owned(),
                 "0x1000000000000000000000000000000000000001".to_owned(),
                 "--hardfork".to_owned(),
-                TempoHardfork::latest().to_string(),
+                "T16".to_owned(),
             ];
             for (flag, timestamp) in [
                 ("--t12-time", t12),
@@ -593,7 +660,7 @@ mod tests {
                 &flag,
                 "12345",
                 "--hardfork",
-                &TempoHardfork::latest().to_string(),
+                "T16",
             ])
             .unwrap();
             let mut genesis = Genesis::default();
@@ -683,8 +750,8 @@ mod tests {
                 (u64::MAX, delayed),
             ] {
                 let evm = setup_zone_evm(1337, 30_000_000, &forks, timestamp).unwrap();
-                assert_eq!(evm.ctx().cfg.spec, expected);
-                assert_eq!(evm.ctx().block.inner.timestamp, U256::from(timestamp));
+                assert_eq!(evm.config_spec_id(), expected);
+                assert_eq!(evm.block().timestamp, U256::from(timestamp));
                 assert_eq!(spec.tempo_hardfork_at(timestamp), expected);
             }
         }
@@ -780,5 +847,74 @@ mod tests {
                 original = Some(json);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn genesis_copies_l1_zone_verifier() {
+        let output = tempfile::tempdir().unwrap();
+        let l1_genesis = output.path().join("l1-genesis.json");
+        let anchor_rlp = const_hex::encode(alloy_rlp::encode(TempoHeader::default()));
+        let command = |l1_genesis: &Path| {
+            GenerateZoneGenesis::try_parse_from([
+                "generate-zone-genesis",
+                "--output",
+                output.path().to_str().unwrap(),
+                "--chain-id",
+                "134509785776129",
+                "--admin",
+                "0x1000000000000000000000000000000000000001",
+                "--hardfork",
+                "T13",
+                "--tempo-genesis-header-rlp",
+                &anchor_rlp,
+                "--l1-genesis",
+                l1_genesis.to_str().unwrap(),
+            ])
+            .unwrap()
+        };
+
+        let mut genesis = Genesis::default();
+        genesis.config.chain_id = 31318;
+        std::fs::write(&l1_genesis, serde_json::to_vec(&genesis).unwrap()).unwrap();
+        assert!(command(&l1_genesis).run().await.is_err());
+
+        // T13 is scheduled, so a policy that starts before it must list it.
+        genesis.config.extra_fields.insert(
+            zone_verifier::GENESIS_KEY.to_owned(),
+            zone_chainspec::test_utils::zone_verifier_entries([TempoHardfork::T12], "11"),
+        );
+        std::fs::write(&l1_genesis, serde_json::to_vec(&genesis).unwrap()).unwrap();
+        assert!(command(&l1_genesis).run().await.is_err());
+
+        let entries = zone_chainspec::test_utils::zone_verifier_entries(
+            [TempoHardfork::T12, TempoHardfork::T13],
+            "22",
+        );
+        genesis
+            .config
+            .extra_fields
+            .insert(zone_verifier::GENESIS_KEY.to_owned(), entries.clone());
+        std::fs::write(&l1_genesis, serde_json::to_vec(&genesis).unwrap()).unwrap();
+
+        // The L1 genesis must be the zone's parent.
+        let mut other_l1 = genesis.clone();
+        other_l1.config.chain_id = 31319;
+        std::fs::write(&l1_genesis, serde_json::to_vec(&other_l1).unwrap()).unwrap();
+        assert!(command(&l1_genesis).run().await.is_err());
+
+        std::fs::write(&l1_genesis, serde_json::to_vec(&genesis).unwrap()).unwrap();
+        command(&l1_genesis).run().await.unwrap();
+        let zone_genesis: Genesis =
+            serde_json::from_slice(&std::fs::read(output.path().join("genesis.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            zone_genesis.config.extra_fields[zone_verifier::GENESIS_KEY],
+            entries
+        );
+        let spec = ZoneChainSpec::from_genesis(zone_genesis).unwrap();
+        assert_eq!(
+            spec.inner.zone_verifier_pcrs.at(TempoHardfork::T13),
+            Some([[0x22; 48]; 3])
+        );
     }
 }

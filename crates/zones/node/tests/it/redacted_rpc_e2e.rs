@@ -8,15 +8,16 @@
 //! - Method tier enforcement (restricted/disabled/unknown methods)
 
 use crate::utils::{
-    DEFAULT_TIMEOUT, TIP20_TX_GAS, l1_dev_signer, now_secs, start_zone_with_redacted_rpc,
-    start_zone_with_redacted_rpc_l1, start_zone_with_redacted_rpc_l1_with_encryption,
+    DEFAULT_TIMEOUT, TIP20_TX_GAS, WithdrawalArgs, ZoneLaunch, l1_dev_signer, now_secs,
+    start_zone_with_redacted_rpc, start_zone_with_redacted_rpc_l1,
+    start_zone_with_redacted_rpc_l1_with_encryption, start_zone_with_redacted_rpc_launch,
 };
 use alloy::{
     primitives::{Address, B256, TxKind, U256, address, hex},
     signers::local::PrivateKeySigner,
 };
 use alloy_eips::eip2718::Encodable2718;
-use alloy_provider::{ProviderBuilder, bindings::IMulticall3};
+use alloy_provider::ProviderBuilder;
 use alloy_signer::SignerSync;
 use alloy_sol_types::{SolCall, SolError};
 use futures::{SinkExt, StreamExt};
@@ -31,13 +32,13 @@ use tempo_contracts::{
         account_keychain::IAccountKeychain::SignatureType as KeyInfoSignatureType,
     },
     zones::{
-        IZoneInbox, TEMPO_STATE_ADDRESS, TempoState, Unauthorized, ZONE_INBOX_ADDRESS,
-        ZONE_TOKEN_ADDRESS,
+        IZoneInbox, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState, Unauthorized, ZONE_INBOX_ADDRESS,
+        ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal,
     },
 };
 use tempo_precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, PATH_USD_ADDRESS, STORAGE_CREDITS_ADDRESS,
-    tip20::ITIP20 as PrecompileTip20, tip403_registry::ALLOW_ALL_POLICY_ID,
+    test_util::TIP20Setup, tip20::ITIP20 as PrecompileTip20, tip403_registry::ALLOW_ALL_POLICY_ID,
 };
 use tempo_primitives::{
     TempoTxEnvelope,
@@ -47,6 +48,7 @@ use tokio_tungstenite::{
     connect_async,
     tungstenite::{Message, client::IntoClientRequest},
 };
+use zone_rpc::types::EstimateWithdrawalFeeResponse;
 
 fn corrupt_token_hex(token: &str) -> String {
     let mut bytes = hex::decode(token).expect("token hex should decode");
@@ -64,10 +66,25 @@ fn signed_sponsored_raw_transaction(
     fee_payer: &PrivateKeySigner,
     chain_id: u64,
 ) -> eyre::Result<String> {
+    signed_raw_transaction_with_fee(
+        signer,
+        Some(fee_payer),
+        chain_id,
+        u128::from(TEMPO_T0_BASE_FEE),
+    )
+}
+
+/// Signs a transaction paying `max_fee_per_gas`, sponsored by `fee_payer` when given.
+fn signed_raw_transaction_with_fee(
+    signer: &PrivateKeySigner,
+    fee_payer: Option<&PrivateKeySigner>,
+    chain_id: u64,
+    max_fee_per_gas: u128,
+) -> eyre::Result<String> {
     let mut transaction = TempoTransaction {
         chain_id,
-        max_priority_fee_per_gas: u128::from(TEMPO_T0_BASE_FEE),
-        max_fee_per_gas: u128::from(TEMPO_T0_BASE_FEE),
+        max_priority_fee_per_gas: max_fee_per_gas,
+        max_fee_per_gas,
         gas_limit: 500_000,
         calls: vec![Call {
             to: TxKind::Call(signer.address()),
@@ -78,8 +95,10 @@ fn signed_sponsored_raw_transaction(
         ..Default::default()
     };
 
-    let fee_payer_hash = transaction.fee_payer_signature_hash(signer.address());
-    transaction.fee_payer_signature = Some(fee_payer.sign_hash_sync(&fee_payer_hash)?);
+    if let Some(fee_payer) = fee_payer {
+        let fee_payer_hash = transaction.fee_payer_signature_hash(signer.address());
+        transaction.fee_payer_signature = Some(fee_payer.sign_hash_sync(&fee_payer_hash)?);
+    }
 
     let signature = signer.sign_hash_sync(&transaction.signature_hash())?;
     let envelope: TempoTxEnvelope = transaction.into_signed(signature.into()).into();
@@ -93,8 +112,8 @@ fn assert_filter_not_found_error(response: &serde_json::Value) {
         .unwrap_or_else(|| panic!("expected filter-not-found error, got {response}"));
     assert_eq!(
         error["code"].as_i64().unwrap(),
-        -32602,
-        "filter-not-found should surface as invalid params",
+        -32000,
+        "filter-not-found should answer as reth does",
     );
     assert_eq!(
         error["message"].as_str().unwrap(),
@@ -263,9 +282,221 @@ async fn test_auth_rejection() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Pool admission requires the transaction sender to hold an enabled zone token.
+/// A gas estimate whose fee payer can't cover the gas doesn't reveal the fee payer's balance
+/// through the gas allowance.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_simulation_omits_fee_payer_allowance() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let user = PrivateKeySigner::random();
+    let fee_payer = PrivateKeySigner::random();
+    ctx.inject_deposit(PATH_USD_ADDRESS, user.address(), user.address(), 1_000_000)
+        .await?;
+    ctx.inject_deposit(
+        PATH_USD_ADDRESS,
+        fee_payer.address(),
+        fee_payer.address(),
+        123_456_789,
+    )
+    .await?;
+
+    // At this fee the fee payer's balance covers 123,456 gas, below what the call needs.
+    let mut request = tempo_alloy::rpc::TempoTransactionRequest {
+        inner: alloy::rpc::types::TransactionRequest {
+            from: Some(user.address()),
+            to: Some(TxKind::Call(user.address())),
+            nonce: Some(0),
+            gas: Some(500_000),
+            max_fee_per_gas: Some(1_000_000_000_000_000),
+            max_priority_fee_per_gas: Some(1_000_000_000_000_000),
+            chain_id: Some(ctx.config.chain_id),
+            ..Default::default()
+        },
+        fee_token: Some(PATH_USD_ADDRESS),
+        ..Default::default()
+    };
+    let transaction = request
+        .clone()
+        .build_aa()
+        .map_err(|err| eyre::eyre!("{err}"))?;
+    let fee_payer_hash = transaction.fee_payer_signature_hash(user.address());
+    request.fee_payer_signature = Some(fee_payer.sign_hash_sync(&fee_payer_hash)?);
+
+    let response = ctx
+        .call_as_user("eth_estimateGas", json!([request, "latest"]), &user)
+        .await?;
+    assert_eq!(response["error"]["code"], -32000, "{response}");
+    assert_eq!(
+        response["error"]["message"], "gas required exceeds allowance",
+        "{response}"
+    );
+    assert!(response["error"].get("data").is_none(), "{response}");
+    Ok(())
+}
+
+/// A gas estimate that runs out of gas at the fee payer's allowance doesn't reveal the allowance,
+/// which is derived from the fee payer's balance, through the out-of-gas error.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_simulation_omits_fee_payer_allowance_from_out_of_gas() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let user = PrivateKeySigner::random();
+    let fee_payer = PrivateKeySigner::random();
+    ctx.inject_deposit(PATH_USD_ADDRESS, user.address(), user.address(), 1_000_000)
+        .await?;
+    ctx.inject_deposit(
+        PATH_USD_ADDRESS,
+        fee_payer.address(),
+        fee_payer.address(),
+        300_000_000,
+    )
+    .await?;
+
+    // At this fee the fee payer's balance covers 300,000 gas: past the intrinsic gas, but short of
+    // what the ecrecover precompile call needs, so execution halts at the allowance.
+    let mut request = tempo_alloy::rpc::TempoTransactionRequest {
+        inner: alloy::rpc::types::TransactionRequest {
+            from: Some(user.address()),
+            to: Some(TxKind::Call(Address::with_last_byte(1))),
+            nonce: Some(0),
+            gas: Some(500_000),
+            input: alloy::rpc::types::TransactionInput::new(vec![1u8; 128].into()),
+            max_fee_per_gas: Some(1_000_000_000_000_000),
+            max_priority_fee_per_gas: Some(1_000_000_000_000_000),
+            chain_id: Some(ctx.config.chain_id),
+            ..Default::default()
+        },
+        fee_token: Some(PATH_USD_ADDRESS),
+        ..Default::default()
+    };
+    let transaction = request
+        .clone()
+        .build_aa()
+        .map_err(|err| eyre::eyre!("{err}"))?;
+    let fee_payer_hash = transaction.fee_payer_signature_hash(user.address());
+    request.fee_payer_signature = Some(fee_payer.sign_hash_sync(&fee_payer_hash)?);
+
+    let response = ctx
+        .call_as_user("eth_estimateGas", json!([request, "latest"]), &user)
+        .await?;
+    assert_eq!(response["error"]["code"], -32003, "{response}");
+    assert_eq!(
+        response["error"]["message"],
+        "out of gas: gas exhausted during precompiled contract execution",
+        "{response}"
+    );
+    assert!(response["error"].get("data").is_none(), "{response}");
+    Ok(())
+}
+
+/// With `--txpool.require-enabled-token-balance`, pool admission requires the transaction sender
+/// or its fee payer to hold an enabled zone token.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_send_raw_transaction_requires_enabled_token_balance() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut ctx = start_zone_with_redacted_rpc_launch(ZoneLaunch {
+        require_enabled_token_balance: true,
+        ..Default::default()
+    })
+    .await?;
+    let user_signer = PrivateKeySigner::random();
+    let fee_payer = PrivateKeySigner::random();
+
+    // Zero-fee transactions pass the fee check, so only the enabled-token check rejects them:
+    // a self-paid one from an unfunded sender, and one sponsored by an unfunded fee payer.
+    let self_paid_raw =
+        signed_raw_transaction_with_fee(&user_signer, None, ctx.config.chain_id, 0)?;
+    let unfunded_sponsored_raw =
+        signed_raw_transaction_with_fee(&user_signer, Some(&fee_payer), ctx.config.chain_id, 0)?;
+    for raw in [&self_paid_raw, &unfunded_sponsored_raw] {
+        for method in ["eth_sendRawTransaction", "eth_sendRawTransactionSync"] {
+            let response = ctx.call_as_user(method, json!([raw]), &user_signer).await?;
+            assert_eq!(
+                response["error"]["code"].as_i64(),
+                Some(-32000),
+                "{method} should reject a transaction when neither sender nor fee payer holds an enabled token: {response}",
+            );
+            assert_eq!(
+                response["error"]["message"].as_str(),
+                Some("sender or fee payer must hold a nonzero balance of an enabled zone token"),
+                "{method} should explain why the transaction was rejected: {response}",
+            );
+        }
+    }
+
+    // A funded fee payer admits a transaction from a sender that holds nothing.
+    ctx.inject_deposit(
+        PATH_USD_ADDRESS,
+        fee_payer.address(),
+        fee_payer.address(),
+        1_000_000,
+    )
+    .await?;
+
+    let raw = signed_sponsored_raw_transaction(&user_signer, &fee_payer, ctx.config.chain_id)?;
+    let response = ctx
+        .call_as_user("eth_sendRawTransaction", json!([raw]), &user_signer)
+        .await?;
+    assert!(
+        response["result"].as_str().is_some(),
+        "transaction sponsored by a funded fee payer should be accepted: {response}",
+    );
+
+    Ok(())
+}
+
+/// A sponsored transaction whose fee payer can't cover the fee is rejected without the fee payer's
+/// balance or the fee, which belong to the sponsor rather than the caller.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_raw_transaction_redacts_fee_payer_insufficient_funds() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let user_signer = PrivateKeySigner::random();
+    let fee_payer = PrivateKeySigner::random();
+    ctx.inject_deposit(
+        PATH_USD_ADDRESS,
+        user_signer.address(),
+        user_signer.address(),
+        1_000_000,
+    )
+    .await?;
+    ctx.inject_deposit(
+        PATH_USD_ADDRESS,
+        fee_payer.address(),
+        fee_payer.address(),
+        1,
+    )
+    .await?;
+    let raw = signed_sponsored_raw_transaction(&user_signer, &fee_payer, ctx.config.chain_id)?;
+
+    for method in ["eth_sendRawTransaction", "eth_sendRawTransactionSync"] {
+        let response = ctx.call_as_user(method, json!([raw]), &user_signer).await?;
+        assert_eq!(
+            response["error"]["code"].as_i64(),
+            Some(-32003),
+            "{method}: {response}"
+        );
+        assert_eq!(
+            response["error"]["message"].as_str(),
+            Some("insufficient funds for gas * price + value"),
+            "{method} should drop the fee payer's balance and cost: {response}",
+        );
+        assert!(
+            response["error"].get("data").is_none(),
+            "{method} should not return error data: {response}",
+        );
+    }
+
+    Ok(())
+}
+
+/// By default, pool admission accepts a sponsored transaction from a sender without balance.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_raw_transaction_accepts_unfunded_sender_by_default() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
     let mut ctx = start_zone_with_redacted_rpc().await?;
@@ -280,34 +511,12 @@ async fn test_send_raw_transaction_requires_enabled_token_balance() -> eyre::Res
     .await?;
     let raw = signed_sponsored_raw_transaction(&user_signer, &fee_payer, ctx.config.chain_id)?;
 
-    for method in ["eth_sendRawTransaction", "eth_sendRawTransactionSync"] {
-        let response = ctx.call_as_user(method, json!([raw]), &user_signer).await?;
-        assert_eq!(
-            response["error"]["code"].as_i64(),
-            Some(-32603),
-            "{method} should reject a sender without enabled-token balance: {response}",
-        );
-        assert_eq!(
-            response["error"]["message"].as_str(),
-            Some("sender must hold a nonzero balance of an enabled zone token"),
-            "{method} should explain why the transaction was rejected: {response}",
-        );
-    }
-
-    ctx.inject_deposit(
-        PATH_USD_ADDRESS,
-        user_signer.address(),
-        user_signer.address(),
-        1_000_000,
-    )
-    .await?;
-
     let response = ctx
         .call_as_user("eth_sendRawTransaction", json!([raw]), &user_signer)
         .await?;
     assert!(
         response["result"].as_str().is_some(),
-        "funded sender transaction should be accepted: {response}",
+        "unfunded sender transaction should be accepted: {response}",
     );
 
     Ok(())
@@ -342,6 +551,28 @@ async fn test_non_secp_auth_tokens() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Owner-quorum tokens of a configurable account authenticate as the account (TIP-1154).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_configurable_account_auth_tokens() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let ctx = start_zone_with_redacted_rpc().await?;
+    let owner = P256SigningKey::random(&mut OsRng);
+    let (token, account) = ctx.configurable_account_token(&owner);
+
+    // Account-scoped reads are allowed only for the authenticated caller.
+    let response = ctx
+        .call(
+            "eth_getTransactionCount",
+            json!([account, "latest"]),
+            &token,
+        )
+        .await?;
+    assert_eq!(response["result"], "0x0", "{response}");
+
+    Ok(())
+}
+
 /// Invalid P256 signatures and WebAuthn challenge mismatches are rejected.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_invalid_non_secp_auth_tokens_are_rejected() -> eyre::Result<()> {
@@ -370,9 +601,9 @@ async fn test_invalid_non_secp_auth_tokens_are_rejected() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Authorized P256 keychain tokens authenticate as the root account in both V1 and V2 encodings.
+/// Authorized P256 V2 keychain tokens authenticate as the root account.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_keychain_auth_tokens_v1_and_v2() -> eyre::Result<()> {
+async fn test_keychain_auth_tokens_v2() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
     let mut ctx = start_zone_with_redacted_rpc().await?;
@@ -396,28 +627,26 @@ async fn test_keychain_auth_tokens_v1_and_v2() -> eyre::Result<()> {
     )
     .await?;
 
-    for version in [0x03, 0x04] {
-        let (token, _) = ctx.keychain_p256_token(root_signer.address(), &access_signer, version);
-        let resp = ctx
-            .call(
-                "eth_call",
-                serde_json::json!([
-                    {
-                        "from": format!("{:#x}", root_signer.address()),
-                        "to": format!("{:#x}", root_signer.address()),
-                        "input": "0x"
-                    },
-                    "latest"
-                ]),
-                &token,
-            )
-            .await?;
-        assert_eq!(
-            resp["result"].as_str().unwrap(),
-            "0x",
-            "keychain auth should allow calls from the root account",
-        );
-    }
+    let (token, _) = ctx.keychain_p256_token(root_signer.address(), &access_signer, 0x04);
+    let resp = ctx
+        .call(
+            "eth_call",
+            serde_json::json!([
+                {
+                    "from": format!("{:#x}", root_signer.address()),
+                    "to": format!("{:#x}", root_signer.address()),
+                    "input": "0x"
+                },
+                "latest"
+            ]),
+            &token,
+        )
+        .await?;
+    assert_eq!(
+        resp["result"].as_str().unwrap(),
+        "0x",
+        "keychain auth should allow calls from the root account",
+    );
 
     Ok(())
 }
@@ -715,8 +944,60 @@ async fn test_tip403_zero_caller_is_operator_only() -> eyre::Result<()> {
             &user,
         )
         .await?;
-    assert_eq!(response["error"]["code"], -32603);
+    assert_eq!(response["error"]["code"], 3);
     assert_eq!(response["error"]["message"], "execution reverted");
+    Ok(())
+}
+
+/// A reverted `eth_call`, `eth_estimateGas` or `eth_fillTransaction` answers with code 3 and its
+/// revert data.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_simulation_returns_revert_data() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let ctx = start_zone_with_redacted_rpc_l1().await?;
+    let user = PrivateKeySigner::random();
+
+    // Reading another account's nonce reverts with `Unauthorized()`.
+    let get_nonce = INonce::getNonceCall {
+        account: PrivateKeySigner::random().address(),
+        nonceKey: U256::ONE,
+    };
+    let expected = hex::encode_prefixed(Unauthorized::SELECTOR);
+    for method in ["eth_call", "eth_estimateGas"] {
+        let response = ctx
+            .call_as_user(
+                method,
+                json!([{
+                    "to": NONCE_PRECOMPILE_ADDRESS,
+                    "data": hex::encode_prefixed(get_nonce.abi_encode()),
+                }, "latest"]),
+                &user,
+            )
+            .await?;
+        assert_eq!(response["error"]["code"], 3, "{method}: {response}");
+        assert_eq!(response["error"]["data"], expected, "{method}: {response}");
+    }
+
+    // Filling without a gas limit estimates gas, so the same revert reaches the caller.
+    let response = ctx
+        .call_as_user(
+            "eth_fillTransaction",
+            json!([{
+                "to": NONCE_PRECOMPILE_ADDRESS,
+                "data": hex::encode_prefixed(get_nonce.abi_encode()),
+            }]),
+            &user,
+        )
+        .await?;
+    assert_eq!(
+        response["error"]["code"], 3,
+        "eth_fillTransaction: {response}"
+    );
+    assert_eq!(
+        response["error"]["data"], expected,
+        "eth_fillTransaction: {response}"
+    );
     Ok(())
 }
 
@@ -832,8 +1113,7 @@ async fn test_tip20_eth_call_privacy() -> eyre::Result<()> {
     Ok(())
 }
 
-/// TIP-20 permit nonce reads are owner-scoped at the precompile boundary, including calls forwarded
-/// through Multicall3.
+/// TIP-20 permit nonce reads are owner-scoped at the precompile boundary.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tip20_nonce_eth_call_privacy() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -855,9 +1135,9 @@ async fn test_tip20_nonce_eth_call_privacy() -> eyre::Result<()> {
             &outsider_signer,
         )
         .await?;
-    let outsider_error = outsider["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        outsider_error.contains(&hex::encode_prefixed(Unauthorized::SELECTOR)),
+    assert_eq!(
+        outsider["error"]["data"],
+        hex::encode_prefixed(Unauthorized::SELECTOR),
         "non-owner nonces(owner) should revert with Unauthorized(): {outsider}"
     );
 
@@ -880,27 +1160,6 @@ async fn test_tip20_nonce_eth_call_privacy() -> eyre::Result<()> {
     assert_eq!(
         PrecompileTip20::noncesCall::abi_decode_returns(&owner_bytes)?,
         U256::ZERO
-    );
-
-    let multicall = IMulticall3::aggregateCall {
-        calls: vec![IMulticall3::Call {
-            target: PATH_USD_ADDRESS,
-            callData: calldata.into(),
-        }],
-    };
-    let forwarded = ctx
-        .call_as_user(
-            "eth_call",
-            json!([{
-                "to": format!("{:#x}", alloy_provider::MULTICALL3_ADDRESS),
-                "data": hex::encode_prefixed(multicall.abi_encode()),
-            }, "latest"]),
-            &outsider_signer,
-        )
-        .await?;
-    assert!(
-        forwarded.get("result").is_none() && forwarded.get("error").is_some(),
-        "Multicall3 must not expose another owner's TIP-20 nonce: {forwarded}"
     );
 
     Ok(())
@@ -937,12 +1196,9 @@ async fn test_zone_inbox_refunds_eth_call_privacy() -> eyre::Result<()> {
             &outsider_signer,
         )
         .await?;
-    let outsider_error = outsider_refunds["error"]["message"]
-        .as_str()
-        .expect("non-owner refund read should return an RPC error message");
-    let unauthorized_selector = hex::encode_prefixed(Unauthorized::SELECTOR);
-    assert!(
-        outsider_error.contains("Unauthorized") && outsider_error.contains(&unauthorized_selector),
+    assert_eq!(
+        outsider_refunds["error"]["data"],
+        hex::encode_prefixed(Unauthorized::SELECTOR),
         "the ZoneInbox getter must reject a direct non-owner refund read with Unauthorized(): {outsider_refunds}"
     );
 
@@ -971,35 +1227,11 @@ async fn test_zone_inbox_refunds_eth_call_privacy() -> eyre::Result<()> {
         "own refunds(token, owner) read should retain normal eth_call behavior"
     );
 
-    let multicall = IMulticall3::aggregateCall {
-        calls: vec![IMulticall3::Call {
-            target: ZONE_INBOX_ADDRESS,
-            callData: refunds_call.abi_encode().into(),
-        }],
-    };
-    let forwarded_refunds = ctx
-        .call_as_user(
-            "eth_call",
-            json!([
-                {
-                    "to": format!("{:#x}", alloy_provider::MULTICALL3_ADDRESS),
-                    "data": hex::encode_prefixed(multicall.abi_encode()),
-                },
-                "latest"
-            ]),
-            &outsider_signer,
-        )
-        .await?;
-    assert!(
-        forwarded_refunds.get("result").is_none() && forwarded_refunds.get("error").is_some(),
-        "Multicall3 must not expose another owner's refund balance: {forwarded_refunds}"
-    );
-
     Ok(())
 }
 
-/// Account-indexed native getters enforce privacy inside the EVM so direct and helper-forwarded
-/// calls cannot read another account's NonceManager, AccountKeychain, or StorageCredits state.
+/// Account-indexed native getters enforce privacy inside the EVM so calls cannot read another
+/// account's NonceManager, AccountKeychain, or StorageCredits state.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_native_account_getter_eth_call_privacy() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -1050,9 +1282,9 @@ async fn test_native_account_getter_eth_call_privacy() -> eyre::Result<()> {
                 &outsider_signer,
             )
             .await?;
-        let direct_error = direct["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            direct_error.contains(&hex::encode_prefixed(Unauthorized::SELECTOR)),
+        assert_eq!(
+            direct["error"]["data"],
+            hex::encode_prefixed(Unauthorized::SELECTOR),
             "outsider direct {label} should revert with Unauthorized(): {direct}"
         );
 
@@ -1072,30 +1304,6 @@ async fn test_native_account_getter_eth_call_privacy() -> eyre::Result<()> {
         assert!(
             own["result"].as_str().is_some(),
             "owner direct {label} should retain normal eth_call behavior: {own}"
-        );
-
-        let multicall = IMulticall3::aggregateCall {
-            calls: vec![IMulticall3::Call {
-                target,
-                callData: calldata.into(),
-            }],
-        };
-        let forwarded = ctx
-            .call_as_user(
-                "eth_call",
-                json!([
-                    {
-                        "to": format!("{:#x}", alloy_provider::MULTICALL3_ADDRESS),
-                        "data": hex::encode_prefixed(multicall.abi_encode()),
-                    },
-                    "latest"
-                ]),
-                &outsider_signer,
-            )
-            .await?;
-        assert!(
-            forwarded.get("result").is_none() && forwarded.get("error").is_some(),
-            "Multicall3 must not expose another account through {label}: {forwarded}"
         );
     }
 
@@ -1126,12 +1334,15 @@ async fn test_simulation_validation_rejects_create_and_overrides() -> eyre::Resu
             .await?;
         assert_eq!(
             create_resp["error"]["code"].as_i64().unwrap(),
-            -32602,
-            "{method} should reject create-style requests",
+            -32003,
+            "{method} should reject create-style requests: {create_resp}",
         );
-        assert_eq!(
-            create_resp["error"]["message"].as_str().unwrap(),
-            "contract creation not supported on zones",
+        assert!(
+            create_resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("contract creation is not supported"),
+            "{method} unexpected create error: {create_resp}",
         );
 
         let user_override_resp = ctx
@@ -1158,23 +1369,6 @@ async fn test_simulation_validation_rejects_create_and_overrides() -> eyre::Resu
             "state overrides not allowed",
         );
     }
-
-    let fill_resp = ctx
-        .call_as_user(
-            "eth_fillTransaction",
-            json!([
-                {
-                    "gas": "0x5208",
-                }
-            ]),
-            &user_signer,
-        )
-        .await?;
-    assert_eq!(fill_resp["error"]["code"].as_i64().unwrap(), -32602);
-    assert_eq!(
-        fill_resp["error"]["message"].as_str().unwrap(),
-        "contract creation not supported on zones",
-    );
 
     Ok(())
 }
@@ -1478,15 +1672,12 @@ async fn test_zone_get_zone_info_returns_all_enabled_tokens() -> eyre::Result<()
 
     let ctx = start_zone_with_redacted_rpc_l1().await?;
     let user_signer = PrivateKeySigner::random();
-    let alpha_salt = B256::with_last_byte(0x44);
-    let alpha_token = ctx
-        .l1()
-        .create_tip20("AlphaUSD", "aUSD", alpha_salt)
+    let alpha_token = TIP20Setup::create("AlphaUSD", "aUSD", ctx.l1().dev_address())
+        .with_salt(B256::with_last_byte(0x44))
+        .apply_rpc(&ctx.l1().dev_provider())
         .await?;
 
-    ctx.l1()
-        .enable_token_on_portal(ctx.portal_address(), alpha_token)
-        .await?;
+    ctx.zone.enable_token(alpha_token).await?;
 
     let zone_info = ctx
         .call_as_user("zone_getZoneInfo", serde_json::json!([]), &user_signer)
@@ -1521,11 +1712,13 @@ fn encryption_public_key(secret_key: &k256::SecretKey) -> (String, u8) {
 async fn test_zone_get_encryption_key_reads_latest_l1_key() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let ctx = start_zone_with_redacted_rpc_l1_with_encryption().await?;
+    // The node holds the rotated key, so its L1 ingestion, which authorization reads Tempo
+    // through, outlives the rotation.
+    let second_key = k256::SecretKey::from_slice(&[0x42; 32])?;
+    let ctx = start_zone_with_redacted_rpc_l1_with_encryption(vec![second_key.clone()]).await?;
     let portal_address = ctx.portal_address();
     let caller = ctx.l1().user_signer();
 
-    let second_key = k256::SecretKey::from_slice(&[0x42; 32])?;
     ctx.l1()
         .set_sequencer_encryption_key(portal_address, &second_key)
         .await?;
@@ -1545,6 +1738,119 @@ async fn test_zone_get_encryption_key_reads_latest_l1_key() -> eyre::Result<()> 
             "yParity": second_prefix,
             "keyIndex": "0x1",
         })
+    );
+
+    Ok(())
+}
+
+/// `zone_estimateWithdrawalFee` prices a withdrawal from the outbox with the callback gas limit it
+/// simulates on Tempo.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let ctx = start_zone_with_redacted_rpc_l1().await?;
+    let caller = ctx.l1().user_signer();
+    let zone_provider = ctx.zone.provider();
+    let outbox = IZoneOutbox::new(ZONE_OUTBOX_ADDRESS, &zone_provider);
+    let amount = 1_000_000u128;
+
+    let plain = ctx
+        .call_as_user(
+            "zone_estimateWithdrawalFee",
+            json!([{ "token": PATH_USD_ADDRESS, "to": caller.address(), "amount": U256::from(amount) }]),
+            &caller,
+        )
+        .await?;
+    assert_eq!(
+        plain["result"],
+        json!({
+            "gasLimit": "0x0",
+            "withdrawalFee": U256::from(outbox.calculateWithdrawalFee(0).call().await?),
+        }),
+        "{plain}"
+    );
+
+    let router = ctx
+        .l1()
+        .deploy_router(ctx.l1().native_zone_factory().await?)
+        .await?;
+    let callback = WithdrawalArgs::cross_zone_via_router(
+        ctx.l1(),
+        amount,
+        router,
+        ctx.portal_address(),
+        PATH_USD_ADDRESS,
+        caller.address(),
+        caller.address(),
+    )
+    .await?;
+    let mut params = json!([{
+        "token": PATH_USD_ADDRESS,
+        "to": router,
+        "amount": U256::from(amount),
+        "data": callback.data,
+    }]);
+
+    // The portal rejects a callback to an unregistered gateway, and the estimate returns that
+    // revert.
+    let rejected = ctx
+        .call_as_user("zone_estimateWithdrawalFee", params.clone(), &caller)
+        .await?;
+    assert_eq!(rejected["error"]["code"], 3, "{rejected}");
+    assert_eq!(
+        rejected["error"]["data"],
+        json!(hex::encode_prefixed(
+            ZonePortal::InvalidCallbackTarget::SELECTOR
+        )),
+        "{rejected}"
+    );
+
+    ctx.zone.set_gateway(router, true).await?;
+    // The portal pays the callback out of the zone's deposits.
+    ctx.l1().fund_user(ctx.portal_address(), amount).await?;
+
+    // The caller is in no org, so revealing it gives the callback org 0.
+    params[0]["revealOrg"] = json!(true);
+    let response = ctx
+        .call_as_user("zone_estimateWithdrawalFee", params, &caller)
+        .await?;
+    let estimate: EstimateWithdrawalFeeResponse =
+        serde_json::from_value(response["result"].clone())
+            .map_err(|err| eyre::eyre!("{err}: {response}"))?;
+    let gas_limit = estimate.gas_limit.to::<u64>();
+    assert_eq!(
+        estimate.withdrawal_fee.to::<u128>(),
+        outbox.calculateWithdrawalFee(gas_limit).call().await?
+    );
+
+    let l1_provider = ctx.l1().provider();
+    let portal = ZonePortal::new(ctx.portal_address(), &l1_provider);
+
+    // The callback succeeds with the estimated gas limit and fails with 2% less.
+    let deliver = |gas_limit| {
+        portal
+            .deliverWithdrawal(
+                PATH_USD_ADDRESS,
+                router,
+                amount,
+                B256::ZERO,
+                0,
+                gas_limit,
+                callback.data.clone(),
+            )
+            .from(ctx.portal_address())
+    };
+    deliver(gas_limit).call().await?;
+    let error = deliver(gas_limit * 98 / 100)
+        .call()
+        .await
+        .expect_err("the callback succeeded with less than the estimated gas limit");
+    assert!(
+        error
+            .as_decoded_error::<ZonePortal::CallbackRejected>()
+            .is_some(),
+        "{error}"
     );
 
     Ok(())

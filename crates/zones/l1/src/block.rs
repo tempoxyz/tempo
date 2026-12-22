@@ -1,4 +1,5 @@
 use super::*;
+use crate::precompiles::ecies;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, btree_map::Entry};
 
@@ -32,11 +33,13 @@ impl L1BlockDeposits {
             prepared.header = next.header;
             prepared.queued_deposits.extend(next.queued_deposits);
             prepared.decryptions.extend(next.decryptions);
+            prepared.symmetric_openings.extend(next.symmetric_openings);
+            prepared.recipients.extend(next.recipients);
             prepared.enabled_tokens.extend(next.enabled_tokens);
         }
         eyre::ensure!(
-            prepared.queued_deposits.len() <= zone_primitives::constants::MAX_UNPROCESSED_DEPOSITS,
-            "outstanding deposit suffix exceeds protocol capacity"
+            prepared.queued_deposits.len() <= zone_primitives::constants::DEPOSITS_PER_BUCKET,
+            "deposit range exceeds protocol capacity"
         );
         eyre::ensure!(
             prepared.enabled_tokens.len()
@@ -91,10 +94,24 @@ impl L1BlockDeposits {
 
         let mut queued_deposits: Vec<abi::QueuedDeposit> = Vec::with_capacity(prepared.len());
         let mut decryptions: Vec<abi::DecryptionData> = Vec::with_capacity(encrypted_deposits);
+        let mut recipients: Vec<Option<Address>> = Vec::with_capacity(encrypted_deposits);
         for (queued, decryption) in prepared {
             queued_deposits.push(queued);
-            decryptions.extend(decryption);
+            if let Some((decryption, recipient)) = decryption {
+                decryptions.push(decryption);
+                recipients.push(recipient);
+            }
         }
+
+        // Every symmetric deposit starts unopened; the sequencer opens them with
+        // [`PreparedL1Block::open_symmetric_deposits`].
+        let symmetric_openings = vec![
+            abi::SymmetricOpening::default();
+            queued_deposits
+                .iter()
+                .filter(|queued| queued.depositType == abi::DepositType::SymmetricDeposit)
+                .count()
+        ];
 
         let enabled_tokens: Vec<_> = self
             .events
@@ -118,6 +135,8 @@ impl L1BlockDeposits {
             header: self.header,
             queued_deposits,
             decryptions,
+            recipients,
+            symmetric_openings,
             enabled_tokens,
             follows_checkpoint_blocks: false,
         })
@@ -138,6 +157,14 @@ pub struct PreparedL1Block {
     /// Decryption data for every user deposit submitted for on-chain verification, in order.
     #[serde(skip)]
     pub decryptions: Vec<abi::DecryptionData>,
+    /// Decrypted zone recipient of each entry in `decryptions`, or `None` when decryption failed
+    /// and the deposit is refunded anyway. Filled by `prepare` for the leader's deposit allowlist.
+    #[serde(skip)]
+    pub recipients: Vec<Option<Address>>,
+    /// TIP-1196 opening of every symmetric deposit in `queued_deposits`, in order. `prepare`
+    /// leaves each unopened; [`Self::open_symmetric_deposits`] fills them in.
+    #[serde(skip)]
+    pub symmetric_openings: Vec<abi::SymmetricOpening>,
     /// Tokens newly enabled for bridging in this block.
     #[serde(skip)]
     pub enabled_tokens: Vec<abi::EnabledToken>,
@@ -147,16 +174,59 @@ pub struct PreparedL1Block {
     pub follows_checkpoint_blocks: bool,
 }
 
+impl PreparedL1Block {
+    /// Opens every symmetric deposit with `keys`, trying each held key version newest first.
+    ///
+    /// An opened deposit whose depositor or recipient `admits` rejects is given the canonical
+    /// unopened opening instead, so the inbox bounces it to its refund recipient.
+    pub fn open_symmetric_deposits(
+        &mut self,
+        keys: &dyn crate::SymmetricKeyService,
+        admits: impl Fn(Address, Address) -> bool,
+    ) -> eyre::Result<crate::SymmetricOpeningCounts> {
+        let mut counts = crate::SymmetricOpeningCounts::default();
+        let mut openings = Vec::with_capacity(self.symmetric_openings.len());
+        for queued in &self.queued_deposits {
+            if queued.depositType != abi::DepositType::SymmetricDeposit {
+                continue;
+            }
+            let deposit = abi::SymmetricDeposit::abi_decode(&queued.depositData)
+                .map_err(|err| eyre::eyre!("decode queued symmetric deposit: {err}"))?;
+            let opening = keys.open(&deposit.payload);
+            crate::symmetric_keys::record_opening(&opening);
+            if !opening.opened {
+                counts.unopened += 1;
+                openings.push(opening);
+            } else if admits(deposit.sender, opening.recipient) {
+                counts.opened += 1;
+                openings.push(opening);
+            } else {
+                counts.withheld += 1;
+                openings.push(abi::SymmetricOpening::default());
+            }
+        }
+        eyre::ensure!(
+            openings.len() == self.symmetric_openings.len(),
+            "{} symmetric deposits but {} openings",
+            openings.len(),
+            self.symmetric_openings.len()
+        );
+        self.symmetric_openings = openings;
+        Ok(counts)
+    }
+}
+
 /// ABI-encode a single queue entry and, for user deposits, derive the decryption data the on-chain
-/// verification expects.
+/// verification expects along with the decrypted recipient, if decryption succeeded.
 fn prepare_deposit(
     deposit: &L1Deposit,
     keys: &BTreeMap<U256, k256::SecretKey>,
     portal_address: Address,
     l1_block_number: u64,
-) -> (abi::QueuedDeposit, Option<abi::DecryptionData>) {
-    use crate::precompiles::ecies;
-
+) -> (
+    abi::QueuedDeposit,
+    Option<(abi::DecryptionData, Option<Address>)>,
+) {
     let queued = deposit.to_abi_queued_deposit();
     let L1Deposit::Deposit(d) = deposit else {
         return (queued, None);
@@ -191,11 +261,14 @@ fn prepare_deposit(
 
         return (
             queued,
-            Some(abi::DecryptionData {
-                sharedSecret: dec.proof.shared_secret,
-                sharedSecretYParity: dec.proof.shared_secret_y_parity,
-                cpProof: dec.proof.cp_proof,
-            }),
+            Some((
+                abi::DecryptionData {
+                    sharedSecret: dec.proof.shared_secret,
+                    sharedSecretYParity: dec.proof.shared_secret_y_parity,
+                    cpProof: dec.proof.cp_proof,
+                },
+                Some(dec.to),
+            )),
         );
     }
 
@@ -215,11 +288,14 @@ fn prepare_deposit(
         );
         return (
             queued,
-            Some(abi::DecryptionData {
-                sharedSecret: proof.shared_secret,
-                sharedSecretYParity: proof.shared_secret_y_parity,
-                cpProof: proof.cp_proof,
-            }),
+            Some((
+                abi::DecryptionData {
+                    sharedSecret: proof.shared_secret,
+                    sharedSecretYParity: proof.shared_secret_y_parity,
+                    cpProof: proof.cp_proof,
+                },
+                None,
+            )),
         );
     }
 
@@ -229,7 +305,7 @@ fn prepare_deposit(
         amount = %d.amount,
         "Encrypted deposit has invalid ephemeral pubkey, using zeroed DecryptionData"
     );
-    (queued, Some(FAILED_DECRYPTION))
+    (queued, Some((FAILED_DECRYPTION, None)))
 }
 
 /// Decryption data whose shared secret is not a curve point, so the inbox's Chaum-Pedersen check

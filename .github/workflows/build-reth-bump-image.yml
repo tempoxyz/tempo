@@ -25,7 +25,8 @@ jobs:
       pull-requests: read
       packages: write
       id-token: write
-    uses: ./.github/workflows/docker.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+      attestations: write
+    uses: $/.github/workflows/docker.yml
     # docker.yml does not declare a workflow_call secret interface.
     secrets: inherit # zizmor: ignore[secrets-inherit]
 
@@ -44,7 +45,7 @@ jobs:
       eligible: ${{ steps.ci.outputs.eligible }}
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Wait for required CI checks
         id: ci
@@ -76,7 +77,7 @@ jobs:
               --head "$RETH_BUMP_BRANCH" \
               --base main \
               --state open \
-              --json number,headRefOid \
+              --json number,headRefOid,mergeable \
               --jq '.[0] // empty' 2>/dev/null || true)"
             if ! jq -e --arg sha "$EXPECTED_SHA" '.headRefOid == $sha' <<< "$PR_DATA" > /dev/null 2>&1; then
               echo "Waiting for an open PR at ${EXPECTED_SHA}"
@@ -85,9 +86,15 @@ jobs:
             fi
             PR_NUMBER="$(jq -r '.number' <<< "$PR_DATA")"
 
+            # GitHub does not start pull_request workflows for conflicting PRs.
+            if [ "$(jq -r '.mergeable' <<< "$PR_DATA")" = "CONFLICTING" ]; then
+              echo "::warning::PR #${PR_NUMBER} has merge conflicts; leaving reth-bump unchanged"
+              echo "eligible=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
             STATUS="$(gh pr checks "$PR_NUMBER" \
               --repo "$GH_REPO" \
-              --required \
               --json bucket,link,name,state 2>/dev/null || true)"
             if ! jq -e 'type == "array"' <<< "$STATUS" > /dev/null 2>&1; then
               echo "Waiting for required CI checks to start"
@@ -137,7 +144,7 @@ jobs:
       packages: write
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Check current branch head
         id: branch-head
@@ -159,7 +166,7 @@ jobs:
 
       - name: Log in to GitHub Container Registry
         if: steps.branch-head.outputs.current == 'true'
-        uses: tempoxyz/gh-actions/vendor/docker/login-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -167,7 +174,7 @@ jobs:
 
       - name: Set up Docker Buildx
         if: steps.branch-head.outputs.current == 'true'
-        uses: tempoxyz/gh-actions/vendor/docker/setup-buildx-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/docker/setup-buildx-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Resolve and verify immutable image
         if: steps.branch-head.outputs.current == 'true'

@@ -26,8 +26,13 @@ use crate::{
 ///   serializing to JSON.
 pub trait ZoneRpcApi: Send + Sync + 'static {
     /// `AccountKeychain.getKey(account, keyId)` — returns the current keychain
-    /// authorization for a recovered access key.
+    /// authorization for a recovered access key. Fails when Tempo state cannot be read in time.
     fn get_keychain_key(&self, account: Address, key_id: Address) -> BoxEyreFut<'_, KeyInfo>;
+
+    /// Returns the TIP-1108 commitment that zone execution reads for `account` at the current
+    /// anchor, zero when it has none, or `None` while the zone has not activated configurable
+    /// accounts (T14). Fails when Tempo state cannot be read in time.
+    fn get_config_commitment(&self, account: Address) -> BoxEyreFut<'_, Option<B256>>;
 
     /// `eth_blockNumber` — returns the latest block number.
     fn block_number(&self) -> BoxFut<'_>;
@@ -63,7 +68,7 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
 
     /// `eth_getBalance(address, block)` — returns the balance of an account.
     ///
-    /// Returns `0x0` when querying an address that does not match `auth.caller`.
+    /// Returns `0x0` when `auth.caller` may not read the account.
     fn get_balance(
         &self,
         address: Address,
@@ -73,7 +78,7 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
 
     /// `eth_getTransactionCount(address, block)` — returns the nonce.
     ///
-    /// Returns `0x0` when querying an address that does not match `auth.caller`.
+    /// Returns `0x0` when `auth.caller` may not read the account.
     fn get_transaction_count(
         &self,
         address: Address,
@@ -93,17 +98,22 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     fn block_by_hash(&self, hash: B256, full: bool, auth: AuthContext) -> BoxFut<'_>;
 
     /// `eth_getTransactionByHash(hash)` — returns a transaction by hash.
+    ///
+    /// Returns `null` when `auth.caller` may not read the sender.
     fn transaction_by_hash(&self, hash: B256, auth: AuthContext) -> BoxFut<'_>;
 
     /// `eth_getTransactionReceipt(hash)` — returns a transaction receipt.
+    ///
+    /// Returns `null` when `auth.caller` may not read the sender.
     fn transaction_receipt(&self, hash: B256, auth: AuthContext) -> BoxFut<'_>;
 
     /// `eth_call(request, block, state_override)` — executes a call without
     /// creating a transaction.
     ///
-    /// Enforces that `from` equals the authenticated account (sets it if omitted,
-    /// rejects with `-32004` on mismatch). State/block overrides are rejected
-    /// with `-32602`.
+    /// Enforces that `from` equals the authenticated account (sets it if omitted),
+    /// or from T15 a readable member at `latest`/`pending` for calls outside
+    /// `ZoneIdentity` (rejects with `-32004` otherwise). State/block overrides
+    /// and historical delegated blocks are rejected with `-32602`.
     fn call(
         &self,
         request: TempoTransactionRequest,
@@ -126,14 +136,14 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
 
     /// `eth_sendRawTransaction(data)` — submits a signed transaction to the pool.
     ///
-    /// Verifies that the recovered tx sender matches the authenticated account;
-    /// rejects with `-32003` on mismatch.
+    /// Rejects with `-32003` unless the authenticated account is the recovered sender or, from
+    /// T15, `ZoneIdentity.canRead` allows it to read the sender at the latest block.
     fn send_raw_transaction(&self, data: Bytes, auth: AuthContext) -> BoxFut<'_>;
 
     /// `eth_sendRawTransactionSync(data)` — submits a signed transaction and
     /// waits for inclusion, returning the receipt.
     ///
-    /// Same sender verification as [`send_raw_transaction`](Self::send_raw_transaction).
+    /// Same submitter check as [`send_raw_transaction`](Self::send_raw_transaction).
     fn send_raw_transaction_sync(&self, data: Bytes, auth: AuthContext) -> BoxFut<'_>;
 
     /// `eth_fillTransaction(request)` — fills defaults on an unsigned transaction
@@ -143,10 +153,11 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     /// Same `from`-enforcement as [`call`](Self::call).
     fn fill_transaction(&self, request: TempoTransactionRequest, auth: AuthContext) -> BoxFut<'_>;
 
-    /// `eth_getLogs(filter)` — returns logs matching the filter, scoped to the caller.
+    /// `eth_getLogs(filter)` — returns matching logs of one account or org the caller may read.
     fn get_logs(&self, filter: Filter, auth: AuthContext) -> BoxFut<'_>;
 
-    /// `eth_newFilter(filter)` — creates a new log filter, scoped to the caller.
+    /// `eth_newFilter(filter)` — creates a new log filter, scoped like
+    /// [`get_logs`](Self::get_logs).
     fn new_filter(&self, filter: Filter, auth: AuthContext) -> BoxFut<'_>;
 
     /// `eth_getFilterLogs(id)` — returns all logs for a filter.
@@ -181,6 +192,36 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     /// `zone_getEncryptionKey()` — returns the active encryption key at the
     /// current Tempo L1 head.
     fn zone_get_encryption_key(&self, auth: AuthContext) -> BoxFut<'_>;
+
+    /// `zone_deriveDepositAddresses(request)` — derives TIP-1094 deposit addresses for a master
+    /// ID whose recipient or creator is the authenticated caller, from the last settled zone block.
+    fn zone_derive_deposit_addresses(
+        &self,
+        _request: crate::types::DeriveDepositAddressesRequest,
+        _auth: AuthContext,
+    ) -> BoxFut<'_> {
+        Box::pin(async { Err(JsonRpcError::method_disabled()) })
+    }
+
+    /// `zone_estimateWithdrawalFee(request)` — simulates a withdrawal's callback at the current
+    /// Tempo head and returns the callback gas limit it needs with the fees it pays.
+    fn zone_estimate_withdrawal_fee(
+        &self,
+        _request: crate::types::EstimateWithdrawalFeeRequest,
+        _auth: AuthContext,
+    ) -> BoxFut<'_> {
+        Box::pin(async { Err(JsonRpcError::method_disabled()) })
+    }
+
+    /// `zone_issueDepositCodes(request)` — issues TIP-1196 symmetric deposit codes. Served
+    /// without authentication, so implementations must not read `_auth`.
+    fn zone_issue_deposit_codes(
+        &self,
+        _request: crate::types::IssueDepositCodesRequest,
+        _auth: AuthContext,
+    ) -> BoxFut<'_> {
+        Box::pin(async { Err(JsonRpcError::method_disabled()) })
+    }
 }
 
 /// Deserialize JSON-RPC params, returning an error response on failure.
@@ -324,6 +365,53 @@ pub async fn dispatch(
         Method::ZoneGetEncryptionKey => {
             api_result(id, method, api.zone_get_encryption_key(auth.clone()).await)
         }
+        Method::ZoneDeriveDepositAddresses => {
+            let (request,) = match parse_params::<(crate::types::DeriveDepositAddressesRequest,)>(
+                raw,
+                &id,
+                "expected [{masterId, userTags, version?}]",
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            api_result(
+                id,
+                method,
+                api.zone_derive_deposit_addresses(request, auth.clone())
+                    .await,
+            )
+        }
+        Method::ZoneEstimateWithdrawalFee => {
+            let (request,) = match parse_params::<(crate::types::EstimateWithdrawalFeeRequest,)>(
+                raw,
+                &id,
+                "expected [{token, to, amount, data?, revealOrg?}]",
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            api_result(
+                id,
+                method,
+                api.zone_estimate_withdrawal_fee(request, auth.clone())
+                    .await,
+            )
+        }
+        Method::ZoneIssueDepositCodes => {
+            let (request,) = match parse_params::<(crate::types::IssueDepositCodesRequest,)>(
+                raw,
+                &id,
+                "expected [{recipient, memo, count, callerEntropy?}]",
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            api_result(
+                id,
+                method,
+                api.zone_issue_deposit_codes(request, auth.clone()).await,
+            )
+        }
     }
 }
 
@@ -426,8 +514,8 @@ async fn handle_get_transaction_receipt(
     )
 }
 
-/// Handle `eth_call`. Enforces `from` matches the authenticated account and
-/// rejects state overrides.
+/// Handle `eth_call`. Enforces `from` authorization (including T15 delegated
+/// simulations) and rejects state overrides.
 async fn handle_call(
     id: Value,
     raw: &str,
@@ -507,7 +595,7 @@ async fn handle_fill_transaction(
     )
 }
 
-/// Handle `eth_sendRawTransaction`. Sender verification is delegated to the API impl.
+/// Handle `eth_sendRawTransaction`. The submitter check is delegated to the API impl.
 async fn handle_send_raw_transaction(
     id: Value,
     raw: &str,
@@ -526,7 +614,7 @@ async fn handle_send_raw_transaction(
     )
 }
 
-/// Handle `eth_sendRawTransactionSync`. Sender verification is delegated to
+/// Handle `eth_sendRawTransactionSync`. The submitter check is delegated to
 /// the API impl.
 async fn handle_send_raw_transaction_sync(
     id: Value,
@@ -726,9 +814,9 @@ fn normalize_block_number(number: BlockNumberOrTag) -> BlockNumberOrTag {
     }
 }
 
-/// Applies [`normalize_block_number`] to a block id. Without it `pending` resolves to a block
-/// the engine has executed but not yet made canonical.
-fn normalize_block_id(block: BlockId) -> BlockId {
+/// Treats `pending` as `latest` in a block id, since zones have no real pending block. Without it
+/// `pending` resolves to a block the engine has executed but not yet made canonical.
+pub fn normalize_block_id(block: BlockId) -> BlockId {
     match block {
         BlockId::Number(number) => BlockId::Number(normalize_block_number(number)),
         hash @ BlockId::Hash(_) => hash,
@@ -739,6 +827,7 @@ fn normalize_block_id(block: BlockId) -> BlockId {
 mod tests {
     use alloy_primitives::Address;
     use serde_json::json;
+    use test_case::test_case;
 
     use super::*;
     use crate::types::to_raw;
@@ -756,6 +845,10 @@ mod tests {
 
     impl ZoneRpcApi for MockZoneRpcApi {
         fn get_keychain_key(&self, _account: Address, _key_id: Address) -> BoxEyreFut<'_, KeyInfo> {
+            Box::pin(async { Err(eyre::eyre!("not implemented")) })
+        }
+
+        fn get_config_commitment(&self, _account: Address) -> BoxEyreFut<'_, Option<B256>> {
             Box::pin(async { Err(eyre::eyre!("not implemented")) })
         }
 
@@ -837,7 +930,7 @@ mod tests {
         AuthContext {
             caller: Address::repeat_byte(0xaa),
             expires_at: 1_700_000_000,
-            keychain_key_id: None,
+            signer: crate::auth::AuthSigner::Root,
         }
     }
 
@@ -858,6 +951,9 @@ mod tests {
         assert_eq!(excluded.error.unwrap().code, -32601);
 
         let excluded = dispatch(&request("zone_getSequencerInfo", json!([])), &auth(), &api).await;
+        assert_eq!(excluded.error.unwrap().code, -32601);
+
+        let excluded = dispatch(&request("zone_forceRecovery", json!([])), &auth(), &api).await;
         assert_eq!(excluded.error.unwrap().code, -32601);
     }
 
@@ -1002,34 +1098,33 @@ mod tests {
         assert_eq!(err.message, "state overrides not allowed");
     }
 
+    // The mock echoes the block it is asked to run against.
+    #[test_case("eth_call", "pending" => json!("latest"))]
+    #[test_case("eth_call", "latest" => json!("latest"))]
+    #[test_case("eth_call", "0x10" => json!("0x10"))]
+    #[test_case("eth_estimateGas", "pending" => json!("latest"))]
+    #[test_case("eth_estimateGas", "latest" => json!("latest"))]
+    #[test_case("eth_estimateGas", "0x10" => json!("0x10"))]
     #[tokio::test]
-    async fn simulations_treat_pending_as_latest() {
+    async fn simulations_treat_pending_as_latest(
+        method: &str,
+        requested: &str,
+    ) -> serde_json::Value {
         let api = MockZoneRpcApi::default();
-        for method in ["eth_call", "eth_estimateGas"] {
-            // The mock echoes the block it is asked to run against.
-            for (requested, forwarded) in [
-                (json!("pending"), json!("latest")),
-                (json!("latest"), json!("latest")),
-                (json!("0x10"), json!("0x10")),
-            ] {
-                let resp = dispatch(
-                    &request(
-                        method,
-                        json!([
-                            {"to": format!("{:#x}", Address::repeat_byte(0x11)), "data": "0x"},
-                            requested,
-                        ]),
-                    ),
-                    &auth(),
-                    &api,
-                )
-                .await;
+        let resp = dispatch(
+            &request(
+                method,
+                json!([
+                    {"to": format!("{:#x}", Address::repeat_byte(0x11)), "data": "0x"},
+                    requested,
+                ]),
+            ),
+            &auth(),
+            &api,
+        )
+        .await;
 
-                let block: serde_json::Value =
-                    serde_json::from_str(resp.result.expect("should dispatch").get()).unwrap();
-                assert_eq!(block, forwarded, "{method} at {requested}");
-            }
-        }
+        serde_json::from_str(resp.result.expect("should dispatch").get()).unwrap()
     }
 
     #[tokio::test]
@@ -1076,26 +1171,23 @@ mod tests {
         }
     }
 
+    #[test_case("eth_getCode")]
+    #[test_case("eth_getProof")]
+    #[test_case("admin_peers")]
+    #[test_case("debug_accountRange")]
+    #[test_case("txpool_contentFrom")]
+    #[test_case("missing_method")]
     #[tokio::test]
-    async fn unregistered_methods_are_not_found_and_share_the_unknown_metric_label() {
+    async fn unregistered_methods_are_not_found_and_share_the_unknown_metric_label(name: &str) {
         let api = MockZoneRpcApi::default();
 
-        for name in [
-            "eth_getCode",
-            "eth_getProof",
-            "admin_peers",
-            "debug_accountRange",
-            "txpool_contentFrom",
-            "missing_method",
-        ] {
-            assert_eq!(Method::from_name(name), None, "method: {name}");
-            assert_eq!(Method::metric_label(name), "unknown");
-            let error = dispatch(&request(name, json!([])), &auth(), &api)
-                .await
-                .error
-                .expect("method must return an error");
-            assert_eq!(error.code, -32601, "method: {name}");
-            assert_eq!(error.message, "Method not found", "method: {name}");
-        }
+        assert_eq!(Method::from_name(name), None);
+        assert_eq!(Method::metric_label(name), "unknown");
+        let error = dispatch(&request(name, json!([])), &auth(), &api)
+            .await
+            .error
+            .expect("method must return an error");
+        assert_eq!(error.code, -32601);
+        assert_eq!(error.message, "Method not found");
     }
 }

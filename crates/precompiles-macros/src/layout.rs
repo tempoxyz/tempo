@@ -150,8 +150,8 @@ pub(crate) fn gen_constructor(
 
             #[inline(always)]
             fn __new(address: ::alloy::primitives::Address) -> Self {
-                // Run collision detection checks in debug builds outside DST.
-                #[cfg(all(debug_assertions, not(feature = "dst")))]
+                // Run collision detection checks in debug builds outside fuzz builds.
+                #[cfg(all(debug_assertions, not(feature = "fuzz")))]
                 {
                     slots::__check_all_collisions();
                 }
@@ -165,7 +165,7 @@ pub(crate) fn gen_constructor(
 
             #[inline(always)]
             fn __initialize(&mut self) -> crate::error::Result<()> {
-                let bytecode = ::revm::state::Bytecode::new_legacy(::alloy::primitives::Bytes::from_static(&[0xef]));
+                let bytecode = ::alloy::primitives::Bytes::from_static(&[0xef]);
                 self.storage.set_code(self.address, bytecode)?;
 
                 Ok(())
@@ -228,12 +228,34 @@ pub(crate) fn gen_slots_module(allocated_fields: &[LayoutField<'_>]) -> proc_mac
     // Generate constants and collision check functions
     let constants = packing::gen_constants_from_ir(allocated_fields, false);
     let collision_checks = gen_collision_checks(allocated_fields);
+    let fields = allocated_fields.iter().map(|field| {
+        let consts = PackingConstants::new(field.name);
+        let (ty, slot_const, offset_const) = (field.ty, consts.slot(), consts.offset());
+        let values = match field.kind {
+            FieldKind::Mapping { value, .. } => {
+                quote! { Some(<#value as crate::storage::StorableType>::LAYOUT) }
+            }
+            FieldKind::Direct(_) => quote! { None },
+        };
+        quote! {
+            crate::storage::FieldLayout {
+                slot: #slot_const,
+                offset: #offset_const,
+                layout: <#ty as crate::storage::StorableType>::LAYOUT,
+                values: #values,
+            }
+        }
+    });
 
     quote! {
         pub mod slots {
             use super::*;
 
             #constants
+
+            /// Where each field of the layout lives, in declaration order.
+            pub const FIELDS: &[crate::storage::FieldLayout] = &[#(#fields),*];
+
             #collision_checks
         }
     }
@@ -255,8 +277,8 @@ fn gen_collision_checks(allocated_fields: &[LayoutField<'_>]) -> proc_macro2::To
     // Generate a module initializer that calls all check functions
     // Always generate the function, even if empty, so the constructor can call it
     generated.extend(quote! {
-        #[cfg(all(debug_assertions, not(feature = "dst")))]
-        #[inline(always)]
+        #[cfg(all(debug_assertions, not(feature = "fuzz")))]
+        #[inline(never)]
         pub(super) fn __check_all_collisions() {
             #(#check_fn_calls();)*
         }

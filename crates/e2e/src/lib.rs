@@ -6,7 +6,6 @@
 //!
 //! All definitions herein are only intended to support the the tests defined
 //! in tests/.
-
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
@@ -34,7 +33,7 @@ use futures::future::join_all;
 use itertools::Itertools as _;
 use rand_core::CryptoRng;
 use reth_node_metrics::recorder::PrometheusRecorder;
-use tempo_consensus::{VerificationMode, feed::FeedStateHandle};
+use tempo_consensus::feed::FeedStateHandle;
 
 pub mod consensus_snapshot;
 pub mod execution_runtime;
@@ -122,12 +121,9 @@ pub struct Setup {
     /// `None` preserves the fixture schedule.
     pub t12_time: Option<u64>,
 
-    /// T14 activation override for transition tests.
+    /// T15 activation override for transition tests.
     /// `None` preserves the fixture schedule.
-    pub t14_time: Option<u64>,
-
-    /// Verification mode used by every validator.
-    pub verification_mode: VerificationMode,
+    pub t15_time: Option<u64>,
 
     /// How many signing validators to launch.
     pub how_many_signers: u32,
@@ -157,11 +153,10 @@ pub struct Setup {
 }
 
 impl Setup {
-    pub fn new(verification_mode: VerificationMode) -> Self {
+    pub fn new() -> Self {
         Self {
             t12_time: None,
-            t14_time: None,
-            verification_mode,
+            t15_time: None,
             how_many_signers: 4,
             how_many_verifiers: 0,
             seed: 0,
@@ -227,10 +222,10 @@ impl Setup {
         }
     }
 
-    /// Sets the T14 activation timestamp for a live hardfork transition.
-    pub fn t14_time(self, t14_time: u64) -> Self {
+    /// Sets the T15 activation timestamp for a live hardfork transition.
+    pub fn t15_time(self, t15_time: u64) -> Self {
         Self {
-            t14_time: Some(t14_time),
+            t15_time: Some(t15_time),
             ..self
         }
     }
@@ -247,7 +242,7 @@ impl Setup {
 
 impl Default for Setup {
     fn default() -> Self {
-        Self::new(VerificationMode::default())
+        Self::new()
     }
 }
 
@@ -261,8 +256,7 @@ pub async fn setup_validators(
     context: &mut Context,
     Setup {
         t12_time,
-        t14_time,
-        verification_mode,
+        t15_time,
         epoch_length,
         how_many_signers,
         how_many_verifiers,
@@ -305,7 +299,7 @@ pub async fn setup_validators(
         .with_epoch_length(epoch_length)
         .with_initial_dkg_outcome(onchain_dkg_outcome)
         .with_t12_time(t12_time)
-        .with_t14_time(t14_time)
+        .with_t15_time(t15_time)
         .with_validators(validators.clone())
         .launch()
         .unwrap();
@@ -344,7 +338,6 @@ pub async fn setup_validators(
             network_identity.clone(),
             feed_state,
             proposal_return_budget,
-            verification_mode,
             execution_runtime.handle(),
             execution_config,
             ingress,
@@ -441,10 +434,6 @@ pub async fn link_validators<TClock: commonware_runtime::Clock>(
                 .await
             {
                 Ok(()) => (),
-                // TODO: it should be possible to remove the below if Commonware simulated network exposes list of registered peers.
-                //
-                // This is fine because some of the peers might be registered later
-                Err(commonware_p2p::simulated::Error::PeerMissing) => (),
                 // This is fine because we might call this multiple times as peers are joining the network.
                 Err(commonware_p2p::simulated::Error::LinkExists) => (),
                 res @ Err(_) => res.unwrap(),

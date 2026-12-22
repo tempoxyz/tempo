@@ -3,7 +3,7 @@
 use super::{CLOSE_GRACE_PERIOD, TIP20ChannelReserve, VOUCHER_TYPEHASH};
 use crate::{Precompile, charge_input_cost, dispatch, mutate, preserve_storage_credits, view};
 use alloy::primitives::Address;
-use revm::precompile::PrecompileResult;
+use evm2::precompiles::PrecompileResult;
 use tempo_contracts::precompiles::ITIP20ChannelReserve;
 impl Precompile for TIP20ChannelReserve {
     fn call(&mut self, calldata: &[u8], msg_sender: Address) -> PrecompileResult {
@@ -48,7 +48,9 @@ impl Precompile for TIP20ChannelReserve {
                     getVoucherDigest(call) => view(call, |c| self.get_voucher_digest(c)),
                     domainSeparator(call) => view(call, |_| self.domain_separator()),
                     #[schedule(since = T7)]
-                    storageCredits(call) => view(call, |c| self.storage_credits(c.payer))
+                    storageCredits(call) => view(call, |c| self.storage_credits(c.payer)),
+                    #[schedule(since = T15)]
+                    verifyVoucher(call) => view(call, |c| self.verify_voucher(c))
                 }
             }
         )

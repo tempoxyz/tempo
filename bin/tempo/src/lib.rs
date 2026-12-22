@@ -15,6 +15,9 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+// Used via Cargo features to enforce compile-time max-level filtering alongside tracing.
+use log as _;
+
 // tracy-client is an optional dependency activated by the `tracy` feature.
 // It is not used directly but must be present for the `ondemand` feature flag.
 #[cfg(feature = "tracy")]
@@ -26,12 +29,14 @@ use tracy_client as _;
 use opentelemetry_otlp as _;
 
 pub mod cli;
+#[cfg(feature = "corpus")]
+pub mod corpus;
 mod defaults;
 mod follow;
 mod overrides;
 pub mod p2p_proxy;
+pub mod payload_bench;
 pub mod regenesis;
-pub mod shadow_replay;
 mod snapshot_download;
 mod snapshot_manifest;
 pub mod tempo_cmd;
@@ -60,18 +65,15 @@ use futures::{
     FutureExt as _,
     future::{Either, FusedFuture as _},
 };
-use reth_cli_runner::CliRunner;
+use reth_cli_runner::{CliRunner, CliRunnerConfig};
 use reth_ethereum::{chainspec::EthChainSpec as _, cli::Commands};
 use reth_network_api::Peers;
 use reth_node_builder::{NodeHandle, WithLaunchContext};
-use std::{sync::Arc, thread};
-use tempo_chainspec::{
-    hardfork::TempoHardfork,
-    spec::{DEV, TempoChainSpec},
-};
+use std::{sync::Arc, thread, time::Duration};
+use tempo_chainspec::spec::{DEV, TempoChainSpec};
 use tempo_consensus::{feed as consensus_feed, run_consensus_stack, run_follow_stack};
 use tempo_contracts::precompiles::{ZONE_FACTORY_ADDRESS, initial_zone_factory_config};
-use tempo_evm::{TempoEvmConfig, consensus::TempoConsensus};
+use tempo_evm::consensus::TempoConsensus;
 use tempo_faucet::faucet::{TempoFaucetExt, TempoFaucetExtApiServer};
 pub use tempo_node::{
     AccountInfoReader, AddressFilter, InvalidPoolTransactionError, PoolTransaction,
@@ -80,14 +82,15 @@ pub use tempo_node::{
     TempoPooledTransaction, TransactionOrigin,
 };
 use tempo_node::{
-    ShadowReplayer, TempoFullNode,
-    rpc::consensus::{TempoConsensusApiServer, TempoConsensusRpc},
+    TempoFullNode,
+    rpc::consensus::{Limits, TempoConsensusApiServer, TempoConsensusRpc},
     telemetry::{
         HardwareMetricsConfig, PrometheusMetricsConfig, install_hardware_metrics,
         install_prometheus_metrics,
     },
 };
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, info_span, warn, warn_span};
 
 #[cfg(all(feature = "localnet", unix))]
@@ -123,6 +126,25 @@ fn apply_tempo_cli_overrides(cli: &mut TempoCli) -> eyre::Result<()> {
     Ok(())
 }
 
+/// Rejects reth's debug consensus clients (`--debug.rpc-consensus-url`, `--debug.etherscan`)
+/// when the Tempo consensus engine is active.
+///
+/// Reth's debug launcher drives the same beacon engine handle with new payloads and forkchoice
+/// updates without any certificate checks, so it must not run next to the Tempo consensus or
+/// certified follow stack.
+fn ensure_no_debug_forkchoice_driver(cli: &TempoCli) -> eyre::Result<()> {
+    if let Commands::Node(node_cmd) = &cli.command
+        && node_cmd.ext.has_consensus_engine(node_cmd.dev.dev)
+        && (node_cmd.debug.rpc_consensus_url.is_some() || node_cmd.debug.etherscan.is_some())
+    {
+        eyre::bail!(
+            "--debug.rpc-consensus-url and --debug.etherscan drive forkchoice outside the Tempo consensus engine and are only allowed with --dev or --follow.nocertify"
+        );
+    }
+
+    Ok(())
+}
+
 fn set_zone_factory_genesis_owner(genesis: &mut Genesis, owner: Address) -> eyre::Result<()> {
     let factory = genesis
         .alloc
@@ -152,6 +174,12 @@ pub fn tempo_main() -> eyre::Result<()> {
 /// launched. See [`TempoOverrides`] for the currently supported hooks and an
 /// example that injects additional transaction pool validation.
 pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
+    // A JIT backend launches this binary as its out-of-process compiler.
+    #[cfg(feature = "jit")]
+    if tempo_evm::jit::maybe_run_jit_helper()?.is_break() {
+        return Ok(());
+    }
+
     install_crypto_provider();
 
     reth_cli_util::sigsegv_handler::install();
@@ -171,7 +199,7 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         unsafe { std::env::set_var("RUST_BACKTRACE", "1") };
     }
 
-    tempo_node::init_version_metadata();
+    tempo_node::init_version_metadata(tempo_node::tempo_version_metadata!());
     defaults::init_defaults();
 
     // `tempo snapshot-manifest` and `tempo download` wrap the Reth variants, so they
@@ -245,6 +273,7 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
     };
 
     apply_tempo_cli_overrides(&mut cli)?;
+    ensure_no_debug_forkchoice_driver(&cli)?;
 
     if let Commands::Node(node_cmd) = &cli.command
         && node_cmd.engine.share_sparse_trie_with_payload_builder
@@ -323,11 +352,18 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
             return Ok(());
         }
 
-        let (node, executed_state, args, gossip_transport, estimator) =
-            consensus_startup_rx.blocking_recv().wrap_err(
+        let Some((node, executed_state, args, gossip_transport, estimator)) =
+            futures::executor::block_on(
+                shutdown_token_clone.run_until_cancelled(consensus_startup_rx),
+            )
+            .transpose()
+            .wrap_err(
                 "channel closed before consensus-relevant command line args \
                 and a handle to the execution node could be received",
-            )?;
+            )?
+        else {
+            return Ok(());
+        };
 
         let datadir = node
             .config
@@ -463,15 +499,56 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         ret
     });
 
-    let components =
-        |spec: Arc<TempoChainSpec>| (TempoEvmConfig::new(spec.clone()), TempoConsensus::new(spec));
+    let jit_args = match &cli.command {
+        Commands::ReExecute(cmd) => cmd.jit.clone(),
+        _ => Default::default(),
+    };
+    let components = move |spec: Arc<TempoChainSpec>| {
+        let (evm_config, _) = tempo_node::node::build_evm_config(spec.clone(), &jit_args, None)
+            .expect("failed to build EVM config");
+        (evm_config, TempoConsensus::new(spec))
+    };
 
+    // The node command handles SIGINT and SIGTERM in the launcher below, so that it stops consensus
+    // before Reth's graceful shutdown terminates the engine. Other commands keep Reth's handling.
+    let mut cli = cli.configure();
+    if is_node {
+        cli.set_runner_config(CliRunnerConfig::new().with_signal_handling(false));
+    }
+
+    // Reth's graceful shutdown terminates the engine once the launcher returns, also when it returns
+    // early with an error. Cancelling then lets the consensus root's biased select exit cleanly
+    // before engine calls fail.
+    let cancel_consensus = shutdown_token.clone().drop_guard();
+    let launcher_token = shutdown_token.clone();
     cli.run_with_components::<TempoNode>(components, async move |builder, args| {
+        let _cancel_consensus = cancel_consensus;
+        tokio::spawn({
+            let token = launcher_token.clone();
+            async move {
+                match shutdown_signal().await {
+                    Ok(()) => info!("received shutdown signal"),
+                    Err(err) => {
+                        warn!(%err, "failed to listen for shutdown signals");
+                        return;
+                    }
+                }
+                token.cancel();
+            }
+        });
         if let Some(value) = args.consensus.message_backlog {
             warn!(
                 flag = "--consensus.message-backlog",
                 value,
                 "deprecated flag ignored; P2P queue capacities are derived from peer-set limits and channel quotas"
+            );
+        }
+        if let Some(value) = &args.consensus.verification_mode {
+            warn!(
+                flag = "--consensus.verification-mode",
+                value,
+                "deprecated flag ignored; the node always uses deferred verification. \
+                 The flag will be removed in a future release"
             );
         }
         if let Some(value) = args.consensus.inactive_views_until_leader_skip {
@@ -497,6 +574,11 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
             };
 
         let faucet_args = args.faucet_args.clone();
+        let consensus_rpc_limits = Limits {
+            max_subscriptions: args.consensus_max_subscriptions,
+            max_subscriptions_per_connection: args.consensus_max_subscriptions_per_connection,
+            max_concurrent_lookups: args.consensus_max_concurrent_lookups,
+        };
         let validator_key = args
             .consensus
             .public_key()
@@ -532,15 +614,6 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         };
         let chain_id = builder.config().chain.chain_id();
 
-        #[cfg(feature = "custom-pcrs")]
-        if let Some(policy) = args.custom_pcrs.clone() {
-            policy.validate(chain_id)?;
-            warn!(?policy, "replacing compiled-in zone verifier PCRs with a custom policy");
-            tempo_precompiles::zone_verifier::CUSTOM_PCRS
-                .set(policy)
-                .map_err(|_| eyre::eyre!("zone verifier PCRs were already set"))?;
-        }
-
         // Resolve the bootnodes endpoint:
         // --tempo.bootnodes-endpoint=none -> disabled
         // otherwise -> use the provided/default URL
@@ -556,11 +629,10 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                 None => node,
             }
         });
-        let payload_builder = tempo_node.payload_builder_builder();
-        let estimator = payload_builder
-            .estimator
-            .clone()
-            .unwrap_or_else(|| tempo_node::Estimator::new(payload_builder.build_time_multiplier));
+        let estimator = tempo_node
+            .payload_builder_builder()
+            .resolve_estimator(args.consensus.estimator_config())
+            .wrap_err("invalid proposal budget flags")?;
         // Share the overridden settings with both the payload builder and consensus.
         let tempo_node = tempo_node.with_estimator(estimator.clone());
         let executed_state = tempo_node.executed_state();
@@ -568,7 +640,7 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         let NodeHandle {
             node,
             node_exit_future,
-        } = tempo_node_launcher::launch(builder
+        } = match launch_unless_cancelled(&launcher_token, tempo_node_launcher::launch(builder
             .node(tempo_node)
             .apply(|mut builder: WithLaunchContext<_>| {
                 // Uncertified follower mode: set debug RPC when certification is off
@@ -577,7 +649,8 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                         .follow
                         .as_ref()
                         .and_then(|follow| follow.resolve_url(&builder.config().chain));
-                    builder.config_mut().debug.rpc_consensus_url = follow_url;
+                    builder.config_mut().debug.rpc_consensus_url =
+                        follow_url.map(|url| url.expose().to_owned());
                 }
 
                 let has_consensus_engine =
@@ -596,21 +669,51 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                     }
 
                     if has_consensus_engine {
-                        let consensus_rpc = TempoConsensusRpc::new(cl_feed_state);
-                        ctx.modules.merge_configured(consensus_rpc.into_rpc())
-                            .wrap_err("failed to register consensus rpc module")?;
+                        let module_config = ctx.modules.module_config();
+                        let mut missing = Vec::new();
+                        if cli::selection_lacks_consensus(module_config.http()) {
+                            missing.push("--http.api");
+                        }
+                        if cli::selection_lacks_consensus(module_config.ws()) {
+                            missing.push("--ws.api");
+                        }
+                        if !missing.is_empty() {
+                            warn!(
+                                flags = %missing.join(", "),
+                                "the consensus RPC module (consensus_*) is served on transports \
+                                 whose module selection does not list it; this implicit activation \
+                                 is deprecated and will be removed in a future release, add \
+                                 `consensus` to the listed flags to keep serving it",
+                            );
+                        }
+
+                        // Registered on HTTP, WS and IPC regardless of selection until the
+                        // deprecation above is completed.
+                        // Connection IDs are only unique within one server, so the handler with
+                        // the per-connection cap serves HTTP and WS only. They share one server
+                        // when they share a port, and HTTP never runs subscriptions otherwise.
+                        // IPC is a separate server and local, so it only gets the global cap.
+                        let consensus_rpc = TempoConsensusRpc::new(cl_feed_state, consensus_rpc_limits);
+                        let without_connection_cap = consensus_rpc.without_connection_cap();
+                        ctx.modules.merge_http(consensus_rpc.clone().into_rpc())
+                            .wrap_err("failed to register consensus rpc module on http")?;
+                        ctx.modules.merge_ws(consensus_rpc.into_rpc())
+                            .wrap_err("failed to register consensus rpc module on ws")?;
+                        ctx.modules.merge_ipc(without_connection_cap.into_rpc())
+                            .wrap_err("failed to register consensus rpc module on ipc")?;
                     }
 
                     Ok(())
                 })
-            }))
+            })))
             .await
-            .wrap_err("failed launching execution node")?;
-
-        if let Some(hardfork) = args.node_args.shadow_replay {
-            let hardfork = hardfork.unwrap_or_else(|| *TempoHardfork::VARIANTS.last().unwrap());
-            ShadowReplayer::new(node.provider.clone(), hardfork).spawn(node.tasks().clone());
-        }
+        {
+            Some(handle) => handle.wrap_err("failed launching execution node")?,
+            None => {
+                stop_consensus(&launcher_token, consensus_dead_rx).await;
+                return Ok(());
+            }
+        };
 
         // Fetch bootnodes from the endpoint in a background task and inject
         // them into the already-running discovery services.
@@ -638,22 +741,9 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                             );
                         }
                         if let Some(discv5) = network.discv5() {
-                            let enr_requests = nodes.iter().filter_map(|node| {
-                                match reth_discv5::BootNode::from_unsigned(*node) {
-                                    Ok(boot_node) => Some(async move {
-                                        if let Err(err) = discv5
-                                            .with_discv5(|d| {
-                                                d.request_enr(boot_node.to_string())
-                                            })
-                                            .await
-                                        {
-                                            debug!(%err, %node, "failed adding boot node to discv5");
-                                        }
-                                    }),
-                                    Err(err) => {
-                                        warn!(%err, %node, "failed converting boot node for discv5");
-                                        None
-                                    }
+                            let enr_requests = nodes.iter().map(|node| async move {
+                                if let Err(err) = discv5.request_enr(*node).await {
+                                    debug!(%err, %node, "failed adding boot node to discv5");
                                 }
                             });
                             futures::future::join_all(enr_requests).await;
@@ -671,16 +761,20 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         let _ = consensus_startup_tx.send((node, executed_state, args, gossip_transport, estimator));
 
         // TODO: emit these inside a span
-        tokio::select! {
-            _ = node_exit_future => {
+        let consensus_exited = tokio::select! {
+            result = node_exit_future => {
+                result.wrap_err("execution node exited with error")?;
                 tracing::info!("execution node exited");
+                false
             }
             _ = &mut consensus_dead_rx => {
                 tracing::info!("consensus node exited");
+                true
             }
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("received shutdown signal");
-            }
+            () = launcher_token.cancelled() => false,
+        };
+        if !consensus_exited {
+            stop_consensus(&launcher_token, consensus_dead_rx).await;
         }
 
         #[cfg(feature = "pyroscope")]
@@ -702,6 +796,53 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
     Ok(())
 }
 
+/// How long the node waits for consensus to stop before it shuts down execution anyway.
+const CONSENSUS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Resolves on the first SIGINT, or SIGTERM on unix.
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = sigterm.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
+/// Runs `launch` to completion, or returns `None` once `token` is cancelled.
+async fn launch_unless_cancelled<T>(
+    token: &CancellationToken,
+    launch: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = token.cancelled() => None,
+        result = launch => Some(result),
+    }
+}
+
+/// Cancels consensus and waits until its thread exits, at most [`CONSENSUS_SHUTDOWN_TIMEOUT`].
+///
+/// `consensus_dead` resolves when the consensus thread exits, either by a send or by dropping its
+/// sender.
+async fn stop_consensus(token: &CancellationToken, consensus_dead: oneshot::Receiver<()>) {
+    token.cancel();
+    if tokio::time::timeout(CONSENSUS_SHUTDOWN_TIMEOUT, consensus_dead)
+        .await
+        .is_err()
+    {
+        warn!(
+            timeout = ?CONSENSUS_SHUTDOWN_TIMEOUT,
+            "consensus did not stop in time, shutting down execution anyway",
+        );
+    }
+}
+
 /// Creates a temporary directory on tmpfs where available.
 ///
 /// For tests whose runtime is dominated by fsync or syncfs latency on the CI disk, which is
@@ -719,7 +860,7 @@ pub(crate) fn tmpfs_tempdir() -> tempfile::TempDir {
 mod tests {
     use std::{
         collections::BTreeMap,
-        sync::{Arc, Once},
+        sync::{Arc, Once, mpsc},
         time::Duration,
     };
 
@@ -727,53 +868,39 @@ mod tests {
     use alloy_primitives::{Address, B256, Bytes, address};
     use clap::{CommandFactory, FromArgMatches, Parser};
 
-    use super::{
-        TempoArgs, TempoChainSpec, TempoCli, TempoHardfork, apply_tempo_cli_overrides, defaults,
-        follow::FollowMode, snapshot_download,
-    };
-    use reth_ethereum::{chainspec::EthChainSpec as _, cli::Commands};
+    use super::*;
+    use crate::follow::FollowMode;
+    use reth_ethereum::cli::Commands;
+    use tempo_consensus::follow::upstream::UpstreamUrl;
     use tempo_contracts::precompiles::{
         ZONE_FACTORY_ADDRESS, ZONE_MESSENGER_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS,
         ZONE_VERIFIER_ADDRESS, initial_zone_factory_config,
     };
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn consensus_is_cancelled_before_execution_graceful_shutdown() {
+        let runner = CliRunner::try_default_runtime().unwrap();
+        let token = CancellationToken::new();
+        let cancel_consensus = token.clone().drop_guard();
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let execution_result: eyre::Result<()> = runner.run_command_until_exit(|ctx| async move {
+            let _cancel_consensus = cancel_consensus;
+            // Reth's engine terminates on this same signal.
+            ctx.task_executor
+                .spawn_with_graceful_shutdown_signal(async move |exit| {
+                    let _guard = exit.await;
+                    observed_tx.send(token.is_cancelled()).unwrap();
+                });
+            Ok(())
+        });
+        execution_result.unwrap();
+        assert!(observed_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
 
     fn init_defaults_once() {
         static INIT: Once = Once::new();
         INIT.call_once(defaults::init_defaults);
-    }
-
-    #[test]
-    fn shadow_replay_is_opt_in_and_parses_candidate_hardfork() {
-        let args = parse_node_args(&["tempo", "node", "--dev"]);
-        assert_eq!(args.node_args.shadow_replay, None);
-
-        let args = parse_node_args(&["tempo", "node", "--dev", "--shadow-replay"]);
-        assert_eq!(args.node_args.shadow_replay, Some(None));
-
-        for flag in ["--shadow-replay", "--shadow-replay.hardfork"] {
-            let args = parse_node_args(&["tempo", "node", "--dev", flag, "T12"]);
-            assert_eq!(args.node_args.shadow_replay, Some(Some(TempoHardfork::T12)));
-        }
-    }
-
-    #[test]
-    fn historical_shadow_replay_subcommand_parses() {
-        let cli = TempoCli::try_parse_from([
-            "tempo",
-            "shadow-replay",
-            "--from",
-            "100",
-            "--to",
-            "200",
-            "--hardfork",
-            "T13",
-            "--fail-on-findings",
-        ])
-        .unwrap();
-        assert!(matches!(
-            cli.command,
-            Commands::Ext(crate::tempo_cmd::TempoSubcommand::ShadowReplay(_))
-        ));
     }
 
     #[test]
@@ -988,7 +1115,7 @@ mod tests {
         );
         assert_eq!(
             parse_follow(&["tempo", "node", "--dev", "--follow", "ws://upstream:8546"]),
-            Some(FollowMode::Url("ws://upstream:8546".to_string()))
+            Some(FollowMode::Url(UpstreamUrl::new("ws://upstream:8546")))
         );
     }
 
@@ -1003,6 +1130,108 @@ mod tests {
 
         assert!(!node_cmd.ext.is_following_uncertified());
         assert!(node_cmd.ext.has_consensus_engine(false));
+    }
+
+    #[test]
+    fn debug_consensus_clients_rejected_with_consensus_engine() {
+        init_defaults_once();
+
+        let rejected = [
+            // certified follow
+            &[
+                "tempo",
+                "node",
+                "--follow",
+                "--debug.rpc-consensus-url",
+                "ws://127.0.0.1:8546",
+            ][..],
+            &["tempo", "node", "--follow", "--debug.etherscan"],
+            // validator mode
+            &[
+                "tempo",
+                "node",
+                "--consensus.signing-key",
+                "unused-signing-key",
+                "--debug.rpc-consensus-url",
+                "ws://127.0.0.1:8546",
+            ],
+        ];
+        for args in rejected {
+            let cli = TempoCli::try_parse_from(args).unwrap();
+            let err = ensure_no_debug_forkchoice_driver(&cli).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("only allowed with --dev or --follow.nocertify"),
+                "{args:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_consensus_clients_allowed_without_consensus_engine() {
+        init_defaults_once();
+
+        let allowed = [
+            &[
+                "tempo",
+                "node",
+                "--follow",
+                "--follow.nocertify",
+                "--debug.rpc-consensus-url",
+                "ws://127.0.0.1:8546",
+            ][..],
+            &[
+                "tempo",
+                "node",
+                "--dev",
+                "--debug.rpc-consensus-url",
+                "ws://127.0.0.1:8546",
+            ],
+            &["tempo", "node", "--follow"],
+        ];
+        for args in allowed {
+            let cli = TempoCli::try_parse_from(args).unwrap();
+            ensure_no_debug_forkchoice_driver(&cli).unwrap();
+        }
+    }
+
+    #[test]
+    fn consensus_rpc_limit_args() {
+        init_defaults_once();
+
+        let ext = |args: &[&str]| {
+            let Commands::Node(node_cmd) = TempoCli::try_parse_from(args).unwrap().command else {
+                panic!("expected node command");
+            };
+            node_cmd.ext
+        };
+
+        let defaults = ext(&["tempo", "node", "--dev"]);
+        assert_eq!(defaults.consensus_max_subscriptions.get(), 256);
+        assert_eq!(defaults.consensus_max_subscriptions_per_connection.get(), 4);
+        assert_eq!(defaults.consensus_max_concurrent_lookups.get(), 64);
+
+        let custom = ext(&[
+            "tempo",
+            "node",
+            "--dev",
+            "--rpc.consensus-max-subscriptions",
+            "1024",
+            "--rpc.consensus-max-subscriptions-per-connection",
+            "8",
+            "--rpc.consensus-max-concurrent-lookups",
+            "128",
+        ]);
+        assert_eq!(custom.consensus_max_subscriptions.get(), 1024);
+        assert_eq!(custom.consensus_max_subscriptions_per_connection.get(), 8);
+        assert_eq!(custom.consensus_max_concurrent_lookups.get(), 128);
+
+        for flag in [
+            "--rpc.consensus-max-subscriptions",
+            "--rpc.consensus-max-concurrent-lookups",
+        ] {
+            assert!(TempoCli::try_parse_from(["tempo", "node", "--dev", flag, "0"]).is_err());
+        }
     }
 
     #[test]
@@ -1176,7 +1405,7 @@ mod tests {
                 .engine_disable_execution_cache_sharing_with_builder
         );
         assert_eq!(node_cmd.builder.max_payload_tasks, 1);
-        assert!(!node_cmd.ext.node_args.builder_disable_prewarming);
+        assert!(node_cmd.ext.node_args.builder_disable_prewarming);
         assert!(node_cmd.ext.node_args.builder_enable_prewarming);
         assert!(!node_cmd.ext.node_args.builder_parallel);
         assert_eq!(
@@ -1191,7 +1420,10 @@ mod tests {
             node_cmd.ext.consensus.network_budget.into_duration(),
             Duration::from_millis(50)
         );
-        assert_eq!(node_cmd.ext.node_args.builder_build_time_multiplier, 1.35);
+        assert_eq!(
+            node_cmd.ext.node_args.builder_build_time_multiplier,
+            tempo_node::estimator::BuildTimeMultiplier::default()
+        );
 
         let mut cli = TempoCli::try_parse_from([
             "tempo",
@@ -1243,6 +1475,25 @@ mod tests {
         };
         assert!(node_cmd.ext.node_args.builder_disable_prewarming);
 
+        let cli = TempoCli::try_parse_from([
+            "tempo",
+            "node",
+            "--dev",
+            "--builder.disable-prewarming=false",
+        ])
+        .unwrap();
+        let Commands::Node(node_cmd) = cli.command else {
+            panic!("expected node command");
+        };
+        assert!(!node_cmd.ext.node_args.builder_disable_prewarming);
+        assert!(
+            node_cmd
+                .ext
+                .node_args
+                .payload_builder_builder()
+                .enable_prewarming
+        );
+
         let cli =
             TempoCli::try_parse_from(["tempo", "node", "--dev", "--builder.parallel"]).unwrap();
         let Commands::Node(node_cmd) = cli.command else {
@@ -1277,5 +1528,23 @@ mod tests {
                 .payload_builder_builder()
                 .enable_prewarming
         );
+    }
+
+    #[test]
+    fn parses_jit_args() {
+        let cli = TempoCli::try_parse_from([
+            "tempo",
+            "node",
+            "--dev",
+            "--jit",
+            "--jit.hot-threshold",
+            "8",
+        ])
+        .unwrap();
+        let Commands::Node(node_cmd) = cli.command else {
+            panic!("expected node command");
+        };
+        assert!(node_cmd.jit.enabled);
+        assert_eq!(node_cmd.jit.hot_threshold, 8);
     }
 }

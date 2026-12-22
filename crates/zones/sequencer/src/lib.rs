@@ -11,6 +11,7 @@ use alloy_provider::{DynProvider, Provider, ProviderBuilder};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_transport::TransportResult;
 use reth_chain_state::{CanonStateSubscriptions, PersistedBlockSubscriptions};
+pub use reth_storage_api::DurableBlockReader;
 use reth_storage_api::{BlockReader, StateProviderFactory};
 use tempo_alloy::{TempoNetwork, provider::ext::TempoProviderBuilderExt};
 use tempo_primitives::{Block, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope};
@@ -29,7 +30,6 @@ pub mod nonce_keys;
 mod proofs;
 mod prover;
 mod prover_config;
-mod rpc;
 pub mod settlement;
 mod settlement_manager;
 pub mod withdrawals;
@@ -43,9 +43,7 @@ pub use proofs::{
     ProofCollectorConfig, ProofCollectorHandle, StoredBlockProof, create_proof_collector,
 };
 pub use prover::{
-    SHADOW_PROVER_QUEUE_CAPACITY, SettlementProof, SettlementProver, SettlementProverConfig,
-    ShadowProofAnchor, ShadowProver, ShadowProverConfig, spawn_settlement_prover,
-    spawn_shadow_prover,
+    SettlementProof, SettlementProver, SettlementProverConfig, spawn_settlement_prover,
 };
 pub use prover_config::{HardforkProverAddress, ProverAddresses};
 pub use settlement::{
@@ -58,8 +56,6 @@ pub use withdrawals::{
     MAX_WITHDRAWAL_BATCH_GAS, SharedWithdrawalStore, WithdrawalBatchLimits,
     WithdrawalProcessorConfig, WithdrawalStore,
 };
-
-use crate::rpc::rpc_connection_config;
 
 /// Native Zone node provider capabilities required by sequencer components.
 ///
@@ -74,6 +70,7 @@ pub trait ZoneSequencerProvider:
         Receipt = TempoReceipt,
     > + CanonStateSubscriptions<Primitives = TempoPrimitives>
     + StateProviderFactory
+    + DurableBlockReader
     + Clone
     + 'static
 {
@@ -87,6 +84,7 @@ impl<T> ZoneSequencerProvider for T where
             Receipt = TempoReceipt,
         > + CanonStateSubscriptions<Primitives = TempoPrimitives>
         + StateProviderFactory
+        + DurableBlockReader
         + Clone
         + 'static
 {
@@ -180,6 +178,7 @@ where
         fallback_poll_interval: config.withdrawal_poll_interval,
         sequencer_address,
         batch_limits: config.withdrawal_batch_limits,
+        chain_spec: config.chain_spec.clone(),
     };
 
     let monitor_config = ZoneMonitorConfig {
@@ -226,11 +225,11 @@ async fn connect_l1_provider(
     retry_connection_interval: Duration,
     signer: PrivateKeySigner,
 ) -> TransportResult<DynProvider<TempoNetwork>> {
+    let client = zone_l1::rpc::connect_client(l1_rpc_url, Some(retry_connection_interval)).await?;
     let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
         .with_nonce_key_filler()
         .wallet(signer)
-        .connect_with_config(l1_rpc_url, rpc_connection_config(retry_connection_interval))
-        .await?
+        .connect_client(client)
         .erased();
     let l1_chain = Chain::from_id(provider.get_chain_id().await?);
     if !provider.client().is_local()

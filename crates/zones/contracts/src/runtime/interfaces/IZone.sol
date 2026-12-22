@@ -92,11 +92,59 @@ struct TokenEnablementTransition {
     uint64 nextProcessedTokenCount;
 }
 
+/// @notice Deposit-queue checkpoint stored every `DEPOSITS_PER_BUCKET` entries.
+/// @dev Checkpoint `j` covers entry `depositBucketBase + j * DEPOSITS_PER_BUCKET`.
+struct DepositBucket {
+    /// Queue hash through the checkpoint entry
+    bytes32 hash;
+}
+
 /// @notice Deposit type discriminator for the unified deposit queue
 /// @dev Used in hash chain: keccak256(abi.encode(depositType, depositData, prevHash))
 enum DepositType {
     WithdrawalBounceBack, // Internal withdrawal bounce-back entry
-    Deposit // User deposit with hidden recipient and memo
+    Deposit, // User deposit with hidden recipient and memo
+    ZoneVirtual, // TIP-1094 TIP-20 transfer to a zone deposit address (T15)
+    SymmetricDeposit // TIP-1196 deposit with a symmetric encrypted payload (T15)
+}
+
+/// @notice TIP-1196 hidden payload: AES-256-CBC ciphertext of `salt || recipient || memo` and a
+///         blinded keccak256 commitment to the recipient and memo.
+struct SymmetricPayload {
+    bytes32 c0;
+    bytes32 c1;
+    bytes32 tag;
+}
+
+/// @notice TIP-1196 queue entry for a deposit with a symmetric encrypted payload
+/// @dev The zone credits only a recipient whose sequencer opening hashes to `payload.tag`.
+struct SymmetricDeposit {
+    address token; // TIP-20 token being deposited
+    address sender; // Depositor
+    uint128 amount; // Net of the deposit fee
+    address tempoRefundRecipient; // Tempo recipient for a failed-deposit refund
+    SymmetricPayload payload;
+}
+
+/// @notice TIP-1196 sequencer opening for one SymmetricDeposit, in deposit order
+/// @dev `opened == false` bounces the deposit and requires every other field to be zero.
+struct SymmetricOpening {
+    bool opened;
+    uint32 keyVersion; // Proof-covered; not checked by the inbox
+    bytes32 blind;
+    address recipient;
+    bytes32 memo;
+}
+
+/// @notice TIP-1094 queue entry for a TIP-20 transfer to a zone deposit address
+/// @dev The zone decrypts `destination` to a registered recipient; a failure refunds `originator`.
+struct VirtualDeposit {
+    address token; // TIP-20 token that was transferred
+    address originator; // Debited Tempo account; refunds go here
+    uint128 amount; // Net of the deposit fee
+    address destination; // The 20-byte zone deposit address
+    bool hasMemo; // True only for memo-bearing transfer entrypoints
+    bytes32 memo; // Zero when hasMemo is false
 }
 
 struct WithdrawalBounceBackDeposit {
@@ -214,6 +262,22 @@ struct Withdrawal {
     uint64 fallbackNonce; // resolves to the zone bounce-back recipient in ZoneOutbox
     bytes callbackData; // calldata for IWithdrawalReceiver (if gasLimit > 0)
     bytes encryptedSender; // optional encrypted (sender, txHash) reveal payload
+    uint64 senderOrg; // sender's ZoneIdentity org if revealed (0 = not revealed, org 0 or bounce-back)
+}
+
+/// @notice A withdrawal as hashed before T15, without `senderOrg`.
+/// @dev Withdrawals in org 0 keep this encoding in the queue hash chain, so withdrawals queued
+///      before T15 dequeue unchanged.
+struct LegacyWithdrawal {
+    address token;
+    bytes32 senderTag;
+    address to;
+    uint128 amount;
+    bytes32 memo;
+    uint64 gasLimit;
+    uint64 fallbackNonce;
+    bytes callbackData;
+    bytes encryptedSender;
 }
 
 struct PendingWithdrawal {
@@ -226,7 +290,7 @@ struct PendingWithdrawal {
     uint64 gasLimit; // max gas for IWithdrawalReceiver callback (0 = no callback)
     uint64 fallbackNonce; // resolves to the zone bounce-back recipient in ZoneOutbox
     bytes callbackData; // calldata for IWithdrawalReceiver (if gasLimit > 0)
-    bytes revealTo; // optional compressed secp256k1 pubkey for sender reveal encryption
+    bytes revealTo; // optional compressed secp256k1 pubkey for sender reveal encryption; empty from T15
 }
 
 /*//////////////////////////////////////////////////////////////
@@ -278,6 +342,12 @@ address constant ZONE_OUTBOX = 0x1c00000000000000000000000000000000000002;
 //   slot 25: _tokensEnabledInCurrentBlock (uint64) + pauseExpiry (uint64) [packed]
 //   slot 26: tokenEnablementHash (bytes32)
 //   slot 27: abdicationEffectiveAt (mapping(Capability => uint64))
+//   slot 28: lastProcessedEnabledTokenCount (uint64) + tokenEnablementCursorInitialized (bool)
+//            + _identityRegistrar (address) + _identityEnforced (bool) [packed]
+//   slot 29: depositBuckets (DepositBucket[])
+//   slot 30: depositBucketBase (uint64) + nextDepositBucketToPrune (uint64) [packed]
+//   slot 31: _withdrawalLimits (mapping(address => WithdrawalLimit))
+//   slot 32: _queuedWithdrawals (mapping(address => QueuedWithdrawals))
 //
 // These constants are the single source of truth for cross-domain reads.
 // ZoneInbox and ZoneOutbox use them to read portal state via
@@ -420,6 +490,35 @@ struct TokenConfig {
     bool depositsActive; // admin can pause/unpause deposits; does not affect withdrawals
 }
 
+/// @notice Per-token withdrawal limit enforced by the portal on its payout paths.
+/// @dev Capacity refills at maxAmount / period units per second, up to maxAmount. Two slots: the
+///      limit, and the capacity that each refill rewrites.
+struct WithdrawalLimit {
+    uint128 maxAmount; // 0 means no limit; a multiple of period
+    uint64 period;
+    uint128 available; // capacity as of updatedAt
+    uint64 updatedAt; // last refill, Tempo seconds
+}
+
+/// @notice A plain withdrawal or deposit bounce-back waiting in its token queue: what its payout
+///         reads. Four slots; zero ones are never written.
+struct QueuedWithdrawal {
+    address to; // Tempo recipient
+    uint64 fallbackNonce; // 0 for a deposit bounce-back
+    bool partlyPaid; // a deposit bounce-back's first payment was made and its fee attempted
+    bytes32 senderTag; // 0 for a deposit bounce-back
+    uint128 remaining; // amount not yet paid
+    bytes32 memo; // the plain withdrawal's memo, paid with each installment; 0 for a bounce-back
+}
+
+/// @notice Per-token queue of withdrawals waiting for withdrawal-limit capacity.
+/// @dev Records between head (inclusive) and tail (exclusive) are unpaid.
+struct QueuedWithdrawals {
+    uint64 head; // index of the next record to pay
+    uint64 tail; // index the next queued record takes
+    mapping(uint256 => QueuedWithdrawal) entries;
+}
+
 /// @title IZonePortal
 /// @notice Interface for zone portal on Tempo
 interface IZonePortal {
@@ -477,6 +576,36 @@ interface IZonePortal {
         address tempoRefundRecipient,
         uint64 depositNumber
     );
+
+    /// @notice TIP-1094: a TIP-20 transfer to a zone deposit address was queued
+    event VirtualDepositMade(
+        bytes32 indexed newCurrentDepositQueueHash,
+        address indexed originator,
+        address token,
+        address destination,
+        uint128 netAmount,
+        uint128 fee,
+        uint64 depositNumber,
+        bool hasMemo,
+        bytes32 memo
+    );
+
+    /// @notice TIP-1196: a deposit with a symmetric encrypted payload was queued
+    event SymmetricDepositMade(
+        bytes32 indexed newCurrentDepositQueueHash,
+        address indexed sender,
+        address token,
+        uint128 netAmount,
+        uint128 fee,
+        bytes32 c0,
+        bytes32 c1,
+        bytes32 tag,
+        address tempoRefundRecipient,
+        uint64 depositNumber
+    );
+
+    /// @notice TIP-1094: the admin raised the minimum accepted address key version
+    event AddressVersionsRetired(uint8 minimumVersion);
 
     event DepositBounceBack(
         address indexed tempoRefundRecipient, address token, uint128 amount, uint128 bouncebackFee
@@ -542,6 +671,32 @@ interface IZonePortal {
     /// @notice Emitted when the independently mutable enforcement flags are initialized or updated.
     event EnforcementModesUpdated(bool accessMode, bool gatewayMode);
 
+    /// @notice Emitted when the ZoneIdentity registrar or enforcement flag changes.
+    event IdentityConfigUpdated(address registrar, bool enforced);
+
+    /// @notice Emitted when the admin sets, changes or removes a token's limit.
+    event WithdrawalLimitSet(address indexed token, uint128 maxAmount, uint64 period);
+
+    /// @notice Emitted when a main-queue entry is appended to its token queue as a record.
+    /// @dev (token, queueIndex) identifies the record. senderTag is the record's: the entry's for a
+    ///      plain withdrawal, 0 for a deposit bounce-back.
+    event WithdrawalQueued(
+        address indexed token,
+        uint256 indexed queueIndex,
+        address to,
+        uint128 amount,
+        bytes32 senderTag,
+        uint64 fallbackNonce
+    );
+
+    /// @notice Emitted each time processQueuedWithdrawals advances a queued record.
+    /// @dev paid is the amount that left escrow in this step: 0 when the record bounced back to
+    ///      the zone, and only the bounce-back fee when a deposit bounce-back's refund was parked.
+    ///      remaining is what the record still waits for, 0 once it is complete.
+    event QueuedWithdrawalPaid(
+        address indexed token, uint256 indexed queueIndex, uint128 paid, uint128 remaining
+    );
+
     error NotSequencer();
     error NotAdmin();
     error NotPauseAuthority();
@@ -566,7 +721,7 @@ interface IZonePortal {
     error InvalidCiphertextLength(uint256 actual, uint256 expected);
     error InvalidProofOfPossession();
     error DepositTooSmall();
-    error DepositBlockCapacityExceeded(uint64 maximum);
+    error DepositGasFloorNotMet();
     error TokenEnablementBlockCapacityExceeded(uint64 maximum);
     error TokenMetadataTooLong();
     error GasFeeRateTooHigh();
@@ -576,6 +731,9 @@ interface IZonePortal {
     error TokenTransferPolicyNotSet();
     error TokenEnablementCursorNotInitialized();
     error InvalidBouncebackRecipient();
+    error AddressVersionRetired(uint8 version);
+    error InvalidVersionRetirement(uint8 minimumVersion);
+    error InvalidVirtualDeposit();
     error InvalidDepositTransition();
     error InvalidTokenEnablementTransition();
     error InvalidSequencerSet();
@@ -588,6 +746,8 @@ interface IZonePortal {
     error InvalidCallbackTarget();
     error CallbackDidNotReturnToZone();
     error AccountNotAllowed(address account);
+    error WithdrawalLimitTightened();
+    error InvalidWithdrawalLimit();
     /// @notice Emitted when an account's portal role is initialized or updated.
     event RoleUpdated(address indexed account, Role prev, Role next);
 
@@ -610,8 +770,14 @@ interface IZonePortal {
     /// @notice Fixed gas value for deposit fee calculation (100,000 gas)
     function FIXED_DEPOSIT_GAS() external view returns (uint64);
 
-    /// @notice Maximum deposits that may remain outstanding on this portal.
-    function MAX_UNPROCESSED_DEPOSITS() external view returns (uint64);
+    /// @notice Queue entries between consecutive deposit-queue checkpoints.
+    function DEPOSITS_PER_BUCKET() external view returns (uint64);
+
+    /// @notice Checkpoints one pruning run may delete.
+    function DEPOSIT_BUCKETS_PRUNED_PER_CALL() external view returns (uint64);
+
+    /// @notice Gas a user deposit consumes inside the portal, at least.
+    function DEPOSIT_GAS_FLOOR() external view returns (uint256);
 
     /// @notice Maximum token enablements that may remain outstanding on this portal.
     function MAX_UNPROCESSED_TOKEN_ENABLEMENTS() external view returns (uint64);
@@ -630,6 +796,12 @@ interface IZonePortal {
     /// @notice Fixed callback messenger assigned during portal initialization.
     function messenger() external view returns (address);
 
+    /// @notice ZoneIdentity org of the sender of the withdrawal whose callback is running.
+    /// @dev Receivers call it on the `sourcePortal` passed to `onWithdrawalReceived`, at any point
+    ///      in the callback, including after depositing back. Returns 0 outside a callback, which
+    ///      is indistinguishable from org 0: receivers must check that the messenger called them.
+    function callbackSenderOrg() external view returns (uint64);
+
     /// @notice Whether account allowlist enforcement is enabled.
     function isAccessEnforced() external view returns (bool);
 
@@ -641,6 +813,43 @@ interface IZonePortal {
 
     /// @notice Change callback gateway enforcement. Only callable by the admin.
     function setGatewayMode(bool enforced) external;
+
+    /// @notice TIP-1094: queue a transfer a canonical TIP-20 already credited to this portal.
+    /// @dev Called only by TIP-20 transfer routing; `msg.sender` identifies the token.
+    function depositVirtual(
+        address originator,
+        uint128 grossAmount,
+        address destination,
+        bool hasMemo,
+        bytes32 memo
+    )
+        external
+        returns (bytes32 newCurrentDepositQueueHash);
+
+    /// @notice TIP-1196: deposit with a symmetric encrypted payload (T15+).
+    /// @dev Same access, fee, pause, enablement and refund-recipient checks as `deposit`. The
+    ///      payload is not checked. Consumes at least DEPOSIT_GAS_FLOOR gas, as `deposit` does.
+    function depositSymmetric(
+        address token,
+        uint128 amount,
+        SymmetricPayload calldata payload,
+        address tempoRefundRecipient
+    )
+        external
+        returns (bytes32 newCurrentDepositQueueHash);
+
+    /// @notice TIP-1094: lowest address key version still accepted (at least 1).
+    function minimumAddressVersion() external view returns (uint8);
+
+    /// @notice TIP-1094: raise the minimum accepted address key version. Only the admin, until
+    ///         the AccessPolicy abdication takes effect.
+    function retireAddressVersionsBelow(uint8 minimumVersion) external;
+
+    /// @notice Whether the zone enforces ZoneIdentity org edges.
+    function isIdentityEnforced() external view returns (bool);
+
+    /// @notice Set the ZoneIdentity registrar and enforcement flag. Only callable by the admin.
+    function setIdentityConfig(address registrar, bool enforced) external;
 
     /// @notice Whether an account has a Portal role.
     function hasRole(address account, Role role) external view returns (bool);
@@ -675,6 +884,15 @@ interface IZonePortal {
     function depositCount() external view returns (uint64);
 
     function lastProcessedDepositNumber() external view returns (uint64);
+
+    /// @notice `depositCount` when checkpoints bootstrapped. Zero before bootstrap.
+    function depositBucketBase() external view returns (uint64);
+
+    /// @notice First checkpoint index not yet pruned.
+    function nextDepositBucketToPrune() external view returns (uint64);
+
+    /// @notice Checkpoint `index`, zeroed once pruned. Reverts if `index` is out of range.
+    function depositBuckets(uint256 index) external view returns (bytes32 hash);
 
     function lastSyncedTempoBlockNumber() external view returns (uint64);
 
@@ -746,7 +964,7 @@ interface IZonePortal {
     /// @notice Append-only commitment to enabled token addresses and metadata
     function tokenEnablementHash() external view returns (bytes32);
 
-    /// @notice Whether new deposits and withdrawal processing are paused.
+    /// @notice Whether deposits, withdrawal processing, and refund claims are paused.
     function paused() external view returns (bool);
 
     /// @notice Timestamp at which the current Portal pause expires.
@@ -755,10 +973,10 @@ interface IZonePortal {
     /// @notice Timestamp at which permanent abdication of a capability takes effect.
     function abdicationEffectiveAt(Capability capability) external view returns (uint64);
 
-    /// @notice Pause deposits and withdrawal processing for 30 days.
+    /// @notice Pause deposits, withdrawal processing, and refund claims for 30 days.
     function pause() external;
 
-    /// @notice Resume deposits and withdrawal processing before the pause expires.
+    /// @notice Resume deposits, withdrawal processing, and refund claims before expiry.
     function resume() external;
 
     /// @notice Schedule permanent abdication of a Portal capability. Only callable by admin.
@@ -853,7 +1071,7 @@ interface IZonePortal {
     /// @param _bouncebackGas Gas amount used in the Tempo-side bounce-back fee calculation
     function setBouncebackGas(uint64 _bouncebackGas) external;
 
-    /// @notice Calculate the fee for a deposit
+    /// @notice Deposit fee in zone token units: `FIXED_DEPOSIT_GAS * zoneGasRate`.
     function calculateDepositFee() external view returns (uint128 fee);
 
     /// @notice Calculate the reserved Tempo-side fee for a failed-deposit bounce-back
@@ -910,13 +1128,65 @@ interface IZonePortal {
         address target,
         uint128 amount,
         bytes32 senderTag,
+        uint64 senderOrg,
         uint64 gasLimit,
         bytes calldata data
     )
         external;
 
+    /// @notice Set, change or remove the outflow limit for `token`.
+    /// @dev Only the admin. (0, 0) removes the limit; otherwise period is nonzero and divides
+    ///      maxAmount. Once abdication of PausePortal is scheduled, reverts with
+    ///      WithdrawalLimitTightened unless the call removes the limit or, for a limited token,
+    ///      neither lowers maxAmount nor lengthens period.
+    /// @param token Token to limit, enabled or not.
+    /// @param maxAmount Capacity in raw token units, refilled over `period`.
+    /// @param period Seconds to refill from empty to `maxAmount`.
+    function setWithdrawalLimit(address token, uint128 maxAmount, uint64 period) external;
+
+    /// @notice Current limit and capacity for `token`, refilled to the current block.
+    /// @return maxAmount Capacity cap, or 0 if the token has no limit.
+    /// @return period Refill period in seconds.
+    /// @return available Amount that may leave escrow now.
+    function withdrawalLimit(address token)
+        external
+        view
+        returns (uint128 maxAmount, uint64 period, uint128 available);
+
+    /// @notice Bounds of `token`'s token queue: records from head up to tail are unpaid.
+    function queuedWithdrawals(address token) external view returns (uint64 head, uint64 tail);
+
+    /// @notice The queued record of `token` at `index`, or all zero if none.
+    function queuedWithdrawalAt(
+        address token,
+        uint256 index
+    )
+        external
+        view
+        returns (QueuedWithdrawal memory);
+
+    /// @notice Pay `token`'s queued records in order, as capacity allows.
+    /// @dev Permissionless. Each payment is the record's remainder, or maxAmount if smaller, and
+    ///      is made only when capacity covers it. Stops without reverting at the first record that
+    ///      is not completed. While the token is paused or its transfer policy does not authorize
+    ///      the portal as sender, it completes records without capacity: plain withdrawals bounce
+    ///      back to the zone and deposit bounce-backs are parked in refunds.
+    /// @param maxEntries Most records to complete.
+    /// @return completed Number of records fully paid, bounced back or parked in refunds.
+    function processQueuedWithdrawals(
+        address token,
+        uint256 maxEntries
+    )
+        external
+        returns (uint256 completed);
+
     function refunds(address token, address owner) external view returns (uint128);
 
+    /// @notice Claim the caller's parked refund for a token while the portal is unpaused.
+    /// @dev Reverts with PortalIsPaused while the portal is paused. Pays 0 while the token's
+    ///      token queue holds a record. Otherwise, for a token with a withdrawal limit, pays at
+    ///      most its available capacity and leaves the rest owed.
+    /// @return amount Amount paid now.
     function claimRefund(address token) external returns (uint128 amount);
 
     /// @notice Submit a batch with an n-of-m certificate for its zone tip.
@@ -1070,7 +1340,10 @@ interface IZoneInbox {
     );
 
     event WithdrawalBounceBackProcessed(
-        address indexed zoneFallbackRecipient, address token, uint128 amount
+        address indexed zoneFallbackRecipient,
+        uint64 indexed fallbackNonce,
+        address token,
+        uint128 amount
     );
 
     event WithdrawalBounceBackPending(
@@ -1082,15 +1355,50 @@ interface IZoneInbox {
     /// @notice Emitted when a TIP-20 token is enabled on the zone via advanceTempo
     event TokenEnabled(address indexed token, string name, string symbol, string currency);
 
+    /// @notice TIP-1094: a virtual deposit credited its registered recipient (visible to `to`).
+    event VirtualDepositProcessed(
+        address indexed to,
+        address indexed originator,
+        bytes32 indexed depositHash,
+        address token,
+        uint128 amount,
+        uint8 version,
+        bytes4 masterId,
+        bytes2 userTag,
+        bytes32 memo
+    );
+
+    /// @notice TIP-1094: a virtual deposit reached its recipient but the mint failed, so it was
+    ///         queued as a refund to the originator.
+    event VirtualDepositFailed(
+        address indexed to,
+        address indexed originator,
+        bytes32 indexed depositHash,
+        address token,
+        uint128 amount,
+        bytes4 masterId,
+        bytes2 userTag
+    );
+
+    /// @notice TIP-1094: an address key version was initialized. Carries no key material.
+    event VirtualAddressKeyInitialized(uint8 version);
+
+    error InvalidAddressKeyVersion(uint8 version);
     error InvalidTokenEnablementHash();
     error OnlySequencer();
     error InvalidDepositQueueHash();
     error InvalidWithdrawalBounceBack();
     error MissingDecryptionData();
     error ExtraDecryptionData();
+    error MissingSymmetricOpening();
+    error ExtraSymmetricOpening();
+    error InvalidSymmetricOpening();
     error NoRefund();
     error InvalidSharedSecretProof();
     error Unauthorized();
+
+    /// @notice TIP-1094: initialize the next address key version. System-only, from T15.
+    function initializeVirtualAddressKey(uint8 version, bytes32 key) external;
 
     /// @notice Get the number of enabled tokens processed by the Zone Inbox
     function processedEnabledTokenCount() external view returns (uint64);
@@ -1137,6 +1445,19 @@ interface IZoneInbox {
     )
         external;
 
+    /// @notice TIP-1196 (T15+): `advanceTempo` with one SymmetricOpening per SymmetricDeposit
+    ///         entry, in deposit order.
+    /// @dev An opened entry whose commitment does not match reverts with InvalidSymmetricOpening;
+    ///      an unopened entry is bounced to its refund recipient.
+    function advanceTempo(
+        bytes calldata header,
+        QueuedDeposit[] calldata deposits,
+        DecryptionData[] calldata decryptions,
+        SymmetricOpening[] calldata symmetricOpenings,
+        EnabledToken[] calldata enabledTokens
+    )
+        external;
+
 }
 
 /// @title IZoneOutbox
@@ -1150,6 +1471,7 @@ interface IZoneOutbox {
     error InvalidEncryptedSenderCount(uint256 actual, uint256 expected);
     error InvalidEncryptedSenderLength(uint256 actual, uint256 expected);
     error InvalidFallbackRecipient();
+    error InvalidWithdrawalRecipient();
     error CallbackDataTooLarge();
     error GasFeeRateTooHigh();
     error TransferFailed();
@@ -1159,6 +1481,7 @@ interface IZoneOutbox {
     error InvalidCurrentTxHash();
     error ZeroAmountWithdrawal();
     error StaticCallNotAllowed();
+    error OrgRevealRequiresCallback();
 
     /// @notice Maximum callback data size (1KB)
     function MAX_CALLBACK_DATA_SIZE() external view returns (uint256);
@@ -1186,6 +1509,9 @@ interface IZoneOutbox {
         bytes data,
         bytes revealTo
     );
+
+    /// @notice Emitted after `WithdrawalRequested` when the withdrawal reveals an org other than 0.
+    event WithdrawalSenderOrg(uint64 indexed withdrawalIndex, uint64 senderOrg);
 
     event TempoGasRateUpdated(uint128 tempoGasRate);
 
@@ -1253,6 +1579,24 @@ interface IZoneOutbox {
         address zoneFallbackRecipient,
         bytes calldata data,
         bytes calldata revealTo
+    )
+        external;
+
+    /// @notice `requestWithdrawal` that, with `revealOrg`, also reveals the sender's ZoneIdentity
+    ///         org to the callback receiver through `IZonePortal.callbackSenderOrg()`, from T15
+    /// @dev Reverts with `OrgRevealRequiresCallback` when `revealOrg` is set and `gasLimit` is zero.
+    ///      The org is public on Tempo once revealed. A receiver reads 0 for a sender in org 0, a
+    ///      sender that did not reveal its org, and any withdrawal while ZoneIdentity is not enforced.
+    function requestWithdrawal(
+        address token,
+        address to,
+        uint128 amount,
+        bytes32 memo,
+        uint64 gasLimit,
+        address zoneFallbackRecipient,
+        bytes calldata data,
+        bytes calldata revealTo,
+        bool revealOrg
     )
         external;
 

@@ -8,7 +8,8 @@ use alloc::vec::Vec;
 
 use alloy_primitives::{Address, B256, Bytes, U256};
 use tempo_contracts::zones::{
-    IZoneOutbox, Withdrawal, ZoneOutboxError, ZoneOutboxEvent, ZonePortal::Role, ZonePortalError,
+    IZoneOutbox, Withdrawal, ZoneDepositAddress, ZoneOutboxError, ZoneOutboxEvent,
+    ZonePortal::Role, ZonePortalError,
 };
 use tempo_precompiles::{
     Result as TempoResult,
@@ -25,6 +26,7 @@ use crate::{
     ZoneResult,
     ecies::{AUTHENTICATED_WITHDRAWAL_ENCRYPTED_SIZE, decode_compressed_public_key},
     storage::{L1State, L1StorageReader},
+    zone_identity::{TransferKind, ZoneIdentity},
 };
 
 /// Maximum callback payload accepted by the Zone Outbox.
@@ -58,6 +60,19 @@ impl ZoneOutbox {
         caller: Address,
     ) -> ZoneResult<()> {
         if !caller.is_zero() && !l1.has_portal_role(caller, Role::Sequencer)? {
+            return Err(ZoneOutboxError::only_sequencer().into());
+        }
+        Ok(())
+    }
+
+    fn ensure_pending_withdrawals_caller<P: L1StorageReader>(
+        &self,
+        l1: &L1State<P>,
+        caller: Address,
+    ) -> ZoneResult<()> {
+        if !caller.is_zero()
+            && (self.storage.spec().is_t15() || !l1.has_portal_role(caller, Role::Sequencer)?)
+        {
             return Err(ZoneOutboxError::only_sequencer().into());
         }
         Ok(())
@@ -138,6 +153,12 @@ impl ZoneOutbox {
     fn enqueue(&mut self, pending: PendingWithdrawal, fee: u128) -> ZoneResult<()> {
         let index = self.next_withdrawal_index.read()?;
         self.emit_event(pending.requested_event(index, fee))?;
+        if pending.sender_org != 0 {
+            self.emit_event(ZoneOutboxEvent::withdrawal_sender_org(
+                index,
+                pending.sender_org,
+            ))?;
+        }
 
         self.pending_withdrawals.push(pending)?;
         self.next_withdrawal_index.write(
@@ -154,10 +175,25 @@ impl ZoneOutbox {
         caller: Address,
         fee_payer: Address,
         current_tx_hash: B256,
-        call: IZoneOutbox::requestWithdrawalCall,
+        call: IZoneOutbox::requestWithdrawal_0Call,
+        reveal_org: bool,
     ) -> ZoneResult<()> {
-        if call.zoneFallbackRecipient.is_zero() {
+        // Only a callback receiver reads the sender's org, so a plain withdrawal never reveals it.
+        if reveal_org && call.gasLimit == 0 {
+            return Err(ZoneOutboxError::org_reveal_requires_callback().into());
+        }
+        // +T15: A bounced withdrawal is parked under its fallback recipient when the mint fails, and
+        // only that recipient can claim it, which a TIP-1094 zone deposit address can never do.
+        if call.zoneFallbackRecipient.is_zero()
+            || (self.storage.spec().is_t15()
+                && ZoneDepositAddress::is_reserved(&call.zoneFallbackRecipient))
+        {
             return Err(ZoneOutboxError::invalid_fallback_recipient().into());
+        }
+        // +T15: A payout to a TIP-1094 deposit address would become a virtual deposit originated
+        // by this zone's portal, whose refund no one could claim.
+        if self.storage.spec().is_t15() && ZoneDepositAddress::is_reserved(&call.to) {
+            return Err(ZoneOutboxError::invalid_withdrawal_recipient().into());
         }
         if call.amount == 0 {
             return Err(ZoneOutboxError::zero_amount_withdrawal().into());
@@ -176,10 +212,36 @@ impl ZoneOutbox {
             return Err(TempoPrecompileError::from(TIP20Error::uninitialized()).into());
         }
         self.validate_withdrawal_policy(l1, call.token, call.to, call.gasLimit)?;
+        // The sender's org must allow the Tempo destination, and the bounce-back to the fallback
+        // recipient must follow an org edge.
+        let identity = ZoneIdentity::new();
+        let enforced = ZoneIdentity::enforced(l1)?;
+        if enforced {
+            identity.ensure_transfer(call.token, caller, call.to, TransferKind::Withdrawal)?;
+            if call.zoneFallbackRecipient != caller {
+                identity.ensure_transfer(
+                    call.token,
+                    caller,
+                    call.zoneFallbackRecipient,
+                    TransferKind::InZone,
+                )?;
+            }
+        }
+        // The sender's org is public on Tempo, where the callback receiver reads it. It is recorded
+        // only when the sender reveals it while ZoneIdentity is enforced; otherwise it is 0.
+        let sender_org = if enforced && reveal_org {
+            identity.member_org(caller)?
+        } else {
+            0
+        };
         self.enforce_withdrawal_block_cap()?;
 
-        // If necessary, validate reveal
-        if !call.revealTo.is_empty() && decode_compressed_public_key(&call.revealTo).is_none() {
+        // +T15 (TIP-1202): `revealTo` must be empty. Its ECIES reveal is not post-quantum, and the
+        // ciphertext stays on Tempo for good.
+        if !call.revealTo.is_empty()
+            && (self.storage.spec().is_t15()
+                || decode_compressed_public_key(&call.revealTo).is_none())
+        {
             return Err(ZoneOutboxError::invalid_reveal_to().into());
         }
 
@@ -205,7 +267,13 @@ impl ZoneOutbox {
         self.last_fallback_nonce.write(fallback_nonce)?;
         self.fallback_recipients[fallback_nonce].write(call.zoneFallbackRecipient)?;
         self.enqueue(
-            PendingWithdrawal::from_request(caller, current_tx_hash, fallback_nonce, call),
+            PendingWithdrawal::from_request(
+                caller,
+                current_tx_hash,
+                fallback_nonce,
+                sender_org,
+                call,
+            ),
             fee,
         )
     }
@@ -362,7 +430,7 @@ impl ZoneOutbox {
         l1: &L1State<P>,
         caller: Address,
     ) -> ZoneResult<U256> {
-        self.ensure_sequencer(l1, caller)?;
+        self.ensure_pending_withdrawals_caller(l1, caller)?;
         self.pending_withdrawals
             .len()
             .map(U256::from)
@@ -374,7 +442,7 @@ impl ZoneOutbox {
         l1: &L1State<P>,
         caller: Address,
     ) -> ZoneResult<Vec<IZoneOutbox::PendingWithdrawal>> {
-        self.ensure_sequencer(l1, caller)?;
+        self.ensure_pending_withdrawals_caller(l1, caller)?;
         let len = self.pending_withdrawals.len()?;
         let mut pending = Vec::with_capacity(len);
         for index in 0..len {
@@ -402,6 +470,7 @@ struct PendingWithdrawal {
     memo: B256,
     gas_limit: u64,
     fallback_nonce: u64,
+    sender_org: u64,
     callback_data: Bytes,
     reveal_to: Bytes,
 }
@@ -411,7 +480,8 @@ impl PendingWithdrawal {
         sender: Address,
         tx_hash: B256,
         fallback_nonce: u64,
-        call: IZoneOutbox::requestWithdrawalCall,
+        sender_org: u64,
+        call: IZoneOutbox::requestWithdrawal_0Call,
     ) -> Self {
         Self {
             token: call.token,
@@ -424,6 +494,7 @@ impl PendingWithdrawal {
             fallback_nonce,
             callback_data: call.data,
             reveal_to: call.revealTo,
+            sender_org,
         }
     }
 
@@ -477,6 +548,7 @@ impl PendingWithdrawal {
             fallbackNonce: self.fallback_nonce,
             callbackData: self.callback_data,
             encryptedSender: encrypted_sender,
+            senderOrg: self.sender_org,
         })
     }
 }

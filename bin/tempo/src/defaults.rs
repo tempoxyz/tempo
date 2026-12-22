@@ -13,8 +13,8 @@ use std::{borrow::Cow, str::FromStr, time::Duration};
 use tempo_chainspec::spec::TEMPO_T7_BASE_FEE_FLOOR;
 use url::Url;
 
-pub(crate) const DEFAULT_DOWNLOAD_URL: &str = "https://snapshots.tempoxyz.dev/4217";
-const SNAPSHOT_API_URL: &str = "https://snapshots.tempoxyz.dev/api/snapshots";
+pub(crate) const DEFAULT_DOWNLOAD_URL: &str = "https://snapshots.tempo.xyz/4217";
+const SNAPSHOT_API_URL: &str = "https://snapshots.tempo.xyz/api/snapshots";
 const MINIMAL_PEER_SYNC_RETENTION_BLOCKS: u64 =
     tempo_consensus::MINIMAL_PEER_SYNC_FINALIZED_BLOCKS + 64;
 
@@ -151,8 +151,8 @@ fn init_download_urls() {
     let download_defaults = DownloadDefaults {
         available_snapshots: vec![
             Cow::Owned(format!("{DEFAULT_DOWNLOAD_URL} (mainnet)")),
-            Cow::Borrowed("https://snapshots.tempoxyz.dev/42431 (moderato)"),
-            Cow::Borrowed("https://snapshots.tempoxyz.dev/42429 (andantino)"),
+            Cow::Borrowed("https://snapshots.tempo.xyz/42431 (moderato)"),
+            Cow::Borrowed("https://snapshots.tempo.xyz/42429 (andantino)"),
         ],
         default_base_url: Cow::Borrowed(DEFAULT_DOWNLOAD_URL),
         default_chain_aware_base_url: None,
@@ -180,13 +180,13 @@ fn init_txpool_defaults() {
         .with_pending_max_count(50000)
         .with_basefee_max_count(50000)
         .with_queued_max_count(50000)
-        .with_pending_max_size(100)
-        .with_basefee_max_size(100)
-        .with_queued_max_size(100)
+        .with_pending_max_size(200)
+        .with_basefee_max_size(200)
+        .with_queued_max_size(200)
         .with_no_locals(true)
         .with_max_queued_lifetime(Duration::from_secs(120))
         .with_max_new_pending_txs_notifications(150000)
-        .with_max_account_slots(150000)
+        .with_max_account_slots(64)
         .with_pending_tx_listener_buffer_size(50000)
         .with_new_tx_listener_buffer_size(50000)
         .with_disable_transactions_backup(true)

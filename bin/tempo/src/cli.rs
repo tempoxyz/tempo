@@ -3,9 +3,16 @@
 use crate::{defaults, follow, tempo_cmd};
 use reth_ethereum_cli::Cli;
 use reth_rpc_server_types::{RethRpcModule, RpcModuleSelection, RpcModuleValidator};
+use std::num::NonZeroUsize;
 use tempo_chainspec::spec::TempoChainSpecParser;
 use tempo_faucet::args::FaucetArgs;
-use tempo_node::TempoNodeArgs;
+use tempo_node::{
+    TempoNodeArgs,
+    rpc::consensus::{
+        DEFAULT_MAX_CONCURRENT_LOOKUPS, DEFAULT_MAX_SUBSCRIPTIONS,
+        DEFAULT_MAX_SUBSCRIPTIONS_PER_CONNECTION,
+    },
+};
 
 pub type TempoCli =
     Cli<TempoChainSpecParser, TempoArgs, TempoRpcModuleValidator, tempo_cmd::TempoSubcommand>;
@@ -35,6 +42,17 @@ impl RpcModuleValidator for TempoRpcModuleValidator {
 
         Ok(selection)
     }
+}
+
+/// Returns whether a transport is enabled with a module selection that does
+/// not include the `consensus` module.
+///
+/// `None` means the transport is disabled.
+// TODO: remove once implicit activation of the consensus module is dropped
+// and it is registered with `merge_if_module_configured`.
+pub(crate) fn selection_lacks_consensus(selection: Option<&RpcModuleSelection>) -> bool {
+    selection
+        .is_some_and(|selection| !selection.contains(&RethRpcModule::Other("consensus".to_owned())))
 }
 
 // TODO: migrate this to tempo_node eventually.
@@ -81,6 +99,31 @@ pub struct TempoArgs {
     )]
     pub(crate) bootnodes_endpoint: String,
 
+    /// Maximum concurrent `consensus_subscribe` subscriptions across all connections.
+    #[arg(
+        long = "rpc.consensus-max-subscriptions",
+        value_name = "COUNT",
+        default_value_t = DEFAULT_MAX_SUBSCRIPTIONS
+    )]
+    pub(crate) consensus_max_subscriptions: NonZeroUsize,
+
+    /// Maximum concurrent `consensus_subscribe` subscriptions on one HTTP or WS connection.
+    #[arg(
+        long = "rpc.consensus-max-subscriptions-per-connection",
+        value_name = "COUNT",
+        default_value_t = DEFAULT_MAX_SUBSCRIPTIONS_PER_CONNECTION
+    )]
+    pub(crate) consensus_max_subscriptions_per_connection: NonZeroUsize,
+
+    /// Maximum concurrent `consensus_getFinalization` height lookups across all connections.
+    /// Further ones fail with the server-busy error.
+    #[arg(
+        long = "rpc.consensus-max-concurrent-lookups",
+        value_name = "COUNT",
+        default_value_t = DEFAULT_MAX_CONCURRENT_LOOKUPS
+    )]
+    pub(crate) consensus_max_concurrent_lookups: NonZeroUsize,
+
     #[command(flatten)]
     pub(crate) telemetry: defaults::TelemetryArgs,
 
@@ -96,21 +139,6 @@ pub struct TempoArgs {
     #[command(flatten)]
     #[cfg(feature = "pyroscope")]
     pub(crate) pyroscope_args: PyroscopeArgs,
-
-    /// Replace the compiled-in zone verifier PCR policy. DEVNET ONLY.
-    ///
-    /// Parses the measurements from:
-    /// - `PCR0,PCR1,PCR2` (effective from genesis)
-    /// - `;`-separated `HARDFORK=PCR0,PCR1,PCR2` entries
-    ///
-    /// Rejected on mainnet and Moderato.
-    #[cfg(feature = "custom-pcrs")]
-    #[arg(
-        long = "zone-verifier.custom-pcrs",
-        value_name = "PCRS",
-        env = "TEMPO_ZONE_VERIFIER_CUSTOM_PCRS"
-    )]
-    pub(crate) custom_pcrs: Option<tempo_precompiles::zone_verifier::PcrPolicy>,
 }
 
 impl TempoArgs {
@@ -150,4 +178,34 @@ pub(crate) struct PyroscopeArgs {
     /// Sample rate for profiling (default: 100 Hz)
     #[arg(long = "pyroscope.sample-rate", default_value_t = 100)]
     pub(crate) sample_rate: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn selection(modules: &str) -> RpcModuleSelection {
+        TempoRpcModuleValidator::parse_selection(modules).unwrap()
+    }
+
+    #[test]
+    fn selection_lacks_consensus_when_not_listed() {
+        assert!(selection_lacks_consensus(Some(
+            &RpcModuleSelection::Standard
+        )));
+        assert!(selection_lacks_consensus(Some(&selection("eth,net,web3"))));
+    }
+
+    #[test]
+    fn selection_has_consensus_when_listed_or_all() {
+        assert!(!selection_lacks_consensus(Some(&selection(
+            "eth,consensus"
+        ))));
+        assert!(!selection_lacks_consensus(Some(&selection("all"))));
+    }
+
+    #[test]
+    fn disabled_transport_does_not_lack_consensus() {
+        assert!(!selection_lacks_consensus(None));
+    }
 }

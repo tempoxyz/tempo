@@ -3,8 +3,10 @@
 pub use IZoneInbox::{
     ChaumPedersenProof, DecryptionData, DepositType, EnabledToken,
     IZoneInboxErrors as ZoneInboxError, IZoneInboxEvents as ZoneInboxEvent, QueuedDeposit,
-    TempoAdvanced_0 as LegacyTempoAdvanced, TempoAdvanced_1 as TempoAdvanced,
-    WithdrawalBounceBackDeposit,
+    SymmetricDeposit, SymmetricOpening, SymmetricPayload, TempoAdvanced_0 as LegacyTempoAdvanced,
+    TempoAdvanced_1 as TempoAdvanced, VirtualDeposit, WithdrawalBounceBackDeposit,
+    WithdrawalBounceBackProcessed_0 as LegacyWithdrawalBounceBackProcessed,
+    WithdrawalBounceBackProcessed_1 as WithdrawalBounceBackProcessed,
 };
 
 use alloy_primitives::{Address, B256, keccak256};
@@ -36,6 +38,54 @@ crate::sol! {
             WithdrawalBounceBack,
             /// User deposit with an encrypted recipient and memo.
             Deposit,
+            /// TIP-1094 transfer to a zone deposit address. Active from T15.
+            ZoneVirtual,
+            /// TIP-1196 deposit with a symmetric encrypted payload. Active from T15.
+            SymmetricDeposit,
+        }
+
+        /// TIP-1196 hidden payload: AES-256-CBC ciphertext of `salt || recipient || memo` and a
+        /// blinded keccak256 commitment to the recipient and memo.
+        struct SymmetricPayload {
+            bytes32 c0;
+            bytes32 c1;
+            bytes32 tag;
+        }
+
+        /// TIP-1196 queue payload for a deposit with a symmetric encrypted payload.
+        struct SymmetricDeposit {
+            address token;
+            address sender;
+            /// Net of the portal deposit fee.
+            uint128 amount;
+            address tempoRefundRecipient;
+            SymmetricPayload payload;
+        }
+
+        /// TIP-1196 sequencer opening for one `SymmetricDeposit`, in deposit order.
+        /// `opened == false` bounces the deposit and requires every other field to be zero.
+        #[derive(Default)]
+        struct SymmetricOpening {
+            bool opened;
+            /// Proof-covered; not checked by the inbox.
+            uint32 keyVersion;
+            bytes32 blind;
+            address recipient;
+            bytes32 memo;
+        }
+
+        /// TIP-1094 queue payload for a TIP-20 transfer to a zone deposit address.
+        struct VirtualDeposit {
+            address token;
+            /// The Tempo account debited by the transfer; refunds go here.
+            address originator;
+            /// Net of the portal deposit fee.
+            uint128 amount;
+            /// The 20-byte zone deposit address the transfer was sent to.
+            address destination;
+            bool hasMemo;
+            /// Zero when `hasMemo` is false.
+            bytes32 memo;
         }
 
         /// A user deposit or internal withdrawal bounce-back passed to `advanceTempo`.
@@ -103,7 +153,45 @@ crate::sol! {
             address tempoRefundRecipient
         );
 
+        /// A virtual deposit credited its registered recipient. The redacted RPC serves it only to
+        /// `to`, the first indexed topic.
+        event VirtualDepositProcessed(
+            address indexed to,
+            address indexed originator,
+            bytes32 indexed depositHash,
+            address token,
+            uint128 amount,
+            uint8 version,
+            bytes4 masterId,
+            bytes2 userTag,
+            bytes32 memo
+        );
+
+        /// A virtual deposit reached its registered recipient `to` but the mint failed, so its net
+        /// amount was queued as a refund to `originator`. Deposits that fail earlier are refunded
+        /// without an event. The redacted RPC serves it only to `to`.
+        event VirtualDepositFailed(
+            address indexed to,
+            address indexed originator,
+            bytes32 indexed depositHash,
+            address token,
+            uint128 amount,
+            bytes4 masterId,
+            bytes2 userTag
+        );
+
+        /// Emitted when a TIP-1094 address key version is initialized. Carries no key material.
+        event VirtualAddressKeyInitialized(uint8 version);
+
         event WithdrawalBounceBackProcessed(address indexed zoneFallbackRecipient, address token, uint128 amount);
+
+        /// T15 bounce-back event with the withdrawal's `fallbackNonce`.
+        event WithdrawalBounceBackProcessed(
+            address indexed zoneFallbackRecipient,
+            uint64 indexed fallbackNonce,
+            address token,
+            uint128 amount
+        );
 
         event WithdrawalBounceBackPending(address indexed zoneFallbackRecipient, address token, uint128 amount);
 
@@ -118,9 +206,13 @@ crate::sol! {
         error InvalidTokenEnablementHash();
         error MissingDecryptionData();
         error ExtraDecryptionData();
+        error MissingSymmetricOpening();
+        error ExtraSymmetricOpening();
+        error InvalidSymmetricOpening();
         error InvalidSharedSecretProof();
         error Unauthorized();
         error NoRefund();
+        error InvalidAddressKeyVersion(uint8 version);
 
         function processedDepositQueueHash() external view returns (bytes32);
         function processedDepositNumber() external view returns (uint64);
@@ -138,9 +230,19 @@ crate::sol! {
             DecryptionData[] calldata decryptions,
             EnabledToken[] calldata enabledTokens
         ) external;
+        /// TIP-1196: `advanceTempo` with one opening per `SymmetricDeposit` entry. Active from T15.
+        function advanceTempo(
+            bytes calldata header,
+            QueuedDeposit[] calldata deposits,
+            DecryptionData[] calldata decryptions,
+            SymmetricOpening[] calldata symmetricOpenings,
+            EnabledToken[] calldata enabledTokens
+        ) external;
         /// Advance only the authenticated Tempo checkpoint. A block opened by this call may not
         /// contain any other transaction.
         function advanceTempoHeaders(bytes[] calldata headers) external;
+        /// TIP-1094: initialize the next address key version. System-only, active from T15.
+        function initializeVirtualAddressKey(uint8 version, bytes32 key) external;
     }
 }
 
@@ -166,16 +268,38 @@ impl EnabledToken {
 }
 
 impl WithdrawalBounceBackDeposit {
+    /// The withdrawal's `fallbackNonce`, which the portal encodes in `to`.
+    pub fn fallback_nonce(&self) -> u64 {
+        u64::from_be_bytes(
+            self.to.as_slice()[12..]
+                .try_into()
+                .expect("address suffix is eight bytes"),
+        )
+    }
+
     /// Build the event emitted after processing a withdrawal bounce-back.
     pub fn withdrawal_bounce_back_processed_event(
         &self,
         fallback_recipient: Address,
-    ) -> ZoneInboxEvent {
-        ZoneInboxEvent::withdrawal_bounce_back_processed(
-            fallback_recipient,
-            self.token,
-            self.amount,
-        )
+    ) -> WithdrawalBounceBackProcessed {
+        WithdrawalBounceBackProcessed {
+            zoneFallbackRecipient: fallback_recipient,
+            fallbackNonce: self.fallback_nonce(),
+            token: self.token,
+            amount: self.amount,
+        }
+    }
+
+    /// Build the pre-T15 event emitted after processing a withdrawal bounce-back.
+    pub fn legacy_withdrawal_bounce_back_processed_event(
+        &self,
+        fallback_recipient: Address,
+    ) -> LegacyWithdrawalBounceBackProcessed {
+        LegacyWithdrawalBounceBackProcessed {
+            zoneFallbackRecipient: fallback_recipient,
+            token: self.token,
+            amount: self.amount,
+        }
     }
 
     /// Build the event emitted after parking a failed withdrawal bounce-back.
@@ -184,5 +308,29 @@ impl WithdrawalBounceBackDeposit {
         fallback_recipient: Address,
     ) -> ZoneInboxEvent {
         ZoneInboxEvent::withdrawal_bounce_back_pending(fallback_recipient, self.token, self.amount)
+    }
+}
+
+impl SymmetricDeposit {
+    /// Build the event emitted after a successfully processed TIP-1196 deposit.
+    pub fn processed_event(
+        &self,
+        deposit_hash: B256,
+        recipient: Address,
+        memo: B256,
+    ) -> ZoneInboxEvent {
+        ZoneInboxEvent::deposit_processed(
+            deposit_hash,
+            self.sender,
+            recipient,
+            self.token,
+            self.amount,
+            memo,
+        )
+    }
+
+    /// Build the event emitted after a bounced TIP-1196 deposit.
+    pub fn failed_event(&self, deposit_hash: B256) -> ZoneInboxEvent {
+        ZoneInboxEvent::deposit_failed(deposit_hash, self.sender, self.token, self.amount)
     }
 }

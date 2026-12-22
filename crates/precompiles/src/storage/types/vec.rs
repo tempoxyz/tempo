@@ -11,14 +11,18 @@
 //! - Supports both single-slot primitives and multi-slot types (structs, arrays)
 //! - Element at index `i` starts at slot `data_start + i * T::SLOTS`
 
-use alloy::primitives::{Address, U256};
-use std::ops::{Index, IndexMut};
+use alloy::{
+    primitives,
+    primitives::{Address, U256},
+};
+use std::ops::{Index, IndexMut, Range};
 
 use crate::{
     error::{Result, TempoPrecompileError},
     storage::{
         Handler, Layout, LayoutCtx, Storable, StorableType, StorageCtx, StorageOps,
         packing::{PackedSlot, calc_element_loc, calc_packed_slot_count},
+        slot_keys::{self, Derivation},
         types::{HandlerCache, Slot},
     },
 };
@@ -221,6 +225,23 @@ where
         self.len_slot
     }
 
+    /// Returns the address of the contract whose storage holds this vector.
+    #[inline]
+    pub const fn address(&self) -> Address {
+        self.address
+    }
+
+    /// Returns the indices of the elements stored in the data slot `word` slots past the first.
+    #[inline]
+    pub const fn indices_at(word: usize) -> Range<usize> {
+        if T::BYTES <= 16 {
+            let per_slot = 32 / T::BYTES;
+            word * per_slot..(word + 1) * per_slot
+        } else {
+            word / T::SLOTS..word / T::SLOTS + 1
+        }
+    }
+
     /// Returns the base storage slot where this array's data is stored.
     ///
     /// Single-slot vectors pack all fields into this slot.
@@ -397,7 +418,9 @@ fn load_checked_len<S: StorageOps>(storage: &S, slot: U256) -> Result<usize> {
 /// For Solidity compatibility, dynamic array data is stored at `keccak256(len_slot)`.
 #[inline]
 pub(crate) fn calc_data_slot(len_slot: U256) -> U256 {
-    U256::from_be_bytes(alloy::primitives::keccak256(len_slot.to_be_bytes::<32>()).0)
+    let data = primitives::keccak256(len_slot.to_be_bytes::<32>()).into();
+    slot_keys::track(data, Derivation::Dynamic { base: len_slot });
+    data
 }
 
 /// Clears storage occupied exclusively by `Vec` elements in the index range `[from, to)`.
@@ -1437,29 +1460,6 @@ mod tests {
     }
 
     // TODO(rusowsky): Implement and test multi-slot support
-    // fn test_multi_slot_array() {
-    //     #[derive(Storable)]
-    //     struct MultiSlotStruct {
-    //         field1: U256, // slot 0
-    //         field2: U256, // slot 1
-    //         field3: U256, // slot 2
-    //     }
-
-    //     let (mut storage, address) = setup_storage();
-    //     // MIGRATION TODO: This test needs to be migrated to StorageCtx::enter pattern
-
-    //     let len_slot = U256::from(2700);
-
-    //     let data: Vec<MultiSlotStruct> = vec![MultiSlotStruct {
-    //         field1: U256::ONE,
-    //         field2: U256::from(2),
-    //         field3: U256::from(3),
-    //     }];
-
-    //     data.store(storage, len_slot, 0).unwrap();
-
-    //     let data_start = calc_data_slot(len_slot);
-    // }
 
     // -- VEC HANDLER TESTS --------------------------------------------------------
     // Tests that verify VecHandler API methods

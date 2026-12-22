@@ -2,7 +2,7 @@
 name = "tempo-chainspec"
 description = "Tempo hardfork configuration and chain specification helpers"
 
-version = "1.16.0"
+version = "1.18.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -25,31 +25,33 @@ reth-chainspec = { workspace = true, optional = true }
 reth-network-peers = { workspace = true, optional = true }
 tempo-dkg-onchain-artifacts = { workspace = true, optional = true }
 
-alloy-evm = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 alloy-genesis.workspace = true
 once_cell.workspace = true
 alloy-primitives.workspace = true
 alloy-eips.workspace = true
+evm2 = { workspace = true, optional = true }
 eyre = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 paste.workspace = true
+thiserror = { version = "2", default-features = false, optional = true }
 commonware-codec = { workspace = true, optional = true }
 commonware-cryptography = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempo-contracts.workspace = true
+test-case.workspace = true
 
 [features]
 default = ["std", "serde", "reth", "cli"]
 std = [
     "tempo-hardfork/std",
     "alloy-eips/std",
-    "alloy-evm?/std",
     "alloy-genesis/std",
     "alloy-primitives/std",
     "commonware-cryptography?/std",
+    "evm2?/std",
     "once_cell/std",
     "reth-chainspec?/std",
     "reth-network-peers?/std",
@@ -57,15 +59,23 @@ std = [
     "serde_json/std",
     "tempo-contracts/std",
     "tempo-primitives/std",
+    "thiserror?/std",
 ]
 serde = [
     "tempo-hardfork/serde",
     "alloy-eips/serde",
     "alloy-primitives/serde",
+    "evm2?/serde",
     "tempo-contracts/serde",
     "tempo-primitives/serde"
 ]
-evm = ["dep:alloy-evm", "tempo-hardfork/evm", "tempo-primitives/evm"]
+evm = [
+    "dep:evm2",
+    "dep:thiserror",
+    "tempo-hardfork/evm",
+    "tempo-hardfork/serde",
+    "tempo-primitives/evm",
+]
 reth = [
     "std",
     "evm",
@@ -75,6 +85,7 @@ reth = [
     "dep:reth-chainspec",
     "dep:reth-network-peers",
     "dep:tempo-dkg-onchain-artifacts",
+    "dep:thiserror",
     "tempo-primitives/reth",
 ]
 cli = [

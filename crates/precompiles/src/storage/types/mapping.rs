@@ -66,6 +66,12 @@ impl<K, V: StorableType> Mapping<K, V> {
         self.base_slot
     }
 
+    /// Returns the address of the contract whose storage holds this mapping.
+    #[inline]
+    pub const fn address(&self) -> Address {
+        self.address
+    }
+
     /// Returns a `Handler` for the given key.
     ///
     /// This enables the composable pattern: `mapping.at(&key).read()`
@@ -165,7 +171,7 @@ mod tests {
         let mut buf = [0u8; 64];
         buf[32 - key.len()..32].copy_from_slice(key);
         buf[32..].copy_from_slice(&slot.to_be_bytes::<32>());
-        U256::from_be_bytes(keccak256(buf).0)
+        keccak256(buf).into()
     }
 
     #[test]

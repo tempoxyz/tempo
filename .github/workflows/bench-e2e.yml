@@ -15,7 +15,7 @@ on:
         required: false
         default: ""
       feature:
-        description: Git ref for the feature run. Empty = current branch HEAD.
+        description: Git ref for the feature run. Run from main for Slack notifications.
         type: string
         required: false
         default: ""
@@ -139,11 +139,11 @@ on:
         type: string
         required: true
         default: "3"
-      clickhouse-run:
-        description: Benchmark phase that may use the direct ClickHouse reporter.
+      bench-env:
+        description: Extra environment for the benchmark, such as TXGEN_* preset variables.
         type: string
         required: false
-        default: "feature-1"
+        default: ""
   workflow_call:
     inputs:
       pr:
@@ -152,6 +152,11 @@ on:
       actor:
         type: string
         required: false
+      slack-actor:
+        description: GitHub identity used only for the Slack recipient lookup.
+        type: string
+        required: false
+        default: ""
       mode:
         type: string
         required: false
@@ -343,8 +348,6 @@ on:
         required: false
       VICTORIALOGS_URL:
         required: false
-      SLACK_BENCH_BOT_TOKEN:
-        required: false
       SLACK_BENCH_CHANNEL:
         required: false
 
@@ -369,6 +372,7 @@ jobs:
     env:
       BENCH_PR: ${{ inputs.pr }}
       BENCH_ACTOR: ${{ inputs.actor || github.actor }}
+      BENCH_SLACK_ACTOR: ${{ inputs.slack-actor }}
       BENCH_MODE: ${{ inputs.mode || 'e2e' }}
       BENCH_PRESET: ${{ inputs.preset }}
       BENCH_DURATION: ${{ inputs.duration }}
@@ -386,7 +390,7 @@ jobs:
       BENCH_TRACY_OFFSET: ${{ inputs.tracy-offset }}
       BENCH_OTLP: ${{ inputs.otlp != false && inputs.otlp != 'false' }}
       BENCH_VALSCOPE: ${{ inputs.valscope == true || inputs.valscope == 'true' }}
-      BENCH_FEATURES: ${{ (inputs.otlp != false && inputs.otlp != 'false') && 'jemalloc,asm-keccak,keccak-cache-global,otlp' || 'jemalloc,asm-keccak,keccak-cache-global' }}
+      BENCH_FEATURES: ${{ (inputs.otlp != false && inputs.otlp != 'false') && 'jemalloc,asm-keccak,keccak-cache-global,otlp,min-debug-logs' || 'jemalloc,asm-keccak,keccak-cache-global,min-debug-logs' }}
       BENCH_BASELINE_FEATURES: ${{ inputs.baseline-features }}
       BENCH_FEATURE_FEATURES: ${{ inputs.feature-features }}
       BENCH_BASELINE_ARGS: ${{ inputs.baseline-args }}
@@ -417,11 +421,11 @@ jobs:
       VICTORIAMETRICS_URL: ${{ secrets.VICTORIAMETRICS_URL }}
       VICTORIALOGS_URL: ${{ secrets.VICTORIALOGS_URL }}
       VALSCOPE_REPORTS_BASE_URL: ${{ vars.VALSCOPE_REPORTS_BASE_URL }}
-      SLACK_BENCH_BOT_TOKEN: ${{ secrets.SLACK_BENCH_BOT_TOKEN }}
       SLACK_BENCH_CHANNEL: ${{ secrets.SLACK_BENCH_CHANNEL }}
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        id: secure-runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Reset workspace directory
         run: |
@@ -468,14 +472,14 @@ jobs:
 
       - name: Fetch GitHub token via STS
         id: github-sts
-        uses: tempoxyz/gh-actions/actions/github-sts@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           policy: bench-e2e
 
       - name: Fetch ValScope token via STS
         id: valscope-sts
         if: env.BENCH_VALSCOPE == 'true'
-        uses: tempoxyz/gh-actions/actions/github-sts@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           scope: tempoxyz/valscope
           policy: tempo-bench-e2e
@@ -487,19 +491,14 @@ jobs:
           INPUT_GITHUB_REF: ${{ github.ref }}
         with:
           script: |
-            // workflow_dispatch: always use the branch ref directly
-            if (context.eventName === 'workflow_dispatch') {
-              core.setOutput('ref', process.env.INPUT_GITHUB_REF);
-              return;
-            }
-            // issue_comment: use pinned SHA from ack job
+            // PR callers supply a pinned candidate; standalone dispatch uses its branch.
             if (!process.env.BENCH_PR) {
               core.setOutput('ref', process.env.INPUT_GITHUB_REF);
               return;
             }
             const sha = process.env.BENCH_PR_HEAD_SHA;
-            if (!sha) {
-              core.setFailed('BENCH_PR_HEAD_SHA is not set — ack job must pin the PR head SHA');
+            if (!/^[0-9a-f]{40}$/.test(sha || '')) {
+              core.setFailed('PR benchmarks require a full candidate SHA');
               return;
             }
             core.info(`PR #${process.env.BENCH_PR}, using pinned head SHA ${sha}`);
@@ -534,7 +533,14 @@ jobs:
 
           echo "BENCH_TXGEN_SPEC_PATH=$spec_path" >> "$GITHUB_ENV"
           echo "::group::Rendered txgen spec ($BENCH_PRESET)"
-          cat "$spec_path"
+          # Per-user presets render hundreds of MiB at large account counts; print only the head.
+          spec_bytes="$(wc -c < "$spec_path")"
+          if [ "$spec_bytes" -gt 1048576 ]; then
+            echo "$spec_path is $spec_bytes bytes; first 500 lines:"
+            head -n 500 "$spec_path"
+          else
+            cat "$spec_path"
+          fi
           echo "::endgroup::"
 
       - name: Resolve Tracy capture offset
@@ -614,11 +620,23 @@ jobs:
               body: buildBody('Resolving refs...'),
             });
 
-      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
-          toolchain: 1.98.1
-      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+          toolchain: 1.100.0
+      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         continue-on-error: true
+
+      # `--jit` needs a binary built with the `jit` feature; build both sides with it so that
+      # only the runtime flag differs.
+      - name: Enable JIT build support
+        if: contains(inputs.baseline-args, '--jit') || contains(inputs.feature-args, '--jit') || contains(inputs.baseline-features, 'jit') || contains(inputs.feature-features, 'jit')
+        env:
+          JIT_ARGS: ${{ contains(inputs.baseline-args, '--jit') || contains(inputs.feature-args, '--jit') }}
+        run: |
+          if [ "$JIT_ARGS" = "true" ]; then
+            echo "BENCH_FEATURES=$BENCH_FEATURES,jit" >> "$GITHUB_ENV"
+          fi
+          .github/scripts/install_llvm.sh
 
       - name: Install Node.js
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
@@ -795,8 +813,8 @@ jobs:
             }
             core.exportVariable('BENCH_PR', pr);
 
-      - name: Create dispatch PR comment
-        if: github.event_name == 'workflow_dispatch'
+      - name: Create benchmark PR comment
+        if: github.event_name == 'workflow_dispatch' || (env.BENCH_PR && env.BENCH_PR_HEAD_SHA && !env.BENCH_COMMENT_ID)
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           INPUT_BASELINE_NAME: ${{ steps.refs.outputs.baseline-name }}
@@ -1058,6 +1076,7 @@ jobs:
           fi
 
       - name: Upload results
+        id: upload-results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -1070,7 +1089,7 @@ jobs:
         id: github-sts-reporting
         if: always() && steps.github-sts.outcome == 'success'
         timeout-minutes: 2
-        uses: tempoxyz/gh-actions/actions/github-sts@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           policy: bench-e2e
 
@@ -1079,6 +1098,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           BENCH_RESULTS_DIR: ${{ steps.results-dir.outputs.path }}
+          BENCH_RESULTS_ARTIFACT_URL: ${{ steps.upload-results.outputs.artifact-url }}
           BENCH_VALSCOPE_PUBLISHED_URL: ${{ steps.publish-valscope-static.outputs.url }}
         with:
           github-token: ${{ steps.github-sts-reporting.outputs.token }}
@@ -1199,26 +1219,18 @@ jobs:
               }
             }
 
-            // Tracy profile links (URLs produced by tempo.nu upload-tracy-profile).
+            // Tracy profiles ship in the results artifact; open them with the Tracy profiler.
             // Local e2e enables Tracy only on validator a to keep one node per capture.
             let tracySection = '';
             if (process.env.BENCH_TRACY && process.env.BENCH_TRACY !== 'off') {
-              const links = [];
-              for (const run of runs) {
-                try {
-                  const viewerUrl = fs.readFileSync(`${resultsDir}/tracy-${run}-url.txt`, 'utf8').trim();
-                  let profileUrl = '';
-                  try {
-                    profileUrl = fs.readFileSync(`${resultsDir}/tracy-${run}-profile-url.txt`, 'utf8').trim();
-                  } catch (e) {}
-                  if (viewerUrl) {
-                    const profileLink = profileUrl ? ` | [Tracy Profile](${profileUrl})` : '';
-                    links.push(`- **${run} / validator a**: [Tracy Viewer](${viewerUrl})${profileLink}`);
-                  }
-                } catch (e) {}
-              }
-              if (links.length > 0) {
-                tracySection = `\n\n### Tracy Profiles\n\n${links.join('\n')}\n`;
+              const profiles = runs
+                .map(run => `tracy-profile-${run}.tracy`)
+                .filter(name => fs.existsSync(`${resultsDir}/${name}`));
+              if (profiles.length > 0) {
+                const artifactUrl = process.env.BENCH_RESULTS_ARTIFACT_URL || '';
+                const artifact = artifactUrl ? `[\`tempo-bench-results\`](${artifactUrl})` : '`tempo-bench-results`';
+                const files = profiles.map(name => `\`${name}\``).join(', ');
+                tracySection = `\n\n### Tracy Profiles\n\nValidator a's profiles are in the ${artifact} artifact: ${files}. Open them with the [Tracy profiler](https://github.com/wolfpld/tracy).\n`;
               }
             }
 
@@ -1243,8 +1255,24 @@ jobs:
 
             await core.summary.addRaw(body).write();
 
+      # The benchmark checkout can be an older PR commit. Use the scripts
+      # from this run's workflow revision, not the commit being benchmarked.
+      - name: Check out Slack notification scripts
+        id: slack-scripts
+        if: >-
+          github.repository == 'tempoxyz/tempo' && github.ref == 'refs/heads/main' &&
+          steps.secure-runner.outcome == 'success' &&
+          (env.BENCH_NO_SLACK != 'true' && ((success() && steps.results-dir.outputs.path) || failure()))
+        continue-on-error: true
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          path: .bench-notifier
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
       - name: Send Slack notification (success)
-        if: success() && steps.results-dir.outputs.path && env.BENCH_NO_SLACK != 'true'
+        if: steps.slack-scripts.outcome == 'success' && success() && steps.results-dir.outputs.path && env.BENCH_NO_SLACK != 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           BENCH_WORK_DIR: ${{ steps.results-dir.outputs.path }}
@@ -1252,15 +1280,15 @@ jobs:
           BENCH_FEATURE_NAME: ${{ steps.refs.outputs.feature-name }}
         with:
           script: |
-            const notify = require('./.github/scripts/bench-slack-notify.js');
+            const notify = require('./.bench-notifier/.github/scripts/bench-slack-notify.js');
             await notify.e2e.success({ core, context });
 
       - name: Send Slack notification (failure)
-        if: failure() && env.BENCH_NO_SLACK != 'true'
+        if: steps.slack-scripts.outcome == 'success' && failure() && env.BENCH_NO_SLACK != 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const notify = require('./.github/scripts/bench-slack-notify.js');
+            const notify = require('./.bench-notifier/.github/scripts/bench-slack-notify.js');
             await notify.e2e.failure({ core, context, failedStep: 'running benchmark' });
 
       - name: Update status (failed)

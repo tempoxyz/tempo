@@ -13,7 +13,7 @@ const context = {
 };
 const status = { id: 456, attempt: 1, number: 123, mode: '', status: 'completed', conclusion: 'success' };
 function images(mode = '') {
-  const names = mode === 'profiling' ? ['tempo'] : ['tempo', 'tempo-devnet', 'tempo-localnet', 'tempo-sidecar', 'tempo-xtask'];
+  const names = mode === 'profiling' ? ['tempo'] : ['tempo', 'tempo-devnet', 'tempo-localnet', 'tempo-xtask'];
   const registries = mode === 'profiling' ? ['ghcr.io'] : ['ghcr.io', 'docker.io'];
   const prefix = mode === 'profiling' ? 'profiling-' : '';
   const tags = [`${prefix}pr-123`, `${prefix}sha-${sha.slice(0, 7)}`, ...(mode === 'nightly' ? ['nightly'] : [])];
@@ -304,7 +304,7 @@ test('status workflow handles acknowledgements and lifecycle events under the sa
   assert.ok(workflow.includes('group: docker-pr-status-${{ inputs.run_id || github.event.workflow_run.id }}'));
   assert.ok(workflow.includes('workflow_call:'));
   const dispatcher = fs.readFileSync(path.join(__dirname, '../workflows/docker-pr.yml'), 'utf8');
-  assert.ok(dispatcher.includes('uses: ./.github/workflows/docker-pr-status.yml'));
+  assert.ok(dispatcher.includes('uses: $/.github/workflows/docker-pr-status.yml'));
   assert.ok(dispatcher.includes('run_id: ${{ needs.dispatch.outputs.run-id }}'));
   assert.match(workflow, /cancel-in-progress: false/);
   assert.ok(workflow.includes('ref: ${{ github.event.repository.default_branch }}'));
@@ -352,6 +352,15 @@ for (const mode of ['', 'nightly', 'profiling']) {
     assert.ok(!step.includes('always()'));
     const script = step.split('          script: |\n')[1].split('\n').map(line => line.replace(/^ {12}/, '')).join('\n');
     const expected = images(mode);
+    if (mode !== 'profiling') {
+      // Extra per-attempt tags broke the strict /docker image report contract.
+      assert.ok(yaml.includes("BUILD_TAG: ${{ (github.event_name == 'merge_group' || github.event_name == 'pull_request_target') && format('ci-{0}-{1}', github.run_id, github.run_attempt) || '' }}"));
+      const publish = yaml.split('      - name: Publish event (sha tag)\n')[1].split('        shell:')[0];
+      assert.ok(publish.includes("github.event_name != 'pull_request_target'"));
+      const attemptTags = yaml.split('\n').filter(line => line.includes('type=raw,value=${{ steps.source.outputs.image_tag }}'));
+      assert.equal(attemptTags.length, expected.images.length);
+      for (const line of attemptTags) assert.ok(line.endsWith(",enable=${{ steps.source.outputs.image_tag != '' }}"));
+    }
     const env = { SOURCE_SHA: sha, RUNNER_TEMP: '/tmp/report-fixture', BUILD_METADATA: JSON.stringify(
       Object.fromEntries(expected.images.map(image => [image.name, { 'containerimage.digest': image.digest }]))),
     };

@@ -3,7 +3,7 @@ name = "tempo-zone"
 description = "Tempo Zone L2 node binary"
 default-run = "tempo-zone"
 
-version = "0.3.7"
+version = "0.6.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -26,6 +26,9 @@ alloy-primitives.workspace = true
 # tls
 rustls = { version = "0.23", features = ["aws-lc-rs"] }
 
+[build-dependencies]
+smolgen.workspace = true
+
 [[bin]]
 name = "tempo-zone"
 path = "src/main.rs"
@@ -39,6 +42,10 @@ asm-keccak = [
 	"zone-node/asm-keccak",
 ]
 jemalloc = ["reth-cli-util/jemalloc", "reth-node-core/jemalloc", "zone-node/jemalloc"]
+# Historical execution corpus commands (`tempo-zone corpus fill/replay/gc`).
+corpus = ["zone-node/corpus"]
+# Fuzz and corpus replay images (the tempo-zone-fuzz bake target and Rift).
+fuzz = []
 keccak-cache-global = [
 	"alloy-primitives/keccak-cache-global",
 	"reth-node-core/keccak-cache-global",

@@ -71,13 +71,114 @@ impl Deposit {
     }
 }
 
-/// A queue entry from L1: either an internal withdrawal bounce-back or a user deposit.
+/// A TIP-1094 transfer to a zone deposit address, extracted from L1.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VirtualDeposit {
+    /// TIP-20 token that was transferred.
+    pub token: Address,
+    /// Debited Tempo account; a failed deposit refunds it.
+    pub originator: Address,
+    /// Net amount queued (fee already deducted on L1).
+    pub amount: u128,
+    /// Fee paid on L1.
+    pub fee: u128,
+    /// The zone deposit address the transfer was sent to.
+    pub destination: Address,
+    /// Whether the transfer entrypoint carried a memo.
+    pub has_memo: bool,
+    /// Public memo; zero when [`Self::has_memo`] is false.
+    pub memo: B256,
+}
+
+impl VirtualDeposit {
+    /// Create a virtual deposit from its portal event.
+    pub fn from_event(event: VirtualDepositMade) -> Self {
+        Self {
+            token: event.token,
+            originator: event.originator,
+            amount: event.netAmount,
+            fee: event.fee,
+            destination: event.destination,
+            has_memo: event.hasMemo,
+            memo: event.memo,
+        }
+    }
+
+    fn to_abi(&self) -> abi::VirtualDeposit {
+        abi::VirtualDeposit {
+            token: self.token,
+            originator: self.originator,
+            amount: self.amount,
+            destination: self.destination,
+            hasMemo: self.has_memo,
+            memo: self.memo,
+        }
+    }
+}
+
+/// A TIP-1196 deposit with a symmetric encrypted payload, extracted from L1.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SymmetricDeposit {
+    /// TIP-20 token being deposited.
+    pub token: Address,
+    /// Sender on L1.
+    pub sender: Address,
+    /// Net amount deposited (fee already deducted on L1).
+    pub amount: u128,
+    /// Fee paid on L1.
+    pub fee: u128,
+    /// Tempo recipient for a failed-deposit refund.
+    pub tempo_refund_recipient: Address,
+    /// First AES-256-CBC ciphertext block.
+    pub c0: B256,
+    /// Second AES-256-CBC ciphertext block.
+    pub c1: B256,
+    /// Blinded commitment to the recipient and memo.
+    pub tag: B256,
+}
+
+impl SymmetricDeposit {
+    /// Create a symmetric deposit from its portal event.
+    pub fn from_event(event: SymmetricDepositMade) -> Self {
+        Self {
+            token: event.token,
+            sender: event.sender,
+            amount: event.netAmount,
+            fee: event.fee,
+            tempo_refund_recipient: event.tempoRefundRecipient,
+            c0: event.c0,
+            c1: event.c1,
+            tag: event.tag,
+        }
+    }
+
+    fn to_abi(&self) -> AbiSymmetricDeposit {
+        AbiSymmetricDeposit {
+            token: self.token,
+            sender: self.sender,
+            amount: self.amount,
+            tempoRefundRecipient: self.tempo_refund_recipient,
+            payload: AbiSymmetricPayload {
+                c0: self.c0,
+                c1: self.c1,
+                tag: self.tag,
+            },
+        }
+    }
+}
+
+/// A queue entry from L1: an internal withdrawal bounce-back, an encrypted user deposit, a
+/// TIP-1094 virtual deposit, or a TIP-1196 symmetric deposit.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum L1Deposit {
     /// An internal withdrawal bounce-back.
     WithdrawalBounceBack(WithdrawalBounceBackDeposit),
     /// A user deposit whose recipient and memo are encrypted.
     Deposit(Deposit),
+    /// A transfer to a zone deposit address. It needs no sequencer decryption.
+    ZoneVirtual(VirtualDeposit),
+    /// A TIP-1196 deposit the sequencer opens with its symmetric key.
+    Symmetric(SymmetricDeposit),
 }
 
 impl L1Deposit {
@@ -114,6 +215,16 @@ impl L1Deposit {
                 }
                 .abi_encode()
                 .into(),
+            },
+            Self::ZoneVirtual(d) => abi::QueuedDeposit {
+                depositType: abi::DepositType::ZoneVirtual,
+                rejected: false,
+                depositData: d.to_abi().abi_encode().into(),
+            },
+            Self::Symmetric(d) => abi::QueuedDeposit {
+                depositType: abi::DepositType::SymmetricDeposit,
+                rejected: false,
+                depositData: d.to_abi().abi_encode().into(),
             },
         }
     }
@@ -153,6 +264,12 @@ impl L1Deposit {
                     prev_hash,
                 )
                     .abi_encode_params(),
+            ),
+            Self::ZoneVirtual(d) => keccak256(
+                (abi::DepositType::ZoneVirtual, d.to_abi(), prev_hash).abi_encode_params(),
+            ),
+            Self::Symmetric(d) => keccak256(
+                (abi::DepositType::SymmetricDeposit, d.to_abi(), prev_hash).abi_encode_params(),
             ),
         }
     }

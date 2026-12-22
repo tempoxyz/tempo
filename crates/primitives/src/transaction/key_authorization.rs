@@ -1,5 +1,5 @@
 use super::SignatureType;
-use crate::transaction::PrimitiveSignature;
+use crate::transaction::AccountSignature;
 use alloc::vec::Vec;
 use alloy_consensus::crypto::RecoveryError;
 use alloy_primitives::{Address, B256, U256, keccak256};
@@ -176,9 +176,10 @@ impl From<SelectorRule> for AbiSelectorRule {
 ///
 /// RLP encoding: `[chain_id, key_type, key_id, expiry?, limits?, allowed_calls?, witness?, is_admin?, account?]`
 /// - Non-optional fields come first, followed by optional (trailing) fields
-/// - `expiry`: `None` (omitted or 0x80) = key never expires, `Some(timestamp)` = expires at timestamp
-/// - `limits`: `None` (omitted or 0x80) = unlimited spending, `Some([])` = no spending, `Some([...])` = specific limits
-/// - `allowed_calls`: `None` (canonically omitted, explicit 0x80 accepted) = unrestricted,
+/// - A `None` field is omitted when no later field is present, otherwise encoded as 0x80
+/// - `expiry`: `None` = key never expires, `Some(timestamp)` = expires at timestamp
+/// - `limits`: `None` = unlimited spending, `Some([])` = no spending, `Some([...])` = specific limits
+/// - `allowed_calls`: `None` = unrestricted,
 ///   `Some([])` = scoped with no allowed calls, `Some([...])` = scoped calls
 /// - `witness`: `None` (canonically omitted) = no TIP-1053 witness,
 ///   `Some(bytes32)` = arbitrary signed witness checked against the account's burned set.
@@ -199,7 +200,7 @@ pub struct KeyAuthorization {
     pub key_id: Address,
 
     /// Unix timestamp when key expires.
-    /// - `None` (RLP 0x80) = key never expires (stored as u64::MAX in precompile)
+    /// - `None` = key never expires (stored as u64::MAX in precompile)
     /// - `Some(timestamp)` = key expires at this timestamp
     ///
     /// This uses `Option<NonZeroU64>` so `Some(0)` is unrepresentable and cannot silently
@@ -208,13 +209,13 @@ pub struct KeyAuthorization {
     pub expiry: Option<NonZeroU64>,
 
     /// TIP20 spending limits for this key.
-    /// - `None` (RLP 0x80) = unlimited spending (no limits enforced)
+    /// - `None` = unlimited spending (no limits enforced)
     /// - `Some([])` = no spending allowed (enforce_limits=true but no tokens allowed)
     /// - `Some([TokenLimit{...}])` = specific limits enforced
     pub limits: Option<Vec<TokenLimit>>,
 
     /// Optional call scopes for this key.
-    /// - `None` (canonically omitted, explicit 0x80 accepted) = unrestricted calls
+    /// - `None` = unrestricted calls
     /// - `Some([])` = scoped mode with no allowed calls
     /// - `Some([CallScope{...}])` = explicit target/selector scope list
     pub allowed_calls: Option<Vec<CallScope>>,
@@ -356,7 +357,7 @@ impl KeyAuthorization {
     }
 
     /// Convert the key authorization into a [`SignedKeyAuthorization`] with a signature.
-    pub fn into_signed(self, signature: PrimitiveSignature) -> SignedKeyAuthorization {
+    pub fn into_signed(self, signature: impl Into<AccountSignature>) -> SignedKeyAuthorization {
         SignedKeyAuthorization::new(self, signature)
     }
 
@@ -418,10 +419,10 @@ pub struct SignedKeyAuthorization {
     /// Key authorization for provisioning access keys
     #[cfg_attr(feature = "serde", serde(flatten))]
     #[deref]
-    pub authorization: KeyAuthorization,
+    authorization: KeyAuthorization,
 
-    /// Signature authorizing this key (signed by root key)
-    pub signature: PrimitiveSignature,
+    /// Direct primitive or configurable account signature authorizing this key.
+    signature: AccountSignature,
 
     /// Cached signer recovered from `signature`.
     ///
@@ -434,26 +435,51 @@ pub struct SignedKeyAuthorization {
 
 impl SignedKeyAuthorization {
     /// Create a signed key authorization with an empty signer cache.
-    pub fn new(authorization: KeyAuthorization, signature: PrimitiveSignature) -> Self {
+    pub fn new(authorization: KeyAuthorization, signature: impl Into<AccountSignature>) -> Self {
         Self {
             authorization,
-            signature,
+            signature: signature.into(),
             signer: OnceLock::new(),
         }
     }
 
-    /// Recover the signer of the [`KeyAuthorization`].
+    /// Returns the key authorization.
+    pub const fn authorization(&self) -> &KeyAuthorization {
+        &self.authorization
+    }
+
+    /// Returns the signature authorizing the key.
+    pub const fn signature(&self) -> &AccountSignature {
+        &self.signature
+    }
+
+    /// Recover the signer of the [`KeyAuthorization`]. Returns `Err` for a configurable account
+    /// signature, which has no single signer.
     pub fn recover_signer(&self) -> Result<Address, RecoveryError> {
+        let AccountSignature::Primitive(signature) = &self.signature else {
+            return Err(RecoveryError::new());
+        };
         if let Some(signer) = self.signer.get() {
             return Ok(*signer);
         }
 
-        let signer = self
-            .signature
-            .recover_signer(&self.authorization.signature_hash())?;
+        let signer = signature.recover_signer(&self.authorization.signature_hash())?;
         self.cache_signer(signer);
 
         Ok(signer)
+    }
+
+    /// Recovers a primitive signer or returns the named configurable account.
+    ///
+    /// For configurable account results, the owner quorum needs only stateless verification
+    /// ([`verify_approvals`](crate::transaction::ConfigurableAccountSignature::verify_approvals));
+    /// only the account's configuration commitment and code must be checked against state.
+    /// Primitive results still require grant-authority checks.
+    pub fn authorizing_account(&self) -> Result<Address, RecoveryError> {
+        match &self.signature {
+            AccountSignature::Primitive(_) => self.recover_signer(),
+            AccountSignature::ConfigurableAccount(signature) => Ok(signature.account()),
+        }
     }
 
     #[cfg(feature = "std")]
@@ -747,6 +773,7 @@ mod tests {
         tt_authorization::tests::{generate_secp256k1_keypair, sign_hash},
     };
     use alloy_rlp::{Decodable, Encodable};
+    use arbitrary::{Arbitrary, Unstructured};
 
     fn nonzero(value: u64) -> NonZeroU64 {
         NonZeroU64::new(value).expect("test expiry must be non-zero")
@@ -754,8 +781,6 @@ mod tests {
 
     #[test]
     fn arbitrary_expiry_boundaries() {
-        use arbitrary::{Arbitrary, Unstructured};
-
         for value in [None, Some(0u64), Some(1), Some(u64::MAX)] {
             // Default chain ID, key type and key ID, followed by Some's tag.
             let mut input = vec![0; 32];
@@ -792,8 +817,7 @@ mod tests {
         let auth = make_auth(None, None);
         let zero_witness_auth = auth.clone().with_witness(B256::ZERO);
 
-        let mut encoded = Vec::new();
-        zero_witness_auth.encode(&mut encoded);
+        let encoded = alloy_rlp::encode(&zero_witness_auth);
 
         assert_eq!(zero_witness_auth.witness(), Some(B256::ZERO));
         assert!(zero_witness_auth.has_witness());
@@ -803,8 +827,7 @@ mod tests {
             <KeyAuthorization as Decodable>::decode(&mut encoded.as_slice()).expect("decode auth");
         assert_eq!(decoded, zero_witness_auth);
 
-        let mut reencoded = Vec::new();
-        decoded.encode(&mut reencoded);
+        let reencoded = alloy_rlp::encode(&decoded);
         assert_eq!(reencoded, encoded);
     }
 
@@ -818,15 +841,13 @@ mod tests {
         assert!(witness_auth.has_witness());
         assert_ne!(witness_auth.signature_hash(), auth.signature_hash());
 
-        let mut encoded = Vec::new();
-        witness_auth.encode(&mut encoded);
+        let encoded = alloy_rlp::encode(&witness_auth);
 
         let decoded =
             <KeyAuthorization as Decodable>::decode(&mut encoded.as_slice()).expect("decode auth");
         assert_eq!(decoded, witness_auth);
 
-        let mut reencoded = Vec::new();
-        decoded.encode(&mut reencoded);
+        let reencoded = alloy_rlp::encode(&decoded);
         assert_eq!(reencoded, encoded);
     }
 
@@ -854,8 +875,7 @@ mod tests {
         assert_eq!(account_bound.account, Some(account));
         assert!(!account_bound.is_legacy_compatible());
 
-        let mut encoded = Vec::new();
-        admin.encode(&mut encoded);
+        let encoded = alloy_rlp::encode(&admin);
         let decoded =
             <KeyAuthorization as Decodable>::decode(&mut encoded.as_slice()).expect("decode auth");
         assert_eq!(decoded, admin);
@@ -877,8 +897,7 @@ mod tests {
         let witness = B256::repeat_byte(0x53);
         let auth = make_auth(None, None).with_witness(witness);
 
-        let mut encoded = Vec::new();
-        auth.encode(&mut encoded);
+        let encoded = alloy_rlp::encode(&auth);
 
         let mut payload = &encoded[..];
         let header = alloy_rlp::Header::decode(&mut payload).expect("decode list header");
@@ -1102,24 +1121,25 @@ mod tests {
     }
 
     #[test]
-    fn test_token_limit_decode_accepts_explicit_zero_period_field() {
+    fn test_token_limit_decode_rejects_explicit_zero_period_field() {
         let token = Address::random();
         let limit = U256::from(42);
 
         let mut encoded = Vec::new();
         alloy_rlp::Header {
             list: true,
-            payload_length: token.length() + limit.length(),
+            payload_length: token.length() + limit.length() + 1,
         }
         .encode(&mut encoded);
         token.encode(&mut encoded);
         limit.encode(&mut encoded);
+        encoded.push(alloy_rlp::EMPTY_STRING_CODE);
 
-        let decoded: TokenLimit =
-            <TokenLimit as Decodable>::decode(&mut encoded.as_slice()).expect("decode token limit");
-        assert_eq!(decoded.token, token);
-        assert_eq!(decoded.limit, limit);
-        assert_eq!(decoded.period, 0);
+        let err = <TokenLimit as Decodable>::decode(&mut encoded.as_slice()).unwrap_err();
+        assert_eq!(
+            err,
+            alloy_rlp::Error::Custom("non-zero integer cannot be zero")
+        );
     }
 
     #[test]
@@ -1140,14 +1160,12 @@ mod tests {
                     },
                 ]);
 
-        let mut encoded = Vec::new();
-        auth.encode(&mut encoded);
+        let encoded = alloy_rlp::encode(&auth);
 
         let decoded =
             <KeyAuthorization as Decodable>::decode(&mut encoded.as_slice()).expect("decode auth");
 
-        let mut reencoded = Vec::new();
-        decoded.encode(&mut reencoded);
+        let reencoded = alloy_rlp::encode(&decoded);
 
         assert_eq!(reencoded, encoded);
     }
@@ -1175,8 +1193,7 @@ mod tests {
             selector_rules: Vec::new(),
         };
 
-        let mut encoded = Vec::new();
-        scope.encode(&mut encoded);
+        let encoded = alloy_rlp::encode(&scope);
 
         let mut payload = &encoded[..];
         let header = alloy_rlp::Header::decode(&mut payload).expect("decode list header");
@@ -1209,8 +1226,7 @@ mod tests {
         assert_eq!(decoded.target, target);
         assert!(decoded.selector_rules.is_empty());
 
-        let mut reencoded = Vec::new();
-        decoded.encode(&mut reencoded);
+        let reencoded = alloy_rlp::encode(&decoded);
         assert_eq!(reencoded, encoded);
     }
 
@@ -1237,8 +1253,7 @@ mod tests {
             recipients: Vec::new(),
         };
 
-        let mut encoded = Vec::new();
-        rule.encode(&mut encoded);
+        let encoded = alloy_rlp::encode(&rule);
 
         let mut payload = &encoded[..];
         let header = alloy_rlp::Header::decode(&mut payload).expect("decode list header");
@@ -1271,8 +1286,7 @@ mod tests {
         assert_eq!(decoded.selector, selector);
         assert!(decoded.recipients.is_empty());
 
-        let mut reencoded = Vec::new();
-        decoded.encode(&mut reencoded);
+        let reencoded = alloy_rlp::encode(&decoded);
         assert_eq!(reencoded, encoded);
     }
 
@@ -1283,8 +1297,7 @@ mod tests {
             recipients: vec![Address::repeat_byte(0x11), Address::repeat_byte(0x22)],
         };
 
-        let mut encoded = Vec::new();
-        rule.encode(&mut encoded);
+        let encoded = alloy_rlp::encode(&rule);
 
         let decoded =
             <SelectorRule as Decodable>::decode(&mut encoded.as_slice()).expect("decode rule");
@@ -1379,11 +1392,15 @@ mod tests {
         let chain_id = 1u64;
         let key_type = SignatureType::Secp256k1;
         let key_id = Address::random();
+        let witness = B256::repeat_byte(0x11);
 
         let mut payload = Vec::new();
         chain_id.encode(&mut payload);
         key_type.encode(&mut payload);
         key_id.encode(&mut payload);
+        // expiry, limits and allowed_calls as 0x80 placeholders before the witness.
+        payload.extend_from_slice(&[alloy_rlp::EMPTY_STRING_CODE; 3]);
+        witness.encode(&mut payload);
 
         let mut encoded = Vec::new();
         alloy_rlp::Header {
@@ -1401,10 +1418,8 @@ mod tests {
         assert_eq!(decoded.expiry, None);
         assert_eq!(decoded.limits, None);
         assert_eq!(decoded.allowed_calls, None);
-
-        let mut reencoded = Vec::new();
-        decoded.encode(&mut reencoded);
-        assert_eq!(reencoded.len(), encoded.len());
+        assert_eq!(decoded.witness, Some(witness));
+        assert_eq!(alloy_rlp::encode(&decoded), encoded);
     }
 
     #[test]
@@ -1440,8 +1455,7 @@ mod tests {
         assert_eq!(decoded.limits, None);
         assert_eq!(decoded.allowed_calls, Some(vec![]));
 
-        let mut reencoded = Vec::new();
-        decoded.encode(&mut reencoded);
+        let reencoded = alloy_rlp::encode(&decoded);
         assert_eq!(reencoded, encoded);
     }
 
@@ -1498,52 +1512,30 @@ mod tests {
     }
 
     #[test]
-    fn test_call_scope_accessors() {
-        let target = Address::repeat_byte(0x11);
-        let rule = SelectorRule {
-            selector: [0xaa, 0xbb, 0xcc, 0xdd],
-            recipients: vec![Address::repeat_byte(0x22)],
-        };
-        let scope = CallScope {
-            target,
-            selector_rules: vec![rule],
-        };
-
-        assert_eq!(scope.target(), target);
-        assert!(!scope.allows_all_selectors());
-        assert_eq!(scope.selector_rules().len(), 1);
-    }
-
-    #[test]
-    fn test_call_scope_allows_all_selectors_when_empty() {
-        let scope = CallScope {
+    fn test_call_scope_allows_all_selectors_only_when_empty() {
+        let mut scope = CallScope {
             target: Address::repeat_byte(0x11),
             selector_rules: vec![],
         };
         assert!(scope.allows_all_selectors());
+
+        scope.selector_rules.push(SelectorRule {
+            selector: [0xaa, 0xbb, 0xcc, 0xdd],
+            recipients: vec![Address::repeat_byte(0x22)],
+        });
+        assert!(!scope.allows_all_selectors());
     }
 
     #[test]
-    fn test_selector_rule_accessors() {
-        let selector = [0x12, 0x34, 0x56, 0x78];
-        let recipients = vec![Address::repeat_byte(0x33), Address::repeat_byte(0x44)];
-        let rule = SelectorRule {
-            selector,
-            recipients: recipients.clone(),
-        };
-
-        assert_eq!(rule.selector(), selector);
-        assert_eq!(rule.recipients(), &recipients);
-        assert!(!rule.allows_all_recipients());
-    }
-
-    #[test]
-    fn test_selector_rule_allows_all_recipients_when_empty() {
-        let rule = SelectorRule {
+    fn test_selector_rule_allows_all_recipients_only_when_empty() {
+        let mut rule = SelectorRule {
             selector: [0xaa, 0xbb, 0xcc, 0xdd],
             recipients: vec![],
         };
         assert!(rule.allows_all_recipients());
+
+        rule.recipients.push(Address::repeat_byte(0x33));
+        assert!(!rule.allows_all_recipients());
     }
 }
 

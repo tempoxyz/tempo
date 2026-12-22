@@ -16,6 +16,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempo_chainspec::hardfork::TempoHardfork;
+use tempo_evm::consensus::validate_body_against_header;
 use tempo_precompiles::dispatch::abi_decoder_config_for_spec;
 use tempo_primitives::{Block, TempoHeader, TempoTxEnvelope};
 use tokio::sync::mpsc;
@@ -33,10 +34,13 @@ use zone_payload::{
 };
 use zone_primitives::constants::MAX_TEMPO_HEADERS_PER_ZONE_BLOCK;
 use zone_prover::VerifierMode;
-use zone_sequencer::attestation::{SettlementAttestation, SignedSettlementAttestation};
+use zone_sequencer::{
+    DurableBlockReader,
+    attestation::{SettlementAttestation, SignedSettlementAttestation},
+};
 
 use crate::{
-    replication::{PeerBlock, decode_peer_block},
+    replication::{PeerBlock, decode_peer_block, decode_peer_block_number},
     settlement_attestation::{AttestationContext, build_settlement_attestation},
 };
 
@@ -44,6 +48,7 @@ const BACKFILL_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const BLOCK_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(30);
 const PEER_ANCHOR_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PENDING_BLOCKS: usize = 128;
+const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
 /// Keep track of the backfill exactly. We'll buffer any live blocks received
 /// during backfill.
 struct BackfillProgress {
@@ -97,11 +102,12 @@ impl BackfillProgress {
 
 /// A peer block awaiting import, with its provenance.
 ///
-/// `live_sender` is the broadcast sender for live blocks and `None` for
+/// `encoded` holds the raw P2P block frame until import so `PendingBlocks` accounts for the bytes
+/// it actually retains. `live_sender` is the broadcast sender for live blocks and `None` for
 /// backfilled blocks.
 #[derive(Debug)]
 struct PendingPeerBlock {
-    block: PeerBlock,
+    encoded: Box<[u8]>,
     live_sender: Option<P2pPeerId>,
 }
 
@@ -109,31 +115,29 @@ struct PendingPeerBlock {
 #[derive(Default)]
 struct PendingBlocks {
     blocks: BTreeMap<u64, PendingPeerBlock>,
+    bytes: usize,
 }
 
 impl PendingBlocks {
     /// Adds a block unless its height is already present. When full, retains blocks closest to
-    /// the local head and returns the height that was dropped.
-    fn insert(&mut self, number: u64, block: PendingPeerBlock) -> Option<u64> {
+    /// the local head and returns all dropped heights, farthest first.
+    fn insert(&mut self, number: u64, block: PendingPeerBlock) -> Vec<u64> {
         if self.blocks.contains_key(&number) {
-            return None;
+            return Vec::new();
         }
-        if self.blocks.len() < MAX_PENDING_BLOCKS {
-            self.blocks.insert(number, block);
-            return None;
+        let encoded_len = block.encoded.len();
+        if encoded_len > MAX_PENDING_BYTES {
+            return vec![number];
         }
-
-        let Some((&farthest, _)) = self.blocks.last_key_value() else {
-            self.blocks.insert(number, block);
-            return None;
-        };
-        if number < farthest {
-            self.blocks.pop_last();
-            self.blocks.insert(number, block);
-            Some(farthest)
-        } else {
-            Some(number)
+        self.bytes += encoded_len;
+        self.blocks.insert(number, block);
+        let mut dropped = Vec::new();
+        while self.blocks.len() > MAX_PENDING_BLOCKS || self.bytes > MAX_PENDING_BYTES {
+            let (height, block) = self.blocks.pop_last().expect("pending buffer is nonempty");
+            self.bytes -= block.encoded.len();
+            dropped.push(height);
         }
+        dropped
     }
 
     fn first_number(&self) -> Option<u64> {
@@ -141,7 +145,9 @@ impl PendingBlocks {
     }
 
     fn take_next_after(&mut self, head: u64) -> Option<PendingPeerBlock> {
-        self.blocks.remove(&head.saturating_add(1))
+        let block = self.blocks.remove(&head.saturating_add(1))?;
+        self.bytes -= block.encoded.len();
+        Some(block)
     }
 
     #[cfg(test)]
@@ -225,6 +231,7 @@ impl<P> FollowerBlockSync<P>
 where
     P: BlockReader<Block = Block>
         + HeaderProvider<Header = TempoHeader>
+        + DurableBlockReader
         + StateProviderFactory
         + Clone
         + 'static,
@@ -268,19 +275,25 @@ where
                     };
                     match response {
                         BackfillResponse::Block { block, .. } => {
-                            let block = match decode_peer_block(&block) {
-                                Ok(block) => block,
+                            let number = match decode_peer_block_number(&block) {
+                                Ok(number) => number,
                                 Err(err) => {
                                     tracing::error!(target: "zone::p2p", %err, "Rejected malformed peer block");
                                     continue;
                                 }
                             };
-                            inactivity
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + BLOCK_INACTIVITY_TIMEOUT);
-                            if !self.process_follower_block(block, None).await
-                            {
+                            let previous_head = self.context.provider.best_block_number();
+                            if !self.process_follower_block(number, block, None).await {
                                 return;
+                            }
+                            match (previous_head, self.context.provider.best_block_number()) {
+                                (Ok(previous), Ok(current)) if current > previous => {
+                                    inactivity.as_mut().reset(tokio::time::Instant::now() + BLOCK_INACTIVITY_TIMEOUT);
+                                }
+                                (Err(err), _) | (_, Err(err)) => {
+                                    tracing::error!(target: "zone::p2p", %err, "Failed reading local head for inactivity tracking; leaving deadline unchanged");
+                                }
+                                (Ok(_), Ok(_)) => {}
                             }
                         }
                         BackfillResponse::Completed { peer, tip } => {
@@ -315,20 +328,29 @@ where
                             }
                         }
                         P2pEvent::BlockReceived { leader_ed25519_public_key, block } => {
-                            let block = match decode_peer_block(&block) {
-                                Ok(block) => block,
+                            let number = match decode_peer_block_number(&block) {
+                                Ok(number) => number,
                                 Err(err) => {
                                     tracing::error!(target: "zone::p2p", %err, "Rejected malformed peer block");
                                     continue;
                                 }
                             };
                             let live_sender = Some(leader_ed25519_public_key);
-                            inactivity
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + BLOCK_INACTIVITY_TIMEOUT);
-                            if !self.process_follower_block(block, live_sender).await
+                            let previous_head = self.context.provider.best_block_number();
+                            if !self
+                                .process_follower_block(number, block, live_sender)
+                                .await
                             {
                                 return;
+                            }
+                            match (previous_head, self.context.provider.best_block_number()) {
+                                (Ok(previous), Ok(current)) if current > previous => {
+                                    inactivity.as_mut().reset(tokio::time::Instant::now() + BLOCK_INACTIVITY_TIMEOUT);
+                                }
+                                (Err(err), _) | (_, Err(err)) => {
+                                    tracing::error!(target: "zone::p2p", %err, "Failed reading local head for inactivity tracking; leaving deadline unchanged");
+                                }
+                                (Ok(_), Ok(_)) => {}
                             }
                         }
                         P2pEvent::TransactionReceived { .. } => {
@@ -398,15 +420,31 @@ where
             .zoneHeight
             .try_into()
             .wrap_err("settlement height does not fit in u64")?;
-        let persisted_head = self
+        let durable = self
             .context
             .provider
-            .last_block_number()
+            .last_durable_block_num_hash()
             .wrap_err("failed reading persisted zone head")?;
+        let persisted_head = durable.number;
         eyre::ensure!(
             height <= persisted_head,
             "settlement proposal at height {height} is not durable; persisted head is {persisted_head}"
         );
+        if height == persisted_head {
+            // The attestation is rebuilt from the canonical header, which may be served from
+            // memory. At the durable tip it must be the block a restart keeps.
+            let canonical = self
+                .context
+                .provider
+                .sealed_header(height)?
+                .ok_or_eyre("durable zone header is missing")?
+                .hash();
+            eyre::ensure!(
+                canonical == durable.hash,
+                "canonical block {canonical} at durable height {height} is not the committed block {}",
+                durable.hash
+            );
+        }
         let verifier_mode = VerifierMode::try_from(proposal.verifierConfigHash)?;
         let expected = build_settlement_attestation(
             &self.context.provider,
@@ -445,10 +483,10 @@ where
 
     async fn process_follower_block(
         &mut self,
-        block: PeerBlock,
+        number: u64,
+        encoded: Vec<u8>,
         live_sender: Option<P2pPeerId>,
     ) -> bool {
-        let number = block.block.header.number();
         let best = match self.context.provider.best_block_number() {
             Ok(best) => best,
             Err(err) => {
@@ -456,9 +494,15 @@ where
                 return true;
             }
         };
-        let peer_block = PendingPeerBlock { block, live_sender };
         if number <= best {
-            match self.import_peer_block(peer_block).await {
+            let decoded = match decode_peer_block(&encoded) {
+                Ok(decoded) => decoded,
+                Err(err) => {
+                    tracing::error!(target: "zone::p2p", %err, "Rejected malformed peer block");
+                    return true;
+                }
+            };
+            match self.import_peer_block(decoded, live_sender).await {
                 Ok(PeerBlockImportOutcome::Cancelled) => return false,
                 Ok(PeerBlockImportOutcome::TimedOut { .. }) => {
                     tracing::warn!(target: "zone::p2p", "Dropping peer block whose L1 anchor was not observed before the import deadline");
@@ -466,13 +510,19 @@ where
                 Ok(PeerBlockImportOutcome::Imported) => {}
                 Err(err) => {
                     tracing::error!(target: "zone::p2p", %err, "Rejected duplicate or conflicting peer block");
+                    self.backfill.needed = true;
                 }
             }
             return true;
         }
+        let peer_block = PendingPeerBlock {
+            encoded: encoded.into_boxed_slice(),
+            live_sender,
+        };
         self.backfill.observe_block(number, best);
-        if let Some(dropped) = self.pending.insert(number, peer_block) {
-            tracing::warn!(target: "zone::p2p", dropped, pending_limit = MAX_PENDING_BLOCKS, "Dropped far-future peer block because the pending block buffer is full");
+        let dropped = self.pending.insert(number, peer_block);
+        if !dropped.is_empty() {
+            tracing::warn!(target: "zone::p2p", ?dropped, pending_limit = MAX_PENDING_BLOCKS, pending_byte_limit = MAX_PENDING_BYTES, "Dropped far-future peer blocks because the pending block buffer is full");
         }
         if number > best.saturating_add(1) {
             info!(target: "zone::p2p", local_head = best, received = number, "Detected zone block gap; requesting backfill");
@@ -511,19 +561,20 @@ where
             let Some(block) = self.pending.take_next_after(head) else {
                 return Ok(PeerBlockImportOutcome::Imported);
             };
-            self.import_peer_block(block).await?;
+            let decoded = decode_peer_block(&block.encoded)?;
+            self.import_peer_block(decoded, block.live_sender).await?;
         }
     }
 
     async fn import_peer_block(
         &self,
-        peer_block: PendingPeerBlock,
+        decoded: PeerBlock,
+        live_sender: Option<P2pPeerId>,
     ) -> eyre::Result<PeerBlockImportOutcome> {
-        let block = SealedBlock::seal_slow(peer_block.block.block);
+        let block = SealedBlock::seal_slow(decoded.block);
         let block_number = block.number();
         let hash = block.hash();
         let best_block = self.context.provider.best_block_number()?;
-        let tempo_import = decode_advance_tempo(&block)?;
 
         // 1. Block number is correct
         if block_number <= best_block {
@@ -535,9 +586,16 @@ where
                     eyre::eyre!("missing local canonical header at height {block_number}")
                 })?;
             if existing.hash() == hash {
+                // Live duplicates cannot advance local state. Ignore them before doing body-root
+                // work; backfill responses still reconcile a raced canonical import below.
+                if live_sender.is_some() {
+                    debug!(target: "zone::p2p", block_number, ?hash, "Ignoring duplicate live block");
+                    return Ok(PeerBlockImportOutcome::Imported);
+                }
                 // This path bypasses `new_payload`, so verify the peer-supplied body against the
                 // canonical header before deriving queue mutations from it.
-                block.ensure_transaction_root_valid()?;
+                validate_body_against_header(block.body(), block.header())?;
+                let tempo_import = decode_advance_tempo(&block)?;
                 reconcile_canonical_import(&self.context.deposit_queue, &tempo_import)
                     .wrap_err_with(|| {
                         format!("cannot reconcile duplicate canonical peer block {block_number}")
@@ -571,6 +629,8 @@ where
                 block.parent_hash()
             );
         }
+
+        let tempo_import = decode_advance_tempo(&block)?;
 
         // 3. Require the block to import a non-empty contiguous L1 header range
         // beginning immediately after the local Tempo checkpoint.
@@ -616,7 +676,7 @@ where
         // recovery overrides. Backfilled blocks carry no producer claim.
         validate_live_block_sender(
             &self.context.schedule,
-            peer_block.live_sender.as_ref(),
+            live_sender.as_ref(),
             leader_anchor,
             block_number,
         )?;
@@ -638,9 +698,11 @@ where
             })?;
         }
 
+        validate_body_against_header(block.body(), block.header())?;
+
         // Bind the received witness to this block. Its contents are trusted here; execution
         // still goes through the normal engine, without an additional stateless replay.
-        if let Some(proof) = &peer_block.block.witness {
+        if let Some(proof) = &decoded.witness {
             eyre::ensure!(
                 proof.witness.block_number == block_number
                     && proof.witness.block_hash == hash
@@ -651,23 +713,27 @@ where
 
         // 4. All txns in the block execute properly
         validate_block_timestamp(block.header().timestamp_millis(), SystemTime::now())?;
+        let timestamp = block.header().timestamp();
         let payload = ZonePayloadTypes::block_to_payload(block, None);
         let status = self.context.engine.new_payload(payload).await?;
         if !status.is_valid() {
             eyre::bail!("execution engine rejected peer block {block_number} ({hash}): {status:?}");
         }
 
-        // Peers without a stored witness still send plain blocks. Preserve local collection
-        // for them; supplied witnesses are persisted directly. Both paths precede canonicalization.
+        // Supplied witnesses are persisted directly. From T15 a plain block's witness is collected
+        // locally; both paths precede canonicalization. Before T15 a plain block is imported
+        // without collecting: it usually means the leader's own collection just failed, and
+        // retrying here would load the same struggling L1 RPC. Its batch settles with NoProof.
         if let Some(collector) = &self.context.proof_collector {
             self.stop
                 .run_until_cancelled(async {
-                    match peer_block.block.witness {
+                    match decoded.witness {
                         Some(proof) => collector.persist_received(proof).await,
-                        None => collector
+                        None if collector.witness_mandatory(timestamp) => collector
                             .collect_and_persist(block_number, hash)
                             .await
                             .map(|_| ()),
+                        None => Ok(()),
                     }
                 })
                 .await
@@ -703,10 +769,10 @@ where
                 .wrap_err_with(|| {
                     format!("cannot defer checkpoint work from block {block_number}")
                 })?,
-            DecodedTempoImport::Full { .. } => self
+            DecodedTempoImport::Full { deposits, .. } => self
                 .context
                 .deposit_queue
-                .confirm_operational_through(anchor)
+                .confirm_operational_through(anchor, deposits.len())
                 .wrap_err_with(|| {
                     format!("cannot advance the deposit queue past block {block_number}")
                 })?,
@@ -757,7 +823,9 @@ fn reconcile_canonical_import(
         .num_hash();
     match tempo_import {
         DecodedTempoImport::CheckpointOnly { .. } => deposit_queue.defer_through(anchor),
-        DecodedTempoImport::Full { .. } => deposit_queue.confirm_operational_through(anchor),
+        DecodedTempoImport::Full { deposits, .. } => {
+            deposit_queue.confirm_operational_through(anchor, deposits.len())
+        }
     }
 }
 
@@ -767,7 +835,8 @@ fn validate_full_portal_inputs(
     deposits: &[zone_payload::abi::QueuedDeposit],
     enabled_tokens: &[zone_payload::abi::EnabledToken],
 ) -> eyre::Result<()> {
-    let work = deposit_queue.operational_work(anchor)?;
+    // A full import's range is a prefix of the owed entries. Longer calldata fails the count check.
+    let work = deposit_queue.operational_work(anchor, deposits.len())?;
     let mut deposit_offset = 0usize;
     let mut token_offset = 0usize;
     for block in work {
@@ -996,7 +1065,10 @@ fn decode_advance_tempo(block: &SealedBlock<Block>) -> eyre::Result<DecodedTempo
             block.transaction_count() == 1,
             "advanceTempoHeaders must be the only transaction in its block"
         );
-        let call = IZoneInbox::advanceTempoHeadersCall::abi_decode(signed.tx().input.as_ref())?;
+        let call = IZoneInbox::advanceTempoHeadersCall::abi_decode_with_config(
+            signed.tx().input.as_ref(),
+            abi_decoder_config_for_spec(TempoHardfork::latest()),
+        )?;
         eyre::ensure!(
             call.headers.len() <= MAX_TEMPO_HEADERS_PER_ZONE_BLOCK,
             "advanceTempoHeaders has too many headers"
@@ -1012,14 +1084,25 @@ fn decode_advance_tempo(block: &SealedBlock<Block>) -> eyre::Result<DecodedTempo
         }
         return Ok(DecodedTempoImport::CheckpointOnly { headers });
     }
-    let call = IZoneInbox::advanceTempoCall::abi_decode_with_config(
-        signed.tx().input.as_ref(),
-        abi_decoder_config_for_spec(TempoHardfork::latest()),
-    )
-    .map_err(|err| eyre::eyre!("first transaction does not decode as advanceTempo: {err}"))?;
+    let input = signed.tx().input.as_ref();
+    let config = abi_decoder_config_for_spec(TempoHardfork::latest());
+    // TIP-1196: from T15 the builder sends the overload carrying symmetric openings.
+    let (header_bytes, deposits, enabled_tokens) = if input
+        .starts_with(&IZoneInbox::advanceTempo_1Call::SELECTOR)
+    {
+        let call = IZoneInbox::advanceTempo_1Call::abi_decode_with_config(input, config).map_err(
+            |err| eyre::eyre!("first transaction does not decode as advanceTempo: {err}"),
+        )?;
+        (call.header, call.deposits, call.enabledTokens)
+    } else {
+        let call = IZoneInbox::advanceTempo_0Call::abi_decode_with_config(input, config).map_err(
+            |err| eyre::eyre!("first transaction does not decode as advanceTempo: {err}"),
+        )?;
+        (call.header, call.deposits, call.enabledTokens)
+    };
 
     // 3. the system tx is valid.
-    let mut header_rlp = call.header.as_ref();
+    let mut header_rlp = header_bytes.as_ref();
     let header = TempoHeader::decode(&mut header_rlp)
         .map_err(|err| eyre::eyre!("invalid RLP-encoded L1 header in advanceTempo: {err}"))?;
     eyre::ensure!(
@@ -1029,8 +1112,8 @@ fn decode_advance_tempo(block: &SealedBlock<Block>) -> eyre::Result<DecodedTempo
     );
     Ok(DecodedTempoImport::Full {
         header: Box::new(SealedHeader::seal_slow(header)),
-        deposits: call.deposits,
-        enabled_tokens: call.enabledTokens,
+        deposits,
+        enabled_tokens,
     })
 }
 
@@ -1048,8 +1131,11 @@ fn validate_block_timestamp(timestamp_millis: u64, now: SystemTime) -> eyre::Res
 mod tests {
     use std::time::Duration;
 
+    use alloy_consensus::{SignableTransaction, TxLegacy};
     use alloy_eips::NumHash;
-    use alloy_primitives::{Address, B256};
+    use alloy_primitives::{Address, B256, Bytes, Signature, U256};
+    use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+    use tempo_primitives::transaction::envelope::TEMPO_SYSTEM_TX_SIGNATURE;
     use tokio_util::sync;
     use zone_l1::{DepositQueue, EnabledToken, L1BlockDeposits, L1BlockTracker, L1PortalEvents};
     use zone_p2p::{BackfillCommand, LeadershipSchedule, LeadershipState};
@@ -1058,10 +1144,6 @@ mod tests {
 
     #[test]
     fn decodes_advance_tempo_header_from_first_system_tx() {
-        use alloy_consensus::BlockHeader as _;
-        use reth_primitives_traits::{SealedBlock, SealedHeader};
-        use tempo_primitives::{Block, TempoHeader};
-
         let l1_header = TempoHeader {
             inner: alloy_consensus::Header {
                 number: 7,
@@ -1074,6 +1156,8 @@ mod tests {
             header: SealedHeader::seal_slow(l1_header),
             queued_deposits: vec![],
             decryptions: vec![],
+            recipients: vec![],
+            symmetric_openings: vec![],
             enabled_tokens: vec![],
             follows_checkpoint_blocks: false,
         };
@@ -1095,15 +1179,7 @@ mod tests {
 
     #[test]
     fn rejects_advance_tempo_sent_to_wrong_contract() {
-        use alloy_consensus::{Signed, TxLegacy};
-        use alloy_primitives::{Address, U256};
-        use alloy_sol_types::SolCall as _;
-        use reth_primitives_traits::SealedBlock;
-        use tempo_primitives::{
-            Block, TempoHeader, TempoTxEnvelope, transaction::envelope::TEMPO_SYSTEM_TX_SIGNATURE,
-        };
-
-        let calldata = zone_payload::abi::IZoneInbox::advanceTempoCall {
+        let calldata = zone_payload::abi::IZoneInbox::advanceTempo_0Call {
             header: alloy_rlp::encode(TempoHeader::default()).into(),
             deposits: vec![],
             decryptions: vec![],
@@ -1122,10 +1198,9 @@ mod tests {
         let block = SealedBlock::seal_slow(Block {
             header: TempoHeader::default(),
             body: alloy_consensus::BlockBody {
-                transactions: vec![TempoTxEnvelope::Legacy(Signed::new_unhashed(
-                    tx,
-                    TEMPO_SYSTEM_TX_SIGNATURE,
-                ))],
+                transactions: vec![TempoTxEnvelope::Legacy(
+                    tx.into_signed(TEMPO_SYSTEM_TX_SIGNATURE),
+                )],
                 ommers: vec![],
                 withdrawals: None,
             },
@@ -1137,9 +1212,6 @@ mod tests {
 
     #[test]
     fn rejects_block_without_advance_tempo() {
-        use reth_primitives_traits::SealedBlock;
-        use tempo_primitives::{Block, TempoHeader};
-
         let block = SealedBlock::seal_slow(Block {
             header: TempoHeader::default(),
             body: alloy_consensus::BlockBody {
@@ -1155,15 +1227,12 @@ mod tests {
 
     #[test]
     fn rejects_non_system_advance_tempo_transaction() {
-        use alloy_consensus::{Signed, TxLegacy};
-        use alloy_primitives::Signature;
-        use reth_primitives_traits::{SealedBlock, SealedHeader};
-        use tempo_primitives::{Block, TempoHeader, TempoTxEnvelope};
-
         let prepared = zone_l1::PreparedL1Block {
             header: SealedHeader::seal_slow(TempoHeader::default()),
             queued_deposits: vec![],
             decryptions: vec![],
+            recipients: vec![],
+            symmetric_openings: vec![],
             enabled_tokens: vec![],
             follows_checkpoint_blocks: false,
         };
@@ -1175,10 +1244,12 @@ mod tests {
         let block = SealedBlock::seal_slow(Block {
             header: TempoHeader::default(),
             body: alloy_consensus::BlockBody {
-                transactions: vec![TempoTxEnvelope::Legacy(Signed::<TxLegacy>::new_unhashed(
-                    system_tx.tx().clone(),
-                    Signature::test_signature(),
-                ))],
+                transactions: vec![TempoTxEnvelope::Legacy(
+                    system_tx
+                        .tx()
+                        .clone()
+                        .into_signed(Signature::test_signature()),
+                )],
                 ommers: vec![],
                 withdrawals: None,
             },
@@ -1190,13 +1261,6 @@ mod tests {
 
     #[test]
     fn rejects_malformed_advance_tempo_calldata() {
-        use alloy_consensus::{Signed, TxLegacy};
-        use alloy_primitives::{Bytes, U256};
-        use reth_primitives_traits::SealedBlock;
-        use tempo_primitives::{
-            Block, TempoHeader, TempoTxEnvelope, transaction::envelope::TEMPO_SYSTEM_TX_SIGNATURE,
-        };
-
         let tx = TxLegacy {
             to: zone_payload::abi::ZONE_INBOX_ADDRESS.into(),
             value: U256::ZERO,
@@ -1206,10 +1270,9 @@ mod tests {
         let block = SealedBlock::seal_slow(Block {
             header: TempoHeader::default(),
             body: alloy_consensus::BlockBody {
-                transactions: vec![TempoTxEnvelope::Legacy(Signed::new_unhashed(
-                    tx,
-                    TEMPO_SYSTEM_TX_SIGNATURE,
-                ))],
+                transactions: vec![TempoTxEnvelope::Legacy(
+                    tx.into_signed(TEMPO_SYSTEM_TX_SIGNATURE),
+                )],
                 ommers: vec![],
                 withdrawals: None,
             },
@@ -1224,17 +1287,64 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_or_trailing_advance_tempo_header_rlp() {
-        use alloy_consensus::{Signed, TxLegacy};
-        use alloy_primitives::{Bytes, U256};
-        use alloy_sol_types::SolCall as _;
-        use reth_primitives_traits::SealedBlock;
-        use tempo_primitives::{
-            Block, TempoHeader, TempoTxEnvelope, transaction::envelope::TEMPO_SYSTEM_TX_SIGNATURE,
+    fn rejects_aliased_offsets_in_advance_tempo_headers_calldata() {
+        let make_block = |tx: TempoTxEnvelope| {
+            SealedBlock::seal_slow(Block {
+                header: TempoHeader::default(),
+                body: alloy_consensus::BlockBody {
+                    transactions: vec![tx],
+                    ommers: vec![],
+                    withdrawals: None,
+                },
+            })
         };
 
+        let header = SealedHeader::seal_slow(TempoHeader::default());
+        let tx = zone_payload::build_advance_tempo_headers_tx(std::slice::from_ref(&header), 1337)
+            .unwrap();
+        let decoded = decode_advance_tempo(&make_block(tx.into_inner())).unwrap();
+        let DecodedTempoImport::CheckpointOnly { headers } = decoded else {
+            panic!("expected a checkpoint-only import");
+        };
+        assert_eq!(headers, vec![header]);
+
+        // Every element offset of `headers` points at the same tail, so the decoded
+        // `bytes[]` is much larger than the calldata.
+        let word = |value: usize| U256::from(value).to_be_bytes::<32>();
+        let count = 8;
+        let tail_len = 1024;
+        let mut input = IZoneInbox::advanceTempoHeadersCall::SELECTOR.to_vec();
+        input.extend_from_slice(&word(0x20));
+        input.extend_from_slice(&word(count));
+        for _ in 0..count {
+            input.extend_from_slice(&word(32 * count));
+        }
+        input.extend_from_slice(&word(tail_len));
+        input.resize(input.len() + tail_len, 0);
+        let tx = TxLegacy {
+            to: ZONE_INBOX_ADDRESS.into(),
+            value: U256::ZERO,
+            input: input.into(),
+            ..Default::default()
+        };
+        let block = make_block(TempoTxEnvelope::Legacy(
+            tx.into_signed(TEMPO_SYSTEM_TX_SIGNATURE),
+        ));
+
+        let error = decode_advance_tempo(&block).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(alloy_sol_types::Error::ReserMismatch)
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_or_trailing_advance_tempo_header_rlp() {
         let make_block = |header: Vec<u8>| {
-            let calldata = zone_payload::abi::IZoneInbox::advanceTempoCall {
+            let calldata = zone_payload::abi::IZoneInbox::advanceTempo_0Call {
                 header: Bytes::from(header),
                 deposits: vec![],
                 decryptions: vec![],
@@ -1250,10 +1360,9 @@ mod tests {
             SealedBlock::seal_slow(Block {
                 header: TempoHeader::default(),
                 body: alloy_consensus::BlockBody {
-                    transactions: vec![TempoTxEnvelope::Legacy(Signed::new_unhashed(
-                        tx,
-                        TEMPO_SYSTEM_TX_SIGNATURE,
-                    ))],
+                    transactions: vec![TempoTxEnvelope::Legacy(
+                        tx.into_signed(TEMPO_SYSTEM_TX_SIGNATURE),
+                    )],
                     ommers: vec![],
                     withdrawals: None,
                 },
@@ -1273,9 +1382,6 @@ mod tests {
 
     #[test]
     fn validates_embedded_l1_checkpoint_continuity() {
-        use reth_primitives_traits::SealedHeader;
-        use tempo_primitives::TempoHeader;
-
         let local_hash = B256::repeat_byte(0x42);
         let header = SealedHeader::seal_slow(TempoHeader {
             inner: alloy_consensus::Header {
@@ -1297,8 +1403,6 @@ mod tests {
 
     #[tokio::test]
     async fn revalidates_live_sender_after_anchor_observation() {
-        use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
-
         const ANCHOR_NUMBER: u64 = 10;
         const ZONE_BLOCK_NUMBER: u64 = 7;
 
@@ -1359,8 +1463,6 @@ mod tests {
 
     #[tokio::test]
     async fn peer_anchor_wait_stops_promptly_on_generation_cancellation() {
-        use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
-
         let leader = PrivateKey::from_seed(1).public_key();
         let schedule = LeadershipSchedule::seeded(LeadershipState::new(1, leader, 0));
         let tracker = L1BlockTracker::default();
@@ -1388,8 +1490,6 @@ mod tests {
 
     #[tokio::test]
     async fn peer_anchor_wait_has_one_finite_deadline() {
-        use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
-
         let leader = PrivateKey::from_seed(1).public_key();
         let schedule = LeadershipSchedule::seeded(LeadershipState::new(1, leader, 0));
         let tracker = L1BlockTracker::default();
@@ -1415,14 +1515,10 @@ mod tests {
 
     #[test]
     fn forced_recovery_reassigns_live_sender_for_missing_anchors() {
-        use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
-
         let outgoing = PrivateKey::from_seed(1).public_key();
         let incoming = PrivateKey::from_seed(2).public_key();
         let schedule = LeadershipSchedule::seeded(LeadershipState::new(7, outgoing.clone(), 0));
-        schedule
-            .install_forced_recovery(8, incoming.clone(), B256::repeat_byte(0x11), 51)
-            .unwrap();
+        assert!(schedule.install_forced_recovery(8, incoming.clone(), B256::repeat_byte(0x11), 51));
         schedule
             .publish(LeadershipState::new(8, incoming.clone(), 60))
             .unwrap();
@@ -1487,9 +1583,6 @@ mod tests {
 
     #[test]
     fn peer_tip_registry_records_latest_tip() {
-        use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
-        use zone_p2p::PeerTip;
-
         let registry = PeerTipRegistry::default();
 
         let peer = PrivateKey::from_seed(1).public_key();
@@ -1509,22 +1602,30 @@ mod tests {
         assert_eq!(snapshot[0].1, tip);
     }
 
-    fn pending_block(number: u64) -> PendingPeerBlock {
-        PendingPeerBlock {
-            block: crate::replication::PeerBlock {
-                witness: None,
-                block: Block {
-                    header: TempoHeader {
-                        inner: alloy_consensus::Header {
-                            number,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    },
+    fn encoded_peer_block(number: u64) -> Vec<u8> {
+        alloy_rlp::encode(Block {
+            header: TempoHeader {
+                inner: alloy_consensus::Header {
+                    number,
                     ..Default::default()
                 },
+                ..Default::default()
             },
+            ..Default::default()
+        })
+    }
+
+    fn pending_block(number: u64) -> PendingPeerBlock {
+        PendingPeerBlock {
+            encoded: encoded_peer_block(number).into_boxed_slice(),
             live_sender: None,
+        }
+    }
+
+    fn pending_block_with_bytes(size: usize, live_sender: Option<P2pPeerId>) -> PendingPeerBlock {
+        PendingPeerBlock {
+            encoded: vec![0u8; size].into_boxed_slice(),
+            live_sender,
         }
     }
 
@@ -1532,13 +1633,13 @@ mod tests {
     fn pending_block_limit_keeps_blocks_closest_to_local_head() {
         let mut pending = PendingBlocks::default();
         for number in 100..100 + MAX_PENDING_BLOCKS as u64 {
-            assert_eq!(pending.insert(number, pending_block(number)), None);
+            assert!(pending.insert(number, pending_block(number)).is_empty());
         }
         assert_eq!(pending.len(), MAX_PENDING_BLOCKS);
         assert_eq!(pending.first_number(), Some(100));
 
         let farthest = 100 + MAX_PENDING_BLOCKS as u64 - 1;
-        assert_eq!(pending.insert(99, pending_block(99)), Some(farthest));
+        assert_eq!(pending.insert(99, pending_block(99)), vec![farthest]);
         assert_eq!(pending.len(), MAX_PENDING_BLOCKS);
         assert!(pending.contains(99));
         assert!(!pending.contains(farthest));
@@ -1546,7 +1647,7 @@ mod tests {
         let farther = farthest + 1;
         assert_eq!(
             pending.insert(farther, pending_block(farther)),
-            Some(farther)
+            vec![farther]
         );
         assert_eq!(pending.len(), MAX_PENDING_BLOCKS);
         assert!(!pending.contains(farther));
@@ -1554,9 +1655,168 @@ mod tests {
         let next = pending
             .take_next_after(98)
             .expect("the immediately next pending block must be available");
-        assert_eq!(next.block.block.header.number(), 99);
+        assert_eq!(
+            decode_peer_block(&next.encoded)
+                .unwrap()
+                .block
+                .header
+                .number(),
+            99
+        );
         assert_eq!(pending.first_number(), Some(100));
     }
+
+    #[test]
+    fn pending_block_limit_counts_retained_bytes() {
+        let mut pending = PendingBlocks::default();
+        let far = pending_block_with_bytes(MAX_PENDING_BYTES, None);
+        assert!(pending.insert(2, far).is_empty());
+        assert_eq!(pending.bytes, MAX_PENDING_BYTES);
+        assert_eq!(
+            pending.insert(1, pending_block_with_bytes(1, None)),
+            vec![2]
+        );
+        assert_eq!(pending.bytes, 1);
+        pending.take_next_after(0).unwrap();
+        assert_eq!(pending.bytes, 0);
+    }
+
+    #[test]
+    fn pending_byte_limit_reports_every_eviction() {
+        let mut pending = PendingBlocks::default();
+        for number in 2..=4 {
+            assert!(
+                pending
+                    .insert(
+                        number,
+                        pending_block_with_bytes(MAX_PENDING_BYTES / 3, None)
+                    )
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            pending.insert(1, pending_block_with_bytes(MAX_PENDING_BYTES, None)),
+            vec![4, 3, 2]
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.bytes, MAX_PENDING_BYTES);
+        assert!(pending.contains(1));
+    }
+
+    #[test]
+    fn pending_blocks_rejects_oversized_and_deduplicates_heights() {
+        let mut pending = PendingBlocks::default();
+        let sender = PrivateKey::from_seed(1).public_key();
+        let encoded = encoded_peer_block(5);
+        let expected_len = encoded.len();
+
+        assert!(
+            pending
+                .insert(
+                    5,
+                    PendingPeerBlock {
+                        encoded: encoded.clone().into_boxed_slice(),
+                        live_sender: Some(sender.clone()),
+                    },
+                )
+                .is_empty()
+        );
+        assert_eq!(pending.bytes, expected_len);
+
+        // A duplicate height is ignored without replacing the sender or double-counting bytes.
+        assert!(
+            pending
+                .insert(5, pending_block_with_bytes(1024, None))
+                .is_empty()
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.bytes, expected_len);
+
+        // A single frame larger than the entire byte budget is dropped without evicting existing entries.
+        assert_eq!(
+            pending.insert(4, pending_block_with_bytes(MAX_PENDING_BYTES + 1, None)),
+            vec![4]
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.bytes, expected_len);
+
+        let next = pending.take_next_after(4).unwrap();
+        assert_eq!(next.live_sender.as_ref(), Some(&sender));
+        assert_eq!(&*next.encoded, encoded.as_slice());
+        assert_eq!(
+            decode_peer_block(&next.encoded)
+                .unwrap()
+                .block
+                .header
+                .number(),
+            5
+        );
+        assert_eq!(pending.bytes, 0);
+    }
+
+    #[test]
+    fn pending_blocks_defers_body_and_witness_decoding_until_import() {
+        let mut pending = PendingBlocks::default();
+        let leader = PrivateKey::from_seed(2).public_key();
+
+        // Live block with valid header + invalid CBOR witness can be queued by height without
+        // decoding the witness, then fails decode when popped for import and frees its bytes.
+        let bare_live = encoded_peer_block(10);
+        let malformed_live = [zone_p2p::EncodedBlock::WITNESS_PREFIX, &bare_live, &[0xff]].concat();
+        let live_number = decode_peer_block_number(&malformed_live).unwrap();
+        assert_eq!(live_number, 10);
+        let live_len = malformed_live.len();
+        assert!(
+            pending
+                .insert(
+                    live_number,
+                    PendingPeerBlock {
+                        encoded: malformed_live.into_boxed_slice(),
+                        live_sender: Some(leader.clone()),
+                    },
+                )
+                .is_empty()
+        );
+
+        // Backfilled block at the next height preserves None provenance and decodes cleanly.
+        let bare_backfill = encoded_peer_block(11);
+        let backfill_number = decode_peer_block_number(&bare_backfill).unwrap();
+        assert_eq!(backfill_number, 11);
+        let backfill_len = bare_backfill.len();
+        assert!(
+            pending
+                .insert(
+                    backfill_number,
+                    PendingPeerBlock {
+                        encoded: bare_backfill.into_boxed_slice(),
+                        live_sender: None,
+                    },
+                )
+                .is_empty()
+        );
+        assert_eq!(pending.bytes, live_len + backfill_len);
+
+        let first = pending.take_next_after(9).unwrap();
+        assert_eq!(first.live_sender.as_ref(), Some(&leader));
+        assert_eq!(pending.bytes, backfill_len);
+        assert_eq!(
+            decode_peer_block(&first.encoded).unwrap_err().to_string(),
+            "unexpected CBOR break"
+        );
+
+        let second = pending.take_next_after(10).unwrap();
+        assert_eq!(second.live_sender, None);
+        assert_eq!(pending.bytes, 0);
+        assert_eq!(
+            decode_peer_block(&second.encoded)
+                .unwrap()
+                .block
+                .header
+                .number(),
+            11
+        );
+    }
+
     #[test]
     fn full_import_validates_deferred_and_current_portal_events() {
         let queue = DepositQueue::new();
@@ -1616,10 +1876,6 @@ mod tests {
     }
     #[test]
     fn checkpoint_live_producer_uses_first_header_leader() {
-        use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
-        use reth_primitives_traits::SealedHeader;
-        use tempo_primitives::TempoHeader;
-
         let outgoing = PrivateKey::from_seed(1).public_key();
         let incoming = PrivateKey::from_seed(2).public_key();
         let schedule = LeadershipSchedule::seeded(LeadershipState::new(1, outgoing.clone(), 0));
@@ -1679,15 +1935,11 @@ mod tests {
 
     #[test]
     fn checkpoint_live_producer_respects_forced_recovery() {
-        use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
-
         let historical = PrivateKey::from_seed(1).public_key();
         let recovery = PrivateKey::from_seed(2).public_key();
         let successor = PrivateKey::from_seed(3).public_key();
         let schedule = LeadershipSchedule::seeded(LeadershipState::new(1, historical.clone(), 0));
-        schedule
-            .install_forced_recovery(2, recovery.clone(), B256::repeat_byte(0x11), 90)
-            .unwrap();
+        assert!(schedule.install_forced_recovery(2, recovery.clone(), B256::repeat_byte(0x11), 90));
         schedule
             .publish(LeadershipState::new(2, successor.clone(), 100))
             .unwrap();

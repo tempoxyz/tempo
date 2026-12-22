@@ -1,4 +1,9 @@
 //! Command line arguments for configuring the consensus layer of a tempo node.
+
+// The clap `Args` derive generates large unoptimized stack frames, and item-level lint
+// attributes on the struct do not reach the generated impl.
+#![allow(clippy::large_unopt_stack_frames)]
+
 use std::{
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
@@ -11,11 +16,9 @@ use std::{
 use crate::network_identity::NetworkIdentity;
 use commonware_cryptography::ed25519::PublicKey;
 use eyre::Context;
-use tempo_chainspec::{TempoChainSpec, TempoHardforks as _};
 use tempo_consensus_config::{SigningKey, SigningKeyPassphrase};
+use tempo_payload_types::estimator::{DEFAULT_NETWORK_BUDGET, DEFAULT_TARGET_BLOCK_TIME};
 
-const DEFAULT_MAX_MESSAGE_SIZE_BYTES: u32 =
-    reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE as u32;
 const PASSPHRASE_SECRET_WAIT_WARNING_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Capacity of the shared queue carrying gossiped frames into consensus.
@@ -27,53 +30,6 @@ const GOSSIP_FRAME_QUEUE: usize = 256;
 
 /// Capacity of the queue carrying outbound frames to the transport coordinator.
 const GOSSIP_ROUTE_QUEUE: usize = 256;
-
-/// When consensus waits for application verification of a block.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum VerificationMode {
-    /// Complete application verification before voting to notarize.
-    Immediate,
-    /// Defer completion of application verification until voting to finalize.
-    Deferred,
-    /// Follow T14 at the previous epoch boundary: deferred at or after activation.
-    #[default]
-    Hardfork,
-}
-
-impl VerificationMode {
-    /// Resolves the policy using the previous epoch boundary timestamp (genesis for epoch zero).
-    pub(crate) fn is_deferred_at(self, chainspec: &TempoChainSpec, timestamp: u64) -> bool {
-        match self {
-            Self::Immediate => false,
-            Self::Deferred => true,
-            Self::Hardfork => chainspec.is_t14_active_at_timestamp(timestamp),
-        }
-    }
-}
-
-impl std::fmt::Display for VerificationMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Immediate => "immediate",
-            Self::Deferred => "deferred",
-            Self::Hardfork => "hardfork",
-        })
-    }
-}
-
-impl clap::ValueEnum for VerificationMode {
-    fn value_variants<'a>() -> &'a [Self] {
-        &[Self::Immediate, Self::Deferred, Self::Hardfork]
-    }
-
-    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
-        Some(clap::builder::PossibleValue::new(match self {
-            Self::Immediate => "immediate",
-            Self::Deferred => "deferred",
-            Self::Hardfork => "hardfork",
-        }))
-    }
-}
 
 /// Command line arguments for configuring the consensus layer of a tempo node.
 #[derive(Debug, Clone, clap::Args)]
@@ -133,20 +89,18 @@ pub struct Args {
     #[arg(long = "consensus.metrics-address", default_value = "127.0.0.1:8001")]
     pub metrics_address: SocketAddr,
 
-    #[arg(long = "consensus.max-message-size-bytes", default_value_t = DEFAULT_MAX_MESSAGE_SIZE_BYTES)]
-    pub max_message_size_bytes: u32,
+    /// Deprecated compatibility flag. The p2p message size limit is derived from the largest
+    /// payload consensus sends, so this value is ignored.
+    #[arg(
+        long = "consensus.max-message-size-bytes",
+        value_name = "BYTES",
+        help = "Deprecated: ignored; the p2p message size limit is derived from the largest consensus payload."
+    )]
+    pub max_message_size_bytes: Option<u32>,
 
     /// The number of worker threads assigned to consensus.
     #[arg(long = "consensus.worker-threads", default_value_t = 3)]
     pub worker_threads: usize,
-
-    /// When to complete application verification of proposed blocks.
-    ///
-    /// Hardfork uses the previous epoch boundary timestamp (genesis for epoch zero):
-    /// immediate before T14, deferred from T14.
-    /// Immediate and deferred override the schedule.
-    #[arg(long = "consensus.verification-mode", value_enum, default_value_t)]
-    pub verification_mode: VerificationMode,
 
     /// Deprecated compatibility flag. P2P queue capacities are derived from
     /// peer-set limits and channel quotas, so this value is ignored.
@@ -156,6 +110,16 @@ pub struct Args {
         help = "Deprecated: ignored; P2P queue capacities are derived from peer-set limits and channel quotas."
     )]
     pub message_backlog: Option<usize>,
+
+    /// Deprecated compatibility flag. Consensus always uses deferred
+    /// verification, so any value is accepted and ignored.
+    #[arg(
+        long = "consensus.verification-mode",
+        value_name = "MODE",
+        hide = true,
+        help = "Deprecated: ignored; consensus always uses deferred verification. Will be removed in a future release."
+    )]
+    pub verification_mode: Option<String>,
 
     /// The overall number of items that can be received on the various consensus
     /// channels before blocking.
@@ -178,10 +142,10 @@ pub struct Args {
 
     /// Target wall-clock time between blocks in healthy network conditions.
     ///
-    /// Local proposal work is paced against this value minus
-    /// `--consensus.network-budget`. Time spent fetching the parent in
-    /// commonware is not deducted from this budget.
-    #[arg(long = "consensus.target-block-time", default_value = "550ms")]
+    /// Local proposal work is paced against this value minus an adaptive network
+    /// reservation. Long preparation can shorten the allowance; required work
+    /// may overrun it. An injected estimator overrides these timing flags.
+    #[arg(long = "consensus.target-block-time", default_value = format!("{}ms", DEFAULT_TARGET_BLOCK_TIME.as_millis()))]
     pub target_block_time: PositiveDuration,
 
     /// Maximum amount of time to wait for the leader's proposal before timing
@@ -221,12 +185,69 @@ pub struct Args {
     )]
     pub inactive_time_before_leader_skip: PositiveDuration,
 
-    /// Time reserved for proposal propagation before the target block boundary.
+    /// Initial and minimum network reservation before the target block boundary.
     ///
-    /// The remaining `target-block-time - network-budget` is the local proposal
-    /// return budget used by consensus and the payload builder.
-    #[arg(long = "consensus.network-budget", default_value = "50ms")]
+    /// Must be smaller than `--consensus.target-block-time`. The reservation
+    /// adapts from finalized successors up to `--consensus.network-budget-max`.
+    /// It includes propagation, voting, unprojected validation and preparation.
+    /// An injected estimator overrides this flag and the target block time.
+    #[arg(long = "consensus.network-budget", default_value = format!("{}ms", DEFAULT_NETWORK_BUDGET.as_millis()))]
     pub network_budget: PositiveDuration,
+
+    /// Largest network reservation the proposal budget estimator may learn.
+    ///
+    /// Bounds the reservation learned from finalized successors of this node's
+    /// proposals. It never falls below `--consensus.network-budget`. Set this cap
+    /// equal to that floor to keep the reservation fixed. The cap must be smaller
+    /// than `--consensus.target-block-time`.
+    ///
+    /// Defaults to the floor plus half the remaining target interval, capped at
+    /// 300ms but never below the floor. `None` selects this derived default.
+    #[arg(long = "consensus.network-budget-max")]
+    pub network_budget_max: Option<PositiveDuration>,
+
+    /// Percentile of recent own-proposal network times the proposal budget
+    /// estimator reserves, from 50 to 100.
+    ///
+    /// Samples measure time from a proposal window's budgeted close to its
+    /// finalized successor's header timestamp, not solely propagation. The
+    /// reservation also obeys its floor, cap, warm-up and rate limit, and may be
+    /// raised by fast rise. This percentile is not a guarantee of the share of
+    /// blocks finishing within `--consensus.target-block-time`.
+    #[arg(
+        long = "consensus.network-reserve-percentile",
+        default_value_t = tempo_payload_types::DEFAULT_NETWORK_RESERVE_PERCENTILE
+    )]
+    pub network_reserve_percentile: u8,
+
+    /// Let the two most recent own-proposal network times lift the reservation
+    /// above the window percentile.
+    ///
+    /// When enabled, the smaller of the two latest accepted samples can raise
+    /// the reservation target above the configured percentile, within the same
+    /// floor, cap and rate limit. A single outlier does not activate this rule.
+    /// Pass `--consensus.network-reserve-fast-rise=false` to disable the rule.
+    #[arg(
+        long = "consensus.network-reserve-fast-rise",
+        value_name = "BOOL",
+        num_args(0..=1),
+        default_missing_value = "true",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub network_reserve_fast_rise: bool,
+
+    /// How far an own proposal may run past its return budget and still teach the
+    /// network reservation.
+    ///
+    /// The default tolerance is 5ms. Proposals exceeding this tolerance do not
+    /// contribute network samples; without fresh samples the reservation returns
+    /// toward `--consensus.network-budget`.
+    #[arg(
+        long = "consensus.return-budget-overrun-tolerance",
+        default_value = "5ms"
+    )]
+    pub return_budget_overrun_tolerance: PositiveDuration,
 
     /// Deprecated compatibility flag. Ignored by the elastic proposal budget.
     #[arg(
@@ -344,7 +365,7 @@ pub struct Args {
     /// allowed peer. The default matches the capacity of the previous fixed
     /// 16,384-message backlog on the 128/s channels.
     #[arg(long = "consensus.max-peers-per-set", default_value = "128")]
-    pub max_peers_per_set: NonZeroUsize,
+    pub max_peers_per_set: NonZeroU32,
 
     /// Maximum number of concurrent handshake attempts allowed.
     #[arg(
@@ -467,6 +488,30 @@ impl FromStr for PositiveDuration {
 }
 
 impl Args {
+    /// Returns unvalidated adaptive proposal-budget inputs using the configured
+    /// flags, a derived cap when none is supplied, and the default build multiplier.
+    pub fn estimator_config(&self) -> tempo_payload_types::EstimatorConfig {
+        let mut config = tempo_payload_types::EstimatorConfig::new(
+            self.target_block_time.into_duration(),
+            self.network_budget.into_duration(),
+        );
+        if let tempo_payload_types::NetworkReservation::Adaptive {
+            network_budget_max,
+            network_reserve_percentile,
+            network_reserve_fast_rise,
+            return_budget_overrun_tolerance,
+        } = &mut config.network_reservation_policy
+        {
+            if let Some(max) = self.network_budget_max {
+                *network_budget_max = max.into_duration();
+            }
+            *network_reserve_percentile = self.network_reserve_percentile;
+            *network_reserve_fast_rise = self.network_reserve_fast_rise;
+            *return_budget_overrun_tolerance = self.return_budget_overrun_tolerance.into_duration();
+        }
+        config
+    }
+
     /// Rejects Simplex timing values that Commonware's `simplex::Config::assert`
     /// would panic on when the first epoch is entered, so a misconfiguration
     /// fails at startup with a descriptive error instead.
@@ -636,8 +681,7 @@ mod tests {
     use commonware_codec::Encode as _;
 
     use super::*;
-    use reth_ethereum::chainspec::ForkCondition;
-    use tempo_chainspec::TempoHardfork;
+    use test_case::test_case;
 
     const SIGNING_KEY_HEX: &str =
         "0x7848b5d711bc9883996317a3f9c90269d56771005d540a19184939c9e8d0db2a";
@@ -675,44 +719,11 @@ mod tests {
         TestCli::try_parse_from(std::iter::once("test").chain(args.iter().copied())).unwrap()
     }
 
-    #[test]
-    fn verification_mode_defaults_to_hardfork() {
-        assert_eq!(
-            parse(&["--dev"]).consensus.verification_mode,
-            VerificationMode::Hardfork,
-        );
-    }
-
-    #[test]
-    fn verification_mode_resolves_t14_and_overrides() {
-        for mut chainspec in [TempoChainSpec::mainnet(), TempoChainSpec::moderato()] {
-            chainspec.inner.hardforks.remove(&TempoHardfork::T14);
-            // An unscheduled fork keeps the original immediate verification policy.
-            assert!(!VerificationMode::Hardfork.is_deferred_at(&chainspec, u64::MAX));
-            chainspec
-                .inner
-                .hardforks
-                .insert(TempoHardfork::T14, ForkCondition::Timestamp(100));
-            for (timestamp, deferred) in [(99, false), (100, true), (101, true)] {
-                assert_eq!(
-                    VerificationMode::Hardfork.is_deferred_at(&chainspec, timestamp),
-                    deferred
-                );
-                assert!(!VerificationMode::Immediate.is_deferred_at(&chainspec, timestamp));
-                assert!(VerificationMode::Deferred.is_deferred_at(&chainspec, timestamp));
-            }
-        }
-    }
-
-    #[test]
-    fn deprecated_proposal_timing_flags_parse() {
-        for flag in [
-            "--consensus.time-to-prepare-proposal-transactions",
-            "--consensus.minimum-time-before-propose",
-            "--consensus.time-to-build-proposal",
-        ] {
-            parse(&["--dev", flag, "1ms"]);
-        }
+    #[test_case("--consensus.time-to-prepare-proposal-transactions")]
+    #[test_case("--consensus.minimum-time-before-propose")]
+    #[test_case("--consensus.time-to-build-proposal")]
+    fn deprecated_proposal_timing_flags_parse(flag: &str) {
+        parse(&["--dev", flag, "1ms"]);
     }
 
     #[test]
@@ -842,6 +853,20 @@ mod tests {
                 .message_backlog,
             Some(16384),
         );
+    }
+
+    #[test]
+    fn deprecated_verification_mode_accepts_any_value() {
+        assert_eq!(parse(&["--dev"]).consensus.verification_mode, None);
+        for value in ["immediate", "deferred", "hardfork", "anything"] {
+            assert_eq!(
+                parse(&["--dev", "--consensus.verification-mode", value])
+                    .consensus
+                    .verification_mode
+                    .as_deref(),
+                Some(value),
+            );
+        }
     }
 
     fn encrypt(plaintext: &[u8], passphrase: &str) -> Vec<u8> {

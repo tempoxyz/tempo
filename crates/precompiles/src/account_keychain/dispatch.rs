@@ -6,7 +6,7 @@ use alloy::{
     primitives::{Address, Bytes, U256},
     sol_types::SolCall,
 };
-use revm::precompile::PrecompileResult;
+use evm2::precompiles::PrecompileResult;
 use tempo_contracts::precompiles::{
     AccountKeychainError, IAccountKeychain,
     IAccountKeychain::{
@@ -14,6 +14,7 @@ use tempo_contracts::precompiles::{
         authorizeKey_2Call,
     },
 };
+use tempo_primitives::transaction::SignatureType as PrimitiveSignatureType;
 
 impl Precompile for AccountKeychain {
     fn call(&mut self, calldata: &[u8], msg_sender: Address) -> PrecompileResult {
@@ -21,8 +22,8 @@ impl Precompile for AccountKeychain {
             return err;
         }
 
-        if self.rejects_configurable_account_type(calldata) {
-            return Ok(self.storage.revert_output(Bytes::new()));
+        if self.rejects_inactive_signature_type(calldata) {
+            return self.storage.revert_result(Bytes::new());
         }
 
         dispatch!(
@@ -70,7 +71,7 @@ impl Precompile for AccountKeychain {
                     authorizeKey_2(call) => mutate(call, msg_sender, |sender, c| {
                         self.authorize_key(sender, c.keyId, c.signatureType, c.config, Some(c.witness))
                     }),
-                    #[schedule(since = T6)]
+                    #[schedule(since = T6, until = T14)]
                     authorizeAdminKey(call) => mutate(call, msg_sender, |sender, c| {
                         self.authorize_admin_key(sender, c.keyId, c.signatureType, Some(c.witness))
                     }),
@@ -109,15 +110,15 @@ impl Precompile for AccountKeychain {
 }
 
 impl AccountKeychain {
-    // TODO: remove after T14 is active.
-    /// Whether `calldata` authorizes a ConfigurableAccount key from T11 until T14.
+    // TODO: remove after T15 is active.
+    /// Whether `calldata` authorizes a key of a signature type not active yet, from T11 until T15.
     ///
-    /// From T11 the strict ABI decoder reverts on an out-of-range `signatureType`; until T14,
-    /// value 3 reverts the same way. Peeks the `signatureType` head word (second parameter of all
-    /// four calls) instead of decoding the call twice.
-    fn rejects_configurable_account_type(&self, calldata: &[u8]) -> bool {
+    /// From T11 the strict ABI decoder reverts on an out-of-range `signatureType`; value 3 reverts
+    /// the same way until T14 and values 4 and 5 until T15. Peeks the `signatureType` head word
+    /// (second parameter of all four calls) instead of decoding the call twice.
+    fn rejects_inactive_signature_type(&self, calldata: &[u8]) -> bool {
         let spec = self.storage.spec();
-        if !spec.is_t11() || spec.is_t14() {
+        if !spec.is_t11() || spec.is_t15() {
             return false;
         }
 
@@ -134,11 +135,26 @@ impl AccountKeychain {
             return false;
         }
 
+        // From T14 `authorizeAdminKey` is an unknown selector, whatever its key type.
+        if spec.is_t14() && selector == authorizeAdminKeyCall::SELECTOR {
+            return false;
+        }
+
         // Too short to hold the word: the regular dispatch fails the decode and reverts.
         let Some(signature_type) = calldata.get(36..68) else {
             return false;
         };
-        U256::from_be_slice(signature_type) == U256::from(SignatureType::ConfigurableAccount as u8)
+        // Unknown or non-primitive types fall through to the strict decoder.
+        let Ok(signature_type) = u8::try_from(U256::from_be_slice(signature_type)) else {
+            return false;
+        };
+        let Ok(signature_type) = SignatureType::try_from(signature_type) else {
+            return false;
+        };
+        let Ok(signature_type) = PrimitiveSignatureType::try_from(signature_type) else {
+            return false;
+        };
+        !signature_type.is_active_at(spec)
     }
 }
 
@@ -149,7 +165,7 @@ mod tests {
         Precompile,
         account_keychain::{getRemainingLimitCall, getRemainingLimitWithPeriodCall},
         storage::{Handler, StorageCtx, hashmap::HashMapStorageProvider},
-        test_util::{assert_full_coverage, check_selector_coverage},
+        test_util::{assert_full_coverage, check_selector_coverage, revert_bytes, with_storage},
     };
     use alloy::{
         primitives::{B256, U256},
@@ -162,8 +178,7 @@ mod tests {
 
     #[test]
     fn test_account_keychain_selector_coverage() -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T6);
-        StorageCtx::enter(&mut storage, || {
+        with_storage(TempoHardfork::T6, || {
             let mut fee_manager = AccountKeychain::new();
             let selectors: Vec<_> = IAccountKeychainCalls::SELECTORS
                 .iter()
@@ -192,8 +207,7 @@ mod tests {
         let token = Address::random();
 
         StorageCtx::enter(&mut storage, || {
-            let mut keychain = AccountKeychain::new();
-            keychain.initialize()?;
+            let mut keychain = AccountKeychain::initialized()?;
 
             let calldata = legacyAuthorizeKeyCall {
                 keyId: key_id,
@@ -229,28 +243,21 @@ mod tests {
         let account = Address::random();
 
         StorageCtx::enter(&mut storage, || {
-            let mut keychain = AccountKeychain::new();
-            keychain.initialize()?;
+            let mut keychain = AccountKeychain::initialized()?;
 
             let calldata = authorizeKeyCall {
                 keyId: Address::random(),
                 signatureType: IAccountKeychain::SignatureType::Secp256k1,
-                config: KeyRestrictions {
-                    expiry: u64::MAX,
-                    enforceLimits: true,
-                    limits: vec![TokenLimit {
-                        token: Address::random(),
-                        amount: U256::from(100),
-                        period: 0,
-                    }],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
+                config: KeyRestrictions::unrestricted().limit(
+                    Address::random(),
+                    U256::from(100),
+                    0,
+                ),
             }
             .abi_encode();
 
-            let result = keychain.call(&calldata, account)?;
-            assert!(result.is_revert());
+            let result = keychain.call(&calldata, account);
+            assert!(matches!(result, Err(evm2::PrecompileError::Revert(_))));
 
             Ok(())
         })
@@ -308,13 +315,10 @@ mod tests {
         let calldata = aliased_set_allowed_calls_calldata(500);
         assert_eq!(calldata.len(), 48_292);
 
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T3);
-        StorageCtx::enter(&mut storage, || {
+        with_storage(TempoHardfork::T3, || {
             let mut keychain = AccountKeychain::new();
-            let output = keychain.call(&calldata, Address::ZERO)?;
-
-            assert!(output.is_revert());
-            assert!(output.bytes.is_empty());
+            let output = keychain.call(&calldata, Address::ZERO);
+            assert!(crate::test_util::revert_bytes(&output).is_empty());
             Ok(())
         })
     }
@@ -325,8 +329,7 @@ mod tests {
         let account = Address::random();
 
         StorageCtx::enter(&mut storage, || {
-            let mut keychain = AccountKeychain::new();
-            keychain.initialize()?;
+            let mut keychain = AccountKeychain::initialized()?;
 
             let calldata = legacyAuthorizeKeyCall {
                 keyId: Address::random(),
@@ -337,10 +340,10 @@ mod tests {
             }
             .abi_encode();
 
-            let result = keychain.call(&calldata, account)?;
-            assert!(result.is_revert());
-            let decoded =
-                IAccountKeychain::LegacyAuthorizeKeySelectorChanged::abi_decode(&result.bytes)?;
+            let result = keychain.call(&calldata, account);
+            let decoded = IAccountKeychain::LegacyAuthorizeKeySelectorChanged::abi_decode(
+                revert_bytes(&result),
+            )?;
             assert_eq!(decoded.newSelector, authorizeKeyCall::SELECTOR);
 
             Ok(())
@@ -355,8 +358,7 @@ mod tests {
         let token = Address::random();
 
         StorageCtx::enter(&mut storage, || {
-            let mut keychain = AccountKeychain::new();
-            keychain.initialize()?;
+            let mut keychain = AccountKeychain::initialized()?;
 
             let authorize_calldata = legacyAuthorizeKeyCall {
                 keyId: key_id,
@@ -379,14 +381,13 @@ mod tests {
             .abi_encode();
 
             let output = keychain.call(&get_limit_calldata, account)?;
-            assert!(!output.is_revert());
             assert_eq!(
-                output.bytes.len(),
+                output.bytes().len(),
                 32,
                 "pre-T3 should return legacy uint256"
             );
 
-            let remaining = getRemainingLimitCall::abi_decode_returns(&output.bytes)?;
+            let remaining = getRemainingLimitCall::abi_decode_returns(output.bytes())?;
             assert_eq!(remaining, U256::from(123));
 
             Ok(())
@@ -399,8 +400,7 @@ mod tests {
         let account = Address::random();
 
         StorageCtx::enter(&mut storage, || {
-            let mut keychain = AccountKeychain::new();
-            keychain.initialize()?;
+            let mut keychain = AccountKeychain::initialized()?;
 
             let calldata = getRemainingLimitWithPeriodCall {
                 account,
@@ -409,8 +409,8 @@ mod tests {
             }
             .abi_encode();
 
-            let result = keychain.call(&calldata, account)?;
-            assert!(result.is_revert());
+            let result = keychain.call(&calldata, account);
+            assert!(matches!(result, Err(evm2::PrecompileError::Revert(_))));
 
             Ok(())
         })
@@ -422,10 +422,8 @@ mod tests {
         let key_id = Address::random();
         let token = Address::random();
 
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T3);
-        StorageCtx::enter(&mut storage, || {
-            let mut keychain = AccountKeychain::new();
-            keychain.initialize()?;
+        with_storage(TempoHardfork::T3, || {
+            let mut keychain = AccountKeychain::initialized()?;
 
             let calldata = getRemainingLimitCall {
                 account,
@@ -434,13 +432,8 @@ mod tests {
             }
             .abi_encode();
 
-            let result = keychain.call(&calldata, account)?;
-            assert!(
-                result.is_revert(),
-                "expected revert for dropped selector post-T3"
-            );
-
-            let decoded = UnknownFunctionSelector::abi_decode(&result.bytes)?;
+            let result = keychain.call(&calldata, account);
+            let decoded = UnknownFunctionSelector::abi_decode(revert_bytes(&result))?;
             assert_eq!(
                 decoded.selector.as_slice(),
                 &getRemainingLimitCall::SELECTOR,
@@ -455,10 +448,8 @@ mod tests {
         let account = Address::random();
         let witness = B256::repeat_byte(0x53);
 
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T4);
-        StorageCtx::enter(&mut storage, || {
-            let mut keychain = AccountKeychain::new();
-            keychain.initialize()?;
+        with_storage(TempoHardfork::T4, || {
+            let mut keychain = AccountKeychain::initialized()?;
 
             for (selector, calldata) in [
                 (
@@ -466,13 +457,7 @@ mod tests {
                     IAccountKeychain::authorizeKey_2Call {
                         keyId: Address::random(),
                         signatureType: IAccountKeychain::SignatureType::Secp256k1,
-                        config: KeyRestrictions {
-                            expiry: u64::MAX,
-                            enforceLimits: false,
-                            limits: vec![],
-                            allowAnyCalls: true,
-                            allowedCalls: vec![],
-                        },
+                        config: KeyRestrictions::unrestricted(),
                         witness,
                     }
                     .abi_encode(),
@@ -487,10 +472,8 @@ mod tests {
                         .abi_encode(),
                 ),
             ] {
-                let result = keychain.call(&calldata, account)?;
-                assert!(result.is_revert(), "expected T5 selector to revert pre-T5");
-
-                let decoded = UnknownFunctionSelector::abi_decode(&result.bytes)?;
+                let result = keychain.call(&calldata, account);
+                let decoded = UnknownFunctionSelector::abi_decode(revert_bytes(&result))?;
                 assert_eq!(decoded.selector.as_slice(), &selector);
             }
 
@@ -503,14 +486,11 @@ mod tests {
         let selector = getRemainingLimitWithPeriodCall::SELECTOR;
         let calldata = selector.to_vec();
 
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T2);
-        StorageCtx::enter(&mut storage, || {
+        with_storage(TempoHardfork::T2, || {
             let mut keychain = AccountKeychain::new();
 
-            let result = keychain.call(&calldata, Address::ZERO)?;
-            assert!(result.is_revert(), "expected revert");
-
-            let decoded = UnknownFunctionSelector::abi_decode(&result.bytes)?;
+            let result = keychain.call(&calldata, Address::ZERO);
+            let decoded = UnknownFunctionSelector::abi_decode(revert_bytes(&result))?;
             assert_eq!(decoded.selector.as_slice(), &selector);
 
             Ok(())

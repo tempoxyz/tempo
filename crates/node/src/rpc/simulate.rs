@@ -3,14 +3,19 @@
 use alloy::sol_types::SolEvent;
 use alloy_eips::BlockId;
 use alloy_primitives::Address;
-use alloy_rpc_types_eth::simulate::SimulatedBlock;
+use alloy_rpc_types_eth::simulate::{
+    RawSimulatePayload, RawSimulatePayloadError, SimulatePayloadLimitExceeded, SimulatedBlock,
+};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use parking_lot::Mutex;
-use reth_ethereum::evm::revm::database::StateProviderDatabase;
+use reth_evm::database::StateProviderDatabase;
 use reth_primitives_traits::AlloyBlockHeader as _;
-use reth_provider::ChainSpecProvider;
-use reth_rpc_eth_api::{RpcBlock, helpers::EthCall};
-use reth_rpc_eth_types::EthApiError;
+use reth_provider::{ChainSpecProvider, StateProvider as _};
+use reth_rpc_eth_api::{
+    RpcBlock,
+    helpers::{Call, EthCall},
+};
+use reth_rpc_eth_types::{EthApiError, simulate::EthSimulateError};
 use reth_tracing::tracing;
 use schnellru::{ByLength, LruMap};
 use serde::{Deserialize, Serialize};
@@ -31,6 +36,10 @@ pub use tempo_precompiles::tip20::Tip20TokenMetadata;
 
 /// Maximum number of TIP-20 tokens kept in the metadata cache.
 const TOKEN_METADATA_CACHE_SIZE: u32 = 1024;
+
+/// Maximum number of calls accepted in one `tempo_simulateV1` request, matching reth's
+/// `eth_simulateV1`.
+const MAX_SIMULATE_CALLS: usize = 4096;
 
 /// Response for `tempo_simulateV1`.
 ///
@@ -56,9 +65,7 @@ pub trait TempoSimulateApi {
     #[method(name = "simulateV1")]
     async fn simulate_v1(
         &self,
-        payload: alloy_rpc_types_eth::simulate::SimulatePayload<
-            tempo_alloy::rpc::TempoTransactionRequest,
-        >,
+        payload: RawSimulatePayload<tempo_alloy::rpc::TempoTransactionRequest>,
         block: Option<alloy_eips::BlockId>,
     ) -> RpcResult<TempoSimulateV1Response<RpcBlock<tempo_alloy::TempoNetwork>>>;
 }
@@ -119,7 +126,6 @@ fn extract_tip20_targets(
     addrs
 }
 
-#[async_trait::async_trait]
 impl<EthApi> TempoSimulateApiServer for TempoSimulate<EthApi>
 where
     EthApi: EthCall<NetworkTypes = TempoNetwork>,
@@ -127,11 +133,27 @@ where
 {
     async fn simulate_v1(
         &self,
-        payload: alloy_rpc_types_eth::simulate::SimulatePayload<
-            tempo_alloy::rpc::TempoTransactionRequest,
-        >,
+        payload: RawSimulatePayload<tempo_alloy::rpc::TempoTransactionRequest>,
         block: Option<alloy_eips::BlockId>,
     ) -> RpcResult<TempoSimulateV1Response<RpcBlock<tempo_alloy::TempoNetwork>>> {
+        // Decoding allocates a request per simulated call, so it runs under the same permit as
+        // the simulation, which receives it below.
+        let permit = self
+            .eth_api
+            .acquire_owned_tracing()
+            .await
+            .map_err(|_| EthApiError::InternalEthError)?;
+        let max_blocks =
+            usize::try_from(Call::max_simulate_blocks(&self.eth_api)).unwrap_or(usize::MAX);
+        // Same limits and errors as reth's `eth_simulateV1`.
+        let payload = payload
+            .parse(max_blocks, MAX_SIMULATE_CALLS)
+            .map_err(|err| match err {
+                RawSimulatePayloadError::LimitExceeded(SimulatePayloadLimitExceeded::Blocks) => {
+                    EthApiError::other(EthSimulateError::TooManyBlocks)
+                }
+                err => EthApiError::InvalidParams(err.to_string()),
+            })?;
         let mut tokens = extract_tip20_targets(&payload);
 
         let block = block.unwrap_or_default();
@@ -146,7 +168,7 @@ where
 
         let blocks = self
             .eth_api
-            .simulate_v1(payload, Some(block))
+            .simulate_v1_with_permit(payload, Some(block), permit)
             .await
             .map_err(Into::into)?;
 
@@ -158,7 +180,7 @@ where
                 .flat_map(|call| &call.logs)
                 .filter(|log| {
                     log.address().is_tip20()
-                        && log.topics().first() == Some(&ITIP20::Transfer::SIGNATURE_HASH)
+                        && log.topic0() == Some(&ITIP20::Transfer::SIGNATURE_HASH)
                 })
                 .map(|log| log.address()),
         );
@@ -219,7 +241,7 @@ where
                 let _permit = permit;
                 let state = this.state_at_block_id(block).await?;
                 let spec = this.provider().chain_spec().tempo_hardfork_at(timestamp);
-                let mut db = StateProviderDatabase::new(state);
+                let mut db = StateProviderDatabase::new(state.into_evm_state_provider());
 
                 let resolved =
                     db.with_read_only_storage_ctx(spec, StorageActions::disabled(), || {

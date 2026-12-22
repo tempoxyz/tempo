@@ -9,8 +9,7 @@ use reth_storage_api::{
 };
 use reth_trie_common::{
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
-    MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInput,
-    updates::TrieUpdates,
+    MultiProofTargetsV2, StorageMultiProof, StorageProof, updates::TrieUpdates,
 };
 use std::time::Instant;
 use tracing::debug_span;
@@ -98,6 +97,8 @@ pub(crate) struct TempoPayloadBuilderMetrics {
     pub(crate) hashed_post_state_duration_seconds: Histogram,
     /// Time to compute the state root and trie updates via `state_root_with_updates`.
     pub(crate) state_root_with_updates_duration_seconds: Histogram,
+    /// Build time multiplier in use after the last paced build.
+    pub(crate) build_time_multiplier_last: Gauge,
 }
 
 /// Reason the payload builder stopped adding pool transactions to the block.
@@ -106,6 +107,7 @@ pub(crate) enum BlockBuildStopReason {
     RlpBlockSizeLimit,
     TxPoolEmpty,
     BuildBudget,
+    TransactionCountLimit,
 }
 
 impl BlockBuildStopReason {
@@ -115,6 +117,7 @@ impl BlockBuildStopReason {
             Self::RlpBlockSizeLimit => "rlp_block_size_limit",
             Self::TxPoolEmpty => "tx_pool_empty",
             Self::BuildBudget => "build_budget",
+            Self::TransactionCountLimit => "transaction_count_limit",
         }
     }
 }
@@ -172,17 +175,16 @@ reth_storage_api::delegate_impls_to_as_ref!(
         fn storage_multiproof(&self, address: Address, slots: &[B256], storage: HashedStorage) -> ProviderResult<StorageMultiProof>;
     }
     StateProofProvider {
-        fn proof(&self, input: TrieInput, address: Address, slots: &[B256]) -> ProviderResult<AccountProof>;
-        fn multiproof(&self, input: TrieInput, targets: MultiProofTargets) -> ProviderResult<MultiProof>;
+        fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof>;
         fn multiproof_v2(&self, targets: MultiProofTargetsV2, requires_masks: bool) -> ProviderResult<DecodedMultiProofV2>;
-        fn witness(&self, input: TrieInput, target: HashedPostState, mode: ExecutionWitnessMode) -> ProviderResult<Vec<Bytes>>;
+        fn witness(&self, target: HashedPostState, mode: ExecutionWitnessMode) -> ProviderResult<Vec<Bytes>>;
     }
 );
 
 impl HashedPostStateProvider for InstrumentedFinishProvider<'_> {
     fn hashed_post_state(
         &self,
-        bundle_state: &reth_revm::db::BundleState,
+        bundle_state: &reth_trie_common::bundle_state::BundleState,
     ) -> ProviderResult<HashedPostState> {
         let start = Instant::now();
         let _span = debug_span!(target: "payload_builder", "hashed_post_state").entered();
@@ -207,10 +209,6 @@ impl StateRootProvider for InstrumentedFinishProvider<'_> {
         result
     }
 
-    fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256> {
-        self.inner.state_root_from_nodes(input)
-    }
-
     fn state_root_with_updates(
         &self,
         hashed_state: HashedPostState,
@@ -223,12 +221,5 @@ impl StateRootProvider for InstrumentedFinishProvider<'_> {
             .state_root_with_updates_duration_seconds
             .record(start.elapsed());
         result
-    }
-
-    fn state_root_from_nodes_with_updates(
-        &self,
-        input: TrieInput,
-    ) -> ProviderResult<(B256, TrieUpdates)> {
-        self.inner.state_root_from_nodes_with_updates(input)
     }
 }

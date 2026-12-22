@@ -124,6 +124,31 @@ fn decode_portal_event(log: &Log, block: u64) -> eyre::Result<Option<L1PortalEve
                 net_amount: e.netAmount,
             }
         }
+        // TIP-1094: a transfer to a zone deposit address escrows new external backing exactly
+        // like an encrypted deposit.
+        ZonePortal::VirtualDepositMade::SIGNATURE_HASH => {
+            let e =
+                decode_event::<ZonePortal::VirtualDepositMade>(log, "VirtualDepositMade", block)?;
+            L1PortalEvent::DepositMade {
+                token: e.token,
+                net_amount: e.netAmount,
+            }
+        }
+        // TIP-1196: a symmetric deposit escrows new external backing like an encrypted deposit.
+        ZonePortal::SymmetricDepositMade::SIGNATURE_HASH => {
+            let e = decode_event::<ZonePortal::SymmetricDepositMade>(
+                log,
+                "SymmetricDepositMade",
+                block,
+            )?;
+            L1PortalEvent::DepositMade {
+                token: e.token,
+                net_amount: e.netAmount,
+            }
+        }
+        ZonePortal::AddressVersionsRetired::SIGNATURE_HASH => {
+            ignored!(ZonePortal::AddressVersionsRetired, "AddressVersionsRetired")
+        }
         ZonePortal::TokenEnabled::SIGNATURE_HASH => {
             let e = decode_event::<ZonePortal::TokenEnabled>(log, "TokenEnabled", block)?;
             L1PortalEvent::TokenEnabled { token: e.token }
@@ -224,6 +249,22 @@ fn decode_portal_event(log: &Log, block: u64) -> eyre::Result<Option<L1PortalEve
             ZonePortal::EnforcementModesUpdated,
             "EnforcementModesUpdated"
         ),
+        // Org edges only constrain moves within and across the Zone's boundary; the config change
+        // itself leaves L1 liabilities unchanged.
+        ZonePortal::IdentityConfigUpdated::SIGNATURE_HASH => {
+            ignored!(ZonePortal::IdentityConfigUpdated, "IdentityConfigUpdated")
+        }
+        // Limit changes and queue bookkeeping move no funds. Each payout from a token queue emits
+        // its own WithdrawalProcessed, WithdrawalBounceBack or DepositBounceBack event.
+        ZonePortal::WithdrawalLimitSet::SIGNATURE_HASH => {
+            ignored!(ZonePortal::WithdrawalLimitSet, "WithdrawalLimitSet")
+        }
+        ZonePortal::WithdrawalQueued::SIGNATURE_HASH => {
+            ignored!(ZonePortal::WithdrawalQueued, "WithdrawalQueued")
+        }
+        ZonePortal::QueuedWithdrawalPaid::SIGNATURE_HASH => {
+            ignored!(ZonePortal::QueuedWithdrawalPaid, "QueuedWithdrawalPaid")
+        }
         ZonePortal::LeaderUpdated::SIGNATURE_HASH => {
             ignored!(ZonePortal::LeaderUpdated, "LeaderUpdated")
         }
@@ -447,6 +488,38 @@ mod tests {
     }
 
     #[test]
+    fn ignores_withdrawal_limit_bookkeeping() {
+        let token = Address::repeat_byte(7);
+        let logs = vec![
+            log(ZonePortal::WithdrawalLimitSet {
+                token,
+                maxAmount: 1_000,
+                period: 100,
+            }
+            .encode_log_data()),
+            log(ZonePortal::WithdrawalQueued {
+                token,
+                queueIndex: U256::ZERO,
+                to: Address::repeat_byte(2),
+                amount: 5_000,
+                senderTag: B256::repeat_byte(3),
+                fallbackNonce: 4,
+            }
+            .encode_log_data()),
+            log(ZonePortal::QueuedWithdrawalPaid {
+                token,
+                queueIndex: U256::ZERO,
+                paid: 1_000,
+                remaining: 4_000,
+            }
+            .encode_log_data()),
+        ];
+        let events = collect(&[receipt(true, B256::ZERO, logs)])
+            .expect("withdrawal limit events must not stop the checker");
+        assert!(events.is_empty());
+    }
+
+    #[test]
     fn reject_malformed_known_event() {
         let bad = log(alloy_primitives::LogData::new_unchecked(
             vec![ZonePortal::DepositMade::SIGNATURE_HASH],
@@ -473,7 +546,7 @@ mod tests {
             collect(&[receipt(true, B256::ZERO, vec![bad])])
                 .unwrap_err()
                 .to_string()
-                .contains("non-canonical DepositMade")
+                .contains("malformed DepositMade")
         );
     }
 

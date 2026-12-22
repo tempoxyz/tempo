@@ -20,7 +20,7 @@ use crate::{
 };
 use alloy_consensus::{BlockHeader as _, TxReceipt};
 use alloy_eips::{eip1559::calculate_block_gas_limit, eip2718::Encodable2718};
-use alloy_primitives::{Address, B256, Bloom, U256};
+use alloy_primitives::{Address, B256, Bloom, Bytes, U256};
 use alloy_rlp::Encodable;
 use reth_basic_payload_builder::{
     BuildArguments, BuildOutcome, MissingPayloadBehaviour, PayloadBuilder, PayloadConfig,
@@ -32,42 +32,39 @@ use reth_engine_tree::tree::{
     CachedStateMetrics, CachedStateMetricsSource, CachedStateProvider,
     instrumented_state::InstrumentedStateProvider,
 };
-use reth_errors::{ConsensusError, ProviderError};
+use reth_errors::ConsensusError;
 use reth_evm::{
-    ConfigureEvm, Database, Evm, NextBlockEnvAttributes,
-    block::{BlockExecutionError, BlockExecutor, BlockValidationError},
+    BlockExecutionError, BlockExecutor, BlockExecutorFactory, BlockValidationError, ConfigureEvm,
+    Database, NextBlockEnvAttributes, OnStateHook, database::StateProviderDatabase,
     execute::BlockAssemblerInput,
 };
-use reth_execution_types::BlockExecutionOutput;
 use reth_payload_builder::{EthBuiltPayload, PayloadBuilderError};
 use reth_payload_primitives::BuiltPayloadExecutedBlock;
 use reth_primitives_traits::{RecoveredBlock, transaction::error::InvalidTransactionError};
-use reth_revm::{
-    State, context::Block, database::StateProviderDatabase,
-    db::states::bundle_state::BundleRetention,
-};
 use reth_storage_api::{
-    EvmStateProvider, HashedPostStateProvider, StateProvider, StateProviderFactory,
+    EvmStateProvider, HashedPostStateProvider, StateProvider as _, StateProviderFactory,
     StateRootProvider,
 };
 use reth_tasks::TaskExecutor;
 use reth_transaction_pool::{
-    BestTransactions, BestTransactionsAttributes, PoolTransaction, TransactionPool,
+    BestTransactions, BestTransactionsAttributes, PoolTransaction,
     error::InvalidPoolTransactionError,
 };
 use std::{
+    num::NonZeroU64,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardforks};
+use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardforks, spec::SYSTEM_TX_COUNT};
 use tempo_evm::{
-    StorageActionReplayError, TempoEvmConfig, TempoNextBlockEnvAttributes, TempoTxResult,
-    evm::TempoEvm,
+    StorageActionReplayError, TempoEvmConfig, TempoInvalidTransaction, TempoNextBlockEnvAttributes,
+    TempoStateAccess, TempoTxResult, consensus::MAX_BLOCK_TRANSACTIONS,
 };
 use tempo_payload_types::{
     Estimator, TempoBuiltPayload, TempoPayloadAttributes, ValidationLatencyWorkload,
+    estimator::FinishedBuild,
 };
-use tempo_primitives::{TempoHeader, TempoReceipt, TempoTxEnvelope};
+use tempo_primitives::{AASigned, TempoHeader, TempoReceipt, TempoTxEnvelope};
 use tempo_transaction_pool::{
     StateAwareBestTransactions, TempoTransactionPool, best::BestTransaction,
     transaction::TempoPoolTransactionError,
@@ -81,6 +78,11 @@ use tracing::{Level, Span, debug, debug_span, info, instrument, trace, warn};
 /// this margin together with known transaction, withdrawal, and extra-data lengths for Osaka size
 /// checks and pacing estimates.
 const NON_TRANSACTION_SIZE_ESTIMATE: usize = 2048;
+
+/// Most SLH-DSA signature verifications (TIP-1190) the builder includes in one block, as counted by
+/// [`AASigned::slh_dsa_verification_count`]. This bounds the time a block's SLH-DSA verification
+/// takes; it is builder policy, not a consensus rule.
+pub const MAX_BLOCK_SLH_DSA_VERIFICATIONS: usize = 256;
 
 /// Source of transactions for payload building.
 enum PayloadTransactions {
@@ -215,8 +217,8 @@ where
         &self,
         args: BuildArguments<Self::Attributes, Self::BuiltPayload>,
     ) -> Result<BuildOutcome<Self::BuiltPayload>, PayloadBuilderError> {
-        self.build_payload(args, |attributes| {
-            self.pool.best_transactions_with_attributes(attributes)
+        self.build_payload(args, |attributes, timestamp| {
+            self.pool.best_transactions_for_block(attributes, timestamp)
         })
     }
 
@@ -240,7 +242,7 @@ where
                 Default::default(),
                 Default::default(),
             ),
-            |_| core::iter::empty(),
+            |_, _| core::iter::empty(),
         )?
         .into_payload()
         .ok_or_else(|| PayloadBuilderError::MissingPayload)
@@ -264,7 +266,7 @@ where
     fn build_payload<Txs>(
         &self,
         args: BuildArguments<TempoPayloadAttributes, TempoBuiltPayload>,
-        best_txs: impl FnOnce(BestTransactionsAttributes) -> Txs,
+        best_txs: impl FnOnce(BestTransactionsAttributes, u64) -> Txs,
     ) -> Result<BuildOutcome<TempoBuiltPayload>, PayloadBuilderError>
     where
         Txs: BestTransactions<Item = BestTransaction> + 'static,
@@ -296,6 +298,8 @@ where
         check_cancel!();
 
         let start = Instant::now();
+        // Snapshot before setup: the stop decision already charges start.elapsed().
+        let payload_build_budget = attributes.payload_build_budget();
 
         let block_time_millis =
             (attributes.timestamp_millis() - parent_header.timestamp_millis()) as f64;
@@ -305,27 +309,28 @@ where
         let state_setup_start = Instant::now();
         let _state_setup_span = debug_span!(target: "payload_builder", "state_setup").entered();
         let state_provider = self.provider.state_by_block_hash(parent_header.hash())?;
-        let mut evm_state_provider: Box<dyn EvmStateProvider + '_> =
-            Box::new((&state_provider).into_evm_state_provider());
-        if let Some(execution_cache) = &execution_cache {
-            evm_state_provider = Box::new(CachedStateProvider::new(
-                evm_state_provider,
+        let evm_state_provider = state_provider.as_ref().into_evm_state_provider();
+        let cached_state_provider = execution_cache.as_ref().map(|execution_cache| {
+            CachedStateProvider::new(
+                &evm_state_provider,
                 execution_cache.cache().clone(),
                 Some(self.cache_metrics.clone()),
-            ));
-        }
-        if self.config.state_provider_metrics {
-            evm_state_provider = Box::new(InstrumentedStateProvider::new(
-                evm_state_provider,
-                "builder",
-            ));
-        }
+            )
+        });
+        let evm_state_provider = cached_state_provider
+            .as_ref()
+            .map(|provider| provider as &dyn EvmStateProvider)
+            .unwrap_or(&evm_state_provider);
+        let instrumented_state_provider = self
+            .config
+            .state_provider_metrics
+            .then(|| InstrumentedStateProvider::new(evm_state_provider, "builder"));
+        let evm_state_provider = instrumented_state_provider
+            .as_ref()
+            .map(|provider| provider as &dyn EvmStateProvider)
+            .unwrap_or(evm_state_provider);
 
-        let state = StateProviderDatabase::new(&evm_state_provider);
-        let mut db = State::builder()
-            .with_database(Box::new(state) as Box<dyn Database<Error = ProviderError>>)
-            .with_bundle_update()
-            .build();
+        let mut db = StateProviderDatabase::new(evm_state_provider);
         drop(_state_setup_span);
         self.metrics
             .state_setup_duration_seconds
@@ -346,16 +351,49 @@ where
             chain_spec.general_gas_limit_at(attributes.timestamp, block_gas_limit, 0);
         let hardfork = chain_spec.tempo_hardfork_at(attributes.timestamp);
 
+        // When consensus passes only the DKG ceremony output for a boundary block, as it does from
+        // T15, the builder fills in the rest of the outcome from the parent state. Other
+        // attributes, such as those of earlier boundaries or the dev-mode miner's, keep their
+        // extra data as they are.
+        let block_number = parent_header.number() + 1;
+        let epoch_length = chain_spec
+            .info
+            .epoch_length()
+            .unwrap_or(NonZeroU64::MIN)
+            .get();
+        let ceremony_output = attributes
+            .dkg_ceremony_output()
+            .filter(|_| block_number.saturating_add(1).is_multiple_of(epoch_length));
+        let extra_data = if let Some(output) = ceremony_output {
+            let output = output.clone();
+            let current_epoch = block_number / epoch_length;
+            let next_epoch = current_epoch + 1;
+            let outcome = db
+                .dkg_ceremony_config(hardfork, block_number)
+                .map_err(PayloadBuilderError::other)?
+                .ok_or_else(|| {
+                    PayloadBuilderError::Other(
+                        "ValidatorConfigV2 is not initialized as of the boundary block's parent"
+                            .into(),
+                    )
+                })?
+                .boundary_outcome(next_epoch, output);
+            Bytes::from(commonware_codec::Encode::encode(&outcome))
+        } else {
+            attributes.extra_data().clone()
+        };
+
         let mut cumulative_gas_used = 0;
         let mut cumulative_state_gas_used = 0u64;
         let mut non_payment_gas_used = 0;
+        let mut slh_dsa_verifications = 0;
         let mut estimated_rlp_block_size = attributes
             .withdrawals
             .as_ref()
             .map(|w| w.length())
             .unwrap_or(0)
             + NON_TRANSACTION_SIZE_ESTIMATE
-            + attributes.extra_data().length();
+            + extra_data.length();
         let mut payment_transactions = 0u64;
         let mut reverted_transactions = 0u64;
         let mut pool_transactions_yielded = 0u64;
@@ -371,7 +409,7 @@ where
                 gas_limit: block_gas_limit,
                 parent_beacon_block_root: attributes.parent_beacon_block_root,
                 withdrawals: attributes.withdrawals.clone().map(Into::into),
-                extra_data: attributes.extra_data().clone(),
+                extra_data,
                 slot_number: attributes.slot_number,
             },
             general_gas_limit,
@@ -379,7 +417,7 @@ where
             timestamp_millis_part: attributes.timestamp_millis_part(),
             consensus_context: attributes.consensus_context(),
         };
-        let evm_env = self
+        let mut evm_env = self
             .evm_config
             .next_evm_env(&parent_header, &next_attributes)
             .map_err(PayloadBuilderError::other)?;
@@ -388,27 +426,27 @@ where
             .context_for_next_block(&parent_header, next_attributes)
             .map_err(PayloadBuilderError::other)?;
 
-        let evm = self.evm_config.evm_with_env(&mut db, evm_env);
-        let mut executor = self.evm_config.create_executor(evm, ctx.clone());
+        // Resolve the configured fee recipient before moving the database into the EVM. This
+        // keeps the read out of EVM2's journal and therefore out of transaction gas accounting.
+        maybe_override_fee_recipient(&mut db, &mut evm_env, &attributes);
+
+        let prewarm_evm_env = evm_env.clone();
+        let assembly_evm_env = evm_env.clone();
+        let evm_config = self.evm_config.clone().with_jit_support();
+        let evm = evm_config.evm_with_database(db, evm_env);
+        let mut executor = evm_config.create_executor(evm, ctx.clone());
 
         check_cancel!();
 
-        // Override the fee recipient with the on-chain value from the V2
-        // validator config contract, if available.
-        maybe_override_fee_recipient(&mut executor, &attributes);
-
         if let Some(handle) = state_root_handle.as_mut() {
-            executor
-                .evm_mut()
-                .db_mut()
-                .set_state_hook(Some(Box::new(handle.take_state_hook())));
+            let mut hook = handle.take_state_hook();
+            executor.set_state_hook(move |state| hook.on_state(state));
         }
 
         executor.apply_pre_execution_changes().map_err(|err| {
             warn!(%err, "failed to apply pre-execution changes");
             PayloadBuilderError::Internal(err.into())
         })?;
-
         check_cancel!();
 
         debug!("building new payload");
@@ -423,20 +461,20 @@ where
         }
 
         let pool_fetch_start = Instant::now();
-        let raw_best_txs = best_txs(BestTransactionsAttributes::new(
-            executor.evm().block().basefee,
-            executor
-                .evm()
-                .block()
-                .blob_gasprice()
-                .map(|gasprice| gasprice as u64),
-        ));
+        let raw_best_txs = best_txs(
+            BestTransactionsAttributes::new(
+                executor.evm().block().basefee.to(),
+                Some(executor.evm().block().blob_basefee.to()),
+            ),
+            executor.evm().block().timestamp.to(),
+        );
         let prewarm_ctx = PrewarmingExecutionContext::new(
             self.provider.clone(),
             self.executor.clone(),
             execution_cache,
             parent_header.hash(),
-            executor.evm().evm_env(),
+            prewarm_evm_env,
+            self.evm_config.clone(),
             self.config.enable_parallel,
         );
         let mut best_txs = if self.config.enable_prewarming {
@@ -469,11 +507,10 @@ where
         // Consensus builds carry a remaining proposal budget. When present, the
         // builder stops pool tx execution before projected proposer and validator
         // work would consume that window.
-        let payload_build_budget = attributes.payload_build_budget();
         // Snapshot the shared estimator once so every stop decision in this
-        // build uses the same multiplier and validation feedback.
-        let build_plan =
-            payload_build_budget.map(|build_budget| self.estimator.build_plan(build_budget));
+        // build uses the same multiplier, dry build finish and validation feedback.
+        let build_plan = payload_build_budget
+            .map(|build_budget| self.estimator.build_plan(Instant::now(), build_budget));
         let validation_latency = build_plan.and_then(|plan| plan.validation_latency());
         let block_build_stop_reason = loop {
             check_cancel!();
@@ -502,11 +539,17 @@ where
                         gas_used = cumulative_gas_used,
                         transactions = pool_transactions_included,
                         estimated_rlp_block_size,
-                        build_time_multiplier = plan.build_time_multiplier(),
+                        build_time_multiplier = %plan.build_time_multiplier(),
+                        dry_finish = ?plan.dry_finish(),
                         "stopping pool transaction execution before payload build budget is exhausted"
                     );
                     break BlockBuildStopReason::BuildBudget;
                 }
+            }
+
+            // Leave room for the end-of-block system transactions.
+            if executor.receipts().len() + SYSTEM_TX_COUNT >= MAX_BLOCK_TRANSACTIONS {
+                break BlockBuildStopReason::TransactionCountLimit;
             }
 
             let Some(mut pool_tx) = best_txs.next() else {
@@ -527,10 +570,8 @@ where
             let tx = pool_tx.tx.clone();
             pool_transactions_yielded += 1;
 
-            let max_regular_gas_used = core::cmp::min(
-                tx.gas_limit(),
-                executor.evm().cfg.tx_gas_limit_cap.unwrap_or(u64::MAX),
-            );
+            let max_regular_gas_used =
+                core::cmp::min(tx.gas_limit(), executor.evm().version().tx_gas_limit_cap);
 
             // Ensure we still have capacity for this transaction within the block gas limit.
             if cumulative_gas_used + max_regular_gas_used > block_gas_limit {
@@ -547,8 +588,10 @@ where
                 continue;
             }
 
-            let is_payment = if hardfork.is_t5() {
-                tx.transaction.is_payment()
+            let is_payment = if hardfork.is_t15() {
+                tx.transaction.is_payment_v3()
+            } else if hardfork.is_t5() {
+                tx.transaction.is_payment_v2()
             } else {
                 tx.transaction.inner().is_payment_v1()
             };
@@ -564,6 +607,22 @@ where
                 );
                 self.metrics
                     .inc_pool_tx_skipped("exceeds_general_gas_limit");
+                continue;
+            }
+
+            let tx_slh_dsa_verifications = tx
+                .transaction
+                .inner()
+                .as_aa()
+                .map_or(0, AASigned::slh_dsa_verification_count);
+            if slh_dsa_verifications + tx_slh_dsa_verifications > MAX_BLOCK_SLH_DSA_VERIFICATIONS {
+                best_txs.mark_invalid(
+                    &pool_tx,
+                    InvalidPoolTransactionError::Other(Box::new(
+                        TempoPoolTransactionError::ExceedsBlockSlhDsaLimit,
+                    )),
+                );
+                self.metrics.inc_pool_tx_skipped("exceeds_slh_dsa_limit");
                 continue;
             }
 
@@ -593,7 +652,7 @@ where
                 .then(|| format!("{:?}", tx.transaction))
                 .unwrap_or_default();
 
-            let result_closure = |result: &TempoTxResult| {
+            let mut result_closure = |result: &TempoTxResult| {
                 cumulative_gas_used += result.block_gas_used();
                 cumulative_state_gas_used += result.state_gas_used();
                 if !is_payment {
@@ -618,11 +677,11 @@ where
             } else {
                 executor.invalidate_expiring_nonce_cache();
                 executor
-                    .execute_transaction_with_result_closure(
-                        tx.transaction.executable(),
-                        result_closure,
-                    )
-                    .map(|_| ())
+                    .execute_transaction_without_commit(tx.transaction.executable())
+                    .and_then(|result| {
+                        result_closure(&result);
+                        executor.commit_transaction(result).map(|_| ())
+                    })
             };
 
             if let Err(err) = execution_result {
@@ -637,6 +696,15 @@ where
                             // if the nonce is too low, we can skip this transaction
                             trace!(%error, tx = %tx_debug_repr, "skipping nonce too low transaction");
                             self.metrics.inc_pool_tx_skipped("nonce_too_low");
+                        } else if matches!(
+                            TempoInvalidTransaction::from_invalid_tx_error(error.as_ref()),
+                            Some(TempoInvalidTransaction::ExpiringNonceReplay)
+                        ) {
+                            // This exact transaction is already included, typically in the parent
+                            // block before pool maintenance evicted it. Skip it without marking it
+                            // invalid.
+                            trace!(%error, tx = %tx_debug_repr, "skipping already included expiring nonce transaction");
+                            self.metrics.inc_pool_tx_skipped("expiring_nonce_replay");
                         } else {
                             // if the transaction is invalid, we can skip it and all of its
                             // descendants
@@ -679,8 +747,8 @@ where
             }
 
             trace!("Transaction executed");
-
             pool_transactions_included += 1;
+            slh_dsa_verifications += tx_slh_dsa_verifications;
             estimated_rlp_block_size += tx_rlp_length;
             let receipt = executor.receipts().last().unwrap().clone();
             if !receipt.success {
@@ -717,7 +785,6 @@ where
         if !is_better_payload(best_payload.as_ref(), total_fees) {
             // Release db
             drop(executor);
-            drop(db);
             // can skip building the block
             return Ok(BuildOutcome::Aborted {
                 fees: total_fees,
@@ -744,16 +811,9 @@ where
         // Drop the roots task handle to trigger finalization
         drop(roots_tx);
 
-        let (evm, execution_result) = executor.finish()?;
-        let evm_env = evm.into_env();
-
-        // Drop the state hook to signal that execution is complete and the sparse trie task can
-        // finalize the state root. Nothing commits to `db` after `finish`, so this can happen
-        // before the transitions are merged, letting the trie finalization overlap with it.
-        db.set_state_hook(None);
-
-        // merge all transitions into bundle state before deriving the hashed post-state
-        db.merge_transitions(BundleRetention::Reverts);
+        let execution_output = executor.finish()?;
+        let execution_result = &execution_output.result;
+        let execution_state = &execution_output.state;
 
         let hashed_state = if let Some(Ok(hashed_state)) = state_root_handle
             .as_mut()
@@ -762,11 +822,7 @@ where
         {
             hashed_state
         } else {
-            Arc::new(
-                finish_provider
-                    .hashed_post_state(&db.bundle_state)
-                    .map_err(PayloadBuilderError::other)?,
-            )
+            Arc::new(finish_provider.hashed_post_state(execution_state)?)
         };
 
         let (state_root_outcome, sparse_trie_state_root_wait_elapsed) =
@@ -778,35 +834,36 @@ where
                     "skipping payload state-root computation"
                 );
                 None
-            } else if let Some(mut handle) = state_root_handle {
-                let state_root_wait_start = Instant::now();
-                let _span = debug_span!(target: "payload_builder", "await_state_root").entered();
-                match handle.state_root() {
-                    Ok(outcome) => {
-                        let elapsed = state_root_wait_start.elapsed();
-                        self.metrics
-                            .sparse_trie_state_root_wait_duration_seconds
-                            .record(elapsed);
-                        debug!(
-                            target: "payload_builder",
-                            id = %payload_id,
-                            state_root = ?outcome.state_root,
-                            "received state root from sparse trie"
-                        );
-                        Some((outcome, elapsed))
-                    }
-                    Err(err) => {
-                        warn!(
-                            target: "payload_builder",
-                            id = %payload_id,
-                            %err,
-                            "sparse trie failed, falling back to sync state root"
-                        );
-                        None
-                    }
-                }
             } else {
-                None
+                state_root_handle.and_then(|mut handle| {
+                    let state_root_wait_start = Instant::now();
+                    let _span =
+                        debug_span!(target: "payload_builder", "await_state_root").entered();
+                    match handle.state_root() {
+                        Ok(outcome) => {
+                            let elapsed = state_root_wait_start.elapsed();
+                            self.metrics
+                                .sparse_trie_state_root_wait_duration_seconds
+                                .record(elapsed);
+                            debug!(
+                                target: "payload_builder",
+                                id = %payload_id,
+                                state_root = ?outcome.state_root,
+                                "received state root from sparse trie"
+                            );
+                            Some((outcome, elapsed))
+                        }
+                        Err(err) => {
+                            warn!(
+                                target: "payload_builder",
+                                id = %payload_id,
+                                %err,
+                                "sparse trie failed, falling back to sync state root"
+                            );
+                            None
+                        }
+                    }
+                })
             }
             .unzip();
 
@@ -835,12 +892,12 @@ where
 
         let block = self.evm_config.block_assembler.assemble_block(
             BlockAssemblerInput::new(
-                evm_env,
+                assembly_evm_env,
                 ctx,
                 &parent_header,
                 transactions,
-                &execution_result,
-                &db.bundle_state,
+                execution_result,
+                execution_state,
                 &finish_provider,
                 state_root,
                 None,
@@ -937,8 +994,18 @@ where
         let elapsed = start.elapsed();
         let validation_work_duration = elapsed.saturating_sub(normal_transaction_fill_idle_elapsed);
         if payload_build_budget.is_some() {
-            self.estimator
-                .on_build_finished(validation_work_duration, validation_work_at_tx_cutoff);
+            let finished_at = Instant::now();
+            self.estimator.on_build_finished(
+                finished_at,
+                FinishedBuild::new(
+                    validation_work_at_tx_cutoff,
+                    validation_work_duration,
+                    normal_transaction_fill_idle_elapsed,
+                ),
+            );
+            self.metrics
+                .build_time_multiplier_last
+                .set(self.estimator.build_time_multiplier(finished_at));
         }
         if is_osaka && estimated_rlp_block_size > MAX_RLP_BLOCK_SIZE {
             return Err(PayloadBuilderError::other(ConsensusError::BlockTooLarge {
@@ -1001,11 +1068,6 @@ where
         self.executor.spawn_drop(execution_block_encoder);
         let eth_payload = EthBuiltPayload::new(block.clone(), total_fees, requests, None);
 
-        let execution_output = BlockExecutionOutput {
-            result: execution_result,
-            state: db.take_bundle(),
-        };
-
         let executed_block = BuiltPayloadExecutedBlock {
             recovered_block: block,
             execution_output: Arc::new(execution_output),
@@ -1022,8 +1084,8 @@ where
             execution_block_encoded,
         );
 
-        drop(db);
-        drop(evm_state_provider);
+        drop(instrumented_state_provider);
+        drop(cached_state_provider);
         self.executor.spawn_drop(state_provider);
         Ok(BuildOutcome::Freeze(payload))
     }
@@ -1090,17 +1152,18 @@ where
 /// V2 validator config contract, if the contract is active and returns a
 /// non-zero address for the given `public_key`.
 fn maybe_override_fee_recipient<DB: Database>(
-    executor: &mut impl BlockExecutor<Evm = TempoEvm<DB>>,
+    db: &mut DB,
+    evm_env: &mut reth_evm::EvmEnvFor<TempoEvmConfig>,
     attributes: &TempoPayloadAttributes,
 ) {
     let Some(public_key) = attributes.proposer_public_key() else {
         return;
     };
     // T14+ executors reject blocks whose beneficiary differs from this resolution.
-    match executor.evm_mut().proposer_fee_recipient(*public_key) {
+    match db.proposer_fee_recipient(evm_env.spec, evm_env.block.number, *public_key) {
         Ok(Some(fee_recipient)) => {
             debug!(%fee_recipient, "resolved fee recipient from contract");
-            executor.evm_mut().ctx_mut().block.beneficiary = fee_recipient;
+            evm_env.block.beneficiary = fee_recipient;
         }
         Ok(None) => {}
         Err(err) => {
@@ -1132,7 +1195,6 @@ pub(crate) struct RootsTaskResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::Bytes;
 
     #[test]
     fn test_extra_data_flow_in_attributes() {

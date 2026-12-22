@@ -125,7 +125,10 @@ fn tempo_state_t13_surface() -> eyre::Result<AbiSurface> {
 
 fn zone_inbox_t13_surface() -> eyre::Result<AbiSurface> {
     let abi = AbiProjection {
-        retired: JsonAbi::from_iter([zones::LegacyTempoAdvanced::abi().into()]),
+        retired: JsonAbi::from_iter([
+            zones::LegacyTempoAdvanced::abi().into(),
+            zones::LegacyWithdrawalBounceBackProcessed::abi().into(),
+        ]),
     }
     .apply(IZoneInbox::abi::contract())?;
     Ok(AbiSurface::from_abi(&abi))
@@ -137,6 +140,8 @@ fn zone_portal_t13_surface() -> eyre::Result<AbiSurface> {
             zones::LegacyBatchSubmitted::abi().into(),
             ZonePortal::MAX_DEPOSITS_PER_TEMPO_BLOCKCall::abi().into(),
             ZonePortal::MAX_TOKENS_ENABLED_PER_TEMPO_BLOCKCall::abi().into(),
+            ZonePortal::MAX_UNPROCESSED_DEPOSITSCall::abi().into(),
+            ZonePortal::DepositBlockCapacityExceeded::abi().into(),
             zones::legacySubmitBatchCall::abi().into(),
         ]),
     }

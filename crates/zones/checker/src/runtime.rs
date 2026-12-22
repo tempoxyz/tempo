@@ -4,8 +4,7 @@ use std::{collections::BTreeSet, future::Future, time::Duration};
 
 use alloy_consensus::BlockHeader as _;
 use alloy_eips::BlockNumHash;
-use alloy_provider::{DynProvider, Provider as _, ProviderBuilder};
-use alloy_rpc_client::{ConnectionConfig, RpcClient, WebSocketConfig};
+use alloy_provider::DynProvider;
 use futures::{StreamExt as _, TryStreamExt as _, future};
 use reth_chainspec::ChainSpecProvider;
 use reth_exex::{ExExContext, ExExHead, ExExNotification};
@@ -15,7 +14,6 @@ use reth_storage_api::{BlockHashReader as _, StateProviderFactory};
 use tempo_alloy::TempoNetwork;
 use tempo_chainspec::spec::TempoHardforks;
 use tempo_primitives::{TempoPrimitives, TempoReceipt};
-use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
 
 use crate::{
     AttemptError, CheckerConfig,
@@ -101,13 +99,14 @@ where
         .then(|| Store::inspect_identity(&config.database_path))
         .transpose()?;
     let l1 = connect(&config.l1_rpc_url).await?;
+    // Borrow only the provider: `ExExContext` is not `Sync`, so the retried future must not
+    // capture it.
+    let provider = ctx.provider();
     let bootstrap = retry_transient(
         || async {
             match persisted_identity {
-                Some(identity) => {
-                    bootstrap::authenticate(ctx.provider(), &l1, &config, identity).await
-                }
-                None => bootstrap::discover(ctx.provider(), &l1, &config).await,
+                Some(identity) => bootstrap::authenticate(provider, &l1, &config, identity).await,
+                None => bootstrap::discover(provider, &l1, &config).await,
             }
         },
         "checker bootstrap",
@@ -204,28 +203,15 @@ where
 }
 
 async fn connect(url: &str) -> eyre::Result<DynProvider<TempoNetwork>> {
-    let provider = retry_transient(
+    retry_transient(
         || async {
-            let client = RpcClient::builder()
-                .connect_with_config(url, rpc_connection_config())
+            zone_l1::rpc::connect_provider(url, None)
                 .await
-                .map_err(classify_rpc_error)?;
-            Ok(ProviderBuilder::new_with_network::<TempoNetwork>()
-                .connect_client(client)
-                .erased())
+                .map_err(classify_rpc_error)
         },
         "Tempo RPC connection",
     )
-    .await?;
-    Ok(provider)
-}
-
-fn rpc_connection_config() -> ConnectionConfig {
-    ConnectionConfig::new().with_ws_config(
-        WebSocketConfig::default()
-            .max_frame_size(Some(MAX_WS_FRAME_AND_MESSAGE_SIZE))
-            .max_message_size(Some(MAX_WS_FRAME_AND_MESSAGE_SIZE)),
-    )
+    .await
 }
 
 /// Retry transient failures up to the acquisition bound.
@@ -461,13 +447,12 @@ where
             }
         }
     };
-    state
-        .verify_zone_state(
-            observed
-                .into_iter()
-                .map(|evidence| (evidence.token, evidence.total_supply, evidence.balances)),
-        )
-        .map_err(|error| fail(error.into()))?;
+    let zone_state = state.verify_zone_state(
+        observed
+            .into_iter()
+            .map(|evidence| (evidence.token, evidence.total_supply, evidence.balances)),
+    );
+    zone_state.map_err(|error| fail(error.into()))?;
 
     let balances = loop {
         match portal_balances(
@@ -491,9 +476,8 @@ where
             Err(error) => return Err(classify_block_l1_error(error, zone)),
         }
     };
-    state
-        .verify_portal_balances(balances)
-        .map_err(|error| fail(error.into()))?;
+    let custody = state.verify_portal_balances(balances);
+    custody.map_err(|error| fail(error.into()))?;
 
     let next = store
         .apply(candidate)

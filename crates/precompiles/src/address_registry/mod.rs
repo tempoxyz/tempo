@@ -35,21 +35,21 @@ pub const IMPLICIT_APPROVAL_LIST: &[Address] = &[
     TIP20_CHANNEL_RESERVE_ADDRESS,
 ];
 
-/// [TIP-1144] additions to the Implicit Approval List, active from `TempoHardfork::T15`.
+/// [TIP-1144] additions to the Implicit Approval List, active from `TempoHardfork::T16`.
 ///
 /// [TIP-1144]: <https://docs.tempo.xyz/protocol/tip1144>
-pub const T15_IMPLICIT_APPROVAL_LIST: &[Address] = &[ZONE_OUTBOX_ADDRESS];
+pub const T16_IMPLICIT_APPROVAL_LIST: &[Address] = &[ZONE_OUTBOX_ADDRESS];
 
 /// Returns `true` iff `addr` is on the Implicit Approval List for the given hardfork.
 ///
 /// Before `TempoHardfork::T5` (TIP-1035 activation), returns `false` for all addresses. From
-/// `TempoHardfork::T15`, the list also includes [`T15_IMPLICIT_APPROVAL_LIST`].
+/// `TempoHardfork::T16`, the list also includes [`T16_IMPLICIT_APPROVAL_LIST`].
 pub fn is_implicitly_approved(addr: Address, hardfork: TempoHardfork) -> bool {
     if !hardfork.is_t5() {
         return false;
     }
     IMPLICIT_APPROVAL_LIST.contains(&addr)
-        || (hardfork.is_t15() && T15_IMPLICIT_APPROVAL_LIST.contains(&addr))
+        || (hardfork.is_t16() && T16_IMPLICIT_APPROVAL_LIST.contains(&addr))
 }
 
 /// [TIP-1022] virtual address registry contract.
@@ -110,8 +110,7 @@ impl AddressRegistry {
         msg_sender: Address,
         call: IAddressRegistry::registerVirtualMasterCall,
     ) -> Result<MasterId> {
-        // Validate master address
-        if !msg_sender.is_valid_master() {
+        if !msg_sender.is_valid_master(self.storage.spec()) {
             return Err(AddrRegistryError::invalid_master_address().into());
         }
 
@@ -131,16 +130,28 @@ impl AddressRegistry {
             return Err(AddrRegistryError::master_id_collision(master).into());
         }
 
-        // Store the registration
+        self.write_master(master_id, msg_sender)
+    }
+
+    /// Registers `master` under `master_id` without the proof of work or any other check, so
+    /// test and fuzz fixtures can pick their master IDs. Overwrites an existing registration.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn register_virtual_master_unchecked(
+        &mut self,
+        master_id: MasterId,
+        master: Address,
+    ) -> Result<MasterId> {
+        self.write_master(master_id, master)
+    }
+
+    /// Stores `master` under `master_id`, emits `MasterRegistered` and returns `master_id`.
+    fn write_master(&mut self, master_id: MasterId, master: Address) -> Result<MasterId> {
         self.data[master_id].write(RegistryData {
-            master_address: msg_sender,
+            master_address: master,
             reserved: FixedBytes::ZERO,
             ty: 0,
         })?;
-
-        // Emit event
-        self.emit_event(AddrRegistryEvent::master_registered(master_id, msg_sender))?;
-
+        self.emit_event(AddrRegistryEvent::master_registered(master_id, master))?;
         Ok(master_id)
     }
 
@@ -197,7 +208,7 @@ mod tests {
     use crate::{
         error::TempoPrecompileError,
         storage::{StorageCtx, hashmap::HashMapStorageProvider},
-        test_util::{VIRTUAL_MASTER, VIRTUAL_SALT},
+        test_util::{VIRTUAL_MASTER, VIRTUAL_SALT, with_storage},
     };
     use alloy_primitives::fixed_bytes;
 
@@ -205,8 +216,7 @@ mod tests {
 
     #[test]
     fn test_is_implicitly_approved_pre_t5_returns_false() -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T4);
-        StorageCtx::enter(&mut storage, || {
+        with_storage(TempoHardfork::T4, || {
             let registry = AddressRegistry::new();
             assert!(!registry.is_implicitly_approved(TIP_FEE_MANAGER_ADDRESS));
             assert!(!registry.is_implicitly_approved(STABLECOIN_DEX_ADDRESS));
@@ -218,8 +228,7 @@ mod tests {
 
     #[test]
     fn test_is_implicitly_approved_t5_lists_initial_set() -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T5);
-        StorageCtx::enter(&mut storage, || {
+        with_storage(TempoHardfork::T5, || {
             let registry = AddressRegistry::new();
             assert!(registry.is_implicitly_approved(TIP_FEE_MANAGER_ADDRESS));
             assert!(registry.is_implicitly_approved(STABLECOIN_DEX_ADDRESS));
@@ -231,12 +240,13 @@ mod tests {
     }
 
     #[test]
-    fn test_is_implicitly_approved_zone_outbox_gated_on_t15() -> eyre::Result<()> {
+    fn test_is_implicitly_approved_zone_outbox_gated_on_t16() -> eyre::Result<()> {
         for (hardfork, outbox_listed) in [
             (TempoHardfork::T12, false),
             (TempoHardfork::T13, false),
             (TempoHardfork::T14, false),
-            (TempoHardfork::T15, true),
+            (TempoHardfork::T15, false),
+            (TempoHardfork::T16, true),
         ] {
             let mut storage = HashMapStorageProvider::new_with_spec(1, hardfork);
             StorageCtx::enter(&mut storage, || {
@@ -286,10 +296,10 @@ mod tests {
                 master,
                 IAddressRegistry::registerVirtualMasterCall { salt: bad_salt },
             );
-            assert!(matches!(
-                result.unwrap_err(),
-                TempoPrecompileError::AddrRegistryError(AddrRegistryError::ProofOfWorkFailed(_))
-            ));
+            assert_eq!(
+                result,
+                Err(AddrRegistryError::proof_of_work_failed().into())
+            );
 
             Ok(())
         })
@@ -297,9 +307,7 @@ mod tests {
 
     #[test]
     fn test_register_rejects_zero_address() -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T2);
-
-        StorageCtx::enter(&mut storage, || {
+        with_storage(TempoHardfork::T2, || {
             let mut registry = AddressRegistry::new();
 
             let result = registry.register_virtual_master(
@@ -308,10 +316,10 @@ mod tests {
                     salt: FixedBytes::ZERO,
                 },
             );
-            assert!(matches!(
-                result.unwrap_err(),
-                TempoPrecompileError::AddrRegistryError(AddrRegistryError::InvalidMasterAddress(_))
-            ));
+            assert_eq!(
+                result,
+                Err(AddrRegistryError::invalid_master_address().into())
+            );
 
             Ok(())
         })
@@ -319,9 +327,7 @@ mod tests {
 
     #[test]
     fn test_register_rejects_virtual_address_as_master() -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T2);
-
-        StorageCtx::enter(&mut storage, || {
+        with_storage(TempoHardfork::T2, || {
             let mut registry = AddressRegistry::new();
 
             let result = registry.register_virtual_master(
@@ -330,10 +336,10 @@ mod tests {
                     salt: FixedBytes::ZERO,
                 },
             );
-            assert!(matches!(
-                result.unwrap_err(),
-                TempoPrecompileError::AddrRegistryError(AddrRegistryError::InvalidMasterAddress(_))
-            ));
+            assert_eq!(
+                result,
+                Err(AddrRegistryError::invalid_master_address().into())
+            );
 
             Ok(())
         })
@@ -353,10 +359,10 @@ mod tests {
                     salt: FixedBytes::ZERO,
                 },
             );
-            assert!(matches!(
-                result.unwrap_err(),
-                TempoPrecompileError::AddrRegistryError(AddrRegistryError::InvalidMasterAddress(_))
-            ));
+            assert_eq!(
+                result,
+                Err(AddrRegistryError::invalid_master_address().into())
+            );
 
             Ok(())
         })
@@ -433,12 +439,10 @@ mod tests {
             let registry = AddressRegistry::new();
 
             let result = registry.resolve_recipient(virtual_addr);
-            assert!(matches!(
-                result.unwrap_err(),
-                TempoPrecompileError::AddrRegistryError(
-                    AddrRegistryError::VirtualAddressUnregistered(_)
-                )
-            ));
+            assert_eq!(
+                result,
+                Err(AddrRegistryError::virtual_address_unregistered().into())
+            );
 
             Ok(())
         })
@@ -513,9 +517,12 @@ mod tests {
 
     #[test]
     fn test_is_valid_master_address() {
-        assert!(!Address::ZERO.is_valid_master());
-        assert!(!Address::new_virtual(MasterId::ZERO, UserTag::ZERO).is_valid_master());
-        assert!(!crate::PATH_USD_ADDRESS.is_valid_master());
-        assert!(Address::repeat_byte(0x42).is_valid_master());
+        assert!(!Address::ZERO.is_valid_master(TempoHardfork::T15));
+        assert!(
+            !Address::new_virtual(MasterId::ZERO, UserTag::ZERO)
+                .is_valid_master(TempoHardfork::T15)
+        );
+        assert!(!crate::PATH_USD_ADDRESS.is_valid_master(TempoHardfork::T15));
+        assert!(Address::repeat_byte(0x42).is_valid_master(TempoHardfork::T15));
     }
 }

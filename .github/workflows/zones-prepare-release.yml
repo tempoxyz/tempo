@@ -34,10 +34,12 @@ jobs:
     permissions:
       contents: write
       id-token: write
+    outputs:
+      release_branch: ${{ steps.release.outputs.release_branch }}
 
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Validate inputs
         id: release
@@ -87,15 +89,24 @@ jobs:
             exit 1
           fi
 
-          # Zones Release and Zones Docker Build only publish commits on main,
-          # or a single version-bump commit on top of one.
-          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
-          if ! git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main; then
-            echo "::error::source_sha must be an ancestor of origin/main"
-            exit 1
+          # Zones Release and Zones Docker Build only publish commits on main or a
+          # protected release/* branch, or a single version-bump commit on top of one.
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main" \
+            "+refs/heads/release/*:refs/remotes/origin/release/*"
+          if git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main; then
+            pr_base=main
+          else
+            mapfile -t release_bases < <(git for-each-ref --contains "$SOURCE_SHA" \
+              --format='%(refname:lstrip=3)' 'refs/remotes/origin/release/*')
+            if [[ "${#release_bases[@]}" -ne 1 ]]; then
+              echo "::error::source_sha must be on main or exactly one release/* branch"
+              exit 1
+            fi
+            pr_base="${release_bases[0]}"
           fi
+          echo "pr_base=${pr_base}" >> "$GITHUB_OUTPUT"
 
-          # Every Zones crate shares one version, read from the tempo-zone binary.
+          # Explicit Zones versions must match the tempo-zone binary.
           current_version="$(
             sed -n -E '/^\[package\]$/,/^\[/ s/^version = "([^"]+)"$/\1/p' \
               bin/tempo-zone/Cargo.toml
@@ -105,6 +116,10 @@ jobs:
             exit 1
           fi
           for manifest in bin/tempo-zone/Cargo.toml crates/zones/*/Cargo.toml; do
+            # Workspace-versioned crates follow Tempo, not the Zones release.
+            if sed -n '/^\[package\]$/,/^\[/p' "$manifest" | grep -Eq '^version\.workspace[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?$'; then
+              continue
+            fi
             manifest_version="$(
               sed -n -E '/^\[package\]$/,/^\[/ s/^version = "([^"]+)"$/\1/p' "$manifest"
             )"
@@ -183,7 +198,7 @@ jobs:
           echo "existing_commit=${existing_commit}" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain
-        uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Update Zones versions
         shell: bash
@@ -330,7 +345,7 @@ jobs:
 
       - name: Fetch GitHub token via STS
         id: app-token
-        uses: tempoxyz/gh-actions/actions/github-sts@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           policy: release-pr
 
@@ -339,6 +354,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           RELEASE_BRANCH: ${{ steps.release.outputs.release_branch }}
+          PR_BASE: ${{ steps.branch.outputs.pr_base }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           VERSION: ${{ inputs.version }}
         run: |
@@ -347,7 +363,7 @@ jobs:
           pr_url="$(
             gh pr list \
               --repo "$GITHUB_REPOSITORY" \
-              --base main \
+              --base "$PR_BASE" \
               --head "$RELEASE_BRANCH" \
               --state open \
               --json url \
@@ -358,7 +374,7 @@ jobs:
             pr_url="$(
               gh pr create \
                 --repo "$GITHUB_REPOSITORY" \
-                --base main \
+                --base "$PR_BASE" \
                 --head "$RELEASE_BRANCH" \
                 --draft \
                 --title "chore(zones): prepare zones/v${VERSION}" \
@@ -367,3 +383,32 @@ jobs:
           fi
 
           echo "Draft pull request: ${pr_url}" >> "$GITHUB_STEP_SUMMARY"
+
+  # The branch push above uses GITHUB_TOKEN, which starts no push workflows, so the
+  # candidate's sha-<short>-fuzz image for the release gate's corpus replay is dispatched
+  # here. Runs on reuse too, so a rerun rebuilds a missing image.
+  fuzz-image:
+    name: Build fuzz image for pre-release/zones-v${{ inputs.version }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      id-token: write
+
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+
+      - name: Dispatch Zones Docker Build (Fuzz)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_BRANCH: ${{ needs.prepare.outputs.release_branch }}
+        run: |
+          set -euo pipefail
+
+          gh workflow run zones-docker-fuzz.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$RELEASE_BRANCH"
+          echo "Dispatched Zones Docker Build (Fuzz) on \`${RELEASE_BRANCH}\`" >> "$GITHUB_STEP_SUMMARY"

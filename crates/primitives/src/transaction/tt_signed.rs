@@ -1,6 +1,7 @@
 use super::{
+    configurable_account::ConfigurableAccountSignature,
     tempo_transaction::{TEMPO_TX_TYPE_ID, TempoTransaction},
-    tt_signature::TempoSignature,
+    tt_signature::{PrimitiveSignature, TempoSignature},
     unique_tx_identifier_from_signable,
 };
 use alloc::vec::Vec;
@@ -86,6 +87,33 @@ impl AASigned {
         &self.signature
     }
 
+    /// Number of SLH-DSA signatures (TIP-1190) verifying this transaction takes: those of its
+    /// signature, its inline key authorization and the authorization-list entries execution
+    /// verifies (keychain-wrapped entries are skipped).
+    pub fn slh_dsa_verification_count(&self) -> usize {
+        let count = |signatures: &[PrimitiveSignature]| {
+            signatures
+                .iter()
+                .filter(|signature| signature.is_slh_dsa())
+                .count()
+        };
+        count(self.signature.primitive_signatures())
+            + self
+                .tx
+                .key_authorization
+                .as_ref()
+                .map_or(0, |authorization| {
+                    count(authorization.signature().primitive_signatures())
+                })
+            + self
+                .tx
+                .tempo_authorization_list
+                .iter()
+                .filter(|authorization| !authorization.signature().is_keychain())
+                .map(|authorization| count(authorization.signature().primitive_signatures()))
+                .sum::<usize>()
+    }
+
     /// Returns the transaction without signature.
     pub fn strip_signature(self) -> TempoTransaction {
         self.tx
@@ -109,6 +137,46 @@ impl AASigned {
         *self
             .signature_hash
             .get_or_init(|| self.tx.signature_hash().into())
+    }
+
+    /// Whether configurable account approvals sign this transaction: the outer signature, directly
+    /// or inside a keychain envelope, or the inline key authorization.
+    pub fn has_configurable_approvals(&self) -> bool {
+        self.configurable_account_signatures().next().is_some()
+    }
+
+    /// Returns the configurable account signatures approving this transaction: the outer
+    /// signature, directly or inside a keychain envelope, then the inline key authorization's.
+    pub fn configurable_account_signatures(
+        &self,
+    ) -> impl Iterator<Item = &ConfigurableAccountSignature> {
+        let outer = match &self.signature {
+            TempoSignature::Keychain(keychain) => keychain.signature.as_configurable_account(),
+            signature => signature.as_configurable_account(),
+        };
+        let grant = self
+            .tx
+            .key_authorization
+            .as_ref()
+            .and_then(|auth| auth.signature().as_configurable_account());
+        outer.into_iter().chain(grant)
+    }
+
+    /// Recovers the sender and verifies any configurable account owner quorum signing an inline key
+    /// authorization, so execution only checks commitments against state.
+    fn recover_sender(
+        &self,
+        sig_hash: &B256,
+    ) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
+        let signer = self.signature.recover_signer(sig_hash)?;
+        if let Some(auth) = &self.tx.key_authorization
+            && let Some(signature) = auth.signature().as_configurable_account()
+        {
+            signature
+                .verify_approvals(auth.signature_hash())
+                .map_err(|_| alloy_consensus::crypto::RecoveryError::new())?;
+        }
+        Ok(signer)
     }
 
     /// Recover the signer and compute the expiring nonce hash in one pass when applicable.
@@ -135,7 +203,7 @@ impl AASigned {
         let signature_hash = *self
             .signature_hash
             .get_or_init(|| hasher.clone().finalize().into());
-        let signer = self.signature.recover_signer(&signature_hash)?;
+        let signer = self.recover_sender(&signature_hash)?;
 
         if let Some((cached_sender, cached_hash)) = self.expiring_nonce_hash.get()
             && *cached_sender == signer
@@ -265,6 +333,26 @@ impl AASigned {
 
         Ok(tx.into_signed(signature))
     }
+
+    /// Recovers a keychain signature's access key ID and caches it on the signature, so later
+    /// [`key_id`](super::tt_signature::KeychainSignature::key_id) calls, clones, and serialization
+    /// reuse it.
+    ///
+    /// Does nothing for other signature types. A failed recovery caches nothing, and the
+    /// transaction then serializes without `keyId`.
+    pub fn populate_key_id(&self) {
+        let _ = self.access_key_id();
+    }
+
+    /// Recovers and caches a keychain signature's access key ID. `None` for other signature types.
+    pub fn access_key_id(
+        &self,
+    ) -> Option<Result<alloy_primitives::Address, alloy_consensus::crypto::RecoveryError>> {
+        let TempoSignature::Keychain(keychain_sig) = &self.signature else {
+            return None;
+        };
+        Some(keychain_sig.key_id(&self.signature_hash()))
+    }
 }
 
 impl TxHashRef for AASigned {
@@ -279,6 +367,8 @@ impl Typed2718 for AASigned {
     }
 }
 
+// Every method forwards to the inner `TempoTransaction`, so a transaction reports
+// the same values whether or not it is signed.
 impl Transaction for AASigned {
     #[inline]
     fn chain_id(&self) -> Option<u64> {
@@ -312,7 +402,7 @@ impl Transaction for AASigned {
 
     #[inline]
     fn max_fee_per_blob_gas(&self) -> Option<u128> {
-        None
+        self.tx.max_fee_per_blob_gas()
     }
 
     #[inline]
@@ -320,63 +410,49 @@ impl Transaction for AASigned {
         self.tx.priority_fee_or_price()
     }
 
+    #[inline]
     fn effective_gas_price(&self, base_fee: Option<u64>) -> u128 {
         self.tx.effective_gas_price(base_fee)
     }
 
     #[inline]
     fn is_dynamic_fee(&self) -> bool {
-        true
+        self.tx.is_dynamic_fee()
     }
 
     #[inline]
     fn kind(&self) -> TxKind {
-        // Return first call's `to` or Create if empty
-        self.tx
-            .calls
-            .first()
-            .map(|c| c.to)
-            .unwrap_or(TxKind::Create)
+        self.tx.kind()
     }
 
     #[inline]
     fn is_create(&self) -> bool {
-        self.kind().is_create()
+        self.tx.is_create()
     }
 
     #[inline]
     fn value(&self) -> U256 {
-        // Return sum of all call values
-        self.tx
-            .calls
-            .iter()
-            .fold(U256::ZERO, |acc, call| acc + call.value)
+        self.tx.value()
     }
 
     #[inline]
     fn input(&self) -> &Bytes {
-        // Return first call's input or empty
-        static EMPTY_BYTES: Bytes = Bytes::new();
-        self.tx
-            .calls
-            .first()
-            .map(|c| &c.input)
-            .unwrap_or(&EMPTY_BYTES)
+        self.tx.input()
     }
 
     #[inline]
     fn access_list(&self) -> Option<&AccessList> {
-        Some(&self.tx.access_list)
+        self.tx.access_list()
     }
 
     #[inline]
     fn blob_versioned_hashes(&self) -> Option<&[B256]> {
-        None
+        self.tx.blob_versioned_hashes()
     }
 
     #[inline]
     fn authorization_list(&self) -> Option<&[SignedAuthorization]> {
-        None
+        self.tx.authorization_list()
     }
 }
 
@@ -401,14 +477,14 @@ impl alloy_consensus::transaction::SignerRecoverable for AASigned {
         &self,
     ) -> Result<alloy_primitives::Address, alloy_consensus::crypto::RecoveryError> {
         let sig_hash = self.signature_hash();
-        self.signature.recover_signer(&sig_hash)
+        self.recover_sender(&sig_hash)
     }
 
     fn recover_signer_unchecked(
         &self,
     ) -> Result<alloy_primitives::Address, alloy_consensus::crypto::RecoveryError> {
-        // For Tempo transactions, verified and unverified recovery are the same
-        // since signature verification happens during recover_signer
+        // Both paths identify the sender. Configurable account commitments and keychain grants
+        // require separate stateful validation.
         self.recover_signer()
     }
 }
@@ -468,13 +544,23 @@ mod serde_impl {
         where
             S: Serializer,
         {
-            if let TempoSignature::Keychain(keychain_sig) = &self.signature {
-                // Initialize the `key_id` field for keychain signatures so that it's serialized.
-                let _ = keychain_sig.key_id(&self.signature_hash());
-            }
+            // A post-quantum verification is too slow to run on every RPC read, so an unverified
+            // post-quantum keychain signature serializes the key ID it names from a copy, leaving this
+            // signature's verified cache empty. Other keychain signatures recover and cache theirs.
+            let signature = match self.signature.as_keychain().and_then(|keychain_signature| {
+                keychain_signature.with_unverified_post_quantum_key_id()
+            }) {
+                Some(keychain_signature) => {
+                    Cow::Owned(TempoSignature::Keychain(keychain_signature))
+                }
+                None => {
+                    self.populate_key_id();
+                    Cow::Borrowed(&self.signature)
+                }
+            };
             AASignedHelper {
                 tx: Cow::Borrowed(&self.tx),
-                signature: Cow::Borrowed(&self.signature),
+                signature,
                 hash: Cow::Borrowed(self.hash()),
             }
             .serialize(serializer)
@@ -486,12 +572,9 @@ mod serde_impl {
         where
             D: Deserializer<'de>,
         {
+            // The supplied hash is unsigned and keys the sender recovery cache, so recompute it.
             AASignedHelper::deserialize(deserializer).map(|value| {
-                Self::new_unchecked(
-                    value.tx.into_owned(),
-                    value.signature.into_owned(),
-                    value.hash.into_owned(),
-                )
+                Self::new_unhashed(value.tx.into_owned(), value.signature.into_owned())
             })
         }
     }
@@ -539,6 +622,59 @@ mod serde_impl {
             assert_eq!(aa_signed.tx(), deserialized.tx());
             assert_eq!(aa_signed.signature_hash(), deserialized.signature_hash());
         }
+
+        #[test]
+        fn deserialize_ignores_supplied_hash() {
+            let aa_signed =
+                TempoTransaction::default().into_signed(Signature::test_signature().into());
+            let mut json = serde_json::to_value(&aa_signed).unwrap();
+            json["hash"] = serde_json::json!(alloy_primitives::B256::repeat_byte(0x11));
+
+            let deserialized: super::super::AASigned = serde_json::from_value(json).unwrap();
+            assert_eq!(deserialized.hash(), aa_signed.hash());
+        }
+
+        /// An SLH-DSA keychain signature serializes the key ID it names without verifying it, and
+        /// leaves the verified key ID uncached.
+        #[test]
+        fn slh_dsa_keychain_serializes_unverified_key_id() {
+            use crate::{
+                crypto::slh_dsa_test_utils,
+                transaction::{
+                    KeychainSignature, PrimitiveSignature, SlhDsa128sSignature, TempoSignature,
+                    derive_slh_dsa_128s_address,
+                },
+            };
+            use alloy_primitives::B256;
+
+            let key = slh_dsa_test_utils::signing_key(3);
+            let public_key = slh_dsa_test_utils::public_key(&key);
+            // Signs a different digest, so the signature does not verify.
+            let signature = PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
+                public_key,
+                signature: alloy_primitives::FixedBytes::from_slice(&slh_dsa_test_utils::sign(
+                    &key,
+                    &B256::ZERO,
+                )),
+            }));
+            let aa_signed = TempoTransaction::default().into_signed(TempoSignature::Keychain(
+                KeychainSignature::new(Address::repeat_byte(0x55), signature),
+            ));
+
+            let json = serde_json::to_value(&aa_signed).unwrap();
+            assert_eq!(
+                json["signature"]["keyId"],
+                serde_json::json!(derive_slh_dsa_128s_address(&public_key))
+            );
+            let TempoSignature::Keychain(keychain_signature) = aa_signed.signature() else {
+                unreachable!("built with a keychain signature");
+            };
+            assert!(
+                keychain_signature
+                    .key_id(&aa_signed.signature_hash())
+                    .is_err()
+            );
+        }
     }
 }
 
@@ -546,6 +682,7 @@ mod serde_impl {
 pub(crate) mod tests {
     use super::*;
     use crate::transaction::{
+        PrimitiveSignature,
         tempo_transaction::Call,
         tt_authorization::tests::{generate_secp256k1_keypair, sign_hash},
     };
@@ -560,11 +697,7 @@ pub(crate) mod tests {
         TempoTransaction {
             chain_id: 1,
             gas_limit: 21000,
-            calls: vec![Call {
-                to: TxKind::Call(Address::repeat_byte(0x42)),
-                value: U256::ZERO,
-                input: Bytes::new(),
-            }],
+            calls: vec![Call::new(Address::repeat_byte(0x42), Bytes::new())],
             ..Default::default()
         }
     }
@@ -688,9 +821,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_rlp_encode_decode_roundtrip() {
-        use alloy_eips::eip2718::Encodable2718;
+    fn test_value_saturates_like_unsigned_tx() {
+        let call = |value| Call {
+            to: TxKind::Call(Address::repeat_byte(0x42)),
+            value,
+            input: Bytes::new(),
+        };
+        let tx = TempoTransaction {
+            calls: vec![call(U256::MAX), call(U256::from(2))],
+            ..make_tx()
+        };
+        let signed = AASigned::new_unhashed(
+            tx.clone(),
+            TempoSignature::from(Signature::test_signature()),
+        );
 
+        assert_eq!(tx.value(), U256::MAX);
+        assert_eq!(signed.value(), tx.value());
+    }
+
+    #[test]
+    fn test_rlp_encode_decode_roundtrip() {
         let tx = make_tx();
         let signed = tx.into_signed(Signature::test_signature().into());
 
@@ -751,6 +902,65 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn slh_dsa_verification_count_covers_every_role() {
+        use crate::transaction::{
+            KeyAuthorization, SignatureType, SlhDsa128sSignature, TempoSignature,
+        };
+        let slh = PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
+            public_key: B256::repeat_byte(0x11),
+            signature: alloy_primitives::FixedBytes::repeat_byte(0x22),
+        }));
+        let secp = PrimitiveSignature::Secp256k1(Signature::test_signature());
+        let count = |signature: &PrimitiveSignature,
+                     key_authorization: Option<&PrimitiveSignature>| {
+            TempoTransaction {
+                key_authorization: key_authorization.map(|signature| {
+                    KeyAuthorization::unrestricted(
+                        1,
+                        SignatureType::Secp256k1,
+                        Address::repeat_byte(0x33),
+                    )
+                    .into_signed(signature.clone())
+                }),
+                ..make_tx()
+            }
+            .into_signed(TempoSignature::Primitive(signature.clone()))
+            .slh_dsa_verification_count()
+        };
+        assert_eq!(count(&secp, None), 0);
+        assert_eq!(count(&secp, Some(&secp)), 0);
+        assert_eq!(count(&slh, None), 1);
+        assert_eq!(count(&secp, Some(&slh)), 1);
+        assert_eq!(count(&slh, Some(&slh)), 2);
+        let with_authorizations = TempoTransaction {
+            // Execution skips keychain-wrapped entries, so their SLH-DSA signature isn't counted.
+            tempo_authorization_list: [
+                TempoSignature::Primitive(slh.clone()),
+                TempoSignature::Primitive(secp),
+                TempoSignature::Primitive(slh.clone()),
+                TempoSignature::Keychain(crate::transaction::KeychainSignature::new(
+                    Address::repeat_byte(0x55),
+                    slh.clone(),
+                )),
+            ]
+            .map(|signature| {
+                crate::transaction::TempoSignedAuthorization::new_unchecked(
+                    alloy_eips::eip7702::Authorization {
+                        chain_id: U256::ZERO,
+                        address: Address::repeat_byte(0x44),
+                        nonce: 0,
+                    },
+                    signature,
+                )
+            })
+            .to_vec(),
+            ..make_tx()
+        }
+        .into_signed(TempoSignature::Primitive(slh));
+        assert_eq!(with_authorizations.slh_dsa_verification_count(), 3);
+    }
+
+    #[test]
     fn test_expiring_nonce_hash_invariant_to_fee_payer() {
         let sender = Address::repeat_byte(0x01);
 
@@ -763,11 +973,7 @@ pub(crate) mod tests {
                 fee_token: Some(Address::repeat_byte(0xFE)),
                 fee_payer_signature: Some(fee_payer_sig),
                 valid_before: Some(core::num::NonZeroU64::new(100).unwrap()),
-                calls: vec![Call {
-                    to: TxKind::Call(Address::repeat_byte(0x42)),
-                    value: U256::ZERO,
-                    input: Bytes::new(),
-                }],
+                calls: vec![Call::new(Address::repeat_byte(0x42), Bytes::new())],
                 ..Default::default()
             }
         };
@@ -803,11 +1009,7 @@ pub(crate) mod tests {
             nonce_key: U256::MAX,
             nonce: 0,
             valid_before: Some(core::num::NonZeroU64::new(100).unwrap()),
-            calls: vec![Call {
-                to: TxKind::Call(Address::repeat_byte(0x42)),
-                value: U256::ZERO,
-                input: Bytes::new(),
-            }],
+            calls: vec![Call::new(Address::repeat_byte(0x42), Bytes::new())],
             ..Default::default()
         };
         let mut discriminated_tx = tx.clone();
@@ -832,11 +1034,7 @@ pub(crate) mod tests {
             nonce_key: U256::MAX,
             nonce: 0,
             valid_before: Some(core::num::NonZeroU64::new(100).unwrap()),
-            calls: vec![Call {
-                to: TxKind::Call(Address::repeat_byte(0x42)),
-                value: U256::ZERO,
-                input: Bytes::new(),
-            }],
+            calls: vec![Call::new(Address::repeat_byte(0x42), Bytes::new())],
             ..Default::default()
         };
         let signed = tx.into_signed(Signature::test_signature().into());
@@ -849,6 +1047,44 @@ pub(crate) mod tests {
             signed.expiring_nonce_hash(sender_b),
             "different senders must produce different expiring_nonce_hash"
         );
+    }
+
+    #[test]
+    fn test_envelope_identifier_populates_sender_scoped_cache() {
+        let envelope = crate::TempoTxEnvelope::AA(AASigned::new_unhashed(
+            make_tx(),
+            TempoSignature::Primitive(PrimitiveSignature::Secp256k1(Signature::test_signature())),
+        ));
+        let signed = envelope.as_aa().unwrap();
+        let sender = Address::repeat_byte(0x01);
+        let other_sender = Address::repeat_byte(0x02);
+        let expected = unique_tx_identifier_from_signable(signed.tx(), sender);
+        assert!(signed.expiring_nonce_hash.get().is_none());
+
+        assert_eq!(envelope.unique_tx_identifier(sender), expected);
+        assert_eq!(
+            signed
+                .expiring_nonce_hash
+                .get()
+                .map(|entry| (entry.0, entry.1)),
+            Some((sender, expected)),
+        );
+        let cloned = envelope.clone();
+        assert_eq!(
+            cloned
+                .as_aa()
+                .unwrap()
+                .expiring_nonce_hash
+                .get()
+                .map(|entry| (entry.0, entry.1)),
+            Some((sender, expected)),
+        );
+        assert_eq!(
+            cloned.unique_tx_identifier(other_sender),
+            unique_tx_identifier_from_signable(signed.tx(), other_sender),
+        );
+        assert_ne!(cloned.unique_tx_identifier(other_sender), expected);
+        assert_eq!(cloned.unique_tx_identifier(sender), expected);
     }
 
     #[test]

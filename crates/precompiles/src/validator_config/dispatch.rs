@@ -3,10 +3,12 @@
 use super::ValidatorConfig;
 use crate::{Precompile, charge_input_cost, dispatch, error::TempoPrecompileError, mutate, view};
 use alloy::primitives::Address;
-use revm::precompile::PrecompileResult;
+use evm2::precompiles::PrecompileResult;
 use tempo_contracts::precompiles::IValidatorConfig;
 
 impl Precompile for ValidatorConfig {
+    // From T15 every selector reverts with UnknownFunctionSelector: consensus reads only
+    // ValidatorConfigV2, so V1 dispatch is kept only to replay historical blocks.
     fn call(&mut self, calldata: &[u8], msg_sender: Address) -> PrecompileResult {
         if let Some(err) = charge_input_cost(&mut self.storage, calldata) {
             return err;
@@ -16,26 +18,37 @@ impl Precompile for ValidatorConfig {
             |call| match call {
                 IValidatorConfig::IValidatorConfigCalls {
                     // View functions
+                    #[schedule(until = T15)]
                     owner(call) => view(call, |_| self.owner()),
+                    #[schedule(until = T15)]
                     getValidators(call) => view(call, |_| self.get_validators()),
+                    #[schedule(until = T15)]
                     getNextFullDkgCeremony(call) => view(call, |_| self.get_next_full_dkg_ceremony()),
+                    #[schedule(until = T15)]
                     validatorsArray(call) => view(call, |c| {
                         let index = u64::try_from(c.index)
                             .map_err(|_| TempoPrecompileError::array_oob())?;
                         self.validators_array(index)
                     }),
+                    #[schedule(until = T15)]
                     validators(call) => view(call, |c| self.validators(c.validator)),
+                    #[schedule(until = T15)]
                     validatorCount(call) => view(call, |_| self.validator_count()),
 
                     // Mutate functions
+                    #[schedule(until = T15)]
                     addValidator(call) => mutate(call, msg_sender, |sender, c| self.add_validator(sender, c)),
+                    #[schedule(until = T15)]
                     updateValidator(call) => mutate(call, msg_sender, |sender, c| self.update_validator(sender, c)),
+                    #[schedule(until = T15)]
                     changeValidatorStatus(call) => mutate(call, msg_sender, |sender, c| self.change_validator_status(sender, c)),
-                    #[schedule(since = T1)]
+                    #[schedule(since = T1, until = T15)]
                     changeValidatorStatusByIndex(call) => mutate(call, msg_sender, |sender, c| {
                         self.change_validator_status_by_index(sender, c)
                     }),
+                    #[schedule(until = T15)]
                     changeOwner(call) => mutate(call, msg_sender, |sender, c| self.change_owner(sender, c)),
+                    #[schedule(until = T15)]
                     setNextFullDkgCeremony(call) => mutate(call, msg_sender, |sender, c| {
                         self.set_next_full_dkg_ceremony(sender, c)
                     })
@@ -51,52 +64,17 @@ mod tests {
     use crate::{
         expect_precompile_revert,
         storage::{StorageCtx, hashmap::HashMapStorageProvider},
-        test_util::{assert_full_coverage, check_selector_coverage},
+        test_util::{assert_full_coverage, check_selector_coverage, revert_bytes},
     };
     use alloy::{
         primitives::{Address, FixedBytes},
-        sol_types::{SolCall, SolValue},
+        sol_types::{SolCall, SolError, SolValue},
     };
     use tempo_chainspec::hardfork::TempoHardfork;
     use tempo_contracts::precompiles::{
         IValidatorConfig::{self, IValidatorConfigCalls},
-        ValidatorConfigError,
+        UnknownFunctionSelector, ValidatorConfigError,
     };
-
-    #[test]
-    fn test_function_selector_dispatch() -> eyre::Result<()> {
-        let sender = Address::random();
-        let owner = Address::random();
-
-        // T1: invalid selector returns reverted output
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T1);
-        StorageCtx::enter(&mut storage, || -> eyre::Result<()> {
-            let mut validator_config = ValidatorConfig::new();
-            validator_config.initialize(owner)?;
-
-            let result = validator_config.call(&[0x12, 0x34, 0x56, 0x78], sender)?;
-            assert!(result.is_revert());
-
-            // T1: insufficient calldata also returns reverted output
-            let result = validator_config.call(&[0x12, 0x34], sender)?;
-            assert!(result.is_revert());
-
-            Ok(())
-        })?;
-
-        // Pre-T1 (T0): insufficient calldata returns halted output
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T0);
-        StorageCtx::enter(&mut storage, || {
-            let mut validator_config = ValidatorConfig::new();
-            validator_config.initialize(owner)?;
-
-            let result = validator_config.call(&[0x12, 0x34], sender);
-            let output = result.expect("expected Ok(halt) for short calldata");
-            assert!(output.is_halt());
-
-            Ok(())
-        })
-    }
 
     #[test]
     fn test_owner_view_dispatch() -> eyre::Result<()> {
@@ -114,11 +92,8 @@ mod tests {
             let calldata = owner_call.abi_encode();
 
             let result = validator_config.call(&calldata, sender)?;
-            // HashMapStorageProvider does not do gas accounting, so we expect 0 here.
-            assert_eq!(result.gas_used, 0);
-
             // Verify we get the correct owner
-            let decoded = Address::abi_decode(&result.bytes)?;
+            let decoded = Address::abi_decode(result.bytes())?;
             assert_eq!(decoded, owner);
 
             Ok(())
@@ -147,10 +122,7 @@ mod tests {
             };
             let calldata = add_call.abi_encode();
 
-            let result = validator_config.call(&calldata, owner)?;
-
-            // HashMapStorageProvider does not have gas accounting, so we expect 0
-            assert_eq!(result.gas_used, 0);
+            validator_config.call(&calldata, owner)?;
 
             // Verify validator was added by calling getValidators
             let validators = validator_config.get_validators()?;
@@ -216,9 +188,6 @@ mod tests {
 
     #[test]
     fn test_change_validator_status_by_index_t1_gating() -> eyre::Result<()> {
-        use alloy::sol_types::SolError;
-        use tempo_contracts::precompiles::UnknownFunctionSelector;
-
         let owner = Address::random();
         let validator = Address::random();
         let public_key = FixedBytes::<32>::repeat_byte(0x42);
@@ -247,10 +216,9 @@ mod tests {
                 active: false,
             };
             let calldata = call.abi_encode();
-            let result = validator_config.call(&calldata, owner)?;
+            let result = validator_config.call(&calldata, owner);
 
-            assert!(result.is_revert());
-            let decoded = UnknownFunctionSelector::abi_decode(&result.bytes)?;
+            let decoded = UnknownFunctionSelector::abi_decode(revert_bytes(&result))?;
             assert_eq!(
                 decoded.selector.0,
                 IValidatorConfig::changeValidatorStatusByIndexCall::SELECTOR
@@ -283,16 +251,49 @@ mod tests {
                 active: false,
             };
             let calldata = call.abi_encode();
-            let result = validator_config.call(&calldata, owner)?;
-
-            assert!(
-                !result.is_revert(),
-                "changeValidatorStatusByIndex should succeed in T1"
-            );
+            validator_config.call(&calldata, owner)?;
 
             // Verify the status was changed
             let validators = validator_config.get_validators()?;
             assert!(!validators[0].active, "Validator should be inactive");
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_t15_disables_all_selectors() -> eyre::Result<()> {
+        let owner = Address::random();
+
+        // T14: V1 still dispatches
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T14);
+        StorageCtx::enter(&mut storage, || -> eyre::Result<()> {
+            let mut validator_config = ValidatorConfig::new();
+            validator_config.initialize(owner)?;
+
+            let result =
+                validator_config.call(&IValidatorConfig::ownerCall {}.abi_encode(), owner)?;
+            assert_eq!(Address::abi_decode(result.bytes())?, owner);
+
+            Ok(())
+        })?;
+
+        // T15: every selector reverts with UnknownFunctionSelector, even for the owner
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
+        StorageCtx::enter(&mut storage, || -> eyre::Result<()> {
+            let mut validator_config = ValidatorConfig::new();
+            validator_config.initialize(owner)?;
+
+            for selector in IValidatorConfigCalls::SELECTORS {
+                let result = validator_config.call(selector, owner);
+                let decoded = UnknownFunctionSelector::abi_decode(revert_bytes(&result))?;
+                assert_eq!(
+                    decoded.selector.0,
+                    *selector,
+                    "{}",
+                    IValidatorConfigCalls::name_by_selector(*selector).unwrap_or_default()
+                );
+            }
 
             Ok(())
         })

@@ -20,16 +20,16 @@ tempo-alloy = { workspace = true, features = ["reth"] }
 tempo-evm = { workspace = true, features = ["rpc", "engine"] }
 tempo-transaction-pool.workspace = true
 tempo-chainspec = { workspace = true, features = ["reth"] }
-tempo-contracts.workspace = true
 tempo-payload-builder.workspace = true
 tempo-payload-types.workspace = true
 tempo-precompiles = { workspace = true, features = ["serde"] }
 tempo-primitives = { workspace = true, features = ["default"] }
-tempo-revm.workspace = true
 
 thiserror.workspace = true
 
+reth-chain-state.workspace = true
 reth-chainspec.workspace = true
+reth-engine-tree.workspace = true
 reth-errors.workspace = true
 reth-ethereum = { workspace = true, features = ["node", "rpc"] }
 reth-primitives-traits = { workspace = true, features = ["secp256k1", "rayon"] }
@@ -39,30 +39,31 @@ reth-metrics.workspace = true
 reth-node-metrics.workspace = true
 reth-tracing.workspace = true
 reth-provider.workspace = true
-reth-revm.workspace = true
 reth-transaction-pool.workspace = true
 reth-evm.workspace = true
 reth-network-api.workspace = true
+reth-network-p2p.workspace = true
 reth-rpc.workspace = true
 reth-rpc-api.workspace = true
 reth-rpc-eth-api.workspace = true
 reth-rpc-builder.workspace = true
 reth-node-api.workspace = true
+reth-payload-builder.workspace = true
 reth-rpc-eth-types.workspace = true
 reth-node-ethereum.workspace = true
 reth-storage-api.workspace = true
 reth-storage-overlay.workspace = true
 
 alloy-serde.workspace = true
-alloy-evm.workspace = true
+evm2.workspace = true
 alloy-eips.workspace = true
-alloy-rlp.workspace = true
 alloy-rpc-types-admin.workspace = true
 alloy-rpc-types-eth.workspace = true
 alloy.workspace = true
 alloy-primitives.workspace = true
+alloy-provider = { workspace = true, features = ["pubsub"] }
+alloy-rpc-client.workspace = true
 
-async-trait.workspace = true
 clap.workspace = true
 commonware-codec.workspace = true
 commonware-consensus.workspace = true
@@ -85,13 +86,22 @@ tokio.workspace = true
 tokio-stream = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
+tempo-contracts.workspace = true
+tempo-alloy = { workspace = true, features = ["test-utils"] }
+tempo-primitives = { workspace = true, features = ["test-utils"] }
+alloy-rpc-client = { workspace = true, features = ["ws-base"] }
+alloy-transport.workspace = true
 tempo-transaction-pool = { workspace = true, features = ["test-utils"] }
 alloy-network.workspace = true
-tempo-precompiles.workspace = true
+tempo-precompiles = { workspace = true, features = ["rpc-test-utils"] }
 alloy-rpc-types-engine.workspace = true
 reth-ethereum = { workspace = true, features = ["node", "test-utils", "pool"] }
+reth-db-common.workspace = true
+reth-trie-common.workspace = true
 reth-e2e-test-utils.workspace = true
 reth-node-metrics.workspace = true
+reth-provider = { workspace = true, features = ["test-utils"] }
+reth-stages-types.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 alloy = { workspace = true, features = [
@@ -104,26 +114,30 @@ alloy-rlp.workspace = true
 rand_09.workspace = true
 futures.workspace = true
 test-case.workspace = true
-indexmap.workspace = true
+indexmap = { workspace = true, features = ["serde"] }
 insta.workspace = true
 p256 = { workspace = true, features = ["ecdsa"] }
 sha2 = { workspace = true }
 base64.workspace = true
 
-[build-dependencies]
-smolgen.workspace = true
-
 [features]
 default = []
 asm-keccak = [
 	"alloy/asm-keccak",
-	"alloy-evm/asm-keccak",
+	"evm2/asm-keccak",
 	"alloy-primitives/asm-keccak",
 	"reth-node-core/asm-keccak",
 	"reth-node-ethereum/asm-keccak",
 	"tempo-alloy/asm-keccak",
+	"reth-ethereum/asm-keccak",
+	"reth-evm/asm-keccak",
+	"reth-engine-tree/asm-keccak"
 ]
-otlp = ["reth-ethereum/otlp", "reth-node-core/otlp"]
+otlp = [
+	"reth-ethereum/otlp",
+	"reth-node-core/otlp",
+	"reth-tracing/otlp",
+]
 js-tracer = [
 	"reth-ethereum/js-tracer",
 	"reth-node-builder/js-tracer",
@@ -136,7 +150,6 @@ jemalloc = [
 	"reth-ethereum/jemalloc",
 	"reth-node-core/jemalloc",
 	"reth-node-metrics/jemalloc",
-	"reth-provider/jemalloc",
 ]
 jemalloc-prof = [
 	"reth-ethereum/jemalloc-prof",
@@ -160,3 +173,5 @@ trie-debug = [
 	"reth-node-core/trie-debug",
 	"tempo-payload-builder/trie-debug",
 ]
+# Native EVM2 JIT compilation; building requires LLVM.
+jit = ["tempo-evm/jit"]

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tempo_contracts::precompiles::account_keychain::IAccountKeychain::{
     KeyInfo, SignatureType as KeyInfoSignatureType,
 };
+use tempo_primitives::transaction::tt_signature::{KeychainSignature, TempoSignature};
 use tokio::sync::Notify;
 use tokio_tungstenite::{connect_async, tungstenite};
 use zone_rpc::{
@@ -25,8 +26,8 @@ use zone_rpc::{
 mod auth_tokens;
 
 use auth_tokens::{
-    build_token_with_signature, now_secs, sign_keychain_signature, sign_p256_signature,
-    sign_webauthn_signature,
+    build_token_with_signature, now_secs, sign_configurable_account_signature,
+    sign_keychain_signature, sign_p256_signature, sign_webauthn_signature,
 };
 
 // ---------------------------------------------------------------------------
@@ -38,7 +39,10 @@ struct MockZoneRpcApi {
     key_infos: Mutex<HashMap<(Address, Address), KeyInfo>>,
     key_lookup_error: Option<&'static str>,
     ws_subscriptions_enabled: bool,
+    /// Log subscriptions fail after their first log, as when the reader's access is revoked.
+    log_subscriptions_fail: bool,
     blocking_rpc_started: Option<Arc<Notify>>,
+    commitments: Mutex<HashMap<Address, B256>>,
 }
 
 impl MockZoneRpcApi {
@@ -58,7 +62,9 @@ impl MockZoneRpcApi {
             key_infos: Mutex::new(key_infos),
             key_lookup_error: None,
             ws_subscriptions_enabled: false,
+            log_subscriptions_fail: false,
             blocking_rpc_started: None,
+            commitments: Mutex::default(),
         }
     }
 
@@ -78,7 +84,9 @@ impl MockZoneRpcApi {
             key_infos: Mutex::new(HashMap::new()),
             key_lookup_error: Some(message),
             ws_subscriptions_enabled: false,
+            log_subscriptions_fail: false,
             blocking_rpc_started: None,
+            commitments: Mutex::default(),
         }
     }
 
@@ -87,7 +95,9 @@ impl MockZoneRpcApi {
             key_infos: Mutex::new(HashMap::new()),
             key_lookup_error: None,
             ws_subscriptions_enabled: true,
+            log_subscriptions_fail: false,
             blocking_rpc_started: None,
+            commitments: Mutex::default(),
         }
     }
 
@@ -124,6 +134,16 @@ impl ZoneRpcApi for MockZoneRpcApi {
                 isRevoked: false,
             });
         Box::pin(async move { Ok(key_info) })
+    }
+
+    fn get_config_commitment(&self, account: Address) -> BoxEyreFut<'_, Option<B256>> {
+        let commitment = self
+            .commitments
+            .lock()
+            .get(&account)
+            .copied()
+            .unwrap_or_default();
+        Box::pin(async move { Ok(Some(commitment)) })
     }
 
     fn block_number(&self) -> BoxFut<'_> {
@@ -206,12 +226,13 @@ impl ZoneRpcApi for MockZoneRpcApi {
         _auth: zone_rpc::auth::AuthContext,
     ) -> BoxWsSubscriptionFut<'_> {
         let enabled = self.ws_subscriptions_enabled;
+        let fail = self.log_subscriptions_fail;
         Box::pin(async move {
             if !enabled {
                 return Err(JsonRpcError::method_disabled());
             }
 
-            let stream = stream::iter(vec![zone_rpc::types::to_raw(&json!({
+            let mut items = vec![zone_rpc::types::to_raw(&json!({
                 "address": format!("{:#x}", Address::ZERO),
                 "topics": [
                     B256::repeat_byte(0x11)
@@ -226,8 +247,11 @@ impl ZoneRpcApi for MockZoneRpcApi {
                 "transactionIndex": "0x0",
                 "logIndex": "0x0",
                 "removed": false
-            }))]);
-            let stream: WsSubscriptionStream = Box::pin(stream);
+            }))];
+            if fail {
+                items.push(Err(JsonRpcError::internal("log read access revoked")));
+            }
+            let stream: WsSubscriptionStream = Box::pin(stream::iter(items));
             Ok(stream)
         })
     }
@@ -665,6 +689,43 @@ async fn ws_subscribe_logs_emits_notifications() {
     assert_eq!(notification["params"]["result"]["blockNumber"], "0x42");
 }
 
+/// A failed subscription closes the session rather than going silent.
+#[tokio::test]
+async fn ws_closes_when_a_subscription_fails() {
+    let ctx = TestContext::start(MockZoneRpcApi {
+        log_subscriptions_fail: true,
+        ..MockZoneRpcApi::with_ws_subscriptions()
+    })
+    .await;
+    let mut ws = connect_with_header(&ctx).await;
+
+    ws.send(tungstenite::Message::Text(
+        jsonrpc_with_params("eth_subscribe", json!(["logs", {}]), 1).into(),
+    ))
+    .await
+    .unwrap();
+    let resp = parse_response(ws.next().await.unwrap().unwrap());
+    assert_eq!(resp["id"], 1);
+
+    let notification = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("timed out waiting for log notification")
+        .unwrap()
+        .unwrap();
+    assert_eq!(parse_response(notification)["method"], "eth_subscription");
+
+    let closed = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("timed out waiting for the session to close");
+    assert!(
+        matches!(
+            closed,
+            None | Some(Ok(tungstenite::Message::Close(_))) | Some(Err(_))
+        ),
+        "expected the session to close, got {closed:?}"
+    );
+}
+
 #[tokio::test]
 async fn ws_subscribe_pending_transactions_is_disabled() {
     let ctx = TestContext::start(MockZoneRpcApi::with_ws_subscriptions()).await;
@@ -908,6 +969,62 @@ async fn ws_closes_when_keychain_key_is_revoked() {
     let _closed = tokio::time::timeout(Duration::from_secs(3), ws.next())
         .await
         .expect("timed out waiting for keychain-revocation close");
+}
+
+/// A session closes once the zone's anchor retires its root signing key, or rotates the owners
+/// of its configurable account or configurable access key.
+#[tokio::test]
+async fn ws_closes_when_a_tempo_commitment_retires_its_signer() {
+    let signer = P256SigningKey::random(&mut OsRng);
+    let now = now_secs();
+    let (fields, digest) = build_token_fields(ZONE_ID, CHAIN_ID, now, now + 600);
+    let root = sign_p256_signature(digest, &signer).expect("p256 signing should succeed");
+    let root_address = root
+        .recover_signer(&digest)
+        .expect("the signature recovers");
+    let (configurable, account, _) =
+        sign_configurable_account_signature(digest, &signer).expect("signing should succeed");
+    // A configurable account as the access key of `keychain_root`.
+    let keychain_root = Address::repeat_byte(0x78);
+    let (approval, key_id, _) = sign_configurable_account_signature(
+        KeychainSignature::signing_hash(digest, keychain_root),
+        &signer,
+    )
+    .expect("signing should succeed");
+    let TempoSignature::ConfigurableAccount(approval) = approval else {
+        unreachable!("a configurable account signature")
+    };
+    let keychain = TempoSignature::Keychain(KeychainSignature::new(keychain_root, approval));
+
+    for (signature, signer_address, api) in [
+        (root, root_address, MockZoneRpcApi::default()),
+        (configurable, account, MockZoneRpcApi::default()),
+        (
+            keychain,
+            key_id,
+            MockZoneRpcApi::with_key(
+                keychain_root,
+                key_id,
+                KeyInfoSignatureType::ConfigurableAccount,
+            ),
+        ),
+    ] {
+        let api = Arc::new(api);
+        let ctx = TestContext::start_shared(api.clone()).await;
+        let token = build_token_with_signature(signature, &fields);
+        let mut ws = connect_with_token(&ctx.ws_url(), ctx.addr, &token)
+            .await
+            .expect("authorized ws connect failed");
+
+        // The zone imports a Tempo migration or owner update of the signer.
+        api.commitments
+            .lock()
+            .insert(signer_address, B256::repeat_byte(1));
+
+        let _closed = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("timed out waiting for the session to close");
+    }
 }
 
 #[tokio::test]
