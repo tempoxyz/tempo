@@ -9,7 +9,8 @@ mod reads;
 pub use reads::audit_reads;
 pub use reads::{DelegatedRead, ReadScope};
 
-use alloy_primitives::Address;
+use alloc::vec::Vec;
+use alloy_primitives::{Address, map::AddressHashSet};
 use tempo_contracts::zones::{IZoneIdentity, ZoneIdentityError};
 use tempo_precompiles::{
     error::TempoPrecompileError,
@@ -294,6 +295,31 @@ impl ZoneIdentity {
             ReadScope::Accounts(accounts) => self.can_read_any(read.reader, accounts),
             ReadScope::Orgs(orgs) => self.can_read_any_org(read.reader, orgs),
         }
+    }
+
+    /// `reader` and those of `accounts` that [`can_read`](Self::can_read) lets `reader` read,
+    /// without auditing. It finds the orgs `reader` may read before looking at `accounts`, so for a
+    /// reader of no org the reads don't depend on `accounts`.
+    pub fn readable_accounts(
+        &self,
+        reader: Address,
+        accounts: impl IntoIterator<Item = Address>,
+    ) -> crate::Result<AddressHashSet> {
+        let mut orgs = Vec::new();
+        for org in 1..=self.org_count.read()? {
+            if self.can_read_org(reader, org)? {
+                orgs.push(org);
+            }
+        }
+        let mut readable = AddressHashSet::from_iter([reader]);
+        if !orgs.is_empty() {
+            for account in accounts.into_iter().collect::<AddressHashSet>() {
+                if orgs.contains(&self.members[account].read()?) {
+                    readable.insert(account);
+                }
+            }
+        }
+        Ok(readable)
     }
 
     /// `account`'s org, and whether `reader` may read it; gas is the same whatever the answer.
@@ -1084,6 +1110,42 @@ mod tests {
                 );
             }
             assert!(!identity.can_read(auditor, ALICE).unwrap());
+        });
+    }
+
+    #[test]
+    fn readable_accounts_match_can_read() {
+        with_identity(|identity, registrar| {
+            let usd = token(1);
+            let (admin_a, org_a) = org_with_members(identity, registrar, usd);
+            let admin_b = Address::repeat_byte(2);
+            let org_b = identity.create_org(registrar, registrar, admin_b).unwrap();
+            identity.add_members(admin_b, org_b, &[STRANGER]).unwrap();
+            let auditor = Address::repeat_byte(0x77);
+            let stray = Address::repeat_byte(0x55);
+            identity
+                .set_reader(admin_a, org_a, &[auditor], true)
+                .unwrap();
+            identity
+                .set_reader(admin_b, org_b, &[auditor], true)
+                .unwrap();
+            let accounts = [ALICE, BOB, STRANGER, stray, ALICE, auditor];
+            for reader in [admin_a, admin_b, auditor, ALICE, stray] {
+                let expected = accounts
+                    .into_iter()
+                    .chain([reader])
+                    .filter(|account| identity.can_read(reader, *account).unwrap())
+                    .collect::<AddressHashSet>();
+                assert_eq!(
+                    identity.readable_accounts(reader, accounts).unwrap(),
+                    expected,
+                    "{reader}"
+                );
+            }
+            // Unlike `canRead`, an audit neither admits nor records anything.
+            let (readable, reads) = audit_reads(|| identity.readable_accounts(stray, accounts));
+            assert_eq!(readable.unwrap(), AddressHashSet::from_iter([stray]));
+            assert!(reads.is_empty());
         });
     }
 
