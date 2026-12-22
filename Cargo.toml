@@ -38,6 +38,7 @@ members = [
   "crates/primitives",
   "crates/contracts",
   "crates/telemetry-util",
+  "crates/pool-core",
   "crates/transaction-pool",
   "crates/state-bloat",
   "xtask",
@@ -239,6 +240,7 @@ tempo-primitives = { path = "crates/primitives", default-features = false }
 tempo-contracts = { path = "crates/contracts", default-features = false, features = ["serde"] }
 zone-primitives = { path = "crates/zones/primitives", default-features = false }
 tempo-telemetry-util = { path = "crates/telemetry-util", default-features = false }
+tempo-pool-core = { path = "crates/pool-core", default-features = false }
 tempo-transaction-pool = { path = "crates/transaction-pool", default-features = false }
 tempo-validator-config = { path = "crates/validator-config", default-features = false }
 
@@ -369,6 +371,7 @@ criterion = { package = "codspeed-criterion-compat", version = "4.6.0" }
 dashmap = "6"
 dirs-next = "2.0.0"
 derive_more = { version = "2.1.1", default-features = false }
+vstd = "=0.0.0-2026-12-20-0236"
 
 eyre = "0.6.12"
 futures = "0.3.31"

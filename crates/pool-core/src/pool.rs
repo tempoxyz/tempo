@@ -1,0 +1,2013 @@
+//! The pool: every transaction indexed by lane, by rank and by authority.
+
+use crate::{authorities::*, lane::*, moves::*, spec::*, subpool::*};
+#[cfg(verus_keep_ghost)]
+use crate::{lemmas::*, properties::*};
+use std::{
+    collections::HashMap,
+    hash::{BuildHasher, Hash},
+};
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::hash::*;
+
+verus! {
+
+broadcast use group_hash_axioms;
+
+#[verifier::reject_recursive_types(L)]
+#[verifier::reject_recursive_types(S)]
+pub struct PoolCore<L, A, S> {
+    lanes: HashMap<L, Lane<A>, S>,
+    unordered: HashMap<u64, Tx<A>, S>,
+    pending: Subpool<L, A>,
+    queued: Subpool<L, A>,
+    authorities: Authorities<L, A, S>,
+    base_fee: u64,
+    next_id: u64,
+    model: Ghost<Pool<L, A>>,
+}
+
+// The invariant
+
+spec fn part<L, A>(pool: Pool<L, A>, pending: bool) -> Map<TxKey<L>, PooledTx<A>> {
+    pool.txs.restrict(pool.subpool(pending))
+}
+
+spec fn lane_matches<L, A>(pool: Pool<L, A>, l: L, lane: Lane<A>) -> bool {
+    &&& lane.wf()
+    &&& lane.txs.len() > 0
+    &&& pool.nonces.contains_key(l)
+    &&& pool.nonces[l] == lane.nonce
+    &&& forall|n: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(lane.txs@, n)
+    &&& forall|i: int| 0 <= i < lane.txs.len() ==> pool.txs[TxKey::Lane(l, (#[trigger] lane.txs@[i]).nonce)]
+        == pooled(lane.txs@[i])
+}
+
+spec fn lanes_match<L, A>(pool: Pool<L, A>, lanes: Map<L, Lane<A>>) -> bool {
+    &&& forall|l: L| #[trigger] pool.nonces.contains_key(l) <==> lanes.contains_key(l)
+    &&& forall|l: L| #[trigger] lanes.contains_key(l) ==> lane_matches(pool, l, lanes[l])
+    &&& forall|l: L, n: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(l, n)) ==> lanes.contains_key(l)
+}
+
+spec fn unordered_match<L, A>(pool: Pool<L, A>, unordered: Map<u64, Tx<A>>) -> bool {
+    &&& forall|id: u64| #[trigger] pool.txs.contains_key(TxKey::Unordered(id)) <==> unordered.contains_key(id)
+    &&& forall|id: u64| #[trigger] unordered.contains_key(id) ==> pool.txs[TxKey::Unordered(id)] == (PooledTx {
+        tx: unordered[id],
+        id,
+    })
+}
+
+#[verifier::opaque]
+spec fn ids_unique<L, A>(pool: Pool<L, A>) -> bool {
+    &&& forall|key: TxKey<L>| #[trigger] pool.txs.contains_key(key) ==> pool.txs[key].id < pool.next_id
+    &&& forall|a: TxKey<L>, b: TxKey<L>| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
+        && pool.txs[a].id == pool.txs[b].id ==> a == b
+}
+
+impl<L, A, S> View for PoolCore<L, A, S> {
+    type V = Pool<L, A>;
+
+    closed spec fn view(&self) -> Self::V {
+        self.model@
+    }
+}
+
+impl<L: Copy + Eq + Hash, A: Copy + Eq + Hash, S: BuildHasher + Default> PoolCore<L, A, S> {
+    pub closed spec fn wf(self) -> bool {
+        &&& is_lawful_key::<L>()
+        &&& builds_valid_hashers::<S>()
+        &&& hash_map_inv(&self.lanes)
+        &&& hash_map_inv(&self.unordered)
+        &&& lanes_match(self@, self.lanes@)
+        &&& unordered_match(self@, self.unordered@)
+        &&& ids_unique(self@)
+        &&& self.pending.wf(self.base_fee)
+        &&& self.queued.wf(self.base_fee)
+        &&& self.pending@ == part(self@, true)
+        &&& self.queued@ == part(self@, false)
+        &&& self.authorities.wf()
+        &&& self.authorities@ == self@.txs
+        &&& self.base_fee == self@.base_fee
+        &&& self.next_id == self@.next_id
+    }
+}
+
+spec fn same_other_lanes<L, A>(a: Pool<L, A>, b: Pool<L, A>, l: L) -> bool {
+    &&& same_outside(a.txs, b.txs, l)
+    &&& forall|other: L|
+        #![trigger a.nonces.contains_key(other)]
+        #![trigger b.nonces.contains_key(other)]
+        other != l ==> (a.nonces.contains_key(other) <==> b.nonces.contains_key(other)) && (a.nonces.contains_key(
+            other,
+        ) ==> a.nonces[other] == b.nonces[other])
+}
+
+proof fn lemma_lanes_used<L, A>(pool: Pool<L, A>, lanes: Map<L, Lane<A>>)
+    requires
+        lanes_match(pool, lanes),
+    ensures
+        forall|l: L| #[trigger] pool.nonces.contains_key(l) ==> exists|n: u64| #[trigger]
+            pool.txs.contains_key(TxKey::Lane(l, n)),
+{
+    assert forall|l: L| #[trigger] pool.nonces.contains_key(l) implies exists|n: u64| #[trigger]
+        pool.txs.contains_key(TxKey::Lane(l, n)) by {
+        assert(lanes.contains_key(l));
+        assert(has_nonce(lanes[l].txs@, lanes[l].txs@[0].nonce));
+        assert(pool.txs.contains_key(TxKey::Lane(l, lanes[l].txs@[0].nonce)));
+    }
+}
+
+proof fn lemma_no_gap<L, A>(pool: Pool<L, A>, l: L, nonce: u64)
+    requires
+        pool.is_pending(TxKey::Lane(l, nonce)),
+    ensures
+        forall|n: u64| pool.nonces[l] <= n <= nonce ==> #[trigger] pool.txs.contains_key(TxKey::Lane(l, n)),
+{
+    let key = TxKey::Lane(l, nonce);
+    assert forall|n: u64| pool.nonces[l] <= n <= nonce implies #[trigger] pool.txs.contains_key(TxKey::Lane(l, n)) by {
+        assert(pool.nonces[key->Lane_0] <= n <= key->Lane_1);
+        assert(pool.txs.contains_key(TxKey::Lane(key->Lane_0, n)));
+    }
+}
+
+proof fn lemma_is_pending<L, A>(pool: Pool<L, A>, l: L, lane: Lane<A>)
+    requires
+        lane_matches(pool, l, lane),
+    ensures
+        forall|i: int| 0 <= i < lane.txs.len() ==> (pool.is_pending(TxKey::Lane(l, (#[trigger] lane.txs@[i]).nonce)) <==> i
+            < lane.pending),
+        has_range(part(pool, true), l, lane.txs@, 0, lane.pending as int),
+        has_range(part(pool, false), l, lane.txs@, lane.pending as int, lane.txs.len() as int),
+{
+    reveal(holds);
+    assert forall|i: int| 0 <= i < lane.txs.len() implies (pool.is_pending(
+        TxKey::Lane(l, (#[trigger] lane.txs@[i]).nonce),
+    ) <==> i < lane.pending) by {
+        assert(is_reached(lane.txs@, lane.nonce, i) <==> i < lane.pending);
+        if i < lane.pending {
+            assert forall|n: u64| lane.nonce <= n <= lane.txs@[i].nonce implies #[trigger] pool.txs.contains_key(
+                TxKey::Lane(l, n),
+            ) by {
+                assert(has_nonce(lane.txs@, n));
+            }
+        } else if pool.is_pending(TxKey::Lane(l, lane.txs@[i].nonce)) {
+            lemma_no_gap(pool, l, lane.txs@[i].nonce);
+            assert forall|n: u64| lane.nonce <= n <= lane.txs@[i].nonce implies #[trigger] has_nonce(lane.txs@, n) by {
+                assert(pool.nonces[l] <= n);
+                assert(pool.txs.contains_key(TxKey::Lane(l, n)));
+            }
+        }
+    }
+    assert forall|n: u64, pending: bool| #[trigger] part(pool, pending).contains_key(TxKey::Lane(l, n)) implies has_nonce(
+        lane.txs@,
+        n,
+    ) by {
+        assert(pool.txs.contains_key(TxKey::Lane(l, n)));
+    }
+    assert forall|i: int| 0 <= i < lane.txs.len() implies pool.txs.contains_key(
+        TxKey::Lane(l, (#[trigger] lane.txs@[i]).nonce),
+    ) by {
+        assert(has_nonce(lane.txs@, lane.txs@[i].nonce));
+    }
+}
+
+/// The lane of an operation is dealt with, so the whole pool is.
+proof fn lemma_settled<L, A>(
+    before: Pool<L, A>,
+    after: Pool<L, A>,
+    lanes: Map<L, Lane<A>>,
+    l: L,
+    lane: Option<Lane<A>>,
+    pending: Map<TxKey<L>, PooledTx<A>>,
+    queued: Map<TxKey<L>, PooledTx<A>>,
+)
+    requires
+        lanes_match(before, lanes),
+        same_other_lanes(before, after, l),
+        same_outside(part(before, true), pending, l),
+        same_outside(part(before, false), queued, l),
+        match lane {
+            Some(lane) => {
+                &&& lane_matches(after, l, lane)
+                &&& has_range(pending, l, lane.txs@, 0, lane.pending as int)
+                &&& has_range(queued, l, lane.txs@, lane.pending as int, lane.txs.len() as int)
+            },
+            None => {
+                &&& !after.nonces.contains_key(l)
+                &&& forall|n: u64| !#[trigger] after.txs.contains_key(TxKey::Lane(l, n))
+                &&& forall|n: u64| !#[trigger] pending.contains_key(TxKey::Lane(l, n))
+                &&& forall|n: u64| !#[trigger] queued.contains_key(TxKey::Lane(l, n))
+            },
+        },
+    ensures
+        lanes_match(
+            after,
+            match lane {
+                Some(lane) => lanes.insert(l, lane),
+                None => lanes.remove(l),
+            },
+        ),
+        pending == part(after, true),
+        queued == part(after, false),
+{
+    reveal(holds);
+    let lanes_after = match lane {
+        Some(lane) => lanes.insert(l, lane),
+        None => lanes.remove(l),
+    };
+    assert forall|other: L| #[trigger] lanes_after.contains_key(other) implies lane_matches(
+        after,
+        other,
+        lanes_after[other],
+    ) by {
+        if other != l {
+            assert(lanes.contains_key(other));
+            assert(before.nonces.contains_key(other));
+            let lane = lanes[other];
+            assert forall|n: u64| #[trigger] after.txs.contains_key(TxKey::Lane(other, n)) <==> has_nonce(
+                lane.txs@,
+                n,
+            ) by {
+                assert(before.txs.contains_key(TxKey::Lane(other, n)) <==> has_nonce(lane.txs@, n));
+            }
+            assert forall|i: int| 0 <= i < lane.txs.len() implies after.txs[TxKey::Lane(
+                other,
+                (#[trigger] lane.txs@[i]).nonce,
+            )] == pooled(lane.txs@[i]) by {
+                assert(has_nonce(lane.txs@, lane.txs@[i].nonce));
+                assert(before.txs.contains_key(TxKey::Lane(other, lane.txs@[i].nonce)));
+                assert(after.txs.contains_key(TxKey::Lane(other, lane.txs@[i].nonce)));
+            }
+        }
+    }
+    assert forall|l: L| #[trigger] after.nonces.contains_key(l) <==> lanes_after.contains_key(l) by {
+        assert(before.nonces.contains_key(l) <==> lanes.contains_key(l));
+    }
+    assert forall|other: L, n: u64| #[trigger] after.txs.contains_key(
+        TxKey::Lane(other, n),
+    ) implies lanes_after.contains_key(other) by {
+        if other != l {
+            assert(before.txs.contains_key(TxKey::Lane(other, n)));
+        }
+    }
+    assert forall|key: TxKey<L>| !in_lane(key, l) && #[trigger] before.txs.contains_key(key) implies before.is_pending(key)
+        == after.is_pending(key) by {
+        if let TxKey::Lane(other, nonce) = key {
+            assert(before.txs.contains_key(TxKey::Lane(other, nonce)));
+            assert(lanes.contains_key(other));
+            assert(before.nonces.contains_key(other));
+            assert forall|n: u64| true implies (#[trigger] before.txs.contains_key(TxKey::Lane(other, n))
+                <==> after.txs.contains_key(TxKey::Lane(other, n))) by {
+                assert(!in_lane(TxKey::Lane(other, n), l));
+            }
+        }
+    }
+    if let Some(lane) = lane {
+        lemma_is_pending(after, l, lane);
+    }
+    assert forall|which: bool, key: TxKey<L>| #[trigger] part(after, which).contains_key(key) <==> (if which {
+        pending
+    } else {
+        queued
+    }).contains_key(key) by {
+        if !in_lane(key, l) {
+            assert(before.txs.contains_key(key) <==> after.txs.contains_key(key));
+            assert(part(before, which).contains_key(key) <==> (if which { pending } else { queued }).contains_key(key));
+        } else {
+            let n = key->Lane_1;
+            assert(key == TxKey::Lane(l, n));
+            assert(pending.contains_key(TxKey::Lane(l, n)) || !pending.contains_key(TxKey::Lane(l, n)));
+            assert(queued.contains_key(TxKey::Lane(l, n)) || !queued.contains_key(TxKey::Lane(l, n)));
+            assert(after.txs.contains_key(TxKey::Lane(l, n)) || !after.txs.contains_key(TxKey::Lane(l, n)));
+        }
+    }
+    assert forall|which: bool, key: TxKey<L>| #[trigger] part(after, which).contains_key(key) implies part(after, which)[key]
+        == (if which { pending } else { queued })[key] by {
+        if !in_lane(key, l) {
+            assert(after.txs.contains_key(key));
+            assert(before.txs.contains_key(key));
+            assert(part(before, which).contains_key(key));
+            assert((if which { pending } else { queued }).contains_key(key));
+        } else {
+            let n = key->Lane_1;
+            let lane = lane->0;
+            let (start, end) = if which { (0, lane.pending as int) } else { (lane.pending as int, lane.txs.len() as int) };
+            assert(part(after, which).contains_key(TxKey::Lane(l, n)));
+            assert(has_nonce(lane.txs@, n));
+            let i = choose|i: int| 0 <= i < lane.txs.len() && (#[trigger] lane.txs@[i]).nonce == n;
+            assert(after.txs[TxKey::Lane(l, lane.txs@[i].nonce)] == pooled(lane.txs@[i]));
+        }
+    }
+    assert(pending =~= part(after, true));
+    assert(queued =~= part(after, false));
+}
+
+/// A transaction outside the lanes doesn't affect them.
+proof fn lemma_lanes_kept<L, A>(before: Pool<L, A>, after: Pool<L, A>, lanes: Map<L, Lane<A>>)
+    requires
+        lanes_match(before, lanes),
+        after.nonces == before.nonces,
+        forall|l: L, n: u64|
+            #![trigger before.txs.contains_key(TxKey::Lane(l, n))]
+            #![trigger after.txs.contains_key(TxKey::Lane(l, n))]
+            (before.txs.contains_key(TxKey::Lane(l, n)) <==> after.txs.contains_key(TxKey::Lane(l, n)))
+                && (before.txs.contains_key(TxKey::Lane(l, n)) ==> before.txs[TxKey::Lane(l, n)]
+                == after.txs[TxKey::Lane(l, n)]),
+    ensures
+        lanes_match(after, lanes),
+        forall|key: TxKey<L>|
+            #![trigger before.is_pending(key)]
+            #![trigger after.is_pending(key)]
+            before.is_pending(key) == after.is_pending(key),
+{
+    assert forall|key: TxKey<L>| true implies #[trigger] before.is_pending(key) == after.is_pending(key) by {
+        if let TxKey::Lane(l, nonce) = key {
+            assert forall|n: u64| true implies (#[trigger] before.txs.contains_key(TxKey::Lane(l, n))
+                <==> after.txs.contains_key(TxKey::Lane(l, n))) by {}
+            if before.is_pending(TxKey::Lane(l, nonce)) {
+                lemma_no_gap(before, l, nonce);
+                assert(after.is_pending(TxKey::Lane(l, nonce)));
+            }
+            if after.is_pending(TxKey::Lane(l, nonce)) {
+                lemma_no_gap(after, l, nonce);
+                assert(before.is_pending(TxKey::Lane(l, nonce)));
+            }
+        }
+    }
+    assert forall|l: L| #[trigger] lanes.contains_key(l) implies lane_matches(after, l, lanes[l]) by {
+        let lane = lanes[l];
+        assert(lane_matches(before, l, lane));
+        assert forall|n: u64| #[trigger] after.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(lane.txs@, n) by {
+            assert(before.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(lane.txs@, n));
+        }
+        assert forall|i: int| 0 <= i < lane.txs.len() implies after.txs[TxKey::Lane(
+            l,
+            (#[trigger] lane.txs@[i]).nonce,
+        )] == pooled(lane.txs@[i]) by {
+            assert(has_nonce(lane.txs@, lane.txs@[i].nonce));
+            assert(before.txs.contains_key(TxKey::Lane(l, lane.txs@[i].nonce)));
+        }
+    }
+}
+
+/// Taking out a transaction of a lane.
+proof fn lemma_without<L, A>(pool: Pool<L, A>, lanes: Map<L, Lane<A>>, l: L, nonce: u64)
+    requires
+        lanes_match(pool, lanes),
+        lanes.contains_key(l),
+    ensures
+        ({
+            let after = pool.without(set![TxKey::Lane(l, nonce)]);
+            &&& after.txs == pool.txs.remove(TxKey::Lane(l, nonce))
+            &&& same_other_lanes(pool, after, l)
+            &&& after.nonces.contains_key(l) <==> exists|n: u64| n != nonce && #[trigger] has_nonce(lanes[l].txs@, n)
+            &&& after.nonces.contains_key(l) ==> after.nonces[l] == pool.nonces[l]
+        }),
+{
+    let after = pool.without(set![TxKey::Lane(l, nonce)]);
+    assert(after.txs =~= pool.txs.remove(TxKey::Lane(l, nonce)));
+    let lane = lanes[l];
+    assert(lane_matches(pool, l, lane));
+    assert forall|other: L| #[trigger] pool.nonces.contains_key(other) && other != l implies after.nonces.contains_key(
+        other,
+    ) by {
+        let lane = lanes[other];
+        assert(lane_matches(pool, other, lane));
+        assert(has_nonce(lane.txs@, lane.txs@[0].nonce));
+        assert(pool.txs.contains_key(TxKey::Lane(other, lane.txs@[0].nonce)));
+        assert(after.txs.contains_key(TxKey::Lane(other, lane.txs@[0].nonce)));
+    }
+    if after.nonces.contains_key(l) {
+        let n = choose|n: u64| #[trigger] after.txs.contains_key(TxKey::Lane(l, n));
+        assert(pool.txs.contains_key(TxKey::Lane(l, n)));
+        assert(has_nonce(lane.txs@, n));
+    }
+    if exists|n: u64| n != nonce && #[trigger] has_nonce(lane.txs@, n) {
+        let n = choose|n: u64| n != nonce && #[trigger] has_nonce(lane.txs@, n);
+        assert(pool.txs.contains_key(TxKey::Lane(l, n)));
+        assert(after.txs.contains_key(TxKey::Lane(l, n)));
+    }
+}
+
+/// Taking out a transaction that isn't there.
+proof fn lemma_without_absent<L, A>(pool: Pool<L, A>, lanes: Map<L, Lane<A>>, key: TxKey<L>)
+    requires
+        lanes_match(pool, lanes),
+        !pool.txs.contains_key(key),
+    ensures
+        pool.without(set![key]) == pool,
+{
+    let after = pool.without(set![key]);
+    assert(after.txs =~= pool.txs);
+    assert forall|l: L| #[trigger] pool.nonces.contains_key(l) implies after.nonces.contains_key(l) by {
+        let lane = lanes[l];
+        assert(lane_matches(pool, l, lane));
+        assert(has_nonce(lane.txs@, lane.txs@[0].nonce));
+        assert(pool.txs.contains_key(TxKey::Lane(l, lane.txs@[0].nonce)));
+    }
+    assert(after.nonces =~= pool.nonces);
+}
+
+proof fn lemma_parts_distinct<L, A>(pool: Pool<L, A>)
+    requires
+        ids_unique(pool),
+    ensures
+        ids_distinct(part(pool, true), part(pool, false)),
+        ids_distinct(part(pool, false), part(pool, true)),
+{
+    reveal(ids_unique);
+    reveal(ids_distinct);
+}
+
+proof fn lemma_taken<L, A>(before: Pool<L, A>, after: Pool<L, A>, l: L, whole: Lane<A>, lane: Lane<A>, index: int)
+    requires
+        lane_matches(before, l, whole),
+        lane.wf(),
+        lane.nonce == whole.nonce,
+        0 <= index < whole.txs.len(),
+        lane.txs@ == whole.txs@.remove(index),
+        after.txs == before.txs.remove(TxKey::Lane(l, whole.txs@[index].nonce)),
+        after.nonces.contains_key(l) <==> exists|n: u64| n != whole.txs@[index].nonce && #[trigger] has_nonce(
+            whole.txs@,
+            n,
+        ),
+        after.nonces.contains_key(l) ==> after.nonces[l] == before.nonces[l],
+    ensures
+        lane.txs.len() > 0 ==> lane_matches(after, l, lane),
+        lane.txs.len() == 0 ==> !after.nonces.contains_key(l) && forall|n: u64| !#[trigger] after.txs.contains_key(
+            TxKey::Lane(l, n),
+        ),
+{
+    lemma_lane_remove(whole, lane.txs@, index);
+    assert forall|n: u64| #[trigger] after.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(lane.txs@, n) by {
+        assert(before.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(whole.txs@, n));
+    }
+    if lane.txs.len() > 0 {
+        assert(has_nonce(lane.txs@, lane.txs@[0].nonce));
+    }
+    if after.nonces.contains_key(l) {
+        let n = choose|n: u64| n != whole.txs@[index].nonce && #[trigger] has_nonce(whole.txs@, n);
+        assert(has_nonce(lane.txs@, n));
+    }
+    assert forall|i: int| 0 <= i < lane.txs.len() implies after.txs[TxKey::Lane(l, (#[trigger] lane.txs@[i]).nonce)]
+        == pooled(lane.txs@[i]) by {
+        assert(has_nonce(lane.txs@, lane.txs@[i].nonce));
+        assert(after.txs.contains_key(TxKey::Lane(l, lane.txs@[i].nonce)));
+        let j = if i < index { i } else { i + 1 };
+        assert(before.txs[TxKey::Lane(l, whole.txs@[j].nonce)] == pooled(whole.txs@[j]));
+    }
+}
+
+proof fn lemma_lane_len<L, A>(pool: Pool<L, A>, l: L, lane: Lane<A>)
+    requires
+        lane_matches(pool, l, lane),
+    ensures
+        pool.lane(l).len() == lane.txs.len(),
+{
+    let keys = lane.txs@.map_values(|entry: LaneTx<A>| TxKey::Lane(l, entry.nonce));
+    assert(keys.no_duplicates()) by {
+        assert forall|i: int, j: int| 0 <= i < keys.len() && 0 <= j < keys.len() && i != j implies keys[i] != keys[j] by {
+            if i < j {
+                assert(lane.txs@[i].nonce < lane.txs@[j].nonce);
+            } else {
+                assert(lane.txs@[j].nonce < lane.txs@[i].nonce);
+            }
+        }
+    }
+    assert(keys.to_set() =~= pool.lane(l)) by {
+        assert forall|key: TxKey<L>| #[trigger] pool.lane(l).contains(key) implies keys.to_set().contains(key) by {
+            let n = key->Lane_1;
+            assert(pool.txs.contains_key(TxKey::Lane(l, n)));
+            let i = choose|i: int| 0 <= i < lane.txs.len() && (#[trigger] lane.txs@[i]).nonce == n;
+            assert(keys[i] == key);
+        }
+        assert forall|key: TxKey<L>| #[trigger] keys.to_set().contains(key) implies pool.lane(l).contains(key) by {
+            let i = keys.index_of(key);
+            assert(has_nonce(lane.txs@, lane.txs@[i].nonce));
+            assert(pool.txs.contains_key(TxKey::Lane(l, lane.txs@[i].nonce)));
+        }
+    }
+    keys.unique_seq_to_set();
+}
+
+proof fn lemma_lane_end<L, A>(pool: Pool<L, A>, l: L, lane: Lane<A>)
+    requires
+        lane_matches(pool, l, lane),
+    ensures
+        pool.lane_end(l) == lane.txs@[lane.txs.len() - 1].nonce,
+{
+    let end = lane.txs@[lane.txs.len() - 1].nonce;
+    assert(pool.is_lane_end(l, end)) by {
+        assert(has_nonce(lane.txs@, end));
+        assert forall|n: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(l, n)) implies n <= end by {
+            let i = choose|i: int| 0 <= i < lane.txs.len() && (#[trigger] lane.txs@[i]).nonce == n;
+            if i < lane.txs.len() - 1 {
+                assert(lane.txs@[i].nonce < end);
+            }
+        }
+    }
+    let other = pool.lane_end(l);
+    assert(pool.is_lane_end(l, other));
+    assert(pool.txs.contains_key(TxKey::Lane(l, other)));
+    assert(pool.txs.contains_key(TxKey::Lane(l, end)));
+}
+
+/// The index of the first blocking authority is the specified one.
+proof fn lemma_blocking<L, A>(
+    pool: Pool<L, A>,
+    room: Pool<L, A>,
+    tx: Tx<A>,
+    key: TxKey<L>,
+    freed: Option<&Tx<A>>,
+    limits: Limits,
+    index: Option<usize>,
+)
+    requires
+        match freed {
+            Some(freed) => pool.txs.contains_key(key) && pool.txs[key].tx == *freed && room.txs == pool.txs.remove(key),
+            None => room.txs == pool.txs,
+        },
+        match index {
+            Some(i) => i < 4 && blocks_without(pool.txs, tx, freed, limits.max_txs_per_authority, i as int) && forall|
+                j: int,
+            |
+                0 <= j < i ==> !blocks_without(pool.txs, tx, freed, limits.max_txs_per_authority, j),
+            None => forall|j: int| 0 <= j < 4 ==> !blocks_without(pool.txs, tx, freed, limits.max_txs_per_authority, j),
+        },
+    ensures
+        room.is_blocked(tx, limits) <==> index is Some,
+        index matches Some(i) ==> tx.authorities[i as int] == Some(room.first_blocking(tx, limits)),
+        index is None ==> forall|a: A| #[trigger] names(tx, a) ==> named_by(room.txs, a).len()
+            < limits.max_txs_per_authority,
+{
+    let max = limits.max_txs_per_authority;
+    assert forall|j: int| 0 <= j < 4 && #[trigger] tx.authorities[j] is Some implies room.blocks(
+        tx,
+        tx.authorities[j]->0,
+        limits,
+    ) == blocks_without(pool.txs, tx, freed, max, j) by {
+        let a = tx.authorities[j]->0;
+        assert(tx.authorities@[j] == Some(a));
+        assert(room.named_by(a) =~= named_by(room.txs, a));
+        if freed is Some {
+            lemma_named_by_remove(pool.txs, key, a);
+        }
+    }
+    assert forall|a: A| #[trigger] names(tx, a) implies exists|j: int| 0 <= j < 4 && #[trigger] tx.authorities[j] == Some(a) by {
+        let j = tx.authorities@.index_of(Some(a));
+        assert(tx.authorities[j] == Some(a));
+    }
+    match index {
+        Some(i) => {
+            let i = i as int;
+            assert(tx.authorities[i] is Some);
+            assert(room.blocks(tx, tx.authorities[i]->0, limits));
+            assert(room.is_first_blocking(tx, i, limits));
+            let first = choose|i: int| room.is_first_blocking(tx, i, limits);
+            assert(room.is_first_blocking(tx, first, limits));
+            assert(tx.authorities[first] is Some);
+        },
+        None => {
+            assert forall|a: A| #[trigger] names(tx, a) implies named_by(room.txs, a).len() < max && !room.blocks(
+                tx,
+                a,
+                limits,
+            ) by {
+                let j = choose|j: int| 0 <= j < 4 && #[trigger] tx.authorities[j] == Some(a);
+                assert(!blocks_without(pool.txs, tx, freed, max, j));
+                assert(room.named_by(a) =~= named_by(room.txs, a));
+            }
+            assert forall|a: A| !#[trigger] room.blocks(tx, a, limits) by {
+                assert(names(tx, a) || !names(tx, a));
+            }
+        },
+    }
+}
+
+/// The names a pooled transaction counts against are counted.
+proof fn lemma_counted<L, A>(txs: Map<TxKey<L>, PooledTx<A>>, key: TxKey<L>, tx: Tx<A>)
+    requires
+        txs.contains_key(key),
+        txs[key].tx == tx,
+    ensures
+        forall|a: A| #[trigger] names(tx, a) ==> named_by(txs, a).len() > 0,
+{
+    assert forall|a: A| #[trigger] names(tx, a) implies named_by(txs, a).len() > 0 by {
+        assert(named_by(txs, a).contains(key));
+    }
+}
+
+impl<L: Copy + Eq + Hash, A: Copy + Eq + Hash, S: BuildHasher + Default> PoolCore<L, A, S> {
+    pub fn new() -> (pool: Self)
+        requires
+            is_lawful_key::<L>(),
+            is_lawful_key::<A>(),
+            builds_valid_hashers::<S>(),
+        ensures
+            pool.wf(),
+            pool@ == Pool::<L, A>::empty(),
+    {
+        let pool = PoolCore {
+            lanes: HashMap::default(),
+            unordered: HashMap::default(),
+            pending: Subpool::new(),
+            queued: Subpool::new(),
+            authorities: Authorities::new(),
+            base_fee: 0,
+            next_id: 0,
+            model: Ghost(Pool::empty()),
+        };
+        assert(ids_unique(pool@)) by {
+            reveal(ids_unique);
+        }
+        assert(part(pool@, true) =~= Map::empty());
+        assert(part(pool@, false) =~= Map::empty());
+        pool
+    }
+
+    /// Takes a transaction out, which can leave later ones of its lane queued.
+    pub fn remove(&mut self, key: TxKey<L>) -> (removed: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.without(set![key]),
+            removed == old(self)@.txs.contains_key(key),
+    {
+        match key {
+            TxKey::Lane(l, nonce) => self.remove_from_lane(l, nonce),
+            TxKey::Unordered(id) => self.remove_unordered(id),
+        }
+    }
+
+    fn remove_unordered(&mut self, id: u64) -> (removed: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.without(set![TxKey::Unordered(id)]),
+            removed == old(self)@.txs.contains_key(TxKey::Unordered(id)),
+    {
+        let key = TxKey::<L>::Unordered(id);
+        let ghost before = self@;
+        let ghost after = before.without(set![key]);
+        let ghost unordered = self.unordered@;
+        assert(before.txs.contains_key(TxKey::Unordered(id)) <==> unordered.contains_key(id));
+        let Some(tx) = self.unordered.remove(&id) else {
+            proof {
+                lemma_without_absent(before, self.lanes@, key);
+                assert(self.unordered@ =~= unordered);
+            }
+            return false;
+        };
+        proof {
+            assert(part(before, true).contains_key(key));
+            assert(before.txs[TxKey::Unordered(id)] == (PooledTx { tx, id }));
+        }
+        self.pending.remove(key, &tx, id, self.base_fee);
+        self.authorities.remove(Ghost(key), &tx);
+        proof {
+            assert(after.txs =~= before.txs.remove(key));
+            assert forall|l: L| #[trigger] before.nonces.contains_key(l) implies after.nonces.contains_key(l) by {
+                let lane = self.lanes@[l];
+                assert(lane_matches(before, l, lane));
+                assert(has_nonce(lane.txs@, lane.txs@[0].nonce));
+                assert(before.txs.contains_key(TxKey::Lane(l, lane.txs@[0].nonce)));
+                assert(after.txs.contains_key(TxKey::Lane(l, lane.txs@[0].nonce)));
+            }
+            assert(after.nonces =~= before.nonces);
+            lemma_lanes_kept(before, after, self.lanes@);
+            assert(part(after, true) =~= part(before, true).remove(key));
+            assert(part(after, false) =~= part(before, false));
+            assert(ids_unique(after)) by {
+                reveal(ids_unique);
+            }
+            self.model@ = after;
+        }
+        true
+    }
+
+    fn remove_from_lane(&mut self, l: L, nonce: u64) -> (removed: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.without(set![TxKey::Lane(l, nonce)]),
+            removed == old(self)@.txs.contains_key(TxKey::Lane(l, nonce)),
+    {
+        let key = TxKey::Lane(l, nonce);
+        let ghost before = self@;
+        let ghost after = before.without(set![key]);
+        let ghost lanes = self.lanes@;
+        assert(before.txs.contains_key(TxKey::Lane(l, nonce)) || !before.txs.contains_key(TxKey::Lane(l, nonce)));
+        let Some(mut lane) = self.lanes.remove(&l) else {
+            proof {
+                lemma_without_absent(before, lanes, key);
+                assert(self.lanes@ =~= lanes);
+            }
+            return false;
+        };
+        let ghost whole = lane;
+        assert(lane_matches(before, l, whole));
+        let (index, found) = lane.find(nonce);
+        if !found {
+            self.lanes.insert(l, lane);
+            proof {
+                lemma_without_absent(before, lanes, key);
+                assert(self.lanes@ =~= lanes);
+            }
+            return false;
+        }
+        proof {
+            lemma_is_pending(before, l, whole);
+            lemma_without(before, lanes, l, nonce);
+            lemma_parts_distinct(before);
+            assert(before.txs[TxKey::Lane(l, whole.txs@[index as int].nonce)] == pooled(whole.txs@[index as int]));
+        }
+        let gone = take(&mut self.pending, &mut self.queued, l, &mut lane, index, self.base_fee);
+        self.authorities.remove(Ghost(key), &gone.tx);
+        proof {
+            lemma_lane_remove(whole, lane.txs@, index as int);
+            lemma_taken(before, after, l, whole, lane, index as int);
+            assert(ids_unique(after)) by {
+                reveal(ids_unique);
+            }
+            self.model@ = after;
+            if lane.txs.len() == 0 {
+                reveal(holds);
+            }
+            lemma_settled(
+                before,
+                after,
+                lanes,
+                l,
+                if lane.txs.len() > 0 { Some(lane) } else { None },
+                self.pending@,
+                self.queued@,
+            );
+        }
+        if lane.txs.len() > 0 {
+            self.lanes.insert(l, lane);
+        }
+        proof {
+            assert(self.lanes@ =~= if lane.txs.len() > 0 { lanes.insert(l, lane) } else { lanes.remove(l) });
+        }
+        true
+    }
+
+    /// What is displaced by the transaction and the lane's next nonce, if it can be added.
+    fn admit(
+        &self,
+        l: L,
+        nonce: u64,
+        tx: &Tx<A>,
+        state_nonce: u64,
+        underpriced: bool,
+        limits: &Limits,
+    ) -> (admitted: Result<(Option<u64>, u64), Reject<A>>)
+        requires
+            self.wf(),
+        ensures
+            match admitted {
+                Ok((displaced, next)) => {
+                    let room = self@.make_room(l, displaced, state_nonce);
+                    &&& displaced == self@.displaced(l, nonce, *tx, state_nonce, *limits)
+                    &&& next == room.nonces[l]
+                    &&& self@.add(l, nonce, *tx, state_nonce, underpriced, *limits) == Ok::<_, Reject<A>>(
+                        room.with(TxKey::Lane(l, nonce), *tx),
+                    )
+                    &&& self.next_id < u64::MAX
+                    &&& forall|a: A| #[trigger] names(*tx, a) ==> named_by(room.txs, a).len() < usize::MAX
+                },
+                Err(reject) => self@.add(l, nonce, *tx, state_nonce, underpriced, *limits) == Err::<Pool<L, A>, _>(
+                    reject,
+                ),
+            },
+    {
+        if nonce < state_nonce {
+            return Err(Reject::StaleNonce);
+        }
+        let ghost pool = self@;
+        let ghost key = TxKey::Lane(l, nonce);
+        let lane = self.lanes.get(&l);
+        let mut next = state_nonce;
+        let mut index = 0;
+        let mut replaces = false;
+        let mut count = 0;
+        proof {
+            assert(pool.txs.contains_key(TxKey::Lane(l, nonce)) ==> self.lanes@.contains_key(l));
+            assert(pool.nonces.contains_key(l) <==> self.lanes@.contains_key(l));
+            if lane is None {
+                assert(pool.lane(l) =~= Set::empty()) by {
+                    assert forall|key: TxKey<L>| !#[trigger] pool.lane(l).contains(key) by {
+                        if pool.lane(l).contains(key) {
+                            assert(pool.txs.contains_key(TxKey::Lane(l, key->Lane_1)));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(lane) = lane {
+            proof {
+                assert(lane_matches(pool, l, *lane));
+                lemma_lane_len(pool, l, *lane);
+                lemma_lane_end(pool, l, *lane);
+            }
+            if lane.nonce > next {
+                next = lane.nonce;
+            }
+            count = lane.txs.len();
+            let found = lane.find(nonce);
+            index = found.0;
+            replaces = found.1;
+        }
+        if nonce > state_nonce && count >= limits.max_txs_per_lane {
+            return Err(Reject::LaneFull);
+        }
+        if replaces && underpriced {
+            return Err(Reject::Underpriced);
+        }
+        let replaced = match lane {
+            Some(lane) if replaces => Some(&lane.txs[index].tx),
+            _ => None,
+        };
+        let mut displaced = if replaces { Some(nonce) } else { None };
+        proof {
+            if let Some(lane) = lane {
+                lemma_without(pool, self.lanes@, l, nonce);
+                if replaces {
+                    assert(pool.txs[TxKey::Lane(l, lane.txs@[index as int].nonce)] == pooled(lane.txs@[index as int]));
+                    assert(has_nonce(lane.txs@, nonce));
+                    assert(pool.txs.contains_key(TxKey::Lane(l, nonce)));
+                    assert(pool.txs[key].tx == *replaced->0);
+                    lemma_counted(pool.txs, key, *replaced->0);
+                }
+            }
+        }
+        let blocked = self.authorities.first_blocking(tx, replaced, limits.max_txs_per_authority);
+        let ghost room = pool.make_room(l, displaced, state_nonce);
+        proof {
+            lemma_blocking(pool, room, *tx, key, replaced, *limits, blocked);
+            lemma_blocking(
+                pool,
+                if replaces {
+                    pool.without(set![key])
+                } else {
+                    pool
+                },
+                *tx,
+                key,
+                replaced,
+                *limits,
+                blocked,
+            );
+        }
+        if let Some(blocked) = blocked {
+            if let Some(lane) = lane {
+                proof {
+                    lemma_fills_gap(pool, l, *lane, nonce, index as int, replaces);
+                }
+                if nonce == state_nonce && !replaces && index == 0 && lane.pending == 0 {
+                    let end = &lane.txs[lane.txs.len() - 1];
+                    let ghost end_key = TxKey::Lane(l, end.nonce);
+                    proof {
+                        assert(has_nonce(lane.txs@, end.nonce));
+                        assert(pool.txs.contains_key(TxKey::Lane(l, end.nonce)));
+                        assert(pool.txs[TxKey::Lane(l, lane.txs@[lane.txs.len() - 1].nonce)] == pooled(
+                            lane.txs@[lane.txs.len() - 1],
+                        ));
+                        lemma_counted(pool.txs, end_key, end.tx);
+                        lemma_without(pool, self.lanes@, l, end.nonce);
+                    }
+                    let still_blocked = self.authorities.first_blocking(
+                        tx,
+                        Some(&end.tx),
+                        limits.max_txs_per_authority,
+                    );
+                    proof {
+                        lemma_blocking(
+                            pool,
+                            pool.without(set![end_key]),
+                            *tx,
+                            end_key,
+                            Some(&end.tx),
+                            *limits,
+                            still_blocked,
+                        );
+                        lemma_blocking(
+                            pool,
+                            pool.make_room(l, Some(end.nonce), state_nonce),
+                            *tx,
+                            end_key,
+                            Some(&end.tx),
+                            *limits,
+                            still_blocked,
+                        );
+                    }
+                    if still_blocked.is_none() {
+                        displaced = Some(end.nonce);
+                    }
+                }
+            }
+            if replaces || displaced.is_none() {
+                assert(displaced == pool.displaced(l, nonce, *tx, state_nonce, *limits));
+                return Err(Reject::AuthorityFull(tx.authorities[blocked].unwrap()));
+            }
+        }
+        assert(displaced == pool.displaced(l, nonce, *tx, state_nonce, *limits));
+        if self.next_id == u64::MAX {
+            return Err(Reject::OutOfIds);
+        }
+        Ok((displaced, next))
+    }
+
+    fn insert(&mut self, l: L, nonce: u64, next: u64, tx: Tx<A>) -> (inserted: (bool, Vec<u64>))
+        requires
+            old(self).wf(),
+            old(self)@.next_id < u64::MAX,
+            old(self)@.nonces.contains_key(l) ==> old(self)@.nonces[l] <= next,
+            forall|a: A| #[trigger] names(tx, a) ==> named_by(
+                old(self)@.txs.remove(TxKey::Lane(l, nonce)),
+                a,
+            ).len() < usize::MAX,
+        ensures
+            final(self).wf(),
+            final(self)@ == (Pool { nonces: old(self)@.nonces.insert(l, next), ..old(self)@ }).with(
+                TxKey::Lane(l, nonce),
+                tx,
+            ),
+            inserted.0 == final(self)@.is_pending(TxKey::Lane(l, nonce)),
+            lists(
+                inserted.1@,
+                l,
+                |key: TxKey<L>| key != TxKey::Lane(l, nonce) && is_promoted(old(self)@, final(self)@, key),
+            ),
+    {
+        let key = TxKey::Lane(l, nonce);
+        let id = self.next_id;
+        let ghost before = self@;
+        let ghost after = (Pool { nonces: before.nonces.insert(l, next), ..before }).with(key, tx);
+        let ghost lanes = self.lanes@;
+        let mut lane = match self.lanes.remove(&l) {
+            Some(lane) => lane,
+            None => Lane { nonce: next, pending: 0, txs: Vec::new() },
+        };
+        let ghost whole = lane;
+        proof {
+            assert(before.nonces.contains_key(l) <==> lanes.contains_key(l));
+            assert forall|n: u64| #[trigger] before.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(whole.txs@, n) by {
+                if !lanes.contains_key(l) {
+                    assert(!before.txs.contains_key(TxKey::Lane(l, n)));
+                }
+            }
+            if lanes.contains_key(l) {
+                assert(lane_matches(before, l, whole));
+                lemma_is_pending(before, l, whole);
+            } else {
+                assert(is_split(self.pending@, self.queued@, l, whole)) by {
+                    reveal(holds);
+                }
+            }
+            lemma_parts_distinct(before);
+            assert(ids_below(self.pending@, id) && ids_below(self.queued@, id)) by {
+                reveal(ids_unique);
+            }
+        }
+        let (index, replaces) = lane.find(nonce);
+        proof {
+            assert(before.txs.contains_key(TxKey::Lane(l, nonce)) <==> replaces);
+        }
+        if replaces {
+            proof {
+                assert(before.txs[TxKey::Lane(l, whole.txs@[index as int].nonce)] == pooled(whole.txs@[index as int]));
+            }
+            self.authorities.remove(Ghost(key), &lane.txs[index].tx);
+        } else {
+            assert(before.txs.remove(key) =~= before.txs);
+        }
+        self.authorities.insert(Ghost(key), &tx, Ghost(id));
+        assert(self.authorities@ =~= after.txs);
+        let ghost placed = LaneTx { nonce, id, tx };
+        let promoted = place(
+            &mut self.pending,
+            &mut self.queued,
+            l,
+            &mut lane,
+            index,
+            replaces,
+            next,
+            LaneTx { nonce, id, tx },
+            self.base_fee,
+        );
+        proof {
+            lemma_placed(before, after, l, whole, lane, index as int, placed, replaces);
+            assert(ids_unique(after)) by {
+                reveal(ids_unique);
+            }
+            self.model@ = after;
+            lemma_settled(before, after, lanes, l, Some(lane), self.pending@, self.queued@);
+            lemma_is_pending(after, l, lane);
+            assert(lane.txs@[index as int].nonce == nonce);
+            lemma_promoted(before, after, l, whole, lane, index as int, replaces, promoted@);
+        }
+        let pending = index < lane.pending;
+        self.lanes.insert(l, lane);
+        self.next_id = id + 1;
+        assert(self.lanes@ =~= lanes.insert(l, lane));
+        (pending, promoted)
+    }
+
+    /// Adds a transaction of a lane, or replaces the one with its nonce.
+    pub fn add(
+        &mut self,
+        lane: L,
+        nonce: u64,
+        tx: Tx<A>,
+        state_nonce: u64,
+        underpriced: bool,
+        limits: &Limits,
+    ) -> (result: Result<Added, Reject<A>>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            match result {
+                Ok(added) => {
+                    let key = TxKey::Lane(lane, nonce);
+                    &&& old(self)@.add(lane, nonce, tx, state_nonce, underpriced, *limits) == Ok::<_, Reject<A>>(
+                        final(self)@,
+                    )
+                    &&& added.id == old(self)@.next_id
+                    &&& added.pending == final(self)@.is_pending(key)
+                    &&& added.displaced == old(self)@.displaced(lane, nonce, tx, state_nonce, *limits)
+                    &&& lists(
+                        added.promoted@,
+                        lane,
+                        |other: TxKey<L>| other != key && is_promoted(old(self)@, final(self)@, other),
+                    )
+                },
+                Err(reject) => {
+                    &&& old(self)@.add(lane, nonce, tx, state_nonce, underpriced, *limits) == Err::<Pool<L, A>, _>(
+                        reject,
+                    )
+                    &&& final(self)@ == old(self)@
+                },
+            },
+    {
+        let ghost before = self@;
+        let ghost lanes = self.lanes@;
+        let ghost key = TxKey::Lane(lane, nonce);
+        let (displaced, next) = match self.admit(lane, nonce, &tx, state_nonce, underpriced, limits) {
+            Ok(admitted) => admitted,
+            Err(reject) => {
+                return Err(reject);
+            },
+        };
+        let ghost room = before.make_room(lane, displaced, state_nonce);
+        let id = self.next_id;
+        proof {
+            assert(before.txs.contains_key(TxKey::Lane(lane, nonce)) ==> lanes.contains_key(lane));
+            assert(before.nonces.contains_key(lane) <==> lanes.contains_key(lane));
+            if lanes.contains_key(lane) {
+                lemma_without(before, lanes, lane, nonce);
+            }
+        }
+        if let Some(end) = displaced {
+            if end != nonce {
+                assert(before.fills_gap(lane, nonce));
+                proof {
+                    lemma_without(before, lanes, lane, end);
+                }
+                self.remove_from_lane(lane, end);
+            }
+        }
+        let ghost mid = self@;
+        proof {
+            assert(room.txs.remove(key) =~= mid.txs.remove(key));
+            assert forall|a: A| #[trigger] names(tx, a) implies named_by(mid.txs.remove(key), a).len() < usize::MAX by {
+                if mid.txs.contains_key(key) {
+                    assert(room.txs =~= mid.txs.remove(key));
+                } else {
+                    assert(room.txs =~= mid.txs.remove(key));
+                }
+            }
+        }
+        let (pending, promoted) = self.insert(lane, nonce, next, tx);
+        proof {
+            assert(self@.txs =~= room.with(key, tx).txs);
+            assert(self@.nonces =~= room.nonces);
+            assert(self@ == room.with(key, tx));
+            assert forall|n: u64| true implies #[trigger] is_promoted(mid, self@, TxKey::Lane(lane, n)) == is_promoted(
+                before,
+                self@,
+                TxKey::Lane(lane, n),
+            ) || TxKey::Lane(lane, n) == key by {
+                if mid != before {
+                    lemma_still_queued(before, mid, self@, lane, displaced->0, nonce, n);
+                }
+            }
+        }
+        Ok(Added { id, pending, displaced, promoted })
+    }
+
+    /// Adds a transaction that executes in any order, under the submission id it returns.
+    pub fn add_unordered(&mut self, tx: Tx<A>, limits: &Limits) -> (result: Result<u64, Reject<A>>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            match result {
+                Ok(id) => old(self)@.add_unordered(tx, *limits) == Ok::<_, Reject<A>>(final(self)@) && id
+                    == old(self)@.next_id,
+                Err(reject) => old(self)@.add_unordered(tx, *limits) == Err::<Pool<L, A>, _>(reject) && final(self)@
+                    == old(self)@,
+            },
+    {
+        let id = self.next_id;
+        let key = TxKey::<L>::Unordered(id);
+        let ghost before = self@;
+        let ghost after = before.with(key, tx);
+        let blocked = self.authorities.first_blocking(&tx, None, limits.max_txs_per_authority);
+        proof {
+            lemma_blocking(before, before, tx, key, None, *limits, blocked);
+        }
+        if let Some(blocked) = blocked {
+            return Err(Reject::AuthorityFull(tx.authorities[blocked].unwrap()));
+        }
+        if id == u64::MAX {
+            return Err(Reject::OutOfIds);
+        }
+        proof {
+            assert(!before.txs.contains_key(key) && ids_unique(after)) by {
+                reveal(ids_unique);
+                if before.txs.contains_key(TxKey::Unordered(id)) {
+                    assert(self.unordered@.contains_key(id));
+                }
+            }
+            assert(forall|other: TxKey<L>| #[trigger] self.pending@.contains_key(other) ==> self.pending@[other].id
+                != id) by {
+                reveal(ids_unique);
+            }
+        }
+        self.authorities.insert(Ghost(key), &tx, Ghost(id));
+        self.pending.insert(key, &tx, id, self.base_fee);
+        self.unordered.insert(id, tx);
+        self.next_id = id + 1;
+        proof {
+            lemma_lanes_kept(before, after, self.lanes@);
+            assert(part(after, true) =~= part(before, true).insert(key, PooledTx { tx, id }));
+            assert(part(after, false) =~= part(before, false));
+            self.model@ = after;
+        }
+        Ok(id)
+    }
+
+    /// The lane's nonce on chain changed: drops what it passed, and moves what it connects or
+    /// strands.
+    pub fn set_nonce(&mut self, l: L, nonce: u64) -> (update: NonceUpdate)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.set_nonce(l, nonce),
+            lists(update.mined@, l, |key: TxKey<L>| old(self)@.txs.contains_key(key) && key->Lane_1 < nonce),
+            lists(update.promoted@, l, |key: TxKey<L>| is_promoted(old(self)@, final(self)@, key)),
+    {
+        let ghost before = self@;
+        let ghost after = before.set_nonce(l, nonce);
+        let ghost lanes = self.lanes@;
+        assert(before.nonces.contains_key(l) <==> lanes.contains_key(l));
+        let Some(mut lane) = self.lanes.remove(&l) else {
+            assert(self.lanes@ =~= lanes);
+            assert forall|n: u64| !#[trigger] before.txs.contains_key(TxKey::Lane(l, n)) by {}
+            return NonceUpdate { mined: Vec::new(), promoted: Vec::new() };
+        };
+        let ghost whole = lane;
+        proof {
+            assert(lane_matches(before, l, whole));
+            lemma_is_pending(before, l, whole);
+            lemma_parts_distinct(before);
+            assert(has_range(before.txs, l, whole.txs@, 0, whole.txs.len() as int)) by {
+                reveal(holds);
+                assert forall|i: int| 0 <= i < whole.txs.len() implies before.txs.contains_key(
+                    TxKey::Lane(l, (#[trigger] whole.txs@[i]).nonce),
+                ) by {
+                    assert(has_nonce(whole.txs@, whole.txs@[i].nonce));
+                }
+            }
+        }
+        let mined = mine(
+            &mut self.pending,
+            &mut self.queued,
+            &mut self.authorities,
+            l,
+            &mut lane,
+            nonce,
+            self.base_fee,
+        );
+        let raised = nonce >= lane.nonce;
+        lane.nonce = nonce;
+        let ghost rest = lane;
+        proof {
+            lemma_lanes_used(before, lanes);
+            lemma_mined(before, after, l, whole, rest, self.authorities@, mined@);
+            lemma_ids_within(part(before, true), part(before, false), self.pending@, self.queued@);
+            lemma_ids_within(part(before, false), part(before, true), self.queued@, self.pending@);
+            assert(ids_unique(after)) by {
+                reveal(ids_unique);
+            }
+            if raised {
+                assert forall|i: int| 0 <= i < rest.pending implies #[trigger] is_reached(rest.txs@, nonce, i) by {
+                    lemma_reached_after(whole, rest, mined.len() as int, i);
+                }
+            }
+        }
+        let promoted = recount(&mut self.pending, &mut self.queued, l, &mut lane, raised, self.base_fee);
+        proof {
+            self.model@ = after;
+            if lane.txs.len() == 0 {
+                reveal(holds);
+            }
+            lemma_settled(
+                before,
+                after,
+                lanes,
+                l,
+                if lane.txs.len() > 0 { Some(lane) } else { None },
+                self.pending@,
+                self.queued@,
+            );
+            lemma_connected(before, after, l, whole, lane, mined.len() as int, promoted@);
+        }
+        if lane.txs.len() > 0 {
+            self.lanes.insert(l, lane);
+        }
+        assert(self.lanes@ =~= if lane.txs.len() > 0 { lanes.insert(l, lane) } else { lanes.remove(l) });
+        NonceUpdate { mined, promoted }
+    }
+
+    pub fn set_base_fee(&mut self, base_fee: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.set_base_fee(base_fee),
+    {
+        let ghost before = self@;
+        let ghost after = before.set_base_fee(base_fee);
+        proof {
+            lemma_lanes_kept(before, after, self.lanes@);
+            assert(part(after, true) =~= part(before, true));
+            assert(part(after, false) =~= part(before, false));
+            assert(ids_unique(after)) by {
+                reveal(ids_unique);
+            }
+        }
+        if base_fee != self.base_fee {
+            proof {
+                reveal(ids_unique);
+            }
+            self.pending.rebase(Ghost(self.base_fee), base_fee);
+            self.queued.rebase(Ghost(self.base_fee), base_fee);
+            self.base_fee = base_fee;
+        }
+        self.model = Ghost(after);
+    }
+    /// Evicts until both subpools are within their limits, queued transactions first.
+    pub fn discard(&mut self, limits: &Limits) -> (evicted: Vec<TxKey<L>>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.discard(*limits),
+            evicted@.no_duplicates(),
+            forall|key: TxKey<L>| #[trigger]
+                evicted@.contains(key) <==> old(self)@.txs.contains_key(key) && !final(self)@.txs.contains_key(key),
+    {
+        let mut evicted = Vec::new();
+        self.trim(limits, false, &mut evicted, Ghost(self@));
+        self.trim(limits, true, &mut evicted, Ghost(old(self)@));
+        evicted
+    }
+
+    /// Adds to evicted, which holds what is gone since start.
+    fn trim(&mut self, limits: &Limits, pending: bool, evicted: &mut Vec<TxKey<L>>, Ghost(start): Ghost<Pool<L, A>>)
+        requires
+            old(self).wf(),
+            lists_removed(old(evicted)@, start, old(self)@),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.trim(*limits, pending),
+            lists_removed(final(evicted)@, start, final(self)@),
+    {
+        while self.is_over(limits, pending)
+            invariant
+                self.wf(),
+                self@.trim(*limits, pending) == old(self)@.trim(*limits, pending),
+                lists_removed(evicted@, start, self@),
+            ensures
+                !self@.is_over(*limits, pending),
+            decreases self@.txs.len(),
+        {
+            let subpool = if pending { &self.pending } else { &self.queued };
+            let Some(lowest) = subpool.lowest(Ghost(self.base_fee)) else {
+                proof {
+                    assert(self@.subpool(pending) =~= part(self@, pending).dom());
+                    assert(self@.subpool(pending).len() == 0);
+                }
+                break ;
+            };
+            let victim = match lowest {
+                TxKey::Lane(l, _) if pending => self.last_pending(l, Ghost(lowest->Lane_1)),
+                _ => lowest,
+            };
+            proof {
+                assert(self@.is_lowest(lowest, pending)) by {
+                    assert forall|other: TxKey<L>| #[trigger] self@.subpool(pending).contains(other) && other
+                        != lowest implies ranks_below(self@.txs[lowest], self@.txs[other], self@.base_fee) by {
+                        assert(part(self@, pending).contains_key(other));
+                    }
+                }
+                lemma_victim(self@, lowest, victim, pending);
+                assert(self@.without(set![victim]).txs.dom() =~= self@.txs.dom().remove(victim));
+                assert(self@.trim(*limits, pending) == self@.without(set![victim]).trim(*limits, pending));
+            }
+            let ghost previous = evicted@;
+            let ghost txs = self@.txs;
+            self.remove(victim);
+            evicted.push(victim);
+            proof {
+                assert(self@.txs =~= txs.remove(victim));
+                assert(!previous.contains(victim));
+                assert(evicted@.no_duplicates()) by {
+                    assert forall|i: int| 0 <= i < previous.len() implies evicted@[i] != victim by {
+                        assert(previous.contains(previous[i]));
+                    }
+                }
+                assert forall|key: TxKey<L>| #[trigger] evicted@.contains(key) <==> start.txs.contains_key(key)
+                    && !self@.txs.contains_key(key) by {
+                    assert(previous.contains(key) || !previous.contains(key));
+                    if key == victim {
+                        assert(evicted@[previous.len() as int] == victim);
+                    } else if previous.contains(key) {
+                        assert(evicted@[previous.index_of(key)] == key);
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_over(&self, limits: &Limits, pending: bool) -> (over: bool)
+        requires
+            self.wf(),
+        ensures
+            over == self@.is_over(*limits, pending),
+    {
+        let limit = if pending { &limits.pending } else { &limits.queued };
+        self.len(pending) > limit.max_txs || self.size(pending) > limit.max_size as u128
+    }
+
+    /// The last pending transaction of the lane, given that it has one.
+    fn last_pending(&self, l: L, Ghost(nonce): Ghost<u64>) -> (last: TxKey<L>)
+        requires
+            self.wf(),
+            self@.subpool(true).contains(TxKey::Lane(l, nonce)),
+        ensures
+            last matches TxKey::Lane(lane, n) && lane == l && self@.is_last_pending(l, n),
+    {
+        assert(self@.txs.contains_key(TxKey::Lane(l, nonce)));
+        let lane = self.lanes.get(&l).unwrap();
+        proof {
+            assert(lane_matches(self@, l, *lane));
+            lemma_is_pending(self@, l, *lane);
+            assert forall|n: u64| #[trigger] self@.subpool(true).contains(TxKey::Lane(l, n)) implies exists|i: int|
+                0 <= i < lane.pending && (#[trigger] lane.txs@[i]).nonce == n by {
+                assert(self@.txs.contains_key(TxKey::Lane(l, n)));
+                assert(has_nonce(lane.txs@, n));
+            }
+        }
+        let last = lane.txs[lane.pending - 1].nonce;
+        assert(has_nonce(lane.txs@, last));
+        assert(self@.txs.contains_key(TxKey::Lane(l, last)));
+        TxKey::Lane(l, last)
+    }
+
+    pub proof fn is_consistent(self)
+        requires
+            self.wf(),
+        ensures
+            is_consistent(self@),
+    {
+        reveal(ids_unique);
+        assert forall|l: L, n: u64| #[trigger] self@.txs.contains_key(TxKey::Lane(l, n)) implies self@.nonces.contains_key(
+            l,
+        ) by {
+            assert(self.lanes@.contains_key(l));
+        }
+    }
+
+    // Reading
+
+    /// Whether the transaction is in the pool and pending.
+    pub fn is_pending(&self, key: TxKey<L>) -> (pending: bool)
+        requires
+            self.wf(),
+        ensures
+            pending == self@.subpool(true).contains(key),
+    {
+        match key {
+            TxKey::Lane(l, nonce) => {
+                assert(self@.txs.contains_key(TxKey::Lane(l, nonce)) || !self@.txs.contains_key(TxKey::Lane(l, nonce)));
+                let Some(lane) = self.lanes.get(&l) else {
+                    return false;
+                };
+                proof {
+                    assert(lane_matches(self@, l, *lane));
+                    lemma_is_pending(self@, l, *lane);
+                }
+                let (index, found) = lane.find(nonce);
+                found && index < lane.pending
+            },
+            TxKey::Unordered(id) => {
+                assert(self@.txs.contains_key(TxKey::Unordered(id)) <==> self.unordered@.contains_key(id));
+                self.unordered.contains_key(&id)
+            },
+        }
+    }
+
+    pub fn lane_len(&self, l: &L) -> (len: usize)
+        requires
+            self.wf(),
+        ensures
+            len == self@.lane(*l).len(),
+    {
+        match self.lanes.get(l) {
+            Some(lane) => {
+                proof {
+                    assert(lane_matches(self@, *l, *lane));
+                    lemma_lane_len(self@, *l, *lane);
+                }
+                lane.txs.len()
+            },
+            None => {
+                assert(self@.lane(*l) =~= Set::empty()) by {
+                    assert forall|n: u64| !#[trigger] self@.txs.contains_key(TxKey::Lane(*l, n)) by {}
+                    assert forall|key: TxKey<L>| !#[trigger] self@.lane(*l).contains(key) by {
+                        if self@.lane(*l).contains(key) {
+                            assert(self@.txs.contains_key(TxKey::Lane(*l, key->Lane_1)));
+                        }
+                    }
+                }
+                0
+            },
+        }
+    }
+
+    /// How many transactions are pending, or queued.
+    pub fn len(&self, pending: bool) -> (len: usize)
+        requires
+            self.wf(),
+        ensures
+            len == self@.subpool(pending).len(),
+    {
+        assert(self@.subpool(pending) =~= part(self@, pending).dom());
+        if pending { self.pending.len() } else { self.queued.len() }
+    }
+
+    /// The size in bytes of the pending transactions, or the queued ones.
+    pub fn size(&self, pending: bool) -> (size: u128)
+        requires
+            self.wf(),
+        ensures
+            size == self@.subpool_size(pending),
+    {
+        proof {
+            let part = part(self@, pending);
+            assert(self@.subpool(pending) =~= part.dom());
+            lemma_sum_same(part.dom(), size_of(part), |key: TxKey<L>| self@.txs[key].tx.size as nat);
+        }
+        if pending { self.pending.size() } else { self.queued.size() }
+    }
+
+    /// How many transactions name the authority.
+    pub fn named_by(&self, authority: &A) -> (count: usize)
+        requires
+            self.wf(),
+        ensures
+            count == self@.named_by(*authority).len(),
+    {
+        self.authorities.count(authority)
+    }
+}
+
+spec fn lists_removed<L, A>(keys: Seq<TxKey<L>>, start: Pool<L, A>, now: Pool<L, A>) -> bool {
+    &&& keys.no_duplicates()
+    &&& forall|key: TxKey<L>| #[trigger] now.txs.contains_key(key) ==> start.txs.contains_key(key)
+    &&& forall|key: TxKey<L>| #[trigger] keys.contains(key) <==> start.txs.contains_key(key)
+        && !now.txs.contains_key(key)
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_placed<L, A>(
+    before: Pool<L, A>,
+    after: Pool<L, A>,
+    l: L,
+    whole: Lane<A>,
+    lane: Lane<A>,
+    index: int,
+    placed: LaneTx<A>,
+    replaces: bool,
+)
+    requires
+        whole.wf(),
+        lane.wf(),
+        whole.nonce <= lane.nonce,
+        forall|n: u64| #[trigger] before.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(whole.txs@, n),
+        whole.txs.len() > 0 ==> lane_matches(before, l, whole),
+        0 <= index <= whole.txs.len(),
+        forall|i: int| 0 <= i < index ==> (#[trigger] whole.txs@[i]).nonce < placed.nonce,
+        forall|i: int| index <= i < whole.txs.len() ==> (#[trigger] whole.txs@[i]).nonce >= placed.nonce,
+        replaces <==> index < whole.txs.len() && whole.txs@[index].nonce == placed.nonce,
+        lane.txs@ == if replaces {
+            whole.txs@.update(index, placed)
+        } else {
+            whole.txs@.insert(index, placed)
+        },
+        after.txs == before.txs.insert(TxKey::Lane(l, placed.nonce), pooled(placed)),
+        after.nonces == before.nonces.insert(l, lane.nonce),
+    ensures
+        lane_matches(after, l, lane),
+        same_other_lanes(before, after, l),
+        lane.txs@[index] == placed,
+{
+    if !replaces {
+        assert forall|i: int| index <= i < whole.txs.len() implies (#[trigger] whole.txs@[i]).nonce > placed.nonce by {
+            if i > index {
+                assert(whole.txs@[index].nonce < whole.txs@[i].nonce);
+            }
+        }
+    }
+    lemma_lane_place(whole, lane.txs@, index, placed, replaces, lane.nonce);
+    assert forall|n: u64| #[trigger] after.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(lane.txs@, n) by {
+        assert(before.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(whole.txs@, n));
+    }
+    lemma_placed_values(before, after, l, whole.txs@, lane.txs@, index, placed, replaces);
+}
+
+proof fn lemma_placed_values<L, A>(
+    before: Pool<L, A>,
+    after: Pool<L, A>,
+    l: L,
+    whole: Seq<LaneTx<A>>,
+    txs: Seq<LaneTx<A>>,
+    index: int,
+    placed: LaneTx<A>,
+    replaces: bool,
+)
+    requires
+        is_sorted(txs),
+        0 <= index < txs.len(),
+        txs.len() == whole.len() + if replaces { 0int } else { 1 },
+        txs[index] == placed,
+        forall|i: int| 0 <= i < txs.len() && i != index ==> #[trigger] txs[i] == whole[if replaces || i < index {
+            i
+        } else {
+            i - 1
+        }],
+        forall|i: int| 0 <= i < whole.len() ==> before.txs[TxKey::Lane(l, (#[trigger] whole[i]).nonce)] == pooled(
+            whole[i],
+        ),
+        after.txs == before.txs.insert(TxKey::Lane(l, placed.nonce), pooled(placed)),
+    ensures
+        forall|i: int| 0 <= i < txs.len() ==> after.txs[TxKey::Lane(l, (#[trigger] txs[i]).nonce)] == pooled(txs[i]),
+{
+    assert forall|i: int| 0 <= i < txs.len() implies after.txs[TxKey::Lane(l, (#[trigger] txs[i]).nonce)]
+        == pooled(txs[i]) by {
+        if i != index {
+            let j = if replaces || i < index { i } else { i - 1 };
+            assert(txs[i] == whole[j]);
+            assert(before.txs[TxKey::Lane(l, whole[j].nonce)] == pooled(whole[j]));
+            if i < index {
+                assert(txs[i].nonce < txs[index].nonce);
+            } else {
+                assert(txs[index].nonce < txs[i].nonce);
+            }
+        }
+    }
+}
+
+proof fn lemma_promoted<L, A>(
+    before: Pool<L, A>,
+    after: Pool<L, A>,
+    l: L,
+    whole: Lane<A>,
+    lane: Lane<A>,
+    index: int,
+    replaces: bool,
+    promoted: Seq<u64>,
+)
+    requires
+        forall|n: u64| #[trigger] before.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(whole.txs@, n),
+        whole.wf(),
+        whole.txs.len() > 0 ==> lane_matches(before, l, whole),
+        lane_matches(after, l, lane),
+        0 <= index < lane.txs.len(),
+        lane.txs.len() == whole.txs.len() + if replaces { 0int } else { 1 },
+        forall|i: int| 0 <= i < lane.txs.len() && i != index ==> #[trigger] lane.txs@[i]
+            == whole.txs@[if replaces || i < index { i } else { i - 1 }],
+        lists_nonces(
+            promoted,
+            lane.txs@,
+            |i: int|
+                i != index && i < lane.pending && i >= whole.pending + if !replaces && index < whole.pending {
+                    1int
+                } else {
+                    0
+                },
+        ),
+    ensures
+        lists(
+            promoted,
+            l,
+            |key: TxKey<L>| key != TxKey::Lane(l, lane.txs@[index].nonce) && is_promoted(before, after, key),
+        ),
+{
+    lemma_is_pending(after, l, lane);
+    if whole.txs.len() > 0 {
+        lemma_is_pending(before, l, whole);
+    }
+    assert forall|n: u64| #[trigger] promoted.contains(n) <==> TxKey::Lane(l, n) != TxKey::Lane(
+        l,
+        lane.txs@[index].nonce,
+    ) && is_promoted(before, after, TxKey::Lane(l, n)) by {
+        assert(after.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(lane.txs@, n));
+        if has_nonce(lane.txs@, n) {
+            let i = choose|i: int| 0 <= i < lane.txs.len() && (#[trigger] lane.txs@[i]).nonce == n;
+            assert(after.is_pending(TxKey::Lane(l, lane.txs@[i].nonce)) <==> i < lane.pending);
+            if i < index {
+                assert(lane.txs@[i].nonce < lane.txs@[index].nonce);
+            } else if index < i {
+                assert(lane.txs@[index].nonce < lane.txs@[i].nonce);
+            }
+            assert(promoted.contains(lane.txs@[i].nonce) || !promoted.contains(lane.txs@[i].nonce));
+            if i != index {
+                let j = if replaces || i < index { i } else { i - 1 };
+                assert(lane.txs@[i] == whole.txs@[j]);
+                assert(has_nonce(whole.txs@, n));
+                assert(before.txs.contains_key(TxKey::Lane(l, n)));
+                assert(before.is_pending(TxKey::Lane(l, whole.txs@[j].nonce)) <==> j < whole.pending);
+            }
+        }
+    }
+}
+
+/// Displacing the end of a waiting lane leaves the rest waiting.
+proof fn lemma_still_queued<L, A>(
+    before: Pool<L, A>,
+    mid: Pool<L, A>,
+    after: Pool<L, A>,
+    l: L,
+    end: u64,
+    nonce: u64,
+    n: u64,
+)
+    requires
+        before.fills_gap(l, nonce),
+        mid.txs == before.txs.remove(TxKey::Lane(l, end)),
+        mid.nonces.contains_key(l) ==> mid.nonces[l] == before.nonces[l],
+        mid.txs.contains_key(TxKey::Lane(l, n)) ==> mid.nonces.contains_key(l),
+        end != nonce,
+        after.txs.dom() == mid.txs.dom().insert(TxKey::Lane(l, nonce)),
+    ensures
+        is_promoted(mid, after, TxKey::Lane(l, n)) == is_promoted(before, after, TxKey::Lane(l, n)) || n == nonce,
+{
+    let key = TxKey::Lane(l, n);
+    if n != nonce && n != end && before.txs.contains_key(key) {
+        assert(!before.is_pending(TxKey::Lane(l, n)));
+        if mid.is_pending(TxKey::Lane(l, n)) {
+            lemma_no_gap(mid, l, n);
+            assert forall|m: u64| before.nonces[l] <= m <= n implies #[trigger] before.txs.contains_key(
+                TxKey::Lane(l, m),
+            ) by {
+                assert(mid.txs.contains_key(TxKey::Lane(l, m)));
+            }
+            assert(before.is_pending(TxKey::Lane(l, n)));
+        }
+    }
+}
+
+proof fn lemma_fills_gap<L, A>(pool: Pool<L, A>, l: L, lane: Lane<A>, nonce: u64, index: int, found: bool)
+    requires
+        lane_matches(pool, l, lane),
+        0 <= index <= lane.txs.len(),
+        forall|i: int| 0 <= i < index ==> (#[trigger] lane.txs@[i]).nonce < nonce,
+        forall|i: int| index <= i < lane.txs.len() ==> (#[trigger] lane.txs@[i]).nonce >= nonce,
+        found <==> index < lane.txs.len() && lane.txs@[index].nonce == nonce,
+    ensures
+        pool.fills_gap(l, nonce) <==> !found && index == 0 && lane.pending == 0,
+{
+    lemma_is_pending(pool, l, lane);
+    assert(has_nonce(lane.txs@, lane.txs@[0].nonce));
+    assert(pool.txs.contains_key(TxKey::Lane(l, lane.txs@[0].nonce)));
+    assert(pool.is_pending(TxKey::Lane(l, lane.txs@[0].nonce)) <==> 0 < lane.pending);
+    if !found && index == 0 && lane.pending == 0 {
+        assert forall|n: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(l, n)) implies n > nonce && !pool.is_pending(
+            TxKey::Lane(l, n),
+        ) by {
+            let i = choose|i: int| 0 <= i < lane.txs.len() && (#[trigger] lane.txs@[i]).nonce == n;
+            assert(lane.txs@[i].nonce >= nonce);
+            if i > 0 {
+                assert(lane.txs@[0].nonce < lane.txs@[i].nonce);
+            }
+        }
+    }
+}
+
+spec fn is_within<L, A>(a: Map<TxKey<L>, PooledTx<A>>, b: Map<TxKey<L>, PooledTx<A>>) -> bool {
+    forall|key: TxKey<L>| #[trigger] a.contains_key(key) ==> b.contains_key(key) && a[key] == b[key]
+}
+
+proof fn lemma_ids_within<L, A>(
+    from: Map<TxKey<L>, PooledTx<A>>,
+    to: Map<TxKey<L>, PooledTx<A>>,
+    from_after: Map<TxKey<L>, PooledTx<A>>,
+    to_after: Map<TxKey<L>, PooledTx<A>>,
+)
+    requires
+        ids_distinct(from, to),
+        is_within(from_after, from),
+        is_within(to_after, to),
+    ensures
+        ids_distinct(from_after, to_after),
+{
+    reveal(ids_distinct);
+}
+
+/// Takes the transactions below this nonce out of the lane.
+fn mine<L: Copy, A: Copy + Eq + Hash, S: BuildHasher + Default>(
+    pending: &mut Subpool<L, A>,
+    queued: &mut Subpool<L, A>,
+    authorities: &mut Authorities<L, A, S>,
+    l: L,
+    lane: &mut Lane<A>,
+    nonce: u64,
+    base_fee: u64,
+) -> (mined: Vec<u64>)
+    requires
+        old(pending).wf(base_fee),
+        old(queued).wf(base_fee),
+        old(authorities).wf(),
+        is_sorted(old(lane).txs@),
+        old(lane).pending <= old(lane).txs.len(),
+        is_split(old(pending)@, old(queued)@, l, *old(lane)),
+        has_range(old(authorities)@, l, old(lane).txs@, 0, old(lane).txs.len() as int),
+    ensures
+        final(pending).wf(base_fee),
+        final(queued).wf(base_fee),
+        final(authorities).wf(),
+        final(lane).nonce == old(lane).nonce,
+        mined.len() <= old(lane).txs.len(),
+        final(lane).txs@ == old(lane).txs@.skip(mined.len() as int),
+        final(lane).pending == if old(lane).pending > mined.len() { old(lane).pending - mined.len() } else { 0 },
+        forall|i: int| 0 <= i < mined.len() ==> #[trigger] mined@[i] == old(lane).txs@[i].nonce && mined@[i] < nonce,
+        final(lane).txs.len() > 0 ==> final(lane).txs@[0].nonce >= nonce,
+        is_split(final(pending)@, final(queued)@, l, *final(lane)),
+        has_range(final(authorities)@, l, final(lane).txs@, 0, final(lane).txs.len() as int),
+        same_outside(old(pending)@, final(pending)@, l),
+        same_outside(old(queued)@, final(queued)@, l),
+        same_outside(old(authorities)@, final(authorities)@, l),
+        is_within(final(pending)@, old(pending)@),
+        is_within(final(queued)@, old(queued)@),
+        is_within(final(authorities)@, old(authorities)@),
+{
+    let mut mined = Vec::new();
+    let ghost whole = *lane;
+    assert(lane.txs@ =~= whole.txs@.skip(0));
+    while lane.txs.len() > 0 && lane.txs[0].nonce < nonce
+        invariant
+            is_sorted(whole.txs@),
+            whole.pending <= whole.txs.len(),
+            pending.wf(base_fee),
+            queued.wf(base_fee),
+            authorities.wf(),
+            lane.nonce == whole.nonce,
+            mined.len() <= whole.txs.len(),
+            lane.txs@ == whole.txs@.skip(mined.len() as int),
+            lane.pending == if whole.pending > mined.len() { whole.pending - mined.len() } else { 0 },
+            forall|i: int| 0 <= i < mined.len() ==> #[trigger] mined@[i] == whole.txs@[i].nonce && mined@[i] < nonce,
+            is_split(pending@, queued@, l, *lane),
+            has_range(authorities@, l, lane.txs@, 0, lane.txs.len() as int),
+            same_outside(old(pending)@, pending@, l),
+            same_outside(old(queued)@, queued@, l),
+            same_outside(old(authorities)@, authorities@, l),
+            is_within(pending@, old(pending)@),
+            is_within(queued@, old(queued)@),
+            is_within(authorities@, old(authorities)@),
+        decreases lane.txs.len(),
+    {
+        let ghost whole_txs = lane.txs@;
+        let ghost count = lane.pending as int;
+        let ghost length = lane.txs.len() as int;
+        proof {
+            lemma_range_remove(pending@, l, lane.txs@, 0, 0, count);
+            lemma_range_remove(queued@, l, lane.txs@, 0, count, length);
+            lemma_range_remove(authorities@, l, lane.txs@, 0, 0, length);
+            lemma_holds_at(pending@, l, lane.txs@, |i: int| 0 <= i < count);
+            lemma_holds_at(queued@, l, lane.txs@, |i: int| count <= i < length);
+            lemma_holds_at(authorities@, l, lane.txs@, |i: int| 0 <= i < length);
+            assert(whole.txs@.skip(mined.len() as int).remove(0) =~= whole.txs@.skip(mined.len() + 1));
+        }
+        let gone = lane.txs.remove(0);
+        let key = TxKey::Lane(l, gone.nonce);
+        assert(whole_txs[0] == gone);
+        authorities.remove(Ghost(key), &gone.tx);
+        if lane.pending > 0 {
+            assert(queued@.remove(key) =~= queued@);
+            pending.remove(key, &gone.tx, gone.id, base_fee);
+            lane.pending = lane.pending - 1;
+        } else {
+            assert(pending@.remove(key) =~= pending@);
+            queued.remove(key, &gone.tx, gone.id, base_fee);
+            proof {
+                lemma_holds(
+                    queued@,
+                    l,
+                    lane.txs@,
+                    |i: int| count - (if 0int < count { 1int } else { 0 }) <= i < length - 1,
+                    |i: int| 0 <= i < lane.txs.len(),
+                );
+            }
+        }
+        mined.push(gone.nonce);
+        assert(is_split(pending@, queued@, l, *lane)) by {
+            reveal(holds);
+        }
+        assert(has_range(authorities@, l, lane.txs@, 0, lane.txs.len() as int)) by {
+            reveal(holds);
+        }
+    }
+    mined
+}
+
+proof fn lemma_reached_after<A>(whole: Lane<A>, rest: Lane<A>, count: int, i: int)
+    requires
+        whole.wf(),
+        whole.nonce <= rest.nonce,
+        0 <= count <= whole.txs.len(),
+        rest.txs@ == whole.txs@.skip(count),
+        forall|j: int| 0 <= j < count ==> (#[trigger] whole.txs@[j]).nonce < rest.nonce,
+        0 <= i < rest.txs.len(),
+        i + count < whole.pending,
+    ensures
+        is_reached(rest.txs@, rest.nonce, i),
+{
+    assert(is_reached(whole.txs@, whole.nonce, i + count));
+    assert forall|n: u64| rest.nonce <= n <= rest.txs@[i].nonce implies #[trigger] has_nonce(rest.txs@, n) by {
+        assert(has_nonce(whole.txs@, n));
+        let j = choose|j: int| 0 <= j < whole.txs.len() && (#[trigger] whole.txs@[j]).nonce == n;
+        assert(rest.txs@[j - count].nonce == n);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_mined<L, A>(
+    before: Pool<L, A>,
+    after: Pool<L, A>,
+    l: L,
+    whole: Lane<A>,
+    rest: Lane<A>,
+    txs: Map<TxKey<L>, PooledTx<A>>,
+    mined: Seq<u64>,
+)
+    requires
+        lane_matches(before, l, whole),
+        after == before.set_nonce(l, rest.nonce),
+        forall|other: L| #[trigger] before.nonces.contains_key(other) ==> exists|n: u64| #[trigger]
+            before.txs.contains_key(TxKey::Lane(other, n)),
+        mined.len() <= whole.txs.len(),
+        rest.txs@ == whole.txs@.skip(mined.len() as int),
+        forall|i: int| 0 <= i < mined.len() ==> #[trigger] mined[i] == whole.txs@[i].nonce && mined[i] < rest.nonce,
+        rest.txs.len() > 0 ==> rest.txs@[0].nonce >= rest.nonce,
+        has_range(txs, l, rest.txs@, 0, rest.txs.len() as int),
+        same_outside(before.txs, txs, l),
+        is_within(txs, before.txs),
+    ensures
+        is_sorted(rest.txs@),
+        after.txs == txs,
+        same_other_lanes(before, after, l),
+        rest.txs.len() > 0 ==> after.nonces.contains_key(l) && after.nonces[l] == rest.nonce,
+        rest.txs.len() == 0 ==> !after.nonces.contains_key(l),
+        forall|n: u64| #[trigger] after.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(rest.txs@, n),
+        forall|i: int| 0 <= i < rest.txs.len() ==> after.txs[TxKey::Lane(l, (#[trigger] rest.txs@[i]).nonce)]
+            == pooled(rest.txs@[i]),
+        lists(mined, l, |key: TxKey<L>| before.txs.contains_key(key) && key->Lane_1 < rest.nonce),
+        forall|j: int| 0 <= j < mined.len() ==> (#[trigger] whole.txs@[j]).nonce < rest.nonce,
+{
+    let count = mined.len() as int;
+    assert forall|i: int| 0 <= i < rest.txs.len() implies #[trigger] rest.txs@[i] == whole.txs@[i + count] by {}
+    assert forall|j: int| 0 <= j < count implies (#[trigger] whole.txs@[j]).nonce < rest.nonce by {
+        assert(mined[j] < rest.nonce);
+    }
+    assert forall|i: int| 0 <= i < rest.txs.len() implies (#[trigger] rest.txs@[i]).nonce >= rest.nonce by {
+        if i > 0 {
+            assert(whole.txs@[count].nonce < whole.txs@[i + count].nonce);
+        }
+        assert(rest.txs@[0] == whole.txs@[count]);
+    }
+    lemma_holds_at(txs, l, rest.txs@, |i: int| 0 <= i < rest.txs.len());
+    assert forall|n: u64| #[trigger] txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(rest.txs@, n) by {
+        reveal(holds);
+    }
+    assert forall|n: u64| #[trigger] has_nonce(rest.txs@, n) <==> has_nonce(whole.txs@, n) && n >= rest.nonce by {
+        if has_nonce(whole.txs@, n) && n >= rest.nonce {
+            let j = choose|j: int| 0 <= j < whole.txs.len() && (#[trigger] whole.txs@[j]).nonce == n;
+            assert(rest.txs@[j - count].nonce == n);
+        }
+        if has_nonce(rest.txs@, n) {
+            let i = choose|i: int| 0 <= i < rest.txs.len() && (#[trigger] rest.txs@[i]).nonce == n;
+            assert(whole.txs@[i + count].nonce == n);
+        }
+    }
+    assert(after.txs =~= txs) by {
+        assert forall|key: TxKey<L>| #[trigger] after.txs.contains_key(key) <==> txs.contains_key(key) by {
+            if in_lane(key, l) {
+                let n = key->Lane_1;
+                assert(key == TxKey::Lane(l, n));
+                assert(before.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(whole.txs@, n));
+                assert(txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(rest.txs@, n));
+            }
+        }
+    }
+    assert forall|other: L| #[trigger] before.nonces.contains_key(other) && other != l implies after.nonces.contains_key(
+        other,
+    ) by {
+        let n = choose|n: u64| #[trigger] before.txs.contains_key(TxKey::Lane(other, n));
+        assert(txs.contains_key(TxKey::Lane(other, n)));
+        assert(after.txs.contains_key(TxKey::Lane(other, n)));
+    }
+    if rest.txs.len() > 0 {
+        assert(has_nonce(rest.txs@, rest.txs@[0].nonce));
+        assert(after.txs.contains_key(TxKey::Lane(l, rest.txs@[0].nonce)));
+    }
+    assert forall|i: int, j: int| 0 <= i < j < mined.len() implies mined[i] < mined[j] by {
+        assert(whole.txs@[i].nonce < whole.txs@[j].nonce);
+    }
+    assert forall|n: u64| #[trigger] mined.contains(n) <==> before.txs.contains_key(TxKey::Lane(l, n)) && n < rest.nonce by {
+        assert(before.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(whole.txs@, n));
+        if mined.contains(n) {
+            let i = mined.index_of(n);
+            assert(whole.txs@[i].nonce == n);
+        }
+        if has_nonce(whole.txs@, n) && n < rest.nonce {
+            let j = choose|j: int| 0 <= j < whole.txs.len() && (#[trigger] whole.txs@[j]).nonce == n;
+            if j >= count {
+                assert(rest.txs@[j - count].nonce == n);
+            }
+            assert(mined[j] == n);
+        }
+    }
+}
+
+proof fn lemma_connected<L, A>(
+    before: Pool<L, A>,
+    after: Pool<L, A>,
+    l: L,
+    whole: Lane<A>,
+    lane: Lane<A>,
+    count: int,
+    promoted: Seq<u64>,
+)
+    requires
+        lane_matches(before, l, whole),
+        lane.txs.len() > 0 ==> lane_matches(after, l, lane),
+        forall|n: u64| #[trigger] after.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(lane.txs@, n),
+        0 <= count <= whole.txs.len(),
+        lane.txs@ == whole.txs@.skip(count),
+        lists_nonces(
+            promoted,
+            lane.txs@,
+            |i: int| (if whole.pending > count { whole.pending - count } else { 0 }) <= i < lane.pending,
+        ),
+    ensures
+        lists(promoted, l, |key: TxKey<L>| is_promoted(before, after, key)),
+{
+    lemma_is_pending(before, l, whole);
+    if lane.txs.len() > 0 {
+        lemma_is_pending(after, l, lane);
+    }
+    assert forall|n: u64| #[trigger] promoted.contains(n) <==> is_promoted(before, after, TxKey::Lane(l, n)) by {
+        assert(after.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(lane.txs@, n));
+        if has_nonce(lane.txs@, n) {
+            let i = choose|i: int| 0 <= i < lane.txs.len() && (#[trigger] lane.txs@[i]).nonce == n;
+            assert(lane.txs@[i] == whole.txs@[i + count]);
+            assert(has_nonce(whole.txs@, n));
+            assert(before.txs.contains_key(TxKey::Lane(l, n)));
+            assert(before.is_pending(TxKey::Lane(l, whole.txs@[i + count].nonce)) <==> i + count < whole.pending);
+            assert(after.is_pending(TxKey::Lane(l, lane.txs@[i].nonce)) <==> i < lane.pending);
+            assert(promoted.contains(lane.txs@[i].nonce) || !promoted.contains(lane.txs@[i].nonce));
+        }
+    }
+}
+
+} // verus!
