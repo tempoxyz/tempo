@@ -5,34 +5,34 @@ use vstd::prelude::*;
 
 verus! {
 
-pub struct LaneTx<A> {
+pub struct LaneTx<Address> {
     pub nonce: u64,
     pub id: u64,
-    pub tx: Tx<A>,
+    pub tx: Tx<Address>,
 }
 
-pub struct Lane<A> {
+pub struct Lane<Address> {
     /// The next nonce to execute.
     pub nonce: u64,
     /// How many of the transactions are pending.
     pub pending: usize,
-    pub txs: Vec<LaneTx<A>>,
+    pub txs: Vec<LaneTx<Address>>,
 }
 
-pub open spec fn is_sorted<A>(txs: Seq<LaneTx<A>>) -> bool {
+pub open spec fn is_sorted<Address>(txs: Seq<LaneTx<Address>>) -> bool {
     forall|i: int, j: int| 0 <= i < j < txs.len() ==> (#[trigger] txs[i]).nonce < (#[trigger] txs[j]).nonce
 }
 
-pub open spec fn has_nonce<A>(txs: Seq<LaneTx<A>>, nonce: u64) -> bool {
+pub open spec fn has_nonce<Address>(txs: Seq<LaneTx<Address>>, nonce: u64) -> bool {
     exists|i: int| 0 <= i < txs.len() && (#[trigger] txs[i]).nonce == nonce
 }
 
 /// No nonce is missing between the lane's next one and this transaction.
-pub open spec fn is_reached<A>(txs: Seq<LaneTx<A>>, next: u64, i: int) -> bool {
+pub open spec fn is_reached<Address>(txs: Seq<LaneTx<Address>>, next: u64, i: int) -> bool {
     forall|n: u64| next <= n <= txs[i].nonce ==> #[trigger] has_nonce(txs, n)
 }
 
-impl<A> Lane<A> {
+impl<Address> Lane<Address> {
     pub open spec fn wf(self) -> bool {
         &&& is_sorted(self.txs@)
         &&& self.pending <= self.txs.len()

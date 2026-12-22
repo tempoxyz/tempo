@@ -27,7 +27,7 @@ mod subpool;
 pub use pool::PoolCore;
 pub use spec::{Added, Limits, NonceUpdate, Reject, SubPoolLimit, Tx, TxKey};
 
-impl<L, A, S> std::fmt::Debug for PoolCore<L, A, S> {
+impl<SequenceId, Address, S> std::fmt::Debug for PoolCore<SequenceId, Address, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PoolCore").finish_non_exhaustive()
     }
