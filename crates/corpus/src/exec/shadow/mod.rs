@@ -192,16 +192,8 @@ impl ShadowReplayer {
         shadow.apply(&shadow_pre)?;
 
         for (index, record) in executed.transactions.iter().enumerate() {
-            let run = |config, view| {
-                block::run_standalone_recording(
-                    config,
-                    block,
-                    view,
-                    record.ordinal,
-                    index,
-                    &record.before,
-                )
-            };
+            let run =
+                |config, view| block::run_standalone_recording(config, block, view, index, record);
             let tx = match run(&self.shadow_config, &shadow) {
                 Ok((candidate, _)) if candidate == *record => TxEvidence::Same,
                 Err(error) if watched.is_empty() => TxEvidence::Failed(error),
@@ -219,9 +211,8 @@ impl ShadowReplayer {
                             &self.real_config,
                             block,
                             db,
-                            record.ordinal,
                             index,
-                            &record.before,
+                            record,
                         )?;
                         evidence.record_touches(index, keys, &record.delta, watched);
                         replay
@@ -379,9 +370,7 @@ impl Evidence {
         }
         keys.accounts
             .retain(|address| watched.contains_key(address));
-        if !keys.accounts.is_empty() {
-            self.touched.insert(index, keys.accounts);
-        }
+        self.touched.insert(index, keys.accounts);
     }
 
     fn fail(mut self, boundary: Boundary, error: eyre::Report) -> Self {

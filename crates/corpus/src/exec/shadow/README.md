@@ -16,21 +16,17 @@ than a finding.
 
 ## Watching contracts
 
-`--shadow-last N` selects up to the last N published blocks. Repeat `--shadow-contract`
-or supply comma-separated addresses to shadow only blocks whose canonical witness
-includes a watched address, including internal reads and newly created contracts.
+`--shadow-last N` selects up to the last N published blocks. `--shadow-contract`, repeated or
+comma-separated, shadows only blocks whose canonical witness includes a watched address,
+including internal reads and newly created contracts.
 
-`--shadow-report PATH` writes JSON before `--fail-on-findings` takes effect. Each block
-counts once in `blocks` and once per watched address touched in `contracts`. All zeros
-mean no coverage. State differences count at the changed address, including writes
-only the candidate made. A transaction finding or incomplete comparison also applies
-to watched addresses that transaction read or changed canonically. Each address takes
-its worst verdict. Skipped header checks count as expected for all watched addresses.
-A failed block boundary affects all watched addresses in that block. Uncaptured
-state is inconclusive and other execution failures are findings.
-
-With a filter, the worst watched verdict determines the block count and strict exit
-status. Unfiltered replay still reports every transaction and both block boundaries.
+`--shadow-report PATH` writes JSON before `--fail-on-findings` takes effect. Each block counts
+once in `blocks` and once per watched address touched in `contracts`. All zeros mean no coverage.
+State differences count at the changed address, including writes only the candidate made. A
+transaction finding or incomplete comparison also applies to watched addresses that transaction
+read or changed canonically. Skipped header checks and failed block boundaries apply to every
+watched address. Each address takes its worst verdict, and the worst watched verdict determines
+the block count and strict exit status.
 
 ## Execution model
 

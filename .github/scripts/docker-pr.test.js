@@ -39,14 +39,14 @@ for (const [workflow, prefix] of [
     assert.ok(step.includes('BRANCH_NAME: ${{ github.head_ref || github.ref_name }}'));
     const script = step.split('          script: |\n')[1].split('\n')
       .map(line => line.replace(/^ {12}/, '')).join('\n');
-    const requests = [{ number: '' }, { number: '123' }];
-    if (workflow === 'docker.yml') {
-      const compat = 'b'.repeat(40);
-      requests.push({ number: '123', compat }, { number: '', compat },
-        { number: '123', compat, nightly: true }, { number: '123', compat: 'a'.repeat(40) });
-    }
+    const compat = 'b'.repeat(40);
+    const requests = [{ number: '' }, { number: '123' }, ...(workflow === 'docker.yml' ? [
+      { number: '123', compat }, { number: '', compat, error: /Compat requires/ },
+      { number: '123', compat, nightly: true, error: /Compat requires/ },
+      { number: '123', compat: 'a'.repeat(40), error: /PR head changed/ },
+    ] : [])];
     for (const branch of ['main', 'feature/nested', 'v1.2.3', '123/merge']) {
-      for (const { number, compat, nightly } of requests) {
+      for (const { number, compat, nightly, error } of requests) {
         const outputs = {};
         let lookups = 0;
         const summary = { addHeading() { return this; }, addTable() { return this; }, async write() {} };
@@ -61,12 +61,9 @@ for (const [workflow, prefix] of [
             } } };
           } } } },
         });
-        if (compat && (branch !== 'main' || !number || nightly)) {
-          await assert.rejects(result, /Compat requires/);
-          continue;
-        }
-        if (compat && compat !== 'b'.repeat(40)) {
-          await assert.rejects(result, /PR head changed/);
+        const rejection = compat && branch !== 'main' ? /Compat requires/ : error;
+        if (rejection) {
+          await assert.rejects(result, rejection);
           continue;
         }
         await result;
@@ -283,57 +280,34 @@ test('a lost dispatch response never overwrites an early lifecycle report', asyn
   assert.ok(step.includes("steps.build.outputs.dispatch-started != 'true'"));
 });
 
-for (const [command, workflow, nightly = false] of [
-  ['/docker', 'docker.yml'], ['/docker profiling', 'docker-profiling.yml'],
-  ['/docker nightly', 'docker.yml', true],
-  [' \n/docker\n ', 'docker.yml'],
+for (const [options, workflow, inputs = { request_id: '321' }] of [
+  [{ command: '/docker' }, 'docker.yml'], [{ command: '/docker profiling' }, 'docker-profiling.yml'],
+  [{ command: '/docker nightly' }, 'docker.yml', { request_id: '321', nightly: 'true' }],
+  [{ command: ' \n/docker\n ' }, 'docker.yml'],
+  [{ label: 'compat' }, 'docker.yml', { compat_sha: 'b'.repeat(40) }],
 ]) {
-  test(`${command.trim()} dispatches the trusted workflow`, async () => {
-    const f = fixture({ command });
+  test(`${JSON.stringify(options)} dispatches the trusted workflow`, async () => {
+    const requester = options.label ? 'labeler' : 'comment-author';
+    const f = fixture(options);
     await f.run();
     assert.deepEqual(f.calls.map(call => call.method), ['membership', 'pull', 'membership', 'permission', 'pull', 'dispatch']);
-    assert.deepEqual(f.calls.filter(call => call.method === 'membership').map(call => call.args.username), ['comment-author', 'pr-author']);
+    assert.deepEqual(f.calls.filter(call => call.method === 'membership').map(call => call.args.username), [requester, 'pr-author']);
     const dispatch = JSON.parse(JSON.stringify(f.calls.find(call => call.method === 'dispatch').args));
     assert.equal(dispatch.workflow_id, workflow);
     assert.equal(dispatch.ref, 'main');
-    assert.deepEqual(dispatch.inputs, { pr_number: '123', request_id: '321', ...(nightly ? { nightly: 'true' } : {}) });
+    assert.deepEqual(dispatch.inputs, { pr_number: '123', ...inputs });
     assert.equal(dispatch.return_run_details, true);
-    assert.equal(f.calls.find(call => call.method === 'permission').args.username, 'comment-author');
+    assert.equal(f.calls.find(call => call.method === 'permission').args.username, requester);
+    assert.equal(f.commentCalls.length, options.label ? 0 : 1);
     assert.deepEqual(f.links, ['https://github.com/tempoxyz/tempo/actions/runs/456']);
     assert.equal(f.outputs['run-id'], '456');
   });
 }
 
-test('compat checks the labeler and PR author before dispatching on main', async () => {
-  const f = fixture({ label: 'compat' });
-  await f.run();
-  assert.deepEqual(f.calls.filter(c => c.method === 'membership').map(c => c.args.username), ['labeler', 'pr-author']);
-  assert.equal(f.calls.find(c => c.method === 'permission').args.username, 'labeler');
-  const { args } = f.calls.find(c => c.method === 'dispatch');
-  assert.equal(args.workflow_id, 'docker.yml');
-  assert.equal(args.ref, 'main');
-  assert.deepEqual({ ...args.inputs }, { pr_number: '123', compat_sha: 'b'.repeat(40) });
-  assert.equal(f.commentCalls.length, 0);
-});
-
-test('compat rejects a push between labeling and dispatch', async () => {
-  const f = fixture({ label: 'compat', labeledSha: 'a'.repeat(40) });
-  await assert.rejects(f.run(), /PR head changed/);
-  assert.ok(!f.calls.some(c => c.method === 'dispatch'));
-});
-
-for (const options of [{ permission: 'triage' }, { commenterStatus: 403 }, { authorStatus: 403 }, { repo: 'fork/tempo' }]) {
-  test(`reject unauthorized compat request: ${JSON.stringify(options)}`, async () => {
-    const f = fixture({ label: 'compat', ...options });
-    await assert.rejects(f.run());
-    assert.ok(!f.calls.some(c => c.method === 'dispatch'));
-  });
-}
-
 for (const who of ['commenter', 'author']) {
-  for (const status of [200, 403, 404]) {
-    test(`${who} membership status ${status} blocks dispatch even with admin access`, async () => {
-      const f = fixture({ permission: 'admin', [`${who}Status`]: status });
+  for (const [status, label] of [[200], [403], [404], [403, 'compat']]) {
+    test(`${label ?? 'comment'}: ${who} membership status ${status} blocks dispatch even with admin access`, async () => {
+      const f = fixture({ label, permission: 'admin', [`${who}Status`]: status });
       await assert.rejects(f.run(), /not a member of tempoxyz/);
       assert.ok(!f.calls.some(call => call.method === 'permission' || call.method === 'dispatch'));
     });
@@ -350,9 +324,9 @@ for (const who of ['commenter', 'author']) {
   });
 }
 
-for (const permission of ['read', 'triage', 'none']) {
-  test(`${permission} access cannot queue a build request`, async () => {
-    const f = fixture({ permission });
+for (const options of [{ permission: 'read' }, { permission: 'triage' }, { permission: 'none' }, { label: 'compat', permission: 'triage' }]) {
+  test(`${JSON.stringify(options)} cannot queue a build request`, async () => {
+    const f = fixture(options);
     await assert.rejects(f.run(), /write access/);
     assert.deepEqual(f.calls.map(call => call.method), ['membership', 'pull', 'membership', 'permission']);
   });
@@ -366,10 +340,13 @@ for (const permission of ['maintain', 'admin']) {
   });
 }
 
-for (const options of [{ state: 'closed' }, { repo: 'contributor/tempo' }, { deleted: true }]) {
+for (const { error = /open PR with a branch in this repository/, ...options } of [
+  { state: 'closed' }, { repo: 'contributor/tempo' }, { deleted: true }, { label: 'compat', repo: 'fork/tempo' },
+  { label: 'compat', labeledSha: 'a'.repeat(40), error: /PR head changed/ },
+]) {
   test(`reject unsupported PR: ${JSON.stringify(options)}`, async () => {
     const f = fixture(options);
-    await assert.rejects(f.run(), /open PR with a branch in this repository/);
+    await assert.rejects(f.run(), error);
     assert.ok(!f.calls.some(call => call.method === 'dispatch'));
   });
 }

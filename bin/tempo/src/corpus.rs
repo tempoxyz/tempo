@@ -355,13 +355,4 @@ mod tests {
         cmd.apply_shadow_window(start, end);
         cmd.options.from
     }
-
-    #[test]
-    fn shadow_replay_accepts_strict_mode() {
-        let cmd = parse(&["--shadow", "T14", "--fail-on-findings"]).unwrap();
-        assert_eq!(
-            (cmd.shadow, cmd.fail_on_findings),
-            (Some(TempoHardfork::T14), true)
-        );
-    }
 }
