@@ -15,7 +15,7 @@ use crate::{
         WEBAUTHN_VERIFY_GAS,
     },
 };
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 use alloy_consensus::crypto::RecoveryError;
 use alloy_eips::eip7623::{STANDARD_TOKEN_COST, tokens_in_calldata};
 use alloy_primitives::{Address, B256, Bytes, FixedBytes, Signature, keccak256};
@@ -664,17 +664,24 @@ impl KeychainSignature {
         Ok(key_id)
     }
 
-    /// For RPC serialization of a signature that has no verified key ID yet: a copy whose `keyId` is
-    /// the key it names (its public key's address or a configurable delegate's account) without
-    /// verifying it. `None` otherwise, and for secp256k1, which names no key.
+    /// Returns this signature as RPC responses serialize it, with its `keyId` set.
     ///
-    /// The copy's key ID is unverified, so it must not be used to validate a transaction.
-    pub(crate) fn with_unverified_key_id(&self) -> Option<Self> {
+    /// Verifying is too slow to run on every RPC read, so without a verified key ID this returns a
+    /// copy that reports the key the signature names: its public key's address or a configurable
+    /// delegate's account. The copy's key ID is unverified, so it must not be used to validate a
+    /// transaction.
+    ///
+    /// A secp256k1 signature names no key, so its key ID is recovered and cached on `self`. If that
+    /// fails, the signature serializes without `keyId`.
+    pub(crate) fn with_maybe_optimistic_key_id(&self, sig_hash: &B256) -> Cow<'_, Self> {
         if self.cached_key_id.get().is_some() {
-            return None;
+            return Cow::Borrowed(self);
         }
         let key_id = match &self.signature {
-            AccountSignature::Primitive(PrimitiveSignature::Secp256k1(_)) => return None,
+            AccountSignature::Primitive(PrimitiveSignature::Secp256k1(_)) => {
+                let _ = self.key_id(sig_hash);
+                return Cow::Borrowed(self);
+            }
             AccountSignature::Primitive(PrimitiveSignature::P256(signature)) => {
                 derive_p256_address(&signature.pub_key_x, &signature.pub_key_y)
             }
@@ -692,7 +699,7 @@ impl KeychainSignature {
         let copy = self.clone();
         #[allow(clippy::useless_conversion)]
         let _ = copy.cached_key_id.set(key_id.into());
-        Some(copy)
+        Cow::Owned(copy)
     }
 
     /// Returns true if this is a legacy V1 keychain signature.
@@ -2066,9 +2073,9 @@ pub(crate) mod tests {
             signed.populate_secp256k1_key_id();
             signed.signature().as_keychain().unwrap().clone()
         };
-        let named_key_id = |keychain: &KeychainSignature| {
-            let named = keychain.with_unverified_key_id()?;
-            named.cached_key_id.get().copied()
+        let rpc_key_id = |keychain: &KeychainSignature| {
+            let keychain = keychain.with_maybe_optimistic_key_id(&tx.signature_hash());
+            keychain.cached_key_id.get().copied()
         };
 
         let (signer, owner) = generate_secp256k1_keypair();
@@ -2090,7 +2097,7 @@ pub(crate) mod tests {
         );
         assert_eq!(keychain.cached_key_id.get(), None);
         let key_id = derive_p256_address(&pub_key_x, &pub_key_y);
-        assert_eq!(named_key_id(&keychain), Some(key_id));
+        assert_eq!(rpc_key_id(&keychain), Some(key_id));
 
         let account = Address::repeat_byte(0x77);
         let config = ConfigurableAccountConfig {
@@ -2101,7 +2108,7 @@ pub(crate) mod tests {
         };
         let delegate = ConfigurableAccountSignature::try_new(account, config, vec![secp256k1]);
         assert_eq!(
-            named_key_id(&populated(delegate.unwrap().into())),
+            rpc_key_id(&populated(delegate.unwrap().into())),
             Some(account)
         );
     }

@@ -1,6 +1,6 @@
 use super::{
     configurable_account::ConfigurableAccountSignature,
-    tempo_transaction::{SignatureType, TEMPO_TX_TYPE_ID, TempoTransaction},
+    tempo_transaction::{TEMPO_TX_TYPE_ID, TempoTransaction},
     tt_signature::{PrimitiveSignature, TempoSignature},
     unique_tx_identifier_from_signable,
 };
@@ -341,12 +341,8 @@ impl AASigned {
     /// Does nothing for other signature types, which name their key and serialize it unverified. A
     /// failed recovery caches nothing, and the transaction then serializes without `keyId`.
     pub fn populate_secp256k1_key_id(&self) {
-        if self
-            .signature
-            .as_keychain()
-            .is_some_and(|keychain| keychain.signature.signature_type() == SignatureType::Secp256k1)
-        {
-            let _ = self.access_key_id();
+        if let Some(keychain) = self.signature.as_keychain() {
+            let _ = keychain.with_maybe_optimistic_key_id(&self.signature_hash());
         }
     }
 
@@ -550,21 +546,13 @@ mod serde_impl {
         where
             S: Serializer,
         {
-            // Verifying is too slow to run on every RPC read, so an unverified keychain signature
-            // serializes the key ID it names from a copy, leaving this signature's verified cache
-            // empty. A secp256k1 signature names no key, so it recovers and caches its key ID.
             let signature = match self
                 .signature
                 .as_keychain()
-                .and_then(|keychain_signature| keychain_signature.with_unverified_key_id())
+                .map(|keychain| keychain.with_maybe_optimistic_key_id(&self.signature_hash()))
             {
-                Some(keychain_signature) => {
-                    Cow::Owned(TempoSignature::Keychain(keychain_signature))
-                }
-                None => {
-                    self.populate_secp256k1_key_id();
-                    Cow::Borrowed(&self.signature)
-                }
+                Some(Cow::Owned(keychain)) => Cow::Owned(TempoSignature::Keychain(keychain)),
+                _ => Cow::Borrowed(&self.signature),
             };
             AASignedHelper {
                 tx: Cow::Borrowed(&self.tx),
