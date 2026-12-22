@@ -364,6 +364,18 @@ pub(crate) mod marshal {
         Ok(())
     }
 
+    /// Selects the first archived finalization certificate as marshal's startup
+    /// floor, or genesis if the archive is empty.
+    ///
+    /// When marshal installs a floor at height `H`, it delivers block `H` but
+    /// skips its ancestors. Validators backfill from local storage, so every
+    /// block after the execution layer's finalized tip through `H` must be
+    /// available locally.
+    ///
+    /// A node syncing from genesis can crash after storing a block and its
+    /// certificate but before fetching the block's parent. Restarting in
+    /// validator mode with that gap is unsupported. Use follow mode to sync
+    /// from genesis.
     async fn start_from_finalized_floor<TContext>(
         archive: &immutable::Archive<TContext, Digest, Certificate>,
         execution_node: &TempoFullNode,
