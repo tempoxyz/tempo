@@ -423,12 +423,15 @@ fn liar_is_asked_once(seed: u64) {
     }
 }
 
-/// A liar that a follower grafted before it knew anyone else is pruned as soon
-/// as it announces instead of pushing, and disconnected when it does not
-/// confirm.
+/// A liar that a follower grafted before it knew anyone else has four seconds
+/// to push its first certificate. Until then the follower asks the honest
+/// peers for the rounds they announce. The liar is then pruned for announcing
+/// instead of pushing, and disconnected when it does not confirm.
 #[test_matrix([0, 1, 2, 3, 5])]
 fn liar_that_was_grafted_is_disconnected(seed: u64) {
-    const ROUNDS: u64 = 10;
+    const ROUNDS: u64 = 20;
+    /// The round by which the liar is pruned and an honest peer pushes.
+    const PRUNED_BY: u64 = 10;
     let observations = with_adversary(seed, Adversary::Liar, true, ROUNDS);
 
     assert_eq!(observations.penalized, []);
@@ -437,8 +440,16 @@ fn liar_that_was_grafted_is_disconnected(seed: u64) {
         every_follower_and_the_adversary(),
     );
     for follower in 1..5 {
-        assert!(observations.lag(follower, 4..=ROUNDS) < Duration::from_millis(500));
-        assert_eq!(observations.requested.get(&follower), None);
+        // While the liar is the parent, a round waits to be asked for, and
+        // an honest peer answers one request a second.
+        assert!(observations.lag(follower, 4..=PRUNED_BY) < Duration::from_secs(3));
+        assert!(observations.lag(follower, PRUNED_BY..=ROUNDS) < Duration::from_millis(500));
+        let requested = observations.requested.get(&follower).copied();
+        assert!(
+            requested.unwrap_or_default() <= 8,
+            "follower {follower} asked {requested:?} times"
+        );
+        assert_eq!(observations.grafted[&follower].len(), 2);
     }
 }
 
@@ -684,6 +695,40 @@ fn follower_that_gets_a_scheme_late_reaches_the_tip_of_a_chain_that_stopped(
             "the follower reached the tip",
         );
         let observations = simulation.finish();
+        assert_eq!(observations.penalized, []);
+        assert_eq!(observations.disconnected, []);
+    });
+}
+
+/// A follower's only link takes up to 1.5 seconds each way. Its graft reaches
+/// the validator after later rounds were announced, and the first pushed
+/// certificate arrives a round trip after the graft. The follower keeps its
+/// parent meanwhile and receives every later round from it.
+#[test_matrix([0, 1], [800, 1_500])]
+fn follower_on_a_slow_link_keeps_its_parent(seed: u64, latency: u64) {
+    const ROUNDS: u64 = 30;
+    // The rounds published while the first announcement and the graft are on
+    // their way are not pushed.
+    let missed = 2 * latency / 500 + 1;
+    deterministic::Runner::seeded(seed).start(|context| async move {
+        let mut simulation = Simulation::new(context, 2, BLS).await;
+        let validator = simulation.validator().await;
+        let follower = simulation.follower().await;
+        simulation
+            .connect(validator, follower, Duration::from_millis(latency))
+            .await;
+
+        simulation.produce(1..=ROUNDS).await;
+        simulation.sleep(Duration::from_secs(2)).await;
+        let observations = simulation.finish();
+
+        assert_eq!(observations.grafted[&follower].len(), 1);
+        assert_eq!(observations.requested.get(&follower), None);
+        let verified = observations.verified[&follower].len() as u64;
+        assert!(
+            verified >= ROUNDS - missed,
+            "the follower verified {verified} of {ROUNDS} rounds"
+        );
         assert_eq!(observations.penalized, []);
         assert_eq!(observations.disconnected, []);
     });

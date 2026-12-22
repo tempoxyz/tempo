@@ -1698,11 +1698,12 @@ fn silent_parent_is_still_pruned_for_announcing() {
         );
         assert_eq!(metric(&context, "gossip_requests_unanswered_total"), 1);
 
+        // The graft is a second old, and the peer has four to push.
         say(&rig, peer(2), wire::Message::Announce(round(8))).await;
-        context.sleep(Duration::from_millis(400)).await;
+        context.sleep(Duration::from_millis(3_100)).await;
         assert_eq!(heard(&mut rig, peer(2)).last(), Some(&wire::Message::Prune));
 
-        context.sleep(Duration::from_secs(2)).await;
+        context.sleep(Duration::from_secs(4)).await;
         assert_eq!(rig.peer_control.disconnected(), [peer(2)]);
         assert!(rig.peer_control.penalized().is_empty());
     });
@@ -1864,10 +1865,69 @@ fn parent_that_announces_instead_of_pushing_is_pruned() {
         assert_eq!(metric(&context, "gossip_parent_present"), 0);
         assert!(rig.peer_control.disconnected().is_empty());
 
-        context.sleep(Duration::from_secs(2)).await;
+        context.sleep(Duration::from_secs(4)).await;
         wait_until(&context, || !rig.peer_control.disconnected().is_empty()).await;
         assert_eq!(rig.peer_control.disconnected(), [peer(1)]);
         assert!(rig.peer_control.penalized().is_empty());
+    });
+}
+
+/// A parent announces the rounds it publishes before the graft reaches it, and
+/// its first certificate takes a round trip to arrive. Over a slow link that
+/// is longer than the 300 ms an announcer has, and the parent is kept. Once
+/// it has pushed, the graft does not explain an announcement any more.
+#[test_traced]
+fn parent_that_announced_before_the_graft_reached_it_is_kept() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        graft(&context, &mut rig, peer(1)).await;
+
+        context.sleep(Duration::from_millis(500)).await;
+        say(&rig, peer(1), wire::Message::Announce(round(2))).await;
+        // 3.8 seconds after the graft.
+        context.sleep(Duration::from_millis(3_300)).await;
+        assert_eq!(heard(&mut rig, peer(1)), [wire::Message::Graft]);
+
+        rig.sink.answer(Ok(()));
+        push(&rig, peer(1), 2).await;
+        wait_until(&context, || rig.sink.requests().last() == Some(&round(2))).await;
+        context.sleep(Duration::from_secs(1)).await;
+        assert_eq!(heard(&mut rig, peer(1)), [wire::Message::Graft]);
+        assert_eq!(metric(&context, "gossip_parent_present"), 1);
+
+        say(&rig, peer(1), wire::Message::Announce(round(3))).await;
+        context.sleep(Duration::from_millis(300)).await;
+        wait_until(&context, || rig.relayed(peer(1)).len() == 2).await;
+        assert_eq!(
+            heard(&mut rig, peer(1)),
+            [wire::Message::Graft, wire::Message::Prune]
+        );
+        assert!(rig.peer_control.disconnected().is_empty());
+    });
+}
+
+/// A parent that announces and has pushed nothing four seconds after the
+/// graft is pruned.
+#[test_traced]
+fn parent_that_never_pushes_is_pruned_four_seconds_after_the_graft() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let mut rig = start(&mut context);
+        graft(&context, &mut rig, peer(1)).await;
+
+        context.sleep(Duration::from_millis(500)).await;
+        say(&rig, peer(1), wire::Message::Announce(round(2))).await;
+        context.sleep(Duration::from_millis(3_300)).await;
+        say(&rig, peer(1), wire::Message::Announce(round(3))).await;
+        context.sleep(Duration::from_millis(100)).await;
+        assert_eq!(heard(&mut rig, peer(1)), [wire::Message::Graft]);
+
+        context.sleep(Duration::from_millis(100)).await;
+        wait_until(&context, || rig.relayed(peer(1)).len() == 2).await;
+        assert_eq!(
+            heard(&mut rig, peer(1)),
+            [wire::Message::Graft, wire::Message::Prune]
+        );
+        assert_eq!(metric(&context, "gossip_parent_present"), 0);
     });
 }
 
@@ -2462,7 +2522,7 @@ fn unconfirmed_prune_closes_the_session_it_was_sent_on() {
         rig.connect(peer(1));
         let replacement = rig.session(peer(1));
         assert_ne!(replacement, pruned);
-        context.sleep(Duration::from_secs(2)).await;
+        context.sleep(Duration::from_secs(4)).await;
         drop(release);
 
         wait_until(&context, || !rig.peer_control.closed().is_empty()).await;

@@ -64,7 +64,7 @@ use tracing::debug;
 use super::{
     CertificateError, CertificateMailbox, Marshal,
     ingress::Message,
-    link::{Choked, Link},
+    link::{Choked, Link, Source},
     metrics::{Metrics, Receipt},
 };
 use crate::utils::OptionFuture;
@@ -113,7 +113,18 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(1);
 const STRIKES: u8 = 3;
 
 /// How long a pruned peer has to confirm with `Choke`.
-const CHOKE_WITHIN: Duration = Duration::from_secs(2);
+///
+/// This is the longest round trip a link may have. A connection with a longer
+/// one is closed when a prune crosses it.
+const CHOKE_WITHIN: Duration = Duration::from_secs(4);
+
+/// How long a grafted peer has to push its first certificate, the time a
+/// pruned peer has to confirm.
+///
+/// A graft takes a round trip to show. The parent announces the rounds it
+/// publishes before the graft reaches it, and the first certificate it pushes
+/// takes as long again to arrive.
+const PUSH_WITHIN: Duration = CHOKE_WITHIN;
 
 /// How long this node waits before it grafts a peer that refused it, stopped
 /// pushing, or that it pruned for withholding or for being slow. Until then it
@@ -147,10 +158,10 @@ const ASK_AGAIN_AFTER: Duration = ANSWER_EVERY;
 ///
 /// A refused peer asks again [`ASK_AGAIN_AFTER`] after the refusal reaches
 /// it, and a request to another peer can put that off by [`RESCUE_AFTER`].
-/// Its requests are therefore up to 1.3 seconds and a round trip apart. Four
-/// seconds cover a round trip of [`CHOKE_WITHIN`]. A connection with a longer
-/// one is closed when a prune crosses it.
-const ASKING_FOR: Duration = Duration::from_secs(4);
+/// Its requests are therefore up to 1.3 seconds and a round trip apart. Six
+/// seconds cover a round trip of [`CHOKE_WITHIN`], the longest a link may
+/// have.
+const ASKING_FOR: Duration = Duration::from_secs(6);
 
 /// Hash of the scheme and the exact certificate bytes, used to match duplicate
 /// peer slots.
@@ -220,7 +231,8 @@ struct Peer {
     /// When to ask the peer for a round that it holds and this node still
     /// lacks. That is [`RESCUE_AFTER`] after the peer announced the round,
     /// at once after it refused a graft, and [`ASK_AGAIN_AFTER`] after it
-    /// refused a request.
+    /// refused a request. The parent is pruned at this time, which is not
+    /// before it had [`PUSH_WITHIN`] to push its first certificate.
     ask_at: Option<SystemTime>,
     /// Requests to the peer since the driver last verified a certificate it
     /// sent.
@@ -360,6 +372,9 @@ struct Parent {
     /// Whether the driver verified a certificate this peer delivered before
     /// every other peer.
     delivered: bool,
+    /// Whether this peer pushed a certificate since it was grafted, which
+    /// shows that the graft reached it.
+    pushed: bool,
 }
 
 /// A certificate the driver is judging.
@@ -652,6 +667,11 @@ where
             return;
         };
         state.answer_due = None;
+        if source == Source::Push
+            && let Some(parent) = self.parent.as_mut().filter(|parent| parent.peer == peer)
+        {
+            parent.pushed = true;
+        }
         let receipt = self.metrics.received(source, round);
 
         if state.sent_round.is_some_and(|sent| sent >= round) {
@@ -796,11 +816,18 @@ where
         // followed up, so that a peer that announces again does not put off
         // being asked.
         //
-        // The parent announces only while it does not push, which a graft
-        // that has not reached it explains. If its certificate still does not
-        // follow, the parent is pruned.
+        // The parent announces only while it does not push. Until its first
+        // push arrives, a graft that has not reached it explains that, and
+        // the parent has [`PUSH_WITHIN`] from the graft for the certificate
+        // to follow. After that, and once it has pushed, the parent is pruned
+        // like any announcer is asked.
+        let awaited = self
+            .parent
+            .as_ref()
+            .filter(|parent| parent.peer == peer && !parent.pushed)
+            .map(|parent| parent.since + PUSH_WITHIN);
         let state = self.peers.get_mut(&peer).expect("the peer is connected");
-        let at = now + RESCUE_AFTER;
+        let at = (now + RESCUE_AFTER).max(awaited.unwrap_or(now));
         state.ask_at = Some(state.ask_at.map_or(at, |earlier| earlier.min(at)));
         self.schedule_rescue();
     }
@@ -848,6 +875,7 @@ where
             since: now,
             rescued: 0,
             delivered: false,
+            pushed: false,
         });
         self.metrics.grafts.inc();
         self.metrics.parent_changed(true);
