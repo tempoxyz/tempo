@@ -120,8 +120,7 @@ fn initial_gap_repair_preserves_an_anchor_without_genesis() {
 
         // The snapshot retained a header but no genesis body.
         provider.add_header(genesis.block().header().clone());
-        let (height, start) = select(&hybrid, epoch).await.unwrap();
-        assert_eq!(height, floor);
+        let start = select(&hybrid, epoch).await.unwrap();
         assert!(matches!(start, Start::Floor(cert) if cert == certificate));
 
         provider.set_fail(true);
@@ -130,15 +129,13 @@ fn initial_gap_repair_preserves_an_anchor_without_genesis() {
             error.to_string(),
             "failed reading the genesis block for initial gap repair"
         );
-        let (height, start) = select(&hybrid, epoch.next()).await.unwrap();
-        assert_eq!(height, floor);
+        let start = select(&hybrid, epoch.next()).await.unwrap();
         assert!(matches!(start, Start::Floor(cert) if cert == certificate));
         provider.set_fail(false);
 
         // Once genesis is available, test both missing bodies and an internal hole.
         provider.add_block(&genesis);
-        let (height, start) = select(&hybrid, epoch).await.unwrap();
-        assert_eq!(height, Height::zero());
+        let start = select(&hybrid, epoch).await.unwrap();
         assert!(
             matches!(start, Start::Genesis(block) if block.inner().digest() == genesis.digest())
         );
@@ -163,8 +160,7 @@ fn initial_gap_repair_preserves_an_anchor_without_genesis() {
             hybrid.next_gap(Height::zero()),
             (Some(Height::zero()), Some(floor))
         );
-        let (height, start) = select(&hybrid, epoch).await.unwrap();
-        assert_eq!(height, Height::zero());
+        let start = select(&hybrid, epoch).await.unwrap();
         assert!(
             matches!(start, Start::Genesis(block) if block.inner().digest() == genesis.digest())
         );
@@ -172,8 +168,7 @@ fn initial_gap_repair_preserves_an_anchor_without_genesis() {
         // A prefix split across reth and the prunable store needs no repair.
         provider.add_block(&first);
         provider.set_reth_finalized(1);
-        let (height, start) = select(&hybrid, epoch).await.unwrap();
-        assert_eq!(height, floor);
+        let start = select(&hybrid, epoch).await.unwrap();
         assert!(matches!(start, Start::Floor(cert) if cert == certificate));
     });
 }

@@ -93,8 +93,8 @@ pub(crate) mod marshal {
         /// Mailbox for sending messages to [`Self::actor`].
         pub mailbox: Mailbox,
 
-        /// Startup backfill target, selected from marshal's stored finalized
-        /// height and the startup floor height.
+        /// Startup backfill target: the higher of the anchor height and the
+        /// height marshal has already processed.
         pub finalized_floor: Height,
 
         /// Archive tip metadata used to initialize the executor and peer manager.
@@ -171,7 +171,7 @@ pub(crate) mod marshal {
         .wrap_err("failed to initialize hybrid finalized blocks store")?;
 
         let FinalizationRange {
-            floor: finalized_floor,
+            floor: (archive_floor, floor_digest),
             tip: finalized_tip,
         } = establish_finalization_range(
             &finalizations_by_height,
@@ -185,27 +185,33 @@ pub(crate) mod marshal {
                 *height,
                 certificate.proposal.payload,
             ),
-            None => (Round::zero(), finalized_floor.0, finalized_floor.1),
+            None => (Round::zero(), archive_floor, floor_digest),
         };
         info!(
-            floor_height = %finalized_floor.0,
-            floor_digest = %finalized_floor.1,
+            floor_height = %archive_floor,
+            %floor_digest,
             tip_round = %tip_round,
             tip_height = %tip_height,
             tip_digest = %tip_digest,
             "selected finalized startup range"
         );
 
-        let (startup_floor_height, start) = start_from_finalized_floor(
+        let start = determine_starting_point(
             &mut context,
             &config,
             &finalizations_by_height,
             &finalized_blocks,
             &execution_node,
-            finalized_floor.0,
+            archive_floor,
             tip_round.epoch(),
         )
         .await?;
+
+        // The certificate identifies the block by digest. Its height comes from the archive index.
+        let anchor_height = match &start {
+            Start::Genesis(_) => Height::zero(),
+            Start::Floor(_) => archive_floor,
+        };
 
         let (actor, mailbox, marshal_floor) = core::Actor::init(
             context,
@@ -231,10 +237,10 @@ pub(crate) mod marshal {
         )
         .await;
 
-        if let Some(marshal_stored_height) = marshal_floor
+        let processed_height = marshal_floor
             .processed()
-            .map(|processed| processed.height())
-        {
+            .map(|processed| processed.height());
+        if let Some(marshal_stored_height) = processed_height {
             ensure!(
                 tip_height >= marshal_stored_height,
                 "finalizations archive is inconsistent with the node's consensus metadata: \
@@ -245,23 +251,20 @@ pub(crate) mod marshal {
             );
         }
 
-        let last_finalized_height = marshal_floor
-            .processed()
-            .map(|processed| processed.height())
-            .map_or(startup_floor_height, |height| {
-                height.max(startup_floor_height)
-            });
+        let backfill_target =
+            processed_height.map_or(anchor_height, |height| height.max(anchor_height));
 
         info!(
             marshal_stored = ?marshal_floor,
-            selected_floor = %startup_floor_height,
-            "setting marshal sync floor"
+            %anchor_height,
+            %backfill_target,
+            "selected startup backfill target"
         );
 
         Ok(Initialized {
             actor,
             mailbox,
-            finalized_floor: last_finalized_height,
+            finalized_floor: backfill_target,
             finalized_tip: (tip_round, tip_height, tip_digest),
             finalized_tip_certificate: finalized_tip.map(|(_, certificate)| certificate),
         })
@@ -362,7 +365,7 @@ pub(crate) mod marshal {
     type Start = marshal::Start<Scheme<PublicKey, MinSig>, Digest, Digested<Block>>;
 
     #[instrument(skip_all, err)]
-    async fn start_from_finalized_floor<TContext>(
+    async fn determine_starting_point<TContext>(
         context: &mut TContext,
         config: &Config,
         finalizations_by_height: &immutable::Archive<TContext, Digest, Certificate>,
@@ -373,7 +376,7 @@ pub(crate) mod marshal {
         execution_node: &TempoFullNode,
         floor: Height,
         tip_epoch: Epoch,
-    ) -> eyre::Result<(Height, Start)>
+    ) -> eyre::Result<Start>
     where
         TContext: Clock + Metrics + Spawner + Storage + CryptoRng + Send + Sync + 'static,
     {
@@ -387,10 +390,7 @@ pub(crate) mod marshal {
             let genesis =
                 Block::try_from_execution_block(genesis).wrap_err("genesis block is invalid")?;
             let digest = genesis.digest();
-            return Ok((
-                Height::zero(),
-                marshal::Start::Genesis(Digested::precomputed(genesis, digest)),
-            ));
+            return Ok(Start::Genesis(Digested::precomputed(genesis, digest)));
         }
 
         let certificate = finalizations_by_height
@@ -416,10 +416,9 @@ pub(crate) mod marshal {
         .await
     }
 
-    /// Select both the marshal anchor and the executor backfill height after
-    /// verifying the first certificate. A certified block can be durable before
-    /// its ancestors; a floor would skip those ancestors in marshal while making
-    /// the executor and DKG manager require them locally.
+    /// Choose the marshal anchor after verifying the first certificate.
+    /// A certified block can be durable before its ancestors. Starting at that
+    /// block would skip ancestors the executor and DKG manager need locally.
     ///
     /// Repair from genesis only in the first epoch and only with its body in
     /// hand. Hybrid returns `None` for expired bodies; a snapshot without genesis
@@ -430,7 +429,7 @@ pub(crate) mod marshal {
         tip_epoch: Epoch,
         floor: Height,
         certificate: Certificate,
-    ) -> eyre::Result<(Height, Start)> {
+    ) -> eyre::Result<Start> {
         if tip_epoch == Epoch::zero()
             && blocks
                 .next_gap(Height::zero())
@@ -446,12 +445,12 @@ pub(crate) mod marshal {
                 "stored genesis block does not match the configured genesis"
             );
             info!(%floor, "repairing incomplete initial epoch from genesis");
-            return Ok((
-                Height::zero(),
-                marshal::Start::Genesis(Digested::precomputed(block.as_ref().clone(), genesis)),
-            ));
+            return Ok(Start::Genesis(Digested::precomputed(
+                block.as_ref().clone(),
+                genesis,
+            )));
         }
-        Ok((floor, marshal::Start::Floor(certificate)))
+        Ok(Start::Floor(certificate))
     }
 
     #[instrument(skip_all, fields(epoch = %finalization.epoch()), err)]
