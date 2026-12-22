@@ -6,7 +6,7 @@ use vstd::prelude::*;
 verus! {
 
 /// Every pool a [PoolCore](crate::PoolCore) can be in satisfies this, by [PoolCore::is_consistent](crate::PoolCore::is_consistent).
-pub open spec fn is_consistent<SequenceId, Address>(pool: Pool<SequenceId, Address>) -> bool {
+pub open spec fn is_consistent<SequenceId, Address, T>(pool: Pool<SequenceId, Address, T>) -> bool {
     &&& forall|a: TxKey<SequenceId>, b: TxKey<SequenceId>| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
         && pool.txs[a].id == pool.txs[b].id ==> a == b
     &&& forall|lane: SequenceId, nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(lane, nonce))
@@ -16,8 +16,8 @@ pub open spec fn is_consistent<SequenceId, Address>(pool: Pool<SequenceId, Addre
 // Eviction
 
 /// Evicting a pending transaction never leaves another one queued, or the other way around.
-pub proof fn eviction_strands_nothing<SequenceId, Address>(
-    pool: Pool<SequenceId, Address>,
+pub proof fn eviction_strands_nothing<SequenceId, Address, T>(
+    pool: Pool<SequenceId, Address, T>,
     pending: bool,
     key: TxKey<SequenceId>,
 )
@@ -55,8 +55,8 @@ pub proof fn eviction_strands_nothing<SequenceId, Address>(
 }
 
 /// The transaction picked for eviction is the lowest ranked, or the last pending one of its lane.
-pub proof fn lemma_victim<SequenceId, Address>(
-    pool: Pool<SequenceId, Address>,
+pub proof fn lemma_victim<SequenceId, Address, T>(
+    pool: Pool<SequenceId, Address, T>,
     lowest: TxKey<SequenceId>,
     victim: TxKey<SequenceId>,
     pending: bool,
@@ -90,7 +90,7 @@ pub proof fn lemma_victim<SequenceId, Address>(
 }
 
 /// A subpool that isn't empty has a transaction to evict, of the same subpool.
-pub proof fn has_victim<SequenceId, Address>(pool: Pool<SequenceId, Address>, pending: bool)
+pub proof fn has_victim<SequenceId, Address, T>(pool: Pool<SequenceId, Address, T>, pending: bool)
     requires
         is_consistent(pool),
         pool.subpool(pending).len() > 0,
@@ -109,8 +109,8 @@ pub proof fn has_victim<SequenceId, Address>(pool: Pool<SequenceId, Address>, pe
     }
 }
 
-proof fn lemma_lowest<SequenceId, Address>(
-    pool: Pool<SequenceId, Address>,
+proof fn lemma_lowest<SequenceId, Address, T>(
+    pool: Pool<SequenceId, Address, T>,
     keys: Set<TxKey<SequenceId>>,
 ) -> (lowest: TxKey<SequenceId>)
     requires
@@ -151,7 +151,7 @@ proof fn lemma_lowest<SequenceId, Address>(
     }
 }
 
-proof fn lemma_last<SequenceId, Address>(pool: Pool<SequenceId, Address>, lane: SequenceId, nonce: u64) -> (last: u64)
+proof fn lemma_last<SequenceId, Address, T>(pool: Pool<SequenceId, Address, T>, lane: SequenceId, nonce: u64) -> (last: u64)
     requires
         pool.subpool(true).contains(TxKey::Lane(lane, nonce)),
     ensures
@@ -167,7 +167,7 @@ proof fn lemma_last<SequenceId, Address>(pool: Pool<SequenceId, Address>, lane: 
 }
 
 /// Discarding brings both subpools within their limits.
-pub proof fn discard_fits<SequenceId, Address>(pool: Pool<SequenceId, Address>, limits: Limits)
+pub proof fn discard_fits<SequenceId, Address, T>(pool: Pool<SequenceId, Address, T>, limits: Limits)
     requires
         is_consistent(pool),
     ensures
@@ -179,7 +179,7 @@ pub proof fn discard_fits<SequenceId, Address>(pool: Pool<SequenceId, Address>, 
 }
 
 /// Trimming a subpool brings it within its limit and leaves the other one alone.
-pub proof fn trim_fits<SequenceId, Address>(pool: Pool<SequenceId, Address>, limits: Limits, pending: bool)
+pub proof fn trim_fits<SequenceId, Address, T>(pool: Pool<SequenceId, Address, T>, limits: Limits, pending: bool)
     requires
         is_consistent(pool),
     ensures
@@ -212,14 +212,47 @@ pub proof fn trim_fits<SequenceId, Address>(pool: Pool<SequenceId, Address>, lim
     }
 }
 
+// Building a block
+
+/// After a transaction of a lane, only the one with the next nonce can be taken from it.
+pub proof fn take_follows_nonces<SequenceId, Address, T>(
+    candidates: Candidates<SequenceId, Address, T>,
+    lane: SequenceId,
+    nonce: u64,
+    next: u64,
+)
+    requires
+        candidates.is_ready(TxKey::Lane(lane, nonce)),
+        candidates.take(TxKey::Lane(lane, nonce)).is_ready(TxKey::Lane(lane, next)),
+    ensures
+        next == nonce + 1,
+{
+}
+
+/// Adding a transaction never changes the next nonce of a lane that was taken from or skipped.
+pub proof fn add_keeps_nonces<SequenceId, Address, T>(
+    candidates: Candidates<SequenceId, Address, T>,
+    stored: Stored<SequenceId, Address, T>,
+    pool_nonce: u64,
+    lane: SequenceId,
+)
+    requires
+        candidates.touched.contains(lane),
+    ensures
+        candidates.add(stored, pool_nonce).touched.contains(lane),
+        candidates.add(stored, pool_nonce).nonces.contains_key(lane) == candidates.nonces.contains_key(lane),
+        candidates.add(stored, pool_nonce).nonces[lane] == candidates.nonces[lane],
+{
+}
+
 // Adding
 
 /// No authority is ever over its limit, as long as the limit stays the same.
-pub proof fn add_respects_authorities<SequenceId, Address>(
-    pool: Pool<SequenceId, Address>,
+pub proof fn add_respects_authorities<SequenceId, Address, T>(
+    pool: Pool<SequenceId, Address, T>,
     lane: SequenceId,
     nonce: u64,
-    tx: Tx<Address>,
+    tx: Tx<Address, T>,
     state_nonce: u64,
     underpriced: bool,
     limits: Limits,
@@ -231,7 +264,7 @@ pub proof fn add_respects_authorities<SequenceId, Address>(
             after.named_by(a).len() <= limits.max_txs_per_authority,
 {
     let key = TxKey::Lane(lane, nonce);
-    let room = pool.make_room(lane, pool.displaced(lane, nonce, tx, state_nonce, limits), state_nonce);
+    let room = pool.make_room(lane, pool.displaced(lane, nonce, tx, state_nonce, limits), pool.next_nonce(lane, nonce, state_nonce));
     if let Ok(after) = pool.add(lane, nonce, tx, state_nonce, underpriced, limits) {
         assert forall|a: Address| #[trigger] after.named_by(a).len() <= limits.max_txs_per_authority by {
             assert(room.named_by(a).subset_of(pool.named_by(a)));

@@ -1,42 +1,32 @@
 /// Pool for all transactions: user nonces (nonce_key > 0) and the protocol nonce, both tracked on
 /// chain.
-use crate::{
-    metrics::AA2dPoolMetrics, ordering::TempoTipOrdering, transaction::TempoPooledTransaction,
-};
+use crate::{metrics::AA2dPoolMetrics, transaction::TempoPooledTransaction};
 use alloy_consensus::Transaction;
 use alloy_primitives::{
     Address, B256, TxHash, U256,
-    map::{AddressMap, B256Map, DefaultHashBuilder, HashMap, HashSet, U256Map, hash_map},
+    map::{AddressMap, B256Map, DefaultHashBuilder, HashMap, U256Map, hash_map},
 };
 use reth_primitives_traits::{InMemorySize, transaction::error::InvalidTransactionError};
 use reth_tracing::tracing::trace;
 use reth_transaction_pool::{
     AllPoolTransactions, BestTransactions, GetPooledTransactionLimit, PoolResult, PoolTransaction,
-    PriceBumpConfig, Priority, SubPool, SubPoolLimit, TransactionOrdering, TransactionOrigin,
-    ValidPoolTransaction,
+    PriceBumpConfig, SubPool, SubPoolLimit, TransactionOrigin, ValidPoolTransaction,
     error::{InvalidPoolTransactionError, PoolError, PoolErrorKind},
-    pool::{AddedPendingTransaction, AddedTransaction, QueuedReason, pending::PendingTransaction},
+    pool::{AddedPendingTransaction, AddedTransaction, QueuedReason},
 };
 use reth_trie_common::bundle_state::BundleAccount;
-use std::{
-    borrow::Borrow,
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+use std::sync::Arc;
+use tempo_pool_core::{
+    Best, Limits, PoolCore, Reject, SubPoolLimit as CoreSubPoolLimit, Tx, TxKey,
 };
-use tempo_pool_core::{Limits, PoolCore, Reject, SubPoolLimit as CoreSubPoolLimit, Tx, TxKey};
 use tempo_precompiles::NONCE_PRECOMPILE_ADDRESS;
 use tokio::sync::broadcast;
 
-type TxOrdering = TempoTipOrdering<TempoPooledTransaction>;
-type PoolUpdateResult = (
-    Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
-    Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
-);
-type StateUpdateResult = (
-    Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
-    Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
-    Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
-);
+type ValidTx = Arc<ValidPoolTransaction<TempoPooledTransaction>>;
+type Stored = tempo_pool_core::Stored<AASequenceId, Address, ValidTx>;
+type PoolUpdateResult = (Vec<ValidTx>, Vec<ValidTx>);
+type StateUpdateResult = (Vec<ValidTx>, Vec<ValidTx>, Vec<ValidTx>);
+
 /// A sub-pool that keeps track of 2D nonce transactions.
 ///
 /// It maintains both pending and queued transactions.
@@ -53,35 +43,14 @@ type StateUpdateResult = (
 /// * We assume new AA transactions either create a new nonce key (nonce 0) or use an existing nonce key. To keep track of the known keys by accounts this pool relies on state changes to promote transactions to pending.
 #[derive(Debug)]
 pub struct AA2dPool {
-    /// Decides which transactions are pending, evicted or rejected. The other fields hold the
-    /// transactions themselves and what is derived from them.
-    core: PoolCore<AASequenceId, Address, DefaultHashBuilder>,
-    /// Regular 2D nonce independent, pending, executable transactions, one per
-    /// sequence id.
-    ///
-    /// Expiring nonce transactions are not included here because they are keyed
-    /// by expiring nonce hash, not `AASequenceId`.
-    independent_transactions: IndependentTransactions,
-    /// _All_ regular 2D nonce transactions that are currently inside the pool,
-    /// grouped by their unique identifier.
-    ///
-    /// Expiring nonce transactions are not stored in `by_id`; they are tracked
-    /// separately by `expiring_nonce_txs`.
-    by_id: BTreeMap<AA2dTransactionId, Arc<AA2dStoredTransaction>>,
+    /// Holds the transactions and decides which are pending, evicted, rejected or next in a block.
+    core: PoolCore<AASequenceId, Address, ValidTx, DefaultHashBuilder>,
     /// _All_ transactions by hash.
-    by_hash: B256Map<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
-    /// Expiring nonce transactions, keyed by expiring nonce hash (always pending/independent).
-    /// These use expiring nonce replay protection instead of sequential nonces.
-    expiring_nonce_txs: B256Map<AA2dStoredTransaction>,
-    /// Expiring nonce hashes by submission id, which is how `core` identifies them.
-    expiring_nonce_hashes: HashMap<u64, B256>,
-    /// Expiring nonce transactions by priority, then newest submission first, which
-    /// [`BestAA2dTransactions`] takes a snapshot of. Each key carries the transaction.
-    expiring_nonce_eviction_order: BTreeSet<ExpiringNonceEvictionKey>,
+    by_hash: B256Map<Arc<Stored>>,
     /// Scratch buffer reused while processing nonce state updates.
     state_update_nonce_changes: HashMap<AASequenceId, u64>,
     /// Scratch buffer reused while processing included expiring nonce transactions.
-    state_update_included_expiring_nonce_hashes: Vec<B256>,
+    state_update_included_expiring_nonces: Vec<u64>,
     /// Reverse index for the `NonceManager` storage slots this pool tracks.
     ///
     /// ```solidity
@@ -96,10 +65,8 @@ pub struct AA2dPool {
     config: AA2dPoolConfig,
     /// Metrics for tracking pool statistics
     metrics: AA2dPoolMetrics,
-    /// Base fee the priorities in `expiring_nonce_eviction_order` are for.
-    base_fee: u64,
     /// Used to broadcast new pending transactions to active [`BestAA2dTransactions`] iterators.
-    new_transaction_notifier: broadcast::Sender<AA2dStoredTransaction>,
+    new_transaction_notifier: broadcast::Sender<NewPending>,
 }
 
 impl Default for AA2dPool {
@@ -114,61 +81,48 @@ impl AA2dPool {
         let (new_transaction_notifier, _) = broadcast::channel(200);
         Self {
             core: PoolCore::new(),
-            independent_transactions: Default::default(),
-            by_id: Default::default(),
             by_hash: Default::default(),
-            expiring_nonce_txs: Default::default(),
-            expiring_nonce_hashes: Default::default(),
-            expiring_nonce_eviction_order: Default::default(),
             state_update_nonce_changes: Default::default(),
-            state_update_included_expiring_nonce_hashes: Default::default(),
+            state_update_included_expiring_nonces: Default::default(),
             slot_to_nonce_entry: Default::default(),
             config,
             metrics: AA2dPoolMetrics::default(),
-            base_fee: 0,
             new_transaction_notifier,
         }
     }
 
-    /// Broadcasts a new pending transaction to all active [`BestAA2dTransactions`] iterators.
-    fn notify_new_pending(&self, tx: &AA2dStoredTransaction) {
-        if self.new_transaction_notifier.receiver_count() > 0 {
-            let _ = self.new_transaction_notifier.send(tx.clone());
+    /// Broadcasts new pending transactions of a lane, or one without a lane, to all active
+    /// [`BestAA2dTransactions`] iterators.
+    fn notify_new_pending<'a>(&self, txs: impl IntoIterator<Item = &'a Arc<Stored>>) {
+        if self.new_transaction_notifier.receiver_count() == 0 {
+            return;
+        }
+        for stored in txs {
+            let lane_nonce = match &stored.key {
+                TxKey::Lane(seq_id, _) => self.core.next_nonce(seq_id).unwrap_or_default(),
+                TxKey::Unordered(_) => 0,
+            };
+            let _ = self.new_transaction_notifier.send(NewPending {
+                stored: stored.clone(),
+                lane_nonce,
+            });
         }
     }
 
     /// Updates all metrics to reflect the current state of the pool
     fn update_metrics(&self) {
         let (pending, queued) = self.pending_and_queued_txn_count();
-        let total = self.by_id.len() + self.expiring_nonce_txs.len();
-        self.metrics.set_transaction_counts(total, pending, queued);
+        self.metrics
+            .set_transaction_counts(self.by_hash.len(), pending, queued);
     }
 
-    /// Returns the base fee transactions are currently ranked at.
     #[cfg(test)]
-    pub(crate) const fn base_fee(&self) -> u64 {
-        self.base_fee
+    pub(crate) fn base_fee(&self) -> u64 {
+        self.core.base_fee()
     }
 
     pub(crate) fn set_base_fee(&mut self, base_fee: u64) {
-        if self.base_fee == base_fee {
-            return;
-        }
-
-        self.base_fee = base_fee;
         self.core.set_base_fee(base_fee);
-        self.expiring_nonce_eviction_order = self
-            .expiring_nonce_txs
-            .values()
-            .map(|tx| ExpiringNonceEvictionKey::from_pending_with_base_fee(tx, base_fee))
-            .collect();
-        self.independent_transactions.on_new_base_fee(base_fee);
-    }
-
-    /// Whether this pooled transaction has no nonce gap before it.
-    fn is_pending(&self, id: &AA2dTransactionId) -> bool {
-        debug_assert!(self.by_id.contains_key(id));
-        self.core.is_pending(TxKey::Lane(id.seq_id, id.nonce))
     }
 
     /// Entrypoint for adding a transaction.
@@ -193,7 +147,7 @@ impl AA2dPool {
         // Only treat as expiring nonce if T1 hardfork is active.
         //
         // No `by_hash` duplicate check needed here: a duplicate transaction maps to the same
-        // expiring nonce hash, which `add_expiring_nonce_transaction` rejects.
+        // expiring nonce slot, which `add_expiring_nonce_transaction` rejects.
         if hardfork.is_t1() && transaction.transaction.is_expiring_nonce() {
             return self.add_expiring_nonce_transaction(transaction);
         }
@@ -207,37 +161,37 @@ impl AA2dPool {
 
         let tx_id = transaction.transaction.lane_transaction_id();
 
-        let underpriced = self.by_id.get(&tx_id).is_some_and(|existing| {
-            existing
-                .transaction
-                .is_replacement_underpriced(&transaction, &self.config.price_bump_config)
-        });
+        let underpriced = self
+            .core
+            .get(TxKey::Lane(tx_id.seq_id, tx_id.nonce))
+            .is_some_and(|existing| {
+                transaction_of(existing)
+                    .is_replacement_underpriced(&transaction, &self.config.price_bump_config)
+            });
         let added = self
             .core
             .add(
                 tx_id.seq_id,
                 tx_id.nonce,
-                core_tx(&transaction.transaction),
+                core_tx(transaction.clone()),
                 on_chain_nonce,
                 underpriced,
                 &self.config.limits(),
             )
             .map_err(|reject| rejection(&transaction, on_chain_nonce, reject))?;
-        let tx = AA2dStoredTransaction::new(added.id, transaction.clone());
 
-        // The lane's end, given up for the nonce that makes the rest executable.
-        let evicted = added
-            .displaced
-            .filter(|nonce| *nonce != tx_id.nonce)
-            .and_then(|nonce| self.forget(&AA2dTransactionId::new(tx_id.seq_id, nonce)));
-        if evicted.is_some() {
-            self.metrics.inc_removed(1);
-        }
-
-        // A replaced independent transaction is itself replaced below.
-        let replaced = self.by_id.insert(tx_id, Arc::new(tx.clone()));
-        if let Some(replaced) = &replaced {
-            self.by_hash.remove(replaced.transaction.hash());
+        let mut replaced = None;
+        let mut evicted = None;
+        if let Some(displaced) = added.displaced {
+            self.forget(&displaced);
+            let tx = transaction_of(&displaced).clone();
+            if tx.nonce() == tx_id.nonce {
+                replaced = Some(tx);
+            } else {
+                // The lane's end, given up for the nonce that makes the rest executable.
+                self.metrics.inc_removed(1);
+                evicted = Some(tx);
+            }
         }
 
         // Cache the nonce key slot for reverse lookup, if this transaction uses 2D nonce.
@@ -248,29 +202,22 @@ impl AA2dPool {
 
         // insert transaction by hash
         self.by_hash
-            .insert(*transaction.hash(), transaction.clone());
+            .insert(*transaction.hash(), added.stored.clone());
 
         self.metrics.inc_inserted();
         if !added.promoted.is_empty() {
             self.metrics.inc_promoted(added.promoted.len());
         }
 
-        // Notify active BestAA2dTransactions iterators about new pending transactions.
         if added.pending {
-            // if this is the next nonce in line we can mark it as independent
-            if tx_id.nonce == on_chain_nonce {
-                self.independent_transactions.insert(tx.clone());
-            }
-            self.notify_new_pending(&tx);
+            self.notify_new_pending([&added.stored].into_iter().chain(&added.promoted));
         }
-        let mut promoted = Vec::with_capacity(added.promoted.len());
-        for nonce in added.promoted {
-            let tx = &self.by_id[&AA2dTransactionId::new(tx_id.seq_id, nonce)];
-            self.notify_new_pending(tx);
-            promoted.push(tx.transaction.clone());
-        }
+        let promoted = added
+            .promoted
+            .iter()
+            .map(|tx| transaction_of(tx).clone())
+            .collect();
 
-        let replaced = replaced.map(|tx| tx.transaction.clone());
         if added.pending {
             return Ok(AddedTransaction::Pending(AddedPendingTransaction {
                 transaction,
@@ -299,55 +246,34 @@ impl AA2dPool {
         transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
     ) -> PoolResult<AddedTransaction<TempoPooledTransaction>> {
         let tx_hash = *transaction.hash();
-        let expiring_nonce_hash = transaction.transaction.precomputed_expiring_nonce_hash();
+        let slot = transaction
+            .transaction
+            .expiring_nonce_slot()
+            .expect("expiring nonce transaction has a slot");
 
-        let expiring_nonce_entry = match self.expiring_nonce_txs.entry(expiring_nonce_hash) {
-            hash_map::Entry::Occupied(_) => {
+        let slot_entry = match self.slot_to_nonce_entry.entry(slot) {
+            hash_map::Entry::Occupied(entry) => {
+                debug_assert!(
+                    matches!(entry.get(), NonceSlotEntry::ExpiringNonce(_)),
+                    "expiring nonce slot is also tracked as a 2D nonce lane slot"
+                );
                 return Err(PoolError::new(tx_hash, PoolErrorKind::AlreadyImported));
             }
             hash_map::Entry::Vacant(entry) => entry,
         };
 
-        let submission_id = self
+        let stored = self
             .core
-            .add_unordered(core_tx(&transaction.transaction), &self.config.limits())
+            .add_unordered(core_tx(transaction.clone()), &self.config.limits())
             .map_err(|reject| rejection(&transaction, 0, reject))?;
-
-        // Create pending transaction
-        let pending_tx = AA2dStoredTransaction::new(submission_id, transaction.clone());
-        let eviction_key =
-            ExpiringNonceEvictionKey::from_pending_with_base_fee(&pending_tx, self.base_fee);
-        let pending_tx_update = if self.new_transaction_notifier.receiver_count() > 0 {
-            Some(pending_tx.clone())
-        } else {
-            None
-        };
-
-        // Insert into expiring nonce map and by_hash
-        expiring_nonce_entry.insert(pending_tx);
-        self.expiring_nonce_hashes
-            .insert(submission_id, expiring_nonce_hash);
-        self.expiring_nonce_eviction_order.insert(eviction_key);
-        if let Some(slot) = transaction.transaction.expiring_nonce_slot() {
-            let previous = self
-                .slot_to_nonce_entry
-                .insert(slot, NonceSlotEntry::ExpiringNonce(expiring_nonce_hash));
-            debug_assert!(
-                previous
-                    .is_none_or(|previous| matches!(previous, NonceSlotEntry::ExpiringNonce(_))),
-                "expiring nonce slot is also tracked as a 2D nonce lane slot"
-            );
-        }
-        self.by_hash.insert(tx_hash, transaction.clone());
+        slot_entry.insert(NonceSlotEntry::ExpiringNonce(stored.pooled.id));
+        self.by_hash.insert(tx_hash, stored.clone());
 
         trace!(target: "txpool", hash = %tx_hash, "Added expiring nonce transaction");
 
         self.update_metrics();
 
-        // Notify active BestAA2dTransactions iterators about the new pending transaction
-        if let Some(pending_tx) = pending_tx_update {
-            let _ = self.new_transaction_notifier.send(pending_tx);
-        }
+        self.notify_new_pending([&stored]);
 
         // Expiring nonce transactions are always immediately pending
         Ok(AddedTransaction::Pending(AddedPendingTransaction {
@@ -371,39 +297,16 @@ impl AA2dPool {
         )
     }
 
-    /// Scans the pool to recompute counts for invariant checks.
-    #[cfg(test)]
-    fn scan_pending_and_queued_txn_count(&self) -> (usize, usize) {
-        let (pending_2d, queued_2d) = self.by_id.keys().fold((0, 0), |mut acc, id| {
-            if self.is_pending(id) {
-                acc.0 += 1;
-            } else {
-                acc.1 += 1;
-            }
-            acc
-        });
-        // Expiring nonce txs are always pending
-        let expiring_pending = self.expiring_nonce_txs.len();
-        (pending_2d + expiring_pending, queued_2d)
+    fn iter(&self) -> impl Iterator<Item = &ValidTx> {
+        self.by_hash.values().map(|tx| transaction_of(tx))
     }
 
-    /// Scans the pool to recompute pending and queued transaction sizes for invariant checks.
-    #[cfg(test)]
-    fn scan_pending_and_queued_txn_size(&self) -> (usize, usize) {
-        let (pending_2d, queued_2d) = self.by_id.iter().fold((0, 0), |mut acc, (id, tx)| {
-            if self.is_pending(id) {
-                acc.0 += tx.size();
-            } else {
-                acc.1 += tx.size();
-            }
-            acc
-        });
-        let expiring_pending = self
-            .expiring_nonce_txs
-            .values()
-            .map(AA2dStoredTransaction::size)
-            .sum::<usize>();
-        (pending_2d + expiring_pending, queued_2d)
+    /// Returns the pending transactions, or the queued ones.
+    fn list(&self, pending: bool) -> impl Iterator<Item = ValidTx> + use<> {
+        self.core
+            .list(pending)
+            .into_iter()
+            .map(|tx| transaction_of(&tx).clone())
     }
 
     /// Returns all transactions that where submitted with the given [`TransactionOrigin`]
@@ -411,17 +314,7 @@ impl AA2dPool {
         &self,
         origin: TransactionOrigin,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
-        let regular = self
-            .by_id
-            .values()
-            .filter(move |tx| tx.transaction.origin == origin)
-            .map(|tx| tx.transaction.clone());
-        let expiring = self
-            .expiring_nonce_txs
-            .values()
-            .filter(move |tx| tx.transaction.origin == origin)
-            .map(|tx| tx.transaction.clone());
-        regular.chain(expiring)
+        self.iter().filter(move |tx| tx.origin == origin).cloned()
     }
 
     /// Returns all transactions that where submitted with the given [`TransactionOrigin`]
@@ -429,18 +322,7 @@ impl AA2dPool {
         &self,
         origin: TransactionOrigin,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
-        let regular = self
-            .by_id
-            .iter()
-            .filter(move |(id, tx)| tx.transaction.origin == origin && self.is_pending(id))
-            .map(|(_, tx)| tx.transaction.clone());
-        // Expiring nonce txs are always pending
-        let expiring = self
-            .expiring_nonce_txs
-            .values()
-            .filter(move |tx| tx.transaction.origin == origin)
-            .map(|tx| tx.transaction.clone());
-        regular.chain(expiring)
+        self.list(true).filter(move |tx| tx.origin == origin)
     }
 
     /// Returns all transactions of the address
@@ -448,17 +330,7 @@ impl AA2dPool {
         &self,
         sender: Address,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
-        let regular = self
-            .by_id
-            .values()
-            .filter(move |tx| tx.transaction.sender() == sender)
-            .map(|tx| tx.transaction.clone());
-        let expiring = self
-            .expiring_nonce_txs
-            .values()
-            .filter(move |tx| tx.transaction.sender() == sender)
-            .map(|tx| tx.transaction.clone());
-        regular.chain(expiring)
+        self.iter().filter(move |tx| tx.sender() == sender).cloned()
     }
 
     /// Returns pending transactions in the address's sequential 2D nonce lane.
@@ -467,10 +339,11 @@ impl AA2dPool {
         address: Address,
         nonce_key: U256,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
-        self.by_id
-            .range(AASequenceId::new(address, nonce_key).range())
-            .filter(|(id, _)| self.is_pending(id))
-            .map(|(_, tx)| tx.transaction.clone())
+        self.core
+            .lane_from(&AASequenceId::new(address, nonce_key), 0)
+            .iter()
+            .take_while(|tx| self.core.is_pending(tx.stored.key))
+            .map(|tx| transaction_of(&tx.stored).clone())
     }
 
     /// Returns the lane's pending and queued transactions with a nonce of at least `nonce`, in
@@ -480,17 +353,17 @@ impl AA2dPool {
         seq_id: AASequenceId,
         nonce: u64,
     ) -> impl DoubleEndedIterator<Item = &Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        self.by_id
-            .range(AA2dTransactionId::new(seq_id, nonce)..=*seq_id.range().end())
-            .map(|(_, tx)| &tx.transaction)
+        self.core
+            .lane_from(&seq_id, nonce)
+            .iter()
+            .map(|tx| transaction_of(&tx.stored))
     }
 
     /// Returns the nonce of the lane's executable head: the lane's on-chain nonce as of the last
     /// state update, while the transaction with that nonce is pooled.
     pub(crate) fn lane_head_nonce(&self, seq_id: &AASequenceId) -> Option<u64> {
-        self.independent_transactions
-            .get(seq_id)
-            .map(|tx| tx.transaction.nonce())
+        let nonce = self.core.next_nonce(seq_id)?;
+        self.core.get(TxKey::Lane(*seq_id, nonce)).map(|_| nonce)
     }
 
     /// Returns an iterator over all transaction hashes in this pool
@@ -502,27 +375,14 @@ impl AA2dPool {
     pub(crate) fn queued_transactions(
         &self,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        self.by_id
-            .iter()
-            .filter(|(id, _)| !self.is_pending(id))
-            .map(|(_, tx)| tx.transaction.clone())
+        self.list(false)
     }
 
     /// Returns all transactions that are pending.
     pub(crate) fn pending_transactions(
         &self,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
-        // Include both regular pending 2D nonce txs and expiring nonce txs
-        let regular_pending = self
-            .by_id
-            .iter()
-            .filter(|(id, _)| self.is_pending(id))
-            .map(|(_, tx)| tx.transaction.clone());
-        let expiring_pending = self
-            .expiring_nonce_txs
-            .values()
-            .map(|tx| tx.transaction.clone());
-        regular_pending.chain(expiring_pending)
+        self.list(true)
     }
 
     /// Appends all transactions to the provided collection.
@@ -530,23 +390,8 @@ impl AA2dPool {
         &self,
         transactions: &mut AllPoolTransactions<TempoPooledTransaction>,
     ) {
-        let (pending, queued) = self.pending_and_queued_txn_count();
-        transactions.pending.reserve(pending);
-        transactions.queued.reserve(queued);
-
-        for (id, tx) in &self.by_id {
-            if self.is_pending(id) {
-                transactions.pending.push(tx.transaction.clone());
-            } else {
-                transactions.queued.push(tx.transaction.clone());
-            }
-        }
-
-        transactions.pending.extend(
-            self.expiring_nonce_txs
-                .values()
-                .map(|tx| tx.transaction.clone()),
-        );
+        transactions.pending.extend(self.list(true));
+        transactions.queued.extend(self.list(false));
     }
 
     /// Appends all transactions from `sender` to the provided collection.
@@ -555,60 +400,30 @@ impl AA2dPool {
         sender: Address,
         transactions: &mut AllPoolTransactions<TempoPooledTransaction>,
     ) {
-        for (id, tx) in &self.by_id {
-            if tx.transaction.sender() != sender {
+        for tx in self.by_hash.values() {
+            if transaction_of(tx).sender() != sender {
                 continue;
             }
 
-            if self.is_pending(id) {
-                transactions.pending.push(tx.transaction.clone());
+            if self.core.is_pending(tx.key) {
+                transactions.pending.push(transaction_of(tx).clone());
             } else {
-                transactions.queued.push(tx.transaction.clone());
+                transactions.queued.push(transaction_of(tx).clone());
             }
         }
-
-        transactions.pending.extend(
-            self.expiring_nonce_txs
-                .values()
-                .filter(|tx| tx.transaction.sender() == sender)
-                .map(|tx| tx.transaction.clone()),
-        );
     }
 
     /// Returns the best, executable transactions for this sub-pool
     pub(crate) fn best_transactions(&self) -> BestAA2dTransactions {
-        self.best_transactions_with_base_fee(self.base_fee)
+        self.best_transactions_with_base_fee(self.core.base_fee())
     }
 
     /// Returns the best, executable transactions for this sub-pool at `base_fee`.
-    #[expect(clippy::mutable_key_type)]
     pub(crate) fn best_transactions_with_base_fee(&self, base_fee: u64) -> BestAA2dTransactions {
-        let expiring_nonce_order = if base_fee == self.base_fee {
-            // Keys that cannot pay the base fee sort first and are never yielded, so skip them.
-            // Cloning is cheaper than collecting when there is nothing to skip.
-            match self.expiring_nonce_eviction_order.first() {
-                Some(first) if *first.priority() == Priority::None => self
-                    .expiring_nonce_eviction_order
-                    .range(EvictionOrderKey::new(Priority::Value(0), u64::MAX)..)
-                    .cloned()
-                    .collect(),
-                _ => self.expiring_nonce_eviction_order.clone(),
-            }
-        } else {
-            self.expiring_nonce_txs
-                .values()
-                .map(|tx| ExpiringNonceEvictionKey::from_pending_with_base_fee(tx, base_fee))
-                .collect()
-        };
-
         BestAA2dTransactions {
-            independent: self.independent_transactions.eviction_order_for(base_fee),
-            by_id: self.by_id.clone(),
-            expiring_nonce_order,
-            invalid: Default::default(),
+            best: self.core.best(base_fee),
+            remaining: self.core.len(true),
             new_transaction_receiver: Some(self.new_transaction_notifier.subscribe()),
-            last_priority: None,
-            base_fee,
         }
     }
 
@@ -617,7 +432,9 @@ impl AA2dPool {
         &self,
         tx_hash: &TxHash,
     ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        self.by_hash.get(tx_hash).cloned()
+        self.by_hash
+            .get(tx_hash)
+            .map(|tx| transaction_of(tx).clone())
     }
 
     /// Returns the transaction by hash.
@@ -652,7 +469,12 @@ impl AA2dPool {
         out: &mut Vec<<TempoPooledTransaction as PoolTransaction>::Pooled>,
     ) {
         for tx_hash in tx_hashes {
-            let Some(tx) = self.by_hash.get(tx_hash).filter(|tx| tx.propagate) else {
+            let Some(tx) = self
+                .by_hash
+                .get(tx_hash)
+                .map(|tx| transaction_of(tx))
+                .filter(|tx| tx.propagate)
+            else {
                 continue;
             };
 
@@ -672,45 +494,36 @@ impl AA2dPool {
 
     /// Returns an iterator over all senders in this pool.
     pub(crate) fn senders_iter(&self) -> impl Iterator<Item = &Address> {
-        let regular = self.by_id.values().map(|tx| tx.transaction.sender_ref());
-        let expiring = self
-            .expiring_nonce_txs
-            .values()
-            .map(|tx| tx.transaction.sender_ref());
-        regular.chain(expiring)
+        self.iter().map(|tx| tx.sender_ref())
     }
 
-    /// Removes the transaction with the given id from the pool, which leaves the pending ones after
-    /// it queued.
-    ///
-    /// This does __not__ shift the independent transaction forward.
-    fn remove_transaction_by_id(
-        &mut self,
-        id: &AA2dTransactionId,
-    ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        self.core.remove(TxKey::Lane(id.seq_id, id.nonce));
-        self.forget(id)
+    /// Removes the transaction with this key from the pool, which leaves the pending ones after it
+    /// in its lane queued.
+    fn remove(&mut self, key: TxKey<AASequenceId>) -> Option<ValidTx> {
+        let removed = self.core.remove(key)?;
+        self.forget(&removed);
+        Some(transaction_of(&removed).clone())
     }
 
-    /// Drops a transaction that `core` no longer has.
-    fn forget(
-        &mut self,
-        id: &AA2dTransactionId,
-    ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let tx = self.by_id.remove(id)?.transaction.clone();
-
-        // Clean up cached nonce key slots if this was the last transaction of the sequence
-        if self.by_id.range(id.seq_id.range()).next().is_none()
-            && let Some(slot) = tx.transaction.nonce_key_slot()
-        {
-            self.remove_nonce_slot_entry(slot, NonceSlotEntry::Sequence(id.seq_id));
-        }
-
-        self.independent_transactions
-            .remove(id.seq_id, Some(id.nonce));
+    /// Drops what is tracked for a transaction that `core` no longer has.
+    fn forget(&mut self, stored: &Stored) {
+        let tx = transaction_of(stored);
         self.by_hash.remove(tx.hash());
-
-        Some(tx)
+        match stored.key {
+            // Clean up cached nonce key slots if this was the last transaction of the sequence
+            TxKey::Lane(seq_id, _) => {
+                if self.core.lane_len(&seq_id) == 0
+                    && let Some(slot) = tx.transaction.nonce_key_slot()
+                {
+                    self.remove_nonce_slot_entry(slot, NonceSlotEntry::Sequence(seq_id));
+                }
+            }
+            TxKey::Unordered(id) => {
+                if let Some(slot) = tx.transaction.expiring_nonce_slot() {
+                    self.remove_nonce_slot_entry(slot, NonceSlotEntry::ExpiringNonce(id));
+                }
+            }
+        }
     }
 
     /// Removes the transactions with these hashes from the pool.
@@ -727,20 +540,9 @@ impl AA2dPool {
     }
 
     /// Removes the transaction by its hash from the pool.
-    ///
-    /// This does __not__ shift the independent transaction forward.
-    fn remove_transaction_by_hash(
-        &mut self,
-        tx_hash: &B256,
-    ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let tx = self.by_hash.get(tx_hash)?;
-        if tx.transaction.is_expiring_nonce() {
-            let expiring_nonce_hash = tx.transaction.precomputed_expiring_nonce_hash();
-            self.remove_expiring_nonce_tx(&expiring_nonce_hash)
-        } else {
-            let id = tx.transaction.lane_transaction_id();
-            self.remove_transaction_by_id(&id)
-        }
+    fn remove_transaction_by_hash(&mut self, tx_hash: &B256) -> Option<ValidTx> {
+        let key = self.by_hash.get(tx_hash)?.key;
+        self.remove(key)
     }
 
     /// Removes and returns all matching transactions and their dependent transactions from the
@@ -754,10 +556,16 @@ impl AA2dPool {
     {
         let mut removed = Vec::new();
         for hash in hashes {
-            if let Some(tx) = self.remove_transaction_by_hash(hash) {
-                let id = tx.transaction.lane_transaction_id();
-                removed.push(tx);
-                self.remove_descendants(&id, &mut removed);
+            let Some(key) = self.by_hash.get(hash).map(|tx| tx.key) else {
+                continue;
+            };
+            removed.extend(self.remove(key));
+            if let TxKey::Lane(seq_id, nonce) = key {
+                // From the back, so that no removal moves the ones after it.
+                while let Some(last) = self.core.lane_from(&seq_id, nonce).last() {
+                    let key = last.stored.key;
+                    removed.extend(self.remove(key));
+                }
             }
         }
         removed
@@ -768,39 +576,15 @@ impl AA2dPool {
         &mut self,
         sender_id: Address,
     ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let mut removed = Vec::new();
-        let txs = self
-            .get_transactions_by_sender_iter(sender_id)
+        let keys = self
+            .by_hash
+            .values()
+            .filter(|tx| transaction_of(tx).sender() == sender_id)
+            .map(|tx| tx.key)
             .collect::<Vec<_>>();
-        for tx in txs {
-            if tx.transaction.is_expiring_nonce() {
-                if let Some(tx) =
-                    self.remove_expiring_nonce_tx(&tx.transaction.precomputed_expiring_nonce_hash())
-                {
-                    removed.push(tx);
-                }
-            } else if let Some(tx) =
-                self.remove_transaction_by_id(&tx.transaction.lane_transaction_id())
-            {
-                removed.push(tx);
-            }
-        }
-        removed
-    }
-
-    /// Removes _only_ the descendants of the given transaction from this pool.
-    ///
-    /// All removed transactions are added to the `removed` vec.
-    fn remove_descendants(
-        &mut self,
-        tx: &AA2dTransactionId,
-        removed: &mut Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
-    ) {
-        let descendants = *tx..=*tx.seq_id.range().end();
-        while let Some((id, _)) = self.by_id.range(descendants.clone()).next_back() {
-            let id = *id;
-            removed.extend(self.remove_transaction_by_id(&id));
-        }
+        keys.into_iter()
+            .filter_map(|key| self.remove(key))
+            .collect()
     }
 
     /// Updates the internal state based on the state changes of the `NonceManager` [`NONCE_PRECOMPILE_ADDRESS`].
@@ -827,25 +611,11 @@ impl AA2dPool {
 
         for (seq_id, on_chain_nonce) in on_chain_ids {
             let update = self.core.set_nonce(seq_id, on_chain_nonce);
-            for nonce in update.mined {
-                mined.extend(self.forget(&AA2dTransactionId::new(seq_id, nonce)));
+            for tx in &update.mined {
+                self.forget(tx);
             }
-            for nonce in update.promoted {
-                let tx = &self.by_id[&AA2dTransactionId::new(seq_id, nonce)];
-                promoted.push(tx.transaction.clone());
-            }
-
-            // The transaction with the on-chain nonce is the next independent one. After a reorg
-            // that lowered the nonce there can be none, with later transactions still pooled.
-            match self
-                .by_id
-                .get(&AA2dTransactionId::new(seq_id, on_chain_nonce))
-            {
-                Some(tx) => self.independent_transactions.insert((**tx).clone()),
-                None => {
-                    self.independent_transactions.remove(seq_id, None);
-                }
-            }
+            mined.extend(update.mined.iter().map(|tx| transaction_of(tx).clone()));
+            promoted.extend(update.promoted.iter().map(|tx| transaction_of(tx).clone()));
         }
 
         (promoted, mined)
@@ -853,7 +623,7 @@ impl AA2dPool {
 
     /// Removes lowest-priority transactions if the pool is above capacity.
     ///
-    /// This evicts transactions with the lowest priority (based on [`TempoTipOrdering`])
+    /// This evicts transactions with the lowest priority (based on their tip)
     /// to prevent DoS attacks where adversaries use vanity addresses with many leading zeroes
     /// to avoid eviction.
     ///
@@ -861,45 +631,16 @@ impl AA2dPool {
     /// size exceeds the configured subpool limit.
     pub(crate) fn discard(&mut self) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
         let evicted = self.core.discard(&self.config.limits());
-        let mut removed = Vec::with_capacity(evicted.len());
-        for key in evicted {
-            removed.extend(match key {
-                TxKey::Lane(seq_id, nonce) => self.forget(&AA2dTransactionId::new(seq_id, nonce)),
-                TxKey::Unordered(id) => self.forget_expiring_nonce_tx(id),
-            });
+        for tx in &evicted {
+            self.forget(tx);
         }
-
-        if !removed.is_empty() {
-            self.metrics.inc_removed(removed.len());
+        if !evicted.is_empty() {
+            self.metrics.inc_removed(evicted.len());
         }
-
-        removed
-    }
-
-    /// Removes an expiring nonce transaction by its expiring nonce hash.
-    fn remove_expiring_nonce_tx(
-        &mut self,
-        expiring_hash: &B256,
-    ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let id = self.expiring_nonce_txs.get(expiring_hash)?.submission_id;
-        self.core.remove(TxKey::Unordered(id));
-        self.forget_expiring_nonce_tx(id)
-    }
-
-    /// Drops an expiring nonce transaction that `core` no longer has.
-    fn forget_expiring_nonce_tx(
-        &mut self,
-        submission_id: u64,
-    ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let expiring_hash = self.expiring_nonce_hashes.remove(&submission_id)?;
-        let pending_tx = self.expiring_nonce_txs.remove(&expiring_hash)?;
-        self.expiring_nonce_eviction_order
-            .remove(&pending_tx.eviction_key(self.base_fee));
-        self.by_hash.remove(pending_tx.transaction.hash());
-        if let Some(slot) = pending_tx.transaction.transaction.expiring_nonce_slot() {
-            self.remove_nonce_slot_entry(slot, NonceSlotEntry::ExpiringNonce(expiring_hash));
-        }
-        Some(pending_tx.transaction)
+        evicted
+            .iter()
+            .map(|tx| transaction_of(tx).clone())
+            .collect()
     }
 
     /// Returns a reference to the metrics for this pool
@@ -912,19 +653,20 @@ impl AA2dPool {
         self.by_hash.contains_key(tx_hash)
     }
 
+    fn pooled(&self) -> impl Iterator<Item = &ValidTx> {
+        self.iter().filter(|tx| tx.propagate)
+    }
+
     /// Returns hashes of transactions in the pool that can be propagated.
     pub(crate) fn pooled_transactions_hashes_iter(&self) -> impl Iterator<Item = TxHash> {
-        self.by_hash
-            .values()
-            .filter(|tx| tx.propagate)
-            .map(|tx| *tx.hash())
+        self.pooled().map(|tx| *tx.hash())
     }
 
     /// Returns transactions in the pool that can be propagated
     pub(crate) fn pooled_transactions_iter(
         &self,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        self.by_hash.values().filter(|tx| tx.propagate).cloned()
+        self.pooled().cloned()
     }
 
     /// Caches the 2D nonce key slot for the given sender and nonce key.
@@ -975,11 +717,11 @@ impl AA2dPool {
         state: &AddressMap<BundleAccount>,
     ) -> StateUpdateResult {
         self.state_update_nonce_changes.clear();
-        self.state_update_included_expiring_nonce_hashes.clear();
+        self.state_update_included_expiring_nonces.clear();
 
         let mut changes = std::mem::take(&mut self.state_update_nonce_changes);
-        let mut included_expiring_nonce_hashes =
-            std::mem::take(&mut self.state_update_included_expiring_nonce_hashes);
+        let mut included_expiring_nonces =
+            std::mem::take(&mut self.state_update_included_expiring_nonces);
 
         // Protocol nonce lanes follow the account nonce, which has no `NonceManager` slot.
         for (address, account) in state {
@@ -1000,10 +742,8 @@ impl AA2dPool {
                 }
                 // Detect included expiring nonce transactions via their
                 // `expiring_nonce_seen` slot being set to a non-zero value.
-                Some(NonceSlotEntry::ExpiringNonce(expiring_nonce_hash))
-                    if !value.present_value.is_zero() =>
-                {
-                    included_expiring_nonce_hashes.push(*expiring_nonce_hash);
+                Some(NonceSlotEntry::ExpiringNonce(id)) if !value.present_value.is_zero() => {
+                    included_expiring_nonces.push(*id);
                 }
                 _ => {}
             }
@@ -1012,13 +752,11 @@ impl AA2dPool {
         let (promoted, mut mined) = self.on_nonce_changes_iter(changes.drain());
 
         // Remove included expiring nonce transactions
-        for expiring_nonce_hash in included_expiring_nonce_hashes.drain(..) {
-            if let Some(tx) = self.remove_expiring_nonce_tx(&expiring_nonce_hash) {
-                mined.push(tx);
-            }
+        for id in included_expiring_nonces.drain(..) {
+            mined.extend(self.remove(TxKey::Unordered(id)));
         }
         self.state_update_nonce_changes = changes;
-        self.state_update_included_expiring_nonce_hashes = included_expiring_nonce_hashes;
+        self.state_update_included_expiring_nonces = included_expiring_nonces;
 
         let discarded = self.discard();
 
@@ -1037,355 +775,45 @@ impl AA2dPool {
     /// Asserts that all assumptions are valid.
     #[cfg(test)]
     pub(crate) fn assert_invariants(&self) {
-        let mut lane_counts = HashMap::<_, _>::default();
-        for id in self.by_id.keys() {
-            *lane_counts.entry(id.seq_id).or_insert(0usize) += 1;
-        }
-        for (seq_id, count) in lane_counts {
-            assert_eq!(self.core.lane_len(&seq_id), count, "{seq_id:?}");
-        }
-        for (id, hash) in &self.expiring_nonce_hashes {
-            assert_eq!(self.expiring_nonce_txs[hash].submission_id, *id);
-        }
-        assert_eq!(
-            self.expiring_nonce_hashes.len(),
-            self.expiring_nonce_txs.len()
-        );
+        let mut counts = [0; 2];
+        let mut sizes = [0; 2];
+        for (hash, stored) in &self.by_hash {
+            let tx = transaction_of(stored);
+            assert_eq!(tx.hash(), hash);
+            let pooled = self.core.get(stored.key).expect("by_hash entry is pooled");
+            assert!(Arc::ptr_eq(pooled, stored), "{hash:?}");
 
-        // Basic size constraints
-        assert!(
-            self.independent_transactions.len() <= self.by_id.len(),
-            "independent_transactions.len() ({}) > by_id.len() ({})",
-            self.independent_transactions.len(),
-            self.by_id.len()
-        );
-        // by_hash contains both regular 2D nonce txs (in by_id) and expiring nonce txs
-        assert_eq!(
-            self.by_id.len() + self.expiring_nonce_txs.len(),
-            self.by_hash.len(),
-            "by_id.len() ({}) + expiring_nonce_txs.len() ({}) != by_hash.len() ({})",
-            self.by_id.len(),
-            self.expiring_nonce_txs.len(),
-            self.by_hash.len()
-        );
-        assert_eq!(
-            self.expiring_nonce_txs.len(),
-            self.expiring_nonce_eviction_order.len(),
-            "expiring_nonce_txs.len() ({}) != expiring_nonce_eviction_order.len() ({})",
-            self.expiring_nonce_txs.len(),
-            self.expiring_nonce_eviction_order.len()
-        );
-        // With the lengths equal, this means the order holds exactly the current keys.
-        for (hash, tx) in &self.expiring_nonce_txs {
-            assert!(
-                self.expiring_nonce_eviction_order
-                    .contains(&tx.eviction_key(self.base_fee)),
-                "Expiring nonce transaction {hash:?} not in its eviction order under its current key"
-            );
-        }
-        // The cached base fee used to build the independent eviction order must match
-        // the pool base fee, otherwise `order` may hold stale priorities.
-        assert_eq!(
-            self.independent_transactions.base_fee, self.base_fee,
-            "independent_transactions base_fee ({}) != pool base_fee ({})",
-            self.independent_transactions.base_fee, self.base_fee
-        );
+            let queued = usize::from(!self.core.is_pending(stored.key));
+            counts[queued] += 1;
+            sizes[queued] += tx.transaction.size();
 
-        // The independent eviction order must have exactly one entry per independent tx.
-        assert_eq!(
-            self.independent_transactions.order.len(),
-            self.independent_transactions.transactions.len(),
-            "independent order.len() ({}) != transactions.len() ({})",
-            self.independent_transactions.order.len(),
-            self.independent_transactions.transactions.len()
-        );
-
-        // All independent transactions must exist in by_id
-        for (seq_id, independent_tx) in &self.independent_transactions.transactions {
-            let tx_id = independent_tx.transaction.transaction.lane_transaction_id();
-
-            // Each independent tx must be present in the eviction order under its
-            // current eviction key and mapped back to its own id.
-            let expected_key = independent_tx.eviction_key(self.base_fee);
-            let Some(order_id) = self.independent_transactions.order.get(&expected_key) else {
-                panic!("Independent transaction {tx_id:?} not in independent order map");
-            };
-            assert_eq!(
-                order_id, &tx_id,
-                "Independent order entry for {expected_key:?} maps to {order_id:?}, expected {tx_id:?}"
-            );
-            assert!(
-                self.by_id.contains_key(&tx_id),
-                "Independent transaction {tx_id:?} not in by_id"
-            );
-            assert_eq!(
-                seq_id, &tx_id.seq_id,
-                "Independent transactions sequence ID {seq_id:?} does not match transaction sequence ID {tx_id:?}"
-            );
-
-            // Independent transactions must be pending
-            let tx_in_pool = self.by_id.get(&tx_id).unwrap();
-            assert!(
-                self.is_pending(&tx_id),
-                "Independent transaction {tx_id:?} is not pending"
-            );
-
-            // Independent transaction should match the one in by_id
-            assert_eq!(
-                independent_tx.transaction.hash(),
-                tx_in_pool.transaction.hash(),
-                "Independent transaction hash mismatch for {tx_id:?}"
-            );
-        }
-
-        // Every entry in the independent eviction order must resolve to its tx with a
-        // non-stale eviction key.
-        for (key, id) in &self.independent_transactions.order {
-            let Some(tx) = self.independent_transactions.transactions.get(&id.seq_id) else {
-                panic!("Independent order key {id:?} not in independent transactions");
-            };
-            let tx_id = tx.transaction.transaction.lane_transaction_id();
-            assert_eq!(
-                &tx_id, id,
-                "Independent order entry maps to {id:?} but stored tx has id {tx_id:?}"
-            );
-            assert_eq!(
-                &tx.eviction_key(self.base_fee),
-                key,
-                "Independent order entry for {id:?} has stale eviction key"
-            );
-        }
-
-        // Each sender should have at most one transaction in independent set
-        let mut seen_senders = std::collections::HashSet::new();
-        for id in self.independent_transactions.keys() {
-            assert!(
-                seen_senders.insert(*id),
-                "Duplicate sender {id:?} in independent transactions"
-            );
-        }
-
-        // Verify by_hash integrity
-        for (hash, tx) in &self.by_hash {
-            // Hash should match transaction hash
-            assert_eq!(
-                tx.hash(),
-                hash,
-                "Hash mismatch in by_hash: expected {:?}, got {:?}",
-                hash,
-                tx.hash()
-            );
-
-            // Expiring nonce txs are stored in expiring_nonce_txs, not by_id
-            if tx.transaction.is_expiring_nonce() {
-                assert!(
-                    self.expiring_nonce_txs
-                        .contains_key(&tx.transaction.precomputed_expiring_nonce_hash()),
-                    "Expiring nonce transaction with hash {hash:?} in by_hash but not in expiring_nonce_txs"
-                );
-                continue;
-            }
-
-            // Transaction in by_hash should exist in by_id
-            let id = tx.transaction.lane_transaction_id();
-            assert!(
-                self.by_id.contains_key(&id),
-                "Transaction with hash {hash:?} in by_hash but not in by_id"
-            );
-
-            // The transaction in by_id should have the same hash
-            let tx_in_by_id = &self.by_id.get(&id).unwrap().transaction;
-            assert_eq!(
-                tx.hash(),
-                tx_in_by_id.hash(),
-                "Transaction hash mismatch between by_hash and by_id for id {id:?}"
-            );
-        }
-
-        // Verify by_id integrity
-        for (id, tx) in &self.by_id {
-            // Transaction in by_id should exist in by_hash
-            let hash = tx.transaction.hash();
-            assert!(
-                self.by_hash.contains_key(hash),
-                "Transaction with id {id:?} in by_id but not in by_hash"
-            );
-
-            // The transaction should have the correct AA ID
-            let tx_id = tx.transaction.transaction.lane_transaction_id();
-            assert_eq!(
-                &tx_id, id,
-                "Transaction ID mismatch: expected {id:?}, got {tx_id:?}"
-            );
-
-            // If THIS transaction is the independent transaction for its sequence, it must be pending
-            if let Some(independent_tx) = self.independent_transactions.get(&id.seq_id)
-                && independent_tx.transaction.hash() == tx.transaction.hash()
-            {
-                assert!(
-                    self.is_pending(id),
-                    "Transaction {id:?} is in independent set but not pending"
-                );
-            }
-        }
-
-        // Verify pending/queued consistency
-        // pending_and_queued_txn_count includes expiring nonce txs in pending count
-        let (pending_count, queued_count) = self.pending_and_queued_txn_count();
-        let (scanned_pending, scanned_queued) = self.scan_pending_and_queued_txn_count();
-        assert_eq!(
-            (pending_count, queued_count),
-            (scanned_pending, scanned_queued),
-            "cached counts ({pending_count}, {queued_count}) != scanned counts ({scanned_pending}, {scanned_queued})"
-        );
-        assert_eq!(
-            pending_count + queued_count,
-            self.by_id.len() + self.expiring_nonce_txs.len(),
-            "Pending ({}) + queued ({}) != total transactions (by_id: {} + expiring: {})",
-            pending_count,
-            queued_count,
-            self.by_id.len(),
-            self.expiring_nonce_txs.len()
-        );
-
-        let (pending_size, queued_size) = self.pending_and_queued_txn_size();
-        let (scanned_pending_size, scanned_queued_size) = self.scan_pending_and_queued_txn_size();
-        assert_eq!(
-            (pending_size, queued_size),
-            (scanned_pending_size, scanned_queued_size),
-            "cached sizes ({pending_size}, {queued_size}) != scanned sizes ({scanned_pending_size}, {scanned_queued_size})"
-        );
-
-        // Verify quota compliance - counts and reported sizes don't exceed limits
-        assert!(
-            pending_count <= self.config.pending_limit.max_txs,
-            "pending_count {} exceeds limit {}",
-            pending_count,
-            self.config.pending_limit.max_txs
-        );
-        assert!(
-            queued_count <= self.config.queued_limit.max_txs,
-            "queued_count {} exceeds limit {}",
-            queued_count,
-            self.config.queued_limit.max_txs
-        );
-        assert!(
-            pending_size <= self.config.pending_limit.max_size,
-            "pending_size {} exceeds limit {}",
-            pending_size,
-            self.config.pending_limit.max_size
-        );
-        assert!(
-            queued_size <= self.config.queued_limit.max_size,
-            "queued_size {} exceeds limit {}",
-            queued_size,
-            self.config.queued_limit.max_size
-        );
-
-        // Verify expiring nonce txs integrity
-        for (hash, pending_tx) in &self.expiring_nonce_txs {
-            let tx_hash = *pending_tx.transaction.hash();
-            assert!(
-                self.by_hash.contains_key(&tx_hash),
-                "Expiring nonce tx {tx_hash:?} not in by_hash (expiring hash {hash:?})"
-            );
-            assert!(
-                self.expiring_nonce_eviction_order
-                    .iter()
-                    .any(|key| key.expiring_hash() == *hash
-                        && key.submission_id() == pending_tx.submission_id),
-                "Expiring nonce tx {tx_hash:?} not in expiring_nonce_eviction_order"
-            );
-            assert!(
-                pending_tx.transaction.transaction.is_expiring_nonce(),
-                "Transaction in expiring_nonce_txs is not an expiring nonce tx"
-            );
-        }
-
-        for key in &self.expiring_nonce_eviction_order {
-            let expiring_hash = key.expiring_hash();
-            let Some(pending_tx) = self.expiring_nonce_txs.get(&expiring_hash) else {
-                panic!("Expiring nonce eviction key {expiring_hash:?} not in expiring_nonce_txs");
-            };
-            assert_eq!(
-                key.submission_id(),
-                pending_tx.submission_id,
-                "Expiring nonce eviction key {expiring_hash:?} has mismatched submission id"
-            );
-            assert_eq!(
-                key.transaction.hash(),
-                pending_tx.transaction.hash(),
-                "Expiring nonce eviction key {expiring_hash:?} has mismatched transaction hash"
-            );
-        }
-    }
-}
-
-#[derive(Debug, Default, derive_more::Deref)]
-struct IndependentTransactions {
-    /// Regular 2D nonce independent, pending, executable transactions, one per
-    /// sequence id.
-    ///
-    /// Expiring nonce transactions are not included here because they are keyed
-    /// by expiring nonce hash, not `AASequenceId`.
-    #[deref]
-    transactions: HashMap<AASequenceId, AA2dStoredTransaction>,
-    /// Eviction order of the independent transactions, based on the latest known basefee.
-    order: BTreeMap<EvictionOrderKey, AA2dTransactionId>,
-    /// The latest known basefee.
-    base_fee: u64,
-}
-
-impl IndependentTransactions {
-    fn insert(&mut self, tx: AA2dStoredTransaction) {
-        let id = tx.transaction.transaction.lane_transaction_id();
-
-        let key = tx.eviction_key(self.base_fee);
-        if let Some(old) = self.transactions.insert(id.seq_id, tx) {
-            self.order.remove(&old.eviction_key(self.base_fee));
-        }
-        self.order.insert(key, id);
-    }
-
-    fn remove(
-        &mut self,
-        seq_id: AASequenceId,
-        nonce: Option<u64>,
-    ) -> Option<AA2dStoredTransaction> {
-        // Only remove from independent_transactions if this is the independent transaction
-        match self.transactions.entry(seq_id) {
-            hash_map::Entry::Occupied(entry) => {
-                // If nonce was provided, only remove transaction if it matches
-                if nonce.is_none_or(|nonce| entry.get().transaction.nonce() == nonce) {
-                    let tx = entry.remove();
-                    self.order.remove(&tx.eviction_key(self.base_fee));
-                    return Some(tx);
+            let (slot, entry) = match stored.key {
+                TxKey::Lane(seq_id, nonce) => {
+                    let id = AA2dTransactionId::new(seq_id, nonce);
+                    assert_eq!(tx.transaction.lane_transaction_id(), id);
+                    let slot = tx.transaction.nonce_key_slot();
+                    let slot = slot.filter(|_| tx.transaction.is_aa_2d());
+                    (slot, NonceSlotEntry::Sequence(seq_id))
                 }
+                TxKey::Unordered(id) => {
+                    assert!(tx.transaction.is_expiring_nonce());
+                    let slot = tx.transaction.expiring_nonce_slot();
+                    (slot, NonceSlotEntry::ExpiringNonce(id))
+                }
+            };
+            if let Some(slot) = slot {
+                assert_eq!(self.slot_to_nonce_entry[&slot], entry, "{hash:?}");
             }
-            hash_map::Entry::Vacant(_) => {}
-        };
-        None
-    }
-
-    fn on_new_base_fee(&mut self, base_fee: u64) {
-        self.order = self.eviction_order_for(base_fee);
-        self.base_fee = base_fee;
-    }
-
-    fn eviction_order_for(&self, base_fee: u64) -> BTreeMap<EvictionOrderKey, AA2dTransactionId> {
-        if base_fee == self.base_fee {
-            return self.order.clone();
         }
+        assert_eq!(self.pending_and_queued_txn_count(), (counts[0], counts[1]));
+        assert_eq!(self.pending_and_queued_txn_size(), (sizes[0], sizes[1]));
 
-        self.transactions
-            .iter()
-            .map(|(seq_id, tx)| {
-                (
-                    tx.eviction_key(base_fee),
-                    AA2dTransactionId::new(*seq_id, tx.transaction.nonce()),
-                )
-            })
-            .collect()
+        for (limit, i) in [
+            (self.config.pending_limit, 0),
+            (self.config.queued_limit, 1),
+        ] {
+            assert!(counts[i] <= limit.max_txs && sizes[i] <= limit.max_size);
+        }
     }
 }
 
@@ -1398,8 +826,8 @@ impl IndependentTransactions {
 enum NonceSlotEntry {
     /// `nonces[account][nonce_key]`, identifying the lane the slot tracks.
     Sequence(AASequenceId),
-    /// `expiring_nonce_seen[hash]`, identifying the expiring nonce transaction it tracks.
-    ExpiringNonce(B256),
+    /// `expiring_nonce_seen[hash]`, with the submission id of the transaction it tracks.
+    ExpiringNonce(u64),
 }
 
 /// Default maximum number of transactions per authority in the AA 2D pool.
@@ -1460,46 +888,20 @@ impl AA2dPoolConfig {
     }
 }
 
-#[derive(Debug, Clone)]
-struct AA2dStoredTransaction {
-    submission_id: u64,
-    transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
-}
-
-impl AA2dStoredTransaction {
-    fn new(
-        submission_id: u64,
-        transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
-    ) -> Self {
-        Self {
-            submission_id,
-            transaction,
-        }
-    }
-
-    /// Returns the eviction key for this transaction.
-    fn eviction_key(&self, base_fee: u64) -> EvictionOrderKey {
-        EvictionOrderKey::new(
-            TempoTipOrdering::default().priority(&self.transaction.transaction, base_fee),
-            self.submission_id,
-        )
-    }
-
-    /// Returns the transaction's reported in-memory size.
-    #[cfg(test)]
-    fn size(&self) -> usize {
-        self.transaction.transaction.size()
-    }
-}
-
-/// What `core` needs to know about a transaction.
-fn core_tx(transaction: &TempoPooledTransaction) -> Tx<Address> {
+/// The transaction with what `core` needs to know about it.
+fn core_tx(transaction: ValidTx) -> Tx<Address, ValidTx> {
+    let tx = &transaction.transaction;
     Tx {
-        size: transaction.size() as u64,
-        max_fee: transaction.max_fee_per_gas(),
-        max_priority_fee: transaction.max_priority_fee_per_gas().unwrap_or(u128::MAX),
-        authorities: transaction.authorities(),
+        size: tx.size() as u64,
+        max_fee: tx.max_fee_per_gas(),
+        max_priority_fee: tx.max_priority_fee_per_gas().unwrap_or(u128::MAX),
+        authorities: tx.authorities(),
+        payload: transaction,
     }
+}
+
+fn transaction_of(stored: &Stored) -> &ValidTx {
+    &stored.pooled.tx.payload
 }
 
 fn rejection(
@@ -1522,341 +924,61 @@ fn rejection(
     PoolError::new(*transaction.hash(), kind)
 }
 
-/// Minimal ordering key for eviction set lookups.
-///
-/// [`ExpiringNonceEvictionKey`] borrows as this type so BTreeSet lookup APIs like `remove`,
-/// `contains`, and `get` do not need to construct a full key with a cloned transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct EvictionOrderKey {
-    priority: Priority<u64>,
-    submission_id: u64,
-}
-
-impl EvictionOrderKey {
-    fn new(priority: Priority<u64>, submission_id: u64) -> Self {
-        Self {
-            priority,
-            submission_id,
-        }
-    }
-}
-
-impl Ord for EvictionOrderKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.priority
-            .cmp(&other.priority)
-            .then_with(|| other.submission_id.cmp(&self.submission_id))
-    }
-}
-
-impl PartialOrd for EvictionOrderKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// Ordering key for `AA2dPool::expiring_nonce_eviction_order`.
-///
-/// Expiring nonce transactions are not stored in `by_id` and therefore cannot
-/// use `AA2dTransactionId`. The key
-/// carries the transaction so `BestAA2dTransactions` can clone only the ordered
-/// index and pop expiring nonce transactions directly from it.
-///
-/// Order:
-/// 1. Priority ascending (lowest priority evicted first)
-/// 2. Submission ID descending (newer transactions evicted first among equal priority)
-///
-/// `submission_id` is unique for live entries.
-#[derive(Debug, Clone)]
-struct ExpiringNonceEvictionKey {
-    order: EvictionOrderKey,
-    transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
-}
-
-impl ExpiringNonceEvictionKey {
-    fn from_pending_with_base_fee(tx: &AA2dStoredTransaction, base_fee: u64) -> Self {
-        Self {
-            order: tx.eviction_key(base_fee),
-            transaction: tx.transaction.clone(),
-        }
-    }
-
-    fn from_pending_owned(tx: PendingTransaction<TxOrdering>) -> Self {
-        Self {
-            order: EvictionOrderKey::new(tx.priority, tx.submission_id),
-            transaction: tx.transaction,
-        }
-    }
-
-    fn into_transaction(self) -> PendingTransaction<TxOrdering> {
-        PendingTransaction {
-            submission_id: self.order.submission_id,
-            priority: self.order.priority,
-            transaction: self.transaction,
-        }
-    }
-
-    fn priority(&self) -> &Priority<u64> {
-        &self.order.priority
-    }
-
-    fn submission_id(&self) -> u64 {
-        self.order.submission_id
-    }
-
-    #[cfg(test)]
-    fn expiring_hash(&self) -> B256 {
-        self.transaction
-            .transaction
-            .precomputed_expiring_nonce_hash()
-    }
-}
-
-impl Borrow<EvictionOrderKey> for ExpiringNonceEvictionKey {
-    fn borrow(&self) -> &EvictionOrderKey {
-        &self.order
-    }
-}
-
-impl PartialEq for ExpiringNonceEvictionKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.order == other.order
-    }
-}
-
-impl Eq for ExpiringNonceEvictionKey {}
-
-impl Ord for ExpiringNonceEvictionKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.order.cmp(&other.order)
-    }
-}
-
-impl PartialOrd for ExpiringNonceEvictionKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 /// Maximum number of new transactions to drain from the channel per `next()` call.
 const MAX_NEW_TRANSACTIONS_PER_BATCH: usize = 16;
 
-/// Determines how a newly received transaction should be handled based on its priority
-/// relative to transactions already yielded by the iterator.
-enum IncomingAA2dTransaction {
-    /// Priority ≤ last yielded — safe to add to both `by_id` and `independent`.
-    Process(PendingTransaction<TxOrdering>),
-    /// Priority > last yielded — add only to `by_id` for nonce chain lookups, not `independent`.
-    Stash(PendingTransaction<TxOrdering>),
+/// A transaction that became pending.
+#[derive(Clone)]
+struct NewPending {
+    stored: Arc<Stored>,
+    /// The next nonce of its lane.
+    lane_nonce: u64,
 }
 
-enum PoppedAA2dTransaction {
-    Regular(AA2dTransactionId, PendingTransaction<TxOrdering>),
-    Expiring(PendingTransaction<TxOrdering>),
-}
-
-/// A snapshot of the sub-pool containing all executable transactions.
+/// The pending transactions, best first, with the ones that become pending while iterating.
 #[derive(Debug)]
 pub(crate) struct BestAA2dTransactions {
-    /// Regular 2D nonce independent pending transactions sorted by their priority.
-    ///
-    /// Expiring nonce transactions are not included here because they are keyed
-    /// by expiring nonce hash, not `AA2dTransactionId`.
-    independent: BTreeMap<EvictionOrderKey, AA2dTransactionId>,
-    /// Regular 2D nonce pending transactions grouped by their unique identifier.
-    ///
-    /// Expiring nonce transactions are not stored in `by_id`; they are tracked
-    /// separately by `expiring_nonce_order`.
-    by_id: BTreeMap<AA2dTransactionId, Arc<AA2dStoredTransaction>>,
-    /// Expiring nonce pending transactions in eviction order. The best
-    /// transaction is at the back of the set, and the key carries the pending
-    /// transaction so this snapshot does not clone the pool's expiring hash map.
-    expiring_nonce_order: BTreeSet<ExpiringNonceEvictionKey>,
-
-    /// There might be the case where a yielded transactions is invalid, this will track it.
-    invalid: HashSet<AASequenceId>,
+    best: Best<AASequenceId, Address, ValidTx, DefaultHashBuilder>,
+    /// At most this many transactions are left, not counting unread new ones.
+    remaining: usize,
     /// Live feed of new pending transactions arriving after this iterator was created.
-    new_transaction_receiver: Option<broadcast::Receiver<AA2dStoredTransaction>>,
-    /// Priority of the most recently yielded transaction, used to maintain ordering invariant.
-    last_priority: Option<Priority<u64>>,
-    /// Base fee used to filter and prioritize this block-building snapshot.
-    base_fee: u64,
+    new_transaction_receiver: Option<broadcast::Receiver<NewPending>>,
 }
 
 impl BestAA2dTransactions {
-    /// Removes the best regular transaction from the set.
-    fn pop_best_regular(&mut self) -> Option<(AA2dTransactionId, PendingTransaction<TxOrdering>)> {
-        let (key, id) = self.independent.pop_last()?;
-
-        let tx = PendingTransaction {
-            submission_id: key.submission_id,
-            priority: key.priority,
-            transaction: self.by_id.remove(&id)?.transaction.clone(),
-        };
-
-        Some((id, tx))
-    }
-
-    /// Removes the best expiring nonce transaction from the set.
-    fn pop_best_expiring_nonce(&mut self) -> Option<PendingTransaction<TxOrdering>> {
-        let key = self.expiring_nonce_order.pop_last()?;
-        Some(key.into_transaction())
-    }
-
-    /// Removes the best regular or expiring nonce transaction.
-    fn pop_best(&mut self) -> Option<PoppedAA2dTransaction> {
-        match (
-            self.independent.last_key_value().map(|(key, _)| key),
-            self.expiring_nonce_order.last(),
-        ) {
-            (Some(regular), Some(expiring)) => {
-                if regular
-                    .priority
-                    .cmp(expiring.priority())
-                    .then_with(|| expiring.submission_id().cmp(&regular.submission_id))
-                    .is_ge()
-                {
-                    let (id, tx) = self.pop_best_regular()?;
-                    Some(PoppedAA2dTransaction::Regular(id, tx))
-                } else {
-                    self.pop_best_expiring_nonce()
-                        .map(PoppedAA2dTransaction::Expiring)
-                }
-            }
-            (Some(_), None) => {
-                let (id, tx) = self.pop_best_regular()?;
-                Some(PoppedAA2dTransaction::Regular(id, tx))
-            }
-            (None, Some(_)) => self
-                .pop_best_expiring_nonce()
-                .map(PoppedAA2dTransaction::Expiring),
-            (None, None) => None,
-        }
-    }
-
-    /// Non-blocking read on the new pending transactions subscription channel.
-    fn try_recv(&mut self) -> Option<IncomingAA2dTransaction> {
-        loop {
-            match self.new_transaction_receiver.as_mut()?.try_recv() {
-                Ok(tx) => {
-                    let priority = TempoTipOrdering::default()
-                        .priority(&tx.transaction.transaction, self.base_fee);
-                    let tx = PendingTransaction {
-                        submission_id: tx.submission_id,
-                        transaction: tx.transaction,
-                        priority,
-                    };
-                    if let Some(last_priority) = &self.last_priority
-                        && &tx.priority > last_priority
-                    {
-                        // Higher priority than what we already yielded — stash in `by_id`
-                        // only (not `independent`) to preserve nonce chain lookups.
-                        return Some(IncomingAA2dTransaction::Stash(tx));
-                    }
-                    return Some(IncomingAA2dTransaction::Process(tx));
-                }
-                Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                    // The oldest notifications were dropped and are lost to this iterator, which
-                    // can then still yield a transaction they replaced, as it would for any
-                    // replacement that arrives after the iterator was created.
-                }
-                Err(_) => return None,
-            }
-        }
-    }
-
     /// Drains new pending transactions from the broadcast channel and inserts them.
     fn add_new_transactions(&mut self) {
+        let Some(receiver) = &mut self.new_transaction_receiver else {
+            return;
+        };
         for _ in 0..MAX_NEW_TRANSACTIONS_PER_BATCH {
-            if let Some(incoming) = self.try_recv() {
-                let (tx, process) = match incoming {
-                    IncomingAA2dTransaction::Process(tx) => (tx, true),
-                    IncomingAA2dTransaction::Stash(tx) => (tx, false),
-                };
-                if tx.transaction.transaction.is_expiring_nonce() {
-                    if process && can_pay_base_fee(&tx, self.base_fee) {
-                        self.expiring_nonce_order
-                            .insert(ExpiringNonceEvictionKey::from_pending_owned(tx));
-                    }
-                } else {
-                    let id = tx.transaction.transaction.lane_transaction_id();
-                    // A live update may replace a transaction that was already in the
-                    // snapshot. Overwrite `by_id` first and remove the returned transaction's
-                    // ordering key so the same ID can never have two independent entries.
-                    let previous = self.by_id.insert(
-                        id,
-                        Arc::new(AA2dStoredTransaction::new(tx.submission_id, tx.transaction)),
-                    );
-                    if let Some(previous) = previous {
-                        self.independent
-                            .remove(&previous.eviction_key(self.base_fee));
-                    }
-                    if process {
-                        // Only mark as independent if no ancestor is already tracked
-                        if !self.by_id.contains_key(&AA2dTransactionId::new(
-                            id.seq_id,
-                            id.nonce.saturating_sub(1),
-                        )) || id.nonce == 0
-                        {
-                            let key = EvictionOrderKey::new(tx.priority, tx.submission_id);
-                            self.independent.insert(key, id);
-                        }
-                    }
+            match receiver.try_recv() {
+                Ok(new) => {
+                    self.best.add(new.stored, new.lane_nonce);
+                    self.remaining += 1;
                 }
-            } else {
-                break;
+                // The oldest notifications were dropped and are lost to this iterator, which can
+                // then still yield a transaction they replaced, as it would for any replacement
+                // that arrives after the transaction was yielded.
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
             }
         }
     }
-}
-
-fn can_pay_base_fee(tx: &PendingTransaction<TxOrdering>, base_fee: u64) -> bool {
-    tx.transaction.transaction.max_fee_per_gas() >= u128::from(base_fee)
 }
 
 impl Iterator for BestAA2dTransactions {
-    type Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>;
+    type Item = ValidTx;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            self.add_new_transactions();
-            let best = match self.pop_best()? {
-                PoppedAA2dTransaction::Regular(id, best) => {
-                    if self.invalid.contains(&id.seq_id) {
-                        continue;
-                    }
-                    if !can_pay_base_fee(&best, self.base_fee) {
-                        self.invalid.insert(id.seq_id);
-                        continue;
-                    }
-                    // Advance transaction that just got unlocked, if any.
-                    if let Some(unlocked) = self.by_id.get(&id.unlocks()) {
-                        let key = unlocked.eviction_key(self.base_fee);
-                        self.independent.insert(key, id.unlocks());
-                    }
-                    best
-                }
-                PoppedAA2dTransaction::Expiring(best) => {
-                    if !can_pay_base_fee(&best, self.base_fee) {
-                        continue;
-                    }
-                    best
-                }
-            };
-            if self.new_transaction_receiver.is_some() {
-                self.last_priority = Some(best.priority);
-            }
-            return Some(best.transaction);
-        }
+        self.add_new_transactions();
+        let best = self.best.next()?;
+        self.remaining -= 1;
+        Some(transaction_of(&best).clone())
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (
-            0,
-            self.by_id
-                .len()
-                .checked_add(self.expiring_nonce_order.len()),
-        )
+        (0, Some(self.remaining))
     }
 }
 
@@ -1868,13 +990,12 @@ impl BestTransactions for BestAA2dTransactions {
             return;
         }
 
-        self.invalid
-            .insert(transaction.transaction.lane_transaction_id().seq_id);
+        self.best
+            .skip(transaction.transaction.lane_transaction_id().seq_id);
     }
 
     fn no_updates(&mut self) {
         self.new_transaction_receiver.take();
-        self.last_priority.take();
     }
 
     fn set_skip_blobs(&mut self, _skip_blobs: bool) {}
@@ -1896,11 +1017,6 @@ impl AASequenceId {
     pub const fn new(address: Address, nonce_key: U256) -> Self {
         Self { address, nonce_key }
     }
-
-    /// Returns a range of transactions for this sequence.
-    const fn range(self) -> std::ops::RangeInclusive<AA2dTransactionId> {
-        AA2dTransactionId::new(self, 0)..=AA2dTransactionId::new(self, u64::MAX)
-    }
 }
 
 /// Unique identifier for an AA transaction.
@@ -1918,11 +1034,6 @@ impl AA2dTransactionId {
     /// Creates a new identifier.
     pub(crate) const fn new(seq_id: AASequenceId, nonce: u64) -> Self {
         Self { seq_id, nonce }
-    }
-
-    /// Returns the next transaction in the sequence.
-    pub(crate) fn unlocks(&self) -> Self {
-        Self::new(self.seq_id, self.nonce.saturating_add(1))
     }
 
     /// Returns the nonce key sequence of this transaction.
@@ -1948,6 +1059,42 @@ mod tests {
         TempoTxEnvelope,
         transaction::{TempoTransaction, tempo_transaction::Call},
     };
+
+    impl AA2dPool {
+        fn is_pending(&self, id: &AA2dTransactionId) -> bool {
+            self.core.is_pending(TxKey::Lane(id.seq_id, id.nonce))
+        }
+
+        fn by_id(&self) -> HashMap<AA2dTransactionId, ValidTx> {
+            self.by_hash
+                .values()
+                .filter_map(|tx| match tx.key {
+                    TxKey::Lane(seq_id, nonce) => Some((
+                        AA2dTransactionId::new(seq_id, nonce),
+                        transaction_of(tx).clone(),
+                    )),
+                    TxKey::Unordered(_) => None,
+                })
+                .collect()
+        }
+
+        /// The transactions at their lane's next nonce.
+        fn independent_transactions(&self) -> HashMap<AASequenceId, ValidTx> {
+            self.by_id()
+                .into_iter()
+                .filter(|(id, _)| self.core.next_nonce(&id.seq_id) == Some(id.nonce))
+                .map(|(id, tx)| (id.seq_id, tx))
+                .collect()
+        }
+
+        fn expiring_nonce_txs(&self) -> Vec<ValidTx> {
+            self.by_hash
+                .values()
+                .filter(|tx| matches!(tx.key, TxKey::Unordered(_)))
+                .map(|tx| transaction_of(tx).clone())
+                .collect()
+        }
+    }
 
     #[test_case::test_case(U256::ZERO)]
     #[test_case::test_case(U256::random())]
@@ -2021,7 +1168,7 @@ mod tests {
         let seq_id = AASequenceId::new(sender, nonce_key);
         let tx1_id = AA2dTransactionId::new(seq_id, 1);
         assert!(
-            !pool.independent_transactions.contains_key(&tx1_id.seq_id),
+            !pool.independent_transactions().contains_key(&tx1_id.seq_id),
             "Transaction 1 should not be in independent set yet"
         );
 
@@ -2074,12 +1221,12 @@ mod tests {
 
         // Verify tx0 (at on-chain nonce) is in independent set
         assert!(
-            pool.independent_transactions.contains_key(&tx0_id.seq_id),
+            pool.independent_transactions().contains_key(&tx0_id.seq_id),
             "Transaction 0 should be in independent set (at on-chain nonce)"
         );
 
         // Verify the independent transaction for this sequence is tx0, not tx1
-        let independent_tx = pool.independent_transactions.get(&seq_id).unwrap();
+        let independent_tx = pool.independent_transactions().remove(&seq_id).unwrap();
         assert_eq!(
             independent_tx.transaction.hash(),
             &tx0_hash,
@@ -2128,12 +1275,15 @@ mod tests {
         let seq_id = AASequenceId::new(sender, nonce_key);
         let tx_id = AA2dTransactionId::new(seq_id, 0);
         assert!(
-            pool.independent_transactions.contains_key(&tx_id.seq_id),
+            pool.independent_transactions().contains_key(&tx_id.seq_id),
             "Initial transaction should be in independent set"
         );
 
         // Verify the transaction in independent set is tx_low
-        let independent_tx = pool.independent_transactions.get(&tx_id.seq_id).unwrap();
+        let independent_tx = pool
+            .independent_transactions()
+            .remove(&tx_id.seq_id)
+            .unwrap();
         assert_eq!(
             independent_tx.transaction.hash(),
             &tx_low_hash,
@@ -2204,11 +1354,14 @@ mod tests {
 
         // Verify independent set is updated with new transaction
         assert!(
-            pool.independent_transactions.contains_key(&tx_id.seq_id),
+            pool.independent_transactions().contains_key(&tx_id.seq_id),
             "Transaction ID should still be in independent set"
         );
 
-        let independent_tx_after = pool.independent_transactions.get(&tx_id.seq_id).unwrap();
+        let independent_tx_after = pool
+            .independent_transactions()
+            .remove(&tx_id.seq_id)
+            .unwrap();
         assert_eq!(
             independent_tx_after.transaction.hash(),
             &tx_high_hash,
@@ -2216,7 +1369,7 @@ mod tests {
         );
 
         // Verify the transaction in by_id is the new one
-        let tx_in_pool = pool.by_id.get(&tx_id).unwrap();
+        let tx_in_pool = pool.by_id().remove(&tx_id).unwrap();
         assert_eq!(
             tx_in_pool.transaction.hash(),
             &tx_high_hash,
@@ -2284,7 +1437,7 @@ mod tests {
         let seq_id = AASequenceId::new(sender, nonce_key);
         let tx0_id = AA2dTransactionId::new(seq_id, 0);
         assert!(
-            pool.independent_transactions.contains_key(&tx0_id.seq_id),
+            pool.independent_transactions().contains_key(&tx0_id.seq_id),
             "Transaction 0 should be in independent set"
         );
 
@@ -2350,7 +1503,7 @@ mod tests {
 
         // Verify independent set is empty (no transaction at on-chain nonce)
         assert!(
-            pool.independent_transactions.is_empty(),
+            pool.independent_transactions().is_empty(),
             "Independent set should be empty (gap at on-chain nonce 2)"
         );
 
@@ -2402,12 +1555,12 @@ mod tests {
 
         // Verify transaction 3 is the independent transaction (at on-chain nonce)
         assert!(
-            pool.independent_transactions.contains_key(&tx3_id.seq_id),
+            pool.independent_transactions().contains_key(&tx3_id.seq_id),
             "Transaction 3 should be in independent set (at on-chain nonce 3)"
         );
 
         // Verify the independent transaction is tx3 specifically, not tx4 or tx6
-        let independent_tx = pool.independent_transactions.get(&seq_id).unwrap();
+        let independent_tx = pool.independent_transactions().remove(&seq_id).unwrap();
         assert_eq!(
             independent_tx.transaction.hash(),
             &tx3_hash,
@@ -2566,7 +1719,7 @@ mod tests {
         let seq_id = AASequenceId::new(sender, nonce_key);
         let tx0_id = AA2dTransactionId::new(seq_id, 0);
         assert!(
-            pool.independent_transactions.contains_key(&tx0_id.seq_id),
+            pool.independent_transactions().contains_key(&tx0_id.seq_id),
             "tx0 should be in independent set"
         );
 
@@ -2618,11 +1771,11 @@ mod tests {
         assert_eq!(removed.len(), 1, "Should remove tx1");
 
         // Verify tx1 is removed from pool
-        assert!(!pool.by_id.contains_key(&tx1_id), "tx1 should be removed");
+        assert!(!pool.by_id().contains_key(&tx1_id), "tx1 should be removed");
         assert!(!pool.contains(&tx1_hash), "tx1 should be removed");
 
         // Verify tx0 and tx2 remain
-        assert_eq!(pool.by_id.len(), 2, "Should have 2 transactions left");
+        assert_eq!(pool.by_id().len(), 2, "Should have 2 transactions left");
 
         // Verify tx2 is now demoted to queued since tx1 removal creates a gap
         assert!(
@@ -2686,16 +1839,18 @@ mod tests {
         let tx_b0_id = AA2dTransactionId::new(sender_b_id, 0);
 
         assert_eq!(
-            pool.independent_transactions.len(),
+            pool.independent_transactions().len(),
             2,
             "Should have 2 independent transactions"
         );
         assert!(
-            pool.independent_transactions.contains_key(&tx_a0_id.seq_id),
+            pool.independent_transactions()
+                .contains_key(&tx_a0_id.seq_id),
             "Sender A's tx0 should be independent"
         );
         assert!(
-            pool.independent_transactions.contains_key(&tx_b0_id.seq_id),
+            pool.independent_transactions()
+                .contains_key(&tx_b0_id.seq_id),
             "Sender B's tx0 should be independent"
         );
 
@@ -2724,16 +1879,18 @@ mod tests {
         // Verify independent set now has A's tx1 and B's tx0
         let tx_a1_id = AA2dTransactionId::new(sender_a_id, 1);
         assert_eq!(
-            pool.independent_transactions.len(),
+            pool.independent_transactions().len(),
             2,
             "Should still have 2 independent transactions"
         );
         assert!(
-            pool.independent_transactions.contains_key(&tx_a1_id.seq_id),
+            pool.independent_transactions()
+                .contains_key(&tx_a1_id.seq_id),
             "Sender A's tx1 should now be independent"
         );
         assert!(
-            pool.independent_transactions.contains_key(&tx_b0_id.seq_id),
+            pool.independent_transactions()
+                .contains_key(&tx_b0_id.seq_id),
             "Sender B's tx0 should still be independent"
         );
 
@@ -2820,7 +1977,7 @@ mod tests {
 
         // Verify independent set has the final replacement
         let tx0_id = AA2dTransactionId::new(seq_id, 0);
-        assert!(pool.independent_transactions.contains_key(&tx0_id.seq_id));
+        assert!(pool.independent_transactions().contains_key(&tx0_id.seq_id));
 
         pool.assert_invariants();
     }
@@ -2875,7 +2032,7 @@ mod tests {
         assert!(!pool.is_pending(&AA2dTransactionId::new(seq_id, 5)));
         assert!(!pool.is_pending(&AA2dTransactionId::new(seq_id, 10)));
         assert!(!pool.is_pending(&AA2dTransactionId::new(seq_id, 15)));
-        assert_eq!(pool.independent_transactions.len(), 1);
+        assert_eq!(pool.independent_transactions().len(), 1);
 
         // Fill gap [1,2,3,4]
         for nonce in 1..=4 {
@@ -2988,7 +2145,7 @@ mod tests {
 
         // Remove nonce 2 from the middle
         let tx2_id = AA2dTransactionId::new(seq_id, 2);
-        let tx2_hash = *pool.by_id.get(&tx2_id).unwrap().transaction.hash();
+        let tx2_hash = *pool.by_id().remove(&tx2_id).unwrap().transaction.hash();
         let removed = pool.remove_transactions([&tx2_hash].into_iter());
         assert_eq!(removed.len(), 1, "Should remove transaction");
 
@@ -2996,7 +2153,7 @@ mod tests {
         assert_eq!(pending_count + queued_count, 4);
 
         // Transaction 2 should be gone
-        assert!(!pool.by_id.contains_key(&tx2_id));
+        assert!(!pool.by_id().contains_key(&tx2_id));
 
         // Note: Current implementation doesn't automatically re-scan after removal
         // So we verify that the removal succeeded but don't expect automatic gap detection
@@ -3040,8 +2197,8 @@ mod tests {
         .unwrap();
 
         // Only tx0 should be in independent set
-        assert_eq!(pool.independent_transactions.len(), 1);
-        assert!(pool.independent_transactions.contains_key(&seq_id));
+        assert_eq!(pool.independent_transactions().len(), 1);
+        assert!(pool.independent_transactions().contains_key(&seq_id));
 
         // Verify initial state: tx0 pending, tx2 and tx4 queued
         let (pending_count, queued_count) = pool.pending_and_queued_txn_count();
@@ -3063,8 +2220,8 @@ mod tests {
         assert_eq!(queued_count, 1);
 
         // Still only tx0 in independent set
-        assert_eq!(pool.independent_transactions.len(), 1);
-        assert!(pool.independent_transactions.contains_key(&seq_id));
+        assert_eq!(pool.independent_transactions().len(), 1);
+        assert!(pool.independent_transactions().contains_key(&seq_id));
 
         // Fill second gap: insert [3]
         let tx3 = TxBuilder::aa(sender).nonce_key(nonce_key).nonce(3).build();
@@ -3090,8 +2247,8 @@ mod tests {
         assert_eq!(promoted.len(), 0);
 
         // Now tx2 should be in independent set
-        assert_eq!(pool.independent_transactions.len(), 1);
-        assert!(pool.independent_transactions.contains_key(&seq_id));
+        assert_eq!(pool.independent_transactions().len(), 1);
+        assert!(pool.independent_transactions().contains_key(&seq_id));
 
         // Verify [2,3,4] remain in pool
         let (pending_count, queued_count) = pool.pending_and_queued_txn_count();
@@ -3148,7 +2305,7 @@ mod tests {
         }
 
         // Independent set should have exactly NUM_SENDERS transactions (one per sender at nonce 0)
-        assert_eq!(pool.independent_transactions.len(), NUM_SENDERS);
+        assert_eq!(pool.independent_transactions().len(), NUM_SENDERS);
         for (sender, nonce_key) in &senders {
             let seq_id = AASequenceId {
                 address: *sender,
@@ -3156,7 +2313,7 @@ mod tests {
             };
             let tx0_id = AA2dTransactionId::new(seq_id, 0);
             assert!(
-                pool.independent_transactions.contains_key(&tx0_id.seq_id),
+                pool.independent_transactions().contains_key(&tx0_id.seq_id),
                 "Sender {sender:?} should have tx0 in independent set"
             );
         }
@@ -3186,7 +2343,7 @@ mod tests {
         );
 
         // Independent set should still have NUM_SENDERS transactions (now at nonce 1)
-        assert_eq!(pool.independent_transactions.len(), NUM_SENDERS);
+        assert_eq!(pool.independent_transactions().len(), NUM_SENDERS);
         for (sender, nonce_key) in &senders {
             let seq_id = AASequenceId {
                 address: *sender,
@@ -3194,7 +2351,7 @@ mod tests {
             };
             let tx1_id = AA2dTransactionId::new(seq_id, 1);
             assert!(
-                pool.independent_transactions.contains_key(&tx1_id.seq_id),
+                pool.independent_transactions().contains_key(&tx1_id.seq_id),
                 "Sender {sender:?} should have tx1 in independent set"
             );
         }
@@ -3238,8 +2395,8 @@ mod tests {
         .unwrap();
 
         // Only tx0 should be in independent set
-        assert_eq!(pool.independent_transactions.len(), 1);
-        assert!(pool.independent_transactions.contains_key(&seq_id));
+        assert_eq!(pool.independent_transactions().len(), 1);
+        assert!(pool.independent_transactions().contains_key(&seq_id));
 
         // Verify initial state: tx0 pending, tx3 and tx5 queued
         let (pending_count, queued_count) = pool.pending_and_queued_txn_count();
@@ -3269,8 +2426,8 @@ mod tests {
         assert_eq!(queued_count, 1, "tx5 should still be queued");
 
         // Still only tx0 in independent set (at on-chain nonce 0)
-        assert_eq!(pool.independent_transactions.len(), 1);
-        assert!(pool.independent_transactions.contains_key(&seq_id));
+        assert_eq!(pool.independent_transactions().len(), 1);
+        assert!(pool.independent_transactions().contains_key(&seq_id));
 
         let mut on_chain_ids = HashMap::default();
         on_chain_ids.insert(seq_id, 3u64);
@@ -3282,13 +2439,13 @@ mod tests {
         // tx3 was already pending, so no promotions expected
         // After mining, tx3 should be in independent set
         assert_eq!(
-            pool.independent_transactions.len(),
+            pool.independent_transactions().len(),
             1,
             "Should have one independent transaction"
         );
         let key = AA2dTransactionId::new(seq_id, 3);
         assert!(
-            pool.independent_transactions.contains_key(&key.seq_id),
+            pool.independent_transactions().contains_key(&key.seq_id),
             "tx3 should be in independent set"
         );
 
@@ -3921,6 +3078,35 @@ mod tests {
     }
 
     #[test]
+    fn test_best_transactions_continue_after_a_replacement() {
+        let mut pool = AA2dPool::default();
+        let sender = Address::random();
+        let block_base_fee = 5_000_000_000;
+        let mut add = |nonce: u64, max_fee: u128| {
+            let tx = TxBuilder::aa(sender)
+                .nonce_key(U256::ONE)
+                .nonce(nonce)
+                .max_fee(max_fee)
+                .max_priority_fee(max_fee / 2)
+                .build();
+            let tx = Arc::new(wrap_valid_tx(tx, TransactionOrigin::Local));
+            let hash = *tx.hash();
+            pool.add_transaction(tx, 0, TempoHardfork::T1).unwrap();
+            (hash, pool.best_transactions_with_base_fee(block_base_fee))
+        };
+
+        add(0, 2_000_000_000);
+        let (second, mut best) = add(1, 10_000_000_000);
+        assert!(best.next().is_none());
+
+        // The lane goes on once its next transaction can pay the base fee.
+        let (first, _) = add(0, 10_000_000_000);
+        assert_eq!(best.next().map(|tx| *tx.hash()), Some(first));
+        assert_eq!(best.next().map(|tx| *tx.hash()), Some(second));
+        assert!(best.next().is_none());
+    }
+
+    #[test]
     fn test_best_transactions_mark_invalid() {
         let mut pool = AA2dPool::default();
         let sender = Address::random();
@@ -4075,17 +3261,6 @@ mod tests {
     }
 
     #[test]
-    fn test_aa2d_transaction_id_unlocks() {
-        let addr = Address::random();
-        let seq_id = AASequenceId::new(addr, U256::ZERO);
-        let tx_id = AA2dTransactionId::new(seq_id, 5);
-
-        let next_id = tx_id.unlocks();
-        assert_eq!(next_id.seq_id, seq_id);
-        assert_eq!(next_id.nonce, 6);
-    }
-
-    #[test]
     fn test_aa2d_transaction_id_ordering() {
         let addr = Address::random();
         let seq_id = AASequenceId::new(addr, U256::ZERO);
@@ -4119,15 +3294,7 @@ mod tests {
         assert_eq!(pending, 1);
         assert_eq!(queued, 0);
 
-        let seq_id = AASequenceId::new(sender, nonce_key);
-        let tx_id = AA2dTransactionId::new(seq_id, u64::MAX);
-        let unlocked = tx_id.unlocks();
-        assert_eq!(
-            unlocked.nonce,
-            u64::MAX,
-            "saturating_add should not overflow"
-        );
-
+        assert_eq!(pool.best_transactions().count(), 1);
         pool.assert_invariants();
     }
 
@@ -5318,7 +4485,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(pool.by_id.len(), 3);
+        assert_eq!(pool.by_id().len(), 3);
         pool.assert_invariants();
     }
 
@@ -5341,7 +4508,7 @@ mod tests {
             );
             assert_eq!(result.is_ok(), key == U256::MAX);
         }
-        assert!(pool.by_id.is_empty());
+        assert!(pool.by_id().is_empty());
         pool.assert_invariants();
     }
 
@@ -5914,8 +5081,7 @@ mod tests {
 
         let best = pool.best_transactions();
 
-        assert_eq!(pool.expiring_nonce_eviction_order.len(), 4);
-        assert_eq!(best.expiring_nonce_order.len(), 1);
+        assert_expiring_eviction_index_len(&pool, 4);
         assert_eq!(best.map(|tx| *tx.hash()).collect::<Vec<_>>(), [valid_hash]);
     }
 
@@ -6075,8 +5241,7 @@ mod tests {
         let mut pool = AA2dPool::default();
         pool.state_update_nonce_changes
             .insert(AASequenceId::new(Address::random(), U256::ONE), 1);
-        pool.state_update_included_expiring_nonce_hashes
-            .push(B256::random());
+        pool.state_update_included_expiring_nonces.push(0);
 
         let state = AddressMap::default();
         let (promoted, mined, discarded) = pool.on_state_updates(&state);
@@ -6085,7 +5250,7 @@ mod tests {
         assert!(mined.is_empty());
         assert!(discarded.is_empty());
         assert!(pool.state_update_nonce_changes.is_empty());
-        assert!(pool.state_update_included_expiring_nonce_hashes.is_empty());
+        assert!(pool.state_update_included_expiring_nonces.is_empty());
     }
 
     #[test]
@@ -6147,7 +5312,7 @@ mod tests {
 
         pool.assert_invariants();
         assert!(pool.state_update_nonce_changes.is_empty());
-        assert!(pool.state_update_included_expiring_nonce_hashes.is_empty());
+        assert!(pool.state_update_included_expiring_nonces.is_empty());
     }
 
     #[test]
@@ -6472,7 +5637,7 @@ mod tests {
         assert_eq!(queued, 0);
 
         assert_eq!(
-            pool.independent_transactions.len(),
+            pool.independent_transactions().len(),
             2,
             "Two nonce keys = two independent txs"
         );
@@ -6508,7 +5673,7 @@ mod tests {
         assert_eq!(pending, 2);
         assert_eq!(queued, 0);
 
-        assert_eq!(pool.independent_transactions.len(), 2);
+        assert_eq!(pool.independent_transactions().len(), 2);
 
         pool.assert_invariants();
     }
@@ -6553,9 +5718,9 @@ mod tests {
         let (pending, queued) = pool.pending_and_queued_txn_count();
         assert_eq!(pending, 3, "All transactions should be pending");
         assert_eq!(queued, 0);
-        assert_eq!(pool.independent_transactions.len(), 1);
+        assert_eq!(pool.independent_transactions().len(), 1);
         assert_eq!(
-            pool.independent_transactions
+            pool.independent_transactions()
                 .get(&seq_id)
                 .unwrap()
                 .transaction
@@ -6577,9 +5742,9 @@ mod tests {
         let (pending, queued) = pool.pending_and_queued_txn_count();
         assert_eq!(pending, 1, "Only tx5 should remain pending");
         assert_eq!(queued, 0);
-        assert_eq!(pool.independent_transactions.len(), 1);
+        assert_eq!(pool.independent_transactions().len(), 1);
         assert_eq!(
-            pool.independent_transactions
+            pool.independent_transactions()
                 .get(&seq_id)
                 .unwrap()
                 .transaction
@@ -6606,7 +5771,7 @@ mod tests {
 
         // No tx at on_chain_nonce=3, so independent_transactions should be cleared
         assert!(
-            !pool.independent_transactions.contains_key(&seq_id),
+            !pool.independent_transactions().contains_key(&seq_id),
             "independent_transactions should not contain stale entry after reorg"
         );
 
@@ -6695,13 +5860,15 @@ mod tests {
 
         // tx3 should be independent (at on_chain_nonce)
         assert_eq!(
-            pool.independent_transactions
+            pool.independent_transactions()
                 .get(&seq_id)
                 .unwrap()
                 .transaction
                 .nonce(),
             3,
         );
+        let best = pool.best_transactions().map(|tx| tx.nonce());
+        assert_eq!(best.collect::<Vec<_>>(), [3, 4, 5]);
 
         // All txs should be in the pool
         assert!(pool.contains(&tx3_hash));
@@ -6758,7 +5925,7 @@ mod tests {
         let (pending, queued) = pool.pending_and_queued_txn_count();
         assert_eq!(pending, 4, "All transactions should be pending initially");
         assert_eq!(queued, 0);
-        assert_eq!(pool.independent_transactions.len(), 1);
+        assert_eq!(pool.independent_transactions().len(), 1);
         pool.assert_invariants();
 
         // Step 2: Remove tx6 to create a gap at nonce 6
@@ -6890,7 +6057,7 @@ mod tests {
         assert_eq!(pending, 1, "Expected 1 pending transaction");
         assert_eq!(queued, 0, "Expected 0 queued transactions");
         assert!(pool.by_hash.contains_key(&tx1_hash));
-        assert_eq!(pool.expiring_nonce_txs.len(), 1);
+        assert_eq!(pool.expiring_nonce_txs().len(), 1);
         assert_expiring_eviction_index_len(&pool, 1);
         pool.assert_invariants();
     }
@@ -6933,7 +6100,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(pool.expiring_nonce_txs.len(), 1);
+        assert_eq!(pool.expiring_nonce_txs().len(), 1);
         assert_expiring_eviction_index_len(&pool, 1);
         assert!(pool.by_hash.contains_key(&tx_hash));
         pool.assert_invariants();
@@ -6945,12 +6112,8 @@ mod tests {
 
         // Both maps must be empty
         assert!(
-            pool.expiring_nonce_txs.is_empty(),
+            pool.expiring_nonce_txs().is_empty(),
             "expiring_nonce_txs not cleaned up"
-        );
-        assert!(
-            pool.expiring_nonce_eviction_order.is_empty(),
-            "expiring_nonce_eviction_order not cleaned up"
         );
         assert!(
             !pool.by_hash.contains_key(&tx_hash),
@@ -7009,12 +6172,12 @@ mod tests {
         assert!(discarded.is_empty());
         assert_eq!(mined[0].hash(), &tx_hash);
         assert!(!pool.contains(&tx_hash));
-        assert!(pool.expiring_nonce_txs.is_empty());
+        assert!(pool.expiring_nonce_txs().is_empty());
         assert!(pool.slot_to_nonce_entry.is_empty());
         assert_expiring_eviction_index_len(&pool, 0);
         pool.assert_invariants();
         assert!(pool.state_update_nonce_changes.is_empty());
-        assert!(pool.state_update_included_expiring_nonce_hashes.is_empty());
+        assert!(pool.state_update_included_expiring_nonces.is_empty());
     }
 
     /// Pool with pending limit of 2 for eviction tests.
@@ -7033,25 +6196,24 @@ mod tests {
     }
 
     fn assert_expiring_eviction_index_len(pool: &AA2dPool, len: usize) {
-        assert_eq!(pool.expiring_nonce_txs.len(), len);
-        assert_eq!(pool.expiring_nonce_eviction_order.len(), len);
+        assert_eq!(pool.expiring_nonce_txs().len(), len);
         pool.assert_invariants();
     }
 
     fn assert_expiring_eviction_index_contains(pool: &AA2dPool, expiring_hash: B256) {
         assert!(
-            pool.expiring_nonce_eviction_order
+            pool.expiring_nonce_txs()
                 .iter()
-                .any(|key| key.expiring_hash() == expiring_hash),
+                .any(|tx| tx.transaction.expiring_nonce_hash() == Some(expiring_hash)),
             "expiring_nonce_eviction_order should contain {expiring_hash:?}"
         );
     }
 
     fn assert_expiring_eviction_index_missing(pool: &AA2dPool, expiring_hash: B256) {
         assert!(
-            pool.expiring_nonce_eviction_order
+            pool.expiring_nonce_txs()
                 .iter()
-                .all(|key| key.expiring_hash() != expiring_hash),
+                .all(|tx| tx.transaction.expiring_nonce_hash() != Some(expiring_hash)),
             "expiring_nonce_eviction_order should not contain {expiring_hash:?}"
         );
     }
@@ -7688,21 +6850,6 @@ mod tests {
             TempoHardfork::T1,
         )
         .unwrap();
-
-        best.add_new_transactions();
-
-        let id_b = AA2dTransactionId::new(AASequenceId::new(sender_b, U256::ZERO), 0);
-        let unique_ids: HashSet<_> = best.independent.values().copied().collect();
-        assert_eq!(
-            best.independent.len(),
-            unique_ids.len(),
-            "each transaction ID must have at most one ordering entry"
-        );
-        assert_eq!(
-            best.independent.values().filter(|id| **id == id_b).count(),
-            usize::from(replacement_is_yielded),
-            "the replacement ID must have at most one ordering entry"
-        );
 
         let remaining: Vec<_> = best.map(|tx| *tx.hash()).collect();
         let expected = if replacement_is_yielded {

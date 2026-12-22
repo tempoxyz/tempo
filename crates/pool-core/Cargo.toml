@@ -1,6 +1,6 @@
 [package]
 name = "tempo-pool-core"
-description = "Lane, eviction and limit logic of the transaction pool, verified with Verus."
+description = "The 2D nonce transaction pool, verified with Verus."
 
 version.workspace = true
 edition.workspace = true
