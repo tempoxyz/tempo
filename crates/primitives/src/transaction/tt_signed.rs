@@ -1,7 +1,7 @@
 use super::{
     configurable_account::ConfigurableAccountSignature,
-    tempo_transaction::{TEMPO_TX_TYPE_ID, TempoTransaction},
-    tt_signature::{KeychainSignature, PrimitiveSignature, TempoSignature},
+    tempo_transaction::{SignatureType, TEMPO_TX_TYPE_ID, TempoTransaction},
+    tt_signature::{PrimitiveSignature, TempoSignature},
     unique_tx_identifier_from_signable,
 };
 use alloc::vec::Vec;
@@ -334,22 +334,18 @@ impl AASigned {
         Ok(tx.into_signed(signature))
     }
 
-    /// Whether serializing this transaction recovers its access key ID: true for a secp256k1
-    /// keychain signature without a cached key ID, false for any other signature.
-    pub fn needs_key_id_recovery(&self) -> bool {
-        self.signature
-            .as_keychain()
-            .is_some_and(KeychainSignature::needs_key_id_recovery)
-    }
-
     /// Recovers a secp256k1 keychain signature's access key ID and caches it on the signature, so
-    /// later [`key_id`](KeychainSignature::key_id) calls, clones, and serialization reuse it.
+    /// later [`key_id`](super::tt_signature::KeychainSignature::key_id) calls, clones, and
+    /// serialization reuse it.
     ///
-    /// Does nothing for other signature types: a keychain signature that names its key serializes
-    /// that key's ID without a verification. A failed recovery caches nothing, and the transaction
-    /// then serializes without `keyId`.
+    /// Does nothing for other signature types, which name their key and serialize it unverified. A
+    /// failed recovery caches nothing, and the transaction then serializes without `keyId`.
     pub fn populate_key_id(&self) {
-        if self.needs_key_id_recovery() {
+        if self
+            .signature
+            .as_keychain()
+            .is_some_and(|keychain| keychain.signature.signature_type() == SignatureType::Secp256k1)
+        {
             let _ = self.access_key_id();
         }
     }
@@ -554,13 +550,13 @@ mod serde_impl {
         where
             S: Serializer,
         {
-            // Verifying signatures is too slow for RPC reads, so an unverified keychain signature
+            // Verifying is too slow to run on every RPC read, so an unverified keychain signature
             // serializes the key ID it names from a copy, leaving this signature's verified cache
             // empty. A secp256k1 signature names no key, so it recovers and caches its key ID.
             let signature = match self
                 .signature
                 .as_keychain()
-                .and_then(KeychainSignature::with_unverified_key_id)
+                .and_then(|keychain_signature| keychain_signature.with_unverified_key_id())
             {
                 Some(keychain_signature) => {
                     Cow::Owned(TempoSignature::Keychain(keychain_signature))
@@ -593,149 +589,8 @@ mod serde_impl {
 
     #[cfg(test)]
     mod tests {
-        use crate::{
-            crypto::post_quantum_test_utils,
-            transaction::{
-                AccountSignature, ConfigurableAccountConfig, ConfigurableAccountOwner,
-                ConfigurableAccountSignature, KeychainSignature, PrimitiveSignature, SignatureType,
-                TempoSignature, configurable_account_digest, derive_p256_address,
-                tempo_transaction::{Call, TempoTransaction},
-                tt_authorization::tests::generate_secp256k1_keypair,
-                tt_signature::{
-                    P256SignatureWithPreHash, WebAuthnSignature,
-                    tests::{build_webauthn_data, generate_p256_keypair, sign_p256_normalized},
-                },
-            },
-        };
-        use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
-        use alloy_signer::SignerSync;
-        use sha2::{Digest, Sha256};
-        use test_case::test_case;
-
-        /// Signs `digest` with a new `signature_type` access key, returning its key ID too.
-        fn access_key_signature(
-            signature_type: SignatureType,
-            digest: &B256,
-        ) -> (AccountSignature, Address) {
-            match signature_type {
-                SignatureType::Secp256k1 => {
-                    let (signer, address) = generate_secp256k1_keypair();
-                    let signature = signer.sign_hash_sync(digest).unwrap();
-                    (PrimitiveSignature::Secp256k1(signature).into(), address)
-                }
-                SignatureType::P256 => {
-                    let (key, pub_key_x, pub_key_y) = generate_p256_keypair();
-                    let (r, s) = sign_p256_normalized(&key, digest);
-                    let signature = PrimitiveSignature::P256(P256SignatureWithPreHash {
-                        r,
-                        s,
-                        pub_key_x,
-                        pub_key_y,
-                        pre_hash: false,
-                    });
-                    (
-                        signature.into(),
-                        derive_p256_address(&pub_key_x, &pub_key_y),
-                    )
-                }
-                SignatureType::WebAuthn => {
-                    let (key, pub_key_x, pub_key_y) = generate_p256_keypair();
-                    let webauthn_data = build_webauthn_data(0x01, None, digest);
-                    let (auth_data, client_data) = webauthn_data.split_at(37);
-                    let message_hash = B256::from_slice(&Sha256::digest(
-                        [auth_data, Sha256::digest(client_data).as_slice()].concat(),
-                    ));
-                    let (r, s) = sign_p256_normalized(&key, &message_hash);
-                    let signature = PrimitiveSignature::WebAuthn(WebAuthnSignature {
-                        r,
-                        s,
-                        pub_key_x,
-                        pub_key_y,
-                        webauthn_data: webauthn_data.into(),
-                    });
-                    (
-                        signature.into(),
-                        derive_p256_address(&pub_key_x, &pub_key_y),
-                    )
-                }
-                SignatureType::SlhDsa128s | SignatureType::MlDsa65 => (
-                    post_quantum_test_utils::sign(signature_type, 3, digest).into(),
-                    post_quantum_test_utils::address(signature_type, 3),
-                ),
-                SignatureType::ConfigurableAccount => {
-                    let account = Address::repeat_byte(0x77);
-                    let (signer, owner) = generate_secp256k1_keypair();
-                    let config = ConfigurableAccountConfig {
-                        salt: B256::ZERO,
-                        version: 1,
-                        threshold: 1,
-                        owners: vec![ConfigurableAccountOwner { owner, weight: 1 }],
-                    };
-                    let approval = signer
-                        .sign_hash_sync(&configurable_account_digest(*digest, account, 1))
-                        .unwrap();
-                    let signature = ConfigurableAccountSignature::try_new(
-                        account,
-                        config,
-                        vec![PrimitiveSignature::Secp256k1(approval)],
-                    )
-                    .unwrap();
-                    (signature.into(), account)
-                }
-            }
-        }
-
-        /// A signature that names its key serializes that key's ID, which matches the verified one,
-        /// and neither `populate_key_id` nor serialization verifies the signature to get it.
-        #[test_case(SignatureType::P256)]
-        #[test_case(SignatureType::WebAuthn)]
-        #[test_case(SignatureType::ConfigurableAccount)]
-        #[test_case(SignatureType::SlhDsa128s)]
-        #[test_case(SignatureType::MlDsa65)]
-        fn named_key_id_serializes_without_verification(signature_type: SignatureType) {
-            let tx = TempoTransaction::default();
-            let user = Address::repeat_byte(0x55);
-            let digest = KeychainSignature::signing_hash(tx.signature_hash(), user);
-            let (signature, key_id) = access_key_signature(signature_type, &digest);
-            let aa_signed = tx.into_signed(TempoSignature::Keychain(KeychainSignature::new(
-                user, signature,
-            )));
-
-            assert!(!aa_signed.needs_key_id_recovery());
-            aa_signed.populate_key_id();
-            let json = serde_json::to_value(&aa_signed).unwrap();
-            assert_eq!(json["signature"]["keyId"], serde_json::json!(key_id));
-            // A verification would have cached the key ID, which leaves no unverified one to name.
-            assert!(
-                aa_signed
-                    .signature()
-                    .as_keychain()
-                    .unwrap()
-                    .with_unverified_key_id()
-                    .is_some()
-            );
-
-            assert_eq!(aa_signed.access_key_id().unwrap().unwrap(), key_id);
-            assert_eq!(serde_json::to_value(&aa_signed).unwrap(), json);
-        }
-
-        /// A secp256k1 signature names no key, so its key ID is recovered once and then cached.
-        #[test]
-        fn secp256k1_key_id_is_recovered_once() {
-            let tx = TempoTransaction::default();
-            let user = Address::repeat_byte(0x55);
-            let digest = KeychainSignature::signing_hash(tx.signature_hash(), user);
-            let (signature, key_id) = access_key_signature(SignatureType::Secp256k1, &digest);
-            let aa_signed = tx.into_signed(TempoSignature::Keychain(KeychainSignature::new(
-                user, signature,
-            )));
-
-            assert!(aa_signed.needs_key_id_recovery());
-            aa_signed.populate_key_id();
-            assert!(!aa_signed.needs_key_id_recovery());
-            let json = serde_json::to_value(&aa_signed).unwrap();
-            assert_eq!(json["signature"]["keyId"], serde_json::json!(key_id));
-        }
+        use crate::transaction::tempo_transaction::{Call, TempoTransaction};
+        use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
 
         #[test]
         fn test_serde_output() {

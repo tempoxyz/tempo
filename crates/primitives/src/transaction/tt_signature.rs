@@ -664,21 +664,9 @@ impl KeychainSignature {
         Ok(key_id)
     }
 
-    /// Whether the key ID is still unknown and only recovering the signature reveals it, which is
-    /// the case for secp256k1. Every other signature names its key, see
-    /// [`Self::with_unverified_key_id`].
-    pub(crate) fn needs_key_id_recovery(&self) -> bool {
-        self.cached_key_id.get().is_none()
-            && matches!(
-                self.signature,
-                AccountSignature::Primitive(PrimitiveSignature::Secp256k1(_))
-            )
-    }
-
-    /// For RPC serialization of a signature that has no verified key ID yet: a copy whose `keyId`
-    /// is the key the signature names (its embedded public key's address or a configurable
-    /// delegate's account) without verifying it. `None` if the key ID is already cached or if the
-    /// signature is secp256k1, which names no key.
+    /// For RPC serialization of a signature that has no verified key ID yet: a copy whose `keyId` is
+    /// the key it names (its public key's address or a configurable delegate's account) without
+    /// verifying it. `None` otherwise, and for secp256k1, which names no key.
     ///
     /// The copy's key ID is unverified, so it must not be used to validate a transaction.
     pub(crate) fn with_unverified_key_id(&self) -> Option<Self> {
@@ -1361,9 +1349,13 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::transaction::tt_authorization::tests::{generate_secp256k1_keypair, sign_hash};
+    use crate::transaction::{
+        ConfigurableAccountConfig, ConfigurableAccountOwner, TempoTransaction,
+        tt_authorization::tests::{generate_secp256k1_keypair, sign_hash},
+    };
     use alloy_primitives::{U256, hex};
     use alloy_rlp::{Decodable, Encodable};
+    use alloy_signer::SignerSync;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use p256::{
         ecdsa::{SigningKey as P256SigningKey, signature::hazmat::PrehashSigner},
@@ -2058,6 +2050,59 @@ pub(crate) mod tests {
         assert_ne!(
             key_id_a, key_id_b,
             "V2 should recover different key_ids for different user_addresses"
+        );
+    }
+
+    /// Only a secp256k1 access key is recovered. Other signatures name their key without a
+    /// verification.
+    #[test]
+    fn populate_key_id_only_recovers_secp256k1() {
+        let tx = TempoTransaction::default();
+        let user_address = Address::repeat_byte(0xDD);
+        let digest = KeychainSignature::signing_hash(tx.signature_hash(), user_address);
+        let populated = |signature: AccountSignature| {
+            let keychain = KeychainSignature::new(user_address, signature);
+            let signed = tx.clone().into_signed(TempoSignature::Keychain(keychain));
+            signed.populate_key_id();
+            signed.signature().as_keychain().unwrap().clone()
+        };
+        let named_key_id = |keychain: &KeychainSignature| {
+            let named = keychain.with_unverified_key_id()?;
+            named.cached_key_id.get().copied()
+        };
+
+        let (signer, owner) = generate_secp256k1_keypair();
+        let secp256k1 = PrimitiveSignature::Secp256k1(signer.sign_hash_sync(&digest).unwrap());
+        let keychain = populated(secp256k1.clone().into());
+        assert_eq!(keychain.cached_key_id.get(), Some(&owner));
+
+        let (signing_key, pub_key_x, pub_key_y) = generate_p256_keypair();
+        let (r, s) = sign_p256_normalized(&signing_key, &digest);
+        let keychain = populated(
+            PrimitiveSignature::P256(P256SignatureWithPreHash {
+                r,
+                s,
+                pub_key_x,
+                pub_key_y,
+                pre_hash: false,
+            })
+            .into(),
+        );
+        assert_eq!(keychain.cached_key_id.get(), None);
+        let key_id = derive_p256_address(&pub_key_x, &pub_key_y);
+        assert_eq!(named_key_id(&keychain), Some(key_id));
+
+        let account = Address::repeat_byte(0x77);
+        let config = ConfigurableAccountConfig {
+            salt: B256::ZERO,
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner { owner, weight: 1 }],
+        };
+        let delegate = ConfigurableAccountSignature::try_new(account, config, vec![secp256k1]);
+        assert_eq!(
+            named_key_id(&populated(delegate.unwrap().into())),
+            Some(account)
         );
     }
 

@@ -5,9 +5,7 @@
 //! that require pool introspection or controlled block mining.
 
 use super::types::{FillTestCase, KeyType, NonceMode, TestEnv};
-use crate::utils::{
-    ForkSchedule, SingleNodeSetup, TestNodeBuilder, make_genesis_at, tempo_test_setup,
-};
+use crate::utils::{ForkSchedule, SingleNodeSetup, TestNodeBuilder, make_genesis_at};
 use alloy::{
     consensus::{BlockHeader, Transaction},
     network::{EthereumWallet, ReceiptResponse},
@@ -16,21 +14,18 @@ use alloy::{
     signers::{SignerSync, local::PrivateKeySigner},
     sol_types::SolCall,
 };
-use alloy_eips::{BlockId, Encodable2718};
+use alloy_eips::Encodable2718;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use eyre::{OptionExt, WrapErr};
 use p256::ecdsa::signature::Signer;
-use reth_e2e_test_utils::{wait::poll_until, wallet::test_signer};
+use reth_e2e_test_utils::wallet::test_signer;
 use reth_ethereum::network::{NetworkSyncUpdater, SyncState};
 use reth_node_api::BuiltPayload;
 use reth_primitives_traits::transaction::TxHashRef;
-use reth_rpc_eth_api::helpers::{EthBlocks, LoadBlock, SpawnBlocking};
-use reth_rpc_eth_types::EthApiError;
 use reth_transaction_pool::TransactionPool;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
 use tempo_alloy::{TempoNetwork, provider::TempoProviderBuilderExt, rpc::TempoTransactionReceipt};
-use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork, spec::TEMPO_T1_BASE_FEE};
+use tempo_chainspec::{hardfork::TempoHardfork, spec::TEMPO_T1_BASE_FEE};
 use tempo_contracts::precompiles::{
     DEFAULT_FEE_TOKEN,
     account_keychain::IAccountKeychain::{
@@ -38,14 +33,14 @@ use tempo_contracts::precompiles::{
         revokeKeyCall,
     },
 };
-use tempo_node::rpc::{TempoTransactionRequest, error::TempoEthApiError};
+use tempo_node::rpc::TempoTransactionRequest;
 use tempo_precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS,
     account_keychain::updateSpendingLimitCall,
     tip20::ITIP20::{self},
 };
 use tempo_primitives::{
-    AASigned, TempoTransaction, TempoTxEnvelope,
+    TempoTransaction, TempoTxEnvelope,
     transaction::{
         KeyAuthorization, SignedKeyAuthorization,
         tempo_transaction::Call,
@@ -2601,107 +2596,6 @@ async fn test_aa_keychain_v2_signature() -> eyre::Result<()> {
         "✓ V1 keychain signature rejected post-T1C: {}",
         inject_result.unwrap_err()
     );
-
-    Ok(())
-}
-
-/// A full block loaded from the database recovers its secp256k1 access keys in a blocking task that
-/// holds a permit. A P256 signature names its access key, so its block converts without one.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_cold_full_block_recovers_secp256k1_access_key_with_permit() -> eyre::Result<()> {
-    reth_tracing::init_test_tracing();
-
-    let genesis = serde_json::from_str(&make_genesis_at(TempoHardfork::T14))?;
-    // Without a block cache every read of a persisted block starts without cached key IDs.
-    let (mut node, _wallet) = tempo_test_setup(1, Arc::new(TempoChainSpec::from_genesis(genesis)))
-        .with_dev_mode(true)
-        .with_tree_config_modifier(|config| {
-            config
-                .with_persistence_threshold(0)
-                .with_memory_block_buffer_target(0)
-        })
-        .with_rpc_modifier(|mut rpc| {
-            rpc.rpc_state_cache.set_zero_lengths();
-            rpc
-        })
-        .build_single()
-        .await?;
-    let eth_api = node.rpc.inner.eth_api().clone();
-    let chain_id = node.rpc_provider().get_chain_id().await?;
-    let root = test_signer(0);
-    let calls = vec![create_balance_of_call(root.address())];
-
-    let (p256_key, pub_x, pub_y, p256_key_id) = p256_keypair();
-    let mut p256_tx = create_basic_aa_tx(chain_id, 0, calls.clone(), 2_000_000);
-    p256_tx.key_authorization = Some(create_key_authorization(
-        &root,
-        p256_key_id,
-        create_mock_p256_sig(pub_x, pub_y),
-        chain_id,
-        None,
-        None,
-    )?);
-    let signature =
-        sign_aa_tx_with_p256_access_key(&p256_tx, &p256_key, &pub_x, &pub_y, root.address())?;
-    let p256_block = node.mine_signed([p256_tx.into_signed(signature)]).await?;
-    let p256_block = BlockId::from(p256_block.block().hash());
-
-    let secp256k1_key = PrivateKeySigner::random();
-    let mut secp256k1_tx = create_basic_aa_tx(chain_id, 1, calls, 2_000_000);
-    secp256k1_tx.key_authorization = Some(create_key_authorization(
-        &root,
-        secp256k1_key.address(),
-        test_secp256k1_access_key_signature(),
-        chain_id,
-        None,
-        None,
-    )?);
-    let signature =
-        sign_aa_tx_with_secp256k1_access_key(&secp256k1_tx, &secp256k1_key, root.address())?;
-    let secp256k1_block = node
-        .mine_signed([secp256k1_tx.into_signed(signature)])
-        .await?;
-    let secp256k1_block = BlockId::from(secp256k1_block.block().hash());
-
-    poll_until("the secp256k1 block to leave memory", || async {
-        let block = eth_api.recovered_block(secp256k1_block).await?;
-        let block = block.ok_or_eyre("mined block must be available")?;
-        let is_cold = block
-            .body()
-            .transactions
-            .iter()
-            .any(|tx| tx.as_aa().is_some_and(AASigned::needs_key_id_recovery));
-        Ok(is_cold.then_some(()))
-    })
-    .await?;
-
-    let full_block_key_ids = async |block: BlockId| {
-        let block = eth_api.rpc_block(block, true).await?;
-        let block = serde_json::to_value(block).expect("block serializes");
-        let transactions = block["transactions"].as_array().expect("full block");
-        Ok::<_, TempoEthApiError>(
-            transactions
-                .iter()
-                .filter_map(|tx| tx["signature"].get("keyId").cloned())
-                .collect::<Vec<_>>(),
-        )
-    };
-    assert_eq!(
-        full_block_key_ids(secp256k1_block).await?,
-        [serde_json::json!(secp256k1_key.address())]
-    );
-
-    // Without permits only the conversion that has to recover a key fails.
-    eth_api.blocking_io_task_guard().close();
-    assert_eq!(
-        full_block_key_ids(p256_block).await?,
-        [serde_json::json!(p256_key_id)]
-    );
-    assert!(eth_api.rpc_block(secp256k1_block, false).await?.is_some());
-    assert!(matches!(
-        full_block_key_ids(secp256k1_block).await,
-        Err(TempoEthApiError::EthApiError(EthApiError::InternalEthError))
-    ));
 
     Ok(())
 }

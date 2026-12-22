@@ -77,8 +77,7 @@ use tempo_evm::{
     account_access_gas,
 };
 use tempo_primitives::{
-    AASigned, TEMPO_GAS_PRICE_SCALING_FACTOR, TempoHeader, TempoPrimitives, TempoReceipt,
-    TempoTxEnvelope,
+    TEMPO_GAS_PRICE_SCALING_FACTOR, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope,
 };
 use tempo_transaction_pool::TempoTransactionPoolExt;
 use tokio::sync::Mutex;
@@ -478,43 +477,12 @@ impl<N> EthBlocks for TempoEthApi<N>
 where
     N: TempoEthApiBounds,
 {
-    /// Converts a full block in a blocking task if that recovers secp256k1 access keys, because a
-    /// block loaded from the database can hold thousands of them.
-    async fn rpc_block(
-        &self,
-        block_id: BlockId,
-        full: bool,
-    ) -> Result<Option<RpcBlock<Self::NetworkTypes>>, Self::Error> {
-        let Some(block) = self.recovered_block(block_id).await? else {
-            return Ok(None);
-        };
-        let recovers_key_ids = full
-            && block
-                .body()
-                .transactions()
-                .any(|tx| tx.as_aa().is_some_and(AASigned::needs_key_id_recovery));
-        if !recovers_key_ids {
-            return self.convert_block(&block, full).map(Some);
-        }
-
-        let permit = self
-            .acquire_owned_blocking_io()
-            .await
-            .map_err(|_| EthApiError::InternalEthError)?;
-        self.spawn_blocking_io(move |this| {
-            let _permit = permit;
-            this.convert_block(&block, full).map(Some)
-        })
-        .await
-    }
-
-    /// Recovers secp256k1 access key IDs on the shared block before it is converted.
+    /// Recovers secp256k1 keychain key IDs on the shared block before it is converted.
     ///
     /// `clone_into_rpc_block` hands the converter clones of the transactions, so serializing the
     /// response would fill the `keyId` cache of the clones only. Recovering the key ID on the
     /// borrowed block lets the cached block keep it and spares the next request a recovery per
-    /// secp256k1 keychain transaction. Other keychain signatures name their key and are not
-    /// verified here.
+    /// secp256k1 keychain transaction.
     fn convert_block(
         &self,
         block: &RecoveredBlock<ProviderBlock<Self::Provider>>,
