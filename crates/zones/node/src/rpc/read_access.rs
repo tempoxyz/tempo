@@ -68,10 +68,6 @@ where
     P: BlockReaderIdExt + StateProviderFactory + ChainSpecProvider<ChainSpec: TempoHardforks>,
 {
     let mut readable = AddressHashSet::from_iter([reader]);
-    let others: AddressHashSet = accounts.into_iter().filter(|a| *a != reader).collect();
-    if others.is_empty() {
-        return Ok(readable);
-    }
     identity_allows(provider, |identity| {
         let mut orgs = Vec::new();
         for org in 1..=identity.org_count.read()? {
@@ -83,7 +79,7 @@ where
             }
         }
         if !orgs.is_empty() {
-            for account in others {
+            for account in accounts.into_iter().collect::<AddressHashSet>() {
                 if orgs.contains(&identity.members[account].read()?) {
                     readable.insert(account);
                 }

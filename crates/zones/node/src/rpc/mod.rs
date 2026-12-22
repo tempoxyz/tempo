@@ -51,7 +51,7 @@ use reth_rpc::{EthFilter, eth::filter::EthFilterError};
 use reth_rpc_api::Web3ApiServer;
 use reth_rpc_builder::EthHandlers;
 use reth_rpc_eth_api::{
-    AsEthApiError, EthApiTypes, EthFilterApiServer, FromEvmError,
+    AsEthApiError, EthApiTypes, EthFilterApiServer, FromEvmError, RpcConvert as _,
     helpers::{EthApiSpec, EthBlocks, EthCall, EthFees, EthState, EthTransactions, FullEthApi},
 };
 use reth_rpc_eth_types::{
@@ -986,8 +986,9 @@ where
     caller_view(api, block.as_ref(), full, caller).map(Some)
 }
 
-/// `block` as `caller` sees it (see [`filter_block`]). Only the transactions `caller` may read
-/// are cloned and converted.
+/// `block` as `caller` sees it: see [`filter_block`].
+///
+/// Reads state, so it blocks.
 fn caller_view<Api>(
     api: &Api,
     block: &RecoveredBlock<tempo_primitives::Block>,
@@ -1001,42 +1002,21 @@ where
     let readable =
         read_access::readable_accounts(api.provider(), caller, block.senders().iter().copied())
             .map_err(eyre_internal)?;
-    let (transactions, senders): (Vec<_>, Vec<_>) = block
-        .transactions_with_sender()
-        .filter(|(sender, _)| readable.contains(*sender))
-        .map(|(sender, transaction)| {
-            // Fill the hash and keychain key ID caches on the shared block before cloning, so
-            // they stay cached for the next request (see `TempoEthApi::convert_block`).
-            if let Some(aa) = transaction.as_aa() {
-                aa.hash();
-                if full {
-                    aa.populate_key_id();
-                }
-            }
-            (transaction.clone(), *sender)
-        })
-        .unzip();
-    let body = block.body();
-    let readable_block = RecoveredBlock::new(
-        tempo_primitives::Block::new(
-            block.clone_header(),
-            tempo_primitives::BlockBody {
-                transactions,
-                ommers: body.ommers.clone(),
-                withdrawals: body.withdrawals.clone(),
-            },
-        ),
-        senders,
-        block.hash(),
-    );
-    if !full {
-        // Hashes only: no transaction is converted.
-        let mut view = api.convert_block(&readable_block, false)?;
-        zone_rpc::block_view::redact_body(&mut view);
-        return Ok(view);
-    }
-    let rpc_block = api.convert_block(&readable_block, true)?;
-    filter_block(rpc_block, |sender| readable.contains(&sender), true)
+    // The size is redacted, so it isn't computed.
+    let header = api
+        .converter()
+        .convert_header(block.clone_sealed_header(), Some(0))
+        .map_err(Api::Error::from)?;
+    let view = filter_block(
+        header,
+        block.body(),
+        block.senders(),
+        |sender| readable.contains(&sender),
+        full,
+        |transaction, info| api.converter().fill(transaction, info),
+    )
+    .map_err(Api::Error::from)?;
+    Ok(view)
 }
 
 const FILTER_OWNER_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
@@ -1886,28 +1866,41 @@ where
                 .api
                 .provider()
                 .canonical_state_stream()
-                .flat_map(move |new_chain| {
-                    // Built from the committed blocks themselves. A block whose view can't be
-                    // built is skipped rather than ending the stream, which would close the whole
-                    // WebSocket session.
-                    let views = new_chain
-                        .committed()
-                        .blocks_iter()
-                        .filter_map(|block| {
-                            match caller_view(&api, block.as_ref(), false, caller)
-                                .and_then(|view| to_raw(&view))
-                            {
-                                Ok(raw) => Some(Ok(raw)),
-                                Err(err) => {
-                                    let hash = block.hash();
-                                    tracing::error!(%hash, ?err, "failed to build newHeads block view");
-                                    None
-                                }
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    futures::stream::iter(views)
-                });
+                // Views read state, so they are built on a blocking task. `then` waits for each
+                // notification's task before starting the next, which keeps blocks in order.
+                .then(move |new_chain| {
+                    let api = api.clone();
+                    async move {
+                        // Built from the committed blocks themselves. A block whose view can't be
+                        // built is skipped rather than ending the stream, which would close the
+                        // whole WebSocket session.
+                        let views = api
+                            .spawn_blocking_io(move |api| {
+                                let views = new_chain
+                                    .committed()
+                                    .blocks_iter()
+                                    .filter_map(|block| {
+                                        caller_view(&api, block.as_ref(), false, caller)
+                                            .and_then(|view| to_raw(&view))
+                                            .inspect_err(|err| {
+                                                let hash = block.hash();
+                                                tracing::error!(%hash, ?err, "failed to build newHeads block view");
+                                            })
+                                            .ok()
+                                    })
+                                    .map(Ok)
+                                    .collect::<Vec<_>>();
+                                Ok(views)
+                            })
+                            .await
+                            .unwrap_or_else(|err| {
+                                tracing::error!(?err, "newHeads block view task failed");
+                                Vec::new()
+                            });
+                        futures::stream::iter(views)
+                    }
+                })
+                .flatten();
             let stream: zone_rpc::WsSubscriptionStream = Box::pin(stream);
             Ok(stream)
         })

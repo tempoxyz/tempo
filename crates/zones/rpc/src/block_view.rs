@@ -4,15 +4,17 @@
 //! transactions whose senders it may read, so the response reveals neither what else the block
 //! holds nor how much of it there is. [`verify`] checks a filtered block against its source.
 
+use alloy_consensus::{
+    BlockHeader as _, Sealable,
+    transaction::{Recovered, TransactionInfo, TxHashRef as _},
+};
 use alloy_network::TransactionResponse;
 use alloy_primitives::{Address, B256, Bloom, Bytes, U256};
 use alloy_rpc_types_eth::{Block, BlockTransactions, Transaction};
 use serde::Serialize;
 use serde_json::Value;
 use tempo_alloy::rpc::TempoHeaderResponse;
-use tempo_primitives::TempoTxEnvelope;
-
-use crate::types::JsonRpcError;
+use tempo_primitives::{BlockBody, TempoTxEnvelope};
 
 /// Serialized header fields a filtered block keeps as-is. The chain, the sequencer or the clock
 /// fix them, not the transactions in the block. Every other field, including any field added
@@ -78,43 +80,63 @@ pub enum Error {
     BlockBody,
 }
 
-/// Filters `block`, which must hold full transactions, to what a reader sees: the header redacted
-/// by [`redact_header`], withdrawals emptied, and only the transactions whose sender `readable`
-/// accepts, in block order, with `transactionIndex` `0` as `eth_getTransactionByHash` returns
-/// them. They are returned as objects when `full` is set and as hashes otherwise.
-pub fn filter_block(
-    mut block: RpcBlock,
+/// Builds what a reader sees of the block with `header` and `body`, sent by `senders`: the header
+/// redacted by [`redact_header`], withdrawals emptied, and only the transactions whose sender
+/// `readable` accepts, in block order. They are objects built by `convert` when `full` is set, with
+/// `transactionIndex` `0` as `eth_getTransactionByHash` returns them, and hashes otherwise.
+///
+/// Only readable transactions are cloned and converted, and none are for hashes.
+pub fn filter_block<E>(
+    mut header: TempoHeaderResponse,
+    body: &BlockBody,
+    senders: &[Address],
     readable: impl Fn(Address) -> bool,
     full: bool,
-) -> Result<RpcBlock, JsonRpcError> {
-    let BlockTransactions::Full(transactions) = block.transactions else {
-        return Err(JsonRpcError::internal(Error::SourceNotFull.to_string()));
-    };
-    let transactions = transactions
-        .into_iter()
-        .filter(|transaction| readable(transaction.from()))
-        .map(|mut transaction| {
-            transaction.transaction_index = Some(0);
-            transaction
-        });
-    block.transactions = if full {
-        BlockTransactions::Full(transactions.collect())
+    convert: impl Fn(Recovered<TempoTxEnvelope>, TransactionInfo) -> Result<RpcTransaction, E>,
+) -> Result<RpcBlock, E> {
+    let transactions = body
+        .transactions
+        .iter()
+        .zip(senders)
+        .filter(|(_, sender)| readable(**sender));
+    let transactions = if full {
+        let info = TransactionInfo {
+            hash: None,
+            index: Some(0),
+            block_hash: Some(header.hash),
+            block_number: Some(header.number()),
+            base_fee: header.base_fee_per_gas(),
+            block_timestamp: Some(header.timestamp()),
+        };
+        BlockTransactions::Full(
+            transactions
+                .map(|(transaction, sender)| {
+                    let info = TransactionInfo {
+                        hash: Some(*transaction.tx_hash()),
+                        ..info
+                    };
+                    // Cached on the shared block before cloning, so the next request reuses it.
+                    if let Some(aa) = transaction.as_aa() {
+                        aa.populate_key_id();
+                    }
+                    convert(Recovered::new_unchecked(transaction.clone(), *sender), info)
+                })
+                .collect::<Result<_, E>>()?,
+        )
     } else {
         BlockTransactions::Hashes(
             transactions
-                .map(|transaction| transaction.tx_hash())
+                .map(|(transaction, _)| *transaction.tx_hash())
                 .collect(),
         )
     };
-    redact_body(&mut block);
-    Ok(block)
-}
-
-/// Redacts what a filtered block reveals besides its transactions: the header by
-/// [`redact_header`] and the withdrawals, emptied.
-pub fn redact_body(block: &mut RpcBlock) {
-    redact_header(&mut block.header);
-    block.withdrawals = block.withdrawals.take().map(|_| Default::default());
+    redact_header(&mut header);
+    Ok(Block {
+        header,
+        uncles: body.ommers.iter().map(Sealable::hash_slow).collect(),
+        transactions,
+        withdrawals: body.withdrawals.as_ref().map(|_| Default::default()),
+    })
 }
 
 /// Clears the header fields that reveal private execution state, keeping their JSON shape.
@@ -245,10 +267,11 @@ fn is_cleared(field: &str, value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{Header, Signed, TxLegacy, transaction::Recovered};
+    use alloy_consensus::{Header, Signed, TxLegacy};
     use alloy_primitives::{Signature, TxKind, keccak256};
     use alloy_rpc_types_eth::Withdrawals;
     use proptest::{prelude::*, sample::Index};
+    use std::convert::Infallible;
     use tempo_primitives::TempoHeader;
     use test_case::test_case;
 
@@ -355,6 +378,32 @@ mod tests {
         }
     }
 
+    /// [`filter_block`] on the consensus block behind `source`.
+    fn view(source: &RpcBlock, readable: impl Fn(Address) -> bool, full: bool) -> RpcBlock {
+        let (transactions, senders) = source
+            .transactions
+            .txns()
+            .map(|transaction| (transaction.inner.inner().clone(), transaction.from()))
+            .unzip::<_, _, Vec<_>, Vec<_>>();
+        let body = BlockBody {
+            transactions,
+            ommers: Vec::new(),
+            withdrawals: source.withdrawals.clone(),
+        };
+        let convert = |transaction, info| {
+            Ok::<_, Infallible>(Transaction::from_transaction(transaction, info))
+        };
+        filter_block(
+            source.header.clone(),
+            &body,
+            &senders,
+            readable,
+            full,
+            convert,
+        )
+        .unwrap()
+    }
+
     fn activity() -> impl Strategy<Value = Activity> {
         (any::<u64>(), any::<[u8; 32]>(), 1..=u8::MAX, any::<u64>()).prop_map(
             |(gas_used, root, extra, size)| Activity {
@@ -411,7 +460,7 @@ mod tests {
         ) {
             let accounts: &[Address] = if delegated { &[VIEWER, DELEGATOR] } else { &[VIEWER] };
             let source = block(activity, &txs);
-            let view = filter_block(source.clone(), readable_by(accounts), full).unwrap();
+            let view = view(&source, readable_by(accounts), full);
             prop_assert_eq!(verify(&source, readable_by(accounts), full, &view), Ok(()));
         }
 
@@ -428,8 +477,8 @@ mod tests {
         ) {
             let readable = readable_by(&[VIEWER]);
             let busy_txs = interleave(&base, &noise, &positions);
-            let quiet = filter_block(block(quiet, &base), &readable, full).unwrap();
-            let busy = filter_block(block(busy, &busy_txs), &readable, full).unwrap();
+            let quiet = view(&block(quiet, &base), &readable, full);
+            let busy = view(&block(busy, &busy_txs), &readable, full);
             prop_assert_eq!(to_value(&quiet), to_value(&busy));
         }
     }
@@ -535,7 +584,7 @@ mod tests {
     #[test_case(keep_withdrawals => Err(Error::BlockBody))]
     fn verify_catches(tamper: fn(&mut RpcBlock)) -> Result<(), Error> {
         let source = fixture();
-        let mut view = filter_block(source.clone(), readable_by(&[VIEWER]), true).unwrap();
+        let mut view = view(&source, readable_by(&[VIEWER]), true);
         tamper(&mut view);
         verify(&source, readable_by(&[VIEWER]), true, &view)
     }
@@ -543,7 +592,7 @@ mod tests {
     #[test_case(true)]
     #[test_case(false)]
     fn filtered_block_holds_only_readable_transactions(full: bool) {
-        let view = filter_block(fixture(), readable_by(&[VIEWER]), full).unwrap();
+        let view = view(&fixture(), readable_by(&[VIEWER]), full);
         let hashes: Vec<_> = view.transactions.hashes().collect();
         assert_eq!(hashes, [fixture_hash(1), fixture_hash(3)]);
         assert_eq!(view.transactions.is_full(), full);
@@ -553,23 +602,26 @@ mod tests {
     #[test_case(false)]
     fn empty_view_verifies_after_json_round_trip(full: bool) {
         let source = fixture();
-        let view = filter_block(source.clone(), readable_by(&[]), full).unwrap();
+        let view = view(&source, readable_by(&[]), full);
         let decoded: RpcBlock = serde_json::from_value(to_value(&view)).unwrap();
         assert_eq!(verify(&source, readable_by(&[]), full, &decoded), Ok(()));
     }
 
     #[test]
-    fn filter_rejects_hashes_only_source() {
+    fn verify_rejects_hashes_only_source() {
         let mut source = fixture();
+        let view = view(&source, readable_by(&[VIEWER]), false);
         as_hashes(&mut source);
-        let error = filter_block(source, readable_by(&[VIEWER]), false).unwrap_err();
-        assert_eq!(error.message, "source block has no full transactions");
+        assert_eq!(
+            verify(&source, readable_by(&[VIEWER]), false, &view),
+            Err(Error::SourceNotFull)
+        );
     }
 
     #[test]
     fn view_for_more_senders_fails_verify() {
         let source = fixture();
-        let view = filter_block(source.clone(), readable_by(&[VIEWER, OTHERS[0]]), true).unwrap();
+        let view = view(&source, readable_by(&[VIEWER, OTHERS[0]]), true);
         assert_eq!(
             verify(&source, readable_by(&[VIEWER]), true, &view),
             Err(Error::TransactionSet)
