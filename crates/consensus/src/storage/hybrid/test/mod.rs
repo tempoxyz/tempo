@@ -11,13 +11,30 @@
 
 pub(in crate::storage) mod utils;
 
+use commonware_consensus::{
+    marshal::Start,
+    types::{Epoch, FixedEpocher, ViewDelta},
+};
 use commonware_macros::test_traced;
 use commonware_runtime::{Runner as _, Spawner, deterministic};
-use commonware_utils::NZU64;
+use commonware_storage::archive::Archive as _;
+use commonware_utils::{NZU64, NZUsize};
+use reth_provider::test_utils::MockEthProvider;
+use tempo_primitives::TempoPrimitives;
+use test_case::test_case;
 
 use super::*;
-use crate::{consensus::block::Error as BlockError, storage::PRUNABLE_ITEMS_PER_SECTION};
-use utils::{StubProvider, fresh_prunable_with_section_size, make_block, make_chain};
+use crate::{
+    alias::marshal,
+    consensus::block::Error as BlockError,
+    epoch::SchemeProvider,
+    follow::test_utils,
+    storage::{PRUNABLE_ITEMS_PER_SECTION, init_finalizations_archive},
+    test_utils::{dkg_fixture, make_certificate},
+};
+use utils::{
+    StubProvider, fresh_page_cache, fresh_prunable_with_section_size, make_block, make_chain,
+};
 
 /// Force every height into its own section so the prunable archive's
 /// `prune(min)` (which rounds down to the nearest section boundary) acts
@@ -95,6 +112,102 @@ impl SetupHybrid {
         });
         (hybrid, provider)
     }
+}
+
+#[test_case(0, 0)]
+#[test_case(1, 9)]
+fn validator_requires_contiguous_blocks_through_the_floor(epoch: u64, boundary: u64) {
+    deterministic::Runner::default().start(|mut context| async move {
+        let (hybrid, provider) = SetupHybrid::default().build(&context).await;
+        let epoch = Epoch::new(epoch);
+        let fixture = dkg_fixture(&mut context, epoch);
+        let boundary_block = test_utils::make_block(boundary, Some(&fixture.outcome));
+        let parent = make_block(boundary + 1, boundary_block.digest().0);
+        let floor = Height::new(boundary + 2);
+        let block = make_block(floor.get(), parent.digest().0);
+        let certificate = make_certificate(block.digest(), epoch, 2, &fixture.schemes);
+        let mut config = marshal::Config {
+            require_local_backfill: true,
+            partition_prefix: "test".into(),
+            mailbox_size: NZUsize!(1),
+            view_retention_timeout: ViewDelta::new(1),
+            max_pending_acks: NZUsize!(1),
+            finalized_blocks_retention: RETENTION,
+            epoch_strategy: FixedEpocher::new(NZU64!(10)),
+            scheme_provider: SchemeProvider::new(),
+        };
+        let archive = init_finalizations_archive(
+            &context,
+            &config.partition_prefix,
+            fresh_page_cache(),
+            &config.epoch_strategy,
+        )
+        .await
+        .unwrap();
+        let execution = MockEthProvider::<TempoPrimitives>::new();
+        let genesis = test_utils::make_block(0, (boundary == 0).then_some(&fixture.outcome));
+        execution.add_block(genesis.digest().0, genesis.block().clone_block());
+        let start = marshal::determine_starting_point(
+            &mut context,
+            &config,
+            &archive,
+            &hybrid,
+            &execution,
+            genesis.digest(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(start, Start::Genesis(block) if block.inner().digest() == genesis.digest())
+        );
+
+        let archive = archive
+            .put(floor.get(), block.digest(), &certificate)
+            .await
+            .unwrap();
+        let mut select = async |blocks: &Hybrid<_, _>, config: &marshal::Config| {
+            marshal::determine_starting_point(
+                &mut context,
+                config,
+                &archive,
+                blocks,
+                &execution,
+                genesis.digest(),
+            )
+            .await
+        };
+        let expected_error = |first_missing: Height| {
+            format!(
+                "cannot start validator: missing finalized block at height {first_missing} \
+                 on the path to the first certificate at height {floor}. \
+                 Sync as a follower or restore a fresh snapshot before restarting the validator"
+            )
+        };
+        provider.add_block(&boundary_block);
+
+        // The certificate persisted before its block.
+        provider.set_reth_finalized(parent.height().get());
+        let error = select(&hybrid, &config).await.err().unwrap();
+        assert_eq!(error.to_string(), expected_error(floor));
+
+        // Restore an older execution snapshot with the certified block in
+        // the prunable archive but its parent missing from both stores.
+        provider.set_reth_finalized(boundary);
+        let hybrid = hybrid.put_block(block).await.unwrap().sync().await.unwrap();
+        let error = select(&hybrid, &config).await.err().unwrap();
+        assert_eq!(error.to_string(), expected_error(parent.height()));
+
+        config.require_local_backfill = false;
+        let start = select(&hybrid, &config).await.unwrap();
+        assert!(matches!(start, Start::Floor(cert) if cert == certificate));
+
+        // Reth and the prunable archive now cover the full prefix together.
+        provider.add_block(&parent);
+        provider.set_reth_finalized(parent.height().get());
+        config.require_local_backfill = true;
+        let start = select(&hybrid, &config).await.unwrap();
+        assert!(matches!(start, Start::Floor(cert) if cert == certificate));
+    });
 }
 
 #[test_traced]

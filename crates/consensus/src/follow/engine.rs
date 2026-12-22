@@ -123,6 +123,7 @@ impl<TUpstream> Config<TUpstream> {
             page_cache_ref,
             self.execution_node.clone(),
             alias::marshal::Config {
+                require_local_backfill: false,
                 partition_prefix: self.partition_prefix.clone(),
                 mailbox_size: self.mailbox_size,
                 view_retention_timeout: commonware_consensus::types::ViewDelta::new(1),

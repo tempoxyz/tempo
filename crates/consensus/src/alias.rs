@@ -8,7 +8,7 @@ pub(crate) mod marshal {
     use commonware_codec::ReadExt as _;
     use commonware_consensus::{
         Epochable as _,
-        marshal::{self, core, standard::Standard},
+        marshal::{self, Start, core, standard::Standard, store::Blocks},
         simplex::scheme::bls12381_threshold::vrf::Scheme,
         types::{Epoch, Epocher as _, FixedEpocher, Height, Round, ViewDelta},
     };
@@ -23,7 +23,7 @@ pub(crate) mod marshal {
     use rand_core::{CryptoRng, Rng};
     use reth_ethereum::{chainspec::EthChainSpec, provider::db::DatabaseEnv};
     use reth_node_builder::NodeTypesWithDBAdapter;
-    use reth_provider::{BlockReader as _, providers::BlockchainProvider};
+    use reth_provider::{BlockReader, providers::BlockchainProvider};
     use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
     use tempo_node::{TempoFullNode, node::TempoNode};
     use tempo_primitives::TempoHeader;
@@ -33,7 +33,7 @@ pub(crate) mod marshal {
         consensus::{Digest, block::Block},
         epoch::SchemeProvider,
         gossip::Certificate,
-        storage::{self, Hybrid, hybrid::HeaderSource},
+        storage::{self, FinalizedBlocksProvider, Hybrid, hybrid::HeaderSource},
     };
 
     pub(crate) type Actor<TContext> = core::Actor<
@@ -72,6 +72,10 @@ pub(crate) mod marshal {
         /// archive. Older blocks are served from reth via [`Hybrid`].
         pub finalized_blocks_retention: u64,
 
+        /// Validators must backfill locally through the first certificate.
+        /// Followers can fetch missing history through the execution layer.
+        pub require_local_backfill: bool,
+
         /// Epoch length / boundary configuration.
         pub epoch_strategy: FixedEpocher,
 
@@ -93,8 +97,8 @@ pub(crate) mod marshal {
         /// Mailbox for sending messages to [`Self::actor`].
         pub mailbox: Mailbox,
 
-        /// Startup backfill target, selected from marshal's stored finalized
-        /// height and the startup floor height.
+        /// Startup backfill target: the higher of the anchor height and the
+        /// height marshal has already processed.
         pub finalized_floor: Height,
 
         /// Archive tip metadata used to initialize the executor and peer manager.
@@ -171,7 +175,7 @@ pub(crate) mod marshal {
         .wrap_err("failed to initialize hybrid finalized blocks store")?;
 
         let FinalizationRange {
-            floor: finalized_floor,
+            floor: (archive_floor, floor_digest),
             tip: finalized_tip,
         } = establish_finalization_range(
             &finalizations_by_height,
@@ -185,31 +189,26 @@ pub(crate) mod marshal {
                 *height,
                 certificate.proposal.payload,
             ),
-            None => (Round::zero(), finalized_floor.0, finalized_floor.1),
+            None => (Round::zero(), archive_floor, floor_digest),
         };
         info!(
-            floor_height = %finalized_floor.0,
-            floor_digest = %finalized_floor.1,
+            floor_height = %archive_floor,
+            %floor_digest,
             tip_round = %tip_round,
             tip_height = %tip_height,
             tip_digest = %tip_digest,
             "selected finalized startup range"
         );
 
-        let start =
-            start_from_finalized_floor(&finalizations_by_height, &execution_node, finalized_floor)
-                .await?;
-
-        if let marshal::Start::Floor(finalization) = &start {
-            register_scheme(
-                &mut context,
-                &config.epoch_strategy,
-                &config.scheme_provider,
-                &finalized_blocks,
-                finalization,
-            )
-            .await?;
-        }
+        let start = determine_starting_point(
+            &mut context,
+            &config,
+            &finalizations_by_height,
+            &finalized_blocks,
+            &execution_node.provider,
+            Digest(execution_node.chain_spec().genesis_hash()),
+        )
+        .await?;
 
         let (actor, mailbox, marshal_floor) = core::Actor::init(
             context,
@@ -235,10 +234,10 @@ pub(crate) mod marshal {
         )
         .await;
 
-        if let Some(marshal_stored_height) = marshal_floor
+        let processed_height = marshal_floor
             .processed()
-            .map(|processed| processed.height())
-        {
+            .map(|processed| processed.height());
+        if let Some(marshal_stored_height) = processed_height {
             ensure!(
                 tip_height >= marshal_stored_height,
                 "finalizations archive is inconsistent with the node's consensus metadata: \
@@ -249,24 +248,20 @@ pub(crate) mod marshal {
             );
         }
 
-        let startup_floor_height = finalized_floor.0;
-        let last_finalized_height = marshal_floor
-            .processed()
-            .map(|processed| processed.height())
-            .map_or(startup_floor_height, |height| {
-                height.max(startup_floor_height)
-            });
+        let backfill_target =
+            processed_height.map_or(archive_floor, |height| height.max(archive_floor));
 
         info!(
             marshal_stored = ?marshal_floor,
-            selected_floor = %startup_floor_height,
-            "setting marshal sync floor"
+            %archive_floor,
+            %backfill_target,
+            "selected startup backfill target"
         );
 
         Ok(Initialized {
             actor,
             mailbox,
-            finalized_floor: last_finalized_height,
+            finalized_floor: backfill_target,
             finalized_tip: (tip_round, tip_height, tip_digest),
             finalized_tip_certificate: finalized_tip.map(|(_, certificate)| certificate),
         })
@@ -364,39 +359,61 @@ pub(crate) mod marshal {
         Ok(())
     }
 
-    async fn start_from_finalized_floor<TContext>(
-        archive: &immutable::Archive<TContext, Digest, Certificate>,
-        execution_node: &TempoFullNode,
-        finalized_floor: (Height, Digest),
-    ) -> eyre::Result<marshal::Start<Scheme<PublicKey, MinSig>, Digest, Digested<Block>>>
+    /// Start at the first verified certificate, or genesis if the archive is empty.
+    /// Validators need every block through the certificate for local backfill.
+    #[instrument(skip_all, err)]
+    pub(crate) async fn determine_starting_point<TContext>(
+        context: &mut TContext,
+        config: &Config,
+        finalizations_by_height: &immutable::Archive<TContext, Digest, Certificate>,
+        finalized_blocks: &Hybrid<TContext, impl FinalizedBlocksProvider + 'static>,
+        execution: &impl BlockReader<Block = tempo_primitives::Block>,
+        genesis_hash: Digest,
+    ) -> eyre::Result<Start<Scheme<PublicKey, MinSig>, Digest, Digested<Block>>>
     where
-        TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
+        TContext: Clock + Metrics + Spawner + Storage + CryptoRng + Send + Sync + 'static,
     {
-        if !finalized_floor.0.is_zero() {
-            match archive
-                .get(Identifier::Index(finalized_floor.0.get()))
-                .await
-                .wrap_err("failed reading finalization")?
-            {
-                Some(finalization) => return Ok(marshal::Start::Floor(finalization)),
-                None => {
-                    bail!("finalized range floor missing from archive");
-                }
-            }
+        let Some(first) = finalizations_by_height.first_index() else {
+            let genesis = execution
+                .find_sealed_or_recovered_block(genesis_hash.0, reth_provider::BlockSource::Any)
+                .wrap_err("failed querying execution layer for genesis block")?
+                .ok_or_eyre("execution layer did not contain the genesis block")?;
+            let genesis =
+                Block::try_from_execution_block(genesis).wrap_err("genesis block is invalid")?;
+            let digest = genesis.digest();
+            return Ok(Start::Genesis(Digested::precomputed(genesis, digest)));
+        };
+
+        // Marshal skips ancestors below an installed floor. Hybrid counts
+        // reth's finalized blocks as part of the contiguous prefix.
+        let floor = Height::new(first);
+        let (contiguous_end, _) = finalized_blocks.next_gap(Height::zero());
+        if contiguous_end.is_none_or(|end| end < floor) {
+            let first_missing = contiguous_end.map_or(Height::zero(), Height::next);
+            ensure!(
+                !config.require_local_backfill,
+                "cannot start validator: missing finalized block at height {first_missing} \
+                 on the path to the first certificate at height {floor}. \
+                 Sync as a follower or restore a fresh snapshot before restarting the validator"
+            );
+            info!(%first_missing, %floor, "gap in finalized blocks through the first certificate");
         }
 
-        let genesis_hash = execution_node.chain_spec().genesis_hash();
-        let genesis = execution_node
-            .provider
-            .find_sealed_or_recovered_block(genesis_hash, reth_provider::BlockSource::Any)
-            .wrap_err("failed querying execution layer for genesis block")?
-            .ok_or_eyre("execution layer did not contain the genesis block")?;
-        let genesis =
-            Block::try_from_execution_block(genesis).wrap_err("genesis block is invalid")?;
-        let digest = genesis.digest();
-        Ok(marshal::Start::Genesis(Digested::precomputed(
-            genesis, digest,
-        )))
+        let certificate = finalizations_by_height
+            .get(Identifier::Index(first))
+            .await
+            .wrap_err("failed reading finalization")?
+            .ok_or_eyre("finalized range floor missing from archive")?;
+        register_scheme(
+            context,
+            &config.epoch_strategy,
+            &config.scheme_provider,
+            finalized_blocks,
+            &certificate,
+        )
+        .await?;
+
+        Ok(Start::Floor(certificate))
     }
 
     #[instrument(skip_all, fields(epoch = %finalization.epoch()), err)]
@@ -404,10 +421,7 @@ pub(crate) mod marshal {
         context: &mut TContext,
         epoch_strategy: &FixedEpocher,
         scheme_provider: &SchemeProvider,
-        finalized_blocks: &Hybrid<
-            TContext,
-            BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, DatabaseEnv>>,
-        >,
+        finalized_blocks: &Hybrid<TContext, impl FinalizedBlocksProvider + 'static>,
         finalization: &Certificate,
     ) -> eyre::Result<()>
     where
