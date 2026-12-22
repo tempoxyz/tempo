@@ -1053,8 +1053,7 @@ mod tests {
                     "{reader}"
                 );
             }
-            // Audits allow and record delegated reads, even via `orgOf`, but not self or
-            // `readable_accounts`.
+            // Audits allow and record delegated reads, `orgOf` too, not self or `readable_accounts`
             let read = |reader| DelegatedRead {
                 reader,
                 scope: ReadScope::Accounts(vec![ALICE]),
