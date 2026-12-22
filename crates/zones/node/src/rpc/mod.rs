@@ -1877,18 +1877,13 @@ where
                 .api
                 .provider()
                 .canonical_state_stream()
-                // Views read state, so they are built on a blocking task. `then` waits for each
-                // notification's task before starting the next, which keeps blocks in order.
+                // Built in order on a blocking task; failed views are skipped to keep the session open.
                 .then(move |new_chain| {
                     let api = api.clone();
                     async move {
-                        // Built from the committed blocks themselves. Blocks whose views can't be
-                        // built are skipped rather than ending the stream, which would close the
-                        // whole WebSocket session.
                         let views = api
                             .spawn_blocking_io(move |api| {
                                 let committed = new_chain.committed();
-                                // Read access is the same for every block, so it is checked once.
                                 Ok(read_access::readable_accounts(
                                     api.provider(),
                                     caller,
