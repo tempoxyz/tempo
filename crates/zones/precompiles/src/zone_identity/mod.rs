@@ -314,8 +314,10 @@ impl ZoneIdentity {
         }
         let mut readable = AddressHashSet::from_iter([reader]);
         if !orgs.is_empty() {
-            for account in accounts.into_iter().collect::<AddressHashSet>() {
-                if account != reader && orgs.contains(&self.members[account].read()?) {
+            let mut others = accounts.into_iter().collect::<AddressHashSet>();
+            others.remove(&reader);
+            for account in others {
+                if orgs.contains(&self.members[account].read()?) {
                     readable.insert(account);
                 }
             }

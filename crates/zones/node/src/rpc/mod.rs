@@ -988,15 +988,16 @@ where
         Ok(
             read_access::readable_accounts(api.provider(), caller, block.senders().iter().copied())
                 .map_err(eyre_internal)
-                .and_then(|readable| caller_view(&api, block.as_ref(), full, &readable)),
+                .and_then(|readable| redact_block(&api, block.as_ref(), full, &readable)),
         )
     })
     .await?
     .map(Some)
 }
 
-/// `block` as seen by a caller who may read the senders in `readable`: see [`filter_block`].
-fn caller_view<Api>(
+/// `block` redacted for a caller who may read the senders in `readable`: activity header fields
+/// cleared and other senders' transactions dropped (see [`filter_block`]).
+fn redact_block<Api>(
     api: &Api,
     block: &RecoveredBlock<tempo_primitives::Block>,
     full: bool,
@@ -1899,7 +1900,7 @@ where
                                     committed
                                         .blocks_iter()
                                         .filter_map(|block| {
-                                            caller_view(&api, block.as_ref(), false, &readable)
+                                            redact_block(&api, block.as_ref(), false, &readable)
                                                 .and_then(|view| to_raw(&view))
                                                 .inspect_err(|err| {
                                                     let hash = block.hash();
