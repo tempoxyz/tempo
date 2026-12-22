@@ -23,7 +23,7 @@ pub(crate) mod marshal {
     use rand_core::{CryptoRng, Rng};
     use reth_ethereum::{chainspec::EthChainSpec, provider::db::DatabaseEnv};
     use reth_node_builder::NodeTypesWithDBAdapter;
-    use reth_provider::{BlockReader as _, providers::BlockchainProvider};
+    use reth_provider::{BlockReader, providers::BlockchainProvider};
     use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
     use tempo_node::{TempoFullNode, node::TempoNode};
     use tempo_primitives::TempoHeader;
@@ -33,7 +33,7 @@ pub(crate) mod marshal {
         consensus::{Digest, block::Block},
         epoch::SchemeProvider,
         gossip::Certificate,
-        storage::{self, Hybrid, hybrid::HeaderSource},
+        storage::{self, FinalizedBlocksProvider, Hybrid, hybrid::HeaderSource},
     };
 
     pub(crate) type Actor<TContext> = core::Actor<
@@ -201,8 +201,8 @@ pub(crate) mod marshal {
             &config,
             &finalizations_by_height,
             &finalized_blocks,
-            &execution_node,
-            archive_floor,
+            &execution_node.provider,
+            Digest(execution_node.chain_spec().genesis_hash()),
             tip_round.epoch(),
         )
         .await?;
@@ -364,37 +364,34 @@ pub(crate) mod marshal {
 
     type Start = marshal::Start<Scheme<PublicKey, MinSig>, Digest, Digested<Block>>;
 
+    /// Start at the first verified certificate unless marshal needs to repair
+    /// missing ancestors in the initial epoch. An empty archive requires genesis.
     #[instrument(skip_all, err)]
-    async fn determine_starting_point<TContext>(
+    pub(crate) async fn determine_starting_point<TContext>(
         context: &mut TContext,
         config: &Config,
         finalizations_by_height: &immutable::Archive<TContext, Digest, Certificate>,
-        finalized_blocks: &Hybrid<
-            TContext,
-            BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, DatabaseEnv>>,
-        >,
-        execution_node: &TempoFullNode,
-        floor: Height,
+        finalized_blocks: &Hybrid<TContext, impl FinalizedBlocksProvider + 'static>,
+        execution: &impl BlockReader<Block = tempo_primitives::Block>,
+        genesis_hash: Digest,
         tip_epoch: Epoch,
     ) -> eyre::Result<Start>
     where
         TContext: Clock + Metrics + Spawner + Storage + CryptoRng + Send + Sync + 'static,
     {
-        let genesis_hash = execution_node.chain_spec().genesis_hash();
-        if floor.is_zero() {
-            let genesis = execution_node
-                .provider
-                .find_sealed_or_recovered_block(genesis_hash, reth_provider::BlockSource::Any)
+        let Some(first) = finalizations_by_height.first_index() else {
+            let genesis = execution
+                .find_sealed_or_recovered_block(genesis_hash.0, reth_provider::BlockSource::Any)
                 .wrap_err("failed querying execution layer for genesis block")?
                 .ok_or_eyre("execution layer did not contain the genesis block")?;
             let genesis =
                 Block::try_from_execution_block(genesis).wrap_err("genesis block is invalid")?;
             let digest = genesis.digest();
             return Ok(Start::Genesis(Digested::precomputed(genesis, digest)));
-        }
+        };
 
         let certificate = finalizations_by_height
-            .get(Identifier::Index(floor.get()))
+            .get(Identifier::Index(first))
             .await
             .wrap_err("failed reading finalization")?
             .ok_or_eyre("finalized range floor missing from archive")?;
@@ -406,48 +403,29 @@ pub(crate) mod marshal {
             &certificate,
         )
         .await?;
-        start_from_certificate(
-            finalized_blocks,
-            Digest(genesis_hash),
-            tip_epoch,
-            floor,
-            certificate,
-        )
-        .await
-    }
 
-    /// Choose the marshal anchor after verifying the first certificate.
-    /// A certified block can be durable before its ancestors. Starting at that
-    /// block would skip ancestors the executor and DKG manager need locally.
-    ///
-    /// Repair from genesis only in the first epoch and only with its body in
-    /// hand. Hybrid returns `None` for expired bodies; a snapshot without genesis
-    /// must keep its verified anchor. Other storage errors are not misses.
-    pub(crate) async fn start_from_certificate(
-        blocks: &impl Blocks<Block = Arc<Block>>,
-        genesis: Digest,
-        tip_epoch: Epoch,
-        floor: Height,
-        certificate: Certificate,
-    ) -> eyre::Result<Start> {
+        // The certificate can reach disk before its ancestors. Starting at
+        // that floor would skip blocks the executor and DKG manager need.
+        // A snapshot without the genesis body must keep its verified floor.
+        let floor = Height::new(first);
         if tip_epoch == Epoch::zero()
-            && blocks
+            && finalized_blocks
                 .next_gap(Height::zero())
                 .0
                 .is_none_or(|end| end < floor)
-            && let Some(block) = blocks
+            && let Some(block) = finalized_blocks
                 .get(Identifier::Index(0))
                 .await
                 .wrap_err("failed reading the genesis block for initial gap repair")?
         {
             ensure!(
-                block.digest() == genesis,
+                block.digest() == genesis_hash,
                 "stored genesis block does not match the configured genesis"
             );
             info!(%floor, "repairing incomplete initial epoch from genesis");
             return Ok(Start::Genesis(Digested::precomputed(
                 block.as_ref().clone(),
-                genesis,
+                genesis_hash,
             )));
         }
         Ok(Start::Floor(certificate))
@@ -458,10 +436,7 @@ pub(crate) mod marshal {
         context: &mut TContext,
         epoch_strategy: &FixedEpocher,
         scheme_provider: &SchemeProvider,
-        finalized_blocks: &Hybrid<
-            TContext,
-            BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, DatabaseEnv>>,
-        >,
+        finalized_blocks: &Hybrid<TContext, impl FinalizedBlocksProvider + 'static>,
         finalization: &Certificate,
     ) -> eyre::Result<()>
     where

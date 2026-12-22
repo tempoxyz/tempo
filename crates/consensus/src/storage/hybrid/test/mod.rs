@@ -11,19 +11,29 @@
 
 pub(in crate::storage) mod utils;
 
-use commonware_consensus::{marshal::Start, types::Epoch};
+use commonware_consensus::{
+    marshal::Start,
+    types::{Epoch, FixedEpocher, ViewDelta},
+};
 use commonware_macros::test_traced;
 use commonware_runtime::{Runner as _, Spawner, deterministic};
-use commonware_utils::NZU64;
+use commonware_storage::archive::Archive as _;
+use commonware_utils::{NZU64, NZUsize};
+use reth_provider::test_utils::MockEthProvider;
+use tempo_primitives::TempoPrimitives;
 
 use super::*;
 use crate::{
-    alias::marshal::start_from_certificate,
+    alias::marshal,
     consensus::block::Error as BlockError,
-    storage::PRUNABLE_ITEMS_PER_SECTION,
+    epoch::SchemeProvider,
+    follow::test_utils,
+    storage::{PRUNABLE_ITEMS_PER_SECTION, init_finalizations_archive},
     test_utils::{dkg_fixture, make_certificate},
 };
-use utils::{StubProvider, fresh_prunable_with_section_size, make_block, make_chain};
+use utils::{
+    StubProvider, fresh_page_cache, fresh_prunable_with_section_size, make_block, make_chain,
+};
 
 /// Force every height into its own section so the prunable archive's
 /// `prune(min)` (which rounds down to the nearest section boundary) acts
@@ -109,41 +119,89 @@ fn initial_gap_repair_preserves_an_anchor_without_genesis() {
         let (hybrid, provider) = SetupHybrid::default().build(&context).await;
         let floor = Height::new(2);
         let epoch = Epoch::zero();
-        let genesis = make_block(0, B256::ZERO);
+        let fixture = dkg_fixture(&mut context, epoch);
+        let genesis = test_utils::make_block(0, Some(&fixture.outcome));
         let first = make_block(1, genesis.digest().0);
         let second = make_block(2, first.digest().0);
-        let fixture = dkg_fixture(&mut context, epoch);
         let certificate = make_certificate(second.digest(), epoch, 2, &fixture.schemes);
-        let select = async |blocks: &Hybrid<_, _>, tip| {
-            start_from_certificate(blocks, genesis.digest(), tip, floor, certificate.clone()).await
+        let config = marshal::Config {
+            partition_prefix: "test".into(),
+            mailbox_size: NZUsize!(1),
+            view_retention_timeout: ViewDelta::new(1),
+            max_pending_acks: NZUsize!(1),
+            finalized_blocks_retention: RETENTION,
+            epoch_strategy: FixedEpocher::new(NZU64!(10)),
+            scheme_provider: SchemeProvider::new(),
+        };
+        let archive = init_finalizations_archive(
+            &context,
+            &config.partition_prefix,
+            fresh_page_cache(),
+            &config.epoch_strategy,
+        )
+        .await
+        .unwrap();
+        let execution = MockEthProvider::<TempoPrimitives>::new();
+        execution.add_block(genesis.digest().0, genesis.block().clone_block());
+        let start = marshal::determine_starting_point(
+            &mut context,
+            &config,
+            &archive,
+            &hybrid,
+            &execution,
+            genesis.digest(),
+            epoch,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(start, Start::Genesis(block) if block.inner().digest() == genesis.digest())
+        );
+
+        let archive = archive
+            .put(floor.get(), second.digest(), &certificate)
+            .await
+            .unwrap();
+        let mut select = async |blocks: &Hybrid<_, _>, hash, tip| {
+            marshal::determine_starting_point(
+                &mut context,
+                &config,
+                &archive,
+                blocks,
+                &execution,
+                hash,
+                tip,
+            )
+            .await
         };
 
         // The snapshot retained a header but no genesis body.
         provider.add_header(genesis.block().header().clone());
-        let start = select(&hybrid, epoch).await.unwrap();
+        let start = select(&hybrid, genesis.digest(), epoch).await.unwrap();
         assert!(matches!(start, Start::Floor(cert) if cert == certificate));
 
-        provider.set_fail(true);
-        let error = select(&hybrid, epoch).await.err().unwrap();
+        provider.set_fail_body(true);
+        let error = select(&hybrid, genesis.digest(), epoch)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(
             error.to_string(),
             "failed reading the genesis block for initial gap repair"
         );
-        let start = select(&hybrid, epoch.next()).await.unwrap();
+        let start = select(&hybrid, genesis.digest(), epoch.next())
+            .await
+            .unwrap();
         assert!(matches!(start, Start::Floor(cert) if cert == certificate));
-        provider.set_fail(false);
+        provider.set_fail_body(false);
 
         // Once genesis is available, test both missing bodies and an internal hole.
         provider.add_block(&genesis);
-        let start = select(&hybrid, epoch).await.unwrap();
+        let start = select(&hybrid, genesis.digest(), epoch).await.unwrap();
         assert!(
             matches!(start, Start::Genesis(block) if block.inner().digest() == genesis.digest())
         );
-        let error =
-            start_from_certificate(&hybrid, first.digest(), epoch, floor, certificate.clone())
-                .await
-                .err()
-                .unwrap();
+        let error = select(&hybrid, first.digest(), epoch).await.err().unwrap();
         assert_eq!(
             error.to_string(),
             "stored genesis block does not match the configured genesis"
@@ -160,7 +218,7 @@ fn initial_gap_repair_preserves_an_anchor_without_genesis() {
             hybrid.next_gap(Height::zero()),
             (Some(Height::zero()), Some(floor))
         );
-        let start = select(&hybrid, epoch).await.unwrap();
+        let start = select(&hybrid, genesis.digest(), epoch).await.unwrap();
         assert!(
             matches!(start, Start::Genesis(block) if block.inner().digest() == genesis.digest())
         );
@@ -168,7 +226,7 @@ fn initial_gap_repair_preserves_an_anchor_without_genesis() {
         // A prefix split across reth and the prunable store needs no repair.
         provider.add_block(&first);
         provider.set_reth_finalized(1);
-        let start = select(&hybrid, epoch).await.unwrap();
+        let start = select(&hybrid, genesis.digest(), epoch).await.unwrap();
         assert!(matches!(start, Start::Floor(cert) if cert == certificate));
     });
 }
