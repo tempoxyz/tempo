@@ -11,7 +11,7 @@ use alloy_primitives::B256;
 use commonware_codec::ReadExt as _;
 use commonware_consensus::types::{Epocher, FixedEpocher, Height};
 use commonware_cryptography::ed25519::PublicKey;
-use commonware_p2p::{Address, AddressableManager, AddressableTrackedPeers, Provider};
+use commonware_p2p::{Address, AddressableManager, Provider, TrackedPeers};
 use commonware_runtime::{
     Clock, ContextCell, Metrics, Spawner, spawn_cell,
     telemetry::metrics::{Gauge, MetricsExt as _},
@@ -40,7 +40,7 @@ use super::{
 
 pub(crate) struct Actor<TContext, TPeerManager, TExecutionNode>
 where
-    TPeerManager: AddressableManager<PublicKey = PublicKey>,
+    TPeerManager: AddressableManager<Name = PublicKey, Suite = ()>,
 {
     context: ContextCell<TContext>,
 
@@ -62,7 +62,7 @@ where
 impl<TContext, TPeerManager, TExecutionNode> Actor<TContext, TPeerManager, TExecutionNode>
 where
     TContext: Clock + Metrics + Spawner,
-    TPeerManager: AddressableManager<PublicKey = PublicKey>,
+    TPeerManager: AddressableManager<Name = PublicKey, Suite = ()>,
     TExecutionNode: ExecutionLayer,
 {
     pub(super) fn new(
@@ -228,11 +228,11 @@ where
                     self.oracle.overwrite(peers.to_flat_map());
                 }
                 WhatHasChanged::Peers => {
-                    self.oracle.track(height, peers.clone());
+                    self.oracle.track(height, TrackedPeers::from(peers.clone()));
                 }
             }
         } else {
-            self.oracle.track(height, peers.clone());
+            self.oracle.track(height, TrackedPeers::from(peers.clone()));
         }
 
         self.peers.metric().set(peers.len() as i64);
@@ -288,7 +288,7 @@ impl Peers {
     }
 }
 
-impl From<Peers> for AddressableTrackedPeers<PublicKey> {
+impl From<Peers> for TrackedPeers<ordered::Map<PublicKey, Address>> {
     fn from(value: Peers) -> Self {
         Self {
             primary: value.primary,
@@ -433,7 +433,7 @@ mod tests {
         },
         ed25519::PrivateKey,
     };
-    use commonware_p2p::{PeerSetSubscription, TrackedPeers};
+    use commonware_p2p::{AddressedPeerSet, PeerSetSubscription, TrackedPeers};
     use commonware_runtime::{Runner as _, deterministic::Runner};
     use commonware_utils::{N3f1, TryFromIterator as _};
     use rand::SeedableRng as _;
@@ -510,9 +510,9 @@ mod tests {
     }
 
     impl Provider for RecordingOracle {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
-        async fn peer_set(&mut self, _id: u64) -> Option<TrackedPeers<PublicKey>> {
+        async fn peer_set(&mut self, _id: u64) -> Option<TrackedPeers<ordered::Set<PublicKey>>> {
             panic!("constructor must not wait for a peer set")
         }
 
@@ -522,16 +522,25 @@ mod tests {
     }
 
     impl AddressableManager for RecordingOracle {
+        type Suite = ();
+
         fn track<R>(&mut self, id: u64, peers: R) -> Feedback
         where
-            R: Into<AddressableTrackedPeers<PublicKey>> + Send,
+            R: Into<AddressedPeerSet<PublicKey, ()>> + Send,
         {
-            let peers = peers.into();
+            let peers = peers.into().into_inner();
+            let without_suites = |peers: ordered::Map<PublicKey, (Address, ())>| {
+                ordered::Map::from_iter_dedup(
+                    peers
+                        .into_iter()
+                        .map(|(name, (address, ()))| (name, address)),
+                )
+            };
             self.tracked.lock().unwrap().push((
                 id,
                 Peers {
-                    primary: peers.primary,
-                    secondary: peers.secondary,
+                    primary: without_suites(peers.primary),
+                    secondary: without_suites(peers.secondary),
                 },
             ));
             Feedback::Ok

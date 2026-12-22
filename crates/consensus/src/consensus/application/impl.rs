@@ -7,8 +7,10 @@ use alloy_primitives::Bytes;
 use commonware_codec::{DecodeExt as _, Encode as _, ReadExt as _};
 use commonware_consensus::{
     Heightable as _,
-    marshal::ancestry::Ancestry,
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Context},
+    simplex::{
+        marshal::ancestry::Ancestry, scheme::bls12381_threshold::vrf::CertificateVerifier,
+        types::Context,
+    },
     types::{Epocher as _, FixedEpocher, Height},
 };
 use commonware_cryptography::{
@@ -455,7 +457,7 @@ impl<TContext> commonware_consensus::Application<TContext> for Inner
 where
     TContext: Rng + Spawner + commonware_runtime::Metrics + Clock,
 {
-    type SigningScheme = Scheme<PublicKey, MinSig>;
+    type Verifier = CertificateVerifier<MinSig>;
     type Context = Context<Digest, PublicKey>;
     type Block = Block;
     type Input = ();

@@ -8,8 +8,10 @@ pub(crate) mod marshal {
     use commonware_codec::ReadExt as _;
     use commonware_consensus::{
         Epochable as _,
-        marshal::{self, core, standard::Standard},
-        simplex::scheme::bls12381_threshold::vrf::Scheme,
+        simplex::{
+            marshal::{self, core, standard::Standard},
+            scheme::bls12381_threshold::vrf::CertificateVerifier,
+        },
         types::{Epoch, Epocher as _, FixedEpocher, Height, Round, ViewDelta},
     };
     use commonware_cryptography::{
@@ -45,9 +47,11 @@ pub(crate) mod marshal {
         FixedEpocher,
         Sequential,
         Exact,
+        PublicKey,
     >;
 
-    pub(crate) type Mailbox = core::Mailbox<Scheme<PublicKey, MinSig>, Standard<Block>>;
+    pub(crate) type Mailbox =
+        core::Mailbox<CertificateVerifier<MinSig>, Standard<Block>, PublicKey>;
 
     /// Settings shared by both engines when initializing the marshal actor
     /// and its backing finalized-blocks store.
@@ -368,7 +372,7 @@ pub(crate) mod marshal {
         archive: &immutable::Archive<TContext, Digest, Certificate>,
         execution_node: &TempoFullNode,
         finalized_floor: (Height, Digest),
-    ) -> eyre::Result<marshal::Start<Scheme<PublicKey, MinSig>, Digest, Digested<Block>>>
+    ) -> eyre::Result<marshal::Start<CertificateVerifier<MinSig>, Digest, Digested<Block>>>
     where
         TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
     {
@@ -432,18 +436,17 @@ pub(crate) mod marshal {
             onchain_outcome.epoch,
         );
 
-        let scheme = Scheme::verifier(
+        let verifier = CertificateVerifier::new(
             crate::config::NAMESPACE,
-            onchain_outcome.players().clone(),
-            onchain_outcome.sharing().clone(),
+            *onchain_outcome.network_identity(),
         );
 
         ensure!(
-            finalization.verify(context, &scheme, &Sequential),
+            finalization.verify(context, &verifier, &Sequential),
             "finalized floor failed verification"
         );
 
-        scheme_provider.register(epoch, scheme);
+        scheme_provider.register(epoch, verifier);
         Ok(())
     }
 

@@ -36,11 +36,20 @@
 //! persists the next epoch's state and instructs this actor to enter it.
 //! Only that instruction installs the next epoch's scheme and allows hints
 //! for its boundary. This repeats until the node catches up to the network.
-use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU64, NonZeroUsize},
+    time::Duration,
+};
 
 use alloy_consensus::BlockHeader as _;
 use commonware_consensus::{
-    simplex::{self, config::Floor, elector, scheme::bls12381_threshold::vrf::Scheme},
+    simplex::{
+        self,
+        config::Floor,
+        elector,
+        scheme::bls12381_threshold::vrf::{CertificateVerifier, Scheme},
+    },
     types::{Epoch, EpochDelta, Epocher as _, Height},
 };
 use commonware_cryptography::ed25519::PublicKey;
@@ -54,7 +63,7 @@ use commonware_runtime::{
     Clock, ContextCell, Handle, Network, Spawner, Storage, spawn_cell,
     telemetry::metrics::{Counter, Gauge, GaugeExt as _, MetricsExt as _},
 };
-use commonware_utils::{NZUsize, vec::NonEmptyVec};
+use commonware_utils::{NZDuration, NZU64, NZUsize, vec::NonEmptyVec};
 use eyre::{OptionExt as _, WrapErr as _, ensure, eyre};
 use futures::{StreamExt as _, channel::mpsc};
 use rand_core::{CryptoRng, Rng};
@@ -69,10 +78,17 @@ use crate::{
     storage::FinalizedBlocksProvider as _,
 };
 
-use super::ingress::{Content, Message};
+use super::{
+    certificate_reporter::CertificateReporter,
+    ingress::{Content, Message},
+};
 
 const REPLAY_BUFFER: NonZeroUsize = NZUsize!(8 * 1024 * 1024); // 8MB
 const WRITE_BUFFER: NonZeroUsize = NZUsize!(1024 * 1024); // 1MB
+/// Views per section of simplex's journal. One view per section is the layout
+/// of earlier commonware releases, so a node can restart on either release in
+/// the middle of an epoch.
+const VIEWS_PER_SECTION: NonZeroU64 = NZU64!(1);
 /// Pause before simplex retries an unresolved certificate fetch; matches the
 /// marshal resolver.
 const SIMPLEX_FETCH_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -90,16 +106,9 @@ where
 
 impl<TContext, TBlocker> Actor<TContext, TBlocker>
 where
-    TBlocker: Blocker<PublicKey = PublicKey>,
+    TBlocker: Blocker<Name = PublicKey>,
     // TODO(janis): are all of these bounds necessary?
-    TContext: Spawner
-        + commonware_runtime::Metrics
-        + Rng
-        + CryptoRng
-        + Clock
-        + governor::clock::Clock
-        + Storage
-        + Network,
+    TContext: Spawner + commonware_runtime::Metrics + Rng + CryptoRng + Clock + Storage + Network,
 {
     pub(super) fn new(
         config: super::Config<TContext, TBlocker>,
@@ -150,16 +159,16 @@ where
     pub(crate) fn start(
         mut self,
         votes: (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
         certificates: (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
         resolver: (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(votes, certificates, resolver))
@@ -168,16 +177,16 @@ where
     async fn run(
         mut self,
         (vote_sender, vote_receiver): (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
         (certificate_sender, certificate_receiver): (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
         (resolver_sender, resolver_receiver): (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
     ) {
         let (mux, mut vote_mux, mut vote_backup) =
@@ -286,9 +295,9 @@ where
             share,
             participants,
         }: EpochTransition,
-        vote_mux: &mut MuxHandle<impl Sender<PublicKey = PublicKey>>,
-        certificates_mux: &mut MuxHandle<impl Sender<PublicKey = PublicKey>>,
-        resolver_mux: &mut MuxHandle<impl Sender<PublicKey = PublicKey>>,
+        vote_mux: &mut MuxHandle<impl Sender<Name = PublicKey>>,
+        certificates_mux: &mut MuxHandle<impl Sender<Name = PublicKey>>,
+        resolver_mux: &mut MuxHandle<impl Sender<Name = PublicKey>>,
     ) -> eyre::Result<()> {
         if let Some(latest) = self.active_epochs.last_key_value().map(|(k, _)| *k) {
             ensure!(
@@ -300,7 +309,7 @@ where
 
         let n_participants = participants.len();
 
-        // Register the new signing scheme with the scheme provider.
+        // Register the epoch's certificate verifier with the scheme provider.
         let is_signer = matches!(share, Some(..));
         let scheme = if let Some(share) = share {
             info!("we have a share for this epoch, participating as a signer",);
@@ -311,7 +320,10 @@ where
             Scheme::verifier(crate::config::NAMESPACE, participants, public)
         };
 
-        self.config.scheme_provider.register(epoch, scheme.clone());
+        self.config.scheme_provider.register(
+            epoch,
+            CertificateVerifier::new(crate::config::NAMESPACE, *scheme.identity()),
+        );
 
         let (floor, boundary_timestamp) = match epoch.previous().map(|prev| {
             self.config
@@ -383,7 +395,7 @@ where
                 elector: elector::Random::<commonware_cryptography::Sha256>::new(elector),
                 strategy: Sequential,
 
-                reporter: self.config.application.clone(),
+                reporter: CertificateReporter(self.config.application.clone()),
                 partition: format!(
                     "{partition_prefix}_consensus_epoch_{epoch}",
                     partition_prefix = self.config.partition_prefix
@@ -391,15 +403,16 @@ where
 
                 replay_buffer: REPLAY_BUFFER,
                 write_buffer: WRITE_BUFFER,
+                views_per_section: VIEWS_PER_SECTION,
 
                 blocker: self.config.blocker.clone(),
                 automaton: self.config.application.clone(),
                 relay: self.config.application.clone(),
                 page_cache: self.config.page_cache.clone(),
-                leader_timeout: self.config.time_to_propose,
+                leader_timeout: NZDuration!(self.config.time_to_propose),
                 certification_timeout: self.config.time_to_collect_notarizations,
-                timeout_retry: self.config.time_to_retry_nullify_broadcast,
-                fetch_timeout: commonware_utils::NZDuration!(self.config.time_for_peer_response),
+                timeout_retry: NZDuration!(self.config.time_to_retry_nullify_broadcast),
+                fetch_timeout: NZDuration!(self.config.time_for_peer_response),
                 fetch_retry_delay: SIMPLEX_FETCH_RETRY_DELAY,
                 view_retention: self.config.views_to_track,
                 skip: simplex::config::SkipPolicy::Enabled {

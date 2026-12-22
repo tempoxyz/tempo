@@ -153,14 +153,14 @@ fn startup_uses_the_newest_trusted_identity_without_falling_back() {
                     tip.1.proposal.round.epoch(),
                 ] {
                     assert_eq!(
-                        provider.scheme(epoch).unwrap().identity(),
+                        provider.verifier(epoch).unwrap().identity(),
                         &expected.identity,
                         "{name}"
                     );
                 }
             } else {
                 assert!(
-                    provider.scheme(tip.1.proposal.round.epoch()).is_none(),
+                    provider.verifier(tip.1.proposal.round.epoch()).is_none(),
                     "{name}"
                 );
             }
@@ -186,7 +186,7 @@ fn historical_tips_and_genesis_remain_allowed() {
                 for existing_historical_scheme in [false, true] {
                     let provider = SchemeProvider::new();
                     if existing_historical_scheme {
-                        provider.register(Epoch::new(2), old.schemes[0].clone());
+                        provider.register(Epoch::new(2), old.verifier());
                     }
                     verify_finalized_tip(
                         &mut context,
@@ -198,12 +198,12 @@ fn historical_tips_and_genesis_remain_allowed() {
                     )
                     .unwrap();
                     assert_eq!(
-                        provider.scheme(Epoch::new(3)).unwrap().identity(),
+                        provider.verifier(Epoch::new(3)).unwrap().identity(),
                         new.outcome.network_identity(),
                     );
                     assert_eq!(
                         provider
-                            .scheme(Epoch::new(2))
+                            .verifier(Epoch::new(2))
                             .map(|scheme| *scheme.identity()),
                         existing_historical_scheme.then_some(*old.outcome.network_identity()),
                     );
@@ -294,14 +294,14 @@ fn startup_uses_certificate_epoch_for_verification() {
                 assert_eq!(result.is_ok(), accepted, "height {height}: {result:?}");
                 if accepted {
                     assert_eq!(
-                        provider.scheme(Epoch::new(2)).unwrap().identity(),
+                        provider.verifier(Epoch::new(2)).unwrap().identity(),
                         &configured_identity.identity,
                     );
                 } else {
-                    assert!(provider.scheme(Epoch::new(2)).is_none());
+                    assert!(provider.verifier(Epoch::new(2)).is_none());
                 }
-                assert!(provider.scheme(Epoch::new(1)).is_none());
-                assert!(provider.scheme(Epoch::new(3)).is_none());
+                assert!(provider.verifier(Epoch::new(1)).is_none());
+                assert!(provider.verifier(Epoch::new(3)).is_none());
             }
         }
     });
@@ -371,7 +371,7 @@ fn rejected_tip_does_not_heal_or_persist_snapshot_identity() {
             // A scheme loaded from the snapshot cannot authenticate that snapshot.
             harness
                 .scheme_provider
-                .register(Epoch::new(2), snapshot.schemes[0].clone());
+                .register(Epoch::new(2), snapshot.verifier());
             let error = harness
                 .init()
                 .await
@@ -451,7 +451,7 @@ fn missing_tip_is_authenticated_and_registered_before_actors_start() {
         let (actor, mailbox) = harness.init().await.unwrap();
         for epoch in [Epoch::new(3), Epoch::new(4)] {
             assert_eq!(
-                harness.scheme_provider.scheme(epoch).unwrap().identity(),
+                harness.scheme_provider.verifier(epoch).unwrap().identity(),
                 current.outcome.network_identity(),
             );
         }
@@ -503,6 +503,6 @@ fn historical_tip_bounds_the_startup_epoch() {
         harness.start().await;
         harness.wait_for_exit().await;
         assert!(harness.epoch_manager.events().is_empty());
-        assert!(harness.scheme_provider.scheme(Epoch::new(5)).is_none());
+        assert!(harness.scheme_provider.verifier(Epoch::new(5)).is_none());
     });
 }

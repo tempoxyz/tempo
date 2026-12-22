@@ -9,7 +9,7 @@ use std::{sync::atomic::AtomicU64, time::Instant};
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Heightable as _,
-    marshal::Update,
+    simplex::marshal::Update,
     types::{Epocher as _, FixedEpocher},
 };
 use commonware_runtime::telemetry::metrics::{Counter, MetricsExt as _, Registered};

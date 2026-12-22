@@ -6,12 +6,10 @@ use alloy_consensus::BlockHeader as _;
 use commonware_codec::{DecodeExt as _, ReadExt as _};
 use commonware_consensus::{
     Epochable as _,
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Finalization},
+    simplex::{scheme::bls12381_threshold::vrf::CertificateVerifier, types::Finalization},
     types::{Epocher as _, FixedEpocher, Height},
 };
-use commonware_cryptography::{
-    bls12381::primitives::variant::MinSig, certificate::Provider as _, ed25519::PublicKey,
-};
+use commonware_cryptography::{bls12381::primitives::variant::MinSig, certificate::Provider as _};
 use commonware_parallel::Sequential;
 use rand_core::CryptoRng;
 use reth_consensus::ConsensusError;
@@ -34,21 +32,21 @@ mod test;
 pub(crate) struct FinalizationVerifier {
     scheme_provider: SchemeProvider,
     network_identity: NetworkIdentity,
-    network_scheme: Arc<Scheme<PublicKey, MinSig>>,
+    network_verifier: Arc<CertificateVerifier<MinSig>>,
     epoch_strategy: FixedEpocher,
 }
 
 impl FinalizationVerifier {
     /// Create a verifier anchored at the supplied network identity.
     pub(crate) fn new(network_identity: NetworkIdentity, epoch_strategy: FixedEpocher) -> Self {
-        let network_scheme = Arc::new(Scheme::certificate_verifier(
+        let network_verifier = Arc::new(CertificateVerifier::new(
             NAMESPACE,
             network_identity.identity,
         ));
         Self {
             scheme_provider: SchemeProvider::new(),
             network_identity,
-            network_scheme,
+            network_verifier,
             epoch_strategy,
         }
     }
@@ -80,7 +78,7 @@ impl FinalizationVerifier {
             return false;
         }
 
-        self.network_scheme = Arc::new(Scheme::certificate_verifier(NAMESPACE, identity.identity));
+        self.network_verifier = Arc::new(CertificateVerifier::new(NAMESPACE, identity.identity));
         self.network_identity = identity;
         true
     }
@@ -96,7 +94,7 @@ impl FinalizationVerifier {
         let outcome = OnchainDkgOutcome::read(&mut commonware_codec::Copying(extra_data))?;
         self.scheme_provider.register(
             outcome.epoch(),
-            Scheme::certificate_verifier(NAMESPACE, *outcome.network_identity()),
+            CertificateVerifier::new(NAMESPACE, *outcome.network_identity()),
         );
         Ok(outcome)
     }
@@ -106,7 +104,7 @@ impl FinalizationVerifier {
         &self,
         rng: &mut impl CryptoRng,
         certified: &CertifiedBlock,
-    ) -> Result<Finalization<Scheme<PublicKey, MinSig>, Digest>, Error> {
+    ) -> Result<Finalization<CertificateVerifier<MinSig>, Digest>, Error> {
         validate_body_against_header(certified.block.body(), certified.block.header())
             .map_err(Error::BlockBodyMismatch)?;
 
@@ -114,7 +112,7 @@ impl FinalizationVerifier {
         // bytes opaque and decoding them at each consumer.
         let bytes = alloy_primitives::hex::decode(&certified.certificate)
             .map_err(|error| Error::MalformedCertificate(error.into()))?;
-        let finalization = Finalization::<Scheme<PublicKey, MinSig>, Digest>::decode(bytes)
+        let finalization = Finalization::<CertificateVerifier<MinSig>, Digest>::decode(bytes)
             .map_err(|error| Error::MalformedCertificate(error.into()))?;
 
         if finalization.proposal.payload.0 != certified.block.hash() {
@@ -145,13 +143,13 @@ impl FinalizationVerifier {
     pub(crate) fn verify_certificate<R: CryptoRng>(
         &self,
         rng: &mut R,
-        finalization: &Finalization<Scheme<PublicKey, MinSig>, Digest>,
+        finalization: &Finalization<CertificateVerifier<MinSig>, Digest>,
     ) -> Result<(), CertificateVerificationError> {
         let epoch = finalization.epoch();
-        let (scheme, used_network_identity) = match self.scheme_provider.scheme(epoch) {
-            Some(scheme) => (scheme, false),
+        let (verifier, used_network_identity) = match self.scheme_provider.verifier(epoch) {
+            Some(verifier) => (verifier, false),
             None if epoch.get() >= self.network_identity.from_epoch => {
-                (self.network_scheme.clone(), true)
+                (self.network_verifier.clone(), true)
             }
             None => {
                 return Err(CertificateVerificationError::IdentityUnavailable {
@@ -161,7 +159,7 @@ impl FinalizationVerifier {
             }
         };
 
-        if !finalization.verify(rng, scheme.as_ref(), &Sequential) {
+        if !finalization.verify(rng, verifier.as_ref(), &Sequential) {
             return Err(if used_network_identity {
                 CertificateVerificationError::FallbackVerificationFailed
             } else {
@@ -172,7 +170,7 @@ impl FinalizationVerifier {
         // Marshal verifies the certificate again while installing a floor, so retain a
         // successfully used network-identity fallback under the certificate's epoch.
         if used_network_identity {
-            self.scheme_provider.register(epoch, (*scheme).clone());
+            self.scheme_provider.register(epoch, (*verifier).clone());
         }
 
         Ok(())

@@ -2,17 +2,16 @@ use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 
 use alloy_primitives::Address as EthereumAddress;
 use commonware_cryptography::{
-    ChaCha20Poly1305, Signer as _,
+    Blake3, ChaCha20Poly1305, Signer as _,
     ed25519::{PrivateKey, PublicKey},
 };
-use commonware_p2p::{AddressableTrackedPeers, authenticated::lookup};
+use commonware_p2p::{Address, TrackedPeers, authenticated::lookup};
 use commonware_runtime::{Quota, Supervisor as _};
 use commonware_stream::{
-    SakeCups,
-    cups::{self, Cups},
-    sake::{self, Sake},
+    Entry as _, Peers, SakeCups, SakeCupsSuite, cups,
+    sake::{self, Sake, X25519},
 };
-use commonware_utils::{NZU32, NZUsize, ordered::Map};
+use commonware_utils::{NZDuration, NZU32, NZUsize, ordered::Map};
 use eyre::WrapErr as _;
 
 use crate::ZoneManifest;
@@ -75,39 +74,42 @@ impl P2pNetworkId {
 }
 
 /// Upgrades Zone p2p connections to authenticated, encrypted streams.
-pub(crate) type Upgrader = SakeCups<PrivateKey, ChaCha20Poly1305>;
+pub(crate) type Upgrader = SakeCups<PublicKey, ChaCha20Poly1305>;
 pub(crate) type Network = lookup::Network<commonware_runtime::tokio::Context, Upgrader>;
+/// The registry entry every sequencer is tracked under.
+type Entry = cups::Entry<sake::Keyed<PublicKey, X25519>>;
+/// The peers of a zone and their addresses, bound to their registry entry.
+pub(crate) type ZonePeers = Peers<Entry, TrackedPeers<Map<PublicKey, Address>>>;
 
 /// Pins the v2026.9.0 wire protocol (SAKE V0, CUPS V0) and its handshake time
 /// bounds so that sequencers on either commonware release can talk during a
 /// rolling upgrade. Versions are not negotiated: moving to V1 needs every
 /// sequencer to switch together.
-fn upgrader(ed25519_private_key: PrivateKey) -> Upgrader {
-    Cups::new(
-        Sake {
-            signer: ed25519_private_key,
-            synchrony_bound: Duration::from_secs(5),
-            max_handshake_age: Duration::from_secs(10),
-            version: sake::Version::V0,
-        },
-        cups::Version::V0,
-    )
+fn upgrader(ed25519_private_key: PrivateKey) -> (Upgrader, Entry) {
+    let upgrader = SakeCups::new(Sake::new(
+        sake::Identity::new(ed25519_private_key.public_key())
+            .with::<Blake3>(ed25519_private_key, X25519),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    ));
+    let entry = upgrader.keyed(X25519, sake::KeyedVersion::V0, cups::Version::V0);
+    (upgrader, entry)
 }
-pub(crate) type Oracle = lookup::Oracle<PublicKey>;
+pub(crate) type Oracle = lookup::Oracle<PublicKey, SakeCupsSuite>;
 
 /// Builds the synchronized Commonware configuration for the Zone's small, trusted peer set.
 ///
 /// Start from Commonware's production defaults and override only the settings required by the
 /// Zone's controlled 3-5 sequencer topology.
 fn setup_commonware_config(
-    ed25519_private_key: PrivateKey,
+    upgrader: Upgrader,
     namespace: &[u8],
     listen: SocketAddr,
     max_peers: NonZeroUsize,
     bypass_ip_check: bool,
 ) -> lookup::Config<Upgrader> {
     let mut config = lookup::Config::recommended(
-        upgrader(ed25519_private_key),
+        upgrader,
         namespace,
         listen,
         max_peers,
@@ -126,7 +128,7 @@ fn setup_commonware_config(
     // DNS peers lack fixed egress IPs; network policy must restrict access to the P2P port.
     config.bypass_ip_check = bypass_ip_check;
     // Five seconds is ample cross-AZ while bounding unauthenticated resource use.
-    config.handshake_timeout = Duration::from_secs(5);
+    config.handshake_timeout = NZDuration!(Duration::from_secs(5));
     // Trusted peers retry quickly instead of waiting Commonware's 60-second public default.
     config.peer_connection_cooldown = Duration::from_secs(1);
     // At most four legitimate remote peers are expected, so 32 leaves generous rollout headroom.
@@ -136,9 +138,9 @@ fn setup_commonware_config(
     // Thirty-two attempts per second handles the whole small peer set restarting together.
     config.allowed_handshake_rate_per_subnet = Quota::per_second(NZU32!(32));
     // Ten-second pings detect idle broken connections with negligible overhead.
-    config.ping_frequency = Duration::from_secs(10);
+    config.ping_frequency = NZDuration!(Duration::from_secs(10));
     // One dial per 250 ms reconnects a small primary-peer set in about one second per node.
-    config.dial_frequency = Duration::from_millis(250);
+    config.dial_frequency = NZDuration!(Duration::from_millis(250));
 
     config
 }
@@ -151,7 +153,7 @@ pub(crate) fn instantiate(
     listen: SocketAddr,
     bypass_ip_check: bool,
     network_id: P2pNetworkId,
-) -> eyre::Result<(Network, Oracle, AddressableTrackedPeers<PublicKey>)> {
+) -> eyre::Result<(Network, Oracle, ZonePeers)> {
     let namespace = namespace(zone_id, network_id);
     // Logged, not bound into the namespace: a mismatch between nodes stalls settlement loudly at
     // the next batch boundary, and making it a handshake failure would turn every membership edit
@@ -160,22 +162,17 @@ pub(crate) fn instantiate(
     let local_ed25519_public_key = ed25519_private_key.public_key();
     let max_peers = NonZeroUsize::new(manifest.nodes().len())
         .ok_or_else(|| eyre::eyre!("P2P manifest must contain at least one node"))?;
-    let config = setup_commonware_config(
-        ed25519_private_key,
-        &namespace,
-        listen,
-        max_peers,
-        bypass_ip_check,
-    );
+    let (upgrader, entry) = upgrader(ed25519_private_key);
+    let config = setup_commonware_config(upgrader, &namespace, listen, max_peers, bypass_ip_check);
     let peers = peer_sets(manifest, &local_ed25519_public_key)?;
     let (network, oracle) = lookup::Network::new(context.child("network"), config);
-    Ok((network, oracle, peers))
+    Ok((network, oracle, entry.peers(peers)))
 }
 
 fn peer_sets(
     manifest: &ZoneManifest,
     local_ed25519_public_key: &PublicKey,
-) -> eyre::Result<AddressableTrackedPeers<PublicKey>> {
+) -> eyre::Result<TrackedPeers<Map<PublicKey, Address>>> {
     let (primary, secondary): (Vec<_>, Vec<_>) = manifest
         .nodes()
         .iter()
@@ -204,7 +201,7 @@ fn peer_sets(
             .collect::<Vec<_>>(),
     )
     .wrap_err("manifest contains duplicate secondary P2P identities")?;
-    Ok(AddressableTrackedPeers::new(primary, secondary))
+    Ok(TrackedPeers::new(primary, secondary))
 }
 
 fn namespace(zone_id: u32, network_id: P2pNetworkId) -> Vec<u8> {

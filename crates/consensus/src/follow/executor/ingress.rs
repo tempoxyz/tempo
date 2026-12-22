@@ -1,5 +1,5 @@
 use commonware_actor::Feedback;
-use commonware_consensus::{Reporter, marshal::Update};
+use commonware_consensus::{Reporter, simplex::marshal::Update};
 use futures::channel::mpsc;
 
 use crate::consensus::block::Block;

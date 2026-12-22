@@ -90,7 +90,7 @@ use std::{
 use alloy_rpc_types_engine::{ForkchoiceState, ForkchoiceUpdated, PayloadId, PayloadStatusEnum};
 use commonware_consensus::{
     CertifiableBlock as _, Heightable as _, Reporter,
-    marshal::Update,
+    simplex::marshal::Update,
     types::{Height, Round, View},
 };
 use commonware_cryptography::{Digestible as _, ed25519::PublicKey};

@@ -83,7 +83,7 @@ pub(crate) fn init<TContext, TPeerManager, TExecutionNode>(
 ) -> (Actor<TContext, TPeerManager, TExecutionNode>, Mailbox)
 where
     TContext: Clock + Metrics + Spawner,
-    TPeerManager: AddressableManager<PublicKey = PublicKey>,
+    TPeerManager: AddressableManager<Name = PublicKey, Suite = ()>,
     TExecutionNode: ExecutionLayer,
 {
     let (tx, rx) = mpsc::unbounded();

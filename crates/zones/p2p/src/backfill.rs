@@ -223,8 +223,8 @@ pub(crate) struct BackfillCoordinator<Rq = CommonwareReceiver, Rs = CommonwareRe
 
 impl<Rq, Rs> BackfillCoordinator<Rq, Rs>
 where
-    Rq: commonware_p2p::Receiver<PublicKey = PublicKey>,
-    Rs: commonware_p2p::Receiver<PublicKey = PublicKey>,
+    Rq: commonware_p2p::Receiver<Name = PublicKey>,
+    Rs: commonware_p2p::Receiver<Name = PublicKey>,
 {
     pub(crate) fn new(
         local: PublicKey,

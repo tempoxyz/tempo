@@ -28,8 +28,10 @@ use alloy_rpc_types_engine::{
 };
 use commonware_consensus::{
     CertifiableBlock as _, Heightable as _, Reporter as _,
-    marshal::{Identifier, Update},
-    simplex::types::Context,
+    simplex::{
+        marshal::{Identifier, Update},
+        types::Context,
+    },
     types::{Epoch, Height, Round, View},
 };
 use commonware_runtime::{Clock, Handle, Metrics, Spawner, deterministic};
