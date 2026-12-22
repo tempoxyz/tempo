@@ -168,6 +168,7 @@ where
             execution_node.clone(),
             alias::marshal::Config {
                 mailbox_size: self.mailbox_size,
+                require_local_backfill: true,
                 partition_prefix: self.partition_prefix.clone(),
                 view_retention_timeout: ViewDelta::new(
                     self.views_to_track

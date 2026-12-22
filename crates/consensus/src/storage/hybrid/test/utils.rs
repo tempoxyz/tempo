@@ -102,7 +102,6 @@ pub(in crate::storage::hybrid) struct StubProvider {
     headers_by_number: Arc<Mutex<HashMap<u64, TempoHeader>>>,
     headers_by_hash: Arc<Mutex<HashMap<B256, TempoHeader>>>,
     fail: Arc<AtomicBool>,
-    fail_body: Arc<AtomicBool>,
     /// Reth's finalized block height. `None` means reth has not yet
     /// finalized anything (fresh chain). Drives [`Hybrid`]'s cache
     /// eviction floor; default `None` keeps the cache from evicting
@@ -143,11 +142,6 @@ impl StubProvider {
         self.fail.store(fail, Ordering::SeqCst);
     }
 
-    /// Fail body reads by height while keeping boundary headers available.
-    pub(in crate::storage::hybrid) fn set_fail_body(&self, fail: bool) {
-        self.fail_body.store(fail, Ordering::SeqCst);
-    }
-
     /// Set the finalized block height that the stub reports via
     /// [`FinalizedBlocksProvider::finalized_height`]. Drives
     /// [`Hybrid`]'s cache eviction floor in tests.
@@ -168,9 +162,6 @@ impl FinalizedBlocksProvider for StubProvider {
     }
 
     fn block_by_height(&self, height: u64) -> ProviderResult<Option<Block>> {
-        if self.fail_body.load(Ordering::SeqCst) {
-            return Err(ProviderError::BestBlockNotFound);
-        }
         if let Some(err) = self.err_if_failing() {
             return err;
         }

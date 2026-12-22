@@ -21,6 +21,7 @@ use commonware_storage::archive::Archive as _;
 use commonware_utils::{NZU64, NZUsize};
 use reth_provider::test_utils::MockEthProvider;
 use tempo_primitives::TempoPrimitives;
+use test_case::test_case;
 
 use super::*;
 use crate::{
@@ -113,18 +114,20 @@ impl SetupHybrid {
     }
 }
 
-#[test_traced]
-fn initial_gap_repair_preserves_an_anchor_without_genesis() {
+#[test_case(0, 0)]
+#[test_case(1, 9)]
+fn validator_requires_contiguous_blocks_through_the_floor(epoch: u64, boundary: u64) {
     deterministic::Runner::default().start(|mut context| async move {
         let (hybrid, provider) = SetupHybrid::default().build(&context).await;
-        let floor = Height::new(2);
-        let epoch = Epoch::zero();
+        let epoch = Epoch::new(epoch);
         let fixture = dkg_fixture(&mut context, epoch);
-        let genesis = test_utils::make_block(0, Some(&fixture.outcome));
-        let first = make_block(1, genesis.digest().0);
-        let second = make_block(2, first.digest().0);
-        let certificate = make_certificate(second.digest(), epoch, 2, &fixture.schemes);
-        let config = marshal::Config {
+        let boundary_block = test_utils::make_block(boundary, Some(&fixture.outcome));
+        let parent = make_block(boundary + 1, boundary_block.digest().0);
+        let floor = Height::new(boundary + 2);
+        let block = make_block(floor.get(), parent.digest().0);
+        let certificate = make_certificate(block.digest(), epoch, 2, &fixture.schemes);
+        let mut config = marshal::Config {
+            require_local_backfill: true,
             partition_prefix: "test".into(),
             mailbox_size: NZUsize!(1),
             view_retention_timeout: ViewDelta::new(1),
@@ -142,6 +145,7 @@ fn initial_gap_repair_preserves_an_anchor_without_genesis() {
         .await
         .unwrap();
         let execution = MockEthProvider::<TempoPrimitives>::new();
+        let genesis = test_utils::make_block(0, (boundary == 0).then_some(&fixture.outcome));
         execution.add_block(genesis.digest().0, genesis.block().clone_block());
         let start = marshal::determine_starting_point(
             &mut context,
@@ -150,7 +154,6 @@ fn initial_gap_repair_preserves_an_anchor_without_genesis() {
             &hybrid,
             &execution,
             genesis.digest(),
-            epoch,
         )
         .await
         .unwrap();
@@ -159,80 +162,50 @@ fn initial_gap_repair_preserves_an_anchor_without_genesis() {
         );
 
         let archive = archive
-            .put(floor.get(), second.digest(), &certificate)
+            .put(floor.get(), block.digest(), &certificate)
             .await
             .unwrap();
-        let mut select = async |blocks: &Hybrid<_, _>, hash, tip| {
+        let mut select = async |blocks: &Hybrid<_, _>, config: &marshal::Config| {
             marshal::determine_starting_point(
                 &mut context,
-                &config,
+                config,
                 &archive,
                 blocks,
                 &execution,
-                hash,
-                tip,
+                genesis.digest(),
             )
             .await
         };
+        let expected_error = |first_missing: Height| {
+            format!(
+                "cannot start validator: missing finalized block at height {first_missing} \
+                 on the path to the first certificate at height {floor}. \
+                 Sync as a follower or restore a fresh snapshot before restarting the validator"
+            )
+        };
+        provider.add_block(&boundary_block);
 
-        // The snapshot retained a header but no genesis body.
-        provider.add_header(genesis.block().header().clone());
-        let start = select(&hybrid, genesis.digest(), epoch).await.unwrap();
+        // The certificate persisted before its block.
+        provider.set_reth_finalized(parent.height().get());
+        let error = select(&hybrid, &config).await.err().unwrap();
+        assert_eq!(error.to_string(), expected_error(floor));
+
+        // Restore an older execution snapshot with the certified block in
+        // the prunable archive but its parent missing from both stores.
+        provider.set_reth_finalized(boundary);
+        let hybrid = hybrid.put_block(block).await.unwrap().sync().await.unwrap();
+        let error = select(&hybrid, &config).await.err().unwrap();
+        assert_eq!(error.to_string(), expected_error(parent.height()));
+
+        config.require_local_backfill = false;
+        let start = select(&hybrid, &config).await.unwrap();
         assert!(matches!(start, Start::Floor(cert) if cert == certificate));
 
-        provider.set_fail_body(true);
-        let error = select(&hybrid, genesis.digest(), epoch)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(
-            error.to_string(),
-            "failed reading the genesis block for initial gap repair"
-        );
-        let start = select(&hybrid, genesis.digest(), epoch.next())
-            .await
-            .unwrap();
-        assert!(matches!(start, Start::Floor(cert) if cert == certificate));
-        provider.set_fail_body(false);
-
-        // Once genesis is available, test both missing bodies and an internal hole.
-        provider.add_block(&genesis);
-        let start = select(&hybrid, genesis.digest(), epoch).await.unwrap();
-        assert!(
-            matches!(start, Start::Genesis(block) if block.inner().digest() == genesis.digest())
-        );
-        let error = select(&hybrid, first.digest(), epoch).await.err().unwrap();
-        assert_eq!(
-            error.to_string(),
-            "stored genesis block does not match the configured genesis"
-        );
-
-        let hybrid = hybrid
-            .put_block(second)
-            .await
-            .unwrap()
-            .sync()
-            .await
-            .unwrap();
-        assert_eq!(
-            hybrid.next_gap(Height::zero()),
-            (Some(Height::zero()), Some(floor))
-        );
-        let start = select(&hybrid, genesis.digest(), epoch).await.unwrap();
-        assert!(
-            matches!(start, Start::Genesis(block) if block.inner().digest() == genesis.digest())
-        );
-
-        // The same hole with a later tip must not trigger a replay from genesis.
-        let start = select(&hybrid, genesis.digest(), epoch.next())
-            .await
-            .unwrap();
-        assert!(matches!(start, Start::Floor(cert) if cert == certificate));
-
-        // A prefix split across reth and the prunable store needs no repair.
-        provider.add_block(&first);
-        provider.set_reth_finalized(1);
-        let start = select(&hybrid, genesis.digest(), epoch).await.unwrap();
+        // Reth and the prunable archive now cover the full prefix together.
+        provider.add_block(&parent);
+        provider.set_reth_finalized(parent.height().get());
+        config.require_local_backfill = true;
+        let start = select(&hybrid, &config).await.unwrap();
         assert!(matches!(start, Start::Floor(cert) if cert == certificate));
     });
 }

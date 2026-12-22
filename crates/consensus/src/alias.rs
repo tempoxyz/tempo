@@ -72,6 +72,10 @@ pub(crate) mod marshal {
         /// archive. Older blocks are served from reth via [`Hybrid`].
         pub finalized_blocks_retention: u64,
 
+        /// Validators must backfill locally through the first certificate.
+        /// Followers can fetch missing history through the execution layer.
+        pub require_local_backfill: bool,
+
         /// Epoch length / boundary configuration.
         pub epoch_strategy: FixedEpocher,
 
@@ -203,15 +207,8 @@ pub(crate) mod marshal {
             &finalized_blocks,
             &execution_node.provider,
             Digest(execution_node.chain_spec().genesis_hash()),
-            tip_round.epoch(),
         )
         .await?;
-
-        // The certificate identifies the block by digest. Its height comes from the archive index.
-        let anchor_height = match &start {
-            Start::Genesis(_) => Height::zero(),
-            Start::Floor(_) => archive_floor,
-        };
 
         let (actor, mailbox, marshal_floor) = core::Actor::init(
             context,
@@ -252,11 +249,11 @@ pub(crate) mod marshal {
         }
 
         let backfill_target =
-            processed_height.map_or(anchor_height, |height| height.max(anchor_height));
+            processed_height.map_or(archive_floor, |height| height.max(archive_floor));
 
         info!(
             marshal_stored = ?marshal_floor,
-            %anchor_height,
+            %archive_floor,
             %backfill_target,
             "selected startup backfill target"
         );
@@ -362,8 +359,8 @@ pub(crate) mod marshal {
         Ok(())
     }
 
-    /// Check for missing blocks through the first certificate in any epoch.
-    /// Only the initial epoch can repair a gap from genesis.
+    /// Start at the first verified certificate, or genesis if the archive is empty.
+    /// Validators need every block through the certificate for local backfill.
     #[instrument(skip_all, err)]
     pub(crate) async fn determine_starting_point<TContext>(
         context: &mut TContext,
@@ -372,7 +369,6 @@ pub(crate) mod marshal {
         finalized_blocks: &Hybrid<TContext, impl FinalizedBlocksProvider + 'static>,
         execution: &impl BlockReader<Block = tempo_primitives::Block>,
         genesis_hash: Digest,
-        tip_epoch: Epoch,
     ) -> eyre::Result<Start<Scheme<PublicKey, MinSig>, Digest, Digested<Block>>>
     where
         TContext: Clock + Metrics + Spawner + Storage + CryptoRng + Send + Sync + 'static,
@@ -388,6 +384,21 @@ pub(crate) mod marshal {
             return Ok(Start::Genesis(Digested::precomputed(genesis, digest)));
         };
 
+        // Marshal skips ancestors below an installed floor. Hybrid counts
+        // reth's finalized blocks as part of the contiguous prefix.
+        let floor = Height::new(first);
+        let (contiguous_end, _) = finalized_blocks.next_gap(Height::zero());
+        if contiguous_end.is_none_or(|end| end < floor) {
+            let first_missing = contiguous_end.map_or(Height::zero(), Height::next);
+            ensure!(
+                !config.require_local_backfill,
+                "cannot start validator: missing finalized block at height {first_missing} \
+                 on the path to the first certificate at height {floor}. \
+                 Sync as a follower or restore a fresh snapshot before restarting the validator"
+            );
+            info!(%first_missing, %floor, "gap in finalized blocks through the first certificate");
+        }
+
         let certificate = finalizations_by_height
             .get(Identifier::Index(first))
             .await
@@ -402,35 +413,6 @@ pub(crate) mod marshal {
         )
         .await?;
 
-        // A certificate can reach disk before its block or its ancestors.
-        // Hybrid counts reth's finalized blocks as part of the contiguous prefix.
-        let floor = Height::new(first);
-        let (contiguous_end, _) = finalized_blocks.next_gap(Height::zero());
-        if contiguous_end.is_some_and(|end| end >= floor) {
-            return Ok(Start::Floor(certificate));
-        }
-
-        let first_missing = contiguous_end.map_or(Height::zero(), Height::next);
-        info!(%first_missing, %floor, %tip_epoch, "gap in finalized blocks through the first certificate");
-
-        // Later snapshots may lack earlier epoch schemes. Keep the verified
-        // floor for those snapshots and when the genesis body has expired.
-        if tip_epoch == Epoch::zero()
-            && let Some(block) = finalized_blocks
-                .get(Identifier::Index(0))
-                .await
-                .wrap_err("failed reading the genesis block for initial gap repair")?
-        {
-            ensure!(
-                block.digest() == genesis_hash,
-                "stored genesis block does not match the configured genesis"
-            );
-            info!(%floor, "repairing incomplete initial epoch from genesis");
-            return Ok(Start::Genesis(Digested::precomputed(
-                block.as_ref().clone(),
-                genesis_hash,
-            )));
-        }
         Ok(Start::Floor(certificate))
     }
 
