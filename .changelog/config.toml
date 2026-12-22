@@ -29,6 +29,7 @@ ignore = [
     "tempo-state-bloat",
     "tempo-telemetry-util",
     "tempo-transaction-pool",
+    "tempo-transaction-pool-core",
     "tempo-validator-config",
     "tempo-vsock-proxy",
     "tempo-xtask",

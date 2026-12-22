@@ -62,6 +62,7 @@ use tempo_transaction_pool::{
     AA2dPool, AA2dPoolConfig, AddressFilter, TempoTransactionPool,
     amm::AmmLiquidityCache,
     delayed_pool::{DEFAULT_DELAYED_MAX_COUNT, DelayedPoolConfig},
+    footprint::FootprintMode,
     ordering::TempoTipOrdering,
     transaction::TempoPooledTransaction,
     tt_2d_pool::DEFAULT_MAX_TXS_PER_LANE,
@@ -116,6 +117,17 @@ pub struct TempoNodeArgs {
     )]
     pub txpool_filter: Option<AddressFilter>,
 
+    /// How the pool uses the state reads it records while validating a transaction: `off`
+    /// records nothing, `shadow` counts the transactions whose reads a block changed, and
+    /// `enforce` also removes them and validates them again.
+    #[arg(
+        long = "txpool.footprint-eviction",
+        value_name = "MODE",
+        default_value = "off",
+        value_parser = parse_footprint_mode
+    )]
+    pub txpool_footprint_eviction: FootprintMode,
+
     /// Enable state provider metrics for the payload builder.
     #[arg(long = "builder.state-provider-metrics", default_value_t = false)]
     pub builder_state_provider_metrics: bool,
@@ -166,6 +178,7 @@ impl Default for TempoNodeArgs {
             max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
             delayed_max_count: DEFAULT_DELAYED_MAX_COUNT,
             txpool_filter: None,
+            txpool_footprint_eviction: FootprintMode::Off,
             builder_state_provider_metrics: false,
             builder_disable_prewarming: false,
             builder_enable_prewarming: true,
@@ -185,6 +198,7 @@ impl TempoNodeArgs {
             max_txs_per_lane: self.max_txs_per_lane,
             delayed_max_count: self.delayed_max_count,
             address_filter: self.txpool_filter.clone().unwrap_or_default(),
+            footprint_mode: self.txpool_footprint_eviction,
             ..Default::default()
         }
     }
@@ -784,6 +798,8 @@ pub struct TempoPoolBuilder {
     pub disable_fee_amm_check: bool,
     /// Addresses checked during pool admission; see [`AddressFilter`] for what it checks.
     pub address_filter: AddressFilter,
+    /// How the pool uses the state reads recorded during validation.
+    pub footprint_mode: FootprintMode,
     /// Optional additional stateless validation check forwarded to the inner ETH validator.
     pub additional_stateless_validation: Option<StatelessValidationFn<TempoPooledTransaction>>,
     /// Optional additional stateful validation check forwarded to the inner ETH validator.
@@ -849,6 +865,7 @@ impl TempoPoolBuilder {
             delayed_max_count: _,
             disable_fee_amm_check,
             address_filter,
+            footprint_mode,
             additional_stateless_validation,
             additional_stateful_validation,
         } = self;
@@ -863,6 +880,7 @@ impl TempoPoolBuilder {
             )
             .with_disable_fee_amm_check(disable_fee_amm_check)
             .with_address_filter(address_filter.clone())
+            .with_footprint_mode(footprint_mode)
         });
         let reth_pool = Pool::new(
             validator,
@@ -984,6 +1002,7 @@ impl core::fmt::Debug for TempoPoolBuilder {
             .field("delayed_max_count", &self.delayed_max_count)
             .field("disable_fee_amm_check", &self.disable_fee_amm_check)
             .field("address_filter", &self.address_filter)
+            .field("footprint_mode", &self.footprint_mode)
             .field(
                 "additional_stateless_validation",
                 &self.additional_stateless_validation.as_ref().map(|_| "..."),
@@ -1005,6 +1024,7 @@ impl Default for TempoPoolBuilder {
             delayed_max_count: DEFAULT_DELAYED_MAX_COUNT,
             disable_fee_amm_check: false,
             address_filter: AddressFilter::default(),
+            footprint_mode: FootprintMode::Off,
             additional_stateless_validation: None,
             additional_stateful_validation: None,
         }
@@ -1156,6 +1176,15 @@ where
 }
 
 /// Parses `value` as an address list, falling back to reading it as a file.
+fn parse_footprint_mode(value: &str) -> Result<FootprintMode, String> {
+    match value {
+        "off" => Ok(FootprintMode::Off),
+        "shadow" => Ok(FootprintMode::Shadow),
+        "enforce" => Ok(FootprintMode::Enforce),
+        _ => Err(format!("expected off, shadow or enforce, got `{value}`")),
+    }
+}
+
 fn parse_address_filter(value: &str) -> Result<AddressFilter, String> {
     match value.parse::<AddressFilter>() {
         Ok(filter) => Ok(filter),
