@@ -1888,37 +1888,34 @@ where
                             .spawn_blocking_io(move |api| {
                                 let committed = new_chain.committed();
                                 // Read access is the same for every block, so it is checked once.
-                                let readable = match read_access::readable_accounts(
+                                Ok(read_access::readable_accounts(
                                     api.provider(),
                                     caller,
                                     committed
                                         .blocks_iter()
                                         .flat_map(|block| block.senders().iter().copied()),
-                                ) {
-                                    Ok(readable) => readable,
-                                    Err(err) => {
-                                        tracing::error!(?err, "failed to check newHeads read access");
-                                        return Ok(Vec::new());
-                                    }
-                                };
-                                let views = committed
-                                    .blocks_iter()
-                                    .filter_map(|block| {
-                                        caller_view(&api, block.as_ref(), false, &readable)
-                                            .and_then(|view| to_raw(&view))
-                                            .inspect_err(|err| {
-                                                let hash = block.hash();
-                                                tracing::error!(%hash, ?err, "failed to build newHeads block view");
-                                            })
-                                            .ok()
-                                    })
-                                    .map(Ok)
-                                    .collect::<Vec<_>>();
-                                Ok(views)
+                                )
+                                .map(|readable| {
+                                    committed
+                                        .blocks_iter()
+                                        .filter_map(|block| {
+                                            caller_view(&api, block.as_ref(), false, &readable)
+                                                .and_then(|view| to_raw(&view))
+                                                .inspect_err(|err| {
+                                                    let hash = block.hash();
+                                                    tracing::error!(%hash, ?err, "failed to build newHeads block view");
+                                                })
+                                                .ok()
+                                        })
+                                        .map(Ok)
+                                        .collect::<Vec<_>>()
+                                }))
                             })
                             .await
+                            .map_err(JsonRpcError::from)
+                            .and_then(|views| views.map_err(eyre_internal))
                             .unwrap_or_else(|err| {
-                                tracing::error!(?err, "newHeads block view task failed");
+                                tracing::error!(?err, "failed to build newHeads block views");
                                 Vec::new()
                             });
                         futures::stream::iter(views)
