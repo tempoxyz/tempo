@@ -1416,7 +1416,7 @@ async fn test_block_access_control() -> eyre::Result<()> {
     Ok(())
 }
 
-/// `eth_getBlockByHash` and `eth_subscribe("newHeads")` return exactly the caller's view of the
+/// `eth_getBlockBy*` and `eth_subscribe("newHeads")` return exactly the caller's view of the
 /// full block: only the transactions it sent, in either transaction form.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_block_lists_only_the_callers_transactions() -> eyre::Result<()> {
@@ -1476,18 +1476,23 @@ async fn test_block_lists_only_the_callers_transactions() -> eyre::Result<()> {
         .raw_request("eth_getBlockByHash".into(), (block_hash, true))
         .await?;
 
-    for full in [true, false] {
-        let resp = ctx
-            .call_as_user(
-                "eth_getBlockByHash",
-                json!([block_hash, full]),
-                &owner_signer,
-            )
-            .await?;
-        let view: zone_rpc::block_view::RpcBlock = serde_json::from_value(resp["result"].clone())?;
-        zone_rpc::block_view::verify(&source, |sender| sender == owner, full, &view)?;
-        let hashes = view.transactions.hashes().collect::<Vec<_>>();
-        assert_eq!(hashes, [owner_hash], "full={full}");
+    let block_number = receipts[0]
+        .block_number
+        .expect("owner receipt should name its block number");
+    for (method, id) in [
+        ("eth_getBlockByHash", json!(block_hash)),
+        ("eth_getBlockByNumber", json!(format!("{block_number:#x}"))),
+    ] {
+        for full in [true, false] {
+            let resp = ctx
+                .call_as_user(method, json!([id, full]), &owner_signer)
+                .await?;
+            let view: zone_rpc::block_view::RpcBlock =
+                serde_json::from_value(resp["result"].clone())?;
+            zone_rpc::block_view::verify(&source, |sender| sender == owner, full, &view)?;
+            let hashes = view.transactions.hashes().collect::<Vec<_>>();
+            assert_eq!(hashes, [owner_hash], "{method} full={full}");
+        }
     }
 
     let notification = loop {
