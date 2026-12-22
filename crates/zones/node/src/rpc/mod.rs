@@ -1877,7 +1877,7 @@ where
                 .api
                 .provider()
                 .canonical_state_stream()
-                // Built in order on a blocking task; failed views are skipped to keep the session open.
+                // Built in order on a blocking task; a failed view is skipped, not fatal.
                 .then(move |new_chain| {
                     let api = api.clone();
                     async move {
