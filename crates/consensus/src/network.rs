@@ -13,8 +13,8 @@ use commonware_cryptography::{
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_p2p::{
-    Address, AddressableManager, AddressedPeerSet, PeerSetSubscription, Provider, TrackedPeers,
-    authenticated::lookup, utils::mux,
+    Address, AddressableManager, AddressedPeerSet, BlockedSubscription, Blocker,
+    PeerSetSubscription, Provider, TrackedPeers, authenticated::lookup, utils::mux,
 };
 use commonware_runtime::Supervisor as _;
 use commonware_stream::{
@@ -80,29 +80,30 @@ fn p2p_upgrader(
     (upgrader, entry)
 }
 
-/// Tracks peers on the consensus p2p network, each under the same [`Entry`].
+/// Tracks and blocks peers on the consensus p2p network.
 ///
-/// Binding the entry here keeps the wire version in one place. Callers only
-/// name peers and their addresses.
+/// Wraps [`lookup::Oracle`] to track every peer under the same [`Entry`], which
+/// keeps the wire version in one place. Callers only name peers and their
+/// addresses.
 #[derive(Clone, Debug)]
-pub(crate) struct PeerManager {
-    oracle: lookup::Oracle<PublicKey, SakeCupsSuite>,
+pub(crate) struct Oracle {
+    inner: lookup::Oracle<PublicKey, SakeCupsSuite>,
     entry: Entry,
 }
 
-impl Provider for PeerManager {
+impl Provider for Oracle {
     type Name = PublicKey;
 
     async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<PublicKey>>> {
-        self.oracle.peer_set(id).await
+        self.inner.peer_set(id).await
     }
 
     async fn subscribe(&mut self) -> PeerSetSubscription<PublicKey> {
-        self.oracle.subscribe().await
+        self.inner.subscribe().await
     }
 }
 
-impl AddressableManager for PeerManager {
+impl AddressableManager for Oracle {
     type Suite = ();
 
     fn track<R>(&mut self, id: u64, peers: R) -> Feedback
@@ -110,12 +111,24 @@ impl AddressableManager for PeerManager {
         R: Into<AddressedPeerSet<PublicKey, ()>> + Send,
     {
         let TrackedPeers { primary, secondary } = peers.into().into_inner();
-        self.oracle
+        self.inner
             .track(id, self.entry.peers(TrackedPeers::new(primary, secondary)))
     }
 
     fn overwrite(&mut self, peers: Map<PublicKey, Address>) -> Feedback {
-        self.oracle.overwrite(peers)
+        self.inner.overwrite(peers)
+    }
+}
+
+impl Blocker for Oracle {
+    type Name = PublicKey;
+
+    fn block(&mut self, peer: PublicKey) -> Feedback {
+        self.inner.block(peer)
+    }
+
+    fn blocked(&mut self) -> BlockedSubscription<PublicKey> {
+        self.inner.blocked()
     }
 }
 
@@ -127,8 +140,7 @@ pub(crate) async fn instantiate(
     max_message_size: u32,
 ) -> eyre::Result<(
     lookup::Network<commonware_runtime::tokio::Context, Upgrader>,
-    lookup::Oracle<PublicKey, SakeCupsSuite>,
-    PeerManager,
+    Oracle,
 )> {
     // TODO: Find out why `union_unique` should be used. This is the only place
     // where `NAMESPACE` is used at all. We follow alto's example for now.
@@ -170,12 +182,8 @@ pub(crate) async fn instantiate(
         .ok_or_eyre("handshake per subnet min period must be non-zero")?,
     };
 
-    let (network, oracle) = lookup::Network::new(context.child("network"), cfg);
-    let peer_manager = PeerManager {
-        oracle: oracle.clone(),
-        entry,
-    };
-    Ok((network, oracle, peer_manager))
+    let (network, inner) = lookup::Network::new(context.child("network"), cfg);
+    Ok((network, Oracle { inner, entry }))
 }
 
 #[cfg(test)]
