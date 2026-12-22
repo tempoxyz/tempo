@@ -95,7 +95,6 @@ pub fn filter_block<E>(
     full: bool,
     convert: impl Fn(Recovered<&TempoTxEnvelope>, TransactionInfo) -> Result<RpcTransaction, E>,
 ) -> Result<RpcBlock, E> {
-    debug_assert_eq!(body.transactions.len(), senders.len());
     let transactions = body
         .transactions
         .iter()
