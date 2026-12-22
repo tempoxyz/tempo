@@ -111,10 +111,8 @@ pub struct AA2dPool {
     config: AA2dPoolConfig,
     /// Metrics for tracking pool statistics
     metrics: AA2dPoolMetrics,
-    /// Pending regular 2D transactions ordered by eviction priority.
-    pending_eviction_order: BTreeSet<EvictionKey>,
-    /// Queued regular 2D transactions ordered by eviction priority.
-    queued_eviction_order: BTreeSet<EvictionKey>,
+    /// Regular 2D transactions ordered by eviction priority.
+    eviction_orders: EvictionOrders,
     /// Base fee used for transaction insertion and eviction-order priorities.
     base_fee: u64,
     /// Tracks the number of transactions per authority for DoS protection.
@@ -155,8 +153,7 @@ impl AA2dPool {
             slot_to_nonce_entry: Default::default(),
             config,
             metrics: AA2dPoolMetrics::default(),
-            pending_eviction_order: Default::default(),
-            queued_eviction_order: Default::default(),
+            eviction_orders: Default::default(),
             base_fee: 0,
             txs_by_authority: Default::default(),
             txs_by_lane: Default::default(),
@@ -203,8 +200,8 @@ impl AA2dPool {
     /// Collecting sorts the keys and builds each set in one pass, which is cheaper than inserting
     /// them one by one in `by_id` order.
     fn rebuild_eviction_order(&mut self) {
-        let mut pending = Vec::with_capacity(self.pending_eviction_order.len());
-        let mut queued = Vec::with_capacity(self.queued_eviction_order.len());
+        let mut pending = Vec::with_capacity(self.eviction_orders.pending.len());
+        let mut queued = Vec::with_capacity(self.eviction_orders.queued.len());
         for (id, tx) in &self.by_id {
             let key = EvictionKey::with_base_fee(&tx.inner, *id, self.base_fee);
             if tx.is_pending() {
@@ -217,8 +214,8 @@ impl AA2dPool {
         // `collect`, which then only makes one pass over the sorted keys.
         pending.sort_unstable();
         queued.sort_unstable();
-        self.pending_eviction_order = pending.into_iter().collect();
-        self.queued_eviction_order = queued.into_iter().collect();
+        self.eviction_orders.pending = pending.into_iter().collect();
+        self.eviction_orders.queued = queued.into_iter().collect();
 
         self.expiring_nonce_eviction_order = self
             .expiring_nonce_txs
@@ -463,16 +460,11 @@ impl AA2dPool {
         for promoted_tx in &promoted {
             let promoted_id = promoted_tx.transaction.transaction.lane_transaction_id();
             let key = EvictionKey::with_base_fee(promoted_tx, promoted_id, self.base_fee);
-            self.queued_eviction_order.remove(&key);
-            self.pending_eviction_order.insert(key);
+            self.eviction_orders.set_pending(key, true);
         }
 
         let key = EvictionKey::with_base_fee(&tx.inner, tx_id, self.base_fee);
-        if inserted_as_pending {
-            self.pending_eviction_order.insert(key);
-        } else {
-            self.queued_eviction_order.insert(key);
-        }
+        self.eviction_orders.insert(key, inserted_as_pending);
 
         if inserted_as_pending {
             if !promoted.is_empty() {
@@ -973,12 +965,8 @@ impl AA2dPool {
     }
 
     fn remove_eviction_key(&mut self, tx: &Arc<AA2dInternalTransaction>) {
-        let order = tx.inner.eviction_key(self.base_fee);
-        if tx.is_pending() {
-            self.pending_eviction_order.remove(&order);
-        } else {
-            self.queued_eviction_order.remove(&order);
-        }
+        self.eviction_orders
+            .remove(&tx.inner.eviction_key(self.base_fee), tx.is_pending());
     }
 
     /// Removes the transaction by its hash from all internal sets.
@@ -1088,8 +1076,7 @@ impl AA2dPool {
                 self.pending_size -= tx.inner.size();
                 self.queued_size += tx.inner.size();
                 let key = EvictionKey::with_base_fee(&tx.inner, *id, self.base_fee);
-                self.pending_eviction_order.remove(&key);
-                self.queued_eviction_order.insert(key);
+                self.eviction_orders.set_pending(key, false);
             }
         }
     }
@@ -1228,8 +1215,7 @@ impl AA2dPool {
                             *existing_id,
                             self.base_fee,
                         );
-                        self.queued_eviction_order.remove(&key);
-                        self.pending_eviction_order.insert(key);
+                        self.eviction_orders.set_pending(key, true);
                         promoted.push(existing_tx.inner.transaction.clone());
                     }
 
@@ -1250,8 +1236,7 @@ impl AA2dPool {
                             *existing_id,
                             self.base_fee,
                         );
-                        self.pending_eviction_order.remove(&key);
-                        self.queued_eviction_order.insert(key);
+                        self.eviction_orders.set_pending(key, false);
                     }
                 }
             }
@@ -1344,7 +1329,7 @@ impl AA2dPool {
                 .queued_limit
                 .is_exceeded(self.queued_count, self.queued_size.into())
             {
-                let Some(id) = self.queued_eviction_order.first().map(|key| key.tx_id) else {
+                let Some(id) = self.eviction_orders.queued.first().map(|key| key.tx_id) else {
                     break;
                 };
                 if let Some(tx) = self.remove_transaction_by_id(&id) {
@@ -1360,7 +1345,8 @@ impl AA2dPool {
     /// Evicts the transaction with lowest priority; ties broken by submission order (newer first).
     fn evict_one_pending(&mut self) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
         let worst_2d = self
-            .pending_eviction_order
+            .eviction_orders
+            .pending
             .first()
             .map(|key| (key.tx_id, key.priority().clone(), key.submission_id()));
 
@@ -1725,10 +1711,10 @@ impl AA2dPool {
         }
         assert_eq!(
             self.by_id.len(),
-            self.pending_eviction_order.len() + self.queued_eviction_order.len(),
+            self.eviction_orders.pending.len() + self.eviction_orders.queued.len(),
             "by_id.len() ({}) != regular eviction order len ({})",
             self.by_id.len(),
-            self.pending_eviction_order.len() + self.queued_eviction_order.len()
+            self.eviction_orders.pending.len() + self.eviction_orders.queued.len()
         );
 
         // The cached base fee used to build the independent eviction order must match
@@ -1881,9 +1867,9 @@ impl AA2dPool {
             let expected_order =
                 EvictionOrderKey::new(expected_priority.clone(), tx.inner.submission_id);
             let eviction_order = if tx.is_pending() {
-                &self.pending_eviction_order
+                &self.eviction_orders.pending
             } else {
-                &self.queued_eviction_order
+                &self.eviction_orders.queued
             };
             let Some(eviction_key) = eviction_order.get(&expected_order) else {
                 panic!("Transaction with id {id:?} in by_id but not in its eviction order");
@@ -1900,8 +1886,8 @@ impl AA2dPool {
         }
 
         for (is_pending, eviction_order) in [
-            (true, &self.pending_eviction_order),
-            (false, &self.queued_eviction_order),
+            (true, &self.eviction_orders.pending),
+            (false, &self.eviction_orders.queued),
         ] {
             for key in eviction_order {
                 let Some(tx) = self.by_id.get(&key.tx_id) else {
@@ -2233,6 +2219,46 @@ impl Ord for EvictionOrderKey {
 impl PartialOrd for EvictionOrderKey {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+/// Eviction orders of the pooled regular 2D transactions.
+#[derive(Debug, Default)]
+struct EvictionOrders {
+    /// Pending transactions ordered by eviction priority.
+    pending: BTreeSet<EvictionKey>,
+    /// Queued transactions ordered by eviction priority.
+    queued: BTreeSet<EvictionKey>,
+}
+
+impl EvictionOrders {
+    /// Inserts `key` as `pending` or queued.
+    fn insert(&mut self, key: EvictionKey, pending: bool) {
+        if pending {
+            self.pending.insert(key);
+        } else {
+            self.queued.insert(key);
+        }
+    }
+
+    /// Removes `order`, which is `pending` or queued.
+    fn remove(&mut self, order: &EvictionOrderKey, pending: bool) {
+        if pending {
+            self.pending.remove(order);
+        } else {
+            self.queued.remove(order);
+        }
+    }
+
+    /// Moves `key` to `pending` or queued.
+    fn set_pending(&mut self, key: EvictionKey, pending: bool) {
+        if pending {
+            self.queued.remove(&key);
+            self.pending.insert(key);
+        } else {
+            self.pending.remove(&key);
+            self.queued.insert(key);
+        }
     }
 }
 
@@ -8242,7 +8268,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            pool.pending_eviction_order.is_empty() && pool.queued_eviction_order.is_empty(),
+            pool.eviction_orders.pending.is_empty() && pool.eviction_orders.queued.is_empty(),
             "expiring nonce txs should not be inserted into regular eviction orders"
         );
         assert_expiring_eviction_index_len(&pool, 1);
