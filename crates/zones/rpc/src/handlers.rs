@@ -136,14 +136,14 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
 
     /// `eth_sendRawTransaction(data)` — submits a signed transaction to the pool.
     ///
-    /// Verifies that the recovered tx sender matches the authenticated account;
-    /// rejects with `-32003` on mismatch.
+    /// Rejects with `-32003` unless the authenticated account is the recovered sender or, from
+    /// T15, `ZoneIdentity.canRead` allows it to read the sender at the latest block.
     fn send_raw_transaction(&self, data: Bytes, auth: AuthContext) -> BoxFut<'_>;
 
     /// `eth_sendRawTransactionSync(data)` — submits a signed transaction and
     /// waits for inclusion, returning the receipt.
     ///
-    /// Same sender verification as [`send_raw_transaction`](Self::send_raw_transaction).
+    /// Same submitter check as [`send_raw_transaction`](Self::send_raw_transaction).
     fn send_raw_transaction_sync(&self, data: Bytes, auth: AuthContext) -> BoxFut<'_>;
 
     /// `eth_fillTransaction(request)` — fills defaults on an unsigned transaction
@@ -208,6 +208,16 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     fn zone_estimate_withdrawal_fee(
         &self,
         _request: crate::types::EstimateWithdrawalFeeRequest,
+        _auth: AuthContext,
+    ) -> BoxFut<'_> {
+        Box::pin(async { Err(JsonRpcError::method_disabled()) })
+    }
+
+    /// `zone_issueDepositCodes(request)` — issues TIP-1196 symmetric deposit codes. Served
+    /// without authentication, so implementations must not read `_auth`.
+    fn zone_issue_deposit_codes(
+        &self,
+        _request: crate::types::IssueDepositCodesRequest,
         _auth: AuthContext,
     ) -> BoxFut<'_> {
         Box::pin(async { Err(JsonRpcError::method_disabled()) })
@@ -385,6 +395,21 @@ pub async fn dispatch(
                 method,
                 api.zone_estimate_withdrawal_fee(request, auth.clone())
                     .await,
+            )
+        }
+        Method::ZoneIssueDepositCodes => {
+            let (request,) = match parse_params::<(crate::types::IssueDepositCodesRequest,)>(
+                raw,
+                &id,
+                "expected [{recipient, memo, count, callerEntropy?}]",
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            api_result(
+                id,
+                method,
+                api.zone_issue_deposit_codes(request, auth.clone()).await,
             )
         }
     }
@@ -570,7 +595,7 @@ async fn handle_fill_transaction(
     )
 }
 
-/// Handle `eth_sendRawTransaction`. Sender verification is delegated to the API impl.
+/// Handle `eth_sendRawTransaction`. The submitter check is delegated to the API impl.
 async fn handle_send_raw_transaction(
     id: Value,
     raw: &str,
@@ -589,7 +614,7 @@ async fn handle_send_raw_transaction(
     )
 }
 
-/// Handle `eth_sendRawTransactionSync`. Sender verification is delegated to
+/// Handle `eth_sendRawTransactionSync`. The submitter check is delegated to
 /// the API impl.
 async fn handle_send_raw_transaction_sync(
     id: Value,

@@ -31,6 +31,8 @@ use super::MockL1Reader;
 
 pub(crate) struct TestCfg {
     pub(crate) spec: TempoHardfork,
+    /// Chain ID override; the gas-params default when unset.
+    pub(crate) chain_id: Option<u64>,
 }
 
 /// EVM context used by local precompile unit tests.
@@ -53,7 +55,10 @@ pub(crate) fn test_context_with_hardfork(hardfork: TempoHardfork) -> TestContext
     let version = tempo_chainspec::gas_params::version(SpecId::OSAKA, hardfork, false);
     let block = TempoBlockEnv::default();
     TestContext {
-        cfg: TestCfg { spec: hardfork },
+        cfg: TestCfg {
+            spec: hardfork,
+            chain_id: None,
+        },
         block,
         evm: Evm::new_with_execution_config_and_ext(
             ExecutionConfig::for_spec_and_version(hardfork, version),
@@ -101,7 +106,10 @@ impl TestContext {
     }
 
     pub(crate) fn sync(&mut self) {
-        let version = tempo_chainspec::gas_params::version(SpecId::OSAKA, self.cfg.spec, false);
+        let mut version = tempo_chainspec::gas_params::version(SpecId::OSAKA, self.cfg.spec, false);
+        if let Some(chain_id) = self.cfg.chain_id {
+            version.chain_id = chain_id;
+        }
         self.evm.set_block_and_execution_config(
             self.block,
             ExecutionConfig::for_spec_and_version(self.cfg.spec, version),

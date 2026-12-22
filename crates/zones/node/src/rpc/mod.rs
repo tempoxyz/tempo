@@ -13,7 +13,9 @@ use std::{
     time::Duration,
 };
 
-use alloy_consensus::{BlockHeader, Sealable as _, Transaction as _, transaction::TxHashRef};
+use alloy_consensus::{
+    BlockHeader, Sealable as _, Transaction as _, TxReceipt as _, transaction::TxHashRef,
+};
 use alloy_eips::eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS};
 use alloy_network::{ReceiptResponse, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{
@@ -108,10 +110,11 @@ use zone_rpc::{
     filter::LogScope,
     types::{
         ActiveLeaderInfo, AuthorizationTokenInfoResponse, BoundDecryptionKey, BoxEyreFut, BoxFut,
-        DecryptionKeyCandidate, DecryptionKeyStatus, DeriveDepositAddressesRequest,
+        DecryptionKeyCandidate, DecryptionKeyStatus, DepositCode, DeriveDepositAddressesRequest,
         DeriveDepositAddressesResponse, EstimateWithdrawalFeeRequest,
-        EstimateWithdrawalFeeResponse, ForceRecoveryResponse, JsonRpcError, LocalSequencerInfo,
-        MAX_DERIVE_DEPOSIT_ADDRESSES, PeerTipInfo, SequencerInfoResponse, SequencerPeerInfo,
+        EstimateWithdrawalFeeResponse, ForceRecoveryResponse, IssueDepositCodesRequest,
+        IssueDepositCodesResponse, JsonRpcError, LocalSequencerInfo, MAX_DERIVE_DEPOSIT_ADDRESSES,
+        MAX_ISSUE_DEPOSIT_CODES, PeerTipInfo, SequencerInfoResponse, SequencerPeerInfo,
         SequencerProgress, SequencerReadiness, SetLeaderResponse, ZoneExecutionWitness,
         ZoneInfoResponse, internal, raw_null, raw_zero, to_raw,
     },
@@ -609,11 +612,18 @@ async fn collect_tempo_witness(
         return Ok((initial_header, Vec::new()));
     }
 
-    let advance = IZoneInbox::advanceTempoCall::abi_decode(
-        first_tx_input.ok_or_eyre("Zone block has no advanceTempo transaction")?,
-    )
-    .wrap_err("decode opening advanceTempo transaction")?;
-    let tempo_header = alloy_rlp::decode_exact::<TempoHeader>(&advance.header)
+    let first_tx_input = first_tx_input.ok_or_eyre("Zone block has no advanceTempo transaction")?;
+    // TIP-1196: from T15 the opening transaction may be the overload carrying symmetric openings.
+    let advance_header = if first_tx_input.starts_with(&IZoneInbox::advanceTempo_1Call::SELECTOR) {
+        IZoneInbox::advanceTempo_1Call::abi_decode(first_tx_input)
+            .wrap_err("decode opening advanceTempo transaction")?
+            .header
+    } else {
+        IZoneInbox::advanceTempo_0Call::abi_decode(first_tx_input)
+            .wrap_err("decode opening advanceTempo transaction")?
+            .header
+    };
+    let tempo_header = alloy_rlp::decode_exact::<TempoHeader>(&advance_header)
         .wrap_err("decode advanceTempo checkpoint")?;
     let tempo_block_number = tempo_header.number();
 
@@ -1146,9 +1156,8 @@ async fn prune_filter_owners<Api: EthApiTypes + 'static>(
 ///   member readable via `ZoneIdentity.canRead` at the latest block for calls outside
 ///   `ZoneIdentity` at `latest`/`pending` (`-32004` on mismatch); state overrides
 ///   and historical delegated blocks are rejected (`-32602`).
-/// - **Sender verification** — `eth_sendRawTransaction` checks that the
-///   recovered transaction sender matches the authenticated account
-///   (`-32003` on mismatch).
+/// - **Submitter check** — `eth_sendRawTransaction` accepts a transaction only from its sender or
+///   a caller that may read the sender (`-32003` otherwise).
 pub struct ZoneRpc<Api: EthApiTypes> {
     eth: EthHandlers<Api>,
     config: zone_rpc::RedactedRpcConfig,
@@ -1159,9 +1168,20 @@ pub struct ZoneRpc<Api: EthApiTypes> {
     /// Maps filter IDs to their owners. The reth filter registry remains the source of truth for
     /// filter liveness.
     filter_owners: Arc<Mutex<HashMap<FilterId, FilterOwner>>>,
+    /// TIP-1196 key service behind `zone_issueDepositCodes`. `None` disables the method.
+    symmetric_deposit_keys: Option<zone_l1::SharedSymmetricKeyService>,
 }
 
 impl<Api: EthApiTypes + 'static> ZoneRpc<Api> {
+    /// Serve `zone_issueDepositCodes` from `keys`. `None` disables the method.
+    pub fn with_symmetric_deposit_keys(
+        mut self,
+        keys: Option<zone_l1::SharedSymmetricKeyService>,
+    ) -> Self {
+        self.symmetric_deposit_keys = keys;
+        self
+    }
+
     /// Wrap reth's [`EthHandlers`] (api + filter + pubsub), an L1 provider, and the node's L1 state
     /// cache, which commitment reads share with execution.
     pub fn new(
@@ -1184,6 +1204,7 @@ impl<Api: EthApiTypes + 'static> ZoneRpc<Api> {
             l1_provider,
             l1_state,
             filter_owners: Arc::new(Mutex::new(HashMap::new())),
+            symmetric_deposit_keys: None,
         };
         rpc.spawn_filter_owner_pruner();
         rpc
@@ -1359,6 +1380,15 @@ where
         )
         .await
         .map_err(map_simulation_error)?
+    }
+
+    /// Rejects the raw transaction `data` with `-32003` unless `caller` may read its sender.
+    fn ensure_may_submit(&self, data: &[u8], caller: Address) -> Result<(), JsonRpcError> {
+        let sender = zone_rpc::policy::recover_raw_tx_sender(data)?;
+        if self.read_access(caller, sender)?.is_none() {
+            return Err(JsonRpcError::transaction_rejected());
+        }
+        Ok(())
     }
 
     /// `scope`'s redacted logs from `query` if `reader` may read them, else none, unqueried.
@@ -1645,7 +1675,7 @@ where
 
     fn send_raw_transaction(&self, data: Bytes, auth: AuthContext) -> BoxFut<'_> {
         Box::pin(async move {
-            zone_rpc::policy::verify_raw_tx_sender(&data, &auth)?;
+            self.ensure_may_submit(&data, auth.caller)?;
 
             let hash = EthTransactions::send_raw_transaction(&self.eth.api, data)
                 .await
@@ -1656,11 +1686,16 @@ where
 
     fn send_raw_transaction_sync(&self, data: Bytes, auth: AuthContext) -> BoxFut<'_> {
         Box::pin(async move {
-            zone_rpc::policy::verify_raw_tx_sender(&data, &auth)?;
+            self.ensure_may_submit(&data, auth.caller)?;
 
             let mut receipt = EthTransactions::send_raw_transaction_sync(&self.eth.api, data, None)
                 .await
                 .map_err(map_send_raw_transaction_error)?;
+
+            // Read access may have been revoked while waiting for inclusion.
+            if self.read_access(auth.caller, receipt.from())?.is_none() {
+                return Err(JsonRpcError::transaction_rejected());
+            }
 
             receipt = zone_rpc::filter::filter_receipt_logs(receipt);
 
@@ -1846,8 +1881,13 @@ where
                         .blocks_and_receipts()
                         .map(|(block, receipts)| (block, receipts, false));
                     let mut all_logs = Vec::new();
+                    let mut identity_updated = false;
 
                     for (block, receipts, removed) in reverted.chain(committed) {
+                        identity_updated |= receipts
+                            .iter()
+                            .flat_map(|receipt| receipt.logs())
+                            .any(|log| log.address == ZONE_IDENTITY_ADDRESS);
                         match logs_utils::matching_block_logs_with_tx_hashes(
                             api.converter(),
                             &filter,
@@ -1866,9 +1906,9 @@ where
                             ),
                         }
                     }
-                    // Rechecked per update; a revoked reader's subscription fails, which closes
-                    // the session, at the first logs it may no longer read.
-                    if !all_logs.is_empty() {
+                    // Access only changes through ZoneIdentity, so a revoked reader's session closes
+                    // in the revoking block, not at the first logs that match its filter.
+                    if identity_updated || !all_logs.is_empty() {
                         let denied = match read_access::can_read_logs(api.provider(), caller, scope)
                         {
                             Ok(true) => None,
@@ -2057,6 +2097,20 @@ where
         })
     }
 
+    fn zone_issue_deposit_codes(
+        &self,
+        request: IssueDepositCodesRequest,
+        _auth: AuthContext,
+    ) -> BoxFut<'_> {
+        Box::pin(async move {
+            let keys = self
+                .symmetric_deposit_keys
+                .as_deref()
+                .ok_or_else(JsonRpcError::method_disabled)?;
+            to_raw(&issue_deposit_codes(keys, self.config.zone_id, &request)?)
+        })
+    }
+
     fn zone_derive_deposit_addresses(
         &self,
         request: DeriveDepositAddressesRequest,
@@ -2118,6 +2172,49 @@ where
             })
         })
     }
+}
+
+/// Issues TIP-1196 deposit codes for `request` from `keys`.
+fn issue_deposit_codes(
+    keys: &dyn zone_l1::SymmetricKeyService,
+    zone_id: u32,
+    request: &IssueDepositCodesRequest,
+) -> Result<IssueDepositCodesResponse, JsonRpcError> {
+    if request.count == 0 || request.count > MAX_ISSUE_DEPOSIT_CODES {
+        return Err(JsonRpcError::invalid_params(format!(
+            "count must be between 1 and {MAX_ISSUE_DEPOSIT_CODES}"
+        )));
+    }
+    let issued = keys
+        .issue(
+            request.recipient,
+            request.memo,
+            request.count.into(),
+            request.caller_entropy.unwrap_or_default(),
+        )
+        .map_err(|err| match err {
+            zone_l1::IssueDepositCodesError::InvalidCount => {
+                JsonRpcError::invalid_params(err.to_string())
+            }
+            zone_l1::IssueDepositCodesError::IssuanceKeyExpired { .. }
+            | zone_l1::IssueDepositCodesError::Unavailable(_) => internal(err),
+        })?;
+    Ok(IssueDepositCodesResponse {
+        zone_id,
+        chain_id: keys.zone_chain_id(),
+        key_version: issued.key_version,
+        expires_at: issued.expires_at,
+        codes: issued
+            .codes
+            .into_iter()
+            .map(|code| DepositCode {
+                c0: code.c0,
+                c1: code.c1,
+                tag: code.tag,
+                blind: code.blind,
+            })
+            .collect(),
+    })
 }
 
 /// Deposit addresses derived for one master ID, with the bindings they were derived from.
@@ -2549,7 +2646,7 @@ mod tests {
         }]);
         let mut checkpoint = TempoHeader::default();
         checkpoint.inner.number = 10;
-        let first_tx_input = IZoneInbox::advanceTempoCall {
+        let first_tx_input = IZoneInbox::advanceTempo_0Call {
             header: alloy_rlp::encode(&checkpoint).into(),
             deposits: Vec::new(),
             decryptions: Vec::new(),
@@ -2730,7 +2827,7 @@ mod tests {
         }]);
         let mut checkpoint = TempoHeader::default();
         checkpoint.inner.number = 10;
-        let first_tx_input = IZoneInbox::advanceTempoCall {
+        let first_tx_input = IZoneInbox::advanceTempo_0Call {
             header: alloy_rlp::encode(&checkpoint).into(),
             deposits: Vec::new(),
             decryptions: Vec::new(),
@@ -3086,6 +3183,73 @@ mod tests {
             assert_eq!(own.creator, Address::ZERO);
             assert_ne!(own.addresses, by_creator.addresses);
         });
+    }
+
+    #[test]
+    fn issue_deposit_codes_reports_zone_and_bounds_count() {
+        let keys = zone_l1::LocalSymmetricKeyService::from_json(
+            &format!(
+                r#"{{"issuanceVersion":1,"keys":[{{"version":1,"depositKey":"{}","blindingKey":"{}","expiresAt":{}}}]}}"#,
+                B256::repeat_byte(0x10),
+                B256::repeat_byte(0x11),
+                u64::MAX,
+            ),
+            9,
+        )
+        .unwrap();
+        let request = |count| IssueDepositCodesRequest {
+            recipient: Address::repeat_byte(0x44),
+            memo: B256::repeat_byte(0x55),
+            count,
+            caller_entropy: None,
+        };
+
+        let response = issue_deposit_codes(&keys, 3, &request(2)).unwrap();
+        assert_eq!(
+            (
+                response.zone_id,
+                response.chain_id,
+                response.key_version,
+                response.expires_at
+            ),
+            (3, 9, 1, u64::MAX)
+        );
+        assert_eq!(response.codes.len(), 2);
+        let opening = zone_l1::SymmetricKeyService::open(
+            &keys,
+            &zone_l1::abi::SymmetricPayload {
+                c0: response.codes[0].c0,
+                c1: response.codes[0].c1,
+                tag: response.codes[0].tag,
+            },
+        );
+        assert!(opening.opened);
+        assert_eq!(opening.blind, response.codes[0].blind);
+
+        for count in [0, MAX_ISSUE_DEPOSIT_CODES + 1] {
+            assert_eq!(
+                issue_deposit_codes(&keys, 3, &request(count))
+                    .unwrap_err()
+                    .code,
+                -32602
+            );
+        }
+
+        // An expired issuance version is the operator's to rotate, not a caller error.
+        let expired = zone_l1::LocalSymmetricKeyService::from_json(
+            &format!(
+                r#"{{"issuanceVersion":1,"keys":[{{"version":1,"depositKey":"{}","blindingKey":"{}","expiresAt":77}}]}}"#,
+                B256::repeat_byte(0x10),
+                B256::repeat_byte(0x11),
+            ),
+            9,
+        )
+        .unwrap();
+        let err = issue_deposit_codes(&expired, 3, &request(1)).unwrap_err();
+        assert_eq!(
+            (err.code, err.message.as_str()),
+            (-32603, "issuance key version 1 expired at 77")
+        );
     }
 
     #[test]
