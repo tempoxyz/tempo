@@ -983,7 +983,10 @@ where
     let Some(block) = api.recovered_block(id).await? else {
         return Ok(None);
     };
-    caller_view(api, block.as_ref(), full, caller).map(Some)
+    // The view reads state, so it is built on a blocking task.
+    api.spawn_blocking_io(move |api| Ok(caller_view(&api, block.as_ref(), full, caller)))
+        .await?
+        .map(Some)
 }
 
 /// `block` as `caller` sees it: see [`filter_block`].
