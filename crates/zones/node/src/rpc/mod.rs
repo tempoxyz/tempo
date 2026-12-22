@@ -1881,8 +1881,8 @@ where
                 .then(move |new_chain| {
                     let api = api.clone();
                     async move {
-                        // Built from the committed blocks themselves. A block whose view can't be
-                        // built is skipped rather than ending the stream, which would close the
+                        // Built from the committed blocks themselves. Blocks whose views can't be
+                        // built are skipped rather than ending the stream, which would close the
                         // whole WebSocket session.
                         let views = api
                             .spawn_blocking_io(move |api| {
