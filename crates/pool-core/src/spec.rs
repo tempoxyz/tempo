@@ -21,6 +21,8 @@ pub struct Tx<A> {
     pub max_priority_fee: u128,
     /// The accounts it counts against. An account listed twice counts once.
     pub authorities: [Option<A>; 4],
+    /// It counts against the limit of oversized transactions.
+    pub oversized: bool,
 }
 
 /// Where a transaction is in the pool.
@@ -42,6 +44,8 @@ pub struct Limits {
     pub queued: SubPoolLimit,
     pub max_txs_per_authority: usize,
     pub max_txs_per_lane: usize,
+    /// Pending and queued ones together.
+    pub max_oversized: usize,
 }
 
 /// Why a transaction is turned away.
@@ -292,22 +296,22 @@ pub open spec fn ranks_below<A>(a: PooledTx<A>, b: PooledTx<A>, base_fee: u64) -
 }
 
 impl<L, A> Pool<L, A> {
-    pub open spec fn is_lowest(self, key: TxKey<L>, pending: bool) -> bool {
-        &&& self.subpool(pending).contains(key)
-        &&& forall|other: TxKey<L>| #[trigger] self.subpool(pending).contains(other) && other != key
+    pub open spec fn is_lowest(self, key: TxKey<L>, keys: Set<TxKey<L>>) -> bool {
+        &&& keys.contains(key)
+        &&& forall|other: TxKey<L>| #[trigger] keys.contains(other) && other != key
             ==> ranks_below(self.txs[key], self.txs[other], self.base_fee)
     }
 
-    pub open spec fn is_last_pending(self, lane: L, nonce: u64) -> bool {
-        &&& self.subpool(true).contains(TxKey::Lane(lane, nonce))
-        &&& forall|n: u64| #[trigger] self.subpool(true).contains(TxKey::Lane(lane, n)) ==> n <= nonce
+    pub open spec fn is_last(self, lane: L, nonce: u64, keys: Set<TxKey<L>>) -> bool {
+        &&& keys.contains(TxKey::Lane(lane, nonce))
+        &&& forall|n: u64| #[trigger] keys.contains(TxKey::Lane(lane, n)) ==> n <= nonce
     }
 
-    /// The lowest ranked transaction, or the last pending one of its lane: evicting an earlier
-    /// one would strand the rest.
-    pub open spec fn victim(self, pending: bool) -> TxKey<L> {
-        match choose|key: TxKey<L>| self.is_lowest(key, pending) {
-            TxKey::Lane(lane, _) if pending => TxKey::Lane(lane, choose|n: u64| self.is_last_pending(lane, n)),
+    /// The lowest ranked of these transactions, or, if they are pending, the last one of its
+    /// lane: evicting an earlier one would strand the rest.
+    pub open spec fn victim(self, keys: Set<TxKey<L>>, pending: bool) -> TxKey<L> {
+        match choose|key: TxKey<L>| self.is_lowest(key, keys) {
+            TxKey::Lane(lane, _) if pending => TxKey::Lane(lane, choose|n: u64| self.is_last(lane, n, keys)),
             key => key,
         }
     }
@@ -321,8 +325,9 @@ impl<L, A> Pool<L, A> {
     pub open spec fn trim(self, limits: Limits, pending: bool) -> Self
         decreases self.txs.len() via Self::trim_ends
     {
-        if self.is_over(limits, pending) && self.txs.contains_key(self.victim(pending)) {
-            self.without(set![self.victim(pending)]).trim(limits, pending)
+        let victim = self.victim(self.subpool(pending), pending);
+        if self.is_over(limits, pending) && self.txs.contains_key(victim) {
+            self.without(set![victim]).trim(limits, pending)
         } else {
             self
         }
@@ -330,12 +335,37 @@ impl<L, A> Pool<L, A> {
 
     #[via_fn]
     proof fn trim_ends(self, limits: Limits, pending: bool) {
-        let victim = self.victim(pending);
+        let victim = self.victim(self.subpool(pending), pending);
+        assert(self.without(set![victim]).txs.dom() =~= self.txs.dom().remove(victim));
+    }
+
+    pub open spec fn oversized(self, pending: bool) -> Set<TxKey<L>> {
+        self.subpool(pending).filter(|key: TxKey<L>| self.txs[key].tx.oversized)
+    }
+
+    /// Evict oversized transactions, queued ones first, until they are within their limit.
+    pub open spec fn trim_oversized(self, limits: Limits) -> Self
+        decreases self.txs.len() via Self::trim_oversized_ends
+    {
+        let pending = self.oversized(false).len() == 0;
+        let victim = self.victim(self.oversized(pending), pending);
+        if self.oversized(true).len() + self.oversized(false).len() > limits.max_oversized
+            && self.txs.contains_key(victim) {
+            self.without(set![victim]).trim_oversized(limits)
+        } else {
+            self
+        }
+    }
+
+    #[via_fn]
+    proof fn trim_oversized_ends(self, limits: Limits) {
+        let pending = self.oversized(false).len() == 0;
+        let victim = self.victim(self.oversized(pending), pending);
         assert(self.without(set![victim]).txs.dom() =~= self.txs.dom().remove(victim));
     }
 
     pub open spec fn discard(self, limits: Limits) -> Self {
-        self.trim(limits, false).trim(limits, true)
+        self.trim_oversized(limits).trim(limits, false).trim(limits, true)
     }
 }
 

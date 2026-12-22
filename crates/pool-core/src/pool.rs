@@ -1274,7 +1274,8 @@ impl<L: Copy + Eq + Hash, A: Copy + Eq + Hash, S: BuildHasher + Default> PoolCor
         }
         self.model = Ghost(after);
     }
-    /// Evicts until both subpools are within their limits, queued transactions first.
+
+    /// Evicts until the oversized transactions and both subpools are within their limits.
     pub fn discard(&mut self, limits: &Limits) -> (evicted: Vec<TxKey<L>>)
         requires
             old(self).wf(),
@@ -1286,9 +1287,43 @@ impl<L: Copy + Eq + Hash, A: Copy + Eq + Hash, S: BuildHasher + Default> PoolCor
                 evicted@.contains(key) <==> old(self)@.txs.contains_key(key) && !final(self)@.txs.contains_key(key),
     {
         let mut evicted = Vec::new();
-        self.trim(limits, false, &mut evicted, Ghost(self@));
+        self.trim_oversized(limits, &mut evicted);
+        self.trim(limits, false, &mut evicted, Ghost(old(self)@));
         self.trim(limits, true, &mut evicted, Ghost(old(self)@));
         evicted
+    }
+
+    fn trim_oversized(&mut self, limits: &Limits, evicted: &mut Vec<TxKey<L>>)
+        requires
+            old(self).wf(),
+            old(evicted)@.len() == 0,
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.trim_oversized(*limits),
+            lists_removed(final(evicted)@, old(self)@, final(self)@),
+    {
+        loop
+            invariant
+                self.wf(),
+                self@.trim_oversized(*limits) == old(self)@.trim_oversized(*limits),
+                lists_removed(evicted@, old(self)@, self@),
+            ensures
+                self@.trim_oversized(*limits) == self@,
+            decreases self@.txs.len(),
+        {
+            proof {
+                assert(self@.oversized(true) =~= oversized_of(part(self@, true)).dom());
+                assert(self@.oversized(false) =~= oversized_of(part(self@, false)).dom());
+            }
+            let pending = self.pending.oversized_len();
+            let queued = self.queued.oversized_len();
+            if pending <= limits.max_oversized && queued <= limits.max_oversized - pending {
+                break ;
+            }
+            let ghost before = self@;
+            self.evict_one(true, queued == 0, evicted, Ghost(old(self)@));
+            assert(before.txs.dom().remove(before.victim(before.oversized(queued == 0), queued == 0)) =~= self@.txs.dom());
+        }
     }
 
     /// Adds to evicted, which holds what is gone since start.
@@ -1306,53 +1341,73 @@ impl<L: Copy + Eq + Hash, A: Copy + Eq + Hash, S: BuildHasher + Default> PoolCor
                 self.wf(),
                 self@.trim(*limits, pending) == old(self)@.trim(*limits, pending),
                 lists_removed(evicted@, start, self@),
-            ensures
-                !self@.is_over(*limits, pending),
             decreases self@.txs.len(),
         {
-            let subpool = if pending { &self.pending } else { &self.queued };
-            let Some(lowest) = subpool.lowest(Ghost(self.base_fee)) else {
-                proof {
-                    assert(self@.subpool(pending) =~= part(self@, pending).dom());
-                    assert(self@.subpool(pending).len() == 0);
-                }
-                break ;
-            };
-            let victim = match lowest {
-                TxKey::Lane(l, _) if pending => self.last_pending(l, Ghost(lowest->Lane_1)),
-                _ => lowest,
-            };
-            proof {
-                assert(self@.is_lowest(lowest, pending)) by {
-                    assert forall|other: TxKey<L>| #[trigger] self@.subpool(pending).contains(other) && other
-                        != lowest implies ranks_below(self@.txs[lowest], self@.txs[other], self@.base_fee) by {
-                        assert(part(self@, pending).contains_key(other));
-                    }
-                }
-                lemma_victim(self@, lowest, victim, pending);
-                assert(self@.without(set![victim]).txs.dom() =~= self@.txs.dom().remove(victim));
-                assert(self@.trim(*limits, pending) == self@.without(set![victim]).trim(*limits, pending));
+            let ghost before = self@;
+            assert(before.subpool(pending).len() == 0 ==> before.subpool_size(pending) == 0);
+            self.evict_one(false, pending, evicted, Ghost(start));
+            assert(before.txs.dom().remove(before.victim(before.subpool(pending), pending)) =~= self@.txs.dom());
+        }
+    }
+
+    /// Evicts the next transaction of a subpool, or the next oversized one.
+    fn evict_one(&mut self, oversized: bool, pending: bool, evicted: &mut Vec<TxKey<L>>, Ghost(start): Ghost<Pool<L, A>>)
+        requires
+            old(self).wf(),
+            lists_removed(old(evicted)@, start, old(self)@),
+            candidates(old(self)@, oversized, pending).len() > 0,
+        ensures
+            final(self).wf(),
+            ({
+                let victim = old(self)@.victim(candidates(old(self)@, oversized, pending), pending);
+                &&& old(self)@.txs.contains_key(victim)
+                &&& final(self)@ == old(self)@.without(set![victim])
+                &&& final(self)@.txs == old(self)@.txs.remove(victim)
+            }),
+            lists_removed(final(evicted)@, start, final(self)@),
+    {
+        let ghost keys = candidates(self@, oversized, pending);
+        let subpool = if pending { &self.pending } else { &self.queued };
+        let ghost ranked = ranked(subpool@, oversized);
+        assert(keys =~= ranked.dom());
+        let lowest = subpool.lowest(oversized, Ghost(self.base_fee)).unwrap();
+        assert(self@.is_lowest(lowest, keys)) by {
+            assert forall|other: TxKey<L>| #[trigger] keys.contains(other) && other != lowest implies ranks_below(
+                self@.txs[lowest],
+                self@.txs[other],
+                self@.base_fee,
+            ) by {
+                assert(ranked.contains_key(other) && ranked.contains_key(lowest));
+                assert(ranked[other] == self@.txs[other]);
+                assert(ranked[lowest] == self@.txs[lowest]);
             }
-            let ghost previous = evicted@;
-            let ghost txs = self@.txs;
-            self.remove(victim);
-            evicted.push(victim);
-            proof {
-                assert(self@.txs =~= txs.remove(victim));
-                assert(!previous.contains(victim));
-                assert(evicted@.no_duplicates()) by {
-                    assert forall|i: int| 0 <= i < previous.len() implies evicted@[i] != victim by {
-                        assert(previous.contains(previous[i]));
-                    }
+        }
+        let victim = match lowest {
+            TxKey::Lane(l, _) if pending => self.last_pending(l, oversized, Ghost(lowest->Lane_1)),
+            _ => lowest,
+        };
+        proof {
+            lemma_victim(self@, keys, lowest, victim, pending);
+        }
+        let ghost previous = evicted@;
+        let ghost txs = self@.txs;
+        self.remove(victim);
+        evicted.push(victim);
+        proof {
+            assert(self@.txs =~= txs.remove(victim));
+            assert(!previous.contains(victim));
+            assert(evicted@.no_duplicates()) by {
+                assert forall|i: int| 0 <= i < previous.len() implies evicted@[i] != victim by {
+                    assert(previous.contains(previous[i]));
                 }
-                assert forall|key: TxKey<L>| #[trigger] evicted@.contains(key) <==> start.txs.contains_key(key)
-                    && !self@.txs.contains_key(key) by {
-                    assert(previous.contains(key) || !previous.contains(key));
-                    if key == victim {
-                        assert(evicted@[previous.len() as int] == victim);
-                    } else if previous.contains(key) {
-                        assert(evicted@[previous.index_of(key)] == key);
-                    }
+            }
+            assert forall|key: TxKey<L>| #[trigger] evicted@.contains(key) <==> start.txs.contains_key(key)
+                && !self@.txs.contains_key(key) by {
+                assert(previous.contains(key) || !previous.contains(key));
+                if key == victim {
+                    assert(evicted@[previous.len() as int] == victim);
+                } else if previous.contains(key) {
+                    assert(evicted@[previous.index_of(key)] == key);
                 }
             }
         }
@@ -1368,28 +1423,52 @@ impl<L: Copy + Eq + Hash, A: Copy + Eq + Hash, S: BuildHasher + Default> PoolCor
         self.len(pending) > limit.max_txs || self.size(pending) > limit.max_size as u128
     }
 
-    /// The last pending transaction of the lane, given that it has one.
-    fn last_pending(&self, l: L, Ghost(nonce): Ghost<u64>) -> (last: TxKey<L>)
+    /// The last pending transaction of the lane, or the last oversized one, given that it has one.
+    fn last_pending(&self, l: L, oversized: bool, Ghost(nonce): Ghost<u64>) -> (last: TxKey<L>)
         requires
             self.wf(),
-            self@.subpool(true).contains(TxKey::Lane(l, nonce)),
+            candidates(self@, oversized, true).contains(TxKey::Lane(l, nonce)),
         ensures
-            last matches TxKey::Lane(lane, n) && lane == l && self@.is_last_pending(l, n),
+            last matches TxKey::Lane(lane, n) && lane == l && self@.is_last(l, n, candidates(self@, oversized, true)),
     {
+        let ghost keys = candidates(self@, oversized, true);
         assert(self@.txs.contains_key(TxKey::Lane(l, nonce)));
         let lane = self.lanes.get(&l).unwrap();
         proof {
             assert(lane_matches(self@, l, *lane));
             lemma_is_pending(self@, l, *lane);
-            assert forall|n: u64| #[trigger] self@.subpool(true).contains(TxKey::Lane(l, n)) implies exists|i: int|
-                0 <= i < lane.pending && (#[trigger] lane.txs@[i]).nonce == n by {
+            assert forall|n: u64| #[trigger] keys.contains(TxKey::Lane(l, n)) implies exists|i: int|
+                0 <= i < lane.pending && (#[trigger] lane.txs@[i]).nonce == n && (oversized ==> lane.txs@[i].tx.oversized) by {
                 assert(self@.txs.contains_key(TxKey::Lane(l, n)));
                 assert(has_nonce(lane.txs@, n));
+                let i = choose|i: int| 0 <= i < lane.txs.len() && (#[trigger] lane.txs@[i]).nonce == n;
+                assert(self@.txs[TxKey::Lane(l, lane.txs@[i].nonce)] == pooled(lane.txs@[i]));
+            }
+            assert(keys.contains(TxKey::Lane(l, nonce)));
+        }
+        let mut index = lane.pending - 1;
+        while oversized && !lane.txs[index].tx.oversized
+            invariant
+                index < lane.pending <= lane.txs.len(),
+                exists|i: int| 0 <= i <= index && (oversized ==> (#[trigger] lane.txs@[i]).tx.oversized),
+                forall|i: int| index < i < lane.pending ==> oversized && !(#[trigger] lane.txs@[i]).tx.oversized,
+            decreases index,
+        {
+            index = index - 1;
+        }
+        let last = lane.txs[index].nonce;
+        proof {
+            assert(has_nonce(lane.txs@, last));
+            assert(self@.txs.contains_key(TxKey::Lane(l, last)));
+            assert(self@.txs[TxKey::Lane(l, lane.txs@[index as int].nonce)] == pooled(lane.txs@[index as int]));
+            assert forall|n: u64| #[trigger] keys.contains(TxKey::Lane(l, n)) implies n <= last by {
+                let i = choose|i: int| 0 <= i < lane.pending && (#[trigger] lane.txs@[i]).nonce == n && (oversized
+                    ==> lane.txs@[i].tx.oversized);
+                if i < index {
+                    assert(lane.txs@[i].nonce < lane.txs@[index as int].nonce);
+                }
             }
         }
-        let last = lane.txs[lane.pending - 1].nonce;
-        assert(has_nonce(lane.txs@, last));
-        assert(self@.txs.contains_key(TxKey::Lane(l, last)));
         TxKey::Lane(l, last)
     }
 
@@ -1499,6 +1578,11 @@ impl<L: Copy + Eq + Hash, A: Copy + Eq + Hash, S: BuildHasher + Default> PoolCor
     {
         self.authorities.count(authority)
     }
+}
+
+/// What evict_one picks from.
+spec fn candidates<L, A>(pool: Pool<L, A>, oversized: bool, pending: bool) -> Set<TxKey<L>> {
+    if oversized { pool.oversized(pending) } else { pool.subpool(pending) }
 }
 
 spec fn lists_removed<L, A>(keys: Seq<TxKey<L>>, start: Pool<L, A>, now: Pool<L, A>) -> bool {

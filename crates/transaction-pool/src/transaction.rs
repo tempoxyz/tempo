@@ -1,4 +1,4 @@
-use crate::tt_2d_pool::{AA2dTransactionId, AASequenceId};
+use crate::tt_2d_pool::{AA2dTransactionId, AASequenceId, MAX_SHARED_GENERAL_GAS_LIMIT};
 use alloy_consensus::{
     BlobTransactionValidationError, Transaction, crypto::RecoveryError, transaction::TxHashRef,
 };
@@ -25,6 +25,7 @@ use std::{
     fmt::Debug,
     sync::{Arc, OnceLock},
 };
+use tempo_chainspec::{hardfork::TempoHardfork, spec::TEMPO_T1_TX_GAS_LIMIT_CAP};
 use tempo_contracts::precompiles::PaymentSlots;
 use tempo_evm::{ResolvedFeeToken, TempoInvalidTransaction, TempoTxEnv};
 use tempo_precompiles::{
@@ -82,6 +83,9 @@ pub struct TempoPooledTransaction {
     /// Stores `(fee_token, balance_slot)` so the payload builder's state-aware iterator
     /// can check if the fee payer's balance was modified without recomputing the keccak.
     fee_balance_slot: OnceLock<Option<(Address, U256)>>,
+    /// Whether this is a non-payment transaction that can't share the general lane, classified
+    /// during validation.
+    oversized_general: OnceLock<bool>,
 }
 
 impl TempoPooledTransaction {
@@ -155,6 +159,7 @@ impl TempoPooledTransaction {
             key_authorization_signer_subject: OnceLock::new(),
             key_authorization_target_subject: OnceLock::new(),
             fee_balance_slot: OnceLock::new(),
+            oversized_general: OnceLock::new(),
         }
     }
 
@@ -214,6 +219,28 @@ impl TempoPooledTransaction {
     /// Returns whether this is a payment transaction according to the T15+ builder criteria.
     pub fn is_payment_v3(&self) -> bool {
         self.is_payment_v3
+    }
+
+    /// Classifies, at `hardfork`, whether this is a non-payment transaction declaring more than
+    /// half of the general gas limit, so it can't share the general lane.
+    pub fn set_oversized_general(&self, hardfork: TempoHardfork) {
+        let is_payment = if hardfork.is_t15() {
+            self.is_payment_v3
+        } else if hardfork.is_t5() {
+            self.is_payment_v2
+        } else {
+            self.inner().is_payment_v1()
+        };
+        let _ = self.oversized_general.set(
+            !is_payment
+                && self.gas_limit().min(TEMPO_T1_TX_GAS_LIMIT_CAP) > MAX_SHARED_GENERAL_GAS_LIMIT,
+        );
+    }
+
+    /// Returns whether this is a non-payment transaction that can't share the general lane, as
+    /// classified during validation.
+    pub fn is_oversized_general(&self) -> bool {
+        self.oversized_general.get() == Some(&true)
     }
 
     /// Returns true if this AA transaction's nonce is tracked by the `NonceManager` rather than
@@ -457,6 +484,7 @@ impl TempoPooledTransaction {
             key_expiry: OnceLock::new(),
             resolved_fee_token: OnceLock::new(),
             key_authorization_signer_subject: OnceLock::new(),
+            oversized_general: OnceLock::new(),
         }
     }
 

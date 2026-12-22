@@ -27,7 +27,8 @@ struct Ranked<L> {
     max_priority_fee: u128,
 }
 
-pub struct Subpool<L, A> {
+/// Transactions in eviction order.
+struct Ranking<L, A> {
     order: BTreeMap<Rank, Ranked<L>>,
     size: u128,
     txs: Ghost<Map<TxKey<L>, PooledTx<A>>>,
@@ -55,7 +56,7 @@ fn rank_of(id: u64, max_fee: u128, max_priority_fee: u128, base_fee: u64) -> (ra
     (tip, u64::MAX - id)
 }
 
-impl<L, A> View for Subpool<L, A> {
+impl<L, A> View for Ranking<L, A> {
     type V = Map<TxKey<L>, PooledTx<A>>;
 
     closed spec fn view(&self) -> Self::V {
@@ -63,7 +64,7 @@ impl<L, A> View for Subpool<L, A> {
     }
 }
 
-impl<L: Copy, A> Subpool<L, A> {
+impl<L: Copy, A> Ranking<L, A> {
     pub closed spec fn wf(self, base_fee: u64) -> bool {
         &&& btree_map_inv(&self.order)
         &&& forall|key: TxKey<L>| #[trigger] self@.contains_key(key) ==> {
@@ -90,7 +91,7 @@ impl<L: Copy, A> Subpool<L, A> {
             forall|base_fee: u64| #[trigger] subpool.wf(base_fee),
             subpool@ == Map::<TxKey<L>, PooledTx<A>>::empty(),
     {
-        Subpool { order: BTreeMap::new(), size: 0, txs: Ghost(Map::empty()) }
+        Ranking { order: BTreeMap::new(), size: 0, txs: Ghost(Map::empty()) }
     }
 
     pub fn len(&self) -> (len: usize)
@@ -305,6 +306,138 @@ impl<L: Copy, A> Subpool<L, A> {
             },
             None => None,
         }
+    }
+}
+
+pub open spec fn ranked<L, A>(txs: Map<TxKey<L>, PooledTx<A>>, oversized: bool) -> Map<TxKey<L>, PooledTx<A>> {
+    if oversized { oversized_of(txs) } else { txs }
+}
+
+/// The transactions of a subpool, with the oversized ones also ranked on their own.
+pub struct Subpool<L, A> {
+    all: Ranking<L, A>,
+    oversized: Ranking<L, A>,
+}
+
+pub open spec fn oversized_of<L, A>(txs: Map<TxKey<L>, PooledTx<A>>) -> Map<TxKey<L>, PooledTx<A>> {
+    txs.restrict(txs.dom().filter(|key: TxKey<L>| txs[key].tx.oversized))
+}
+
+impl<L, A> View for Subpool<L, A> {
+    type V = Map<TxKey<L>, PooledTx<A>>;
+
+    closed spec fn view(&self) -> Self::V {
+        self.all@
+    }
+}
+
+impl<L: Copy, A> Subpool<L, A> {
+    pub closed spec fn wf(self, base_fee: u64) -> bool {
+        &&& self.all.wf(base_fee)
+        &&& self.oversized.wf(base_fee)
+        &&& self.oversized@ == oversized_of(self@)
+    }
+
+    pub fn new() -> (subpool: Self)
+        ensures
+            forall|base_fee: u64| #[trigger] subpool.wf(base_fee),
+            subpool@ == Map::<TxKey<L>, PooledTx<A>>::empty(),
+    {
+        let subpool = Subpool { all: Ranking::new(), oversized: Ranking::new() };
+        assert(subpool.oversized@ =~= oversized_of(subpool@));
+        subpool
+    }
+
+    pub fn len(&self) -> (len: usize)
+        requires
+            exists|base_fee: u64| self.wf(base_fee),
+        ensures
+            len == self@.len(),
+    {
+        assert(exists|base_fee: u64| self.wf(base_fee) && self.all.wf(base_fee));
+        self.all.len()
+    }
+
+    pub fn oversized_len(&self) -> (len: usize)
+        requires
+            exists|base_fee: u64| self.wf(base_fee),
+        ensures
+            len == oversized_of(self@).len(),
+    {
+        assert(exists|base_fee: u64| self.wf(base_fee) && self.oversized.wf(base_fee));
+        self.oversized.len()
+    }
+
+    pub fn size(&self) -> (size: u128)
+        requires
+            exists|base_fee: u64| self.wf(base_fee),
+        ensures
+            size == sum(self@.dom(), size_of(self@)),
+    {
+        assert(exists|base_fee: u64| self.wf(base_fee) && self.all.wf(base_fee));
+        self.all.size()
+    }
+
+    pub fn insert(&mut self, key: TxKey<L>, tx: &Tx<A>, id: u64, base_fee: u64)
+        requires
+            old(self).wf(base_fee),
+            !old(self)@.contains_key(key),
+            forall|other: TxKey<L>| #[trigger] old(self)@.contains_key(other)
+                ==> old(self)@[other].id != id,
+        ensures
+            final(self).wf(base_fee),
+            final(self)@ == old(self)@.insert(key, PooledTx { tx: *tx, id }),
+    {
+        self.all.insert(key, tx, id, base_fee);
+        if tx.oversized {
+            self.oversized.insert(key, tx, id, base_fee);
+        }
+        assert(self.oversized@ =~= oversized_of(self@));
+    }
+
+    pub fn remove(&mut self, key: TxKey<L>, tx: &Tx<A>, id: u64, base_fee: u64)
+        requires
+            old(self).wf(base_fee),
+            old(self)@.contains_key(key),
+            old(self)@[key] == (PooledTx { tx: *tx, id }),
+        ensures
+            final(self).wf(base_fee),
+            final(self)@ == old(self)@.remove(key),
+    {
+        self.all.remove(key, tx, id, base_fee);
+        if tx.oversized {
+            self.oversized.remove(key, tx, id, base_fee);
+        }
+        assert(self.oversized@ =~= oversized_of(self@));
+    }
+
+    /// Ranks the transactions at another base fee.
+    pub fn rebase(&mut self, Ghost(old_base_fee): Ghost<u64>, base_fee: u64)
+        requires
+            old(self).wf(old_base_fee),
+            forall|a: TxKey<L>, b: TxKey<L>| #[trigger] old(self)@.contains_key(a) && #[trigger]
+                old(self)@.contains_key(b) && old(self)@[a].id == old(self)@[b].id ==> a == b,
+        ensures
+            final(self).wf(base_fee),
+            final(self)@ == old(self)@,
+    {
+        self.all.rebase(Ghost(old_base_fee), base_fee);
+        self.oversized.rebase(Ghost(old_base_fee), base_fee);
+    }
+
+    /// The transaction that ranks below all others, or below all other oversized ones.
+    pub fn lowest(&self, oversized: bool, Ghost(base_fee): Ghost<u64>) -> (lowest: Option<TxKey<L>>)
+        requires
+            self.wf(base_fee),
+        ensures
+            match lowest {
+                Some(key) => ranked(self@, oversized).contains_key(key) && forall|other: TxKey<L>| #[trigger]
+                    ranked(self@, oversized).contains_key(other) && other != key
+                        ==> ranks_below(ranked(self@, oversized)[key], ranked(self@, oversized)[other], base_fee),
+                None => ranked(self@, oversized) == Map::<TxKey<L>, PooledTx<A>>::empty(),
+            },
+    {
+        if oversized { self.oversized.lowest(Ghost(base_fee)) } else { self.all.lowest(Ghost(base_fee)) }
     }
 }
 

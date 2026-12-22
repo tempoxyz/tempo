@@ -24,7 +24,7 @@ or overflowing.
 About the specification itself:
 
 - Eviction never leaves a queued transaction that was pending before it.
-- After discard both subpools are within their limits.
+- After discard the oversized transactions and both subpools are within their limits.
 - If no authority is over the limit, adding a transaction to a lane leaves none over it.
 
 The crate has no assume, admit or external_body.
@@ -38,7 +38,7 @@ The crate has no assume, admit or external_body.
 
 ## Checks
 
-    ./verify.sh              # needs verus on PATH; expects "109 verified, 0 errors"
+    ./verify.sh              # needs verus on PATH; expects "124 verified, 0 errors"
     python3 mutants.py       # injects bugs one at a time; Verus must reject each
 
 Verification is not wired into CI. A normal build erases the contracts and proofs.
