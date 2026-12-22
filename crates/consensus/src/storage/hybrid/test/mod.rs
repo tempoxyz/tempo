@@ -223,6 +223,12 @@ fn initial_gap_repair_preserves_an_anchor_without_genesis() {
             matches!(start, Start::Genesis(block) if block.inner().digest() == genesis.digest())
         );
 
+        // The same hole with a later tip must not trigger a replay from genesis.
+        let start = select(&hybrid, genesis.digest(), epoch.next())
+            .await
+            .unwrap();
+        assert!(matches!(start, Start::Floor(cert) if cert == certificate));
+
         // A prefix split across reth and the prunable store needs no repair.
         provider.add_block(&first);
         provider.set_reth_finalized(1);

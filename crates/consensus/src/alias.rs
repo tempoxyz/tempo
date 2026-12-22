@@ -362,8 +362,8 @@ pub(crate) mod marshal {
         Ok(())
     }
 
-    /// Start at the first verified certificate unless marshal needs to repair
-    /// missing ancestors in the initial epoch. An empty archive requires genesis.
+    /// Check for missing blocks through the first certificate in any epoch.
+    /// Only the initial epoch can repair a gap from genesis.
     #[instrument(skip_all, err)]
     pub(crate) async fn determine_starting_point<TContext>(
         context: &mut TContext,
@@ -402,15 +402,20 @@ pub(crate) mod marshal {
         )
         .await?;
 
-        // The certificate can reach disk before its ancestors. Starting at
-        // that floor would skip blocks the executor and DKG manager need.
-        // A snapshot without the genesis body must keep its verified floor.
+        // A certificate can reach disk before its block or its ancestors.
+        // Hybrid counts reth's finalized blocks as part of the contiguous prefix.
         let floor = Height::new(first);
+        let (contiguous_end, _) = finalized_blocks.next_gap(Height::zero());
+        if contiguous_end.is_some_and(|end| end >= floor) {
+            return Ok(Start::Floor(certificate));
+        }
+
+        let first_missing = contiguous_end.map_or(Height::zero(), Height::next);
+        info!(%first_missing, %floor, %tip_epoch, "gap in finalized blocks through the first certificate");
+
+        // Later snapshots may lack earlier epoch schemes. Keep the verified
+        // floor for those snapshots and when the genesis body has expired.
         if tip_epoch == Epoch::zero()
-            && finalized_blocks
-                .next_gap(Height::zero())
-                .0
-                .is_none_or(|end| end < floor)
             && let Some(block) = finalized_blocks
                 .get(Identifier::Index(0))
                 .await
