@@ -14535,6 +14535,7 @@ dependencies = [
  "commonware-p2p",
  "commonware-parallel",
  "commonware-runtime",
+ "commonware-stream",
  "commonware-utils",
  "evm2",
  "eyre",

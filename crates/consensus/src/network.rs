@@ -1,7 +1,6 @@
 //! The consensus p2p network and the size limit of its messages.
 use std::num::NonZeroU32;
 
-use commonware_actor::Feedback;
 use commonware_consensus::simplex::{
     self,
     marshal::{self, standard::Standard},
@@ -12,19 +11,13 @@ use commonware_cryptography::{
     bls12381::primitives::variant::MinSig,
     ed25519::{PrivateKey, PublicKey},
 };
-use commonware_p2p::{
-    Address, AddressableManager, AddressedPeerSet, BlockedSubscription, Blocker,
-    PeerSetSubscription, Provider, TrackedPeers, authenticated::lookup, utils::mux,
-};
+use commonware_p2p::{authenticated::lookup, utils::mux};
 use commonware_runtime::Supervisor as _;
 use commonware_stream::{
-    Entry as _, SakeCups, SakeCupsSuite, cups,
+    SakeCups, SakeCupsSuite, cups,
     sake::{self, Sake, X25519},
 };
-use commonware_utils::{
-    NZDuration,
-    ordered::{Map, Set},
-};
+use commonware_utils::NZDuration;
 use eyre::OptionExt as _;
 
 use crate::{
@@ -60,7 +53,7 @@ pub(crate) fn max_message_size(max_participants: NonZeroU32) -> u32 {
 /// Upgrades consensus p2p connections to authenticated, encrypted streams.
 type Upgrader = SakeCups<PublicKey, ChaCha20Poly1305>;
 
-/// The registry entry every consensus peer is tracked under.
+/// The handshake configuration every consensus peer is tracked under.
 type Entry = cups::Entry<sake::Keyed<PublicKey, X25519>>;
 
 /// Pins the v2026.9.0 wire protocol (SAKE V0, CUPS V0) so that validators on
@@ -80,59 +73,9 @@ fn p2p_upgrader(
     (upgrader, entry)
 }
 
-/// Tracks and blocks peers on the consensus p2p network.
-///
-/// Wraps [`lookup::Oracle`] to track every peer under the same [`Entry`], which
-/// keeps the wire version in one place. Callers only name peers and their
-/// addresses.
-#[derive(Clone, Debug)]
-pub(crate) struct Oracle {
-    inner: lookup::Oracle<PublicKey, SakeCupsSuite>,
-    entry: Entry,
-}
-
-impl Provider for Oracle {
-    type Name = PublicKey;
-
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<PublicKey>>> {
-        self.inner.peer_set(id).await
-    }
-
-    async fn subscribe(&mut self) -> PeerSetSubscription<PublicKey> {
-        self.inner.subscribe().await
-    }
-}
-
-impl AddressableManager for Oracle {
-    type Suite = ();
-
-    fn track<R>(&mut self, id: u64, peers: R) -> Feedback
-    where
-        R: Into<AddressedPeerSet<PublicKey, ()>> + Send,
-    {
-        let TrackedPeers { primary, secondary } = peers.into().into_inner();
-        self.inner
-            .track(id, self.entry.peers(TrackedPeers::new(primary, secondary)))
-    }
-
-    fn overwrite(&mut self, peers: Map<PublicKey, Address>) -> Feedback {
-        self.inner.overwrite(peers)
-    }
-}
-
-impl Blocker for Oracle {
-    type Name = PublicKey;
-
-    fn block(&mut self, peer: PublicKey) -> Feedback {
-        self.inner.block(peer)
-    }
-
-    fn blocked(&mut self) -> BlockedSubscription<PublicKey> {
-        self.inner.blocked()
-    }
-}
-
 /// Starts the consensus p2p network with every message size limited to `max_message_size`.
+///
+/// Peers must be tracked on the returned oracle under the returned entry.
 pub(crate) async fn instantiate(
     context: &commonware_runtime::tokio::Context,
     config: &Args,
@@ -140,7 +83,8 @@ pub(crate) async fn instantiate(
     max_message_size: u32,
 ) -> eyre::Result<(
     lookup::Network<commonware_runtime::tokio::Context, Upgrader>,
-    Oracle,
+    lookup::Oracle<PublicKey, SakeCupsSuite>,
+    Entry,
 )> {
     // TODO: Find out why `union_unique` should be used. This is the only place
     // where `NAMESPACE` is used at all. We follow alto's example for now.
@@ -182,8 +126,8 @@ pub(crate) async fn instantiate(
         .ok_or_eyre("handshake per subnet min period must be non-zero")?,
     };
 
-    let (network, inner) = lookup::Network::new(context.child("network"), cfg);
-    Ok((network, Oracle { inner, entry }))
+    let (network, oracle) = lookup::Network::new(context.child("network"), cfg);
+    Ok((network, oracle, entry))
 }
 
 #[cfg(test)]

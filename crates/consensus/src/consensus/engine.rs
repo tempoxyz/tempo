@@ -25,6 +25,7 @@ use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Network, Spawner, Storage, buffer::paged::CacheRef,
     spawn_cell,
 };
+use commonware_stream::Entry;
 use commonware_utils::NZDuration;
 use eyre::{OptionExt as _, WrapErr as _, ensure};
 use rand_core::{CryptoRng, Rng};
@@ -51,7 +52,7 @@ const SYNCER_ACTIVITY_TIMEOUT_MULTIPLIER: u64 = 10;
 ///
 // XXX: Mostly a one-to-one copy of alto for now. We also put the context in here
 // because there doesn't really seem to be a point putting it into an extra initializer.
-pub struct Builder<TBlocker, TPeerManager> {
+pub struct Builder<TBlocker, TPeerManager, TPeerEntry> {
     pub execution_node: Option<Arc<TempoFullNode>>,
 
     /// Reads the state of blocks that the execution node's engine has
@@ -64,6 +65,8 @@ pub struct Builder<TBlocker, TPeerManager> {
 
     pub blocker: TBlocker,
     pub peer_manager: TPeerManager,
+    /// The handshake configuration to track peers under on `peer_manager`.
+    pub peer_entry: TPeerEntry,
 
     pub partition_prefix: String,
     pub signer: PrivateKey,
@@ -97,10 +100,11 @@ pub struct Builder<TBlocker, TPeerManager> {
     pub finalized_blocks_retention: u64,
 }
 
-impl<TBlocker, TPeerManager> Builder<TBlocker, TPeerManager>
+impl<TBlocker, TPeerManager, TPeerEntry> Builder<TBlocker, TPeerManager, TPeerEntry>
 where
     TBlocker: Blocker<Name = PublicKey> + Sync,
-    TPeerManager: AddressableManager<Name = PublicKey, Suite = ()> + Sync,
+    TPeerManager: AddressableManager<Name = PublicKey> + Sync,
+    TPeerEntry: Entry<Suite = TPeerManager::Suite, Key = ()> + Send + Sync + 'static,
 {
     pub fn with_execution_node(mut self, execution_node: Arc<TempoFullNode>) -> Self {
         self.execution_node = Some(execution_node);
@@ -111,7 +115,7 @@ where
     pub async fn try_init<TContext>(
         self,
         context: TContext,
-    ) -> eyre::Result<Engine<TContext, TBlocker, TPeerManager>>
+    ) -> eyre::Result<Engine<TContext, TBlocker, TPeerManager, TPeerEntry>>
     where
         TContext: Clock + Rng + CryptoRng + Spawner + Storage + Metrics + Network,
     {
@@ -181,6 +185,7 @@ where
             peer_manager::Config {
                 execution_node: execution_node.clone(),
                 oracle: self.peer_manager.clone(),
+                peer_entry: self.peer_entry,
                 epoch_strategy: epoch_strategy.clone(),
                 max_peers: self.max_peers,
             },
@@ -350,11 +355,12 @@ where
     }
 }
 
-pub struct Engine<TContext, TBlocker, TPeerManager>
+pub struct Engine<TContext, TBlocker, TPeerManager, TPeerEntry>
 where
     TContext: Clock + Rng + CryptoRng + Metrics + Network + Spawner + Storage,
     TBlocker: Blocker<Name = PublicKey>,
-    TPeerManager: AddressableManager<Name = PublicKey, Suite = ()>,
+    TPeerManager: AddressableManager<Name = PublicKey>,
+    TPeerEntry: Entry<Suite = TPeerManager::Suite, Key = ()> + Send + Sync + 'static,
 {
     context: ContextCell<TContext>,
 
@@ -389,7 +395,7 @@ where
 
     epoch_manager_config: epoch::manager::Config<TContext, TBlocker>,
 
-    peer_manager: peer_manager::Actor<TContext, TPeerManager, TempoFullNode>,
+    peer_manager: peer_manager::Actor<TContext, TPeerManager, TPeerEntry, TempoFullNode>,
 
     feed: crate::feed::Actor<TContext>,
     feed_mailbox: crate::feed::Mailbox,
@@ -404,11 +410,13 @@ where
     >,
 }
 
-impl<TContext, TBlocker, TPeerManager> Engine<TContext, TBlocker, TPeerManager>
+impl<TContext, TBlocker, TPeerManager, TPeerEntry>
+    Engine<TContext, TBlocker, TPeerManager, TPeerEntry>
 where
     TContext: Clock + Rng + CryptoRng + Metrics + Network + Spawner + Storage,
     TBlocker: Blocker<Name = PublicKey> + Sync,
-    TPeerManager: AddressableManager<Name = PublicKey, Suite = ()> + Sync,
+    TPeerManager: AddressableManager<Name = PublicKey> + Sync,
+    TPeerEntry: Entry<Suite = TPeerManager::Suite, Key = ()> + Send + Sync + 'static,
 {
     pub fn start(
         mut self,

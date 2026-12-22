@@ -38,13 +38,16 @@ use super::{
     ingress::{Message, MessageWithCause},
 };
 
-pub(crate) struct Actor<TContext, TPeerManager, TExecutionNode>
+pub(crate) struct Actor<TContext, TPeerManager, TPeerEntry, TExecutionNode>
 where
-    TPeerManager: AddressableManager<Name = PublicKey, Suite = ()>,
+    TPeerManager: AddressableManager<Name = PublicKey>,
+    TPeerEntry:
+        commonware_stream::Entry<Suite = TPeerManager::Suite, Key = ()> + Send + Sync + 'static,
 {
     context: ContextCell<TContext>,
 
     oracle: TPeerManager,
+    peer_entry: TPeerEntry,
     execution_node: Arc<TExecutionNode>,
     epoch_strategy: FixedEpocher,
     /// The latest finalized block reported by the executor.
@@ -59,20 +62,24 @@ where
     peer_update_timer: Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
 }
 
-impl<TContext, TPeerManager, TExecutionNode> Actor<TContext, TPeerManager, TExecutionNode>
+impl<TContext, TPeerManager, TPeerEntry, TExecutionNode>
+    Actor<TContext, TPeerManager, TPeerEntry, TExecutionNode>
 where
     TContext: Clock + Metrics + Spawner,
-    TPeerManager: AddressableManager<Name = PublicKey, Suite = ()>,
+    TPeerManager: AddressableManager<Name = PublicKey>,
+    TPeerEntry:
+        commonware_stream::Entry<Suite = TPeerManager::Suite, Key = ()> + Send + Sync + 'static,
     TExecutionNode: ExecutionLayer,
 {
     pub(super) fn new(
         context: TContext,
         super::Config {
             oracle,
+            peer_entry,
             execution_node,
             epoch_strategy,
             max_peers,
-        }: super::Config<TPeerManager, TExecutionNode>,
+        }: super::Config<TPeerManager, TPeerEntry, TExecutionNode>,
         mailbox: mpsc::UnboundedReceiver<MessageWithCause>,
     ) -> Self {
         let peers = context.gauge(
@@ -84,6 +91,7 @@ where
         Self {
             context,
             oracle,
+            peer_entry,
             execution_node,
             epoch_strategy,
             latest_finalized: None,
@@ -94,6 +102,12 @@ where
 
             peer_update_timer,
         }
+    }
+
+    /// Tracks `peers` on the p2p network, all under the same handshake configuration.
+    fn track(&mut self, id: u64, peers: &Peers) {
+        self.oracle
+            .track(id, self.peer_entry.peers(TrackedPeers::from(peers.clone())));
     }
 
     async fn run(mut self) {
@@ -228,11 +242,11 @@ where
                     self.oracle.overwrite(peers.to_flat_map());
                 }
                 WhatHasChanged::Peers => {
-                    self.oracle.track(height, TrackedPeers::from(peers.clone()));
+                    self.track(height, &peers);
                 }
             }
         } else {
-            self.oracle.track(height, TrackedPeers::from(peers.clone()));
+            self.track(height, &peers);
         }
 
         self.peers.metric().set(peers.len() as i64);
@@ -504,6 +518,17 @@ mod tests {
         }
     }
 
+    /// Tracks peers without a handshake configuration.
+    #[derive(Clone)]
+    struct NoHandshake;
+
+    impl commonware_stream::Entry for NoHandshake {
+        type Suite = ();
+        type Key = ();
+
+        fn suite(&self, _key: &()) {}
+    }
+
     #[derive(Clone, Debug, Default)]
     struct RecordingOracle {
         tracked: Arc<Mutex<Vec<(u64, Peers)>>>,
@@ -706,12 +731,18 @@ mod tests {
         context: commonware_runtime::deterministic::Context,
         execution: Arc<TestExecutionNode>,
         oracle: RecordingOracle,
-    ) -> Actor<commonware_runtime::deterministic::Context, RecordingOracle, TestExecutionNode> {
+    ) -> Actor<
+        commonware_runtime::deterministic::Context,
+        RecordingOracle,
+        NoHandshake,
+        TestExecutionNode,
+    > {
         crate::peer_manager::init(
             context,
             crate::peer_manager::Config {
                 execution_node: execution,
                 oracle,
+                peer_entry: NoHandshake,
                 epoch_strategy: FixedEpocher::new(commonware_utils::NZU64!(10)),
                 max_peers: commonware_utils::NZU32!(128),
             },
