@@ -69,15 +69,18 @@ use futures::{
     FutureExt as _,
     future::{Either, FusedFuture as _},
 };
+use reth_cli_commands::common::CliNodeComponents;
 use reth_cli_runner::{CliRunner, CliRunnerConfig};
+use reth_db::DatabaseEnv;
 use reth_ethereum::{chainspec::EthChainSpec as _, cli::Commands};
 use reth_network_api::Peers;
-use reth_node_builder::{NodeHandle, WithLaunchContext};
+use reth_node_builder::{NodeHandle, NodeTypesWithDBAdapter, WithLaunchContext};
+use reth_provider::ProviderFactory;
 use std::{sync::Arc, thread, time::Duration};
 use tempo_chainspec::spec::{DEV, TempoChainSpec};
 use tempo_consensus::{feed as consensus_feed, run_consensus_stack, run_follow_stack};
 use tempo_contracts::precompiles::{ZONE_FACTORY_ADDRESS, initial_zone_factory_config};
-use tempo_evm::consensus::TempoConsensus;
+use tempo_evm::{TempoEvmConfig, consensus::TempoConsensus};
 use tempo_faucet::faucet::{TempoFaucetExt, TempoFaucetExtApiServer};
 pub use tempo_node::{
     AccountInfoReader, AddressFilter, InvalidPoolTransactionError, PoolTransaction,
@@ -86,7 +89,7 @@ pub use tempo_node::{
     TempoPooledTransaction, TransactionOrigin,
 };
 use tempo_node::{
-    TempoFullNode,
+    ExpiringNonceTracker, TempoFullNode,
     rpc::consensus::{Limits, TempoConsensusApiServer, TempoConsensusRpc},
     telemetry::{
         HardwareMetricsConfig, PrometheusMetricsConfig, install_hardware_metrics,
@@ -513,7 +516,10 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
     let components = move |spec: Arc<TempoChainSpec>| {
         let (evm_config, _) = tempo_node::node::build_evm_config(spec.clone(), &jit_args, None)
             .expect("failed to build EVM config");
-        (evm_config, TempoConsensus::new(spec))
+        TempoCliComponents {
+            evm_config,
+            consensus: TempoConsensus::new(spec),
+        }
     };
 
     // The node command handles SIGINT and SIGTERM in the launcher below, so that it stops consensus
@@ -860,6 +866,34 @@ async fn stop_consensus(token: &CancellationToken, consensus_dead: oneshot::Rece
             timeout = ?CONSENSUS_SHUTDOWN_TIMEOUT,
             "consensus did not stop in time, shutting down execution anyway",
         );
+    }
+}
+
+struct TempoCliComponents {
+    evm_config: TempoEvmConfig,
+    consensus: TempoConsensus,
+}
+
+impl CliNodeComponents<TempoNode> for TempoCliComponents {
+    fn evm_config(&self) -> &TempoEvmConfig {
+        &self.evm_config
+    }
+
+    fn consensus(&self) -> &TempoConsensus {
+        &self.consensus
+    }
+
+    fn configure_re_execution(
+        &self,
+        provider: &ProviderFactory<NodeTypesWithDBAdapter<TempoNode, DatabaseEnv>>,
+    ) -> eyre::Result<()> {
+        // Replay chunks can start at any canonical parent. Install the same rebuild hook as a
+        // live node without seeding the tip or starting a background task.
+        ExpiringNonceTracker::new(
+            provider.clone(),
+            self.evm_config.expiring_nonce_sets().clone(),
+        );
+        Ok(())
     }
 }
 
