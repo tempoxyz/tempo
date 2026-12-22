@@ -298,20 +298,28 @@ impl ZoneIdentity {
         }
     }
 
-    /// `reader` and those of `accounts` that [`can_read`](Self::can_read) lets `reader` read,
-    /// without auditing. It finds the orgs `reader` may read before looking at `accounts`, so for a
-    /// reader of no org the reads don't depend on `accounts`.
-    pub fn readable_accounts(
-        &self,
-        reader: Address,
-        accounts: impl IntoIterator<Item = Address>,
-    ) -> crate::Result<AddressHashSet> {
+    /// The orgs `reader` is the admin or a reader of, without auditing. Scans every org, two reads
+    /// each. Every write that changes the result emits an event, so callers may cache it until the
+    /// next `ZoneIdentity` log.
+    pub fn readable_orgs(&self, reader: Address) -> crate::Result<Vec<u64>> {
         let mut orgs = Vec::new();
         for org in 1..=self.org_count.read()? {
             if self.can_read_org(reader, org)? {
                 orgs.push(org);
             }
         }
+        Ok(orgs)
+    }
+
+    /// `reader` and those of `accounts` that [`can_read`](Self::can_read) lets `reader` read,
+    /// without auditing. `orgs` are the reader's [`readable_orgs`](Self::readable_orgs); without
+    /// any, it reads nothing, so the reads don't depend on `accounts`.
+    pub fn readable_accounts(
+        &self,
+        reader: Address,
+        orgs: &[u64],
+        accounts: impl IntoIterator<Item = Address>,
+    ) -> crate::Result<AddressHashSet> {
         let mut readable = AddressHashSet::from_iter([reader]);
         if !orgs.is_empty() {
             let mut others = accounts.into_iter().collect::<AddressHashSet>();
@@ -568,7 +576,7 @@ mod tests {
     use alloy_primitives::{Address, map::HashSet};
     use alloy_sol_types::SolCall;
     use tempo_chainspec::hardfork::TempoHardfork;
-    use tempo_contracts::zones::ZoneIdentityError;
+    use tempo_contracts::zones::{IZoneIdentity::IZoneIdentityEvents, ZoneIdentityError};
     use tempo_precompiles::{
         address_registry::AddressRegistry,
         storage::{StorageCtx, hashmap::HashMapStorageProvider},
@@ -1014,6 +1022,44 @@ mod tests {
         });
     }
 
+    /// Callers cache [`ZoneIdentity::readable_orgs`] until the next log, so every write that
+    /// changes it must emit one.
+    #[test]
+    fn every_change_to_readable_orgs_emits_an_event() {
+        with_identity(|identity, registrar| {
+            let [admin, new_admin, reader] = [2, 3, 4].map(Address::repeat_byte);
+            let orgs = |identity: &ZoneIdentity| {
+                [admin, new_admin, reader].map(|account| identity.readable_orgs(account).unwrap())
+            };
+            identity.create_org(registrar, registrar, admin).unwrap();
+            assert_eq!(orgs(identity), [vec![1], vec![], vec![]]);
+            identity
+                .set_org_admin(registrar, registrar, 1, new_admin)
+                .unwrap();
+            assert_eq!(orgs(identity), [vec![], vec![1], vec![]]);
+            identity.set_reader(new_admin, 1, &[reader], true).unwrap();
+            assert_eq!(orgs(identity), [vec![], vec![1], vec![1]]);
+            identity.set_reader(new_admin, 1, &[reader], false).unwrap();
+            assert_eq!(orgs(identity), [vec![], vec![1], vec![]]);
+            let reader_updated = |allowed| {
+                IZoneIdentityEvents::ReaderUpdated(IZoneIdentity::ReaderUpdated {
+                    orgId: 1,
+                    reader,
+                    allowed,
+                })
+            };
+            identity.assert_emitted_events(vec![
+                IZoneIdentityEvents::OrgCreated(IZoneIdentity::OrgCreated { orgId: 1, admin }),
+                IZoneIdentityEvents::OrgAdminUpdated(IZoneIdentity::OrgAdminUpdated {
+                    orgId: 1,
+                    admin: new_admin,
+                }),
+                reader_updated(true),
+                reader_updated(false),
+            ]);
+        });
+    }
+
     #[test]
     fn readers_stay_until_removed() {
         with_identity(|identity, registrar| {
@@ -1049,8 +1095,9 @@ mod tests {
                     .chain([reader])
                     .filter(|account| identity.can_read(reader, *account).unwrap())
                     .collect::<AddressHashSet>();
+                let orgs = identity.readable_orgs(reader).unwrap();
                 assert_eq!(
-                    identity.readable_accounts(reader, accounts).unwrap(),
+                    identity.readable_accounts(reader, &orgs, accounts).unwrap(),
                     expected,
                     "{reader}"
                 );
@@ -1067,8 +1114,9 @@ mod tests {
                 assert_eq!(identity.org_of(ALICE, ALICE), Ok(org));
                 assert_eq!(identity.org_of(registrar, ALICE), Ok(org));
                 assert_eq!(identity.org_of(BOB, ALICE), Ok(org));
+                let orgs = identity.readable_orgs(other_admin).unwrap();
                 assert_eq!(
-                    identity.readable_accounts(other_admin, [ALICE]),
+                    identity.readable_accounts(other_admin, &orgs, [ALICE]),
                     Ok(AddressHashSet::from_iter([other_admin]))
                 );
             });
