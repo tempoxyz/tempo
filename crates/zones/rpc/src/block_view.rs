@@ -84,15 +84,16 @@ pub enum Error {
 /// redacted by [`redact_header`], withdrawals emptied, and only the transactions whose sender
 /// `readable` accepts, in block order. They are objects built by `convert` when `full` is set, with
 /// `transactionIndex` `0` as `eth_getTransactionByHash` returns them, and hashes otherwise.
+/// `senders` holds one sender per transaction of `body`, in order.
 ///
-/// Only readable transactions are cloned and converted, and none are for hashes.
+/// Only readable transactions are passed to `convert`, and none are for hashes.
 pub fn filter_block<E>(
     mut header: TempoHeaderResponse,
     body: &BlockBody,
     senders: &[Address],
     readable: impl Fn(Address) -> bool,
     full: bool,
-    convert: impl Fn(Recovered<TempoTxEnvelope>, TransactionInfo) -> Result<RpcTransaction, E>,
+    convert: impl Fn(Recovered<&TempoTxEnvelope>, TransactionInfo) -> Result<RpcTransaction, E>,
 ) -> Result<RpcBlock, E> {
     let transactions = body
         .transactions
@@ -115,11 +116,7 @@ pub fn filter_block<E>(
                         hash: Some(*transaction.tx_hash()),
                         ..info
                     };
-                    // Cached on the shared block before cloning, so the next request reuses it.
-                    if let Some(aa) = transaction.as_aa() {
-                        aa.populate_key_id();
-                    }
-                    convert(Recovered::new_unchecked(transaction.clone(), *sender), info)
+                    convert(Recovered::new_unchecked(transaction, *sender), info)
                 })
                 .collect::<Result<_, E>>()?,
         )
@@ -390,8 +387,8 @@ mod tests {
             ommers: Vec::new(),
             withdrawals: source.withdrawals.clone(),
         };
-        let convert = |transaction, info| {
-            Ok::<_, Infallible>(Transaction::from_transaction(transaction, info))
+        let convert = |transaction: Recovered<&TempoTxEnvelope>, info| {
+            Ok::<_, Infallible>(Transaction::from_transaction(transaction.cloned(), info))
         };
         filter_block(
             source.header.clone(),

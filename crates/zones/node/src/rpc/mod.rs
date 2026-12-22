@@ -983,28 +983,29 @@ where
     let Some(block) = api.recovered_block(id).await? else {
         return Ok(None);
     };
-    // The view reads state, so it is built on a blocking task.
-    api.spawn_blocking_io(move |api| Ok(caller_view(&api, block.as_ref(), full, caller)))
-        .await?
-        .map(Some)
+    // Read access is checked against state, so the view is built on a blocking task.
+    api.spawn_blocking_io(move |api| {
+        Ok(
+            read_access::readable_accounts(api.provider(), caller, block.senders().iter().copied())
+                .map_err(eyre_internal)
+                .and_then(|readable| caller_view(&api, block.as_ref(), full, &readable)),
+        )
+    })
+    .await?
+    .map(Some)
 }
 
-/// `block` as `caller` sees it: see [`filter_block`].
-///
-/// Reads state, so it blocks.
+/// `block` as seen by a caller who may read the senders in `readable`: see [`filter_block`].
 fn caller_view<Api>(
     api: &Api,
     block: &RecoveredBlock<tempo_primitives::Block>,
     full: bool,
-    caller: Address,
+    readable: &alloy_map::AddressHashSet,
 ) -> Result<zone_rpc::block_view::RpcBlock, JsonRpcError>
 where
     Api: FullEthApi<Primitives = TempoPrimitives> + EthApiTypes<NetworkTypes = TempoNetwork>,
     Api::Provider: ChainSpecProvider<ChainSpec: TempoHardforks>,
 {
-    let readable =
-        read_access::readable_accounts(api.provider(), caller, block.senders().iter().copied())
-            .map_err(eyre_internal)?;
     // The size is redacted, so it isn't computed.
     let header = api
         .converter()
@@ -1016,7 +1017,13 @@ where
         block.senders(),
         |sender| readable.contains(&sender),
         full,
-        |transaction, info| api.converter().fill(transaction, info),
+        |transaction, info| {
+            // Cached on the shared block before cloning, so the next request reuses it.
+            if let Some(aa) = transaction.as_aa() {
+                aa.populate_key_id();
+            }
+            api.converter().fill(transaction.cloned(), info)
+        },
     )
     .map_err(Api::Error::from)?;
     Ok(view)
@@ -1874,30 +1881,41 @@ where
                 .then(move |new_chain| {
                     let api = api.clone();
                     async move {
-                        // Built from the committed blocks themselves. A block whose view can't be
-                        // built is skipped rather than ending the stream, which would close the
+                        // Built from the committed blocks themselves. Blocks whose views can't be
+                        // built are skipped rather than ending the stream, which would close the
                         // whole WebSocket session.
                         let views = api
                             .spawn_blocking_io(move |api| {
-                                let views = new_chain
-                                    .committed()
-                                    .blocks_iter()
-                                    .filter_map(|block| {
-                                        caller_view(&api, block.as_ref(), false, caller)
-                                            .and_then(|view| to_raw(&view))
-                                            .inspect_err(|err| {
-                                                let hash = block.hash();
-                                                tracing::error!(%hash, ?err, "failed to build newHeads block view");
-                                            })
-                                            .ok()
-                                    })
-                                    .map(Ok)
-                                    .collect::<Vec<_>>();
-                                Ok(views)
+                                let committed = new_chain.committed();
+                                // Read access is the same for every block, so it is checked once.
+                                Ok(read_access::readable_accounts(
+                                    api.provider(),
+                                    caller,
+                                    committed
+                                        .blocks_iter()
+                                        .flat_map(|block| block.senders().iter().copied()),
+                                )
+                                .map(|readable| {
+                                    committed
+                                        .blocks_iter()
+                                        .filter_map(|block| {
+                                            caller_view(&api, block.as_ref(), false, &readable)
+                                                .and_then(|view| to_raw(&view))
+                                                .inspect_err(|err| {
+                                                    let hash = block.hash();
+                                                    tracing::error!(%hash, ?err, "failed to build newHeads block view");
+                                                })
+                                                .ok()
+                                        })
+                                        .map(Ok)
+                                        .collect::<Vec<_>>()
+                                }))
                             })
                             .await
+                            .map_err(JsonRpcError::from)
+                            .and_then(|views| views.map_err(eyre_internal))
                             .unwrap_or_else(|err| {
-                                tracing::error!(?err, "newHeads block view task failed");
+                                tracing::error!(?err, "failed to build newHeads block views");
                                 Vec::new()
                             });
                         futures::stream::iter(views)
