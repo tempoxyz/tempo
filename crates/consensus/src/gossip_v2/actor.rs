@@ -59,7 +59,7 @@ use tempo_node::gossip_v2::{
     Delivery, Frame, PeerControl, PeerEvent, Session, TransportHandle, TransportSender, wire,
 };
 use tokio::{select, sync::mpsc};
-use tracing::debug;
+use tracing::{debug, field};
 
 use super::{
     CertificateError, CertificateMailbox, Marshal,
@@ -612,6 +612,7 @@ where
             PeerEvent::Down(peer) => {
                 if self.peers.remove(&peer).is_some() {
                     if self.parent.take_if(|parent| parent.peer == peer).is_some() {
+                        debug!(peer = %peer.peer_id, "parent disconnected");
                         self.metrics.parent_changed(false);
                     }
                     self.metrics.peers.set(self.peers.len() as i64);
@@ -797,7 +798,7 @@ where
             return;
         }
 
-        self.metrics.announced(round, now);
+        self.metrics.announced(round, peer.peer_id, now);
         self.follow_up(peer, now);
     }
 
@@ -877,6 +878,7 @@ where
             delivered: false,
             pushed: false,
         });
+        debug!(peer = %peer.peer_id, "grafted parent");
         self.metrics.grafts.inc();
         self.metrics.parent_changed(true);
     }
@@ -898,6 +900,7 @@ where
         let due = now + CHOKE_WITHIN;
         state.choke_due = Some(due);
         self.arm(due);
+        debug!(peer = %parent.peer.peer_id, "pruned parent");
         self.metrics.prunes.inc();
     }
 
@@ -931,6 +934,7 @@ where
                 if self.parent.take_if(|parent| parent.peer == peer).is_some() {
                     self.metrics.parent_changed(false);
                 }
+                debug!(peer = %peer.peer_id, "peer refused graft or stopped pushing");
                 self.metrics.choked.inc();
             }
             Choked::Prune => state.choke_due = None,
@@ -951,12 +955,14 @@ where
         }
 
         if pushed >= MAX_PUSHED_PEERS {
+            debug!(peer = %peer.peer_id, "refused graft");
             self.metrics.grafts_refused.inc();
             self.send(peer, &wire::Message::Choke);
             self.rotate();
             return;
         }
 
+        debug!(peer = %peer.peer_id, "accepted graft");
         state.link.push();
         state.waiting_since = None;
         state.pushed_ticket = self.next_pushed_ticket;
@@ -1011,6 +1017,7 @@ where
     fn stop_pushing(&mut self, peer: Session) {
         let state = self.peers.get_mut(&peer).expect("peer is connected");
         if state.link.stop() {
+            debug!(peer = %peer.peer_id, "stopped pushing");
             self.send(peer, &wire::Message::Choke);
             self.update_pushing_metric();
         }
@@ -1241,6 +1248,7 @@ where
         state.misses = state.misses.saturating_add(1);
         self.rescued_at = Some(now);
         self.arm(due);
+        debug!(peer = %peer.peer_id, %after, "requested late certificate");
         self.metrics.rescues.inc();
     }
 
@@ -1322,6 +1330,12 @@ where
         for state in self.peers.values_mut() {
             state.firsts = 0;
         }
+        debug!(
+            peer = %replacement.peer_id,
+            %replaced,
+            rescued,
+            "replaced slow parent",
+        );
         self.metrics.parent_changes.inc();
     }
 
@@ -1384,6 +1398,7 @@ where
             }
         }
 
+        debug!(%round, "published certificate");
         self.latest = Some(Published {
             round,
             certificate: wire::encode(&wire::Message::Finalization(certificate)),
@@ -1568,13 +1583,25 @@ where
 
         match result {
             Ok(()) => {
+                let now = self.context.current();
+                let announcement = pending.receipt.announcement;
+                debug!(
+                    peer = %pending.peer.peer_id,
+                    round = %pending.round,
+                    source = pending.receipt.source.as_str(),
+                    parent = self.parent.as_ref().map(|parent| field::display(parent.peer.peer_id)),
+                    announced_by = announcement.map(|first| field::display(first.peer)),
+                    since_announced = announcement
+                        .map(|first| field::debug(now.duration_since(first.at).unwrap_or_default())),
+                    "verified certificate",
+                );
                 self.metrics.verified(
                     pending.receipt,
                     pending.round,
                     self.parent
                         .as_ref()
                         .is_some_and(|parent| parent.peer == pending.peer),
-                    self.context.current(),
+                    now,
                 );
                 // A result from a retired session advances finality but doesn't
                 // count for or against the current parent.

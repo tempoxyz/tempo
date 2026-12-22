@@ -1,5 +1,6 @@
 use std::{collections::VecDeque, time::SystemTime};
 
+use alloy_primitives::B512;
 use commonware_consensus::types::Round;
 use commonware_runtime::{
     Metrics as RuntimeMetrics,
@@ -16,24 +17,37 @@ const TRACKED_ROUNDS: usize = 64;
 type SourceLabels = [(&'static str, &'static str); 1];
 
 impl Source {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Push => "push",
+            Self::Get => "get",
+        }
+    }
+
     fn labels(self) -> SourceLabels {
-        [(
-            "source",
-            match self {
-                Self::Push => "push",
-                Self::Get => "get",
-            },
-        )]
+        [("source", self.as_str())]
     }
 }
 
 /// Attribution stays with the certificate across verification retries and peer churn.
 #[derive(Clone, Copy)]
 pub(super) struct Receipt {
-    source: Source,
+    /// How the certificate reached this node.
+    pub(super) source: Source,
     /// The graft count identifies the current subscription even across a reconnect to the same peer.
     graft: u64,
-    announced_at: Option<SystemTime>,
+    /// The first eligible announcement of the round, if one came before the certificate.
+    pub(super) announcement: Option<Announcement>,
+}
+
+/// The first eligible announcement of a round.
+#[derive(Clone, Copy)]
+pub(super) struct Announcement {
+    round: Round,
+    /// The peer that announced the round.
+    pub(super) peer: B512,
+    /// When this node handled the announcement.
+    pub(super) at: SystemTime,
 }
 
 pub(super) struct Metrics {
@@ -42,7 +56,7 @@ pub(super) struct Metrics {
     certificates_received: CounterFamily<SourceLabels>,
     certificates_verified: CounterFamily<SourceLabels>,
     announcement_to_verified_seconds: Histogram,
-    announcements: VecDeque<(Round, SystemTime)>,
+    announcements: VecDeque<Announcement>,
     pub(super) peers: Gauge,
     pub(super) slots: Gauge,
     pub(super) quarantined: Gauge,
@@ -214,14 +228,18 @@ impl Metrics {
         self.parent_present.set(i64::from(present));
     }
 
-    pub(super) fn announced(&mut self, round: Round, now: SystemTime) {
-        if self.announcements.iter().any(|(r, _)| *r == round) {
+    pub(super) fn announced(&mut self, round: Round, peer: B512, now: SystemTime) {
+        if self.announcements.iter().any(|first| first.round == round) {
             return;
         }
         if self.announcements.len() == TRACKED_ROUNDS {
             self.announcements.pop_front();
         }
-        self.announcements.push_back((round, now));
+        self.announcements.push_back(Announcement {
+            round,
+            peer,
+            at: now,
+        });
     }
 
     pub(super) fn received(&self, source: Source, round: Round) -> Receipt {
@@ -231,10 +249,11 @@ impl Metrics {
         Receipt {
             source,
             graft: self.grafts.get(),
-            announced_at: self
+            announcement: self
                 .announcements
                 .iter()
-                .find_map(|(r, at)| (*r == round).then_some(*at)),
+                .find(|first| first.round == round)
+                .copied(),
         }
     }
 
@@ -256,10 +275,10 @@ impl Metrics {
             self.parent_last_verified_timestamp_seconds
                 .set(i64::try_from(seconds).unwrap_or(i64::MAX));
         }
-        if let Some(start) = receipt.announced_at {
+        if let Some(first) = receipt.announcement {
             self.announcement_to_verified_seconds
-                .observe_between(start, now);
+                .observe_between(first.at, now);
         }
-        self.announcements.retain(|(r, _)| *r > round);
+        self.announcements.retain(|first| first.round > round);
     }
 }
