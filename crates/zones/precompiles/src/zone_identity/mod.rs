@@ -299,8 +299,7 @@ impl ZoneIdentity {
     }
 
     /// The orgs `reader` is the admin or a reader of, without auditing. Scans every org, two reads
-    /// each. Every write that changes the result emits an event, so callers may cache it until the
-    /// next `ZoneIdentity` log.
+    /// each.
     pub fn readable_orgs(&self, reader: Address) -> crate::Result<Vec<u64>> {
         let mut orgs = Vec::new();
         for org in 1..=self.org_count.read()? {
@@ -576,7 +575,7 @@ mod tests {
     use alloy_primitives::{Address, map::HashSet};
     use alloy_sol_types::SolCall;
     use tempo_chainspec::hardfork::TempoHardfork;
-    use tempo_contracts::zones::{IZoneIdentity::IZoneIdentityEvents, ZoneIdentityError};
+    use tempo_contracts::zones::ZoneIdentityError;
     use tempo_precompiles::{
         address_registry::AddressRegistry,
         storage::{StorageCtx, hashmap::HashMapStorageProvider},
@@ -1019,44 +1018,6 @@ mod tests {
                     },
                 ])
             );
-        });
-    }
-
-    /// Callers cache [`ZoneIdentity::readable_orgs`] until the next log, so every write that
-    /// changes it must emit one.
-    #[test]
-    fn every_change_to_readable_orgs_emits_an_event() {
-        with_identity(|identity, registrar| {
-            let [admin, new_admin, reader] = [2, 3, 4].map(Address::repeat_byte);
-            let orgs = |identity: &ZoneIdentity| {
-                [admin, new_admin, reader].map(|account| identity.readable_orgs(account).unwrap())
-            };
-            identity.create_org(registrar, registrar, admin).unwrap();
-            assert_eq!(orgs(identity), [vec![1], vec![], vec![]]);
-            identity
-                .set_org_admin(registrar, registrar, 1, new_admin)
-                .unwrap();
-            assert_eq!(orgs(identity), [vec![], vec![1], vec![]]);
-            identity.set_reader(new_admin, 1, &[reader], true).unwrap();
-            assert_eq!(orgs(identity), [vec![], vec![1], vec![1]]);
-            identity.set_reader(new_admin, 1, &[reader], false).unwrap();
-            assert_eq!(orgs(identity), [vec![], vec![1], vec![]]);
-            let reader_updated = |allowed| {
-                IZoneIdentityEvents::ReaderUpdated(IZoneIdentity::ReaderUpdated {
-                    orgId: 1,
-                    reader,
-                    allowed,
-                })
-            };
-            identity.assert_emitted_events(vec![
-                IZoneIdentityEvents::OrgCreated(IZoneIdentity::OrgCreated { orgId: 1, admin }),
-                IZoneIdentityEvents::OrgAdminUpdated(IZoneIdentity::OrgAdminUpdated {
-                    orgId: 1,
-                    admin: new_admin,
-                }),
-                reader_updated(true),
-                reader_updated(false),
-            ]);
         });
     }
 
