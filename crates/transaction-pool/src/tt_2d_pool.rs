@@ -84,15 +84,6 @@ pub struct AA2dPool {
     /// Expiring nonce transactions, keyed by expiring nonce hash (always pending/independent).
     /// These use expiring nonce replay protection instead of sequential nonces.
     expiring_nonce_txs: B256Map<AA2dStoredTransaction>,
-    /// Expiring nonce transactions in eviction order.
-    ///
-    /// Regular 2D transactions use the pending and queued eviction maps.
-    /// Expiring nonce transactions are always pending but
-    /// are not stored in `by_id`, so they need a separate ordered index. Each
-    /// key carries the transaction and a priority snapshot. The first entry is
-    /// the expiring nonce transaction that should be evicted next:
-    /// lowest priority first, then newest submission first when priorities tie.
-    expiring_nonce_eviction_order: BTreeSet<ExpiringNonceEvictionKey>,
     /// Scratch buffer reused while processing nonce state updates.
     state_update_nonce_changes: HashMap<AASequenceId, u64>,
     /// Scratch buffer reused while processing included expiring nonce transactions.
@@ -111,7 +102,7 @@ pub struct AA2dPool {
     config: AA2dPoolConfig,
     /// Metrics for tracking pool statistics
     metrics: AA2dPoolMetrics,
-    /// Regular 2D transactions ordered by eviction priority.
+    /// Pooled transactions ordered by eviction priority.
     eviction_orders: EvictionOrders,
     /// Base fee used for transaction insertion and eviction-order priorities.
     base_fee: u64,
@@ -147,7 +138,6 @@ impl AA2dPool {
             by_id: Default::default(),
             by_hash: Default::default(),
             expiring_nonce_txs: Default::default(),
-            expiring_nonce_eviction_order: Default::default(),
             state_update_nonce_changes: Default::default(),
             state_update_included_expiring_nonce_hashes: Default::default(),
             slot_to_nonce_entry: Default::default(),
@@ -217,7 +207,7 @@ impl AA2dPool {
         self.eviction_orders.pending = pending.into_iter().collect();
         self.eviction_orders.queued = queued.into_iter().collect();
 
-        self.expiring_nonce_eviction_order = self
+        self.eviction_orders.expiring = self
             .expiring_nonce_txs
             .values()
             .map(|tx| ExpiringNonceEvictionKey::from_pending_with_base_fee(tx, self.base_fee))
@@ -548,7 +538,7 @@ impl AA2dPool {
 
         // Insert into expiring nonce map and by_hash
         expiring_nonce_entry.insert(pending_tx);
-        self.expiring_nonce_eviction_order.insert(eviction_key);
+        self.eviction_orders.expiring.insert(eviction_key);
         if let Some(slot) = transaction.transaction.expiring_nonce_slot() {
             let previous = self
                 .slot_to_nonce_entry
@@ -806,13 +796,14 @@ impl AA2dPool {
         let expiring_nonce_order = if base_fee == self.base_fee {
             // Keys that cannot pay the base fee sort first and are never yielded, so skip them.
             // Cloning is cheaper than collecting when there is nothing to skip.
-            match self.expiring_nonce_eviction_order.first() {
+            match self.eviction_orders.expiring.first() {
                 Some(first) if *first.priority() == Priority::None => self
-                    .expiring_nonce_eviction_order
+                    .eviction_orders
+                    .expiring
                     .range(EvictionOrderKey::new(Priority::Value(0), u64::MAX)..)
                     .cloned()
                     .collect(),
-                _ => self.expiring_nonce_eviction_order.clone(),
+                _ => self.eviction_orders.expiring.clone(),
             }
         } else {
             self.expiring_nonce_txs
@@ -1351,7 +1342,8 @@ impl AA2dPool {
             .map(|key| (key.tx_id, key.priority().clone(), key.submission_id()));
 
         let worst_expiring = self
-            .expiring_nonce_eviction_order
+            .eviction_orders
+            .expiring
             .first()
             .map(|key| (key.priority().clone(), key.submission_id()));
 
@@ -1452,12 +1444,12 @@ impl AA2dPool {
     /// Evicts the worst expiring nonce transaction.
     ///
     /// Use when eviction has selected the front of
-    /// `expiring_nonce_eviction_order`; this pops it directly instead of doing a
+    /// [`EvictionOrders::expiring`]; this pops it directly instead of doing a
     /// keyed removal.
     fn evict_worst_expiring_nonce_tx(
         &mut self,
     ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let eviction_key = self.expiring_nonce_eviction_order.pop_first()?;
+        let eviction_key = self.eviction_orders.expiring.pop_first()?;
         let pending_tx = self
             .expiring_nonce_txs
             .remove(&eviction_key.expiring_hash())?;
@@ -1475,7 +1467,8 @@ impl AA2dPool {
         expiring_hash: &B256,
     ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
         let pending_tx = self.expiring_nonce_txs.remove(expiring_hash)?;
-        self.expiring_nonce_eviction_order
+        self.eviction_orders
+            .expiring
             .remove(&pending_tx.eviction_key(self.base_fee));
         Some(self.remove_expiring_nonce_pending_tx(pending_tx))
     }
@@ -1696,15 +1689,16 @@ impl AA2dPool {
         );
         assert_eq!(
             self.expiring_nonce_txs.len(),
-            self.expiring_nonce_eviction_order.len(),
+            self.eviction_orders.expiring.len(),
             "expiring_nonce_txs.len() ({}) != expiring_nonce_eviction_order.len() ({})",
             self.expiring_nonce_txs.len(),
-            self.expiring_nonce_eviction_order.len()
+            self.eviction_orders.expiring.len()
         );
         // With the lengths equal, this means the order holds exactly the current keys.
         for (hash, tx) in &self.expiring_nonce_txs {
             assert!(
-                self.expiring_nonce_eviction_order
+                self.eviction_orders
+                    .expiring
                     .contains(&tx.eviction_key(self.base_fee)),
                 "Expiring nonce transaction {hash:?} not in its eviction order under its current key"
             );
@@ -1977,7 +1971,8 @@ impl AA2dPool {
                 "Expiring nonce tx {tx_hash:?} not in by_hash (expiring hash {hash:?})"
             );
             assert!(
-                self.expiring_nonce_eviction_order
+                self.eviction_orders
+                    .expiring
                     .iter()
                     .any(|key| key.expiring_hash() == *hash
                         && key.submission_id() == pending_tx.submission_id),
@@ -1989,7 +1984,7 @@ impl AA2dPool {
             );
         }
 
-        for key in &self.expiring_nonce_eviction_order {
+        for key in &self.eviction_orders.expiring {
             let expiring_hash = key.expiring_hash();
             let Some(pending_tx) = self.expiring_nonce_txs.get(&expiring_hash) else {
                 panic!("Expiring nonce eviction key {expiring_hash:?} not in expiring_nonce_txs");
@@ -2222,13 +2217,20 @@ impl PartialOrd for EvictionOrderKey {
     }
 }
 
-/// Eviction orders of the pooled regular 2D transactions.
+/// Eviction orders of the pooled transactions.
 #[derive(Debug, Default)]
 struct EvictionOrders {
-    /// Pending transactions ordered by eviction priority.
+    /// Pending regular 2D transactions ordered by eviction priority.
     pending: BTreeSet<EvictionKey>,
-    /// Queued transactions ordered by eviction priority.
+    /// Queued regular 2D transactions ordered by eviction priority.
     queued: BTreeSet<EvictionKey>,
+    /// Expiring nonce transactions in eviction order.
+    ///
+    /// Expiring nonce transactions are always pending but are not stored in `by_id`, so they
+    /// need a separate ordered index. Each key carries the transaction and a priority snapshot.
+    /// The first entry is the expiring nonce transaction that should be evicted next: lowest
+    /// priority first, then newest submission first when priorities tie.
+    expiring: BTreeSet<ExpiringNonceEvictionKey>,
 }
 
 impl EvictionOrders {
@@ -2262,7 +2264,7 @@ impl EvictionOrders {
     }
 }
 
-/// Ordering key for `AA2dPool::expiring_nonce_eviction_order`.
+/// Ordering key for [`EvictionOrders::expiring`].
 ///
 /// Expiring nonce transactions are not stored in `by_id` and therefore cannot
 /// use `AA2dTransactionId`. The key
@@ -6813,7 +6815,7 @@ mod tests {
 
         let best = pool.best_transactions();
 
-        assert_eq!(pool.expiring_nonce_eviction_order.len(), 4);
+        assert_eq!(pool.eviction_orders.expiring.len(), 4);
         assert_eq!(best.expiring_nonce_order.len(), 1);
         assert_eq!(best.map(|tx| *tx.hash()).collect::<Vec<_>>(), [valid_hash]);
     }
@@ -7848,7 +7850,7 @@ mod tests {
             "expiring_nonce_txs not cleaned up"
         );
         assert!(
-            pool.expiring_nonce_eviction_order.is_empty(),
+            pool.eviction_orders.expiring.is_empty(),
             "expiring_nonce_eviction_order not cleaned up"
         );
         assert!(
@@ -7933,13 +7935,14 @@ mod tests {
 
     fn assert_expiring_eviction_index_len(pool: &AA2dPool, len: usize) {
         assert_eq!(pool.expiring_nonce_txs.len(), len);
-        assert_eq!(pool.expiring_nonce_eviction_order.len(), len);
+        assert_eq!(pool.eviction_orders.expiring.len(), len);
         pool.assert_invariants();
     }
 
     fn assert_expiring_eviction_index_contains(pool: &AA2dPool, expiring_hash: B256) {
         assert!(
-            pool.expiring_nonce_eviction_order
+            pool.eviction_orders
+                .expiring
                 .iter()
                 .any(|key| key.expiring_hash() == expiring_hash),
             "expiring_nonce_eviction_order should contain {expiring_hash:?}"
@@ -7948,7 +7951,8 @@ mod tests {
 
     fn assert_expiring_eviction_index_missing(pool: &AA2dPool, expiring_hash: B256) {
         assert!(
-            pool.expiring_nonce_eviction_order
+            pool.eviction_orders
+                .expiring
                 .iter()
                 .all(|key| key.expiring_hash() != expiring_hash),
             "expiring_nonce_eviction_order should not contain {expiring_hash:?}"
