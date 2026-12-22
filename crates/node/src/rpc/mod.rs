@@ -491,7 +491,7 @@ where
         if full {
             for tx in block.body().transactions() {
                 if let Some(aa) = tx.as_aa() {
-                    aa.populate_key_id();
+                    aa.populate_secp256k1_key_id();
                 }
             }
         }

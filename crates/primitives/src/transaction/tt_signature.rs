@@ -2056,14 +2056,14 @@ pub(crate) mod tests {
     /// Only a secp256k1 access key is recovered. Other signatures name their key without a
     /// verification.
     #[test]
-    fn populate_key_id_only_recovers_secp256k1() {
+    fn populate_secp256k1_key_id_skips_other_signatures() {
         let tx = TempoTransaction::default();
         let user_address = Address::repeat_byte(0xDD);
         let digest = KeychainSignature::signing_hash(tx.signature_hash(), user_address);
         let populated = |signature: AccountSignature| {
             let keychain = KeychainSignature::new(user_address, signature);
             let signed = tx.clone().into_signed(TempoSignature::Keychain(keychain));
-            signed.populate_key_id();
+            signed.populate_secp256k1_key_id();
             signed.signature().as_keychain().unwrap().clone()
         };
         let named_key_id = |keychain: &KeychainSignature| {

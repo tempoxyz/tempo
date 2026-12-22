@@ -340,7 +340,7 @@ impl AASigned {
     ///
     /// Does nothing for other signature types, which name their key and serialize it unverified. A
     /// failed recovery caches nothing, and the transaction then serializes without `keyId`.
-    pub fn populate_key_id(&self) {
+    pub fn populate_secp256k1_key_id(&self) {
         if self
             .signature
             .as_keychain()
@@ -562,7 +562,7 @@ mod serde_impl {
                     Cow::Owned(TempoSignature::Keychain(keychain_signature))
                 }
                 None => {
-                    self.populate_key_id();
+                    self.populate_secp256k1_key_id();
                     Cow::Borrowed(&self.signature)
                 }
             };
