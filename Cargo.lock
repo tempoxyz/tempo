@@ -17304,7 +17304,6 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
- "url",
  "zeroize",
  "zone-precompiles",
  "zone-primitives",
