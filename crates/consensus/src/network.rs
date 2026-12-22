@@ -50,12 +50,6 @@ pub(crate) fn max_message_size(max_participants: NonZeroU32) -> u32 {
     ])
 }
 
-/// Upgrades consensus p2p connections to authenticated, encrypted streams.
-type Upgrader = SakeCups<PublicKey, ChaCha20Poly1305>;
-
-/// The handshake configuration every consensus peer is tracked under.
-type Entry = cups::Entry<sake::Keyed<PublicKey, X25519>>;
-
 /// Pins the v2026.9.0 wire protocol (SAKE V0, CUPS V0) so that validators on
 /// either commonware release can talk during a rolling upgrade. Versions are
 /// not negotiated: moving to V1 needs every validator to switch together.
@@ -63,7 +57,10 @@ fn p2p_upgrader(
     signing_key: PrivateKey,
     synchrony_bound: std::time::Duration,
     max_handshake_age: std::time::Duration,
-) -> (Upgrader, Entry) {
+) -> (
+    SakeCups<PublicKey, ChaCha20Poly1305>,
+    cups::Entry<sake::Keyed<PublicKey, X25519>>,
+) {
     let upgrader = SakeCups::new(Sake::new(
         sake::Identity::new(signing_key.public_key()).with::<Blake3>(signing_key, X25519),
         synchrony_bound,
@@ -82,9 +79,9 @@ pub(crate) async fn instantiate(
     signing_key: PrivateKey,
     max_message_size: u32,
 ) -> eyre::Result<(
-    lookup::Network<commonware_runtime::tokio::Context, Upgrader>,
+    lookup::Network<commonware_runtime::tokio::Context, SakeCups<PublicKey, ChaCha20Poly1305>>,
     lookup::Oracle<PublicKey, SakeCupsSuite>,
-    Entry,
+    cups::Entry<sake::Keyed<PublicKey, X25519>>,
 )> {
     // TODO: Find out why `union_unique` should be used. This is the only place
     // where `NAMESPACE` is used at all. We follow alto's example for now.
