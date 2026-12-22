@@ -24,7 +24,7 @@ pub const FUZZ_REJECT: FuzzStatus = 0;
 pub const FUZZ_ACCEPT: FuzzStatus = 1;
 
 /// The version of these types' encoding, reported in [`TempoHarnessCapabilities`].
-pub const TYPED_HARNESS_SCHEMA_VERSION: u32 = 7;
+pub const TYPED_HARNESS_SCHEMA_VERSION: u32 = 8;
 
 /// Why an input, or part of it, did not execute.
 #[repr(u8)]
@@ -288,8 +288,14 @@ impl Counts {
 pub struct Violation {
     /// The check's ID, owned only once deserialized.
     pub id: Cow<'static, str>,
+    /// What broke it, such as a token or a call.
     pub subject: String,
+    /// How it broke.
     pub detail: String,
+    /// The accounts the subject and then the detail name, each once.
+    pub accounts: Vec<Address>,
+    /// The function the subject called, `None` unless it is a call. Owned only once deserialized.
+    pub function: Option<Cow<'static, str>>,
 }
 
 impl Display for Violation {
