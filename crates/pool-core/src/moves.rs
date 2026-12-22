@@ -1,22 +1,41 @@
 //! Changing one lane together with its transactions' places in the subpools.
 
 use crate::{lane::*, spec::*, subpool::*};
+use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
 
-pub open spec fn pooled<Address>(entry: LaneTx<Address>) -> PooledTx<Address> {
-    PooledTx { tx: entry.tx, id: entry.id }
+pub open spec fn pooled<SequenceId, Address, T>(entry: LaneTx<SequenceId, Address, T>) -> PooledTx<Address, T> {
+    entry.stored.pooled
+}
+
+pub open spec fn is_keyed<SequenceId, Address, T>(l: SequenceId, txs: Seq<LaneTx<SequenceId, Address, T>>) -> bool {
+    forall|i: int| 0 <= i < txs.len() ==> (#[trigger] txs[i]).stored.key == TxKey::Lane(l, txs[i].nonce)
+}
+
+/// Of the pending transactions of the lane, the one with its next nonce is noted as ready.
+pub open spec fn is_noted<SequenceId, Address, T>(pending: Subpool<SequenceId, Address, T>, l: SequenceId, next: u64) -> bool {
+    forall|n: u64| #[trigger]
+        pending.ready().contains(TxKey::Lane(l, n)) <==> n == next && pending@.contains_key(TxKey::Lane(l, n))
+}
+
+pub open spec fn same_ready_outside<SequenceId>(a: Set<TxKey<SequenceId>>, b: Set<TxKey<SequenceId>>, l: SequenceId) -> bool {
+    forall|key: TxKey<SequenceId>|
+        #![trigger a.contains(key)]
+        #![trigger b.contains(key)]
+        !in_lane(key, l) ==> (a.contains(key) <==> b.contains(key))
 }
 
 /// Of the lane, the map has exactly the transactions at these positions.
 #[verifier::opaque]
-pub open spec fn holds<SequenceId, Address>(
-    map: Map<TxKey<SequenceId>, PooledTx<Address>>,
+pub open spec fn holds<SequenceId, Address, T>(
+    map: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
     l: SequenceId,
-    txs: Seq<LaneTx<Address>>,
+    txs: Seq<LaneTx<SequenceId, Address, T>>,
     positions: spec_fn(int) -> bool,
 ) -> bool {
+    &&& is_keyed(l, txs)
     &&& forall|n: u64| #[trigger] map.contains_key(TxKey::Lane(l, n)) ==> has_nonce(txs, n)
     &&& forall|i: int| 0 <= i < txs.len() ==> (map.contains_key(TxKey::Lane(l, (#[trigger] txs[i]).nonce))
         <==> positions(i))
@@ -25,10 +44,10 @@ pub open spec fn holds<SequenceId, Address>(
     )
 }
 
-pub proof fn lemma_holds<SequenceId, Address>(
-    map: Map<TxKey<SequenceId>, PooledTx<Address>>,
+pub proof fn lemma_holds<SequenceId, Address, T>(
+    map: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
     l: SequenceId,
-    txs: Seq<LaneTx<Address>>,
+    txs: Seq<LaneTx<SequenceId, Address, T>>,
     a: spec_fn(int) -> bool,
     b: spec_fn(int) -> bool,
 )
@@ -41,15 +60,16 @@ pub proof fn lemma_holds<SequenceId, Address>(
     reveal(holds);
 }
 
-pub proof fn lemma_holds_at<SequenceId, Address>(
-    map: Map<TxKey<SequenceId>, PooledTx<Address>>,
+pub proof fn lemma_holds_at<SequenceId, Address, T>(
+    map: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
     l: SequenceId,
-    txs: Seq<LaneTx<Address>>,
+    txs: Seq<LaneTx<SequenceId, Address, T>>,
     positions: spec_fn(int) -> bool,
 )
     requires
         holds(map, l, txs, positions),
     ensures
+        is_keyed(l, txs),
         forall|i: int| 0 <= i < txs.len() ==> (map.contains_key(TxKey::Lane(l, (#[trigger] txs[i]).nonce))
             <==> positions(i)),
         forall|i: int| 0 <= i < txs.len() && positions(i) ==> map[TxKey::Lane(l, (#[trigger] txs[i]).nonce)]
@@ -58,10 +78,10 @@ pub proof fn lemma_holds_at<SequenceId, Address>(
     reveal(holds);
 }
 
-pub open spec fn has_range<SequenceId, Address>(
-    map: Map<TxKey<SequenceId>, PooledTx<Address>>,
+pub open spec fn has_range<SequenceId, Address, T>(
+    map: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
     l: SequenceId,
-    txs: Seq<LaneTx<Address>>,
+    txs: Seq<LaneTx<SequenceId, Address, T>>,
     start: int,
     end: int,
 ) -> bool {
@@ -72,9 +92,9 @@ pub open spec fn in_lane<SequenceId>(key: TxKey<SequenceId>, l: SequenceId) -> b
     key matches TxKey::Lane(other, _) && other == l
 }
 
-pub open spec fn same_outside<SequenceId, Address>(
-    a: Map<TxKey<SequenceId>, PooledTx<Address>>,
-    b: Map<TxKey<SequenceId>, PooledTx<Address>>,
+pub open spec fn same_outside<SequenceId, Address, T>(
+    a: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
+    b: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
     l: SequenceId,
 ) -> bool {
     forall|key: TxKey<SequenceId>|
@@ -85,7 +105,7 @@ pub open spec fn same_outside<SequenceId, Address>(
 }
 
 /// Nonces in a lane are distinct.
-pub proof fn lemma_listed<SequenceId, Address>(l: SequenceId, txs: Seq<LaneTx<Address>>, start: int, end: int)
+pub proof fn lemma_listed<SequenceId, Address, T>(l: SequenceId, txs: Seq<LaneTx<SequenceId, Address, T>>, start: int, end: int)
     requires
         is_sorted(txs),
         0 <= start,
@@ -118,13 +138,13 @@ pub proof fn lemma_listed<SequenceId, Address>(l: SequenceId, txs: Seq<LaneTx<Ad
     }
 }
 
-pub proof fn lemma_shifted<SequenceId, Address>(
-    from: Map<TxKey<SequenceId>, PooledTx<Address>>,
-    from_after: Map<TxKey<SequenceId>, PooledTx<Address>>,
-    to: Map<TxKey<SequenceId>, PooledTx<Address>>,
-    to_after: Map<TxKey<SequenceId>, PooledTx<Address>>,
+pub proof fn lemma_shifted<SequenceId, Address, T>(
+    from: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
+    from_after: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
+    to: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
+    to_after: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
     l: SequenceId,
-    txs: Seq<LaneTx<Address>>,
+    txs: Seq<LaneTx<SequenceId, Address, T>>,
     start: int,
     end: int,
     from_positions: spec_fn(int) -> bool,
@@ -168,10 +188,10 @@ pub proof fn lemma_shifted<SequenceId, Address>(
 }
 
 /// The lane loses a transaction, and so does the map if it had it.
-pub proof fn lemma_range_remove<SequenceId, Address>(
-    map: Map<TxKey<SequenceId>, PooledTx<Address>>,
+pub proof fn lemma_range_remove<SequenceId, Address, T>(
+    map: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
     l: SequenceId,
-    txs: Seq<LaneTx<Address>>,
+    txs: Seq<LaneTx<SequenceId, Address, T>>,
     index: int,
     start: int,
     end: int,
@@ -216,7 +236,7 @@ pub proof fn lemma_range_remove<SequenceId, Address>(
 }
 
 /// A lane without one of its transactions.
-pub proof fn lemma_lane_remove<Address>(before: Lane<Address>, txs: Seq<LaneTx<Address>>, index: int)
+pub proof fn lemma_lane_remove<SequenceId, Address, T>(before: Lane<SequenceId, Address, T>, txs: Seq<LaneTx<SequenceId, Address, T>>, index: int)
     requires
         before.wf(),
         0 <= index < before.txs.len(),
@@ -273,33 +293,36 @@ pub proof fn lemma_lane_remove<Address>(before: Lane<Address>, txs: Seq<LaneTx<A
 }
 
 /// The subpools have the lane's transactions on the right side.
-pub open spec fn is_split<SequenceId, Address>(
-    pending: Map<TxKey<SequenceId>, PooledTx<Address>>,
-    queued: Map<TxKey<SequenceId>, PooledTx<Address>>,
+pub open spec fn is_split<SequenceId, Address, T>(
+    pending: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
+    queued: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
     l: SequenceId,
-    lane: Lane<Address>,
+    lane: Lane<SequenceId, Address, T>,
 ) -> bool {
     &&& has_range(pending, l, lane.txs@, 0, lane.pending as int)
     &&& has_range(queued, l, lane.txs@, lane.pending as int, lane.txs.len() as int)
 }
 
 /// Takes a transaction out of its lane and subpool, and queues the ones it leaves stranded.
-pub fn take<SequenceId: Copy, Address>(
-    pending: &mut Subpool<SequenceId, Address>,
-    queued: &mut Subpool<SequenceId, Address>,
+pub fn take<SequenceId: Copy, Address, T>(
+    pending: &mut Subpool<SequenceId, Address, T>,
+    queued: &mut Subpool<SequenceId, Address, T>,
     l: SequenceId,
-    lane: &mut Lane<Address>,
+    lane: &mut Lane<SequenceId, Address, T>,
     index: usize,
     base_fee: u64,
-) -> (gone: LaneTx<Address>)
+) -> (gone: LaneTx<SequenceId, Address, T>)
     requires
         old(pending).wf(base_fee),
         old(queued).wf(base_fee),
         ids_distinct(old(pending)@, old(queued)@),
         old(lane).wf(),
         is_split(old(pending)@, old(queued)@, l, *old(lane)),
+        is_noted(*old(pending), l, old(lane).nonce),
         index < old(lane).txs.len(),
     ensures
+        is_noted(*final(pending), l, final(lane).nonce),
+        same_ready_outside(old(pending).ready(), final(pending).ready(), l),
         final(pending).wf(base_fee),
         final(queued).wf(base_fee),
         final(lane).wf(),
@@ -312,7 +335,7 @@ pub fn take<SequenceId: Copy, Address>(
 {
     let ghost whole = *lane;
     let gone = lane.txs.remove(index);
-    let key = TxKey::Lane(l, gone.nonce);
+    let ghost key = TxKey::Lane(l, gone.nonce);
     let count = lane.pending;
     let ghost pending_rest = pending@.remove(key);
     let ghost queued_rest = queued@.remove(key);
@@ -328,7 +351,7 @@ pub fn take<SequenceId: Copy, Address>(
         }
     }
     if index < count {
-        pending.remove(key, &gone.tx, gone.id, base_fee);
+        pending.remove(&gone.stored, base_fee);
         lane.pending = lane.count_pending(index);
         proof {
             assert(queued_rest =~= queued@) by {
@@ -351,7 +374,7 @@ pub fn take<SequenceId: Copy, Address>(
             }
             lemma_holds_at(pending_rest, l, lane.txs@, pending_before);
         }
-        shift(pending, queued, l, &lane.txs, lane.pending, count - 1, base_fee);
+        shift(pending, queued, l, &lane.txs, lane.pending, count - 1, lane.nonce, base_fee);
         proof {
             lemma_shifted(
                 pending_rest,
@@ -368,9 +391,12 @@ pub fn take<SequenceId: Copy, Address>(
             assert(is_split(pending@, queued@, l, *lane)) by {
                 reveal(holds);
             }
+            assert(is_noted(*pending, l, lane.nonce)) by {
+                reveal(is_shifted);
+            }
         }
     } else {
-        queued.remove(key, &gone.tx, gone.id, base_fee);
+        queued.remove(&gone.stored, base_fee);
         lane.pending = lane.count_pending(count);
         proof {
             assert(pending_rest =~= pending@) by {
@@ -388,11 +414,11 @@ pub fn take<SequenceId: Copy, Address>(
 }
 
 /// A lane with a transaction added at its position, or replaced.
-pub proof fn lemma_lane_place<Address>(
-    before: Lane<Address>,
-    txs: Seq<LaneTx<Address>>,
+pub proof fn lemma_lane_place<SequenceId, Address, T>(
+    before: Lane<SequenceId, Address, T>,
+    txs: Seq<LaneTx<SequenceId, Address, T>>,
     index: int,
-    placed: LaneTx<Address>,
+    placed: LaneTx<SequenceId, Address, T>,
     replaces: bool,
     next: u64,
 )
@@ -480,13 +506,13 @@ pub proof fn lemma_lane_place<Address>(
     }
 }
 
-pub proof fn lemma_range_place<SequenceId, Address>(
-    map: Map<TxKey<SequenceId>, PooledTx<Address>>,
+pub proof fn lemma_range_place<SequenceId, Address, T>(
+    map: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
     l: SequenceId,
-    before: Lane<Address>,
-    txs: Seq<LaneTx<Address>>,
+    before: Lane<SequenceId, Address, T>,
+    txs: Seq<LaneTx<SequenceId, Address, T>>,
     index: int,
-    placed: LaneTx<Address>,
+    placed: LaneTx<SequenceId, Address, T>,
     replaces: bool,
     start: int,
     end: int,
@@ -494,6 +520,7 @@ pub proof fn lemma_range_place<SequenceId, Address>(
     requires
         is_sorted(before.txs@),
         is_sorted(txs),
+        placed.stored.key == TxKey::Lane(l, placed.nonce),
         has_range(map, l, before.txs@, start, end),
         0 <= index < txs.len(),
         txs[index] == placed,
@@ -544,9 +571,9 @@ pub proof fn lemma_range_place<SequenceId, Address>(
 }
 
 /// These are the nonces of the transactions at these positions, in order.
-pub open spec fn lists_nonces<Address>(
+pub open spec fn lists_nonces<SequenceId, Address, T>(
     nonces: Seq<u64>,
-    txs: Seq<LaneTx<Address>>,
+    txs: Seq<LaneTx<SequenceId, Address, T>>,
     positions: spec_fn(int) -> bool,
 ) -> bool {
     &&& forall|i: int, j: int| 0 <= i < j < nonces.len() ==> nonces[i] < nonces[j]
@@ -554,50 +581,76 @@ pub open spec fn lists_nonces<Address>(
     &&& forall|n: u64| #[trigger] nonces.contains(n) ==> has_nonce(txs, n)
 }
 
-/// Lists the nonces from start up to end after the ones already listed.
-pub fn list_nonces<Address>(
-    nonces: &mut Vec<u64>,
-    txs: &Vec<LaneTx<Address>>,
+/// These are transactions of the lane.
+pub open spec fn is_from<SequenceId, Address, T>(
+    listed: Seq<Arc<Stored<SequenceId, Address, T>>>,
+    txs: Seq<LaneTx<SequenceId, Address, T>>,
+) -> bool {
+    forall|i: int| 0 <= i < listed.len() ==> exists|j: int| 0 <= j < txs.len() && (#[trigger] txs[j]).stored
+        == #[trigger] listed[i]
+}
+
+/// Lists the transactions from start up to end after the ones already listed.
+pub fn list_range<SequenceId, Address, T>(
+    listed: &mut Vec<Arc<Stored<SequenceId, Address, T>>>,
+    txs: &Vec<LaneTx<SequenceId, Address, T>>,
     start: usize,
     end: usize,
+    Ghost(l): Ghost<SequenceId>,
     Ghost(positions): Ghost<spec_fn(int) -> bool>,
 )
     requires
         is_sorted(txs@),
+        is_keyed(l, txs@),
         end <= txs.len(),
-        lists_nonces(old(nonces)@, txs@, positions),
+        is_from(old(listed)@, txs@),
+        lists_nonces(nonces_of(old(listed)@), txs@, positions),
         forall|i: int| #[trigger] positions(i) ==> i < start,
     ensures
-        lists_nonces(final(nonces)@, txs@, |i: int| positions(i) || start <= i < end),
+        is_from(final(listed)@, txs@),
+        lists_nonces(nonces_of(final(listed)@), txs@, |i: int| positions(i) || start <= i < end),
 {
     let mut next = start;
     while next < end
         invariant
             is_sorted(txs@),
+            is_keyed(l, txs@),
             start <= next,
             next <= end || next == start,
             end <= txs.len(),
-            lists_nonces(nonces@, txs@, |i: int| positions(i) || start <= i < next),
+            is_from(listed@, txs@),
+            lists_nonces(nonces_of(listed@), txs@, |i: int| positions(i) || start <= i < next),
             forall|i: int| #[trigger] positions(i) ==> i < start,
         decreases end - next,
     {
-        let ghost before = nonces@;
-        let nonce = txs[next].nonce;
-        nonces.push(nonce);
+        let ghost before = nonces_of(listed@);
+        let ghost nonce = txs[next as int].nonce;
+        let ghost listed_before = listed@;
+        listed.push(txs[next].stored.clone());
         proof {
+            let nonces = nonces_of(listed@);
+            assert(nonces =~= before.push(nonce));
+            assert forall|i: int| 0 <= i < listed.len() implies exists|j: int| 0 <= j < txs.len() && (#[trigger] txs@[j]).stored
+                == #[trigger] listed@[i] by {
+                if i < listed_before.len() {
+                    assert(listed@[i] == listed_before[i]);
+                } else {
+                    assert(txs@[next as int].stored == listed@[i]);
+                }
+            }
             assert forall|i: int| 0 <= i < before.len() implies #[trigger] before[i] < nonce by {
                 assert(before.contains(before[i]));
                 let j = choose|j: int| 0 <= j < txs.len() && (#[trigger] txs@[j]).nonce == before[i];
                 assert(before.contains(txs@[j].nonce));
                 assert(txs@[j].nonce < txs@[next as int].nonce);
             }
-            assert forall|n: u64| #[trigger] nonces@.contains(n) <==> before.contains(n) || n == nonce by {
+            assert forall|n: u64| #[trigger] nonces.contains(n) <==> before.contains(n) || n == nonce by {
                 if before.contains(n) {
                     let i = before.index_of(n);
-                    assert(nonces@[i] == n);
+                    assert(nonces[i] == n);
                 }
                 if n == nonce {
-                    assert(nonces@[before.len() as int] == n);
+                    assert(nonces[before.len() as int] == n);
                 }
             }
             assert forall|i: int| 0 <= i < txs.len() && i != next implies (#[trigger] txs@[i]).nonce != nonce by {
@@ -613,17 +666,69 @@ pub fn list_nonces<Address>(
     }
 }
 
-pub open spec fn ids_below<SequenceId, Address>(map: Map<TxKey<SequenceId>, PooledTx<Address>>, id: u64) -> bool {
+/// Changes the lane's next nonce, and which of its pending transactions is noted as ready.
+pub fn point<SequenceId: Copy, Address, T>(
+    pending: &mut Subpool<SequenceId, Address, T>,
+    Ghost(l): Ghost<SequenceId>,
+    lane: &mut Lane<SequenceId, Address, T>,
+    next: u64,
+    base_fee: u64,
+)
+    requires
+        old(pending).wf(base_fee),
+        is_sorted(old(lane).txs@),
+        old(lane).pending <= old(lane).txs.len(),
+        has_range(old(pending)@, l, old(lane).txs@, 0, old(lane).pending as int),
+        forall|n: u64| #[trigger]
+            old(pending).ready().contains(TxKey::Lane(l, n)) ==> n == old(lane).nonce,
+        old(lane).nonce == next ==> is_noted(*old(pending), l, next),
+    ensures
+        final(pending).wf(base_fee),
+        final(pending)@ == old(pending)@,
+        final(lane).nonce == next,
+        final(lane).txs == old(lane).txs,
+        final(lane).pending == old(lane).pending,
+        is_noted(*final(pending), l, next),
+        same_ready_outside(old(pending).ready(), final(pending).ready(), l),
+{
+    if lane.nonce == next {
+        return ;
+    }
+    proof {
+        lemma_holds_at(pending@, l, lane.txs@, |i: int| 0 <= i < lane.pending);
+        assert(forall|n: u64| #[trigger] pending@.contains_key(TxKey::Lane(l, n)) ==> has_nonce(lane.txs@, n)) by {
+            reveal(holds);
+        }
+        pending.lemma_ready(base_fee);
+        assert forall|n: u64| #[trigger] pending@.contains_key(TxKey::Lane(l, n)) implies exists|i: int| 0 <= i
+            < lane.pending && (#[trigger] lane.txs@[i]).nonce == n by {
+            let i = choose|i: int| 0 <= i < lane.txs.len() && (#[trigger] lane.txs@[i]).nonce == n;
+            assert(pending@.contains_key(TxKey::Lane(l, lane.txs@[i].nonce)));
+        }
+    }
+    let (index, found) = lane.find(lane.nonce);
+    if found && index < lane.pending {
+        pending.mark(&lane.txs[index].stored, false, base_fee);
+    }
+    assert(forall|n: u64| !#[trigger] pending.ready().contains(TxKey::Lane(l, n)));
+    let (index, found) = lane.find(next);
+    if found && index < lane.pending {
+        pending.mark(&lane.txs[index].stored, true, base_fee);
+    }
+    lane.nonce = next;
+}
+
+pub open spec fn ids_below<SequenceId, Address, T>(map: Map<TxKey<SequenceId>, PooledTx<Address, T>>, id: u64) -> bool {
     forall|key: TxKey<SequenceId>| #[trigger] map.contains_key(key) ==> map[key].id < id
 }
 
-pub proof fn lemma_ids_shifted<SequenceId, Address>(
-    from: Map<TxKey<SequenceId>, PooledTx<Address>>,
-    from_after: Map<TxKey<SequenceId>, PooledTx<Address>>,
-    to: Map<TxKey<SequenceId>, PooledTx<Address>>,
-    to_after: Map<TxKey<SequenceId>, PooledTx<Address>>,
+pub proof fn lemma_ids_shifted<SequenceId, Address, T>(
+    from: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
+    from_after: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
+    to: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
+    to_after: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
     l: SequenceId,
-    txs: Seq<LaneTx<Address>>,
+    txs: Seq<LaneTx<SequenceId, Address, T>>,
     start: int,
     end: int,
     from_positions: spec_fn(int) -> bool,
@@ -657,15 +762,15 @@ pub proof fn lemma_ids_shifted<SequenceId, Address>(
 
 /// Given a lane whose transaction at this position is in neither subpool, and of the others the
 /// ones before from are in pending, puts them all where they belong.
-fn connect<SequenceId: Copy, Address>(
-    pending: &mut Subpool<SequenceId, Address>,
-    queued: &mut Subpool<SequenceId, Address>,
+fn connect<SequenceId: Copy, Address, T>(
+    pending: &mut Subpool<SequenceId, Address, T>,
+    queued: &mut Subpool<SequenceId, Address, T>,
     l: SequenceId,
-    lane: &Lane<Address>,
+    lane: &Lane<SequenceId, Address, T>,
     index: usize,
     from: usize,
     base_fee: u64,
-) -> (promoted: Vec<u64>)
+) -> (promoted: Vec<Arc<Stored<SequenceId, Address, T>>>)
     requires
         old(pending).wf(base_fee),
         old(queued).wf(base_fee),
@@ -673,8 +778,9 @@ fn connect<SequenceId: Copy, Address>(
         lane.wf(),
         index < lane.txs.len(),
         from <= lane.pending,
-        ids_below(old(pending)@, lane.txs@[index as int].id),
-        ids_below(old(queued)@, lane.txs@[index as int].id),
+        is_noted(*old(pending), l, lane.nonce),
+        ids_below(old(pending)@, lane.txs@[index as int].stored.pooled.id),
+        ids_below(old(queued)@, lane.txs@[index as int].stored.pooled.id),
         holds(old(pending)@, l, lane.txs@, |i: int| i != index && 0 <= i < from),
         holds(old(queued)@, l, lane.txs@, |i: int| i != index && from <= i < lane.txs.len()),
     ensures
@@ -683,9 +789,11 @@ fn connect<SequenceId: Copy, Address>(
         is_split(final(pending)@, final(queued)@, l, *lane),
         same_outside(old(pending)@, final(pending)@, l),
         same_outside(old(queued)@, final(queued)@, l),
-        lists_nonces(promoted@, lane.txs@, |i: int| i != index && from <= i < lane.pending),
+        is_noted(*final(pending), l, lane.nonce),
+        same_ready_outside(old(pending).ready(), final(pending).ready(), l),
+        is_from(promoted@, lane.txs@),
+        lists_nonces(nonces_of(promoted@), lane.txs@, |i: int| i != index && from <= i < lane.pending),
 {
-    let key = TxKey::Lane(l, lane.txs[index].nonce);
     let ghost pending_rest = pending@;
     let ghost queued_rest = queued@;
     let before_end = if index < lane.pending { index } else { lane.pending };
@@ -698,7 +806,7 @@ fn connect<SequenceId: Copy, Address>(
         lemma_holds(pending_rest, l, lane.txs@, |i: int| i != index && 0 <= i < from, pending_0);
         lemma_holds_at(queued_rest, l, lane.txs@, queued_0);
     }
-    shift(queued, pending, l, &lane.txs, from, before_end, base_fee);
+    shift(queued, pending, l, &lane.txs, from, before_end, lane.nonce, base_fee);
     let ghost queued_1 = |i: int| queued_0(i) && !(from <= i < before_end);
     let ghost pending_1 = |i: int| pending_0(i) || from <= i < before_end;
     let ghost pending_mid = pending@;
@@ -727,12 +835,15 @@ fn connect<SequenceId: Copy, Address>(
             before_end as int,
             queued_0,
         );
-        assert(ids_below(queued_rest, lane.txs@[index as int].id));
+        assert(ids_below(queued_rest, lane.txs@[index as int].stored.pooled.id));
         lemma_holds(queued_mid, l, lane.txs@, |i: int| queued_0(i) && !(from <= i < before_end), queued_1);
         lemma_holds(pending_mid, l, lane.txs@, |i: int| pending_0(i) || from <= i < before_end, pending_1);
         lemma_holds_at(queued_mid, l, lane.txs@, queued_1);
+        assert(is_noted(*pending, l, lane.nonce)) by {
+            reveal(is_shifted);
+        }
     }
-    shift(queued, pending, l, &lane.txs, after_start, lane.pending, base_fee);
+    shift(queued, pending, l, &lane.txs, after_start, lane.pending, lane.nonce, base_fee);
     proof {
         lemma_shifted(
             queued_mid,
@@ -757,19 +868,22 @@ fn connect<SequenceId: Copy, Address>(
             lane.pending as int,
             queued_1,
         );
-        assert(ids_below(queued_mid, lane.txs@[index as int].id));
+        assert(ids_below(queued_mid, lane.txs@[index as int].stored.pooled.id));
         lemma_holds_at(queued@, l, lane.txs@, |i: int| queued_1(i) && !(after_start <= i < lane.pending));
         lemma_holds_at(pending@, l, lane.txs@, |i: int| pending_1(i) || after_start <= i < lane.pending);
         assert(!pending@.contains_key(TxKey::Lane(l, lane.txs@[index as int].nonce)));
         assert(!queued@.contains_key(TxKey::Lane(l, lane.txs@[index as int].nonce)));
+        assert(is_noted(*pending, l, lane.nonce)) by {
+            reveal(is_shifted);
+        }
     }
     let ghost pending_2 = pending@;
     let ghost queued_2 = queued@;
     let placed = &lane.txs[index];
     if index < lane.pending {
-        pending.insert(key, &placed.tx, placed.id, base_fee);
+        pending.insert(&placed.stored, placed.nonce == lane.nonce, base_fee);
     } else {
-        queued.insert(key, &placed.tx, placed.id, base_fee);
+        queued.insert(&placed.stored, false, base_fee);
     }
     proof {
         lemma_positions_insert(pending_2, pending@, l, lane.txs@, index as int, index < lane.pending, |i: int|
@@ -781,29 +895,31 @@ fn connect<SequenceId: Copy, Address>(
         }
     }
     let mut promoted = Vec::new();
-    list_nonces(&mut promoted, &lane.txs, from, before_end, Ghost(|i: int| false));
-    list_nonces(&mut promoted, &lane.txs, after_start, lane.pending, Ghost(|i: int| false || from <= i < before_end));
+    list_range(&mut promoted, &lane.txs, from, before_end, Ghost(l), Ghost(|i: int| false));
+    list_range(&mut promoted, &lane.txs, after_start, lane.pending, Ghost(l), Ghost(|i: int| false || from <= i < before_end));
     promoted
 }
 
 /// Puts a transaction in its lane at this position, and moves the ones it connects to pending.
-pub fn place<SequenceId: Copy, Address>(
-    pending: &mut Subpool<SequenceId, Address>,
-    queued: &mut Subpool<SequenceId, Address>,
+pub fn place<SequenceId: Copy, Address, T>(
+    pending: &mut Subpool<SequenceId, Address, T>,
+    queued: &mut Subpool<SequenceId, Address, T>,
     l: SequenceId,
-    lane: &mut Lane<Address>,
+    lane: &mut Lane<SequenceId, Address, T>,
     index: usize,
     replaces: bool,
     next: u64,
-    placed: LaneTx<Address>,
+    placed: LaneTx<SequenceId, Address, T>,
     base_fee: u64,
-) -> (promoted: Vec<u64>)
+) -> (promoted: Vec<Arc<Stored<SequenceId, Address, T>>>)
     requires
         old(pending).wf(base_fee),
         old(queued).wf(base_fee),
         ids_distinct(old(queued)@, old(pending)@),
-        ids_below(old(pending)@, placed.id),
-        ids_below(old(queued)@, placed.id),
+        ids_below(old(pending)@, placed.stored.pooled.id),
+        ids_below(old(queued)@, placed.stored.pooled.id),
+        placed.stored.key == TxKey::Lane(l, placed.nonce),
+        is_noted(*old(pending), l, old(lane).nonce),
         old(lane).wf(),
         old(lane).nonce <= next,
         is_split(old(pending)@, old(queued)@, l, *old(lane)),
@@ -825,8 +941,11 @@ pub fn place<SequenceId: Copy, Address>(
         is_split(final(pending)@, final(queued)@, l, *final(lane)),
         same_outside(old(pending)@, final(pending)@, l),
         same_outside(old(queued)@, final(queued)@, l),
+        is_noted(*final(pending), l, next),
+        same_ready_outside(old(pending).ready(), final(pending).ready(), l),
+        is_from(promoted@, final(lane).txs@),
         lists_nonces(
-            promoted@,
+            nonces_of(promoted@),
             final(lane).txs@,
             |i: int|
                 i != index && i < final(lane).pending && i >= old(lane).pending + if !replaces && index < old(
@@ -838,8 +957,9 @@ pub fn place<SequenceId: Copy, Address>(
                 },
         ),
 {
-    let key = TxKey::Lane(l, placed.nonce);
+    let ghost key = TxKey::Lane(l, placed.nonce);
     let ghost whole = *lane;
+    point(pending, Ghost(l), lane, next, base_fee);
     let ghost pending_rest = pending@.remove(key);
     let ghost queued_rest = queued@.remove(key);
     let mut from = lane.pending;
@@ -851,10 +971,10 @@ pub fn place<SequenceId: Copy, Address>(
             assert(whole.txs@[index as int].nonce == placed.nonce);
         }
         if index < lane.pending {
-            pending.remove(key, &replaced.tx, replaced.id, base_fee);
+            pending.remove(&replaced.stored, base_fee);
             assert(queued_rest =~= queued@);
         } else {
-            queued.remove(key, &replaced.tx, replaced.id, base_fee);
+            queued.remove(&replaced.stored, base_fee);
             assert(pending_rest =~= pending@);
         }
         lane.txs.set(index, placed);
@@ -889,7 +1009,6 @@ pub fn place<SequenceId: Copy, Address>(
         assert(pending@ == pending_rest);
         assert(queued@ == queued_rest);
     }
-    lane.nonce = next;
     lane.pending = lane.count_pending(from);
     proof {
         let length = lane.txs.len() as int;
@@ -903,11 +1022,11 @@ pub fn place<SequenceId: Copy, Address>(
     connect(pending, queued, l, lane, index, from, base_fee)
 }
 
-pub proof fn lemma_positions_insert<SequenceId, Address>(
-    map: Map<TxKey<SequenceId>, PooledTx<Address>>,
-    after: Map<TxKey<SequenceId>, PooledTx<Address>>,
+pub proof fn lemma_positions_insert<SequenceId, Address, T>(
+    map: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
+    after: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
     l: SequenceId,
-    txs: Seq<LaneTx<Address>>,
+    txs: Seq<LaneTx<SequenceId, Address, T>>,
     index: int,
     inserted: bool,
     positions: spec_fn(int) -> bool,
@@ -943,14 +1062,14 @@ pub proof fn lemma_positions_insert<SequenceId, Address>(
 
 /// Counts the pending transactions of a lane again after its nonce changed. The subpools reflect
 /// the old count, which is still a lower bound if the nonce was raised.
-pub fn recount<SequenceId: Copy, Address>(
-    pending: &mut Subpool<SequenceId, Address>,
-    queued: &mut Subpool<SequenceId, Address>,
+pub fn recount<SequenceId: Copy, Address, T>(
+    pending: &mut Subpool<SequenceId, Address, T>,
+    queued: &mut Subpool<SequenceId, Address, T>,
     l: SequenceId,
-    lane: &mut Lane<Address>,
+    lane: &mut Lane<SequenceId, Address, T>,
     raised: bool,
     base_fee: u64,
-) -> (promoted: Vec<u64>)
+) -> (promoted: Vec<Arc<Stored<SequenceId, Address, T>>>)
     requires
         old(pending).wf(base_fee),
         old(queued).wf(base_fee),
@@ -964,16 +1083,20 @@ pub fn recount<SequenceId: Copy, Address>(
             i,
         ),
         is_split(old(pending)@, old(queued)@, l, *old(lane)),
+        is_noted(*old(pending), l, old(lane).nonce),
     ensures
         final(pending).wf(base_fee),
         final(queued).wf(base_fee),
         final(lane).wf(),
         final(lane).nonce == old(lane).nonce,
         final(lane).txs@ == old(lane).txs@,
+        is_noted(*final(pending), l, final(lane).nonce),
+        same_ready_outside(old(pending).ready(), final(pending).ready(), l),
+        is_from(promoted@, final(lane).txs@),
         is_split(final(pending)@, final(queued)@, l, *final(lane)),
         same_outside(old(pending)@, final(pending)@, l),
         same_outside(old(queued)@, final(queued)@, l),
-        lists_nonces(promoted@, final(lane).txs@, |i: int| old(lane).pending <= i < final(lane).pending),
+        lists_nonces(nonces_of(promoted@), final(lane).txs@, |i: int| old(lane).pending <= i < final(lane).pending),
 {
     let before = lane.pending;
     let after = lane.count_pending(if raised { before } else { 0 });
@@ -986,7 +1109,7 @@ pub fn recount<SequenceId: Copy, Address>(
         lemma_holds_at(queued@, l, lane.txs@, is_queued);
     }
     if before < after {
-        shift(queued, pending, l, &lane.txs, before, after, base_fee);
+        shift(queued, pending, l, &lane.txs, before, after, lane.nonce, base_fee);
         proof {
             lemma_shifted(
                 old(queued)@,
@@ -1002,7 +1125,7 @@ pub fn recount<SequenceId: Copy, Address>(
             );
         }
     } else {
-        shift(pending, queued, l, &lane.txs, after, before, base_fee);
+        shift(pending, queued, l, &lane.txs, after, before, lane.nonce, base_fee);
         proof {
             lemma_shifted(
                 old(pending)@,
@@ -1019,11 +1142,14 @@ pub fn recount<SequenceId: Copy, Address>(
         }
     }
     lane.pending = after;
+    assert(is_noted(*pending, l, lane.nonce)) by {
+        reveal(is_shifted);
+    }
     assert(is_split(pending@, queued@, l, *lane)) by {
         reveal(holds);
     }
     let mut promoted = Vec::new();
-    list_nonces(&mut promoted, &lane.txs, before, after, Ghost(|i: int| false));
+    list_range(&mut promoted, &lane.txs, before, after, Ghost(l), Ghost(|i: int| false));
     promoted
 }
 
