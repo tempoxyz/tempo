@@ -664,36 +664,42 @@ impl KeychainSignature {
         Ok(key_id)
     }
 
-    /// For RPC serialization of a signature that carries a post-quantum key and has no verified key
-    /// ID yet:
-    /// a copy whose `keyId` is the key its approval names (a post-quantum key's derived address or a
-    /// configurable delegate's account) without verifying it. `None` otherwise.
+    /// Whether the key ID is still unknown and only recovering the signature reveals it, which is
+    /// the case for secp256k1. Every other signature names its key, see
+    /// [`Self::with_unverified_key_id`].
+    pub(crate) fn needs_key_id_recovery(&self) -> bool {
+        self.cached_key_id.get().is_none()
+            && matches!(
+                self.signature,
+                AccountSignature::Primitive(PrimitiveSignature::Secp256k1(_))
+            )
+    }
+
+    /// For RPC serialization of a signature that has no verified key ID yet: a copy whose `keyId`
+    /// is the key the signature names (its embedded public key's address or a configurable
+    /// delegate's account) without verifying it. `None` if the key ID is already cached or if the
+    /// signature is secp256k1, which names no key.
     ///
     /// The copy's key ID is unverified, so it must not be used to validate a transaction.
-    pub(crate) fn with_unverified_post_quantum_key_id(&self) -> Option<Self> {
+    pub(crate) fn with_unverified_key_id(&self) -> Option<Self> {
         if self.cached_key_id.get().is_some() {
             return None;
         }
         let key_id = match &self.signature {
+            AccountSignature::Primitive(PrimitiveSignature::Secp256k1(_)) => return None,
+            AccountSignature::Primitive(PrimitiveSignature::P256(signature)) => {
+                derive_p256_address(&signature.pub_key_x, &signature.pub_key_y)
+            }
+            AccountSignature::Primitive(PrimitiveSignature::WebAuthn(signature)) => {
+                derive_p256_address(&signature.pub_key_x, &signature.pub_key_y)
+            }
             AccountSignature::Primitive(PrimitiveSignature::SlhDsa128s(signature)) => {
                 signature.address()
             }
             AccountSignature::Primitive(PrimitiveSignature::MlDsa65(signature)) => {
                 signature.address()
             }
-            AccountSignature::ConfigurableAccount(signature)
-                if signature.signatures().iter().any(|approval| {
-                    matches!(
-                        approval,
-                        PrimitiveSignature::SlhDsa128s(_) | PrimitiveSignature::MlDsa65(_)
-                    )
-                }) =>
-            {
-                signature.account()
-            }
-            AccountSignature::Primitive(_) | AccountSignature::ConfigurableAccount(_) => {
-                return None;
-            }
+            AccountSignature::ConfigurableAccount(signature) => signature.account(),
         };
         let copy = self.clone();
         #[allow(clippy::useless_conversion)]
