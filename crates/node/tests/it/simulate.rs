@@ -7,14 +7,16 @@ use alloy::{
         simulate::{SimBlock, SimulatePayload},
     },
 };
+use eyre::WrapErr as _;
 use reth_e2e_test_utils::wallet::test_signer;
 use serde_json::json;
+use std::{sync::Arc, time::Duration};
 use tempo_alloy::{rpc::TempoTransactionRequest, test_utils::CallBuilderExt};
-use tempo_chainspec::spec::TEMPO_T1_BASE_FEE;
+use tempo_chainspec::spec::{TEMPO_T1_BASE_FEE, TempoChainSpec};
 use tempo_node::rpc::simulate::TempoSimulateV1Response;
 use tempo_primitives::transaction::tempo_transaction::Call;
 
-use crate::utils::{TestNodeBuilder, setup_test_token};
+use crate::utils::{TestNodeBuilder, setup_test_token, tempo_test_setup};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_simulate_v1() -> eyre::Result<()> {
@@ -114,6 +116,35 @@ async fn test_tempo_simulate_v1_bounds_calls() -> eyre::Result<()> {
     let err = err.as_error_resp().expect("JSON-RPC error");
     assert_eq!(err.code, -32602);
     assert_eq!(err.message, "too many calls in simulation payload");
+
+    Ok(())
+}
+
+/// `tempo_simulateV1` completes on a node that allows a single tracing task at a time.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_simulate_v1_single_tracing_permit() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let chain_spec = TempoChainSpec::from_genesis(serde_json::from_str(include_str!(
+        "../assets/test-genesis.json"
+    ))?);
+    let (node, _wallet) = tempo_test_setup(1, Arc::new(chain_spec))
+        .with_rpc_modifier(|mut rpc| {
+            rpc.rpc_proof_permits = 1;
+            rpc
+        })
+        .build_single()
+        .await?;
+    let provider = ProviderBuilder::new().connect_http(node.rpc_url());
+
+    let payload = json!({ "blockStateCalls": [{ "calls": [] }] });
+    let response: TempoSimulateV1Response<serde_json::Value> = tokio::time::timeout(
+        Duration::from_secs(30),
+        provider.raw_request("tempo_simulateV1".into(), (payload,)),
+    )
+    .await
+    .wrap_err("tempo_simulateV1 did not complete")??;
+    assert_eq!(response.blocks.len(), 1);
 
     Ok(())
 }
