@@ -17,9 +17,9 @@ verus! {
 broadcast use {group_hash_axioms, group_laws_eq};
 
 #[verifier::reject_recursive_types(S)]
-pub struct Authorities<L, A, S> {
-    counts: HashMap<A, usize, S>,
-    txs: Ghost<Map<TxKey<L>, PooledTx<A>>>,
+pub struct Authorities<SequenceId, Address, S> {
+    counts: HashMap<Address, usize, S>,
+    txs: Ghost<Map<TxKey<SequenceId>, PooledTx<Address>>>,
 }
 
 /// Hash and Eq of the type behave, which Verus can't check for a type defined elsewhere.
@@ -28,15 +28,18 @@ pub open spec fn is_lawful_key<K: Eq + Hash>() -> bool {
     &&& obeys_concrete_eq::<K>()
 }
 
-pub open spec fn named_by<L, A>(txs: Map<TxKey<L>, PooledTx<A>>, authority: A) -> Set<TxKey<L>> {
-    txs.dom().filter(|key: TxKey<L>| names(txs[key].tx, authority))
+pub open spec fn named_by<SequenceId, Address>(
+    txs: Map<TxKey<SequenceId>, PooledTx<Address>>,
+    authority: Address,
+) -> Set<TxKey<SequenceId>> {
+    txs.dom().filter(|key: TxKey<SequenceId>| names(txs[key].tx, authority))
 }
 
-pub proof fn lemma_named_by_insert<L, A>(
-    txs: Map<TxKey<L>, PooledTx<A>>,
-    key: TxKey<L>,
-    tx: PooledTx<A>,
-    authority: A,
+pub proof fn lemma_named_by_insert<SequenceId, Address>(
+    txs: Map<TxKey<SequenceId>, PooledTx<Address>>,
+    key: TxKey<SequenceId>,
+    tx: PooledTx<Address>,
+    authority: Address,
 )
     requires
         !txs.contains_key(key),
@@ -58,7 +61,11 @@ pub proof fn lemma_named_by_insert<L, A>(
     }
 }
 
-pub proof fn lemma_named_by_remove<L, A>(txs: Map<TxKey<L>, PooledTx<A>>, key: TxKey<L>, authority: A)
+pub proof fn lemma_named_by_remove<SequenceId, Address>(
+    txs: Map<TxKey<SequenceId>, PooledTx<Address>>,
+    key: TxKey<SequenceId>,
+    authority: Address,
+)
     requires
         txs.contains_key(key),
     ensures
@@ -76,16 +83,20 @@ pub proof fn lemma_named_by_remove<L, A>(txs: Map<TxKey<L>, PooledTx<A>>, key: T
 }
 
 /// The authority is among the first listed ones.
-fn is_listed<A: Copy + Eq + Hash>(authorities: &[Option<A>; 4], first: usize, authority: A) -> (listed: bool)
+fn is_listed<Address: Copy + Eq + Hash>(
+    authorities: &[Option<Address>; 4],
+    first: usize,
+    authority: Address,
+) -> (listed: bool)
     requires
-        is_lawful_key::<A>(),
+        is_lawful_key::<Address>(),
         first <= 4,
     ensures
         listed == authorities@.subrange(0, first as int).contains(Some(authority)),
 {
     for i in 0..first
         invariant
-            is_lawful_key::<A>(),
+            is_lawful_key::<Address>(),
             first <= 4,
             forall|j: int| 0 <= j < i ==> authorities[j] != Some(authority),
     {
@@ -102,31 +113,31 @@ fn is_listed<A: Copy + Eq + Hash>(authorities: &[Option<A>; 4], first: usize, au
     false
 }
 
-impl<L, A: Copy + Eq + Hash, S: BuildHasher + Default> Authorities<L, A, S> {
+impl<SequenceId, Address: Copy + Eq + Hash, S: BuildHasher + Default> Authorities<SequenceId, Address, S> {
     pub closed spec fn wf(self) -> bool {
-        &&& is_lawful_key::<A>()
+        &&& is_lawful_key::<Address>()
         &&& builds_valid_hashers::<S>()
         &&& hash_map_inv(&self.counts)
-        &&& forall|a: A| #[trigger] self.counts@.contains_key(a) <==> named_by(self@, a).len() > 0
-        &&& forall|a: A| #[trigger] self.counts@.contains_key(a) ==> self.counts@[a] == named_by(self@, a).len()
+        &&& forall|a: Address| #[trigger] self.counts@.contains_key(a) <==> named_by(self@, a).len() > 0
+        &&& forall|a: Address| #[trigger] self.counts@.contains_key(a) ==> self.counts@[a] == named_by(self@, a).len()
     }
 
     pub fn new() -> (authorities: Self)
         requires
-            is_lawful_key::<A>(),
+            is_lawful_key::<Address>(),
             builds_valid_hashers::<S>(),
         ensures
             authorities.wf(),
-            authorities@ == Map::<TxKey<L>, PooledTx<A>>::empty(),
+            authorities@ == Map::<TxKey<SequenceId>, PooledTx<Address>>::empty(),
     {
         let authorities = Authorities { counts: HashMap::default(), txs: Ghost(Map::empty()) };
-        assert forall|a: A| #[trigger] named_by(authorities@, a).len() == 0 by {
+        assert forall|a: Address| #[trigger] named_by(authorities@, a).len() == 0 by {
             assert(named_by(authorities@, a) =~= Set::empty());
         }
         authorities
     }
 
-    pub fn count(&self, authority: &A) -> (count: usize)
+    pub fn count(&self, authority: &Address) -> (count: usize)
         requires
             self.wf(),
         ensures
@@ -139,10 +150,10 @@ impl<L, A: Copy + Eq + Hash, S: BuildHasher + Default> Authorities<L, A, S> {
     }
 
     /// The first authority of tx that has max transactions left once freed is gone.
-    pub fn first_blocking(&self, tx: &Tx<A>, freed: Option<&Tx<A>>, max: usize) -> (index: Option<usize>)
+    pub fn first_blocking(&self, tx: &Tx<Address>, freed: Option<&Tx<Address>>, max: usize) -> (index: Option<usize>)
         requires
             self.wf(),
-            freed matches Some(freed) ==> forall|a: A| #[trigger] names(*freed, a) ==> named_by(self@, a).len() > 0,
+            freed matches Some(freed) ==> forall|a: Address| #[trigger] names(*freed, a) ==> named_by(self@, a).len() > 0,
         ensures
             match index {
                 Some(i) => i < 4 && blocks_without(self@, *tx, freed, max, i as int) && forall|j: int|
@@ -153,7 +164,7 @@ impl<L, A: Copy + Eq + Hash, S: BuildHasher + Default> Authorities<L, A, S> {
         for i in 0..4usize
             invariant
                 self.wf(),
-                freed matches Some(freed) ==> forall|a: A| #[trigger] names(*freed, a) ==> named_by(self@, a).len()
+                freed matches Some(freed) ==> forall|a: Address| #[trigger] names(*freed, a) ==> named_by(self@, a).len()
                     > 0,
                 forall|j: int| 0 <= j < i ==> !blocks_without(self@, *tx, freed, max, j),
         {
@@ -174,11 +185,11 @@ impl<L, A: Copy + Eq + Hash, S: BuildHasher + Default> Authorities<L, A, S> {
         None
     }
 
-    pub fn insert(&mut self, Ghost(key): Ghost<TxKey<L>>, tx: &Tx<A>, Ghost(id): Ghost<u64>)
+    pub fn insert(&mut self, Ghost(key): Ghost<TxKey<SequenceId>>, tx: &Tx<Address>, Ghost(id): Ghost<u64>)
         requires
             old(self).wf(),
             !old(self)@.contains_key(key),
-            forall|a: A| #[trigger] names(*tx, a) ==> named_by(old(self)@, a).len() < usize::MAX,
+            forall|a: Address| #[trigger] names(*tx, a) ==> named_by(old(self)@, a).len() < usize::MAX,
         ensures
             final(self).wf(),
             final(self)@ == old(self)@.insert(key, PooledTx { tx: *tx, id }),
@@ -187,14 +198,14 @@ impl<L, A: Copy + Eq + Hash, S: BuildHasher + Default> Authorities<L, A, S> {
         for i in 0..4usize
             invariant
                 self@ == before,
-                is_lawful_key::<A>(),
+                is_lawful_key::<Address>(),
                 builds_valid_hashers::<S>(),
                 hash_map_inv(&self.counts),
-                forall|a: A| #[trigger] names(*tx, a) ==> named_by(before, a).len() < usize::MAX,
-                forall|a: A| #[trigger]
+                forall|a: Address| #[trigger] names(*tx, a) ==> named_by(before, a).len() < usize::MAX,
+                forall|a: Address| #[trigger]
                     self.counts@.contains_key(a) <==> named_by(before, a).len() > 0
                         || tx.authorities@.subrange(0, i as int).contains(Some(a)),
-                forall|a: A| #[trigger]
+                forall|a: Address| #[trigger]
                     self.counts@.contains_key(a) ==> self.counts@[a] == named_by(before, a).len()
                         + if tx.authorities@.subrange(0, i as int).contains(Some(a)) { 1int } else { 0 },
         {
@@ -216,7 +227,7 @@ impl<L, A: Copy + Eq + Hash, S: BuildHasher + Default> Authorities<L, A, S> {
         }
         proof {
             assert(tx.authorities@.subrange(0, 4) =~= tx.authorities@);
-            assert forall|a: A| true implies #[trigger] named_by(before.insert(key, PooledTx { tx: *tx, id }), a).len()
+            assert forall|a: Address| true implies #[trigger] named_by(before.insert(key, PooledTx { tx: *tx, id }), a).len()
                 == named_by(before, a).len() + if names(*tx, a) { 1int } else { 0 } by {
                 lemma_named_by_insert(before, key, PooledTx { tx: *tx, id }, a);
             }
@@ -224,7 +235,7 @@ impl<L, A: Copy + Eq + Hash, S: BuildHasher + Default> Authorities<L, A, S> {
         }
     }
 
-    pub fn remove(&mut self, Ghost(key): Ghost<TxKey<L>>, tx: &Tx<A>)
+    pub fn remove(&mut self, Ghost(key): Ghost<TxKey<SequenceId>>, tx: &Tx<Address>)
         requires
             old(self).wf(),
             old(self)@.contains_key(key),
@@ -236,7 +247,7 @@ impl<L, A: Copy + Eq + Hash, S: BuildHasher + Default> Authorities<L, A, S> {
         let ghost before = self@;
         let ghost after = self@.remove(key);
         proof {
-            assert forall|a: A| true implies #[trigger] named_by(before, a).len()
+            assert forall|a: Address| true implies #[trigger] named_by(before, a).len()
                 == named_by(after, a).len() + if names(*tx, a) { 1int } else { 0 } by {
                 lemma_named_by_remove(before, key, a);
             }
@@ -244,15 +255,15 @@ impl<L, A: Copy + Eq + Hash, S: BuildHasher + Default> Authorities<L, A, S> {
         for i in 0..4usize
             invariant
                 self@ == before,
-                is_lawful_key::<A>(),
+                is_lawful_key::<Address>(),
                 builds_valid_hashers::<S>(),
                 hash_map_inv(&self.counts),
-                forall|a: A| #[trigger] named_by(before, a).len()
+                forall|a: Address| #[trigger] named_by(before, a).len()
                     == named_by(after, a).len() + if names(*tx, a) { 1int } else { 0 },
-                forall|a: A| #[trigger]
+                forall|a: Address| #[trigger]
                     self.counts@.contains_key(a) <==> named_by(before, a).len() - (
                         if tx.authorities@.subrange(0, i as int).contains(Some(a)) { 1int } else { 0 }) > 0,
-                forall|a: A| #[trigger]
+                forall|a: Address| #[trigger]
                     self.counts@.contains_key(a) ==> self.counts@[a] == named_by(before, a).len()
                         - if tx.authorities@.subrange(0, i as int).contains(Some(a)) { 1int } else { 0 },
         {
@@ -285,8 +296,8 @@ impl<L, A: Copy + Eq + Hash, S: BuildHasher + Default> Authorities<L, A, S> {
     }
 }
 
-impl<L, A, S> View for Authorities<L, A, S> {
-    type V = Map<TxKey<L>, PooledTx<A>>;
+impl<SequenceId, Address, S> View for Authorities<SequenceId, Address, S> {
+    type V = Map<TxKey<SequenceId>, PooledTx<Address>>;
 
     closed spec fn view(&self) -> Self::V {
         self.txs@
@@ -294,10 +305,10 @@ impl<L, A, S> View for Authorities<L, A, S> {
 }
 
 /// The authority at this index has max transactions left once freed is gone.
-pub open spec fn blocks_without<L, A>(
-    txs: Map<TxKey<L>, PooledTx<A>>,
-    tx: Tx<A>,
-    freed: Option<&Tx<A>>,
+pub open spec fn blocks_without<SequenceId, Address>(
+    txs: Map<TxKey<SequenceId>, PooledTx<Address>>,
+    tx: Tx<Address>,
+    freed: Option<&Tx<Address>>,
     max: usize,
     index: int,
 ) -> bool {
@@ -311,15 +322,15 @@ pub open spec fn blocks_without<L, A>(
     }) >= max
 }
 
-proof fn lemma_prefix_contains<A>(authorities: Seq<Option<A>>, i: int)
+proof fn lemma_prefix_contains<Address>(authorities: Seq<Option<Address>>, i: int)
     requires
         0 <= i < authorities.len(),
     ensures
-        forall|a: Option<A>| #[trigger] authorities.subrange(0, i + 1).contains(a)
+        forall|a: Option<Address>| #[trigger] authorities.subrange(0, i + 1).contains(a)
             <==> authorities.subrange(0, i).contains(a) || a == authorities[i],
 {
     assert(authorities.subrange(0, i + 1) =~= authorities.subrange(0, i).push(authorities[i]));
-    assert forall|a: Option<A>| authorities.subrange(0, i).contains(a) || a == authorities[i] implies #[trigger] authorities.subrange(
+    assert forall|a: Option<Address>| authorities.subrange(0, i).contains(a) || a == authorities[i] implies #[trigger] authorities.subrange(
         0,
         i + 1,
     ).contains(a) by {

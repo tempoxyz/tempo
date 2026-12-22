@@ -6,17 +6,21 @@ use vstd::prelude::*;
 verus! {
 
 /// Every pool a [PoolCore](crate::PoolCore) can be in satisfies this, by [PoolCore::is_consistent](crate::PoolCore::is_consistent).
-pub open spec fn is_consistent<L, A>(pool: Pool<L, A>) -> bool {
-    &&& forall|a: TxKey<L>, b: TxKey<L>| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
+pub open spec fn is_consistent<SequenceId, Address>(pool: Pool<SequenceId, Address>) -> bool {
+    &&& forall|a: TxKey<SequenceId>, b: TxKey<SequenceId>| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
         && pool.txs[a].id == pool.txs[b].id ==> a == b
-    &&& forall|lane: L, nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(lane, nonce))
+    &&& forall|lane: SequenceId, nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(lane, nonce))
         ==> pool.nonces.contains_key(lane)
 }
 
 // Eviction
 
 /// Evicting a pending transaction never leaves another one queued, or the other way around.
-pub proof fn eviction_strands_nothing<L, A>(pool: Pool<L, A>, pending: bool, key: TxKey<L>)
+pub proof fn eviction_strands_nothing<SequenceId, Address>(
+    pool: Pool<SequenceId, Address>,
+    pending: bool,
+    key: TxKey<SequenceId>,
+)
     requires
         pool.subpool(pending).len() > 0,
         is_consistent(pool),
@@ -51,7 +55,12 @@ pub proof fn eviction_strands_nothing<L, A>(pool: Pool<L, A>, pending: bool, key
 }
 
 /// The transaction picked for eviction is the lowest ranked, or the last pending one of its lane.
-pub proof fn lemma_victim<L, A>(pool: Pool<L, A>, lowest: TxKey<L>, victim: TxKey<L>, pending: bool)
+pub proof fn lemma_victim<SequenceId, Address>(
+    pool: Pool<SequenceId, Address>,
+    lowest: TxKey<SequenceId>,
+    victim: TxKey<SequenceId>,
+    pending: bool,
+)
     requires
         pool.is_lowest(lowest, pending),
         match lowest {
@@ -65,7 +74,7 @@ pub proof fn lemma_victim<L, A>(pool: Pool<L, A>, lowest: TxKey<L>, victim: TxKe
         pool.victim(pending) == victim,
         pool.txs.contains_key(victim),
 {
-    let chosen = choose|key: TxKey<L>| pool.is_lowest(key, pending);
+    let chosen = choose|key: TxKey<SequenceId>| pool.is_lowest(key, pending);
     assert(pool.is_lowest(chosen, pending));
     assert(pool.subpool(pending).contains(chosen) && pool.subpool(pending).contains(lowest));
     assert(chosen == lowest);
@@ -81,7 +90,7 @@ pub proof fn lemma_victim<L, A>(pool: Pool<L, A>, lowest: TxKey<L>, victim: TxKe
 }
 
 /// A subpool that isn't empty has a transaction to evict, of the same subpool.
-pub proof fn has_victim<L, A>(pool: Pool<L, A>, pending: bool)
+pub proof fn has_victim<SequenceId, Address>(pool: Pool<SequenceId, Address>, pending: bool)
     requires
         is_consistent(pool),
         pool.subpool(pending).len() > 0,
@@ -100,14 +109,17 @@ pub proof fn has_victim<L, A>(pool: Pool<L, A>, pending: bool)
     }
 }
 
-proof fn lemma_lowest<L, A>(pool: Pool<L, A>, keys: Set<TxKey<L>>) -> (lowest: TxKey<L>)
+proof fn lemma_lowest<SequenceId, Address>(
+    pool: Pool<SequenceId, Address>,
+    keys: Set<TxKey<SequenceId>>,
+) -> (lowest: TxKey<SequenceId>)
     requires
         is_consistent(pool),
         keys.subset_of(pool.txs.dom()),
         keys.len() > 0,
     ensures
         keys.contains(lowest),
-        forall|other: TxKey<L>| #[trigger] keys.contains(other) && other != lowest ==> ranks_below(
+        forall|other: TxKey<SequenceId>| #[trigger] keys.contains(other) && other != lowest ==> ranks_below(
             pool.txs[lowest],
             pool.txs[other],
             pool.base_fee,
@@ -117,7 +129,7 @@ proof fn lemma_lowest<L, A>(pool: Pool<L, A>, keys: Set<TxKey<L>>) -> (lowest: T
     let key = keys.choose();
     let rest = keys.remove(key);
     if rest.len() == 0 {
-        assert forall|other: TxKey<L>| #[trigger] keys.contains(other) implies other == key by {
+        assert forall|other: TxKey<SequenceId>| #[trigger] keys.contains(other) implies other == key by {
             if other != key {
                 assert(rest.contains(other));
             }
@@ -127,7 +139,7 @@ proof fn lemma_lowest<L, A>(pool: Pool<L, A>, keys: Set<TxKey<L>>) -> (lowest: T
         let lowest = lemma_lowest(pool, rest);
         assert(pool.txs.contains_key(key) && pool.txs.contains_key(lowest));
         let result = if ranks_below(pool.txs[key], pool.txs[lowest], pool.base_fee) { key } else { lowest };
-        assert forall|other: TxKey<L>| #[trigger] keys.contains(other) && other != result implies ranks_below(
+        assert forall|other: TxKey<SequenceId>| #[trigger] keys.contains(other) && other != result implies ranks_below(
             pool.txs[result],
             pool.txs[other],
             pool.base_fee,
@@ -139,7 +151,7 @@ proof fn lemma_lowest<L, A>(pool: Pool<L, A>, keys: Set<TxKey<L>>) -> (lowest: T
     }
 }
 
-proof fn lemma_last<L, A>(pool: Pool<L, A>, lane: L, nonce: u64) -> (last: u64)
+proof fn lemma_last<SequenceId, Address>(pool: Pool<SequenceId, Address>, lane: SequenceId, nonce: u64) -> (last: u64)
     requires
         pool.subpool(true).contains(TxKey::Lane(lane, nonce)),
     ensures
@@ -155,7 +167,7 @@ proof fn lemma_last<L, A>(pool: Pool<L, A>, lane: L, nonce: u64) -> (last: u64)
 }
 
 /// Discarding brings both subpools within their limits.
-pub proof fn discard_fits<L, A>(pool: Pool<L, A>, limits: Limits)
+pub proof fn discard_fits<SequenceId, Address>(pool: Pool<SequenceId, Address>, limits: Limits)
     requires
         is_consistent(pool),
     ensures
@@ -167,7 +179,7 @@ pub proof fn discard_fits<L, A>(pool: Pool<L, A>, limits: Limits)
 }
 
 /// Trimming a subpool brings it within its limit and leaves the other one alone.
-pub proof fn trim_fits<L, A>(pool: Pool<L, A>, limits: Limits, pending: bool)
+pub proof fn trim_fits<SequenceId, Address>(pool: Pool<SequenceId, Address>, limits: Limits, pending: bool)
     requires
         is_consistent(pool),
     ensures
@@ -186,15 +198,15 @@ pub proof fn trim_fits<L, A>(pool: Pool<L, A>, limits: Limits, pending: bool)
         let victim = pool.victim(pending);
         let after = pool.without(set![victim]);
         assert(after.txs =~= pool.txs.remove(victim));
-        assert forall|key: TxKey<L>| #[trigger] pool.txs.contains_key(key) && key != victim implies after.is_pending(key)
+        assert forall|key: TxKey<SequenceId>| #[trigger] pool.txs.contains_key(key) && key != victim implies after.is_pending(key)
             == pool.is_pending(key) by {
             eviction_strands_nothing(pool, pending, key);
         }
         assert(after.subpool(!pending) =~= pool.subpool(!pending));
         lemma_sum_same(
             pool.subpool(!pending),
-            |key: TxKey<L>| pool.txs[key].tx.size as nat,
-            |key: TxKey<L>| after.txs[key].tx.size as nat,
+            |key: TxKey<SequenceId>| pool.txs[key].tx.size as nat,
+            |key: TxKey<SequenceId>| after.txs[key].tx.size as nat,
         );
         trim_fits(after, limits, pending);
     }
@@ -203,25 +215,25 @@ pub proof fn trim_fits<L, A>(pool: Pool<L, A>, limits: Limits, pending: bool)
 // Adding
 
 /// No authority is ever over its limit, as long as the limit stays the same.
-pub proof fn add_respects_authorities<L, A>(
-    pool: Pool<L, A>,
-    lane: L,
+pub proof fn add_respects_authorities<SequenceId, Address>(
+    pool: Pool<SequenceId, Address>,
+    lane: SequenceId,
     nonce: u64,
-    tx: Tx<A>,
+    tx: Tx<Address>,
     state_nonce: u64,
     underpriced: bool,
     limits: Limits,
 )
     requires
-        forall|a: A| #[trigger] pool.named_by(a).len() <= limits.max_txs_per_authority,
+        forall|a: Address| #[trigger] pool.named_by(a).len() <= limits.max_txs_per_authority,
     ensures
-        pool.add(lane, nonce, tx, state_nonce, underpriced, limits) matches Ok(after) ==> forall|a: A| #[trigger]
+        pool.add(lane, nonce, tx, state_nonce, underpriced, limits) matches Ok(after) ==> forall|a: Address| #[trigger]
             after.named_by(a).len() <= limits.max_txs_per_authority,
 {
     let key = TxKey::Lane(lane, nonce);
     let room = pool.make_room(lane, pool.displaced(lane, nonce, tx, state_nonce, limits), state_nonce);
     if let Ok(after) = pool.add(lane, nonce, tx, state_nonce, underpriced, limits) {
-        assert forall|a: A| #[trigger] after.named_by(a).len() <= limits.max_txs_per_authority by {
+        assert forall|a: Address| #[trigger] after.named_by(a).len() <= limits.max_txs_per_authority by {
             assert(room.named_by(a).subset_of(pool.named_by(a)));
             vstd::set_lib::lemma_len_subset(room.named_by(a), pool.named_by(a));
             assert(pool.named_by(a).len() <= limits.max_txs_per_authority);
