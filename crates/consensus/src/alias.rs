@@ -8,7 +8,7 @@ pub(crate) mod marshal {
     use commonware_codec::ReadExt as _;
     use commonware_consensus::{
         Epochable as _,
-        marshal::{self, core, standard::Standard, store::Blocks},
+        marshal::{self, Start, core, standard::Standard, store::Blocks},
         simplex::scheme::bls12381_threshold::vrf::Scheme,
         types::{Epoch, Epocher as _, FixedEpocher, Height, Round, ViewDelta},
     };
@@ -362,8 +362,6 @@ pub(crate) mod marshal {
         Ok(())
     }
 
-    type Start = marshal::Start<Scheme<PublicKey, MinSig>, Digest, Digested<Block>>;
-
     /// Start at the first verified certificate unless marshal needs to repair
     /// missing ancestors in the initial epoch. An empty archive requires genesis.
     #[instrument(skip_all, err)]
@@ -375,7 +373,7 @@ pub(crate) mod marshal {
         execution: &impl BlockReader<Block = tempo_primitives::Block>,
         genesis_hash: Digest,
         tip_epoch: Epoch,
-    ) -> eyre::Result<Start>
+    ) -> eyre::Result<Start<Scheme<PublicKey, MinSig>, Digest, Digested<Block>>>
     where
         TContext: Clock + Metrics + Spawner + Storage + CryptoRng + Send + Sync + 'static,
     {
