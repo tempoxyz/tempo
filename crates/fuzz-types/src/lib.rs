@@ -526,11 +526,7 @@ fn distinct_accounts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<A
 fn mask_cases<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     let cases = Vec::<String>::deserialize(deserializer)?;
     if cases.len() > u16::BITS as usize {
-        return Err(Error::custom(format!(
-            "{} cases, at most {}",
-            cases.len(),
-            u16::BITS
-        )));
+        return Err(Error::invalid_length(cases.len(), &"at most 16 cases"));
     }
     Ok(cases)
 }
@@ -609,7 +605,7 @@ mod tests {
             } else {
                 assert_eq!(
                     decoded.unwrap_err().to_string(),
-                    format!("{n} cases, at most 16")
+                    format!("invalid length {n}, expected at most 16 cases")
                 );
             }
         }
