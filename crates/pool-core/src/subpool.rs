@@ -2,7 +2,8 @@
 
 #[cfg(verus_keep_ghost)]
 use crate::lemmas::*;
-use crate::{lane::*, spec::*};
+use crate::{lane::*, newest::*, spec::*};
+use alloy_primitives::Address;
 use std::{collections::BTreeMap, sync::Arc};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -19,33 +20,35 @@ broadcast use {vstd::std_specs::btree::group_btree_axioms, group_laws_cmp, group
 /// Sorts by tip, then newest first. Ids are unique, so ranks are too.
 pub type Rank = (Option<u64>, u64);
 
-pub struct Ranked<SequenceId, Address, T> {
-    pub stored: Arc<Stored<SequenceId, Address, T>>,
+pub struct Ranked<T> {
+    pub stored: Arc<PooledTx<T>>,
     /// It has its lane's next nonce, or has no lane. Only kept up to date in pending.
     pub ready: bool,
 }
 
-impl<SequenceId, Address, T> Ranked<SequenceId, Address, T> {
-    pub open spec fn pooled(self) -> PooledTx<Address, T> {
-        self.stored.pooled
+impl<T> Ranked<T> {
+    pub open spec fn pooled(self) -> PooledTx<T> {
+        *self.stored
     }
 }
 
-pub struct Subpool<SequenceId, Address, T> {
-    pub order: BTreeMap<Rank, Ranked<SequenceId, Address, T>>,
+pub struct Subpool<T, const QUEUED: bool> {
+    pub order: BTreeMap<Rank, Ranked<T>>,
+    /// Only kept for the queued ones.
+    pub newest: Newest<T>,
     pub size: u128,
-    pub txs: Ghost<Map<TxKey<SequenceId>, PooledTx<Address, T>>>,
-    pub ready: Ghost<Set<TxKey<SequenceId>>>,
+    pub txs: Ghost<Map<TxKey, PooledTx<T>>>,
+    pub ready: Ghost<Set<TxKey>>,
 }
 
-pub open spec fn rank<Address, T>(tx: PooledTx<Address, T>, base_fee: u64) -> Rank {
+pub open spec fn rank<T>(tx: PooledTx<T>, base_fee: u64) -> Rank {
     (tip(tx.tx.max_fee, tx.tx.max_priority_fee, base_fee), (u64::MAX - tx.id) as u64)
 }
 
-pub open spec fn size_of<SequenceId, Address, T>(
-    txs: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
-) -> spec_fn(TxKey<SequenceId>) -> nat {
-    |key: TxKey<SequenceId>| txs[key].tx.size as nat
+pub open spec fn size_of<T>(
+    txs: Map<TxKey, PooledTx<T>>,
+) -> spec_fn(TxKey) -> nat {
+    |key: TxKey| txs[key].tx.size as nat
 }
 
 pub fn rank_of(id: u64, max_fee: u128, max_priority_fee: u128, base_fee: u64) -> (rank: Rank)
@@ -62,69 +65,72 @@ pub fn rank_of(id: u64, max_fee: u128, max_priority_fee: u128, base_fee: u64) ->
     (tip, u64::MAX - id)
 }
 
-pub open spec fn is_ranked<SequenceId, Address, T>(
-    txs: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
-    ranked: Ranked<SequenceId, Address, T>,
+pub open spec fn is_ranked<T>(
+    txs: Map<TxKey, PooledTx<T>>,
+    ranked: Ranked<T>,
 ) -> bool {
-    &&& txs.contains_key(ranked.stored.key)
-    &&& txs[ranked.stored.key] == ranked.stored.pooled
+    &&& txs.contains_key(ranked.stored.tx.key)
+    &&& txs[ranked.stored.tx.key] == *ranked.stored
 }
 
-impl<SequenceId, Address, T> View for Subpool<SequenceId, Address, T> {
-    type V = Map<TxKey<SequenceId>, PooledTx<Address, T>>;
+impl<T, const QUEUED: bool> View for Subpool<T, QUEUED> {
+    type V = Map<TxKey, PooledTx<T>>;
 
     closed spec fn view(&self) -> Self::V {
         self.txs@
     }
 }
 
-impl<SequenceId, Address, T> Subpool<SequenceId, Address, T> {
+impl<T, const QUEUED: bool> Subpool<T, QUEUED> {
     pub closed spec fn wf(self, base_fee: u64) -> bool {
         &&& btree_map_inv(&self.order)
-        &&& forall|key: TxKey<SequenceId>| #[trigger] self@.contains_key(key) ==> {
+        &&& forall|key: TxKey| #[trigger] self@.contains_key(key) ==> {
             let rank = rank(self@[key], base_fee);
-            self.order@.contains_key(rank) && self.order@[rank].stored.key == key
+            self.order@.contains_key(rank) && self.order@[rank].stored.tx.key == key
         }
         &&& forall|r: Rank| #[trigger] self.order@.contains_key(r) ==> self.is_entry(r, base_fee)
         &&& self.order@.len() == self@.len()
         &&& self.size == sum(self@.dom(), size_of(self@))
-        &&& forall|key: TxKey<SequenceId>| #[trigger] self.ready().contains(key) ==> self@.contains_key(key)
+        &&& QUEUED ==> self.newest.wf() && self.newest@ == self@
+        &&& forall|key: TxKey| #[trigger] self.ready().contains(key) ==> self@.contains_key(key)
     }
 
-    pub closed spec fn ready(self) -> Set<TxKey<SequenceId>> {
+    pub closed spec fn ready(self) -> Set<TxKey> {
         self.ready@
     }
 
     pub open spec fn is_entry(self, r: Rank, base_fee: u64) -> bool {
         let ranked = self.order@[r];
         &&& is_ranked(self@, ranked)
-        &&& r == rank(ranked.stored.pooled, base_fee)
-        &&& ranked.ready == self.ready().contains(ranked.stored.key)
+        &&& r == rank(*ranked.stored, base_fee)
+        &&& ranked.ready == self.ready().contains(ranked.stored.tx.key)
     }
 }
 
-impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
+impl<T, const QUEUED: bool> Subpool<T, QUEUED> {
     pub proof fn lemma_order(self, base_fee: u64)
         requires
             self.wf(base_fee),
         ensures
             btree_map_inv(&self.order),
-            forall|key: TxKey<SequenceId>| #[trigger] self@.contains_key(key) ==> {
+            forall|key: TxKey| #[trigger] self@.contains_key(key) ==> {
                 let rank = rank(self@[key], base_fee);
-                self.order@.contains_key(rank) && self.order@[rank].stored.key == key
+                self.order@.contains_key(rank) && self.order@[rank].stored.tx.key == key
             },
             forall|r: Rank| #[trigger] self.order@.contains_key(r) ==> self.is_entry(r, base_fee),
-            forall|key: TxKey<SequenceId>| #[trigger] self.ready().contains(key) ==> self@.contains_key(key),
+            forall|key: TxKey| #[trigger] self.ready().contains(key) ==> self@.contains_key(key),
     {
     }
 
     pub fn new() -> (subpool: Self)
+        requires
+            is_lawful_order::<Address>(),
         ensures
             forall|base_fee: u64| #[trigger] subpool.wf(base_fee),
-            subpool@ == Map::<TxKey<SequenceId>, PooledTx<Address, T>>::empty(),
-            subpool.ready() == Set::<TxKey<SequenceId>>::empty(),
+            subpool@ == Map::<TxKey, PooledTx<T>>::empty(),
+            subpool.ready() == Set::<TxKey>::empty(),
     {
-        Subpool { order: BTreeMap::new(), size: 0, txs: Ghost(Map::empty()), ready: Ghost(Set::empty()) }
+        Subpool { order: BTreeMap::new(), newest: Newest::new(), size: 0, txs: Ghost(Map::empty()), ready: Ghost(Set::empty()) }
     }
 
     pub fn len(&self) -> (len: usize)
@@ -147,16 +153,16 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
 
     /// Its transactions, lowest first. References, since cloning each while walking the tree would
     /// make every cache miss wait for the one before.
-    pub fn list(&self, Ghost(base_fee): Ghost<u64>) -> (txs: Vec<&Stored<SequenceId, Address, T>>)
+    pub fn list(&self, Ghost(base_fee): Ghost<u64>) -> (txs: Vec<&PooledTx<T>>)
         requires
             self.wf(base_fee),
         ensures
-            txs@.map_values(|tx: &Stored<SequenceId, Address, T>| tx.key).no_duplicates(),
-            txs@.map_values(|tx: &Stored<SequenceId, Address, T>| tx.key).to_set() == self@.dom(),
-            forall|i: int| 0 <= i < txs.len() ==> self@.contains_key((#[trigger] txs@[i]).key) && self@[txs@[i].key]
-                == txs@[i].pooled,
+            txs@.map_values(|tx: &PooledTx<T>| tx.tx.key).no_duplicates(),
+            txs@.map_values(|tx: &PooledTx<T>| tx.tx.key).to_set() == self@.dom(),
+            forall|i: int| 0 <= i < txs.len() ==> self@.contains_key((#[trigger] txs@[i]).tx.key) && self@[txs@[i].tx.key]
+                == *txs@[i],
     {
-        let mut txs: Vec<&Stored<SequenceId, Address, T>> = Vec::with_capacity(self.order.len());
+        let mut txs: Vec<&PooledTx<T>> = Vec::with_capacity(self.order.len());
         let mut iter = self.order.iter();
         let ghost entries = iter.remaining();
         loop
@@ -184,45 +190,45 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
             }
         }
         proof {
-            let keys = txs@.map_values(|tx: &Stored<SequenceId, Address, T>| tx.key);
+            let keys = txs@.map_values(|tx: &PooledTx<T>| tx.tx.key);
             assert forall|i: int| 0 <= i < txs.len() implies self.order@.contains_key(*entries[i].0) && #[trigger] keys[i]
-                == entries[i].1.stored.key && *txs@[i] == *entries[i].1.stored by {}
+                == entries[i].1.stored.tx.key && *txs@[i] == *entries[i].1.stored by {}
             assert forall|i: int, j: int| 0 <= i < keys.len() && 0 <= j < keys.len() && i != j implies keys[i] != keys[j] by {
                 if keys[i] == keys[j] {
                     assert(entries[i] == entries[j]);
                 }
             }
-            assert forall|key: TxKey<SequenceId>| #[trigger] self@.contains_key(key) implies keys.contains(key) by {
+            assert forall|key: TxKey| #[trigger] self@.contains_key(key) implies keys.contains(key) by {
                 let r = rank(self@[key], base_fee);
                 let i = entries.index_of((&r, &self.order@[r]));
                 assert(keys[i] == key);
             }
             assert(keys.to_set() =~= self@.dom());
-            assert forall|i: int| 0 <= i < txs.len() implies self@.contains_key((#[trigger] txs@[i]).key) && self@[txs@[i].key]
-                == txs@[i].pooled by {
-                assert(keys[i] == entries[i].1.stored.key);
+            assert forall|i: int| 0 <= i < txs.len() implies self@.contains_key((#[trigger] txs@[i]).tx.key) && self@[txs@[i].tx.key]
+                == *txs@[i] by {
+                assert(keys[i] == entries[i].1.stored.tx.key);
             }
         }
         txs
     }
 
-    pub fn insert(&mut self, stored: &Arc<Stored<SequenceId, Address, T>>, ready: bool, base_fee: u64)
+    pub fn insert(&mut self, stored: &Arc<PooledTx<T>>, ready: bool, base_fee: u64)
         requires
             old(self).wf(base_fee),
-            !old(self)@.contains_key(stored.key),
-            forall|other: TxKey<SequenceId>| #[trigger] old(self)@.contains_key(other)
-                ==> old(self)@[other].id != stored.pooled.id,
+            !old(self)@.contains_key(stored.tx.key),
+            forall|other: TxKey| #[trigger] old(self)@.contains_key(other)
+                ==> old(self)@[other].id != stored.id,
         ensures
             final(self).wf(base_fee),
-            final(self)@ == old(self)@.insert(stored.key, stored.pooled),
+            final(self)@ == old(self)@.insert(stored.tx.key, **stored),
             final(self).ready() == if ready {
-                old(self).ready().insert(stored.key)
+                old(self).ready().insert(stored.tx.key)
             } else {
                 old(self).ready()
             },
     {
-        let tx = &stored.pooled.tx;
-        let rank = rank_of(stored.pooled.id, tx.max_fee, tx.max_priority_fee, base_fee);
+        let tx = &stored.tx;
+        let rank = rank_of(stored.id, tx.max_fee, tx.max_priority_fee, base_fee);
         let ranked = Ranked {
             stored: stored.clone(),
             ready,
@@ -230,24 +236,24 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
         self.put(rank, ranked, tx.size, Ghost(base_fee));
     }
 
-    fn put(&mut self, rank: Rank, ranked: Ranked<SequenceId, Address, T>, size: u64, Ghost(base_fee): Ghost<u64>)
+    fn put(&mut self, rank: Rank, ranked: Ranked<T>, size: u64, Ghost(base_fee): Ghost<u64>)
         requires
             old(self).wf(base_fee),
-            !old(self)@.contains_key(ranked.stored.key),
-            forall|other: TxKey<SequenceId>| #[trigger] old(self)@.contains_key(other)
-                ==> old(self)@[other].id != ranked.stored.pooled.id,
-            rank == self::rank(ranked.stored.pooled, base_fee),
-            size == ranked.stored.pooled.tx.size,
+            !old(self)@.contains_key(ranked.stored.tx.key),
+            forall|other: TxKey| #[trigger] old(self)@.contains_key(other)
+                ==> old(self)@[other].id != ranked.stored.id,
+            rank == self::rank(*ranked.stored, base_fee),
+            size == ranked.stored.tx.size,
         ensures
             final(self).wf(base_fee),
-            final(self)@ == old(self)@.insert(ranked.stored.key, ranked.stored.pooled),
+            final(self)@ == old(self)@.insert(ranked.stored.tx.key, *ranked.stored),
             final(self).ready() == if ranked.ready {
-                old(self).ready().insert(ranked.stored.key)
+                old(self).ready().insert(ranked.stored.tx.key)
             } else {
                 old(self).ready()
             },
     {
-        let ghost key = ranked.stored.key;
+        let ghost key = ranked.stored.tx.key;
         let ghost txs = self@.insert(key, ranked.pooled());
         let ghost ready = if ranked.ready { self.ready@.insert(key) } else { self.ready@ };
         proof {
@@ -261,34 +267,37 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
             lemma_sum_insert(self@.dom(), size_of(txs), key);
             assert(txs.dom() =~= self@.dom().insert(key));
         }
+        if QUEUED {
+            self.newest.insert(&ranked.stored);
+        }
         self.order.insert(rank, ranked);
         self.size = self.size + size as u128;
         self.txs = Ghost(txs);
         self.ready = Ghost(ready);
     }
 
-    pub fn remove(&mut self, stored: &Stored<SequenceId, Address, T>, base_fee: u64)
+    pub fn remove(&mut self, stored: &PooledTx<T>, base_fee: u64)
         requires
             old(self).wf(base_fee),
-            old(self)@.contains_key(stored.key),
-            old(self)@[stored.key] == stored.pooled,
+            old(self)@.contains_key(stored.tx.key),
+            old(self)@[stored.tx.key] == *stored,
         ensures
             final(self).wf(base_fee),
-            final(self)@ == old(self)@.remove(stored.key),
-            final(self).ready() == old(self).ready().remove(stored.key),
+            final(self)@ == old(self)@.remove(stored.tx.key),
+            final(self).ready() == old(self).ready().remove(stored.tx.key),
     {
-        let tx = &stored.pooled.tx;
-        let rank = rank_of(stored.pooled.id, tx.max_fee, tx.max_priority_fee, base_fee);
-        self.pull(rank, tx.size, Ghost(stored.key), Ghost(base_fee));
+        let tx = &stored.tx;
+        let rank = rank_of(stored.id, tx.max_fee, tx.max_priority_fee, base_fee);
+        self.pull(rank, tx.size, Ghost(stored.tx.key), Ghost(base_fee));
     }
 
     fn pull(
         &mut self,
         rank: Rank,
         size: u64,
-        Ghost(key): Ghost<TxKey<SequenceId>>,
+        Ghost(key): Ghost<TxKey>,
         Ghost(base_fee): Ghost<u64>,
-    ) -> (ranked: Ranked<SequenceId, Address, T>)
+    ) -> (ranked: Ranked<T>)
         requires
             old(self).wf(base_fee),
             old(self)@.contains_key(key),
@@ -298,7 +307,7 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
             final(self).wf(base_fee),
             final(self)@ == old(self)@.remove(key),
             final(self).ready() == old(self).ready().remove(key),
-            ranked.stored.key == key,
+            ranked.stored.tx.key == key,
             is_ranked(old(self)@, ranked),
     {
         let ghost txs = self@.remove(key);
@@ -308,6 +317,9 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
             assert(txs.dom() =~= self@.dom().remove(key));
         }
         let ranked = self.order.remove(&rank).unwrap();
+        if QUEUED {
+            self.newest.remove(&ranked.stored);
+        }
         self.size = self.size - size as u128;
         self.txs = Ghost(txs);
         self.ready = Ghost(self.ready@.remove(key));
@@ -315,53 +327,53 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
     }
 
     /// Notes whether the transaction can execute right away.
-    pub fn mark(&mut self, stored: &Stored<SequenceId, Address, T>, ready: bool, base_fee: u64)
+    pub fn mark(&mut self, stored: &PooledTx<T>, ready: bool, base_fee: u64)
         requires
             old(self).wf(base_fee),
-            old(self)@.contains_key(stored.key),
-            old(self)@[stored.key] == stored.pooled,
+            old(self)@.contains_key(stored.tx.key),
+            old(self)@[stored.tx.key] == *stored,
         ensures
             final(self).wf(base_fee),
             final(self)@ == old(self)@,
             final(self).ready() == if ready {
-                old(self).ready().insert(stored.key)
+                old(self).ready().insert(stored.tx.key)
             } else {
-                old(self).ready().remove(stored.key)
+                old(self).ready().remove(stored.tx.key)
             },
     {
-        let tx = &stored.pooled.tx;
-        let rank = rank_of(stored.pooled.id, tx.max_fee, tx.max_priority_fee, base_fee);
+        let tx = &stored.tx;
+        let rank = rank_of(stored.id, tx.max_fee, tx.max_priority_fee, base_fee);
         if let Some(ranked) = self.order.get_mut(&rank) {
             ranked.ready = ready;
         }
         self.ready = Ghost(
             if ready {
-                self.ready@.insert(stored.key)
+                self.ready@.insert(stored.tx.key)
             } else {
-                self.ready@.remove(stored.key)
+                self.ready@.remove(stored.tx.key)
             },
         );
     }
 
     /// The same transactions, ranked at another base fee.
-    pub fn at(&self, Ghost(old_base_fee): Ghost<u64>, base_fee: u64) -> (subpool: Self)
+    pub fn at(&self, Ghost(old_base_fee): Ghost<u64>, base_fee: u64) -> (subpool: Subpool<T, false>)
         requires
             self.wf(old_base_fee),
-            forall|a: TxKey<SequenceId>, b: TxKey<SequenceId>| #[trigger] self@.contains_key(a) && #[trigger]
+            forall|a: TxKey, b: TxKey| #[trigger] self@.contains_key(a) && #[trigger]
                 self@.contains_key(b) && self@[a].id == self@[b].id ==> a == b,
         ensures
             subpool.wf(base_fee),
             subpool@ == self@,
             subpool.ready() == self.ready(),
     {
-        let mut order: BTreeMap<Rank, Ranked<SequenceId, Address, T>> = BTreeMap::new();
+        let mut order: BTreeMap<Rank, Ranked<T>> = BTreeMap::new();
         let mut iter = self.order.iter();
         let ghost entries = iter.remaining();
         let ghost mut done: int = 0;
         loop
             invariant
                 self.wf(old_base_fee),
-                forall|a: TxKey<SequenceId>, b: TxKey<SequenceId>| #[trigger] self@.contains_key(a) && #[trigger]
+                forall|a: TxKey, b: TxKey| #[trigger] self@.contains_key(a) && #[trigger]
                     self@.contains_key(b) && self@[a].id == self@[b].id ==> a == b,
                 iter.obeys_prophetic_iter_laws(),
                 0 <= done <= entries.len(),
@@ -376,31 +388,31 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
                 btree_map_inv(&order),
                 order@.len() == done,
                 forall|i: int| 0 <= i < done ==> {
-                    let rank = rank(self@[(#[trigger] entries[i]).1.stored.key], base_fee);
+                    let rank = rank(self@[(#[trigger] entries[i]).1.stored.tx.key], base_fee);
                     order@.contains_key(rank) && order@[rank] == *entries[i].1
                 },
                 forall|r: Rank| #[trigger] order@.contains_key(r) ==> exists|i: int| 0 <= i < done
-                    && #[trigger] rank(self@[entries[i].1.stored.key], base_fee) == r,
+                    && #[trigger] rank(self@[entries[i].1.stored.tx.key], base_fee) == r,
             ensures
                 done == entries.len(),
             decreases entries.len() - done,
         {
             match iter.next() {
                 Some((old_rank, ranked)) => {
-                    let tx = &ranked.stored.pooled.tx;
-                    let new_rank = rank_of(ranked.stored.pooled.id, tx.max_fee, tx.max_priority_fee, base_fee);
+                    let tx = &ranked.stored.tx;
+                    let new_rank = rank_of(ranked.stored.id, tx.max_fee, tx.max_priority_fee, base_fee);
                     proof {
                         assert(entries[done] == (old_rank, ranked));
                         assert(self.order@.contains_key(*entries[done].0));
-                        assert(new_rank == rank(self@[ranked.stored.key], base_fee));
+                        assert(new_rank == rank(self@[ranked.stored.tx.key], base_fee));
                         assert(!order@.contains_key(new_rank)) by {
                             if order@.contains_key(new_rank) {
                                 let i = choose|i: int| 0 <= i < done && #[trigger] rank(
-                                    self@[entries[i].1.stored.key],
+                                    self@[entries[i].1.stored.tx.key],
                                     base_fee,
                                 ) == new_rank;
                                 assert(self.order@.contains_key(*entries[i].0));
-                                assert(self@[entries[i].1.stored.key].id == self@[ranked.stored.key].id);
+                                assert(self@[entries[i].1.stored.tx.key].id == self@[ranked.stored.tx.key].id);
                                 assert(entries[i] == entries[done]);
                             }
                         }
@@ -416,15 +428,15 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
                     proof {
                         done = done + 1;
                         assert forall|r: Rank| #[trigger] order@.contains_key(r) implies exists|i: int| 0 <= i
-                            < done && #[trigger] rank(self@[entries[i].1.stored.key], base_fee) == r by {
+                            < done && #[trigger] rank(self@[entries[i].1.stored.tx.key], base_fee) == r by {
                             if before.contains_key(r) {
                                 let i = choose|i: int| 0 <= i < done - 1 && #[trigger] rank(
-                                    self@[entries[i].1.stored.key],
+                                    self@[entries[i].1.stored.tx.key],
                                     base_fee,
                                 ) == r;
-                                assert(rank(self@[entries[i].1.stored.key], base_fee) == r);
+                                assert(rank(self@[entries[i].1.stored.tx.key], base_fee) == r);
                             } else {
-                                assert(rank(self@[entries[done - 1].1.stored.key], base_fee) == r);
+                                assert(rank(self@[entries[done - 1].1.stored.tx.key], base_fee) == r);
                             }
                         }
                     }
@@ -435,38 +447,53 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
             }
         }
         proof {
-            assert forall|key: TxKey<SequenceId>| #[trigger] self@.contains_key(key) implies {
+            assert forall|key: TxKey| #[trigger] self@.contains_key(key) implies {
                 let rank = rank(self@[key], base_fee);
-                order@.contains_key(rank) && order@[rank].stored.key == key
+                order@.contains_key(rank) && order@[rank].stored.tx.key == key
             } by {
                 let r = rank(self@[key], old_base_fee);
                 assert(self.order@.contains_key(r));
                 let i = entries.index_of((&r, &self.order@[r]));
-                assert(entries[i].1.stored.key == key);
+                assert(entries[i].1.stored.tx.key == key);
             }
             assert forall|r: Rank| #[trigger] order@.contains_key(r) implies {
                 let ranked = order@[r];
                 &&& is_ranked(self@, ranked)
-                &&& r == rank(ranked.stored.pooled, base_fee)
-                &&& ranked.ready == self.ready().contains(ranked.stored.key)
+                &&& r == rank(*ranked.stored, base_fee)
+                &&& ranked.ready == self.ready().contains(ranked.stored.tx.key)
             } by {
-                let i = choose|i: int| 0 <= i < done && #[trigger] rank(self@[entries[i].1.stored.key], base_fee) == r;
+                let i = choose|i: int| 0 <= i < done && #[trigger] rank(self@[entries[i].1.stored.tx.key], base_fee) == r;
                 assert(self.order@.contains_key(*entries[i].0));
             }
         }
-        Subpool { order, size: self.size, txs: Ghost(self@), ready: Ghost(self.ready()) }
+        Subpool { order, newest: Newest::new(), size: self.size, txs: Ghost(self@), ready: Ghost(self.ready()) }
     }
 
-    /// The key of the transaction that ranks below all others.
-    pub fn lowest(&self, Ghost(base_fee): Ghost<u64>) -> (lowest: Option<TxKey<SequenceId>>)
+    pub fn set_base_fee(&mut self, Ghost(old_base_fee): Ghost<u64>, base_fee: u64)
+        requires
+            old(self).wf(old_base_fee),
+            forall|a: TxKey, b: TxKey| #[trigger] old(self)@.contains_key(a) && #[trigger]
+                old(self)@.contains_key(b) && old(self)@[a].id == old(self)@[b].id ==> a == b,
+        ensures
+            final(self).wf(base_fee),
+            final(self)@ == old(self)@,
+            final(self).ready() == old(self).ready(),
+    {
+        self.order = self.at(Ghost(old_base_fee), base_fee).order;
+    }
+
+    /// The transaction that ranks below all others.
+    pub fn lowest(&self, Ghost(base_fee): Ghost<u64>) -> (lowest: Option<&Arc<PooledTx<T>>>)
         requires
             self.wf(base_fee),
         ensures
             match lowest {
-                Some(key) => self@.contains_key(key) && forall|other: TxKey<SequenceId>| #[trigger]
-                    self@.contains_key(other) && other != key
-                        ==> ranks_below(self@[key], self@[other], base_fee),
-                None => self@ == Map::<TxKey<SequenceId>, PooledTx<Address, T>>::empty(),
+                Some(lowest) => {
+                    &&& self@.contains_key(lowest.tx.key) && self@[lowest.tx.key] == **lowest
+                    &&& forall|other: TxKey| #[trigger] self@.contains_key(other) && other != lowest.tx.key
+                        ==> ranks_below(**lowest, self@[other], base_fee)
+                },
+                None => self@ == Map::<TxKey, PooledTx<T>>::empty(),
             },
     {
         let mut iter = self.order.iter();
@@ -474,29 +501,48 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
         match iter.next() {
             Some((lowest, ranked)) => {
                 proof {
-                    let ranks = entries.map_values(|kv: (&Rank, &Ranked<SequenceId, Address, T>)| *kv.0);
+                    let ranks = entries.map_values(|kv: (&Rank, &Ranked<T>)| *kv.0);
                     assert(entries[0] == (lowest, ranked));
                     assert(self.order@.contains_key(*entries[0].0));
-                    assert forall|other: TxKey<SequenceId>| #[trigger] self@.contains_key(other) && other
-                        != ranked.stored.key implies ranks_below(self@[ranked.stored.key], self@[other], base_fee) by {
+                    assert forall|other: TxKey| #[trigger] self@.contains_key(other) && other
+                        != ranked.stored.tx.key implies ranks_below(self@[ranked.stored.tx.key], self@[other], base_fee) by {
                         let r = rank(self@[other], base_fee);
                         assert(entries.contains((&r, &self.order@[r])));
                         let i = entries.index_of((&r, &self.order@[r]));
                         assert(ranks[0].cmp_spec(&ranks[i]) is Less);
                     }
                 }
-                Some(ranked.stored.key)
+                Some(&ranked.stored)
             },
             None => None,
         }
     }
 }
 
+impl<T> Subpool<T, true> {
+    /// The one that was submitted last of those that name the authority.
+    pub fn newest(&self, authority: &Address, Ghost(base_fee): Ghost<u64>) -> (newest: Option<TxKey>)
+        requires
+            self.wf(base_fee),
+        ensures
+            match newest {
+                Some(key) => {
+                    &&& self@.contains_key(key) && names(self@[key].tx, *authority)
+                    &&& forall|other: TxKey| #[trigger] self@.contains_key(other) && names(self@[other].tx, *authority)
+                        ==> self@[other].id <= self@[key].id
+                },
+                None => forall|key: TxKey| #[trigger] self@.contains_key(key) ==> !names(self@[key].tx, *authority),
+            },
+    {
+        self.newest.get(authority)
+    }
+}
+
 /// These transactions of the lane include this one.
-pub open spec fn is_listed_in<SequenceId, Address, T>(
-    key: TxKey<SequenceId>,
-    lane: SequenceId,
-    txs: Seq<LaneTx<SequenceId, Address, T>>,
+pub open spec fn is_listed_in<T>(
+    key: TxKey,
+    lane: NonceId,
+    txs: Seq<LaneTx<T>>,
     start: int,
     end: int,
 ) -> bool {
@@ -505,43 +551,43 @@ pub open spec fn is_listed_in<SequenceId, Address, T>(
 
 /// No two transactions in the maps have the same key or id.
 #[verifier::opaque]
-pub open spec fn ids_distinct<SequenceId, Address, T>(
-    from: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
-    to: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
+pub open spec fn ids_distinct<T>(
+    from: Map<TxKey, PooledTx<T>>,
+    to: Map<TxKey, PooledTx<T>>,
 ) -> bool {
-    &&& forall|a: TxKey<SequenceId>, b: TxKey<SequenceId>| #[trigger] from.contains_key(a) && #[trigger] to.contains_key(b) ==> a != b
+    &&& forall|a: TxKey, b: TxKey| #[trigger] from.contains_key(a) && #[trigger] to.contains_key(b) ==> a != b
         && from[a].id != to[b].id
-    &&& forall|a: TxKey<SequenceId>, b: TxKey<SequenceId>| #[trigger] from.contains_key(a) && #[trigger] from.contains_key(b)
+    &&& forall|a: TxKey, b: TxKey| #[trigger] from.contains_key(a) && #[trigger] from.contains_key(b)
         && from[a].id == from[b].id ==> a == b
 }
 
 #[verifier::opaque]
-pub open spec fn is_shifted<SequenceId, Address, T>(
-    from: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
-    from_after: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
-    to: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
-    to_after: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
-    lane: SequenceId,
-    txs: Seq<LaneTx<SequenceId, Address, T>>,
+pub open spec fn is_shifted<T>(
+    from: Map<TxKey, PooledTx<T>>,
+    from_after: Map<TxKey, PooledTx<T>>,
+    to: Map<TxKey, PooledTx<T>>,
+    to_after: Map<TxKey, PooledTx<T>>,
+    lane: NonceId,
+    txs: Seq<LaneTx<T>>,
     start: int,
     end: int,
 ) -> bool {
-    &&& forall|key: TxKey<SequenceId>| #[trigger] from_after.contains_key(key) <==> from.contains_key(key) && !is_listed_in(
+    &&& forall|key: TxKey| #[trigger] from_after.contains_key(key) <==> from.contains_key(key) && !is_listed_in(
         key,
         lane,
         txs,
         start,
         end,
     )
-    &&& forall|key: TxKey<SequenceId>| #[trigger] from_after.contains_key(key) ==> from_after[key] == from[key]
-    &&& forall|key: TxKey<SequenceId>| #[trigger] to_after.contains_key(key) <==> to.contains_key(key) || is_listed_in(
+    &&& forall|key: TxKey| #[trigger] from_after.contains_key(key) ==> from_after[key] == from[key]
+    &&& forall|key: TxKey| #[trigger] to_after.contains_key(key) <==> to.contains_key(key) || is_listed_in(
         key,
         lane,
         txs,
         start,
         end,
     )
-    &&& forall|key: TxKey<SequenceId>| #[trigger] to_after.contains_key(key) ==> to_after[key] == if to.contains_key(key) {
+    &&& forall|key: TxKey| #[trigger] to_after.contains_key(key) ==> to_after[key] == if to.contains_key(key) {
         to[key]
     } else {
         from[key]
@@ -549,11 +595,11 @@ pub open spec fn is_shifted<SequenceId, Address, T>(
 }
 
 /// Moves the lane's transactions from start up to end between the subpools.
-pub fn shift<SequenceId: Copy, Address, T>(
-    from: &mut Subpool<SequenceId, Address, T>,
-    to: &mut Subpool<SequenceId, Address, T>,
-    lane: SequenceId,
-    txs: &Vec<LaneTx<SequenceId, Address, T>>,
+pub fn shift<T, const FROM: bool, const TO: bool>(
+    from: &mut Subpool<T, FROM>,
+    to: &mut Subpool<T, TO>,
+    lane: NonceId,
+    txs: &Vec<LaneTx<T>>,
     start: usize,
     end: usize,
     next: u64,
@@ -566,16 +612,16 @@ pub fn shift<SequenceId: Copy, Address, T>(
         end <= txs.len(),
         forall|i: int| start <= i < end ==> {
             let key = TxKey::Lane(lane, (#[trigger] txs@[i]).nonce);
-            txs@[i].stored.key == key && old(from)@.contains_key(key) && old(from)@[key] == txs@[i].stored.pooled
+            txs@[i].stored.tx.key == key && old(from)@.contains_key(key) && old(from)@[key] == *txs@[i].stored
         },
         ids_distinct(old(from)@, old(to)@),
     ensures
         final(from).wf(base_fee),
         final(to).wf(base_fee),
         is_shifted(old(from)@, final(from)@, old(to)@, final(to)@, lane, txs@, start as int, end as int),
-        forall|key: TxKey<SequenceId>| #[trigger] final(from).ready().contains(key) <==> old(from).ready().contains(key)
+        forall|key: TxKey| #[trigger] final(from).ready().contains(key) <==> old(from).ready().contains(key)
             && !is_listed_in(key, lane, txs@, start as int, end as int),
-        forall|key: TxKey<SequenceId>| #[trigger] final(to).ready().contains(key) <==> old(to).ready().contains(key)
+        forall|key: TxKey| #[trigger] final(to).ready().contains(key) <==> old(to).ready().contains(key)
             || is_listed_in(key, lane, txs@, start as int, end as int) && key->Lane_1 == next,
 {
     proof {
@@ -593,25 +639,25 @@ pub fn shift<SequenceId: Copy, Address, T>(
             to.wf(base_fee),
             forall|i: int| start <= i < end ==> {
                 let key = TxKey::Lane(lane, (#[trigger] txs@[i]).nonce);
-                txs@[i].stored.key == key && old(from)@.contains_key(key) && old(from)@[key] == txs@[i].stored.pooled
+                txs@[i].stored.tx.key == key && old(from)@.contains_key(key) && old(from)@[key] == *txs@[i].stored
             },
-            forall|a: TxKey<SequenceId>, b: TxKey<SequenceId>| #[trigger] old(from)@.contains_key(a) && #[trigger]
+            forall|a: TxKey, b: TxKey| #[trigger] old(from)@.contains_key(a) && #[trigger]
                 old(to)@.contains_key(b) ==> a != b && old(from)@[a].id != old(to)@[b].id,
-            forall|a: TxKey<SequenceId>, b: TxKey<SequenceId>| #[trigger] old(from)@.contains_key(a) && #[trigger]
+            forall|a: TxKey, b: TxKey| #[trigger] old(from)@.contains_key(a) && #[trigger]
                 old(from)@.contains_key(b) && old(from)@[a].id == old(from)@[b].id ==> a == b,
-            forall|key: TxKey<SequenceId>| #[trigger] from@.contains_key(key) <==> old(from)@.contains_key(key)
+            forall|key: TxKey| #[trigger] from@.contains_key(key) <==> old(from)@.contains_key(key)
                 && !is_listed_in(key, lane, txs@, start as int, i as int),
-            forall|key: TxKey<SequenceId>| #[trigger] from@.contains_key(key) ==> from@[key] == old(from)@[key],
-            forall|key: TxKey<SequenceId>| #[trigger] to@.contains_key(key) <==> old(to)@.contains_key(key)
+            forall|key: TxKey| #[trigger] from@.contains_key(key) ==> from@[key] == old(from)@[key],
+            forall|key: TxKey| #[trigger] to@.contains_key(key) <==> old(to)@.contains_key(key)
                 || is_listed_in(key, lane, txs@, start as int, i as int),
-            forall|key: TxKey<SequenceId>| #[trigger] to@.contains_key(key) ==> to@[key] == if old(to)@.contains_key(key) {
+            forall|key: TxKey| #[trigger] to@.contains_key(key) ==> to@[key] == if old(to)@.contains_key(key) {
                 old(to)@[key]
             } else {
                 old(from)@[key]
             },
-            forall|key: TxKey<SequenceId>| #[trigger] from.ready().contains(key) <==> old(from).ready().contains(key)
+            forall|key: TxKey| #[trigger] from.ready().contains(key) <==> old(from).ready().contains(key)
                 && !is_listed_in(key, lane, txs@, start as int, i as int),
-            forall|key: TxKey<SequenceId>| #[trigger] to.ready().contains(key) <==> old(to).ready().contains(key)
+            forall|key: TxKey| #[trigger] to.ready().contains(key) <==> old(to).ready().contains(key)
                 || is_listed_in(key, lane, txs@, start as int, i as int) && key->Lane_1 == next,
         decreases end - i,
     {
@@ -621,21 +667,21 @@ pub fn shift<SequenceId: Copy, Address, T>(
             assert(old(from)@.contains_key(TxKey::Lane(lane, txs@[i as int].nonce)));
             assert(!is_listed_in(key, lane, txs@, start as int, i as int));
             assert(from@.contains_key(key));
-            assert forall|other: TxKey<SequenceId>| #[trigger] to@.contains_key(other) implies to@[other].id != entry.stored.pooled.id by {
+            assert forall|other: TxKey| #[trigger] to@.contains_key(other) implies to@[other].id != entry.stored.id by {
                 if !old(to)@.contains_key(other) {
                     assert(old(from)@.contains_key(other));
                     assert(other != key);
                 }
             }
-            assert forall|other: TxKey<SequenceId>| #[trigger] is_listed_in(other, lane, txs@, start as int, i + 1)
+            assert forall|other: TxKey| #[trigger] is_listed_in(other, lane, txs@, start as int, i + 1)
                 <==> is_listed_in(other, lane, txs@, start as int, i as int) || other == key by {
                 if other == key {
                     assert(txs@[i as int].nonce == entry.nonce);
                 }
             }
         }
-        let tx = &entry.stored.pooled.tx;
-        let rank = rank_of(entry.stored.pooled.id, tx.max_fee, tx.max_priority_fee, base_fee);
+        let tx = &entry.stored.tx;
+        let rank = rank_of(entry.stored.id, tx.max_fee, tx.max_priority_fee, base_fee);
         let mut ranked = from.pull(rank, tx.size, Ghost(key), Ghost(base_fee));
         ranked.ready = entry.nonce == next;
         to.put(rank, ranked, tx.size, Ghost(base_fee));

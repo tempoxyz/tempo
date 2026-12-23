@@ -1,9 +1,14 @@
 //! How many pooled transactions name each authority.
 
+#[cfg(verus_keep_ghost)]
+use crate::lemmas::lemma_prefix_contains;
 use crate::spec::*;
+use alloy_primitives::Address;
+#[cfg(verus_keep_ghost)]
+use std::hash::Hash;
 use std::{
     collections::{HashMap, hash_map::Entry},
-    hash::{BuildHasher, Hash},
+    hash::BuildHasher,
 };
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -17,9 +22,9 @@ verus! {
 broadcast use {group_hash_axioms, group_laws_eq};
 
 #[verifier::reject_recursive_types(S)]
-pub struct Authorities<SequenceId, Address, T, S> {
+pub struct Authorities<T, S> {
     counts: HashMap<Address, usize, S>,
-    txs: Ghost<Map<TxKey<SequenceId>, PooledTx<Address, T>>>,
+    txs: Ghost<Map<TxKey, PooledTx<T>>>,
 }
 
 /// Hash and Eq of the type behave, which Verus can't check for a type defined elsewhere.
@@ -28,17 +33,17 @@ pub open spec fn is_lawful_key<K: Eq + Hash>() -> bool {
     &&& obeys_concrete_eq::<K>()
 }
 
-pub open spec fn named_by<SequenceId, Address, T>(
-    txs: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
+pub open spec fn named_by<T>(
+    txs: Map<TxKey, PooledTx<T>>,
     authority: Address,
-) -> Set<TxKey<SequenceId>> {
-    txs.dom().filter(|key: TxKey<SequenceId>| names(txs[key].tx, authority))
+) -> Set<TxKey> {
+    txs.dom().filter(|key: TxKey| names(txs[key].tx, authority))
 }
 
-pub proof fn lemma_named_by_insert<SequenceId, Address, T>(
-    txs: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
-    key: TxKey<SequenceId>,
-    tx: PooledTx<Address, T>,
+pub proof fn lemma_named_by_insert<T>(
+    txs: Map<TxKey, PooledTx<T>>,
+    key: TxKey,
+    tx: PooledTx<T>,
     authority: Address,
 )
     requires
@@ -61,9 +66,9 @@ pub proof fn lemma_named_by_insert<SequenceId, Address, T>(
     }
 }
 
-pub proof fn lemma_named_by_remove<SequenceId, Address, T>(
-    txs: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
-    key: TxKey<SequenceId>,
+pub proof fn lemma_named_by_remove<T>(
+    txs: Map<TxKey, PooledTx<T>>,
+    key: TxKey,
     authority: Address,
 )
     requires
@@ -83,7 +88,7 @@ pub proof fn lemma_named_by_remove<SequenceId, Address, T>(
 }
 
 /// The authority is among the first listed ones.
-fn is_listed<Address: Copy + Eq + Hash>(
+pub fn is_listed(
     authorities: &[Option<Address>; 4],
     first: usize,
     authority: Address,
@@ -113,7 +118,7 @@ fn is_listed<Address: Copy + Eq + Hash>(
     false
 }
 
-impl<SequenceId, Address: Copy + Eq + Hash, T, S: BuildHasher + Default> Authorities<SequenceId, Address, T, S> {
+impl<T, S: BuildHasher + Default> Authorities<T, S> {
     pub closed spec fn wf(self) -> bool {
         &&& is_lawful_key::<Address>()
         &&& builds_valid_hashers::<S>()
@@ -128,7 +133,7 @@ impl<SequenceId, Address: Copy + Eq + Hash, T, S: BuildHasher + Default> Authori
             builds_valid_hashers::<S>(),
         ensures
             authorities.wf(),
-            authorities@ == Map::<TxKey<SequenceId>, PooledTx<Address, T>>::empty(),
+            authorities@ == Map::<TxKey, PooledTx<T>>::empty(),
     {
         let authorities = Authorities { counts: HashMap::default(), txs: Ghost(Map::empty()) };
         assert forall|a: Address| #[trigger] named_by(authorities@, a).len() == 0 by {
@@ -149,43 +154,7 @@ impl<SequenceId, Address: Copy + Eq + Hash, T, S: BuildHasher + Default> Authori
         }
     }
 
-    /// The first authority of tx that has max transactions left once freed is gone.
-    pub fn first_blocking(&self, tx: &Tx<Address, T>, freed: Option<&Tx<Address, T>>, max: usize) -> (index: Option<usize>)
-        requires
-            self.wf(),
-            freed matches Some(freed) ==> forall|a: Address| #[trigger] names(*freed, a) ==> named_by(self@, a).len() > 0,
-        ensures
-            match index {
-                Some(i) => i < 4 && blocks_without(self@, *tx, freed, max, i as int) && forall|j: int|
-                    0 <= j < i ==> !blocks_without(self@, *tx, freed, max, j),
-                None => forall|j: int| 0 <= j < 4 ==> !blocks_without(self@, *tx, freed, max, j),
-            },
-    {
-        for i in 0..4usize
-            invariant
-                self.wf(),
-                freed matches Some(freed) ==> forall|a: Address| #[trigger] names(*freed, a) ==> named_by(self@, a).len()
-                    > 0,
-                forall|j: int| 0 <= j < i ==> !blocks_without(self@, *tx, freed, max, j),
-        {
-            if let Some(authority) = tx.authorities[i] {
-                let mut count = self.count(&authority);
-                if let Some(freed) = freed {
-                    if is_listed(&freed.authorities, 4, authority) {
-                        assert(names(*freed, authority));
-                        count = count - 1;
-                    }
-                    assert(freed.authorities@.subrange(0, 4) =~= freed.authorities@);
-                }
-                if count >= max {
-                    return Some(i);
-                }
-            }
-        }
-        None
-    }
-
-    pub fn insert(&mut self, Ghost(key): Ghost<TxKey<SequenceId>>, tx: &Tx<Address, T>, Ghost(id): Ghost<u64>)
+    pub fn insert(&mut self, Ghost(key): Ghost<TxKey>, tx: &Tx<T>, Ghost(id): Ghost<u64>)
         requires
             old(self).wf(),
             !old(self)@.contains_key(key),
@@ -239,7 +208,7 @@ impl<SequenceId, Address: Copy + Eq + Hash, T, S: BuildHasher + Default> Authori
         }
     }
 
-    pub fn remove(&mut self, Ghost(key): Ghost<TxKey<SequenceId>>, tx: &Tx<Address, T>)
+    pub fn remove(&mut self, Ghost(key): Ghost<TxKey>, tx: &Tx<T>)
         requires
             old(self).wf(),
             old(self)@.contains_key(key),
@@ -299,50 +268,11 @@ impl<SequenceId, Address: Copy + Eq + Hash, T, S: BuildHasher + Default> Authori
     }
 }
 
-impl<SequenceId, Address, T, S> View for Authorities<SequenceId, Address, T, S> {
-    type V = Map<TxKey<SequenceId>, PooledTx<Address, T>>;
+impl<T, S> View for Authorities<T, S> {
+    type V = Map<TxKey, PooledTx<T>>;
 
     closed spec fn view(&self) -> Self::V {
         self.txs@
-    }
-}
-
-/// The authority at this index has max transactions left once freed is gone.
-pub open spec fn blocks_without<SequenceId, Address, T>(
-    txs: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
-    tx: Tx<Address, T>,
-    freed: Option<&Tx<Address, T>>,
-    max: usize,
-    index: int,
-) -> bool {
-    tx.authorities[index] matches Some(authority) && named_by(txs, authority).len() - (if freed is Some && names(
-        *freed->0,
-        authority,
-    ) {
-        1int
-    } else {
-        0
-    }) >= max
-}
-
-proof fn lemma_prefix_contains<Address>(authorities: Seq<Option<Address>>, i: int)
-    requires
-        0 <= i < authorities.len(),
-    ensures
-        forall|a: Option<Address>| #[trigger] authorities.subrange(0, i + 1).contains(a)
-            <==> authorities.subrange(0, i).contains(a) || a == authorities[i],
-{
-    assert(authorities.subrange(0, i + 1) =~= authorities.subrange(0, i).push(authorities[i]));
-    assert forall|a: Option<Address>| authorities.subrange(0, i).contains(a) || a == authorities[i] implies #[trigger] authorities.subrange(
-        0,
-        i + 1,
-    ).contains(a) by {
-        if authorities.subrange(0, i).contains(a) {
-            let j = authorities.subrange(0, i).index_of(a);
-            assert(authorities.subrange(0, i + 1)[j] == a);
-        } else {
-            assert(authorities.subrange(0, i + 1)[i] == a);
-        }
     }
 }
 
