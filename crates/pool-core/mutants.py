@@ -21,7 +21,7 @@ M = [
  ("eviction stops one transaction over the limit", "        self.len(pending) > limit.max_txs ||", "        self.len(pending) > limit.max_txs + 1 ||"),
  ("eviction ignores the size limit", " || self.size(pending) > limit.max_size as u128", ""),
  ("eviction doesn't report what it evicted", "                evicted.push(gone);", ""),
- ("eviction trims pending before queued", "        self.trim(false, &mut evicted, Ghost(self@));\n        self.trim(true, &mut evicted, Ghost(old(self)@));", "        self.trim(true, &mut evicted, Ghost(self@));\n        self.trim(false, &mut evicted, Ghost(old(self)@));"),
+ ("eviction trims pending before queued", "if self.is_over(false) {\n                false\n            } else if self.is_over(true) {\n                true\n", "if self.is_over(true) {\n                true\n            } else if self.is_over(false) {\n                false\n"),
  ("equal tips evict the oldest first", "    (tip, u64::MAX - id)", "    (tip, id)"),
  ("the tip ignores the base fee", "        let left = max_fee - base_fee as u128;", "        let left = max_fee;"),
  ("a base fee change leaves queued ranks stale", "            self.queued = self.queued.at(Ghost(self.base_fee), base_fee);", ""),

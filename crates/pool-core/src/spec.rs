@@ -411,50 +411,48 @@ pub open spec fn ranks_below<T>(a: PooledTx<T>, b: PooledTx<T>, base_fee: u64) -
 }
 
 impl<T> Pool<T> {
-    pub open spec fn is_lowest(self, key: TxKey, pending: bool) -> bool {
-        &&& self.subpool(pending).contains(key)
-        &&& forall|other: TxKey| #[trigger] self.subpool(pending).contains(other) && other != key
-            ==> ranks_below(self.txs[key], self.txs[other], self.base_fee)
-    }
-
-    pub open spec fn is_last_pending(self, lane: NonceId, nonce: u64) -> bool {
-        &&& self.subpool(true).contains(TxKey::Lane(lane, nonce))
-        &&& forall|n: u64| #[trigger] self.subpool(true).contains(TxKey::Lane(lane, n)) ==> n <= nonce
-    }
-
-    /// The lowest ranked transaction, or the last pending one of its lane: evicting an earlier
-    /// one would strand the rest.
-    pub open spec fn victim(self, pending: bool) -> TxKey {
-        match choose|key: TxKey| self.is_lowest(key, pending) {
-            TxKey::Lane(lane, _) if pending => TxKey::Lane(lane, choose|n: u64| self.is_last_pending(lane, n)),
-            key => key,
-        }
-    }
-
     pub open spec fn is_over(self, pending: bool) -> bool {
         let limit = if pending { self.limits.pending } else { self.limits.queued };
         self.subpool(pending).len() > limit.max_txs || self.subpool_size(pending) > limit.max_size
     }
 
-    /// Evict from the subpool until it is within its limit.
-    pub open spec fn trim(self, pending: bool) -> Self
-        decreases self.txs.len() via Self::trim_ends
-    {
-        if self.is_over(pending) && self.txs.contains_key(self.victim(pending)) {
-            self.without(set![self.victim(pending)]).trim(pending)
+    /// The transaction to evict next, if the pool is over a limit.
+    pub open spec fn victim(self) -> Option<TxKey> {
+        let from = if self.is_over(false) {
+            self.subpool(false)
+        } else if self.is_over(true) {
+            self.subpool(true)
         } else {
-            self
+            Set::empty()
+        };
+        let lowest = choose|key: TxKey| #[trigger] from.contains(key) && forall|other: TxKey| #[trigger]
+            from.contains(other) && other != key ==> ranks_below(self.txs[key], self.txs[other], self.base_fee);
+        match lowest {
+            _ if from.len() == 0 => None,
+            // It would strand later ones of its lane, so evict the last of those instead.
+            TxKey::Lane(lane, _) if self.is_pending(lowest) => {
+                let last = choose|last: u64| #[trigger] from.contains(TxKey::Lane(lane, last)) && forall|n: u64| #[trigger]
+                    from.contains(TxKey::Lane(lane, n)) ==> n <= last;
+                Some(TxKey::Lane(lane, last))
+            },
+            _ => Some(lowest),
+        }
+    }
+
+    /// Evict until the pool is within its limits.
+    pub open spec fn discard(self) -> Self
+        decreases self.txs.len() via Self::discard_ends
+    {
+        match self.victim() {
+            Some(victim) if self.txs.contains_key(victim) => self.without(set![victim]).discard(),
+            _ => self,
         }
     }
 
     #[via_fn]
-    proof fn trim_ends(self, pending: bool) {
-        let victim = self.victim(pending);
+    proof fn discard_ends(self) {
+        let victim = self.victim()->0;
         assert(self.without(set![victim]).txs.dom() =~= self.txs.dom().remove(victim));
-    }
-
-    pub open spec fn discard(self) -> Self {
-        self.trim(false).trim(true)
     }
 }
 

@@ -19,22 +19,17 @@ pub open spec fn is_consistent<T>(pool: Pool<T>) -> bool {
 // Eviction
 
 /// Evicting a pending transaction never leaves another one queued, or the other way around.
-pub proof fn eviction_strands_nothing<T>(
-    pool: Pool<T>,
-    pending: bool,
-    key: TxKey,
-)
+pub proof fn eviction_strands_nothing<T>(pool: Pool<T>, victim: TxKey, key: TxKey)
     requires
-        pool.subpool(pending).len() > 0,
         is_consistent(pool),
+        pool.victim() == Some(victim),
         pool.txs.contains_key(key),
-        key != pool.victim(pending),
+        key != victim,
     ensures
-        pool.without(set![pool.victim(pending)]).is_pending(key) == pool.is_pending(key),
+        pool.without(set![victim]).is_pending(key) == pool.is_pending(key),
 {
-    let victim = pool.victim(pending);
     let after = pool.without(set![victim]);
-    has_victim(pool, pending);
+    has_victim(pool);
     if let TxKey::Lane(lane, nonce) = key {
         assert(after.txs.contains_key(TxKey::Lane(lane, nonce)));
         assert(pool.txs.contains_key(TxKey::Lane(lane, nonce)));
@@ -64,9 +59,17 @@ pub proof fn discard_fits<T>(pool: Pool<T>)
     ensures
         !pool.discard().is_over(true),
         !pool.discard().is_over(false),
+    decreases pool.txs.len(),
 {
-    lemma_trim(pool, false);
-    lemma_trim(pool.trim(false), true);
+    has_victim(pool);
+    if let Some(victim) = pool.victim() {
+        let after = pool.without(set![victim]);
+        assert(after.txs =~= pool.txs.remove(victim));
+        discard_fits(after);
+    } else {
+        assert(pool.subpool(true).len() == 0 ==> pool.subpool_size(true) == 0);
+        assert(pool.subpool(false).len() == 0 ==> pool.subpool_size(false) == 0);
+    }
 }
 
 // Building a block
@@ -121,8 +124,7 @@ pub proof fn add_respects_authorities<T>(
     if let Ok(accepted) = pool.accept(lane, nonce, tx, state_nonce) {
         lemma_authorities_within(room, pool);
         lemma_authorities_with(room, TxKey::Lane(lane, nonce), tx);
-        lemma_trim_authorities(accepted, false);
-        lemma_trim_authorities(accepted.trim(false), true);
+        lemma_discard_authorities(accepted);
     }
 }
 
@@ -138,8 +140,7 @@ pub proof fn add_expiring_respects_authorities<T>(
 {
     if let Ok(accepted) = pool.accept_expiring(slot, tx) {
         lemma_authorities_with(pool, TxKey::Expiring(slot), tx);
-        lemma_trim_authorities(accepted, false);
-        lemma_trim_authorities(accepted.trim(false), true);
+        lemma_discard_authorities(accepted);
     }
 }
 
