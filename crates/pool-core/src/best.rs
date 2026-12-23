@@ -64,6 +64,9 @@ pub struct Best<SequenceId, Address, T, S> {
     /// What became ready since, best first.
     unlocked: BTreeMap<Place, Arc<Stored<SequenceId, Address, T>>>,
     lanes: HashMap<SequenceId, Turn<SequenceId, Address, T>, S>,
+    /// The unordered transactions added since, with their place in unlocked until they are taken.
+    /// It overrides sorted.
+    added: HashMap<SequenceId, Option<Place>, S>,
     base_fee: u64,
     last_tip: Option<u64>,
     model: Ghost<Candidates<SequenceId, Address, T>>,
@@ -82,6 +85,8 @@ type Place = (u64, u64);
 type Unlocked<SequenceId, Address, T> = Map<Place, Arc<Stored<SequenceId, Address, T>>>;
 
 type Waiting<SequenceId, Address, T> = Map<u64, Option<Arc<Stored<SequenceId, Address, T>>>>;
+
+type Places<SequenceId> = Map<SequenceId, Option<Place>>;
 
 type Turns<SequenceId, Address, T> = Map<SequenceId, Turn<SequenceId, Address, T>>;
 
@@ -202,6 +207,7 @@ spec fn is_below<SequenceId, Address, T>(a: Listed<SequenceId, Address, T>, b: L
 
 spec fn txs_agree<SequenceId, Address, T>(
     model: Candidates<SequenceId, Address, T>,
+    added: Places<SequenceId>,
     sorted: Seq<Listed<SequenceId, Address, T>>,
     unlocked: Unlocked<SequenceId, Address, T>,
 ) -> bool {
@@ -211,25 +217,34 @@ spec fn txs_agree<SequenceId, Address, T>(
     &&& forall|i: int| 0 <= i < sorted.len() ==> tip_of((#[trigger] sorted[i]).pooled(), model.base_fee) == Some(sorted[i].tip)
         && sorted[i].id == sorted[i].pooled().id
     &&& forall|i: int, j: int| 0 <= i < j < sorted.len() ==> is_below(#[trigger] sorted[i], #[trigger] sorted[j])
-    &&& forall|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() is Unordered ==> model.has(*sorted[i].stored)
-        && !is_unlocked(unlocked, sorted[i].key())
+    &&& forall|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() is Unordered && !added.contains_key(
+        sorted[i].key()->Unordered_0,
+    ) ==> model.has(*sorted[i].stored)
     &&& forall|place: Place| #[trigger] unlocked.contains_key(place) ==> model.has(*unlocked[place]) && place_in(
         unlocked[place].pooled,
         model.base_fee,
     ) == Some(place)
-    &&& forall|id: u64| #[trigger] model.txs.contains_key(TxKey::Unordered(id)) ==> is_unlocked(
-        unlocked,
-        TxKey::Unordered(id),
-    ) || is_listed(sorted, TxKey::Unordered(id))
+    &&& forall|id: SequenceId| #[trigger] model.txs.contains_key(TxKey::Unordered(id)) ==> if added.contains_key(id) {
+        added[id] is Some
+    } else {
+        is_listed(sorted, TxKey::Unordered(id))
+    }
+    &&& forall|id: SequenceId| #[trigger] added.contains_key(id) && added[id] is Some ==> unlocked.contains_key(added[id]->0)
+        && unlocked[added[id]->0].key == TxKey::Unordered(id)
+    &&& forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].key is Unordered ==> {
+        let id = unlocked[place].key->Unordered_0;
+        added.contains_key(id) && added[id] == Some(place)
+    }
 }
 
 spec fn agrees<SequenceId, Address, T>(
     model: Candidates<SequenceId, Address, T>,
+    added: Places<SequenceId>,
     sorted: Seq<Listed<SequenceId, Address, T>>,
     unlocked: Unlocked<SequenceId, Address, T>,
     lanes: Turns<SequenceId, Address, T>,
 ) -> bool {
-    &&& txs_agree(model, sorted, unlocked)
+    &&& txs_agree(model, added, sorted, unlocked)
     &&& forall|l: SequenceId| #[trigger] lane_agrees(model, sorted, unlocked, lanes, l)
 }
 
@@ -279,11 +294,12 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
         &&& is_lawful_key::<SequenceId>()
         &&& builds_valid_hashers::<S>()
         &&& hash_map_inv(&self.lanes)
+        &&& hash_map_inv(&self.added)
         &&& btree_map_inv(&self.unlocked)
         &&& forall|l: SequenceId| #[trigger] self.lanes@.contains_key(l) ==> btree_map_inv(&self.lanes@[l].waiting)
         &&& self.base_fee == self@.base_fee
         &&& self.last_tip == self@.last_tip
-        &&& agrees(self@, self.sorted@, self.unlocked@, self.lanes@)
+        &&& agrees(self@, self.added@, self.sorted@, self.unlocked@, self.lanes@)
     }
 
     /// The transactions of pending, which is ranked at this base fee. nonces has the next nonce of
@@ -392,6 +408,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
             sorted,
             unlocked: BTreeMap::new(),
             lanes: HashMap::default(),
+            added: HashMap::default(),
             base_fee,
             last_tip: None,
             model: Ghost(model),
@@ -413,7 +430,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
                 let i = entries.index_of((&r, &pending.order@[r]));
                 assert(sorted@[i - start].key() == key);
             }
-            assert(txs_agree(model, sorted@, best.unlocked@));
+            assert(txs_agree(model, best.added@, sorted@, best.unlocked@));
             assert forall|l: SequenceId| #[trigger] lane_agrees(model, sorted@, best.unlocked@, best.lanes@, l) by {}
         }
         best
@@ -448,6 +465,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
             let ghost sorted = self.sorted@;
             let ghost unlocked = self.unlocked@;
             let ghost lanes = self.lanes@;
+            let ghost added = self.added@;
             let first = self.first_unlocked();
             let from_unlocked = match (&first, self.sorted.last()) {
                 (Some(place), Some(last)) => {
@@ -465,18 +483,25 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
                     if let TxKey::Lane(l, _) = stored.key {
                         assert(lane_agrees(model, sorted, unlocked, lanes, l));
                     }
-                    lemma_best(model, sorted, unlocked, lanes, stored.key);
+                    lemma_best(model, added, sorted, unlocked, lanes, stored.key);
                 }
-                if let TxKey::Lane(l, nonce) = stored.key {
-                    let turn = self.lanes.remove(&l).unwrap();
-                    self.advance(l, turn, nonce);
-                    assert(self.lanes@ =~= lanes.insert(l, self.lanes@[l]));
+                match stored.key {
+                    TxKey::Lane(l, nonce) => {
+                        let turn = self.lanes.remove(&l).unwrap();
+                        self.advance(l, turn, nonce);
+                        assert(self.lanes@ =~= lanes.insert(l, self.lanes@[l]));
+                    },
+                    TxKey::Unordered(id) => {
+                        self.added.insert(id, None);
+                    },
                 }
                 self.last_tip = Some(u64::MAX - place.0);
                 proof {
                     self.model@ = model.take(stored.key);
                     lemma_taken(
                         model,
+                        added,
+                        self.added@,
                         sorted,
                         self.sorted@,
                         unlocked,
@@ -493,7 +518,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
                 proof {
                     assert forall|key: TxKey<SequenceId>| !#[trigger] model.is_ready(key) by {
                         if model.is_ready(key) {
-                            lemma_located(model, sorted, unlocked, lanes, key);
+                            lemma_located(model, added, sorted, unlocked, lanes, key);
                         }
                     }
                 }
@@ -504,6 +529,14 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
             proof {
                 assert(sorted[sorted.len() - 1] == listed);
                 assert(self.sorted@ =~= sorted.drop_last());
+            }
+            if let TxKey::Unordered(id) = &listed.stored.key {
+                if self.added.contains_key(id) {
+                    proof {
+                        lemma_overridden(model, added, sorted, unlocked, lanes);
+                    }
+                    continue ;
+                }
             }
             if let TxKey::Lane(l, nonce) = listed.stored.key {
                 assert(lane_agrees(model, sorted, unlocked, lanes, l));
@@ -525,7 +558,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
                     self.lanes.insert(l, turn);
                     proof {
                         assert(self.lanes@ =~= lanes.insert(l, turn));
-                        lemma_deferred(model, sorted, unlocked, lanes, self.lanes@, l, nonce);
+                        lemma_deferred(model, added, sorted, unlocked, lanes, self.lanes@, l, nonce);
                     }
                     continue ;
                 }
@@ -535,10 +568,12 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
             }
             self.last_tip = Some(listed.tip);
             proof {
-                lemma_best(model, sorted, unlocked, lanes, key);
+                lemma_best(model, added, sorted, unlocked, lanes, key);
                 self.model@ = model.take(key);
                 lemma_taken(
                     model,
+                     added,
+                    self.added@,
                     sorted,
                     self.sorted@,
                     unlocked,
@@ -609,6 +644,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
             final(self).base_fee == old(self).base_fee,
             final(self).last_tip == old(self).last_tip,
             final(self).model == old(self).model,
+            final(self).added == old(self).added,
             final(self).lanes@ == old(self).lanes@.insert(l, Turn { next: after(nonce), waiting: turn.waiting }),
             final(self).unlocked@ == if nonce < u64::MAX {
                 with_unlocked(old(self).unlocked@, turn.waiting@, (nonce + 1) as u64, old(self).base_fee)
@@ -634,6 +670,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
             final(self).last_tip == old(self).last_tip,
             final(self).model == old(self).model,
             final(self).lanes == old(self).lanes,
+            final(self).added == old(self).added,
             final(self).unlocked@ == with_unlocked(old(self).unlocked@, turn.waiting@, nonce, old(self).base_fee),
     {
         if let Some(Some(stored)) = turn.waiting.get(&nonce) {
@@ -659,7 +696,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
         self.lanes.insert(l, Turn { next: Next::Never, waiting: BTreeMap::new() });
         proof {
             assert(self.lanes@ =~= lanes.insert(l, self.lanes@[l]));
-            lemma_skipped(self@, self.sorted@, unlocked, self.unlocked@, lanes, self.lanes@, l);
+            lemma_skipped(self@, self.added@, self.sorted@, unlocked, self.unlocked@, lanes, self.lanes@, l);
             self.model@ = self@.skip(l);
         }
     }
@@ -676,6 +713,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
             final(self).last_tip == old(self).last_tip,
             final(self).model == old(self).model,
             final(self).lanes == old(self).lanes,
+            final(self).added == old(self).added,
             final(self).unlocked@ == without_unlocked(old(self).unlocked@, turn.waiting@, turn.next, old(self).base_fee),
     {
         if let Next::At(next) = turn.next {
@@ -692,7 +730,6 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
     pub fn add(&mut self, stored: Arc<Stored<SequenceId, Address, T>>, next: u64)
         requires
             old(self).wf(),
-            stored.key is Unordered ==> !old(self)@.txs.contains_key(stored.key),
             forall|key: TxKey<SequenceId>| #[trigger] old(self)@.txs.contains_key(key) && key != stored.key
                 ==> old(self)@.txs[key].id != stored.pooled.id,
         ensures
@@ -702,23 +739,29 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
         let ghost model = self@;
         let ghost unlocked = self.unlocked@;
         let ghost lanes = self.lanes@;
-        let ghost added = inner(stored);
+        let ghost added = self.added@;
+        let ghost new = inner(stored);
         let place = place_of(&stored, self.base_fee);
         let late = match (place, self.last_tip) {
             (Some(place), Some(last)) => u64::MAX - place.0 > last,
             _ => false,
         };
-        let TxKey::Lane(l, nonce) = stored.key else {
-            if let Some(place) = place {
-                if !late {
+        let (l, nonce) = match stored.key {
+            TxKey::Lane(l, nonce) => (l, nonce),
+            TxKey::Unordered(id) => {
+                let place = if late { None } else { place };
+                if let Some(Some(replaced)) = self.added.insert(id, place) {
+                    self.unlocked.remove(&replaced);
+                }
+                if let Some(place) = place {
                     self.unlocked.insert(place, stored);
                 }
-            }
-            proof {
-                self.model@ = model.add(added, next);
-                lemma_added_unordered(model, self.sorted@, unlocked, self.unlocked@, lanes, added, next);
-            }
-            return ;
+                proof {
+                    self.model@ = model.add(new, next);
+                    lemma_added_unordered(model, added, self.added@, self.sorted@, unlocked, self.unlocked@, lanes, id, new, next);
+                }
+                return ;
+            },
         };
         let mut turn = match self.lanes.remove(&l) {
             Some(turn) => turn,
@@ -731,13 +774,13 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
             turn.next = Next::At(next);
             self.unlock(&turn, next);
             proof {
-                lemma_known(model, self.sorted@, unlocked, self.unlocked@, lanes, lanes.insert(l, turn), l, next);
+                lemma_known(model, added, self.sorted@, unlocked, self.unlocked@, lanes, lanes.insert(l, turn), l, next);
             }
         }
         assert(!(next_of(lanes, l) is Unchanged) ==> lanes.insert(l, turn) =~= lanes);
         let ghost lanes = lanes.insert(l, turn);
         let ghost unlocked = self.unlocked@;
-        assert(agrees(known, self.sorted@, unlocked, lanes));
+        assert(agrees(known, added, self.sorted@, unlocked, lanes));
         if let Next::At(at) = turn.next {
             if nonce == at {
                 self.lock(&turn);
@@ -753,9 +796,9 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
         }
         self.lanes.insert(l, turn);
         proof {
-            self.model@ = model.add(added, next);
+            self.model@ = model.add(new, next);
             assert(self.lanes@ =~= lanes.insert(l, turn));
-            lemma_added(known, self@, self.sorted@, unlocked, self.unlocked@, lanes, self.lanes@, l, nonce, added);
+            lemma_added(known, added, self@, self.sorted@, unlocked, self.unlocked@, lanes, self.lanes@, l, nonce, new);
         }
     }
 
@@ -780,13 +823,14 @@ spec fn after(nonce: u64) -> Next {
 /// A transaction that can be taken now is where `next` looks for it.
 proof fn lemma_located<SequenceId, Address, T>(
     model: Candidates<SequenceId, Address, T>,
+    added: Places<SequenceId>,
     sorted: Seq<Listed<SequenceId, Address, T>>,
     unlocked: Unlocked<SequenceId, Address, T>,
     lanes: Turns<SequenceId, Address, T>,
     key: TxKey<SequenceId>,
 )
     requires
-        agrees(model, sorted, unlocked, lanes),
+        agrees(model, added, sorted, unlocked, lanes),
         model.is_ready(key),
     ensures
         is_unlocked(unlocked, key) || exists|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() == key && sorted[i].pooled()
@@ -807,7 +851,9 @@ proof fn lemma_located<SequenceId, Address, T>(
         },
         TxKey::Unordered(id) => {
             assert(model.txs.contains_key(TxKey::Unordered(id)));
-            if !is_unlocked(unlocked, key) {
+            if added.contains_key(id) {
+                assert(unlocked.contains_key(added[id]->0));
+            } else {
                 let i = choose|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() == key;
                 assert(model.has(*sorted[i].stored));
             }
@@ -818,13 +864,14 @@ proof fn lemma_located<SequenceId, Address, T>(
 /// A ready transaction is the best one if everything it is compared with ranks below it.
 proof fn lemma_best<SequenceId, Address, T>(
     model: Candidates<SequenceId, Address, T>,
+    added: Places<SequenceId>,
     sorted: Seq<Listed<SequenceId, Address, T>>,
     unlocked: Unlocked<SequenceId, Address, T>,
     lanes: Turns<SequenceId, Address, T>,
     key: TxKey<SequenceId>,
 )
     requires
-        agrees(model, sorted, unlocked, lanes),
+        agrees(model, added, sorted, unlocked, lanes),
         model.is_ready(key),
         forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].key != key ==> ranks_below(
             unlocked[place].pooled,
@@ -844,7 +891,7 @@ proof fn lemma_best<SequenceId, Address, T>(
         model.txs[key],
         model.base_fee,
     ) by {
-        lemma_located(model, sorted, unlocked, lanes, other);
+        lemma_located(model, added, sorted, unlocked, lanes, other);
     }
 }
 
@@ -925,6 +972,7 @@ proof fn lemma_untouched<SequenceId, Address, T>(
 /// The last listed transaction waits for its turn, or is dropped if it was overridden.
 proof fn lemma_deferred<SequenceId, Address, T>(
     model: Candidates<SequenceId, Address, T>,
+    added: Places<SequenceId>,
     sorted: Seq<Listed<SequenceId, Address, T>>,
     unlocked: Unlocked<SequenceId, Address, T>,
     lanes: Turns<SequenceId, Address, T>,
@@ -933,7 +981,7 @@ proof fn lemma_deferred<SequenceId, Address, T>(
     nonce: u64,
 )
     requires
-        agrees(model, sorted, unlocked, lanes),
+        agrees(model, added, sorted, unlocked, lanes),
         sorted.len() > 0,
         sorted[sorted.len() - 1].key() == TxKey::Lane(l, nonce),
         lanes_after == lanes.insert(l, lanes_after[l]),
@@ -949,15 +997,15 @@ proof fn lemma_deferred<SequenceId, Address, T>(
             waiting_of(lanes, l).insert(nonce, Some(sorted[sorted.len() - 1].stored))
         },
     ensures
-        agrees(model, sorted.drop_last(), unlocked, lanes_after),
+        agrees(model, added, sorted.drop_last(), unlocked, lanes_after),
 {
     let rest = sorted.drop_last();
     let last = sorted[sorted.len() - 1];
-    assert forall|id: u64| #[trigger] model.txs.contains_key(TxKey::Unordered(id)) implies is_unlocked(
-        unlocked,
+    assert forall|id: SequenceId| #[trigger] model.txs.contains_key(TxKey::Unordered(id)) && !added.contains_key(id) implies is_listed(
+        rest,
         TxKey::Unordered(id),
-    ) || is_listed(rest, TxKey::Unordered(id)) by {
-        if !is_unlocked(unlocked, TxKey::Unordered(id)) {
+    ) by {
+        {
             let i = choose|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() == TxKey::<SequenceId>::Unordered(id);
             assert(rest[i] == sorted[i]);
         }
@@ -1005,10 +1053,42 @@ proof fn lemma_deferred<SequenceId, Address, T>(
     }
 }
 
+/// The last listed transaction was added again since, so it is dropped.
+proof fn lemma_overridden<SequenceId, Address, T>(
+    model: Candidates<SequenceId, Address, T>,
+    added: Places<SequenceId>,
+    sorted: Seq<Listed<SequenceId, Address, T>>,
+    unlocked: Unlocked<SequenceId, Address, T>,
+    lanes: Turns<SequenceId, Address, T>,
+)
+    requires
+        agrees(model, added, sorted, unlocked, lanes),
+        sorted.len() > 0,
+        sorted[sorted.len() - 1].key() is Unordered,
+        added.contains_key(sorted[sorted.len() - 1].key()->Unordered_0),
+    ensures
+        agrees(model, added, sorted.drop_last(), unlocked, lanes),
+{
+    let rest = sorted.drop_last();
+    assert forall|id: SequenceId| #[trigger] model.txs.contains_key(TxKey::Unordered(id)) && !added.contains_key(id) implies is_listed(
+        rest,
+        TxKey::Unordered(id),
+    ) by {
+        let i = choose|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() == TxKey::<SequenceId>::Unordered(id);
+        assert(rest[i] == sorted[i]);
+    }
+    assert forall|l: SequenceId| #[trigger] lane_agrees(model, rest, unlocked, lanes, l) by {
+        assert(lane_agrees(model, sorted, unlocked, lanes, l));
+        lemma_untouched(model, model, sorted, rest, unlocked, unlocked, lanes, lanes, l);
+    }
+}
+
 /// A ready transaction is taken, from `sorted` or from `unlocked`, and its lane advanced.
 #[verifier::spinoff_prover]
 proof fn lemma_taken<SequenceId, Address, T>(
     model: Candidates<SequenceId, Address, T>,
+    added: Places<SequenceId>,
+    added_after: Places<SequenceId>,
     sorted: Seq<Listed<SequenceId, Address, T>>,
     sorted_after: Seq<Listed<SequenceId, Address, T>>,
     unlocked: Unlocked<SequenceId, Address, T>,
@@ -1019,15 +1099,19 @@ proof fn lemma_taken<SequenceId, Address, T>(
     stored: Stored<SequenceId, Address, T>,
 )
     requires
-        agrees(model, sorted, unlocked, lanes),
+        agrees(model, added, sorted, unlocked, lanes),
         model.is_ready(stored.key),
         model.has(stored),
         {
             ||| sorted_after == sorted && exists|place: Place| #[trigger] unlocked.contains_key(place) && *unlocked[place] == stored
                 && rest == unlocked.remove(place)
             ||| sorted.len() > 0 && sorted_after == sorted.drop_last() && *sorted[sorted.len() - 1].stored == stored && rest
-                == unlocked && (stored.key matches TxKey::Lane(l, n) ==> !waiting_of(lanes, l).contains_key(n))
+                == unlocked && match stored.key {
+                TxKey::Lane(l, n) => !waiting_of(lanes, l).contains_key(n),
+                TxKey::Unordered(id) => !added.contains_key(id),
+            }
         },
+        is_taken(added, added_after, stored.key, sorted_after == sorted),
         match stored.key {
             TxKey::Lane(l, nonce) => {
                 &&& lanes_after == lanes.insert(l, lanes_after[l])
@@ -1042,7 +1126,7 @@ proof fn lemma_taken<SequenceId, Address, T>(
             TxKey::Unordered(_) => lanes_after == lanes && unlocked_after == rest,
         },
     ensures
-        agrees(model.take(stored.key), sorted_after, unlocked_after, lanes_after),
+        agrees(model.take(stored.key), added_after, sorted_after, unlocked_after, lanes_after),
 {
     let key = stored.key;
     let taken = model.take(key);
@@ -1058,8 +1142,6 @@ proof fn lemma_taken<SequenceId, Address, T>(
             assert(model.has(*unlocked[place]));
             if let TxKey::Lane(l, n) = key {
                 assert(lane_agrees(model, sorted, unlocked, lanes, l));
-            } else if sorted_after != sorted {
-                assert(!is_unlocked(unlocked, sorted[sorted.len() - 1].key()));
             }
         }
     }
@@ -1082,7 +1164,7 @@ proof fn lemma_taken<SequenceId, Address, T>(
             assert(unlocked_after.contains_key(place));
         }
     }
-    lemma_taken_txs(model, sorted, sorted_after, unlocked, rest, unlocked_after, lanes, stored);
+    lemma_taken_txs(model, added, added_after, sorted, sorted_after, unlocked, rest, unlocked_after, lanes, stored);
     assert forall|other: SequenceId| #[trigger] lane_agrees(taken, sorted_after, unlocked_after, lanes_after, other) by {
         assert(lane_agrees(model, sorted, unlocked, lanes, other));
         if !in_lane(key, other) {
@@ -1115,8 +1197,23 @@ proof fn lemma_taken<SequenceId, Address, T>(
     }
 }
 
+/// How taking the transaction changes added.
+spec fn is_taken<SequenceId>(
+    before: Places<SequenceId>,
+    after: Places<SequenceId>,
+    key: TxKey<SequenceId>,
+    from_unlocked: bool,
+) -> bool {
+    after == match key {
+        TxKey::Unordered(id) if from_unlocked => before.insert(id, None),
+        _ => before,
+    }
+}
+
 proof fn lemma_taken_txs<SequenceId, Address, T>(
     model: Candidates<SequenceId, Address, T>,
+    added: Places<SequenceId>,
+    added_after: Places<SequenceId>,
     sorted: Seq<Listed<SequenceId, Address, T>>,
     sorted_after: Seq<Listed<SequenceId, Address, T>>,
     unlocked: Unlocked<SequenceId, Address, T>,
@@ -1126,12 +1223,14 @@ proof fn lemma_taken_txs<SequenceId, Address, T>(
     stored: Stored<SequenceId, Address, T>,
 )
     requires
-        txs_agree(model, sorted, unlocked),
+        txs_agree(model, added, sorted, unlocked),
         model.has(stored),
         {
             ||| sorted_after == sorted && is_unlocked(unlocked, stored.key)
-            ||| sorted.len() > 0 && sorted_after == sorted.drop_last() && *sorted[sorted.len() - 1].stored == stored
+            ||| sorted.len() > 0 && sorted_after == sorted.drop_last() && *sorted[sorted.len() - 1].stored == stored && (
+            stored.key matches TxKey::Unordered(id) ==> !added.contains_key(id))
         },
+        is_taken(added, added_after, stored.key, sorted_after == sorted),
         forall|place: Place| #[trigger] rest.contains_key(place) ==> unlocked.contains_key(place) && rest[place]
             == unlocked[place] && rest[place].key != stored.key,
         forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].key != stored.key ==> rest.contains_key(place),
@@ -1145,44 +1244,58 @@ proof fn lemma_taken_txs<SequenceId, Address, T>(
                 &&& place_in(unlocks.pooled, model.base_fee) == Some(place)
             },
     ensures
-        txs_agree(model.take(stored.key), sorted_after, unlocked_after),
+        txs_agree(model.take(stored.key), added_after, sorted_after, unlocked_after),
 {
     let key = stored.key;
     let taken = model.take(key);
     assert(taken.txs == model.txs.remove(key));
-    assert forall|id: u64| #[trigger] taken.txs.contains_key(TxKey::Unordered(id)) implies is_unlocked(
-        unlocked_after,
-        TxKey::Unordered(id),
-    ) || is_listed(sorted_after, TxKey::Unordered(id)) by {
+    assert forall|id: SequenceId| #[trigger] taken.txs.contains_key(TxKey::Unordered(id)) implies if added_after.contains_key(id) {
+        added_after[id] is Some
+    } else {
+        is_listed(sorted_after, TxKey::Unordered(id))
+    } by {
         assert(model.txs.contains_key(TxKey::Unordered(id)));
-        if is_unlocked(unlocked, TxKey::Unordered(id)) {
-            let place = choose|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].key == TxKey::<SequenceId>::Unordered(id);
-            assert(rest.contains_key(place));
-            assert(unlocked_after.contains_key(place));
-        } else {
+        if !added.contains_key(id) {
             let i = choose|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() == TxKey::<SequenceId>::Unordered(id);
             assert(sorted_after[i] == sorted[i]);
         }
     }
-    assert forall|i: int| 0 <= i < sorted_after.len() && (#[trigger] sorted_after[i]).key() is Unordered implies taken.has(
-        *sorted_after[i].stored,
-    ) && !is_unlocked(unlocked_after, sorted_after[i].key()) by {
+    assert forall|i: int| 0 <= i < sorted_after.len() && (#[trigger] sorted_after[i]).key() is Unordered && !added_after.contains_key(
+        sorted_after[i].key()->Unordered_0,
+    ) implies taken.has(*sorted_after[i].stored) by {
         assert(sorted_after[i] == sorted[i]);
         assert(model.has(*sorted[i].stored));
-        if is_unlocked(unlocked_after, sorted_after[i].key()) {
-            let place = choose|place: Place| #[trigger] unlocked_after.contains_key(place) && unlocked_after[place].key
-                == sorted_after[i].key();
-            assert(rest.contains_key(place));
-            assert(unlocked.contains_key(place));
-        }
         if sorted_after != sorted {
             assert(is_below(sorted[i], sorted[sorted.len() - 1]));
         }
+    }
+    assert forall|id: SequenceId| #[trigger] added_after.contains_key(id) && added_after[id] is Some implies unlocked_after.contains_key(
+        added_after[id]->0,
+    ) && unlocked_after[added_after[id]->0].key == TxKey::Unordered(id) by {
+        let place = added[id]->0;
+        assert(added.contains_key(id));
+        assert(unlocked.contains_key(place));
+        assert(unlocked[place].key != key) by {
+            if unlocked[place].key == key && sorted_after != sorted {
+                assert(!added.contains_key(id));
+            }
+        }
+        assert(rest.contains_key(place));
+        assert(unlocked_after.contains_key(place));
+    }
+    assert forall|place: Place| #[trigger] unlocked_after.contains_key(place) && unlocked_after[place].key is Unordered implies {
+        let id = unlocked_after[place].key->Unordered_0;
+        added_after.contains_key(id) && added_after[id] == Some(place)
+    } by {
+        assert(rest.contains_key(place));
+        assert(unlocked.contains_key(place));
+        assert(rest[place].key != key);
     }
 }
 
 proof fn lemma_skipped<SequenceId, Address, T>(
     model: Candidates<SequenceId, Address, T>,
+    added: Places<SequenceId>,
     sorted: Seq<Listed<SequenceId, Address, T>>,
     unlocked: Unlocked<SequenceId, Address, T>,
     unlocked_after: Unlocked<SequenceId, Address, T>,
@@ -1191,23 +1304,17 @@ proof fn lemma_skipped<SequenceId, Address, T>(
     l: SequenceId,
 )
     requires
-        agrees(model, sorted, unlocked, lanes),
+        agrees(model, added, sorted, unlocked, lanes),
         lanes_after == lanes.insert(l, lanes_after[l]),
         lanes_after[l].next is Never,
         lanes_after[l].waiting@ == Waiting::<SequenceId, Address, T>::empty(),
         unlocked_after == without_unlocked(unlocked, waiting_of(lanes, l), next_of(lanes, l), model.base_fee),
     ensures
-        agrees(model.skip(l), sorted, unlocked_after, lanes_after),
+        agrees(model.skip(l), added, sorted, unlocked_after, lanes_after),
 {
     let skipped = model.skip(l);
-    lemma_locked(model, sorted, unlocked, unlocked_after, lanes, l);
-    assert forall|id: u64| #[trigger] skipped.txs.contains_key(TxKey::Unordered(id)) implies is_unlocked(
-        unlocked_after,
-        TxKey::Unordered(id),
-    ) || is_listed(sorted, TxKey::Unordered(id)) by {
-        assert(model.txs.contains_key(TxKey::Unordered(id)));
-        lemma_kept_unlocked(unlocked, unlocked_after, TxKey::Unordered(id), l);
-    }
+    lemma_locked(model, added, sorted, unlocked, unlocked_after, lanes, l);
+    lemma_unordered_kept(model, skipped, added, sorted, unlocked, unlocked_after, l);
     assert forall|other: SequenceId| #[trigger] lane_agrees(skipped, sorted, unlocked_after, lanes_after, other) by {
         assert(lane_agrees(model, sorted, unlocked, lanes, other));
         if other != l {
@@ -1216,28 +1323,66 @@ proof fn lemma_skipped<SequenceId, Address, T>(
     }
 }
 
-proof fn lemma_kept_unlocked<SequenceId, Address, T>(
+/// An operation on a lane leaves the unordered transactions alone.
+proof fn lemma_unordered_kept<SequenceId, Address, T>(
+    model: Candidates<SequenceId, Address, T>,
+    after: Candidates<SequenceId, Address, T>,
+    added: Places<SequenceId>,
+    sorted: Seq<Listed<SequenceId, Address, T>>,
     unlocked: Unlocked<SequenceId, Address, T>,
     unlocked_after: Unlocked<SequenceId, Address, T>,
-    key: TxKey<SequenceId>,
     l: SequenceId,
 )
     requires
+        txs_agree(model, added, sorted, unlocked),
+        forall|key: TxKey<SequenceId>|
+            #![trigger model.txs.contains_key(key)]
+            #![trigger after.txs.contains_key(key)]
+            key is Unordered ==> model.txs.contains_key(key) == after.txs.contains_key(key) && model.txs[key] == after.txs[key],
         forall|place: Place| #[trigger] unlocked.contains_key(place) && !in_lane(unlocked[place].key, l)
             ==> unlocked_after.contains_key(place) && unlocked_after[place] == unlocked[place],
-        !in_lane(key, l),
+        forall|place: Place| #[trigger] unlocked_after.contains_key(place) && !in_lane(unlocked_after[place].key, l)
+            ==> unlocked.contains_key(place) && unlocked_after[place] == unlocked[place],
     ensures
-        is_unlocked(unlocked, key) ==> is_unlocked(unlocked_after, key),
+        forall|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() is Unordered && !added.contains_key(
+            sorted[i].key()->Unordered_0,
+        ) ==> after.has(*sorted[i].stored),
+        forall|id: SequenceId| #[trigger] after.txs.contains_key(TxKey::Unordered(id)) ==> if added.contains_key(id) {
+            added[id] is Some
+        } else {
+            is_listed(sorted, TxKey::Unordered(id))
+        },
+        forall|id: SequenceId| #[trigger] added.contains_key(id) && added[id] is Some ==> unlocked_after.contains_key(added[id]->0)
+            && unlocked_after[added[id]->0].key == TxKey::Unordered(id),
+        forall|place: Place| #[trigger] unlocked_after.contains_key(place) && unlocked_after[place].key is Unordered ==> {
+            let id = unlocked_after[place].key->Unordered_0;
+            added.contains_key(id) && added[id] == Some(place)
+        },
 {
-    if is_unlocked(unlocked, key) {
-        let place = choose|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].key == key;
-        assert(unlocked_after.contains_key(place));
+    assert forall|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() is Unordered && !added.contains_key(
+        sorted[i].key()->Unordered_0,
+    ) implies after.has(*sorted[i].stored) by {
+        assert(model.has(*sorted[i].stored));
+        assert(model.txs.contains_key(sorted[i].key()));
+    }
+    assert forall|id: SequenceId| #[trigger] after.txs.contains_key(TxKey::Unordered(id)) implies if added.contains_key(id) {
+        added[id] is Some
+    } else {
+        is_listed(sorted, TxKey::Unordered(id))
+    } by {
+        assert(model.txs.contains_key(TxKey::Unordered(id)));
+    }
+    assert forall|id: SequenceId| #[trigger] added.contains_key(id) && added[id] is Some implies unlocked_after.contains_key(
+        added[id]->0,
+    ) && unlocked_after[added[id]->0].key == TxKey::Unordered(id) by {
+        assert(unlocked.contains_key(added[id]->0));
     }
 }
 
 /// Locking a lane removes its transaction from `unlocked`, and no other.
 proof fn lemma_locked<SequenceId, Address, T>(
     model: Candidates<SequenceId, Address, T>,
+    added: Places<SequenceId>,
     sorted: Seq<Listed<SequenceId, Address, T>>,
     unlocked: Unlocked<SequenceId, Address, T>,
     locked: Unlocked<SequenceId, Address, T>,
@@ -1245,7 +1390,7 @@ proof fn lemma_locked<SequenceId, Address, T>(
     l: SequenceId,
 )
     requires
-        agrees(model, sorted, unlocked, lanes),
+        agrees(model, added, sorted, unlocked, lanes),
         locked == without_unlocked(unlocked, waiting_of(lanes, l), next_of(lanes, l), model.base_fee),
     ensures
         forall|place: Place| #[trigger] locked.contains_key(place) ==> unlocked.contains_key(place) && locked[place]
@@ -1279,6 +1424,7 @@ proof fn lemma_locked<SequenceId, Address, T>(
 /// A lane takes the pool's nonce, which unlocks the transaction with it.
 proof fn lemma_known<SequenceId, Address, T>(
     model: Candidates<SequenceId, Address, T>,
+    added: Places<SequenceId>,
     sorted: Seq<Listed<SequenceId, Address, T>>,
     unlocked: Unlocked<SequenceId, Address, T>,
     unlocked_after: Unlocked<SequenceId, Address, T>,
@@ -1288,14 +1434,14 @@ proof fn lemma_known<SequenceId, Address, T>(
     next: u64,
 )
     requires
-        agrees(model, sorted, unlocked, lanes),
+        agrees(model, added, sorted, unlocked, lanes),
         next_of(lanes, l) is Unchanged,
         lanes_after == lanes.insert(l, lanes_after[l]),
         lanes_after[l].next == Next::At(next),
         lanes_after[l].waiting@ == waiting_of(lanes, l),
         unlocked_after == with_unlocked(unlocked, waiting_of(lanes, l), next, model.base_fee),
     ensures
-        agrees(model.set_nonce(l, next), sorted, unlocked_after, lanes_after),
+        agrees(model.set_nonce(l, next), added, sorted, unlocked_after, lanes_after),
 {
     let known = model.set_nonce(l, next);
     let waiting = waiting_of(lanes, l);
@@ -1314,14 +1460,8 @@ proof fn lemma_known<SequenceId, Address, T>(
         assert(model.txs.contains_key(TxKey::Lane(l, next)));
         assert(unlocked_after.contains_key(place_in(waiting[next]->0.pooled, model.base_fee)->0));
     }
-    assert forall|id: u64| #[trigger] known.txs.contains_key(TxKey::Unordered(id)) implies is_unlocked(
-        unlocked_after,
-        TxKey::Unordered(id),
-    ) || is_listed(sorted, TxKey::Unordered(id)) by {
-        assert(model.txs.contains_key(TxKey::Unordered(id)));
-        lemma_kept_unlocked(unlocked, unlocked_after, TxKey::Unordered(id), l);
-    }
-    assert(txs_agree(known, sorted, unlocked_after));
+    lemma_unordered_kept(model, known, added, sorted, unlocked, unlocked_after, l);
+    assert(txs_agree(known, added, sorted, unlocked_after));
     assert forall|other: SequenceId| #[trigger] lane_agrees(known, sorted, unlocked_after, lanes_after, other) by {
         assert(lane_agrees(model, sorted, unlocked, lanes, other));
         if other != l {
@@ -1346,6 +1486,7 @@ proof fn lemma_known<SequenceId, Address, T>(
 #[verifier::spinoff_prover]
 proof fn lemma_added<SequenceId, Address, T>(
     model: Candidates<SequenceId, Address, T>,
+    added: Places<SequenceId>,
     result: Candidates<SequenceId, Address, T>,
     sorted: Seq<Listed<SequenceId, Address, T>>,
     unlocked: Unlocked<SequenceId, Address, T>,
@@ -1357,7 +1498,7 @@ proof fn lemma_added<SequenceId, Address, T>(
     stored: Stored<SequenceId, Address, T>,
 )
     requires
-        agrees(model, sorted, unlocked, lanes),
+        agrees(model, added, sorted, unlocked, lanes),
         model.touched.contains(l),
         stored.key == TxKey::Lane(l, nonce),
         forall|key: TxKey<SequenceId>| #[trigger] model.txs.contains_key(key) && key != stored.key ==> model.txs[key].id
@@ -1387,7 +1528,7 @@ proof fn lemma_added<SequenceId, Address, T>(
             _ => lanes_after[l].waiting@ == waiting_of(lanes, l) && unlocked_after == unlocked,
         },
     ensures
-        agrees(result, sorted, unlocked_after, lanes_after),
+        agrees(result, added, sorted, unlocked_after, lanes_after),
 {
     let key = stored.key;
     assert(lane_agrees(model, sorted, unlocked, lanes, l));
@@ -1399,7 +1540,7 @@ proof fn lemma_added<SequenceId, Address, T>(
     assert(forall|place: Place| #[trigger] unlocked.contains_key(place) ==> model.has(*unlocked[place]));
     if next == Next::At(nonce) {
         let locked = without_unlocked(unlocked, waiting_of(lanes, l), next, model.base_fee);
-        lemma_locked(model, sorted, unlocked, locked, lanes, l);
+        lemma_locked(model, added, sorted, unlocked, locked, lanes, l);
         if waiting[nonce] is Some {
             let place = place_in(stored.pooled, model.base_fee)->0;
             assert(unlocked_after == locked.insert(place, waiting[nonce]->0));
@@ -1424,22 +1565,8 @@ proof fn lemma_added<SequenceId, Address, T>(
             assert(unlocked.contains_key(place));
         }
     }
-    assert forall|id: u64| #[trigger] result.txs.contains_key(TxKey::Unordered(id)) implies is_unlocked(
-        unlocked_after,
-        TxKey::Unordered(id),
-    ) || is_listed(sorted, TxKey::Unordered(id)) by {
-        assert(model.txs.contains_key(TxKey::Unordered(id)));
-        lemma_kept_unlocked(unlocked, unlocked_after, TxKey::Unordered(id), l);
-    }
-    assert forall|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() is Unordered implies result.has(*sorted[i].stored)
-        && !is_unlocked(unlocked_after, sorted[i].key()) by {
-        assert(model.has(*sorted[i].stored));
-        if is_unlocked(unlocked_after, sorted[i].key()) {
-            let place = choose|place: Place| #[trigger] unlocked_after.contains_key(place) && unlocked_after[place].key == sorted[i].key();
-            assert(unlocked.contains_key(place));
-        }
-    }
-    assert(txs_agree(result, sorted, unlocked_after));
+    lemma_unordered_kept(model, result, added, sorted, unlocked, unlocked_after, l);
+    assert(txs_agree(result, added, sorted, unlocked_after));
     assert forall|other: SequenceId| #[trigger] lane_agrees(result, sorted, unlocked_after, lanes_after, other) by {
         assert(lane_agrees(model, sorted, unlocked, lanes, other));
         if other != l {
@@ -1471,59 +1598,79 @@ proof fn lemma_added<SequenceId, Address, T>(
 
 proof fn lemma_added_unordered<SequenceId, Address, T>(
     model: Candidates<SequenceId, Address, T>,
+    added: Places<SequenceId>,
+    added_after: Places<SequenceId>,
     sorted: Seq<Listed<SequenceId, Address, T>>,
     unlocked: Unlocked<SequenceId, Address, T>,
     unlocked_after: Unlocked<SequenceId, Address, T>,
     lanes: Turns<SequenceId, Address, T>,
+    id: SequenceId,
     stored: Stored<SequenceId, Address, T>,
     next: u64,
 )
     requires
-        agrees(model, sorted, unlocked, lanes),
-        stored.key is Unordered,
-        !model.txs.contains_key(stored.key),
-        forall|key: TxKey<SequenceId>| #[trigger] model.txs.contains_key(key) ==> model.txs[key].id != stored.pooled.id,
-        if model.add(stored, next).txs.contains_key(stored.key) {
-            let place = place_in(stored.pooled, model.base_fee)->0;
-            unlocked_after == unlocked.insert(place, unlocked_after[place]) && *unlocked_after[place] == stored
-        } else {
-            unlocked_after == unlocked
-        },
+        agrees(model, added, sorted, unlocked, lanes),
+        stored.key == TxKey::Unordered(id),
+        forall|key: TxKey<SequenceId>| #[trigger] model.txs.contains_key(key) && key != stored.key ==> model.txs[key].id
+            != stored.pooled.id,
+        added_after == added.insert(id, added_after[id]),
+        ({
+            let rest = if added.contains_key(id) && added[id] is Some { unlocked.remove(added[id]->0) } else { unlocked };
+            if model.add(stored, next).txs.contains_key(stored.key) {
+                let place = place_in(stored.pooled, model.base_fee)->0;
+                &&& added_after[id] == Some(place)
+                &&& unlocked_after == rest.insert(place, unlocked_after[place]) && *unlocked_after[place] == stored
+            } else {
+                added_after[id] is None && unlocked_after == rest
+            }
+        }),
     ensures
-        agrees(model.add(stored, next), sorted, unlocked_after, lanes),
+        agrees(model.add(stored, next), added_after, sorted, unlocked_after, lanes),
 {
     let result = model.add(stored, next);
     let key = stored.key;
-    assert(result.txs == model.txs.insert(key, stored.pooled) || result.txs =~= model.txs);
-    assert forall|place: Place| #[trigger] unlocked.contains_key(place) implies unlocked_after.contains_key(place)
+    let rest = if added.contains_key(id) && added[id] is Some { unlocked.remove(added[id]->0) } else { unlocked };
+    assert(result.txs == model.txs.insert(key, stored.pooled) || result.txs == model.txs.remove(key));
+    assert forall|place: Place| #[trigger] rest.contains_key(place) implies unlocked.contains_key(place) && rest[place] == unlocked[place]
+        && rest[place].key != key && model.has(*unlocked[place]) by {
+        assert(unlocked.contains_key(place));
+    }
+    assert forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].key != key implies rest.contains_key(
+        place,
+    ) by {}
+    assert forall|place: Place| #[trigger] rest.contains_key(place) implies unlocked_after.contains_key(place)
         && unlocked_after[place] == unlocked[place] by {
-        assert(model.has(*unlocked[place]));
         assert(model.txs.contains_key(unlocked[place].key));
     }
     if result.txs.contains_key(key) {
         assert(unlocked_after.contains_key(place_in(stored.pooled, model.base_fee)->0));
     }
-    assert forall|id: u64| #[trigger] result.txs.contains_key(TxKey::Unordered(id)) implies is_unlocked(
-        unlocked_after,
-        TxKey::Unordered(id),
-    ) || is_listed(sorted, TxKey::Unordered(id)) by {
-        if key != TxKey::<SequenceId>::Unordered(id) {
-            assert(model.txs.contains_key(TxKey::Unordered(id)));
-            if is_unlocked(unlocked, TxKey::Unordered(id)) {
-                let place = choose|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].key == TxKey::<
-                    SequenceId,
-                >::Unordered(id);
-                assert(unlocked_after.contains_key(place));
-            }
+    assert forall|place: Place| #[trigger] unlocked_after.contains_key(place) implies rest.contains_key(place) || *unlocked_after[place]
+        == stored && result.txs.contains_key(key) && place_in(stored.pooled, model.base_fee) == Some(place) by {}
+    assert forall|other: SequenceId| #[trigger] result.txs.contains_key(TxKey::Unordered(other)) implies if added_after.contains_key(
+        other,
+    ) {
+        added_after[other] is Some
+    } else {
+        is_listed(sorted, TxKey::Unordered(other))
+    } by {
+        if other != id {
+            assert(model.txs.contains_key(TxKey::Unordered(other)));
         }
     }
-    assert forall|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() is Unordered implies result.has(*sorted[i].stored)
-        && !is_unlocked(unlocked_after, sorted[i].key()) by {
-        assert(model.has(*sorted[i].stored));
-        if is_unlocked(unlocked_after, sorted[i].key()) {
-            let place = choose|place: Place| #[trigger] unlocked_after.contains_key(place) && unlocked_after[place].key == sorted[i].key();
-            assert(unlocked.contains_key(place));
+    assert forall|other: SequenceId| #[trigger] added_after.contains_key(other) && added_after[other]
+        is Some implies unlocked_after.contains_key(added_after[other]->0) && unlocked_after[added_after[other]->0].key
+        == TxKey::Unordered(other) by {
+        if other != id {
+            assert(added.contains_key(other));
+            assert(unlocked.contains_key(added[other]->0));
+            assert(rest.contains_key(added[other]->0));
         }
+    }
+    assert forall|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() is Unordered && !added_after.contains_key(
+        sorted[i].key()->Unordered_0,
+    ) implies result.has(*sorted[i].stored) by {
+        assert(model.has(*sorted[i].stored));
     }
     assert forall|l: SequenceId| #[trigger] lane_agrees(result, sorted, unlocked_after, lanes, l) by {
         assert(lane_agrees(model, sorted, unlocked, lanes, l));

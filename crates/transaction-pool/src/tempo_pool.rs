@@ -700,18 +700,8 @@ where
                 let hardfork = self.reth_pool.validator().validator().active_hardfork();
 
                 let tx = Arc::new(tx);
-                let (added, mut discarded) = {
-                    let mut aa_2d_pool = self.aa_2d_pool.write();
-                    let mut added = aa_2d_pool.add_transaction(tx, state_nonce, hardfork)?;
-                    // Taken so `notify_event_listeners` doesn't report them a second time.
-                    let discarded = match &mut added {
-                        AddedTransaction::Pending(pending) => {
-                            std::mem::take(&mut pending.discarded)
-                        }
-                        AddedTransaction::Parked { .. } => aa_2d_pool.discard(),
-                    };
-                    (added, discarded)
-                };
+                let (added, mut discarded) =
+                    self.aa_2d_pool.write().add(tx, state_nonce, hardfork)?;
                 let hash = *added.hash();
                 if discarded.iter().any(|tx| *tx.hash() == hash) {
                     // The insert's own events are skipped, so the transaction it replaced is
