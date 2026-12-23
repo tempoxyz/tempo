@@ -537,7 +537,7 @@ fn mask_cases<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>,
 
 #[cfg(test)]
 mod tests {
-    use serde::de::value::{Error as ValueError, SeqDeserializer};
+    use serde::de::value::SeqDeserializer;
 
     use super::*;
 
@@ -601,7 +601,7 @@ mod tests {
     fn invariant_cases_decode_only_within_the_mask() {
         for n in 0..=2 * u16::BITS as usize {
             let cases: Vec<String> = (0..n).map(|i| format!("case-{i}")).collect();
-            let decoded = mask_cases(SeqDeserializer::<_, ValueError>::new(
+            let decoded = mask_cases(SeqDeserializer::<_, serde::de::value::Error>::new(
                 cases.iter().map(String::as_str),
             ));
             if n <= u16::BITS as usize {
