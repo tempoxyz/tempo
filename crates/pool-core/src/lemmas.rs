@@ -63,11 +63,11 @@ pub proof fn lemma_sum_bound<K>(keys: Set<K>, value: spec_fn(K) -> nat, bound: n
 }
 
 /// The transaction picked for eviction is the lowest ranked, or the last one of its lane.
-pub proof fn lemma_victim<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
-    keys: Set<TxKey<SequenceId>>,
-    lowest: TxKey<SequenceId>,
-    victim: TxKey<SequenceId>,
+pub proof fn lemma_victim<T>(
+    pool: Pool<T>,
+    keys: Set<TxKey>,
+    lowest: TxKey,
+    victim: TxKey,
     pending: bool,
 )
     requires
@@ -86,7 +86,7 @@ pub proof fn lemma_victim<SequenceId, T>(
         keys.contains(victim),
         pool.txs.contains_key(victim),
 {
-    let chosen = choose|key: TxKey<SequenceId>| pool.is_lowest(key, keys);
+    let chosen = choose|key: TxKey| pool.is_lowest(key, keys);
     assert(pool.is_lowest(chosen, keys));
     assert(keys.contains(chosen) && keys.contains(lowest));
     assert(pool.txs.dom().contains(chosen) && pool.txs.dom().contains(lowest));
@@ -103,9 +103,9 @@ pub proof fn lemma_victim<SequenceId, T>(
 }
 
 /// There is always one of the transactions to evict.
-pub proof fn has_victim<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
-    keys: Set<TxKey<SequenceId>>,
+pub proof fn has_victim<T>(
+    pool: Pool<T>,
+    keys: Set<TxKey>,
     pending: bool,
 )
     requires
@@ -127,17 +127,17 @@ pub proof fn has_victim<SequenceId, T>(
     }
 }
 
-pub proof fn lemma_lowest<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
-    keys: Set<TxKey<SequenceId>>,
-) -> (lowest: TxKey<SequenceId>)
+pub proof fn lemma_lowest<T>(
+    pool: Pool<T>,
+    keys: Set<TxKey>,
+) -> (lowest: TxKey)
     requires
         is_consistent(pool),
         keys.subset_of(pool.txs.dom()),
         keys.len() > 0,
     ensures
         keys.contains(lowest),
-        forall|other: TxKey<SequenceId>| #[trigger] keys.contains(other) && other != lowest ==> ranks_below(
+        forall|other: TxKey| #[trigger] keys.contains(other) && other != lowest ==> ranks_below(
             pool.txs[lowest],
             pool.txs[other],
             pool.base_fee,
@@ -147,7 +147,7 @@ pub proof fn lemma_lowest<SequenceId, T>(
     let key = keys.choose();
     let rest = keys.remove(key);
     if rest.len() == 0 {
-        assert forall|other: TxKey<SequenceId>| #[trigger] keys.contains(other) implies other == key by {
+        assert forall|other: TxKey| #[trigger] keys.contains(other) implies other == key by {
             if other != key {
                 assert(rest.contains(other));
             }
@@ -157,7 +157,7 @@ pub proof fn lemma_lowest<SequenceId, T>(
         let lowest = lemma_lowest(pool, rest);
         assert(pool.txs.contains_key(key) && pool.txs.contains_key(lowest));
         let result = if ranks_below(pool.txs[key], pool.txs[lowest], pool.base_fee) { key } else { lowest };
-        assert forall|other: TxKey<SequenceId>| #[trigger] keys.contains(other) && other != result implies ranks_below(
+        assert forall|other: TxKey| #[trigger] keys.contains(other) && other != result implies ranks_below(
             pool.txs[result],
             pool.txs[other],
             pool.base_fee,
@@ -169,10 +169,10 @@ pub proof fn lemma_lowest<SequenceId, T>(
     }
 }
 
-pub proof fn lemma_last<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
-    keys: Set<TxKey<SequenceId>>,
-    lane: SequenceId,
+pub proof fn lemma_last<T>(
+    pool: Pool<T>,
+    keys: Set<TxKey>,
+    lane: NonceId,
     nonce: u64,
 ) -> (last: u64)
     requires
@@ -189,7 +189,7 @@ pub proof fn lemma_last<SequenceId, T>(
     }
 }
 
-pub proof fn lemma_oversized<SequenceId, T>(pool: Pool<SequenceId, T>)
+pub proof fn lemma_oversized<T>(pool: Pool<T>)
     ensures
         all_oversized(pool).len() == pool.oversized(true).len() + pool.oversized(false).len(),
 {
@@ -198,7 +198,7 @@ pub proof fn lemma_oversized<SequenceId, T>(pool: Pool<SequenceId, T>)
 }
 
 /// Trimming a subpool brings it within its limit and leaves the other one alone.
-pub proof fn lemma_trim<SequenceId, T>(pool: Pool<SequenceId, T>, pending: bool)
+pub proof fn lemma_trim<T>(pool: Pool<T>, pending: bool)
     requires
         is_consistent(pool),
     ensures
@@ -219,15 +219,15 @@ pub proof fn lemma_trim<SequenceId, T>(pool: Pool<SequenceId, T>, pending: bool)
         let victim = pool.victim(keys, pending);
         let after = pool.without(set![victim]);
         assert(after.txs =~= pool.txs.remove(victim));
-        assert forall|key: TxKey<SequenceId>| #[trigger] pool.txs.contains_key(key) && key != victim implies after.is_pending(key)
+        assert forall|key: TxKey| #[trigger] pool.txs.contains_key(key) && key != victim implies after.is_pending(key)
             == pool.is_pending(key) by {
             eviction_strands_nothing(pool, pending, key);
         }
         assert(after.subpool(!pending) =~= pool.subpool(!pending));
         lemma_sum_same(
             pool.subpool(!pending),
-            |key: TxKey<SequenceId>| pool.txs[key].tx.size as nat,
-            |key: TxKey<SequenceId>| after.txs[key].tx.size as nat,
+            |key: TxKey| pool.txs[key].tx.size as nat,
+            |key: TxKey| after.txs[key].tx.size as nat,
         );
         vstd::set_lib::lemma_len_subset(all_oversized(after), all_oversized(pool));
         lemma_trim(after, pending);
@@ -235,9 +235,9 @@ pub proof fn lemma_trim<SequenceId, T>(pool: Pool<SequenceId, T>, pending: bool)
 }
 
 /// Taking transactions out raises no authority's count.
-pub proof fn lemma_authorities_within<SequenceId, T>(
-    after: Pool<SequenceId, T>,
-    before: Pool<SequenceId, T>,
+pub proof fn lemma_authorities_within<T>(
+    after: Pool<T>,
+    before: Pool<T>,
 )
     requires
         respects_authorities(before),
@@ -248,14 +248,17 @@ pub proof fn lemma_authorities_within<SequenceId, T>(
 {
     assert forall|a: Address| #[trigger] after.named_by(a).len() <= after.limits.max_txs_per_authority by {
         assert(before.named_by(a).len() <= before.limits.max_txs_per_authority);
-        assert(after.named_by(a).subset_of(before.named_by(a)));
+        assert forall|key: TxKey| #[trigger] after.named_by(a).contains(key) implies before.named_by(a).contains(key) by {
+            assert(after.txs.contains_key(key));
+            assert(before.txs.contains_key(key) && before.txs[key] == after.txs[key]);
+        }
         vstd::set_lib::lemma_len_subset(after.named_by(a), before.named_by(a));
     }
 }
 
-pub proof fn lemma_authorities_with<SequenceId, T>(
-    room: Pool<SequenceId, T>,
-    key: TxKey<SequenceId>,
+pub proof fn lemma_authorities_with<T>(
+    room: Pool<T>,
+    key: TxKey,
     tx: Tx<T>,
 )
     requires
@@ -278,7 +281,7 @@ pub proof fn lemma_authorities_with<SequenceId, T>(
     }
 }
 
-pub proof fn lemma_trim_authorities<SequenceId, T>(pool: Pool<SequenceId, T>, pending: bool)
+pub proof fn lemma_trim_authorities<T>(pool: Pool<T>, pending: bool)
     requires
         respects_authorities(pool),
     ensures
@@ -294,7 +297,7 @@ pub proof fn lemma_trim_authorities<SequenceId, T>(pool: Pool<SequenceId, T>, pe
     }
 }
 
-pub proof fn lemma_trim_oversized_authorities<SequenceId, T>(pool: Pool<SequenceId, T>)
+pub proof fn lemma_trim_oversized_authorities<T>(pool: Pool<T>)
     requires
         respects_authorities(pool),
     ensures

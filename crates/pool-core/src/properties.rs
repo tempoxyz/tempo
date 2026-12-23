@@ -1,28 +1,28 @@
 //! What follows from the specification. Only the statements matter for a review, not the proofs.
 
 use crate::{lemmas::*, spec::*};
-use alloy_primitives::Address;
+use alloy_primitives::{Address, B256};
 use vstd::prelude::*;
 
 verus! {
 
 /// Every pool a [PoolCore](crate::PoolCore) can be in satisfies this, by [PoolCore::is_consistent](crate::PoolCore::is_consistent).
-pub open spec fn is_consistent<SequenceId, T>(pool: Pool<SequenceId, T>) -> bool {
-    &&& forall|a: TxKey<SequenceId>, b: TxKey<SequenceId>| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
+pub open spec fn is_consistent<T>(pool: Pool<T>) -> bool {
+    &&& forall|a: TxKey, b: TxKey| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
         && pool.txs[a].id == pool.txs[b].id ==> a == b
-    &&& forall|lane: SequenceId, nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(lane, nonce))
+    &&& forall|lane: NonceId, nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(lane, nonce))
         ==> pool.nonces.contains_key(lane)
-    &&& forall|a: TxKey<SequenceId>, b: TxKey<SequenceId>| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
+    &&& forall|a: TxKey, b: TxKey| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
         && pool.txs[a].tx.hash == pool.txs[b].tx.hash ==> a == b
 }
 
 // Eviction
 
 /// Evicting a pending transaction never leaves another one queued, or the other way around.
-pub proof fn eviction_strands_nothing<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
+pub proof fn eviction_strands_nothing<T>(
+    pool: Pool<T>,
     pending: bool,
-    key: TxKey<SequenceId>,
+    key: TxKey,
 )
     requires
         pool.subpool(pending).len() > 0,
@@ -58,19 +58,19 @@ pub proof fn eviction_strands_nothing<SequenceId, T>(
 }
 
 /// The pool's oversized transactions, pending or queued.
-pub open spec fn all_oversized<SequenceId, T>(pool: Pool<SequenceId, T>) -> Set<TxKey<SequenceId>> {
-    pool.txs.dom().filter(|key: TxKey<SequenceId>| pool.txs[key].tx.oversized)
+pub open spec fn all_oversized<T>(pool: Pool<T>) -> Set<TxKey> {
+    pool.txs.dom().filter(|key: TxKey| pool.txs[key].tx.oversized)
 }
 
 /// The limit of oversized transactions is met by evicting no others.
-pub proof fn trim_oversized_fits<SequenceId, T>(pool: Pool<SequenceId, T>)
+pub proof fn trim_oversized_fits<T>(pool: Pool<T>)
     requires
         is_consistent(pool),
     ensures
         all_oversized(pool.trim_oversized()).len() <= pool.limits.max_oversized,
         pool.trim_oversized().limits == pool.limits,
         is_consistent(pool.trim_oversized()),
-        forall|key: TxKey<SequenceId>| #[trigger] pool.txs.contains_key(key) && !pool.txs[key].tx.oversized
+        forall|key: TxKey| #[trigger] pool.txs.contains_key(key) && !pool.txs[key].tx.oversized
             ==> pool.trim_oversized().txs.contains_key(key),
     decreases pool.txs.len(),
 {
@@ -87,7 +87,7 @@ pub proof fn trim_oversized_fits<SequenceId, T>(pool: Pool<SequenceId, T>)
 }
 
 /// Discarding brings both subpools and the oversized transactions within their limits.
-pub proof fn discard_fits<SequenceId, T>(pool: Pool<SequenceId, T>)
+pub proof fn discard_fits<T>(pool: Pool<T>)
     requires
         is_consistent(pool),
     ensures
@@ -104,9 +104,9 @@ pub proof fn discard_fits<SequenceId, T>(pool: Pool<SequenceId, T>)
 // Building a block
 
 /// After a transaction of a lane, only the one with the next nonce can be taken from it.
-pub proof fn take_follows_nonces<SequenceId, T>(
-    candidates: Candidates<SequenceId, T>,
-    lane: SequenceId,
+pub proof fn take_follows_nonces<T>(
+    candidates: Candidates<T>,
+    lane: NonceId,
     nonce: u64,
     next: u64,
 )
@@ -119,11 +119,11 @@ pub proof fn take_follows_nonces<SequenceId, T>(
 }
 
 /// Adding a transaction never changes the next nonce of a lane that was taken from or skipped.
-pub proof fn add_keeps_nonces<SequenceId, T>(
-    candidates: Candidates<SequenceId, T>,
-    stored: Stored<SequenceId, T>,
+pub proof fn add_keeps_nonces<T>(
+    candidates: Candidates<T>,
+    stored: Stored<T>,
     pool_nonce: u64,
-    lane: SequenceId,
+    lane: NonceId,
 )
     requires
         candidates.touched.contains(lane),
@@ -137,9 +137,9 @@ pub proof fn add_keeps_nonces<SequenceId, T>(
 // Adding
 
 /// No authority is ever over its limit.
-pub proof fn add_respects_authorities<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
-    lane: SequenceId,
+pub proof fn add_respects_authorities<T>(
+    pool: Pool<T>,
+    lane: NonceId,
     nonce: u64,
     tx: Tx<T>,
     state_nonce: u64,
@@ -160,18 +160,18 @@ pub proof fn add_respects_authorities<SequenceId, T>(
     }
 }
 
-pub proof fn add_unordered_respects_authorities<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
-    id: SequenceId,
+pub proof fn add_expiring_respects_authorities<T>(
+    pool: Pool<T>,
+    slot: B256,
     tx: Tx<T>,
 )
     requires
         respects_authorities(pool),
     ensures
-        pool.add_unordered(id, tx) matches Ok(after) ==> respects_authorities(after),
+        pool.add_expiring(slot, tx) matches Ok(after) ==> respects_authorities(after),
 {
-    if let Ok(accepted) = pool.accept_unordered(id, tx) {
-        lemma_authorities_with(pool, TxKey::Unordered(id), tx);
+    if let Ok(accepted) = pool.accept_expiring(slot, tx) {
+        lemma_authorities_with(pool, TxKey::Expiring(slot), tx);
         lemma_trim_oversized_authorities(accepted);
         let kept = accepted.trim_oversized();
         lemma_trim_authorities(kept, false);
@@ -179,7 +179,7 @@ pub proof fn add_unordered_respects_authorities<SequenceId, T>(
     }
 }
 
-pub open spec fn respects_authorities<SequenceId, T>(pool: Pool<SequenceId, T>) -> bool {
+pub open spec fn respects_authorities<T>(pool: Pool<T>) -> bool {
     forall|a: Address| #[trigger] pool.named_by(a).len() <= pool.limits.max_txs_per_authority
 }
 
