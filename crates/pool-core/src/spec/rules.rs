@@ -129,15 +129,17 @@ pub open spec fn is_within_limits<T>(pool: Pool<T>) -> bool {
     forall|limit: Limit| !#[trigger] pool.is_over(limit)
 }
 
-/// Each transaction is under its own key, no two have the same id or hash, and every lane with
-/// transactions has a nonce.
+/// Each transaction is under its own key, no two have the same id or hash, exactly the lanes with
+/// transactions have a nonce, and none has a transaction below it.
 pub open spec fn is_consistent<T>(pool: Pool<T>) -> bool {
     &&& forall|key: TxKey| #[trigger] pool.txs.contains_key(key) ==> pool.txs[key].tx.key == key && pool.txs[key].id
         < pool.next_id
     &&& forall|a: TxKey, b: TxKey| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
         && pool.txs[a].id == pool.txs[b].id ==> a == b
     &&& forall|lane: NonceId, nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(lane, nonce))
-        ==> pool.nonces.contains_key(lane)
+        ==> pool.nonces.contains_key(lane) && pool.nonces[lane] <= nonce
+    &&& forall|lane: NonceId| #[trigger] pool.nonces.contains_key(lane) ==> exists|nonce: u64| #[trigger]
+        pool.txs.contains_key(TxKey::Lane(lane, nonce))
     &&& forall|a: TxKey, b: TxKey| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
         && pool.txs[a].tx.hash == pool.txs[b].tx.hash ==> a == b
 }
@@ -269,6 +271,12 @@ impl<T> Pool<T> {
             ..self
         }
     }
+
+    /// The lane continues at this nonce. Its transactions below it are outdated and leave.
+    pub open spec fn with_nonce(self, lane: NonceId, next: u64) -> Self {
+        let outdated = self.txs.dom().filter(|key: TxKey| key matches TxKey::Lane(l, nonce) && l == lane && nonce < next);
+        Pool { nonces: self.nonces.insert(lane, next), ..self }.without(outdated)
+    }
 }
 
 // Adding
@@ -289,7 +297,7 @@ impl<T> Pool<T> {
     /// The pool with the transaction, in place of the one with its lane and nonce, whatever the
     /// limits are. state_nonce is the lane's next nonce in the state the transaction was validated
     /// against, and means nothing for an expiring nonce. That state can't be older than what the
-    /// pool was last updated to, so the lane continues from it, also if a reorg lowered it.
+    /// pool was last updated to, so the lane continues from it, as in an update.
     pub open spec fn admit(self, tx: Tx<T>, state_nonce: u64) -> Result<Self, Reject> {
         if self.has_hash(tx.hash) || tx.key is Expiring && self.txs.contains_key(tx.key) {
             Err(Reject::AlreadyImported)
@@ -300,11 +308,10 @@ impl<T> Pool<T> {
         } else if self.next_id >= usize::MAX {
             Err(Reject::OutOfIds)
         } else {
-            let nonces = match tx.key {
-                TxKey::Lane(lane, nonce) => self.nonces.insert(lane, state_nonce),
-                TxKey::Expiring(_) => self.nonces,
-            };
-            Ok(Pool { nonces, ..self }.with(tx))
+            Ok(match tx.key {
+                TxKey::Lane(lane, _) => self.with(tx).with_nonce(lane, state_nonce),
+                TxKey::Expiring(_) => self.with(tx),
+            })
         }
     }
 
@@ -318,6 +325,10 @@ impl<T> Pool<T> {
                         stored: admitted.txs[tx.key],
                         pending: admitted.is_pending(tx.key),
                         replaced: self.txs.get(tx.key),
+                        mined: match tx.key {
+                            TxKey::Lane(lane, _) => self.lane_where(lane, |n: u64| n < state_nonce),
+                            TxKey::Expiring(_) => seq![],
+                        },
                         promoted: match tx.key {
                             TxKey::Lane(lane, nonce) => admitted.lane_where(
                                 lane,
@@ -361,9 +372,7 @@ impl<T> Pool<T> {
     pub open spec fn apply(self, change: Change) -> (Self, UpdatedView<T>) {
         match change {
             Change::Nonce(lane, next) => {
-                let nonces = if self.nonces.contains_key(lane) { self.nonces.insert(lane, next) } else { self.nonces };
-                let outdated = self.txs.dom().filter(|key: TxKey| key matches TxKey::Lane(l, nonce) && l == lane && nonce < next);
-                let after = Pool { nonces, ..self }.without(outdated);
+                let after = self.with_nonce(lane, next);
                 let updated = UpdatedView {
                     mined: self.lane_where(lane, |n: u64| n < next),
                     promoted: after.lane_where(lane, |n: u64| self.is_promoted(TxKey::Lane(lane, n), after)),

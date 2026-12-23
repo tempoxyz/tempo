@@ -59,6 +59,29 @@ proof fn blocks_and_reorgs(lane: NonceId, limits: Limits, five: PooledTx<()>, si
     assert(!reverted.txs.contains_key(TxKey::Lane(lane, 5)));
 }
 
+/// Nonce 6 waits for 5. Once a block has executed both, 7 can arrive before the pool is updated for
+/// that block. It brings the lane's new nonce, so 6 leaves as it would in the update.
+proof fn ahead_of_the_update(lane: NonceId, limits: Limits, six: PooledTx<()>, seven: Tx<()>)
+    requires
+        seven.key == TxKey::Lane(lane, 7),
+        seven.hash != six.tx.hash,
+    ensures
+        ({
+            let pool = lane_pool(lane, map![TxKey::Lane(lane, 6) => six], limits);
+            let admitted = pool.admit(seven, 7)->Ok_0;
+            &&& pool.admit(seven, 7) is Ok
+            &&& admitted.txs.dom() == set![TxKey::Lane(lane, 7)]
+            &&& admitted.is_pending(TxKey::Lane(lane, 7))
+        }),
+{
+    let pool = lane_pool(lane, map![TxKey::Lane(lane, 6) => six], limits);
+    let admitted = pool.admit(seven, 7)->Ok_0;
+    assert(!pool.has_hash(seven.hash));
+    assert(admitted.txs.dom() =~= set![TxKey::Lane(lane, 7)]);
+    assert(admitted.txs.contains_key(TxKey::Lane(lane, 7)));
+    assert(admitted.nonces.contains_key(lane));
+}
+
 /// At base fee 10, what counts is the tip that is left, then who came first.
 proof fn ranking(a: TxKey, b: TxKey)
     ensures

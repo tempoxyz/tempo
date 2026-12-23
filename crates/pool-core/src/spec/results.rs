@@ -11,6 +11,8 @@ pub struct Added<T> {
     pub pending: bool,
     /// The one that had its lane and nonce.
     pub replaced: Option<Arc<PooledTx<T>>>,
+    /// The lane's transactions below the nonce that the state has by now, in nonce order.
+    pub mined: Vec<Arc<PooledTx<T>>>,
     /// The lane's transactions that went from queued to pending before the eviction, in nonce
     /// order.
     pub promoted: Vec<Arc<PooledTx<T>>>,
@@ -21,6 +23,7 @@ pub ghost struct AddedView<T> {
     pub stored: PooledTx<T>,
     pub pending: bool,
     pub replaced: Option<PooledTx<T>>,
+    pub mined: Seq<PooledTx<T>>,
     pub promoted: Seq<PooledTx<T>>,
     pub evicted: Seq<PooledTx<T>>,
 }
@@ -33,6 +36,7 @@ impl<T> View for Added<T> {
             stored: *self.stored,
             pending: self.pending,
             replaced: self.replaced.deep_view(),
+            mined: self.mined.deep_view(),
             promoted: self.promoted.deep_view(),
             evicted: self.evicted.deep_view(),
         }

@@ -38,6 +38,7 @@ About the rules themselves:
 
 - Every limit (pending, queued, per authority) holds after every operation.
 - A lane has at most `max_txs_per_authority` transactions if each names the lane's account.
+- No lane has a transaction below its next nonce.
 - Evicting never makes a pending transaction queued.
 - A replacement that pays the price bump, isn't larger and counts against no other account is
   accepted and evicts nothing.

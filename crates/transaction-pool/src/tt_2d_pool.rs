@@ -139,14 +139,16 @@ impl AA2dPool {
         if !added.promoted.is_empty() {
             self.metrics.inc_promoted(added.promoted.len());
         }
-        if !discarded.is_empty() {
-            self.metrics.inc_removed(discarded.len());
+        let removed = added.mined.len() + discarded.len();
+        if removed > 0 {
+            self.metrics.inc_removed(removed);
         }
         self.update_metrics();
 
+        let new = added.pending.then_some(&added.stored);
+        self.notify_new_pending(new.into_iter().chain(&added.promoted));
         let promoted = transactions_of(&added.promoted).collect();
         let added = if added.pending {
-            self.notify_new_pending([&added.stored].into_iter().chain(&added.promoted));
             AddedTransaction::Pending(AddedPendingTransaction {
                 transaction,
                 replaced,
@@ -4344,16 +4346,6 @@ mod tests {
             err.kind,
             PoolErrorKind::SpammerExceededCapacity(address) if address == sender
         ));
-        // Nor does a nonce validated past the lane's transactions, which the pool has yet to
-        // remove as mined, evict one of them.
-        let tx = wrap_valid_tx(build(U256::ONE, 4), TransactionOrigin::External);
-        let err = pool
-            .add_transaction(Arc::new(tx), 4, TempoHardfork::T1)
-            .unwrap_err();
-        assert!(matches!(
-            err.kind,
-            PoolErrorKind::SpammerExceededCapacity(address) if address == sender
-        ));
         assert_eq!(pool.pending_and_queued_txn_count(), (1, 3));
 
         let added = add_expiring(&mut pool, build(U256::ONE, 0)).unwrap();
@@ -4384,6 +4376,80 @@ mod tests {
         assert_eq!(discarded.len(), 1);
         assert_eq!(discarded[0].nonce(), 3);
         assert_eq!(pool.pending_and_queued_txn_count(), (4, 0));
+        pool.assert_invariants();
+    }
+
+    /// A transaction can be validated against a block that the pool isn't updated for yet. What
+    /// that block outdated leaves right away, so it takes no one's place.
+    #[test]
+    fn adding_ahead_of_the_update_drops_outdated_transactions() {
+        let mut pool = AA2dPool::new(AA2dPoolConfig {
+            pending_limit: SubPoolLimit {
+                max_txs: 2,
+                max_size: usize::MAX,
+            },
+            max_txs_per_authority: 1,
+            ..Default::default()
+        });
+        let sender = Address::random();
+        let build = |sender, nonce, fee| {
+            let tx = TxBuilder::aa(sender)
+                .nonce_key(U256::ONE)
+                .nonce(nonce)
+                .max_priority_fee(fee)
+                .max_fee(fee)
+                .build();
+            (
+                *tx.hash(),
+                Arc::new(wrap_valid_tx(tx, TransactionOrigin::External)),
+            )
+        };
+        let (outdated, tx) = build(sender, 1, 50_000_000_000);
+        pool.add_transaction(tx, 0, TempoHardfork::T1).unwrap();
+        let (other, tx) = build(Address::random(), 0, 30_000_000_000);
+        pool.add_transaction(tx, 0, TempoHardfork::T1).unwrap();
+
+        let (new, tx) = build(sender, 2, 60_000_000_000);
+        let added = pool.add_transaction(tx, 2, TempoHardfork::T1).unwrap();
+        let added = added.as_pending().unwrap();
+        assert!(added.promoted.is_empty() && added.discarded.is_empty());
+        assert!(!pool.contains(&outdated));
+        assert!(pool.contains(&other) && pool.contains(&new));
+        assert_eq!(pool.pending_and_queued_txn_count(), (2, 0));
+        pool.assert_invariants();
+    }
+
+    /// One that is rejected leaves the transactions it would have outdated for the update.
+    #[test]
+    fn rejection_keeps_outdated_transactions() {
+        let mut pool = AA2dPool::new(AA2dPoolConfig {
+            pending_limit: SubPoolLimit {
+                max_txs: 1,
+                max_size: usize::MAX,
+            },
+            ..Default::default()
+        });
+        let sender = Address::random();
+        let build = |sender, nonce, fee| {
+            let tx = TxBuilder::aa(sender)
+                .nonce_key(U256::ONE)
+                .nonce(nonce)
+                .max_priority_fee(fee)
+                .max_fee(fee)
+                .build();
+            Arc::new(wrap_valid_tx(tx, TransactionOrigin::External))
+        };
+        for (sender, nonce) in [(sender, 1), (sender, 2), (Address::random(), 0)] {
+            let tx = build(sender, nonce, 50_000_000_000);
+            pool.add_transaction(tx, 0, TempoHardfork::T1).unwrap();
+        }
+        let before: HashSet<_> = pool.by_id().keys().copied().collect();
+
+        let tx = build(sender, 3, 30_000_000_000);
+        let err = pool.add_transaction(tx, 3, TempoHardfork::T1).unwrap_err();
+        assert!(matches!(err.kind, PoolErrorKind::DiscardedOnInsert));
+        assert_eq!(pool.by_id().keys().copied().collect::<HashSet<_>>(), before);
+        assert_eq!(pool.pending_and_queued_txn_count(), (1, 2));
         pool.assert_invariants();
     }
 
@@ -6588,6 +6654,27 @@ mod tests {
             vec![tx_c_hash]
         };
         assert_eq!(remaining, expected);
+    }
+
+    /// A queued transaction can bring the nonce that makes others of its lane pending.
+    #[test]
+    fn best_transactions_live_promoted_by_queued() {
+        let mut pool = AA2dPool::default();
+        let sender = Address::random();
+        let add = |pool: &mut AA2dPool, nonce, on_chain_nonce| {
+            let tx = TxBuilder::aa(sender).nonce(nonce).build();
+            let hash = *tx.hash();
+            let tx = Arc::new(wrap_valid_tx(tx, TransactionOrigin::Local));
+            pool.add_transaction(tx, on_chain_nonce, TempoHardfork::T1)
+                .unwrap();
+            hash
+        };
+        let promoted = [add(&mut pool, 1, 0), add(&mut pool, 2, 0)];
+        let mut best = pool.best_transactions();
+        assert!(best.next().is_none());
+
+        add(&mut pool, 4, 1);
+        assert_eq!(best.map(|tx| *tx.hash()).collect::<Vec<_>>(), promoted);
     }
 
     #[test]

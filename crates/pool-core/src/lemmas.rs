@@ -31,6 +31,76 @@ pub proof fn lemma_txs_of<T>(pool: Pool<T>, txs: Seq<Arc<PooledTx<T>>>)
     assert(contents(txs) =~= pool.txs_of(keys_of(txs)));
 }
 
+/// What the indexes guarantee: all of is_consistent but which nonces the lanes have.
+pub open spec fn is_linked<T>(pool: Pool<T>) -> bool {
+    &&& forall|key: TxKey| #[trigger] pool.txs.contains_key(key) ==> pool.txs[key].tx.key == key && pool.txs[key].id
+        < pool.next_id
+    &&& forall|a: TxKey, b: TxKey| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
+        && pool.txs[a].id == pool.txs[b].id ==> a == b
+    &&& forall|lane: NonceId, nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(lane, nonce))
+        ==> pool.nonces.contains_key(lane)
+    &&& forall|a: TxKey, b: TxKey| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
+        && pool.txs[a].tx.hash == pool.txs[b].tx.hash ==> a == b
+}
+
+/// Every lane that has a nonce has a transaction.
+pub open spec fn has_no_empty_lane<T>(pool: Pool<T>) -> bool {
+    forall|lane: NonceId| #[trigger] pool.nonces.contains_key(lane) ==> exists|nonce: u64| #[trigger]
+        pool.txs.contains_key(TxKey::Lane(lane, nonce))
+}
+
+/// A nonce that no transaction of the lane is below is all that changes.
+pub proof fn lemma_none_outdated<T>(before: Pool<T>, pool: Pool<T>, lane: NonceId, next: u64)
+    requires
+        has_no_empty_lane(before),
+        forall|key: TxKey| #[trigger] before.txs.contains_key(key) ==> pool.txs.contains_key(key),
+        before.nonces == pool.nonces,
+        exists|nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(lane, nonce)),
+        forall|nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(lane, nonce)) ==> next <= nonce,
+    ensures
+        pool.with_nonce(lane, next) == (Pool { nonces: pool.nonces.insert(lane, next), ..pool }),
+{
+    let after = pool.with_nonce(lane, next);
+    let nonces = pool.nonces.insert(lane, next);
+    assert(after.txs =~= pool.txs) by {
+        assert forall|key: TxKey| #[trigger] pool.txs.contains_key(key) implies after.txs.contains_key(key) by {
+            if let TxKey::Lane(l, nonce) = key {
+                assert(pool.txs.contains_key(TxKey::Lane(l, nonce)));
+            }
+        }
+    }
+    assert(after.nonces =~= nonces) by {
+        assert forall|l: NonceId| #[trigger] nonces.contains_key(l) implies after.nonces.contains_key(l) by {
+            if l != lane {
+                let nonce = choose|nonce: u64| #[trigger] before.txs.contains_key(TxKey::Lane(l, nonce));
+                assert(after.txs.contains_key(TxKey::Lane(l, nonce)));
+            } else {
+                let nonce = choose|nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(lane, nonce));
+                assert(after.txs.contains_key(TxKey::Lane(lane, nonce)));
+            }
+        }
+    }
+}
+
+/// All of these but the outdated ones of a lane.
+pub open spec fn is_without_outdated<T>(before: Pool<T>, after: Pool<T>, lane: NonceId, next: u64) -> bool {
+    &&& forall|key: TxKey| #[trigger] after.txs.contains_key(key) <==> before.txs.contains_key(key)
+        && !(key matches TxKey::Lane(l, nonce) && l == lane && nonce < next)
+    &&& forall|key: TxKey| #[trigger] after.txs.contains_key(key) ==> after.txs[key] == before.txs[key]
+}
+
+pub proof fn lemma_with_nonce_consistent<T>(pool: Pool<T>, lane: NonceId, next: u64)
+    requires
+        is_linked(pool),
+        forall|l: NonceId, nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(l, nonce)) && l != lane
+            ==> pool.nonces[l] <= nonce,
+    ensures
+        is_consistent(pool.with_nonce(lane, next)),
+        is_without_outdated(pool, pool.with_nonce(lane, next), lane, next),
+        pool.with_nonce(lane, next).txs.submap_of(pool.txs),
+{
+}
+
 pub open spec fn nonces_of<T>(listed: Seq<Arc<PooledTx<T>>>) -> Seq<u64> {
     listed.map_values(|stored: Arc<PooledTx<T>>| stored.tx.key->Lane_1)
 }
@@ -134,7 +204,7 @@ pub proof fn lemma_is_last_pending<T>(pool: Pool<T>, key: TxKey, last: u64)
 /// There is a transaction to evict as long as the pool is over a limit.
 pub proof fn has_victim<T>(pool: Pool<T>, limit: Limit)
     requires
-        is_consistent(pool),
+        is_linked(pool),
         pool.is_over(limit),
     ensures
         pool.txs.contains_key(pool.victim(limit)),
@@ -300,7 +370,7 @@ pub proof fn lemma_lowest<T>(
     keys: Set<TxKey>,
 ) -> (lowest: TxKey)
     requires
-        is_consistent(pool),
+        is_linked(pool),
         keys.subset_of(pool.txs.dom()),
         keys.len() > 0,
     ensures
@@ -500,6 +570,27 @@ pub proof fn lemma_admitted<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
     assert forall|key: TxKey| #[trigger] pool.txs.contains_key(key) implies pool.txs[key].tx.hash != tx.hash by {
         assert(!pool.has_hash(tx.hash));
     }
+    let with = pool.with(tx);
+    match tx.key {
+        TxKey::Lane(lane, nonce) => {
+            let start = Pool { nonces: with.nonces.insert(lane, state_nonce), ..with };
+            assert(start.with_nonce(lane, state_nonce) == after) by {
+                assert(start.nonces.insert(lane, state_nonce) =~= start.nonces);
+            }
+            assert forall|l: NonceId, n: u64| #[trigger] start.txs.contains_key(TxKey::Lane(l, n)) && l != lane implies start.nonces[l]
+                <= n by {
+                assert(pool.txs.contains_key(TxKey::Lane(l, n)));
+            }
+            lemma_with_nonce_consistent(start, lane, state_nonce);
+        },
+        TxKey::Expiring(_) => {
+            assert forall|l: NonceId| #[trigger] after.nonces.contains_key(l) implies exists|n: u64| #[trigger]
+                after.txs.contains_key(TxKey::Lane(l, n)) by {
+                let n = choose|n: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(l, n));
+                assert(after.txs.contains_key(TxKey::Lane(l, n)));
+            }
+        },
+    }
     let limits = limits_of(tx);
     lemma_limits_of(tx);
     assert forall|limit: Limit| #[trigger] after.is_over(limit) implies limits.contains(limit) by {
@@ -532,9 +623,7 @@ pub proof fn lemma_all_applied<T>(pool: Pool<T>, changes: Seq<Change>)
         assert(pool.apply_all(changes).0 == before.apply(changes.last()).0);
         match changes.last() {
             Change::Nonce(lane, next) => {
-                let nonces = if before.nonces.contains_key(lane) { before.nonces.insert(lane, next) } else { before.nonces };
-                let outdated = before.txs.dom().filter(|key: TxKey| key matches TxKey::Lane(l, nonce) && l == lane && nonce < next);
-                lemma_without_consistent(Pool { nonces, ..before }, outdated);
+                lemma_with_nonce_consistent(before, lane, next);
             },
             Change::Executed(slot) => lemma_without_consistent(before, set![TxKey::Expiring(slot)]),
         }
@@ -852,6 +941,97 @@ pub proof fn lemma_same_lane<T>(a: Pool<T>, b: Pool<T>, lane: NonceId, of_a: spe
     let keep_b = |n: u64| b.txs.contains_key(TxKey::Lane(lane, n)) && of_b(n);
     assert(keep_a =~= keep_b);
     assert(a.lane_where(lane, of_a) =~= b.lane_where(lane, of_b));
+}
+
+/// Where the lane has the same transactions for the conditions, it has the same list.
+pub proof fn lemma_same_in_lane<T>(a: Pool<T>, b: Pool<T>, lane: NonceId, condition: spec_fn(u64) -> bool)
+    requires
+        forall|n: u64| condition(n) ==> #[trigger] a.txs.contains_key(TxKey::Lane(lane, n)) == b.txs.contains_key(TxKey::Lane(lane, n)),
+        forall|n: u64| condition(n) && #[trigger] a.txs.contains_key(TxKey::Lane(lane, n)) ==> a.txs[TxKey::Lane(lane, n)]
+            == b.txs[TxKey::Lane(lane, n)],
+    ensures
+        a.lane_where(lane, condition) == b.lane_where(lane, condition),
+{
+    let nonces = lemma_listed_nonces(a, lane, condition);
+    assert forall|i: int| 0 <= i < nonces.len() implies #[trigger] a.lane_where(lane, condition)[i] == b.txs[TxKey::Lane(lane, nonces[i])] by {
+        assert(nonces.contains(nonces[i]));
+    }
+    assert forall|n: u64| #[trigger] nonces.contains(n) <==> b.txs.contains_key(TxKey::Lane(lane, n)) && condition(n) by {
+        assert(a.txs.contains_key(TxKey::Lane(lane, n)) || !a.txs.contains_key(TxKey::Lane(lane, n)));
+    }
+    lemma_lane_where(b, lane, condition, a.lane_where(lane, condition), nonces);
+}
+
+/// The nonces of the lane's transactions that the rules list.
+pub proof fn lemma_listed_nonces<T>(pool: Pool<T>, lane: NonceId, condition: spec_fn(u64) -> bool) -> (nonces: Seq<u64>)
+    ensures
+        is_increasing(nonces),
+        nonces.len() == pool.lane_where(lane, condition).len(),
+        forall|i: int| 0 <= i < nonces.len() ==> #[trigger] pool.lane_where(lane, condition)[i] == pool.txs[TxKey::Lane(lane, nonces[i])],
+        forall|n: u64| #[trigger] nonces.contains(n) <==> pool.txs.contains_key(TxKey::Lane(lane, n)) && condition(n),
+{
+    let all = Seq::new(u64::MAX as nat + 1, |n: int| n as u64);
+    let keep = |n: u64| pool.txs.contains_key(TxKey::Lane(lane, n)) && condition(n);
+    assert forall|n: u64| #[trigger] all.contains(n) by {
+        assert(all[n as int] == n);
+    }
+    lemma_filter_increasing(all, keep);
+    all.filter(keep)
+}
+
+/// Without the first ones, which are outdated, the list is that of the pool without them.
+pub proof fn lemma_listed_after<T>(
+    before: Pool<T>,
+    after: Pool<T>,
+    lane: NonceId,
+    next: u64,
+    first: spec_fn(u64) -> bool,
+    goal: spec_fn(u64) -> bool,
+    count: int,
+)
+    requires
+        is_linked(before),
+        is_without_outdated(before, after, lane, next),
+        0 <= count <= before.lane_where(lane, first).len(),
+        forall|i: int| 0 <= i < count ==> (#[trigger] before.lane_where(lane, first)[i]).tx.key->Lane_1 < next,
+        count < before.lane_where(lane, first).len() ==> before.lane_where(lane, first)[count].tx.key->Lane_1 >= next,
+        forall|n: u64| n >= next && #[trigger] before.txs.contains_key(TxKey::Lane(lane, n)) ==> first(n) == goal(n),
+    ensures
+        before.lane_where(lane, first).skip(count) == after.lane_where(lane, goal),
+{
+    let listed = before.lane_where(lane, first);
+    let nonces = lemma_listed_nonces(before, lane, first);
+    let rest = nonces.skip(count);
+    assert forall|i: int| 0 <= i < nonces.len() implies listed[i].tx.key == TxKey::Lane(lane, #[trigger] nonces[i])
+        && before.txs.contains_key(TxKey::Lane(lane, nonces[i])) && first(nonces[i]) by {
+        assert(nonces.contains(nonces[i]));
+        assert(listed[i] == before.txs[TxKey::Lane(lane, nonces[i])]);
+    }
+    assert forall|i: int| count <= i < nonces.len() implies #[trigger] nonces[i] >= next by {
+        assert(nonces[count] >= next);
+    }
+    assert forall|i: int| 0 <= i < count implies #[trigger] nonces[i] < next by {
+        assert(listed[i].tx.key->Lane_1 < next);
+    }
+    assert forall|i: int| 0 <= i < rest.len() implies #[trigger] listed.skip(count)[i] == after.txs[TxKey::Lane(lane, rest[i])] by {
+        assert(rest[i] == nonces[i + count]);
+        assert(listed.skip(count)[i] == listed[i + count]);
+        assert(after.txs.contains_key(TxKey::Lane(lane, rest[i])));
+    }
+    assert forall|n: u64| #[trigger] rest.contains(n) <==> after.txs.contains_key(TxKey::Lane(lane, n)) && goal(n) by {
+        if rest.contains(n) {
+            let i = rest.index_of(n);
+            assert(nonces[i + count] == n);
+            assert(after.txs.contains_key(TxKey::Lane(lane, n)));
+        }
+        if after.txs.contains_key(TxKey::Lane(lane, n)) && goal(n) {
+            assert(before.txs.contains_key(TxKey::Lane(lane, n)));
+            assert(nonces.contains(n));
+            let i = nonces.index_of(n);
+            assert(rest[i - count] == n);
+        }
+    }
+    lemma_lane_where(after, lane, goal, listed.skip(count), rest);
 }
 
 /// A list of these transactions in the order of their ranks is the one the rules define.

@@ -16,7 +16,7 @@ M = [
  ("a second transaction of an authority replaces the first in the index", "                ranks.insert(one, ());\n", ""),
  ("a base fee change leaves the ranks of an authority stale", "            self.authorities.insert(*rank, &ranked.stored.tx.authorities.0);", ""),
  ("a transaction that would be evicted is accepted", "                if victim.id == keep.id {", "                if false {"),
- ("a rejected transaction stays in the pool", "            self.undo(added, known, evicted, Ghost(*old(self)), Ghost(admitted));\n", ""),
+ ("a rejected transaction stays in the pool", "            self.undo_with_outdated(added, known, state_nonce, evicted, Ghost(*old(self)), Ghost(admitted));\n", ""),
  ("a rejected replacement leaves the replaced transaction out", "            evicted.txs.push(replaced);\n            evicted.nonces.push(next);\n", ""),
  ("a rejected transaction leaves the lane's nonce changed", "                    self.set_next(l, known);", ""),
  ("a rejected transaction uses up an id", "        self.set_next_id(added.stored.id);", ""),
@@ -66,6 +66,9 @@ M = [
  ("the listed transactions are in another order", "Some((_, ranked)) => txs.push(&ranked.stored),", "Some((_, ranked)) => txs.insert(0, &ranked.stored),"),
  ("a removal doesn't report what it removed", "                    removed.push(stored);\n", ""),
  # these must fail too, or the contracts would be provable from a contradiction
+ ("a transaction leaves those below its lane's new nonce in the pool", "                        self.drop_outdated(lane, nonce, state_nonce, &mut added, Ghost(before), Ghost(mid));\n", ""),
+ ("a rejected transaction leaves out those it outdated", "        evicted.txs.append(&mut added.mined);\n", ""),
+ ("outdated transactions are reported as promoted", "added.promoted.split_off(count)", "added.promoted.split_off(0)"),
  ("VACUITY: assert(false) at the end of add", "        }\n        Ok(added)", "        }\n        assert(false);\n        Ok(added)"),
  ("VACUITY: assert(false) at the end of set_nonce", "        NonceUpdate { mined, promoted }", "        assert(false);\n        NonceUpdate { mined, promoted }"),
  ("VACUITY: assert(false) after a rejected transaction is undone", "        self.set_next_id(added.stored.id);\n        assert(self@ == before);", "        self.set_next_id(added.stored.id);\n        assert(false);"),

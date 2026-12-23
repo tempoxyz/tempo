@@ -126,7 +126,6 @@ pub proof fn replacement_is_accepted<T>(pool: Pool<T>, tx: Tx<T>, lane: NonceId,
         is_valid(pool),
         tx.key == TxKey::Lane(lane, nonce),
         pool.txs.contains_key(tx.key),
-        pool.nonces[lane] <= nonce,
         pool.next_id < usize::MAX,
         !pool.has_hash(tx.hash),
         ({
@@ -144,9 +143,8 @@ pub proof fn replacement_is_accepted<T>(pool: Pool<T>, tx: Tx<T>, lane: NonceId,
 {
     let after = pool.with(tx);
     let admitted = pool.admit(tx, pool.nonces[lane])->Ok_0;
-    assert(admitted.nonces =~= pool.nonces) by {
-        assert(pool.nonces.contains_key(lane));
-    }
+    lemma_none_outdated(pool, after, lane, pool.nonces[lane]);
+    assert(after.nonces.insert(lane, pool.nonces[lane]) =~= after.nonces);
     assert(admitted == after);
     lemma_smaller(pool, after, tx.key);
     let limits = limits_of(tx);

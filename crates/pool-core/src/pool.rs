@@ -880,6 +880,7 @@ impl<T> IndexedPool<T> {
             final(self)@ == with_stored(old(self)@, stored, next),
             added.stored == stored,
             added.evicted@.len() == 0,
+            added.mined@.len() == 0,
             added.pending == final(self)@.is_pending(TxKey::Lane(l, nonce)),
             is_removed(old(self)@, TxKey::Lane(l, nonce), added.replaced),
             contents(added.promoted@) == final(self)@.lane_where(
@@ -960,7 +961,7 @@ impl<T> IndexedPool<T> {
         }
         let pending = index < lane.pending;
         assert(self.lanes@ =~= lanes.insert(l, *lane));
-        Added { stored, pending, replaced, promoted, evicted: Vec::new() }
+        Added { stored, pending, replaced, promoted, mined: Vec::new(), evicted: Vec::new() }
     }
 
     /// Changes the next nonce of a lane, which moves transactions but takes none out.
@@ -1008,7 +1009,8 @@ impl<T> IndexedPool<T> {
             final(self).wf(),
             final(self)@ == with_stored(old(self)@, stored, 0),
             added.stored == stored,
-            added.pending && added.replaced is None && added.promoted@.len() == 0 && added.evicted@.len() == 0,
+            added.pending && added.replaced is None && added.promoted@.len() == 0 && added.evicted@.len() == 0
+                && added.mined@.len() == 0,
     {
         let ghost key = stored.tx.key;
         let ghost before = self@;
@@ -1027,7 +1029,7 @@ impl<T> IndexedPool<T> {
             assert(ready(after) =~= ready(before).insert(key));
             self.model@ = after;
         }
-        Added { stored, pending: true, replaced: None, promoted: Vec::new(), evicted: Vec::new() }
+        Added { stored, pending: true, replaced: None, promoted: Vec::new(), mined: Vec::new(), evicted: Vec::new() }
     }
 
     fn set_next_id(&mut self, next_id: u64)
@@ -1058,6 +1060,7 @@ impl<T> IndexedPool<T> {
     fn admit(&mut self, tx: Tx<T>, state_nonce: u64, known: Option<u64>) -> (added: Added<T>)
         requires
             old(self).wf(),
+            is_consistent(old(self)@),
             old(self)@.admit(tx, state_nonce) is Ok,
             tx.key matches TxKey::Lane(l, _) ==> known == old(self)@.nonces.get(l),
         ensures
@@ -1067,6 +1070,10 @@ impl<T> IndexedPool<T> {
             added.pending == final(self)@.is_pending(tx.key),
             is_removed(old(self)@, tx.key, added.replaced),
             added.evicted@.len() == 0,
+            contents(added.mined@) == match tx.key {
+                TxKey::Lane(lane, _) => old(self)@.lane_where(lane, |n: u64| n < state_nonce),
+                TxKey::Expiring(_) => seq![],
+            },
             contents(added.promoted@) == match tx.key {
                 TxKey::Lane(lane, nonce) => final(self)@.lane_where(
                     lane,
@@ -1095,6 +1102,7 @@ impl<T> IndexedPool<T> {
                 let added = self.insert_expiring(stored);
                 assert(self@ == admitted);
                 assert(contents(added.promoted@) =~= seq![]);
+                assert(contents(added.mined@) =~= seq![]);
                 added
             },
             TxKey::Lane(lane, nonce) => {
@@ -1104,6 +1112,17 @@ impl<T> IndexedPool<T> {
                 };
                 let mut added = self.insert(lane, nonce, next, stored);
                 let ghost inserted = self@;
+                if let Some(known) = known {
+                    if known < state_nonce {
+                        self.drop_outdated(lane, nonce, state_nonce, &mut added, Ghost(before), Ghost(mid));
+                        proof {
+                            assert(before.with(tx).nonces.insert(lane, state_nonce) =~= inserted.nonces.insert(lane, state_nonce));
+                            assert(before.with(tx).txs =~= inserted.txs);
+                            assert(self@ == admitted);
+                        }
+                        return added;
+                    }
+                }
                 if state_nonce < next {
                     self.set_next(lane, state_nonce);
                     added.pending = self.is_lane_tx_pending(lane, nonce);
@@ -1120,6 +1139,11 @@ impl<T> IndexedPool<T> {
                     }
                 }
                 proof {
+                    let with = before.with(tx);
+                    assert(with.txs.contains_key(TxKey::Lane(lane, nonce)));
+                    lemma_none_outdated(before, with, lane, state_nonce);
+                    lemma_lane_where(before, lane, |n: u64| n < state_nonce, contents(added.mined@), seq![]);
+                    assert(with.txs =~= self@.txs);
                     assert(self@.nonces =~= admitted.nonces);
                     assert(self@ == admitted);
                     lemma_same_pending(before, mid);
@@ -1142,10 +1166,102 @@ impl<T> IndexedPool<T> {
         }
     }
 
+    /// Takes out the lane's transactions below its new nonce, which the added one brought.
+    fn drop_outdated(
+        &mut self,
+        l: NonceId,
+        nonce: u64,
+        next: u64,
+        added: &mut Added<T>,
+        Ghost(before): Ghost<Pool<T>>,
+        Ghost(mid): Ghost<Pool<T>>,
+    )
+        requires
+            old(self).wf(),
+            next <= nonce,
+            before.txs == mid.txs,
+            before.nonces == mid.nonces,
+            old(self)@.txs == mid.txs.insert(TxKey::Lane(l, nonce), *old(added).stored),
+            old(self)@.nonces.contains_key(l),
+            old(self)@.nonces[l] == next,
+            old(added).pending == old(self)@.is_pending(TxKey::Lane(l, nonce)),
+            contents(old(added).promoted@) == old(self)@.lane_where(
+                l,
+                |n: u64| n != nonce && mid.is_promoted(TxKey::Lane(l, n), old(self)@),
+            ),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.with_nonce(l, next),
+            final(added).stored == old(added).stored,
+            final(added).replaced == old(added).replaced,
+            final(added).evicted == old(added).evicted,
+            final(added).pending == final(self)@.is_pending(TxKey::Lane(l, nonce)),
+            contents(final(added).mined@) == before.lane_where(l, |n: u64| n < next),
+            contents(final(added).promoted@) == final(self)@.lane_where(
+                l,
+                |n: u64| n != nonce && before.is_promoted(TxKey::Lane(l, n), final(self)@),
+            ),
+    {
+        let ghost inserted = self@;
+        let ghost listed = added.promoted@;
+        let ghost first = |n: u64| n != nonce && mid.is_promoted(TxKey::Lane(l, n), inserted);
+        proof {
+            self.is_linked();
+        }
+        let update = self.set_lane_nonce(l, next);
+        added.mined = update.mined;
+        // The outdated ones became pending with the insertion, as nothing is missing below the
+        // lane's nonce. They are the first in the list.
+        let mut count = 0;
+        while count < added.promoted.len() && match &added.promoted[count].tx.key {
+            TxKey::Lane(_, n) => *n < next,
+            TxKey::Expiring(_) => false,
+        }
+            invariant
+                count <= added.promoted.len(),
+                added.promoted@ == listed,
+                forall|i: int| 0 <= i < count ==> (#[trigger] contents(listed)[i]).tx.key->Lane_1 < next,
+            decreases added.promoted.len() - count,
+        {
+            assert(contents(listed)[count as int].tx.key->Lane_1 < next);
+            count = count + 1;
+        }
+        let promoted = added.promoted.split_off(count);
+        added.promoted = promoted;
+        proof {
+            let after = self@;
+            let goal = |n: u64| n != nonce && before.is_promoted(TxKey::Lane(l, n), after);
+            assert(is_without_outdated(inserted, after, l, next));
+            lemma_same_pending(before, mid);
+            assert(after.nonces.contains_key(l) && after.nonces[l] == next) by {
+                assert(after.txs.contains_key(TxKey::Lane(l, nonce)));
+            }
+            assert forall|n: u64| n >= next && #[trigger] inserted.txs.contains_key(TxKey::Lane(l, n)) implies inserted.is_pending(
+                TxKey::Lane(l, n),
+            ) == after.is_pending(TxKey::Lane(l, n)) by {
+                lemma_pending_after(inserted, after, l, next, n);
+            }
+            assert(inserted.txs.contains_key(TxKey::Lane(l, nonce)));
+            assert forall|n: u64| n >= next && #[trigger] inserted.txs.contains_key(TxKey::Lane(l, n)) implies first(n) == goal(n) by {
+                assert(before.is_pending(TxKey::Lane(l, n)) == mid.is_pending(TxKey::Lane(l, n)));
+            }
+            lemma_same_in_lane(inserted, before, l, |n: u64| n < next);
+            let nonces = lemma_listed_nonces(inserted, l, first);
+            if count < listed.len() {
+                assert(nonces.contains(nonces[count as int]));
+                assert(contents(listed)[count as int] == *listed[count as int]);
+                assert(contents(listed)[count as int].tx.key == TxKey::Lane(l, nonces[count as int]));
+            }
+            lemma_listed_after(inserted, after, l, next, first, goal, count as int);
+            assert(contents(added.promoted@) =~= contents(listed).skip(count as int));
+        }
+    }
+
     /// Adds a transaction, or replaces the one with its lane and nonce.
     pub fn add(&mut self, tx: Tx<T>, state_nonce: u64) -> (result: Result<Added<T>, Reject>)
         requires
             old(self).wf(),
+            is_consistent(old(self)@),
         ensures
             final(self).wf(),
             (final(self)@, result.deep_view()) == old(self)@.add(tx, state_nonce),
@@ -1157,7 +1273,7 @@ impl<T> IndexedPool<T> {
         let mut evicted = Evicted { txs: Vec::new(), nonces: Vec::new() };
         assert(is_gone(evicted.txs@, admitted, self@));
         if let Err(reject) = self.trim(&added.stored, &mut evicted, Ghost(admitted)) {
-            self.undo(added, known, evicted, Ghost(*old(self)), Ghost(admitted));
+            self.undo_with_outdated(added, known, state_nonce, evicted, Ghost(*old(self)), Ghost(admitted));
             return Err(reject);
         }
         added.evicted = evicted.txs;
@@ -1165,6 +1281,7 @@ impl<T> IndexedPool<T> {
             let before = old(self)@;
             lemma_txs_of(admitted, evicted.txs@);
             lemma_contents(&added.promoted);
+            lemma_contents(&added.mined);
             lemma_contents(&added.evicted);
             if is_valid(before) {
                 add_keeps_valid(before, tx, state_nonce);
@@ -1173,7 +1290,70 @@ impl<T> IndexedPool<T> {
         Ok(added)
     }
 
-    /// Puts the pool back to what it was before the transaction was admitted.
+    /// Puts the pool back to what it was before the transaction was admitted, with what that
+    /// outdated.
+    fn undo_with_outdated(
+        &mut self,
+        added: Added<T>,
+        known: Option<u64>,
+        state_nonce: u64,
+        evicted: Evicted<T>,
+        Ghost(old_self): Ghost<Self>,
+        Ghost(admitted): Ghost<Pool<T>>,
+    )
+        requires
+            old(self).wf(),
+            old_self.wf(),
+            old_self@.admit(admitted.txs[added.stored.tx.key].tx, state_nonce) == Ok::<_, Reject>(admitted),
+            admitted.has(*added.stored),
+            is_trimmed(admitted, old(self)@, evicted),
+            old(self)@.has(*added.stored),
+            is_removed(old_self@, added.stored.tx.key, added.replaced),
+            added.stored.id == old_self@.next_id,
+            added.stored.tx.key matches TxKey::Lane(l, _) ==> known == old_self@.nonces.get(l),
+            contents(added.mined@) == match added.stored.tx.key {
+                TxKey::Lane(l, _) => old_self@.lane_where(l, |n: u64| n < state_nonce),
+                TxKey::Expiring(_) => seq![],
+            },
+        ensures
+            final(self).wf(),
+            final(self)@ == old_self@,
+    {
+        let ghost before = old_self@;
+        let ghost key = added.stored.tx.key;
+        // The pool with the transaction and with what it outdated.
+        let ghost whole = Pool {
+            nonces: match key {
+                TxKey::Lane(l, _) => before.nonces.insert(l, state_nonce),
+                TxKey::Expiring(_) => before.nonces,
+            },
+            ..before.with(admitted.txs[key].tx)
+        };
+        let mut added = added;
+        let mut evicted = evicted;
+        let ghost trimmed = evicted;
+        let ghost mined = added.mined@;
+        evicted.txs.append(&mut added.mined);
+        while evicted.nonces.len() < evicted.txs.len()
+            invariant
+                evicted.txs@ == trimmed.txs@ + mined,
+                trimmed.nonces.len() == trimmed.txs.len(),
+                trimmed.nonces.len() <= evicted.nonces.len() <= evicted.txs.len(),
+                forall|i: int| 0 <= i < trimmed.nonces.len() ==> #[trigger] evicted.nonces@[i] == trimmed.nonces@[i],
+                forall|i: int| trimmed.nonces.len() <= i < evicted.nonces.len() ==> #[trigger] evicted.nonces@[i] == state_nonce,
+            decreases evicted.txs.len() - evicted.nonces.len(),
+        {
+            evicted.nonces.push(state_nonce);
+        }
+        proof {
+            old_self.is_linked();
+            lemma_with_outdated(before, whole, admitted, self@, admitted.txs[key], state_nonce, trimmed, evicted, mined);
+        }
+        self.undo(added, known, evicted, Ghost(old_self), Ghost(whole))
+    }
+
+    /// Puts the pool back to what it was before the transaction was admitted, given what is
+    /// missing.
     fn undo(
         &mut self,
         added: Added<T>,
@@ -1210,14 +1390,14 @@ impl<T> IndexedPool<T> {
         let mut next = 0;
         let ghost trimmed = self@;
         proof {
-            old_self.is_consistent();
+            old_self.is_linked();
             lemma_lanes_used(before, old_self.lanes@);
             assert(trimmed.txs.contains_key(key));
             assert(before.txs.contains_key(key) || !before.txs.contains_key(key));
         }
         if let TxKey::Lane(l, _) = added.stored.tx.key {
             assert(self@.nonces.contains_key(l)) by {
-                self.is_consistent();
+                self.is_linked();
                 assert(self@.txs.contains_key(TxKey::Lane(l, key->Lane_1)));
             }
             next = self.next_nonce(&l).unwrap();
@@ -1238,7 +1418,7 @@ impl<T> IndexedPool<T> {
             invariant
                 self.wf(),
                 is_partial(goal, self@, evicted),
-                is_consistent(goal),
+                is_linked(goal),
                 ids_unique(goal),
             ensures
                 evicted.txs@.len() == 0,
@@ -1291,7 +1471,7 @@ impl<T> IndexedPool<T> {
         }
         proof {
             lemma_put_back_all(goal, self@, evicted.txs@);
-            self.is_consistent();
+            self.is_linked();
             assert forall|l: NonceId| #[trigger] before.nonces.contains_key(l) implies self@.nonces.contains_key(l) by {
                 let n = choose|n: u64| #[trigger] before.txs.contains_key(TxKey::Lane(l, n));
                 assert(self@.txs.contains_key(TxKey::Lane(l, n)));
@@ -1743,7 +1923,7 @@ impl<T> IndexedPool<T> {
         let ghost counted = self@.counted(*limit);
         let ghost queued = counted.intersect(self@.subpool(false));
         proof {
-            self.is_consistent();
+            self.is_linked();
             has_victim(self@, *limit);
             if let Limit::Authority(a) = limit {
                 assert(named_by(part(self@, false), *a) =~= queued);
@@ -1857,12 +2037,14 @@ impl<T> IndexedPool<T> {
         &last.stored
     }
 
-    pub proof fn is_consistent(self)
+    pub proof fn is_linked(self)
         requires
             self.wf(),
         ensures
-            is_consistent(self@),
+            is_linked(self@),
+            has_no_empty_lane(self@),
     {
+        lemma_lanes_used(self@, self.lanes@);
         self.index.lemma_unique();
         reveal(ids_unique);
         assert forall|l: NonceId, n: u64| #[trigger] self@.txs.contains_key(TxKey::Lane(l, n)) implies self@.nonces.contains_key(
@@ -2850,6 +3032,152 @@ proof fn lemma_ids_counted<T>(pool: Pool<T>)
     vstd::set_lib::lemma_map_size(keys, ids, |key: TxKey| pool.txs[key].id as int);
 }
 
+/// Without the lane's transactions below its nonce, the same ones are pending.
+proof fn lemma_pending_after<T>(before: Pool<T>, after: Pool<T>, l: NonceId, next: u64, n: u64)
+    requires
+        is_without_outdated(before, after, l, next),
+        before.nonces[l] == next,
+        after.nonces[l] == next,
+        n >= next,
+    ensures
+        before.is_pending(TxKey::Lane(l, n)) == after.is_pending(TxKey::Lane(l, n)),
+{
+    if before.is_pending(TxKey::Lane(l, n)) {
+        lemma_no_gap(before, l, n);
+        assert forall|m: u64| next <= m <= n implies #[trigger] after.txs.contains_key(TxKey::Lane(l, m)) by {
+            assert(before.txs.contains_key(TxKey::Lane(l, m)));
+        }
+    }
+    if after.is_pending(TxKey::Lane(l, n)) {
+        lemma_no_gap(after, l, n);
+        assert forall|m: u64| next <= m <= n implies #[trigger] before.txs.contains_key(TxKey::Lane(l, m)) by {
+            assert(after.txs.contains_key(TxKey::Lane(l, m)));
+        }
+    }
+}
+
+/// What the new transaction outdated is missing like what was evicted for it.
+proof fn lemma_with_outdated<T>(
+    before: Pool<T>,
+    whole: Pool<T>,
+    admitted: Pool<T>,
+    now: Pool<T>,
+    stored: PooledTx<T>,
+    state_nonce: u64,
+    trimmed: Evicted<T>,
+    evicted: Evicted<T>,
+    mined: Seq<Arc<PooledTx<T>>>,
+)
+    requires
+        is_linked(before),
+        before.admit(stored.tx, state_nonce) == Ok::<_, Reject>(admitted),
+        stored.id == before.next_id,
+        whole == (Pool {
+            nonces: match stored.tx.key {
+                TxKey::Lane(l, _) => before.nonces.insert(l, state_nonce),
+                TxKey::Expiring(_) => before.nonces,
+            },
+            ..before.with(stored.tx)
+        }),
+        is_trimmed(admitted, now, trimmed),
+        contents(mined) == match stored.tx.key {
+            TxKey::Lane(l, _) => before.lane_where(l, |n: u64| n < state_nonce),
+            TxKey::Expiring(_) => seq![],
+        },
+        evicted.txs@ == trimmed.txs@ + mined,
+        evicted.nonces.len() == evicted.txs.len(),
+        forall|i: int| 0 <= i < trimmed.nonces.len() ==> #[trigger] evicted.nonces@[i] == trimmed.nonces@[i],
+        forall|i: int| trimmed.nonces.len() <= i < evicted.nonces.len() ==> #[trigger] evicted.nonces@[i] == state_nonce,
+    ensures
+        is_admitted(before, whole, stored),
+        is_trimmed(whole, now, evicted),
+{
+    let listed = trimmed.txs@;
+    let count = listed.len() as int;
+    let previous = keys_of(listed);
+    let keys = keys_of(evicted.txs@);
+    match stored.tx.key {
+        TxKey::Expiring(_) => {
+            assert(contents(mined).len() == mined.len());
+            assert(evicted.txs@ =~= listed);
+        },
+        TxKey::Lane(l, nonce) => {
+            let outdated = |n: u64| n < state_nonce;
+            let nonces = lemma_listed_nonces(before, l, outdated);
+            assert(is_without_outdated(whole, admitted, l, state_nonce));
+            assert(nonces.len() == mined.len());
+            assert forall|i: int| 0 <= i < mined.len() implies (#[trigger] mined[i]).tx.key == TxKey::Lane(l, nonces[i])
+                && nonces[i] < state_nonce && whole.has(*mined[i]) by {
+                assert(contents(mined)[i] == *mined[i]);
+                assert(nonces.contains(nonces[i]));
+                assert(before.txs.contains_key(TxKey::Lane(l, nonces[i])));
+            }
+            assert forall|i: int| 0 <= i < keys.len() implies #[trigger] keys[i] == if i < count { previous[i] } else {
+                TxKey::Lane(l, nonces[i - count])
+            } by {
+                if i >= count {
+                    assert(evicted.txs@[i] == mined[i - count]);
+                }
+            }
+            assert forall|i: int| 0 <= i < count implies admitted.txs.contains_key(#[trigger] previous[i]) by {
+                assert(admitted.has(*listed[i]));
+            }
+            assert(keys.no_duplicates()) by {
+                assert forall|i: int, j: int| 0 <= i < j < keys.len() implies keys[i] != keys[j] by {
+                    if i < count && j >= count {
+                        assert(admitted.txs.contains_key(previous[i]));
+                    }
+                }
+            }
+            assert forall|i: int| 0 <= i < evicted.txs.len() implies whole.has(*#[trigger] evicted.txs@[i]) && knows_nonce(
+                whole,
+                evicted.txs@[i].tx.key,
+                evicted.nonces@[i],
+            ) by {
+                if i < count {
+                    assert(evicted.txs@[i] == listed[i]);
+                    assert(admitted.has(*listed[i]));
+                    assert(knows_nonce(admitted, listed[i].tx.key, trimmed.nonces@[i]));
+                } else {
+                    assert(evicted.txs@[i] == mined[i - count]);
+                }
+            }
+            assert forall|other: TxKey| #[trigger] keys.contains(other) <==> whole.txs.contains_key(other)
+                && !now.txs.contains_key(other) by {
+                assert(previous.contains(other) || !previous.contains(other));
+                if keys.contains(other) {
+                    let i = keys.index_of(other);
+                    assert(0 <= i < keys.len() && keys[i] == other);
+                    if i < count {
+                        assert(previous[i] == other);
+                        assert(previous.contains(other));
+                        assert(admitted.txs.contains_key(other));
+                        assert(whole.txs.contains_key(other));
+                    } else {
+                        assert(whole.has(*mined[i - count]));
+                        assert(!admitted.txs.contains_key(other));
+                        assert(!now.txs.contains_key(other));
+                    }
+                }
+                if whole.txs.contains_key(other) && !now.txs.contains_key(other) {
+                    if admitted.txs.contains_key(other) {
+                        assert(previous.contains(other));
+                        assert(keys[previous.index_of(other)] == other);
+                    } else {
+                        let n = other->Lane_1;
+                        assert(other == TxKey::Lane(l, n) && n < state_nonce);
+                        assert(before.txs.contains_key(TxKey::Lane(l, n)));
+                        assert(nonces.contains(n));
+                        let i = nonces.index_of(n);
+                        assert(0 <= i < nonces.len() && nonces[i] == n);
+                        assert(keys[count + i] == other);
+                    }
+                }
+            }
+        },
+    }
+}
+
 proof fn lemma_gone_push<T>(
     start: Pool<T>,
     before: Pool<T>,
@@ -2898,7 +3226,7 @@ proof fn lemma_undo_start<T>(
     replaced: Option<Arc<PooledTx<T>>>,
 )
     requires
-        is_consistent(before),
+        is_linked(before),
         admitted.txs.contains_key(key),
         is_admitted(before, admitted, admitted.txs[key]),
         admitted.txs[key].tx.key == key,

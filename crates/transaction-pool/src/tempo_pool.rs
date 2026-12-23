@@ -712,12 +712,17 @@ where
                 let state = added.transaction_state();
                 // notify regular event listeners
                 self.reth_pool.inner().notify_event_listeners(&added);
+                // Reth announces what a pending transaction promoted, but not what a queued one did.
+                let promoted = match &added {
+                    AddedTransaction::Parked { promoted, .. } => promoted.clone(),
+                    AddedTransaction::Pending(_) => Vec::new(),
+                };
                 // Sent after the insert's events so a promoted transaction that was evicted
                 // again ends as discarded.
-                if !discarded.is_empty() {
+                if !promoted.is_empty() || !discarded.is_empty() {
                     self.reth_pool
                         .inner()
-                        .notify_on_transaction_updates(Vec::new(), discarded);
+                        .notify_on_transaction_updates(promoted, discarded);
                 }
                 self.reth_pool
                     .inner()
@@ -2440,6 +2445,42 @@ mod tests {
     }
 
     #[test]
+    fn queued_insert_announces_what_it_promotes() {
+        let pool = create_test_pool(create_provider_with_tip());
+        let sender = Address::random();
+        let promoted = [1, 2].map(|nonce| {
+            let (hash, result) = add_aa_2d(&pool, TxBuilder::aa(sender).nonce(nonce).build());
+            assert!(result.is_ok());
+            hash
+        });
+        let mut events = pool.transaction_event_listener(promoted[0]).unwrap();
+        let mut pending = pool.pending_transactions_listener();
+
+        // Validated once nonce 0 was executed, but before the pool is updated for that.
+        let tx = TxBuilder::aa(sender).nonce(4).build();
+        let outcome = TransactionValidationOutcome::Valid {
+            balance: *tx.cost(),
+            state_nonce: 1,
+            bytecode_hash: None,
+            transaction: ValidTransaction::new(tx, None),
+            propagate: true,
+            authorities: None,
+        };
+        let added = pool
+            .add_validated_transaction(TransactionOrigin::External, outcome)
+            .unwrap();
+
+        assert!(matches!(added.state, AddedTransactionState::Queued(_)));
+        assert_eq!(pending.try_recv(), Ok(promoted[0]));
+        assert_eq!(pending.try_recv(), Ok(promoted[1]));
+        assert!(pending.try_recv().is_err());
+        assert_eq!(
+            events.next().now_or_never().flatten(),
+            Some(TransactionEvent::Pending)
+        );
+    }
+
+    #[test]
     fn canonical_state_change_refreshes_aa_2d_base_fee() {
         let pool = create_test_pool(create_provider_with_tip());
         let initial_base_fee = pool.aa_2d_pool.read().base_fee();
@@ -3216,7 +3257,7 @@ mod tests {
                 .key_authorization(matching)
                 .build();
             let untouched = crate::test_utils::TxBuilder::aa(sender)
-                .nonce(1)
+                .nonce_key(U256::ONE)
                 .key_authorization(untouched)
                 .build();
 
