@@ -292,7 +292,8 @@ pub struct Violation {
     pub subject: String,
     /// How it broke.
     pub detail: String,
-    /// The accounts the subject and then the detail name, each once.
+    /// The accounts that identify the subject (the actors, tokens and created contracts the input
+    /// chose), each once.
     #[serde(deserialize_with = "distinct_accounts")]
     pub accounts: Vec<Address>,
     /// The function the subject called, `None` unless it is a call. Owned only once deserialized.
