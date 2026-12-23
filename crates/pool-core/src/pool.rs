@@ -1794,41 +1794,27 @@ impl<
             lists_removed(evicted@, old(self)@, final(self)@),
     {
         let mut evicted = Vec::new();
-        self.trim(false, &mut evicted, Ghost(self@));
-        self.trim(true, &mut evicted, Ghost(old(self)@));
-        evicted
-    }
-
-    /// Adds to evicted, which holds what is gone since start.
-    fn trim(
-        &mut self,
-        pending: bool,
-        evicted: &mut Vec<Arc<Stored<T>>>,
-        Ghost(start): Ghost<Pool<T>>,
-    )
-        requires
-            old(self).wf(),
-            is_gone(old(evicted)@, start, old(self)@),
-        ensures
-            final(self).wf(),
-            final(self)@ == old(self)@.trim(pending),
-            is_gone(final(evicted)@, start, final(self)@),
-    {
-        while self.is_over(pending)
+        loop
             invariant
                 self.wf(),
-                self@.trim(pending) == old(self)@.trim(pending),
-                is_gone(evicted@, start, self@),
+                self@.discard() == old(self)@.discard(),
+                is_gone(evicted@, old(self)@, self@),
             ensures
-                !self@.is_over(pending),
+                self@.discard() == self@,
             decreases self@.txs.len(),
         {
+            let pending = if self.is_over(false) {
+                false
+            } else if self.is_over(true) {
+                true
+            } else {
+                break ;
+            };
+            let ghost from = evict_from(self@);
+            assert(from =~= part(self@, pending).dom());
             let subpool = if pending { &self.pending } else { &self.queued };
             let Some(lowest) = subpool.lowest(Ghost(self.base_fee)) else {
-                proof {
-                    assert(self@.subpool(pending) =~= part(self@, pending).dom());
-                    assert(self@.subpool(pending).len() == 0);
-                }
+                assert(from.len() == 0);
                 break ;
             };
             let victim = match lowest {
@@ -1836,15 +1822,15 @@ impl<
                 _ => lowest,
             };
             proof {
-                assert(self@.is_lowest(lowest, pending)) by {
-                    assert forall|other: TxKey| #[trigger] self@.subpool(pending).contains(other) && other
-                        != lowest implies ranks_below(self@.txs[lowest], self@.txs[other], self@.base_fee) by {
-                        assert(part(self@, pending).contains_key(other));
-                    }
+                assert forall|other: TxKey| #[trigger] from.contains(other) && other != lowest implies ranks_below(
+                    self@.txs[lowest],
+                    self@.txs[other],
+                    self@.base_fee,
+                ) by {
+                    assert(part(self@, pending).contains_key(other));
                 }
-                lemma_victim(self@, lowest, victim, pending);
+                lemma_victim(self@, lowest, victim);
                 assert(self@.without(set![victim]).txs.dom() =~= self@.txs.dom().remove(victim));
-                assert(self@.trim(pending) == self@.without(set![victim]).trim(pending));
             }
             let ghost previous = keys_of(evicted@);
             let ghost txs = self@.txs;
@@ -1862,7 +1848,7 @@ impl<
                         assert(previous.contains(previous[i]));
                     }
                 }
-                assert forall|key: TxKey| #[trigger] keys.contains(key) <==> start.txs.contains_key(key)
+                assert forall|key: TxKey| #[trigger] keys.contains(key) <==> old(self)@.txs.contains_key(key)
                     && !self@.txs.contains_key(key) by {
                     assert(previous.contains(key) || !previous.contains(key));
                     if key == victim {
@@ -1873,6 +1859,7 @@ impl<
                 }
             }
         }
+        evicted
     }
 
     fn is_over(&self, pending: bool) -> (over: bool)
@@ -1891,7 +1878,7 @@ impl<
             self.wf(),
             self@.subpool(true).contains(TxKey::Lane(l, nonce)),
         ensures
-            last matches TxKey::Lane(lane, n) && lane == l && self@.is_last_pending(l, n),
+            last matches TxKey::Lane(lane, n) && lane == l && is_last(l, n, self@.subpool(true)),
     {
         assert(self@.txs.contains_key(TxKey::Lane(l, nonce)));
         let lane = self.lanes.get(&l).unwrap();
