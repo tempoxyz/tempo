@@ -24,7 +24,7 @@ pub const FUZZ_REJECT: FuzzStatus = 0;
 pub const FUZZ_ACCEPT: FuzzStatus = 1;
 
 /// The version of these types' encoding, reported in [`TempoHarnessCapabilities`].
-pub const TYPED_HARNESS_SCHEMA_VERSION: u32 = 8;
+pub const TYPED_HARNESS_SCHEMA_VERSION: u32 = 9;
 
 /// Why an input, or part of it, did not execute.
 #[repr(u8)]
@@ -272,14 +272,18 @@ pub struct Counts {
     pub armed: u64,
     /// Subjects that broke the invariant.
     pub fired: u64,
+    /// The cases armed subjects reached: bit `i` is [`InvariantInfo::cases`]`[i]`. Zero when the
+    /// check declares no cases.
+    pub case_mask: u16,
 }
 
 impl Counts {
-    /// Adds `other` to these counts.
+    /// Adds `other` to these counts and merges its cases into theirs.
     pub fn add(&mut self, other: Self) {
         self.evaluated += other.evaluated;
         self.armed += other.armed;
         self.fired += other.fired;
+        self.case_mask |= other.case_mask;
     }
 }
 
@@ -396,6 +400,9 @@ pub struct InvariantInfo {
     pub since: Option<TempoHardfork>,
     /// The first hardfork it no longer applies at, `None` if it never stops.
     pub until: Option<TempoHardfork>,
+    /// The situations its spec tells apart, at most 16, in the order of their
+    /// [`Counts::case_mask`] bits. Empty when it declares none.
+    pub cases: Vec<String>,
 }
 
 /// What changed, overall and at each step of each block that applied.
@@ -549,5 +556,73 @@ mod tests {
                 None => assert_eq!(decoded.unwrap(), list),
             }
         }
+    }
+
+    #[test]
+    fn counts_add_merges_case_masks() {
+        let mut counts = Counts {
+            evaluated: 2,
+            armed: 1,
+            fired: 0,
+            case_mask: 0b0101,
+        };
+        counts.add(Counts {
+            evaluated: 1,
+            armed: 1,
+            fired: 1,
+            case_mask: 0b1100,
+        });
+        assert_eq!(
+            counts,
+            Counts {
+                evaluated: 3,
+                armed: 2,
+                fired: 1,
+                case_mask: 0b1101,
+            }
+        );
+    }
+
+    #[test]
+    fn case_facts_roundtrip() {
+        let outcome = TempoExecutionOutcome {
+            invariant_counts: BTreeMap::from([(
+                "TEMPO-KEYCHAIN-SPEND-LIMIT".to_string(),
+                Counts {
+                    evaluated: 1,
+                    armed: 1,
+                    fired: 0,
+                    case_mask: 0x8001,
+                },
+            )]),
+            ..Default::default()
+        };
+        let bytes = bincode::serialize(&outcome).unwrap();
+        assert_eq!(
+            bincode::deserialize::<TempoExecutionOutcome>(&bytes).unwrap(),
+            outcome
+        );
+
+        let capabilities = TempoHarnessCapabilities {
+            schema_version: TYPED_HARNESS_SCHEMA_VERSION,
+            implementation: "tempo".to_string(),
+            git_revision: "rev".to_string(),
+            supported_hardforks: NonEmpty::try_from(vec![TempoHardfork::T1]).unwrap(),
+            supported_inputs: NonEmpty::try_from(vec![HarnessInputKind::Blockchain]).unwrap(),
+            invariants: vec![InvariantInfo {
+                id: "TEMPO-KEYCHAIN-SPEND-LIMIT".to_string(),
+                doc: "doc".to_string(),
+                tip: None,
+                covers: Vec::new(),
+                since: None,
+                until: None,
+                cases: vec!["exact-drain".to_string(), "periodic-reset".to_string()],
+            }],
+        };
+        let bytes = bincode::serialize(&capabilities).unwrap();
+        assert_eq!(
+            bincode::deserialize::<TempoHarnessCapabilities>(&bytes).unwrap(),
+            capabilities
+        );
     }
 }
