@@ -31,7 +31,7 @@ pub use best::Best;
 pub use lane::LaneTx;
 pub use pool::PoolCore;
 pub use spec::{
-    Added, Limits, NonceId, PooledTx, Reject, Removed, Stored, SubPoolLimit, Tx, TxKey, Updated,
+    Added, Limits, NonceId, PooledTx, Reject, Removed, SubPoolLimit, Tx, TxKey, Updated,
 };
 
 impl<T, S, AddressHasher, TxHasher> std::fmt::Debug for PoolCore<T, S, AddressHasher, TxHasher> {

@@ -228,16 +228,16 @@ pub proof fn lemma_authorities_within<T>(
 
 pub proof fn lemma_authorities_with<T>(
     room: Pool<T>,
-    key: TxKey,
     tx: Tx<T>,
 )
     requires
         respects_authorities(room),
         !room.is_blocked(tx),
     ensures
-        respects_authorities(room.with(key, tx)),
+        respects_authorities(room.with(tx)),
 {
-    let after = room.with(key, tx);
+    let key = tx.key;
+    let after = room.with(tx);
     assert forall|a: Address| #[trigger] after.named_by(a).len() <= after.limits.max_txs_per_authority by {
         assert(room.named_by(a).len() <= room.limits.max_txs_per_authority);
         if names(tx, a) {

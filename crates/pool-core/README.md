@@ -29,7 +29,7 @@ other one ranks below, and returns none only if none is ready.
 About the specification itself:
 
 - Eviction never leaves a queued transaction that was pending before it.
-- add, add_expiring, update and remove leave both subpools within their limits, and set_base_fee
+- add, update and remove leave both subpools within their limits, and set_base_fee
   doesn't change that.
 - If no authority is over the limit, adding a transaction leaves none over it.
 - After a transaction of a lane, a block builder can only take the lane's next nonce.

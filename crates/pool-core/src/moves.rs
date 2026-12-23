@@ -7,11 +7,11 @@ use vstd::prelude::*;
 verus! {
 
 pub open spec fn pooled<T>(entry: LaneTx<T>) -> PooledTx<T> {
-    entry.stored.pooled
+    *entry.stored
 }
 
 pub open spec fn is_keyed<T>(l: NonceId, txs: Seq<LaneTx<T>>) -> bool {
-    forall|i: int| 0 <= i < txs.len() ==> (#[trigger] txs[i]).stored.key == TxKey::Lane(l, txs[i].nonce)
+    forall|i: int| 0 <= i < txs.len() ==> (#[trigger] txs[i]).stored.tx.key == TxKey::Lane(l, txs[i].nonce)
 }
 
 /// Of the pending transactions of the lane, the one with its next nonce is noted as ready.
@@ -520,7 +520,7 @@ pub proof fn lemma_range_place<T>(
     requires
         is_sorted(before.txs@),
         is_sorted(txs),
-        placed.stored.key == TxKey::Lane(l, placed.nonce),
+        placed.stored.tx.key == TxKey::Lane(l, placed.nonce),
         has_range(map, l, before.txs@, start, end),
         0 <= index < txs.len(),
         txs[index] == placed,
@@ -583,7 +583,7 @@ pub open spec fn lists_nonces<T>(
 
 /// These are transactions of the lane.
 pub open spec fn is_from<T>(
-    listed: Seq<Arc<Stored<T>>>,
+    listed: Seq<Arc<PooledTx<T>>>,
     txs: Seq<LaneTx<T>>,
 ) -> bool {
     forall|i: int| 0 <= i < listed.len() ==> exists|j: int| 0 <= j < txs.len() && (#[trigger] txs[j]).stored
@@ -592,7 +592,7 @@ pub open spec fn is_from<T>(
 
 /// Lists the transactions from start up to end after the ones already listed.
 pub fn list_range<T>(
-    listed: &mut Vec<Arc<Stored<T>>>,
+    listed: &mut Vec<Arc<PooledTx<T>>>,
     txs: &Vec<LaneTx<T>>,
     start: usize,
     end: usize,
@@ -770,7 +770,7 @@ fn connect<T>(
     index: usize,
     from: usize,
     base_fee: u64,
-) -> (promoted: Vec<Arc<Stored<T>>>)
+) -> (promoted: Vec<Arc<PooledTx<T>>>)
     requires
         old(pending).wf(base_fee),
         old(queued).wf(base_fee),
@@ -779,8 +779,8 @@ fn connect<T>(
         index < lane.txs.len(),
         from <= lane.pending,
         is_noted(*old(pending), l, lane.nonce),
-        ids_below(old(pending)@, lane.txs@[index as int].stored.pooled.id),
-        ids_below(old(queued)@, lane.txs@[index as int].stored.pooled.id),
+        ids_below(old(pending)@, lane.txs@[index as int].stored.id),
+        ids_below(old(queued)@, lane.txs@[index as int].stored.id),
         holds(old(pending)@, l, lane.txs@, |i: int| i != index && 0 <= i < from),
         holds(old(queued)@, l, lane.txs@, |i: int| i != index && from <= i < lane.txs.len()),
     ensures
@@ -835,7 +835,7 @@ fn connect<T>(
             before_end as int,
             queued_0,
         );
-        assert(ids_below(queued_rest, lane.txs@[index as int].stored.pooled.id));
+        assert(ids_below(queued_rest, lane.txs@[index as int].stored.id));
         lemma_holds(queued_mid, l, lane.txs@, |i: int| queued_0(i) && !(from <= i < before_end), queued_1);
         lemma_holds(pending_mid, l, lane.txs@, |i: int| pending_0(i) || from <= i < before_end, pending_1);
         lemma_holds_at(queued_mid, l, lane.txs@, queued_1);
@@ -868,7 +868,7 @@ fn connect<T>(
             lane.pending as int,
             queued_1,
         );
-        assert(ids_below(queued_mid, lane.txs@[index as int].stored.pooled.id));
+        assert(ids_below(queued_mid, lane.txs@[index as int].stored.id));
         lemma_holds_at(queued@, l, lane.txs@, |i: int| queued_1(i) && !(after_start <= i < lane.pending));
         lemma_holds_at(pending@, l, lane.txs@, |i: int| pending_1(i) || after_start <= i < lane.pending);
         assert(!pending@.contains_key(TxKey::Lane(l, lane.txs@[index as int].nonce)));
@@ -911,14 +911,14 @@ pub fn place<T>(
     next: u64,
     placed: LaneTx<T>,
     base_fee: u64,
-) -> (promoted: Vec<Arc<Stored<T>>>)
+) -> (promoted: Vec<Arc<PooledTx<T>>>)
     requires
         old(pending).wf(base_fee),
         old(queued).wf(base_fee),
         ids_distinct(old(queued)@, old(pending)@),
-        ids_below(old(pending)@, placed.stored.pooled.id),
-        ids_below(old(queued)@, placed.stored.pooled.id),
-        placed.stored.key == TxKey::Lane(l, placed.nonce),
+        ids_below(old(pending)@, placed.stored.id),
+        ids_below(old(queued)@, placed.stored.id),
+        placed.stored.tx.key == TxKey::Lane(l, placed.nonce),
         is_noted(*old(pending), l, old(lane).nonce),
         old(lane).wf(),
         old(lane).nonce <= next,
@@ -1069,7 +1069,7 @@ pub fn recount<T>(
     lane: &mut Lane<T>,
     raised: bool,
     base_fee: u64,
-) -> (promoted: Vec<Arc<Stored<T>>>)
+) -> (promoted: Vec<Arc<PooledTx<T>>>)
     requires
         old(pending).wf(base_fee),
         old(queued).wf(base_fee),

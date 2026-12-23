@@ -108,14 +108,30 @@ impl<
     }
 }
 
+/// The spec's make_room for a transaction of this lane, once it is known what is displaced.
+spec fn room_in<T>(pool: Pool<T>, l: NonceId, displaced: Option<u64>, next: u64) -> Pool<T> {
+    let rest = match key_in(l, displaced) {
+        Some(key) => pool.without(set![key]),
+        None => pool,
+    };
+    Pool { nonces: rest.nonces.insert(l, next), ..rest }
+}
+
+spec fn key_in(l: NonceId, nonce: Option<u64>) -> Option<TxKey> {
+    match nonce {
+        Some(nonce) => Some(TxKey::Lane(l, nonce)),
+        None => None,
+    }
+}
+
 /// This is what the pool had under the key.
 pub open spec fn is_removed<T>(
     before: Pool<T>,
     key: TxKey,
-    removed: Option<Arc<Stored<T>>>,
+    removed: Option<Arc<PooledTx<T>>>,
 ) -> bool {
     match removed {
-        Some(stored) => stored.key == key && before.has(*stored),
+        Some(stored) => stored.tx.key == key && before.has(*stored),
         None => !before.txs.contains_key(key),
     }
 }
@@ -786,7 +802,7 @@ impl<
                 }
             }
             if let Some(stored) = self.index.get(&hashes[i]) {
-                let key = stored.key;
+                let key = stored.tx.key;
                 if let Some(stored) = self.take(key) {
                     removed.push(stored);
                 }
@@ -832,7 +848,7 @@ impl<
         Removed { removed, evicted }
     }
 
-    fn take(&mut self, key: TxKey) -> (removed: Option<Arc<Stored<T>>>)
+    fn take(&mut self, key: TxKey) -> (removed: Option<Arc<PooledTx<T>>>)
         requires
             old(self).wf(),
         ensures
@@ -846,7 +862,7 @@ impl<
         }
     }
 
-    fn remove_expiring(&mut self, slot: B256) -> (removed: Option<Arc<Stored<T>>>)
+    fn remove_expiring(&mut self, slot: B256) -> (removed: Option<Arc<PooledTx<T>>>)
         requires
             old(self).wf(),
         ensures
@@ -889,7 +905,7 @@ impl<
         Some(stored)
     }
 
-    fn remove_from_lane(&mut self, l: NonceId, nonce: u64) -> (removed: Option<Arc<Stored<T>>>)
+    fn remove_from_lane(&mut self, l: NonceId, nonce: u64) -> (removed: Option<Arc<PooledTx<T>>>)
         requires
             old(self).wf(),
         ensures
@@ -969,26 +985,23 @@ impl<
     ) -> (admitted: Result<(Option<u64>, u64), Reject>)
         requires
             self.wf(),
+            tx.key == TxKey::Lane(l, nonce),
         ensures
             match admitted {
                 Ok((displaced, next)) => {
-                    let room = self@.make_room(l, displaced, self@.next_nonce(l, nonce, state_nonce));
-                    &&& displaced == self@.displaced(l, nonce, *tx, state_nonce)
+                    let room = room_in(self@, l, displaced, self@.next_nonce(l, nonce, state_nonce));
+                    &&& key_in(l, displaced) == self@.displaced(*tx, state_nonce)
                     &&& next == if self@.nonces.contains_key(l) && self@.nonces[l] > state_nonce {
                         self@.nonces[l]
                     } else {
                         state_nonce
                     }
-                    &&& self@.accept(l, nonce, *tx, state_nonce) == Ok::<_, Reject>(
-                        room.with(TxKey::Lane(l, nonce), *tx),
-                    )
+                    &&& self@.accept(*tx, state_nonce) == Ok::<_, Reject>(room.with(*tx))
                     &&& self.next_id < u64::MAX
                     &&& !self@.has_hash(tx.hash)
                     &&& forall|a: Address| #[trigger] names(*tx, a) ==> named_by(room.txs, a).len() < usize::MAX
                 },
-                Err(reject) => self@.accept(l, nonce, *tx, state_nonce) == Err::<Pool<T>, _>(
-                    reject,
-                ),
+                Err(reject) => self@.accept(*tx, state_nonce) == Err::<Pool<T>, _>(reject),
             },
     {
         if self.index.get(&tx.hash).is_some() {
@@ -1035,7 +1048,7 @@ impl<
             return Err(Reject::LaneFull);
         }
         let replaced = match lane {
-            Some(lane) if replaces => Some(&lane.txs[index].stored.pooled.tx),
+            Some(lane) if replaces => Some(&lane.txs[index].stored.tx),
             _ => None,
         };
         proof {
@@ -1066,7 +1079,7 @@ impl<
         }
         let blocked = self.index.first_blocking(tx, replaced, self.limits.max_txs_per_authority);
         let ghost known = pool.next_nonce(l, nonce, state_nonce);
-        let ghost room = pool.make_room(l, displaced, known);
+        let ghost room = room_in(pool, l, displaced, known);
         proof {
             lemma_blocking(pool, room, *tx, key, replaced, blocked);
             lemma_blocking(
@@ -1101,7 +1114,7 @@ impl<
                     }
                     let still_blocked = self.index.first_blocking(
                         tx,
-                        Some(&end.stored.pooled.tx),
+                        Some(&end.stored.tx),
                         self.limits.max_txs_per_authority,
                     );
                     proof {
@@ -1110,15 +1123,15 @@ impl<
                             pool.without(set![end_key]),
                             *tx,
                             end_key,
-                            Some(&end.stored.pooled.tx),
+                            Some(&end.stored.tx),
                             still_blocked,
                         );
                         lemma_blocking(
                             pool,
-                            pool.make_room(l, Some(end.nonce), known),
+                            room_in(pool, l, Some(end.nonce), known),
                             *tx,
                             end_key,
-                            Some(&end.stored.pooled.tx),
+                            Some(&end.stored.tx),
                             still_blocked,
                         );
                     }
@@ -1128,11 +1141,11 @@ impl<
                 }
             }
             if replaces || displaced.is_none() {
-                assert(displaced == pool.displaced(l, nonce, *tx, state_nonce));
+                assert(key_in(l, displaced) == pool.displaced(*tx, state_nonce));
                 return Err(Reject::AuthorityFull(tx.authorities[blocked].unwrap()));
             }
         }
-        assert(displaced == pool.displaced(l, nonce, *tx, state_nonce));
+        assert(key_in(l, displaced) == pool.displaced(*tx, state_nonce));
         if self.next_id == u64::MAX {
             return Err(Reject::OutOfIds);
         }
@@ -1172,6 +1185,7 @@ impl<
     fn insert(&mut self, l: NonceId, nonce: u64, next: u64, tx: Tx<T>) -> (added: Added<T>)
         requires
             old(self).wf(),
+            tx.key == TxKey::Lane(l, nonce),
             old(self)@.next_id < u64::MAX,
             old(self)@.nonces.contains_key(l) ==> old(self)@.nonces[l] <= next,
             !old(self)@.has_hash(tx.hash),
@@ -1181,11 +1195,8 @@ impl<
             ).len() < usize::MAX,
         ensures
             final(self).wf(),
-            final(self)@ == (Pool { nonces: old(self)@.nonces.insert(l, next), ..old(self)@ }).with(
-                TxKey::Lane(l, nonce),
-                tx,
-            ),
-            added.stored.key == TxKey::Lane(l, nonce),
+            final(self)@ == (Pool { nonces: old(self)@.nonces.insert(l, next), ..old(self)@ }).with(tx),
+            added.stored.tx.key == TxKey::Lane(l, nonce),
             final(self)@.has(*added.stored),
             added.pending == final(self)@.is_pending(TxKey::Lane(l, nonce)),
             is_removed(old(self)@, TxKey::Lane(l, nonce), added.displaced),
@@ -1196,10 +1207,10 @@ impl<
                 |key: TxKey| key != TxKey::Lane(l, nonce) && is_promoted(old(self)@, final(self)@, key),
             ),
     {
-        let key = TxKey::Lane(l, nonce);
+        let ghost key = TxKey::Lane(l, nonce);
         let id = self.next_id;
         let ghost before = self@;
-        let ghost after = (Pool { nonces: before.nonces.insert(l, next), ..before }).with(key, tx);
+        let ghost after = (Pool { nonces: before.nonces.insert(l, next), ..before }).with(tx);
         let ghost lanes = self.lanes@;
         let mut lane = match self.lanes.remove(&l) {
             Some(lane) => lane,
@@ -1242,7 +1253,7 @@ impl<
         } else {
             assert(before.txs.remove(key) =~= before.txs);
         }
-        let stored = Arc::new(Stored { key, pooled: PooledTx { tx, id } });
+        let stored = Arc::new(PooledTx { tx, id });
         self.index.insert(&stored);
         assert(self.index@ =~= after.txs);
         let ghost placed = LaneTx { nonce, stored };
@@ -1275,47 +1286,46 @@ impl<
         Added { stored, pending, displaced, promoted, evicted: Vec::new() }
     }
 
-    /// Adds a transaction of a lane, or replaces the one with its nonce.
-    pub fn add(
-        &mut self,
-        lane: NonceId,
-        nonce: u64,
-        tx: Tx<T>,
-        state_nonce: u64,
-    ) -> (result: Result<Added<T>, Reject>)
+    /// Adds a transaction, or replaces the one with its lane and nonce.
+    pub fn add(&mut self, tx: Tx<T>, state_nonce: u64) -> (result: Result<Added<T>, Reject>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            old(self)@.add(lane, nonce, tx, state_nonce) == match result {
+            old(self)@.add(tx, state_nonce) == match result {
                 Ok(_) => Ok(final(self)@),
                 Err(reject) => Err(reject),
             },
             result is Err ==> final(self)@ == old(self)@,
             result matches Ok(added) ==> {
-                let key = TxKey::Lane(lane, nonce);
-                let accepted = old(self)@.accept(lane, nonce, tx, state_nonce)->Ok_0;
-                &&& added.stored.key == key && accepted.has(*added.stored)
-                &&& added.pending == accepted.is_pending(key)
-                &&& match old(self)@.displaced(lane, nonce, tx, state_nonce) {
-                    Some(n) => is_removed(old(self)@, TxKey::Lane(lane, n), added.displaced),
+                let accepted = old(self)@.accept(tx, state_nonce)->Ok_0;
+                &&& accepted.has(*added.stored) && added.stored.tx.key == tx.key
+                &&& added.pending == accepted.is_pending(tx.key)
+                &&& match old(self)@.displaced(tx, state_nonce) {
+                    Some(key) => is_removed(old(self)@, key, added.displaced),
                     None => added.displaced is None,
                 }
-                &&& lists(
-                    added.promoted@,
-                    accepted,
-                    lane,
-                    |other: TxKey| other != key && is_promoted(old(self)@, accepted, other),
-                )
+                &&& match tx.key {
+                    TxKey::Lane(lane, _) => lists(
+                        added.promoted@,
+                        accepted,
+                        lane,
+                        |key: TxKey| key != tx.key && is_promoted(old(self)@, accepted, key),
+                    ),
+                    TxKey::Expiring(_) => added.promoted@.len() == 0,
+                }
                 &&& lists_removed(added.evicted@, accepted, final(self)@)
             },
     {
-        let mut added = self.accept(lane, nonce, tx, state_nonce)?;
+        let mut added = match tx.key {
+            TxKey::Lane(lane, nonce) => self.accept_in_lane(lane, nonce, tx, state_nonce)?,
+            TxKey::Expiring(slot) => self.accept_expiring(slot, tx, Ghost(state_nonce))?,
+        };
         added.evicted = self.discard();
         Ok(added)
     }
 
-    fn accept(
+    fn accept_in_lane(
         &mut self,
         lane: NonceId,
         nonce: u64,
@@ -1324,33 +1334,31 @@ impl<
     ) -> (result: Result<Added<T>, Reject>)
         requires
             old(self).wf(),
+            tx.key == TxKey::Lane(lane, nonce),
         ensures
             final(self).wf(),
-            match result {
-                Ok(added) => {
-                    let key = TxKey::Lane(lane, nonce);
-                    &&& old(self)@.accept(lane, nonce, tx, state_nonce) == Ok::<_, Reject>(
-                        final(self)@,
-                    )
-                    &&& added.stored.key == key && final(self)@.has(*added.stored)
-                    &&& added.pending == final(self)@.is_pending(key)
-                    &&& match old(self)@.displaced(lane, nonce, tx, state_nonce) {
-                        Some(n) => is_removed(old(self)@, TxKey::Lane(lane, n), added.displaced),
-                        None => added.displaced is None,
-                    }
-                    &&& lists(
+            old(self)@.accept(tx, state_nonce) == match result {
+                Ok(_) => Ok(final(self)@),
+                Err(reject) => Err(reject),
+            },
+            result is Err ==> final(self)@ == old(self)@,
+            result matches Ok(added) ==> {
+                let accepted = final(self)@;
+                &&& accepted.has(*added.stored) && added.stored.tx.key == tx.key
+                &&& added.pending == accepted.is_pending(tx.key)
+                &&& match old(self)@.displaced(tx, state_nonce) {
+                    Some(key) => is_removed(old(self)@, key, added.displaced),
+                    None => added.displaced is None,
+                }
+                &&& match tx.key {
+                    TxKey::Lane(lane, _) => lists(
                         added.promoted@,
-                        final(self)@,
+                        accepted,
                         lane,
-                        |other: TxKey| other != key && is_promoted(old(self)@, final(self)@, other),
-                    )
-                },
-                Err(reject) => {
-                    &&& old(self)@.accept(lane, nonce, tx, state_nonce) == Err::<Pool<T>, _>(
-                        reject,
-                    )
-                    &&& final(self)@ == old(self)@
-                },
+                        |key: TxKey| key != tx.key && is_promoted(old(self)@, accepted, key),
+                    ),
+                    TxKey::Expiring(_) => added.promoted@.len() == 0,
+                }
             },
     {
         let ghost before = self@;
@@ -1362,7 +1370,7 @@ impl<
                 return Err(reject);
             },
         };
-        let ghost room = before.make_room(lane, displaced, before.next_nonce(lane, nonce, state_nonce));
+        let ghost room = room_in(before, lane, displaced, before.next_nonce(lane, nonce, state_nonce));
         let mut evicted = None;
         proof {
             assert(before.txs.contains_key(TxKey::Lane(lane, nonce)) ==> lanes.contains_key(lane));
@@ -1407,9 +1415,9 @@ impl<
             }
         }
         proof {
-            assert(self@.txs =~= room.with(key, tx).txs);
+            assert(self@.txs =~= room.with(tx).txs);
             assert(self@.nonces =~= room.nonces);
-            assert(self@ == room.with(key, tx));
+            assert(self@ == room.with(tx));
             assert forall|n: u64| true implies #[trigger] is_promoted(mid, self@, TxKey::Lane(lane, n)) == is_promoted(
                 before,
                 self@,
@@ -1461,51 +1469,29 @@ impl<
         assert(self.lanes@ =~= lanes.insert(l, lane));
     }
 
-    /// Adds a transaction that executes in any order.
-    pub fn add_expiring(&mut self, slot: B256, tx: Tx<T>) -> (result: Result<
+    fn accept_expiring(&mut self, slot: B256, tx: Tx<T>, Ghost(state_nonce): Ghost<u64>) -> (result: Result<
         Added<T>,
         Reject,
     >)
         requires
             old(self).wf(),
+            tx.key == TxKey::Expiring(slot),
         ensures
             final(self).wf(),
-            old(self)@.add_expiring(slot, tx) == match result {
+            old(self)@.accept(tx, state_nonce) == match result {
                 Ok(_) => Ok(final(self)@),
                 Err(reject) => Err(reject),
             },
             result is Err ==> final(self)@ == old(self)@,
             result matches Ok(added) ==> {
-                let accepted = old(self)@.accept_expiring(slot, tx)->Ok_0;
-                &&& added.stored.key == TxKey::Expiring(slot) && accepted.has(*added.stored)
+                &&& final(self)@.has(*added.stored) && added.stored.tx.key == tx.key
                 &&& added.pending && added.displaced is None && added.promoted@.len() == 0
-                &&& lists_removed(added.evicted@, accepted, final(self)@)
             },
-    {
-        let stored = self.accept_expiring(slot, tx)?;
-        let evicted = self.discard();
-        Ok(Added { stored, pending: true, displaced: None, promoted: Vec::new(), evicted })
-    }
-
-    fn accept_expiring(&mut self, slot: B256, tx: Tx<T>) -> (result: Result<
-        Arc<Stored<T>>,
-        Reject,
-    >)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-            old(self)@.accept_expiring(slot, tx) == match result {
-                Ok(_) => Ok(final(self)@),
-                Err(reject) => Err(reject),
-            },
-            result is Err ==> final(self)@ == old(self)@,
-            result matches Ok(stored) ==> stored.key == TxKey::Expiring(slot) && final(self)@.has(*stored),
     {
         let id = self.next_id;
-        let key = TxKey::Expiring(slot);
+        let ghost key = TxKey::Expiring(slot);
         let ghost before = self@;
-        let ghost after = before.with(key, tx);
+        let ghost after = before.with(tx);
         if self.index.get(&tx.hash).is_some() || self.index.get_expiring(&slot).is_some() {
             return Err(Reject::AlreadyImported);
         }
@@ -1528,7 +1514,7 @@ impl<
                 reveal(ids_unique);
             }
         }
-        let stored = Arc::new(Stored { key, pooled: PooledTx { tx, id } });
+        let stored = Arc::new(PooledTx { tx, id });
         self.index.insert(&stored);
         self.pending.insert(&stored, true, self.base_fee);
         self.next_id = id + 1;
@@ -1539,7 +1525,7 @@ impl<
             assert(ready(after) =~= ready(before).insert(key));
             self.model@ = after;
         }
-        Ok(stored)
+        Ok(Added { stored, pending: true, displaced: None, promoted: Vec::new(), evicted: Vec::new() })
     }
 
     /// Follows the chain: drops what is executed or outdated and moves what that connects or
@@ -1614,20 +1600,20 @@ impl<
         &mut self,
         id: NonceId,
         nonce: u64,
-        mined: &mut Vec<Arc<Stored<T>>>,
-        promoted: &mut Vec<Arc<Stored<T>>>,
+        mined: &mut Vec<Arc<PooledTx<T>>>,
+        promoted: &mut Vec<Arc<PooledTx<T>>>,
     )
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             final(self)@ == old(self)@.set_nonce(id, nonce),
-            is_extended(old(mined)@, final(mined)@, |more: Seq<Arc<Stored<T>>>| is_gone(more, old(self)@, final(self)@)),
-            is_extended(old(promoted)@, final(promoted)@, |more: Seq<Arc<Stored<T>>>| lists_promoted(more, old(self)@, final(self)@)),
+            is_extended(old(mined)@, final(mined)@, |more: Seq<Arc<PooledTx<T>>>| is_gone(more, old(self)@, final(self)@)),
+            is_extended(old(promoted)@, final(promoted)@, |more: Seq<Arc<PooledTx<T>>>| lists_promoted(more, old(self)@, final(self)@)),
             forall|key: TxKey| nonce_id_of(key) != id ==> #[trigger] is_same_at(old(self)@, final(self)@, key),
     {
         let ghost before = self@;
-        let ghost mut gone = Seq::<Arc<Stored<T>>>::empty();
+        let ghost mut gone = Seq::<Arc<PooledTx<T>>>::empty();
         if let NonceId::Slot(slot) = id {
             if nonce > 0 {
                 if let Some(stored) = self.remove_expiring(slot) {
@@ -1785,7 +1771,7 @@ impl<
     }
 
     /// Evicts until both subpools are within their limits, queued transactions first.
-    fn discard(&mut self) -> (evicted: Vec<Arc<Stored<T>>>)
+    fn discard(&mut self) -> (evicted: Vec<Arc<PooledTx<T>>>)
         requires
             old(self).wf(),
         ensures
@@ -1978,36 +1964,36 @@ impl<
     }
 
     /// The pending transactions, or the queued ones.
-    pub fn list(&self, pending: bool) -> (txs: Vec<&Stored<T>>)
+    pub fn list(&self, pending: bool) -> (txs: Vec<&PooledTx<T>>)
         requires
             self.wf(),
         ensures
-            txs@.map_values(|tx: &Stored<T>| tx.key).no_duplicates(),
-            txs@.map_values(|tx: &Stored<T>| tx.key).to_set() == self@.subpool(pending),
+            txs@.map_values(|tx: &PooledTx<T>| tx.tx.key).no_duplicates(),
+            txs@.map_values(|tx: &PooledTx<T>| tx.tx.key).to_set() == self@.subpool(pending),
             forall|i: int| 0 <= i < txs@.len() ==> self@.has(*#[trigger] txs@[i]),
     {
         assert(self@.subpool(pending) =~= part(self@, pending).dom());
         if pending { self.pending.list(Ghost(self.base_fee)) } else { self.queued.list(Ghost(self.base_fee)) }
     }
 
-    pub fn get_by_hash(&self, hash: &B256) -> (stored: Option<&Arc<Stored<T>>>)
+    pub fn get_by_hash(&self, hash: &B256) -> (stored: Option<&Arc<PooledTx<T>>>)
         requires
             self.wf(),
         ensures
             match stored {
-                Some(stored) => stored.pooled.tx.hash == *hash && self@.has(**stored),
+                Some(stored) => stored.tx.hash == *hash && self@.has(**stored),
                 None => !self@.has_hash(*hash),
             },
     {
         self.index.get(hash)
     }
 
-    pub fn get_expiring(&self, slot: &B256) -> (stored: Option<&Arc<Stored<T>>>)
+    pub fn get_expiring(&self, slot: &B256) -> (stored: Option<&Arc<PooledTx<T>>>)
         requires
             self.wf(),
         ensures
             match stored {
-                Some(stored) => stored.key == TxKey::Expiring(*slot) && self@.has(**stored),
+                Some(stored) => stored.tx.key == TxKey::Expiring(*slot) && self@.has(**stored),
                 None => !self@.txs.contains_key(TxKey::Expiring(*slot)),
             },
     {
@@ -2015,12 +2001,12 @@ impl<
     }
 
     /// The lane's transaction with this nonce.
-    pub fn get(&self, l: NonceId, nonce: u64) -> (stored: Option<&Arc<Stored<T>>>)
+    pub fn get(&self, l: NonceId, nonce: u64) -> (stored: Option<&Arc<PooledTx<T>>>)
         requires
             self.wf(),
         ensures
             match stored {
-                Some(stored) => stored.key == TxKey::Lane(l, nonce) && self@.has(**stored),
+                Some(stored) => stored.tx.key == TxKey::Lane(l, nonce) && self@.has(**stored),
                 None => !self@.txs.contains_key(TxKey::Lane(l, nonce)),
             },
     {
@@ -2155,8 +2141,8 @@ fn lower(a: u128, b: u128) -> (lower: u128)
 }
 
 struct NonceUpdate<T> {
-    mined: Vec<Arc<Stored<T>>>,
-    promoted: Vec<Arc<Stored<T>>>,
+    mined: Vec<Arc<PooledTx<T>>>,
+    promoted: Vec<Arc<PooledTx<T>>>,
 }
 
 pub open spec fn are_distinct(nonces: Seq<(NonceId, u64)>) -> bool {
@@ -2200,16 +2186,16 @@ proof fn lemma_step<T>(
     before: Pool<T>,
     after: Pool<T>,
     id: NonceId,
-    mined_before: Seq<Arc<Stored<T>>>,
-    mined: Seq<Arc<Stored<T>>>,
-    promoted_before: Seq<Arc<Stored<T>>>,
-    promoted: Seq<Arc<Stored<T>>>,
+    mined_before: Seq<Arc<PooledTx<T>>>,
+    mined: Seq<Arc<PooledTx<T>>>,
+    promoted_before: Seq<Arc<PooledTx<T>>>,
+    promoted: Seq<Arc<PooledTx<T>>>,
 )
     requires
         is_gone(mined_before, start, before),
         lists_promoted(promoted_before, start, before),
-        is_extended(mined_before, mined, |more: Seq<Arc<Stored<T>>>| is_gone(more, before, after)),
-        is_extended(promoted_before, promoted, |more: Seq<Arc<Stored<T>>>| lists_promoted(more, before, after)),
+        is_extended(mined_before, mined, |more: Seq<Arc<PooledTx<T>>>| is_gone(more, before, after)),
+        is_extended(promoted_before, promoted, |more: Seq<Arc<PooledTx<T>>>| lists_promoted(more, before, after)),
         forall|key: TxKey| nonce_id_of(key) == id ==> #[trigger] is_same_at(start, before, key),
         forall|key: TxKey| nonce_id_of(key) != id ==> #[trigger] is_same_at(before, after, key),
     ensures
@@ -2325,9 +2311,9 @@ proof fn lemma_set_nonce<T>(
     after: Pool<T>,
     id: NonceId,
     nonce: u64,
-    gone: Seq<Arc<Stored<T>>>,
-    mined: Seq<Arc<Stored<T>>>,
-    promoted: Seq<Arc<Stored<T>>>,
+    gone: Seq<Arc<PooledTx<T>>>,
+    mined: Seq<Arc<PooledTx<T>>>,
+    promoted: Seq<Arc<PooledTx<T>>>,
 )
     requires
         forall|l: NonceId| #[trigger] before.nonces.contains_key(l) ==> exists|n: u64| #[trigger]
@@ -2341,7 +2327,7 @@ proof fn lemma_set_nonce<T>(
         if gone.len() == 0 {
             forall|slot: B256| nonce > 0 && id == NonceId::Slot(slot) ==> !#[trigger] before.txs.contains_key(TxKey::Expiring(slot))
         } else {
-            nonce > 0 && gone.len() == 1 && before.has(*gone[0]) && (gone[0].key matches TxKey::Expiring(slot) && id == NonceId::Slot(slot))
+            nonce > 0 && gone.len() == 1 && before.has(*gone[0]) && (gone[0].tx.key matches TxKey::Expiring(slot) && id == NonceId::Slot(slot))
         },
         lists(mined, mid, id, |key: TxKey| mid.txs.contains_key(key) && key->Lane_1 < nonce),
         lists(promoted, after, id, |key: TxKey| is_promoted(mid, after, key)),
@@ -2424,7 +2410,7 @@ proof fn lemma_set_nonce<T>(
     }
     assert forall|key: TxKey| #[trigger] keys.contains(key) <==> before.txs.contains_key(key) && !after.txs.contains_key(key) by {
         if gone.len() > 0 {
-            assert(keys_of(gone)[0] == gone[0].key && gone[0].key is Expiring);
+            assert(keys_of(gone)[0] == gone[0].tx.key && gone[0].tx.key is Expiring);
         }
         match key {
             TxKey::Expiring(other) => {
@@ -2514,7 +2500,7 @@ proof fn lemma_without_twice<T>(
 }
 
 spec fn is_gone<T>(
-    removed: Seq<Arc<Stored<T>>>,
+    removed: Seq<Arc<PooledTx<T>>>,
     start: Pool<T>,
     now: Pool<T>,
 ) -> bool {
@@ -2547,7 +2533,7 @@ proof fn lemma_placed<T>(
         forall|i: int| 0 <= i < index ==> (#[trigger] whole.txs@[i]).nonce < placed.nonce,
         forall|i: int| index <= i < whole.txs.len() ==> (#[trigger] whole.txs@[i]).nonce >= placed.nonce,
         replaces <==> index < whole.txs.len() && whole.txs@[index].nonce == placed.nonce,
-        placed.stored.key == TxKey::Lane(l, placed.nonce),
+        placed.stored.tx.key == TxKey::Lane(l, placed.nonce),
         lane.txs@ == if replaces {
             whole.txs@.update(index, placed)
         } else {
@@ -2573,7 +2559,7 @@ proof fn lemma_placed<T>(
     }
     lemma_placed_values(before, after, l, whole.txs@, lane.txs@, index, placed, replaces);
     assert(is_keyed(l, lane.txs@)) by {
-        assert forall|i: int| 0 <= i < lane.txs.len() implies (#[trigger] lane.txs@[i]).stored.key == TxKey::Lane(
+        assert forall|i: int| 0 <= i < lane.txs.len() implies (#[trigger] lane.txs@[i]).stored.tx.key == TxKey::Lane(
             l,
             lane.txs@[i].nonce,
         ) by {
@@ -2631,7 +2617,7 @@ proof fn lemma_lists<T>(
     pool: Pool<T>,
     l: NonceId,
     txs: Seq<LaneTx<T>>,
-    listed: Seq<Arc<Stored<T>>>,
+    listed: Seq<Arc<PooledTx<T>>>,
     condition: spec_fn(TxKey) -> bool,
 )
     requires
@@ -2644,7 +2630,7 @@ proof fn lemma_lists<T>(
     ensures
         lists(listed, pool, l, condition),
 {
-    assert forall|i: int| 0 <= i < listed.len() implies pool.has(*#[trigger] listed[i]) && listed[i].key == TxKey::Lane(
+    assert forall|i: int| 0 <= i < listed.len() implies pool.has(*#[trigger] listed[i]) && listed[i].tx.key == TxKey::Lane(
         l,
         nonces_of(listed)[i],
     ) by {
@@ -2717,7 +2703,7 @@ proof fn lemma_promoted<T>(
     lane: Lane<T>,
     index: int,
     replaces: bool,
-    promoted: Seq<Arc<Stored<T>>>,
+    promoted: Seq<Arc<PooledTx<T>>>,
 )
     requires
         forall|n: u64| #[trigger] before.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(whole.txs@, n),
@@ -2930,7 +2916,7 @@ fn mine<
     lane: &mut Lane<T>,
     nonce: u64,
     base_fee: u64,
-) -> (mined: Vec<Arc<Stored<T>>>)
+) -> (mined: Vec<Arc<PooledTx<T>>>)
     requires
         old(pending).wf(base_fee),
         old(queued).wf(base_fee),
@@ -3060,7 +3046,7 @@ proof fn lemma_mined<T>(
     whole: Lane<T>,
     rest: Lane<T>,
     txs: Map<TxKey, PooledTx<T>>,
-    mined: Seq<Arc<Stored<T>>>,
+    mined: Seq<Arc<PooledTx<T>>>,
 )
     requires
         lane_matches(before, l, whole),
@@ -3176,7 +3162,7 @@ proof fn lemma_connected<T>(
     whole: Lane<T>,
     lane: Lane<T>,
     count: int,
-    promoted: Seq<Arc<Stored<T>>>,
+    promoted: Seq<Arc<PooledTx<T>>>,
 )
     requires
         lane_matches(before, l, whole),

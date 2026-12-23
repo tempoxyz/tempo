@@ -8,7 +8,7 @@ verus! {
 
 pub struct LaneTx<T> {
     pub nonce: u64,
-    pub stored: Arc<Stored<T>>,
+    pub stored: Arc<PooledTx<T>>,
 }
 
 pub struct Lane<T> {
