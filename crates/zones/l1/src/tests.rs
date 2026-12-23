@@ -13,6 +13,7 @@ use std::{collections::HashSet, time::Duration};
 use tempo_alloy::rpc::{TempoHeaderResponse, TempoTransactionReceipt};
 use tempo_contracts::precompiles::{ITIP20, TIP403_REGISTRY_ADDRESS};
 use tempo_primitives::{TempoReceipt, TempoTxType};
+use tokio::io::{AsyncBufReadExt as _, BufReader};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1545,6 +1546,7 @@ fn amounts<'a>(deposits: impl IntoIterator<Item = &'a L1Deposit>) -> Vec<u128> {
             L1Deposit::WithdrawalBounceBack(deposit) => deposit.amount,
             L1Deposit::Deposit(deposit) => deposit.amount,
             L1Deposit::ZoneVirtual(deposit) => deposit.amount,
+            L1Deposit::Symmetric(deposit) => deposit.amount,
         })
         .collect()
 }
@@ -2468,4 +2470,39 @@ async fn recovery_restores_owed_entries(start_block: u64, entries_in_block: usiz
         .deposit_queue
         .enqueue(next, L1PortalEvents::default());
     owed_amounts(&subscriber.deposit_queue, anchor, usize::MAX)
+}
+
+#[tokio::test]
+async fn connect_client_sends_percent_decoded_url_credentials() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://user:p%40ss@{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(socket).lines();
+        let mut authorization = None;
+        while let Some(line) = lines.next_line().await.unwrap()
+            && !line.is_empty()
+        {
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("authorization")
+            {
+                authorization = Some(value.trim().to_owned());
+            }
+        }
+        authorization
+    });
+
+    // The server closes the connection after reading the upgrade request.
+    crate::rpc::connect_client(&url, None)
+        .await
+        .expect_err("server rejects the upgrade");
+    // `dXNlcjpwQHNz` is base64 of `user:p@ss`.
+    assert_eq!(
+        tokio::time::timeout(crate::rpc::TIMEOUT, server)
+            .await
+            .expect("server receives the upgrade request")
+            .unwrap()
+            .as_deref(),
+        Some("Basic dXNlcjpwQHNz")
+    );
 }

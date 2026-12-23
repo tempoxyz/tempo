@@ -48,6 +48,7 @@ evm2.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 alloy-eips.workspace = true

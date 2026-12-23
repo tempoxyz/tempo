@@ -14,6 +14,20 @@ anything else, such as a precompile account its pre-block setup deploys, fails a
 with an `uncaptured` error. That boundary is not compared, so the block is `Inconclusive` rather
 than a finding.
 
+## Watching contracts
+
+`--shadow-last N` selects up to the last N published blocks. `--shadow-contract`, repeated or
+comma-separated, shadows only blocks whose canonical witness includes a watched address,
+including internal reads and newly created contracts.
+
+`--shadow-report PATH` writes JSON before `--fail-on-findings` takes effect. Each block counts
+once in `blocks` and once per watched address touched in `contracts`. All zeros mean no coverage.
+State differences count at the changed address, including writes only the candidate made. A
+transaction finding or incomplete comparison also applies to watched addresses that transaction
+read or changed canonically. Skipped header checks and failed block boundaries apply to every
+watched address. Each address takes its worst verdict, and the worst watched verdict determines
+the block count and strict exit status.
+
 ## Execution model
 
 The canonical side of every comparison is the block's verified corpus record: its pre- and

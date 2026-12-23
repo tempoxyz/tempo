@@ -24,7 +24,8 @@ use super::{
     bound_l1_fees,
 };
 use tempo_contracts::precompiles::{
-    ADDRESS_REGISTRY_ADDRESS, IAddressRegistry, ITIP20, ITIP403Registry, TIP403_REGISTRY_ADDRESS,
+    ADDRESS_REGISTRY_ADDRESS, IAddressRegistry, ITIP20, ITIP403Registry,
+    RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS,
 };
 
 use crate::{
@@ -77,9 +78,8 @@ struct TokenQueue {
     /// Whether the token is paused or its transfer policy does not authorize the portal as
     /// sender. The portal then returns its records without capacity.
     blocked: bool,
-    /// Whether the head is a plain withdrawal whose recipient now fails the portal's recipient
-    /// role checks, the token's transfer policy or the recipient's receive policy. The portal then
-    /// returns it to the zone without capacity.
+    /// Whether the head is a plain withdrawal to a reserved address or a recipient that fails
+    /// role or policy checks. The portal returns it to the zone without spending capacity.
     head_undeliverable: bool,
 }
 
@@ -366,6 +366,7 @@ impl WithdrawalProcessor {
                     head_undeliverable: record.fallbackNonce != 0
                         && !(receivable
                             && can_receive_plain_withdrawal(
+                                record.to,
                                 access_enforced,
                                 gateway_open,
                                 is_account,
@@ -504,15 +505,20 @@ fn should_drain(queue: &TokenQueue) -> bool {
             || queue.available >= queue.head_remaining.min(queue.max_amount))
 }
 
-/// Mirrors `ZonePortal._canReceivePlainWithdrawal`: under gateway enforcement the recipient must
-/// not be a callback gateway, and under access enforcement it must hold `Role.Account`.
+/// Mirrors `ZonePortal._canReceivePlainWithdrawal`: reject reserved addresses before role checks.
+/// Gateway enforcement excludes callback gateways; access enforcement requires `Role.Account`.
 fn can_receive_plain_withdrawal(
+    to: Address,
     access_enforced: bool,
     gateway_open: bool,
     is_account: bool,
     is_gateway: bool,
 ) -> bool {
-    (gateway_open || !is_gateway) && (!access_enforced || is_account)
+    !to.is_zero()
+        && to != RECEIVE_POLICY_GUARD_ADDRESS
+        && !tempo_primitives::is_tip20_prefix(to)
+        && (gateway_open || !is_gateway)
+        && (!access_enforced || is_account)
 }
 
 /// Returns the `maxEntries` to pass for `queue`, and the transaction's gas limit. At least one
@@ -664,14 +670,18 @@ mod tests {
 
     #[test]
     fn recipient_role_checks_match_the_portal() {
-        // Open portal: anyone receives.
-        assert!(can_receive_plain_withdrawal(false, true, false, false));
+        // Even an open portal cannot pay a reserved address.
+        for to in [Address::ZERO, TOKEN, RECEIVE_POLICY_GUARD_ADDRESS] {
+            assert!(!can_receive_plain_withdrawal(to, false, true, false, false));
+        }
+        let to = Address::repeat_byte(0xaa);
+        assert!(can_receive_plain_withdrawal(to, false, true, false, false));
         // Access enforcement needs Role.Account.
-        assert!(!can_receive_plain_withdrawal(true, true, false, false));
-        assert!(can_receive_plain_withdrawal(true, true, true, false));
+        assert!(!can_receive_plain_withdrawal(to, true, true, false, false));
+        assert!(can_receive_plain_withdrawal(to, true, true, true, false));
         // Gateway enforcement rejects callback gateways.
-        assert!(!can_receive_plain_withdrawal(false, false, false, true));
-        assert!(can_receive_plain_withdrawal(false, true, false, true));
+        assert!(!can_receive_plain_withdrawal(to, false, false, false, true));
+        assert!(can_receive_plain_withdrawal(to, false, true, false, true));
     }
 
     /// The head read mirrors `ZonePortal._isAuthorizedRecipient`: a plain withdrawal head is
