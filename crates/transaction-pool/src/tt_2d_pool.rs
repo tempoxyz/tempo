@@ -18,7 +18,7 @@ use reth_trie_common::bundle_state::BundleAccount;
 use std::sync::Arc;
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_pool_core::{
-    Best, Limits, NonceId, PoolCore, Reject, SubPoolLimit as CoreSubPoolLimit, Tx, TxKey,
+    Best, Limit, Limits, NonceId, PoolCore, Reject, SubPoolLimit as CoreSubPoolLimit, Tx, TxKey,
 };
 use tempo_precompiles::{NONCE_PRECOMPILE_ADDRESS, nonce::NonceManager};
 use tokio::sync::broadcast;
@@ -651,8 +651,10 @@ fn rejection(
             }),
         ),
         Reject::Underpriced => PoolErrorKind::ReplacementUnderpriced,
-        Reject::AuthorityFull(authority) => PoolErrorKind::SpammerExceededCapacity(authority),
-        Reject::PoolFull | Reject::OutOfIds => PoolErrorKind::DiscardedOnInsert,
+        Reject::Full(Limit::Authority(authority)) => {
+            PoolErrorKind::SpammerExceededCapacity(authority)
+        }
+        Reject::Full(_) | Reject::OutOfIds => PoolErrorKind::DiscardedOnInsert,
     };
     PoolError::new(*transaction.hash(), kind)
 }
@@ -4134,9 +4136,10 @@ mod tests {
             pool.add_transaction(tx, 0, TempoHardfork::T1).unwrap();
         }
 
-        // At capacity a new future nonce is rejected, but one of the lane can be replaced.
+        // At capacity a new future nonce that doesn't pay more is rejected, but one of the lane can
+        // be replaced.
         assert!(
-            pool.add_transaction(make_tx(4, 2_000_000_000), 0, TempoHardfork::T1)
+            pool.add_transaction(make_tx(4, 1_000_000_000), 0, TempoHardfork::T1)
                 .is_err()
         );
         let tx = make_tx(1, 2_000_000_000);
@@ -4276,8 +4279,7 @@ mod tests {
         assert!(discarded.contains(&hashes[1]) && discarded.contains(&hashes[3]));
         assert_eq!(pool.pending_and_queued_txn_count(), (1, 2));
 
-        // With nothing left to evict but transactions of other lanes that are pending, it is
-        // rejected.
+        // With only pending transactions left, one that pays no more is rejected.
         add_expiring(&mut pool, build(sender, 3, 0)).unwrap();
         let before = pool.by_id().len();
         let err = add_expiring(&mut pool, build(sender, 4, 0)).unwrap_err();
@@ -4439,11 +4441,13 @@ mod tests {
     /// transaction's counts in place; one that keeps its authorities takes no extra slot.
     #[test]
     fn per_authority_limit_checks_replacement_authorities() {
+        const FEE: u128 = 2_000_000_000;
         let mut pool = authority_limit_pool(2);
         let fee_payer = PrivateKeySigner::random();
         for _ in 0..2 {
             let tx = TxBuilder::aa(Address::random())
                 .nonce_key(U256::MAX)
+                .max_priority_fee(FEE)
                 .build();
             add_expiring(&mut pool, sponsor(tx, &fee_payer)).unwrap();
         }
@@ -4455,10 +4459,10 @@ mod tests {
                 .max_priority_fee(fee)
                 .max_fee(fee)
         };
-        add_expiring(&mut pool, build(1_000_000_000).build()).unwrap();
+        add_expiring(&mut pool, build(FEE / 2).build()).unwrap();
 
-        let err =
-            add_expiring(&mut pool, sponsor(build(2_000_000_000).build(), &fee_payer)).unwrap_err();
+        // It pays enough to replace the sender's transaction, but not more than the fee payer's.
+        let err = add_expiring(&mut pool, sponsor(build(FEE).build(), &fee_payer)).unwrap_err();
         assert!(
             matches!(err.kind, PoolErrorKind::SpammerExceededCapacity(authority) if authority == fee_payer.address()),
             "unexpected error: {:?}",
@@ -4467,8 +4471,11 @@ mod tests {
         assert_eq!(pool.core.named_by(&sender), 1);
         assert_eq!(pool.core.named_by(&fee_payer.address()), 2);
 
-        add_expiring(&mut pool, build(2_000_000_000).build()).unwrap();
+        // One that pays more takes the place of one of them.
+        add_expiring(&mut pool, sponsor(build(2 * FEE).build(), &fee_payer)).unwrap();
         assert_eq!(pool.core.named_by(&sender), 1);
+        assert_eq!(pool.core.named_by(&fee_payer.address()), 2);
+        assert_eq!(pool.pending_and_queued_txn_count(), (2, 0));
         pool.assert_invariants();
     }
 

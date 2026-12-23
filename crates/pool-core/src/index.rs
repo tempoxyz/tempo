@@ -1,7 +1,9 @@
-//! Finds pooled transactions by hash and by the slot of an expiring nonce, and counts them per authority.
+//! Finds pooled transactions by hash and by the slot of an expiring nonce.
 
-use crate::{authorities::*, spec::*};
-use alloy_primitives::{Address, B256};
+#[cfg(verus_keep_ghost)]
+use crate::authorities::is_lawful_key;
+use crate::spec::*;
+use alloy_primitives::B256;
 use std::{collections::HashMap, hash::BuildHasher, sync::Arc};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -11,19 +13,22 @@ verus! {
 
 broadcast use group_hash_axioms;
 
-#[verifier::reject_recursive_types(AddressHasher)]
-#[verifier::reject_recursive_types(TxHasher)]
-pub struct Index<T, AddressHasher, TxHasher> {
-    by_hash: HashMap<B256, Arc<PooledTx<T>>, TxHasher>,
-    expiring: HashMap<B256, Arc<PooledTx<T>>, TxHasher>,
-    authorities: Authorities<T, AddressHasher>,
+spec fn with_stored<T>(txs: Map<TxKey, PooledTx<T>>, stored: &Arc<PooledTx<T>>) -> Map<TxKey, PooledTx<T>> {
+    txs.insert(stored.tx.key, **stored)
 }
 
-impl<T, AddressHasher, TxHasher> View for Index<T, AddressHasher, TxHasher> {
+#[verifier::reject_recursive_types(TxHasher)]
+pub struct Index<T, TxHasher> {
+    by_hash: HashMap<B256, Arc<PooledTx<T>>, TxHasher>,
+    expiring: HashMap<B256, Arc<PooledTx<T>>, TxHasher>,
+    txs: Ghost<Map<TxKey, PooledTx<T>>>,
+}
+
+impl<T, TxHasher> View for Index<T, TxHasher> {
     type V = Map<TxKey, PooledTx<T>>;
 
     closed spec fn view(&self) -> Self::V {
-        self.authorities@
+        self.txs@
     }
 }
 
@@ -32,17 +37,12 @@ pub open spec fn hashes_unique<T>(txs: Map<TxKey, PooledTx<T>>) -> bool {
         && txs[a].tx.hash == txs[b].tx.hash ==> a == b
 }
 
-impl<
-    T,
-    AddressHasher: BuildHasher + Default,
-    TxHasher: BuildHasher + Default,
-> Index<T, AddressHasher, TxHasher> {
+impl<T, TxHasher: BuildHasher + Default> Index<T, TxHasher> {
     pub closed spec fn wf(self) -> bool {
         &&& is_lawful_key::<B256>()
         &&& builds_valid_hashers::<TxHasher>()
         &&& hash_map_inv(&self.by_hash)
         &&& hash_map_inv(&self.expiring)
-        &&& self.authorities.wf()
         &&& forall|hash: B256| #[trigger] self.by_hash@.contains_key(hash) ==> {
             let stored = self.by_hash@[hash];
             self@.contains_key(stored.tx.key) && self@[stored.tx.key] == *stored && stored.tx.hash == hash
@@ -60,15 +60,13 @@ impl<
 
     pub fn new() -> (index: Self)
         requires
-            is_lawful_key::<Address>(),
             is_lawful_key::<B256>(),
-            builds_valid_hashers::<AddressHasher>(),
             builds_valid_hashers::<TxHasher>(),
         ensures
             index.wf(),
             index@ == Map::<TxKey, PooledTx<T>>::empty(),
     {
-        Index { by_hash: HashMap::default(), expiring: HashMap::default(), authorities: Authorities::new() }
+        Index { by_hash: HashMap::default(), expiring: HashMap::default(), txs: Ghost(Map::empty()) }
     }
 
     pub proof fn lemma_unique(self)
@@ -106,31 +104,21 @@ impl<
         self.expiring.get(id)
     }
 
-    pub fn count(&self, authority: &Address) -> (count: usize)
-        requires
-            self.wf(),
-        ensures
-            count == named_by(self@, *authority).len(),
-    {
-        self.authorities.count(authority)
-    }
-
     pub fn insert(&mut self, stored: &Arc<PooledTx<T>>)
         requires
             old(self).wf(),
             !old(self)@.contains_key(stored.tx.key),
             forall|key: TxKey| #[trigger] old(self)@.contains_key(key) ==> old(self)@[key].tx.hash
                 != stored.tx.hash,
-            forall|a: Address| #[trigger] names(stored.tx, a) ==> named_by(old(self)@, a).len() < usize::MAX,
         ensures
             final(self).wf(),
             final(self)@ == old(self)@.insert(stored.tx.key, **stored),
     {
-        self.authorities.insert(Ghost(stored.tx.key), &stored.tx, Ghost(stored.id));
         self.by_hash.insert(stored.tx.hash, stored.clone());
         if let TxKey::Expiring(id) = stored.tx.key {
             self.expiring.insert(id, stored.clone());
         }
+        self.txs = Ghost(with_stored(self@, stored));
     }
 
     pub fn remove(&mut self, stored: &PooledTx<T>)
@@ -142,11 +130,11 @@ impl<
             final(self).wf(),
             final(self)@ == old(self)@.remove(stored.tx.key),
     {
-        self.authorities.remove(Ghost(stored.tx.key), &stored.tx);
         self.by_hash.remove(&stored.tx.hash);
         if let TxKey::Expiring(id) = &stored.tx.key {
             self.expiring.remove(id);
         }
+        self.txs = Ghost(self@.remove(stored.tx.key));
     }
 
     pub fn remove_expiring(&mut self, id: &B256) -> (removed: Option<Arc<PooledTx<T>>>)
@@ -168,8 +156,8 @@ impl<
             assert(self.expiring@ =~= expiring);
             return None;
         };
-        self.authorities.remove(Ghost(stored.tx.key), &stored.tx);
         self.by_hash.remove(&stored.tx.hash);
+        self.txs = Ghost(self@.remove(stored.tx.key));
         Some(stored)
     }
 }

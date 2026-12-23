@@ -20,7 +20,6 @@ mod lane;
 #[cfg(verus_keep_ghost)]
 mod lemmas;
 mod moves;
-mod newest;
 mod pool;
 #[cfg(verus_keep_ghost)]
 pub mod properties;
@@ -32,7 +31,7 @@ pub use best::Best;
 pub use lane::LaneTx;
 pub use pool::PoolCore;
 pub use spec::{
-    Added, Limits, NonceId, PooledTx, Reject, Removed, SubPoolLimit, Tx, TxKey, Updated,
+    Added, Limit, Limits, NonceId, PooledTx, Reject, Removed, SubPoolLimit, Tx, TxKey, Updated,
 };
 
 impl<T, S, AddressHasher, TxHasher> std::fmt::Debug for PoolCore<T, S, AddressHasher, TxHasher> {

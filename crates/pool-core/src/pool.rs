@@ -1,13 +1,14 @@
 //! The pool: every transaction indexed by lane, by rank and by authority.
 
 #[cfg(verus_keep_ghost)]
-use crate::{
-    authorities::is_lawful_key, authorities::named_by, lemmas::*, newest::is_lawful_order,
-    properties::*,
-};
-use crate::{authorities::is_listed, best::*, index::*, lane::*, moves::*, spec::*, subpool::*};
+use crate::{authorities::is_lawful_key, lemmas::*, properties::*};
+use crate::{best::*, index::*, lane::*, moves::*, spec::*, subpool::*};
 use alloy_primitives::{Address, B256};
-use std::{collections::HashMap, hash::BuildHasher, sync::Arc};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    hash::BuildHasher,
+    sync::Arc,
+};
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::hash::*;
 use vstd::{prelude::*, slice::slice_subrange};
@@ -21,9 +22,9 @@ broadcast use group_hash_axioms;
 #[verifier::reject_recursive_types(TxHasher)]
 pub struct PoolCore<T, S, AddressHasher, TxHasher> {
     lanes: HashMap<NonceId, Lane<T>, S>,
-    pending: Subpool<T, false>,
-    queued: Subpool<T, true>,
-    index: Index<T, AddressHasher, TxHasher>,
+    pending: Subpool<T, AddressHasher>,
+    queued: Subpool<T, AddressHasher>,
+    index: Index<T, TxHasher>,
     base_fee: u64,
     next_id: u64,
     limits: Limits,
@@ -209,13 +210,13 @@ proof fn lemma_is_pending<T>(pool: Pool<T>, l: NonceId, lane: Lane<T>)
 }
 
 /// The lane of an operation is dealt with, so the whole pool is.
-proof fn lemma_settled<T>(
+proof fn lemma_settled<T, S: BuildHasher + Default>(
     before: Pool<T>,
     after: Pool<T>,
     lanes: Map<NonceId, Lane<T>>,
     l: NonceId,
     lane: Option<Lane<T>>,
-    noted: Subpool<T, false>,
+    noted: Subpool<T, S>,
     pending: Map<TxKey, PooledTx<T>>,
     queued: Map<TxKey, PooledTx<T>>,
 )
@@ -367,11 +368,11 @@ proof fn lemma_settled<T>(
 }
 
 /// Of a lane, the transaction with its next nonce is noted as ready.
-proof fn lemma_noted<T>(
+proof fn lemma_noted<T, S: BuildHasher + Default>(
     pool: Pool<T>,
     l: NonceId,
     lane: Lane<T>,
-    pending: Subpool<T, false>,
+    pending: Subpool<T, S>,
 )
     requires
         lane_matches(pool, l, lane),
@@ -572,7 +573,6 @@ impl<
         requires
             is_lawful_key::<NonceId>(),
             is_lawful_key::<Address>(),
-            is_lawful_order::<Address>(),
             is_lawful_key::<B256>(),
             builds_valid_hashers::<S>(),
             builds_valid_hashers::<AddressHasher>(),
@@ -699,7 +699,9 @@ impl<
         }
         assert(hashes@.take(hashes.len() as int) =~= hashes@);
         let mut evicted = Evicted { txs: Vec::new(), nonces: Vec::new() };
-        self.discard(None, &mut evicted, Ghost(self@));
+        let ghost kept = self@;
+        self.enforce(&Limit::Queued, None, &mut evicted, Ghost(kept));
+        self.enforce(&Limit::Pending, None, &mut evicted, Ghost(kept));
         Removed { removed, evicted: evicted.txs }
     }
 
@@ -939,11 +941,11 @@ impl<
         let ghost before = self@;
         let ghost after = with_stored(before, stored, next);
         let ghost lanes = self.lanes@;
-        let mut lane = match self.lanes.remove(&l) {
-            Some(lane) => lane,
-            None => Lane { nonce: next, pending: 0, txs: Vec::new() },
+        let lane = match self.lanes.entry(l) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(Lane { nonce: next, pending: 0, txs: Vec::new() }),
         };
-        let ghost whole = lane;
+        let ghost whole = *lane;
         proof {
             assert(before.nonces.contains_key(l) <==> lanes.contains_key(l));
             assert forall|n: u64| #[trigger] before.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(whole.txs@, n) by {
@@ -968,10 +970,6 @@ impl<
         let (index, replaces) = lane.find(nonce);
         let mut replaced = None;
         proof {
-            lemma_ids_counted(before, stored.id);
-            lemma_named_less(before.txs, key);
-        }
-        proof {
             assert(before.txs.contains_key(TxKey::Lane(l, nonce)) <==> replaces);
         }
         if replaces {
@@ -991,7 +989,7 @@ impl<
             &mut self.pending,
             &mut self.queued,
             l,
-            &mut lane,
+            lane,
             index,
             replaces,
             next,
@@ -999,19 +997,18 @@ impl<
             self.base_fee,
         );
         proof {
-            lemma_placed(before, after, l, whole, lane, index as int, placed, replaces);
+            lemma_placed(before, after, l, whole, *lane, index as int, placed, replaces);
             assert(ids_unique(after)) by {
                 reveal(ids_unique);
             }
             self.model@ = after;
-            lemma_settled(before, after, lanes, l, Some(lane), self.pending, self.pending@, self.queued@);
-            lemma_is_pending(after, l, lane);
+            lemma_settled(before, after, lanes, l, Some(*lane), self.pending, self.pending@, self.queued@);
+            lemma_is_pending(after, l, *lane);
             assert(lane.txs@[index as int].nonce == nonce);
-            lemma_promoted(before, after, l, whole, lane, index as int, replaces, promoted@);
+            lemma_promoted(before, after, l, whole, *lane, index as int, replaces, promoted@);
         }
         let pending = index < lane.pending;
-        self.lanes.insert(l, lane);
-        assert(self.lanes@ =~= lanes.insert(l, lane));
+        assert(self.lanes@ =~= lanes.insert(l, *lane));
         Added { stored, pending, replaced, promoted, evicted: Vec::new() }
     }
 
@@ -1066,7 +1063,6 @@ impl<
         let ghost before = self@;
         let ghost after = with_stored(before, stored, 0);
         proof {
-            lemma_ids_counted(before, stored.id);
             assert(ids_unique(after)) by {
                 reveal(ids_unique);
             }
@@ -1381,189 +1377,55 @@ impl<
         requires
             old(self).wf(),
             old(self)@.has(**new),
-            new.id + 1 == old(self)@.next_id,
             is_trimmed(start, old(self)@, *old(evicted)),
         ensures
             final(self).wf(),
             final(self)@.has(**new),
             is_trimmed(start, final(self)@, *final(evicted)),
-            old(self)@.trim(new.tx) == match fits {
+            old(self)@.enforce_all(limits_of(new.tx), new.tx.key) == match fits {
                 Ok(_) => Ok(final(self)@),
                 Err(reject) => Err(reject),
             },
     {
-        proof {
-            lemma_trim_first(old(self)@, &new.tx);
+        let ghost limits = limits_of(self@.txs[new.tx.key].tx);
+        let ghost key = new.tx.key;
+        assert(old(self)@.enforce_all(limits.take(0), key) == Ok::<_, Reject>(old(self)@)) by {
+            reveal_with_fuel(Seq::fold_left, 1);
         }
-        assert(trim_first(old(self)@, new.tx, 0) == Ok::<_, Reject>(old(self)@));
-        for i in 0..4usize
+        for i in 0..6usize
             invariant
                 self.wf(),
                 self@.has(**new),
-                new.id + 1 == self@.next_id,
-                self@.limits == old(self)@.limits,
                 is_trimmed(start, self@, *evicted),
-                trim_first(old(self)@, new.tx, i as nat) == Ok::<_, Reject>(self@),
+                limits == limits_of(new.tx),
+                key == new.tx.key,
+                old(self)@.enforce_all(limits.take(i as int), key) == Ok::<_, Reject>(self@),
         {
-            if let Some(authority) = new.tx.authorities[i] {
-                let ghost now = self@;
-                if self.named_by(&authority) > self.limits.max_txs_per_authority {
-                    proof {
-                        assert(new.tx.authorities@[i as int] == Some(authority));
-                        assert(names(new.tx, authority));
-                    }
-                    let Some(surplus) = self.authority_surplus(&authority, new) else {
-                        proof {
-                            assert(trim_first(old(self)@, new.tx, (i + 1) as nat) == Err::<Pool<T>, _>(
-                                Reject::AuthorityFull(authority),
-                            ));
-                            lemma_trim_fails(old(self)@, &new.tx, (i + 1) as nat);
-                            lemma_trim_first(old(self)@, &new.tx);
-                        }
-                        return Err(Reject::AuthorityFull(authority));
-                    };
-                    self.evict(surplus, evicted, Ghost(start));
-                }
-            }
-        }
-        if self.discard(Some(new), evicted, Ghost(start)) { Ok(()) } else { Err(Reject::PoolFull) }
-    }
-
-    /// The transaction of this authority to evict, or None if it is the new one.
-    fn authority_surplus(&self, authority: &Address, new: &PooledTx<T>) -> (surplus: Option<TxKey>)
-        requires
-            self.wf(),
-            self@.has(*new),
-            new.id + 1 == self@.next_id,
-            names(new.tx, *authority),
-        ensures
-            match surplus {
-                Some(key) => key != new.tx.key && self@.txs.contains_key(key) && key == self@.surplus(
-                    self@.named_by(*authority),
-                    new.tx.key,
-                ),
-                None => self@.surplus(self@.named_by(*authority), new.tx.key) == new.tx.key,
-            },
-    {
-        let ghost counted = self@.named_by(*authority);
-        if !self.is_pending(&new.tx.key) {
-            proof {
-                self.lemma_newest(counted, *new);
-            }
-            return None;
-        }
-        if let Some(key) = self.newest_naming(authority) {
-            proof {
-                self.lemma_surplus(counted, new.tx.key, key);
-            }
-            return Some(key);
-        }
-        let last = self.last_naming(authority, &new.tx.key);
-        proof {
-            assert(counted.contains(new.tx.key));
-            self.lemma_last_surplus(counted, *new, *last.0);
-        }
-        if last.1 && last.0.id != new.id { Some(last.0.tx.key) } else { None }
-    }
-
-    /// The last pending transaction of the lane, and if it names the authority.
-    fn last_naming(&self, authority: &Address, key: &TxKey) -> (last: (&Arc<PooledTx<T>>, bool))
-        requires
-            self.wf(),
-            self@.subpool(true).contains(*key),
-        ensures
-            self@.has(**last.0),
-            last.0.tx.key == self@.last_pending(*key),
-            last.1 == self@.named_by(*authority).contains(last.0.tx.key),
-    {
-        let last = self.last_pending(key);
-        assert(last.tx.authorities@.subrange(0, 4) =~= last.tx.authorities@);
-        (last, is_listed(&last.tx.authorities, 4, *authority))
-    }
-
-    /// The queued transaction naming the authority that was submitted last.
-    fn newest_naming(&self, authority: &Address) -> (newest: Option<TxKey>)
-        requires
-            self.wf(),
-        ensures
-            is_newest(self@, self@.named_by(*authority), newest),
-    {
-        let ghost queued = self@.named_by(*authority).intersect(self@.subpool(false));
-        let newest = self.queued.newest(authority, Ghost(self.base_fee));
-        proof {
-            assert forall|key: TxKey| #[trigger] queued.contains(key) implies part(self@, false).contains_key(key)
-                && part(self@, false)[key] == self@.txs[key] by {}
-            if let Some(key) = newest {
-                assert(part(self@, false).contains_key(key));
-                assert(queued.contains(key));
-                assert(self@.txs.contains_key(key));
-                assert forall|other: TxKey| #[trigger] queued.contains(other) implies self@.txs[other].id
-                    <= self@.txs[key].id by {
-                    assert(part(self@, false).contains_key(other));
-                }
+            let limit = if i == 5 {
+                Limit::Pending
+            } else if i == 4 {
+                Limit::Queued
+            } else if let Some(authority) = new.tx.authorities[i] {
+                Limit::Authority(authority)
             } else {
-                assert forall|key: TxKey| !#[trigger] queued.contains(key) by {
-                    if queued.contains(key) {
-                        assert(part(self@, false).contains_key(key));
-                    }
+                proof {
+                    lemma_enforce_all_step(old(self)@, limits, key, i as int);
                 }
-                assert(queued =~= Set::empty());
+                continue ;
+            };
+            proof {
+                assert(limits[i as int] == Some(limit));
+                lemma_enforce_all_step(old(self)@, limits, key, i as int);
+            }
+            if !self.enforce(&limit, Some(new), evicted, Ghost(start)) {
+                proof {
+                    lemma_enforce_all_fails(old(self)@, limits, key, i + 1);
+                }
+                return Err(Reject::Full(limit));
             }
         }
-        newest
-    }
-
-    /// A new transaction that is queued is itself the newest queued one.
-    proof fn lemma_newest(self, counted: Set<TxKey>, new: PooledTx<T>)
-        requires
-            self.wf(),
-            self@.has(new),
-            new.id + 1 == self@.next_id,
-            !self@.is_pending(new.tx.key),
-            counted.contains(new.tx.key),
-            counted.subset_of(self@.txs.dom()),
-        ensures
-            self@.surplus(counted, new.tx.key) == new.tx.key,
-    {
-        reveal(ids_unique);
-        let queued = counted.intersect(self@.subpool(false));
-        assert(self@.txs.contains_key(new.tx.key));
-        assert(queued.contains(new.tx.key));
-        assert forall|other: TxKey| #[trigger] queued.contains(other) implies self@.txs[other].id <= new.id by {
-            assert(self@.txs.contains_key(other));
-        }
-        self.lemma_surplus(counted, new.tx.key, new.tx.key);
-    }
-
-    /// With none queued, it is the last pending one of the lane if that one counts.
-    proof fn lemma_last_surplus(self, counted: Set<TxKey>, new: PooledTx<T>, last: Arc<PooledTx<T>>)
-        requires
-            self.wf(),
-            is_newest(self@, counted, None),
-            self@.has(new),
-            self@.has(*last),
-            last.tx.key == self@.last_pending(new.tx.key),
-        ensures
-            self@.surplus(counted, new.tx.key) == if counted.contains(last.tx.key) { last.tx.key } else { new.tx.key },
-            last.id == new.id <==> last.tx.key == new.tx.key,
-    {
-        reveal(ids_unique);
-    }
-
-    proof fn lemma_surplus(self, counted: Set<TxKey>, new: TxKey, newest: TxKey)
-        requires
-            self.wf(),
-            counted.subset_of(self@.txs.dom()),
-            is_newest(self@, counted, Some(newest)),
-        ensures
-            self@.surplus(counted, new) == newest,
-    {
-        reveal(ids_unique);
-        let queued = counted.intersect(self@.subpool(false));
-        assert(queued.len() > 0);
-        let chosen = self@.surplus(counted, new);
-        assert(queued.contains(chosen) && self@.txs[newest].id <= self@.txs[chosen].id);
-        assert(self@.txs.contains_key(chosen) && self@.txs.contains_key(newest));
+        assert(limits.take(6) =~= limits);
+        Ok(())
     }
 
     /// Takes the transaction out and notes what it takes to put it back.
@@ -1677,7 +1539,9 @@ impl<
             assert(nonces@.take(nonces.len() as int) =~= nonces@);
         }
         let mut evicted = Evicted { txs: Vec::new(), nonces: Vec::new() };
-        self.discard(None, &mut evicted, Ghost(self@));
+        let ghost kept = self@;
+        self.enforce(&Limit::Queued, None, &mut evicted, Ghost(kept));
+        self.enforce(&Limit::Pending, None, &mut evicted, Ghost(kept));
         Updated { mined, promoted, evicted: evicted.txs }
     }
 
@@ -1856,10 +1720,14 @@ impl<
         self.model = Ghost(after);
     }
 
-    /// Evicts until neither subpool is over its limits, queued transactions first. Stops with false
-    /// where it would evict the one to keep.
-    fn discard(&mut self, keep: Option<&Arc<PooledTx<T>>>, evicted: &mut Evicted<T>, Ghost(start): Ghost<Pool<T>>) -> (
-        fits: bool)
+    /// Evicts until the limit holds. Stops with false where it would evict the one to keep.
+    fn enforce(
+        &mut self,
+        limit: &Limit,
+        keep: Option<&Arc<PooledTx<T>>>,
+        evicted: &mut Evicted<T>,
+        Ghost(start): Ghost<Pool<T>>,
+    ) -> (fits: bool)
         requires
             old(self).wf(),
             is_trimmed(start, old(self)@, *old(evicted)),
@@ -1868,55 +1736,26 @@ impl<
             final(self).wf(),
             is_trimmed(start, final(self)@, *final(evicted)),
             keep matches Some(keep) ==> final(self)@.has(**keep),
-            fits ==> final(self)@ == old(self)@.discard(),
-            !fits ==> keep is Some && !old(self)@.discard().txs.contains_key(keep->0.tx.key),
+            fits ==> final(self)@ == old(self)@.enforce(*limit),
+            !fits ==> keep is Some && !old(self)@.enforce(*limit).txs.contains_key(keep->0.tx.key),
     {
-        loop
+        while self.is_over(limit)
             invariant
                 self.wf(),
-                self@.discard() == old(self)@.discard(),
+                self@.enforce(*limit) == old(self)@.enforce(*limit),
                 is_trimmed(start, self@, *evicted),
                 keep matches Some(keep) ==> self@.has(**keep),
-            ensures
-                self@.discard() == self@,
             decreases self@.txs.len(),
         {
-            let pending = if self.is_over(false) {
-                false
-            } else if self.is_over(true) {
-                true
-            } else {
-                break ;
-            };
-            let ghost from = evict_from(self@);
-            assert(from =~= part(self@, pending).dom());
-            let lowest = if pending {
-                self.pending.lowest(Ghost(self.base_fee))
-            } else {
-                self.queued.lowest(Ghost(self.base_fee))
-            };
-            let Some(lowest) = lowest else {
-                assert(from.len() == 0);
-                break ;
-            };
-            let victim = if pending { self.last_pending(&lowest.tx.key) } else { lowest };
-            proof {
-                assert forall|other: TxKey| #[trigger] from.contains(other) && other != lowest.tx.key implies ranks_below(
-                    self@.txs[lowest.tx.key],
-                    self@.txs[other],
-                    self@.base_fee,
-                ) by {
-                    assert(part(self@, pending).contains_key(other));
-                }
-                lemma_victim(self@, lowest.tx.key);
-                assert(self@.without(set![victim.tx.key]).txs =~= self@.txs.remove(victim.tx.key));
-                lemma_discard_within(self@.without(set![victim.tx.key]));
-            }
+            let victim = self.victim(limit);
+            let ghost without = self@.without(set![victim.tx.key]);
+            assert(without.txs =~= self@.txs.remove(victim.tx.key));
             if let Some(keep) = keep {
+                proof {
+                    reveal(ids_unique);
+                    lemma_enforce_within(without, *limit);
+                }
                 if victim.id == keep.id {
-                    proof {
-                        reveal(ids_unique);
-                    }
                     return false;
                 }
             }
@@ -1926,14 +1765,101 @@ impl<
         true
     }
 
-    fn is_over(&self, pending: bool) -> (over: bool)
+    fn is_over(&self, limit: &Limit) -> (over: bool)
         requires
             self.wf(),
         ensures
-            over == self@.is_over(pending),
+            over == self@.is_over(*limit),
     {
-        let limit = if pending { &self.limits.pending } else { &self.limits.queued };
+        match limit {
+            Limit::Authority(authority) => self.named_by(authority) > self.limits.max_txs_per_authority,
+            Limit::Queued => self.exceeds(false, &self.limits.queued),
+            Limit::Pending => self.exceeds(true, &self.limits.pending),
+        }
+    }
+
+    fn exceeds(&self, pending: bool, limit: &SubPoolLimit) -> (exceeds: bool)
+        requires
+            self.wf(),
+        ensures
+            exceeds == self@.exceeds(pending, *limit),
+    {
         self.len(pending) > limit.max_txs || self.size(pending) > limit.max_size as u128
+    }
+
+    fn victim(&self, limit: &Limit) -> (victim: &Arc<PooledTx<T>>)
+        requires
+            self.wf(),
+            self@.is_over(*limit),
+        ensures
+            self@.has(**victim),
+            victim.tx.key == self@.victim(*limit),
+    {
+        let ghost counted = self@.counted(*limit);
+        let ghost queued = counted.intersect(self@.subpool(false));
+        proof {
+            self.is_consistent();
+            has_victim(self@, *limit);
+            if let Limit::Authority(a) = limit {
+                assert(named_by(part(self@, false), *a) =~= queued);
+            } else {
+                assert(part(self@, false).dom() =~= self@.subpool(false));
+                assert(part(self@, true).dom() =~= self@.subpool(true));
+                assert(*limit is Queued ==> queued =~= counted);
+                assert(*limit is Pending ==> queued =~= Set::empty());
+            }
+        }
+        let lowest = match limit {
+            Limit::Authority(authority) => self.queued.lowest_of(authority, Ghost(self.base_fee)),
+            Limit::Queued => self.queued.lowest(Ghost(self.base_fee)),
+            Limit::Pending => None,
+        };
+        if let Some(lowest) = lowest {
+            proof {
+                assert(queued.contains(lowest.tx.key));
+                self.lemma_lowest_of(*limit, lowest, false, queued);
+            }
+            return lowest;
+        }
+        proof {
+            assert(queued =~= Set::empty());
+            if let Limit::Authority(a) = limit {
+                assert forall|key: TxKey| #[trigger] counted.contains(key) implies named_by(part(self@, true), *a).contains(key) by {
+                    assert(!queued.contains(key));
+                }
+                assert(named_by(part(self@, true), *a) =~= counted);
+            }
+        }
+        let lowest = match limit {
+            Limit::Authority(authority) => self.pending.lowest_of(authority, Ghost(self.base_fee)),
+            _ => self.pending.lowest(Ghost(self.base_fee)),
+        }.unwrap();
+        proof {
+            self.lemma_lowest_of(*limit, lowest, true, counted);
+        }
+        self.last_pending(&lowest.tx.key)
+    }
+
+    proof fn lemma_lowest_of(self, limit: Limit, lowest: &PooledTx<T>, pending: bool, keys: Set<TxKey>)
+        requires
+            self.wf(),
+            keys == self@.evictable(limit),
+            keys.subset_of(self@.subpool(pending)),
+            is_lowest_of(*lowest, part(self@, pending), keys, self.base_fee),
+        ensures
+            self@.has(*lowest),
+            self@.subpool(pending).contains(lowest.tx.key),
+            self@.victim(limit) == if pending { self@.last_pending(lowest.tx.key) } else { lowest.tx.key },
+    {
+        assert forall|other: TxKey| #[trigger] keys.contains(other) && other != lowest.tx.key implies ranks_below(
+            self@.txs[lowest.tx.key],
+            self@.txs[other],
+            self@.base_fee,
+        ) by {
+            assert(part(self@, pending).contains_key(other));
+        }
+        assert(self@.subpool(pending).contains(lowest.tx.key));
+        lemma_victim(self@, limit, lowest.tx.key);
     }
 
     /// The last pending transaction of this pending one's lane.
@@ -2059,10 +1985,16 @@ impl<
                 }
             }
         }
+        let ghost txs = self.pending@;
+        let ghost ready = self.pending.ready();
         if base_fee == self.base_fee {
-            Best::new(&self.pending, base_fee, Ghost(self@.nonces))
+            proof {
+                self.pending.lemma_order(base_fee);
+            }
+            Best::new(&self.pending.order, base_fee, Ghost(txs), Ghost(ready), Ghost(self@.nonces))
         } else {
-            Best::new(&self.pending.at(Ghost(self.base_fee), base_fee), base_fee, Ghost(self@.nonces))
+            let order = self.pending.at(Ghost(self.base_fee), base_fee);
+            Best::new(&order, base_fee, Ghost(txs), Ghost(ready), Ghost(self@.nonces))
         }
     }
 
@@ -2204,7 +2136,16 @@ impl<
         ensures
             count == self@.named_by(*authority).len(),
     {
-        self.index.count(authority)
+        proof {
+            let pending = named_by(part(self@, true), *authority);
+            let queued = named_by(part(self@, false), *authority);
+            assert(pending.union(queued) =~= self@.named_by(*authority));
+            assert(pending.disjoint(queued));
+            vstd::set_lib::lemma_set_disjoint_lens(pending, queued);
+            lemma_ids_counted(self@);
+            vstd::set_lib::lemma_len_subset(self@.named_by(*authority), self@.txs.dom());
+        }
+        self.pending.count(authority, Ghost(self.base_fee)) + self.queued.count(authority, Ghost(self.base_fee))
     }
 }
 
@@ -2921,9 +2862,9 @@ fn mine<
     AddressHasher: BuildHasher + Default,
     TxHasher: BuildHasher + Default,
 >(
-    pending: &mut Subpool<T, false>,
-    queued: &mut Subpool<T, true>,
-    index: &mut Index<T, AddressHasher, TxHasher>,
+    pending: &mut Subpool<T, AddressHasher>,
+    queued: &mut Subpool<T, AddressHasher>,
+    index: &mut Index<T, TxHasher>,
     l: NonceId,
     lane: &mut Lane<T>,
     nonce: u64,
@@ -3245,16 +3186,6 @@ spec fn is_admitted<T>(before: Pool<T>, admitted: Pool<T>, stored: PooledTx<T>) 
     &&& admitted.next_id == before.next_id + 1
 }
 
-/// It is the queued transaction with the highest id among the counted ones.
-spec fn is_newest<T>(pool: Pool<T>, counted: Set<TxKey>, newest: Option<TxKey>) -> bool {
-    let queued = counted.intersect(pool.subpool(false));
-    match newest {
-        Some(newest) => queued.contains(newest) && forall|other: TxKey| #[trigger] queued.contains(other)
-            ==> pool.txs[other].id <= pool.txs[newest].id,
-        None => queued.len() == 0,
-    }
-}
-
 /// The lanes of the first pool have the nonces they have in the second.
 spec fn same_nonces<T>(pool: Pool<T>, other: Pool<T>) -> bool {
     forall|l: NonceId| #[trigger] pool.nonces.contains_key(l) ==> other.nonces.contains_key(l) && pool.nonces[l]
@@ -3306,52 +3237,20 @@ proof fn lemma_same_pending<T>(a: Pool<T>, b: Pool<T>)
     }
 }
 
-/// There are fewer transactions than ids, so no count overflows.
-proof fn lemma_ids_counted<T>(pool: Pool<T>, unused: u64)
+/// There are at most as many transactions as ids, so no count overflows.
+proof fn lemma_ids_counted<T>(pool: Pool<T>)
     requires
         ids_unique(pool),
-        unused < pool.next_id <= usize::MAX,
-        forall|key: TxKey| #[trigger] pool.txs.contains_key(key) ==> pool.txs[key].id != unused,
     ensures
-        pool.txs.dom().len() < usize::MAX,
-        forall|a: Address| #[trigger] named_by(pool.txs, a).len() < usize::MAX,
+        pool.txs.dom().len() <= pool.next_id,
 {
     reveal(ids_unique);
     let keys = pool.txs.dom();
     let ids = keys.map(|key: TxKey| pool.txs[key].id as int);
     let all = vstd::set_lib::set_int_range(0, pool.next_id as int);
     vstd::set_lib::lemma_int_range(0, pool.next_id as int);
-    assert(ids.subset_of(all.remove(unused as int)));
-    vstd::set_lib::lemma_len_subset(ids, all.remove(unused as int));
+    vstd::set_lib::lemma_len_subset(ids, all);
     vstd::set_lib::lemma_map_size(keys, ids, |key: TxKey| pool.txs[key].id as int);
-    assert forall|a: Address| #[trigger] named_by(pool.txs, a).len() < usize::MAX by {
-        vstd::set_lib::lemma_len_subset(named_by(pool.txs, a), keys);
-    }
-}
-
-proof fn lemma_named_less<T>(txs: Map<TxKey, PooledTx<T>>, key: TxKey)
-    ensures
-        forall|a: Address| #[trigger] named_by(txs.remove(key), a).len() <= named_by(txs, a).len(),
-{
-    assert forall|a: Address| #[trigger] named_by(txs.remove(key), a).len() <= named_by(txs, a).len() by {
-        assert(named_by(txs.remove(key), a).subset_of(named_by(txs, a)));
-        vstd::set_lib::lemma_len_subset(named_by(txs.remove(key), a), named_by(txs, a));
-    }
-}
-
-/// If the first authorities can't be brought within the limit, neither can all.
-proof fn lemma_trim_fails<T>(pool: Pool<T>, new: &Tx<T>, count: nat)
-    requires
-        count <= 4,
-        trim_first(pool, *new, count) is Err,
-    ensures
-        trim_first(pool, *new, 4) == trim_first(pool, *new, count),
-    decreases 4 - count,
-{
-    if count < 4 {
-        assert(trim_first(pool, *new, count + 1) == trim_first(pool, *new, count));
-        lemma_trim_fails(pool, new, count + 1);
-    }
 }
 
 proof fn lemma_gone_push<T>(

@@ -62,43 +62,21 @@ pub proof fn lemma_sum_bound<K>(keys: Set<K>, value: spec_fn(K) -> nat, bound: n
     }
 }
 
-/// What the next transaction to evict is picked from.
-pub open spec fn evict_from<T>(pool: Pool<T>) -> Set<TxKey> {
-    if pool.is_over(false) {
-        pool.subpool(false)
-    } else if pool.is_over(true) {
-        pool.subpool(true)
-    } else {
-        Set::empty()
-    }
-}
-
-pub open spec fn is_lowest<T>(pool: Pool<T>, key: TxKey, keys: Set<TxKey>) -> bool {
-    &&& keys.contains(key)
-    &&& forall|other: TxKey| #[trigger] keys.contains(other) && other != key ==> ranks_below(
-        pool.txs[key],
-        pool.txs[other],
-        pool.base_fee,
-    )
-}
-
 pub open spec fn is_last(lane: NonceId, nonce: u64, keys: Set<TxKey>) -> bool {
     &&& keys.contains(TxKey::Lane(lane, nonce))
     &&& forall|n: u64| #[trigger] keys.contains(TxKey::Lane(lane, n)) ==> n <= nonce
 }
 
 /// The transaction picked for eviction is the lowest ranked, or the last one of its lane.
-pub proof fn lemma_victim<T>(pool: Pool<T>, lowest: TxKey)
+pub proof fn lemma_victim<T>(pool: Pool<T>, limit: Limit, lowest: TxKey)
     requires
-        is_lowest(pool, lowest, evict_from(pool)),
+        pool.is_lowest(lowest, pool.evictable(limit)),
     ensures
-        pool.victim() == Some(if pool.is_pending(lowest) { pool.last_pending(lowest) } else { lowest }),
+        pool.victim(limit) == if pool.is_pending(lowest) { pool.last_pending(lowest) } else { lowest },
 {
-    let from = evict_from(pool);
-    assert(from.contains(lowest));
-    assert(from.len() != 0);
-    assert forall|key: TxKey| is_lowest(pool, key, from) implies key == lowest by {
-        assert(from.contains(key));
+    let from = pool.evictable(limit);
+    assert forall|key: TxKey| pool.is_lowest(key, from) implies key == lowest by {
+        assert(from.contains(key) && from.contains(lowest));
     }
 }
 
@@ -129,44 +107,165 @@ pub proof fn lemma_is_last_pending<T>(pool: Pool<T>, key: TxKey, last: u64)
     lemma_last_pending(pool, key);
 }
 
-pub proof fn lemma_discard_within<T>(pool: Pool<T>)
+/// There is a transaction to evict as long as the pool is over a limit.
+pub proof fn has_victim<T>(pool: Pool<T>, limit: Limit)
+    requires
+        is_consistent(pool),
+        pool.is_over(limit),
     ensures
-        pool.discard().txs.submap_of(pool.txs),
-        pool.discard().limits == pool.limits,
+        pool.txs.contains_key(pool.victim(limit)),
+        pool.counted(limit).len() > 0,
+        pool.is_pending(pool.victim(limit)) ==> (pool.victim(limit) matches TxKey::Lane(lane, nonce) ==> is_last(
+            lane,
+            nonce,
+            pool.subpool(true),
+        )),
+{
+    let from = pool.evictable(limit);
+    let lowest = lemma_lowest(pool, from);
+    lemma_victim(pool, limit, lowest);
+    assert(pool.txs.contains_key(lowest));
+    if pool.is_pending(lowest) {
+        assert(pool.subpool(true).contains(lowest));
+        lemma_last_pending(pool, lowest);
+    }
+}
+
+/// Evicting the victim of one limit adds to none.
+pub proof fn lemma_evicted<T>(pool: Pool<T>, limit: Limit, other: Limit)
+    requires
+        is_consistent(pool),
+        pool.is_over(limit),
+        !pool.is_over(other),
+    ensures
+        !pool.without(set![pool.victim(limit)]).is_over(other),
+{
+    has_victim(pool, limit);
+    let victim = pool.victim(limit);
+    let after = pool.without(set![victim]);
+    assert(after.txs =~= pool.txs.remove(victim));
+    assert forall|key: TxKey| #[trigger] after.txs.contains_key(key) implies after.is_pending(key) == pool.is_pending(key) by {
+        lemma_strands_nothing(pool, victim, key);
+    }
+    let counted = pool.counted(other);
+    assert(after.counted(other) =~= counted.remove(victim));
+    let size = |key: TxKey| pool.txs[key].tx.size as nat;
+    if counted.contains(victim) {
+        lemma_sum_remove(counted, size, victim);
+    } else {
+        assert(counted.remove(victim) =~= counted);
+    }
+    lemma_sum_same(counted.remove(victim), size, |key: TxKey| after.txs[key].tx.size as nat);
+}
+
+pub proof fn lemma_enforce_within<T>(pool: Pool<T>, limit: Limit)
+    ensures
+        pool.enforce(limit).txs.submap_of(pool.txs),
     decreases pool.txs.len(),
 {
-    if let Some(victim) = pool.victim() {
-        if pool.txs.contains_key(victim) {
-            let after = pool.without(set![victim]);
-            assert(after.txs =~= pool.txs.remove(victim));
-            lemma_discard_within(after);
+    let victim = pool.victim(limit);
+    if pool.is_over(limit) && pool.txs.contains_key(victim) {
+        let after = pool.without(set![victim]);
+        assert(after.txs =~= pool.txs.remove(victim));
+        lemma_enforce_within(after, limit);
+    }
+}
+
+pub proof fn lemma_enforce_all_step<T>(pool: Pool<T>, limits: Seq<Option<Limit>>, new: TxKey, i: int)
+    requires
+        0 <= i < limits.len(),
+    ensures
+        pool.enforce_all(limits.take(i + 1), new) == match (pool.enforce_all(limits.take(i), new), limits[i]) {
+            (Ok(pool), Some(limit)) => if pool.enforce(limit).txs.contains_key(new) {
+                Ok(pool.enforce(limit))
+            } else {
+                Err(Reject::Full(limit))
+            },
+            (acc, _) => acc,
+        },
+{
+    reveal_with_fuel(Seq::fold_left, 2);
+    assert(limits.take(i + 1).drop_last() =~= limits.take(i));
+}
+
+/// If one of the first limits rejects the new transaction, the rest doesn't change that.
+pub proof fn lemma_enforce_all_fails<T>(pool: Pool<T>, limits: Seq<Option<Limit>>, new: TxKey, i: int)
+    requires
+        0 <= i <= limits.len(),
+        pool.enforce_all(limits.take(i), new) is Err,
+    ensures
+        pool.enforce_all(limits, new) == pool.enforce_all(limits.take(i), new),
+    decreases limits.len() - i,
+{
+    if i < limits.len() {
+        lemma_enforce_all_step(pool, limits, new, i);
+        lemma_enforce_all_fails(pool, limits, new, i + 1);
+    } else {
+        assert(limits.take(i) =~= limits);
+    }
+}
+
+/// Taking transactions out only ever breaks the limits of the subpools.
+pub proof fn lemma_enforce_both<T>(before: Pool<T>, after: Pool<T>)
+    requires
+        is_within_limits(before),
+        after.txs.submap_of(before.txs),
+        after.limits == before.limits,
+        is_consistent(after),
+    ensures
+        is_within_limits(after.enforce(Limit::Queued).enforce(Limit::Pending)),
+{
+    let queued = after.enforce(Limit::Queued);
+    enforce_works(after, Limit::Queued);
+    enforce_works(queued, Limit::Pending);
+    assert forall|limit: Limit| !#[trigger] queued.enforce(Limit::Pending).is_over(limit) by {
+        if let Limit::Authority(a) = limit {
+            assert forall|key: TxKey| #[trigger] after.txs.contains_key(key) implies before.txs.contains_key(key)
+                && before.txs[key] == after.txs[key] by {
+                assert(after.txs.dom().contains(key));
+            }
+            assert(after.named_by(a).subset_of(before.named_by(a)));
+            vstd::set_lib::lemma_len_subset(after.named_by(a), before.named_by(a));
+            assert(!before.is_over(limit));
+            assert(!after.is_over(limit));
+            assert(!queued.is_over(limit));
         }
     }
 }
 
-/// There is a transaction to evict as long as the pool is over a limit.
-pub proof fn has_victim<T>(pool: Pool<T>)
+/// Only these limits can be exceeded.
+pub open spec fn is_within_others<T>(pool: Pool<T>, limits: Seq<Option<Limit>>) -> bool {
+    forall|limit: Limit| #[trigger] pool.is_over(limit) ==> limits.contains(Some(limit))
+}
+
+pub proof fn lemma_enforce_all<T>(pool: Pool<T>, limits: Seq<Option<Limit>>, new: TxKey, i: int)
     requires
         is_consistent(pool),
+        is_within_others(pool, limits),
+        0 <= i <= limits.len(),
+        pool.enforce_all(limits.take(i), new) is Ok,
     ensures
-        pool.victim() is None <==> evict_from(pool).len() == 0,
-        pool.victim() matches Some(victim) ==> {
-            &&& pool.txs.contains_key(victim)
-            &&& evict_from(pool).contains(victim)
-            &&& pool.is_pending(victim) ==> (victim matches TxKey::Lane(lane, nonce) ==> is_last(
-                lane,
-                nonce,
-                evict_from(pool),
-            ))
-        },
+        is_consistent(pool.enforce_all(limits.take(i), new)->Ok_0),
+        is_within_others(pool.enforce_all(limits.take(i), new)->Ok_0, limits.skip(i)),
+    decreases i,
 {
-    let from = evict_from(pool);
-    if from.len() != 0 {
-        let lowest = lemma_lowest(pool, from);
-        lemma_victim(pool, lowest);
-        if pool.is_pending(lowest) {
-            assert(from == pool.subpool(true));
-            lemma_last_pending(pool, lowest);
+    if i == 0 {
+        reveal_with_fuel(Seq::fold_left, 1);
+        assert(limits.skip(0) =~= limits);
+    } else {
+        lemma_enforce_all_step(pool, limits, new, i - 1);
+        lemma_enforce_all(pool, limits, new, i - 1);
+        let before = pool.enforce_all(limits.take(i - 1), new)->Ok_0;
+        let after = pool.enforce_all(limits.take(i), new)->Ok_0;
+        if let Some(limit) = limits[i - 1] {
+            enforce_works(before, limit);
+        }
+        assert forall|limit: Limit| #[trigger] after.is_over(limit) implies limits.skip(i).contains(Some(limit)) by {
+            assert(before.is_over(limit));
+            let j = limits.skip(i - 1).index_of(Some(limit));
+            assert(limits.skip(i - 1)[j] == Some(limit));
+            assert(j != 0);
+            assert(limits.skip(i)[j - 1] == Some(limit));
         }
     }
 }
@@ -267,77 +366,6 @@ pub proof fn lemma_strands_nothing<T>(pool: Pool<T>, gone: TxKey, key: TxKey)
     }
 }
 
-/// One of them has the highest id.
-pub proof fn lemma_newest_exists<T>(pool: Pool<T>, keys: Set<TxKey>) -> (newest: TxKey)
-    requires
-        keys.len() > 0,
-    ensures
-        keys.contains(newest),
-        forall|other: TxKey| #[trigger] keys.contains(other) ==> pool.txs[other].id <= pool.txs[newest].id,
-    decreases keys.len(),
-{
-    let key = keys.choose();
-    let rest = keys.remove(key);
-    if rest.len() == 0 {
-        assert forall|other: TxKey| #[trigger] keys.contains(other) implies other == key by {
-            if other != key {
-                assert(rest.contains(other));
-            }
-        }
-        key
-    } else {
-        let newest = lemma_newest_exists(pool, rest);
-        let result = if pool.txs[key].id > pool.txs[newest].id { key } else { newest };
-        assert forall|other: TxKey| #[trigger] keys.contains(other) implies pool.txs[other].id <= pool.txs[result].id by {
-            assert(other == key || rest.contains(other));
-        }
-        result
-    }
-}
-
-pub proof fn lemma_surplus_counted<T>(pool: Pool<T>, counted: Set<TxKey>, new: TxKey)
-    requires
-        pool.surplus(counted, new) != new,
-    ensures
-        counted.contains(pool.surplus(counted, new)),
-        counted.intersect(pool.subpool(false)).contains(pool.surplus(counted, new)) || pool.surplus(counted, new)
-            == pool.last_pending(new),
-{
-    let queued = counted.intersect(pool.subpool(false));
-    if queued.len() > 0 {
-        let newest = lemma_newest_exists(pool, queued);
-        assert(queued.contains(newest));
-    }
-}
-
-/// The second pool is the first with some transactions taken out.
-pub proof fn lemma_fewer<T>(before: Pool<T>, after: Pool<T>)
-    requires
-        after.txs.submap_of(before.txs),
-    ensures
-        forall|a: Address| #[trigger] after.named_by(a).len() <= before.named_by(a).len(),
-{
-    assert forall|key: TxKey| #[trigger] after.txs.contains_key(key) implies before.txs.contains_key(key)
-        && before.txs[key] == after.txs[key] by {
-        assert(after.txs.dom().contains(key));
-    }
-    assert forall|a: Address| #[trigger] after.named_by(a).len() <= before.named_by(a).len() by {
-        assert(after.named_by(a).subset_of(before.named_by(a)));
-        vstd::set_lib::lemma_len_subset(after.named_by(a), before.named_by(a));
-    }
-}
-
-/// The authorities of a transaction are at most one over the limit, and the others
-/// within it. The first count authorities of the transaction are within it too.
-pub open spec fn is_one_over<T>(pool: Pool<T>, new: Tx<T>, count: int) -> bool {
-    forall|a: Address| #[trigger] pool.named_by(a).len() <= pool.limits.max_txs_per_authority + if names(new, a)
-        && !new.authorities@.subrange(0, count).contains(Some(a)) {
-        1int
-    } else {
-        0
-    }
-}
-
 pub proof fn lemma_without_consistent<T>(pool: Pool<T>, keys: Set<TxKey>)
     requires
         is_consistent(pool),
@@ -354,92 +382,24 @@ pub proof fn lemma_admitted<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
         pool.admit(tx, state_nonce) is Ok,
     ensures
         is_consistent(pool.admit(tx, state_nonce)->Ok_0),
-        is_one_over(pool.admit(tx, state_nonce)->Ok_0, tx, 0),
+        is_within_others(pool.admit(tx, state_nonce)->Ok_0, limits_of(tx)),
 {
     let after = pool.admit(tx, state_nonce)->Ok_0;
     assert forall|key: TxKey| #[trigger] pool.txs.contains_key(key) implies pool.txs[key].tx.hash != tx.hash by {
         assert(!pool.has_hash(tx.hash));
     }
-    assert(tx.authorities@.subrange(0, 0) =~= Seq::empty());
-    assert forall|a: Address| #[trigger] after.named_by(a).len() <= pool.limits.max_txs_per_authority + if names(tx, a) {
-        1int
-    } else {
-        0
-    } by {
-        let allowed = if names(tx, a) { pool.named_by(a).insert(tx.key) } else { pool.named_by(a) };
-        assert(pool.named_by(a).len() <= pool.limits.max_txs_per_authority);
-        assert(after.named_by(a).subset_of(allowed));
-        vstd::set_lib::lemma_len_subset(after.named_by(a), allowed);
-    }
-}
-
-/// The pool once the first count authorities of the transaction were trimmed.
-pub open spec fn trim_first<T>(pool: Pool<T>, new: Tx<T>, count: nat) -> Result<Pool<T>, Reject>
-    decreases count,
-{
-    if count == 0 {
-        Ok(pool)
-    } else {
-        match (trim_first(pool, new, (count - 1) as nat), new.authorities[count - 1]) {
-            (Ok(trimmed), Some(authority)) => trimmed.trim_authority(new, authority),
-            (trimmed, _) => trimmed,
-        }
-    }
-}
-
-pub proof fn lemma_trim_first<T>(pool: Pool<T>, new: &Tx<T>)
-    ensures
-        pool.trim_authorities(*new) == trim_first(pool, *new, 4),
-{
-    reveal_with_fuel(Seq::fold_left, 5);
-    reveal_with_fuel(trim_first, 5);
-    let all = new.authorities@;
-    assert(all.drop_last().last() == all[2]);
-    assert(all.drop_last().drop_last().last() == all[1]);
-    assert(all.drop_last().drop_last().drop_last().last() == all[0]);
-}
-
-pub proof fn lemma_trim_authorities<T>(pool: Pool<T>, new: Tx<T>, count: nat)
-    requires
-        is_consistent(pool),
-        is_one_over(pool, new, 0),
-        count <= 4,
-        trim_first(pool, new, count) is Ok,
-    ensures
-        is_consistent(trim_first(pool, new, count)->Ok_0),
-        is_one_over(trim_first(pool, new, count)->Ok_0, new, count as int),
-        trim_first(pool, new, count)->Ok_0.limits == pool.limits,
-    decreases count,
-{
-    if count > 0 {
-        let i = count - 1;
-        lemma_trim_authorities(pool, new, i as nat);
-        lemma_prefix_contains(new.authorities@, i);
-        let before = trim_first(pool, new, i as nat)->Ok_0;
-        let after = trim_first(pool, new, count)->Ok_0;
-        if let Some(authority) = new.authorities[i] {
-            assert(new.authorities@[i] == Some(authority));
-            assert(names(new, authority));
-            let counted = before.named_by(authority);
-            if counted.len() > before.limits.max_txs_per_authority {
-                let surplus = before.surplus(counted, new.key);
-                lemma_surplus_counted(before, counted, new.key);
-                lemma_without_consistent(before, set![surplus]);
-                lemma_fewer(before, after);
-                assert(after.named_by(authority) =~= counted.remove(surplus));
+    let limits = limits_of(tx);
+    assert(limits[4] == Some(Limit::Queued) && limits[5] == Some(Limit::Pending));
+    assert forall|limit: Limit| #[trigger] after.is_over(limit) implies limits.contains(Some(limit)) by {
+        if let Limit::Authority(a) = limit {
+            if names(tx, a) {
+                let i = tx.authorities@.index_of(Some(a));
+                assert(limits[i] == Some(limit));
+            } else {
+                assert(!pool.is_over(limit));
+                assert(after.named_by(a).subset_of(pool.named_by(a)));
+                vstd::set_lib::lemma_len_subset(after.named_by(a), pool.named_by(a));
             }
-            assert(after.named_by(authority).len() <= after.limits.max_txs_per_authority);
-        }
-        assert forall|a: Address| #[trigger] after.named_by(a).len() <= after.limits.max_txs_per_authority + if names(new, a)
-            && !new.authorities@.subrange(0, count as int).contains(Some(a)) {
-            1int
-        } else {
-            0
-        } by {
-            assert(after.named_by(a).len() <= before.named_by(a).len());
-            assert(new.authorities@.subrange(0, i + 1).contains(Some(a)) <==> new.authorities@.subrange(0, i).contains(
-                Some(a),
-            ) || Some(a) == new.authorities@[i]);
         }
     }
 }

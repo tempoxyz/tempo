@@ -1,30 +1,165 @@
-//! How many pooled transactions name each authority.
+//! The ranks of each authority's transactions in a subpool.
 
 #[cfg(verus_keep_ghost)]
 use crate::lemmas::lemma_prefix_contains;
-use crate::spec::*;
+use crate::subpool::Rank;
 use alloy_primitives::Address;
 #[cfg(verus_keep_ghost)]
 use std::hash::Hash;
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     hash::BuildHasher,
 };
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::{
+    laws_cmp::*,
     laws_eq::*,
-    std_specs::{cmp::PartialEqSpec, hash::*},
+    std_specs::{
+        btree::*,
+        cmp::{OrdSpec, PartialEqSpec},
+        hash::*,
+        iter::IteratorSpec,
+    },
 };
 
 verus! {
 
-broadcast use {group_hash_axioms, group_laws_eq};
+broadcast use {group_hash_axioms, vstd::std_specs::btree::group_btree_axioms, group_laws_cmp, group_laws_eq};
+
+/// The authorities a transaction lists.
+pub type Listed = [Option<Address>; 4];
 
 #[verifier::reject_recursive_types(S)]
-pub struct Authorities<T, S> {
-    counts: HashMap<Address, usize, S>,
-    txs: Ghost<Map<TxKey, PooledTx<T>>>,
+pub struct Authorities<S> {
+    ranks: HashMap<Address, Ranks, S>,
+    listed: Ghost<Map<Rank, Listed>>,
+}
+
+/// Most authorities have one transaction, which needs no tree.
+enum Ranks {
+    One(Rank),
+    Many(BTreeMap<Rank, ()>),
+}
+
+impl View for Ranks {
+    type V = Set<Rank>;
+
+    closed spec fn view(&self) -> Self::V {
+        match self {
+            Ranks::One(rank) => set![*rank],
+            Ranks::Many(ranks) => ranks@.dom(),
+        }
+    }
+}
+
+impl Ranks {
+    spec fn wf(self) -> bool {
+        self@.len() > 0 && (self matches Ranks::Many(ranks) ==> btree_map_inv(&ranks))
+    }
+
+    fn len(&self) -> (len: usize)
+        requires
+            self.wf(),
+        ensures
+            len == self@.len(),
+    {
+        match self {
+            Ranks::One(_) => 1,
+            Ranks::Many(ranks) => ranks.len(),
+        }
+    }
+
+    fn lowest(&self) -> (lowest: Rank)
+        requires
+            self.wf(),
+        ensures
+            is_first(self@, lowest),
+    {
+        match self {
+            Ranks::One(rank) => *rank,
+            Ranks::Many(ranks) => {
+                let mut iter = ranks.iter();
+                let ghost entries = iter.remaining();
+                proof {
+                    let rank = self@.choose();
+                    assert(ranks@.contains_key(rank));
+                    assert(entries.contains((&rank, &ranks@[rank])));
+                }
+                let (lowest, _) = iter.next().unwrap();
+                proof {
+                    let sorted = entries.map_values(|kv: (&Rank, &())| *kv.0);
+                    assert(entries[0].0 == lowest);
+                    assert(ranks@.contains_key(*entries[0].0));
+                    assert forall|other: Rank| #[trigger] self@.contains(other) && other != *lowest implies lowest.cmp_spec(
+                        &other,
+                    ) is Less by {
+                        assert(entries.contains((&other, &ranks@[other])));
+                        let i = entries.index_of((&other, &ranks@[other]));
+                        assert(sorted[0].cmp_spec(&sorted[i]) is Less);
+                    }
+                }
+                *lowest
+            },
+        }
+    }
+
+    fn insert(&mut self, rank: Rank)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.insert(rank),
+    {
+        match self {
+            Ranks::One(one) => {
+                let one = *one;
+                let mut ranks = BTreeMap::new();
+                ranks.insert(one, ());
+                ranks.insert(rank, ());
+                assert(ranks@.dom() =~= set![one].insert(rank));
+                *self = Ranks::Many(ranks);
+            },
+            Ranks::Many(ranks) => {
+                ranks.insert(rank, ());
+                assert(ranks@.dom() =~= old(self)@.insert(rank));
+            },
+        }
+    }
+
+    /// Whether this was the only one, which then stays.
+    fn remove(&mut self, rank: Rank) -> (only: bool)
+        requires
+            old(self).wf(),
+            old(self)@.contains(rank),
+        ensures
+            only ==> old(self)@ == set![rank],
+            !only ==> final(self).wf() && final(self)@ == old(self)@.remove(rank),
+    {
+        match self {
+            Ranks::One(_) => {
+                assert(self@ =~= set![rank]);
+                true
+            },
+            Ranks::Many(ranks) => {
+                if ranks.len() == 1 {
+                    proof {
+                        assert(self@.remove(rank).len() == 0);
+                        assert(self@ =~= set![rank]);
+                    }
+                    return true;
+                }
+                ranks.remove(&rank);
+                assert(ranks@.dom() =~= old(self)@.remove(rank));
+                false
+            },
+        }
+    }
+}
+
+pub open spec fn is_first(ranks: Set<Rank>, rank: Rank) -> bool {
+    &&& ranks.contains(rank)
+    &&& forall|other: Rank| #[trigger] ranks.contains(other) && other != rank ==> rank.cmp_spec(&other) is Less
 }
 
 /// Hash and Eq of the type behave, which Verus can't check for a type defined elsewhere.
@@ -33,66 +168,8 @@ pub open spec fn is_lawful_key<K: Eq + Hash>() -> bool {
     &&& obeys_concrete_eq::<K>()
 }
 
-pub open spec fn named_by<T>(
-    txs: Map<TxKey, PooledTx<T>>,
-    authority: Address,
-) -> Set<TxKey> {
-    txs.dom().filter(|key: TxKey| names(txs[key].tx, authority))
-}
-
-pub proof fn lemma_named_by_insert<T>(
-    txs: Map<TxKey, PooledTx<T>>,
-    key: TxKey,
-    tx: PooledTx<T>,
-    authority: Address,
-)
-    requires
-        !txs.contains_key(key),
-    ensures
-        named_by(txs.insert(key, tx), authority).len() == named_by(txs, authority).len() + if names(
-            tx.tx,
-            authority,
-        ) {
-            1int
-        } else {
-            0
-        },
-{
-    let after = named_by(txs.insert(key, tx), authority);
-    if names(tx.tx, authority) {
-        assert(after =~= named_by(txs, authority).insert(key));
-    } else {
-        assert(after =~= named_by(txs, authority));
-    }
-}
-
-pub proof fn lemma_named_by_remove<T>(
-    txs: Map<TxKey, PooledTx<T>>,
-    key: TxKey,
-    authority: Address,
-)
-    requires
-        txs.contains_key(key),
-    ensures
-        named_by(txs, authority).len() == named_by(txs.remove(key), authority).len() + if names(
-            txs[key].tx,
-            authority,
-        ) {
-            1int
-        } else {
-            0
-        },
-{
-    lemma_named_by_insert(txs.remove(key), key, txs[key], authority);
-    assert(txs.remove(key).insert(key, txs[key]) =~= txs);
-}
-
 /// The authority is among the first listed ones.
-pub fn is_listed(
-    authorities: &[Option<Address>; 4],
-    first: usize,
-    authority: Address,
-) -> (listed: bool)
+fn is_listed(authorities: &Listed, first: usize, authority: Address) -> (listed: bool)
     requires
         is_lawful_key::<Address>(),
         first <= 4,
@@ -118,13 +195,34 @@ pub fn is_listed(
     false
 }
 
-impl<T, S: BuildHasher + Default> Authorities<T, S> {
+spec fn has(ranks: Map<Address, Ranks>, a: Address, rank: Rank) -> bool {
+    ranks.contains_key(a) && ranks[a]@.contains(rank)
+}
+
+spec fn all_valid(ranks: Map<Address, Ranks>) -> bool {
+    forall|a: Address| #[trigger] ranks.contains_key(a) ==> ranks[a].wf()
+}
+
+/// The ranks of those that list the authority.
+pub open spec fn ranks_of(listed: Map<Rank, Listed>, a: Address) -> Set<Rank> {
+    listed.dom().filter(|rank: Rank| listed[rank]@.contains(Some(a)))
+}
+
+impl<S> View for Authorities<S> {
+    type V = Map<Rank, Listed>;
+
+    closed spec fn view(&self) -> Self::V {
+        self.listed@
+    }
+}
+
+impl<S: BuildHasher + Default> Authorities<S> {
     pub closed spec fn wf(self) -> bool {
         &&& is_lawful_key::<Address>()
         &&& builds_valid_hashers::<S>()
-        &&& hash_map_inv(&self.counts)
-        &&& forall|a: Address| #[trigger] self.counts@.contains_key(a) <==> named_by(self@, a).len() > 0
-        &&& forall|a: Address| #[trigger] self.counts@.contains_key(a) ==> self.counts@[a] == named_by(self@, a).len()
+        &&& hash_map_inv(&self.ranks)
+        &&& all_valid(self.ranks@)
+        &&& forall|a: Address, rank: Rank| #[trigger] has(self.ranks@, a, rank) <==> ranks_of(self@, a).contains(rank)
     }
 
     pub fn new() -> (authorities: Self)
@@ -133,146 +231,177 @@ impl<T, S: BuildHasher + Default> Authorities<T, S> {
             builds_valid_hashers::<S>(),
         ensures
             authorities.wf(),
-            authorities@ == Map::<TxKey, PooledTx<T>>::empty(),
+            authorities@ == Map::<Rank, Listed>::empty(),
     {
-        let authorities = Authorities { counts: HashMap::default(), txs: Ghost(Map::empty()) };
-        assert forall|a: Address| #[trigger] named_by(authorities@, a).len() == 0 by {
-            assert(named_by(authorities@, a) =~= Set::empty());
+        Authorities { ranks: HashMap::default(), listed: Ghost(Map::empty()) }
+    }
+
+    proof fn lemma_ranks(self, a: Address)
+        requires
+            self.wf(),
+        ensures
+            self.ranks@.contains_key(a) ==> self.ranks@[a]@ == ranks_of(self@, a),
+            !self.ranks@.contains_key(a) ==> ranks_of(self@, a).len() == 0,
+    {
+        assert forall|rank: Rank| #[trigger] ranks_of(self@, a).contains(rank) <==> has(self.ranks@, a, rank) by {}
+        if self.ranks@.contains_key(a) {
+            assert(self.ranks@[a]@ =~= ranks_of(self@, a)) by {
+                assert forall|rank: Rank| #[trigger] self.ranks@[a]@.contains(rank) <==> has(self.ranks@, a, rank) by {}
+            }
+        } else {
+            assert(ranks_of(self@, a) =~= Set::empty());
         }
-        authorities
     }
 
     pub fn count(&self, authority: &Address) -> (count: usize)
         requires
             self.wf(),
         ensures
-            count == named_by(self@, *authority).len(),
+            count == ranks_of(self@, *authority).len(),
     {
-        match self.counts.get(authority) {
-            Some(count) => *count,
+        proof {
+            self.lemma_ranks(*authority);
+        }
+        match self.ranks.get(authority) {
+            Some(ranks) => ranks.len(),
             None => 0,
         }
     }
 
-    pub fn insert(&mut self, Ghost(key): Ghost<TxKey>, tx: &Tx<T>, Ghost(id): Ghost<u64>)
+    pub fn lowest(&self, authority: &Address) -> (lowest: Option<Rank>)
+        requires
+            self.wf(),
+        ensures
+            match lowest {
+                Some(lowest) => is_first(ranks_of(self@, *authority), lowest),
+                None => ranks_of(self@, *authority).len() == 0,
+            },
+    {
+        proof {
+            self.lemma_ranks(*authority);
+        }
+        match self.ranks.get(authority) {
+            Some(ranks) => Some(ranks.lowest()),
+            None => None,
+        }
+    }
+
+    pub fn insert(&mut self, rank: Rank, authorities: &Listed)
         requires
             old(self).wf(),
-            !old(self)@.contains_key(key),
-            forall|a: Address| #[trigger] names(*tx, a) ==> named_by(old(self)@, a).len() < usize::MAX,
+            !old(self)@.contains_key(rank),
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.insert(key, PooledTx { tx: *tx, id }),
+            final(self)@ == old(self)@.insert(rank, *authorities),
     {
-        let ghost before = self@;
+        let ghost before = self.ranks@;
         for i in 0..4usize
             invariant
-                self@ == before,
+                self@ == old(self)@,
                 is_lawful_key::<Address>(),
                 builds_valid_hashers::<S>(),
-                hash_map_inv(&self.counts),
-                forall|a: Address| #[trigger] names(*tx, a) ==> named_by(before, a).len() < usize::MAX,
-                forall|a: Address| #[trigger]
-                    self.counts@.contains_key(a) <==> named_by(before, a).len() > 0
-                        || tx.authorities@.subrange(0, i as int).contains(Some(a)),
-                forall|a: Address| #[trigger]
-                    self.counts@.contains_key(a) ==> self.counts@[a] == named_by(before, a).len()
-                        + if tx.authorities@.subrange(0, i as int).contains(Some(a)) { 1int } else { 0 },
+                hash_map_inv(&self.ranks),
+                all_valid(self.ranks@),
+                forall|a: Address, r: Rank| #[trigger] has(self.ranks@, a, r) <==> has(before, a, r) || r == rank
+                    && authorities@.subrange(0, i as int).contains(Some(a)),
         {
             proof {
-                lemma_prefix_contains(tx.authorities@, i as int);
+                lemma_prefix_contains(authorities@, i as int);
             }
-            if let Some(authority) = tx.authorities[i] {
-                if !is_listed(&tx.authorities, i, authority) {
-                    assert(names(*tx, authority)) by {
-                        assert(tx.authorities@[i as int] == Some(authority));
-                    }
-                    match self.counts.entry(authority) {
-                        Entry::Occupied(mut count) => {
-                            let count = count.get_mut();
-                            *count = *count + 1;
-                        },
-                        Entry::Vacant(count) => {
-                            count.insert(1);
-                        },
-                    }
+            if let Some(authority) = authorities[i] {
+                let ghost mid = self.ranks@;
+                match self.ranks.entry(authority) {
+                    Entry::Occupied(mut entry) => {
+                        entry.get_mut().insert(rank);
+                    },
+                    Entry::Vacant(entry) => {
+                        entry.insert(Ranks::One(rank));
+                    },
+                }
+                proof {
+                    let now = self.ranks@;
+                    assert forall|a: Address, r: Rank| #[trigger] has(now, a, r) <==> has(mid, a, r) || r == rank && a
+                        == authority by {}
                 }
             }
         }
         proof {
-            assert(tx.authorities@.subrange(0, 4) =~= tx.authorities@);
-            assert forall|a: Address| true implies #[trigger] named_by(before.insert(key, PooledTx { tx: *tx, id }), a).len()
-                == named_by(before, a).len() + if names(*tx, a) { 1int } else { 0 } by {
-                lemma_named_by_insert(before, key, PooledTx { tx: *tx, id }, a);
+            let listed = self@.insert(rank, *authorities);
+            assert(authorities@.subrange(0, 4) =~= authorities@);
+            assert forall|a: Address, r: Rank| #[trigger] has(self.ranks@, a, r) <==> ranks_of(listed, a).contains(r) by {
+                assert(has(before, a, r) <==> ranks_of(old(self)@, a).contains(r));
             }
-            self.txs@ = before.insert(key, PooledTx { tx: *tx, id });
+            self.listed@ = listed;
         }
     }
 
-    pub fn remove(&mut self, Ghost(key): Ghost<TxKey>, tx: &Tx<T>)
+    pub fn remove(&mut self, rank: Rank, authorities: &Listed)
         requires
             old(self).wf(),
-            old(self)@.contains_key(key),
-            old(self)@[key].tx == *tx,
+            old(self)@.contains_key(rank),
+            old(self)@[rank] == *authorities,
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.remove(key),
+            final(self)@ == old(self)@.remove(rank),
     {
-        let ghost before = self@;
-        let ghost after = self@.remove(key);
-        proof {
-            assert forall|a: Address| true implies #[trigger] named_by(before, a).len()
-                == named_by(after, a).len() + if names(*tx, a) { 1int } else { 0 } by {
-                lemma_named_by_remove(before, key, a);
-            }
-        }
+        let ghost before = self.ranks@;
         for i in 0..4usize
             invariant
-                self@ == before,
+                self@ == old(self)@,
+                self@.contains_key(rank),
+                self@[rank] == *authorities,
                 is_lawful_key::<Address>(),
                 builds_valid_hashers::<S>(),
-                hash_map_inv(&self.counts),
-                forall|a: Address| #[trigger] named_by(before, a).len()
-                    == named_by(after, a).len() + if names(*tx, a) { 1int } else { 0 },
-                forall|a: Address| #[trigger]
-                    self.counts@.contains_key(a) <==> named_by(before, a).len() - (
-                        if tx.authorities@.subrange(0, i as int).contains(Some(a)) { 1int } else { 0 }) > 0,
-                forall|a: Address| #[trigger]
-                    self.counts@.contains_key(a) ==> self.counts@[a] == named_by(before, a).len()
-                        - if tx.authorities@.subrange(0, i as int).contains(Some(a)) { 1int } else { 0 },
+                hash_map_inv(&self.ranks),
+                all_valid(self.ranks@),
+                forall|a: Address, r: Rank| #[trigger] has(before, a, r) <==> ranks_of(self@, a).contains(r),
+                forall|a: Address, r: Rank| #[trigger] has(self.ranks@, a, r) <==> has(before, a, r) && !(r == rank
+                    && authorities@.subrange(0, i as int).contains(Some(a))),
         {
             proof {
-                lemma_prefix_contains(tx.authorities@, i as int);
+                lemma_prefix_contains(authorities@, i as int);
             }
-            if let Some(authority) = tx.authorities[i] {
-                if !is_listed(&tx.authorities, i, authority) {
-                    assert(names(*tx, authority)) by {
-                        assert(tx.authorities@[i as int] == Some(authority));
+            if let Some(authority) = authorities[i] {
+                if !is_listed(authorities, i, authority) {
+                    let ghost mid = self.ranks@;
+                    proof {
+                        assert(authorities@[i as int] == Some(authority));
+                        assert(has(before, authority, rank));
+                        assert(has(mid, authority, rank));
                     }
-                    assert(named_by(before, authority).len() > 0);
-                    assert(self.counts@.contains_key(authority));
-                    if let Entry::Occupied(mut count) = self.counts.entry(authority) {
-                        if *count.get() > 1 {
-                            let count = count.get_mut();
-                            *count = *count - 1;
-                        } else {
-                            count.remove();
+                    if let Entry::Occupied(mut entry) = self.ranks.entry(authority) {
+                        if entry.get_mut().remove(rank) {
+                            entry.remove();
                         }
                     }
+                    proof {
+                        let now = self.ranks@;
+                        assert forall|a: Address, r: Rank| #[trigger] has(now, a, r) <==> has(mid, a, r) && !(r == rank && a
+                            == authority) by {}
+                    }
                 }
             }
         }
         proof {
-            assert(tx.authorities@.subrange(0, 4) =~= tx.authorities@);
-            self.txs@ = after;
+            let listed = self@.remove(rank);
+            assert(authorities@.subrange(0, 4) =~= authorities@);
+            assert forall|a: Address, r: Rank| #[trigger] has(self.ranks@, a, r) <==> ranks_of(listed, a).contains(r) by {
+                assert(has(before, a, r) <==> ranks_of(old(self)@, a).contains(r));
+            }
+            self.listed@ = listed;
         }
     }
-}
 
-impl<T, S> View for Authorities<T, S> {
-    type V = Map<TxKey, PooledTx<T>>;
-
-    closed spec fn view(&self) -> Self::V {
-        self.txs@
+    /// Forgets all, but keeps the memory.
+    pub fn clear(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == Map::<Rank, Listed>::empty(),
+    {
+        self.ranks.clear();
+        self.listed = Ghost(Map::empty());
     }
 }
 

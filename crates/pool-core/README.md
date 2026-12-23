@@ -15,8 +15,7 @@ change, read the diff of src/spec.rs.
 - src/properties.rs: what is proved about the specification itself.
 - src/pool.rs: PoolCore, with each operation's contract and proof.
 - src/best.rs: Best, the transactions of a block being built, in order.
-- src/lane.rs, moves.rs, subpool.rs, newest.rs, index.rs, authorities.rs: the indexes PoolCore is
-  built from.
+- src/lane.rs, moves.rs, subpool.rs, authorities.rs, index.rs: the indexes PoolCore is built from.
 - src/lemmas.rs: helper lemmas. Proof only.
 - src/trusted.rs: tells Verus what NonceId and alloy's B256 and Address are.
 
@@ -30,6 +29,7 @@ other one ranks below, and returns none only if none is ready.
 About the specification itself:
 
 - Every limit (pending, queued, per authority) holds after every operation.
+- Enforcing a limit makes it hold and breaks no other.
 - Evicting never makes a pending transaction queued.
 - After a transaction of a lane, a block builder can only take the lane's next nonce.
 - A transaction that arrives while a block is built never changes the next nonce of a lane that
@@ -41,8 +41,7 @@ The crate has no assume, admit or external_body.
 
 - Verus, Z3 and vstd's specifications of the standard library.
 - src/trusted.rs.
-- NonceId, Address and B256 have lawful Eq and Hash, Address has a lawful Ord, and the hashers are
-  deterministic.
+- NonceId, Address and B256 have lawful Eq and Hash, and the hashers are deterministic.
 - AA2dPool, which is not verified. It has to:
   - pass in the right hash, storage slot, size, fees, authorities and nonces of a transaction,
   - pass every NonceId to update at most once, or what update returns can be wrong,

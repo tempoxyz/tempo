@@ -303,21 +303,23 @@ impl<T, S: BuildHasher + Default> Best<T, S> {
         &&& agrees(self@, self.added@, self.sorted@, self.unlocked@, self.lanes@)
     }
 
-    /// The transactions of pending, which is ranked at this base fee. nonces has the next nonce of
-    /// each of their lanes.
+    /// The transactions in this order, which is by their rank at this base fee. nonces has the next
+    /// nonce of each of their lanes.
     pub fn new(
-        pending: &Subpool<T, false>,
+        order: &BTreeMap<Rank, Ranked<T>>,
         base_fee: u64,
+        Ghost(txs): Ghost<Map<TxKey, PooledTx<T>>>,
+        Ghost(ready): Ghost<Set<TxKey>>,
         Ghost(nonces): Ghost<Map<NonceId, u64>>,
     ) -> (best: Self)
         requires
             is_lawful_key::<NonceId>(),
             is_lawful_key::<B256>(),
             builds_valid_hashers::<S>(),
-            pending.wf(base_fee),
-            forall|a: TxKey, b: TxKey| #[trigger] pending@.contains_key(a) && #[trigger]
-                pending@.contains_key(b) && pending@[a].id == pending@[b].id ==> a == b,
-            forall|key: TxKey| #[trigger] pending@.contains_key(key) ==> (pending.ready().contains(key)
+            is_order_of(*order, txs, ready, base_fee),
+            forall|a: TxKey, b: TxKey| #[trigger] txs.contains_key(a) && #[trigger]
+                txs.contains_key(b) && txs[a].id == txs[b].id ==> a == b,
+            forall|key: TxKey| #[trigger] txs.contains_key(key) ==> (ready.contains(key)
                 <==> match key {
                 TxKey::Lane(l, n) => nonces.contains_key(l) && nonces[l] == n,
                 TxKey::Expiring(_) => true,
@@ -325,21 +327,18 @@ impl<T, S: BuildHasher + Default> Best<T, S> {
         ensures
             best.wf(),
             best@ == (Candidates {
-                txs: pending@.filter_keys(|key: TxKey| tip_of(pending@[key], base_fee) is Some),
+                txs: txs.filter_keys(|key: TxKey| tip_of(txs[key], base_fee) is Some),
                 nonces,
                 touched: Set::empty(),
                 base_fee,
                 last_tip: None,
             }),
     {
-        let mut sorted = Vec::with_capacity(pending.order.len());
-        let mut iter = pending.order.iter();
+        let mut sorted = Vec::with_capacity(order.len());
+        let mut iter = order.iter();
         let ghost entries = iter.remaining();
         let ghost mut done: int = 0;
         let ghost ranks = entries.map_values(|kv: (&Rank, &Ranked<T>)| *kv.0);
-        proof {
-            pending.lemma_order(base_fee);
-        }
         loop
             invariant
                 iter.obeys_prophetic_iter_laws(),
@@ -347,9 +346,9 @@ impl<T, S: BuildHasher + Default> Best<T, S> {
                 0 <= sorted.len() <= done <= entries.len(),
                 ranks == entries.map_values(|kv: (&Rank, &Ranked<T>)| *kv.0),
                 forall|i: int, j: int| 0 <= i < j < ranks.len() ==> #[trigger] ranks[i].cmp_spec(&#[trigger] ranks[j]) is Less,
-                forall|i: int| 0 <= i < entries.len() ==> #[trigger] pending.order@.contains_key(*entries[i].0)
-                    && pending.order@[*entries[i].0] == *entries[i].1,
-                forall|r: Rank| #[trigger] pending.order@.contains_key(r) ==> pending.is_entry(r, base_fee),
+                forall|i: int| 0 <= i < entries.len() ==> #[trigger] order@.contains_key(*entries[i].0)
+                    && order@[*entries[i].0] == *entries[i].1,
+                forall|r: Rank| #[trigger] order@.contains_key(r) ==> is_entry(order@[r], txs, ready, r, base_fee),
                 forall|i: int| 0 <= i < done - sorted.len() ==> (#[trigger] entries[i]).0.0 is None,
                 forall|i: int| 0 <= i < sorted.len() ==> is_copy(
                     #[trigger] sorted@[i],
@@ -364,7 +363,7 @@ impl<T, S: BuildHasher + Default> Best<T, S> {
                 Some((rank, ranked)) => {
                     proof {
                         assert(entries[done] == (rank, ranked));
-                        assert(pending.order@.contains_key(*entries[done].0));
+                        assert(order@.contains_key(*entries[done].0));
                         if rank.0 is None && sorted.len() > 0 {
                             assert(is_copy(sorted@[sorted.len() - 1], *entries[done - 1].0, *entries[done - 1].1));
                             assert(ranks[done - 1].cmp_spec(&ranks[done]) is Less);
@@ -400,7 +399,7 @@ impl<T, S: BuildHasher + Default> Best<T, S> {
             }
         }
         let ghost model = Candidates {
-            txs: pending@.filter_keys(|key: TxKey| tip_of(pending@[key], base_fee) is Some),
+            txs: txs.filter_keys(|key: TxKey| tip_of(txs[key], base_fee) is Some),
             nonces,
             touched: Set::empty(),
             base_fee,
@@ -417,7 +416,7 @@ impl<T, S: BuildHasher + Default> Best<T, S> {
         };
         proof {
             let start = done - sorted.len();
-            assert forall|i: int| 0 <= i < sorted.len() implies pending.order@.contains_key(*entries[i + start].0)
+            assert forall|i: int| 0 <= i < sorted.len() implies order@.contains_key(*entries[i + start].0)
                 && is_copy(#[trigger] sorted@[i], *entries[i + start].0, *entries[i + start].1) by {}
             assert forall|i: int, j: int| 0 <= i < j < sorted.len() implies is_below(
                 #[trigger] sorted@[i],
@@ -426,10 +425,10 @@ impl<T, S: BuildHasher + Default> Best<T, S> {
                 assert(ranks[i + start].cmp_spec(&ranks[j + start]) is Less);
             }
             assert forall|key: TxKey| #[trigger] model.txs.contains_key(key) implies is_listed(sorted@, key) by {
-                let r = rank(pending@[key], base_fee);
-                assert(pending.order@.contains_key(r));
-                assert(entries.contains((&r, &pending.order@[r])));
-                let i = entries.index_of((&r, &pending.order@[r]));
+                let r = rank(txs[key], base_fee);
+                assert(order@.contains_key(r));
+                assert(entries.contains((&r, &order@[r])));
+                let i = entries.index_of((&r, &order@[r]));
                 assert(sorted@[i - start].key() == key);
             }
             assert(txs_agree(model, best.added@, sorted@, best.unlocked@));

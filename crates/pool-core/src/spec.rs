@@ -79,10 +79,17 @@ pub enum Reject {
     Underpriced,
     /// usize::MAX transactions were submitted, more than which can't be counted.
     OutOfIds,
-    /// This account it counts against is at its limit, and it is the one that would have to go.
-    AuthorityFull(Address),
-    /// The same for the pending or queued transactions.
-    PoolFull,
+    /// This limit is reached, and it is the one that would have to go.
+    Full(Limit),
+}
+
+/// What there can only be so many of.
+#[derive(Clone, Copy, Debug)]
+pub enum Limit {
+    /// The transactions that count against this account.
+    Authority(Address),
+    Queued,
+    Pending,
 }
 
 #[derive(Debug)]
@@ -217,79 +224,12 @@ impl<T> Pool<T> {
         }
     }
 
-    /// Admit the transaction, then evict until every limit holds. If that would evict the
+    /// Admit the transaction, then enforce every limit it can break. If that would evict the
     /// transaction itself, it is rejected and the pool stays as it was.
     pub open spec fn add(self, tx: Tx<T>, state_nonce: u64) -> Result<Self, Reject> {
         match self.admit(tx, state_nonce) {
-            Ok(admitted) => admitted.trim(tx),
+            Ok(admitted) => admitted.enforce_all(limits_of(tx), tx.key),
             Err(reject) => Err(reject),
-        }
-    }
-}
-
-// Limits
-
-impl<T> Pool<T> {
-    /// Bring the pool within its limits after this transaction was added: first each of its
-    /// authorities, then the pending and the queued transactions.
-    pub open spec fn trim(self, new: Tx<T>) -> Result<Self, Reject> {
-        match self.trim_authorities(new) {
-            Ok(pool) if pool.discard().txs.contains_key(new.key) => Ok(pool.discard()),
-            Ok(_) => Err(Reject::PoolFull),
-            Err(reject) => Err(reject),
-        }
-    }
-
-    /// Trim each authority the new transaction lists, in order.
-    pub open spec fn trim_authorities(self, new: Tx<T>) -> Result<Self, Reject> {
-        new.authorities@.fold_left(
-            Ok(self),
-            |acc: Result<Self, Reject>, slot: Option<Address>|
-                match (acc, slot) {
-                    (Ok(pool), Some(authority)) => pool.trim_authority(new, authority),
-                    _ => acc,
-                },
-        )
-    }
-
-    /// Evict one if too many name the authority. That is enough, as only the new one came in.
-    pub open spec fn trim_authority(self, new: Tx<T>, authority: Address) -> Result<Self, Reject> {
-        let counted = self.named_by(authority);
-        let surplus = self.surplus(counted, new.key);
-        if counted.len() <= self.limits.max_txs_per_authority {
-            Ok(self)
-        } else if surplus != new.key {
-            Ok(self.without(set![surplus]))
-        } else {
-            Err(Reject::AuthorityFull(authority))
-        }
-    }
-
-    /// Which of the counted transactions, one of them new, to evict: the queued one that was
-    /// submitted last. If all are pending, the last one of the new one's lane, as evicting an
-    /// earlier one would strand it. If that isn't counted, the new one itself.
-    pub open spec fn surplus(self, counted: Set<TxKey>, new: TxKey) -> TxKey {
-        let queued = counted.intersect(self.subpool(false));
-        if queued.len() > 0 {
-            choose|key: TxKey| #[trigger] queued.contains(key) && forall|other: TxKey| #[trigger] queued.contains(other)
-                ==> self.txs[other].id <= self.txs[key].id
-        } else if counted.contains(self.last_pending(new)) {
-            self.last_pending(new)
-        } else {
-            new
-        }
-    }
-
-    /// The last pending transaction of this pending one's lane. An expiring nonce one is alone.
-    pub open spec fn last_pending(self, key: TxKey) -> TxKey {
-        match key {
-            TxKey::Lane(lane, _) => {
-                let pending = self.subpool(true);
-                let last = choose|last: u64| #[trigger] pending.contains(TxKey::Lane(lane, last)) && forall|n: u64| #[trigger]
-                    pending.contains(TxKey::Lane(lane, n)) ==> n <= last;
-                TxKey::Lane(lane, last)
-            },
-            TxKey::Expiring(_) => key,
         }
     }
 }
@@ -327,20 +267,20 @@ impl<T> Pool<T> {
         }
     }
 
-    /// Set all nonces that changed on chain, then evict what no longer fits: removing what was
-    /// mined can queue or promote others.
+    /// Set all nonces that changed on chain, which can queue or promote others, then enforce the
+    /// limits again.
     pub open spec fn update(self, nonces: Seq<(NonceId, u64)>) -> Self {
-        self.set_nonces(nonces).discard()
+        self.set_nonces(nonces).enforce(Limit::Queued).enforce(Limit::Pending)
     }
 
     pub open spec fn keys_of_hashes(self, hashes: Set<B256>) -> Set<TxKey> {
         self.txs.dom().filter(|key: TxKey| hashes.contains(self.txs[key].tx.hash))
     }
 
-    /// Remove the transactions with these hashes, then evict what no longer fits: the ones after
-    /// them in their lanes are queued now.
+    /// Remove the transactions with these hashes, which queues the ones after them in their lanes,
+    /// then enforce the limits again.
     pub open spec fn remove(self, hashes: Set<B256>) -> Self {
-        self.without(self.keys_of_hashes(hashes)).discard()
+        self.without(self.keys_of_hashes(hashes)).enforce(Limit::Queued).enforce(Limit::Pending)
     }
 
     pub open spec fn set_base_fee(self, base_fee: u64) -> Self {
@@ -348,7 +288,7 @@ impl<T> Pool<T> {
     }
 }
 
-// Eviction
+// Limits. All are enforced the same way: evict the lowest ranked one until the limit holds.
 
 /// The tip per gas a block at this base fee collects, or None if the transaction can't pay it.
 pub open spec fn tip(max_fee: u128, max_priority_fee: u128, base_fee: u64) -> Option<u64> {
@@ -381,45 +321,100 @@ pub open spec fn ranks_below<T>(a: PooledTx<T>, b: PooledTx<T>, base_fee: u64) -
     }
 }
 
-impl<T> Pool<T> {
-    pub open spec fn is_over(self, pending: bool) -> bool {
-        let limit = if pending { self.limits.pending } else { self.limits.queued };
-        self.subpool(pending).len() > limit.max_txs || self.subpool_size(pending) > limit.max_size
-    }
+/// The limits that adding the transaction can break.
+pub open spec fn limits_of<T>(tx: Tx<T>) -> Seq<Option<Limit>> {
+    tx.authorities@.map_values(
+        |slot: Option<Address>|
+            match slot {
+                Some(authority) => Some(Limit::Authority(authority)),
+                None => None,
+            },
+    ).push(Some(Limit::Queued)).push(Some(Limit::Pending))
+}
 
-    /// The transaction to evict next, if there are too many pending or queued ones.
-    pub open spec fn victim(self) -> Option<TxKey> {
-        let from = if self.is_over(false) {
-            self.subpool(false)
-        } else if self.is_over(true) {
-            self.subpool(true)
-        } else {
-            Set::empty()
-        };
-        let lowest = choose|key: TxKey| #[trigger] from.contains(key) && forall|other: TxKey| #[trigger]
-            from.contains(other) && other != key ==> ranks_below(self.txs[key], self.txs[other], self.base_fee);
-        match lowest {
-            _ if from.len() == 0 => None,
-            // It would strand later ones of its lane, so evict the last of those instead.
-            _ if self.is_pending(lowest) => Some(self.last_pending(lowest)),
-            _ => Some(lowest),
+impl<T> Pool<T> {
+    /// The transactions that count towards the limit.
+    pub open spec fn counted(self, limit: Limit) -> Set<TxKey> {
+        match limit {
+            Limit::Authority(authority) => self.named_by(authority),
+            Limit::Queued => self.subpool(false),
+            Limit::Pending => self.subpool(true),
         }
     }
 
-    /// Evict until neither the pending nor the queued ones are too many.
-    pub open spec fn discard(self) -> Self
-        decreases self.txs.len() via Self::discard_ends
+    pub open spec fn is_over(self, limit: Limit) -> bool {
+        match limit {
+            Limit::Authority(_) => self.counted(limit).len() > self.limits.max_txs_per_authority,
+            Limit::Queued => self.exceeds(false, self.limits.queued),
+            Limit::Pending => self.exceeds(true, self.limits.pending),
+        }
+    }
+
+    pub open spec fn exceeds(self, pending: bool, limit: SubPoolLimit) -> bool {
+        self.subpool(pending).len() > limit.max_txs || self.subpool_size(pending) > limit.max_size
+    }
+
+    /// Queued transactions go first. Only if none counts towards the limit, pending ones do.
+    pub open spec fn evictable(self, limit: Limit) -> Set<TxKey> {
+        let queued = self.counted(limit).intersect(self.subpool(false));
+        if queued.len() > 0 { queued } else { self.counted(limit) }
+    }
+
+    pub open spec fn is_lowest(self, key: TxKey, keys: Set<TxKey>) -> bool {
+        &&& keys.contains(key)
+        &&& forall|other: TxKey| #[trigger] keys.contains(other) && other != key
+            ==> ranks_below(self.txs[key], self.txs[other], self.base_fee)
+    }
+
+    /// The transaction to evict next if the limit is exceeded: the lowest ranked one. If that is
+    /// pending it would strand later ones of its lane, so the last pending one of the lane goes
+    /// instead.
+    pub open spec fn victim(self, limit: Limit) -> TxKey {
+        let lowest = choose|key: TxKey| self.is_lowest(key, self.evictable(limit));
+        if self.is_pending(lowest) { self.last_pending(lowest) } else { lowest }
+    }
+
+    /// The last pending transaction of this pending one's lane. An expiring nonce one is alone.
+    pub open spec fn last_pending(self, key: TxKey) -> TxKey {
+        match key {
+            TxKey::Lane(lane, _) => {
+                let pending = self.subpool(true);
+                let last = choose|last: u64| #[trigger] pending.contains(TxKey::Lane(lane, last)) && forall|n: u64| #[trigger]
+                    pending.contains(TxKey::Lane(lane, n)) ==> n <= last;
+                TxKey::Lane(lane, last)
+            },
+            TxKey::Expiring(_) => key,
+        }
+    }
+
+    /// Evict until the limit holds.
+    pub open spec fn enforce(self, limit: Limit) -> Self
+        decreases self.txs.len() via Self::enforce_ends
     {
-        match self.victim() {
-            Some(victim) if self.txs.contains_key(victim) => self.without(set![victim]).discard(),
-            _ => self,
+        if self.is_over(limit) && self.txs.contains_key(self.victim(limit)) {
+            self.without(set![self.victim(limit)]).enforce(limit)
+        } else {
+            self
         }
     }
 
     #[via_fn]
-    proof fn discard_ends(self) {
-        let victim = self.victim()->0;
+    proof fn enforce_ends(self, limit: Limit) {
+        let victim = self.victim(limit);
         assert(self.without(set![victim]).txs.dom() =~= self.txs.dom().remove(victim));
+    }
+
+    /// Enforce the limits in this order, but fail at the first that would evict the new transaction.
+    pub open spec fn enforce_all(self, limits: Seq<Option<Limit>>, new: TxKey) -> Result<Self, Reject> {
+        limits.fold_left(
+            Ok(self),
+            |acc: Result<Self, Reject>, limit: Option<Limit>|
+                match (acc, limit) {
+                    (Ok(pool), Some(limit)) if pool.enforce(limit).txs.contains_key(new) => Ok(pool.enforce(limit)),
+                    (Ok(_), Some(limit)) => Err(Reject::Full(limit)),
+                    _ => acc,
+                },
+        )
     }
 }
 
