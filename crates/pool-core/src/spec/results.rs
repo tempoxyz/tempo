@@ -1,4 +1,4 @@
-//! What the operations return, and what of it the rules define: the view.
+//! What the operations return, and what that is in the rules: its deep_view(), field by field.
 
 use crate::spec::rules::*;
 use std::sync::Arc;
@@ -28,10 +28,10 @@ pub ghost struct AddedView<T> {
     pub evicted: Seq<PooledTx<T>>,
 }
 
-impl<T> View for Added<T> {
+impl<T> DeepView for Added<T> {
     type V = AddedView<T>;
 
-    open spec fn view(&self) -> AddedView<T> {
+    open spec fn deep_view(&self) -> AddedView<T> {
         AddedView {
             stored: *self.stored,
             pending: self.pending,
@@ -57,10 +57,10 @@ pub ghost struct RemovedView<T> {
     pub evicted: Seq<PooledTx<T>>,
 }
 
-impl<T> View for Removed<T> {
+impl<T> DeepView for Removed<T> {
     type V = RemovedView<T>;
 
-    open spec fn view(&self) -> RemovedView<T> {
+    open spec fn deep_view(&self) -> RemovedView<T> {
         RemovedView { removed: self.removed.deep_view(), evicted: self.evicted.deep_view() }
     }
 }
@@ -79,10 +79,10 @@ pub ghost struct UpdatedView<T> {
     pub evicted: Seq<PooledTx<T>>,
 }
 
-impl<T> View for Updated<T> {
+impl<T> DeepView for Updated<T> {
     type V = UpdatedView<T>;
 
-    open spec fn view(&self) -> UpdatedView<T> {
+    open spec fn deep_view(&self) -> UpdatedView<T> {
         UpdatedView {
             mined: self.mined.deep_view(),
             promoted: self.promoted.deep_view(),
@@ -91,35 +91,13 @@ impl<T> View for Updated<T> {
     }
 }
 
-pub struct LaneTx<T> {
-    /// A copy of the one in stored.tx.key, for the search. Not part of the view: use that one.
-    pub nonce: u64,
-    pub stored: Arc<PooledTx<T>>,
-}
-
-// deep_view() is what is in a Vec, Option, Result, Arc or reference. These are the same inside one.
+// deep_view() goes through every Vec, Option, Result, Arc and reference. It ends at these.
 
 impl<T> DeepView for PooledTx<T> {
     type V = PooledTx<T>;
 
     open spec fn deep_view(&self) -> PooledTx<T> {
         *self
-    }
-}
-
-impl<T> DeepView for LaneTx<T> {
-    type V = PooledTx<T>;
-
-    open spec fn deep_view(&self) -> PooledTx<T> {
-        *self.stored
-    }
-}
-
-impl<T> DeepView for Added<T> {
-    type V = AddedView<T>;
-
-    open spec fn deep_view(&self) -> AddedView<T> {
-        self@
     }
 }
 

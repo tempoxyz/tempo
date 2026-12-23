@@ -1,9 +1,16 @@
 //! One lane: its transactions in nonce order, the pending ones first.
 
 use crate::spec::*;
+use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
+
+pub struct LaneTx<T> {
+    /// A copy of the one in stored.tx.key, so that a search doesn't have to load each transaction.
+    pub nonce: u64,
+    pub stored: Arc<PooledTx<T>>,
+}
 
 pub struct Lane<T> {
     /// The next nonce to execute.

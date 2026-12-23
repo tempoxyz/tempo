@@ -62,7 +62,7 @@ impl<T> PoolCore<T> {
             old(self).wf(),
         ensures
             final(self).wf(),
-            (final(self)@, updated@) == old(self)@.update(changes@),
+            (final(self)@, updated.deep_view()) == old(self)@.update(changes@),
     {
         self.inner.update(changes)
     }
@@ -72,7 +72,7 @@ impl<T> PoolCore<T> {
             old(self).wf(),
         ensures
             final(self).wf(),
-            (final(self)@, removed@) == old(self)@.remove(hashes@),
+            (final(self)@, removed.deep_view()) == old(self)@.remove(hashes@),
     {
         self.inner.remove(hashes)
     }
@@ -155,7 +155,7 @@ impl<T> PoolCore<T> {
     }
 
     /// The lane's transactions from this nonce on.
-    pub fn lane_from(&self, lane: &NonceId, nonce: u64) -> (txs: &[LaneTx<T>])
+    pub fn lane_from(&self, lane: &NonceId, nonce: u64) -> (txs: Vec<&PooledTx<T>>)
         requires
             self.wf(),
         ensures

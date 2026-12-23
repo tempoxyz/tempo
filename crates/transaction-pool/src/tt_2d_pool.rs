@@ -223,9 +223,9 @@ impl AA2dPool {
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
         self.core
             .lane_from(&AASequenceId::new(address, nonce_key).into(), 0)
-            .iter()
-            .take_while(|tx| self.core.is_pending(&tx.stored.tx.key))
-            .map(|tx| transaction_of(&tx.stored).clone())
+            .into_iter()
+            .take_while(|stored| self.core.is_pending(&stored.tx.key))
+            .map(|stored| transaction_of(stored).clone())
     }
 
     /// Returns the lane's pending and queued transactions with a nonce of at least `nonce`, in
@@ -237,8 +237,8 @@ impl AA2dPool {
     ) -> impl DoubleEndedIterator<Item = &Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
         self.core
             .lane_from(&seq_id.into(), nonce)
-            .iter()
-            .map(|tx| transaction_of(&tx.stored))
+            .into_iter()
+            .map(transaction_of)
     }
 
     /// Returns the nonce of the lane's executable head: the lane's on-chain nonce as of the last
@@ -410,9 +410,9 @@ impl AA2dPool {
                 Some(TxKey::Lane(id, nonce)) => all.extend(
                     self.core
                         .lane_from(&id, nonce)
-                        .iter()
+                        .into_iter()
                         .rev()
-                        .map(|tx| *transaction_of(&tx.stored).hash()),
+                        .map(|stored| *transaction_of(stored).hash()),
                 ),
                 Some(TxKey::Expiring(_)) => all.push(*hash),
                 None => {}

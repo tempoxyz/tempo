@@ -1,6 +1,6 @@
 //! One subpool, pending or queued, in eviction order.
 
-use crate::{authorities::*, spec::*};
+use crate::{authorities::*, lane::LaneTx, spec::*};
 #[cfg(verus_keep_ghost)]
 use crate::{lane::*, lemmas::*, spec::trusted::*};
 use alloy_primitives::Address;

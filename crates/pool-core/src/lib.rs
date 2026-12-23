@@ -25,8 +25,8 @@ pub mod spec;
 mod subpool;
 
 pub use spec::{
-    Added, Authorities, Best, Change, LaneTx, Limit, Limits, NonceId, PoolCore, PooledTx, Reject,
-    Removed, SubPoolLimit, Tx, TxKey, Updated,
+    Added, Authorities, Best, Change, Limit, Limits, NonceId, PoolCore, PooledTx, Reject, Removed,
+    SubPoolLimit, Tx, TxKey, Updated,
 };
 
 impl<T> std::fmt::Debug for PoolCore<T> {

@@ -40,7 +40,8 @@ def problem(owner, name, params, returned, contract):
     result = returned and re.fullmatch(r"\((\w+): (.+)\)", returned)
     if returned and not result:
         return "the result has no name"
-    value = result and rf"{result[1]}(@|\.deep_view\(\))?"
+    is_state = result and result[2].split("<")[0] in ("Self", "PoolCore", "Best")
+    value = result and rf"{result[1]}" + ("@" if is_state else r"(\.deep_view\(\))?")
     if receiver == "&mut self":
         requires = "old(self).wf(),"
         after = rf"\(final\(self\)@, {value}\)" if result else r"final\(self\)@"
@@ -49,7 +50,7 @@ def problem(owner, name, params, returned, contract):
         return "it returns nothing"
     else:
         requires = "self.wf()," if receiver else None
-        kept = rf"{result[1]}\.wf\(\), " if result[2].split("<")[0] in ("Self", "PoolCore", "Best") else ""
+        kept = rf"{result[1]}\.wf\(\), " if is_state else ""
         if receiver is None:
             rule = rf"Pool::<T>::{call}"
         elif receiver == "&self":

@@ -11,9 +11,9 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     sync::Arc,
 };
+use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::hash::*;
-use vstd::{prelude::*, slice::slice_subrange};
 
 verus! {
 
@@ -592,7 +592,7 @@ impl<T> IndexedPool<T> {
             old(self).wf(),
         ensures
             final(self).wf(),
-            (final(self)@, removed@) == old(self)@.remove(hashes@),
+            (final(self)@, removed.deep_view()) == old(self)@.remove(hashes@),
             is_valid(old(self)@) ==> is_valid(final(self)@),
     {
         let mut removed = Vec::with_capacity(hashes.len());
@@ -1625,7 +1625,7 @@ impl<T> IndexedPool<T> {
             old(self).wf(),
         ensures
             final(self).wf(),
-            (final(self)@, updated@) == old(self)@.update(changes@),
+            (final(self)@, updated.deep_view()) == old(self)@.update(changes@),
             is_valid(old(self)@) ==> is_valid(final(self)@),
     {
         let mut mined = Vec::new();
@@ -2198,7 +2198,7 @@ impl<T> IndexedPool<T> {
     }
 
     /// The lane's transactions from this nonce on.
-    pub fn lane_from(&self, l: &NonceId, nonce: u64) -> (txs: &[LaneTx<T>])
+    pub fn lane_from(&self, l: &NonceId, nonce: u64) -> (txs: Vec<&PooledTx<T>>)
         requires
             self.wf(),
         ensures
@@ -2207,7 +2207,15 @@ impl<T> IndexedPool<T> {
         match self.lanes.get(l) {
             Some(lane) => {
                 let (index, _) = lane.find(nonce);
-                let txs = slice_subrange(lane.txs.as_slice(), index, lane.txs.len());
+                let mut txs = Vec::with_capacity(lane.txs.len() - index);
+                for i in index..lane.txs.len()
+                    invariant
+                        index <= lane.txs.len(),
+                        txs.len() == i - index,
+                        forall|j: int| 0 <= j < txs.len() ==> *#[trigger] txs@[j] == *lane.txs@[j + index].stored,
+                {
+                    txs.push(&*lane.txs[i].stored);
+                }
                 proof {
                     assert(lane_matches(self@, *l, *lane));
                     lemma_lane_from(self@, *l, *lane, nonce, index as int);
@@ -2217,7 +2225,7 @@ impl<T> IndexedPool<T> {
             },
             None => {
                 assert(forall|n: u64| !#[trigger] self@.txs.contains_key(TxKey::Lane(*l, n)));
-                let txs: &[LaneTx<T>] = &[];
+                let txs = Vec::<&PooledTx<T>>::new();
                 proof {
                     lemma_lists(self@, *l, seq![], Seq::empty(), |n: u64| n >= nonce);
                     assert(txs.deep_view() =~= self@.lane_from(*l, nonce));

@@ -28,7 +28,7 @@ The rest is implementation and proof: `pool.rs` and `best.rs` do the operations,
 Each operation in `interface.rs` has the same contract. The pool stays `wf()`, and the pool after it
 together with what it returns equals what the rule of the same name gives for the same arguments:
 
-    (final(self)@, removed@) == old(self)@.remove(hashes@)
+    (final(self)@, removed.deep_view()) == old(self)@.remove(hashes@)
 
 The rules are functions, so this leaves nothing open, including the order of returned transactions.
 Only `Best::add` requires more than `wf()`. Each operation also terminates without
