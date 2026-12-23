@@ -46,7 +46,7 @@ About the rules themselves:
 - A transaction that arrives while a block is built never changes the next nonce of a lane that
   was taken from or skipped.
 
-The crate has no `assume`, `admit` or `external_body`.
+The crate has no `assume`, `admit` or `external_body`: `verify.sh` passes `--no-cheating`, which rejects them.
 
 ## Assumed
 
