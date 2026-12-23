@@ -101,7 +101,7 @@ pub open spec fn is_entry<T>(
 }
 
 pub open spec fn listed_in<T>(order: Map<Rank, Ranked<T>>) -> Map<Rank, Listed> {
-    order.map_values(|ranked: Ranked<T>| ranked.stored.tx.authorities.0)
+    order.map_values(|ranked: Ranked<T>| ranked.stored.tx.authorities)
 }
 
 pub open spec fn named_by<T>(
@@ -325,9 +325,9 @@ impl<T> Subpool<T> {
             assert(txs.dom() =~= self@.dom().insert(key));
         }
         let ghost order = self.order@;
-        self.authorities.insert(rank, &ranked.stored.tx.authorities.0);
+        self.authorities.insert(rank, &ranked.stored.tx.authorities);
         self.order.insert(rank, ranked);
-        assert(listed_in(self.order@) =~= listed_in(order).insert(rank, ranked.stored.tx.authorities.0));
+        assert(listed_in(self.order@) =~= listed_in(order).insert(rank, ranked.stored.tx.authorities));
         self.size = self.size + size as u128;
         self.txs = Ghost(txs);
         self.ready = Ghost(ready);
@@ -375,7 +375,7 @@ impl<T> Subpool<T> {
         }
         let ghost order = self.order@;
         let ranked = self.order.remove(&rank).unwrap();
-        self.authorities.remove(rank, &ranked.stored.tx.authorities.0);
+        self.authorities.remove(rank, &ranked.stored.tx.authorities);
         assert(listed_in(self.order@) =~= listed_in(order).remove(rank));
         self.size = self.size - size as u128;
         self.txs = Ghost(txs);
@@ -575,7 +575,7 @@ impl<T> Subpool<T> {
                     assert(entries[i] == entries[done]);
                 }
             }
-            self.authorities.insert(*rank, &ranked.stored.tx.authorities.0);
+            self.authorities.insert(*rank, &ranked.stored.tx.authorities);
             proof {
                 done = done + 1;
                 assert(*entries[done - 1].0 == *rank);
@@ -689,9 +689,7 @@ impl<T> Subpool<T> {
         let keys = named_by(self@, authority);
         let key_at = |r: Rank| self.order@[r].stored.tx.key;
         assert forall|r: Rank| #[trigger] self.order@.contains_key(r) implies names(self.order@[r].stored.tx, authority)
-            == listed_in(self.order@)[r]@.contains(Some(authority)) by {
-            lemma_names(self.order@[r].stored.tx.authorities, authority);
-        }
+            == listed_in(self.order@)[r]@.contains(Some(authority)) by {}
         assert forall|r: Rank| #[trigger] ranks.contains(r) implies keys.contains(key_at(r)) && rank(
             self@[key_at(r)],
             base_fee,

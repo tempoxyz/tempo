@@ -51,23 +51,14 @@ pub struct Tx<T> {
     pub hash: B256,
     /// In-memory size in bytes.
     pub size: u64,
+    /// The most it pays per gas, with the base fee.
     pub max_fee: u128,
-    /// The whole fee for a transaction without a separate priority fee.
+    /// The most of that which goes to the block builder. For a transaction that only sets a gas
+    /// price, it is that price, like max_fee.
     pub max_priority_fee: u128,
-    pub authorities: Authorities,
+    /// The accounts that the transaction counts against. One listed twice counts once.
+    pub authorities: [Option<Address>; 4],
     pub payload: T,
-}
-
-/// The accounts that a transaction counts against. One listed twice counts once.
-#[derive(Clone, Copy, Debug)]
-pub struct Authorities(pub [Option<Address>; 4]);
-
-impl View for Authorities {
-    type V = Seq<Address>;
-
-    open spec fn view(&self) -> Seq<Address> {
-        self.0@.filter_map(|slot: Option<Address>| slot)
-    }
 }
 
 /// Where a transaction is in the pool.
@@ -76,8 +67,9 @@ pub enum TxKey {
     /// A protocol or 2D nonce transaction: the lane of all that use the same nonce, and its own
     /// nonce. A lane executes in nonce order.
     Lane(NonceId, u64),
-    /// An expiring nonce transaction: its slot in expiring_nonce_seen. It waits for no other
-    /// transaction.
+    /// An expiring nonce transaction: the storage slot of its expiring nonce hash in
+    /// expiring_nonce_seen, as a block's state changes show the slot and not the hash. It waits for
+    /// no other transaction.
     Expiring(B256),
 }
 
@@ -188,7 +180,7 @@ impl<T> Pool<T> {
 }
 
 pub open spec fn names<T>(tx: Tx<T>, authority: Address) -> bool {
-    tx.authorities@.contains(authority)
+    tx.authorities@.contains(Some(authority))
 }
 
 // Looking up
@@ -485,7 +477,8 @@ pub open spec fn is_last(lane: NonceId, nonce: u64, keys: Set<TxKey>) -> bool {
 
 /// The limits that adding the transaction can break.
 pub open spec fn limits_of<T>(tx: Tx<T>) -> Seq<Limit> {
-    tx.authorities@.map_values(|authority: Address| Limit::Authority(authority)).push(Limit::Queued).push(Limit::Pending)
+    let authorities = tx.authorities@.filter_map(|slot: Option<Address>| slot);
+    authorities.map_values(|authority: Address| Limit::Authority(authority)).push(Limit::Queued).push(Limit::Pending)
 }
 
 impl<T> Pool<T> {

@@ -14,7 +14,7 @@ spec fn lane_pool(lane: NonceId, txs: Map<TxKey, PooledTx<()>>, limits: Limits) 
 /// Pays up to max_fee per gas, and max_priority_fee of that to the block builder.
 spec fn stored(key: TxKey, id: u64, max_fee: u128, max_priority_fee: u128) -> PooledTx<()> {
     PooledTx {
-        tx: Tx { key, hash: arbitrary(), size: 1, max_fee, max_priority_fee, authorities: Authorities([None, None, None, None]), payload: () },
+        tx: Tx { key, hash: arbitrary(), size: 1, max_fee, max_priority_fee, authorities: [None, None, None, None], payload: () },
         id,
     }
 }

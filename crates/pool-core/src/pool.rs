@@ -1546,7 +1546,7 @@ impl<T> IndexedPool<T> {
                 Limit::Pending
             } else if i == 4 {
                 Limit::Queued
-            } else if let Some(authority) = new.tx.authorities.0[i] {
+            } else if let Some(authority) = new.tx.authorities[i] {
                 Limit::Authority(authority)
             } else {
                 continue ;

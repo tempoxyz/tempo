@@ -477,7 +477,7 @@ pub open spec fn slots_before<T>(tx: Tx<T>, slot: int) -> int
     if slot <= 0 {
         0
     } else {
-        slots_before(tx, slot - 1) + if slot <= 4 && tx.authorities.0[slot - 1] is None { 0int } else { 1 }
+        slots_before(tx, slot - 1) + if slot <= 4 && tx.authorities[slot - 1] is None { 0int } else { 1 }
     }
 }
 
@@ -485,14 +485,14 @@ pub proof fn lemma_limits_of<T>(tx: Tx<T>)
     ensures
         limits_of(tx).len() == slots_before(tx, 6),
         forall|i: int| 0 <= i < 6 ==> 0 <= #[trigger] slots_before(tx, i) <= limits_of(tx).len(),
-        forall|i: int| 0 <= i < 4 ==> (tx.authorities.0@[i] matches Some(a) ==> slots_before(tx, i) < limits_of(tx).len()
+        forall|i: int| 0 <= i < 4 ==> (tx.authorities@[i] matches Some(a) ==> slots_before(tx, i) < limits_of(tx).len()
             && limits_of(tx)[#[trigger] slots_before(tx, i)] == Limit::Authority(a)),
         slots_before(tx, 5) == slots_before(tx, 4) + 1,
         slots_before(tx, 6) == slots_before(tx, 4) + 2,
         limits_of(tx)[slots_before(tx, 4)] == Limit::Queued,
         limits_of(tx)[slots_before(tx, 5)] == Limit::Pending,
 {
-    let slots = tx.authorities.0@;
+    let slots = tx.authorities@;
     let f = |slot: Option<Address>| slot;
     reveal_with_fuel(slots_before, 7);
     assert(slots.take(0).filter_map(f) =~= Seq::<Address>::empty()) by {
@@ -503,58 +503,6 @@ pub proof fn lemma_limits_of<T>(tx: Tx<T>)
     slots.lemma_filter_map_take_succ(f, 2);
     slots.lemma_filter_map_take_succ(f, 3);
     assert(slots.take(4) =~= slots);
-    assert(tx.authorities@ == slots.filter_map(f));
-}
-
-/// The accounts are those that some slot has.
-pub proof fn lemma_names(authorities: Authorities, authority: Address)
-    ensures
-        authorities@.contains(authority) == authorities.0@.contains(Some(authority)),
-{
-    let slots = authorities.0@;
-    let f = |slot: Option<Address>| slot;
-    lemma_filter_map_contains(slots, authority);
-    assert(authorities@ == slots.filter_map(f));
-}
-
-proof fn lemma_filter_map_contains(slots: Seq<Option<Address>>, authority: Address)
-    ensures
-        slots.filter_map(|slot: Option<Address>| slot).contains(authority) == slots.contains(Some(authority)),
-    decreases slots.len(),
-{
-    let f = |slot: Option<Address>| slot;
-    reveal_with_fuel(Seq::filter_map, 2);
-    if slots.len() > 0 {
-        let rest = slots.drop_last();
-        lemma_filter_map_contains(rest, authority);
-        let count = rest.len() as int;
-        slots.lemma_filter_map_take_succ(f, count);
-        assert(slots.take(count) =~= rest && slots.take(count + 1) =~= slots);
-        let before = rest.filter_map(f);
-        let after = slots.filter_map(f);
-        if before.contains(authority) {
-            assert(after[before.index_of(authority)] == authority);
-        }
-        if slots.last() == Some(authority) {
-            assert(after[before.len() as int] == authority);
-            assert(slots[count] == Some(authority));
-        }
-        if after.contains(authority) {
-            let i = after.index_of(authority);
-            if i < before.len() {
-                assert(before[i] == authority);
-            }
-        }
-        if rest.contains(Some(authority)) {
-            assert(slots[rest.index_of(Some(authority))] == Some(authority));
-        }
-        if slots.contains(Some(authority)) {
-            let i = slots.index_of(Some(authority));
-            if i < count {
-                assert(rest[i] == Some(authority));
-            }
-        }
-    }
 }
 
 pub proof fn lemma_admitted<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
@@ -596,8 +544,8 @@ pub proof fn lemma_admitted<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
     assert forall|limit: Limit| #[trigger] after.is_over(limit) implies limits.contains(limit) by {
         if let Limit::Authority(a) = limit {
             if names(tx, a) {
-                let i = tx.authorities@.index_of(a);
-                assert(limits[i] == limit);
+                let i = tx.authorities@.index_of(Some(a));
+                assert(limits[slots_before(tx, i)] == limit);
             } else {
                 assert(!pool.is_over(limit));
                 assert(after.named_by(a).subset_of(pool.named_by(a)));

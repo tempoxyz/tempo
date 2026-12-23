@@ -15,8 +15,8 @@ use reth_trie_common::bundle_state::BundleAccount;
 use std::sync::Arc;
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_pool_core::{
-    Authorities, Best, Change, Limit, Limits, NonceId, PoolCore, Reject,
-    SubPoolLimit as CoreSubPoolLimit, Tx, TxKey,
+    Best, Change, Limit, Limits, NonceId, PoolCore, Reject, SubPoolLimit as CoreSubPoolLimit, Tx,
+    TxKey,
 };
 use tempo_precompiles::{NONCE_PRECOMPILE_ADDRESS, nonce::NonceManager};
 use tokio::sync::broadcast;
@@ -645,7 +645,7 @@ fn core_tx(transaction: ValidTx, hardfork: TempoHardfork) -> Tx<ValidTx> {
         size: tx.size() as u64,
         max_fee: tx.max_fee_per_gas(),
         max_priority_fee: tx.priority_fee_or_price(),
-        authorities: Authorities(tx.authorities()),
+        authorities: tx.authorities(),
         payload: transaction,
     }
 }
