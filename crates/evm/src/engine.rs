@@ -46,6 +46,9 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
             }
         }
 
+        // The Reth revision for T17 pool admission predates `WithConversionCost`.
+        // When restoring the cost hint, count inline key authorization approvals too:
+        // sender recovery verifies them alongside the transaction signature.
         Ok((transactions, move |(index, expiring_nonce_idx)| {
             RecoveredInBlock::new(
                 block.clone(),
