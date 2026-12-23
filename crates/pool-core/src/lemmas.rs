@@ -62,68 +62,91 @@ pub proof fn lemma_sum_bound<K>(keys: Set<K>, value: spec_fn(K) -> nat, bound: n
     }
 }
 
+/// What the next transaction to evict is picked from.
+pub open spec fn evict_from<T>(pool: Pool<T>) -> Set<TxKey> {
+    let queued_oversized = pool.oversized().intersect(pool.subpool(false));
+    if pool.oversized().len() > pool.limits.max_oversized {
+        if queued_oversized.len() > 0 { queued_oversized } else { pool.oversized() }
+    } else if pool.is_over(false) {
+        pool.subpool(false)
+    } else if pool.is_over(true) {
+        pool.subpool(true)
+    } else {
+        Set::empty()
+    }
+}
+
+pub open spec fn is_lowest<T>(pool: Pool<T>, key: TxKey, keys: Set<TxKey>) -> bool {
+    &&& keys.contains(key)
+    &&& forall|other: TxKey| #[trigger] keys.contains(other) && other != key ==> ranks_below(
+        pool.txs[key],
+        pool.txs[other],
+        pool.base_fee,
+    )
+}
+
+pub open spec fn is_last(lane: NonceId, nonce: u64, keys: Set<TxKey>) -> bool {
+    &&& keys.contains(TxKey::Lane(lane, nonce))
+    &&& forall|n: u64| #[trigger] keys.contains(TxKey::Lane(lane, n)) ==> n <= nonce
+}
+
 /// The transaction picked for eviction is the lowest ranked, or the last one of its lane.
-pub proof fn lemma_victim<T>(
-    pool: Pool<T>,
-    keys: Set<TxKey>,
-    lowest: TxKey,
-    victim: TxKey,
-    pending: bool,
-)
+pub proof fn lemma_victim<T>(pool: Pool<T>, lowest: TxKey, victim: TxKey)
     requires
-        keys.subset_of(pool.txs.dom()),
-        pool.is_lowest(lowest, keys),
+        is_lowest(pool, lowest, evict_from(pool)),
         match lowest {
-            TxKey::Lane(lane, _) if pending => victim matches TxKey::Lane(l, n) && l == lane && pool.is_last(
+            TxKey::Lane(lane, _) if pool.is_pending(lowest) => victim matches TxKey::Lane(l, n) && l == lane && is_last(
                 lane,
                 n,
-                keys,
+                evict_from(pool),
             ),
             _ => victim == lowest,
         },
     ensures
-        pool.victim(keys, pending) == victim,
-        keys.contains(victim),
+        pool.victim() == Some(victim),
+        evict_from(pool).contains(victim),
         pool.txs.contains_key(victim),
 {
-    let chosen = choose|key: TxKey| pool.is_lowest(key, keys);
-    assert(pool.is_lowest(chosen, keys));
-    assert(keys.contains(chosen) && keys.contains(lowest));
-    assert(pool.txs.dom().contains(chosen) && pool.txs.dom().contains(lowest));
-    assert(chosen == lowest);
+    let from = evict_from(pool);
+    assert(from.contains(lowest));
+    assert(from.len() != 0);
+    assert forall|key: TxKey| is_lowest(pool, key, from) implies key == lowest by {
+        assert(from.contains(key));
+    }
     if let TxKey::Lane(lane, _) = lowest {
-        if pending {
+        if pool.is_pending(lowest) {
             let n = victim->Lane_1;
-            let last = choose|n: u64| pool.is_last(lane, n, keys);
-            assert(pool.is_last(lane, n, keys));
-            assert(keys.contains(TxKey::Lane(lane, last)));
-            assert(keys.contains(TxKey::Lane(lane, n)));
+            assert(from.contains(TxKey::Lane(lane, n)));
         }
     }
 }
 
-/// There is always one of the transactions to evict.
-pub proof fn has_victim<T>(
-    pool: Pool<T>,
-    keys: Set<TxKey>,
-    pending: bool,
-)
+/// There is a transaction to evict as long as the pool is over a limit.
+pub proof fn has_victim<T>(pool: Pool<T>)
     requires
         is_consistent(pool),
-        keys.subset_of(pool.txs.dom()),
-        keys.len() > 0,
     ensures
-        keys.contains(pool.victim(keys, pending)),
-        pending ==> (pool.victim(keys, pending) matches TxKey::Lane(lane, nonce) ==> pool.is_last(lane, nonce, keys)),
-{
-    let lowest = lemma_lowest(pool, keys);
-    assert(pool.is_lowest(lowest, keys));
-    match lowest {
-        TxKey::Lane(lane, nonce) if pending => {
-            let last = lemma_last(pool, keys, lane, nonce);
-            lemma_victim(pool, keys, lowest, TxKey::Lane(lane, last), pending);
+        pool.victim() is None <==> evict_from(pool).len() == 0,
+        pool.victim() matches Some(victim) ==> {
+            &&& pool.txs.contains_key(victim)
+            &&& evict_from(pool).contains(victim)
+            &&& pool.is_pending(victim) ==> (victim matches TxKey::Lane(lane, nonce) ==> is_last(
+                lane,
+                nonce,
+                evict_from(pool),
+            ))
         },
-        _ => lemma_victim(pool, keys, lowest, lowest, pending),
+{
+    let from = evict_from(pool);
+    if from.len() != 0 {
+        let lowest = lemma_lowest(pool, from);
+        match lowest {
+            TxKey::Lane(lane, nonce) if pool.is_pending(lowest) => {
+                let last = lemma_last(from, lane, nonce);
+                lemma_victim(pool, lowest, TxKey::Lane(lane, last));
+            },
+            _ => lemma_victim(pool, lowest, lowest),
+        }
     }
 }
 
@@ -169,68 +192,18 @@ pub proof fn lemma_lowest<T>(
     }
 }
 
-pub proof fn lemma_last<T>(
-    pool: Pool<T>,
-    keys: Set<TxKey>,
-    lane: NonceId,
-    nonce: u64,
-) -> (last: u64)
+pub proof fn lemma_last(keys: Set<TxKey>, lane: NonceId, nonce: u64) -> (last: u64)
     requires
         keys.contains(TxKey::Lane(lane, nonce)),
     ensures
-        pool.is_last(lane, last, keys),
+        is_last(lane, last, keys),
     decreases u64::MAX - nonce,
 {
-    if pool.is_last(lane, nonce, keys) {
+    if is_last(lane, nonce, keys) {
         nonce
     } else {
         let later = choose|n: u64| #[trigger] keys.contains(TxKey::Lane(lane, n)) && n > nonce;
-        lemma_last(pool, keys, lane, later)
-    }
-}
-
-pub proof fn lemma_oversized<T>(pool: Pool<T>)
-    ensures
-        all_oversized(pool).len() == pool.oversized(true).len() + pool.oversized(false).len(),
-{
-    assert(all_oversized(pool) =~= pool.oversized(true) + pool.oversized(false));
-    vstd::set_lib::lemma_set_disjoint_lens(pool.oversized(true), pool.oversized(false));
-}
-
-/// Trimming a subpool brings it within its limit and leaves the other one alone.
-pub proof fn lemma_trim<T>(pool: Pool<T>, pending: bool)
-    requires
-        is_consistent(pool),
-    ensures
-        !pool.trim(pending).is_over(pending),
-        pool.trim(pending).limits == pool.limits,
-        pool.trim(pending).subpool(!pending) == pool.subpool(!pending),
-        pool.trim(pending).subpool_size(!pending) == pool.subpool_size(!pending),
-        all_oversized(pool.trim(pending)).len() <= all_oversized(pool).len(),
-        is_consistent(pool.trim(pending)),
-    decreases pool.txs.len(),
-{
-    if pool.is_over(pending) {
-        let keys = pool.subpool(pending);
-        if keys.len() == 0 {
-            assert(pool.subpool_size(pending) == 0);
-        }
-        has_victim(pool, keys, pending);
-        let victim = pool.victim(keys, pending);
-        let after = pool.without(set![victim]);
-        assert(after.txs =~= pool.txs.remove(victim));
-        assert forall|key: TxKey| #[trigger] pool.txs.contains_key(key) && key != victim implies after.is_pending(key)
-            == pool.is_pending(key) by {
-            eviction_strands_nothing(pool, pending, key);
-        }
-        assert(after.subpool(!pending) =~= pool.subpool(!pending));
-        lemma_sum_same(
-            pool.subpool(!pending),
-            |key: TxKey| pool.txs[key].tx.size as nat,
-            |key: TxKey| after.txs[key].tx.size as nat,
-        );
-        vstd::set_lib::lemma_len_subset(all_oversized(after), all_oversized(pool));
-        lemma_trim(after, pending);
+        lemma_last(keys, lane, later)
     }
 }
 
@@ -281,36 +254,38 @@ pub proof fn lemma_authorities_with<T>(
     }
 }
 
-pub proof fn lemma_trim_authorities<T>(pool: Pool<T>, pending: bool)
+pub proof fn lemma_discard_authorities<T>(pool: Pool<T>)
     requires
         respects_authorities(pool),
     ensures
-        respects_authorities(pool.trim(pending)),
+        respects_authorities(pool.discard()),
     decreases pool.txs.len(),
 {
-    let victim = pool.victim(pool.subpool(pending), pending);
-    if pool.is_over(pending) && pool.txs.contains_key(victim) {
-        let after = pool.without(set![victim]);
-        assert(after.txs =~= pool.txs.remove(victim));
-        lemma_authorities_within(after, pool);
-        lemma_trim_authorities(after, pending);
+    if let Some(victim) = pool.victim() {
+        if pool.txs.contains_key(victim) {
+            let after = pool.without(set![victim]);
+            assert(after.txs =~= pool.txs.remove(victim));
+            lemma_authorities_within(after, pool);
+            lemma_discard_authorities(after);
+        }
     }
 }
 
-pub proof fn lemma_trim_oversized_authorities<T>(pool: Pool<T>)
-    requires
-        respects_authorities(pool),
+pub proof fn lemma_oversized<T>(pool: Pool<T>)
     ensures
-        respects_authorities(pool.trim_oversized()),
-    decreases pool.txs.len(),
+        pool.oversized().len() == pool.oversized().intersect(pool.subpool(true)).len() + pool.oversized().intersect(
+            pool.subpool(false),
+        ).len(),
+        pool.oversized().intersect(pool.subpool(false)).len() == 0 ==> pool.oversized() == pool.oversized().intersect(
+            pool.subpool(true),
+        ),
 {
-    let pending = pool.oversized(false).len() == 0;
-    let victim = pool.victim(pool.oversized(pending), pending);
-    if pool.oversized(true).len() + pool.oversized(false).len() > pool.limits.max_oversized && pool.txs.contains_key(victim) {
-        let after = pool.without(set![victim]);
-        assert(after.txs =~= pool.txs.remove(victim));
-        lemma_authorities_within(after, pool);
-        lemma_trim_oversized_authorities(after);
+    let pending = pool.oversized().intersect(pool.subpool(true));
+    let queued = pool.oversized().intersect(pool.subpool(false));
+    assert(pool.oversized() =~= pending + queued);
+    vstd::set_lib::lemma_set_disjoint_lens(pending, queued);
+    if queued.len() == 0 {
+        assert(pool.oversized() =~= pending);
     }
 }
 

@@ -18,23 +18,20 @@ pub open spec fn is_consistent<T>(pool: Pool<T>) -> bool {
 
 // Eviction
 
-/// Evicting a pending transaction never leaves another one queued, or the other way around.
-pub proof fn eviction_strands_nothing<T>(
-    pool: Pool<T>,
-    pending: bool,
-    key: TxKey,
-)
+/// Evicting a pending transaction never leaves another one queued, or the other way around, unless
+/// it is evicted for being oversized.
+pub proof fn eviction_strands_nothing<T>(pool: Pool<T>, victim: TxKey, key: TxKey)
     requires
-        pool.subpool(pending).len() > 0,
         is_consistent(pool),
+        pool.oversized().len() <= pool.limits.max_oversized,
+        pool.victim() == Some(victim),
         pool.txs.contains_key(key),
-        key != pool.victim(pool.subpool(pending), pending),
+        key != victim,
     ensures
-        pool.without(set![pool.victim(pool.subpool(pending), pending)]).is_pending(key) == pool.is_pending(key),
+        pool.without(set![victim]).is_pending(key) == pool.is_pending(key),
 {
-    let victim = pool.victim(pool.subpool(pending), pending);
     let after = pool.without(set![victim]);
-    has_victim(pool, pool.subpool(pending), pending);
+    has_victim(pool);
     if let TxKey::Lane(lane, nonce) = key {
         assert(after.txs.contains_key(TxKey::Lane(lane, nonce)));
         assert(pool.txs.contains_key(TxKey::Lane(lane, nonce)));
@@ -57,33 +54,15 @@ pub proof fn eviction_strands_nothing<T>(
     }
 }
 
-/// The pool's oversized transactions, pending or queued.
-pub open spec fn all_oversized<T>(pool: Pool<T>) -> Set<TxKey> {
-    pool.txs.dom().filter(|key: TxKey| pool.txs[key].tx.oversized)
-}
-
-/// The limit of oversized transactions is met by evicting no others.
-pub proof fn trim_oversized_fits<T>(pool: Pool<T>)
+/// The limit of oversized transactions evicts no others.
+pub proof fn only_oversized_are_evicted_for_their_limit<T>(pool: Pool<T>)
     requires
         is_consistent(pool),
+        pool.oversized().len() > pool.limits.max_oversized,
     ensures
-        all_oversized(pool.trim_oversized()).len() <= pool.limits.max_oversized,
-        pool.trim_oversized().limits == pool.limits,
-        is_consistent(pool.trim_oversized()),
-        forall|key: TxKey| #[trigger] pool.txs.contains_key(key) && !pool.txs[key].tx.oversized
-            ==> pool.trim_oversized().txs.contains_key(key),
-    decreases pool.txs.len(),
+        pool.victim() matches Some(victim) && pool.oversized().contains(victim),
 {
-    lemma_oversized(pool);
-    if all_oversized(pool).len() > pool.limits.max_oversized {
-        let pending = pool.oversized(false).len() == 0;
-        let keys = pool.oversized(pending);
-        has_victim(pool, keys, pending);
-        let victim = pool.victim(keys, pending);
-        let after = pool.without(set![victim]);
-        assert(after.txs =~= pool.txs.remove(victim));
-        trim_oversized_fits(after);
-    }
+    has_victim(pool);
 }
 
 /// Discarding brings both subpools and the oversized transactions within their limits.
@@ -93,12 +72,18 @@ pub proof fn discard_fits<T>(pool: Pool<T>)
     ensures
         !pool.discard().is_over(true),
         !pool.discard().is_over(false),
-        all_oversized(pool.discard()).len() <= pool.limits.max_oversized,
+        pool.discard().oversized().len() <= pool.limits.max_oversized,
+    decreases pool.txs.len(),
 {
-    trim_oversized_fits(pool);
-    let pool = pool.trim_oversized();
-    lemma_trim(pool, false);
-    lemma_trim(pool.trim(false), true);
+    has_victim(pool);
+    if let Some(victim) = pool.victim() {
+        let after = pool.without(set![victim]);
+        assert(after.txs =~= pool.txs.remove(victim));
+        discard_fits(after);
+    } else {
+        assert(pool.subpool(true).len() == 0 ==> pool.subpool_size(true) == 0);
+        assert(pool.subpool(false).len() == 0 ==> pool.subpool_size(false) == 0);
+    }
 }
 
 // Building a block
@@ -153,10 +138,7 @@ pub proof fn add_respects_authorities<T>(
     if let Ok(accepted) = pool.accept(lane, nonce, tx, state_nonce) {
         lemma_authorities_within(room, pool);
         lemma_authorities_with(room, TxKey::Lane(lane, nonce), tx);
-        lemma_trim_oversized_authorities(accepted);
-        let kept = accepted.trim_oversized();
-        lemma_trim_authorities(kept, false);
-        lemma_trim_authorities(kept.trim(false), true);
+        lemma_discard_authorities(accepted);
     }
 }
 
@@ -172,10 +154,7 @@ pub proof fn add_expiring_respects_authorities<T>(
 {
     if let Ok(accepted) = pool.accept_expiring(slot, tx) {
         lemma_authorities_with(pool, TxKey::Expiring(slot), tx);
-        lemma_trim_oversized_authorities(accepted);
-        let kept = accepted.trim_oversized();
-        lemma_trim_authorities(kept, false);
-        lemma_trim_authorities(kept.trim(false), true);
+        lemma_discard_authorities(accepted);
     }
 }
 

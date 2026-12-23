@@ -1710,145 +1710,85 @@ impl<
             lists_removed(evicted@, old(self)@, final(self)@),
     {
         let mut evicted = Vec::new();
-        self.trim_oversized(&mut evicted);
-        self.trim(false, &mut evicted, Ghost(old(self)@));
-        self.trim(true, &mut evicted, Ghost(old(self)@));
-        evicted
-    }
-
-    fn trim_oversized(&mut self, evicted: &mut Vec<Arc<Stored<T>>>)
-        requires
-            old(self).wf(),
-            old(evicted)@.len() == 0,
-        ensures
-            final(self).wf(),
-            final(self)@ == old(self)@.trim_oversized(),
-            is_gone(final(evicted)@, old(self)@, final(self)@),
-    {
         loop
             invariant
                 self.wf(),
-                self@.trim_oversized() == old(self)@.trim_oversized(),
+                self@.discard() == old(self)@.discard(),
                 is_gone(evicted@, old(self)@, self@),
             ensures
-                self@.trim_oversized() == self@,
+                self@.discard() == self@,
             decreases self@.txs.len(),
         {
+            let oversized_pending = self.pending.oversized_len();
+            let oversized_queued = self.queued.oversized_len();
             proof {
-                assert(self@.oversized(true) =~= oversized_of(part(self@, true)).dom());
-                assert(self@.oversized(false) =~= oversized_of(part(self@, false)).dom());
+                let oversized = self@.oversized();
+                assert(oversized.intersect(self@.subpool(true)) =~= oversized_of(part(self@, true)).dom());
+                assert(oversized.intersect(self@.subpool(false)) =~= oversized_of(part(self@, false)).dom());
+                lemma_oversized(self@);
             }
-            let pending = self.pending.oversized_len();
-            let queued = self.queued.oversized_len();
-            if pending <= self.limits.max_oversized && queued <= self.limits.max_oversized - pending {
+            let (oversized, pending) = if oversized_pending > self.limits.max_oversized || oversized_queued
+                > self.limits.max_oversized - oversized_pending {
+                (true, oversized_queued == 0)
+            } else if self.is_over(false) {
+                (false, false)
+            } else if self.is_over(true) {
+                (false, true)
+            } else {
                 break ;
-            }
-            let ghost before = self@;
-            self.evict_one(true, queued == 0, evicted, Ghost(old(self)@));
-            assert(before.txs.dom().remove(before.victim(before.oversized(queued == 0), queued == 0)) =~= self@.txs.dom());
-        }
-    }
-
-    /// Adds to evicted, which holds what is gone since start.
-    fn trim(
-        &mut self,
-        pending: bool,
-        evicted: &mut Vec<Arc<Stored<T>>>,
-        Ghost(start): Ghost<Pool<T>>,
-    )
-        requires
-            old(self).wf(),
-            is_gone(old(evicted)@, start, old(self)@),
-        ensures
-            final(self).wf(),
-            final(self)@ == old(self)@.trim(pending),
-            is_gone(final(evicted)@, start, final(self)@),
-    {
-        while self.is_over(pending)
-            invariant
-                self.wf(),
-                self@.trim(pending) == old(self)@.trim(pending),
-                is_gone(evicted@, start, self@),
-            decreases self@.txs.len(),
-        {
-            let ghost before = self@;
-            assert(before.subpool(pending).len() == 0 ==> before.subpool_size(pending) == 0);
-            self.evict_one(false, pending, evicted, Ghost(start));
-            assert(before.txs.dom().remove(before.victim(before.subpool(pending), pending)) =~= self@.txs.dom());
-        }
-    }
-
-    /// Evicts the next transaction of a subpool, or the next oversized one.
-    fn evict_one(
-        &mut self,
-        oversized: bool,
-        pending: bool,
-        evicted: &mut Vec<Arc<Stored<T>>>,
-        Ghost(start): Ghost<Pool<T>>,
-    )
-        requires
-            old(self).wf(),
-            is_gone(old(evicted)@, start, old(self)@),
-            evictable(old(self)@, oversized, pending).len() > 0,
-        ensures
-            final(self).wf(),
-            ({
-                let victim = old(self)@.victim(evictable(old(self)@, oversized, pending), pending);
-                &&& old(self)@.txs.contains_key(victim)
-                &&& final(self)@ == old(self)@.without(set![victim])
-                &&& final(self)@.txs == old(self)@.txs.remove(victim)
-            }),
-            is_gone(final(evicted)@, start, final(self)@),
-    {
-        let ghost keys = evictable(self@, oversized, pending);
-        let subpool = if pending { &self.pending } else { &self.queued };
-        let ghost ranked = ranked(subpool@, oversized);
-        assert(keys =~= ranked.dom());
-        let lowest = subpool.lowest(oversized, Ghost(self.base_fee)).unwrap();
-        assert(self@.is_lowest(lowest, keys)) by {
-            assert forall|other: TxKey| #[trigger] keys.contains(other) && other != lowest implies ranks_below(
-                self@.txs[lowest],
-                self@.txs[other],
-                self@.base_fee,
-            ) by {
-                assert(ranked.contains_key(other) && ranked.contains_key(lowest));
-                assert(ranked[other] == self@.txs[other]);
-                assert(ranked[lowest] == self@.txs[lowest]);
-            }
-        }
-        let victim = match lowest {
-            TxKey::Lane(l, _) if pending => self.last_pending(l, oversized, Ghost(lowest->Lane_1)),
-            _ => lowest,
-        };
-        proof {
-            lemma_victim(self@, keys, lowest, victim, pending);
-        }
-        let ghost previous = keys_of(evicted@);
-        let ghost txs = self@.txs;
-        let gone = self.take(victim);
-        if let Some(gone) = gone {
-            evicted.push(gone);
-        }
-        proof {
-            let keys = keys_of(evicted@);
-            assert(self@.txs =~= txs.remove(victim));
-            assert(keys =~= previous.push(victim));
-            assert(!previous.contains(victim));
-            assert(keys.no_duplicates()) by {
-                assert forall|i: int| 0 <= i < previous.len() implies keys[i] != victim by {
-                    assert(previous.contains(previous[i]));
+            };
+            let ghost from = evict_from(self@);
+            let ghost ranked = ranked(part(self@, pending), oversized);
+            assert(from =~= ranked.dom());
+            assert(from =~= evictable(self@, oversized, pending));
+            let subpool = if pending { &self.pending } else { &self.queued };
+            let Some(lowest) = subpool.lowest(oversized, Ghost(self.base_fee)) else {
+                assert(from.len() == 0);
+                break ;
+            };
+            let victim = match lowest {
+                TxKey::Lane(l, _) if pending => self.last_pending(l, oversized, Ghost(lowest->Lane_1)),
+                _ => lowest,
+            };
+            proof {
+                assert forall|other: TxKey| #[trigger] from.contains(other) && other != lowest implies ranks_below(
+                    self@.txs[lowest],
+                    self@.txs[other],
+                    self@.base_fee,
+                ) by {
+                    assert(ranked.contains_key(other) && ranked.contains_key(lowest));
                 }
+                lemma_victim(self@, lowest, victim);
+                assert(self@.without(set![victim]).txs.dom() =~= self@.txs.dom().remove(victim));
             }
-            assert forall|key: TxKey| #[trigger] keys.contains(key) <==> start.txs.contains_key(key)
-                && !self@.txs.contains_key(key) by {
-                assert(previous.contains(key) || !previous.contains(key));
-                if key == victim {
-                    assert(keys[previous.len() as int] == victim);
-                } else if previous.contains(key) {
-                    assert(keys[previous.index_of(key)] == key);
+            let ghost previous = keys_of(evicted@);
+            let ghost txs = self@.txs;
+            let gone = self.take(victim);
+            if let Some(gone) = gone {
+                evicted.push(gone);
+            }
+            proof {
+                let keys = keys_of(evicted@);
+                assert(self@.txs =~= txs.remove(victim));
+                assert(keys =~= previous.push(victim));
+                assert(!previous.contains(victim));
+                assert(keys.no_duplicates()) by {
+                    assert forall|i: int| 0 <= i < previous.len() implies keys[i] != victim by {
+                        assert(previous.contains(previous[i]));
+                    }
+                }
+                assert forall|key: TxKey| #[trigger] keys.contains(key) <==> old(self)@.txs.contains_key(key)
+                    && !self@.txs.contains_key(key) by {
+                    assert(previous.contains(key) || !previous.contains(key));
+                    if key == victim {
+                        assert(keys[previous.len() as int] == victim);
+                    } else if previous.contains(key) {
+                        assert(keys[previous.index_of(key)] == key);
+                    }
                 }
             }
         }
+        evicted
     }
 
     fn is_over(&self, pending: bool) -> (over: bool)
@@ -1867,7 +1807,7 @@ impl<
             self.wf(),
             evictable(self@, oversized, true).contains(TxKey::Lane(l, nonce)),
         ensures
-            last matches TxKey::Lane(lane, n) && lane == l && self@.is_last(l, n, evictable(self@, oversized, true)),
+            last matches TxKey::Lane(lane, n) && lane == l && is_last(l, n, evictable(self@, oversized, true)),
     {
         let ghost keys = evictable(self@, oversized, true);
         assert(self@.txs.contains_key(TxKey::Lane(l, nonce)));
@@ -2501,13 +2441,12 @@ proof fn lemma_set_nonce<T>(
     }
 }
 
-/// What evict_one picks from.
 spec fn evictable<T>(
     pool: Pool<T>,
     oversized: bool,
     pending: bool,
 ) -> Set<TxKey> {
-    if oversized { pool.oversized(pending) } else { pool.subpool(pending) }
+    if oversized { pool.oversized().intersect(pool.subpool(pending)) } else { pool.subpool(pending) }
 }
 
 spec fn is_gone<T>(
