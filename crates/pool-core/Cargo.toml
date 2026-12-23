@@ -14,6 +14,7 @@ keywords.workspace = true
 publish.workspace = true
 
 [dependencies]
+alloy-primitives.workspace = true
 vstd.workspace = true
 
 [package.metadata.verus]
