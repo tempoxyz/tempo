@@ -115,20 +115,6 @@ impl<
         self.authorities.count(authority)
     }
 
-    pub fn first_blocking(&self, tx: &Tx<T>, freed: Option<&Tx<T>>, max: usize) -> (index: Option<usize>)
-        requires
-            self.wf(),
-            freed matches Some(freed) ==> forall|a: Address| #[trigger] names(*freed, a) ==> named_by(self@, a).len() > 0,
-        ensures
-            match index {
-                Some(i) => i < 4 && blocks_without(self@, *tx, freed, max, i as int) && forall|j: int|
-                    0 <= j < i ==> !blocks_without(self@, *tx, freed, max, j),
-                None => forall|j: int| 0 <= j < 4 ==> !blocks_without(self@, *tx, freed, max, j),
-            },
-    {
-        self.authorities.first_blocking(tx, freed, max)
-    }
-
     pub fn insert(&mut self, stored: &Arc<PooledTx<T>>)
         requires
             old(self).wf(),

@@ -20,6 +20,7 @@ mod lane;
 #[cfg(verus_keep_ghost)]
 mod lemmas;
 mod moves;
+mod newest;
 mod pool;
 #[cfg(verus_keep_ghost)]
 pub mod properties;

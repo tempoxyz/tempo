@@ -76,13 +76,16 @@ pub enum Reject {
     AlreadyImported,
     /// Its nonce is already used on chain.
     StaleNonce,
-    LaneFull,
     /// It doesn't pay enough more than the transaction it would replace.
     Underpriced,
-    /// This authority of the transaction is at its limit.
-    AuthorityFull(Address),
-    /// 2^64 transactions were submitted.
+    /// usize::MAX transactions were submitted, more than which can't be counted.
     OutOfIds,
+    /// Its lane is at its limit, and it is the one that would have to go.
+    LaneFull,
+    /// The same for this authority of the transaction.
+    AuthorityFull(Address),
+    /// The same for the pending or queued transactions.
+    PoolFull,
 }
 
 #[derive(Debug)]
@@ -175,50 +178,6 @@ impl<T> Pool<T> {
 // Adding
 
 impl<T> Pool<T> {
-    /// Adding the transaction would put one of its authorities over the limit.
-    pub open spec fn is_blocked(self, tx: Tx<T>) -> bool {
-        exists|authority: Address| self.blocks(tx, authority)
-    }
-
-    pub open spec fn blocks(self, tx: Tx<T>, authority: Address) -> bool {
-        names(tx, authority) && self.named_by(authority).len() >= self.limits.max_txs_per_authority
-    }
-
-    /// The lane's transactions all wait for this nonce.
-    pub open spec fn fills_gap(self, lane: NonceId, nonce: u64) -> bool {
-        &&& self.nonces.contains_key(lane)
-        &&& forall|n: u64| #[trigger] self.txs.contains_key(TxKey::Lane(lane, n)) ==> n > nonce
-            && !self.is_pending(TxKey::Lane(lane, n))
-    }
-
-    pub open spec fn is_lane_end(self, lane: NonceId, nonce: u64) -> bool {
-        &&& self.txs.contains_key(TxKey::Lane(lane, nonce))
-        &&& forall|n: u64| #[trigger] self.txs.contains_key(TxKey::Lane(lane, n)) ==> n <= nonce
-    }
-
-    pub open spec fn lane_end(self, lane: NonceId) -> u64 {
-        choose|nonce: u64| self.is_lane_end(lane, nonce)
-    }
-
-    /// The transaction that makes room for a new one: the one with the same nonce, or, when the
-    /// lane's next nonce arrives while an authority is at its limit, the end of the waiting lane.
-    pub open spec fn displaced(self, tx: Tx<T>, state_nonce: u64) -> Option<TxKey> {
-        match tx.key {
-            TxKey::Lane(lane, nonce) => {
-                let end = TxKey::Lane(lane, self.lane_end(lane));
-                if self.txs.contains_key(tx.key) {
-                    Some(tx.key)
-                } else if nonce == state_nonce && self.fills_gap(lane, nonce) && self.is_blocked(tx)
-                    && !self.without(set![end]).is_blocked(tx) {
-                    Some(end)
-                } else {
-                    None
-                }
-            },
-            TxKey::Expiring(_) => None,
-        }
-    }
-
     /// The lane's next nonce once this transaction is added: the later of the one it knows and
     /// state_nonce, the one the transaction was validated against, as either can be outdated. But
     /// a transaction below the known nonce only makes sense if a reorg set the lane back. If that
@@ -229,21 +188,6 @@ impl<T> Pool<T> {
             self.nonces[lane]
         } else {
             state_nonce
-        }
-    }
-
-    /// The pool without the displaced transaction, and with the lane's new next nonce.
-    pub open spec fn make_room(self, tx: Tx<T>, state_nonce: u64) -> Self {
-        let rest = match self.displaced(tx, state_nonce) {
-            Some(displaced) => self.without(set![displaced]),
-            None => self,
-        };
-        match tx.key {
-            TxKey::Lane(lane, nonce) => {
-                let next = self.next_nonce(lane, nonce, state_nonce);
-                Pool { nonces: rest.nonces.insert(lane, next), ..rest }
-            },
-            TxKey::Expiring(_) => rest,
         }
     }
 
@@ -259,48 +203,123 @@ impl<T> Pool<T> {
         ((if raised > u128::MAX { u128::MAX as int } else { raised }) + 99) / 100
     }
 
-    /// The pool with the transaction, before any is evicted for the space it takes. state_nonce is
-    /// the lane's next nonce in the state the transaction was validated against, and means nothing
-    /// for an expiring nonce. A full lane accepts only state_nonce, and that includes replacements.
-    pub open spec fn accept(self, tx: Tx<T>, state_nonce: u64) -> Result<Self, Reject> {
-        let room = self.make_room(tx, state_nonce);
+    /// The pool with the transaction, in place of the one with its lane and nonce, whatever the
+    /// limits are. state_nonce is the lane's next nonce in the state the transaction was validated
+    /// against, and means nothing for an expiring nonce.
+    pub open spec fn admit(self, tx: Tx<T>, state_nonce: u64) -> Result<Self, Reject> {
         if self.has_hash(tx.hash) || tx.key is Expiring && self.txs.contains_key(tx.key) {
             Err(Reject::AlreadyImported)
         } else if tx.key matches TxKey::Lane(_, nonce) && nonce < state_nonce {
             Err(Reject::StaleNonce)
-        } else if tx.key matches TxKey::Lane(lane, nonce) && nonce > state_nonce
-            && self.lane(lane).len() >= self.limits.max_txs_per_lane {
-            Err(Reject::LaneFull)
         } else if self.txs.contains_key(tx.key) && self.is_underpriced(tx, self.txs[tx.key].tx) {
             Err(Reject::Underpriced)
-        } else if room.is_blocked(tx) {
-            Err(Reject::AuthorityFull(room.first_blocking(tx)))
-        } else if self.next_id == u64::MAX {
+        } else if self.next_id >= usize::MAX {
             Err(Reject::OutOfIds)
         } else {
-            Ok(room.with(tx))
+            let nonces = match tx.key {
+                TxKey::Lane(lane, nonce) => self.nonces.insert(lane, self.next_nonce(lane, nonce, state_nonce)),
+                TxKey::Expiring(_) => self.nonces,
+            };
+            Ok(Pool { nonces, ..self }.with(tx))
         }
     }
 
-    /// Accept the transaction, then evict until the subpools are within their limits, which can
-    /// evict the transaction itself.
+    /// Admit the transaction, then evict until every limit holds. If that would evict the
+    /// transaction itself, it is rejected and the pool stays as it was.
     pub open spec fn add(self, tx: Tx<T>, state_nonce: u64) -> Result<Self, Reject> {
-        match self.accept(tx, state_nonce) {
-            Ok(accepted) => Ok(accepted.discard()),
+        match self.admit(tx, state_nonce) {
+            Ok(admitted) => admitted.trim(tx),
+            Err(reject) => Err(reject),
+        }
+    }
+}
+
+// Limits
+
+impl<T> Pool<T> {
+    /// Bring the pool within its limits after this transaction was added: first its lane, then
+    /// each of its authorities, then the pending and the queued transactions.
+    pub open spec fn trim(self, new: Tx<T>) -> Result<Self, Reject> {
+        match self.trim_lane(new) {
+            Ok(pool) => match pool.trim_authorities(new, 4) {
+                Ok(pool) if pool.discard().txs.contains_key(new.key) => Ok(pool.discard()),
+                Ok(_) => Err(Reject::PoolFull),
+                Err(reject) => Err(reject),
+            },
             Err(reject) => Err(reject),
         }
     }
 
-    /// The first authority in the transaction's list that is at its limit.
-    pub open spec fn first_blocking(self, tx: Tx<T>) -> Address {
-        let first = choose|i: int| self.is_first_blocking(tx, i);
-        tx.authorities[first]->0
+    pub open spec fn trim_lane(self, new: Tx<T>) -> Result<Self, Reject> {
+        match new.key {
+            TxKey::Lane(lane, _) => self.trim_to(self.limits.max_txs_per_lane, self.lane(lane), new, Reject::LaneFull),
+            TxKey::Expiring(_) => Ok(self),
+        }
     }
 
-    pub open spec fn is_first_blocking(self, tx: Tx<T>, i: int) -> bool {
-        &&& 0 <= i < 4 && tx.authorities[i] is Some && self.blocks(tx, tx.authorities[i]->0)
-        &&& forall|j: int| 0 <= j < i && #[trigger] tx.authorities[j] is Some
-            ==> !self.blocks(tx, tx.authorities[j]->0)
+    /// The first count authorities that the transaction lists.
+    pub open spec fn trim_authorities(self, new: Tx<T>, count: nat) -> Result<Self, Reject>
+        decreases count,
+    {
+        if count == 0 {
+            Ok(self)
+        } else {
+            match self.trim_authorities(new, (count - 1) as nat) {
+                Ok(pool) => match new.authorities[count - 1] {
+                    Some(a) => pool.trim_to(
+                        self.limits.max_txs_per_authority,
+                        pool.named_by(a),
+                        new,
+                        Reject::AuthorityFull(a),
+                    ),
+                    None => Ok(pool),
+                },
+                Err(reject) => Err(reject),
+            }
+        }
+    }
+
+    /// Evict one if there are more than max. That is enough, as only the new one came in.
+    pub open spec fn trim_to(self, max: usize, counted: Set<TxKey>, new: Tx<T>, reject: Reject) -> Result<
+        Self,
+        Reject,
+    > {
+        let surplus = self.surplus(counted, new.key);
+        if counted.len() <= max {
+            Ok(self)
+        } else if surplus != new.key {
+            Ok(self.without(set![surplus]))
+        } else {
+            Err(reject)
+        }
+    }
+
+    /// Which of the counted transactions, one of them new, to evict: the queued one that was
+    /// submitted last. If all are pending, the last one of the new one's lane, as evicting an
+    /// earlier one would strand it. If that isn't counted, the new one itself.
+    pub open spec fn surplus(self, counted: Set<TxKey>, new: TxKey) -> TxKey {
+        let queued = counted.intersect(self.subpool(false));
+        if queued.len() > 0 {
+            choose|key: TxKey| #[trigger] queued.contains(key) && forall|other: TxKey| #[trigger] queued.contains(other)
+                ==> self.txs[other].id <= self.txs[key].id
+        } else if counted.contains(self.last_pending(new)) {
+            self.last_pending(new)
+        } else {
+            new
+        }
+    }
+
+    /// The last pending transaction of this pending one's lane. An expiring nonce one is alone.
+    pub open spec fn last_pending(self, key: TxKey) -> TxKey {
+        match key {
+            TxKey::Lane(lane, _) => {
+                let pending = self.subpool(true);
+                let last = choose|last: u64| #[trigger] pending.contains(TxKey::Lane(lane, last)) && forall|n: u64| #[trigger]
+                    pending.contains(TxKey::Lane(lane, n)) ==> n <= last;
+                TxKey::Lane(lane, last)
+            },
+            TxKey::Expiring(_) => key,
+        }
     }
 }
 
@@ -387,7 +406,7 @@ impl<T> Pool<T> {
         self.subpool(pending).len() > limit.max_txs || self.subpool_size(pending) > limit.max_size
     }
 
-    /// The transaction to evict next, if the pool is over a limit.
+    /// The transaction to evict next, if there are too many pending or queued ones.
     pub open spec fn victim(self) -> Option<TxKey> {
         let from = if self.is_over(false) {
             self.subpool(false)
@@ -401,16 +420,12 @@ impl<T> Pool<T> {
         match lowest {
             _ if from.len() == 0 => None,
             // It would strand later ones of its lane, so evict the last of those instead.
-            TxKey::Lane(lane, _) if self.is_pending(lowest) => {
-                let last = choose|last: u64| #[trigger] from.contains(TxKey::Lane(lane, last)) && forall|n: u64| #[trigger]
-                    from.contains(TxKey::Lane(lane, n)) ==> n <= last;
-                Some(TxKey::Lane(lane, last))
-            },
+            _ if self.is_pending(lowest) => Some(self.last_pending(lowest)),
             _ => Some(lowest),
         }
     }
 
-    /// Evict until the pool is within its limits.
+    /// Evict until neither the pending nor the queued ones are too many.
     pub open spec fn discard(self) -> Self
         decreases self.txs.len() via Self::discard_ends
     {
@@ -522,11 +537,11 @@ impl<T> Candidates<T> {
 
 pub struct Added<T> {
     pub stored: Arc<PooledTx<T>>,
-    /// Like displaced and promoted, this is from before the eviction.
     pub pending: bool,
-    /// The transaction that was displaced, which has the new one's nonce if it was replaced.
-    pub displaced: Option<Arc<PooledTx<T>>>,
-    /// The lane's transactions that went from queued to pending, in nonce order.
+    /// The one that had its lane and nonce.
+    pub replaced: Option<Arc<PooledTx<T>>>,
+    /// The lane's transactions that went from queued to pending before the eviction, in nonce
+    /// order.
     pub promoted: Vec<Arc<PooledTx<T>>>,
     pub evicted: Vec<Arc<PooledTx<T>>>,
 }

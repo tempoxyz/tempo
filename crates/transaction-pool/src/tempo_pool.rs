@@ -700,18 +700,8 @@ where
                 let hardfork = self.reth_pool.validator().validator().active_hardfork();
 
                 let tx = Arc::new(tx);
-                let (added, mut discarded) =
-                    self.aa_2d_pool.write().add(tx, state_nonce, hardfork)?;
+                let (added, discarded) = self.aa_2d_pool.write().add(tx, state_nonce, hardfork)?;
                 let hash = *added.hash();
-                if discarded.iter().any(|tx| *tx.hash() == hash) {
-                    // The insert's own events are skipped, so the transaction it replaced is
-                    // reported as discarded instead.
-                    discarded.extend(added.replaced().cloned());
-                    self.reth_pool
-                        .inner()
-                        .notify_on_transaction_updates(Vec::new(), discarded);
-                    return Err(PoolError::new(hash, PoolErrorKind::DiscardedOnInsert));
-                }
                 if let Some(pending) = added.as_pending() {
                     self.reth_pool.inner().on_new_pending_transaction(pending);
                 }
@@ -3729,7 +3719,7 @@ mod tests {
     }
 
     #[test]
-    fn aa_2d_queued_eviction_rejects_self_and_emits_discarded() {
+    fn aa_2d_queued_eviction_rejects_self_or_emits_discarded() {
         let pool = create_test_pool(create_provider_with_tip());
         *pool.aa_2d_pool.write() = AA2dPool::new(AA2dPoolConfig {
             queued_limit: SubPoolLimit {
@@ -3750,7 +3740,7 @@ mod tests {
 
         let (queued, result) = add_queued(2_000_000_000);
         assert!(result.is_ok());
-        let (self_evicted, result) = add_queued(1_000_000_000);
+        let (rejected, result) = add_queued(1_000_000_000);
         assert!(matches!(
             result.unwrap_err().kind,
             PoolErrorKind::DiscardedOnInsert
@@ -3759,9 +3749,9 @@ mod tests {
         assert!(result.is_ok());
 
         assert!(!pool.contains(&queued));
-        assert!(!pool.contains(&self_evicted));
+        assert!(!pool.contains(&rejected));
         assert!(pool.contains(&displacing));
-        assert_eq!(discarded_hashes(&mut events), [self_evicted, queued]);
+        assert_eq!(discarded_hashes(&mut events), [queued]);
     }
 
     #[test]
@@ -3809,7 +3799,7 @@ mod tests {
     }
 
     #[test]
-    fn aa_2d_self_evicted_replacement_discards_replaced_transaction() {
+    fn aa_2d_replacement_that_does_not_fit_keeps_replaced_transaction() {
         let sender = Address::random();
         let lane_tx = TxBuilder::aa(sender).nonce_key(U256::ONE).nonce(1);
         let replaced = lane_tx.clone().build();
@@ -3825,7 +3815,7 @@ mod tests {
 
         let (replaced, result) = add_aa_2d(&pool, replaced);
         assert!(result.is_ok());
-        // A larger replacement pushes the queued subpool over its size limit and evicts itself.
+        // A larger replacement would push the queued subpool over its size limit.
         let replacement = lane_tx
             .max_fee(40_000_000_000)
             .max_priority_fee(2_000_000_000)
@@ -3837,9 +3827,9 @@ mod tests {
             PoolErrorKind::DiscardedOnInsert
         ));
 
-        assert!(!pool.contains(&replaced));
+        assert!(pool.contains(&replaced));
         assert!(!pool.contains(&replacement));
-        assert_eq!(discarded_hashes(&mut events), [replacement, replaced]);
+        assert!(discarded_hashes(&mut events).is_empty());
     }
 
     /// Adds `tx` with an on-chain nonce of 0 and returns its hash with the insert result.

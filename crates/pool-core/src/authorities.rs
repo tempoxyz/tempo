@@ -1,5 +1,7 @@
 //! How many pooled transactions name each authority.
 
+#[cfg(verus_keep_ghost)]
+use crate::lemmas::lemma_prefix_contains;
 use crate::spec::*;
 use alloy_primitives::Address;
 #[cfg(verus_keep_ghost)]
@@ -86,7 +88,7 @@ pub proof fn lemma_named_by_remove<T>(
 }
 
 /// The authority is among the first listed ones.
-fn is_listed(
+pub fn is_listed(
     authorities: &[Option<Address>; 4],
     first: usize,
     authority: Address,
@@ -150,42 +152,6 @@ impl<T, S: BuildHasher + Default> Authorities<T, S> {
             Some(count) => *count,
             None => 0,
         }
-    }
-
-    /// The first authority of tx that has max transactions left once freed is gone.
-    pub fn first_blocking(&self, tx: &Tx<T>, freed: Option<&Tx<T>>, max: usize) -> (index: Option<usize>)
-        requires
-            self.wf(),
-            freed matches Some(freed) ==> forall|a: Address| #[trigger] names(*freed, a) ==> named_by(self@, a).len() > 0,
-        ensures
-            match index {
-                Some(i) => i < 4 && blocks_without(self@, *tx, freed, max, i as int) && forall|j: int|
-                    0 <= j < i ==> !blocks_without(self@, *tx, freed, max, j),
-                None => forall|j: int| 0 <= j < 4 ==> !blocks_without(self@, *tx, freed, max, j),
-            },
-    {
-        for i in 0..4usize
-            invariant
-                self.wf(),
-                freed matches Some(freed) ==> forall|a: Address| #[trigger] names(*freed, a) ==> named_by(self@, a).len()
-                    > 0,
-                forall|j: int| 0 <= j < i ==> !blocks_without(self@, *tx, freed, max, j),
-        {
-            if let Some(authority) = tx.authorities[i] {
-                let mut count = self.count(&authority);
-                if let Some(freed) = freed {
-                    if is_listed(&freed.authorities, 4, authority) {
-                        assert(names(*freed, authority));
-                        count = count - 1;
-                    }
-                    assert(freed.authorities@.subrange(0, 4) =~= freed.authorities@);
-                }
-                if count >= max {
-                    return Some(i);
-                }
-            }
-        }
-        None
     }
 
     pub fn insert(&mut self, Ghost(key): Ghost<TxKey>, tx: &Tx<T>, Ghost(id): Ghost<u64>)
@@ -307,45 +273,6 @@ impl<T, S> View for Authorities<T, S> {
 
     closed spec fn view(&self) -> Self::V {
         self.txs@
-    }
-}
-
-/// The authority at this index has max transactions left once freed is gone.
-pub open spec fn blocks_without<T>(
-    txs: Map<TxKey, PooledTx<T>>,
-    tx: Tx<T>,
-    freed: Option<&Tx<T>>,
-    max: usize,
-    index: int,
-) -> bool {
-    tx.authorities[index] matches Some(authority) && named_by(txs, authority).len() - (if freed is Some && names(
-        *freed->0,
-        authority,
-    ) {
-        1int
-    } else {
-        0
-    }) >= max
-}
-
-proof fn lemma_prefix_contains<Address>(authorities: Seq<Option<Address>>, i: int)
-    requires
-        0 <= i < authorities.len(),
-    ensures
-        forall|a: Option<Address>| #[trigger] authorities.subrange(0, i + 1).contains(a)
-            <==> authorities.subrange(0, i).contains(a) || a == authorities[i],
-{
-    assert(authorities.subrange(0, i + 1) =~= authorities.subrange(0, i).push(authorities[i]));
-    assert forall|a: Option<Address>| authorities.subrange(0, i).contains(a) || a == authorities[i] implies #[trigger] authorities.subrange(
-        0,
-        i + 1,
-    ).contains(a) by {
-        if authorities.subrange(0, i).contains(a) {
-            let j = authorities.subrange(0, i).index_of(a);
-            assert(authorities.subrange(0, i + 1)[j] == a);
-        } else {
-            assert(authorities.subrange(0, i + 1)[i] == a);
-        }
     }
 }
 

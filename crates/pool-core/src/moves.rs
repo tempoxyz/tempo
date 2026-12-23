@@ -15,7 +15,7 @@ pub open spec fn is_keyed<T>(l: NonceId, txs: Seq<LaneTx<T>>) -> bool {
 }
 
 /// Of the pending transactions of the lane, the one with its next nonce is noted as ready.
-pub open spec fn is_noted<T>(pending: Subpool<T>, l: NonceId, next: u64) -> bool {
+pub open spec fn is_noted<T>(pending: Subpool<T, false>, l: NonceId, next: u64) -> bool {
     forall|n: u64| #[trigger]
         pending.ready().contains(TxKey::Lane(l, n)) <==> n == next && pending@.contains_key(TxKey::Lane(l, n))
 }
@@ -305,8 +305,8 @@ pub open spec fn is_split<T>(
 
 /// Takes a transaction out of its lane and subpool, and queues the ones it leaves stranded.
 pub fn take<T>(
-    pending: &mut Subpool<T>,
-    queued: &mut Subpool<T>,
+    pending: &mut Subpool<T, false>,
+    queued: &mut Subpool<T, true>,
     l: NonceId,
     lane: &mut Lane<T>,
     index: usize,
@@ -668,7 +668,7 @@ pub fn list_range<T>(
 
 /// Changes the lane's next nonce, and which of its pending transactions is noted as ready.
 pub fn point<T>(
-    pending: &mut Subpool<T>,
+    pending: &mut Subpool<T, false>,
     Ghost(l): Ghost<NonceId>,
     lane: &mut Lane<T>,
     next: u64,
@@ -718,8 +718,9 @@ pub fn point<T>(
     lane.nonce = next;
 }
 
-pub open spec fn ids_below<T>(map: Map<TxKey, PooledTx<T>>, id: u64) -> bool {
-    forall|key: TxKey| #[trigger] map.contains_key(key) ==> map[key].id < id
+/// No transaction has this id.
+pub open spec fn is_unused<T>(map: Map<TxKey, PooledTx<T>>, id: u64) -> bool {
+    forall|key: TxKey| #[trigger] map.contains_key(key) ==> map[key].id != id
 }
 
 pub proof fn lemma_ids_shifted<T>(
@@ -742,7 +743,7 @@ pub proof fn lemma_ids_shifted<T>(
         forall|i: int| start <= i < end ==> #[trigger] from_positions(i),
     ensures
         ids_distinct(from_after, to_after),
-        forall|id: u64| #[trigger] ids_below(from, id) && ids_below(to, id) ==> ids_below(from_after, id) && ids_below(
+        forall|id: u64| #[trigger] is_unused(from, id) && is_unused(to, id) ==> is_unused(from_after, id) && is_unused(
             to_after,
             id,
         ),
@@ -763,8 +764,8 @@ pub proof fn lemma_ids_shifted<T>(
 /// Given a lane whose transaction at this position is in neither subpool, and of the others the
 /// ones before from are in pending, puts them all where they belong.
 fn connect<T>(
-    pending: &mut Subpool<T>,
-    queued: &mut Subpool<T>,
+    pending: &mut Subpool<T, false>,
+    queued: &mut Subpool<T, true>,
     l: NonceId,
     lane: &Lane<T>,
     index: usize,
@@ -779,8 +780,8 @@ fn connect<T>(
         index < lane.txs.len(),
         from <= lane.pending,
         is_noted(*old(pending), l, lane.nonce),
-        ids_below(old(pending)@, lane.txs@[index as int].stored.id),
-        ids_below(old(queued)@, lane.txs@[index as int].stored.id),
+        is_unused(old(pending)@, lane.txs@[index as int].stored.id),
+        is_unused(old(queued)@, lane.txs@[index as int].stored.id),
         holds(old(pending)@, l, lane.txs@, |i: int| i != index && 0 <= i < from),
         holds(old(queued)@, l, lane.txs@, |i: int| i != index && from <= i < lane.txs.len()),
     ensures
@@ -835,7 +836,7 @@ fn connect<T>(
             before_end as int,
             queued_0,
         );
-        assert(ids_below(queued_rest, lane.txs@[index as int].stored.id));
+        assert(is_unused(queued_rest, lane.txs@[index as int].stored.id));
         lemma_holds(queued_mid, l, lane.txs@, |i: int| queued_0(i) && !(from <= i < before_end), queued_1);
         lemma_holds(pending_mid, l, lane.txs@, |i: int| pending_0(i) || from <= i < before_end, pending_1);
         lemma_holds_at(queued_mid, l, lane.txs@, queued_1);
@@ -868,7 +869,7 @@ fn connect<T>(
             lane.pending as int,
             queued_1,
         );
-        assert(ids_below(queued_mid, lane.txs@[index as int].stored.id));
+        assert(is_unused(queued_mid, lane.txs@[index as int].stored.id));
         lemma_holds_at(queued@, l, lane.txs@, |i: int| queued_1(i) && !(after_start <= i < lane.pending));
         lemma_holds_at(pending@, l, lane.txs@, |i: int| pending_1(i) || after_start <= i < lane.pending);
         assert(!pending@.contains_key(TxKey::Lane(l, lane.txs@[index as int].nonce)));
@@ -902,8 +903,8 @@ fn connect<T>(
 
 /// Puts a transaction in its lane at this position, and moves the ones it connects to pending.
 pub fn place<T>(
-    pending: &mut Subpool<T>,
-    queued: &mut Subpool<T>,
+    pending: &mut Subpool<T, false>,
+    queued: &mut Subpool<T, true>,
     l: NonceId,
     lane: &mut Lane<T>,
     index: usize,
@@ -916,8 +917,8 @@ pub fn place<T>(
         old(pending).wf(base_fee),
         old(queued).wf(base_fee),
         ids_distinct(old(queued)@, old(pending)@),
-        ids_below(old(pending)@, placed.stored.id),
-        ids_below(old(queued)@, placed.stored.id),
+        is_unused(old(pending)@, placed.stored.id),
+        is_unused(old(queued)@, placed.stored.id),
         placed.stored.tx.key == TxKey::Lane(l, placed.nonce),
         is_noted(*old(pending), l, old(lane).nonce),
         old(lane).wf(),
@@ -1063,8 +1064,8 @@ pub proof fn lemma_positions_insert<T>(
 /// Counts the pending transactions of a lane again after its nonce changed. The subpools reflect
 /// the old count, which is still a lower bound if the nonce was raised.
 pub fn recount<T>(
-    pending: &mut Subpool<T>,
-    queued: &mut Subpool<T>,
+    pending: &mut Subpool<T, false>,
+    queued: &mut Subpool<T, true>,
     l: NonceId,
     lane: &mut Lane<T>,
     raised: bool,

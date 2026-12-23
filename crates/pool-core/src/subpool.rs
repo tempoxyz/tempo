@@ -2,7 +2,8 @@
 
 #[cfg(verus_keep_ghost)]
 use crate::lemmas::*;
-use crate::{lane::*, spec::*};
+use crate::{lane::*, newest::*, spec::*};
+use alloy_primitives::Address;
 use std::{collections::BTreeMap, sync::Arc};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -31,8 +32,10 @@ impl<T> Ranked<T> {
     }
 }
 
-pub struct Subpool<T> {
+pub struct Subpool<T, const QUEUED: bool> {
     pub order: BTreeMap<Rank, Ranked<T>>,
+    /// Only kept for the queued ones.
+    pub newest: Newest<T>,
     pub size: u128,
     pub txs: Ghost<Map<TxKey, PooledTx<T>>>,
     pub ready: Ghost<Set<TxKey>>,
@@ -70,7 +73,7 @@ pub open spec fn is_ranked<T>(
     &&& txs[ranked.stored.tx.key] == *ranked.stored
 }
 
-impl<T> View for Subpool<T> {
+impl<T, const QUEUED: bool> View for Subpool<T, QUEUED> {
     type V = Map<TxKey, PooledTx<T>>;
 
     closed spec fn view(&self) -> Self::V {
@@ -78,7 +81,7 @@ impl<T> View for Subpool<T> {
     }
 }
 
-impl<T> Subpool<T> {
+impl<T, const QUEUED: bool> Subpool<T, QUEUED> {
     pub closed spec fn wf(self, base_fee: u64) -> bool {
         &&& btree_map_inv(&self.order)
         &&& forall|key: TxKey| #[trigger] self@.contains_key(key) ==> {
@@ -88,6 +91,7 @@ impl<T> Subpool<T> {
         &&& forall|r: Rank| #[trigger] self.order@.contains_key(r) ==> self.is_entry(r, base_fee)
         &&& self.order@.len() == self@.len()
         &&& self.size == sum(self@.dom(), size_of(self@))
+        &&& QUEUED ==> self.newest.wf() && self.newest@ == self@
         &&& forall|key: TxKey| #[trigger] self.ready().contains(key) ==> self@.contains_key(key)
     }
 
@@ -103,7 +107,7 @@ impl<T> Subpool<T> {
     }
 }
 
-impl<T> Subpool<T> {
+impl<T, const QUEUED: bool> Subpool<T, QUEUED> {
     pub proof fn lemma_order(self, base_fee: u64)
         requires
             self.wf(base_fee),
@@ -119,12 +123,14 @@ impl<T> Subpool<T> {
     }
 
     pub fn new() -> (subpool: Self)
+        requires
+            is_lawful_order::<Address>(),
         ensures
             forall|base_fee: u64| #[trigger] subpool.wf(base_fee),
             subpool@ == Map::<TxKey, PooledTx<T>>::empty(),
             subpool.ready() == Set::<TxKey>::empty(),
     {
-        Subpool { order: BTreeMap::new(), size: 0, txs: Ghost(Map::empty()), ready: Ghost(Set::empty()) }
+        Subpool { order: BTreeMap::new(), newest: Newest::new(), size: 0, txs: Ghost(Map::empty()), ready: Ghost(Set::empty()) }
     }
 
     pub fn len(&self) -> (len: usize)
@@ -261,6 +267,9 @@ impl<T> Subpool<T> {
             lemma_sum_insert(self@.dom(), size_of(txs), key);
             assert(txs.dom() =~= self@.dom().insert(key));
         }
+        if QUEUED {
+            self.newest.insert(&ranked.stored);
+        }
         self.order.insert(rank, ranked);
         self.size = self.size + size as u128;
         self.txs = Ghost(txs);
@@ -308,6 +317,9 @@ impl<T> Subpool<T> {
             assert(txs.dom() =~= self@.dom().remove(key));
         }
         let ranked = self.order.remove(&rank).unwrap();
+        if QUEUED {
+            self.newest.remove(&ranked.stored);
+        }
         self.size = self.size - size as u128;
         self.txs = Ghost(txs);
         self.ready = Ghost(self.ready@.remove(key));
@@ -344,7 +356,7 @@ impl<T> Subpool<T> {
     }
 
     /// The same transactions, ranked at another base fee.
-    pub fn at(&self, Ghost(old_base_fee): Ghost<u64>, base_fee: u64) -> (subpool: Self)
+    pub fn at(&self, Ghost(old_base_fee): Ghost<u64>, base_fee: u64) -> (subpool: Subpool<T, false>)
         requires
             self.wf(old_base_fee),
             forall|a: TxKey, b: TxKey| #[trigger] self@.contains_key(a) && #[trigger]
@@ -454,18 +466,33 @@ impl<T> Subpool<T> {
                 assert(self.order@.contains_key(*entries[i].0));
             }
         }
-        Subpool { order, size: self.size, txs: Ghost(self@), ready: Ghost(self.ready()) }
+        Subpool { order, newest: Newest::new(), size: self.size, txs: Ghost(self@), ready: Ghost(self.ready()) }
     }
 
-    /// The key of the transaction that ranks below all others.
-    pub fn lowest(&self, Ghost(base_fee): Ghost<u64>) -> (lowest: Option<TxKey>)
+    pub fn set_base_fee(&mut self, Ghost(old_base_fee): Ghost<u64>, base_fee: u64)
+        requires
+            old(self).wf(old_base_fee),
+            forall|a: TxKey, b: TxKey| #[trigger] old(self)@.contains_key(a) && #[trigger]
+                old(self)@.contains_key(b) && old(self)@[a].id == old(self)@[b].id ==> a == b,
+        ensures
+            final(self).wf(base_fee),
+            final(self)@ == old(self)@,
+            final(self).ready() == old(self).ready(),
+    {
+        self.order = self.at(Ghost(old_base_fee), base_fee).order;
+    }
+
+    /// The transaction that ranks below all others.
+    pub fn lowest(&self, Ghost(base_fee): Ghost<u64>) -> (lowest: Option<&Arc<PooledTx<T>>>)
         requires
             self.wf(base_fee),
         ensures
             match lowest {
-                Some(key) => self@.contains_key(key) && forall|other: TxKey| #[trigger]
-                    self@.contains_key(other) && other != key
-                        ==> ranks_below(self@[key], self@[other], base_fee),
+                Some(lowest) => {
+                    &&& self@.contains_key(lowest.tx.key) && self@[lowest.tx.key] == **lowest
+                    &&& forall|other: TxKey| #[trigger] self@.contains_key(other) && other != lowest.tx.key
+                        ==> ranks_below(**lowest, self@[other], base_fee)
+                },
                 None => self@ == Map::<TxKey, PooledTx<T>>::empty(),
             },
     {
@@ -485,10 +512,29 @@ impl<T> Subpool<T> {
                         assert(ranks[0].cmp_spec(&ranks[i]) is Less);
                     }
                 }
-                Some(ranked.stored.tx.key)
+                Some(&ranked.stored)
             },
             None => None,
         }
+    }
+}
+
+impl<T> Subpool<T, true> {
+    /// The one that was submitted last of those that name the authority.
+    pub fn newest(&self, authority: &Address, Ghost(base_fee): Ghost<u64>) -> (newest: Option<TxKey>)
+        requires
+            self.wf(base_fee),
+        ensures
+            match newest {
+                Some(key) => {
+                    &&& self@.contains_key(key) && names(self@[key].tx, *authority)
+                    &&& forall|other: TxKey| #[trigger] self@.contains_key(other) && names(self@[other].tx, *authority)
+                        ==> self@[other].id <= self@[key].id
+                },
+                None => forall|key: TxKey| #[trigger] self@.contains_key(key) ==> !names(self@[key].tx, *authority),
+            },
+    {
+        self.newest.get(authority)
     }
 }
 
@@ -549,9 +595,9 @@ pub open spec fn is_shifted<T>(
 }
 
 /// Moves the lane's transactions from start up to end between the subpools.
-pub fn shift<T>(
-    from: &mut Subpool<T>,
-    to: &mut Subpool<T>,
+pub fn shift<T, const FROM: bool, const TO: bool>(
+    from: &mut Subpool<T, FROM>,
+    to: &mut Subpool<T, TO>,
     lane: NonceId,
     txs: &Vec<LaneTx<T>>,
     start: usize,

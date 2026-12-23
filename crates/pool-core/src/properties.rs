@@ -8,7 +8,8 @@ verus! {
 
 /// Every pool a [PoolCore](crate::PoolCore) can be in satisfies this, by [PoolCore::is_consistent](crate::PoolCore::is_consistent).
 pub open spec fn is_consistent<T>(pool: Pool<T>) -> bool {
-    &&& forall|key: TxKey| #[trigger] pool.txs.contains_key(key) ==> pool.txs[key].tx.key == key
+    &&& forall|key: TxKey| #[trigger] pool.txs.contains_key(key) ==> pool.txs[key].tx.key == key && pool.txs[key].id
+        < pool.next_id
     &&& forall|a: TxKey, b: TxKey| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
         && pool.txs[a].id == pool.txs[b].id ==> a == b
     &&& forall|lane: NonceId, nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(lane, nonce))
@@ -17,7 +18,52 @@ pub open spec fn is_consistent<T>(pool: Pool<T>) -> bool {
         && pool.txs[a].tx.hash == pool.txs[b].tx.hash ==> a == b
 }
 
-// Eviction
+// Limits
+
+pub open spec fn is_within_limits<T>(pool: Pool<T>) -> bool {
+    &&& forall|lane: NonceId| #[trigger] pool.lane(lane).len() <= pool.limits.max_txs_per_lane
+    &&& forall|authority: Address| #[trigger] pool.named_by(authority).len() <= pool.limits.max_txs_per_authority
+    &&& !pool.is_over(true)
+    &&& !pool.is_over(false)
+}
+
+/// Every limit holds after every add. A rejected transaction leaves the pool as it was.
+pub proof fn add_keeps_limits<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
+    requires
+        is_consistent(pool),
+        is_within_limits(pool),
+    ensures
+        pool.add(tx, state_nonce) matches Ok(after) ==> is_within_limits(after),
+{
+    if pool.add(tx, state_nonce) is Ok {
+        let admitted = pool.admit(tx, state_nonce)->Ok_0;
+        lemma_admitted(pool, tx, state_nonce);
+        lemma_trim_lane(admitted, tx);
+        let trimmed = admitted.trim_lane(tx)->Ok_0;
+        lemma_trim_authorities(trimmed, tx, 4);
+        let trimmed = trimmed.trim_authorities(tx, 4)->Ok_0;
+        assert(tx.authorities@.subrange(0, 4) =~= tx.authorities@);
+        discard_fits(trimmed);
+        lemma_discard_within(trimmed);
+        lemma_fewer(trimmed, trimmed.discard());
+    }
+}
+
+/// Every limit holds after every block.
+pub proof fn update_keeps_limits<T>(pool: Pool<T>, nonces: Seq<(NonceId, u64)>)
+    requires
+        is_consistent(pool),
+        is_within_limits(pool),
+    ensures
+        is_within_limits(pool.update(nonces)),
+{
+    lemma_nonces_set(pool, nonces);
+    let after = pool.set_nonces(nonces);
+    discard_fits(after);
+    lemma_discard_within(after);
+    lemma_fewer(pool, after);
+    lemma_fewer(after, after.discard());
+}
 
 /// Evicting a pending transaction never leaves another one queued, or the other way around.
 pub proof fn eviction_strands_nothing<T>(pool: Pool<T>, victim: TxKey, key: TxKey)
@@ -29,28 +75,26 @@ pub proof fn eviction_strands_nothing<T>(pool: Pool<T>, victim: TxKey, key: TxKe
     ensures
         pool.without(set![victim]).is_pending(key) == pool.is_pending(key),
 {
-    let after = pool.without(set![victim]);
     has_victim(pool);
-    if let TxKey::Lane(lane, nonce) = key {
-        assert(after.txs.contains_key(TxKey::Lane(lane, nonce)));
-        assert(pool.txs.contains_key(TxKey::Lane(lane, nonce)));
-        assert(after.nonces[lane] == pool.nonces[lane]);
-        if pool.is_pending(key) {
-            assert forall|n: u64| after.nonces[lane] <= n <= nonce implies #[trigger] after.txs.contains_key(
-                TxKey::Lane(lane, n),
-            ) by {
-                assert(pool.txs.contains_key(TxKey::Lane(lane, n)));
-                assert(pool.subpool(true).contains(TxKey::Lane(lane, nonce)));
-            }
-        }
-        if after.is_pending(key) {
-            assert forall|n: u64| pool.nonces[lane] <= n <= nonce implies #[trigger] pool.txs.contains_key(
-                TxKey::Lane(lane, n),
-            ) by {
-                assert(after.txs.contains_key(TxKey::Lane(lane, n)));
-            }
-        }
-    }
+    lemma_strands_nothing(pool, victim, key);
+}
+
+/// The same for what makes room in a lane or for an authority.
+pub proof fn surplus_strands_nothing<T>(pool: Pool<T>, counted: Set<TxKey>, new: TxKey, key: TxKey)
+    requires
+        is_consistent(pool),
+        counted.subset_of(pool.txs.dom()),
+        pool.surplus(counted, new) != new,
+        pool.is_pending(new),
+        pool.txs.contains_key(new),
+        pool.txs.contains_key(key),
+        key != pool.surplus(counted, new),
+    ensures
+        pool.without(set![pool.surplus(counted, new)]).is_pending(key) == pool.is_pending(key),
+{
+    lemma_surplus_counted(pool, counted, new);
+    lemma_last_pending(pool, new);
+    lemma_strands_nothing(pool, pool.surplus(counted, new), key);
 }
 
 /// Discarding brings both subpools within their limits.
@@ -104,27 +148,6 @@ pub proof fn add_keeps_nonces<T>(
         candidates.add(stored, pool_nonce).nonces.contains_key(lane) == candidates.nonces.contains_key(lane),
         candidates.add(stored, pool_nonce).nonces[lane] == candidates.nonces[lane],
 {
-}
-
-// Adding
-
-/// No authority is ever over its limit.
-pub proof fn add_respects_authorities<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
-    requires
-        respects_authorities(pool),
-    ensures
-        pool.add(tx, state_nonce) matches Ok(after) ==> respects_authorities(after),
-{
-    let room = pool.make_room(tx, state_nonce);
-    if let Ok(accepted) = pool.accept(tx, state_nonce) {
-        lemma_authorities_within(room, pool);
-        lemma_authorities_with(room, tx);
-        lemma_discard_authorities(accepted);
-    }
-}
-
-pub open spec fn respects_authorities<T>(pool: Pool<T>) -> bool {
-    forall|a: Address| #[trigger] pool.named_by(a).len() <= pool.limits.max_txs_per_authority
 }
 
 } // verus!
