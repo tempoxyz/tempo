@@ -271,4 +271,21 @@ mod tests {
             alloy_primitives::address!("0x93a8e30c5df30f7dd9ac949d6fcae577954cf792")
         );
     }
+
+    /// The no_std verifier fits a 128 KiB stack: with `ml-dsa`'s `alloc` feature its key state
+    /// lives on the heap. Without it, one verification needs about 190 KiB of stack.
+    #[cfg(feature = "std")]
+    #[test]
+    fn ml_dsa_verifier_fits_small_stack() {
+        let digest = B256::repeat_byte(0x44);
+        let key = signing_key(11);
+        let (pk, sig) = (public_key(&key), sign(&key, &digest));
+        let valid = std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || verify_with_ml_dsa(&pk, &sig, &digest))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(valid);
+    }
 }
