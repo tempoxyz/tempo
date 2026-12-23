@@ -2,7 +2,7 @@
 
 Usage: python3 mutants.py
 """
-import concurrent.futures, pathlib, re, shutil, subprocess, sys, tempfile
+import concurrent.futures, os, pathlib, queue, re, shutil, subprocess, sys, tempfile
 
 M = [
  ("add keeps an outdated lane nonce", "            if lane.nonce > next {", "            if lane.nonce < next {"),
@@ -69,23 +69,42 @@ M = [
  ("VACUITY: assert(false) after a transaction is added for the builder", "            assert(self.lanes@ =~= lanes.insert(l, turn));\n            lemma_added(", "            assert(false);\n            lemma_added("),
 ]
 
-ROOT = pathlib.Path(__file__).parent
+CRATE = pathlib.Path(__file__).resolve().parent
+WORKSPACE = CRATE.parent.parent
+JOBS = 4
+
+def workspace(path):
+    """A copy of the workspace with only this crate, so that each job builds in its own."""
+    root = (WORKSPACE / "Cargo.toml").read_text()
+    only = re.sub(r"^members = \[.*?^\]", 'members = ["crates/pool-core"]', root, flags=re.M | re.S)
+    (path / "crates").mkdir(parents=True)
+    (path / "Cargo.toml").write_text(only)
+    shutil.copy(WORKSPACE / "Cargo.lock", path)
+    shutil.copytree(CRATE, path / "crates/pool-core")
+    return path
 
 def check(mutant):
     name, a, b = mutant
-    with tempfile.TemporaryDirectory() as copy:
-        shutil.copytree(ROOT, copy, dirs_exist_ok=True)
-        files = {f: f.read_text() for f in pathlib.Path(copy, "src").glob("*.rs")}
+    copy = free.get()
+    try:
+        files = {f: f.read_text() for f in (copy / "crates/pool-core/src").glob("*.rs")}
         hits = [f for f, code in files.items() if a in code]
         if sum(code.count(a) for code in files.values()) != 1:
             return name, "SETUP ERROR: pattern not unique"
         hits[0].write_text(files[hits[0]].replace(a, b))
-        r = subprocess.run([f"{copy}/verify.sh"], capture_output=True, text=True)
+        env = {**os.environ, "CARGO_TARGET_DIR": str(copy / "target")}
+        r = subprocess.run([copy / "crates/pool-core/verify.sh"], capture_output=True, text=True, env=env)
+        hits[0].write_text(files[hits[0]])
+    finally:
+        free.put(copy)
     m = re.search(r"verification results:: \d+ verified, (\d+) errors", r.stdout + r.stderr)
     return name, "did not compile" if not m else "caught" if int(m.group(1)) else "MISSED"
 
 ok = True
-with concurrent.futures.ThreadPoolExecutor(4) as pool:
+free = queue.Queue()
+with tempfile.TemporaryDirectory() as copies, concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
+    for job in range(JOBS):
+        free.put(workspace(pathlib.Path(copies, str(job))))
     for name, verdict in pool.map(check, M):
         print(name, "|", verdict, flush=True)
         ok = ok and verdict == "caught"

@@ -17,6 +17,7 @@ change, read the diff of src/spec.rs.
 - src/best.rs: Best, the transactions of a block being built, in order.
 - src/lane.rs, moves.rs, subpool.rs, index.rs, authorities.rs: the indexes PoolCore is built from.
 - src/lemmas.rs: helper lemmas. Proof only.
+- src/trusted.rs: tells Verus what alloy's B256 and Address are.
 
 ## Proved
 
@@ -40,6 +41,7 @@ The crate has no assume, admit or external_body.
 ## Assumed
 
 - Verus, Z3 and vstd's specifications of the standard library.
+- src/trusted.rs.
 - The lane, account and hash types have lawful Eq and Hash, and the hashers are deterministic.
 - AA2dPool, which is not verified. It has to:
   - pass in the right hash, storage slot, size, fees, authorities and nonces of a transaction,
@@ -50,7 +52,7 @@ The crate has no assume, admit or external_body.
 
 ## Checks
 
-    ./verify.sh              # needs verus on PATH; expects "0 errors"
+    ./verify.sh              # needs cargo-verus on PATH; expects "0 errors"
     python3 mutants.py       # injects bugs one at a time; Verus must reject each
 
 CI runs both when this crate changes. A normal build erases the contracts and proofs.

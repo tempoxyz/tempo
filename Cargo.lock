@@ -14740,6 +14740,7 @@ dependencies = [
 name = "tempo-pool-core"
 version = "1.19.4"
 dependencies = [
+ "alloy-primitives",
  "vstd",
 ]
 

@@ -1,6 +1,7 @@
 //! Facts used by the proofs.
 
 use crate::{properties::*, spec::*};
+use alloy_primitives::Address;
 use vstd::prelude::*;
 
 verus! {
@@ -62,8 +63,8 @@ pub proof fn lemma_sum_bound<K>(keys: Set<K>, value: spec_fn(K) -> nat, bound: n
 }
 
 /// The transaction picked for eviction is the lowest ranked, or the last one of its lane.
-pub proof fn lemma_victim<SequenceId, Address, T>(
-    pool: Pool<SequenceId, Address, T>,
+pub proof fn lemma_victim<SequenceId, T>(
+    pool: Pool<SequenceId, T>,
     keys: Set<TxKey<SequenceId>>,
     lowest: TxKey<SequenceId>,
     victim: TxKey<SequenceId>,
@@ -102,8 +103,8 @@ pub proof fn lemma_victim<SequenceId, Address, T>(
 }
 
 /// There is always one of the transactions to evict.
-pub proof fn has_victim<SequenceId, Address, T>(
-    pool: Pool<SequenceId, Address, T>,
+pub proof fn has_victim<SequenceId, T>(
+    pool: Pool<SequenceId, T>,
     keys: Set<TxKey<SequenceId>>,
     pending: bool,
 )
@@ -126,8 +127,8 @@ pub proof fn has_victim<SequenceId, Address, T>(
     }
 }
 
-pub proof fn lemma_lowest<SequenceId, Address, T>(
-    pool: Pool<SequenceId, Address, T>,
+pub proof fn lemma_lowest<SequenceId, T>(
+    pool: Pool<SequenceId, T>,
     keys: Set<TxKey<SequenceId>>,
 ) -> (lowest: TxKey<SequenceId>)
     requires
@@ -168,8 +169,8 @@ pub proof fn lemma_lowest<SequenceId, Address, T>(
     }
 }
 
-pub proof fn lemma_last<SequenceId, Address, T>(
-    pool: Pool<SequenceId, Address, T>,
+pub proof fn lemma_last<SequenceId, T>(
+    pool: Pool<SequenceId, T>,
     keys: Set<TxKey<SequenceId>>,
     lane: SequenceId,
     nonce: u64,
@@ -188,7 +189,7 @@ pub proof fn lemma_last<SequenceId, Address, T>(
     }
 }
 
-pub proof fn lemma_oversized<SequenceId, Address, T>(pool: Pool<SequenceId, Address, T>)
+pub proof fn lemma_oversized<SequenceId, T>(pool: Pool<SequenceId, T>)
     ensures
         all_oversized(pool).len() == pool.oversized(true).len() + pool.oversized(false).len(),
 {
@@ -197,7 +198,7 @@ pub proof fn lemma_oversized<SequenceId, Address, T>(pool: Pool<SequenceId, Addr
 }
 
 /// Trimming a subpool brings it within its limit and leaves the other one alone.
-pub proof fn lemma_trim<SequenceId, Address, T>(pool: Pool<SequenceId, Address, T>, pending: bool)
+pub proof fn lemma_trim<SequenceId, T>(pool: Pool<SequenceId, T>, pending: bool)
     requires
         is_consistent(pool),
     ensures
@@ -234,9 +235,9 @@ pub proof fn lemma_trim<SequenceId, Address, T>(pool: Pool<SequenceId, Address, 
 }
 
 /// Taking transactions out raises no authority's count.
-pub proof fn lemma_authorities_within<SequenceId, Address, T>(
-    after: Pool<SequenceId, Address, T>,
-    before: Pool<SequenceId, Address, T>,
+pub proof fn lemma_authorities_within<SequenceId, T>(
+    after: Pool<SequenceId, T>,
+    before: Pool<SequenceId, T>,
 )
     requires
         respects_authorities(before),
@@ -252,10 +253,10 @@ pub proof fn lemma_authorities_within<SequenceId, Address, T>(
     }
 }
 
-pub proof fn lemma_authorities_with<SequenceId, Address, T>(
-    room: Pool<SequenceId, Address, T>,
+pub proof fn lemma_authorities_with<SequenceId, T>(
+    room: Pool<SequenceId, T>,
     key: TxKey<SequenceId>,
-    tx: Tx<Address, T>,
+    tx: Tx<T>,
 )
     requires
         respects_authorities(room),
@@ -277,7 +278,7 @@ pub proof fn lemma_authorities_with<SequenceId, Address, T>(
     }
 }
 
-pub proof fn lemma_trim_authorities<SequenceId, Address, T>(pool: Pool<SequenceId, Address, T>, pending: bool)
+pub proof fn lemma_trim_authorities<SequenceId, T>(pool: Pool<SequenceId, T>, pending: bool)
     requires
         respects_authorities(pool),
     ensures
@@ -293,7 +294,7 @@ pub proof fn lemma_trim_authorities<SequenceId, Address, T>(pool: Pool<SequenceI
     }
 }
 
-pub proof fn lemma_trim_oversized_authorities<SequenceId, Address, T>(pool: Pool<SequenceId, Address, T>)
+pub proof fn lemma_trim_oversized_authorities<SequenceId, T>(pool: Pool<SequenceId, T>)
     requires
         respects_authorities(pool),
     ensures

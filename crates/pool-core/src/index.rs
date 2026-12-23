@@ -1,6 +1,7 @@
 //! Finds pooled transactions by hash and by unordered sequence, and counts them per authority.
 
 use crate::{authorities::*, spec::*};
+use alloy_primitives::{Address, B256};
 use std::{
     collections::HashMap,
     hash::{BuildHasher, Hash},
@@ -18,42 +19,41 @@ broadcast use group_hash_axioms;
 #[verifier::reject_recursive_types(S)]
 #[verifier::reject_recursive_types(AddressHasher)]
 #[verifier::reject_recursive_types(TxHasher)]
-pub struct Index<SequenceId, Address, T, S, AddressHasher, TxHasher> {
-    by_hash: HashMap<TxHash, Arc<Stored<SequenceId, Address, T>>, TxHasher>,
-    unordered: HashMap<SequenceId, Arc<Stored<SequenceId, Address, T>>, S>,
-    authorities: Authorities<SequenceId, Address, T, AddressHasher>,
+pub struct Index<SequenceId, T, S, AddressHasher, TxHasher> {
+    by_hash: HashMap<B256, Arc<Stored<SequenceId, T>>, TxHasher>,
+    unordered: HashMap<SequenceId, Arc<Stored<SequenceId, T>>, S>,
+    authorities: Authorities<SequenceId, T, AddressHasher>,
 }
 
-impl<SequenceId, Address, T, S, AddressHasher, TxHasher> View for Index<SequenceId, Address, T, S, AddressHasher, TxHasher> {
-    type V = Map<TxKey<SequenceId>, PooledTx<Address, T>>;
+impl<SequenceId, T, S, AddressHasher, TxHasher> View for Index<SequenceId, T, S, AddressHasher, TxHasher> {
+    type V = Map<TxKey<SequenceId>, PooledTx<T>>;
 
     closed spec fn view(&self) -> Self::V {
         self.authorities@
     }
 }
 
-pub open spec fn hashes_unique<SequenceId, Address, T>(txs: Map<TxKey<SequenceId>, PooledTx<Address, T>>) -> bool {
+pub open spec fn hashes_unique<SequenceId, T>(txs: Map<TxKey<SequenceId>, PooledTx<T>>) -> bool {
     forall|a: TxKey<SequenceId>, b: TxKey<SequenceId>| #[trigger] txs.contains_key(a) && #[trigger] txs.contains_key(b)
         && txs[a].tx.hash == txs[b].tx.hash ==> a == b
 }
 
 impl<
     SequenceId: Copy + Eq + Hash,
-    Address: Copy + Eq + Hash,
     T,
     S: BuildHasher + Default,
     AddressHasher: BuildHasher + Default,
     TxHasher: BuildHasher + Default,
-> Index<SequenceId, Address, T, S, AddressHasher, TxHasher> {
+> Index<SequenceId, T, S, AddressHasher, TxHasher> {
     pub closed spec fn wf(self) -> bool {
         &&& is_lawful_key::<SequenceId>()
-        &&& is_lawful_key::<TxHash>()
+        &&& is_lawful_key::<B256>()
         &&& builds_valid_hashers::<S>()
         &&& builds_valid_hashers::<TxHasher>()
         &&& hash_map_inv(&self.by_hash)
         &&& hash_map_inv(&self.unordered)
         &&& self.authorities.wf()
-        &&& forall|hash: TxHash| #[trigger] self.by_hash@.contains_key(hash) ==> {
+        &&& forall|hash: B256| #[trigger] self.by_hash@.contains_key(hash) ==> {
             let stored = self.by_hash@[hash];
             self@.contains_key(stored.key) && self@[stored.key] == stored.pooled && stored.pooled.tx.hash == hash
         }
@@ -72,13 +72,13 @@ impl<
         requires
             is_lawful_key::<SequenceId>(),
             is_lawful_key::<Address>(),
-            is_lawful_key::<TxHash>(),
+            is_lawful_key::<B256>(),
             builds_valid_hashers::<S>(),
             builds_valid_hashers::<AddressHasher>(),
             builds_valid_hashers::<TxHasher>(),
         ensures
             index.wf(),
-            index@ == Map::<TxKey<SequenceId>, PooledTx<Address, T>>::empty(),
+            index@ == Map::<TxKey<SequenceId>, PooledTx<T>>::empty(),
     {
         Index { by_hash: HashMap::default(), unordered: HashMap::default(), authorities: Authorities::new() }
     }
@@ -91,7 +91,7 @@ impl<
     {
     }
 
-    pub fn get(&self, hash: &TxHash) -> (stored: Option<&Arc<Stored<SequenceId, Address, T>>>)
+    pub fn get(&self, hash: &B256) -> (stored: Option<&Arc<Stored<SequenceId, T>>>)
         requires
             self.wf(),
         ensures
@@ -104,7 +104,7 @@ impl<
         self.by_hash.get(hash)
     }
 
-    pub fn get_unordered(&self, id: &SequenceId) -> (stored: Option<&Arc<Stored<SequenceId, Address, T>>>)
+    pub fn get_unordered(&self, id: &SequenceId) -> (stored: Option<&Arc<Stored<SequenceId, T>>>)
         requires
             self.wf(),
         ensures
@@ -126,7 +126,7 @@ impl<
         self.authorities.count(authority)
     }
 
-    pub fn first_blocking(&self, tx: &Tx<Address, T>, freed: Option<&Tx<Address, T>>, max: usize) -> (index: Option<usize>)
+    pub fn first_blocking(&self, tx: &Tx<T>, freed: Option<&Tx<T>>, max: usize) -> (index: Option<usize>)
         requires
             self.wf(),
             freed matches Some(freed) ==> forall|a: Address| #[trigger] names(*freed, a) ==> named_by(self@, a).len() > 0,
@@ -140,7 +140,7 @@ impl<
         self.authorities.first_blocking(tx, freed, max)
     }
 
-    pub fn insert(&mut self, stored: &Arc<Stored<SequenceId, Address, T>>)
+    pub fn insert(&mut self, stored: &Arc<Stored<SequenceId, T>>)
         requires
             old(self).wf(),
             !old(self)@.contains_key(stored.key),
@@ -158,7 +158,7 @@ impl<
         }
     }
 
-    pub fn remove(&mut self, stored: &Stored<SequenceId, Address, T>)
+    pub fn remove(&mut self, stored: &Stored<SequenceId, T>)
         requires
             old(self).wf(),
             old(self)@.contains_key(stored.key),
@@ -174,7 +174,7 @@ impl<
         }
     }
 
-    pub fn remove_unordered(&mut self, id: &SequenceId) -> (removed: Option<Arc<Stored<SequenceId, Address, T>>>)
+    pub fn remove_unordered(&mut self, id: &SequenceId) -> (removed: Option<Arc<Stored<SequenceId, T>>>)
         requires
             old(self).wf(),
         ensures
