@@ -606,7 +606,7 @@ impl<T> IndexedPool<T> {
             invariant
                 self.wf(),
                 i <= hashes.len(),
-                (self@, contents(removed@)) == start.remove_all(hashes@.take(i as int)),
+                (self@, contents(removed@)) == without_hashes(start, hashes@.take(i as int)),
             decreases hashes.len() - i,
         {
             proof {

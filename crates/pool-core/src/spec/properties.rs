@@ -78,7 +78,7 @@ pub proof fn remove_keeps_valid<T>(pool: Pool<T>, hashes: Seq<B256>)
         is_valid(pool.remove(hashes).0),
 {
     lemma_all_removed(pool, hashes);
-    let after = pool.remove_all(hashes).0;
+    let after = without_hashes(pool, hashes).0;
     lemma_enforce_both(pool, after);
 }
 

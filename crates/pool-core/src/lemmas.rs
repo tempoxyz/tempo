@@ -579,23 +579,38 @@ pub proof fn lemma_all_applied<T>(pool: Pool<T>, changes: Seq<Change>)
     }
 }
 
+/// The pool while remove takes out these transactions, and those it took out.
+pub open spec fn without_hashes<T>(pool: Pool<T>, hashes: Seq<B256>) -> (Pool<T>, Seq<PooledTx<T>>) {
+    hashes.fold_left(
+        (pool, seq![]),
+        |acc: (Pool<T>, Seq<PooledTx<T>>), hash: B256|
+            {
+                let (pool, removed) = acc;
+                match pool.get_by_hash(hash) {
+                    Some(stored) => (pool.without(set![stored.tx.key]), removed.push(stored)),
+                    None => (pool, removed),
+                }
+            },
+    )
+}
+
 pub proof fn lemma_all_removed<T>(pool: Pool<T>, hashes: Seq<B256>)
     requires
         is_consistent(pool),
     ensures
-        is_consistent(pool.remove_all(hashes).0),
-        pool.remove_all(hashes).0.txs.submap_of(pool.txs),
-        pool.remove_all(hashes).0.limits == pool.limits,
+        is_consistent(without_hashes(pool, hashes).0),
+        without_hashes(pool, hashes).0.txs.submap_of(pool.txs),
+        without_hashes(pool, hashes).0.limits == pool.limits,
     decreases hashes.len(),
 {
     reveal_with_fuel(Seq::fold_left, 2);
     if hashes.len() > 0 {
         lemma_all_removed(pool, hashes.drop_last());
-        let before = pool.remove_all(hashes.drop_last()).0;
+        let before = without_hashes(pool, hashes.drop_last()).0;
         if let Some(stored) = before.get_by_hash(hashes.last()) {
             lemma_without_consistent(before, set![stored.tx.key]);
         }
-        lemma_submap(pool.remove_all(hashes).0.txs, before.txs, pool.txs);
+        lemma_submap(without_hashes(pool, hashes).0.txs, before.txs, pool.txs);
     }
 }
 

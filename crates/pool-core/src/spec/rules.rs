@@ -407,10 +407,11 @@ impl<T> Pool<T> {
         (after, UpdatedView { evicted, ..updated })
     }
 
-    /// Take out the transactions with these hashes, in this order. A hash the pool doesn't have
-    /// changes nothing.
-    pub open spec fn remove_all(self, hashes: Seq<B256>) -> (Self, Seq<PooledTx<T>>) {
-        hashes.fold_left(
+    /// Take out the transactions with these hashes, in this order, which queues the ones after them
+    /// in their lanes. A hash the pool doesn't have changes nothing. Then enforce the limits again,
+    /// only now, so that nothing makes room for a transaction that is about to leave too.
+    pub open spec fn remove(self, hashes: Seq<B256>) -> (Self, RemovedView<T>) {
+        let (kept, removed) = hashes.fold_left(
             (self, seq![]),
             |acc: (Self, Seq<PooledTx<T>>), hash: B256|
                 {
@@ -420,13 +421,7 @@ impl<T> Pool<T> {
                         None => (pool, removed),
                     }
                 },
-        )
-    }
-
-    /// Remove the transactions with these hashes, which queues the ones after them in their lanes,
-    /// then enforce the limits again.
-    pub open spec fn remove(self, hashes: Seq<B256>) -> (Self, RemovedView<T>) {
-        let (kept, removed) = self.remove_all(hashes);
+        );
         let (after, evicted) = kept.enforce_subpools();
         (after, RemovedView { removed, evicted })
     }
