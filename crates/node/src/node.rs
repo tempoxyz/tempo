@@ -64,7 +64,6 @@ use tempo_transaction_pool::{
     delayed_pool::{DEFAULT_DELAYED_MAX_COUNT, DelayedPoolConfig},
     ordering::TempoTipOrdering,
     transaction::TempoPooledTransaction,
-    tt_2d_pool::DEFAULT_MAX_TXS_PER_LANE,
     validator::{
         DEFAULT_AA_VALID_AFTER_MAX_SECS, DEFAULT_MAX_TEMPO_AUTHORIZATIONS,
         TempoTransactionValidator,
@@ -94,11 +93,6 @@ pub struct TempoNodeArgs {
     /// Maximum number of authorizations allowed in an AA transaction.
     #[arg(long = "txpool.max-tempo-authorizations", default_value_t = DEFAULT_MAX_TEMPO_AUTHORIZATIONS)]
     pub max_tempo_authorizations: usize,
-
-    /// Maximum pending and queued transactions per regular 2D nonce lane (sender, nonce key).
-    /// The current on-chain nonce is admitted even at capacity to allow gap filling.
-    #[arg(long = "txpool.max-txs-per-lane", default_value_t = DEFAULT_MAX_TXS_PER_LANE)]
-    pub max_txs_per_lane: usize,
 
     /// Maximum number of transactions in the delayed sub-pool, which holds transactions that are
     /// not valid yet outside the pending and queued transactions and their limits.
@@ -163,7 +157,6 @@ impl Default for TempoNodeArgs {
         Self {
             aa_valid_after_max_secs: DEFAULT_AA_VALID_AFTER_MAX_SECS,
             max_tempo_authorizations: DEFAULT_MAX_TEMPO_AUTHORIZATIONS,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
             delayed_max_count: DEFAULT_DELAYED_MAX_COUNT,
             txpool_filter: None,
             builder_state_provider_metrics: false,
@@ -182,7 +175,6 @@ impl TempoNodeArgs {
         TempoPoolBuilder {
             aa_valid_after_max_secs: self.aa_valid_after_max_secs,
             max_tempo_authorizations: self.max_tempo_authorizations,
-            max_txs_per_lane: self.max_txs_per_lane,
             delayed_max_count: self.delayed_max_count,
             address_filter: self.txpool_filter.clone().unwrap_or_default(),
             ..Default::default()
@@ -776,8 +768,6 @@ pub struct TempoPoolBuilder {
     pub aa_valid_after_max_secs: u64,
     /// Maximum number of authorizations allowed in an AA transaction.
     pub max_tempo_authorizations: usize,
-    /// Maximum pending and queued transactions per regular 2D nonce lane.
-    pub max_txs_per_lane: usize,
     /// Maximum number of transactions in the delayed sub-pool.
     pub delayed_max_count: NonZeroUsize,
     /// Whether to skip the FeeAMM liquidity check during pool admission.
@@ -832,7 +822,6 @@ impl TempoPoolBuilder {
             pending_limit: pool_config.pending_limit,
             queued_limit: pool_config.queued_limit,
             max_txs_per_authority: pool_config.max_account_slots,
-            max_txs_per_lane: self.max_txs_per_lane,
         };
         let aa_2d_pool = AA2dPool::new(aa_2d_config);
         let delayed_pool_config = DelayedPoolConfig {
@@ -845,7 +834,6 @@ impl TempoPoolBuilder {
         let Self {
             aa_valid_after_max_secs,
             max_tempo_authorizations,
-            max_txs_per_lane: _,
             delayed_max_count: _,
             disable_fee_amm_check,
             address_filter,
@@ -874,12 +862,6 @@ impl TempoPoolBuilder {
         // The Reth pool only validates and notifies: the 2D nonce pool holds the transactions
         Ok(TempoTransactionPool::new(reth_pool, aa_2d_pool)
             .with_delayed_pool_config(delayed_pool_config))
-    }
-
-    /// Sets the maximum number of transactions per regular 2D nonce lane.
-    pub const fn with_max_txs_per_lane(mut self, max: usize) -> Self {
-        self.max_txs_per_lane = max;
-        self
     }
 
     /// Sets the maximum allowed `valid_after` offset for AA txs.
@@ -980,7 +962,6 @@ impl core::fmt::Debug for TempoPoolBuilder {
         f.debug_struct("TempoPoolBuilder")
             .field("aa_valid_after_max_secs", &self.aa_valid_after_max_secs)
             .field("max_tempo_authorizations", &self.max_tempo_authorizations)
-            .field("max_txs_per_lane", &self.max_txs_per_lane)
             .field("delayed_max_count", &self.delayed_max_count)
             .field("disable_fee_amm_check", &self.disable_fee_amm_check)
             .field("address_filter", &self.address_filter)
@@ -1001,7 +982,6 @@ impl Default for TempoPoolBuilder {
         Self {
             aa_valid_after_max_secs: DEFAULT_AA_VALID_AFTER_MAX_SECS,
             max_tempo_authorizations: DEFAULT_MAX_TEMPO_AUTHORIZATIONS,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
             delayed_max_count: DEFAULT_DELAYED_MAX_COUNT,
             disable_fee_amm_check: false,
             address_filter: AddressFilter::default(),
@@ -1231,29 +1211,6 @@ mod tests {
                 .expect("value is rejected");
             assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
         }
-    }
-
-    #[test]
-    fn lane_limit_cli_reaches_pool_builder() {
-        #[derive(Parser)]
-        struct Args {
-            #[command(flatten)]
-            node: TempoNodeArgs,
-        }
-        let defaults = Args::try_parse_from(["tempo"]).unwrap();
-        assert_eq!(
-            defaults.node.max_txs_per_lane,
-            super::DEFAULT_MAX_TXS_PER_LANE
-        );
-        let args = Args::try_parse_from(["tempo", "--txpool.max-txs-per-lane", "64"]).unwrap();
-        assert_eq!(args.node.pool_builder().max_txs_per_lane, 64);
-        assert_eq!(
-            args.node
-                .pool_builder()
-                .with_max_txs_per_lane(32)
-                .max_txs_per_lane,
-            32
-        );
     }
 
     #[test]

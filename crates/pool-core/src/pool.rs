@@ -562,38 +562,6 @@ proof fn lemma_taken<T>(
     }
 }
 
-proof fn lemma_lane_len<T>(pool: Pool<T>, l: NonceId, lane: Lane<T>)
-    requires
-        lane_matches(pool, l, lane),
-    ensures
-        pool.lane(l).len() == lane.txs.len(),
-{
-    let keys = lane.txs@.map_values(|entry: LaneTx<T>| TxKey::Lane(l, entry.nonce));
-    assert(keys.no_duplicates()) by {
-        assert forall|i: int, j: int| 0 <= i < keys.len() && 0 <= j < keys.len() && i != j implies keys[i] != keys[j] by {
-            if i < j {
-                assert(lane.txs@[i].nonce < lane.txs@[j].nonce);
-            } else {
-                assert(lane.txs@[j].nonce < lane.txs@[i].nonce);
-            }
-        }
-    }
-    assert(keys.to_set() =~= pool.lane(l)) by {
-        assert forall|key: TxKey| #[trigger] pool.lane(l).contains(key) implies keys.to_set().contains(key) by {
-            let n = key->Lane_1;
-            assert(pool.txs.contains_key(TxKey::Lane(l, n)));
-            let i = choose|i: int| 0 <= i < lane.txs.len() && (#[trigger] lane.txs@[i]).nonce == n;
-            assert(keys[i] == key);
-        }
-        assert forall|key: TxKey| #[trigger] keys.to_set().contains(key) implies pool.lane(l).contains(key) by {
-            let i = keys.index_of(key);
-            assert(has_nonce(lane.txs@, lane.txs@[i].nonce));
-            assert(pool.txs.contains_key(TxKey::Lane(l, lane.txs@[i].nonce)));
-        }
-    }
-    keys.unique_seq_to_set();
-}
-
 impl<
     T,
     S: BuildHasher + Default,
@@ -632,22 +600,107 @@ impl<
         pool
     }
 
-    /// Takes a transaction out, which can leave later ones of its lane queued.
-    pub fn remove(&mut self, hash: &B256) -> (removed: Option<Arc<PooledTx<T>>>)
+    /// Takes out the transactions with these hashes, which can leave later ones of their lanes queued.
+    pub fn remove(&mut self, hashes: &[B256]) -> (removed: Removed<T>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            match removed {
-                Some(removed) => {
-                    &&& removed.tx.hash == *hash && old(self)@.has(*removed)
-                    &&& final(self)@ == old(self)@.without(set![removed.tx.key])
-                },
-                None => !old(self)@.has_hash(*hash) && final(self)@ == old(self)@,
-            },
+            final(self)@ == old(self)@.remove(hashes@.to_set()),
+            ({
+                let kept = old(self)@.without(old(self)@.keys_of_hashes(hashes@.to_set()));
+                &&& lists_removed(removed.removed@, old(self)@, kept)
+                &&& lists_removed(removed.evicted@, kept, final(self)@)
+            }),
     {
-        let key = self.index.get(hash)?.tx.key;
-        self.take(key)
+        let mut removed = Vec::with_capacity(hashes.len());
+        let ghost start = self@;
+        let mut i = 0;
+        proof {
+            assert(start.without(start.keys_of_hashes(hashes@.take(0).to_set())).txs =~= start.txs);
+            lemma_lanes_used(start, self.lanes@);
+            assert(start.without(start.keys_of_hashes(hashes@.take(0).to_set())).nonces =~= start.nonces);
+        }
+        while i < hashes.len()
+            invariant
+                self.wf(),
+                i <= hashes.len(),
+                self@ == start.without(start.keys_of_hashes(hashes@.take(i as int).to_set())),
+                is_gone(removed@, start, self@),
+            decreases hashes.len() - i,
+        {
+            proof {
+                self.index.lemma_unique();
+            }
+            let ghost before = self@;
+            let ghost previous = keys_of(removed@);
+            let ghost keys = start.keys_of_hashes(hashes@.take(i as int).to_set());
+            let ghost more = start.keys_of_hashes(hashes@.take(i + 1).to_set());
+            proof {
+                assert(hashes@.take(i + 1) =~= hashes@.take(i as int).push(hashes@[i as int]));
+                assert forall|h: B256| #[trigger] hashes@.take(i + 1).to_set().contains(h) <==> hashes@.take(i as int).to_set().contains(h)
+                    || h == hashes@[i as int] by {
+                    let a = hashes@.take(i as int);
+                    let b = hashes@.take(i + 1);
+                    if a.contains(h) {
+                        assert(b[a.index_of(h)] == h);
+                    }
+                    if b.contains(h) && h != hashes@[i as int] {
+                        assert(a[b.index_of(h)] == h);
+                    }
+                    assert(b[i as int] == hashes@[i as int]);
+                }
+                assert forall|k: TxKey| #[trigger] more.contains(k) <==> keys.contains(k)
+                    || start.txs.contains_key(k) && start.txs[k].tx.hash == hashes@[i as int] by {
+                    assert(hashes@.take(i + 1).to_set().contains(start.txs[k].tx.hash) || true);
+                }
+            }
+            if let Some(stored) = self.index.get(&hashes[i]) {
+                let key = stored.tx.key;
+                if let Some(stored) = self.take(key) {
+                    removed.push(stored);
+                }
+                proof {
+                    assert forall|k: TxKey| #[trigger] more.contains(k) implies keys.insert(key).contains(k) by {
+                        if !keys.contains(k) {
+                            assert(before.txs.contains_key(k));
+                            assert(before.txs[k].tx.hash == before.txs[key].tx.hash);
+                        }
+                    }
+                    assert(more =~= keys.insert(key));
+                    lemma_without_twice(start, keys, key);
+                    let now = keys_of(removed@);
+                    assert(now =~= previous.push(key));
+                    assert(!previous.contains(key));
+                    assert(now.no_duplicates()) by {
+                        assert forall|j: int| 0 <= j < previous.len() implies now[j] != key by {
+                            assert(previous.contains(previous[j]));
+                        }
+                    }
+                    assert forall|k: TxKey| #[trigger] now.contains(k) <==> start.txs.contains_key(k)
+                        && !self@.txs.contains_key(k) by {
+                        assert(previous.contains(k) || !previous.contains(k));
+                        if k == key {
+                            assert(now[previous.len() as int] == key);
+                        } else if previous.contains(k) {
+                            assert(now[previous.index_of(k)] == k);
+                        }
+                    }
+                }
+            } else {
+                assert forall|k: TxKey| #[trigger] more.contains(k) implies keys.contains(k) by {
+                    if !keys.contains(k) {
+                        assert(before.txs.contains_key(k));
+                    }
+                }
+                assert(more =~= keys);
+            }
+            i = i + 1;
+        }
+        assert(hashes@.take(hashes.len() as int) =~= hashes@);
+        let mut evicted = Evicted { txs: Vec::new(), nonces: Vec::new() };
+        self.discard(None, &mut evicted, Ghost(self@));
+        Removed { removed, evicted: evicted.txs }
     }
 
     fn take(&mut self, key: TxKey) -> (removed: Option<Arc<PooledTx<T>>>)
@@ -1339,26 +1392,15 @@ impl<
                 Err(reject) => Err(reject),
             },
     {
-        if let TxKey::Lane(l, _) = &new.tx.key {
-            if self.lane_len(l) > self.limits.max_txs_per_lane {
-                let Some(surplus) = self.lane_surplus(l, new) else {
-                    return Err(Reject::LaneFull);
-                };
-                self.evict(surplus, evicted, Ghost(start));
-            }
-        }
-        let ghost pool = self@;
-        assert(old(self)@.trim_lane(new.tx) == Ok::<_, Reject>(pool));
-        assert(pool.trim_authorities(new.tx, 0) == Ok::<_, Reject>(pool));
+        assert(old(self)@.trim_authorities(new.tx, 0) == Ok::<_, Reject>(old(self)@));
         for i in 0..4usize
             invariant
                 self.wf(),
                 self@.has(**new),
                 new.id + 1 == self@.next_id,
-                self@.limits == pool.limits,
+                self@.limits == old(self)@.limits,
                 is_trimmed(start, self@, *evicted),
-                old(self)@.trim_lane(new.tx) == Ok::<_, Reject>(pool),
-                pool.trim_authorities(new.tx, i as nat) == Ok::<_, Reject>(self@),
+                old(self)@.trim_authorities(new.tx, i as nat) == Ok::<_, Reject>(self@),
         {
             if let Some(authority) = new.tx.authorities[i] {
                 let ghost now = self@;
@@ -1369,10 +1411,10 @@ impl<
                     }
                     let Some(surplus) = self.authority_surplus(&authority, new) else {
                         proof {
-                            assert(pool.trim_authorities(new.tx, (i + 1) as nat) == Err::<Pool<T>, _>(
+                            assert(old(self)@.trim_authorities(new.tx, (i + 1) as nat) == Err::<Pool<T>, _>(
                                 Reject::AuthorityFull(authority),
                             ));
-                            lemma_trim_fails(pool, &new.tx, (i + 1) as nat);
+                            lemma_trim_fails(old(self)@, &new.tx, (i + 1) as nat);
                         }
                         return Err(Reject::AuthorityFull(authority));
                     };
@@ -1381,102 +1423,6 @@ impl<
             }
         }
         if self.discard(Some(new), evicted, Ghost(start)) { Ok(()) } else { Err(Reject::PoolFull) }
-    }
-
-    /// The lane's transaction to evict, or None if it is the new one.
-    fn lane_surplus(&self, l: &NonceId, new: &PooledTx<T>) -> (surplus: Option<TxKey>)
-        requires
-            self.wf(),
-            self@.has(*new),
-            new.id + 1 == self@.next_id,
-            new.tx.key matches TxKey::Lane(lane, _) && lane == *l,
-        ensures
-            match surplus {
-                Some(key) => key != new.tx.key && self@.txs.contains_key(key) && key == self@.surplus(
-                    self@.lane(*l),
-                    new.tx.key,
-                ),
-                None => self@.surplus(self@.lane(*l), new.tx.key) == new.tx.key,
-            },
-    {
-        let ghost counted = self@.lane(*l);
-        assert(counted.contains(new.tx.key));
-        if !self.is_pending(&new.tx.key) {
-            proof {
-                self.lemma_newest(counted, *new);
-            }
-            return None;
-        }
-        if let Some(key) = self.newest_in_lane(l, Ghost(new.tx.key->Lane_1)) {
-            proof {
-                self.lemma_surplus(counted, new.tx.key, key);
-            }
-            return Some(key);
-        }
-        let last = self.last_pending(&new.tx.key);
-        proof {
-            assert(counted.contains(last.tx.key)) by {
-                lemma_last_pending(self@, new.tx.key);
-            }
-            self.lemma_last_surplus(counted, *new, *last);
-        }
-        if last.id == new.id { None } else { Some(last.tx.key) }
-    }
-
-    /// The queued transaction of the lane that was submitted last.
-    fn newest_in_lane(&self, l: &NonceId, Ghost(nonce): Ghost<u64>) -> (newest: Option<TxKey>)
-        requires
-            self.wf(),
-            self@.txs.contains_key(TxKey::Lane(*l, nonce)),
-        ensures
-            is_newest(self@, self@.lane(*l), newest),
-    {
-        let ghost queued = self@.lane(*l).intersect(self@.subpool(false));
-        let lane = self.lanes.get(l).unwrap();
-        proof {
-            assert(lane_matches(self@, *l, *lane));
-            lemma_is_pending(self@, *l, *lane);
-            assert(has_nonce(lane.txs@, nonce));
-            assert forall|i: int| 0 <= i < lane.txs.len() implies self@.txs.contains_key(
-                TxKey::Lane(*l, (#[trigger] lane.txs@[i]).nonce),
-            ) by {
-                assert(has_nonce(lane.txs@, lane.txs@[i].nonce));
-            }
-        }
-        if lane.pending == lane.txs.len() {
-            assert forall|key: TxKey| !#[trigger] queued.contains(key) by {
-                if queued.contains(key) {
-                    assert(key == TxKey::Lane(*l, key->Lane_1));
-                    assert(self@.txs.contains_key(TxKey::Lane(*l, key->Lane_1)));
-                    assert(has_nonce(lane.txs@, key->Lane_1));
-                }
-            }
-            assert(queued =~= Set::empty());
-            return None;
-        }
-        let mut newest = lane.pending;
-        for i in lane.pending..lane.txs.len()
-            invariant
-                lane.pending <= newest < lane.txs.len(),
-                forall|j: int| lane.pending <= j < i ==> (#[trigger] lane.txs@[j]).stored.id <= lane.txs@[newest as int].stored.id,
-        {
-            if lane.txs[i].stored.id > lane.txs[newest].stored.id {
-                newest = i;
-            }
-        }
-        let key = TxKey::Lane(*l, lane.txs[newest].nonce);
-        proof {
-            assert(self@.txs[key] == pooled(lane.txs@[newest as int]));
-            assert forall|other: TxKey| #[trigger] queued.contains(other) implies self@.txs[other].id <= self@.txs[key].id by {
-                let n = other->Lane_1;
-                assert(self@.txs.contains_key(TxKey::Lane(*l, n)));
-                assert(has_nonce(lane.txs@, n));
-                let j = choose|j: int| 0 <= j < lane.txs.len() && (#[trigger] lane.txs@[j]).nonce == n;
-                assert(self@.txs[TxKey::Lane(*l, lane.txs@[j].nonce)] == pooled(lane.txs@[j]));
-            }
-            assert(queued.contains(key));
-        }
-        Some(key)
     }
 
     /// The transaction of this authority to evict, or None if it is the new one.
@@ -2221,34 +2167,6 @@ impl<
         self.base_fee
     }
 
-    pub fn lane_len(&self, l: &NonceId) -> (len: usize)
-        requires
-            self.wf(),
-        ensures
-            len == self@.lane(*l).len(),
-    {
-        match self.lanes.get(l) {
-            Some(lane) => {
-                proof {
-                    assert(lane_matches(self@, *l, *lane));
-                    lemma_lane_len(self@, *l, *lane);
-                }
-                lane.txs.len()
-            },
-            None => {
-                assert(self@.lane(*l) =~= Set::empty()) by {
-                    assert forall|n: u64| !#[trigger] self@.txs.contains_key(TxKey::Lane(*l, n)) by {}
-                    assert forall|key: TxKey| !#[trigger] self@.lane(*l).contains(key) by {
-                        if self@.lane(*l).contains(key) {
-                            assert(self@.txs.contains_key(TxKey::Lane(*l, key->Lane_1)));
-                        }
-                    }
-                }
-                0
-            },
-        }
-    }
-
     /// How many transactions are pending, or queued.
     pub fn len(&self, pending: bool) -> (len: usize)
         requires
@@ -2630,6 +2548,32 @@ proof fn lemma_set_nonce<T>(
             }
         }
     }
+}
+
+proof fn lemma_without_twice<T>(
+    pool: Pool<T>,
+    keys: Set<TxKey>,
+    key: TxKey,
+)
+    ensures
+        pool.without(keys).without(set![key]) == pool.without(keys.insert(key)),
+{
+    let first = pool.without(keys);
+    let twice = first.without(set![key]);
+    let once = pool.without(keys.insert(key));
+    assert(twice.txs =~= once.txs);
+    assert forall|l: NonceId| #[trigger] twice.nonces.contains_key(l) <==> once.nonces.contains_key(l) by {
+        if once.nonces.contains_key(l) {
+            let n = choose|n: u64| #[trigger] once.txs.contains_key(TxKey::Lane(l, n));
+            assert(first.txs.contains_key(TxKey::Lane(l, n)));
+            assert(twice.txs.contains_key(TxKey::Lane(l, n)));
+        }
+        if twice.nonces.contains_key(l) {
+            let n = choose|n: u64| #[trigger] twice.txs.contains_key(TxKey::Lane(l, n));
+            assert(once.txs.contains_key(TxKey::Lane(l, n)));
+        }
+    }
+    assert(twice.nonces =~= once.nonces);
 }
 
 spec fn is_gone<T>(

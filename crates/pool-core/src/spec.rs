@@ -33,7 +33,6 @@ pub struct Limits {
     pub pending: SubPoolLimit,
     pub queued: SubPoolLimit,
     pub max_txs_per_authority: usize,
-    pub max_txs_per_lane: usize,
     /// How many percent more than the transaction it replaces a transaction has to pay.
     pub price_bump: u128,
 }
@@ -80,9 +79,7 @@ pub enum Reject {
     Underpriced,
     /// usize::MAX transactions were submitted, more than which can't be counted.
     OutOfIds,
-    /// Its lane is at its limit, and it is the one that would have to go.
-    LaneFull,
-    /// The same for this authority of the transaction.
+    /// This account it counts against is at its limit, and it is the one that would have to go.
     AuthorityFull(Address),
     /// The same for the pending or queued transactions.
     PoolFull,
@@ -123,10 +120,6 @@ impl<T> Pool<T> {
 
     pub open spec fn subpool_size(self, pending: bool) -> nat {
         sum(self.subpool(pending), |key: TxKey| self.txs[key].tx.size as nat)
-    }
-
-    pub open spec fn lane(self, lane: NonceId) -> Set<TxKey> {
-        self.txs.dom().filter(|key: TxKey| key matches TxKey::Lane(l, _) && l == lane)
     }
 
     pub open spec fn has_hash(self, hash: B256) -> bool {
@@ -237,23 +230,13 @@ impl<T> Pool<T> {
 // Limits
 
 impl<T> Pool<T> {
-    /// Bring the pool within its limits after this transaction was added: first its lane, then
-    /// each of its authorities, then the pending and the queued transactions.
+    /// Bring the pool within its limits after this transaction was added: first each of its
+    /// authorities, then the pending and the queued transactions.
     pub open spec fn trim(self, new: Tx<T>) -> Result<Self, Reject> {
-        match self.trim_lane(new) {
-            Ok(pool) => match pool.trim_authorities(new, 4) {
-                Ok(pool) if pool.discard().txs.contains_key(new.key) => Ok(pool.discard()),
-                Ok(_) => Err(Reject::PoolFull),
-                Err(reject) => Err(reject),
-            },
+        match self.trim_authorities(new, 4) {
+            Ok(pool) if pool.discard().txs.contains_key(new.key) => Ok(pool.discard()),
+            Ok(_) => Err(Reject::PoolFull),
             Err(reject) => Err(reject),
-        }
-    }
-
-    pub open spec fn trim_lane(self, new: Tx<T>) -> Result<Self, Reject> {
-        match new.key {
-            TxKey::Lane(lane, _) => self.trim_to(self.limits.max_txs_per_lane, self.lane(lane), new, Reject::LaneFull),
-            TxKey::Expiring(_) => Ok(self),
         }
     }
 
@@ -266,12 +249,7 @@ impl<T> Pool<T> {
         } else {
             match self.trim_authorities(new, (count - 1) as nat) {
                 Ok(pool) => match new.authorities[count - 1] {
-                    Some(a) => pool.trim_to(
-                        self.limits.max_txs_per_authority,
-                        pool.named_by(a),
-                        new,
-                        Reject::AuthorityFull(a),
-                    ),
+                    Some(authority) => pool.trim_authority(new, authority),
                     None => Ok(pool),
                 },
                 Err(reject) => Err(reject),
@@ -279,18 +257,16 @@ impl<T> Pool<T> {
         }
     }
 
-    /// Evict one if there are more than max. That is enough, as only the new one came in.
-    pub open spec fn trim_to(self, max: usize, counted: Set<TxKey>, new: Tx<T>, reject: Reject) -> Result<
-        Self,
-        Reject,
-    > {
+    /// Evict one if too many name the authority. That is enough, as only the new one came in.
+    pub open spec fn trim_authority(self, new: Tx<T>, authority: Address) -> Result<Self, Reject> {
+        let counted = self.named_by(authority);
         let surplus = self.surplus(counted, new.key);
-        if counted.len() <= max {
+        if counted.len() <= self.limits.max_txs_per_authority {
             Ok(self)
         } else if surplus != new.key {
             Ok(self.without(set![surplus]))
         } else {
-            Err(reject)
+            Err(Reject::AuthorityFull(authority))
         }
     }
 
@@ -360,6 +336,16 @@ impl<T> Pool<T> {
     /// mined can queue or promote others.
     pub open spec fn update(self, nonces: Seq<(NonceId, u64)>) -> Self {
         self.set_nonces(nonces).discard()
+    }
+
+    pub open spec fn keys_of_hashes(self, hashes: Set<B256>) -> Set<TxKey> {
+        self.txs.dom().filter(|key: TxKey| hashes.contains(self.txs[key].tx.hash))
+    }
+
+    /// Remove the transactions with these hashes, then evict what no longer fits: the ones after
+    /// them in their lanes are queued now.
+    pub open spec fn remove(self, hashes: Set<B256>) -> Self {
+        self.without(self.keys_of_hashes(hashes)).discard()
     }
 
     pub open spec fn set_base_fee(self, base_fee: u64) -> Self {
@@ -543,6 +529,15 @@ pub struct Added<T> {
     /// The lane's transactions that went from queued to pending before the eviction, in nonce
     /// order.
     pub promoted: Vec<Arc<PooledTx<T>>>,
+    pub evicted: Vec<Arc<PooledTx<T>>>,
+}
+
+/// What a removal did.
+#[derive(Debug)]
+pub struct Removed<T> {
+    /// Those with the given hashes.
+    pub removed: Vec<Arc<PooledTx<T>>>,
+    /// Those that no longer fit in the pool.
     pub evicted: Vec<Arc<PooledTx<T>>>,
 }
 

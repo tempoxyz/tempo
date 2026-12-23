@@ -376,57 +376,56 @@ impl AA2dPool {
         self.iter().map(|tx| tx.sender_ref())
     }
 
-    /// Removes the transaction from the pool, which leaves the pending ones after it in its lane
-    /// queued.
-    fn remove(&mut self, tx_hash: &TxHash) -> Option<ValidTx> {
-        let removed = self.core.remove(tx_hash)?;
-        Some(transaction_of(&removed).clone())
-    }
-
-    /// Removes the transactions with these hashes from the pool.
+    /// Removes the transactions with these hashes from the pool, which leaves the pending ones
+    /// after them in their lanes queued. Returns them and the ones evicted after.
     pub(crate) fn remove_transactions<'a, I>(
         &mut self,
         tx_hashes: I,
-    ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>
+    ) -> (Vec<ValidTx>, Vec<ValidTx>)
     where
         I: Iterator<Item = &'a TxHash> + 'a,
     {
-        tx_hashes
-            .filter_map(|tx_hash| self.remove(tx_hash))
-            .collect()
+        let removed = self.core.remove(&tx_hashes.copied().collect::<Vec<_>>());
+        if !removed.evicted.is_empty() {
+            self.metrics.inc_removed(removed.evicted.len());
+        }
+        (
+            transactions_of(&removed.removed).collect(),
+            transactions_of(&removed.evicted).collect(),
+        )
     }
 
-    /// Removes and returns all matching transactions and their dependent transactions from the
-    /// pool.
+    /// Like [`Self::remove_transactions`], but also removes the ones after them in their lanes.
     pub(crate) fn remove_transactions_and_descendants<'a, I>(
         &mut self,
         hashes: I,
-    ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>
+    ) -> (Vec<ValidTx>, Vec<ValidTx>)
     where
         I: Iterator<Item = &'a TxHash> + 'a,
     {
-        let mut removed = Vec::new();
+        let mut all = Vec::new();
         for hash in hashes {
-            let Some(key) = self.core.get_by_hash(hash).map(|tx| tx.tx.key) else {
-                continue;
-            };
-            removed.extend(self.remove(hash));
-            if let TxKey::Lane(id, nonce) = key {
+            match self.core.get_by_hash(hash).map(|tx| tx.tx.key) {
                 // From the back, so that no removal moves the ones after it.
-                while let Some(last) = self.core.lane_from(&id, nonce).last() {
-                    let hash = *transaction_of(&last.stored).hash();
-                    removed.extend(self.remove(&hash));
-                }
+                Some(TxKey::Lane(id, nonce)) => all.extend(
+                    self.core
+                        .lane_from(&id, nonce)
+                        .iter()
+                        .rev()
+                        .map(|tx| *transaction_of(&tx.stored).hash()),
+                ),
+                Some(TxKey::Expiring(_)) => all.push(*hash),
+                None => {}
             }
         }
-        removed
+        self.remove_transactions(all.iter())
     }
 
-    /// Removes all transactions from the given sender.
+    /// Like [`Self::remove_transactions`], for all transactions from the given sender.
     pub(crate) fn remove_transactions_by_sender(
         &mut self,
         sender_id: Address,
-    ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
+    ) -> (Vec<ValidTx>, Vec<ValidTx>) {
         let hashes = self
             .iter()
             .filter(|tx| tx.sender() == sender_id)
@@ -561,9 +560,6 @@ impl From<AASequenceId> for NonceId {
 /// This limit prevents a single account from monopolizing pool capacity.
 pub const DEFAULT_MAX_TXS_PER_AUTHORITY: usize = 64;
 
-/// Default maximum number of pending and queued transactions in one regular 2D nonce lane.
-pub const DEFAULT_MAX_TXS_PER_LANE: usize = 1024;
-
 /// Settings for the [`AA2dPoolConfig`]
 #[derive(Debug, Clone)]
 pub struct AA2dPoolConfig {
@@ -577,14 +573,9 @@ pub struct AA2dPoolConfig {
     /// signer, separate fee payer or access key.
     ///
     /// Bounds how many pooled transactions one account can invalidate with a single state
-    /// change (DoS protection). At the limit, the on-chain nonce of a lane whose transactions
-    /// wait behind a gap is still added in place of the lane's highest nonce, if that frees a
-    /// slot for each authority at the limit, to allow gap filling.
+    /// change (DoS protection). At the limit, a pending transaction is still added in place of
+    /// a queued one, to allow gap filling.
     pub max_txs_per_authority: usize,
-    /// Admission limit for pending plus queued transactions per `(sender, nonce_key)` lane.
-    /// The current on-chain nonce is admitted even at capacity to allow gap filling.
-    /// Expiring nonce transactions are independent and do not use this limit.
-    pub max_txs_per_lane: usize,
 }
 
 impl Default for AA2dPoolConfig {
@@ -594,7 +585,6 @@ impl Default for AA2dPoolConfig {
             pending_limit: SubPoolLimit::default(),
             queued_limit: SubPoolLimit::default(),
             max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
         }
     }
 }
@@ -609,7 +599,6 @@ impl AA2dPoolConfig {
             pending: limit(&self.pending_limit),
             queued: limit(&self.queued_limit),
             max_txs_per_authority: self.max_txs_per_authority,
-            max_txs_per_lane: self.max_txs_per_lane,
             price_bump: self.price_bump_config.default_price_bump,
         }
     }
@@ -661,7 +650,6 @@ fn rejection(
                 state: on_chain_nonce,
             }),
         ),
-        Reject::LaneFull => PoolErrorKind::SpammerExceededCapacity(transaction.sender()),
         Reject::Underpriced => PoolErrorKind::ReplacementUnderpriced,
         Reject::AuthorityFull(authority) => PoolErrorKind::SpammerExceededCapacity(authority),
         Reject::PoolFull | Reject::OutOfIds => PoolErrorKind::DiscardedOnInsert,
@@ -1534,7 +1522,7 @@ mod tests {
         );
 
         // Remove tx1 (creates a gap)
-        let removed = pool.remove_transactions([&tx1_hash].into_iter());
+        let (removed, _) = pool.remove_transactions([&tx1_hash].into_iter());
         assert_eq!(removed.len(), 1, "Should remove tx1");
 
         // Verify tx1 is removed from pool
@@ -1913,7 +1901,7 @@ mod tests {
         // Remove nonce 2 from the middle
         let tx2_id = AA2dTransactionId::new(seq_id, 2);
         let tx2_hash = *pool.by_id().remove(&tx2_id).unwrap().transaction.hash();
-        let removed = pool.remove_transactions([&tx2_hash].into_iter());
+        let (removed, _) = pool.remove_transactions([&tx2_hash].into_iter());
         assert_eq!(removed.len(), 1, "Should remove transaction");
 
         let (pending_count, queued_count) = pool.pending_and_queued_txn_count();
@@ -2960,7 +2948,7 @@ mod tests {
         )
         .unwrap();
 
-        let removed = pool.remove_transactions_by_sender(sender1);
+        let (removed, _) = pool.remove_transactions_by_sender(sender1);
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].sender(), sender1);
 
@@ -3001,7 +2989,7 @@ mod tests {
         .unwrap();
 
         // Remove tx0 and its descendants (tx1, tx2)
-        let removed = pool.remove_transactions_and_descendants([&tx0_hash].into_iter());
+        let (removed, _) = pool.remove_transactions_and_descendants([&tx0_hash].into_iter());
         assert_eq!(removed.len(), 3);
 
         let (pending, queued) = pool.pending_and_queued_txn_count();
@@ -3129,13 +3117,13 @@ mod tests {
         let random_hash = B256::random();
         let random_sender = Address::random();
 
-        let removed = pool.remove_transactions([&random_hash].into_iter());
+        let (removed, _) = pool.remove_transactions([&random_hash].into_iter());
         assert!(removed.is_empty());
 
-        let removed = pool.remove_transactions_by_sender(random_sender);
+        let (removed, _) = pool.remove_transactions_by_sender(random_sender);
         assert!(removed.is_empty());
 
-        let removed = pool.remove_transactions_and_descendants([&random_hash].into_iter());
+        let (removed, _) = pool.remove_transactions_and_descendants([&random_hash].into_iter());
         assert!(removed.is_empty());
 
         pool.assert_invariants();
@@ -3281,7 +3269,6 @@ mod tests {
                 max_size: usize::MAX,
             },
             max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
         };
         let mut pool = AA2dPool::new(config);
 
@@ -3420,11 +3407,11 @@ mod tests {
             (root_size + child_size, 0)
         );
 
-        let removed = pool.remove_transactions(std::iter::once(&root_hash));
+        let (removed, _) = pool.remove_transactions(std::iter::once(&root_hash));
         assert_eq!(removed.len(), 1);
         assert_eq!(pool.pending_and_queued_txn_size(), (0, child_size));
 
-        let removed = pool.remove_transactions(std::iter::once(&child_hash));
+        let (removed, _) = pool.remove_transactions(std::iter::once(&child_hash));
         assert_eq!(removed.len(), 1);
         assert_eq!(pool.pending_and_queued_txn_size(), (0, 0));
         pool.assert_invariants();
@@ -3477,7 +3464,6 @@ mod tests {
                 max_size: usize::MAX,
             },
             max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
         };
         let mut pool = AA2dPool::new(config);
         let sender = Address::random();
@@ -3531,7 +3517,6 @@ mod tests {
                 max_size: usize::MAX,
             },
             max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
         };
         let mut pool = AA2dPool::new(config);
 
@@ -3572,7 +3557,6 @@ mod tests {
                 max_size: usize::MAX,
             },
             max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
         };
         let mut pool = AA2dPool::new(config);
 
@@ -3609,7 +3593,6 @@ mod tests {
                 max_size: usize::MAX,
             },
             max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
         };
         let mut pool = AA2dPool::new(config);
 
@@ -3645,7 +3628,6 @@ mod tests {
                 max_size: usize::MAX,
             },
             max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
         };
         let mut pool = AA2dPool::new(config);
         let max_fee = 30_000_000_000u128;
@@ -3726,7 +3708,6 @@ mod tests {
                 max_size: usize::MAX,
             },
             max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
         };
         let mut pool = AA2dPool::new(config);
         let max_fee = 30_000_000_000u128;
@@ -3807,7 +3788,6 @@ mod tests {
                 max_size: usize::MAX,
             },
             max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
         };
         let mut pool = AA2dPool::new(config);
 
@@ -3867,7 +3847,6 @@ mod tests {
                 max_size: usize::MAX,
             },
             max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
         };
         let mut pool = AA2dPool::new(config);
 
@@ -3971,7 +3950,6 @@ mod tests {
                 max_size: usize::MAX,
             },
             max_txs_per_authority: 3,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
         };
         let mut pool = AA2dPool::new(config);
         let sender = Address::random();
@@ -4032,7 +4010,6 @@ mod tests {
                 max_size: usize::MAX,
             },
             max_txs_per_authority: 2,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
         };
         let mut pool = AA2dPool::new(config);
         let sender = Address::random();
@@ -4085,7 +4062,6 @@ mod tests {
                 max_size: usize::MAX,
             },
             max_txs_per_authority: 2,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
         };
         let mut pool = AA2dPool::new(config);
         let sender = Address::random();
@@ -4132,9 +4108,9 @@ mod tests {
     }
 
     #[test]
-    fn lane_limit_evicts_the_end_of_the_lane_for_on_chain_nonce() {
+    fn full_sender_evicts_the_end_of_the_lane_for_on_chain_nonce() {
         let mut pool = AA2dPool::new(AA2dPoolConfig {
-            max_txs_per_lane: 3,
+            max_txs_per_authority: 3,
             ..Default::default()
         });
         let sender = Address::random();
@@ -4173,7 +4149,7 @@ mod tests {
         assert_eq!(pending.promoted.len(), 3);
         assert_eq!(pending.discarded.len(), 1);
         assert_eq!(*pending.discarded[0].hash(), hashes[2]);
-        assert_eq!(pool.core.lane_len(&seq_id.into()), 3);
+        assert_eq!(pool.by_id().len(), 3);
         assert_eq!(pool.pending_and_queued_txn_count(), (3, 0));
         pool.assert_invariants();
 
@@ -4185,7 +4161,7 @@ mod tests {
         let replacement = pool
             .add_transaction(make_tx(0, 2_000_000_000), 0, TempoHardfork::T1)
             .unwrap();
-        assert_eq!(pool.core.lane_len(&seq_id.into()), 3);
+        assert_eq!(pool.by_id().len(), 3);
         assert!(
             pool.add_transaction(make_tx(3, 1_000_000_000), 0, TempoHardfork::T1)
                 .is_err()
@@ -4196,50 +4172,7 @@ mod tests {
         pool.assert_invariants();
 
         pool.on_nonce_changes(HashMap::from_iter([(seq_id, 5)]));
-        assert_eq!(pool.core.lane_len(&seq_id.into()), 0);
-        pool.assert_invariants();
-    }
-
-    #[test]
-    fn lane_limit_is_scoped_to_sender_and_nonce_key() {
-        let mut pool = AA2dPool::new(AA2dPoolConfig {
-            max_txs_per_lane: 1,
-            ..Default::default()
-        });
-        let sender = Address::random();
-        for (sender, key) in [(sender, 1), (sender, 2), (Address::random(), 1)] {
-            let tx = TxBuilder::aa(sender).nonce_key(U256::from(key)).build();
-            pool.add_transaction(
-                Arc::new(wrap_valid_tx(tx, TransactionOrigin::External)),
-                0,
-                TempoHardfork::T1,
-            )
-            .unwrap();
-        }
-        assert_eq!(pool.by_id().len(), 3);
-        pool.assert_invariants();
-    }
-
-    #[test]
-    fn zero_lane_limit_does_not_limit_expiring_nonces() {
-        let mut pool = AA2dPool::new(AA2dPoolConfig {
-            max_txs_per_lane: 0,
-            ..Default::default()
-        });
-        let sender = Address::random();
-        for key in [U256::ONE, U256::MAX] {
-            let tx = TxBuilder::aa(sender)
-                .nonce_key(key)
-                .nonce(u64::from(key != U256::MAX))
-                .build();
-            let result = pool.add_transaction(
-                Arc::new(wrap_valid_tx(tx, TransactionOrigin::External)),
-                0,
-                TempoHardfork::T1,
-            );
-            assert_eq!(result.is_ok(), key == U256::MAX);
-        }
-        assert!(pool.by_id().is_empty());
+        assert_eq!(pool.by_id().len(), 0);
         pool.assert_invariants();
     }
 
@@ -4257,7 +4190,6 @@ mod tests {
                 max_size: usize::MAX,
             },
             max_txs_per_authority: 2,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
         };
         let mut pool = AA2dPool::new(config);
         let sender = Address::random();
@@ -4470,7 +4402,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(pool.remove_transactions([&first_hash].into_iter()).len(), 1);
+        assert_eq!(
+            pool.remove_transactions([&first_hash].into_iter()).0.len(),
+            1
+        );
         add_expiring(&mut pool, sponsored()).unwrap();
         assert_eq!(pool.core.named_by(&fee_payer.address()), 2);
         pool.assert_invariants();
@@ -5677,7 +5612,7 @@ mod tests {
 
         // Step 2: Remove tx6 to create a gap at nonce 6
         // Pool now has: [5, _, 7, 8] where _ is the gap
-        let removed = pool.remove_transactions(std::iter::once(&tx6_hash));
+        let (removed, _) = pool.remove_transactions(std::iter::once(&tx6_hash));
         assert_eq!(removed.len(), 1, "Should remove exactly tx6");
 
         // Step 3: Trigger nonce change processing to re-evaluate pending status
@@ -5853,7 +5788,7 @@ mod tests {
         pool.assert_invariants();
 
         // Simulate block mining: remove by tx_hash
-        let removed = pool.remove_transactions(std::iter::once(&tx_hash));
+        let (removed, _) = pool.remove_transactions(std::iter::once(&tx_hash));
         assert_eq!(removed.len(), 1, "should remove the tx by its tx_hash");
         assert_eq!(*removed[0].hash(), tx_hash);
 
@@ -6330,7 +6265,7 @@ mod tests {
         assert_expiring_eviction_index_len(&pool, 2);
 
         // Remove one via hash
-        let removed = pool.remove_transactions(std::iter::once(&tx1_hash));
+        let (removed, _) = pool.remove_transactions(std::iter::once(&tx1_hash));
         assert_eq!(removed.len(), 1, "Should remove exactly 1 transaction");
 
         // Verify pending count decremented
@@ -6372,7 +6307,7 @@ mod tests {
         assert_expiring_eviction_index_contains(&pool, expiring_hash);
 
         // Remove via remove_transactions (uses remove_transaction_by_hash_no_demote)
-        let removed = pool.remove_transactions(std::iter::once(&tx_hash));
+        let (removed, _) = pool.remove_transactions(std::iter::once(&tx_hash));
         assert_eq!(removed.len(), 1);
 
         let (pending, _) = pool.pending_and_queued_txn_count();
@@ -6410,7 +6345,7 @@ mod tests {
         assert_expiring_eviction_index_len(&pool, 2);
 
         // Remove via remove_transactions_by_sender
-        let removed = pool.remove_transactions_by_sender(sender);
+        let (removed, _) = pool.remove_transactions_by_sender(sender);
         assert_eq!(removed.len(), 2);
 
         let (pending, _) = pool.pending_and_queued_txn_count();
@@ -6431,7 +6366,6 @@ mod tests {
                 max_size: usize::MAX,
             },
             max_txs_per_authority: 1,
-            max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
         };
         let mut pool = AA2dPool::new(config);
         let sender = Address::random();

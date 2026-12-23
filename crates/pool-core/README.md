@@ -29,7 +29,7 @@ other one ranks below, and returns none only if none is ready.
 
 About the specification itself:
 
-- Every limit (pending, queued, per lane, per authority) holds after every add and update.
+- Every limit (pending, queued, per authority) holds after every operation.
 - Evicting never makes a pending transaction queued.
 - After a transaction of a lane, a block builder can only take the lane's next nonce.
 - A transaction that arrives while a block is built never changes the next nonce of a lane that

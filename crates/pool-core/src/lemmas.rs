@@ -315,16 +315,11 @@ pub proof fn lemma_fewer<T>(before: Pool<T>, after: Pool<T>)
     requires
         after.txs.submap_of(before.txs),
     ensures
-        forall|l: NonceId| #[trigger] after.lane(l).len() <= before.lane(l).len(),
         forall|a: Address| #[trigger] after.named_by(a).len() <= before.named_by(a).len(),
 {
     assert forall|key: TxKey| #[trigger] after.txs.contains_key(key) implies before.txs.contains_key(key)
         && before.txs[key] == after.txs[key] by {
         assert(after.txs.dom().contains(key));
-    }
-    assert forall|l: NonceId| #[trigger] after.lane(l).len() <= before.lane(l).len() by {
-        assert(after.lane(l).subset_of(before.lane(l)));
-        vstd::set_lib::lemma_len_subset(after.lane(l), before.lane(l));
     }
     assert forall|a: Address| #[trigger] after.named_by(a).len() <= before.named_by(a).len() by {
         assert(after.named_by(a).subset_of(before.named_by(a)));
@@ -332,15 +327,10 @@ pub proof fn lemma_fewer<T>(before: Pool<T>, after: Pool<T>)
     }
 }
 
-/// The lanes and authorities of a transaction are at most one over the limit, and the others
+/// The authorities of a transaction are at most one over the limit, and the others
 /// within it. The first count authorities of the transaction are within it too.
-pub open spec fn is_one_over<T>(pool: Pool<T>, new: Tx<T>, lane_fits: bool, count: int) -> bool {
-    &&& forall|l: NonceId| #[trigger] pool.lane(l).len() <= pool.limits.max_txs_per_lane + if !lane_fits && (new.key matches TxKey::Lane(lane, _) && lane == l) {
-        1int
-    } else {
-        0
-    }
-    &&& forall|a: Address| #[trigger] pool.named_by(a).len() <= pool.limits.max_txs_per_authority + if names(new, a)
+pub open spec fn is_one_over<T>(pool: Pool<T>, new: Tx<T>, count: int) -> bool {
+    forall|a: Address| #[trigger] pool.named_by(a).len() <= pool.limits.max_txs_per_authority + if names(new, a)
         && !new.authorities@.subrange(0, count).contains(Some(a)) {
         1int
     } else {
@@ -364,27 +354,13 @@ pub proof fn lemma_admitted<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
         pool.admit(tx, state_nonce) is Ok,
     ensures
         is_consistent(pool.admit(tx, state_nonce)->Ok_0),
-        is_one_over(pool.admit(tx, state_nonce)->Ok_0, tx, false, 0),
+        is_one_over(pool.admit(tx, state_nonce)->Ok_0, tx, 0),
 {
     let after = pool.admit(tx, state_nonce)->Ok_0;
     assert forall|key: TxKey| #[trigger] pool.txs.contains_key(key) implies pool.txs[key].tx.hash != tx.hash by {
         assert(!pool.has_hash(tx.hash));
     }
     assert(tx.authorities@.subrange(0, 0) =~= Seq::empty());
-    assert forall|l: NonceId| #[trigger] after.lane(l).len() <= pool.limits.max_txs_per_lane + if (tx.key matches TxKey::Lane(lane, _) && lane == l) {
-        1int
-    } else {
-        0
-    } by {
-        let allowed = if (tx.key matches TxKey::Lane(lane, _) && lane == l) {
-            pool.lane(l).insert(tx.key)
-        } else {
-            pool.lane(l)
-        };
-        assert(pool.lane(l).len() <= pool.limits.max_txs_per_lane);
-        assert(after.lane(l).subset_of(allowed));
-        vstd::set_lib::lemma_len_subset(after.lane(l), allowed);
-    }
     assert forall|a: Address| #[trigger] after.named_by(a).len() <= pool.limits.max_txs_per_authority + if names(tx, a) {
         1int
     } else {
@@ -397,37 +373,15 @@ pub proof fn lemma_admitted<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
     }
 }
 
-pub proof fn lemma_trim_lane<T>(pool: Pool<T>, new: Tx<T>)
-    requires
-        is_consistent(pool),
-        is_one_over(pool, new, false, 0),
-        pool.trim_lane(new) is Ok,
-    ensures
-        is_consistent(pool.trim_lane(new)->Ok_0),
-        is_one_over(pool.trim_lane(new)->Ok_0, new, true, 0),
-{
-    let after = pool.trim_lane(new)->Ok_0;
-    if let TxKey::Lane(l, _) = new.key {
-        let counted = pool.lane(l);
-        if counted.len() > pool.limits.max_txs_per_lane {
-            let surplus = pool.surplus(counted, new.key);
-            lemma_surplus_counted(pool, counted, new.key);
-            lemma_without_consistent(pool, set![surplus]);
-            lemma_fewer(pool, after);
-            assert(after.lane(l) =~= counted.remove(surplus));
-        }
-    }
-}
-
 pub proof fn lemma_trim_authorities<T>(pool: Pool<T>, new: Tx<T>, count: nat)
     requires
         is_consistent(pool),
-        is_one_over(pool, new, true, 0),
+        is_one_over(pool, new, 0),
         count <= 4,
         pool.trim_authorities(new, count) is Ok,
     ensures
         is_consistent(pool.trim_authorities(new, count)->Ok_0),
-        is_one_over(pool.trim_authorities(new, count)->Ok_0, new, true, count as int),
+        is_one_over(pool.trim_authorities(new, count)->Ok_0, new, count as int),
         pool.trim_authorities(new, count)->Ok_0.limits == pool.limits,
     decreases count,
 {

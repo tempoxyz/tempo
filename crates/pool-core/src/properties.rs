@@ -1,7 +1,7 @@
 //! What follows from the specification. Only the statements matter for a review, not the proofs.
 
 use crate::{lemmas::*, spec::*};
-use alloy_primitives::Address;
+use alloy_primitives::{Address, B256};
 use vstd::prelude::*;
 
 verus! {
@@ -21,7 +21,6 @@ pub open spec fn is_consistent<T>(pool: Pool<T>) -> bool {
 // Limits
 
 pub open spec fn is_within_limits<T>(pool: Pool<T>) -> bool {
-    &&& forall|lane: NonceId| #[trigger] pool.lane(lane).len() <= pool.limits.max_txs_per_lane
     &&& forall|authority: Address| #[trigger] pool.named_by(authority).len() <= pool.limits.max_txs_per_authority
     &&& !pool.is_over(true)
     &&& !pool.is_over(false)
@@ -38,10 +37,8 @@ pub proof fn add_keeps_limits<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
     if pool.add(tx, state_nonce) is Ok {
         let admitted = pool.admit(tx, state_nonce)->Ok_0;
         lemma_admitted(pool, tx, state_nonce);
-        lemma_trim_lane(admitted, tx);
-        let trimmed = admitted.trim_lane(tx)->Ok_0;
-        lemma_trim_authorities(trimmed, tx, 4);
-        let trimmed = trimmed.trim_authorities(tx, 4)->Ok_0;
+        lemma_trim_authorities(admitted, tx, 4);
+        let trimmed = admitted.trim_authorities(tx, 4)->Ok_0;
         assert(tx.authorities@.subrange(0, 4) =~= tx.authorities@);
         discard_fits(trimmed);
         lemma_discard_within(trimmed);
@@ -65,6 +62,38 @@ pub proof fn update_keeps_limits<T>(pool: Pool<T>, nonces: Seq<(NonceId, u64)>)
     lemma_fewer(after, after.discard());
 }
 
+/// Every limit holds after every removal.
+pub proof fn remove_keeps_limits<T>(pool: Pool<T>, hashes: Set<B256>)
+    requires
+        is_consistent(pool),
+        is_within_limits(pool),
+    ensures
+        is_within_limits(pool.remove(hashes)),
+{
+    let keys = pool.keys_of_hashes(hashes);
+    lemma_without_consistent(pool, keys);
+    let after = pool.without(keys);
+    discard_fits(after);
+    lemma_discard_within(after);
+    lemma_fewer(pool, after);
+    lemma_fewer(after, after.discard());
+}
+
+/// What is over the limits doesn't depend on the base fee.
+pub proof fn base_fee_keeps_limits<T>(pool: Pool<T>, base_fee: u64)
+    requires
+        is_within_limits(pool),
+    ensures
+        is_within_limits(pool.set_base_fee(base_fee)),
+{
+    let after = pool.set_base_fee(base_fee);
+    assert(after.subpool(true) =~= pool.subpool(true));
+    assert(after.subpool(false) =~= pool.subpool(false));
+    assert forall|a: Address| #[trigger] after.named_by(a).len() <= after.limits.max_txs_per_authority by {
+        assert(after.named_by(a) =~= pool.named_by(a));
+    }
+}
+
 /// Evicting a pending transaction never leaves another one queued, or the other way around.
 pub proof fn eviction_strands_nothing<T>(pool: Pool<T>, victim: TxKey, key: TxKey)
     requires
@@ -79,7 +108,7 @@ pub proof fn eviction_strands_nothing<T>(pool: Pool<T>, victim: TxKey, key: TxKe
     lemma_strands_nothing(pool, victim, key);
 }
 
-/// The same for what makes room in a lane or for an authority.
+/// The same for what makes room for an authority.
 pub proof fn surplus_strands_nothing<T>(pool: Pool<T>, counted: Set<TxKey>, new: TxKey, key: TxKey)
     requires
         is_consistent(pool),
