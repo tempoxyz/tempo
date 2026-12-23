@@ -18,12 +18,12 @@ broadcast use group_hash_axioms;
 
 #[verifier::reject_recursive_types(SequenceId)]
 #[verifier::reject_recursive_types(S)]
-pub struct PoolCore<SequenceId, Address, T, S> {
+#[verifier::reject_recursive_types(AddressHasher)]
+pub struct PoolCore<SequenceId, Address, T, S, AddressHasher> {
     lanes: HashMap<SequenceId, Lane<SequenceId, Address, T>, S>,
-    unordered: HashMap<u64, Arc<Stored<SequenceId, Address, T>>, S>,
     pending: Subpool<SequenceId, Address, T>,
     queued: Subpool<SequenceId, Address, T>,
-    authorities: Authorities<SequenceId, Address, T, S>,
+    authorities: Authorities<SequenceId, Address, T, AddressHasher>,
     base_fee: u64,
     next_id: u64,
     model: Ghost<Pool<SequenceId, Address, T>>,
@@ -69,26 +69,15 @@ spec fn lanes_match<SequenceId, Address, T>(
     &&& forall|l: SequenceId, n: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(l, n)) ==> lanes.contains_key(l)
 }
 
-spec fn unordered_match<SequenceId, Address, T>(
-    pool: Pool<SequenceId, Address, T>,
-    unordered: Map<u64, Arc<Stored<SequenceId, Address, T>>>,
-) -> bool {
-    &&& forall|id: u64| #[trigger] pool.txs.contains_key(TxKey::Unordered(id)) <==> unordered.contains_key(id)
-    &&& forall|id: u64| #[trigger] unordered.contains_key(id) ==> {
-        &&& unordered[id].key == TxKey::<SequenceId>::Unordered(id)
-        &&& unordered[id].pooled == pool.txs[TxKey::Unordered(id)]
-        &&& unordered[id].pooled.id == id
-    }
-}
-
 #[verifier::opaque]
 spec fn ids_unique<SequenceId, Address, T>(pool: Pool<SequenceId, Address, T>) -> bool {
     &&& forall|key: TxKey<SequenceId>| #[trigger] pool.txs.contains_key(key) ==> pool.txs[key].id < pool.next_id
     &&& forall|a: TxKey<SequenceId>, b: TxKey<SequenceId>| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
         && pool.txs[a].id == pool.txs[b].id ==> a == b
+    &&& forall|id: u64| #[trigger] pool.txs.contains_key(TxKey::Unordered(id)) ==> pool.txs[TxKey::Unordered(id)].id == id
 }
 
-impl<SequenceId, Address, T, S> View for PoolCore<SequenceId, Address, T, S> {
+impl<SequenceId, Address, T, S, AddressHasher> View for PoolCore<SequenceId, Address, T, S, AddressHasher> {
     type V = Pool<SequenceId, Address, T>;
 
     closed spec fn view(&self) -> Self::V {
@@ -96,14 +85,18 @@ impl<SequenceId, Address, T, S> View for PoolCore<SequenceId, Address, T, S> {
     }
 }
 
-impl<SequenceId: Copy + Eq + Hash, Address: Copy + Eq + Hash, T, S: BuildHasher + Default> PoolCore<SequenceId, Address, T, S> {
+impl<
+    SequenceId: Copy + Eq + Hash,
+    Address: Copy + Eq + Hash,
+    T,
+    S: BuildHasher + Default,
+    AddressHasher: BuildHasher + Default,
+> PoolCore<SequenceId, Address, T, S, AddressHasher> {
     pub closed spec fn wf(self) -> bool {
         &&& is_lawful_key::<SequenceId>()
         &&& builds_valid_hashers::<S>()
         &&& hash_map_inv(&self.lanes)
-        &&& hash_map_inv(&self.unordered)
         &&& lanes_match(self@, self.lanes@)
-        &&& unordered_match(self@, self.unordered@)
         &&& ids_unique(self@)
         &&& self.pending.wf(self.base_fee)
         &&& self.queued.wf(self.base_fee)
@@ -705,19 +698,25 @@ proof fn lemma_counted<SequenceId, Address, T>(
     }
 }
 
-impl<SequenceId: Copy + Eq + Hash, Address: Copy + Eq + Hash, T, S: BuildHasher + Default> PoolCore<SequenceId, Address, T, S> {
+impl<
+    SequenceId: Copy + Eq + Hash,
+    Address: Copy + Eq + Hash,
+    T,
+    S: BuildHasher + Default,
+    AddressHasher: BuildHasher + Default,
+> PoolCore<SequenceId, Address, T, S, AddressHasher> {
     pub fn new() -> (pool: Self)
         requires
             is_lawful_key::<SequenceId>(),
             is_lawful_key::<Address>(),
             builds_valid_hashers::<S>(),
+            builds_valid_hashers::<AddressHasher>(),
         ensures
             pool.wf(),
             pool@ == Pool::<SequenceId, Address, T>::empty(),
     {
         let pool = PoolCore {
             lanes: HashMap::default(),
-            unordered: HashMap::default(),
             pending: Subpool::new(),
             queued: Subpool::new(),
             authorities: Authorities::new(),
@@ -735,45 +734,65 @@ impl<SequenceId: Copy + Eq + Hash, Address: Copy + Eq + Hash, T, S: BuildHasher 
     }
 
     /// Takes a transaction out, which can leave later ones of its lane queued.
-    pub fn remove(&mut self, key: TxKey<SequenceId>) -> (removed: Option<Arc<Stored<SequenceId, Address, T>>>)
+    pub fn remove(&mut self, stored: &Stored<SequenceId, Address, T>) -> (removed: Option<Arc<Stored<SequenceId, Address, T>>>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.without(set![key]),
-            is_removed(old(self)@, key, removed),
+            match removed {
+                Some(removed) => {
+                    &&& removed.key == stored.key && old(self)@.has(*removed)
+                    &&& final(self)@ == old(self)@.without(set![stored.key])
+                },
+                None => !old(self)@.has(*stored) && final(self)@ == old(self)@,
+            },
     {
-        match key {
-            TxKey::Lane(l, nonce) => self.remove_from_lane(l, nonce),
-            TxKey::Unordered(id) => self.remove_unordered(id),
+        match stored.key {
+            TxKey::Lane(l, nonce) => {
+                let removed = self.remove_from_lane(l, nonce);
+                proof {
+                    if removed is None {
+                        lemma_without_absent(old(self)@, old(self).lanes@, stored.key);
+                    }
+                }
+                removed
+            },
+            TxKey::Unordered(id) => {
+                let tx = &stored.pooled.tx;
+                let rank = rank_of(stored.pooled.id, tx.max_fee, tx.max_priority_fee, self.base_fee);
+                self.remove_unordered(id, rank)
+            },
         }
     }
 
-    fn remove_unordered(&mut self, id: u64) -> (removed: Option<Arc<Stored<SequenceId, Address, T>>>)
+    /// Finds it by its rank, so that no index by id is needed.
+    fn remove_unordered(&mut self, id: u64, rank: Rank) -> (removed: Option<Arc<Stored<SequenceId, Address, T>>>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.without(set![TxKey::Unordered(id)]),
-            is_removed(old(self)@, TxKey::Unordered(id), removed),
+            ({
+                let key = TxKey::<SequenceId>::Unordered(id);
+                match removed {
+                    Some(removed) => {
+                        &&& removed.key == key && old(self)@.has(*removed)
+                        &&& final(self)@ == old(self)@.without(set![key])
+                    },
+                    None => {
+                        &&& old(self)@.txs.contains_key(key) ==> self::rank(old(self)@.txs[key], old(self)@.base_fee) != rank
+                        &&& final(self)@ == old(self)@
+                    },
+                }
+            }),
     {
         let ghost key = TxKey::<SequenceId>::Unordered(id);
         let ghost before = self@;
         let ghost after = before.without(set![key]);
-        let ghost unordered = self.unordered@;
-        assert(before.txs.contains_key(TxKey::Unordered(id)) <==> unordered.contains_key(id));
-        let Some(stored) = self.unordered.remove(&id) else {
-            proof {
-                lemma_without_absent(before, self.lanes@, key);
-                assert(self.unordered@ =~= unordered);
-            }
-            return None;
-        };
         proof {
-            assert(part(before, true).contains_key(key));
-            assert(before.txs[TxKey::Unordered(id)] == stored.pooled);
+            reveal(ids_unique);
+            assert(before.txs.contains_key(TxKey::Unordered(id)) <==> part(before, true).contains_key(key));
         }
-        self.pending.remove(&stored, self.base_fee);
+        let stored = self.pending.remove_unordered(id, rank, Ghost(self.base_fee))?;
         self.authorities.remove(Ghost(key), &stored.pooled.tx);
         proof {
             assert(after.txs =~= before.txs.remove(key));
@@ -1226,7 +1245,7 @@ impl<SequenceId: Copy + Eq + Hash, Address: Copy + Eq + Hash, T, S: BuildHasher 
         let ghost inserted = self@;
         if nonce < next {
             self.lower(lane, state_nonce);
-            added.pending = self.is_pending(TxKey::Lane(lane, nonce));
+            added.pending = self.is_lane_tx_pending(lane, nonce);
             proof {
                 assert(added.pending == self@.is_pending(key)) by {
                     assert(self@.txs.contains_key(key));
@@ -1325,9 +1344,6 @@ impl<SequenceId: Copy + Eq + Hash, Address: Copy + Eq + Hash, T, S: BuildHasher 
         proof {
             assert(!before.txs.contains_key(key) && ids_unique(after)) by {
                 reveal(ids_unique);
-                if before.txs.contains_key(TxKey::Unordered(id)) {
-                    assert(self.unordered@.contains_key(id));
-                }
             }
             assert(forall|other: TxKey<SequenceId>| #[trigger] self.pending@.contains_key(other) ==> self.pending@[other].id
                 != id) by {
@@ -1337,7 +1353,6 @@ impl<SequenceId: Copy + Eq + Hash, Address: Copy + Eq + Hash, T, S: BuildHasher 
         self.authorities.insert(Ghost(key), &tx, Ghost(id));
         let stored = Arc::new(Stored { key, pooled: PooledTx { tx, id } });
         self.pending.insert(&stored, true, self.base_fee);
-        self.unordered.insert(id, stored.clone());
         self.next_id = id + 1;
         proof {
             lemma_lanes_kept(before, after, self.lanes@);
@@ -1508,7 +1523,7 @@ impl<SequenceId: Copy + Eq + Hash, Address: Copy + Eq + Hash, T, S: BuildHasher 
             decreases self@.txs.len(),
         {
             let subpool = if pending { &self.pending } else { &self.queued };
-            let Some(lowest) = subpool.lowest(Ghost(self.base_fee)) else {
+            let Some((rank, lowest)) = subpool.lowest(Ghost(self.base_fee)) else {
                 proof {
                     assert(self@.subpool(pending) =~= part(self@, pending).dom());
                     assert(self@.subpool(pending).len() == 0);
@@ -1532,7 +1547,11 @@ impl<SequenceId: Copy + Eq + Hash, Address: Copy + Eq + Hash, T, S: BuildHasher 
             }
             let ghost previous = keys_of(evicted@);
             let ghost txs = self@.txs;
-            if let Some(gone) = self.remove(victim) {
+            let gone = match victim {
+                TxKey::Lane(l, nonce) => self.remove_from_lane(l, nonce),
+                TxKey::Unordered(id) => self.remove_unordered(id, rank),
+            };
+            if let Some(gone) = gone {
                 evicted.push(gone);
             }
             proof {
@@ -1609,31 +1628,44 @@ impl<SequenceId: Copy + Eq + Hash, Address: Copy + Eq + Hash, T, S: BuildHasher 
 
     // Reading
 
-    /// Whether the transaction is in the pool and pending.
-    pub fn is_pending(&self, key: TxKey<SequenceId>) -> (pending: bool)
+    /// Whether the transaction, which is in the pool, is pending.
+    pub fn is_pending(&self, stored: &Stored<SequenceId, Address, T>) -> (pending: bool)
         requires
             self.wf(),
         ensures
-            pending == self@.subpool(true).contains(key),
+            pending ==> self@.subpool(true).contains(stored.key),
+            self@.has(*stored) ==> pending == self@.subpool(true).contains(stored.key),
     {
-        match key {
-            TxKey::Lane(l, nonce) => {
-                assert(self@.txs.contains_key(TxKey::Lane(l, nonce)) || !self@.txs.contains_key(TxKey::Lane(l, nonce)));
-                let Some(lane) = self.lanes.get(&l) else {
-                    return false;
-                };
-                proof {
-                    assert(lane_matches(self@, l, *lane));
-                    lemma_is_pending(self@, l, *lane);
-                }
-                let (index, found) = lane.find(nonce);
-                found && index < lane.pending
-            },
+        match stored.key {
+            TxKey::Lane(l, nonce) => self.is_lane_tx_pending(l, nonce),
             TxKey::Unordered(id) => {
-                assert(self@.txs.contains_key(TxKey::Unordered(id)) <==> self.unordered@.contains_key(id));
-                self.unordered.contains_key(&id)
+                proof {
+                    reveal(ids_unique);
+                    assert(self@.txs.contains_key(TxKey::Unordered(id)) <==> part(self@, true).contains_key(stored.key));
+                }
+                let tx = &stored.pooled.tx;
+                let rank = rank_of(stored.pooled.id, tx.max_fee, tx.max_priority_fee, self.base_fee);
+                self.pending.has_unordered(id, rank, Ghost(self.base_fee))
             },
         }
+    }
+
+    fn is_lane_tx_pending(&self, l: SequenceId, nonce: u64) -> (pending: bool)
+        requires
+            self.wf(),
+        ensures
+            pending == self@.subpool(true).contains(TxKey::Lane(l, nonce)),
+    {
+        assert(self@.txs.contains_key(TxKey::Lane(l, nonce)) || !self@.txs.contains_key(TxKey::Lane(l, nonce)));
+        let Some(lane) = self.lanes.get(&l) else {
+            return false;
+        };
+        proof {
+            assert(lane_matches(self@, l, *lane));
+            lemma_is_pending(self@, l, *lane);
+        }
+        let (index, found) = lane.find(nonce);
+        found && index < lane.pending
     }
 
     /// The pending transactions for a block at this base fee, best first.
@@ -1670,40 +1702,33 @@ impl<SequenceId: Copy + Eq + Hash, Address: Copy + Eq + Hash, T, S: BuildHasher 
     }
 
     /// The pending transactions, or the queued ones.
-    pub fn list(&self, pending: bool) -> (txs: Vec<Arc<Stored<SequenceId, Address, T>>>)
+    pub fn list(&self, pending: bool) -> (txs: Vec<&Stored<SequenceId, Address, T>>)
         requires
             self.wf(),
         ensures
-            keys_of(txs@).no_duplicates(),
-            keys_of(txs@).to_set() == self@.subpool(pending),
+            txs@.map_values(|tx: &Stored<SequenceId, Address, T>| tx.key).no_duplicates(),
+            txs@.map_values(|tx: &Stored<SequenceId, Address, T>| tx.key).to_set() == self@.subpool(pending),
             forall|i: int| 0 <= i < txs@.len() ==> self@.has(*#[trigger] txs@[i]),
     {
         assert(self@.subpool(pending) =~= part(self@, pending).dom());
         if pending { self.pending.list(Ghost(self.base_fee)) } else { self.queued.list(Ghost(self.base_fee)) }
     }
 
-    pub fn get(&self, key: TxKey<SequenceId>) -> (stored: Option<&Arc<Stored<SequenceId, Address, T>>>)
+    /// The lane's transaction with this nonce.
+    pub fn get(&self, l: SequenceId, nonce: u64) -> (stored: Option<&Arc<Stored<SequenceId, Address, T>>>)
         requires
             self.wf(),
         ensures
             match stored {
-                Some(stored) => stored.key == key && self@.has(**stored),
-                None => !self@.txs.contains_key(key),
+                Some(stored) => stored.key == TxKey::Lane(l, nonce) && self@.has(**stored),
+                None => !self@.txs.contains_key(TxKey::Lane(l, nonce)),
             },
     {
-        match key {
-            TxKey::Lane(l, nonce) => {
-                assert(self@.txs.contains_key(TxKey::Lane(l, nonce)) || !self@.txs.contains_key(TxKey::Lane(l, nonce)));
-                let lane = self.lanes.get(&l)?;
-                assert(lane_matches(self@, l, *lane));
-                let (index, found) = lane.find(nonce);
-                if found { Some(&lane.txs[index].stored) } else { None }
-            },
-            TxKey::Unordered(id) => {
-                assert(self@.txs.contains_key(TxKey::Unordered(id)) <==> self.unordered@.contains_key(id));
-                self.unordered.get(&id)
-            },
-        }
+        assert(self@.txs.contains_key(TxKey::Lane(l, nonce)) || !self@.txs.contains_key(TxKey::Lane(l, nonce)));
+        let lane = self.lanes.get(&l)?;
+        assert(lane_matches(self@, l, *lane));
+        let (index, found) = lane.find(nonce);
+        if found { Some(&lane.txs[index].stored) } else { None }
     }
 
     /// The next nonce of a lane that has transactions.

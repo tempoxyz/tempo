@@ -37,9 +37,13 @@ M = [
  ("a skipped lane keeps its unlocked transaction", "            self.lock(&turn);\n        }\n        self.lanes.insert(l, Turn", "        }\n        self.lanes.insert(l, Turn"),
  ("the builder takes a late transaction out of order", "            if place.is_some() && !(nonce == at && late) {", "            if place.is_some() {"),
  ("a late replacement leaves the replaced transaction", "                turn.waiting.insert(nonce, None);", ""),
+ ("a removal by rank takes the transaction of another id", "        if !found {\n            self.order.insert(rank, ranked);", "        if false {\n            self.order.insert(rank, ranked);"),
+ ("a removal by rank loses the transaction it leaves", "            self.order.insert(rank, ranked);\n            assert(self.order@ =~= order);\n", ""),
+ ("a removal forgets an authority that is still named", "*count.get() > 1 {", "*count.get() > 2 {"),
  # these must fail too, or the contracts would be provable from a contradiction
  ("VACUITY: assert(false) at the end of add", "        Ok(added)\n    }", "        assert(false);\n        Ok(added)\n    }"),
  ("VACUITY: assert(false) at the end of set_nonce", "        NonceUpdate { mined, promoted }", "        assert(false);\n        NonceUpdate { mined, promoted }"),
+ ("VACUITY: assert(false) after a removal by rank", "        Some(ranked.stored)\n", "        assert(false);\n        Some(ranked.stored)\n"),
  ("VACUITY: assert(false) after an eviction", "                evicted.push(gone);", "                evicted.push(gone);\n                assert(false);"),
  ("VACUITY: assert(false) after the builder's transactions are listed", "        let best = Best {", "        assert(false);\n        let best = Best {"),
  ("VACUITY: assert(false) when the builder takes a listed transaction", "            return Some(listed.stored);", "            assert(false);\n            return Some(listed.stored);"),

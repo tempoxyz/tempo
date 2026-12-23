@@ -38,7 +38,7 @@ The crate has no assume, admit or external_body.
 ## Assumed
 
 - Verus, Z3 and vstd's specifications of the standard library.
-- The lane and account types have lawful Eq, Ord and Hash, and the hasher is deterministic.
+- The lane and account types have lawful Eq, Ord and Hash, and the hashers are deterministic.
 - AA2dPool, which is not verified. It has to:
   - pass in the right sizes, fees, authorities and nonces, and whether a replacement is underpriced,
   - keep its indexes by hash and by storage slot in line with what the core returns,
@@ -48,7 +48,7 @@ The crate has no assume, admit or external_body.
 
 ## Checks
 
-    ./verify.sh              # needs verus on PATH; expects "155 verified, 0 errors"
+    ./verify.sh              # needs verus on PATH; expects "158 verified, 0 errors"
     python3 mutants.py       # injects bugs one at a time; Verus must reject each
 
 Verification is not wired into CI. A normal build erases the contracts and proofs.
