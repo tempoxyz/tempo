@@ -1,16 +1,21 @@
 //! `tempo corpus`: capture an archive range into an object-store corpus and replay it.
 
 use alloy_consensus::BlockHeader as _;
+use alloy_primitives::Address;
 use clap::{Parser, Subcommand};
 use eyre::WrapErr as _;
 use reth_cli::chainspec::ChainSpecParser;
 use reth_cli_commands::common::{AccessRights, Environment, EnvironmentArgs};
 use reth_cli_util::cancellation::CancellationToken;
 use reth_ethereum::tasks::Runtime;
-use reth_primitives_traits::RecoveredBlock;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::BTreeMap,
+    num::NonZeroU64,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tempo_chainspec::{
     hardfork::TempoHardfork,
@@ -19,15 +24,13 @@ use tempo_chainspec::{
 use tempo_corpus::{
     cli::{FillOptions, GcCommand, ReplayOptions},
     exec::{
-        block::Executed,
         fill, replay,
         shadow::{ReplayOutcome, ShadowReplayer},
     },
-    types::Input,
+    types::Info,
 };
 use tempo_evm::{TempoEvmConfig, consensus::TempoConsensus};
 use tempo_node::node::TempoNode;
-use tempo_primitives::Block;
 use tracing::{info, warn};
 
 /// Historical execution corpus commands.
@@ -105,34 +108,41 @@ pub struct ReplayCommand {
     /// Also replay each verified block under this candidate hardfork and compare the results.
     #[arg(long, value_name = "HARDFORK", conflicts_with = "tx_from")]
     shadow: Option<TempoHardfork>,
+    /// Scan the most recent N published blocks, or the whole corpus if it is shorter.
+    #[arg(long, requires = "shadow", conflicts_with_all = ["blocks", "from", "to"])]
+    shadow_last: Option<NonZeroU64>,
+    /// Only shadow blocks whose canonical account witness includes one of these addresses.
+    #[arg(long, requires = "shadow", value_delimiter = ',')]
+    shadow_contract: Vec<Address>,
+    /// Write aggregate and per-contract shadow counts to this JSON file after replay.
+    #[arg(long, requires = "shadow")]
+    shadow_report: Option<PathBuf>,
     /// Exit unsuccessfully on unexplained shadow findings or inconclusive comparisons.
     #[arg(long, requires = "shadow")]
     fail_on_findings: bool,
 }
 
 impl ReplayCommand {
-    async fn execute(self) -> eyre::Result<()> {
+    fn apply_shadow_window(&mut self, start: u64, end: u64) {
+        if let Some(last) = self.shadow_last {
+            // The catalog is validated on open. Omitted bounds use the published range.
+            self.options.from = end.checked_sub(last.get()).filter(|&from| from >= start);
+        }
+    }
+
+    async fn execute(mut self) -> eyre::Result<()> {
         let (store, catalog) = self.options.open().await?;
+        self.apply_shadow_window(catalog.context.start, catalog.cursor.next);
         let request = self.options.request();
         let (config, consensus) = components(self.chain);
-        let shadow = self
+        let replayer = self
             .shadow
-            .map(|hardfork| {
-                eyre::Ok(Shadow {
-                    replayer: ShadowReplayer::new(config.clone(), hardfork)?,
-                    counts: Default::default(),
-                })
-            })
+            .map(|fork| ShadowReplayer::new(config.clone(), fork))
             .transpose()?;
+        let report = ShadowReport::new(self.shadow_contract);
         let cancellation = CancellationToken::new();
         let _guard = cancellation.drop_guard();
         tokio::task::spawn_blocking(move || {
-            let on_block =
-                |input: &Arc<Input>, block: &RecoveredBlock<Block>, executed: &Executed| {
-                    shadow
-                        .as_ref()
-                        .map_or(Ok(()), |shadow| shadow.replay(input, block, executed))
-                };
             replay::run_request(
                 store,
                 catalog,
@@ -140,49 +150,92 @@ impl ReplayCommand {
                 consensus,
                 request,
                 cancellation,
-                on_block,
+                |input, block, executed| {
+                    let Some(replayer) = &replayer else {
+                        return Ok(());
+                    };
+                    report.replay(block.number(), &input.accounts, |watched| {
+                        replayer.replay_watched(input, block, executed, watched)
+                    })
+                },
             )?;
-            shadow.map_or(Ok(()), |shadow| shadow.finish(self.fail_on_findings))
+            replayer.map_or(Ok(()), |replayer| {
+                let fork = replayer.shadow_hardfork();
+                report.finish(fork, self.fail_on_findings, self.shadow_report)
+            })
         })
         .await?
     }
 }
 
-/// Shadow replays verified corpus blocks under a candidate hardfork and counts their outcomes.
-struct Shadow {
-    replayer: ShadowReplayer,
-    /// Blocks matched, expected, inconclusive, with findings and skipped.
-    counts: [AtomicU64; 5],
+#[derive(Default, serde::Serialize)]
+struct ShadowReport {
+    blocks: Counts,
+    contracts: BTreeMap<Address, Counts>,
 }
 
-impl Shadow {
+impl ShadowReport {
+    fn new(contracts: impl IntoIterator<Item = Address>) -> Self {
+        let mut report = Self::default();
+        for address in contracts {
+            report.contracts.entry(address).or_default();
+        }
+        report
+    }
+
     fn replay(
         &self,
-        input: &Arc<Input>,
-        block: &RecoveredBlock<Block>,
-        executed: &Executed,
+        number: u64,
+        accounts: &BTreeMap<[u8; 20], Option<Info>>,
+        replay: impl FnOnce(
+            &mut BTreeMap<Address, ReplayOutcome>,
+        ) -> eyre::Result<Option<ReplayOutcome>>,
     ) -> eyre::Result<()> {
-        let outcome = self
-            .replayer
-            .replay(input, block, executed)
-            .wrap_err_with(|| format!("shadow replay failed at block {}", block.number()))?;
-        let index = match outcome {
-            Some(ReplayOutcome::Match) => 0,
-            Some(ReplayOutcome::Expected) => 1,
-            Some(ReplayOutcome::Inconclusive) => 2,
-            Some(ReplayOutcome::Findings) => 3,
-            None => 4,
-        };
-        self.counts[index].fetch_add(1, Ordering::Relaxed);
+        let mut watched = BTreeMap::new();
+        if accounts.len() < self.contracts.len() {
+            for key in accounts.keys() {
+                if self.contracts.contains_key(key) {
+                    watched.insert(Address::from(*key), ReplayOutcome::Match);
+                }
+            }
+        } else {
+            for address in self.contracts.keys() {
+                if accounts.contains_key(&address.into_array()) {
+                    watched.insert(*address, ReplayOutcome::Match);
+                }
+            }
+        }
+        if !self.contracts.is_empty() && watched.is_empty() {
+            return Ok(());
+        }
+        let outcome = replay(&mut watched)
+            .wrap_err_with(|| format!("shadow replay failed at block {number}"))?;
+        self.blocks.record(outcome);
+        for (address, verdict) in watched {
+            self.contracts[&address].record(outcome.map(|_| verdict));
+        }
         Ok(())
     }
 
-    fn finish(self, fail_on_findings: bool) -> eyre::Result<()> {
-        let [matched, expected, inconclusive, findings, skipped] =
-            self.counts.map(AtomicU64::into_inner);
+    fn finish(
+        self,
+        hardfork: TempoHardfork,
+        fail_on_findings: bool,
+        path: Option<PathBuf>,
+    ) -> eyre::Result<()> {
+        if let Some(path) = path {
+            let json = serde_json::to_vec(&self).wrap_err("failed encoding shadow report")?;
+            std::fs::write(&path, json)
+                .wrap_err_with(|| format!("failed writing shadow report to {}", path.display()))?;
+        }
+        let matched = self.blocks.matched.into_inner();
+        let expected = self.blocks.expected.into_inner();
+        let inconclusive = self.blocks.inconclusive.into_inner();
+        let findings = self.blocks.findings.into_inner();
+        let skipped = self.blocks.skipped.into_inner();
         info!(
             blocks = matched + expected + inconclusive + findings + skipped,
-            hardfork = %self.replayer.shadow_hardfork(),
+            %hardfork,
             matched,
             expected,
             inconclusive,
@@ -205,30 +258,101 @@ impl Shadow {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+struct Counts {
+    matched: AtomicU64,
+    expected: AtomicU64,
+    inconclusive: AtomicU64,
+    findings: AtomicU64,
+    skipped: AtomicU64,
+}
+
+impl Counts {
+    fn record(&self, outcome: Option<ReplayOutcome>) {
+        match outcome {
+            Some(ReplayOutcome::Match) => &self.matched,
+            Some(ReplayOutcome::Expected) => &self.expected,
+            Some(ReplayOutcome::Inconclusive) => &self.inconclusive,
+            Some(ReplayOutcome::Findings) => &self.findings,
+            None => &self.skipped,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::error::ErrorKind;
+    use tempfile::NamedTempFile;
+    use test_case::test_case;
+
+    fn parse(args: &[&str]) -> Result<ReplayCommand, clap::Error> {
+        ReplayCommand::try_parse_from(["replay", "--corpus", "s3://corpus"].iter().chain(args))
+    }
 
     #[test]
-    fn shadow_replay_requires_block_replay() {
-        let parse = |args: &[&str]| {
-            ReplayCommand::try_parse_from([&["replay", "--corpus", "s3://corpus"], args].concat())
-        };
-        let cmd = parse(&["--shadow", "T14", "--fail-on-findings"]).unwrap();
+    fn shadow_counts_a_shared_block_once_and_reports_each_contract() -> eyre::Result<()> {
+        let mut accounts = BTreeMap::new();
+        let unfiltered = ShadowReport::default();
+        unfiltered.replay(1, &accounts, |_| Ok(None))?;
+        assert_eq!(unfiltered.blocks.skipped.into_inner(), 1);
+
+        let a = Address::repeat_byte(1);
+        let b = Address::repeat_byte(2);
+        let c = Address::repeat_byte(3);
+        let report = ShadowReport::new([a, b, a, c]);
+        report.replay(0, &accounts, |_| unreachable!())?;
+        accounts.insert(a.into_array(), None);
+        report.replay(1, &accounts, |watched| {
+            assert_eq!(watched.len(), 1);
+            watched.insert(a, ReplayOutcome::Inconclusive);
+            Ok(Some(ReplayOutcome::Inconclusive))
+        })?;
+        accounts.insert(b.into_array(), None);
+        accounts.insert(c.into_array(), None);
+        report.replay(2, &accounts, |watched| {
+            watched.insert(a, ReplayOutcome::Findings);
+            watched.insert(b, ReplayOutcome::Findings);
+            Ok(Some(ReplayOutcome::Findings))
+        })?;
+
+        let file = NamedTempFile::new()?;
+        let err = report
+            .finish(TempoHardfork::T14, true, Some(file.path().to_owned()))
+            .unwrap_err();
         assert_eq!(
-            (cmd.shadow, cmd.fail_on_findings),
-            (Some(TempoHardfork::T14), true)
+            err.to_string(),
+            "corpus shadow replay needs review: 1 blocks with unexplained differences, 1 inconclusive blocks"
         );
-        assert_eq!(
-            parse(&["--fail-on-findings"]).unwrap_err().kind(),
-            ErrorKind::MissingRequiredArgument
-        );
-        assert_eq!(
-            parse(&["--shadow", "T14", "--tx-from", "0", "--tx-to", "1"])
-                .unwrap_err()
-                .kind(),
-            ErrorKind::ArgumentConflict
-        );
+        let json: serde_json::Value = serde_json::from_reader(file)?;
+        assert_eq!(json["blocks"]["findings"], 1);
+        assert_eq!(json["contracts"][format!("{a:#x}")], json["blocks"]);
+        let b_counts = &json["contracts"][format!("{b:#x}")];
+        assert_eq!(b_counts["inconclusive"], 0);
+        assert_eq!(b_counts["findings"], 1);
+        let c_counts = &json["contracts"][format!("{c:#x}")];
+        assert_eq!(c_counts["matched"], 1);
+        assert_eq!(c_counts["findings"], 0);
+        Ok(())
+    }
+
+    #[test_case(&["--shadow-report", "out"] => ErrorKind::MissingRequiredArgument)]
+    #[test_case(&["--shadow-contract", "bad", "--shadow", "T14"] => ErrorKind::ValueValidation)]
+    #[test_case(&["--shadow-last", "0", "--shadow", "T14"] => ErrorKind::ValueValidation)]
+    #[test_case(&["--shadow-last", "1", "--shadow", "T14", "--from", "1"] => ErrorKind::ArgumentConflict)]
+    #[test_case(&["--fail-on-findings"] => ErrorKind::MissingRequiredArgument)]
+    #[test_case(&["--shadow", "T14", "--tx-from", "0", "--tx-to", "1"] => ErrorKind::ArgumentConflict)]
+    fn invalid_shadow_options(args: &[&str]) -> ErrorKind {
+        parse(args).unwrap_err().kind()
+    }
+
+    #[test_case(1, 100 => Some(80))]
+    #[test_case(95, 100 => None)]
+    #[test_case(1, 10 => None)]
+    fn shadow_window(start: u64, end: u64) -> Option<u64> {
+        let mut cmd = parse(&["--shadow", "T14", "--shadow-last", "20"]).unwrap();
+        cmd.apply_shadow_window(start, end);
+        cmd.options.from
     }
 }

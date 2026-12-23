@@ -477,12 +477,12 @@ impl<N> EthBlocks for TempoEthApi<N>
 where
     N: TempoEthApiBounds,
 {
-    /// Recovers keychain key IDs on the shared block before it is converted.
+    /// Recovers secp256k1 keychain key IDs on the shared block before it is converted.
     ///
     /// `clone_into_rpc_block` hands the converter clones of the transactions, so serializing the
     /// response would fill the `keyId` cache of the clones only. Recovering the key ID on the
-    /// borrowed block lets the cached block keep it and spares the next request a signature
-    /// verification per keychain transaction.
+    /// borrowed block lets the cached block keep it and spares the next request a recovery per
+    /// secp256k1 keychain transaction.
     fn convert_block(
         &self,
         block: &RecoveredBlock<ProviderBlock<Self::Provider>>,
@@ -491,7 +491,7 @@ where
         if full {
             for tx in block.body().transactions() {
                 if let Some(aa) = tx.as_aa() {
-                    aa.populate_key_id();
+                    aa.populate_secp256k1_key_id();
                 }
             }
         }

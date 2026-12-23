@@ -35,7 +35,10 @@ env:
 jobs:
   rpc-tests:
     name: rpc-tests (${{ matrix.network }})
-    runs-on: depot-ubuntu-latest-16
+    runs-on: runs-on=${{ github.run_id }}-rpc-tests-${{ github.run_attempt }}-${{ strategy.job-index }}/runner=16cpu-linux-x64/family=m8i/volume=180gb:gp3:250mbs:8000iops/extras=s3-cache
+    env:
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
     timeout-minutes: 30
     permissions:
       id-token: write
@@ -51,6 +54,8 @@ jobs:
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          deploy-on-self-hosted-vm: true
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -58,6 +63,13 @@ jobs:
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
       - uses: tempoxyz/gh-actions/actions/setup-mold@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - name: Start sccache
+        run: |
+          if [[ -z "${RUNS_ON_MAGIC_CACHE_URL:-}" ]] || ! sccache --start-server; then
+            echo "::warning::Remote sccache unavailable; compiling without the wrapper"
+            echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          fi
       - uses: $/.github/actions/native-libs
         with:
           cargo-args: -p tempo-node

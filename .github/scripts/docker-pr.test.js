@@ -16,10 +16,10 @@ const detectScript = scriptFor('Detect Docker command');
 const receiptScript = scriptFor('Confirm Docker command receipt');
 const updateReceiptScript = scriptFor('Update Docker request receipt');
 const membershipScript = scriptFor('Check org membership');
-const dispatchScript = scriptFor('Queue Docker build from comment');
+const dispatchScript = scriptFor('Queue Docker build');
 
 test('dispatch uses the STS app token so build lifecycle reporters can run', () => {
-  const step = yaml.split('      - name: Queue Docker build from comment\n')[1].split('\n  acknowledge:')[0];
+  const step = yaml.split('      - name: Queue Docker build\n')[1].split('\n  acknowledge:')[0];
   assert.ok(step.includes('github-token: ${{ steps.github-sts.outputs.token }}'));
   const policy = fs.readFileSync(path.join(__dirname, '../sts/docker-pr.sts.yaml'), 'utf8');
   assert.match(policy, /^  actions: write$/m);
@@ -39,14 +39,20 @@ for (const [workflow, prefix] of [
     assert.ok(step.includes('BRANCH_NAME: ${{ github.head_ref || github.ref_name }}'));
     const script = step.split('          script: |\n')[1].split('\n')
       .map(line => line.replace(/^ {12}/, '')).join('\n');
+    const compat = 'b'.repeat(40);
+    const requests = [{ number: '' }, { number: '123' }, ...(workflow === 'docker.yml' ? [
+      { number: '123', compat }, { number: '', compat, error: /Compat requires/ },
+      { number: '123', compat, nightly: true, error: /Compat requires/ },
+      { number: '123', compat: 'a'.repeat(40), error: /PR head changed/ },
+    ] : [])];
     for (const branch of ['main', 'feature/nested', 'v1.2.3', '123/merge']) {
-      for (const number of ['', '123']) {
+      for (const { number, compat, nightly, error } of requests) {
         const outputs = {};
         let lookups = 0;
         const summary = { addHeading() { return this; }, addTable() { return this; }, async write() {} };
-        await vm.runInNewContext(`(async () => {${script}\n})()`, {
-          process: { env: { PR_NUMBER: number, BRANCH_NAME: branch } },
-          context: { payload: {}, sha: 'a'.repeat(40), repo: { owner: 'tempoxyz', repo: 'tempo' } },
+        const result = vm.runInNewContext(`(async () => {${script}\n})()`, {
+          process: { env: { PR_NUMBER: number, BRANCH_NAME: branch, COMPAT_SHA: compat, NIGHTLY: String(nightly) } },
+          context: { payload: {}, ref: `refs/heads/${branch}`, sha: 'a'.repeat(40), repo: { owner: 'tempoxyz', repo: 'tempo' } },
           core: { setOutput: (key, value) => { outputs[key] = value; }, summary },
           github: { rest: { pulls: { get: async () => {
             lookups++;
@@ -55,6 +61,15 @@ for (const [workflow, prefix] of [
             } } };
           } } } },
         });
+        const rejection = compat && branch !== 'main' ? /Compat requires/ : error;
+        if (rejection) {
+          await assert.rejects(result, rejection);
+          continue;
+        }
+        await result;
+        if (workflow === 'docker.yml') {
+          assert.equal(outputs.revision_tag, compat ? `compat-sha-${outputs.sha}` : `sha-${outputs.sha.slice(0, 7)}`);
+        }
         assert.equal(outputs.branch, number ? 'pr/branch' : branch);
         assert.equal(outputs.sha, (number ? 'b' : 'a').repeat(40));
         assert.equal(lookups, number ? 1 : 0);
@@ -65,10 +80,11 @@ for (const [workflow, prefix] of [
   test(`${workflow} scopes cancellation to PR builds in its own namespace`, () => {
     const build = fs.readFileSync(path.join(__dirname, '../workflows', workflow), 'utf8');
     const concurrency = build.split('\nconcurrency:\n')[1].split('\n\n')[0];
-    // Pin the grouping contract: repeated PR requests (nightly included) share a
-    // group; other PRs, profiling, and individual non-PR runs remain independent.
+    const group = workflow === 'docker.yml'
+      ? "format('pr-{0}{1}', inputs.pr_number, inputs.compat_sha && format('-compat-{0}', inputs.compat_sha) || '')"
+      : "format('pr-{0}', inputs.pr_number)";
     assert.equal(concurrency, [
-      `  group: ${prefix}-` + "${{ inputs.pr_number && format('pr-{0}', inputs.pr_number) || format('run-{0}', github.run_id) }}",
+      `  group: ${prefix}-` + "${{ inputs.pr_number && " + group + " || format('run-{0}', github.run_id) }}",
       "  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number != '' }}",
     ].join('\n'));
   });
@@ -128,7 +144,7 @@ function fixture(options = {}) {
   const pr = {
     state: options.state || 'open',
     user: { login: 'pr-author' },
-    head: { repo: options.deleted ? null : { full_name: options.repo || 'tempoxyz/tempo' } },
+    head: { sha: 'b'.repeat(40), repo: options.deleted ? null : { full_name: options.repo || 'tempoxyz/tempo' } },
   };
   const record = (method, result, error) => async args => {
     events.push(method);
@@ -140,9 +156,17 @@ function fixture(options = {}) {
   const sandbox = {
     context: {
       repo, actor: 'requester', runId: 999,
-      payload: { comment: { id: 321, body: command, user: { login: 'comment-author' } },
-        issue: { number: 123, pull_request: options.issue ? undefined : {} },
-        repository: { default_branch: 'main' } },
+      payload: {
+        sender: { login: options.label ? 'labeler' : 'comment-author' },
+        repository: { default_branch: 'main' },
+        ...(options.label ? {
+          label: { name: options.label }, number: 123,
+          pull_request: { ...pr, head: { ...pr.head, sha: options.labeledSha ?? pr.head.sha } },
+        } : {
+          comment: { id: 321, body: command, user: { login: 'comment-author' } },
+          issue: { number: 123, pull_request: options.issue ? undefined : {} },
+        }),
+      },
     },
     process: { env: { GITHUB_RUN_ATTEMPT: options.attempt || '1', REQUEST_ID: '321' } },
     core: {
@@ -170,7 +194,7 @@ function fixture(options = {}) {
         events.push('membership');
         calls.push({ method: 'membership', args });
         assert.equal(args.org, 'tempoxyz');
-        const who = args.username === 'comment-author' ? 'commenter' : 'author';
+        const who = args.username === 'pr-author' ? 'author' : 'commenter';
         if (options[`${who}Error`]) throw options[`${who}Error`];
         return { status: options[`${who}Status`] ?? 204 };
       } },
@@ -187,7 +211,9 @@ function fixture(options = {}) {
     if (options.issue || (options.attempt && options.attempt !== '1')) return;
     await execute(detectScript);
     if (!recognized) return;
-    try { await execute(receiptScript); } catch { /* continue-on-error */ }
+    if (!options.label) {
+      try { await execute(receiptScript); } catch { /* continue-on-error */ }
+    }
     try {
       if (options.stsError) throw options.stsError;
       await execute(membershipScript);
@@ -254,31 +280,34 @@ test('a lost dispatch response never overwrites an early lifecycle report', asyn
   assert.ok(step.includes("steps.build.outputs.dispatch-started != 'true'"));
 });
 
-for (const [command, workflow, nightly = false] of [
-  ['/docker', 'docker.yml'], ['/docker profiling', 'docker-profiling.yml'],
-  ['/docker nightly', 'docker.yml', true],
-  [' \n/docker\n ', 'docker.yml'],
+for (const [options, workflow, inputs = { request_id: '321' }] of [
+  [{ command: '/docker' }, 'docker.yml'], [{ command: '/docker profiling' }, 'docker-profiling.yml'],
+  [{ command: '/docker nightly' }, 'docker.yml', { request_id: '321', nightly: 'true' }],
+  [{ command: ' \n/docker\n ' }, 'docker.yml'],
+  [{ label: 'compat' }, 'docker.yml', { compat_sha: 'b'.repeat(40) }],
 ]) {
-  test(`${command.trim()} dispatches the trusted workflow`, async () => {
-    const f = fixture({ command });
+  test(`${JSON.stringify(options)} dispatches the trusted workflow`, async () => {
+    const requester = options.label ? 'labeler' : 'comment-author';
+    const f = fixture(options);
     await f.run();
     assert.deepEqual(f.calls.map(call => call.method), ['membership', 'pull', 'membership', 'permission', 'pull', 'dispatch']);
-    assert.deepEqual(f.calls.filter(call => call.method === 'membership').map(call => call.args.username), ['comment-author', 'pr-author']);
+    assert.deepEqual(f.calls.filter(call => call.method === 'membership').map(call => call.args.username), [requester, 'pr-author']);
     const dispatch = JSON.parse(JSON.stringify(f.calls.find(call => call.method === 'dispatch').args));
     assert.equal(dispatch.workflow_id, workflow);
     assert.equal(dispatch.ref, 'main');
-    assert.deepEqual(dispatch.inputs, { pr_number: '123', request_id: '321', ...(nightly ? { nightly: 'true' } : {}) });
+    assert.deepEqual(dispatch.inputs, { pr_number: '123', ...inputs });
     assert.equal(dispatch.return_run_details, true);
-    assert.equal(f.calls.find(call => call.method === 'permission').args.username, 'comment-author');
+    assert.equal(f.calls.find(call => call.method === 'permission').args.username, requester);
+    assert.equal(f.commentCalls.length, options.label ? 0 : 1);
     assert.deepEqual(f.links, ['https://github.com/tempoxyz/tempo/actions/runs/456']);
     assert.equal(f.outputs['run-id'], '456');
   });
 }
 
 for (const who of ['commenter', 'author']) {
-  for (const status of [200, 403, 404]) {
-    test(`${who} membership status ${status} blocks dispatch even with admin access`, async () => {
-      const f = fixture({ permission: 'admin', [`${who}Status`]: status });
+  for (const [status, label] of [[200], [403], [404], [403, 'compat']]) {
+    test(`${label ?? 'comment'}: ${who} membership status ${status} blocks dispatch even with admin access`, async () => {
+      const f = fixture({ label, permission: 'admin', [`${who}Status`]: status });
       await assert.rejects(f.run(), /not a member of tempoxyz/);
       assert.ok(!f.calls.some(call => call.method === 'permission' || call.method === 'dispatch'));
     });
@@ -295,9 +324,9 @@ for (const who of ['commenter', 'author']) {
   });
 }
 
-for (const permission of ['read', 'triage', 'none']) {
-  test(`${permission} access cannot queue a build request`, async () => {
-    const f = fixture({ permission });
+for (const options of [{ permission: 'read' }, { permission: 'triage' }, { permission: 'none' }, { label: 'compat', permission: 'triage' }]) {
+  test(`${JSON.stringify(options)} cannot queue a build request`, async () => {
+    const f = fixture(options);
     await assert.rejects(f.run(), /write access/);
     assert.deepEqual(f.calls.map(call => call.method), ['membership', 'pull', 'membership', 'permission']);
   });
@@ -311,16 +340,19 @@ for (const permission of ['maintain', 'admin']) {
   });
 }
 
-for (const options of [{ state: 'closed' }, { repo: 'contributor/tempo' }, { deleted: true }]) {
+for (const { error = /open PR with a branch in this repository/, ...options } of [
+  { state: 'closed' }, { repo: 'contributor/tempo' }, { deleted: true }, { label: 'compat', repo: 'fork/tempo' },
+  { label: 'compat', labeledSha: 'a'.repeat(40), error: /PR head changed/ },
+]) {
   test(`reject unsupported PR: ${JSON.stringify(options)}`, async () => {
     const f = fixture(options);
-    await assert.rejects(f.run(), /open PR with a branch in this repository/);
+    await assert.rejects(f.run(), error);
     assert.ok(!f.calls.some(call => call.method === 'dispatch'));
   });
 }
 
 for (const options of [
-  { issue: true }, { attempt: '2' }, { command: 'unrelated' }, { command: '__proto__' },
+  { issue: true }, { label: 'other' }, { attempt: '2' }, { command: 'unrelated' }, { command: '__proto__' },
   { command: '> /docker' }, { command: '/docker-extra' },
   { command: '/docker profiling nightly' },
   { command: '/docker\nand some extra text' }, { command: '' },

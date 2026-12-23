@@ -1021,7 +1021,7 @@ where
         |transaction, info| {
             // Cached on the shared block before cloning, so the next request reuses it.
             if let Some(aa) = transaction.as_aa() {
-                aa.populate_key_id();
+                aa.populate_secp256k1_key_id();
             }
             api.converter().fill(transaction.cloned(), info)
         },
