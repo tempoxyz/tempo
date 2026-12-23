@@ -20,7 +20,10 @@ You can [migrate an existing account](../tips/tip-1113.md) in place.
 **Lost the staged SLH-DSA key?** If a switch is pending, the owner must cancel it before the switch boundary. Use [`rotateNode`](../tips/tip-1199.md#rotate-a-node) with the active V2 Ed25519 key, a new identity and its signed roots. This does not deactivate the V2 validator. Recheck both quorums and the target epoch before rescheduling.
 
 **After the switch**, keep the Ed25519 peer key running and the SLH-DSA signer available for votes, not just root publication. Publish early each epoch and monitor the signed view against the [cutoff](../tips/tip-1199.md#vote-signing-and-fallback).
-For a planned rotation, submit the new proofs and tree in one `rotateNode` call. Once installed, a node needs a fresh peer key as well as a fresh identity to rotate. Keep the outgoing voter running through the finalized boundary. Use different sockets if running both processes at once.
+
+**If you miss publication**, check [committee membership](../tips/tip-1199.md#committee-storage) at the finalized boundary. You remain registered but cannot propose or vote in the new epoch, even on fallback. Publish a fresh tree for the following epoch. If the publication lands and the node stays registered through that boundary, it rejoins without a new `addNode` call.
+
+**For a planned rotation**, submit the new proofs and tree in one `rotateNode` call. If the node has ever been on a V3 committee, use a fresh peer key as well as a fresh identity. Keep the outgoing voter running through the finalized boundary. Use different sockets if running both processes at once.
 Re-read the replacement's `getRoots` after finalization, even if the old node had already published. The old node's pending publication no longer counts.
 
 **Emergency address recovery.** A node may override the ingress/egress for a known Ed25519 key locally, even without new blocks. Apply the override after registry lookup and before handing the address to the peer manager. Do not admit an unknown peer, disable authentication or change a voter, key or fee recipient. Repair the on-chain record after connectivity returns and remove the override.
@@ -51,12 +54,12 @@ Return `null` for a classical height or unavailable block or proof. Do not silen
 Derive the scheme from authenticated chain state or a trusted [checkpoint](../tips/tip-1199.md#verify-from-a-checkpoint), not the RPC response. Compute `E = epoch(height)` from the block header.
 
 - Before the switch, including `h_switch`, use BLS (`"bls12381_threshold"`).
-- From `pqConsensusEpoch` onward, use [WOTS+C with SLH-DSA fallback](../tips/tip-1199.md#verify-votes-and-certificates) (`"slh_dsa_shake_128s_wots_c"`) with the snapshot for `E`, or the authenticated count, both checkpoint digests and publication bitmap for a light proof.
+- From `pqConsensusEpoch` onward, use [WOTS+C with SLH-DSA fallback](../tips/tip-1199.md#verify-votes-and-certificates) (`"slh_dsa_shake_128s_wots_c"`) with the snapshot for `E`, or the authenticated committee size and both checkpoint digests for a light proof.
 
 Reject a mismatched `scheme`, epoch, view or digest. Check that the finalization authenticates the requested block. Use the signed view even when catching up from a much earlier view. Never retry a failed WOTS+C verification under SLH-DSA or vice versa.
 
-Check publication bits on **ordinary and light** proofs in addition to the Commonware checks. The roster contains every member, even those without roots. Reject the entire certificate if any signer lacks a publication.
-For example, if member indices 0–6 published out of ten, `published = 0x000000000000007f`. A certificate from 0–5 and 7 is invalid even if all seven SLH-DSA signatures verify.
+Use the [installed committee](../tips/tip-1199.md#snapshot-the-committee) for both the WOTS+C roots and the fallback roster. Index both by raw SLH-DSA public key. The signer bitmap and quorum refer to this committee, not to `V3.nodeCount()`.
+For example, with ten registered nodes and seven committee members, both schemes require a seven-bit signer bitmap with at least five signers.
 
 ## Light certificates
 
@@ -65,14 +68,14 @@ Commonware's [`Prover::prove`](https://github.com/commonwarexyz/monorepo/blob/e8
 - **WOTS+C:** `0x01 || WotsCert || CertificateProof || 0x00`. For each signer in bitmap order, use the [32-byte identity, 16-byte label and ten 32-byte siblings](https://github.com/commonwarexyz/monorepo/blob/e8a221123b02f97fb8d248595fd8f44fad412b08/cryptography/wots-c/src/consensus.rs#L2100-L2164) to open the subtree root recovered from the eight 16-byte siblings in the vote. Verify the shared [validator multiproof](https://github.com/commonwarexyz/monorepo/blob/e8a221123b02f97fb8d248595fd8f44fad412b08/cryptography/wots-c/src/consensus.rs#L2187-L2202) against `EpochSuperRoot`. Do not include the fallback roster.
 - **SLH-DSA:** `0x00 || 0x01 || encode(roster) || FallbackCert`. Require the [entire ordered roster](https://github.com/commonwarexyz/monorepo/blob/e8a221123b02f97fb8d248595fd8f44fad412b08/consensus/src/simplex/scheme/wots_c/fallback/light.rs#L27-L62), not just the signers. Check its size, identity-to-key mapping and digest against the checkpoint before verifying the signatures. There are no Merkle openings.
 
-The publication bitmap comes from the [authenticated boundary](../tips/tip-1199.md#boundary-header), not from the proof or RPC metadata. The fallback roster digest is an input to both signing namespaces, including before the cutoff.
+Read the committee size and both commitments from the [authenticated boundary](../tips/tip-1199.md#boundary-header) or trusted PQ genesis. The fallback roster digest is an input to both signing namespaces, including before the cutoff.
 
 ## Serve boundary history
 
 Keep the snapshot for each epoch whose ordinary certificates the node must still verify, including during [peer sync](https://github.com/tempoxyz/tempo/blob/0d02dcf07ffbf51889c0bd59116ab100cc2c965c/crates/consensus/src/lib.rs#L52-L54).
 Archive RPC nodes retain every boundary header, proposal and finalization from `h_switch` or the first boundary after PQ genesis.
 Keeping just the boundary light certificates and their signed subjects alongside the headers suffices to follow committee transitions, not to serve arbitrary heights.
-To serve [light proofs](#consensus-rpc), retain the public committee material for each supported epoch (ordered keys, publication bits, derived labels and published roots), a reconstructible state archive, or the corresponding precomputed proofs.
+To serve [light proofs](#consensus-rpc), retain the public committee material for each supported epoch (ordered member keys, derived labels and roots), a reconstructible state archive, or the corresponding precomputed proofs.
 **Two live buffers are not an archive.** Neither the checkpoint nor the latest contents of a reused seat suffice to generate an old proof.
 
 Build and cache the [fallback prover](https://github.com/commonwarexyz/monorepo/blob/e8a221123b02f97fb8d248595fd8f44fad412b08/consensus/src/simplex/scheme/wots_c/fallback/light.rs#L91-L128) once per snapshot, keyed by chain, epoch and authenticated boundary hash.
@@ -86,7 +89,7 @@ Show which actual BLS voters have published for the target epoch.
 Distinguish unpublished, submitted, finalized, invalidated and eligible registrations. An event alone does not establish eligibility after a removal.
 Report active local address overrides and recheck connectivity after changes.
 
-At each V3 boundary, record the finalized block hash. Compare the epoch, committee size, publication bitmap and both commitments against the expected snapshot. Distinguish missing roots from missing local data. Track published members and reachable signers separately against quorum.
+Track the projected committee size, quorum and fault bound as publications land. At each V3 boundary, compare the installed IDs, count and both commitments with the expected publishers in finalized state. Record the finalized block hash and flag nodes that missed publication separately from members whose roots are unavailable locally.
 Track views until fallback, votes by scheme, signing latency and certificate sizes. Distinguish a scheduled change of key from a signing failure.
 Track publication latency, missing archive data and proof failures separately. Never log a tree seed or private key.
 
@@ -121,7 +124,7 @@ Slot offsets are relative to the start of each record.
 | | 2 | `string ingress` |
 | | 3 | `string egress` |
 | | 4 | `bytes32 ingressKey` |
-| | 5 | `address operator`, `bool ownerRemoved`, `uint64 removedAtHeight`, `uint8 seat` |
+| | 5 | `address operator`, `bool ownerRemoved`, `uint64 removedAtHeight`, `uint8 seat`, `bool everInstalled` |
 | | 6 | `address feeRecipient` |
 | `IngressLock` | 0 | `address owner`, `uint64 count` |
 | `RootRecord` | 0 | `uint64 epoch`, `bytes16 label` |
@@ -135,7 +138,9 @@ The 128 buffers occupy 65,920 fixed slots: 512 data words and three metadata wor
 
 ### Ownership and retention
 
-Append new operators to `operatorAddresses`. Allocate the lowest free seat and set its bit in `occupied`. Index `nodes` by `nodeId`. Store the registration's operator, seat, keys, endpoints, ingress key and fee recipient. Initialize `removedAtHeight` and `ownerRemoved` to zero. Point the operator's record and `edToNode` at the new ID.
+Append new operators to `operatorAddresses`. Allocate the lowest free seat and set its bit in `occupied`. Index `nodes` by `nodeId`. Store the registration's operator, seat, keys, endpoints, ingress key and fee recipient. Initialize `removedAtHeight`, `ownerRemoved` and `everInstalled` to zero. Point the operator's record and `edToNode` at the new ID.
+
+Set `everInstalled` when the node first enters a V3 committee, including at PQ genesis. Keep it set across missed epochs. It records whether the peer key is permanently reserved, not whether the node can currently vote.
 
 Lock the parsed socket, not its spelling. Encode the port in big-endian order.
 
@@ -156,10 +161,10 @@ V3 derives two fields of the `Node` view rather than storing them in `NodeRecord
 
 `removedAtHeight` is zero until removal. [Pruning](../tips/tip-1199.md#prune-removed-nodes) leaves only `operator` and `removedAtHeight` in slot 5 of the node record.
 Set `ownerRemoved` on retention when the owner removes another operator's node and on seat revocation for any retained member of that operator. Never clear it on re-allowlisting.
-When pruning, release the ingress lock. Clear `edToNode` only for an immediately pruned, never-installed node. Keep the mapping for a departing committee member. The nonzero operator in a tombstone reserves the node ID in either case.
+When pruning, release the ingress lock. Clear `edToNode` only if `everInstalled` was false before pruning. A former member's peer key stays reserved even if the operator removes it during an epoch it missed. The nonzero operator in the tombstone reserves the node ID in either case.
 
 ### Root records
 
 Write the target epoch, derived label, node ID, Commonware commitment to the ordered subtree roots (`rootsRoot`) and all 512 data words together. At PQ genesis use the same format in the epoch 0 records.
-For an installed member, use its recorded seat even if the seat now has a different operator. Match both the exact epoch and node ID. Never fall back to old data or store the all-zero placeholder.
+For an installed member, use its recorded seat even if the seat now has a different operator. Match both the exact epoch and node ID. Never substitute old roots for a missing publication.
 A replacement can overwrite the pending record after removal. Removal, revocation, cancellation, pruning and committee installation do not clear or copy root data. The [one-publication rule](../tips/tip-1199.md#accept-a-root-write) follows the node ID, not the physical seat.
