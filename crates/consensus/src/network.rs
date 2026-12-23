@@ -12,6 +12,7 @@ use commonware_cryptography::{
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_p2p::{authenticated::lookup, utils::mux};
+use commonware_parallel::Sequential;
 use commonware_runtime::Supervisor as _;
 use commonware_stream::{
     SakeCups, SakeCupsSuite, cups,
@@ -65,6 +66,7 @@ fn p2p_upgrader(
         sake::Identity::new(signing_key.public_key()).with::<Blake3>(signing_key, X25519),
         synchrony_bound,
         max_handshake_age,
+        Sequential,
     ));
     let entry = upgrader.keyed(X25519, sake::KeyedVersion::V0, cups::Version::V0);
     (upgrader, entry)

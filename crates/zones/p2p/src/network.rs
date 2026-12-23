@@ -6,6 +6,7 @@ use commonware_cryptography::{
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_p2p::{Address, TrackedPeers, authenticated::lookup};
+use commonware_parallel::Sequential;
 use commonware_runtime::{Quota, Supervisor as _};
 use commonware_stream::{
     Entry as _, Peers, SakeCups, SakeCupsSuite, cups,
@@ -91,6 +92,7 @@ fn upgrader(ed25519_private_key: PrivateKey) -> (Upgrader, Entry) {
             .with::<Blake3>(ed25519_private_key, X25519),
         Duration::from_secs(5),
         Duration::from_secs(10),
+        Sequential,
     ));
     let entry = upgrader.keyed(X25519, sake::KeyedVersion::V0, cups::Version::V0);
     (upgrader, entry)
