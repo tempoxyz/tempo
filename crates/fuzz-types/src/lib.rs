@@ -516,7 +516,7 @@ fn distinct_accounts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<A
 
 #[cfg(test)]
 mod tests {
-    use serde::de::value::{Error as ValueError, SeqDeserializer};
+    use serde::de::value::SeqDeserializer;
 
     use super::*;
 
@@ -534,7 +534,7 @@ mod tests {
         }
         for list in lists {
             let words: Vec<String> = list.iter().map(Address::to_string).collect();
-            let decoded = distinct_accounts(SeqDeserializer::<_, ValueError>::new(
+            let decoded = distinct_accounts(SeqDeserializer::<_, serde::de::value::Error>::new(
                 words.iter().map(String::as_str),
             ));
             let repeat = list
