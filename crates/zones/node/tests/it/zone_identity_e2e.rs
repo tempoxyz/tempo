@@ -1206,6 +1206,24 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         assert_call(method, index, block, call, allowed).await?;
     }
 
+    // Replacing B's admin also stops it simulating `setEdge` at blocks where it was the admin.
+    let accept_edge = (
+        ZONE_IDENTITY_ADDRESS,
+        Bytes::from(set_edge(org_a, org_b).abi_encode()),
+    );
+    for method in ["eth_call", "eth_estimateGas"] {
+        assert_call(method, 162, before, &accept_edge, true).await?;
+    }
+    let replace_admin = IZoneIdentity::setOrgAdminCall {
+        orgId: org_b,
+        admin: dave.address,
+    };
+    let pending = registrar.send(ZONE_IDENTITY_ADDRESS, replace_admin).await?;
+    assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
+    for method in ["eth_call", "eth_estimateGas"] {
+        assert_call(method, 162, before, &accept_edge, false).await?;
+    }
+
     // Turning enforcement off on Tempo disables transfers again.
     fixture.seed_identity_config(registrar.address, false);
     fixture.inject_empty_block(zone.deposit_queue());

@@ -187,6 +187,11 @@ impl ZoneIdentity {
         if !sending && !receiving {
             return Err(ZoneIdentityError::unauthorized().into());
         }
+        // Setting a half reads the current edge, so it counts as a read of its configuration.
+        reads::admit(true, || DelegatedRead {
+            reader: caller,
+            scope: ReadScope::Orgs(alloc::vec![from, to]),
+        });
         self.ensure_org(from)?;
         self.ensure_org(to)?;
         if from == 0 || to == 0 {
@@ -1150,6 +1155,22 @@ mod tests {
                         scope: ReadScope::Orgs(vec![b])
                     },
                 ])
+            );
+
+            // Setting an edge records a read of it, but still takes an admin of either end.
+            let ((), reads) = audit_reads(|| {
+                assert_eq!(
+                    identity.set_edge(outsider, a, b, &[usd], true),
+                    Err(identity_error(ZoneIdentityError::unauthorized()))
+                );
+                identity.set_edge(admin_a, a, b, &[usd], true).unwrap();
+            });
+            assert_eq!(
+                reads,
+                HashSet::from_iter([DelegatedRead {
+                    reader: admin_a,
+                    scope: ReadScope::Orgs(vec![a, b])
+                }])
             );
 
             identity.set_reader(admin_b, b, &[auditor], false).unwrap();
