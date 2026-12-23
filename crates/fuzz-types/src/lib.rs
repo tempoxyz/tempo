@@ -599,14 +599,19 @@ mod tests {
 
     #[test]
     fn invariant_cases_decode_only_within_the_mask() {
-        let decode = |n: usize| {
+        for n in 0..=2 * u16::BITS as usize {
             let cases: Vec<String> = (0..n).map(|i| format!("case-{i}")).collect();
-            mask_cases(SeqDeserializer::<_, ValueError>::new(
+            let decoded = mask_cases(SeqDeserializer::<_, ValueError>::new(
                 cases.iter().map(String::as_str),
-            ))
-        };
-
-        assert_eq!(decode(16).unwrap().len(), 16);
-        assert_eq!(decode(17).unwrap_err().to_string(), "17 cases, at most 16");
+            ));
+            if n <= u16::BITS as usize {
+                assert_eq!(decoded.unwrap(), cases);
+            } else {
+                assert_eq!(
+                    decoded.unwrap_err().to_string(),
+                    format!("{n} cases, at most 16")
+                );
+            }
+        }
     }
 }
