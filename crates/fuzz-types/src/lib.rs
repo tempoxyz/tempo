@@ -272,8 +272,7 @@ pub struct Counts {
     pub armed: u64,
     /// Subjects that broke the invariant.
     pub fired: u64,
-    /// The cases armed subjects reached: bit `i` is [`InvariantInfo::cases`]`[i]`. Zero when the
-    /// check declares no cases.
+    /// Bit `i` is set when armed subjects reached [`InvariantInfo::cases`]`[i]`.
     pub case_mask: u16,
 }
 
@@ -400,8 +399,7 @@ pub struct InvariantInfo {
     pub since: Option<TempoHardfork>,
     /// The first hardfork it no longer applies at, `None` if it never stops.
     pub until: Option<TempoHardfork>,
-    /// The situations its spec tells apart, at most 16, in the order of their
-    /// [`Counts::case_mask`] bits. Empty when it declares none.
+    /// The cases its spec tells apart, at most 16, indexed like [`Counts::case_mask`] bits.
     #[serde(deserialize_with = "mask_cases")]
     pub cases: Vec<String>,
 }
