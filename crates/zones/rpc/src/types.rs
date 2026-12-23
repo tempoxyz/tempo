@@ -284,6 +284,93 @@ pub struct EstimateWithdrawalFeeResponse {
     pub withdrawal_fee: U128,
 }
 
+/// Response payload for `zone_getDepositStatus`: the outcome of one deposit queue entry.
+///
+/// Carries only what Tempo already shows or implies, never a Zone recipient, memo, fallback
+/// recipient, failure reason, Zone block number or Zone transaction hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DepositStatus {
+    /// The entry's `depositHash`.
+    pub id: B256,
+    /// The entry's sequential `depositNumber` on Tempo.
+    pub deposit_number: U64,
+    /// Whether the Zone has processed the entry, and how.
+    pub status: DepositState,
+    /// Whether a `BatchSubmitted` reported `lastProcessedDepositNumber >= depositNumber`.
+    pub settled: bool,
+    /// A failed deposit's bounce-back, whose `id` is the same `depositHash`, or `None` while the
+    /// entry has not failed or when the node could not link the bounce-back.
+    pub refund: Option<Box<WithdrawalStatus>>,
+}
+
+/// `status` of a [`DepositStatus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DepositState {
+    /// On the Tempo queue, not yet processed by the Zone.
+    Pending,
+    /// Retired in the Zone without a bounce-back. A withdrawal bounce-back entry is processed
+    /// whether the inbox minted it or held it for its fallback recipient.
+    Processed,
+    /// Failed in the Zone and bounced back to Tempo.
+    Failed,
+}
+
+/// Response payload for `zone_getWithdrawalStatus`, and a failed deposit's `refund`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WithdrawalStatus {
+    /// The withdrawal's `senderTag`, or for a refund its deposit's `depositHash`.
+    pub id: B256,
+    /// How far Tempo has paid the withdrawal.
+    pub status: WithdrawalState,
+    /// The withdrawn token.
+    pub token: Address,
+    /// The batched `Withdrawal.amount`; for a refund, before the bounce-back fee.
+    pub amount: U128,
+    /// For a refund, the bounce-back fee collected on Tempo, or `None` until its first payout or
+    /// park. Zero for user withdrawals.
+    pub fee: Option<U128>,
+    /// Amount delivered to the recipient so far, after any fee.
+    pub paid: U128,
+    /// Up to [`MAX_STATUS_TEMPO_TRANSACTIONS`] most recent Tempo transactions that paid, parked or
+    /// failed the withdrawal, newest first.
+    pub tempo_transactions: Vec<B256>,
+    /// Number of Tempo transactions that paid, parked or failed the withdrawal.
+    pub tempo_transaction_count: U64,
+    /// A failed user withdrawal's return to the Zone, by its `depositHash`.
+    pub bounce_back: Option<Box<DepositStatus>>,
+    /// The deposits a successful callback withdrawal's receiver made back into the portal while
+    /// the portal delivered it, in order, each by its `depositHash`. Empty for any other
+    /// withdrawal and for refunds.
+    pub returns: Vec<DepositStatus>,
+}
+
+/// Most Tempo transactions a [`WithdrawalStatus`] lists.
+pub const MAX_STATUS_TEMPO_TRANSACTIONS: usize = 100;
+
+/// `status` of a [`WithdrawalStatus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WithdrawalState {
+    /// In the Zone outbox, not yet in a batch accepted on Tempo.
+    Pending,
+    /// In an accepted batch, not yet paid by `processWithdrawals`.
+    Batched,
+    /// Waiting in a TIP-1150 token queue; `paid` is what has been delivered so far.
+    Queued,
+    /// Fully paid on Tempo, with nothing left queued.
+    Processed,
+    /// A refund Tempo could not deliver, now in the portal's refund registry.
+    Parked,
+    /// A parked refund its recipient claimed with `claimRefund`, by a claim that emptied its
+    /// balance of the token.
+    Claimed,
+    /// A user withdrawal that failed on Tempo and returned to the Zone as `bounceBack`.
+    Failed,
+}
+
 /// Most user tags one `zone_deriveDepositAddresses` call accepts.
 pub const MAX_DERIVE_DEPOSIT_ADDRESSES: usize = 1024;
 
@@ -631,6 +718,8 @@ define_methods! {
     ZoneDeriveDepositAddresses => "zone_deriveDepositAddresses",
     ZoneEstimateWithdrawalFee => "zone_estimateWithdrawalFee",
     ZoneIssueDepositCodes => "zone_issueDepositCodes",
+    ZoneGetDepositStatus => "zone_getDepositStatus",
+    ZoneGetWithdrawalStatus => "zone_getWithdrawalStatus",
     EthGetTransactionByHash => "eth_getTransactionByHash",
     EthGetTransactionReceipt => "eth_getTransactionReceipt",
     EthGetLogs => "eth_getLogs",

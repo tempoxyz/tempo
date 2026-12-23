@@ -213,6 +213,20 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
         Box::pin(async { Err(JsonRpcError::method_disabled()) })
     }
 
+    /// `zone_getDepositStatus(depositHash)` — returns the outcome of the deposit queue entry with
+    /// `deposit_hash` as a [`crate::types::DepositStatus`], or `null` if the node does not know it.
+    /// Any authenticated caller may query any entry.
+    fn zone_get_deposit_status(&self, _deposit_hash: B256, _auth: AuthContext) -> BoxFut<'_> {
+        Box::pin(async { Err(JsonRpcError::method_disabled()) })
+    }
+
+    /// `zone_getWithdrawalStatus(senderTag)` — returns the outcome of the user withdrawal with
+    /// `sender_tag` as a [`crate::types::WithdrawalStatus`], or `null` if the node does not know
+    /// it. Any authenticated caller may query any withdrawal.
+    fn zone_get_withdrawal_status(&self, _sender_tag: B256, _auth: AuthContext) -> BoxFut<'_> {
+        Box::pin(async { Err(JsonRpcError::method_disabled()) })
+    }
+
     /// `zone_issueDepositCodes(request)` — issues TIP-1196 symmetric deposit codes. Served
     /// without authentication, so implementations must not read `_auth`.
     fn zone_issue_deposit_codes(
@@ -410,6 +424,31 @@ pub async fn dispatch(
                 id,
                 method,
                 api.zone_issue_deposit_codes(request, auth.clone()).await,
+            )
+        }
+        Method::ZoneGetDepositStatus => {
+            let (deposit_hash,) = match parse_params::<(B256,)>(raw, &id, "expected [depositHash]")
+            {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            api_result(
+                id,
+                method,
+                api.zone_get_deposit_status(deposit_hash, auth.clone())
+                    .await,
+            )
+        }
+        Method::ZoneGetWithdrawalStatus => {
+            let (sender_tag,) = match parse_params::<(B256,)>(raw, &id, "expected [senderTag]") {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            api_result(
+                id,
+                method,
+                api.zone_get_withdrawal_status(sender_tag, auth.clone())
+                    .await,
             )
         }
     }
@@ -924,6 +963,14 @@ mod tests {
         }
 
         stub!(zone_get_encryption_key, _auth: AuthContext);
+
+        fn zone_get_deposit_status(&self, deposit_hash: B256, _auth: AuthContext) -> BoxFut<'_> {
+            Box::pin(async move { to_raw(&deposit_hash) })
+        }
+
+        fn zone_get_withdrawal_status(&self, sender_tag: B256, _auth: AuthContext) -> BoxFut<'_> {
+            Box::pin(async move { to_raw(&sender_tag) })
+        }
     }
 
     fn auth() -> AuthContext {
@@ -1014,6 +1061,23 @@ mod tests {
             serde_json::from_str::<Value>(response.result.as_ref().unwrap().get()).unwrap(),
             "tempo-zone/vtest/test-target"
         );
+    }
+
+    #[test_case("zone_getDepositStatus", "expected [depositHash]")]
+    #[test_case("zone_getWithdrawalStatus", "expected [senderTag]")]
+    #[tokio::test]
+    async fn dispatches_status_methods_by_id(method: &str, invalid_params: &str) {
+        let api = MockZoneRpcApi::default();
+        let id = B256::repeat_byte(0x42);
+
+        let resp = dispatch(&request(method, json!([id])), &auth(), &api).await;
+        let body: B256 = serde_json::from_str(resp.result.as_ref().unwrap().get()).unwrap();
+        assert_eq!(body, id);
+
+        let resp = dispatch(&request(method, json!(["0x42"])), &auth(), &api).await;
+        let error = resp.error.unwrap();
+        assert_eq!(error.code, JsonRpcError::invalid_params("").code);
+        assert_eq!(error.message, invalid_params);
     }
 
     #[tokio::test]

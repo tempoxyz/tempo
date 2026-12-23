@@ -48,6 +48,7 @@ reth-payload-builder.workspace = true
 reth-payload-primitives.workspace = true
 reth-primitives-traits.workspace = true
 reth-provider.workspace = true
+reth-prune-types.workspace = true
 reth-rpc.workspace = true
 reth-rpc-api.workspace = true
 reth-rpc-builder.workspace = true
@@ -190,6 +191,7 @@ test-utils = [
   "reth-payload-builder/test-utils",
   "reth-primitives-traits/test-utils",
   "reth-provider/test-utils",
+  "reth-prune-types/test-utils",
   "reth-transaction-pool/test-utils",
   "tempo-precompiles/test-utils",
   "tempo-transaction-pool/test-utils",

@@ -35,7 +35,15 @@ alloy-sol-types.workspace = true
 axum = { workspace = true, features = ["ws"] }
 jsonrpsee.workspace = true
 
+# reth
+reth-codecs.workspace = true
+reth-db.workspace = true
+# Enables account-ext as reth-codecs does; the two must agree.
+reth-primitives-traits.workspace = true
+
 # misc
+bincode.workspace = true
+bytes.workspace = true
 eyre.workspace = true
 futures.workspace = true
 metrics.workspace = true
@@ -54,6 +62,7 @@ base64 = { workspace = true, default-features = true }
 p256 = { workspace = true, features = ["ecdsa"] }
 sha2 = { workspace = true, default-features = true }
 tempo-primitives = { workspace = true, features = ["test-utils"] }
+tempfile.workspace = true
 test-case.workspace = true
 tokio-tungstenite.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
