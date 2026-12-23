@@ -187,7 +187,7 @@ impl ZoneIdentity {
         if !sending && !receiving {
             return Err(ZoneIdentityError::unauthorized().into());
         }
-        Self::record_setter_read(caller, &[from, to]);
+        self.ensure_config_reader(caller, &[from, to])?;
         self.ensure_org(from)?;
         self.ensure_org(to)?;
         if from == 0 || to == 0 {
@@ -417,7 +417,7 @@ impl ZoneIdentity {
         if org == 0 || admin.is_zero() || caller != admin {
             return Err(ZoneIdentityError::unauthorized().into());
         }
-        Self::record_setter_read(caller, &[org]);
+        self.ensure_config_reader(caller, &[org])?;
         Ok(org)
     }
 
@@ -432,16 +432,8 @@ impl ZoneIdentity {
     fn ensure_org_admin(&self, caller: Address, org: u64) -> ZoneResult<()> {
         // An org not yet created has no admin, so it fails like any org the caller doesn't run.
         ensure_caller(caller, self.orgs[org].admin.read()?)?;
-        Self::record_setter_read(caller, &[org]);
-        Ok(())
-    }
-
-    /// Records an admin's setter as a read of the orgs, since its result and gas show their state.
-    fn record_setter_read(caller: Address, orgs: &[u64]) {
-        reads::admit(true, || DelegatedRead {
-            reader: caller,
-            scope: ReadScope::Orgs(orgs.to_vec()),
-        });
+        // A setter's result and gas show the config it writes, so it is checked as a read too.
+        self.ensure_config_reader(caller, &[org])
     }
 
     /// Rejects a caller that isn't an admin or reader of any of `orgs`.
