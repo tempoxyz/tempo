@@ -37,8 +37,9 @@ pub proof fn add_keeps_limits<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
     if pool.add(tx, state_nonce) is Ok {
         let admitted = pool.admit(tx, state_nonce)->Ok_0;
         lemma_admitted(pool, tx, state_nonce);
+        lemma_trim_first(admitted, &tx);
         lemma_trim_authorities(admitted, tx, 4);
-        let trimmed = admitted.trim_authorities(tx, 4)->Ok_0;
+        let trimmed = trim_first(admitted, tx, 4)->Ok_0;
         assert(tx.authorities@.subrange(0, 4) =~= tx.authorities@);
         discard_fits(trimmed);
         lemma_discard_within(trimmed);

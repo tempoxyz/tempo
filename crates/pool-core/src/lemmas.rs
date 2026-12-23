@@ -373,24 +373,50 @@ pub proof fn lemma_admitted<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
     }
 }
 
+/// The pool once the first count authorities of the transaction were trimmed.
+pub open spec fn trim_first<T>(pool: Pool<T>, new: Tx<T>, count: nat) -> Result<Pool<T>, Reject>
+    decreases count,
+{
+    if count == 0 {
+        Ok(pool)
+    } else {
+        match (trim_first(pool, new, (count - 1) as nat), new.authorities[count - 1]) {
+            (Ok(trimmed), Some(authority)) => trimmed.trim_authority(new, authority),
+            (trimmed, _) => trimmed,
+        }
+    }
+}
+
+pub proof fn lemma_trim_first<T>(pool: Pool<T>, new: &Tx<T>)
+    ensures
+        pool.trim_authorities(*new) == trim_first(pool, *new, 4),
+{
+    reveal_with_fuel(Seq::fold_left, 5);
+    reveal_with_fuel(trim_first, 5);
+    let all = new.authorities@;
+    assert(all.drop_last().last() == all[2]);
+    assert(all.drop_last().drop_last().last() == all[1]);
+    assert(all.drop_last().drop_last().drop_last().last() == all[0]);
+}
+
 pub proof fn lemma_trim_authorities<T>(pool: Pool<T>, new: Tx<T>, count: nat)
     requires
         is_consistent(pool),
         is_one_over(pool, new, 0),
         count <= 4,
-        pool.trim_authorities(new, count) is Ok,
+        trim_first(pool, new, count) is Ok,
     ensures
-        is_consistent(pool.trim_authorities(new, count)->Ok_0),
-        is_one_over(pool.trim_authorities(new, count)->Ok_0, new, count as int),
-        pool.trim_authorities(new, count)->Ok_0.limits == pool.limits,
+        is_consistent(trim_first(pool, new, count)->Ok_0),
+        is_one_over(trim_first(pool, new, count)->Ok_0, new, count as int),
+        trim_first(pool, new, count)->Ok_0.limits == pool.limits,
     decreases count,
 {
     if count > 0 {
         let i = count - 1;
         lemma_trim_authorities(pool, new, i as nat);
         lemma_prefix_contains(new.authorities@, i);
-        let before = pool.trim_authorities(new, i as nat)->Ok_0;
-        let after = pool.trim_authorities(new, count)->Ok_0;
+        let before = trim_first(pool, new, i as nat)->Ok_0;
+        let after = trim_first(pool, new, count)->Ok_0;
         if let Some(authority) = new.authorities[i] {
             assert(new.authorities@[i] == Some(authority));
             assert(names(new, authority));

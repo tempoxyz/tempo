@@ -233,28 +233,23 @@ impl<T> Pool<T> {
     /// Bring the pool within its limits after this transaction was added: first each of its
     /// authorities, then the pending and the queued transactions.
     pub open spec fn trim(self, new: Tx<T>) -> Result<Self, Reject> {
-        match self.trim_authorities(new, 4) {
+        match self.trim_authorities(new) {
             Ok(pool) if pool.discard().txs.contains_key(new.key) => Ok(pool.discard()),
             Ok(_) => Err(Reject::PoolFull),
             Err(reject) => Err(reject),
         }
     }
 
-    /// The first count authorities that the transaction lists.
-    pub open spec fn trim_authorities(self, new: Tx<T>, count: nat) -> Result<Self, Reject>
-        decreases count,
-    {
-        if count == 0 {
-            Ok(self)
-        } else {
-            match self.trim_authorities(new, (count - 1) as nat) {
-                Ok(pool) => match new.authorities[count - 1] {
-                    Some(authority) => pool.trim_authority(new, authority),
-                    None => Ok(pool),
+    /// Trim each authority the new transaction lists, in order.
+    pub open spec fn trim_authorities(self, new: Tx<T>) -> Result<Self, Reject> {
+        new.authorities@.fold_left(
+            Ok(self),
+            |acc: Result<Self, Reject>, slot: Option<Address>|
+                match (acc, slot) {
+                    (Ok(pool), Some(authority)) => pool.trim_authority(new, authority),
+                    _ => acc,
                 },
-                Err(reject) => Err(reject),
-            }
-        }
+        )
     }
 
     /// Evict one if too many name the authority. That is enough, as only the new one came in.

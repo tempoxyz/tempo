@@ -1392,7 +1392,10 @@ impl<
                 Err(reject) => Err(reject),
             },
     {
-        assert(old(self)@.trim_authorities(new.tx, 0) == Ok::<_, Reject>(old(self)@));
+        proof {
+            lemma_trim_first(old(self)@, &new.tx);
+        }
+        assert(trim_first(old(self)@, new.tx, 0) == Ok::<_, Reject>(old(self)@));
         for i in 0..4usize
             invariant
                 self.wf(),
@@ -1400,7 +1403,7 @@ impl<
                 new.id + 1 == self@.next_id,
                 self@.limits == old(self)@.limits,
                 is_trimmed(start, self@, *evicted),
-                old(self)@.trim_authorities(new.tx, i as nat) == Ok::<_, Reject>(self@),
+                trim_first(old(self)@, new.tx, i as nat) == Ok::<_, Reject>(self@),
         {
             if let Some(authority) = new.tx.authorities[i] {
                 let ghost now = self@;
@@ -1411,10 +1414,11 @@ impl<
                     }
                     let Some(surplus) = self.authority_surplus(&authority, new) else {
                         proof {
-                            assert(old(self)@.trim_authorities(new.tx, (i + 1) as nat) == Err::<Pool<T>, _>(
+                            assert(trim_first(old(self)@, new.tx, (i + 1) as nat) == Err::<Pool<T>, _>(
                                 Reject::AuthorityFull(authority),
                             ));
                             lemma_trim_fails(old(self)@, &new.tx, (i + 1) as nat);
+                            lemma_trim_first(old(self)@, &new.tx);
                         }
                         return Err(Reject::AuthorityFull(authority));
                     };
@@ -3339,13 +3343,13 @@ proof fn lemma_named_less<T>(txs: Map<TxKey, PooledTx<T>>, key: TxKey)
 proof fn lemma_trim_fails<T>(pool: Pool<T>, new: &Tx<T>, count: nat)
     requires
         count <= 4,
-        pool.trim_authorities(*new, count) is Err,
+        trim_first(pool, *new, count) is Err,
     ensures
-        pool.trim_authorities(*new, 4) == pool.trim_authorities(*new, count),
+        trim_first(pool, *new, 4) == trim_first(pool, *new, count),
     decreases 4 - count,
 {
     if count < 4 {
-        assert(pool.trim_authorities(*new, count + 1) == pool.trim_authorities(*new, count));
+        assert(trim_first(pool, *new, count + 1) == trim_first(pool, *new, count));
         lemma_trim_fails(pool, new, count + 1);
     }
 }
