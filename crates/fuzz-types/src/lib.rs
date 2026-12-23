@@ -402,6 +402,7 @@ pub struct InvariantInfo {
     pub until: Option<TempoHardfork>,
     /// The situations its spec tells apart, at most 16, in the order of their
     /// [`Counts::case_mask`] bits. Empty when it declares none.
+    #[serde(deserialize_with = "mask_cases")]
     pub cases: Vec<String>,
 }
 
@@ -521,9 +522,22 @@ fn distinct_accounts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<A
     }
 }
 
+/// Decodes a check's cases, rejecting more than [`Counts::case_mask`] has bits for.
+fn mask_cases<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let cases = Vec::<String>::deserialize(deserializer)?;
+    if cases.len() > u16::BITS as usize {
+        return Err(Error::custom(format!(
+            "{} cases, at most {}",
+            cases.len(),
+            u16::BITS
+        )));
+    }
+    Ok(cases)
+}
+
 #[cfg(test)]
 mod tests {
-    use serde::de::value::SeqDeserializer;
+    use serde::de::value::{Error as ValueError, SeqDeserializer};
 
     use super::*;
 
@@ -581,5 +595,18 @@ mod tests {
                 case_mask: 0b1101,
             }
         );
+    }
+
+    #[test]
+    fn invariant_cases_decode_only_within_the_mask() {
+        let decode = |n: usize| {
+            let cases: Vec<String> = (0..n).map(|i| format!("case-{i}")).collect();
+            mask_cases(SeqDeserializer::<_, ValueError>::new(
+                cases.iter().map(String::as_str),
+            ))
+        };
+
+        assert_eq!(decode(16).unwrap().len(), 16);
+        assert_eq!(decode(17).unwrap_err().to_string(), "17 cases, at most 16");
     }
 }
