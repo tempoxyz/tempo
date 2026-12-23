@@ -217,11 +217,11 @@ impl<T> Pool<T> {
 
     /// The lane's transactions from this nonce on.
     pub open spec fn lane_from(self, lane: NonceId, nonce: u64) -> Seq<PooledTx<T>> {
-        self.lane_where(lane, |n: u64| n >= nonce)
+        self.lane_txs(lane, |n: u64| n >= nonce)
     }
 
     /// The lane's transactions whose nonce satisfies the condition, in nonce order.
-    pub open spec fn lane_where(self, lane: NonceId, condition: spec_fn(u64) -> bool) -> Seq<PooledTx<T>> {
+    pub open spec fn lane_txs(self, lane: NonceId, condition: spec_fn(u64) -> bool) -> Seq<PooledTx<T>> {
         let nonces = Seq::new(u64::MAX as nat + 1, |n: int| n as u64);
         nonces.filter(|n: u64| self.txs.contains_key(TxKey::Lane(lane, n)) && condition(n)).map_values(
             |n: u64| self.txs[TxKey::Lane(lane, n)],
@@ -326,11 +326,11 @@ impl<T> Pool<T> {
                         pending: admitted.is_pending(tx.key),
                         replaced: self.txs.get(tx.key),
                         mined: match tx.key {
-                            TxKey::Lane(lane, _) => self.lane_where(lane, |n: u64| n < state_nonce),
+                            TxKey::Lane(lane, _) => self.lane_txs(lane, |n: u64| n < state_nonce),
                             TxKey::Expiring(_) => seq![],
                         },
                         promoted: match tx.key {
-                            TxKey::Lane(lane, nonce) => admitted.lane_where(
+                            TxKey::Lane(lane, nonce) => admitted.lane_txs(
                                 lane,
                                 |n: u64| n != nonce && self.is_promoted(TxKey::Lane(lane, n), admitted),
                             ),
@@ -374,8 +374,8 @@ impl<T> Pool<T> {
             Change::Nonce(lane, next) => {
                 let after = self.with_nonce(lane, next);
                 let updated = UpdatedView {
-                    mined: self.lane_where(lane, |n: u64| n < next),
-                    promoted: after.lane_where(lane, |n: u64| self.is_promoted(TxKey::Lane(lane, n), after)),
+                    mined: self.lane_txs(lane, |n: u64| n < next),
+                    promoted: after.lane_txs(lane, |n: u64| self.is_promoted(TxKey::Lane(lane, n), after)),
                     evicted: seq![],
                 };
                 (after, updated)

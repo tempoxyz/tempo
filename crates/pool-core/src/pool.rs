@@ -883,7 +883,7 @@ impl<T> IndexedPool<T> {
             added.mined@.len() == 0,
             added.pending == final(self)@.is_pending(TxKey::Lane(l, nonce)),
             is_removed(old(self)@, TxKey::Lane(l, nonce), added.replaced),
-            contents(added.promoted@) == final(self)@.lane_where(
+            contents(added.promoted@) == final(self)@.lane_txs(
                 l,
                 |n: u64| n != nonce && old(self)@.is_promoted(TxKey::Lane(l, n), final(self)@),
             ),
@@ -1071,11 +1071,11 @@ impl<T> IndexedPool<T> {
             is_removed(old(self)@, tx.key, added.replaced),
             added.evicted@.len() == 0,
             contents(added.mined@) == match tx.key {
-                TxKey::Lane(lane, _) => old(self)@.lane_where(lane, |n: u64| n < state_nonce),
+                TxKey::Lane(lane, _) => old(self)@.lane_txs(lane, |n: u64| n < state_nonce),
                 TxKey::Expiring(_) => seq![],
             },
             contents(added.promoted@) == match tx.key {
-                TxKey::Lane(lane, nonce) => final(self)@.lane_where(
+                TxKey::Lane(lane, nonce) => final(self)@.lane_txs(
                     lane,
                     |n: u64| n != nonce && old(self)@.is_promoted(TxKey::Lane(lane, n), final(self)@),
                 ),
@@ -1142,7 +1142,7 @@ impl<T> IndexedPool<T> {
                     let with = before.with(tx);
                     assert(with.txs.contains_key(TxKey::Lane(lane, nonce)));
                     lemma_none_outdated(before, with, lane, state_nonce);
-                    lemma_lane_where(before, lane, |n: u64| n < state_nonce, contents(added.mined@), seq![]);
+                    lemma_lane_txs(before, lane, |n: u64| n < state_nonce, contents(added.mined@), seq![]);
                     assert(with.txs =~= self@.txs);
                     assert(self@.nonces =~= admitted.nonces);
                     assert(self@ == admitted);
@@ -1153,7 +1153,7 @@ impl<T> IndexedPool<T> {
                     if state_nonce < next && !added.pending {
                         assert(nonces_of(added.promoted@) =~= seq![]);
                         assert forall|n: u64| #[trigger] self@.txs.contains_key(TxKey::Lane(lane, n)) implies !goal(n) by {}
-                        lemma_lane_where(self@, lane, goal, contents(added.promoted@), seq![]);
+                        lemma_lane_txs(self@, lane, goal, contents(added.promoted@), seq![]);
                     } else {
                         assert forall|n: u64| #[trigger] inserted.txs.contains_key(TxKey::Lane(lane, n)) implies first(n) == goal(n) by {
                             assert(goal(n) == (n != nonce && mid.is_promoted(TxKey::Lane(lane, n), self@)));
@@ -1185,7 +1185,7 @@ impl<T> IndexedPool<T> {
             old(self)@.nonces.contains_key(l),
             old(self)@.nonces[l] == next,
             old(added).pending == old(self)@.is_pending(TxKey::Lane(l, nonce)),
-            contents(old(added).promoted@) == old(self)@.lane_where(
+            contents(old(added).promoted@) == old(self)@.lane_txs(
                 l,
                 |n: u64| n != nonce && mid.is_promoted(TxKey::Lane(l, n), old(self)@),
             ),
@@ -1196,8 +1196,8 @@ impl<T> IndexedPool<T> {
             final(added).replaced == old(added).replaced,
             final(added).evicted == old(added).evicted,
             final(added).pending == final(self)@.is_pending(TxKey::Lane(l, nonce)),
-            contents(final(added).mined@) == before.lane_where(l, |n: u64| n < next),
-            contents(final(added).promoted@) == final(self)@.lane_where(
+            contents(final(added).mined@) == before.lane_txs(l, |n: u64| n < next),
+            contents(final(added).promoted@) == final(self)@.lane_txs(
                 l,
                 |n: u64| n != nonce && before.is_promoted(TxKey::Lane(l, n), final(self)@),
             ),
@@ -1312,7 +1312,7 @@ impl<T> IndexedPool<T> {
             added.stored.id == old_self@.next_id,
             added.stored.tx.key matches TxKey::Lane(l, _) ==> known == old_self@.nonces.get(l),
             contents(added.mined@) == match added.stored.tx.key {
-                TxKey::Lane(l, _) => old_self@.lane_where(l, |n: u64| n < state_nonce),
+                TxKey::Lane(l, _) => old_self@.lane_txs(l, |n: u64| n < state_nonce),
                 TxKey::Expiring(_) => seq![],
             },
         ensures
@@ -2426,7 +2426,7 @@ proof fn lemma_lists<T>(
         forall|i: int, j: int| 0 <= i < j < listed.len() ==> nonces_of(listed)[i] < nonces_of(listed)[j],
         forall|n: u64| #[trigger] nonces_of(listed).contains(n) <==> pool.txs.contains_key(TxKey::Lane(l, n)) && condition(n),
     ensures
-        contents(listed) == pool.lane_where(l, condition),
+        contents(listed) == pool.lane_txs(l, condition),
 {
     assert forall|i: int| 0 <= i < listed.len() implies pool.has(*#[trigger] listed[i]) && listed[i].tx.key == TxKey::Lane(
         l,
@@ -2442,7 +2442,7 @@ proof fn lemma_lists<T>(
     )] by {
         assert(pool.has(*listed[i]));
     }
-    lemma_lane_where(pool, l, condition, contents(listed), nonces_of(listed));
+    lemma_lane_txs(pool, l, condition, contents(listed), nonces_of(listed));
 }
 
 proof fn lemma_lane_from<T>(
@@ -2526,7 +2526,7 @@ proof fn lemma_promoted<T>(
                 },
         ),
     ensures
-        contents(promoted) == after.lane_where(
+        contents(promoted) == after.lane_txs(
             l,
             |n: u64| n != lane.txs@[index].nonce && before.is_promoted(TxKey::Lane(l, n), after),
         ),
@@ -2802,7 +2802,7 @@ proof fn lemma_mined<T>(
         forall|n: u64| #[trigger] after.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(rest.txs@, n),
         forall|i: int| 0 <= i < rest.txs.len() ==> after.txs[TxKey::Lane(l, (#[trigger] rest.txs@[i]).nonce)]
             == pooled(rest.txs@[i]),
-        contents(mined) == before.lane_where(l, |n: u64| n < rest.nonce),
+        contents(mined) == before.lane_txs(l, |n: u64| n < rest.nonce),
         forall|j: int| 0 <= j < mined.len() ==> (#[trigger] whole.txs@[j]).nonce < rest.nonce,
 {
     let count = mined.len() as int;
@@ -2909,7 +2909,7 @@ proof fn lemma_connected<T>(
             |i: int| (if whole.pending > count { whole.pending - count } else { 0 }) <= i < lane.pending,
         ),
     ensures
-        contents(promoted) == after.lane_where(l, |n: u64| before.is_promoted(TxKey::Lane(l, n), after)),
+        contents(promoted) == after.lane_txs(l, |n: u64| before.is_promoted(TxKey::Lane(l, n), after)),
 {
     let nonces = nonces_of(promoted);
     lemma_is_pending(before, l, whole);
@@ -3081,7 +3081,7 @@ proof fn lemma_with_outdated<T>(
         }),
         is_trimmed(admitted, now, trimmed),
         contents(mined) == match stored.tx.key {
-            TxKey::Lane(l, _) => before.lane_where(l, |n: u64| n < state_nonce),
+            TxKey::Lane(l, _) => before.lane_txs(l, |n: u64| n < state_nonce),
             TxKey::Expiring(_) => seq![],
         },
         evicted.txs@ == trimmed.txs@ + mined,

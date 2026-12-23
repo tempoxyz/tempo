@@ -911,14 +911,14 @@ proof fn lemma_same_increasing(a: Seq<u64>, b: Seq<u64>)
 }
 
 /// A list of these transactions in nonce order is the one the rules define.
-pub proof fn lemma_lane_where<T>(pool: Pool<T>, lane: NonceId, condition: spec_fn(u64) -> bool, listed: Seq<PooledTx<T>>, nonces: Seq<u64>)
+pub proof fn lemma_lane_txs<T>(pool: Pool<T>, lane: NonceId, condition: spec_fn(u64) -> bool, listed: Seq<PooledTx<T>>, nonces: Seq<u64>)
     requires
         is_increasing(nonces),
         listed.len() == nonces.len(),
         forall|i: int| 0 <= i < listed.len() ==> #[trigger] listed[i] == pool.txs[TxKey::Lane(lane, nonces[i])],
         forall|n: u64| #[trigger] nonces.contains(n) <==> pool.txs.contains_key(TxKey::Lane(lane, n)) && condition(n),
     ensures
-        listed == pool.lane_where(lane, condition),
+        listed == pool.lane_txs(lane, condition),
 {
     let all = Seq::new(u64::MAX as nat + 1, |n: int| n as u64);
     let keep = |n: u64| pool.txs.contains_key(TxKey::Lane(lane, n)) && condition(n);
@@ -927,7 +927,7 @@ pub proof fn lemma_lane_where<T>(pool: Pool<T>, lane: NonceId, condition: spec_f
     }
     lemma_filter_increasing(all, keep);
     lemma_same_increasing(all.filter(keep), nonces);
-    assert(listed =~= pool.lane_where(lane, condition));
+    assert(listed =~= pool.lane_txs(lane, condition));
 }
 
 pub proof fn lemma_same_lane<T>(a: Pool<T>, b: Pool<T>, lane: NonceId, of_a: spec_fn(u64) -> bool, of_b: spec_fn(u64) -> bool)
@@ -935,12 +935,12 @@ pub proof fn lemma_same_lane<T>(a: Pool<T>, b: Pool<T>, lane: NonceId, of_a: spe
         a.txs == b.txs,
         forall|n: u64| #[trigger] a.txs.contains_key(TxKey::Lane(lane, n)) ==> of_a(n) == of_b(n),
     ensures
-        a.lane_where(lane, of_a) == b.lane_where(lane, of_b),
+        a.lane_txs(lane, of_a) == b.lane_txs(lane, of_b),
 {
     let keep_a = |n: u64| a.txs.contains_key(TxKey::Lane(lane, n)) && of_a(n);
     let keep_b = |n: u64| b.txs.contains_key(TxKey::Lane(lane, n)) && of_b(n);
     assert(keep_a =~= keep_b);
-    assert(a.lane_where(lane, of_a) =~= b.lane_where(lane, of_b));
+    assert(a.lane_txs(lane, of_a) =~= b.lane_txs(lane, of_b));
 }
 
 /// Where the lane has the same transactions for the conditions, it has the same list.
@@ -950,24 +950,24 @@ pub proof fn lemma_same_in_lane<T>(a: Pool<T>, b: Pool<T>, lane: NonceId, condit
         forall|n: u64| condition(n) && #[trigger] a.txs.contains_key(TxKey::Lane(lane, n)) ==> a.txs[TxKey::Lane(lane, n)]
             == b.txs[TxKey::Lane(lane, n)],
     ensures
-        a.lane_where(lane, condition) == b.lane_where(lane, condition),
+        a.lane_txs(lane, condition) == b.lane_txs(lane, condition),
 {
     let nonces = lemma_listed_nonces(a, lane, condition);
-    assert forall|i: int| 0 <= i < nonces.len() implies #[trigger] a.lane_where(lane, condition)[i] == b.txs[TxKey::Lane(lane, nonces[i])] by {
+    assert forall|i: int| 0 <= i < nonces.len() implies #[trigger] a.lane_txs(lane, condition)[i] == b.txs[TxKey::Lane(lane, nonces[i])] by {
         assert(nonces.contains(nonces[i]));
     }
     assert forall|n: u64| #[trigger] nonces.contains(n) <==> b.txs.contains_key(TxKey::Lane(lane, n)) && condition(n) by {
         assert(a.txs.contains_key(TxKey::Lane(lane, n)) || !a.txs.contains_key(TxKey::Lane(lane, n)));
     }
-    lemma_lane_where(b, lane, condition, a.lane_where(lane, condition), nonces);
+    lemma_lane_txs(b, lane, condition, a.lane_txs(lane, condition), nonces);
 }
 
 /// The nonces of the lane's transactions that the rules list.
 pub proof fn lemma_listed_nonces<T>(pool: Pool<T>, lane: NonceId, condition: spec_fn(u64) -> bool) -> (nonces: Seq<u64>)
     ensures
         is_increasing(nonces),
-        nonces.len() == pool.lane_where(lane, condition).len(),
-        forall|i: int| 0 <= i < nonces.len() ==> #[trigger] pool.lane_where(lane, condition)[i] == pool.txs[TxKey::Lane(lane, nonces[i])],
+        nonces.len() == pool.lane_txs(lane, condition).len(),
+        forall|i: int| 0 <= i < nonces.len() ==> #[trigger] pool.lane_txs(lane, condition)[i] == pool.txs[TxKey::Lane(lane, nonces[i])],
         forall|n: u64| #[trigger] nonces.contains(n) <==> pool.txs.contains_key(TxKey::Lane(lane, n)) && condition(n),
 {
     let all = Seq::new(u64::MAX as nat + 1, |n: int| n as u64);
@@ -992,14 +992,14 @@ pub proof fn lemma_listed_after<T>(
     requires
         is_linked(before),
         is_without_outdated(before, after, lane, next),
-        0 <= count <= before.lane_where(lane, first).len(),
-        forall|i: int| 0 <= i < count ==> (#[trigger] before.lane_where(lane, first)[i]).tx.key->Lane_1 < next,
-        count < before.lane_where(lane, first).len() ==> before.lane_where(lane, first)[count].tx.key->Lane_1 >= next,
+        0 <= count <= before.lane_txs(lane, first).len(),
+        forall|i: int| 0 <= i < count ==> (#[trigger] before.lane_txs(lane, first)[i]).tx.key->Lane_1 < next,
+        count < before.lane_txs(lane, first).len() ==> before.lane_txs(lane, first)[count].tx.key->Lane_1 >= next,
         forall|n: u64| n >= next && #[trigger] before.txs.contains_key(TxKey::Lane(lane, n)) ==> first(n) == goal(n),
     ensures
-        before.lane_where(lane, first).skip(count) == after.lane_where(lane, goal),
+        before.lane_txs(lane, first).skip(count) == after.lane_txs(lane, goal),
 {
-    let listed = before.lane_where(lane, first);
+    let listed = before.lane_txs(lane, first);
     let nonces = lemma_listed_nonces(before, lane, first);
     let rest = nonces.skip(count);
     assert forall|i: int| 0 <= i < nonces.len() implies listed[i].tx.key == TxKey::Lane(lane, #[trigger] nonces[i])
@@ -1031,7 +1031,7 @@ pub proof fn lemma_listed_after<T>(
             assert(rest[i - count] == n);
         }
     }
-    lemma_lane_where(after, lane, goal, listed.skip(count), rest);
+    lemma_lane_txs(after, lane, goal, listed.skip(count), rest);
 }
 
 /// A list of these transactions in the order of their ranks is the one the rules define.
