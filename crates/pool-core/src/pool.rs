@@ -4,11 +4,7 @@
 use crate::{authorities::*, lemmas::*, properties::*};
 use crate::{best::*, index::*, lane::*, moves::*, spec::*, subpool::*};
 use alloy_primitives::{Address, B256};
-use std::{
-    collections::HashMap,
-    hash::{BuildHasher, Hash},
-    sync::Arc,
-};
+use std::{collections::HashMap, hash::BuildHasher, sync::Arc};
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::hash::*;
 use vstd::{prelude::*, slice::slice_subrange};
@@ -17,42 +13,41 @@ verus! {
 
 broadcast use group_hash_axioms;
 
-#[verifier::reject_recursive_types(SequenceId)]
 #[verifier::reject_recursive_types(S)]
 #[verifier::reject_recursive_types(AddressHasher)]
 #[verifier::reject_recursive_types(TxHasher)]
-pub struct PoolCore<SequenceId, T, S, AddressHasher, TxHasher> {
-    lanes: HashMap<SequenceId, Lane<SequenceId, T>, S>,
-    pending: Subpool<SequenceId, T>,
-    queued: Subpool<SequenceId, T>,
-    index: Index<SequenceId, T, S, AddressHasher, TxHasher>,
+pub struct PoolCore<T, S, AddressHasher, TxHasher> {
+    lanes: HashMap<NonceId, Lane<T>, S>,
+    pending: Subpool<T>,
+    queued: Subpool<T>,
+    index: Index<T, AddressHasher, TxHasher>,
     base_fee: u64,
     next_id: u64,
     limits: Limits,
-    model: Ghost<Pool<SequenceId, T>>,
+    model: Ghost<Pool<T>>,
 }
 
 // The invariant
 
-spec fn part<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
+spec fn part<T>(
+    pool: Pool<T>,
     pending: bool,
-) -> Map<TxKey<SequenceId>, PooledTx<T>> {
+) -> Map<TxKey, PooledTx<T>> {
     pool.txs.restrict(pool.subpool(pending))
 }
 
 /// The transactions that can execute right away, which are all pending.
-spec fn ready<SequenceId, T>(pool: Pool<SequenceId, T>) -> Set<TxKey<SequenceId>> {
+spec fn ready<T>(pool: Pool<T>) -> Set<TxKey> {
     pool.txs.dom().filter(
-        |key: TxKey<SequenceId>|
+        |key: TxKey|
             match key {
                 TxKey::Lane(l, nonce) => pool.nonces[l] == nonce,
-                TxKey::Unordered(_) => true,
+                TxKey::Expiring(_) => true,
             },
     )
 }
 
-spec fn lane_matches<SequenceId, T>(pool: Pool<SequenceId, T>, l: SequenceId, lane: Lane<SequenceId, T>) -> bool {
+spec fn lane_matches<T>(pool: Pool<T>, l: NonceId, lane: Lane<T>) -> bool {
     &&& lane.wf()
     &&& lane.txs.len() > 0
     &&& is_keyed(l, lane.txs@)
@@ -63,24 +58,24 @@ spec fn lane_matches<SequenceId, T>(pool: Pool<SequenceId, T>, l: SequenceId, la
         == pooled(lane.txs@[i])
 }
 
-spec fn lanes_match<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
-    lanes: Map<SequenceId, Lane<SequenceId, T>>,
+spec fn lanes_match<T>(
+    pool: Pool<T>,
+    lanes: Map<NonceId, Lane<T>>,
 ) -> bool {
-    &&& forall|l: SequenceId| #[trigger] pool.nonces.contains_key(l) <==> lanes.contains_key(l)
-    &&& forall|l: SequenceId| #[trigger] lanes.contains_key(l) ==> lane_matches(pool, l, lanes[l])
-    &&& forall|l: SequenceId, n: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(l, n)) ==> lanes.contains_key(l)
+    &&& forall|l: NonceId| #[trigger] pool.nonces.contains_key(l) <==> lanes.contains_key(l)
+    &&& forall|l: NonceId| #[trigger] lanes.contains_key(l) ==> lane_matches(pool, l, lanes[l])
+    &&& forall|l: NonceId, n: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(l, n)) ==> lanes.contains_key(l)
 }
 
 #[verifier::opaque]
-spec fn ids_unique<SequenceId, T>(pool: Pool<SequenceId, T>) -> bool {
-    &&& forall|key: TxKey<SequenceId>| #[trigger] pool.txs.contains_key(key) ==> pool.txs[key].id < pool.next_id
-    &&& forall|a: TxKey<SequenceId>, b: TxKey<SequenceId>| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
+spec fn ids_unique<T>(pool: Pool<T>) -> bool {
+    &&& forall|key: TxKey| #[trigger] pool.txs.contains_key(key) ==> pool.txs[key].id < pool.next_id
+    &&& forall|a: TxKey, b: TxKey| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
         && pool.txs[a].id == pool.txs[b].id ==> a == b
 }
 
-impl<SequenceId, T, S, AddressHasher, TxHasher> View for PoolCore<SequenceId, T, S, AddressHasher, TxHasher> {
-    type V = Pool<SequenceId, T>;
+impl<T, S, AddressHasher, TxHasher> View for PoolCore<T, S, AddressHasher, TxHasher> {
+    type V = Pool<T>;
 
     closed spec fn view(&self) -> Self::V {
         self.model@
@@ -88,14 +83,14 @@ impl<SequenceId, T, S, AddressHasher, TxHasher> View for PoolCore<SequenceId, T,
 }
 
 impl<
-    SequenceId: Copy + Eq + Hash,
     T,
     S: BuildHasher + Default,
     AddressHasher: BuildHasher + Default,
     TxHasher: BuildHasher + Default,
-> PoolCore<SequenceId, T, S, AddressHasher, TxHasher> {
+> PoolCore<T, S, AddressHasher, TxHasher> {
     pub closed spec fn wf(self) -> bool {
-        &&& is_lawful_key::<SequenceId>()
+        &&& is_lawful_key::<NonceId>()
+        &&& is_lawful_key::<B256>()
         &&& builds_valid_hashers::<S>()
         &&& hash_map_inv(&self.lanes)
         &&& lanes_match(self@, self.lanes@)
@@ -114,10 +109,10 @@ impl<
 }
 
 /// This is what the pool had under the key.
-pub open spec fn is_removed<SequenceId, T>(
-    before: Pool<SequenceId, T>,
-    key: TxKey<SequenceId>,
-    removed: Option<Arc<Stored<SequenceId, T>>>,
+pub open spec fn is_removed<T>(
+    before: Pool<T>,
+    key: TxKey,
+    removed: Option<Arc<Stored<T>>>,
 ) -> bool {
     match removed {
         Some(stored) => stored.key == key && before.has(*stored),
@@ -125,13 +120,13 @@ pub open spec fn is_removed<SequenceId, T>(
     }
 }
 
-spec fn same_other_lanes<SequenceId, T>(
-    a: Pool<SequenceId, T>,
-    b: Pool<SequenceId, T>,
-    l: SequenceId,
+spec fn same_other_lanes<T>(
+    a: Pool<T>,
+    b: Pool<T>,
+    l: NonceId,
 ) -> bool {
     &&& same_outside(a.txs, b.txs, l)
-    &&& forall|other: SequenceId|
+    &&& forall|other: NonceId|
         #![trigger a.nonces.contains_key(other)]
         #![trigger b.nonces.contains_key(other)]
         other != l ==> (a.nonces.contains_key(other) <==> b.nonces.contains_key(other)) && (a.nonces.contains_key(
@@ -139,14 +134,14 @@ spec fn same_other_lanes<SequenceId, T>(
         ) ==> a.nonces[other] == b.nonces[other])
 }
 
-proof fn lemma_lanes_used<SequenceId, T>(pool: Pool<SequenceId, T>, lanes: Map<SequenceId, Lane<SequenceId, T>>)
+proof fn lemma_lanes_used<T>(pool: Pool<T>, lanes: Map<NonceId, Lane<T>>)
     requires
         lanes_match(pool, lanes),
     ensures
-        forall|l: SequenceId| #[trigger] pool.nonces.contains_key(l) ==> exists|n: u64| #[trigger]
+        forall|l: NonceId| #[trigger] pool.nonces.contains_key(l) ==> exists|n: u64| #[trigger]
             pool.txs.contains_key(TxKey::Lane(l, n)),
 {
-    assert forall|l: SequenceId| #[trigger] pool.nonces.contains_key(l) implies exists|n: u64| #[trigger]
+    assert forall|l: NonceId| #[trigger] pool.nonces.contains_key(l) implies exists|n: u64| #[trigger]
         pool.txs.contains_key(TxKey::Lane(l, n)) by {
         assert(lanes.contains_key(l));
         assert(has_nonce(lanes[l].txs@, lanes[l].txs@[0].nonce));
@@ -154,7 +149,7 @@ proof fn lemma_lanes_used<SequenceId, T>(pool: Pool<SequenceId, T>, lanes: Map<S
     }
 }
 
-proof fn lemma_no_gap<SequenceId, T>(pool: Pool<SequenceId, T>, l: SequenceId, nonce: u64)
+proof fn lemma_no_gap<T>(pool: Pool<T>, l: NonceId, nonce: u64)
     requires
         pool.is_pending(TxKey::Lane(l, nonce)),
     ensures
@@ -167,7 +162,7 @@ proof fn lemma_no_gap<SequenceId, T>(pool: Pool<SequenceId, T>, l: SequenceId, n
     }
 }
 
-proof fn lemma_is_pending<SequenceId, T>(pool: Pool<SequenceId, T>, l: SequenceId, lane: Lane<SequenceId, T>)
+proof fn lemma_is_pending<T>(pool: Pool<T>, l: NonceId, lane: Lane<T>)
     requires
         lane_matches(pool, l, lane),
     ensures
@@ -209,15 +204,15 @@ proof fn lemma_is_pending<SequenceId, T>(pool: Pool<SequenceId, T>, l: SequenceI
 }
 
 /// The lane of an operation is dealt with, so the whole pool is.
-proof fn lemma_settled<SequenceId, T>(
-    before: Pool<SequenceId, T>,
-    after: Pool<SequenceId, T>,
-    lanes: Map<SequenceId, Lane<SequenceId, T>>,
-    l: SequenceId,
-    lane: Option<Lane<SequenceId, T>>,
-    noted: Subpool<SequenceId, T>,
-    pending: Map<TxKey<SequenceId>, PooledTx<T>>,
-    queued: Map<TxKey<SequenceId>, PooledTx<T>>,
+proof fn lemma_settled<T>(
+    before: Pool<T>,
+    after: Pool<T>,
+    lanes: Map<NonceId, Lane<T>>,
+    l: NonceId,
+    lane: Option<Lane<T>>,
+    noted: Subpool<T>,
+    pending: Map<TxKey, PooledTx<T>>,
+    queued: Map<TxKey, PooledTx<T>>,
 )
     requires
         lanes_match(before, lanes),
@@ -258,7 +253,7 @@ proof fn lemma_settled<SequenceId, T>(
         Some(lane) => lanes.insert(l, lane),
         None => lanes.remove(l),
     };
-    assert forall|other: SequenceId| #[trigger] lanes_after.contains_key(other) implies lane_matches(
+    assert forall|other: NonceId| #[trigger] lanes_after.contains_key(other) implies lane_matches(
         after,
         other,
         lanes_after[other],
@@ -283,17 +278,17 @@ proof fn lemma_settled<SequenceId, T>(
             }
         }
     }
-    assert forall|l: SequenceId| #[trigger] after.nonces.contains_key(l) <==> lanes_after.contains_key(l) by {
+    assert forall|l: NonceId| #[trigger] after.nonces.contains_key(l) <==> lanes_after.contains_key(l) by {
         assert(before.nonces.contains_key(l) <==> lanes.contains_key(l));
     }
-    assert forall|other: SequenceId, n: u64| #[trigger] after.txs.contains_key(
+    assert forall|other: NonceId, n: u64| #[trigger] after.txs.contains_key(
         TxKey::Lane(other, n),
     ) implies lanes_after.contains_key(other) by {
         if other != l {
             assert(before.txs.contains_key(TxKey::Lane(other, n)));
         }
     }
-    assert forall|key: TxKey<SequenceId>| !in_lane(key, l) && #[trigger] before.txs.contains_key(key) implies before.is_pending(key)
+    assert forall|key: TxKey| !in_lane(key, l) && #[trigger] before.txs.contains_key(key) implies before.is_pending(key)
         == after.is_pending(key) by {
         if let TxKey::Lane(other, nonce) = key {
             assert(before.txs.contains_key(TxKey::Lane(other, nonce)));
@@ -308,7 +303,7 @@ proof fn lemma_settled<SequenceId, T>(
     if let Some(lane) = lane {
         lemma_is_pending(after, l, lane);
     }
-    assert forall|which: bool, key: TxKey<SequenceId>| #[trigger] part(after, which).contains_key(key) <==> (if which {
+    assert forall|which: bool, key: TxKey| #[trigger] part(after, which).contains_key(key) <==> (if which {
         pending
     } else {
         queued
@@ -324,7 +319,7 @@ proof fn lemma_settled<SequenceId, T>(
             assert(after.txs.contains_key(TxKey::Lane(l, n)) || !after.txs.contains_key(TxKey::Lane(l, n)));
         }
     }
-    assert forall|which: bool, key: TxKey<SequenceId>| #[trigger] part(after, which).contains_key(key) implies part(after, which)[key]
+    assert forall|which: bool, key: TxKey| #[trigger] part(after, which).contains_key(key) implies part(after, which)[key]
         == (if which { pending } else { queued })[key] by {
         if !in_lane(key, l) {
             assert(after.txs.contains_key(key));
@@ -343,7 +338,7 @@ proof fn lemma_settled<SequenceId, T>(
     }
     assert(pending =~= part(after, true));
     assert(queued =~= part(after, false));
-    assert forall|key: TxKey<SequenceId>| #[trigger] noted.ready().contains(key) <==> ready(after).contains(key) by {
+    assert forall|key: TxKey| #[trigger] noted.ready().contains(key) <==> ready(after).contains(key) by {
         if in_lane(key, l) {
             let n = key->Lane_1;
             assert(key == TxKey::Lane(l, n));
@@ -363,11 +358,11 @@ proof fn lemma_settled<SequenceId, T>(
 }
 
 /// Of a lane, the transaction with its next nonce is noted as ready.
-proof fn lemma_noted<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
-    l: SequenceId,
-    lane: Lane<SequenceId, T>,
-    pending: Subpool<SequenceId, T>,
+proof fn lemma_noted<T>(
+    pool: Pool<T>,
+    l: NonceId,
+    lane: Lane<T>,
+    pending: Subpool<T>,
 )
     requires
         lane_matches(pool, l, lane),
@@ -383,15 +378,15 @@ proof fn lemma_noted<SequenceId, T>(
 }
 
 /// A transaction outside the lanes doesn't affect them.
-proof fn lemma_lanes_kept<SequenceId, T>(
-    before: Pool<SequenceId, T>,
-    after: Pool<SequenceId, T>,
-    lanes: Map<SequenceId, Lane<SequenceId, T>>,
+proof fn lemma_lanes_kept<T>(
+    before: Pool<T>,
+    after: Pool<T>,
+    lanes: Map<NonceId, Lane<T>>,
 )
     requires
         lanes_match(before, lanes),
         after.nonces == before.nonces,
-        forall|l: SequenceId, n: u64|
+        forall|l: NonceId, n: u64|
             #![trigger before.txs.contains_key(TxKey::Lane(l, n))]
             #![trigger after.txs.contains_key(TxKey::Lane(l, n))]
             (before.txs.contains_key(TxKey::Lane(l, n)) <==> after.txs.contains_key(TxKey::Lane(l, n)))
@@ -399,12 +394,12 @@ proof fn lemma_lanes_kept<SequenceId, T>(
                 == after.txs[TxKey::Lane(l, n)]),
     ensures
         lanes_match(after, lanes),
-        forall|key: TxKey<SequenceId>|
+        forall|key: TxKey|
             #![trigger before.is_pending(key)]
             #![trigger after.is_pending(key)]
             before.is_pending(key) == after.is_pending(key),
 {
-    assert forall|key: TxKey<SequenceId>| true implies #[trigger] before.is_pending(key) == after.is_pending(key) by {
+    assert forall|key: TxKey| true implies #[trigger] before.is_pending(key) == after.is_pending(key) by {
         if let TxKey::Lane(l, nonce) = key {
             assert forall|n: u64| true implies (#[trigger] before.txs.contains_key(TxKey::Lane(l, n))
                 <==> after.txs.contains_key(TxKey::Lane(l, n))) by {}
@@ -418,7 +413,7 @@ proof fn lemma_lanes_kept<SequenceId, T>(
             }
         }
     }
-    assert forall|l: SequenceId| #[trigger] lanes.contains_key(l) implies lane_matches(after, l, lanes[l]) by {
+    assert forall|l: NonceId| #[trigger] lanes.contains_key(l) implies lane_matches(after, l, lanes[l]) by {
         let lane = lanes[l];
         assert(lane_matches(before, l, lane));
         assert forall|n: u64| #[trigger] after.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(lane.txs@, n) by {
@@ -435,10 +430,10 @@ proof fn lemma_lanes_kept<SequenceId, T>(
 }
 
 /// Taking out a transaction of a lane.
-proof fn lemma_without<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
-    lanes: Map<SequenceId, Lane<SequenceId, T>>,
-    l: SequenceId,
+proof fn lemma_without<T>(
+    pool: Pool<T>,
+    lanes: Map<NonceId, Lane<T>>,
+    l: NonceId,
     nonce: u64,
 )
     requires
@@ -457,7 +452,7 @@ proof fn lemma_without<SequenceId, T>(
     assert(after.txs =~= pool.txs.remove(TxKey::Lane(l, nonce)));
     let lane = lanes[l];
     assert(lane_matches(pool, l, lane));
-    assert forall|other: SequenceId| #[trigger] pool.nonces.contains_key(other) && other != l implies after.nonces.contains_key(
+    assert forall|other: NonceId| #[trigger] pool.nonces.contains_key(other) && other != l implies after.nonces.contains_key(
         other,
     ) by {
         let lane = lanes[other];
@@ -479,10 +474,10 @@ proof fn lemma_without<SequenceId, T>(
 }
 
 /// Taking out a transaction that isn't there.
-proof fn lemma_without_absent<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
-    lanes: Map<SequenceId, Lane<SequenceId, T>>,
-    key: TxKey<SequenceId>,
+proof fn lemma_without_absent<T>(
+    pool: Pool<T>,
+    lanes: Map<NonceId, Lane<T>>,
+    key: TxKey,
 )
     requires
         lanes_match(pool, lanes),
@@ -492,7 +487,7 @@ proof fn lemma_without_absent<SequenceId, T>(
 {
     let after = pool.without(set![key]);
     assert(after.txs =~= pool.txs);
-    assert forall|l: SequenceId| #[trigger] pool.nonces.contains_key(l) implies after.nonces.contains_key(l) by {
+    assert forall|l: NonceId| #[trigger] pool.nonces.contains_key(l) implies after.nonces.contains_key(l) by {
         let lane = lanes[l];
         assert(lane_matches(pool, l, lane));
         assert(has_nonce(lane.txs@, lane.txs@[0].nonce));
@@ -501,7 +496,7 @@ proof fn lemma_without_absent<SequenceId, T>(
     assert(after.nonces =~= pool.nonces);
 }
 
-proof fn lemma_parts_distinct<SequenceId, T>(pool: Pool<SequenceId, T>)
+proof fn lemma_parts_distinct<T>(pool: Pool<T>)
     requires
         ids_unique(pool),
     ensures
@@ -512,12 +507,12 @@ proof fn lemma_parts_distinct<SequenceId, T>(pool: Pool<SequenceId, T>)
     reveal(ids_distinct);
 }
 
-proof fn lemma_taken<SequenceId, T>(
-    before: Pool<SequenceId, T>,
-    after: Pool<SequenceId, T>,
-    l: SequenceId,
-    whole: Lane<SequenceId, T>,
-    lane: Lane<SequenceId, T>,
+proof fn lemma_taken<T>(
+    before: Pool<T>,
+    after: Pool<T>,
+    l: NonceId,
+    whole: Lane<T>,
+    lane: Lane<T>,
     index: int,
 )
     requires
@@ -558,13 +553,13 @@ proof fn lemma_taken<SequenceId, T>(
     }
 }
 
-proof fn lemma_lane_len<SequenceId, T>(pool: Pool<SequenceId, T>, l: SequenceId, lane: Lane<SequenceId, T>)
+proof fn lemma_lane_len<T>(pool: Pool<T>, l: NonceId, lane: Lane<T>)
     requires
         lane_matches(pool, l, lane),
     ensures
         pool.lane(l).len() == lane.txs.len(),
 {
-    let keys = lane.txs@.map_values(|entry: LaneTx<SequenceId, T>| TxKey::Lane(l, entry.nonce));
+    let keys = lane.txs@.map_values(|entry: LaneTx<T>| TxKey::Lane(l, entry.nonce));
     assert(keys.no_duplicates()) by {
         assert forall|i: int, j: int| 0 <= i < keys.len() && 0 <= j < keys.len() && i != j implies keys[i] != keys[j] by {
             if i < j {
@@ -575,13 +570,13 @@ proof fn lemma_lane_len<SequenceId, T>(pool: Pool<SequenceId, T>, l: SequenceId,
         }
     }
     assert(keys.to_set() =~= pool.lane(l)) by {
-        assert forall|key: TxKey<SequenceId>| #[trigger] pool.lane(l).contains(key) implies keys.to_set().contains(key) by {
+        assert forall|key: TxKey| #[trigger] pool.lane(l).contains(key) implies keys.to_set().contains(key) by {
             let n = key->Lane_1;
             assert(pool.txs.contains_key(TxKey::Lane(l, n)));
             let i = choose|i: int| 0 <= i < lane.txs.len() && (#[trigger] lane.txs@[i]).nonce == n;
             assert(keys[i] == key);
         }
-        assert forall|key: TxKey<SequenceId>| #[trigger] keys.to_set().contains(key) implies pool.lane(l).contains(key) by {
+        assert forall|key: TxKey| #[trigger] keys.to_set().contains(key) implies pool.lane(l).contains(key) by {
             let i = keys.index_of(key);
             assert(has_nonce(lane.txs@, lane.txs@[i].nonce));
             assert(pool.txs.contains_key(TxKey::Lane(l, lane.txs@[i].nonce)));
@@ -590,7 +585,7 @@ proof fn lemma_lane_len<SequenceId, T>(pool: Pool<SequenceId, T>, l: SequenceId,
     keys.unique_seq_to_set();
 }
 
-proof fn lemma_lane_end<SequenceId, T>(pool: Pool<SequenceId, T>, l: SequenceId, lane: Lane<SequenceId, T>)
+proof fn lemma_lane_end<T>(pool: Pool<T>, l: NonceId, lane: Lane<T>)
     requires
         lane_matches(pool, l, lane),
     ensures
@@ -613,11 +608,11 @@ proof fn lemma_lane_end<SequenceId, T>(pool: Pool<SequenceId, T>, l: SequenceId,
 }
 
 /// The index of the first blocking authority is the specified one.
-proof fn lemma_blocking<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
-    room: Pool<SequenceId, T>,
+proof fn lemma_blocking<T>(
+    pool: Pool<T>,
+    room: Pool<T>,
     tx: Tx<T>,
-    key: TxKey<SequenceId>,
+    key: TxKey,
     freed: Option<&Tx<T>>,
     index: Option<usize>,
 )
@@ -682,9 +677,9 @@ proof fn lemma_blocking<SequenceId, T>(
 }
 
 /// The names a pooled transaction counts against are counted.
-proof fn lemma_counted<SequenceId, T>(
-    txs: Map<TxKey<SequenceId>, PooledTx<T>>,
-    key: TxKey<SequenceId>,
+proof fn lemma_counted<T>(
+    txs: Map<TxKey, PooledTx<T>>,
+    key: TxKey,
     tx: Tx<T>,
 )
     requires
@@ -699,15 +694,14 @@ proof fn lemma_counted<SequenceId, T>(
 }
 
 impl<
-    SequenceId: Copy + Eq + Hash,
     T,
     S: BuildHasher + Default,
     AddressHasher: BuildHasher + Default,
     TxHasher: BuildHasher + Default,
-> PoolCore<SequenceId, T, S, AddressHasher, TxHasher> {
+> PoolCore<T, S, AddressHasher, TxHasher> {
     pub fn new(limits: Limits) -> (pool: Self)
         requires
-            is_lawful_key::<SequenceId>(),
+            is_lawful_key::<NonceId>(),
             is_lawful_key::<Address>(),
             is_lawful_key::<B256>(),
             builds_valid_hashers::<S>(),
@@ -715,7 +709,7 @@ impl<
             builds_valid_hashers::<TxHasher>(),
         ensures
             pool.wf(),
-            pool@ == Pool::<SequenceId, T>::empty(limits),
+            pool@ == Pool::<T>::empty(limits),
     {
         let pool = PoolCore {
             lanes: HashMap::default(),
@@ -737,7 +731,7 @@ impl<
     }
 
     /// Takes out the transactions with these hashes, which can leave later ones of their lanes queued.
-    pub fn remove(&mut self, hashes: &[B256]) -> (removed: Removed<SequenceId, T>)
+    pub fn remove(&mut self, hashes: &[B256]) -> (removed: Removed<T>)
         requires
             old(self).wf(),
         ensures
@@ -786,7 +780,7 @@ impl<
                     }
                     assert(b[i as int] == hashes@[i as int]);
                 }
-                assert forall|k: TxKey<SequenceId>| #[trigger] more.contains(k) <==> keys.contains(k)
+                assert forall|k: TxKey| #[trigger] more.contains(k) <==> keys.contains(k)
                     || start.txs.contains_key(k) && start.txs[k].tx.hash == hashes@[i as int] by {
                     assert(hashes@.take(i + 1).to_set().contains(start.txs[k].tx.hash) || true);
                 }
@@ -797,7 +791,7 @@ impl<
                     removed.push(stored);
                 }
                 proof {
-                    assert forall|k: TxKey<SequenceId>| #[trigger] more.contains(k) implies keys.insert(key).contains(k) by {
+                    assert forall|k: TxKey| #[trigger] more.contains(k) implies keys.insert(key).contains(k) by {
                         if !keys.contains(k) {
                             assert(before.txs.contains_key(k));
                             assert(before.txs[k].tx.hash == before.txs[key].tx.hash);
@@ -813,7 +807,7 @@ impl<
                             assert(previous.contains(previous[j]));
                         }
                     }
-                    assert forall|k: TxKey<SequenceId>| #[trigger] now.contains(k) <==> start.txs.contains_key(k)
+                    assert forall|k: TxKey| #[trigger] now.contains(k) <==> start.txs.contains_key(k)
                         && !self@.txs.contains_key(k) by {
                         assert(previous.contains(k) || !previous.contains(k));
                         if k == key {
@@ -824,7 +818,7 @@ impl<
                     }
                 }
             } else {
-                assert forall|k: TxKey<SequenceId>| #[trigger] more.contains(k) implies keys.contains(k) by {
+                assert forall|k: TxKey| #[trigger] more.contains(k) implies keys.contains(k) by {
                     if !keys.contains(k) {
                         assert(before.txs.contains_key(k));
                     }
@@ -838,7 +832,7 @@ impl<
         Removed { removed, evicted }
     }
 
-    fn take(&mut self, key: TxKey<SequenceId>) -> (removed: Option<Arc<Stored<SequenceId, T>>>)
+    fn take(&mut self, key: TxKey) -> (removed: Option<Arc<Stored<T>>>)
         requires
             old(self).wf(),
         ensures
@@ -848,25 +842,25 @@ impl<
     {
         match key {
             TxKey::Lane(l, nonce) => self.remove_from_lane(l, nonce),
-            TxKey::Unordered(id) => self.remove_unordered(id),
+            TxKey::Expiring(id) => self.remove_expiring(id),
         }
     }
 
-    fn remove_unordered(&mut self, id: SequenceId) -> (removed: Option<Arc<Stored<SequenceId, T>>>)
+    fn remove_expiring(&mut self, slot: B256) -> (removed: Option<Arc<Stored<T>>>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.without(set![TxKey::Unordered(id)]),
-            is_removed(old(self)@, TxKey::Unordered(id), removed),
+            final(self)@ == old(self)@.without(set![TxKey::Expiring(slot)]),
+            is_removed(old(self)@, TxKey::Expiring(slot), removed),
     {
-        let ghost key = TxKey::<SequenceId>::Unordered(id);
+        let ghost key = TxKey::Expiring(slot);
         let ghost before = self@;
         let ghost after = before.without(set![key]);
         proof {
-            assert(before.txs.contains_key(TxKey::Unordered(id)) <==> part(before, true).contains_key(key));
+            assert(before.txs.contains_key(TxKey::Expiring(slot)) <==> part(before, true).contains_key(key));
         }
-        let Some(stored) = self.index.remove_unordered(&id) else {
+        let Some(stored) = self.index.remove_expiring(&slot) else {
             proof {
                 lemma_without_absent(before, self.lanes@, key);
             }
@@ -875,7 +869,7 @@ impl<
         self.pending.remove(&stored, self.base_fee);
         proof {
             assert(after.txs =~= before.txs.remove(key));
-            assert forall|l: SequenceId| #[trigger] before.nonces.contains_key(l) implies after.nonces.contains_key(l) by {
+            assert forall|l: NonceId| #[trigger] before.nonces.contains_key(l) implies after.nonces.contains_key(l) by {
                 let lane = self.lanes@[l];
                 assert(lane_matches(before, l, lane));
                 assert(has_nonce(lane.txs@, lane.txs@[0].nonce));
@@ -895,7 +889,7 @@ impl<
         Some(stored)
     }
 
-    fn remove_from_lane(&mut self, l: SequenceId, nonce: u64) -> (removed: Option<Arc<Stored<SequenceId, T>>>)
+    fn remove_from_lane(&mut self, l: NonceId, nonce: u64) -> (removed: Option<Arc<Stored<T>>>)
         requires
             old(self).wf(),
         ensures
@@ -968,7 +962,7 @@ impl<
     /// What is displaced by the transaction and the lane's next nonce, if it can be added.
     fn admit(
         &self,
-        l: SequenceId,
+        l: NonceId,
         nonce: u64,
         tx: &Tx<T>,
         state_nonce: u64,
@@ -992,7 +986,7 @@ impl<
                     &&& !self@.has_hash(tx.hash)
                     &&& forall|a: Address| #[trigger] names(*tx, a) ==> named_by(room.txs, a).len() < usize::MAX
                 },
-                Err(reject) => self@.accept(l, nonce, *tx, state_nonce) == Err::<Pool<SequenceId, T>, _>(
+                Err(reject) => self@.accept(l, nonce, *tx, state_nonce) == Err::<Pool<T>, _>(
                     reject,
                 ),
             },
@@ -1015,7 +1009,7 @@ impl<
             assert(pool.nonces.contains_key(l) <==> self.lanes@.contains_key(l));
             if lane is None {
                 assert(pool.lane(l) =~= Set::empty()) by {
-                    assert forall|key: TxKey<SequenceId>| !#[trigger] pool.lane(l).contains(key) by {
+                    assert forall|key: TxKey| !#[trigger] pool.lane(l).contains(key) by {
                         if pool.lane(l).contains(key) {
                             assert(pool.txs.contains_key(TxKey::Lane(l, key->Lane_1)));
                         }
@@ -1175,7 +1169,7 @@ impl<
         raised / 100 + if raised % 100 == 0 { 0 } else { 1 }
     }
 
-    fn insert(&mut self, l: SequenceId, nonce: u64, next: u64, tx: Tx<T>) -> (added: Added<SequenceId, T>)
+    fn insert(&mut self, l: NonceId, nonce: u64, next: u64, tx: Tx<T>) -> (added: Added<T>)
         requires
             old(self).wf(),
             old(self)@.next_id < u64::MAX,
@@ -1199,7 +1193,7 @@ impl<
                 added.promoted@,
                 final(self)@,
                 l,
-                |key: TxKey<SequenceId>| key != TxKey::Lane(l, nonce) && is_promoted(old(self)@, final(self)@, key),
+                |key: TxKey| key != TxKey::Lane(l, nonce) && is_promoted(old(self)@, final(self)@, key),
             ),
     {
         let key = TxKey::Lane(l, nonce);
@@ -1284,11 +1278,11 @@ impl<
     /// Adds a transaction of a lane, or replaces the one with its nonce.
     pub fn add(
         &mut self,
-        lane: SequenceId,
+        lane: NonceId,
         nonce: u64,
         tx: Tx<T>,
         state_nonce: u64,
-    ) -> (result: Result<Added<SequenceId, T>, Reject>)
+    ) -> (result: Result<Added<T>, Reject>)
         requires
             old(self).wf(),
         ensures
@@ -1311,7 +1305,7 @@ impl<
                     added.promoted@,
                     accepted,
                     lane,
-                    |other: TxKey<SequenceId>| other != key && is_promoted(old(self)@, accepted, other),
+                    |other: TxKey| other != key && is_promoted(old(self)@, accepted, other),
                 )
                 &&& lists_removed(added.evicted@, accepted, final(self)@)
             },
@@ -1323,11 +1317,11 @@ impl<
 
     fn accept(
         &mut self,
-        lane: SequenceId,
+        lane: NonceId,
         nonce: u64,
         tx: Tx<T>,
         state_nonce: u64,
-    ) -> (result: Result<Added<SequenceId, T>, Reject>)
+    ) -> (result: Result<Added<T>, Reject>)
         requires
             old(self).wf(),
         ensures
@@ -1348,11 +1342,11 @@ impl<
                         added.promoted@,
                         final(self)@,
                         lane,
-                        |other: TxKey<SequenceId>| other != key && is_promoted(old(self)@, final(self)@, other),
+                        |other: TxKey| other != key && is_promoted(old(self)@, final(self)@, other),
                     )
                 },
                 Err(reject) => {
-                    &&& old(self)@.accept(lane, nonce, tx, state_nonce) == Err::<Pool<SequenceId, T>, _>(
+                    &&& old(self)@.accept(lane, nonce, tx, state_nonce) == Err::<Pool<T>, _>(
                         reject,
                     )
                     &&& final(self)@ == old(self)@
@@ -1433,7 +1427,7 @@ impl<
     }
 
     /// Sets the lane back to an earlier nonce.
-    fn lower(&mut self, l: SequenceId, nonce: u64)
+    fn lower(&mut self, l: NonceId, nonce: u64)
         requires
             old(self).wf(),
             old(self)@.nonces.contains_key(l),
@@ -1468,51 +1462,51 @@ impl<
     }
 
     /// Adds a transaction that executes in any order.
-    pub fn add_unordered(&mut self, id: SequenceId, tx: Tx<T>) -> (result: Result<
-        Added<SequenceId, T>,
+    pub fn add_expiring(&mut self, slot: B256, tx: Tx<T>) -> (result: Result<
+        Added<T>,
         Reject,
     >)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            old(self)@.add_unordered(id, tx) == match result {
+            old(self)@.add_expiring(slot, tx) == match result {
                 Ok(_) => Ok(final(self)@),
                 Err(reject) => Err(reject),
             },
             result is Err ==> final(self)@ == old(self)@,
             result matches Ok(added) ==> {
-                let accepted = old(self)@.accept_unordered(id, tx)->Ok_0;
-                &&& added.stored.key == TxKey::Unordered(id) && accepted.has(*added.stored)
+                let accepted = old(self)@.accept_expiring(slot, tx)->Ok_0;
+                &&& added.stored.key == TxKey::Expiring(slot) && accepted.has(*added.stored)
                 &&& added.pending && added.displaced is None && added.promoted@.len() == 0
                 &&& lists_removed(added.evicted@, accepted, final(self)@)
             },
     {
-        let stored = self.accept_unordered(id, tx)?;
+        let stored = self.accept_expiring(slot, tx)?;
         let evicted = self.discard();
         Ok(Added { stored, pending: true, displaced: None, promoted: Vec::new(), evicted })
     }
 
-    fn accept_unordered(&mut self, sequence: SequenceId, tx: Tx<T>) -> (result: Result<
-        Arc<Stored<SequenceId, T>>,
+    fn accept_expiring(&mut self, slot: B256, tx: Tx<T>) -> (result: Result<
+        Arc<Stored<T>>,
         Reject,
     >)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            old(self)@.accept_unordered(sequence, tx) == match result {
+            old(self)@.accept_expiring(slot, tx) == match result {
                 Ok(_) => Ok(final(self)@),
                 Err(reject) => Err(reject),
             },
             result is Err ==> final(self)@ == old(self)@,
-            result matches Ok(stored) ==> stored.key == TxKey::Unordered(sequence) && final(self)@.has(*stored),
+            result matches Ok(stored) ==> stored.key == TxKey::Expiring(slot) && final(self)@.has(*stored),
     {
         let id = self.next_id;
-        let key = TxKey::Unordered(sequence);
+        let key = TxKey::Expiring(slot);
         let ghost before = self@;
         let ghost after = before.with(key, tx);
-        if self.index.get(&tx.hash).is_some() || self.index.get_unordered(&sequence).is_some() {
+        if self.index.get(&tx.hash).is_some() || self.index.get_expiring(&slot).is_some() {
             return Err(Reject::AlreadyImported);
         }
         let blocked = self.index.first_blocking(&tx, None, self.limits.max_txs_per_authority);
@@ -1529,7 +1523,7 @@ impl<
             assert(ids_unique(after)) by {
                 reveal(ids_unique);
             }
-            assert(forall|other: TxKey<SequenceId>| #[trigger] self.pending@.contains_key(other) ==> self.pending@[other].id
+            assert(forall|other: TxKey| #[trigger] self.pending@.contains_key(other) ==> self.pending@[other].id
                 != id) by {
                 reveal(ids_unique);
             }
@@ -1549,8 +1543,8 @@ impl<
     }
 
     /// Follows the chain: drops what is executed or outdated and moves what that connects or
-    /// strands. What the result lists is only proved if no sequence is given twice.
-    pub fn update(&mut self, nonces: Vec<(SequenceId, u64)>) -> (updated: Updated<SequenceId, T>)
+    /// strands. What the result lists is only proved if no NonceId is given twice.
+    pub fn update(&mut self, nonces: Vec<(NonceId, u64)>) -> (updated: Updated<T>)
         requires
             old(self).wf(),
         ensures
@@ -1579,7 +1573,7 @@ impl<
                 self@ == start.set_nonces(nonces@.take(i as int)),
                 distinct ==> is_gone(mined@, start, self@),
                 distinct ==> lists_promoted(promoted@, start, self@),
-                distinct ==> forall|key: TxKey<SequenceId>| (forall|j: int| 0 <= j < i ==> (#[trigger] nonces@[j]).0 != sequence_of(key))
+                distinct ==> forall|key: TxKey| (forall|j: int| 0 <= j < i ==> (#[trigger] nonces@[j]).0 != nonce_id_of(key))
                     ==> #[trigger] is_same_at(start, self@, key),
             decreases nonces.len() - i,
         {
@@ -1592,15 +1586,15 @@ impl<
                 assert(nonces@.take(i + 1).drop_last() =~= nonces@.take(i as int));
                 assert(nonces@.take(i + 1).last() == (id, nonce));
                 if distinct {
-                    assert forall|key: TxKey<SequenceId>| sequence_of(key) == id implies #[trigger] is_same_at(start, before, key) by {
-                        assert forall|j: int| 0 <= j < i implies (#[trigger] nonces@[j]).0 != sequence_of(key) by {
+                    assert forall|key: TxKey| nonce_id_of(key) == id implies #[trigger] is_same_at(start, before, key) by {
+                        assert forall|j: int| 0 <= j < i implies (#[trigger] nonces@[j]).0 != nonce_id_of(key) by {
                             assert(nonces@[i as int].0 == id);
                         }
                     }
                     lemma_step(start, before, self@, id, mined_before, mined@, promoted_before, promoted@);
-                    assert forall|key: TxKey<SequenceId>| (forall|j: int| 0 <= j < i + 1 ==> (#[trigger] nonces@[j]).0 != sequence_of(key))
+                    assert forall|key: TxKey| (forall|j: int| 0 <= j < i + 1 ==> (#[trigger] nonces@[j]).0 != nonce_id_of(key))
                     implies #[trigger] is_same_at(start, self@, key) by {
-                        assert(nonces@[i as int].0 != sequence_of(key));
+                        assert(nonces@[i as int].0 != nonce_id_of(key));
                         assert(is_same_at(start, before, key));
                         assert(is_same_at(before, self@, key));
                     }
@@ -1618,28 +1612,30 @@ impl<
     /// Adds what it takes out to mined, and what becomes pending to promoted.
     fn set_nonce(
         &mut self,
-        id: SequenceId,
+        id: NonceId,
         nonce: u64,
-        mined: &mut Vec<Arc<Stored<SequenceId, T>>>,
-        promoted: &mut Vec<Arc<Stored<SequenceId, T>>>,
+        mined: &mut Vec<Arc<Stored<T>>>,
+        promoted: &mut Vec<Arc<Stored<T>>>,
     )
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             final(self)@ == old(self)@.set_nonce(id, nonce),
-            is_extended(old(mined)@, final(mined)@, |more: Seq<Arc<Stored<SequenceId, T>>>| is_gone(more, old(self)@, final(self)@)),
-            is_extended(old(promoted)@, final(promoted)@, |more: Seq<Arc<Stored<SequenceId, T>>>| lists_promoted(more, old(self)@, final(self)@)),
-            forall|key: TxKey<SequenceId>| sequence_of(key) != id ==> #[trigger] is_same_at(old(self)@, final(self)@, key),
+            is_extended(old(mined)@, final(mined)@, |more: Seq<Arc<Stored<T>>>| is_gone(more, old(self)@, final(self)@)),
+            is_extended(old(promoted)@, final(promoted)@, |more: Seq<Arc<Stored<T>>>| lists_promoted(more, old(self)@, final(self)@)),
+            forall|key: TxKey| nonce_id_of(key) != id ==> #[trigger] is_same_at(old(self)@, final(self)@, key),
     {
         let ghost before = self@;
-        let ghost mut gone = Seq::<Arc<Stored<SequenceId, T>>>::empty();
-        if nonce > 0 {
-            if let Some(stored) = self.remove_unordered(id) {
-                proof {
-                    gone = seq![stored];
+        let ghost mut gone = Seq::<Arc<Stored<T>>>::empty();
+        if let NonceId::Slot(slot) = id {
+            if nonce > 0 {
+                if let Some(stored) = self.remove_expiring(slot) {
+                    proof {
+                        gone = seq![stored];
+                    }
+                    mined.push(stored);
                 }
-                mined.push(stored);
             }
         }
         let ghost mid = self@;
@@ -1665,14 +1661,14 @@ impl<
 
     /// The lane's nonce on chain changed: drops what it passed, and moves what it connects or
     /// strands.
-    fn set_lane_nonce(&mut self, l: SequenceId, nonce: u64) -> (update: NonceUpdate<SequenceId, T>)
+    fn set_lane_nonce(&mut self, l: NonceId, nonce: u64) -> (update: NonceUpdate<T>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             final(self)@ == set_lane_nonce(old(self)@, l, nonce),
-            lists(update.mined@, old(self)@, l, |key: TxKey<SequenceId>| old(self)@.txs.contains_key(key) && key->Lane_1 < nonce),
-            lists(update.promoted@, final(self)@, l, |key: TxKey<SequenceId>| is_promoted(old(self)@, final(self)@, key)),
+            lists(update.mined@, old(self)@, l, |key: TxKey| old(self)@.txs.contains_key(key) && key->Lane_1 < nonce),
+            lists(update.promoted@, final(self)@, l, |key: TxKey| is_promoted(old(self)@, final(self)@, key)),
     {
         let ghost before = self@;
         let ghost after = set_lane_nonce(before, l, nonce);
@@ -1683,7 +1679,7 @@ impl<
             assert forall|n: u64| !#[trigger] before.txs.contains_key(TxKey::Lane(l, n)) by {}
             proof {
                 lemma_lanes_used(before, lanes);
-                assert forall|key: TxKey<SequenceId>| #[trigger] before.txs.contains_key(key) implies !in_lane(key, l) by {
+                assert forall|key: TxKey| #[trigger] before.txs.contains_key(key) implies !in_lane(key, l) by {
                     if in_lane(key, l) {
                         assert(before.txs.contains_key(TxKey::Lane(l, key->Lane_1)));
                     }
@@ -1789,7 +1785,7 @@ impl<
     }
 
     /// Evicts until both subpools are within their limits, queued transactions first.
-    fn discard(&mut self) -> (evicted: Vec<Arc<Stored<SequenceId, T>>>)
+    fn discard(&mut self) -> (evicted: Vec<Arc<Stored<T>>>)
         requires
             old(self).wf(),
         ensures
@@ -1807,8 +1803,8 @@ impl<
     fn trim(
         &mut self,
         pending: bool,
-        evicted: &mut Vec<Arc<Stored<SequenceId, T>>>,
-        Ghost(start): Ghost<Pool<SequenceId, T>>,
+        evicted: &mut Vec<Arc<Stored<T>>>,
+        Ghost(start): Ghost<Pool<T>>,
     )
         requires
             old(self).wf(),
@@ -1841,7 +1837,7 @@ impl<
             };
             proof {
                 assert(self@.is_lowest(lowest, pending)) by {
-                    assert forall|other: TxKey<SequenceId>| #[trigger] self@.subpool(pending).contains(other) && other
+                    assert forall|other: TxKey| #[trigger] self@.subpool(pending).contains(other) && other
                         != lowest implies ranks_below(self@.txs[lowest], self@.txs[other], self@.base_fee) by {
                         assert(part(self@, pending).contains_key(other));
                     }
@@ -1866,7 +1862,7 @@ impl<
                         assert(previous.contains(previous[i]));
                     }
                 }
-                assert forall|key: TxKey<SequenceId>| #[trigger] keys.contains(key) <==> start.txs.contains_key(key)
+                assert forall|key: TxKey| #[trigger] keys.contains(key) <==> start.txs.contains_key(key)
                     && !self@.txs.contains_key(key) by {
                     assert(previous.contains(key) || !previous.contains(key));
                     if key == victim {
@@ -1890,7 +1886,7 @@ impl<
     }
 
     /// The last pending transaction of the lane, given that it has one.
-    fn last_pending(&self, l: SequenceId, Ghost(nonce): Ghost<u64>) -> (last: TxKey<SequenceId>)
+    fn last_pending(&self, l: NonceId, Ghost(nonce): Ghost<u64>) -> (last: TxKey)
         requires
             self.wf(),
             self@.subpool(true).contains(TxKey::Lane(l, nonce)),
@@ -1922,7 +1918,7 @@ impl<
     {
         self.index.lemma_unique();
         reveal(ids_unique);
-        assert forall|l: SequenceId, n: u64| #[trigger] self@.txs.contains_key(TxKey::Lane(l, n)) implies self@.nonces.contains_key(
+        assert forall|l: NonceId, n: u64| #[trigger] self@.txs.contains_key(TxKey::Lane(l, n)) implies self@.nonces.contains_key(
             l,
         ) by {
             assert(self.lanes@.contains_key(l));
@@ -1931,7 +1927,7 @@ impl<
 
     // Reading
 
-    pub fn is_pending(&self, key: &TxKey<SequenceId>) -> (pending: bool)
+    pub fn is_pending(&self, key: &TxKey) -> (pending: bool)
         requires
             self.wf(),
         ensures
@@ -1939,11 +1935,11 @@ impl<
     {
         match key {
             TxKey::Lane(l, nonce) => self.is_lane_tx_pending(*l, *nonce),
-            TxKey::Unordered(id) => self.index.get_unordered(id).is_some(),
+            TxKey::Expiring(id) => self.index.get_expiring(id).is_some(),
         }
     }
 
-    fn is_lane_tx_pending(&self, l: SequenceId, nonce: u64) -> (pending: bool)
+    fn is_lane_tx_pending(&self, l: NonceId, nonce: u64) -> (pending: bool)
         requires
             self.wf(),
         ensures
@@ -1962,7 +1958,7 @@ impl<
     }
 
     /// The pending transactions for a block at this base fee, best first.
-    pub fn best(&self, base_fee: u64) -> (best: Best<SequenceId, T, S>)
+    pub fn best(&self, base_fee: u64) -> (best: Best<T, S>)
         requires
             self.wf(),
         ensures
@@ -1973,12 +1969,12 @@ impl<
             reveal(ids_unique);
             let candidates = self@.candidates(base_fee);
             assert(candidates.txs =~= self.pending@.filter_keys(
-                |key: TxKey<SequenceId>| tip_of(self.pending@[key], base_fee) is Some,
+                |key: TxKey| tip_of(self.pending@[key], base_fee) is Some,
             ));
-            assert forall|key: TxKey<SequenceId>| #[trigger] self.pending@.contains_key(key) implies (
+            assert forall|key: TxKey| #[trigger] self.pending@.contains_key(key) implies (
             self.pending.ready().contains(key) <==> match key {
                 TxKey::Lane(l, n) => self@.nonces.contains_key(l) && self@.nonces[l] == n,
-                TxKey::Unordered(_) => true,
+                TxKey::Expiring(_) => true,
             }) by {
                 assert(self@.txs.contains_key(key));
                 if let TxKey::Lane(l, n) = key {
@@ -1995,19 +1991,19 @@ impl<
     }
 
     /// The pending transactions, or the queued ones.
-    pub fn list(&self, pending: bool) -> (txs: Vec<&Stored<SequenceId, T>>)
+    pub fn list(&self, pending: bool) -> (txs: Vec<&Stored<T>>)
         requires
             self.wf(),
         ensures
-            txs@.map_values(|tx: &Stored<SequenceId, T>| tx.key).no_duplicates(),
-            txs@.map_values(|tx: &Stored<SequenceId, T>| tx.key).to_set() == self@.subpool(pending),
+            txs@.map_values(|tx: &Stored<T>| tx.key).no_duplicates(),
+            txs@.map_values(|tx: &Stored<T>| tx.key).to_set() == self@.subpool(pending),
             forall|i: int| 0 <= i < txs@.len() ==> self@.has(*#[trigger] txs@[i]),
     {
         assert(self@.subpool(pending) =~= part(self@, pending).dom());
         if pending { self.pending.list(Ghost(self.base_fee)) } else { self.queued.list(Ghost(self.base_fee)) }
     }
 
-    pub fn get_by_hash(&self, hash: &B256) -> (stored: Option<&Arc<Stored<SequenceId, T>>>)
+    pub fn get_by_hash(&self, hash: &B256) -> (stored: Option<&Arc<Stored<T>>>)
         requires
             self.wf(),
         ensures
@@ -2019,20 +2015,20 @@ impl<
         self.index.get(hash)
     }
 
-    pub fn get_unordered(&self, id: &SequenceId) -> (stored: Option<&Arc<Stored<SequenceId, T>>>)
+    pub fn get_expiring(&self, slot: &B256) -> (stored: Option<&Arc<Stored<T>>>)
         requires
             self.wf(),
         ensures
             match stored {
-                Some(stored) => stored.key == TxKey::Unordered(*id) && self@.has(**stored),
-                None => !self@.txs.contains_key(TxKey::Unordered(*id)),
+                Some(stored) => stored.key == TxKey::Expiring(*slot) && self@.has(**stored),
+                None => !self@.txs.contains_key(TxKey::Expiring(*slot)),
             },
     {
-        self.index.get_unordered(id)
+        self.index.get_expiring(slot)
     }
 
     /// The lane's transaction with this nonce.
-    pub fn get(&self, l: SequenceId, nonce: u64) -> (stored: Option<&Arc<Stored<SequenceId, T>>>)
+    pub fn get(&self, l: NonceId, nonce: u64) -> (stored: Option<&Arc<Stored<T>>>)
         requires
             self.wf(),
         ensures
@@ -2049,7 +2045,7 @@ impl<
     }
 
     /// The next nonce of a lane that has transactions.
-    pub fn next_nonce(&self, l: &SequenceId) -> (nonce: Option<u64>)
+    pub fn next_nonce(&self, l: &NonceId) -> (nonce: Option<u64>)
         requires
             self.wf(),
         ensures
@@ -2063,15 +2059,15 @@ impl<
     }
 
     /// The lane's transactions from this nonce on.
-    pub fn lane_from(&self, l: &SequenceId, nonce: u64) -> (txs: &[LaneTx<SequenceId, T>])
+    pub fn lane_from(&self, l: &NonceId, nonce: u64) -> (txs: &[LaneTx<T>])
         requires
             self.wf(),
         ensures
             lists(
-                txs@.map_values(|tx: LaneTx<SequenceId, T>| tx.stored),
+                txs@.map_values(|tx: LaneTx<T>| tx.stored),
                 self@,
                 *l,
-                |key: TxKey<SequenceId>| self@.txs.contains_key(key) && key->Lane_1 >= nonce,
+                |key: TxKey| self@.txs.contains_key(key) && key->Lane_1 >= nonce,
             ),
     {
         match self.lanes.get(l) {
@@ -2099,7 +2095,7 @@ impl<
         self.base_fee
     }
 
-    pub fn lane_len(&self, l: &SequenceId) -> (len: usize)
+    pub fn lane_len(&self, l: &NonceId) -> (len: usize)
         requires
             self.wf(),
         ensures
@@ -2116,7 +2112,7 @@ impl<
             None => {
                 assert(self@.lane(*l) =~= Set::empty()) by {
                     assert forall|n: u64| !#[trigger] self@.txs.contains_key(TxKey::Lane(*l, n)) by {}
-                    assert forall|key: TxKey<SequenceId>| !#[trigger] self@.lane(*l).contains(key) by {
+                    assert forall|key: TxKey| !#[trigger] self@.lane(*l).contains(key) by {
                         if self@.lane(*l).contains(key) {
                             assert(self@.txs.contains_key(TxKey::Lane(*l, key->Lane_1)));
                         }
@@ -2148,7 +2144,7 @@ impl<
         proof {
             let part = part(self@, pending);
             assert(self@.subpool(pending) =~= part.dom());
-            lemma_sum_same(part.dom(), size_of(part), |key: TxKey<SequenceId>| self@.txs[key].tx.size as nat);
+            lemma_sum_same(part.dom(), size_of(part), |key: TxKey| self@.txs[key].tx.size as nat);
         }
         if pending { self.pending.size() } else { self.queued.size() }
     }
@@ -2171,26 +2167,26 @@ fn lower(a: u128, b: u128) -> (lower: u128)
     if a < b { a } else { b }
 }
 
-struct NonceUpdate<SequenceId, T> {
-    mined: Vec<Arc<Stored<SequenceId, T>>>,
-    promoted: Vec<Arc<Stored<SequenceId, T>>>,
+struct NonceUpdate<T> {
+    mined: Vec<Arc<Stored<T>>>,
+    promoted: Vec<Arc<Stored<T>>>,
 }
 
-pub open spec fn are_distinct<SequenceId>(nonces: Seq<(SequenceId, u64)>) -> bool {
+pub open spec fn are_distinct(nonces: Seq<(NonceId, u64)>) -> bool {
     forall|i: int, j: int| 0 <= i < j < nonces.len() ==> (#[trigger] nonces[i]).0 != (#[trigger] nonces[j]).0
 }
 
-spec fn sequence_of<SequenceId>(key: TxKey<SequenceId>) -> SequenceId {
+spec fn nonce_id_of(key: TxKey) -> NonceId {
     match key {
         TxKey::Lane(l, _) => l,
-        TxKey::Unordered(id) => id,
+        TxKey::Expiring(slot) => NonceId::Slot(slot),
     }
 }
 
-spec fn is_same_at<SequenceId, T>(
-    a: Pool<SequenceId, T>,
-    b: Pool<SequenceId, T>,
-    key: TxKey<SequenceId>,
+spec fn is_same_at<T>(
+    a: Pool<T>,
+    b: Pool<T>,
+    key: TxKey,
 ) -> bool {
     &&& a.txs.contains_key(key) == b.txs.contains_key(key)
     &&& a.txs.contains_key(key) ==> a.txs[key] == b.txs[key] && a.is_pending(key) == b.is_pending(key)
@@ -2202,34 +2198,33 @@ spec fn is_extended<A>(before: Seq<A>, after: Seq<A>, holds: spec_fn(Seq<A>) -> 
     &&& holds(after.skip(before.len() as int))
 }
 
-spec fn set_lane_nonce<SequenceId, T>(pool: Pool<SequenceId, T>, l: SequenceId, nonce: u64) -> Pool<
-    SequenceId,
+spec fn set_lane_nonce<T>(pool: Pool<T>, l: NonceId, nonce: u64) -> Pool<
     T,
 > {
     let nonces = if pool.nonces.contains_key(l) { pool.nonces.insert(l, nonce) } else { pool.nonces };
     Pool { nonces, ..pool }.without(
-        pool.txs.dom().filter(|key: TxKey<SequenceId>| key matches TxKey::Lane(lane, n) && lane == l && n < nonce),
+        pool.txs.dom().filter(|key: TxKey| key matches TxKey::Lane(lane, n) && lane == l && n < nonce),
     )
 }
 
 /// One nonce of a batch is dealt with.
-proof fn lemma_step<SequenceId, T>(
-    start: Pool<SequenceId, T>,
-    before: Pool<SequenceId, T>,
-    after: Pool<SequenceId, T>,
-    id: SequenceId,
-    mined_before: Seq<Arc<Stored<SequenceId, T>>>,
-    mined: Seq<Arc<Stored<SequenceId, T>>>,
-    promoted_before: Seq<Arc<Stored<SequenceId, T>>>,
-    promoted: Seq<Arc<Stored<SequenceId, T>>>,
+proof fn lemma_step<T>(
+    start: Pool<T>,
+    before: Pool<T>,
+    after: Pool<T>,
+    id: NonceId,
+    mined_before: Seq<Arc<Stored<T>>>,
+    mined: Seq<Arc<Stored<T>>>,
+    promoted_before: Seq<Arc<Stored<T>>>,
+    promoted: Seq<Arc<Stored<T>>>,
 )
     requires
         is_gone(mined_before, start, before),
         lists_promoted(promoted_before, start, before),
-        is_extended(mined_before, mined, |more: Seq<Arc<Stored<SequenceId, T>>>| is_gone(more, before, after)),
-        is_extended(promoted_before, promoted, |more: Seq<Arc<Stored<SequenceId, T>>>| lists_promoted(more, before, after)),
-        forall|key: TxKey<SequenceId>| sequence_of(key) == id ==> #[trigger] is_same_at(start, before, key),
-        forall|key: TxKey<SequenceId>| sequence_of(key) != id ==> #[trigger] is_same_at(before, after, key),
+        is_extended(mined_before, mined, |more: Seq<Arc<Stored<T>>>| is_gone(more, before, after)),
+        is_extended(promoted_before, promoted, |more: Seq<Arc<Stored<T>>>| lists_promoted(more, before, after)),
+        forall|key: TxKey| nonce_id_of(key) == id ==> #[trigger] is_same_at(start, before, key),
+        forall|key: TxKey| nonce_id_of(key) != id ==> #[trigger] is_same_at(before, after, key),
     ensures
         is_gone(mined, start, after),
         lists_promoted(promoted, start, after),
@@ -2261,7 +2256,7 @@ proof fn lemma_step<SequenceId, T>(
             assert(before.has(*more[i - count]));
         }
     }
-    assert forall|key: TxKey<SequenceId>| #[trigger] keys.contains(key) <==> start.txs.contains_key(key) && !after.txs.contains_key(key) by {
+    assert forall|key: TxKey| #[trigger] keys.contains(key) <==> start.txs.contains_key(key) && !after.txs.contains_key(key) by {
         assert(keys_of(mined_before).contains(key) || !keys_of(mined_before).contains(key));
         assert(keys_of(more).contains(key) || !keys_of(more).contains(key));
         assert(before.txs.contains_key(key) ==> start.txs.contains_key(key));
@@ -2276,28 +2271,28 @@ proof fn lemma_step<SequenceId, T>(
     let second = keys_of(more);
     assert(keys =~= first + second);
     lemma_contains_concat(first, second);
-    // What was promoted before is of another sequence, so it is still there.
-    assert forall|i: int| 0 <= i < count implies sequence_of(#[trigger] first[i]) != id && after.has(*promoted_before[i]) by {
+    // What was promoted before is of another NonceId, so it is still there.
+    assert forall|i: int| 0 <= i < count implies nonce_id_of(#[trigger] first[i]) != id && after.has(*promoted_before[i]) by {
         assert(first.contains(first[i]));
         assert(is_promoted(start, before, first[i]));
-        if sequence_of(first[i]) == id {
+        if nonce_id_of(first[i]) == id {
             assert(is_same_at(start, before, first[i]));
         } else {
             assert(is_same_at(before, after, first[i]));
         }
         assert(before.has(*promoted_before[i]));
     }
-    assert forall|i: int| 0 <= i < second.len() implies sequence_of(#[trigger] second[i]) == id by {
+    assert forall|i: int| 0 <= i < second.len() implies nonce_id_of(#[trigger] second[i]) == id by {
         assert(second.contains(second[i]));
         assert(is_promoted(before, after, second[i]));
-        if sequence_of(second[i]) != id {
+        if nonce_id_of(second[i]) != id {
             assert(is_same_at(before, after, second[i]));
         }
     }
     assert forall|i: int| 0 <= i < promoted.len() implies after.has(*#[trigger] promoted[i]) by {
         if i < count {
             assert(promoted[i] == promoted_before[i]);
-            assert(sequence_of(first[i]) != id);
+            assert(nonce_id_of(first[i]) != id);
         } else {
             assert(promoted[i] == more[i - count]);
         }
@@ -2308,13 +2303,13 @@ proof fn lemma_step<SequenceId, T>(
         } else if i >= count {
             assert(keys[i] == second[i - count] && keys[j] == second[j - count]);
         } else {
-            assert(sequence_of(first[i]) != id && sequence_of(second[j - count]) == id);
+            assert(nonce_id_of(first[i]) != id && nonce_id_of(second[j - count]) == id);
         }
     }
-    assert forall|key: TxKey<SequenceId>| #[trigger] keys.contains(key) <==> is_promoted(start, after, key) by {
+    assert forall|key: TxKey| #[trigger] keys.contains(key) <==> is_promoted(start, after, key) by {
         assert(first.contains(key) <==> is_promoted(start, before, key));
         assert(second.contains(key) <==> is_promoted(before, after, key));
-        if sequence_of(key) == id {
+        if nonce_id_of(key) == id {
             assert(is_same_at(start, before, key));
         } else {
             assert(is_same_at(before, after, key));
@@ -2336,46 +2331,49 @@ proof fn lemma_contains_concat<A>(a: Seq<A>, b: Seq<A>)
     }
 }
 
-/// Setting a nonce for the unordered transaction, then for the lane, is setting it for both.
-proof fn lemma_set_nonce<SequenceId, T>(
-    before: Pool<SequenceId, T>,
-    mid: Pool<SequenceId, T>,
-    after: Pool<SequenceId, T>,
-    id: SequenceId,
+/// Setting a nonce for the expiring nonce transaction, then for the lane, is setting it for both.
+proof fn lemma_set_nonce<T>(
+    before: Pool<T>,
+    mid: Pool<T>,
+    after: Pool<T>,
+    id: NonceId,
     nonce: u64,
-    gone: Seq<Arc<Stored<SequenceId, T>>>,
-    mined: Seq<Arc<Stored<SequenceId, T>>>,
-    promoted: Seq<Arc<Stored<SequenceId, T>>>,
+    gone: Seq<Arc<Stored<T>>>,
+    mined: Seq<Arc<Stored<T>>>,
+    promoted: Seq<Arc<Stored<T>>>,
 )
     requires
-        forall|l: SequenceId| #[trigger] before.nonces.contains_key(l) ==> exists|n: u64| #[trigger]
+        forall|l: NonceId| #[trigger] before.nonces.contains_key(l) ==> exists|n: u64| #[trigger]
             before.txs.contains_key(TxKey::Lane(l, n)),
-        forall|l: SequenceId, n: u64| #[trigger] before.txs.contains_key(TxKey::Lane(l, n)) ==> before.nonces.contains_key(l),
-        mid == if nonce > 0 { before.without(set![TxKey::Unordered(id)]) } else { before },
+        forall|l: NonceId, n: u64| #[trigger] before.txs.contains_key(TxKey::Lane(l, n)) ==> before.nonces.contains_key(l),
+        mid == match id {
+            NonceId::Slot(slot) if nonce > 0 => before.without(set![TxKey::Expiring(slot)]),
+            _ => before,
+        },
         after == set_lane_nonce(mid, id, nonce),
         if gone.len() == 0 {
-            nonce > 0 ==> !before.txs.contains_key(TxKey::Unordered(id))
+            forall|slot: B256| nonce > 0 && id == NonceId::Slot(slot) ==> !#[trigger] before.txs.contains_key(TxKey::Expiring(slot))
         } else {
-            nonce > 0 && gone.len() == 1 && gone[0].key == TxKey::<SequenceId>::Unordered(id) && before.has(*gone[0])
+            nonce > 0 && gone.len() == 1 && before.has(*gone[0]) && (gone[0].key matches TxKey::Expiring(slot) && id == NonceId::Slot(slot))
         },
-        lists(mined, mid, id, |key: TxKey<SequenceId>| mid.txs.contains_key(key) && key->Lane_1 < nonce),
-        lists(promoted, after, id, |key: TxKey<SequenceId>| is_promoted(mid, after, key)),
+        lists(mined, mid, id, |key: TxKey| mid.txs.contains_key(key) && key->Lane_1 < nonce),
+        lists(promoted, after, id, |key: TxKey| is_promoted(mid, after, key)),
     ensures
         after == before.set_nonce(id, nonce),
         is_gone(gone + mined, before, after),
         lists_promoted(promoted, before, after),
-        forall|key: TxKey<SequenceId>| sequence_of(key) != id ==> #[trigger] is_same_at(before, after, key),
+        forall|key: TxKey| nonce_id_of(key) != id ==> #[trigger] is_same_at(before, after, key),
 {
     let direct = before.set_nonce(id, nonce);
     assert(after.txs =~= direct.txs);
     assert(mid.nonces =~= before.nonces) by {
-        assert forall|l: SequenceId| #[trigger] before.nonces.contains_key(l) implies mid.nonces.contains_key(l) by {
+        assert forall|l: NonceId| #[trigger] before.nonces.contains_key(l) implies mid.nonces.contains_key(l) by {
             let n = choose|n: u64| #[trigger] before.txs.contains_key(TxKey::Lane(l, n));
             assert(mid.txs.contains_key(TxKey::Lane(l, n)));
         }
     }
     assert(after.nonces =~= direct.nonces);
-    assert forall|key: TxKey<SequenceId>| true implies #[trigger] mid.is_pending(key) == before.is_pending(key) by {
+    assert forall|key: TxKey| true implies #[trigger] mid.is_pending(key) == before.is_pending(key) by {
         if let TxKey::Lane(l, n) = key {
             assert forall|m: u64| true implies (#[trigger] before.txs.contains_key(TxKey::Lane(l, m))
                 <==> mid.txs.contains_key(TxKey::Lane(l, m))) by {}
@@ -2389,7 +2387,7 @@ proof fn lemma_set_nonce<SequenceId, T>(
             }
         }
     }
-    assert forall|key: TxKey<SequenceId>| sequence_of(key) != id implies #[trigger] is_same_at(before, after, key) by {
+    assert forall|key: TxKey| nonce_id_of(key) != id implies #[trigger] is_same_at(before, after, key) by {
         assert(before.txs.contains_key(key) <==> after.txs.contains_key(key));
         if before.txs.contains_key(key) {
             if let TxKey::Lane(l, n) = key {
@@ -2430,19 +2428,19 @@ proof fn lemma_set_nonce<SequenceId, T>(
         assert forall|i: int, j: int| 0 <= i < j < keys.len() implies keys[i] != keys[j] by {
             assert(keys[j] == keys_of(mined)[j - gone.len()]);
             if i < gone.len() {
-                assert(keys[i] == TxKey::<SequenceId>::Unordered(id));
+                assert(keys[i] is Expiring);
             } else {
                 assert(keys[i] == keys_of(mined)[i - gone.len()]);
                 assert(nonces[i - gone.len()] < nonces[j - gone.len()]);
             }
         }
     }
-    assert forall|key: TxKey<SequenceId>| #[trigger] keys.contains(key) <==> before.txs.contains_key(key) && !after.txs.contains_key(key) by {
+    assert forall|key: TxKey| #[trigger] keys.contains(key) <==> before.txs.contains_key(key) && !after.txs.contains_key(key) by {
         if gone.len() > 0 {
-            assert(keys_of(gone)[0] == TxKey::<SequenceId>::Unordered(id));
+            assert(keys_of(gone)[0] == gone[0].key && gone[0].key is Expiring);
         }
         match key {
-            TxKey::Unordered(other) => {
+            TxKey::Expiring(other) => {
                 if keys_of(mined).contains(key) {
                     let i = keys_of(mined).index_of(key);
                     assert(keys_of(mined)[i] == TxKey::Lane(id, nonces[i]));
@@ -2480,15 +2478,15 @@ proof fn lemma_set_nonce<SequenceId, T>(
     assert forall|i: int, j: int| 0 <= i < j < promoted.len() implies is_later(#[trigger] keys[i], #[trigger] keys[j]) by {
         assert(nonces[i] < nonces[j]);
     }
-    assert forall|key: TxKey<SequenceId>| #[trigger] keys.contains(key) <==> is_promoted(before, after, key) by {
+    assert forall|key: TxKey| #[trigger] keys.contains(key) <==> is_promoted(before, after, key) by {
         if keys.contains(key) {
             let i = keys.index_of(key);
             assert(nonces.contains(nonces[i]));
             assert(is_promoted(mid, after, TxKey::Lane(id, nonces[i])));
         }
         if is_promoted(before, after, key) {
-            assert(sequence_of(key) == id) by {
-                if sequence_of(key) != id {
+            assert(nonce_id_of(key) == id) by {
+                if nonce_id_of(key) != id {
                     assert(is_same_at(before, after, key));
                 }
             }
@@ -2502,10 +2500,10 @@ proof fn lemma_set_nonce<SequenceId, T>(
     }
 }
 
-proof fn lemma_without_twice<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
-    keys: Set<TxKey<SequenceId>>,
-    key: TxKey<SequenceId>,
+proof fn lemma_without_twice<T>(
+    pool: Pool<T>,
+    keys: Set<TxKey>,
+    key: TxKey,
 )
     ensures
         pool.without(keys).without(set![key]) == pool.without(keys.insert(key)),
@@ -2514,7 +2512,7 @@ proof fn lemma_without_twice<SequenceId, T>(
     let twice = first.without(set![key]);
     let once = pool.without(keys.insert(key));
     assert(twice.txs =~= once.txs);
-    assert forall|l: SequenceId| #[trigger] twice.nonces.contains_key(l) <==> once.nonces.contains_key(l) by {
+    assert forall|l: NonceId| #[trigger] twice.nonces.contains_key(l) <==> once.nonces.contains_key(l) by {
         if once.nonces.contains_key(l) {
             let n = choose|n: u64| #[trigger] once.txs.contains_key(TxKey::Lane(l, n));
             assert(first.txs.contains_key(TxKey::Lane(l, n)));
@@ -2528,28 +2526,28 @@ proof fn lemma_without_twice<SequenceId, T>(
     assert(twice.nonces =~= once.nonces);
 }
 
-spec fn is_gone<SequenceId, T>(
-    removed: Seq<Arc<Stored<SequenceId, T>>>,
-    start: Pool<SequenceId, T>,
-    now: Pool<SequenceId, T>,
+spec fn is_gone<T>(
+    removed: Seq<Arc<Stored<T>>>,
+    start: Pool<T>,
+    now: Pool<T>,
 ) -> bool {
     &&& keys_of(removed).no_duplicates()
     &&& forall|i: int| 0 <= i < removed.len() ==> start.has(*#[trigger] removed[i])
-    &&& forall|key: TxKey<SequenceId>| #[trigger] now.txs.contains_key(key) ==> start.txs.contains_key(key)
+    &&& forall|key: TxKey| #[trigger] now.txs.contains_key(key) ==> start.txs.contains_key(key)
         && start.txs[key] == now.txs[key]
-    &&& forall|key: TxKey<SequenceId>| #[trigger] keys_of(removed).contains(key) <==> start.txs.contains_key(key)
+    &&& forall|key: TxKey| #[trigger] keys_of(removed).contains(key) <==> start.txs.contains_key(key)
         && !now.txs.contains_key(key)
 }
 
 #[verifier::spinoff_prover]
-proof fn lemma_placed<SequenceId, T>(
-    before: Pool<SequenceId, T>,
-    after: Pool<SequenceId, T>,
-    l: SequenceId,
-    whole: Lane<SequenceId, T>,
-    lane: Lane<SequenceId, T>,
+proof fn lemma_placed<T>(
+    before: Pool<T>,
+    after: Pool<T>,
+    l: NonceId,
+    whole: Lane<T>,
+    lane: Lane<T>,
     index: int,
-    placed: LaneTx<SequenceId, T>,
+    placed: LaneTx<T>,
     replaces: bool,
 )
     requires
@@ -2599,14 +2597,14 @@ proof fn lemma_placed<SequenceId, T>(
     }
 }
 
-proof fn lemma_placed_values<SequenceId, T>(
-    before: Pool<SequenceId, T>,
-    after: Pool<SequenceId, T>,
-    l: SequenceId,
-    whole: Seq<LaneTx<SequenceId, T>>,
-    txs: Seq<LaneTx<SequenceId, T>>,
+proof fn lemma_placed_values<T>(
+    before: Pool<T>,
+    after: Pool<T>,
+    l: NonceId,
+    whole: Seq<LaneTx<T>>,
+    txs: Seq<LaneTx<T>>,
     index: int,
-    placed: LaneTx<SequenceId, T>,
+    placed: LaneTx<T>,
     replaces: bool,
 )
     requires
@@ -2642,12 +2640,12 @@ proof fn lemma_placed_values<SequenceId, T>(
 }
 
 /// The listed transactions are the lane's.
-proof fn lemma_lists<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
-    l: SequenceId,
-    txs: Seq<LaneTx<SequenceId, T>>,
-    listed: Seq<Arc<Stored<SequenceId, T>>>,
-    condition: spec_fn(TxKey<SequenceId>) -> bool,
+proof fn lemma_lists<T>(
+    pool: Pool<T>,
+    l: NonceId,
+    txs: Seq<LaneTx<T>>,
+    listed: Seq<Arc<Stored<T>>>,
+    condition: spec_fn(TxKey) -> bool,
 )
     requires
         is_keyed(l, txs),
@@ -2669,10 +2667,10 @@ proof fn lemma_lists<SequenceId, T>(
     }
 }
 
-proof fn lemma_lane_from<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
-    l: SequenceId,
-    lane: Lane<SequenceId, T>,
+proof fn lemma_lane_from<T>(
+    pool: Pool<T>,
+    l: NonceId,
+    lane: Lane<T>,
     nonce: u64,
     index: int,
 )
@@ -2683,14 +2681,14 @@ proof fn lemma_lane_from<SequenceId, T>(
         forall|i: int| index <= i < lane.txs.len() ==> (#[trigger] lane.txs@[i]).nonce >= nonce,
     ensures
         lists(
-            lane.txs@.subrange(index, lane.txs.len() as int).map_values(|tx: LaneTx<SequenceId, T>| tx.stored),
+            lane.txs@.subrange(index, lane.txs.len() as int).map_values(|tx: LaneTx<T>| tx.stored),
             pool,
             l,
-            |key: TxKey<SequenceId>| pool.txs.contains_key(key) && key->Lane_1 >= nonce,
+            |key: TxKey| pool.txs.contains_key(key) && key->Lane_1 >= nonce,
         ),
 {
     let listed = lane.txs@.subrange(index, lane.txs.len() as int).map_values(
-        |tx: LaneTx<SequenceId, T>| tx.stored,
+        |tx: LaneTx<T>| tx.stored,
     );
     let nonces = nonces_of(listed);
     assert forall|i: int| 0 <= i < listed.len() implies #[trigger] listed[i] == lane.txs@[i + index].stored && nonces[i]
@@ -2720,19 +2718,19 @@ proof fn lemma_lane_from<SequenceId, T>(
         l,
         lane.txs@,
         listed,
-        |key: TxKey<SequenceId>| pool.txs.contains_key(key) && key->Lane_1 >= nonce,
+        |key: TxKey| pool.txs.contains_key(key) && key->Lane_1 >= nonce,
     );
 }
 
-proof fn lemma_promoted<SequenceId, T>(
-    before: Pool<SequenceId, T>,
-    after: Pool<SequenceId, T>,
-    l: SequenceId,
-    whole: Lane<SequenceId, T>,
-    lane: Lane<SequenceId, T>,
+proof fn lemma_promoted<T>(
+    before: Pool<T>,
+    after: Pool<T>,
+    l: NonceId,
+    whole: Lane<T>,
+    lane: Lane<T>,
     index: int,
     replaces: bool,
-    promoted: Seq<Arc<Stored<SequenceId, T>>>,
+    promoted: Seq<Arc<Stored<T>>>,
 )
     requires
         forall|n: u64| #[trigger] before.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(whole.txs@, n),
@@ -2759,7 +2757,7 @@ proof fn lemma_promoted<SequenceId, T>(
             promoted,
             after,
             l,
-            |key: TxKey<SequenceId>| key != TxKey::Lane(l, lane.txs@[index].nonce) && is_promoted(before, after, key),
+            |key: TxKey| key != TxKey::Lane(l, lane.txs@[index].nonce) && is_promoted(before, after, key),
         ),
 {
     let nonces = nonces_of(promoted);
@@ -2800,16 +2798,16 @@ proof fn lemma_promoted<SequenceId, T>(
         l,
         lane.txs@,
         promoted,
-        |key: TxKey<SequenceId>| key != TxKey::Lane(l, lane.txs@[index].nonce) && is_promoted(before, after, key),
+        |key: TxKey| key != TxKey::Lane(l, lane.txs@[index].nonce) && is_promoted(before, after, key),
     );
 }
 
 /// Displacing the end of a waiting lane leaves the rest waiting.
-proof fn lemma_still_queued<SequenceId, T>(
-    before: Pool<SequenceId, T>,
-    mid: Pool<SequenceId, T>,
-    after: Pool<SequenceId, T>,
-    l: SequenceId,
+proof fn lemma_still_queued<T>(
+    before: Pool<T>,
+    mid: Pool<T>,
+    after: Pool<T>,
+    l: NonceId,
     end: u64,
     nonce: u64,
     n: u64,
@@ -2840,11 +2838,11 @@ proof fn lemma_still_queued<SequenceId, T>(
 }
 
 /// Adding a transaction below the lane's next nonce and lowering that nonce promotes no other.
-proof fn lemma_lowered<SequenceId, T>(
-    mid: Pool<SequenceId, T>,
-    inserted: Pool<SequenceId, T>,
-    after: Pool<SequenceId, T>,
-    l: SequenceId,
+proof fn lemma_lowered<T>(
+    mid: Pool<T>,
+    inserted: Pool<T>,
+    after: Pool<T>,
+    l: NonceId,
     nonce: u64,
     n: u64,
 )
@@ -2875,10 +2873,10 @@ proof fn lemma_lowered<SequenceId, T>(
     }
 }
 
-proof fn lemma_fills_gap<SequenceId, T>(
-    pool: Pool<SequenceId, T>,
-    l: SequenceId,
-    lane: Lane<SequenceId, T>,
+proof fn lemma_fills_gap<T>(
+    pool: Pool<T>,
+    l: NonceId,
+    lane: Lane<T>,
     nonce: u64,
     index: int,
     found: bool,
@@ -2909,18 +2907,18 @@ proof fn lemma_fills_gap<SequenceId, T>(
     }
 }
 
-spec fn is_within<SequenceId, T>(
-    a: Map<TxKey<SequenceId>, PooledTx<T>>,
-    b: Map<TxKey<SequenceId>, PooledTx<T>>,
+spec fn is_within<T>(
+    a: Map<TxKey, PooledTx<T>>,
+    b: Map<TxKey, PooledTx<T>>,
 ) -> bool {
-    forall|key: TxKey<SequenceId>| #[trigger] a.contains_key(key) ==> b.contains_key(key) && a[key] == b[key]
+    forall|key: TxKey| #[trigger] a.contains_key(key) ==> b.contains_key(key) && a[key] == b[key]
 }
 
-proof fn lemma_ids_within<SequenceId, T>(
-    from: Map<TxKey<SequenceId>, PooledTx<T>>,
-    to: Map<TxKey<SequenceId>, PooledTx<T>>,
-    from_after: Map<TxKey<SequenceId>, PooledTx<T>>,
-    to_after: Map<TxKey<SequenceId>, PooledTx<T>>,
+proof fn lemma_ids_within<T>(
+    from: Map<TxKey, PooledTx<T>>,
+    to: Map<TxKey, PooledTx<T>>,
+    from_after: Map<TxKey, PooledTx<T>>,
+    to_after: Map<TxKey, PooledTx<T>>,
 )
     requires
         ids_distinct(from, to),
@@ -2934,20 +2932,18 @@ proof fn lemma_ids_within<SequenceId, T>(
 
 /// Takes the transactions below this nonce out of the lane.
 fn mine<
-    SequenceId: Copy + Eq + Hash,
     T,
-    S: BuildHasher + Default,
     AddressHasher: BuildHasher + Default,
     TxHasher: BuildHasher + Default,
 >(
-    pending: &mut Subpool<SequenceId, T>,
-    queued: &mut Subpool<SequenceId, T>,
-    index: &mut Index<SequenceId, T, S, AddressHasher, TxHasher>,
-    l: SequenceId,
-    lane: &mut Lane<SequenceId, T>,
+    pending: &mut Subpool<T>,
+    queued: &mut Subpool<T>,
+    index: &mut Index<T, AddressHasher, TxHasher>,
+    l: NonceId,
+    lane: &mut Lane<T>,
     nonce: u64,
     base_fee: u64,
-) -> (mined: Vec<Arc<Stored<SequenceId, T>>>)
+) -> (mined: Vec<Arc<Stored<T>>>)
     requires
         old(pending).wf(base_fee),
         old(queued).wf(base_fee),
@@ -3049,7 +3045,7 @@ fn mine<
     mined
 }
 
-proof fn lemma_reached_after<SequenceId, T>(whole: Lane<SequenceId, T>, rest: Lane<SequenceId, T>, count: int, i: int)
+proof fn lemma_reached_after<T>(whole: Lane<T>, rest: Lane<T>, count: int, i: int)
     requires
         whole.wf(),
         whole.nonce <= rest.nonce,
@@ -3070,19 +3066,19 @@ proof fn lemma_reached_after<SequenceId, T>(whole: Lane<SequenceId, T>, rest: La
 }
 
 #[verifier::spinoff_prover]
-proof fn lemma_mined<SequenceId, T>(
-    before: Pool<SequenceId, T>,
-    after: Pool<SequenceId, T>,
-    l: SequenceId,
-    whole: Lane<SequenceId, T>,
-    rest: Lane<SequenceId, T>,
-    txs: Map<TxKey<SequenceId>, PooledTx<T>>,
-    mined: Seq<Arc<Stored<SequenceId, T>>>,
+proof fn lemma_mined<T>(
+    before: Pool<T>,
+    after: Pool<T>,
+    l: NonceId,
+    whole: Lane<T>,
+    rest: Lane<T>,
+    txs: Map<TxKey, PooledTx<T>>,
+    mined: Seq<Arc<Stored<T>>>,
 )
     requires
         lane_matches(before, l, whole),
         after == set_lane_nonce(before, l, rest.nonce),
-        forall|other: SequenceId| #[trigger] before.nonces.contains_key(other) ==> exists|n: u64| #[trigger]
+        forall|other: NonceId| #[trigger] before.nonces.contains_key(other) ==> exists|n: u64| #[trigger]
             before.txs.contains_key(TxKey::Lane(other, n)),
         mined.len() <= whole.txs.len(),
         rest.txs@ == whole.txs@.skip(mined.len() as int),
@@ -3101,7 +3097,7 @@ proof fn lemma_mined<SequenceId, T>(
         forall|n: u64| #[trigger] after.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(rest.txs@, n),
         forall|i: int| 0 <= i < rest.txs.len() ==> after.txs[TxKey::Lane(l, (#[trigger] rest.txs@[i]).nonce)]
             == pooled(rest.txs@[i]),
-        lists(mined, before, l, |key: TxKey<SequenceId>| before.txs.contains_key(key) && key->Lane_1 < rest.nonce),
+        lists(mined, before, l, |key: TxKey| before.txs.contains_key(key) && key->Lane_1 < rest.nonce),
         forall|j: int| 0 <= j < mined.len() ==> (#[trigger] whole.txs@[j]).nonce < rest.nonce,
 {
     let count = mined.len() as int;
@@ -3131,7 +3127,7 @@ proof fn lemma_mined<SequenceId, T>(
         }
     }
     assert(after.txs =~= txs) by {
-        assert forall|key: TxKey<SequenceId>| #[trigger] after.txs.contains_key(key) <==> txs.contains_key(key) by {
+        assert forall|key: TxKey| #[trigger] after.txs.contains_key(key) <==> txs.contains_key(key) by {
             if in_lane(key, l) {
                 let n = key->Lane_1;
                 assert(key == TxKey::Lane(l, n));
@@ -3140,7 +3136,7 @@ proof fn lemma_mined<SequenceId, T>(
             }
         }
     }
-    assert forall|other: SequenceId| #[trigger] before.nonces.contains_key(other) && other != l implies after.nonces.contains_key(
+    assert forall|other: NonceId| #[trigger] before.nonces.contains_key(other) && other != l implies after.nonces.contains_key(
         other,
     ) by {
         let n = choose|n: u64| #[trigger] before.txs.contains_key(TxKey::Lane(other, n));
@@ -3182,18 +3178,18 @@ proof fn lemma_mined<SequenceId, T>(
         l,
         whole.txs@,
         mined,
-        |key: TxKey<SequenceId>| before.txs.contains_key(key) && key->Lane_1 < rest.nonce,
+        |key: TxKey| before.txs.contains_key(key) && key->Lane_1 < rest.nonce,
     );
 }
 
-proof fn lemma_connected<SequenceId, T>(
-    before: Pool<SequenceId, T>,
-    after: Pool<SequenceId, T>,
-    l: SequenceId,
-    whole: Lane<SequenceId, T>,
-    lane: Lane<SequenceId, T>,
+proof fn lemma_connected<T>(
+    before: Pool<T>,
+    after: Pool<T>,
+    l: NonceId,
+    whole: Lane<T>,
+    lane: Lane<T>,
     count: int,
-    promoted: Seq<Arc<Stored<SequenceId, T>>>,
+    promoted: Seq<Arc<Stored<T>>>,
 )
     requires
         lane_matches(before, l, whole),
@@ -3208,7 +3204,7 @@ proof fn lemma_connected<SequenceId, T>(
             |i: int| (if whole.pending > count { whole.pending - count } else { 0 }) <= i < lane.pending,
         ),
     ensures
-        lists(promoted, after, l, |key: TxKey<SequenceId>| is_promoted(before, after, key)),
+        lists(promoted, after, l, |key: TxKey| is_promoted(before, after, key)),
 {
     let nonces = nonces_of(promoted);
     lemma_is_pending(before, l, whole);
@@ -3232,7 +3228,7 @@ proof fn lemma_connected<SequenceId, T>(
     ) by {
         assert(has_nonce(lane.txs@, lane.txs@[i].nonce));
     }
-    lemma_lists(after, l, lane.txs@, promoted, |key: TxKey<SequenceId>| is_promoted(before, after, key));
+    lemma_lists(after, l, lane.txs@, promoted, |key: TxKey| is_promoted(before, after, key));
 }
 
 } // verus!
