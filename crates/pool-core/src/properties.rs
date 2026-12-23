@@ -19,10 +19,12 @@ pub open spec fn is_consistent<T>(pool: Pool<T>) -> bool {
 
 // Eviction
 
-/// Evicting a pending transaction never leaves another one queued, or the other way around.
+/// Evicting a pending transaction never leaves another one queued, or the other way around, unless
+/// it is evicted for being oversized.
 pub proof fn eviction_strands_nothing<T>(pool: Pool<T>, victim: TxKey, key: TxKey)
     requires
         is_consistent(pool),
+        pool.oversized().len() <= pool.limits.max_oversized,
         pool.victim() == Some(victim),
         pool.txs.contains_key(key),
         key != victim,
@@ -53,13 +55,25 @@ pub proof fn eviction_strands_nothing<T>(pool: Pool<T>, victim: TxKey, key: TxKe
     }
 }
 
-/// Discarding brings both subpools within their limits.
+/// The limit of oversized transactions evicts no others.
+pub proof fn only_oversized_are_evicted_for_their_limit<T>(pool: Pool<T>)
+    requires
+        is_consistent(pool),
+        pool.oversized().len() > pool.limits.max_oversized,
+    ensures
+        pool.victim() matches Some(victim) && pool.oversized().contains(victim),
+{
+    has_victim(pool);
+}
+
+/// Discarding brings both subpools and the oversized transactions within their limits.
 pub proof fn discard_fits<T>(pool: Pool<T>)
     requires
         is_consistent(pool),
     ensures
         !pool.discard().is_over(true),
         !pool.discard().is_over(false),
+        pool.discard().oversized().len() <= pool.limits.max_oversized,
     decreases pool.txs.len(),
 {
     has_victim(pool);

@@ -31,7 +31,8 @@ impl<T> Ranked<T> {
     }
 }
 
-pub struct Subpool<T> {
+/// Transactions in eviction order.
+pub struct Ranking<T> {
     pub order: BTreeMap<Rank, Ranked<T>>,
     pub size: u128,
     pub txs: Ghost<Map<TxKey, PooledTx<T>>>,
@@ -70,7 +71,7 @@ pub open spec fn is_ranked<T>(
     &&& txs[ranked.stored.tx.key] == *ranked.stored
 }
 
-impl<T> View for Subpool<T> {
+impl<T> View for Ranking<T> {
     type V = Map<TxKey, PooledTx<T>>;
 
     closed spec fn view(&self) -> Self::V {
@@ -78,7 +79,7 @@ impl<T> View for Subpool<T> {
     }
 }
 
-impl<T> Subpool<T> {
+impl<T> Ranking<T> {
     pub closed spec fn wf(self, base_fee: u64) -> bool {
         &&& btree_map_inv(&self.order)
         &&& forall|key: TxKey| #[trigger] self@.contains_key(key) ==> {
@@ -103,7 +104,7 @@ impl<T> Subpool<T> {
     }
 }
 
-impl<T> Subpool<T> {
+impl<T> Ranking<T> {
     pub proof fn lemma_order(self, base_fee: u64)
         requires
             self.wf(base_fee),
@@ -124,7 +125,7 @@ impl<T> Subpool<T> {
             subpool@ == Map::<TxKey, PooledTx<T>>::empty(),
             subpool.ready() == Set::<TxKey>::empty(),
     {
-        Subpool { order: BTreeMap::new(), size: 0, txs: Ghost(Map::empty()), ready: Ghost(Set::empty()) }
+        Ranking { order: BTreeMap::new(), size: 0, txs: Ghost(Map::empty()), ready: Ghost(Set::empty()) }
     }
 
     pub fn len(&self) -> (len: usize)
@@ -299,6 +300,7 @@ impl<T> Subpool<T> {
             final(self)@ == old(self)@.remove(key),
             final(self).ready() == old(self).ready().remove(key),
             ranked.stored.tx.key == key,
+            ranked.ready == old(self).ready().contains(key),
             is_ranked(old(self)@, ranked),
     {
         let ghost txs = self@.remove(key);
@@ -454,7 +456,7 @@ impl<T> Subpool<T> {
                 assert(self.order@.contains_key(*entries[i].0));
             }
         }
-        Subpool { order, size: self.size, txs: Ghost(self@), ready: Ghost(self.ready()) }
+        Ranking { order, size: self.size, txs: Ghost(self@), ready: Ghost(self.ready()) }
     }
 
     /// The key of the transaction that ranks below all others.
@@ -489,6 +491,214 @@ impl<T> Subpool<T> {
             },
             None => None,
         }
+    }
+}
+
+pub open spec fn oversized_of<T>(
+    txs: Map<TxKey, PooledTx<T>>,
+) -> Map<TxKey, PooledTx<T>> {
+    txs.restrict(txs.dom().filter(|key: TxKey| txs[key].tx.oversized))
+}
+
+pub open spec fn ranked<T>(
+    txs: Map<TxKey, PooledTx<T>>,
+    oversized: bool,
+) -> Map<TxKey, PooledTx<T>> {
+    if oversized { oversized_of(txs) } else { txs }
+}
+
+/// The transactions of a subpool, with the oversized ones also ranked on their own.
+pub struct Subpool<T> {
+    all: Ranking<T>,
+    /// None is noted as ready here.
+    oversized: Ranking<T>,
+}
+
+impl<T> View for Subpool<T> {
+    type V = Map<TxKey, PooledTx<T>>;
+
+    closed spec fn view(&self) -> Self::V {
+        self.all@
+    }
+}
+
+impl<T> Subpool<T> {
+    pub closed spec fn wf(self, base_fee: u64) -> bool {
+        &&& self.all.wf(base_fee)
+        &&& self.oversized.wf(base_fee)
+        &&& self.oversized@ == oversized_of(self@)
+        &&& self.oversized.ready() == Set::<TxKey>::empty()
+    }
+
+    pub closed spec fn ready(self) -> Set<TxKey> {
+        self.all.ready()
+    }
+}
+
+impl<T> Subpool<T> {
+    pub proof fn lemma_ready(self, base_fee: u64)
+        requires
+            self.wf(base_fee),
+        ensures
+            forall|key: TxKey| #[trigger] self.ready().contains(key) ==> self@.contains_key(key),
+    {
+        self.all.lemma_order(base_fee);
+    }
+
+    pub fn new() -> (subpool: Self)
+        ensures
+            forall|base_fee: u64| #[trigger] subpool.wf(base_fee),
+            subpool@ == Map::<TxKey, PooledTx<T>>::empty(),
+            subpool.ready() == Set::<TxKey>::empty(),
+    {
+        let subpool = Subpool { all: Ranking::new(), oversized: Ranking::new() };
+        assert(subpool.oversized@ =~= oversized_of(subpool@));
+        subpool
+    }
+
+    /// All its transactions.
+    pub fn ranking(&self, Ghost(base_fee): Ghost<u64>) -> (ranking: &Ranking<T>)
+        requires
+            self.wf(base_fee),
+        ensures
+            ranking.wf(base_fee),
+            ranking@ == self@,
+            ranking.ready() == self.ready(),
+    {
+        &self.all
+    }
+
+    pub fn len(&self) -> (len: usize)
+        requires
+            exists|base_fee: u64| self.wf(base_fee),
+        ensures
+            len == self@.len(),
+    {
+        assert(exists|base_fee: u64| self.wf(base_fee) && self.all.wf(base_fee));
+        self.all.len()
+    }
+
+    pub fn oversized_len(&self) -> (len: usize)
+        requires
+            exists|base_fee: u64| self.wf(base_fee),
+        ensures
+            len == oversized_of(self@).len(),
+    {
+        assert(exists|base_fee: u64| self.wf(base_fee) && self.oversized.wf(base_fee));
+        self.oversized.len()
+    }
+
+    pub fn size(&self) -> (size: u128)
+        requires
+            exists|base_fee: u64| self.wf(base_fee),
+        ensures
+            size == sum(self@.dom(), size_of(self@)),
+    {
+        assert(exists|base_fee: u64| self.wf(base_fee) && self.all.wf(base_fee));
+        self.all.size()
+    }
+
+    /// Its transactions, lowest first.
+    pub fn list(&self, Ghost(base_fee): Ghost<u64>) -> (txs: Vec<&PooledTx<T>>)
+        requires
+            self.wf(base_fee),
+        ensures
+            txs@.map_values(|tx: &PooledTx<T>| tx.tx.key).no_duplicates(),
+            txs@.map_values(|tx: &PooledTx<T>| tx.tx.key).to_set() == self@.dom(),
+            forall|i: int| 0 <= i < txs.len() ==> self@.contains_key((#[trigger] txs@[i]).tx.key) && self@[txs@[i].tx.key]
+                == *txs@[i],
+    {
+        self.all.list(Ghost(base_fee))
+    }
+
+    pub fn insert(&mut self, stored: &Arc<PooledTx<T>>, ready: bool, base_fee: u64)
+        requires
+            old(self).wf(base_fee),
+            !old(self)@.contains_key(stored.tx.key),
+            forall|other: TxKey| #[trigger] old(self)@.contains_key(other)
+                ==> old(self)@[other].id != stored.id,
+        ensures
+            final(self).wf(base_fee),
+            final(self)@ == old(self)@.insert(stored.tx.key, **stored),
+            final(self).ready() == if ready {
+                old(self).ready().insert(stored.tx.key)
+            } else {
+                old(self).ready()
+            },
+    {
+        self.all.insert(stored, ready, base_fee);
+        if stored.tx.oversized {
+            self.oversized.insert(stored, false, base_fee);
+        }
+        assert(self.oversized@ =~= oversized_of(self@));
+    }
+
+    pub fn remove(&mut self, stored: &PooledTx<T>, base_fee: u64)
+        requires
+            old(self).wf(base_fee),
+            old(self)@.contains_key(stored.tx.key),
+            old(self)@[stored.tx.key] == *stored,
+        ensures
+            final(self).wf(base_fee),
+            final(self)@ == old(self)@.remove(stored.tx.key),
+            final(self).ready() == old(self).ready().remove(stored.tx.key),
+    {
+        self.all.remove(stored, base_fee);
+        if stored.tx.oversized {
+            self.oversized.remove(stored, base_fee);
+        }
+        assert(self.oversized@ =~= oversized_of(self@));
+        assert(self.oversized.ready() =~= Set::<TxKey>::empty());
+    }
+
+    /// Notes whether the transaction can execute right away.
+    pub fn mark(&mut self, stored: &PooledTx<T>, ready: bool, base_fee: u64)
+        requires
+            old(self).wf(base_fee),
+            old(self)@.contains_key(stored.tx.key),
+            old(self)@[stored.tx.key] == *stored,
+        ensures
+            final(self).wf(base_fee),
+            final(self)@ == old(self)@,
+            final(self).ready() == if ready {
+                old(self).ready().insert(stored.tx.key)
+            } else {
+                old(self).ready().remove(stored.tx.key)
+            },
+    {
+        self.all.mark(stored, ready, base_fee);
+    }
+
+    /// The same transactions, ranked at another base fee.
+    pub fn at(&self, Ghost(old_base_fee): Ghost<u64>, base_fee: u64) -> (subpool: Self)
+        requires
+            self.wf(old_base_fee),
+            forall|a: TxKey, b: TxKey| #[trigger] self@.contains_key(a) && #[trigger]
+                self@.contains_key(b) && self@[a].id == self@[b].id ==> a == b,
+        ensures
+            subpool.wf(base_fee),
+            subpool@ == self@,
+            subpool.ready() == self.ready(),
+    {
+        Subpool {
+            all: self.all.at(Ghost(old_base_fee), base_fee),
+            oversized: self.oversized.at(Ghost(old_base_fee), base_fee),
+        }
+    }
+
+    /// The transaction that ranks below all others, or below all other oversized ones.
+    pub fn lowest(&self, oversized: bool, Ghost(base_fee): Ghost<u64>) -> (lowest: Option<TxKey>)
+        requires
+            self.wf(base_fee),
+        ensures
+            match lowest {
+                Some(key) => ranked(self@, oversized).contains_key(key) && forall|other: TxKey| #[trigger]
+                    ranked(self@, oversized).contains_key(other) && other != key
+                        ==> ranks_below(ranked(self@, oversized)[key], ranked(self@, oversized)[other], base_fee),
+                None => ranked(self@, oversized) == Map::<TxKey, PooledTx<T>>::empty(),
+            },
+    {
+        if oversized { self.oversized.lowest(Ghost(base_fee)) } else { self.all.lowest(Ghost(base_fee)) }
     }
 }
 
@@ -636,9 +846,21 @@ pub fn shift<T>(
         }
         let tx = &entry.stored.tx;
         let rank = rank_of(entry.stored.id, tx.max_fee, tx.max_priority_fee, base_fee);
-        let mut ranked = from.pull(rank, tx.size, Ghost(key), Ghost(base_fee));
+        let ghost before = (from.ready(), to.ready());
+        let mut ranked = from.all.pull(rank, tx.size, Ghost(key), Ghost(base_fee));
         ranked.ready = entry.nonce == next;
-        to.put(rank, ranked, tx.size, Ghost(base_fee));
+        to.all.put(rank, ranked, tx.size, Ghost(base_fee));
+        if tx.oversized {
+            let ranked = from.oversized.pull(rank, tx.size, Ghost(key), Ghost(base_fee));
+            to.oversized.put(rank, ranked, tx.size, Ghost(base_fee));
+        }
+        proof {
+            assert(from.oversized@ =~= oversized_of(from@));
+            assert(to.oversized@ =~= oversized_of(to@));
+            assert(from.oversized.ready() =~= Set::<TxKey>::empty());
+            assert(from.ready() == before.0.remove(key));
+            assert(to.ready() == if entry.nonce == next { before.1.insert(key) } else { before.1 });
+        }
         i = i + 1;
     }
 }

@@ -34,6 +34,8 @@ pub struct Limits {
     pub queued: SubPoolLimit,
     pub max_txs_per_authority: usize,
     pub max_txs_per_lane: usize,
+    /// Pending and queued ones together.
+    pub max_oversized: usize,
     /// How many percent more than the transaction it replaces a transaction has to pay.
     pub price_bump: u128,
 }
@@ -56,6 +58,8 @@ pub struct Tx<T> {
     pub max_priority_fee: u128,
     /// The accounts it counts against. An account listed twice counts once.
     pub authorities: [Option<Address>; 4],
+    /// It counts against the limit of oversized transactions.
+    pub oversized: bool,
     pub payload: T,
 }
 
@@ -387,9 +391,16 @@ impl<T> Pool<T> {
         self.subpool(pending).len() > limit.max_txs || self.subpool_size(pending) > limit.max_size
     }
 
+    pub open spec fn oversized(self) -> Set<TxKey> {
+        self.txs.dom().filter(|key: TxKey| self.txs[key].tx.oversized)
+    }
+
     /// The transaction to evict next, if the pool is over a limit.
     pub open spec fn victim(self) -> Option<TxKey> {
-        let from = if self.is_over(false) {
+        let queued_oversized = self.oversized().intersect(self.subpool(false));
+        let from = if self.oversized().len() > self.limits.max_oversized {
+            if queued_oversized.len() > 0 { queued_oversized } else { self.oversized() }
+        } else if self.is_over(false) {
             self.subpool(false)
         } else if self.is_over(true) {
             self.subpool(true)

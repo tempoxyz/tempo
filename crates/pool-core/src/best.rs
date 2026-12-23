@@ -306,7 +306,7 @@ impl<T, S: BuildHasher + Default> Best<T, S> {
     /// The transactions of pending, which is ranked at this base fee. nonces has the next nonce of
     /// each of their lanes.
     pub fn new(
-        pending: &Subpool<T>,
+        pending: &Ranking<T>,
         base_fee: u64,
         Ghost(nonces): Ghost<Map<NonceId, u64>>,
     ) -> (best: Self)

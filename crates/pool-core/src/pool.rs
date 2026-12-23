@@ -1686,7 +1686,7 @@ impl<
         self.model = Ghost(after);
     }
 
-    /// Evicts until both subpools are within their limits, queued transactions first.
+    /// Evicts until the oversized transactions and both subpools are within their limits.
     fn discard(&mut self) -> (evicted: Vec<Arc<PooledTx<T>>>)
         requires
             old(self).wf(),
@@ -1705,22 +1705,35 @@ impl<
                 self@.discard() == self@,
             decreases self@.txs.len(),
         {
-            let pending = if self.is_over(false) {
-                false
+            let oversized_pending = self.pending.oversized_len();
+            let oversized_queued = self.queued.oversized_len();
+            proof {
+                let oversized = self@.oversized();
+                assert(oversized.intersect(self@.subpool(true)) =~= oversized_of(part(self@, true)).dom());
+                assert(oversized.intersect(self@.subpool(false)) =~= oversized_of(part(self@, false)).dom());
+                lemma_oversized(self@);
+            }
+            let (oversized, pending) = if oversized_pending > self.limits.max_oversized || oversized_queued
+                > self.limits.max_oversized - oversized_pending {
+                (true, oversized_queued == 0)
+            } else if self.is_over(false) {
+                (false, false)
             } else if self.is_over(true) {
-                true
+                (false, true)
             } else {
                 break ;
             };
             let ghost from = evict_from(self@);
-            assert(from =~= part(self@, pending).dom());
+            let ghost ranked = ranked(part(self@, pending), oversized);
+            assert(from =~= ranked.dom());
+            assert(from =~= evictable(self@, oversized, pending));
             let subpool = if pending { &self.pending } else { &self.queued };
-            let Some(lowest) = subpool.lowest(Ghost(self.base_fee)) else {
+            let Some(lowest) = subpool.lowest(oversized, Ghost(self.base_fee)) else {
                 assert(from.len() == 0);
                 break ;
             };
             let victim = match lowest {
-                TxKey::Lane(l, _) if pending => self.last_pending(l, Ghost(lowest->Lane_1)),
+                TxKey::Lane(l, _) if pending => self.last_pending(l, oversized, Ghost(lowest->Lane_1)),
                 _ => lowest,
             };
             proof {
@@ -1729,7 +1742,7 @@ impl<
                     self@.txs[other],
                     self@.base_fee,
                 ) by {
-                    assert(part(self@, pending).contains_key(other));
+                    assert(ranked.contains_key(other) && ranked.contains_key(lowest));
                 }
                 lemma_victim(self@, lowest, victim);
                 assert(self@.without(set![victim]).txs.dom() =~= self@.txs.dom().remove(victim));
@@ -1774,28 +1787,52 @@ impl<
         self.len(pending) > limit.max_txs || self.size(pending) > limit.max_size as u128
     }
 
-    /// The last pending transaction of the lane, given that it has one.
-    fn last_pending(&self, l: NonceId, Ghost(nonce): Ghost<u64>) -> (last: TxKey)
+    /// The last pending transaction of the lane, or the last oversized one, given that it has one.
+    fn last_pending(&self, l: NonceId, oversized: bool, Ghost(nonce): Ghost<u64>) -> (last: TxKey)
         requires
             self.wf(),
-            self@.subpool(true).contains(TxKey::Lane(l, nonce)),
+            evictable(self@, oversized, true).contains(TxKey::Lane(l, nonce)),
         ensures
-            last matches TxKey::Lane(lane, n) && lane == l && is_last(l, n, self@.subpool(true)),
+            last matches TxKey::Lane(lane, n) && lane == l && is_last(l, n, evictable(self@, oversized, true)),
     {
+        let ghost keys = evictable(self@, oversized, true);
         assert(self@.txs.contains_key(TxKey::Lane(l, nonce)));
         let lane = self.lanes.get(&l).unwrap();
         proof {
             assert(lane_matches(self@, l, *lane));
             lemma_is_pending(self@, l, *lane);
-            assert forall|n: u64| #[trigger] self@.subpool(true).contains(TxKey::Lane(l, n)) implies exists|i: int|
-                0 <= i < lane.pending && (#[trigger] lane.txs@[i]).nonce == n by {
+            assert forall|n: u64| #[trigger] keys.contains(TxKey::Lane(l, n)) implies exists|i: int|
+                0 <= i < lane.pending && (#[trigger] lane.txs@[i]).nonce == n && (oversized ==> lane.txs@[i].stored.tx.oversized) by {
                 assert(self@.txs.contains_key(TxKey::Lane(l, n)));
                 assert(has_nonce(lane.txs@, n));
+                let i = choose|i: int| 0 <= i < lane.txs.len() && (#[trigger] lane.txs@[i]).nonce == n;
+                assert(self@.txs[TxKey::Lane(l, lane.txs@[i].nonce)] == pooled(lane.txs@[i]));
+            }
+            assert(keys.contains(TxKey::Lane(l, nonce)));
+        }
+        let mut index = lane.pending - 1;
+        while oversized && !lane.txs[index].stored.tx.oversized
+            invariant
+                index < lane.pending <= lane.txs.len(),
+                exists|i: int| 0 <= i <= index && (oversized ==> (#[trigger] lane.txs@[i]).stored.tx.oversized),
+                forall|i: int| index < i < lane.pending ==> oversized && !(#[trigger] lane.txs@[i]).stored.tx.oversized,
+            decreases index,
+        {
+            index = index - 1;
+        }
+        let last = lane.txs[index].nonce;
+        proof {
+            assert(has_nonce(lane.txs@, last));
+            assert(self@.txs.contains_key(TxKey::Lane(l, last)));
+            assert(self@.txs[TxKey::Lane(l, lane.txs@[index as int].nonce)] == pooled(lane.txs@[index as int]));
+            assert forall|n: u64| #[trigger] keys.contains(TxKey::Lane(l, n)) implies n <= last by {
+                let i = choose|i: int| 0 <= i < lane.pending && (#[trigger] lane.txs@[i]).nonce == n && (oversized
+                    ==> lane.txs@[i].stored.tx.oversized);
+                if i < index {
+                    assert(lane.txs@[i].nonce < lane.txs@[index as int].nonce);
+                }
             }
         }
-        let last = lane.txs[lane.pending - 1].nonce;
-        assert(has_nonce(lane.txs@, last));
-        assert(self@.txs.contains_key(TxKey::Lane(l, last)));
         TxKey::Lane(l, last)
     }
 
@@ -1872,10 +1909,11 @@ impl<
                 }
             }
         }
+        let ranking = self.pending.ranking(Ghost(self.base_fee));
         if base_fee == self.base_fee {
-            Best::new(&self.pending, base_fee, Ghost(self@.nonces))
+            Best::new(ranking, base_fee, Ghost(self@.nonces))
         } else {
-            Best::new(&self.pending.at(Ghost(self.base_fee), base_fee), base_fee, Ghost(self@.nonces))
+            Best::new(&ranking.at(Ghost(self.base_fee), base_fee), base_fee, Ghost(self@.nonces))
         }
     }
 
@@ -2387,6 +2425,14 @@ proof fn lemma_set_nonce<T>(
             }
         }
     }
+}
+
+spec fn evictable<T>(
+    pool: Pool<T>,
+    oversized: bool,
+    pending: bool,
+) -> Set<TxKey> {
+    if oversized { pool.oversized().intersect(pool.subpool(pending)) } else { pool.subpool(pending) }
 }
 
 spec fn is_gone<T>(

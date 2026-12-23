@@ -64,7 +64,10 @@ pub proof fn lemma_sum_bound<K>(keys: Set<K>, value: spec_fn(K) -> nat, bound: n
 
 /// What the next transaction to evict is picked from.
 pub open spec fn evict_from<T>(pool: Pool<T>) -> Set<TxKey> {
-    if pool.is_over(false) {
+    let queued_oversized = pool.oversized().intersect(pool.subpool(false));
+    if pool.oversized().len() > pool.limits.max_oversized {
+        if queued_oversized.len() > 0 { queued_oversized } else { pool.oversized() }
+    } else if pool.is_over(false) {
         pool.subpool(false)
     } else if pool.is_over(true) {
         pool.subpool(true)
@@ -265,6 +268,24 @@ pub proof fn lemma_discard_authorities<T>(pool: Pool<T>)
             lemma_authorities_within(after, pool);
             lemma_discard_authorities(after);
         }
+    }
+}
+
+pub proof fn lemma_oversized<T>(pool: Pool<T>)
+    ensures
+        pool.oversized().len() == pool.oversized().intersect(pool.subpool(true)).len() + pool.oversized().intersect(
+            pool.subpool(false),
+        ).len(),
+        pool.oversized().intersect(pool.subpool(false)).len() == 0 ==> pool.oversized() == pool.oversized().intersect(
+            pool.subpool(true),
+        ),
+{
+    let pending = pool.oversized().intersect(pool.subpool(true));
+    let queued = pool.oversized().intersect(pool.subpool(false));
+    assert(pool.oversized() =~= pending + queued);
+    vstd::set_lib::lemma_set_disjoint_lens(pending, queued);
+    if queued.len() == 0 {
+        assert(pool.oversized() =~= pending);
     }
 }
 

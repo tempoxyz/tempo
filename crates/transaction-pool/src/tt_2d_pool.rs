@@ -16,7 +16,7 @@ use reth_transaction_pool::{
 };
 use reth_trie_common::bundle_state::BundleAccount;
 use std::sync::Arc;
-use tempo_chainspec::hardfork::TempoHardfork;
+use tempo_chainspec::{hardfork::TempoHardfork, spec::TEMPO_T1_GENERAL_GAS_LIMIT};
 use tempo_pool_core::{
     Best, Limits, NonceId, PoolCore, Reject, SubPoolLimit as CoreSubPoolLimit, Tx, TxKey,
 };
@@ -575,6 +575,14 @@ pub const DEFAULT_MAX_TXS_PER_AUTHORITY: usize = 64;
 /// Default maximum number of pending and queued transactions in one regular 2D nonce lane.
 pub const DEFAULT_MAX_TXS_PER_LANE: usize = 1024;
 
+/// Largest gas limit a non-payment transaction can declare and still fit in a block's general lane
+/// after another one of the same size.
+pub(crate) const MAX_SHARED_GENERAL_GAS_LIMIT: u64 = TEMPO_T1_GENERAL_GAS_LIMIT / 2;
+
+/// Maximum number of pooled non-payment transactions declaring more than
+/// [`MAX_SHARED_GENERAL_GAS_LIMIT`]. At most one of them fits in a block.
+const MAX_OVERSIZED_GENERAL_TXS: usize = 1024;
+
 /// Settings for the [`AA2dPoolConfig`]
 #[derive(Debug, Clone)]
 pub struct AA2dPoolConfig {
@@ -621,6 +629,7 @@ impl AA2dPoolConfig {
             queued: limit(&self.queued_limit),
             max_txs_per_authority: self.max_txs_per_authority,
             max_txs_per_lane: self.max_txs_per_lane,
+            max_oversized: MAX_OVERSIZED_GENERAL_TXS,
             price_bump: self.price_bump_config.default_price_bump,
         }
     }
@@ -647,6 +656,7 @@ fn core_tx(transaction: ValidTx, hardfork: TempoHardfork) -> Tx<ValidTx> {
         max_fee: tx.max_fee_per_gas(),
         max_priority_fee: tx.max_priority_fee_per_gas().unwrap_or(u128::MAX),
         authorities: tx.authorities(),
+        oversized: tx.is_oversized_general(),
         payload: transaction,
     }
 }
@@ -809,7 +819,10 @@ mod tests {
     use reth_transaction_pool::PoolTransaction;
     use reth_trie_common::bundle_state::{AccountStatus, StorageSlot};
     use std::collections::HashSet;
-    use tempo_chainspec::{hardfork::TempoHardfork, spec::TEMPO_T1_BASE_FEE};
+    use tempo_chainspec::{
+        hardfork::TempoHardfork,
+        spec::{TEMPO_T1_BASE_FEE, TEMPO_T1_TX_GAS_LIMIT_CAP},
+    };
     use tempo_primitives::{
         TempoTxEnvelope,
         transaction::{TempoTransaction, tempo_transaction::Call},
@@ -6731,5 +6744,55 @@ mod tests {
         assert!(first.is_some(), "should yield the expiring nonce tx");
         assert_eq!(*first.unwrap().hash(), tx_hash);
         assert!(best.next().is_none());
+    }
+
+    #[test_case::test_case(U256::ONE)]
+    #[test_case::test_case(U256::MAX)]
+    fn oversized_general_transactions_limit(nonce_key: U256) {
+        let mut pool = AA2dPool::default();
+        let add = |pool: &mut AA2dPool, tx: TxBuilder| {
+            let tx = tx.nonce_key(nonce_key).build();
+            tx.set_oversized_general(TempoHardfork::T1);
+            let tx = Arc::new(wrap_valid_tx(tx, TransactionOrigin::External));
+            let hash = *tx.hash();
+            let (_, discarded) = pool.add(tx, 0, TempoHardfork::T1).unwrap();
+            let discarded = discarded.iter().map(|tx| *tx.hash()).collect::<Vec<_>>();
+            (hash, discarded)
+        };
+        let oversized = |tip: u128| {
+            TxBuilder::aa(Address::random())
+                .gas_limit(TEMPO_T1_TX_GAS_LIMIT_CAP)
+                .max_priority_fee(tip)
+        };
+        let hashes: Vec<_> = (0..MAX_OVERSIZED_GENERAL_TXS)
+            .map(|_| add(&mut pool, oversized(1_000_000_000)))
+            .inspect(|(_, discarded)| assert!(discarded.is_empty()))
+            .map(|(hash, _)| hash)
+            .collect();
+
+        // Transactions that fit twice in the general lane and payments are not limited.
+        let shared = TxBuilder::aa(Address::random()).gas_limit(MAX_SHARED_GENERAL_GAS_LIMIT);
+        assert!(add(&mut pool, shared).1.is_empty());
+        let payment = TxBuilder::aa(Address::random())
+            .gas_limit(TEMPO_T1_TX_GAS_LIMIT_CAP)
+            .calls(vec![Call {
+                to: alloy_primitives::TxKind::Call(tempo_precompiles::PATH_USD_ADDRESS),
+                value: U256::ZERO,
+                input: Bytes::new(),
+            }]);
+        assert!(add(&mut pool, payment).1.is_empty());
+
+        // At the limit, a new one must outrank the lowest.
+        let (hash, discarded) = add(&mut pool, oversized(1_000_000_000));
+        assert_eq!(discarded, [hash]);
+        let (_, discarded) = add(&mut pool, oversized(2_000_000_000));
+        assert_eq!(discarded, [*hashes.last().unwrap()]);
+
+        // A queued one does not outrank a pending one.
+        if nonce_key != U256::MAX {
+            let (hash, discarded) = add(&mut pool, oversized(3_000_000_000).nonce(1));
+            assert_eq!(discarded, [hash]);
+        }
+        pool.assert_invariants();
     }
 }

@@ -699,7 +699,7 @@ pub fn point<T>(
         assert(forall|n: u64| #[trigger] pending@.contains_key(TxKey::Lane(l, n)) ==> has_nonce(lane.txs@, n)) by {
             reveal(holds);
         }
-        pending.lemma_order(base_fee);
+        pending.lemma_ready(base_fee);
         assert forall|n: u64| #[trigger] pending@.contains_key(TxKey::Lane(l, n)) implies exists|i: int| 0 <= i
             < lane.pending && (#[trigger] lane.txs@[i]).nonce == n by {
             let i = choose|i: int| 0 <= i < lane.txs.len() && (#[trigger] lane.txs@[i]).nonce == n;
