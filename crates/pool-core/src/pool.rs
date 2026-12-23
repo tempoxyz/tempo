@@ -4,12 +4,11 @@ use crate::{best::*, index::*, lane::*, moves::*, spec::*, subpool::*};
 #[cfg(verus_keep_ghost)]
 use crate::{
     lemmas::*,
-    spec::{properties::*, trusted::is_lawful_key},
+    spec::{properties::*, trusted::*},
 };
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, map::DefaultHashBuilder};
 use std::{
     collections::{HashMap, hash_map::Entry},
-    hash::BuildHasher,
     sync::Arc,
 };
 #[cfg(verus_keep_ghost)]
@@ -20,14 +19,11 @@ verus! {
 
 broadcast use group_hash_axioms;
 
-#[verifier::reject_recursive_types(S)]
-#[verifier::reject_recursive_types(AddressHasher)]
-#[verifier::reject_recursive_types(TxHasher)]
-pub struct IndexedPool<T, S, AddressHasher, TxHasher> {
-    lanes: HashMap<NonceId, Lane<T>, S>,
-    pending: Subpool<T, AddressHasher>,
-    queued: Subpool<T, AddressHasher>,
-    index: Index<T, TxHasher>,
+pub struct IndexedPool<T> {
+    lanes: HashMap<NonceId, Lane<T>, DefaultHashBuilder>,
+    pending: Subpool<T>,
+    queued: Subpool<T>,
+    index: Index<T>,
     base_fee: u64,
     next_id: u64,
     limits: Limits,
@@ -81,7 +77,7 @@ spec fn ids_unique<T>(pool: Pool<T>) -> bool {
         && pool.txs[a].id == pool.txs[b].id ==> a == b
 }
 
-impl<T, S, AddressHasher, TxHasher> View for IndexedPool<T, S, AddressHasher, TxHasher> {
+impl<T> View for IndexedPool<T> {
     type V = Pool<T>;
 
     closed spec fn view(&self) -> Self::V {
@@ -89,17 +85,9 @@ impl<T, S, AddressHasher, TxHasher> View for IndexedPool<T, S, AddressHasher, Tx
     }
 }
 
-impl<
-    T,
-    S: BuildHasher + Default,
-    AddressHasher: BuildHasher + Default,
-    TxHasher: BuildHasher + Default,
-> IndexedPool<T, S, AddressHasher, TxHasher> {
+impl<T> IndexedPool<T> {
     pub closed spec fn wf(self) -> bool {
-        &&& is_lawful_key::<NonceId>()
-        &&& is_lawful_key::<Address>()
-        &&& is_lawful_key::<B256>()
-        &&& builds_valid_hashers::<S>()
+        &&& keys_are_lawful()
         &&& hash_map_inv(&self.lanes)
         &&& lanes_match(self@, self.lanes@)
         &&& ids_unique(self@)
@@ -213,13 +201,13 @@ proof fn lemma_is_pending<T>(pool: Pool<T>, l: NonceId, lane: Lane<T>)
 }
 
 /// The lane of an operation is dealt with, so the whole pool is.
-proof fn lemma_settled<T, S: BuildHasher + Default>(
+proof fn lemma_settled<T>(
     before: Pool<T>,
     after: Pool<T>,
     lanes: Map<NonceId, Lane<T>>,
     l: NonceId,
     lane: Option<Lane<T>>,
-    noted: Subpool<T, S>,
+    noted: Subpool<T>,
     pending: Map<TxKey, PooledTx<T>>,
     queued: Map<TxKey, PooledTx<T>>,
 )
@@ -371,11 +359,11 @@ proof fn lemma_settled<T, S: BuildHasher + Default>(
 }
 
 /// Of a lane, the transaction with its next nonce is noted as ready.
-proof fn lemma_noted<T, S: BuildHasher + Default>(
+proof fn lemma_noted<T>(
     pool: Pool<T>,
     l: NonceId,
     lane: Lane<T>,
-    pending: Subpool<T, S>,
+    pending: Subpool<T>,
 )
     requires
         lane_matches(pool, l, lane),
@@ -566,25 +554,16 @@ proof fn lemma_taken<T>(
     }
 }
 
-impl<
-    T,
-    S: BuildHasher + Default,
-    AddressHasher: BuildHasher + Default,
-    TxHasher: BuildHasher + Default,
-> IndexedPool<T, S, AddressHasher, TxHasher> {
+impl<T> IndexedPool<T> {
     pub fn new(limits: Limits) -> (pool: Self)
-        requires
-            is_lawful_key::<NonceId>(),
-            is_lawful_key::<Address>(),
-            is_lawful_key::<B256>(),
-            builds_valid_hashers::<S>(),
-            builds_valid_hashers::<AddressHasher>(),
-            builds_valid_hashers::<TxHasher>(),
         ensures
             pool.wf(),
             pool@ == Pool::<T>::new(limits),
             is_valid(pool@),
     {
+        proof {
+            hashing_works();
+        }
         let pool = IndexedPool {
             lanes: HashMap::default(),
             pending: Subpool::new(),
@@ -1926,7 +1905,7 @@ impl<
     }
 
     /// The pending transactions for a block at this base fee, best first.
-    pub fn best(&self, base_fee: u64) -> (best: IndexedBest<T, S>)
+    pub fn best(&self, base_fee: u64) -> (best: IndexedBest<T>)
         requires
             self.wf(),
         ensures
@@ -2479,14 +2458,10 @@ proof fn lemma_ids_within<T>(
 }
 
 /// Takes the transactions below this nonce out of the lane.
-fn mine<
-    T,
-    AddressHasher: BuildHasher + Default,
-    TxHasher: BuildHasher + Default,
->(
-    pending: &mut Subpool<T, AddressHasher>,
-    queued: &mut Subpool<T, AddressHasher>,
-    index: &mut Index<T, TxHasher>,
+fn mine<T>(
+    pending: &mut Subpool<T>,
+    queued: &mut Subpool<T>,
+    index: &mut Index<T>,
     l: NonceId,
     lane: &mut Lane<T>,
     nonce: u64,

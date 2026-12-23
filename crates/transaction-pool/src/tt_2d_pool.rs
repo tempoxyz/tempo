@@ -2,10 +2,7 @@
 /// chain.
 use crate::{metrics::AA2dPoolMetrics, transaction::TempoPooledTransaction};
 use alloy_consensus::Transaction;
-use alloy_primitives::{
-    Address, TxHash, U256,
-    map::{AddressMap, DefaultHashBuilder, FbBuildHasher},
-};
+use alloy_primitives::{Address, TxHash, U256, map::AddressMap};
 use reth_primitives_traits::{InMemorySize, transaction::error::InvalidTransactionError};
 use reth_tracing::tracing::trace;
 use reth_transaction_pool::{
@@ -45,7 +42,7 @@ type StateUpdateResult = (Vec<ValidTx>, Vec<ValidTx>, Vec<ValidTx>);
 #[derive(Debug)]
 pub struct AA2dPool {
     /// Holds the transactions and decides which are pending, evicted, rejected or next in a block.
-    core: PoolCore<ValidTx, DefaultHashBuilder, FbBuildHasher<20>, FbBuildHasher<32>>,
+    core: PoolCore<ValidTx>,
     /// Metrics for tracking pool statistics
     metrics: AA2dPoolMetrics,
     /// Used to broadcast new pending transactions to active [`BestAA2dTransactions`] iterators.
@@ -695,7 +692,7 @@ struct NewPending {
 /// The pending transactions, best first, with the ones that become pending while iterating.
 #[derive(Debug)]
 pub(crate) struct BestAA2dTransactions {
-    best: Best<ValidTx, DefaultHashBuilder>,
+    best: Best<ValidTx>,
     /// At most this many transactions are left, not counting unread new ones.
     remaining: usize,
     /// Live feed of new pending transactions arriving after this iterator was created.

@@ -2,15 +2,15 @@
 
 use crate::{authorities::*, spec::*};
 #[cfg(verus_keep_ghost)]
-use crate::{lane::*, lemmas::*, spec::trusted::is_lawful_key};
+use crate::{lane::*, lemmas::*, spec::trusted::*};
 use alloy_primitives::Address;
-use std::{collections::BTreeMap, hash::BuildHasher, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::{
     laws_cmp::*,
     laws_eq::*,
-    std_specs::{btree::*, cmp::OrdSpec, hash::builds_valid_hashers, iter::IteratorSpec},
+    std_specs::{btree::*, cmp::OrdSpec, iter::IteratorSpec},
 };
 
 verus! {
@@ -32,10 +32,9 @@ impl<T> Ranked<T> {
     }
 }
 
-#[verifier::reject_recursive_types(S)]
-pub struct Subpool<T, S> {
+pub struct Subpool<T> {
     pub order: BTreeMap<Rank, Ranked<T>>,
-    pub authorities: AuthorityIndex<S>,
+    pub authorities: AuthorityIndex,
     pub size: u128,
     pub txs: Ghost<Map<TxKey, PooledTx<T>>>,
     pub ready: Ghost<Set<TxKey>>,
@@ -127,7 +126,7 @@ pub open spec fn is_lowest_of<T>(
     )
 }
 
-impl<T, S> View for Subpool<T, S> {
+impl<T> View for Subpool<T> {
     type V = Map<TxKey, PooledTx<T>>;
 
     closed spec fn view(&self) -> Self::V {
@@ -135,13 +134,13 @@ impl<T, S> View for Subpool<T, S> {
     }
 }
 
-impl<T, S> Subpool<T, S> {
+impl<T> Subpool<T> {
     pub closed spec fn ready(self) -> Set<TxKey> {
         self.ready@
     }
 }
 
-impl<T, S: BuildHasher + Default> Subpool<T, S> {
+impl<T> Subpool<T> {
     pub closed spec fn wf(self, base_fee: u64) -> bool {
         &&& is_order_of(self.order, self@, self.ready(), base_fee)
         &&& self.size == sum(self@.dom(), size_of(self@))
@@ -161,8 +160,7 @@ impl<T, S: BuildHasher + Default> Subpool<T, S> {
 
     pub fn new() -> (subpool: Self)
         requires
-            is_lawful_key::<Address>(),
-            builds_valid_hashers::<S>(),
+            keys_are_lawful(),
         ensures
             forall|base_fee: u64| #[trigger] subpool.wf(base_fee),
             subpool@ == Map::<TxKey, PooledTx<T>>::empty(),
@@ -777,9 +775,9 @@ pub open spec fn is_shifted<T>(
 }
 
 /// Moves the lane's transactions from start up to end between the subpools.
-pub fn shift<T, S: BuildHasher + Default>(
-    from: &mut Subpool<T, S>,
-    to: &mut Subpool<T, S>,
+pub fn shift<T>(
+    from: &mut Subpool<T>,
+    to: &mut Subpool<T>,
     lane: NonceId,
     txs: &Vec<LaneTx<T>>,
     start: usize,

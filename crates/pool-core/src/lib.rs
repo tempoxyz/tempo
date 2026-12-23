@@ -29,13 +29,13 @@ pub use spec::{
     Removed, SubPoolLimit, Tx, TxKey, Updated,
 };
 
-impl<T, S, AddressHasher, TxHasher> std::fmt::Debug for PoolCore<T, S, AddressHasher, TxHasher> {
+impl<T> std::fmt::Debug for PoolCore<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PoolCore").finish_non_exhaustive()
     }
 }
 
-impl<T, S> std::fmt::Debug for Best<T, S> {
+impl<T> std::fmt::Debug for Best<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Best").finish_non_exhaustive()
     }

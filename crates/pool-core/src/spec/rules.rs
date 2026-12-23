@@ -17,6 +17,7 @@ use vstd::prelude::*;
 /// A lane: where the state has the nonce that its transactions use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u64)]
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
 pub enum NonceId {
     /// The account's protocol nonce.
     Account(Address),

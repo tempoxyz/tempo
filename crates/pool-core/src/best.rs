@@ -1,12 +1,14 @@
 //! The builder's side of the pool: the pending transactions, best first.
 
 #[cfg(verus_keep_ghost)]
-use crate::{authorities::*, lemmas::*, moves::*, spec::trusted::is_lawful_key};
+use crate::{authorities::*, lemmas::*, moves::*, spec::trusted::*};
 use crate::{spec::*, subpool::*};
-use alloy_primitives::B256;
+use alloy_primitives::{
+    B256,
+    map::{DefaultHashBuilder, FbBuildHasher},
+};
 use std::{
     collections::{BTreeMap, HashMap},
-    hash::BuildHasher,
     sync::Arc,
 };
 use vstd::prelude::*;
@@ -56,23 +58,22 @@ pub struct Turn<T> {
 }
 
 /// The pool's pending transactions, handed out best first and in nonce order within a lane.
-#[verifier::reject_recursive_types(S)]
-pub struct IndexedBest<T, S> {
+pub struct IndexedBest<T> {
     /// The pool's order, best last. Transactions that aren't ready are only sorted out when they
     /// come up.
     sorted: Vec<Listed<T>>,
     /// What became ready since, best first.
     unlocked: BTreeMap<Place, Arc<PooledTx<T>>>,
-    lanes: HashMap<NonceId, Turn<T>, S>,
+    lanes: HashMap<NonceId, Turn<T>, DefaultHashBuilder>,
     /// The expiring nonce transactions added since, with their place in unlocked until they are taken.
     /// It overrides sorted.
-    added: HashMap<B256, Option<Place>, S>,
+    added: HashMap<B256, Option<Place>, FbBuildHasher<32>>,
     base_fee: u64,
     last_tip: Option<u64>,
     model: Ghost<Candidates<T>>,
 }
 
-impl<T, S> View for IndexedBest<T, S> {
+impl<T> View for IndexedBest<T> {
     type V = Candidates<T>;
 
     closed spec fn view(&self) -> Self::V {
@@ -289,11 +290,9 @@ fn place_of<T>(stored: &PooledTx<T>, base_fee: u64) -> (place: Option<Place>)
     }
 }
 
-impl<T, S: BuildHasher + Default> IndexedBest<T, S> {
+impl<T> IndexedBest<T> {
     pub closed spec fn wf(self) -> bool {
-        &&& is_lawful_key::<NonceId>()
-        &&& is_lawful_key::<B256>()
-        &&& builds_valid_hashers::<S>()
+        &&& keys_are_lawful()
         &&& hash_map_inv(&self.lanes)
         &&& hash_map_inv(&self.added)
         &&& btree_map_inv(&self.unlocked)
@@ -313,9 +312,7 @@ impl<T, S: BuildHasher + Default> IndexedBest<T, S> {
         Ghost(nonces): Ghost<Map<NonceId, u64>>,
     ) -> (best: Self)
         requires
-            is_lawful_key::<NonceId>(),
-            is_lawful_key::<B256>(),
-            builds_valid_hashers::<S>(),
+            keys_are_lawful(),
             is_order_of(*order, txs, ready, base_fee),
             forall|a: TxKey, b: TxKey| #[trigger] txs.contains_key(a) && #[trigger]
                 txs.contains_key(b) && txs[a].id == txs[b].id ==> a == b,
@@ -625,9 +622,7 @@ impl<T, S: BuildHasher + Default> IndexedBest<T, S> {
     /// Moves the lane past this nonce, which unlocks the next one.
     fn advance(&mut self, l: NonceId, mut turn: Turn<T>, nonce: u64)
         requires
-            is_lawful_key::<NonceId>(),
-            is_lawful_key::<B256>(),
-            builds_valid_hashers::<S>(),
+            keys_are_lawful(),
             hash_map_inv(&old(self).lanes),
             btree_map_inv(&old(self).unlocked),
             btree_map_inv(&turn.waiting),

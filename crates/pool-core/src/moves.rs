@@ -3,7 +3,7 @@
 #[cfg(verus_keep_ghost)]
 use crate::lemmas::nonces_of;
 use crate::{lane::*, spec::*, subpool::*};
-use std::{hash::BuildHasher, sync::Arc};
+use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
@@ -17,7 +17,7 @@ pub open spec fn is_keyed<T>(l: NonceId, txs: Seq<LaneTx<T>>) -> bool {
 }
 
 /// Of the pending transactions of the lane, the one with its next nonce is noted as ready.
-pub open spec fn is_noted<T, S>(pending: Subpool<T, S>, l: NonceId, next: u64) -> bool {
+pub open spec fn is_noted<T>(pending: Subpool<T>, l: NonceId, next: u64) -> bool {
     forall|n: u64| #[trigger]
         pending.ready().contains(TxKey::Lane(l, n)) <==> n == next && pending@.contains_key(TxKey::Lane(l, n))
 }
@@ -306,9 +306,9 @@ pub open spec fn is_split<T>(
 }
 
 /// Takes a transaction out of its lane and subpool, and queues the ones it leaves stranded.
-pub fn take<T, S: BuildHasher + Default>(
-    pending: &mut Subpool<T, S>,
-    queued: &mut Subpool<T, S>,
+pub fn take<T>(
+    pending: &mut Subpool<T>,
+    queued: &mut Subpool<T>,
     l: NonceId,
     lane: &mut Lane<T>,
     index: usize,
@@ -669,8 +669,8 @@ pub fn list_range<T>(
 }
 
 /// Changes the lane's next nonce, and which of its pending transactions is noted as ready.
-pub fn point<T, S: BuildHasher + Default>(
-    pending: &mut Subpool<T, S>,
+pub fn point<T>(
+    pending: &mut Subpool<T>,
     Ghost(l): Ghost<NonceId>,
     lane: &mut Lane<T>,
     next: u64,
@@ -765,9 +765,9 @@ pub proof fn lemma_ids_shifted<T>(
 
 /// Given a lane whose transaction at this position is in neither subpool, and of the others the
 /// ones before from are in pending, puts them all where they belong.
-fn connect<T, S: BuildHasher + Default>(
-    pending: &mut Subpool<T, S>,
-    queued: &mut Subpool<T, S>,
+fn connect<T>(
+    pending: &mut Subpool<T>,
+    queued: &mut Subpool<T>,
     l: NonceId,
     lane: &Lane<T>,
     index: usize,
@@ -904,9 +904,9 @@ fn connect<T, S: BuildHasher + Default>(
 }
 
 /// Puts a transaction in its lane at this position, and moves the ones it connects to pending.
-pub fn place<T, S: BuildHasher + Default>(
-    pending: &mut Subpool<T, S>,
-    queued: &mut Subpool<T, S>,
+pub fn place<T>(
+    pending: &mut Subpool<T>,
+    queued: &mut Subpool<T>,
     l: NonceId,
     lane: &mut Lane<T>,
     index: usize,
@@ -1065,9 +1065,9 @@ pub proof fn lemma_positions_insert<T>(
 
 /// Counts the pending transactions of a lane again after its nonce changed. The subpools reflect
 /// the old count, which is still a lower bound if the nonce was raised.
-pub fn recount<T, S: BuildHasher + Default>(
-    pending: &mut Subpool<T, S>,
-    queued: &mut Subpool<T, S>,
+pub fn recount<T>(
+    pending: &mut Subpool<T>,
+    queued: &mut Subpool<T>,
     l: NonceId,
     lane: &mut Lane<T>,
     raised: bool,

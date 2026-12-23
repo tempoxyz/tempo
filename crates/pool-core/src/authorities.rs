@@ -2,14 +2,11 @@
 
 use crate::subpool::Rank;
 #[cfg(verus_keep_ghost)]
-use crate::{lemmas::lemma_prefix_contains, spec::trusted::is_lawful_key};
-use alloy_primitives::Address;
+use crate::{lemmas::lemma_prefix_contains, spec::trusted::*};
+use alloy_primitives::{Address, map::FbBuildHasher};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 #[cfg(verus_keep_ghost)]
 use std::hash::Hash;
-use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
-    hash::BuildHasher,
-};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::{
@@ -30,9 +27,8 @@ broadcast use {group_hash_axioms, vstd::std_specs::btree::group_btree_axioms, gr
 /// The authorities a transaction lists.
 pub type Listed = [Option<Address>; 4];
 
-#[verifier::reject_recursive_types(S)]
-pub struct AuthorityIndex<S> {
-    ranks: HashMap<Address, Ranks, S>,
+pub struct AuthorityIndex {
+    ranks: HashMap<Address, Ranks, FbBuildHasher<20>>,
     listed: Ghost<Map<Rank, Listed>>,
 }
 
@@ -165,14 +161,14 @@ pub open spec fn is_first(ranks: Set<Rank>, rank: Rank) -> bool {
 /// The authority is among the first listed ones.
 fn is_listed(authorities: &Listed, first: usize, authority: Address) -> (listed: bool)
     requires
-        is_lawful_key::<Address>(),
+        keys_are_lawful(),
         first <= 4,
     ensures
         listed == authorities@.subrange(0, first as int).contains(Some(authority)),
 {
     for i in 0..first
         invariant
-            is_lawful_key::<Address>(),
+            keys_are_lawful(),
             first <= 4,
             forall|j: int| 0 <= j < i ==> authorities[j] != Some(authority),
     {
@@ -202,7 +198,7 @@ pub open spec fn ranks_of(listed: Map<Rank, Listed>, a: Address) -> Set<Rank> {
     listed.dom().filter(|rank: Rank| listed[rank]@.contains(Some(a)))
 }
 
-impl<S> View for AuthorityIndex<S> {
+impl View for AuthorityIndex {
     type V = Map<Rank, Listed>;
 
     closed spec fn view(&self) -> Self::V {
@@ -210,10 +206,9 @@ impl<S> View for AuthorityIndex<S> {
     }
 }
 
-impl<S: BuildHasher + Default> AuthorityIndex<S> {
+impl AuthorityIndex {
     pub closed spec fn wf(self) -> bool {
-        &&& is_lawful_key::<Address>()
-        &&& builds_valid_hashers::<S>()
+        &&& keys_are_lawful()
         &&& hash_map_inv(&self.ranks)
         &&& all_valid(self.ranks@)
         &&& forall|a: Address, rank: Rank| #[trigger] has(self.ranks@, a, rank) <==> ranks_of(self@, a).contains(rank)
@@ -221,8 +216,7 @@ impl<S: BuildHasher + Default> AuthorityIndex<S> {
 
     pub fn new() -> (authorities: Self)
         requires
-            is_lawful_key::<Address>(),
-            builds_valid_hashers::<S>(),
+            keys_are_lawful(),
         ensures
             authorities.wf(),
             authorities@ == Map::<Rank, Listed>::empty(),
@@ -292,8 +286,7 @@ impl<S: BuildHasher + Default> AuthorityIndex<S> {
         for i in 0..4usize
             invariant
                 self@ == old(self)@,
-                is_lawful_key::<Address>(),
-                builds_valid_hashers::<S>(),
+                keys_are_lawful(),
                 hash_map_inv(&self.ranks),
                 all_valid(self.ranks@),
                 forall|a: Address, r: Rank| #[trigger] has(self.ranks@, a, r) <==> has(before, a, r) || r == rank
@@ -344,8 +337,7 @@ impl<S: BuildHasher + Default> AuthorityIndex<S> {
                 self@ == old(self)@,
                 self@.contains_key(rank),
                 self@[rank] == *authorities,
-                is_lawful_key::<Address>(),
-                builds_valid_hashers::<S>(),
+                keys_are_lawful(),
                 hash_map_inv(&self.ranks),
                 all_valid(self.ranks@),
                 forall|a: Address, r: Rank| #[trigger] has(before, a, r) <==> ranks_of(self@, a).contains(r),

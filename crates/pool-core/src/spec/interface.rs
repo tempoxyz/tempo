@@ -5,29 +5,22 @@
 //! check_contracts.py checks. The bodies only call the indexed implementation, which Verus proves
 //! to meet the same contract.
 
-#[cfg(verus_keep_ghost)]
-use crate::spec::trusted::is_lawful_key;
 use crate::{
     best::IndexedBest,
     pool::IndexedPool,
     spec::{results::*, rules::*},
 };
 use alloy_primitives::{Address, B256};
-use std::{hash::BuildHasher, sync::Arc};
+use std::sync::Arc;
 use vstd::prelude::*;
-#[cfg(verus_keep_ghost)]
-use vstd::std_specs::hash::builds_valid_hashers;
 
 verus! {
 
-#[verifier::reject_recursive_types(S)]
-#[verifier::reject_recursive_types(AddressHasher)]
-#[verifier::reject_recursive_types(TxHasher)]
-pub struct PoolCore<T, S, AddressHasher, TxHasher> {
-    inner: IndexedPool<T, S, AddressHasher, TxHasher>,
+pub struct PoolCore<T> {
+    inner: IndexedPool<T>,
 }
 
-impl<T, S, AddressHasher, TxHasher> View for PoolCore<T, S, AddressHasher, TxHasher> {
+impl<T> View for PoolCore<T> {
     type V = Pool<T>;
 
     closed spec fn view(&self) -> Pool<T> {
@@ -35,12 +28,7 @@ impl<T, S, AddressHasher, TxHasher> View for PoolCore<T, S, AddressHasher, TxHas
     }
 }
 
-impl<
-    T,
-    S: BuildHasher + Default,
-    AddressHasher: BuildHasher + Default,
-    TxHasher: BuildHasher + Default,
-> PoolCore<T, S, AddressHasher, TxHasher> {
+impl<T> PoolCore<T> {
     /// Every operation can rely on this and has to keep it.
     pub open spec fn wf(self) -> bool {
         self.is_indexed() && is_valid(self@)
@@ -52,13 +40,6 @@ impl<
     }
 
     pub fn new(limits: Limits) -> (pool: Self)
-        requires
-            is_lawful_key::<NonceId>(),
-            is_lawful_key::<Address>(),
-            is_lawful_key::<B256>(),
-            builds_valid_hashers::<S>(),
-            builds_valid_hashers::<AddressHasher>(),
-            builds_valid_hashers::<TxHasher>(),
         ensures
             pool.wf(),
             pool@ == Pool::<T>::new(limits),
@@ -107,7 +88,7 @@ impl<
     }
 
     /// The pending transactions for a block at this base fee.
-    pub fn best(&self, base_fee: u64) -> (best: Best<T, S>)
+    pub fn best(&self, base_fee: u64) -> (best: Best<T>)
         requires
             self.wf(),
         ensures
@@ -223,12 +204,11 @@ impl<
 }
 
 /// Hands out the pending transactions, best first.
-#[verifier::reject_recursive_types(S)]
-pub struct Best<T, S> {
-    inner: IndexedBest<T, S>,
+pub struct Best<T> {
+    inner: IndexedBest<T>,
 }
 
-impl<T, S> View for Best<T, S> {
+impl<T> View for Best<T> {
     type V = Candidates<T>;
 
     closed spec fn view(&self) -> Candidates<T> {
@@ -236,7 +216,7 @@ impl<T, S> View for Best<T, S> {
     }
 }
 
-impl<T, S: BuildHasher + Default> Best<T, S> {
+impl<T> Best<T> {
     pub closed spec fn wf(self) -> bool {
         self.inner.wf()
     }

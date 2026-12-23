@@ -18,7 +18,7 @@ change, read the diff of `src/spec/`.
 - `properties.rs`: what is proved about the rules.
 - `results.rs`: what the operations return.
 - `interface.rs`: `PoolCore` and `Best`, with the contract of each operation.
-- `trusted.rs`: what Verus takes for granted about `NonceId` and alloy's `B256` and `Address`.
+- `trusted.rs`: what Verus takes for granted: that hashing the keys works.
 
 The rest is implementation and proof: `pool.rs` and `best.rs` do the operations, `lane.rs`,
 `moves.rs`, `subpool.rs`, `authorities.rs` and `index.rs` are the indexes, `lemmas.rs` is proof only.
@@ -31,7 +31,7 @@ together with what it returns equals what the rule of the same name gives for th
     (final(self)@, removed@) == old(self)@.remove(hashes@)
 
 The rules are functions, so this leaves nothing open, including the order of returned transactions.
-Only `PoolCore::new` and `Best::add` require more than `wf()`. Each operation also terminates without
+Only `Best::add` requires more than `wf()`. Each operation also terminates without
 panicking or overflowing.
 
 About the rules themselves:
@@ -46,13 +46,13 @@ About the rules themselves:
 - A transaction that arrives while a block is built never changes the next nonce of a lane that
   was taken from or skipped.
 
-The crate has no `assume`, `admit` or `external_body`: `verify.sh` passes `--no-cheating`, which rejects them.
+`verify.sh` passes `--no-cheating`, so Verus rejects an assumption anywhere but in `trusted.rs`.
 
 ## Assumed
 
 - Verus, Z3 and vstd's specifications of the standard library.
-- `src/spec/trusted.rs`.
-- `NonceId`, `Address` and `B256` have lawful `Eq` and `Hash`, and the hashers are deterministic.
+- `src/spec/trusted.rs`: `NonceId`, `Address` and `B256` have lawful `Eq` and `Hash`, and alloy's hashers are
+  deterministic.
 - `AA2dPool`, which is not verified. It has to:
   - pass in the right hash, storage slot, size, fees, authorities and nonces of a transaction,
   - pass a priority fee that is at most the maximum fee,

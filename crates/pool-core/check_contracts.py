@@ -7,11 +7,10 @@ import pathlib, re, sys
 
 SRC = pathlib.Path(__file__).resolve().parent / "src"
 INTERFACE = SRC / "spec/interface.rs"
+TRUSTED = SRC / "spec/trusted.rs"
 
-# What these need besides wf(). They are the only ones.
+# What this needs besides wf(). It is the only one.
 REQUIRES = {
-    "PoolCore::new": "is_lawful_key::<NonceId>(), is_lawful_key::<Address>(), is_lawful_key::<B256>(), "
-    "builds_valid_hashers::<S>(), builds_valid_hashers::<AddressHasher>(), builds_valid_hashers::<TxHasher>(),",
     "Best::add": "old(self).wf(), forall|key: TxKey| #[trigger] old(self)@.txs.contains_key(key) && key != "
     "stored.tx.key ==> old(self)@.txs[key].id != stored.id,",
 }
@@ -49,7 +48,7 @@ def problem(owner, name, params, returned, contract):
     elif not result:
         return "it returns nothing"
     else:
-        requires = "self.wf(),"
+        requires = "self.wf()," if receiver else None
         kept = rf"{result[1]}\.wf\(\), " if result[2].split("<")[0] in ("Self", "PoolCore", "Best") else ""
         if receiver is None:
             rule = rf"Pool::<T>::{call}"
@@ -59,7 +58,8 @@ def problem(owner, name, params, returned, contract):
             return f"it takes {receiver}"
         ensures = rf"{kept}{value} == {rule},"
     requires = REQUIRES.get(f"{owner}::{name}", requires)
-    if not re.fullmatch(rf"requires {re.escape(requires)} ensures {ensures}", contract):
+    requires = f"requires {re.escape(requires)} " if requires else ""
+    if not re.fullmatch(rf"{requires}ensures {ensures}", contract):
         return "it is not wf() and one equality with the rule of its name"
 
 def main():
@@ -72,7 +72,7 @@ def main():
             owner = impl
         elif "spec" not in kind.split():
             checked += 1
-            parts = re.fullmatch(r"\((.*?)\)(?: -> (\(\w+: .+?\)|\S+))? (requires .*)", " ".join(signature.split()))
+            parts = re.fullmatch(r"\((.*?)\)(?: -> (\(\w+: .+?\)|\S+))? ((?:requires|ensures) .*)", " ".join(signature.split()))
             found = "it isn't a plain public function" if kind != "pub " else (
                 problem(owner, name, *parts.groups()) if parts else "it has no contract")
             if found:
@@ -81,6 +81,13 @@ def main():
         problems.append("interface.rs: not every function was read")
     if re.search(r"external|\bassume|\badmit\b", code):
         problems.append("interface.rs: a contract is assumed instead of proved")
+    # Verus takes assumptions only from code marked as trusted.
+    trusted = [(path.name, item) for path in SRC.rglob("*.rs")
+               for item in re.findall(r"verus::trusted\b[^\]]*\]\s*(.*)", code_of(path))]
+    if sorted(trusted) != [("mod.rs", "pub mod trusted;"), ("rules.rs", "pub enum NonceId {")]:
+        problems.append("more than trusted.rs and NonceId is trusted")
+    if len(re.findall(r"\baxiom\b", code_of(TRUSTED))) != 1 or re.search(r"\bassume|\badmit\b", code_of(TRUSTED)):
+        problems.append("trusted.rs: it assumes more than hashing_works")
     # Nothing else may be public that isn't in the interface.
     for path in (SRC / "spec").glob("*.rs"):
         if path != INTERFACE and re.search(r"\bpub (const )?fn\b", code_of(path)):

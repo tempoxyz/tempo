@@ -1,10 +1,10 @@
 //! Finds pooled transactions by hash and by the slot of an expiring nonce.
 
 #[cfg(verus_keep_ghost)]
-use crate::spec::trusted::is_lawful_key;
+use crate::spec::trusted::*;
 use crate::spec::*;
-use alloy_primitives::B256;
-use std::{collections::HashMap, hash::BuildHasher, sync::Arc};
+use alloy_primitives::{B256, map::FbBuildHasher};
+use std::{collections::HashMap, sync::Arc};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::hash::*;
@@ -17,14 +17,13 @@ spec fn with_stored<T>(txs: Map<TxKey, PooledTx<T>>, stored: &Arc<PooledTx<T>>) 
     txs.insert(stored.tx.key, **stored)
 }
 
-#[verifier::reject_recursive_types(TxHasher)]
-pub struct Index<T, TxHasher> {
-    by_hash: HashMap<B256, Arc<PooledTx<T>>, TxHasher>,
-    expiring: HashMap<B256, Arc<PooledTx<T>>, TxHasher>,
+pub struct Index<T> {
+    by_hash: HashMap<B256, Arc<PooledTx<T>>, FbBuildHasher<32>>,
+    expiring: HashMap<B256, Arc<PooledTx<T>>, FbBuildHasher<32>>,
     txs: Ghost<Map<TxKey, PooledTx<T>>>,
 }
 
-impl<T, TxHasher> View for Index<T, TxHasher> {
+impl<T> View for Index<T> {
     type V = Map<TxKey, PooledTx<T>>;
 
     closed spec fn view(&self) -> Self::V {
@@ -37,10 +36,9 @@ pub open spec fn hashes_unique<T>(txs: Map<TxKey, PooledTx<T>>) -> bool {
         && txs[a].tx.hash == txs[b].tx.hash ==> a == b
 }
 
-impl<T, TxHasher: BuildHasher + Default> Index<T, TxHasher> {
+impl<T> Index<T> {
     pub closed spec fn wf(self) -> bool {
-        &&& is_lawful_key::<B256>()
-        &&& builds_valid_hashers::<TxHasher>()
+        &&& keys_are_lawful()
         &&& hash_map_inv(&self.by_hash)
         &&& hash_map_inv(&self.expiring)
         &&& forall|hash: B256| #[trigger] self.by_hash@.contains_key(hash) ==> {
@@ -60,8 +58,7 @@ impl<T, TxHasher: BuildHasher + Default> Index<T, TxHasher> {
 
     pub fn new() -> (index: Self)
         requires
-            is_lawful_key::<B256>(),
-            builds_valid_hashers::<TxHasher>(),
+            keys_are_lawful(),
         ensures
             index.wf(),
             index@ == Map::<TxKey, PooledTx<T>>::empty(),
