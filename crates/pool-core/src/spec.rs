@@ -322,14 +322,14 @@ pub open spec fn ranks_below<T>(a: PooledTx<T>, b: PooledTx<T>, base_fee: u64) -
 }
 
 /// The limits that adding the transaction can break.
-pub open spec fn limits_of<T>(tx: Tx<T>) -> Seq<Option<Limit>> {
-    tx.authorities@.map_values(
+pub open spec fn limits_of<T>(tx: Tx<T>) -> Seq<Limit> {
+    tx.authorities@.filter_map(
         |slot: Option<Address>|
             match slot {
                 Some(authority) => Some(Limit::Authority(authority)),
                 None => None,
             },
-    ).push(Some(Limit::Queued)).push(Some(Limit::Pending))
+    ).push(Limit::Queued).push(Limit::Pending)
 }
 
 impl<T> Pool<T> {
@@ -405,14 +405,14 @@ impl<T> Pool<T> {
     }
 
     /// Enforce the limits in this order, but fail at the first that would evict the new transaction.
-    pub open spec fn enforce_all(self, limits: Seq<Option<Limit>>, new: TxKey) -> Result<Self, Reject> {
+    pub open spec fn enforce_all(self, limits: Seq<Limit>, new: TxKey) -> Result<Self, Reject> {
         limits.fold_left(
             Ok(self),
-            |acc: Result<Self, Reject>, limit: Option<Limit>|
-                match (acc, limit) {
-                    (Ok(pool), Some(limit)) if pool.enforce(limit).txs.contains_key(new) => Ok(pool.enforce(limit)),
-                    (Ok(_), Some(limit)) => Err(Reject::Full(limit)),
-                    _ => acc,
+            |acc: Result<Self, Reject>, limit: Limit|
+                match acc {
+                    Ok(pool) if pool.enforce(limit).txs.contains_key(new) => Ok(pool.enforce(limit)),
+                    Ok(_) => Err(Reject::Full(limit)),
+                    Err(reject) => Err(reject),
                 },
         )
     }

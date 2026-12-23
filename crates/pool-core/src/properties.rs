@@ -59,8 +59,8 @@ pub proof fn add_keeps_limits<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
         let admitted = pool.admit(tx, state_nonce)->Ok_0;
         let limits = limits_of(tx);
         lemma_admitted(pool, tx, state_nonce);
-        assert(limits.take(6) =~= limits);
-        lemma_enforce_all(admitted, limits, tx.key, 6);
+        assert(limits.take(limits.len() as int) =~= limits);
+        lemma_enforce_all(admitted, limits, tx.key, limits.len() as int);
     }
 }
 

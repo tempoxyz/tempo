@@ -1387,9 +1387,13 @@ impl<
                 Err(reject) => Err(reject),
             },
     {
-        let ghost limits = limits_of(self@.txs[new.tx.key].tx);
+        let ghost tx = self@.txs[new.tx.key].tx;
+        let ghost limits = limits_of(tx);
         let ghost key = new.tx.key;
-        assert(old(self)@.enforce_all(limits.take(0), key) == Ok::<_, Reject>(old(self)@)) by {
+        proof {
+            lemma_limits_of(tx);
+        }
+        assert(old(self)@.enforce_all(limits.take(slots_before(tx, 0)), key) == Ok::<_, Reject>(old(self)@)) by {
             reveal_with_fuel(Seq::fold_left, 1);
         }
         for i in 0..6usize
@@ -1397,10 +1401,16 @@ impl<
                 self.wf(),
                 self@.has(**new),
                 is_trimmed(start, self@, *evicted),
-                limits == limits_of(new.tx),
+                tx == new.tx,
+                limits == limits_of(tx),
                 key == new.tx.key,
-                old(self)@.enforce_all(limits.take(i as int), key) == Ok::<_, Reject>(self@),
+                old(self)@.enforce_all(limits.take(slots_before(tx, i as int)), key) == Ok::<_, Reject>(self@),
         {
+            let ghost at = slots_before(tx, i as int);
+            proof {
+                lemma_limits_of(tx);
+                reveal_with_fuel(slots_before, 2);
+            }
             let limit = if i == 5 {
                 Limit::Pending
             } else if i == 4 {
@@ -1408,23 +1418,23 @@ impl<
             } else if let Some(authority) = new.tx.authorities[i] {
                 Limit::Authority(authority)
             } else {
-                proof {
-                    lemma_enforce_all_step(old(self)@, limits, key, i as int);
-                }
                 continue ;
             };
             proof {
-                assert(limits[i as int] == Some(limit));
-                lemma_enforce_all_step(old(self)@, limits, key, i as int);
+                assert(limits[at] == limit);
+                lemma_enforce_all_step(old(self)@, limits, key, at);
             }
             if !self.enforce(&limit, Some(new), evicted, Ghost(start)) {
                 proof {
-                    lemma_enforce_all_fails(old(self)@, limits, key, i + 1);
+                    lemma_enforce_all_fails(old(self)@, limits, key, at + 1);
                 }
                 return Err(Reject::Full(limit));
             }
         }
-        assert(limits.take(6) =~= limits);
+        proof {
+            lemma_limits_of(tx);
+        }
+        assert(limits.take(slots_before(tx, 6)) =~= limits);
         Ok(())
     }
 

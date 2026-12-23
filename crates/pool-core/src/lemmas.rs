@@ -171,17 +171,17 @@ pub proof fn lemma_enforce_within<T>(pool: Pool<T>, limit: Limit)
     }
 }
 
-pub proof fn lemma_enforce_all_step<T>(pool: Pool<T>, limits: Seq<Option<Limit>>, new: TxKey, i: int)
+pub proof fn lemma_enforce_all_step<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey, i: int)
     requires
         0 <= i < limits.len(),
     ensures
-        pool.enforce_all(limits.take(i + 1), new) == match (pool.enforce_all(limits.take(i), new), limits[i]) {
-            (Ok(pool), Some(limit)) => if pool.enforce(limit).txs.contains_key(new) {
-                Ok(pool.enforce(limit))
+        pool.enforce_all(limits.take(i + 1), new) == match pool.enforce_all(limits.take(i), new) {
+            Ok(pool) => if pool.enforce(limits[i]).txs.contains_key(new) {
+                Ok(pool.enforce(limits[i]))
             } else {
-                Err(Reject::Full(limit))
+                Err(Reject::Full(limits[i]))
             },
-            (acc, _) => acc,
+            Err(reject) => Err(reject),
         },
 {
     reveal_with_fuel(Seq::fold_left, 2);
@@ -189,7 +189,7 @@ pub proof fn lemma_enforce_all_step<T>(pool: Pool<T>, limits: Seq<Option<Limit>>
 }
 
 /// If one of the first limits rejects the new transaction, the rest doesn't change that.
-pub proof fn lemma_enforce_all_fails<T>(pool: Pool<T>, limits: Seq<Option<Limit>>, new: TxKey, i: int)
+pub proof fn lemma_enforce_all_fails<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey, i: int)
     requires
         0 <= i <= limits.len(),
         pool.enforce_all(limits.take(i), new) is Err,
@@ -234,11 +234,11 @@ pub proof fn lemma_enforce_both<T>(before: Pool<T>, after: Pool<T>)
 }
 
 /// Only these limits can be exceeded.
-pub open spec fn is_within_others<T>(pool: Pool<T>, limits: Seq<Option<Limit>>) -> bool {
-    forall|limit: Limit| #[trigger] pool.is_over(limit) ==> limits.contains(Some(limit))
+pub open spec fn is_within_others<T>(pool: Pool<T>, limits: Seq<Limit>) -> bool {
+    forall|limit: Limit| #[trigger] pool.is_over(limit) ==> limits.contains(limit)
 }
 
-pub proof fn lemma_enforce_all<T>(pool: Pool<T>, limits: Seq<Option<Limit>>, new: TxKey, i: int)
+pub proof fn lemma_enforce_all<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey, i: int)
     requires
         is_consistent(pool),
         is_within_others(pool, limits),
@@ -257,15 +257,13 @@ pub proof fn lemma_enforce_all<T>(pool: Pool<T>, limits: Seq<Option<Limit>>, new
         lemma_enforce_all(pool, limits, new, i - 1);
         let before = pool.enforce_all(limits.take(i - 1), new)->Ok_0;
         let after = pool.enforce_all(limits.take(i), new)->Ok_0;
-        if let Some(limit) = limits[i - 1] {
-            enforce_works(before, limit);
-        }
-        assert forall|limit: Limit| #[trigger] after.is_over(limit) implies limits.skip(i).contains(Some(limit)) by {
+        enforce_works(before, limits[i - 1]);
+        assert forall|limit: Limit| #[trigger] after.is_over(limit) implies limits.skip(i).contains(limit) by {
             assert(before.is_over(limit));
-            let j = limits.skip(i - 1).index_of(Some(limit));
-            assert(limits.skip(i - 1)[j] == Some(limit));
+            let j = limits.skip(i - 1).index_of(limit);
+            assert(limits.skip(i - 1)[j] == limit);
             assert(j != 0);
-            assert(limits.skip(i)[j - 1] == Some(limit));
+            assert(limits.skip(i)[j - 1] == limit);
         }
     }
 }
@@ -375,6 +373,46 @@ pub proof fn lemma_without_consistent<T>(pool: Pool<T>, keys: Set<TxKey>)
 {
 }
 
+/// How many limits come before that of this slot, where the subpools are slots 4 and 5.
+pub open spec fn slots_before<T>(tx: Tx<T>, slot: int) -> int
+    decreases slot,
+{
+    if slot <= 0 {
+        0
+    } else {
+        slots_before(tx, slot - 1) + if slot <= 4 && tx.authorities[slot - 1] is None { 0int } else { 1 }
+    }
+}
+
+pub proof fn lemma_limits_of<T>(tx: Tx<T>)
+    ensures
+        limits_of(tx).len() == slots_before(tx, 6),
+        forall|i: int| 0 <= i < 6 ==> 0 <= #[trigger] slots_before(tx, i) <= limits_of(tx).len(),
+        forall|i: int| 0 <= i < 4 ==> (tx.authorities@[i] matches Some(a) ==> slots_before(tx, i) < limits_of(tx).len()
+            && limits_of(tx)[#[trigger] slots_before(tx, i)] == Limit::Authority(a)),
+        slots_before(tx, 5) == slots_before(tx, 4) + 1,
+        slots_before(tx, 6) == slots_before(tx, 4) + 2,
+        limits_of(tx)[slots_before(tx, 4)] == Limit::Queued,
+        limits_of(tx)[slots_before(tx, 5)] == Limit::Pending,
+{
+    let slots = tx.authorities@;
+    let f = |slot: Option<Address>|
+        match slot {
+            Some(authority) => Some(Limit::Authority(authority)),
+            None => None,
+        };
+    reveal_with_fuel(slots_before, 7);
+    assert(slots.take(0).filter_map(f) =~= Seq::<Limit>::empty()) by {
+        reveal_with_fuel(Seq::filter_map, 1);
+    }
+    slots.lemma_filter_map_take_succ(f, 0);
+    slots.lemma_filter_map_take_succ(f, 1);
+    slots.lemma_filter_map_take_succ(f, 2);
+    slots.lemma_filter_map_take_succ(f, 3);
+    assert(slots.take(4) =~= slots);
+    assert(limits_of(tx) =~= slots.filter_map(f).push(Limit::Queued).push(Limit::Pending));
+}
+
 pub proof fn lemma_admitted<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
     requires
         is_consistent(pool),
@@ -389,12 +427,12 @@ pub proof fn lemma_admitted<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
         assert(!pool.has_hash(tx.hash));
     }
     let limits = limits_of(tx);
-    assert(limits[4] == Some(Limit::Queued) && limits[5] == Some(Limit::Pending));
-    assert forall|limit: Limit| #[trigger] after.is_over(limit) implies limits.contains(Some(limit)) by {
+    lemma_limits_of(tx);
+    assert forall|limit: Limit| #[trigger] after.is_over(limit) implies limits.contains(limit) by {
         if let Limit::Authority(a) = limit {
             if names(tx, a) {
                 let i = tx.authorities@.index_of(Some(a));
-                assert(limits[i] == Some(limit));
+                assert(limits[slots_before(tx, i)] == limit);
             } else {
                 assert(!pool.is_over(limit));
                 assert(after.named_by(a).subset_of(pool.named_by(a)));
