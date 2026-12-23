@@ -187,6 +187,7 @@ impl ZoneIdentity {
         if !sending && !receiving {
             return Err(ZoneIdentityError::unauthorized().into());
         }
+        self.ensure_config_reader(caller, &[from, to])?;
         self.ensure_org(from)?;
         self.ensure_org(to)?;
         if from == 0 || to == 0 {
@@ -416,6 +417,7 @@ impl ZoneIdentity {
         if org == 0 || admin.is_zero() || caller != admin {
             return Err(ZoneIdentityError::unauthorized().into());
         }
+        self.ensure_config_reader(caller, &[org])?;
         Ok(org)
     }
 
@@ -429,7 +431,9 @@ impl ZoneIdentity {
     /// Rejects a caller that isn't `org`'s admin.
     fn ensure_org_admin(&self, caller: Address, org: u64) -> ZoneResult<()> {
         // An org not yet created has no admin, so it fails like any org the caller doesn't run.
-        ensure_caller(caller, self.orgs[org].admin.read()?)
+        ensure_caller(caller, self.orgs[org].admin.read()?)?;
+        // A setter's result and gas show the config it writes, so it is checked as a read too.
+        self.ensure_config_reader(caller, &[org])
     }
 
     /// Rejects a caller that isn't an admin or reader of any of `orgs`.
@@ -1151,6 +1155,40 @@ mod tests {
                     },
                 ])
             );
+
+            // Every setter records a read of its orgs, but still takes an admin.
+            type Setter<'a> = &'a dyn Fn(&mut ZoneIdentity, Address) -> ZoneResult<()>;
+            let member = Address::repeat_byte(0x55);
+            let setters: [(Setter<'_>, Vec<u64>); 6] = [
+                (&|id, by| id.add_members(by, b, &[member]), vec![b]),
+                (&|id, by| id.remove_member(by, member), vec![b]),
+                (&|id, by| id.set_edge(by, a, b, &[usd], true), vec![a, b]),
+                (
+                    &|id, by| id.set_l1_target(by, b, OFFRAMP, &[usd], rules),
+                    vec![b],
+                ),
+                (
+                    &|id, by| id.set_l1_policy(by, b, &[usd], L1Policy::default()),
+                    vec![b],
+                ),
+                (&|id, by| id.set_reader(by, b, &[member], true), vec![b]),
+            ];
+            for (set, orgs) in setters {
+                let ((), reads) = audit_reads(|| {
+                    assert_eq!(
+                        set(identity, outsider),
+                        Err(identity_error(ZoneIdentityError::unauthorized()))
+                    );
+                    set(identity, admin_b).unwrap();
+                });
+                assert_eq!(
+                    reads,
+                    HashSet::from_iter([DelegatedRead {
+                        reader: admin_b,
+                        scope: ReadScope::Orgs(orgs)
+                    }])
+                );
+            }
 
             identity.set_reader(admin_b, b, &[auditor], false).unwrap();
             assert_eq!(
