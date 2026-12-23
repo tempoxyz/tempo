@@ -2,7 +2,7 @@
 
 use crate::spec::*;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     hash::{BuildHasher, Hash},
 };
 use vstd::prelude::*;
@@ -217,11 +217,15 @@ impl<SequenceId, Address: Copy + Eq + Hash, T, S: BuildHasher + Default> Authori
                     assert(names(*tx, authority)) by {
                         assert(tx.authorities@[i as int] == Some(authority));
                     }
-                    let count = match self.counts.get(&authority) {
-                        Some(count) => *count,
-                        None => 0,
-                    };
-                    self.counts.insert(authority, count + 1);
+                    match self.counts.entry(authority) {
+                        Entry::Occupied(mut count) => {
+                            let count = count.get_mut();
+                            *count = *count + 1;
+                        },
+                        Entry::Vacant(count) => {
+                            count.insert(1);
+                        },
+                    }
                 }
             }
         }
@@ -277,14 +281,13 @@ impl<SequenceId, Address: Copy + Eq + Hash, T, S: BuildHasher + Default> Authori
                     }
                     assert(named_by(before, authority).len() > 0);
                     assert(self.counts@.contains_key(authority));
-                    let count = match self.counts.get(&authority) {
-                        Some(count) => *count,
-                        None => 0,
-                    };
-                    if count > 1 {
-                        self.counts.insert(authority, count - 1);
-                    } else {
-                        self.counts.remove(&authority);
+                    if let Entry::Occupied(mut count) = self.counts.entry(authority) {
+                        if *count.get() > 1 {
+                            let count = count.get_mut();
+                            *count = *count - 1;
+                        } else {
+                            count.remove();
+                        }
                     }
                 }
             }

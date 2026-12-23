@@ -30,7 +30,9 @@ pub use lane::LaneTx;
 pub use pool::PoolCore;
 pub use spec::{Added, Limits, NonceUpdate, PooledTx, Reject, Stored, SubPoolLimit, Tx, TxKey};
 
-impl<SequenceId, Address, T, S> std::fmt::Debug for PoolCore<SequenceId, Address, T, S> {
+impl<SequenceId, Address, T, S, AddressHasher> std::fmt::Debug
+    for PoolCore<SequenceId, Address, T, S, AddressHasher>
+{
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PoolCore").finish_non_exhaustive()
     }

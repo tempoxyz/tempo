@@ -3,8 +3,8 @@
 use crate::{metrics::AA2dPoolMetrics, transaction::TempoPooledTransaction};
 use alloy_consensus::Transaction;
 use alloy_primitives::{
-    Address, B256, TxHash, U256,
-    map::{AddressMap, B256Map, DefaultHashBuilder, HashMap, U256Map, hash_map},
+    Address, TxHash, U256,
+    map::{AddressMap, B256Map, DefaultHashBuilder, FbBuildHasher, HashMap, U256Map, hash_map},
 };
 use reth_primitives_traits::{InMemorySize, transaction::error::InvalidTransactionError};
 use reth_tracing::tracing::trace;
@@ -45,13 +45,13 @@ type StateUpdateResult = (Vec<ValidTx>, Vec<ValidTx>, Vec<ValidTx>);
 #[derive(Debug)]
 pub struct AA2dPool {
     /// Holds the transactions and decides which are pending, evicted, rejected or next in a block.
-    core: PoolCore<AASequenceId, Address, ValidTx, DefaultHashBuilder>,
+    core: PoolCore<AASequenceId, Address, ValidTx, DefaultHashBuilder, FbBuildHasher<20>>,
     /// _All_ transactions by hash.
     by_hash: B256Map<Arc<Stored>>,
     /// Scratch buffer reused while processing nonce state updates.
     state_update_nonce_changes: HashMap<AASequenceId, u64>,
     /// Scratch buffer reused while processing included expiring nonce transactions.
-    state_update_included_expiring_nonces: Vec<u64>,
+    state_update_included_expiring_nonces: Vec<TxHash>,
     /// Reverse index for the `NonceManager` storage slots this pool tracks.
     ///
     /// ```solidity
@@ -164,7 +164,7 @@ impl AA2dPool {
 
         let underpriced = self
             .core
-            .get(TxKey::Lane(tx_id.seq_id, tx_id.nonce))
+            .get(tx_id.seq_id, tx_id.nonce)
             .is_some_and(|existing| {
                 transaction_of(existing)
                     .is_replacement_underpriced(&transaction, &self.config.price_bump_config)
@@ -267,14 +267,13 @@ impl AA2dPool {
             .core
             .add_unordered(core_tx(transaction.clone()), &self.config.limits())
             .map_err(|reject| rejection(&transaction, 0, reject))?;
-        slot_entry.insert(NonceSlotEntry::ExpiringNonce(stored.pooled.id));
-        self.by_hash.insert(tx_hash, stored.clone());
+        slot_entry.insert(NonceSlotEntry::ExpiringNonce(tx_hash));
+        self.notify_new_pending([&stored]);
+        self.by_hash.insert(tx_hash, stored);
 
         trace!(target: "txpool", hash = %tx_hash, "Added expiring nonce transaction");
 
         self.update_metrics();
-
-        self.notify_new_pending([&stored]);
 
         // Expiring nonce transactions are always immediately pending
         Ok(AddedTransaction::Pending(AddedPendingTransaction {
@@ -303,11 +302,8 @@ impl AA2dPool {
     }
 
     /// Returns the pending transactions, or the queued ones.
-    fn list(&self, pending: bool) -> impl Iterator<Item = ValidTx> + use<> {
-        self.core
-            .list(pending)
-            .into_iter()
-            .map(|tx| transaction_of(&tx).clone())
+    fn list(&self, pending: bool) -> impl Iterator<Item = &ValidTx> {
+        self.core.list(pending).into_iter().map(transaction_of)
     }
 
     /// Returns all transactions that where submitted with the given [`TransactionOrigin`]
@@ -323,7 +319,9 @@ impl AA2dPool {
         &self,
         origin: TransactionOrigin,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
-        self.list(true).filter(move |tx| tx.origin == origin)
+        self.list(true)
+            .filter(move |tx| tx.origin == origin)
+            .cloned()
     }
 
     /// Returns all transactions of the address
@@ -343,7 +341,7 @@ impl AA2dPool {
         self.core
             .lane_from(&AASequenceId::new(address, nonce_key), 0)
             .iter()
-            .take_while(|tx| self.core.is_pending(tx.stored.key))
+            .take_while(|tx| self.core.is_pending(&tx.stored))
             .map(|tx| transaction_of(&tx.stored).clone())
     }
 
@@ -364,7 +362,7 @@ impl AA2dPool {
     /// state update, while the transaction with that nonce is pooled.
     pub(crate) fn lane_head_nonce(&self, seq_id: &AASequenceId) -> Option<u64> {
         let nonce = self.core.next_nonce(seq_id)?;
-        self.core.get(TxKey::Lane(*seq_id, nonce)).map(|_| nonce)
+        self.core.get(*seq_id, nonce).map(|_| nonce)
     }
 
     /// Returns an iterator over all transaction hashes in this pool
@@ -376,14 +374,14 @@ impl AA2dPool {
     pub(crate) fn queued_transactions(
         &self,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        self.list(false)
+        self.list(false).cloned()
     }
 
     /// Returns all transactions that are pending.
     pub(crate) fn pending_transactions(
         &self,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
-        self.list(true)
+        self.list(true).cloned()
     }
 
     /// Appends all transactions to the provided collection.
@@ -391,8 +389,8 @@ impl AA2dPool {
         &self,
         transactions: &mut AllPoolTransactions<TempoPooledTransaction>,
     ) {
-        transactions.pending.extend(self.list(true));
-        transactions.queued.extend(self.list(false));
+        transactions.pending.extend(self.list(true).cloned());
+        transactions.queued.extend(self.list(false).cloned());
     }
 
     /// Appends all transactions from `sender` to the provided collection.
@@ -406,7 +404,7 @@ impl AA2dPool {
                 continue;
             }
 
-            if self.core.is_pending(tx.key) {
+            if self.core.is_pending(tx) {
                 transactions.pending.push(transaction_of(tx).clone());
             } else {
                 transactions.queued.push(transaction_of(tx).clone());
@@ -498,18 +496,24 @@ impl AA2dPool {
         self.iter().map(|tx| tx.sender_ref())
     }
 
-    /// Removes the transaction with this key from the pool, which leaves the pending ones after it
-    /// in its lane queued.
-    fn remove(&mut self, key: TxKey<AASequenceId>) -> Option<ValidTx> {
-        let removed = self.core.remove(key)?;
-        self.forget(&removed);
-        Some(transaction_of(&removed).clone())
+    /// Removes the transaction from the pool, which leaves the pending ones after it in its lane
+    /// queued.
+    fn remove(&mut self, tx_hash: &TxHash) -> Option<ValidTx> {
+        let stored = self.by_hash.remove(tx_hash)?;
+        let removed = self.core.remove(&stored);
+        debug_assert!(removed.is_some(), "by_hash entry is pooled");
+        self.forget_slot(&stored);
+        Some(transaction_of(&stored).clone())
     }
 
     /// Drops what is tracked for a transaction that `core` no longer has.
     fn forget(&mut self, stored: &Stored) {
+        self.by_hash.remove(transaction_of(stored).hash());
+        self.forget_slot(stored);
+    }
+
+    fn forget_slot(&mut self, stored: &Stored) {
         let tx = transaction_of(stored);
-        self.by_hash.remove(tx.hash());
         match stored.key {
             // Clean up cached nonce key slots if this was the last transaction of the sequence
             TxKey::Lane(seq_id, _) => {
@@ -519,9 +523,9 @@ impl AA2dPool {
                     self.remove_nonce_slot_entry(slot, NonceSlotEntry::Sequence(seq_id));
                 }
             }
-            TxKey::Unordered(id) => {
+            TxKey::Unordered(_) => {
                 if let Some(slot) = tx.transaction.expiring_nonce_slot() {
-                    self.remove_nonce_slot_entry(slot, NonceSlotEntry::ExpiringNonce(id));
+                    self.remove_nonce_slot_entry(slot, NonceSlotEntry::ExpiringNonce(*tx.hash()));
                 }
             }
         }
@@ -536,14 +540,8 @@ impl AA2dPool {
         I: Iterator<Item = &'a TxHash> + 'a,
     {
         tx_hashes
-            .filter_map(|tx_hash| self.remove_transaction_by_hash(tx_hash))
+            .filter_map(|tx_hash| self.remove(tx_hash))
             .collect()
-    }
-
-    /// Removes the transaction by its hash from the pool.
-    fn remove_transaction_by_hash(&mut self, tx_hash: &B256) -> Option<ValidTx> {
-        let key = self.by_hash.get(tx_hash)?.key;
-        self.remove(key)
     }
 
     /// Removes and returns all matching transactions and their dependent transactions from the
@@ -560,12 +558,12 @@ impl AA2dPool {
             let Some(key) = self.by_hash.get(hash).map(|tx| tx.key) else {
                 continue;
             };
-            removed.extend(self.remove(key));
+            removed.extend(self.remove(hash));
             if let TxKey::Lane(seq_id, nonce) = key {
                 // From the back, so that no removal moves the ones after it.
                 while let Some(last) = self.core.lane_from(&seq_id, nonce).last() {
-                    let key = last.stored.key;
-                    removed.extend(self.remove(key));
+                    let hash = *transaction_of(&last.stored).hash();
+                    removed.extend(self.remove(&hash));
                 }
             }
         }
@@ -577,15 +575,12 @@ impl AA2dPool {
         &mut self,
         sender_id: Address,
     ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let keys = self
-            .by_hash
-            .values()
-            .filter(|tx| transaction_of(tx).sender() == sender_id)
-            .map(|tx| tx.key)
+        let hashes = self
+            .iter()
+            .filter(|tx| tx.sender() == sender_id)
+            .map(|tx| *tx.hash())
             .collect::<Vec<_>>();
-        keys.into_iter()
-            .filter_map(|key| self.remove(key))
-            .collect()
+        self.remove_transactions(hashes.iter())
     }
 
     /// Updates the internal state based on the state changes of the `NonceManager` [`NONCE_PRECOMPILE_ADDRESS`].
@@ -743,8 +738,8 @@ impl AA2dPool {
                 }
                 // Detect included expiring nonce transactions via their
                 // `expiring_nonce_seen` slot being set to a non-zero value.
-                Some(NonceSlotEntry::ExpiringNonce(id)) if !value.present_value.is_zero() => {
-                    included_expiring_nonces.push(*id);
+                Some(NonceSlotEntry::ExpiringNonce(hash)) if !value.present_value.is_zero() => {
+                    included_expiring_nonces.push(*hash);
                 }
                 _ => {}
             }
@@ -753,8 +748,8 @@ impl AA2dPool {
         let (promoted, mut mined) = self.on_nonce_changes_iter(changes.drain());
 
         // Remove included expiring nonce transactions
-        for id in included_expiring_nonces.drain(..) {
-            mined.extend(self.remove(TxKey::Unordered(id)));
+        for hash in included_expiring_nonces.drain(..) {
+            mined.extend(self.remove(&hash));
         }
         self.state_update_nonce_changes = changes;
         self.state_update_included_expiring_nonces = included_expiring_nonces;
@@ -781,25 +776,27 @@ impl AA2dPool {
         for (hash, stored) in &self.by_hash {
             let tx = transaction_of(stored);
             assert_eq!(tx.hash(), hash);
-            let pooled = self.core.get(stored.key).expect("by_hash entry is pooled");
-            assert!(Arc::ptr_eq(pooled, stored), "{hash:?}");
-
-            let queued = usize::from(!self.core.is_pending(stored.key));
+            let queued = usize::from(!self.core.is_pending(stored));
             counts[queued] += 1;
             sizes[queued] += tx.transaction.size();
 
             let (slot, entry) = match stored.key {
                 TxKey::Lane(seq_id, nonce) => {
+                    let pooled = self
+                        .core
+                        .get(seq_id, nonce)
+                        .expect("by_hash entry is pooled");
+                    assert!(Arc::ptr_eq(pooled, stored), "{hash:?}");
                     let id = AA2dTransactionId::new(seq_id, nonce);
                     assert_eq!(tx.transaction.lane_transaction_id(), id);
                     let slot = tx.transaction.nonce_key_slot();
                     let slot = slot.filter(|_| tx.transaction.is_aa_2d());
                     (slot, NonceSlotEntry::Sequence(seq_id))
                 }
-                TxKey::Unordered(id) => {
-                    assert!(tx.transaction.is_expiring_nonce());
+                TxKey::Unordered(_) => {
+                    assert!(queued == 0 && tx.transaction.is_expiring_nonce());
                     let slot = tx.transaction.expiring_nonce_slot();
-                    (slot, NonceSlotEntry::ExpiringNonce(id))
+                    (slot, NonceSlotEntry::ExpiringNonce(*hash))
                 }
             };
             if let Some(slot) = slot {
@@ -827,8 +824,8 @@ impl AA2dPool {
 enum NonceSlotEntry {
     /// `nonces[account][nonce_key]`, identifying the lane the slot tracks.
     Sequence(AASequenceId),
-    /// `expiring_nonce_seen[hash]`, with the submission id of the transaction it tracks.
-    ExpiringNonce(u64),
+    /// `expiring_nonce_seen[hash]`, with the hash of the transaction it tracks.
+    ExpiringNonce(TxHash),
 }
 
 /// Default maximum number of transactions per authority in the AA 2D pool.
@@ -1058,7 +1055,7 @@ mod tests {
     use super::*;
     use crate::test_utils::{TxBuilder, sponsor, wrap_valid_tx};
     use alloy_eips::eip2930::AccessList;
-    use alloy_primitives::{Address, Bytes, Signature, U256};
+    use alloy_primitives::{Address, B256, Bytes, Signature, U256};
     use alloy_signer_local::PrivateKeySigner;
     use evm2::evm::AccountInfo;
     use reth_primitives_traits::Recovered;
@@ -1076,7 +1073,9 @@ mod tests {
 
     impl AA2dPool {
         fn is_pending(&self, id: &AA2dTransactionId) -> bool {
-            self.core.is_pending(TxKey::Lane(id.seq_id, id.nonce))
+            self.core
+                .get(id.seq_id, id.nonce)
+                .is_some_and(|tx| self.core.is_pending(tx))
         }
 
         fn by_id(&self) -> HashMap<AA2dTransactionId, ValidTx> {
@@ -5255,7 +5254,7 @@ mod tests {
         let mut pool = AA2dPool::default();
         pool.state_update_nonce_changes
             .insert(AASequenceId::new(Address::random(), U256::ONE), 1);
-        pool.state_update_included_expiring_nonces.push(0);
+        pool.state_update_included_expiring_nonces.push(B256::ZERO);
 
         let state = AddressMap::default();
         let (promoted, mined, discarded) = pool.on_state_updates(&state);
