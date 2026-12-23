@@ -4182,14 +4182,8 @@ fn test_state_gas_aa_auth_list_nonce_zero() {
     let mut evm = test_evm(TempoHardfork::T17);
     let (regular, state, floor) = intrinsic_gas(&evm, aa_env.as_aa().unwrap()).unwrap();
 
-    // State gas = per-auth state gas (225k) + nonce==0 account creation state gas (225k)
-    // Use hard-coded expected values to catch missing gas_params overrides.
-    assert_eq!(
-        state,
-        225_000 + 225_000,
-        "Auth list entry should track per-auth state gas (225k) + nonce==0 account creation state gas (225k)"
-    );
-    assert_eq!(regular, 21_000 + 3 * 16 + 25_000 + 25_000);
+    assert_eq!(state, 237_500 + 225_000);
+    assert_eq!(regular, 21_000 + 3 * 16 + 12_500 + 25_000);
     let gas_limit = 1_000_000;
     let (remaining, reservoir) =
         initial_gas_and_reservoir(evm.version(), gas_limit, regular, state);
@@ -4211,7 +4205,7 @@ fn test_state_gas_aa_auth_list_nonce_zero() {
         },
     )
     .unwrap();
-    assert_eq!(settled.state_gas_spent, 450_000);
+    assert_eq!(settled.state_gas_spent, 462_500);
     assert_eq!(settled.tx_gas_used(), 521_048);
 }
 

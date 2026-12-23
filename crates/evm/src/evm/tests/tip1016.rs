@@ -389,46 +389,46 @@ fn aa_batch_failure_refills_prior_calls_in_lifo_order() -> eyre::Result<()> {
     Ok(())
 }
 
-#[test]
-fn aa_batch_merges_refunds_only_when_all_calls_succeed() -> eyre::Result<()> {
+#[test_matrix([150_000, 2_000_000], [false, true], [InstrStop::Stop, InstrStop::Revert, InstrStop::InvalidFEOpcode, InstrStop::OutOfGas])]
+fn aa_batch_only_rolls_back_frame_refunds_on_failure(
+    cap: u64,
+    skipped_auth: bool,
+    stop: InstrStop,
+) -> eyre::Result<()> {
     let signer = P256KeyPair::random();
     let second = Address::repeat_byte(0x73);
     let final_call = Address::repeat_byte(0x74);
-    for cap in [100_000, 2_000_000] {
-        for (ending, success) in [
-            (bytes!("00"), true),
-            (bytes!("60006000fd"), false),
-            (bytes!("fe"), false),
-        ] {
-            let mut evm = evm(cap);
-            fund_account_with_nonce(&mut evm, signer.address, 1);
-            for address in [CONTRACT, second] {
-                // Creating then restoring a slot earns a 5,000 execution-gas refund.
-                install(
-                    &mut evm,
-                    address,
-                    Bytecode::new_raw(bytes!("6001600055600060005500")),
-                );
-            }
-            install(&mut evm, final_call, Bytecode::new_raw(ending));
-            let tx = signer.sign_tx(
-                TxBuilder::new()
-                    .nonce(1)
-                    .call(CONTRACT, &[])
-                    .call(second, &[])
-                    .call(final_call, &[])
-                    .gas_limit(800_000)
-                    .build(),
-            )?;
-            let result = evm.transact_commit(
-                Recovered::new_unchecked(TempoTxEnvelope::AA(tx), signer.address).into(),
-            )?;
-            assert_eq!(result.status, success);
-            assert_eq!(result.refunded, if success { 10_000 } else { 0 });
-            if !success {
-                assert_eq!(result.state_gas_spent, 0);
-            }
-        }
+    let mut evm = evm(cap);
+    fund_account_with_nonce(&mut evm, signer.address, 1);
+    for address in [CONTRACT, second] {
+        // Creating then restoring a slot earns a 5,000 execution-gas refund.
+        install(
+            &mut evm,
+            address,
+            Bytecode::new_raw(bytes!("6001600055600060005500")),
+        );
+    }
+    install(&mut evm, final_call, authorization_exit_code(stop));
+    let mut builder = TxBuilder::new()
+        .nonce(1)
+        .call(CONTRACT, &[])
+        .call(second, &[])
+        .call(final_call, &[])
+        .gas_limit(800_000);
+    if skipped_auth {
+        // The sender already has a nonzero nonce, so its nonce-zero entry is stale.
+        builder = builder.authorization(signer.create_signed_authorization(CONTRACT)?);
+    }
+    let tx = signer.sign_tx(builder.build())?;
+    let result = evm.transact_commit(
+        Recovered::new_unchecked(TempoTxEnvelope::AA(tx), signer.address).into(),
+    )?;
+    assert_eq!(result.stop, stop);
+    let auth_refund = if skipped_auth { 25_000 } else { 0 };
+    let frame_refund = if stop == InstrStop::Stop { 10_000 } else { 0 };
+    assert_eq!(result.refunded, auth_refund + frame_refund);
+    if stop != InstrStop::Stop {
+        assert_eq!(result.state_gas_spent, 0);
     }
     Ok(())
 }
@@ -574,7 +574,7 @@ fn delegation_state_gas_persists_on_revert_and_is_charged_for_redelegation() -> 
             assert_eq!(result.status, !revert);
             assert_eq!(
                 result.state_gas_spent,
-                if nonce == 0 { 450_000 } else { 225_000 }
+                if nonce == 0 { 462_500 } else { 237_500 }
             );
             assert_eq!(result.refunded, 0);
             assert_eq!(
@@ -593,14 +593,18 @@ fn delegation_state_gas_persists_on_revert_and_is_charged_for_redelegation() -> 
     Ok(())
 }
 
-#[test]
-fn aa_delegation_state_gas_survives_execution_revert() -> eyre::Result<()> {
+#[test_matrix([false, true])]
+fn aa_webauthn_authorization_charges_survive_execution_revert(skipped: bool) -> eyre::Result<()> {
     let signer = P256KeyPair::random();
     let authority = P256KeyPair::random();
     let mut evm = evm(100_000);
     fund_account_with_nonce(&mut evm, signer.address, 1);
     install(&mut evm, CONTRACT, Bytecode::new_raw(bytes!("60006000fd")));
+    if skipped {
+        fund_account_with_nonce(&mut evm, authority.address, 1);
+    }
     let auth = authority.create_signed_authorization(CONTRACT)?;
+    let auth_surcharge = auth.signature().intrinsic_verification_gas();
     let signed = signer.sign_tx(
         TxBuilder::new()
             .nonce(1)
@@ -609,11 +613,17 @@ fn aa_delegation_state_gas_survives_execution_revert() -> eyre::Result<()> {
             .gas_limit(1_000_000)
             .build(),
     )?;
+    let surcharges = signed.signature().intrinsic_verification_gas() + auth_surcharge;
     let result = evm.transact_commit(
         Recovered::new_unchecked(TempoTxEnvelope::AA(signed), signer.address).into(),
     )?;
-    assert!(!result.status);
-    assert_eq!(result.state_gas_spent, 450_000);
+    assert_eq!(result.stop, InstrStop::Revert);
+    assert_authorization_gas(
+        &result,
+        if skipped { 0 } else { 462_500 },
+        33_506 + surcharges + if skipped { 0 } else { 25_000 },
+        if skipped { 25_000 } else { 0 },
+    );
     assert_eq!(evm.state_mut().account(&authority.address)?.nonce(), 1);
     Ok(())
 }
@@ -667,17 +677,13 @@ fn intrinsic_authorization_accounting_refunds_only_the_stale_tuple(
     let result = evm.transact_commit(Recovered::new_unchecked(tx, CALLER).into())?;
     assert_eq!(result.stop, stop);
     assert_eq!(result.status, stop == InstrStop::Stop);
-    let state_gas = 675_000 + if nonce == 0 { 225_000 } else { 0 };
+    let state_gas = 3 * 237_500 + if nonce == 0 { 225_000 } else { 0 };
     let execution_gas = if stop.is_halt() {
         250_000
     } else {
-        121_004 + if nonce == 0 { 25_000 } else { 0 }
+        71_004 + if nonce == 0 { 25_000 } else { 0 }
     };
-    assert_eq!(result.state_gas_spent, state_gas);
-    assert_eq!(result.total_gas_spent, state_gas + execution_gas);
-    assert_eq!(result.execution_gas_used_after_refund(), execution_gas);
-    assert_eq!(result.refunded, 0);
-    assert_eq!(result.floor_gas, 21_000);
+    assert_authorization_gas(&result, state_gas, execution_gas, 0);
     let mut account = evm.state_mut().account(&signer.address())?;
     assert_eq!(account.nonce(), nonce + 3);
     assert!(account.load_code()?.is_empty());
@@ -762,10 +768,7 @@ fn execution_oog_keeps_delegations_and_intrinsic_state_gas() -> eyre::Result<()>
     let result = evm.transact_commit(authorization_tx(&signer, 1, signer.address(), 1_000_000)?)?;
     assert_eq!(result.stop, InstrStop::OutOfGas);
     assert!(!result.status);
-    assert_eq!(result.state_gas_spent, 225_000);
-    assert_eq!(result.execution_gas_used_after_refund(), 48_700);
-    assert_eq!(result.total_gas_spent, 273_700);
-    assert_eq!(result.refunded, 0);
+    assert_authorization_gas(&result, 237_500, 48_700, 0);
     let mut account = evm.state_mut().account(&signer.address())?;
     assert_eq!(account.nonce(), 2);
     assert_eq!(account.load_code()?.eip7702_address(), Some(CONTRACT));
@@ -783,8 +786,8 @@ impl Inspector<TempoEvmTypes> for AuthorizationFrameInspector {
         assert_eq!(interp.host().tx_refunded(0), 0);
         assert_eq!(interp.host().tx_env().origin, CALLER);
         assert_eq!(interp.host().tx_env().chain_id, U256::ONE);
-        assert_eq!(interp.gas().limit(), 54_000);
-        assert_eq!(interp.gas().reservoir(), 675_000);
+        assert_eq!(interp.gas().limit(), 66_500);
+        assert_eq!(interp.gas().reservoir(), 662_500);
         assert!(!self.panic, "authorization inspector panic");
     }
 }
@@ -817,9 +820,7 @@ fn intrinsic_authorization_inspection_cleans_refunds_on_unwind() -> eyre::Result
         .commit();
     assert_eq!(inspector.calls, 2);
     assert_eq!(result.stop, InstrStop::Stop);
-    assert_eq!(result.state_gas_spent, 225_000);
-    assert_eq!(result.execution_gas_used_after_refund(), 46_000);
-    assert_eq!(result.refunded, 0);
+    assert_authorization_gas(&result, 237_500, 33_500, 0);
     assert_eq!(evm.tx_refunded(0), 0);
     Ok(())
 }
@@ -907,17 +908,23 @@ fn transaction_total_gas_cap_boundaries(aa: bool, above_cap: u64) -> eyre::Resul
     Ok(())
 }
 
-fn assert_authorization_gas(result: &TxResult<TempoEvmTypes>, state: u64, execution: u64) {
+#[track_caller]
+fn assert_authorization_gas(
+    result: &TxResult<TempoEvmTypes>,
+    state: u64,
+    net_execution: u64,
+    refund: u64,
+) {
     assert_eq!(result.state_gas_spent, state);
-    assert_eq!(result.execution_gas_used_after_refund(), execution);
-    assert_eq!(result.total_gas_spent, state + execution);
-    assert_eq!(result.tx_gas_used(), state + execution);
-    assert_eq!(result.refunded, 0);
+    assert_eq!(result.refunded, refund);
+    assert_eq!(result.execution_gas_used_after_refund(), net_execution);
+    assert_eq!(result.total_gas_spent, state + net_execution + refund);
+    assert_eq!(result.tx_gas_used(), state + net_execution);
     assert_eq!(result.floor_gas, 21_000);
 }
 
 #[test_matrix([false, true], [0, 1])]
-fn skipped_chain_id_refunds_only_state_gas(aa: bool, nonce: u64) -> eyre::Result<()> {
+fn skipped_chain_id_keeps_only_base_execution_gas(aa: bool, nonce: u64) -> eyre::Result<()> {
     let signer = PrivateKeySigner::random();
     let mut evm = evm(100_000);
     evm.overlay_db_mut()
@@ -926,7 +933,7 @@ fn skipped_chain_id_refunds_only_state_gas(aa: bool, nonce: u64) -> eyre::Result
     let auth = signed_authorization(&signer, 2, nonce, CONTRACT)?;
     let result = evm.transact_commit(authorization_list_tx(aa, vec![auth], 1, 1_000_000))?;
     assert_eq!(result.stop, InstrStop::Stop);
-    assert_authorization_gas(&result, 0, 46_004 + if nonce == 0 { 25_000 } else { 0 });
+    assert_authorization_gas(&result, 0, 33_504, if nonce == 0 { 25_000 } else { 0 });
     let mut account = evm.state_mut().account(&signer.address())?;
     assert_eq!(account.nonce(), nonce);
     assert!(account.load_code()?.is_empty());
@@ -934,7 +941,10 @@ fn skipped_chain_id_refunds_only_state_gas(aa: bool, nonce: u64) -> eyre::Result
 }
 
 #[test_matrix([false, true], [0, 1])]
-fn skipped_invalid_signature_refunds_only_state_gas(aa: bool, nonce: u64) -> eyre::Result<()> {
+fn skipped_invalid_signature_keeps_only_base_execution_gas(
+    aa: bool,
+    nonce: u64,
+) -> eyre::Result<()> {
     let mut evm = evm(100_000);
     install(&mut evm, CONTRACT, authorization_exit_code(InstrStop::Stop));
     // Zero r/s cannot recover an authority; a random well-formed signature could.
@@ -951,7 +961,7 @@ fn skipped_invalid_signature_refunds_only_state_gas(aa: bool, nonce: u64) -> eyr
     assert!(auth.recover_authority().is_err());
     let result = evm.transact_commit(authorization_list_tx(aa, vec![auth], 1, 1_000_000))?;
     assert_eq!(result.stop, InstrStop::Stop);
-    assert_authorization_gas(&result, 0, 46_004 + if nonce == 0 { 25_000 } else { 0 });
+    assert_authorization_gas(&result, 0, 33_504, if nonce == 0 { 25_000 } else { 0 });
     Ok(())
 }
 
@@ -967,7 +977,7 @@ fn skipped_max_nonce_refunds_one_state_charge(aa: bool) -> eyre::Result<()> {
     let auth = signed_authorization(&signer, 1, u64::MAX, CONTRACT)?;
     let result = evm.transact_commit(authorization_list_tx(aa, vec![auth], 1, 1_000_000))?;
     assert_eq!(result.stop, InstrStop::Stop);
-    assert_authorization_gas(&result, 0, 46_004);
+    assert_authorization_gas(&result, 0, 33_504, 0);
     let mut account = evm.state_mut().account(&signer.address())?;
     assert_eq!(account.nonce(), u64::MAX);
     assert!(account.load_code()?.is_empty());
@@ -975,7 +985,7 @@ fn skipped_max_nonce_refunds_one_state_charge(aa: bool) -> eyre::Result<()> {
 }
 
 #[test_matrix([false, true], [0, 1], [false, true])]
-fn skipped_code_or_nonce_refunds_encoded_tuple_state(
+fn skipped_code_or_nonce_refunds_use_encoded_nonce(
     aa: bool,
     nonce: u64,
     nondelegation_code: bool,
@@ -998,7 +1008,7 @@ fn skipped_code_or_nonce_refunds_encoded_tuple_state(
     let auth = signed_authorization(&signer, 1, nonce, CONTRACT)?;
     let result = evm.transact_commit(authorization_list_tx(aa, vec![auth], 1, 1_000_000))?;
     assert_eq!(result.stop, InstrStop::Stop);
-    assert_authorization_gas(&result, 0, 46_004 + if nonce == 0 { 25_000 } else { 0 });
+    assert_authorization_gas(&result, 0, 33_504, if nonce == 0 { 25_000 } else { 0 });
     let mut account = evm.state_mut().account(&signer.address())?;
     assert_eq!(account.nonce(), stored_nonce);
     assert_eq!(account.load_code()?, code);
@@ -1027,8 +1037,9 @@ fn applied_clear_and_redelegation_keep_all_state_charges(
     assert_eq!(result.stop, InstrStop::Stop);
     assert_authorization_gas(
         &result,
-        225_000 + if nonce == 0 { 225_000 } else { 0 },
-        46_004 + if nonce == 0 { 25_000 } else { 0 },
+        237_500 + if nonce == 0 { 225_000 } else { 0 },
+        33_504 + if nonce == 0 { 25_000 } else { 0 },
+        0,
     );
     let mut account = evm.state_mut().account(&signer.address())?;
     assert_eq!(account.nonce(), nonce + 1);
@@ -1056,16 +1067,13 @@ fn authorization_refunds_follow_sequential_nonce_state(
         .collect::<eyre::Result<Vec<_>>>()?;
     let result = evm.transact_commit(authorization_list_tx(aa, authorizations, 1, 2_000_000))?;
     let applied = if offsets == [0, 1, 2] { 3 } else { 2 };
-    let zero_tuples = if nonce == 0 {
-        if offsets == [0, 0, 1] { 2 } else { 1 }
-    } else {
-        0
-    };
+    let skipped_zero = nonce == 0 && offsets == [0, 0, 1];
     assert_eq!(result.stop, InstrStop::Stop);
     assert_authorization_gas(
         &result,
-        applied * 225_000 + if nonce == 0 { 225_000 } else { 0 },
-        96_004 + zero_tuples * 25_000,
+        applied * 237_500 + if nonce == 0 { 225_000 } else { 0 },
+        58_504 + if nonce == 0 { 25_000 } else { 0 },
+        if skipped_zero { 25_000 } else { 0 },
     );
     let mut account = evm.state_mut().account(&signer.address())?;
     assert_eq!(account.nonce(), nonce + applied);
@@ -1093,18 +1101,51 @@ fn skipped_authorization_refunds_survive_every_execution_exit(
     ))?;
     assert_eq!(result.stop, stop);
     assert_eq!(result.status, stop == InstrStop::Stop);
+    let refund = if nonce == 0 { 25_000 } else { 0 };
     assert_authorization_gas(
         &result,
-        225_000 + if nonce == 0 { 225_000 } else { 0 },
+        237_500 + if nonce == 0 { 225_000 } else { 0 },
         if stop.is_halt() {
-            150_000
+            150_000 - refund
         } else {
-            71_004 + if nonce == 0 { 50_000 } else { 0 }
+            46_004 + if nonce == 0 { 25_000 } else { 0 }
         },
+        refund,
     );
     let mut account = evm.state_mut().account(&signer.address())?;
     assert_eq!(account.nonce(), nonce + 1);
     assert_eq!(account.load_code()?.eip7702_address(), Some(CONTRACT));
+    Ok(())
+}
+
+#[test]
+fn skipped_authorization_refunds_reduce_block_gas_before_the_calldata_floor() -> eyre::Result<()> {
+    let signer = PrivateKeySigner::random();
+    let mut evm = evm(150_000);
+    fund_account_with_nonce(&mut evm, signer.address(), 1);
+    let stale = signed_authorization(&signer, 1, 0, CONTRACT)?;
+    let applied = signed_authorization(&signer, 1, 1, CONTRACT)?;
+    let tx = TxEip7702 {
+        chain_id: 1,
+        nonce: 1,
+        gas_limit: 2_000_000,
+        to: CONTRACT,
+        input: vec![1; 2_000].into(),
+        authorization_list: vec![stale.clone(), stale, applied],
+        ..Default::default()
+    };
+    let tx = TempoTxEnvelope::Eip7702(Signed::new_unhashed(
+        tx,
+        alloy_primitives::Signature::test_signature(),
+    ));
+    let result = evm.transact_commit(Recovered::new_unchecked(tx, CALLER).into())?;
+    assert!(result.status);
+    // Net execution (90,500) falls below the floor; the fee still includes the delegation.
+    assert_eq!(result.refunded, 2 * 25_000);
+    assert_eq!(result.state_gas_spent, 237_500);
+    assert_eq!(result.tx_gas_used(), 90_500 + 237_500);
+    assert_eq!(result.floor_gas, 101_000);
+    assert_eq!(result.execution_gas_used_after_refund(), 101_000);
     Ok(())
 }
 
@@ -1119,13 +1160,13 @@ fn skipped_authorization_refund_funds_storage_in_the_same_transaction(
         CONTRACT,
         Bytecode::new_raw(bytes!("600160005500")),
     );
-    // The 450k upfront state charge consumes the entire initial reservoir. Without its
+    // The 462,500 upfront state charge consumes the entire initial reservoir. Without its
     // refund, the 245k SSTORE cannot fit into the remaining 29k execution budget.
     let auth = signed_authorization(&signer, 2, 0, CONTRACT)?;
     let result = evm.transact_commit(authorization_list_tx(aa, vec![auth], 1, 550_000))?;
     assert_eq!(result.stop, InstrStop::Stop);
     // SSTORE also pays its 100-gas base and a 2,100-gas cold storage-credit balance read.
-    assert_authorization_gas(&result, STORAGE_CREDIT_VALUE, 80_306);
+    assert_authorization_gas(&result, STORAGE_CREDIT_VALUE, 42_806, 25_000);
     assert_eq!(
         evm.state_mut()
             .storage_slot(&CONTRACT, U256::ZERO)?
@@ -1135,8 +1176,11 @@ fn skipped_authorization_refund_funds_storage_in_the_same_transaction(
     Ok(())
 }
 
-#[test_matrix([false, true])]
-fn skipped_authorization_refund_does_not_expand_execution_cap(aa: bool) -> eyre::Result<()> {
+#[test_matrix([false, true], [550_000, 1_000_000])]
+fn skipped_authorization_refund_does_not_expand_execution_cap(
+    aa: bool,
+    gas_limit: u64,
+) -> eyre::Result<()> {
     let signer = PrivateKeySigner::random();
     let mut evm = evm(100_000);
     install(
@@ -1145,10 +1189,15 @@ fn skipped_authorization_refund_does_not_expand_execution_cap(aa: bool) -> eyre:
         Bytecode::new_raw(bytes!("5a60005260206000f3")),
     );
     let auth = signed_authorization(&signer, 2, 0, CONTRACT)?;
-    let result = evm.transact_commit(authorization_list_tx(aa, vec![auth], 1, 550_000))?;
+    let result = evm.transact_commit(authorization_list_tx(aa, vec![auth], 1, gas_limit))?;
     assert_eq!(result.stop, InstrStop::Return);
-    assert_eq!(U256::from_be_slice(&result.output), U256::from(28_998));
-    assert_authorization_gas(&result, 0, 71_017);
+    // GAS sees the smaller of the prepaid balance and the execution cap, less its own cost.
+    let available = (gas_limit - 521_000).min(100_000 - 58_500);
+    assert_eq!(
+        U256::from_be_slice(&result.output),
+        U256::from(available - 2)
+    );
+    assert_authorization_gas(&result, 0, 33_517, 25_000);
     Ok(())
 }
 
@@ -1163,7 +1212,7 @@ fn skipped_authorization_does_not_refund_the_sender_nonce_zero_charge(
     let auth = signed_authorization(&signer, 2, 0, CONTRACT)?;
     let result = evm.transact_commit(authorization_list_tx(aa, vec![auth], 0, 1_000_000))?;
     assert_eq!(result.stop, InstrStop::Stop);
-    assert_authorization_gas(&result, 225_000, 96_004);
+    assert_authorization_gas(&result, 225_000, 58_504, 25_000);
     assert_eq!(evm.state_mut().account(&CALLER)?.nonce(), 1);
     Ok(())
 }
@@ -1200,7 +1249,7 @@ fn previous_fork_skipped_authorizations_keep_stock_charges(
     let auth = signed_authorization(&signer, 2, nonce, CONTRACT)?;
     let result = evm.transact_commit(authorization_list_tx(aa, vec![auth], 1, 1_000_000))?;
     assert_eq!(result.stop, InstrStop::Stop);
-    assert_authorization_gas(&result, 0, 33_504 + if nonce == 0 { 250_000 } else { 0 });
+    assert_authorization_gas(&result, 0, 33_504 + if nonce == 0 { 250_000 } else { 0 }, 0);
     assert_eq!(evm.state_mut().account(&signer.address())?.nonce(), 0);
     Ok(())
 }
@@ -1217,11 +1266,11 @@ fn skipped_authorization_refund_does_not_leak_to_the_next_transaction(
     let skipped = signed_authorization(&signer, 2, 0, CONTRACT)?;
     let result = evm.transact_commit(authorization_list_tx(aa, vec![skipped], 1, 1_000_000))?;
     assert_eq!(result.stop, InstrStop::Stop);
-    assert_authorization_gas(&result, 0, 71_004);
+    assert_authorization_gas(&result, 0, 33_504, 25_000);
     let applied = signed_authorization(&signer, 1, 1, CONTRACT)?;
     let result = evm.transact_commit(authorization_list_tx(aa, vec![applied], 2, 1_000_000))?;
     assert_eq!(result.stop, InstrStop::Stop);
-    assert_authorization_gas(&result, 225_000, 46_004);
+    assert_authorization_gas(&result, 237_500, 33_504, 0);
     assert_eq!(evm.state_mut().account(&signer.address())?.nonce(), 2);
     Ok(())
 }
@@ -1254,8 +1303,9 @@ fn previous_fork_with_eip8037_does_not_refund_skipped_authorization_state(
     assert_eq!(result.stop, InstrStop::Stop);
     assert_authorization_gas(
         &result,
-        225_000 + if nonce == 0 { 225_000 } else { 0 },
-        46_004 + if nonce == 0 { 25_000 } else { 0 },
+        237_500 + if nonce == 0 { 225_000 } else { 0 },
+        33_504 + if nonce == 0 { 25_000 } else { 0 },
+        0,
     );
     let mut account = evm.state_mut().account(&signer.address())?;
     assert_eq!(account.nonce(), 0);
@@ -1264,7 +1314,7 @@ fn previous_fork_with_eip8037_does_not_refund_skipped_authorization_state(
 }
 
 #[test_matrix([false, true], [0, 1])]
-fn skipped_authorization_state_refund_reduces_the_payers_token_debit(
+fn skipped_authorization_refunds_reduce_the_payers_token_debit(
     aa: bool,
     nonce: u64,
 ) -> eyre::Result<()> {
@@ -1310,7 +1360,7 @@ fn skipped_authorization_state_refund_reduces_the_payers_token_debit(
     };
     let result = evm.transact_commit(Recovered::new_unchecked(tx, payer).into())?;
     assert_eq!(result.stop, InstrStop::Stop);
-    assert_authorization_gas(&result, 0, 46_004 + if nonce == 0 { 25_000 } else { 0 });
+    assert_authorization_gas(&result, 0, 33_504, if nonce == 0 { 25_000 } else { 0 });
     // The fixture prices one gas at one TIP-20 base unit and prepays the full 1m gas limit.
     assert_fee_fallback_balances(
         &mut evm,
@@ -1322,9 +1372,7 @@ fn skipped_authorization_state_refund_reduces_the_payers_token_debit(
 }
 
 #[test_matrix([0, 1])]
-fn skipped_aa_keychain_authorization_refunds_state_but_keeps_signature_cost(
-    nonce: u64,
-) -> eyre::Result<()> {
+fn skipped_aa_keychain_authorization_keeps_signature_cost(nonce: u64) -> eyre::Result<()> {
     let signer = PrivateKeySigner::random();
     let mut evm = evm(100_000);
     evm.overlay_db_mut()
@@ -1359,7 +1407,7 @@ fn skipped_aa_keychain_authorization_refunds_state_but_keeps_signature_cost(
         evm.transact_commit(Recovered::new_unchecked(TempoTxEnvelope::AA(signed), CALLER).into())?;
     assert_eq!(result.stop, InstrStop::Stop);
     // The skipped keychain entry still prepays its 3k signature-validation overhead.
-    assert_authorization_gas(&result, 0, 49_004 + if nonce == 0 { 25_000 } else { 0 });
+    assert_authorization_gas(&result, 0, 36_504, if nonce == 0 { 25_000 } else { 0 });
     let mut account = evm.state_mut().account(&signer.address())?;
     assert_eq!(account.nonce(), nonce);
     assert!(account.load_code()?.is_empty());

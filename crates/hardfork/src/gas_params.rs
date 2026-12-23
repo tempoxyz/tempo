@@ -78,7 +78,7 @@ fn apply_t1(version: &mut Version) {
     gas[GasId::NewAccountCostForSelfdestruct] = NEW_ACCOUNT_COST;
     gas[GasId::CodeDepositCost] = CODE_DEPOSIT_COST_T1;
     gas[GasId::TxEip7702PerEmptyAccountCost] = EIP7702_PER_EMPTY_ACCOUNT_COST_T1;
-    // Auth refund is disabled post-T1.
+    // No legacy refund for delegating an existing account from T1.
     gas[GasId::TxEip7702AuthRefund] = 0;
 }
 
@@ -124,14 +124,8 @@ fn apply_t17(version: &mut Version) {
     // Code deposit: 200 regular + 2,300 state per byte
     gas[GasId::CodeDepositCost] = AMSTERDAM_CODE_DEPOSIT_REGULAR;
     gas[GasId::CodeDepositState] = AMSTERDAM_CODE_DEPOSIT_STATE;
-    // EIP-7702 delegation: 25k regular + 225k state = 250k per auth
-    gas[GasId::TxEip7702PerEmptyAccountCost] = AMSTERDAM_NEW_ACCOUNT_REGULAR;
-    // Auth refund is disabled post-T1.
-    gas[GasId::TxEip7702AuthRefund] = 0;
-    // evm2 sums NewAccountState + TxEip7702PerAuthState per authorization.
-    // The former already provides TIP-1016's fixed 225k charge; no extra
-    // delegation-bytecode component is charged (matching the revm schedule).
-    gas[GasId::TxEip7702PerAuthState] = 0;
+    // Keep T1's 12,500 execution gas and charge the rest of the 250,000 as delegation state.
+    gas[GasId::TxEip7702PerAuthState] = NEW_ACCOUNT_COST - EIP7702_PER_EMPTY_ACCOUNT_COST_T1;
 }
 
 #[cfg(test)]
@@ -382,19 +376,8 @@ mod tests {
         );
         assert_eq!(gas[GasId::CodeDepositState], 2_300);
 
-        // EIP-7702 delegation: 25,000 regular + 225,000 state per auth
-        assert_eq!(
-            gas[GasId::TxEip7702PerEmptyAccountCost],
-            25_000,
-            "EIP-7702 per auth regular gas per spec"
-        );
-        assert_eq!(gas[GasId::TxEip7702PerAuthState], 0);
-        assert_eq!(gas.new_account_state_gas(), 225_000);
-        assert_eq!(
-            u64::from(gas[GasId::TxEip7702PerEmptyAccountCost]) + gas.new_account_state_gas(),
-            250_000,
-            "EIP-7702 per auth total = 25k regular + 225k state per spec"
-        );
+        assert_eq!(gas[GasId::TxEip7702PerEmptyAccountCost], 12_500);
+        assert_eq!(gas[GasId::TxEip7702PerAuthState], 237_500);
         assert_eq!(
             gas[GasId::TxEip7702AuthRefund],
             0,
@@ -455,11 +438,13 @@ mod tests {
             "code_deposit total must be 2,500/byte"
         );
 
-        // EIP-7702: 25,000 regular + 225,000 state = 250,000 per auth
+        let delegation =
+            gas[GasId::TxEip7702PerEmptyAccountCost] + gas[GasId::TxEip7702PerAuthState];
+        assert_eq!(delegation, 250_000);
         assert_eq!(
-            u64::from(gas[GasId::TxEip7702PerEmptyAccountCost]) + gas.new_account_state_gas(),
-            250_000,
-            "EIP-7702 per auth total must be 250,000"
+            delegation + gas[GasId::NewAccountCost] + gas[GasId::NewAccountState],
+            500_000,
+            "nonce-zero authorization also prepays account creation"
         );
     }
 

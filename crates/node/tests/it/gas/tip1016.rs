@@ -65,8 +65,7 @@ const TX_GAS_LIMIT_CAP: u64 = 16_777_216;
 /// CREATE state gas (contract metadata, `create_state_gas`).
 const CREATE_STATE_GAS: u64 = 468_000;
 
-/// New account state gas (`new_account_state_gas`): charged per EIP-7702 auth,
-/// again for `auth.nonce == 0`, and for a new 2D nonce key.
+/// State gas for account creation, including nonce-zero authorizations and new 2D nonce keys.
 const NEW_ACCOUNT_STATE_GAS: u64 = 225_000;
 
 /// SSTORE regular gas for a cold slot, zero -> non-zero: 2,100 cold + 5,100 set
@@ -1276,10 +1275,8 @@ async fn test_tip1016_batch_gas_limit_one_below_intrinsic_rejected() -> eyre::Re
     Ok(())
 }
 
-/// Batch intrinsic gas: each EIP-7702 authorization adds 225k state gas, plus
-/// another 225k when the authority's nonce is 0 (TIP-1000). The bytecode state
-/// gas is deliberately zero, so a single fresh authority costs exactly 450k
-/// state gas; the delegation must be installed.
+/// An applied nonce-zero entry pays for both the delegation and account creation.
+/// Replaying it refunds the state gas and the account creation execution charge.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tip1016_batch_auth_list_per_auth_state_gas() -> eyre::Result<()> {
     let mut node = Tip1016Node::new().await?;
@@ -1292,17 +1289,32 @@ async fn test_tip1016_batch_auth_list_per_auth_state_gas() -> eyre::Result<()> {
     let auth = signed_authorization(&authority, node.chain_id, slotval, 0)?;
 
     let tx = node.batch_tx_with(TX_GAS_LIMIT, vec![call(slotval, words(&[13, 2]))], |tx| {
-        tx.tempo_authorization_list = vec![auth];
+        tx.tempo_authorization_list = vec![auth.clone()];
     })?;
     node.run_block(vec![tx])
         .await?
         .assert_success()
-        .assert_state_gas(2 * NEW_ACCOUNT_STATE_GAS);
+        .assert_state_gas(237_500 + NEW_ACCOUNT_STATE_GAS);
 
     // EIP-7702 delegation code: 0xef0100 || delegate address.
     let code = node.code(authority.address()).await?;
     assert_eq!(code.len(), 23, "delegation designator must be installed");
     assert_eq!(&code[0..3], &[0xef, 0x01, 0x00]);
+
+    // The authority's nonce is now 1. A no-op call isolates the stale entry's net cost.
+    let tx = node.batch_tx_with(
+        TX_GAS_LIMIT,
+        vec![call(node.address(), Bytes::new())],
+        |tx| {
+            tx.tempo_authorization_list = vec![auth];
+        },
+    )?;
+    node.run_block(vec![tx])
+        .await?
+        .assert_success()
+        .assert_receipt_gas(21_000 + 12_500)
+        .assert_block_gas(21_000 + 12_500)
+        .assert_state_gas(0);
     Ok(())
 }
 

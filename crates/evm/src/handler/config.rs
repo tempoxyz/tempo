@@ -1,6 +1,6 @@
 //! EVM2 transaction handler plumbing.
 
-use super::configurable_account;
+use super::{AuthorizationRefunds, configurable_account};
 use crate::{
     FeePaymentError, ProtocolFeeContext, ProtocolFeeManager, ResolvedFeeToken,
     SYSTEM_CALL_GAS_LIMIT, TempoEvmTx, TempoFeeManager, TempoInvalidTransaction, TempoStateAccess,
@@ -248,17 +248,9 @@ impl TxHandlerHooks<TempoEvmTypes> for TempoHandlerHooks {
             new_accounts.saturating_mul(host.version().gas_params.new_account_state_gas()),
         );
         if host.feature(EvmFeatures::EIP8037) {
-            // Authorization state gas is prepaid for every tuple; after the list is processed,
-            // state gas for skipped tuples is returned to the reservoir before EVM execution.
             *initial_state_gas = initial_state_gas.saturating_add(
-                authorizations.saturating_mul(
-                    host.version()
-                        .gas_params
-                        .new_account_state_gas()
-                        .saturating_add(
-                            host.version().gas_params.get(GasId::TxEip7702PerAuthState),
-                        ),
-                ),
+                authorizations
+                    .saturating_mul(host.version().gas_params.get(GasId::TxEip7702PerAuthState)),
             );
         }
         Ok(())
@@ -652,26 +644,17 @@ fn execute_eip7702(
         intrinsic,
         initial_state_gas,
     );
-    // T17 keeps zero authorization execution refunds. Only skipped tuples refill state gas.
-    // Admission and the execution budget remain pessimistic; only the reservoir gets refilled.
-    let mut state_refund = 0_u64;
+    let mut refunds = AuthorizationRefunds::default();
     for authorization in tx.authorizations() {
         if let Some((authority, _)) = eip7702::validate_one_auth(host, chain_id, &authorization)? {
             host.state_mut()
                 .account(&authority)?
                 .set_delegation(*authorization.address());
         } else {
-            super::add_authorization_refund(
-                &mut state_refund,
-                host.version(),
-                authorization.nonce(),
-            )?;
+            refunds.record_skipped(host.version(), authorization.nonce())?;
         }
     }
-    let initial_state_gas = initial_state_gas.checked_sub(state_refund).ok_or_else(|| {
-        HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
-    })?;
-    reservoir += state_refund;
+    let initial_state_gas = refunds.refill_reservoir(initial_state_gas, &mut reservoir)?;
     let mut tx_gas =
         GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir);
     let frame = ethereum::prepare_initial_frame(
@@ -683,8 +666,9 @@ fn execute_eip7702(
         tx.value,
         &mut tx_gas,
     )?;
-    let result =
+    let mut result =
         ethereum::execute_initial_frame(host, frame, &mut tx_gas, execution_gas_limit, reservoir)?;
+    result.gas.record_refund(refunds.execution);
     TempoHandlerHooks::settle_transaction(
         host,
         envelope,

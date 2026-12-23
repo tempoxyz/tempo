@@ -13,6 +13,8 @@ fn test_aa_authorizations_validate_current_state_in_list_order() {
         TempoHardfork::T1,
         TempoHardfork::T14,
         TempoHardfork::T15,
+        TempoHardfork::T16,
+        TempoHardfork::T17,
     ] {
         let mut evm = test_evm(spec);
         let signer = PrivateKeySigner::random();
@@ -48,12 +50,19 @@ fn test_aa_authorizations_validate_current_state_in_list_order() {
             sign(&signer, 0, 1, Address::ZERO),
         ];
         let refunds = apply_authorization_list(&mut evm, &authorizations, spec).unwrap();
-        // Only the clear sees an existing authority; T1 and later have no auth refund.
-        assert_eq!(
-            refunds,
-            (0, if spec.is_t1() { 0 } else { 12_500 }),
-            "{spec:?}"
-        );
+        if spec.is_t17() {
+            // Five entries are skipped, three of them with encoded nonce zero.
+            assert_eq!(refunds.state, 5 * 237_500 + 3 * 225_000);
+            assert_eq!(refunds.execution, 3 * 25_000);
+        } else {
+            // Only the clear sees an existing authority, refunded before T1.
+            assert_eq!(refunds.state, 0);
+            assert_eq!(
+                refunds.execution,
+                if spec.is_t1() { 0 } else { 12_500 },
+                "{spec:?}"
+            );
+        }
         let mut account = evm.state_mut().account(&signer.address()).unwrap();
         assert_eq!(account.nonce(), 2);
         assert!(account.load_code().unwrap().is_empty());
