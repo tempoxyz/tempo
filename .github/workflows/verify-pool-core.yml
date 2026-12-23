@@ -1,0 +1,53 @@
+name: Verify pool core
+
+permissions: {}
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/pool-core/**
+      - .github/workflows/verify-pool-core.yml
+  pull_request:
+    paths:
+      - crates/pool-core/**
+      - .github/workflows/verify-pool-core.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verus:
+    name: Verus
+    runs-on: depot-ubuntu-latest-16
+    timeout-minutes: 30
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      VERUS_VERSION: 0.2026.12.20.7c69201
+      VERUS_SHA256: eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365
+      # The toolchain this Verus release is built with.
+      VERUS_RUST: 1.100.1
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Verus
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/verus.zip" "https://github.com/verus-lang/verus/releases/download/release%2F$VERUS_VERSION/verus-$VERUS_VERSION-x86-linux.zip"
+          echo "$VERUS_SHA256  $RUNNER_TEMP/verus.zip" | sha256sum -c
+          unzip -q "$RUNNER_TEMP/verus.zip" -d "$RUNNER_TEMP/verus"
+          echo "$RUNNER_TEMP/verus/verus-x86-linux" >> "$GITHUB_PATH"
+          rustup toolchain install "$VERUS_RUST" --profile minimal
+
+      - name: Verify
+        run: crates/pool-core/verify.sh
+
+      - name: Check that Verus rejects injected bugs
+        run: python3 crates/pool-core/mutants.py

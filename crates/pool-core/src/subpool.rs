@@ -314,73 +314,6 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
         ranked
     }
 
-    /// Takes out the transaction without a lane that has this id, given its rank.
-    pub fn remove_unordered(&mut self, id: u64, rank: Rank, Ghost(base_fee): Ghost<u64>) -> (removed: Option<
-        Arc<Stored<SequenceId, Address, T>>,
-    >)
-        requires
-            old(self).wf(base_fee),
-        ensures
-            final(self).wf(base_fee),
-            ({
-                let key = TxKey::<SequenceId>::Unordered(id);
-                match removed {
-                    Some(removed) => {
-                        &&& removed.key == key
-                        &&& old(self)@.contains_key(key) && old(self)@[key] == removed.pooled
-                        &&& final(self)@ == old(self)@.remove(key)
-                        &&& final(self).ready() == old(self).ready().remove(key)
-                    },
-                    None => {
-                        &&& old(self)@.contains_key(key) ==> self::rank(old(self)@[key], base_fee) != rank
-                        &&& final(self)@ == old(self)@ && final(self).ready() == old(self).ready()
-                    },
-                }
-            }),
-    {
-        let ghost key = TxKey::<SequenceId>::Unordered(id);
-        let ghost order = self.order@;
-        let ranked = self.order.remove(&rank)?;
-        let found = match ranked.stored.key {
-            TxKey::Unordered(other) => other == id,
-            TxKey::Lane(..) => false,
-        };
-        if !found {
-            self.order.insert(rank, ranked);
-            assert(self.order@ =~= order);
-            return None;
-        }
-        let ghost txs = self@.remove(key);
-        proof {
-            lemma_sum_remove(self@.dom(), size_of(self@), key);
-            lemma_sum_same(txs.dom(), size_of(self@), size_of(txs));
-            assert(txs.dom() =~= self@.dom().remove(key));
-        }
-        self.size = self.size - ranked.stored.pooled.tx.size as u128;
-        self.txs = Ghost(txs);
-        self.ready = Ghost(self.ready@.remove(key));
-        Some(ranked.stored)
-    }
-
-    /// Whether it has the transaction without a lane that has this id, given its rank.
-    pub fn has_unordered(&self, id: u64, rank: Rank, Ghost(base_fee): Ghost<u64>) -> (found: bool)
-        requires
-            self.wf(base_fee),
-        ensures
-            ({
-                let key = TxKey::<SequenceId>::Unordered(id);
-                found == (self@.contains_key(key) && self::rank(self@[key], base_fee) == rank)
-            }),
-    {
-        match self.order.get(&rank) {
-            Some(ranked) => match ranked.stored.key {
-                TxKey::Unordered(other) => other == id,
-                TxKey::Lane(..) => false,
-            },
-            None => false,
-        }
-    }
-
     /// Notes whether the transaction can execute right away.
     pub fn mark(&mut self, stored: &Stored<SequenceId, Address, T>, ready: bool, base_fee: u64)
         requires
@@ -524,13 +457,13 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
         Subpool { order, size: self.size, txs: Ghost(self@), ready: Ghost(self.ready()) }
     }
 
-    /// The rank and key of the transaction that ranks below all others.
-    pub fn lowest(&self, Ghost(base_fee): Ghost<u64>) -> (lowest: Option<(Rank, TxKey<SequenceId>)>)
+    /// The key of the transaction that ranks below all others.
+    pub fn lowest(&self, Ghost(base_fee): Ghost<u64>) -> (lowest: Option<TxKey<SequenceId>>)
         requires
             self.wf(base_fee),
         ensures
             match lowest {
-                Some((rank, key)) => self@.contains_key(key) && rank == self::rank(self@[key], base_fee) && forall|other: TxKey<SequenceId>| #[trigger]
+                Some(key) => self@.contains_key(key) && forall|other: TxKey<SequenceId>| #[trigger]
                     self@.contains_key(other) && other != key
                         ==> ranks_below(self@[key], self@[other], base_fee),
                 None => self@ == Map::<TxKey<SequenceId>, PooledTx<Address, T>>::empty(),
@@ -552,7 +485,7 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
                         assert(ranks[0].cmp_spec(&ranks[i]) is Less);
                     }
                 }
-                Some((*lowest, ranked.stored.key))
+                Some(ranked.stored.key)
             },
             None => None,
         }

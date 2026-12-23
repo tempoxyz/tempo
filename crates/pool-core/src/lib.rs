@@ -15,6 +15,7 @@
 
 mod authorities;
 mod best;
+mod index;
 mod lane;
 #[cfg(verus_keep_ghost)]
 mod lemmas;
@@ -28,10 +29,10 @@ mod subpool;
 pub use best::Best;
 pub use lane::LaneTx;
 pub use pool::PoolCore;
-pub use spec::{Added, Limits, NonceUpdate, PooledTx, Reject, Stored, SubPoolLimit, Tx, TxKey};
+pub use spec::{Added, Limits, PooledTx, Reject, Stored, SubPoolLimit, Tx, TxHash, TxKey, Updated};
 
-impl<SequenceId, Address, T, S, AddressHasher> std::fmt::Debug
-    for PoolCore<SequenceId, Address, T, S, AddressHasher>
+impl<SequenceId, Address, T, S, AddressHasher, TxHasher> std::fmt::Debug
+    for PoolCore<SequenceId, Address, T, S, AddressHasher, TxHasher>
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PoolCore").finish_non_exhaustive()
