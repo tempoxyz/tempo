@@ -101,6 +101,7 @@ reth-trie-common.workspace = true
 reth-e2e-test-utils.workspace = true
 reth-node-metrics.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
+reth-prune-types.workspace = true
 reth-stages-types.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }

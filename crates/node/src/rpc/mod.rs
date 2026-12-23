@@ -760,6 +760,8 @@ where
         match result {
             Err(
                 ProviderError::StateAtBlockPruned(_)
+                | ProviderError::InsufficientChangesets { .. }
+                | ProviderError::BlockExpired { .. }
                 | ProviderError::StateUnavailableDuringSync
                 | ProviderError::StateForHashNotFound(_),
             ) => Ok(HashMap::default()),
@@ -920,6 +922,27 @@ fn nonce_key_nonce<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::TempoNode;
+    use alloy::{
+        consensus::{BlockBody, Header},
+        primitives::{Signature, TxKind},
+    };
+    use reth_db_common::init::init_genesis;
+    use reth_primitives_traits::Block as _;
+    use reth_provider::{
+        BlockWriter, ExecutionOutcome, MetadataWriter, PruneCheckpointWriter,
+        StageCheckpointWriter, providers::BlockchainProvider,
+        test_utils::create_test_provider_factory_with_node_types,
+    };
+    use reth_prune_types::{PruneCheckpoint, PruneSegment};
+    use reth_stages_types::{StageCheckpoint, StageId};
+    use reth_storage_api::metadata::keys;
+    use tempo_chainspec::spec::DEV;
+    use tempo_primitives::{
+        TempoTxType,
+        transaction::{Call, TempoTransaction},
+    };
+
     #[test]
     fn next_lane_nonce_handles_stale_entries_and_overflow() {
         assert_eq!(next_lane_nonce(5, Some(3)).unwrap(), 5);
@@ -930,5 +953,89 @@ mod tests {
                 RpcInvalidTransactionError::NonceMaxValue
             ))
         ));
+    }
+
+    #[test]
+    fn lane_create_receipt_omits_address_when_parent_state_is_pruned() -> eyre::Result<()> {
+        let factory = create_test_provider_factory_with_node_types::<TempoNode>(DEV.clone());
+        let parent_hash = init_genesis(&factory)?;
+
+        let tx = TempoTransaction {
+            nonce_key: U256::ONE,
+            calls: vec![Call {
+                to: TxKind::Create,
+                value: U256::ZERO,
+                input: Default::default(),
+            }],
+            ..Default::default()
+        }
+        .into_signed(Signature::test_signature().into());
+        let block = tempo_primitives::Block {
+            header: TempoHeader {
+                inner: Header {
+                    number: 1,
+                    parent_hash,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            body: BlockBody {
+                transactions: vec![tx.into()],
+                ..Default::default()
+            },
+        };
+        let block = RecoveredBlock::new_sealed(block.seal_slow(), vec![Address::random()]);
+        let receipt = TempoReceipt {
+            tx_type: TempoTxType::AA,
+            success: true,
+            cumulative_gas_used: 60_000,
+            logs: vec![],
+        };
+
+        // Keep the block and its receipts but prune the history needed for its parent state.
+        let provider_rw = factory.provider_rw()?;
+        provider_rw.append_blocks_with_state(
+            vec![block.clone()],
+            &ExecutionOutcome::new(
+                Default::default(),
+                vec![vec![receipt.clone()]],
+                1,
+                Vec::new(),
+            ),
+            Default::default(),
+        )?;
+        provider_rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(1))?;
+        for segment in [PruneSegment::AccountHistory, PruneSegment::StorageHistory] {
+            provider_rw.save_prune_checkpoint(segment, PruneCheckpoint::pruned_through(1))?;
+        }
+        provider_rw.commit()?;
+
+        let tx = block.transactions_recovered().next().unwrap();
+        let input = ConvertReceiptInput {
+            receipt,
+            tx,
+            gas_used: 60_000,
+            next_log_index: 0,
+            meta: TransactionMeta {
+                block_hash: block.hash(),
+                block_number: 1,
+                ..Default::default()
+            },
+        };
+        let provider = BlockchainProvider::new(factory.clone())?;
+        let converter = TempoReceiptConverter::new(DEV.clone(), provider);
+        let receipts = converter.convert_receipts_with_block(vec![input.clone()], &block)?;
+        assert_eq!(receipts[0].inner.contract_address, None);
+
+        // Expire the body too, as a verified snapshot does, so looking up the block fails.
+        let provider_rw = factory.provider_rw()?;
+        provider_rw.write_metadata(keys::VERIFIED_SNAPSHOT_BODIES, Vec::new())?;
+        provider_rw
+            .save_prune_checkpoint(PruneSegment::Bodies, PruneCheckpoint::pruned_through(1))?;
+        provider_rw.commit()?;
+        let receipts = converter.convert_receipts(vec![input])?;
+        assert_eq!(receipts[0].inner.contract_address, None);
+
+        Ok(())
     }
 }
