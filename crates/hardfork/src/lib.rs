@@ -110,7 +110,7 @@ macro_rules! tempo_hardfork {
 
             #[test]
             fn unreleased_forks_are_unscheduled_on_public_networks() {
-                for fork in [T15, T16, T17] {
+                for fork in [T16, T17] {
                     assert_eq!(fork.mainnet_activation_block(), None);
                     assert_eq!(fork.mainnet_activation_timestamp(), None);
                     assert_eq!(fork.moderato_activation_block(), None);
@@ -262,7 +262,7 @@ tempo_hardfork!(
         ///
         /// See <https://docs.tempo.xyz/docs/protocol/upgrades/t14>.
         T14,
-        /// T15 hardfork. No public-network activation is scheduled.
+        /// T15 hardfork.
         ///
         /// See <https://docs.tempo.xyz/docs/protocol/upgrades/t15>.
         T15,
@@ -463,7 +463,7 @@ impl TempoHardfork {
             Self::T12 => Some(MAINNET_T12_TIMESTAMP),
             Self::T13 => Some(MAINNET_T13_TIMESTAMP),
             Self::T14 => Some(MAINNET_T14_TIMESTAMP),
-            Self::T15 => None,
+            Self::T15 => Some(MAINNET_T15_TIMESTAMP),
             Self::T16 => None,
             Self::T17 => None,
         }
@@ -521,7 +521,7 @@ impl TempoHardfork {
             Self::T12 => Some(MODERATO_T12_TIMESTAMP),
             Self::T13 => Some(MODERATO_T13_TIMESTAMP),
             Self::T14 => Some(MODERATO_T14_TIMESTAMP),
-            Self::T15 => None,
+            Self::T15 => Some(MODERATO_T15_TIMESTAMP),
             Self::T16 => None,
             Self::T17 => None,
         }
