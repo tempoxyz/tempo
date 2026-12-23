@@ -15,12 +15,13 @@ use futures::{
 };
 use itertools::{Either, Itertools};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
+use reth_concurrency::{_async, sync::time::Instant};
 use reth_primitives_traits::AlloyBlockHeader;
 use reth_provider::{CanonStateNotification, CanonStateSubscriptions, Chain, HeaderProvider};
 use reth_storage_api::StateProviderFactory;
 use reth_transaction_pool::{AllPoolTransactions, TransactionPool, ValidPoolTransaction};
 use reth_trie_common::bundle_state::BundleAccount;
-use std::{collections::VecDeque, iter, sync::Arc, time::Instant};
+use std::{collections::VecDeque, iter, sync::Arc};
 use tempo_chainspec::hardfork::TempoHardforks;
 use tempo_contracts::precompiles::{IAccountKeychain, IFeeManager, ITIP20, ITIP403Registry};
 use tempo_precompiles::{
@@ -613,7 +614,7 @@ where
             let batch = revalidation_queue.next_batch();
             if !batch.is_empty() {
                 let pool = pool.clone();
-                revalidation = tokio::spawn(async move {
+                revalidation = _async::spawn(async move {
                     let txs = batch
                         .into_iter()
                         .map(|tx| (tx.origin, tx.transaction.with_discarded_caches()))
@@ -631,7 +632,7 @@ where
             .set(revalidation_queue.len() as f64);
 
         // Process all maintenance operations on new block commit or reorg.
-        let event = tokio::select! {
+        let event = _async::select! {
             result = &mut revalidation => {
                 if let Err(err) = result {
                     error!(target: "txpool", %err, "Transaction revalidation task failed");

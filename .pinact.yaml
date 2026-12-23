@@ -7,3 +7,9 @@ rules:
     conditions:
       - expr: |
           ActionName matches "^tempoxyz/changelogs(/check)?$" && ActionVersion == "35288d5b399317c9412f9dd4bfaf8cccf2d22215"
+  # This first-party workflow has no release tag. Pin exactly the revision
+  # authorized by the SlapSlop STS policy, including for PR callers.
+  - ignore: true
+    conditions:
+      - expr: |
+          ActionName == "tempoxyz/tempo/.github/workflows/slapslop-check.yml" && ActionVersion == "78950902103ed516ed769eee9c46718aa646236a"

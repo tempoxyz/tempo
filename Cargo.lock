@@ -14887,6 +14887,7 @@ dependencies = [
  "proptest",
  "proptest-arbitrary-interop",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-eth-wire-types",
  "reth-ethereum-primitives",
  "reth-evm",
