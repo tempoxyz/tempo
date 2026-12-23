@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::{Component, Path, PathBuf, absolute},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use clap::{ArgMatches, FromArgMatches, Parser};
@@ -22,6 +22,9 @@ use tracing::info;
 use url::Url;
 
 use crate::snapshot_manifest::{TEMPO_CONSENSUS_MANIFEST_KEY, TempoConsensusManifest};
+
+/// Longest wait for the consensus archive response or its next chunk.
+const ARCHIVE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -207,8 +210,11 @@ async fn install_consensus_archive(
     loaded: &LoadedConsensusManifest,
     force: bool,
 ) -> eyre::Result<()> {
-    let (archive_file, actual_archive_hash) =
-        write_consensus_archive_to_temp(&loaded.archive_source).await?;
+    let (archive_file, actual_archive_hash) = write_consensus_archive_to_temp(
+        &loaded.archive_source,
+        loaded.manifest.consensus_archive.size,
+    )
+    .await?;
 
     if let Some(expected) = &loaded.manifest.consensus_archive.blake3 {
         let actual_archive_hash = actual_archive_hash.to_hex().to_string();
@@ -237,6 +243,7 @@ async fn install_consensus_archive(
 
 async fn write_consensus_archive_to_temp(
     source: &ConsensusArchiveSource,
+    expected_size: u64,
 ) -> eyre::Result<(tempfile::NamedTempFile, blake3::Hash)> {
     let archive_file =
         tempfile::NamedTempFile::new().wrap_err("failed to create temporary consensus archive")?;
@@ -251,22 +258,21 @@ async fn write_consensus_archive_to_temp(
             let reader = tokio::fs::File::open(path)
                 .await
                 .wrap_err_with(|| format!("failed to open consensus archive {}", path.display()))?;
-            hash_and_write_stream(reader, writer)
+            hash_and_write_stream(reader, writer, expected_size)
                 .await
                 .wrap_err_with(|| format!("failed to copy consensus archive {}", path.display()))?
         }
         ConsensusArchiveSource::Url(url) => {
             let client = reqwest::Client::new();
-            let resp = client
-                .get(url)
-                .send()
+            let resp = tokio::time::timeout(ARCHIVE_READ_TIMEOUT, client.get(url).send())
                 .await
+                .wrap_err("timed out fetching consensus archive")?
                 .wrap_err("failed to fetch consensus archive")?
                 .error_for_status()
                 .wrap_err("invalid response from consensus archive url")?;
 
             let reader = StreamReader::new(resp.bytes_stream().map_err(io::Error::other));
-            hash_and_write_stream(reader, writer)
+            hash_and_write_stream(reader, writer, expected_size)
                 .await
                 .wrap_err("failed reading consensus archive body")?
         }
@@ -275,7 +281,15 @@ async fn write_consensus_archive_to_temp(
     Ok((archive_file, hash))
 }
 
-async fn hash_and_write_stream<R, W>(reader: R, writer: W) -> eyre::Result<blake3::Hash>
+/// Copies exactly `expected_size` bytes from `reader` into `writer` and hashes them.
+///
+/// Fails before writing a chunk that would exceed `expected_size`, when the stream ends
+/// short of it, or when a read stalls for [`ARCHIVE_READ_TIMEOUT`].
+async fn hash_and_write_stream<R, W>(
+    reader: R,
+    writer: W,
+    expected_size: u64,
+) -> eyre::Result<blake3::Hash>
 where
     R: AsyncRead,
     W: AsyncWrite,
@@ -285,15 +299,20 @@ where
 
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0_u8; 64 * 1024];
+    let mut size = 0_u64;
     loop {
-        let n = reader
-            .as_mut()
-            .read(&mut buf)
+        let n = tokio::time::timeout(ARCHIVE_READ_TIMEOUT, reader.as_mut().read(&mut buf))
             .await
+            .wrap_err("timed out reading consensus archive")?
             .wrap_err("failed reading consensus archive")?;
         if n == 0 {
             break;
         }
+        size += n as u64;
+        ensure!(
+            size <= expected_size,
+            "consensus archive exceeds its declared size of {expected_size} bytes"
+        );
 
         hasher.update(&buf[..n]);
         writer
@@ -302,6 +321,10 @@ where
             .await
             .wrap_err("failed writing temporary consensus archive")?;
     }
+    ensure!(
+        size == expected_size,
+        "consensus archive ended after {size} bytes, short of its declared size of {expected_size}"
+    );
 
     writer
         .as_mut()
@@ -1365,12 +1388,62 @@ mod tests {
         fs::write(&source_path, b"archive").unwrap();
 
         let (archive_file, hash) =
-            write_consensus_archive_to_temp(&ConsensusArchiveSource::Path(source_path))
+            write_consensus_archive_to_temp(&ConsensusArchiveSource::Path(source_path), 7)
                 .await
                 .unwrap();
 
         assert_eq!(fs::read(archive_file.path()).unwrap(), b"archive");
         assert_eq!(hash, blake3::hash(b"archive"));
+    }
+
+    #[tokio::test]
+    async fn install_consensus_archive_rejects_archive_shorter_than_declared() {
+        let target = tempfile::tempdir().unwrap();
+        let entries: &[(&str, &[u8])] = &[("engine-finalizations-by-height-metadata/00", b"abc")];
+        let archive = write_test_consensus_archive(entries);
+        let mut loaded = loaded_test_archive(&archive, entries);
+        loaded.manifest.consensus_archive.size += 1;
+
+        let err = install_consensus_archive(target.path(), &loaded, false)
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("short of its declared size"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hash_and_write_stream_stops_writing_at_declared_size() {
+        // Several reads' worth of data, so a check after the copy would write all of it.
+        let source = vec![0_u8; 3 * 64 * 1024];
+        let mut written = Vec::new();
+
+        let err = hash_and_write_stream(source.as_slice(), &mut written, 100)
+            .await
+            .unwrap_err();
+
+        assert!(written.len() <= 100, "wrote {} bytes", written.len());
+        assert!(
+            format!("{err:#}").contains("exceeds its declared size of 100"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hash_and_write_stream_fails_when_source_stalls() {
+        // The open write half keeps the read pending without data or EOF.
+        let (_writer, reader) = tokio::io::duplex(64);
+
+        let result = tokio::time::timeout(
+            ARCHIVE_READ_TIMEOUT * 2,
+            hash_and_write_stream(reader, tokio::io::sink(), 1),
+        )
+        .await
+        .expect("a stalled read must fail before the test deadline");
+
+        assert!(format!("{:#}", result.unwrap_err()).contains("timed out"));
     }
 
     #[test]

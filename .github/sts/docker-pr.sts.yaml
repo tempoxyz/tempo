@@ -1,6 +1,8 @@
-# Allow the Tempo PR comment dispatcher to check membership and queue builds,
-# using the same repository-bound OIDC subject as the benchmark dispatcher.
-subject_pattern: repo:tempoxyz@211589300/tempo@994992847:ref:refs/heads/.+
+# Only the default-branch dispatcher may authorize comments and labels.
+subject_pattern: repo:tempoxyz@211589300/tempo@994992847:(ref:refs/heads/main|pull_request)
+claim_pattern:
+  job_workflow_ref: tempoxyz/tempo/\.github/workflows/docker-pr\.yml@refs/heads/main
+  event_name: (issue_comment|pull_request_target)
 permissions:
   actions: write
   members: read

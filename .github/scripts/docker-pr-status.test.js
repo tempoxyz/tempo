@@ -16,7 +16,9 @@ function images(mode = '') {
   const names = mode === 'profiling' ? ['tempo'] : ['tempo', 'tempo-devnet', 'tempo-localnet', 'tempo-xtask'];
   const registries = mode === 'profiling' ? ['ghcr.io'] : ['ghcr.io', 'docker.io'];
   const prefix = mode === 'profiling' ? 'profiling-' : '';
-  const tags = [`${prefix}pr-123`, `${prefix}sha-${sha.slice(0, 7)}`, ...(mode === 'nightly' ? ['nightly'] : [])];
+  const tags = mode === 'compat'
+    ? [`compat-sha-${sha}`]
+    : [`${prefix}pr-123`, `${prefix}sha-${sha.slice(0, 7)}`, ...(mode === 'nightly' ? ['nightly'] : [])];
   return { sha, images: names.map(name => ({ name, digest,
     tags: registries.flatMap(registry => tags.map(tag => `${registry}/tempoxyz/${name}:${tag}`)),
   })) };
@@ -49,7 +51,7 @@ function fixture(overrides = {}, comments = []) {
   return { github, calls, artifacts };
 }
 
-for (const mode of ['', 'nightly', 'profiling']) {
+for (const mode of ['', 'nightly', 'profiling', 'compat']) {
   test(`resolve and render ${mode || 'normal'} results with exact published references`, async () => {
     const f = fixture({ display_title: `Docker PR #123${mode ? ` ${mode}` : ''}`,
       path: `.github/workflows/docker${mode === 'profiling' ? '-profiling' : ''}.yml` });
@@ -60,6 +62,7 @@ for (const mode of ['', 'nightly', 'profiling']) {
     const data = images(mode);
     assert.equal(validateImages(data, actual), data);
     const body = render(actual, data);
+    if (mode === 'compat') assert.match(body, /compat label/);
     assert.match(body, /Status: \*\*success\*\*/);
     assert.ok(body.includes(`ghcr.io/tempoxyz/tempo@${digest}`));
     assert.ok(body.includes(`/commit/${sha}`));
