@@ -279,6 +279,9 @@ pub mod mainnet {
 
     /// T14 activation timestamp (Dec 8th 2026 15:00 UTC).
     pub const MAINNET_T14_TIMESTAMP: u64 = 1_796_742_000;
+
+    /// T15 activation timestamp (Jan 12th 2027 15:00 UTC).
+    pub const MAINNET_T15_TIMESTAMP: u64 = 1_799_766_000;
 }
 
 pub mod moderato {
@@ -355,4 +358,7 @@ pub mod moderato {
 
     /// T14 activation timestamp (Nov 24th 2026 15:00 UTC).
     pub const MODERATO_T14_TIMESTAMP: u64 = 1_795_532_400;
+
+    /// T15 activation timestamp (Jan 7th 2027 15:00 UTC).
+    pub const MODERATO_T15_TIMESTAMP: u64 = 1_799_334_000;
 }
