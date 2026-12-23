@@ -436,30 +436,27 @@ fn test_collect_fee_pre_tx_insufficient_liquidity_falls_back_when_pair_lookup_fa
     Ok(())
 }
 
-#[test]
-fn test_reserved_subblock_nonce_rejected() {
-    for spec in [
-        TempoHardfork::T3,
-        TempoHardfork::T4,
-        TempoHardfork::T11,
-        TempoHardfork::T14,
-        TempoHardfork::T15,
-    ] {
-        let mut evm = test_evm(spec);
-        let env = aa_env(
-            TempoTransaction {
-                nonce_key: U256::from(TEMPO_SUBBLOCK_NONCE_KEY_PREFIX) << 248,
-                ..Default::default()
-            },
-            secp256k1_signature(),
-        );
-        let env = Recovered::new_unchecked(env, SIGNER);
-        let error = evm.transact(&env).unwrap_err();
-        assert!(matches!(
-            error.external_ref::<TempoInvalidTransaction>(),
-            Some(TempoInvalidTransaction::SubblockTransactionsDisabled)
-        ));
-    }
+#[test_case(TempoHardfork::T3 => Some(TempoInvalidTransaction::SubblockTransactionsDisabled))]
+#[test_case(TempoHardfork::T4 => Some(TempoInvalidTransaction::SubblockTransactionsDisabled))]
+#[test_case(TempoHardfork::T11 => Some(TempoInvalidTransaction::SubblockTransactionsDisabled))]
+#[test_case(TempoHardfork::T14 => Some(TempoInvalidTransaction::SubblockTransactionsDisabled))]
+#[test_case(TempoHardfork::T15 => Some(TempoInvalidTransaction::SubblockTransactionsDisabled))]
+#[test_case(TempoHardfork::T16 => Some(TempoInvalidTransaction::CallsValidation("calls list cannot be empty")))]
+#[test_case(TempoHardfork::T17 => Some(TempoInvalidTransaction::CallsValidation("calls list cannot be empty")))]
+fn test_reserved_subblock_nonce_rejected_before_t16(
+    spec: TempoHardfork,
+) -> Option<TempoInvalidTransaction> {
+    let mut evm = test_evm(spec);
+    let env = aa_env(
+        TempoTransaction {
+            nonce_key: U256::from(TEMPO_SUBBLOCK_NONCE_KEY_PREFIX) << 248,
+            ..Default::default()
+        },
+        secp256k1_signature(),
+    );
+    let env = Recovered::new_unchecked(env, SIGNER);
+    let error = evm.transact(&env).unwrap_err();
+    error.external_ref::<TempoInvalidTransaction>().cloned()
 }
 
 #[test]

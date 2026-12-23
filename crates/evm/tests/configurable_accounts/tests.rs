@@ -3086,6 +3086,53 @@ fn grant_kind(f: &mut Fixture, nonce: u64, kind: SigKind, key: Address, admin: b
     assert!(result.status, "{kind:?} {key}: {result:?}");
 }
 
+#[test]
+fn t16_rejects_inline_self_grant() {
+    let mut f = Fixture::with_spec(false, TempoHardfork::T16);
+    let account = f.account;
+    let tx = grant_tx(&f, 3, SignatureType::Secp256k1, account);
+    assert_eq!(
+        rejection(&mut f, &tx, account),
+        TempoInvalidTransaction::KeychainPrecompileError {
+            reason: TempoPrecompileError::from(AccountKeychainError::invalid_key_id()).to_string(),
+        }
+    );
+    // A distinct key still works at the same nonce.
+    grant_kind(&mut f, 3, SigKind::Secp256k1, signer(6).address(), false);
+}
+
+#[test_case(false)]
+#[test_case(true)]
+fn legacy_self_grant_at_t16(migrated: bool) {
+    let mut before = Fixture::with_spec(false, TempoHardfork::T15);
+    let account = before.account;
+    let root = before.owner.clone();
+    grant_kind(&mut before, 3, SigKind::Secp256k1, account, false);
+    let owner = signer(2);
+    let tx = if migrated {
+        let config = migrate_key(&mut before, &root, 4, &owner);
+        delegate_keychain_signed(
+            aa_tx(5, vec![before.getter()]),
+            account,
+            account,
+            &config,
+            &owner,
+        )
+    } else {
+        keychain_tx(&before, &root, 4, vec![before.getter()])
+    };
+    let mut after = Fixture::with_spec(false, TempoHardfork::T16);
+    after.evm.overlay_db_mut().cache = before.evm.overlay_db().cache.clone();
+    assert!(before.run(&tx).status);
+    let error = TempoPrecompileError::from(AccountKeychainError::invalid_key_id());
+    assert_eq!(
+        rejection(&mut after, &tx, account),
+        TempoInvalidTransaction::KeychainValidationFailed {
+            reason: format!("{error:?}")
+        }
+    );
+}
+
 fn is_admin_key_call(account: Address, key_id: Address) -> Call {
     Call::new(
         ACCOUNT_KEYCHAIN_ADDRESS,

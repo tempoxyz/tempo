@@ -135,6 +135,8 @@ nix = { version = "0.30.1", features = ["signal"], optional = true }
 
 [dev-dependencies]
 jsonrpsee.workspace = true
+test-case.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [build-dependencies]
 smolgen.workspace = true
@@ -152,7 +154,13 @@ required-features = ["localnet"]
 default = ["asm-keccak", "jemalloc", "otlp", "keccak-cache-global"]
 
 # Fuzz and DST builds (Rift).
-fuzz = ["tempo-precompiles/fuzz", "reth-db/fuzz", "reth-trie/fuzz"]
+fuzz = [
+	"alloy-primitives/map-fixed-hash",
+	"tempo-evm/fuzz",
+	"tempo-precompiles/fuzz",
+	"reth-db/fuzz",
+	"reth-trie/fuzz",
+]
 
 localnet = ["dep:nix"]
 

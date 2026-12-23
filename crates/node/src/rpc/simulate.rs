@@ -137,13 +137,12 @@ where
         block: Option<alloy_eips::BlockId>,
     ) -> RpcResult<TempoSimulateV1Response<RpcBlock<tempo_alloy::TempoNetwork>>> {
         // Decoding allocates a request per simulated call, so it runs under the same permit as
-        // the simulation.
-        let _permit = self
+        // the simulation. Reth takes a separate blocking I/O permit.
+        let permit = self
             .eth_api
-            .tracing_task_guard()
-            .clone()
-            .acquire_owned()
-            .await;
+            .acquire_owned_tracing()
+            .await
+            .map_err(|_| EthApiError::InternalEthError)?;
         let max_blocks =
             usize::try_from(Call::max_simulate_blocks(&self.eth_api)).unwrap_or(usize::MAX);
         // Same limits and errors as reth's `eth_simulateV1`.
@@ -172,6 +171,7 @@ where
             .simulate_v1(payload, Some(block))
             .await
             .map_err(Into::into)?;
+        drop(permit);
 
         // Include tokens touched indirectly, e.g. via contract calls.
         tokens.extend(
