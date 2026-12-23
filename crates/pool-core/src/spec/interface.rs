@@ -1,15 +1,16 @@
 //! The pool and what a block builder takes from it, with the contract of each operation.
 //!
-//! pool@ is the [Pool] that a [PoolCore] stands for, best@ the [Candidates] of a [Best]. Each
-//! operation changes it as the rule of the same name says. The bodies only call the indexed
-//! implementation, which Verus proves to meet the same contract.
+//! pool@ is the [Pool] that a [PoolCore] stands for, best@ the [Candidates] of a [Best]. Every
+//! contract says the same: the operation keeps wf() and does what the rule of its name says, which
+//! check_contracts.py checks. The bodies only call the indexed implementation, which Verus proves
+//! to meet the same contract.
 
 #[cfg(verus_keep_ghost)]
 use crate::spec::trusted::is_lawful_key;
 use crate::{
     best::IndexedBest,
     pool::IndexedPool,
-    spec::{reports::*, rules::*},
+    spec::{results::*, rules::*},
 };
 use alloy_primitives::{Address, B256};
 use std::{hash::BuildHasher, sync::Arc};
@@ -60,7 +61,7 @@ impl<
             builds_valid_hashers::<TxHasher>(),
         ensures
             pool.wf(),
-            pool@ == Pool::<T>::empty(limits),
+            pool@ == Pool::<T>::new(limits),
     {
         PoolCore { inner: IndexedPool::new(limits) }
     }
@@ -70,28 +71,17 @@ impl<
             old(self).wf(),
         ensures
             final(self).wf(),
-            match result {
-                Ok(added) => {
-                    &&& old(self)@.add(tx, state_nonce) == Ok::<_, Reject>(final(self)@)
-                    &&& added.reports(tx.key, old(self)@, old(self)@.admit(tx, state_nonce)->Ok_0, final(self)@)
-                },
-                Err(reject) => {
-                    &&& old(self)@.add(tx, state_nonce) == Err::<Pool<T>, _>(reject)
-                    &&& final(self)@ == old(self)@
-                },
-            },
+            (final(self)@, result.deep_view()) == old(self)@.add(tx, state_nonce),
     {
         self.inner.add(tx, state_nonce)
     }
 
-    /// The report needs distinct changes. The pool is right without.
     pub fn update(&mut self, changes: Vec<Change>) -> (updated: Updated<T>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.update(changes@),
-            are_distinct(changes@) ==> updated.reports(old(self)@, old(self)@.apply_all(changes@), final(self)@),
+            (final(self)@, updated@) == old(self)@.update(changes@),
     {
         self.inner.update(changes)
     }
@@ -101,8 +91,7 @@ impl<
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.remove(hashes@.to_set()),
-            removed.reports(old(self)@, old(self)@.without(old(self)@.keys_of_hashes(hashes@.to_set())), final(self)@),
+            (final(self)@, removed@) == old(self)@.remove(hashes@),
     {
         self.inner.remove(hashes)
     }
@@ -123,7 +112,7 @@ impl<
             self.wf(),
         ensures
             best.wf(),
-            best@ == self@.candidates(base_fee),
+            best@ == self@.best(base_fee),
     {
         Best { inner: self.inner.best(base_fee) }
     }
@@ -133,19 +122,17 @@ impl<
         requires
             self.wf(),
         ensures
-            pending == self@.subpool(true).contains(*key),
+            pending == self@.is_pending(*key),
     {
         self.inner.is_pending(key)
     }
 
-    /// The pending transactions, or the queued ones, in no particular order.
+    /// The pending transactions, or the queued ones, lowest ranked first.
     pub fn list(&self, pending: bool) -> (txs: Vec<&PooledTx<T>>)
         requires
             self.wf(),
         ensures
-            txs@.map_values(|tx: &PooledTx<T>| tx.tx.key).no_duplicates(),
-            txs@.map_values(|tx: &PooledTx<T>| tx.tx.key).to_set() == self@.subpool(pending),
-            forall|i: int| 0 <= i < txs@.len() ==> self@.has(*#[trigger] txs@[i]),
+            txs.deep_view() == self@.list(pending),
     {
         self.inner.list(pending)
     }
@@ -154,10 +141,7 @@ impl<
         requires
             self.wf(),
         ensures
-            match stored {
-                Some(stored) => stored.tx.hash == *hash && self@.has(**stored),
-                None => !self@.has_hash(*hash),
-            },
+            stored.deep_view() == self@.get_by_hash(*hash),
     {
         self.inner.get_by_hash(hash)
     }
@@ -166,10 +150,7 @@ impl<
         requires
             self.wf(),
         ensures
-            match stored {
-                Some(stored) => stored.tx.key == TxKey::Expiring(*slot) && self@.has(**stored),
-                None => !self@.txs.contains_key(TxKey::Expiring(*slot)),
-            },
+            stored.deep_view() == self@.get_expiring(*slot),
     {
         self.inner.get_expiring(slot)
     }
@@ -178,10 +159,7 @@ impl<
         requires
             self.wf(),
         ensures
-            match stored {
-                Some(stored) => stored.tx.key == TxKey::Lane(lane, nonce) && self@.has(**stored),
-                None => !self@.txs.contains_key(TxKey::Lane(lane, nonce)),
-            },
+            stored.deep_view() == self@.get(lane, nonce),
     {
         self.inner.get(lane, nonce)
     }
@@ -190,7 +168,7 @@ impl<
         requires
             self.wf(),
         ensures
-            nonce == self@.nonces.get(*lane),
+            nonce == self@.next_nonce(*lane),
     {
         self.inner.next_nonce(lane)
     }
@@ -200,12 +178,7 @@ impl<
         requires
             self.wf(),
         ensures
-            lists(
-                txs@.map_values(|tx: LaneTx<T>| tx.stored),
-                self@,
-                self@.txs.dom().filter(|key: TxKey| key matches TxKey::Lane(l, n) && l == *lane && n >= nonce),
-            ),
-            is_in_nonce_order(txs@.map_values(|tx: LaneTx<T>| tx.stored)),
+            txs.deep_view() == self@.lane_from(*lane, nonce),
     {
         self.inner.lane_from(lane, nonce)
     }
@@ -224,7 +197,7 @@ impl<
         requires
             self.wf(),
         ensures
-            len == self@.subpool(pending).len(),
+            len == self@.len(pending),
     {
         self.inner.len(pending)
     }
@@ -233,19 +206,19 @@ impl<
         requires
             self.wf(),
         ensures
-            size == self@.subpool_size(pending),
+            size == self@.size(pending),
     {
         self.inner.size(pending)
     }
 
     /// How many transactions name the authority.
-    pub fn named_by(&self, authority: &Address) -> (count: usize)
+    pub fn authority_len(&self, authority: &Address) -> (len: usize)
         requires
             self.wf(),
         ensures
-            count == self@.named_by(*authority).len(),
+            len == self@.authority_len(*authority),
     {
-        self.inner.named_by(authority)
+        self.inner.authority_len(authority)
     }
 }
 
@@ -274,17 +247,7 @@ impl<T, S: BuildHasher + Default> Best<T, S> {
             old(self).wf(),
         ensures
             final(self).wf(),
-            match best {
-                Some(stored) => {
-                    &&& old(self)@.is_best(stored.tx.key)
-                    &&& old(self)@.has(*stored)
-                    &&& final(self)@ == old(self)@.take(stored.tx.key)
-                },
-                None => {
-                    &&& forall|key: TxKey| !#[trigger] old(self)@.is_ready(key)
-                    &&& final(self)@ == old(self)@
-                },
-            },
+            (final(self)@, best.deep_view()) == old(self)@.next(),
     {
         self.inner.next()
     }

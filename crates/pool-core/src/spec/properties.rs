@@ -13,9 +13,9 @@ pub proof fn enforce_works<T>(pool: Pool<T>, limit: Limit)
     requires
         is_consistent(pool),
     ensures
-        is_consistent(pool.enforce(limit)),
-        !pool.enforce(limit).is_over(limit),
-        forall|other: Limit| !pool.is_over(other) ==> !#[trigger] pool.enforce(limit).is_over(other),
+        is_consistent(pool.enforce(limit).0),
+        !pool.enforce(limit).0.is_over(limit),
+        forall|other: Limit| !pool.is_over(other) ==> !#[trigger] pool.enforce(limit).0.is_over(other),
     decreases pool.txs.len(),
 {
     if pool.is_over(limit) {
@@ -25,7 +25,7 @@ pub proof fn enforce_works<T>(pool: Pool<T>, limit: Limit)
         assert(after.txs =~= pool.txs.remove(victim));
         lemma_without_consistent(pool, set![victim]);
         enforce_works(after, limit);
-        assert forall|other: Limit| !pool.is_over(other) implies !#[trigger] pool.enforce(limit).is_over(other) by {
+        assert forall|other: Limit| !pool.is_over(other) implies !#[trigger] pool.enforce(limit).0.is_over(other) by {
             lemma_evicted(pool, limit, other);
         }
     }
@@ -33,11 +33,11 @@ pub proof fn enforce_works<T>(pool: Pool<T>, limit: Limit)
 
 // Every operation keeps the pool valid
 
-pub proof fn empty_is_valid<T>(limits: Limits)
+pub proof fn new_is_valid<T>(limits: Limits)
     ensures
-        is_valid(Pool::<T>::empty(limits)),
+        is_valid(Pool::<T>::new(limits)),
 {
-    let pool = Pool::<T>::empty(limits);
+    let pool = Pool::<T>::new(limits);
     assert(pool.subpool(true) =~= Set::empty());
     assert(pool.subpool(false) =~= Set::empty());
     assert forall|limit: Limit| !#[trigger] pool.is_over(limit) by {
@@ -45,14 +45,13 @@ pub proof fn empty_is_valid<T>(limits: Limits)
     }
 }
 
-/// A rejected transaction leaves the pool as it was.
 pub proof fn add_keeps_valid<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
     requires
         is_valid(pool),
     ensures
-        pool.add(tx, state_nonce) matches Ok(after) ==> is_valid(after),
+        is_valid(pool.add(tx, state_nonce).0),
 {
-    if pool.add(tx, state_nonce) is Ok {
+    if pool.add(tx, state_nonce).1 is Ok {
         let admitted = pool.admit(tx, state_nonce)->Ok_0;
         let limits = limits_of(tx);
         lemma_admitted(pool, tx, state_nonce);
@@ -65,22 +64,21 @@ pub proof fn update_keeps_valid<T>(pool: Pool<T>, changes: Seq<Change>)
     requires
         is_valid(pool),
     ensures
-        is_valid(pool.update(changes)),
+        is_valid(pool.update(changes).0),
 {
     lemma_all_applied(pool, changes);
-    let after = pool.apply_all(changes);
+    let after = pool.apply_all(changes).0;
     lemma_enforce_both(pool, after);
 }
 
-pub proof fn remove_keeps_valid<T>(pool: Pool<T>, hashes: Set<B256>)
+pub proof fn remove_keeps_valid<T>(pool: Pool<T>, hashes: Seq<B256>)
     requires
         is_valid(pool),
     ensures
-        is_valid(pool.remove(hashes)),
+        is_valid(pool.remove(hashes).0),
 {
-    let keys = pool.keys_of_hashes(hashes);
-    lemma_without_consistent(pool, keys);
-    let after = pool.without(keys);
+    lemma_all_removed(pool, hashes);
+    let after = pool.remove_all(hashes).0;
     lemma_enforce_both(pool, after);
 }
 
@@ -138,7 +136,11 @@ pub proof fn replacement_is_accepted<T>(pool: Pool<T>, tx: Tx<T>, lane: NonceId,
             &&& forall|account: Address| #[trigger] names(tx, account) ==> names(replaced, account)
         }),
     ensures
-        pool.add(tx, pool.nonces[lane]) == Ok::<_, Reject>(pool.with(tx)),
+        ({
+            let (after, result) = pool.add(tx, pool.nonces[lane]);
+            &&& after == pool.with(tx)
+            &&& result matches Ok(added) && added.evicted.len() == 0
+        }),
 {
     let after = pool.with(tx);
     let admitted = pool.admit(tx, pool.nonces[lane])->Ok_0;
@@ -156,7 +158,7 @@ pub proof fn replacement_is_accepted<T>(pool: Pool<T>, tx: Tx<T>, lane: NonceId,
 pub proof fn full_means_victim<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64, limit: Limit)
     requires
         is_valid(pool),
-        pool.add(tx, state_nonce) == Err::<Pool<T>, _>(Reject::Full(limit)),
+        pool.add(tx, state_nonce).1 == Err::<AddedView<T>, _>(Reject::Full(limit)),
     ensures
         exists|during: Pool<T>| during.txs.submap_of(pool.admit(tx, state_nonce)->Ok_0.txs) && during.is_over(limit)
             && #[trigger] during.victim(limit) == tx.key,
@@ -169,22 +171,30 @@ pub proof fn full_means_victim<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64, li
 
 // Eviction
 
-/// There is exactly one lowest ranked transaction to evict, so victim's choice is no choice.
-pub proof fn has_one_lowest<T>(pool: Pool<T>, limit: Limit)
+/// Of any transactions of the pool, exactly one is the lowest ranked, so lowest is no choice.
+pub proof fn has_one_lowest<T>(pool: Pool<T>, keys: Set<TxKey>)
+    requires
+        is_consistent(pool),
+        keys.subset_of(pool.txs.dom()),
+        keys.len() > 0,
+    ensures
+        exists|key: TxKey| pool.is_lowest(key, keys),
+        forall|a: TxKey, b: TxKey| #[trigger] pool.is_lowest(a, keys) && #[trigger] pool.is_lowest(b, keys) ==> a == b,
+{
+    let lowest = lemma_lowest(pool, keys);
+    assert(pool.is_lowest(lowest, keys));
+}
+
+/// There is always one to evict for a limit that the pool is over.
+pub proof fn something_is_evictable<T>(pool: Pool<T>, limit: Limit)
     requires
         is_consistent(pool),
         pool.is_over(limit),
     ensures
-        exists|key: TxKey| pool.is_lowest(key, pool.evictable(limit)),
-        forall|a: TxKey, b: TxKey| #[trigger] pool.is_lowest(a, pool.evictable(limit)) && #[trigger] pool.is_lowest(
-            b,
-            pool.evictable(limit),
-        ) ==> a == b,
+        pool.evictable(limit).len() > 0,
+        pool.evictable(limit).subset_of(pool.txs.dom()),
 {
     has_victim(pool, limit);
-    let from = pool.evictable(limit);
-    let lowest = lemma_lowest(pool, from);
-    assert(pool.is_lowest(lowest, from));
 }
 
 /// A lane with pending transactions has exactly one last one.
@@ -214,6 +224,30 @@ pub proof fn eviction_strands_nothing<T>(pool: Pool<T>, limit: Limit, key: TxKey
 }
 
 // Building a block
+
+/// If any transaction is ready, exactly one is the best, so next's choice is no choice.
+pub proof fn has_one_best<T>(candidates: Candidates<T>, ready: TxKey)
+    requires
+        candidates.is_ready(ready),
+        forall|a: TxKey, b: TxKey| #[trigger] candidates.txs.contains_key(a) && #[trigger] candidates.txs.contains_key(b) && a != b
+            ==> candidates.txs[a].id != candidates.txs[b].id,
+    ensures
+        exists|key: TxKey| candidates.is_best(key),
+        forall|a: TxKey, b: TxKey| #[trigger] candidates.is_best(a) && #[trigger] candidates.is_best(b) ==> a == b,
+{
+    let keys = candidates.txs.dom().filter(|key: TxKey| candidates.is_ready(key));
+    assert(keys.contains(ready));
+    let best = lemma_highest(candidates, keys);
+    assert(candidates.is_best(best)) by {
+        assert forall|other: TxKey| #[trigger] candidates.is_ready(other) && other != best implies ranks_below(
+            candidates.txs[other],
+            candidates.txs[best],
+            candidates.base_fee,
+        ) by {
+            assert(keys.contains(other));
+        }
+    }
+}
 
 /// After a transaction of a lane, only the one with the next nonce can be taken from it.
 pub proof fn take_follows_nonces<T>(

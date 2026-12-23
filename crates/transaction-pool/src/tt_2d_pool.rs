@@ -4368,7 +4368,7 @@ mod tests {
         assert_eq!(hashes_of(&added.discarded), hashes[2..]);
         assert_eq!(pool.pending_and_queued_txn_count(), (4, 0));
         for authority in [sender, access_key.address(), fee_payer.address()] {
-            assert_eq!(pool.core.named_by(&authority), 3);
+            assert_eq!(pool.core.authority_len(&authority), 3);
         }
 
         // Once nonce 0 is mined, adding it again as validated before that block sets the lane back,
@@ -4431,7 +4431,7 @@ mod tests {
             1
         );
         add_expiring(&mut pool, sponsored()).unwrap();
-        assert_eq!(pool.core.named_by(&fee_payer.address()), 2);
+        assert_eq!(pool.core.authority_len(&fee_payer.address()), 2);
         pool.assert_invariants();
     }
 
@@ -4490,13 +4490,13 @@ mod tests {
             "unexpected error: {:?}",
             err.kind
         );
-        assert_eq!(pool.core.named_by(&sender), 1);
-        assert_eq!(pool.core.named_by(&fee_payer.address()), 2);
+        assert_eq!(pool.core.authority_len(&sender), 1);
+        assert_eq!(pool.core.authority_len(&fee_payer.address()), 2);
 
         // One that pays more takes the place of one of them.
         add_expiring(&mut pool, sponsor(build(2 * FEE).build(), &fee_payer)).unwrap();
-        assert_eq!(pool.core.named_by(&sender), 1);
-        assert_eq!(pool.core.named_by(&fee_payer.address()), 2);
+        assert_eq!(pool.core.authority_len(&sender), 1);
+        assert_eq!(pool.core.authority_len(&fee_payer.address()), 2);
         assert_eq!(pool.pending_and_queued_txn_count(), (2, 0));
         pool.assert_invariants();
     }

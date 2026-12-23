@@ -443,17 +443,7 @@ impl<T, S: BuildHasher + Default> IndexedBest<T, S> {
             old(self).wf(),
         ensures
             final(self).wf(),
-            match best {
-                Some(stored) => {
-                    &&& old(self)@.is_best(stored.tx.key)
-                    &&& old(self)@.has(*stored)
-                    &&& final(self)@ == old(self)@.take(stored.tx.key)
-                },
-                None => {
-                    &&& forall|key: TxKey| !#[trigger] old(self)@.is_ready(key)
-                    &&& final(self)@ == old(self)@
-                },
-            },
+            (final(self)@, best.deep_view()) == old(self)@.next(),
     {
         let ghost model = self@;
         loop
@@ -485,6 +475,7 @@ impl<T, S: BuildHasher + Default> IndexedBest<T, S> {
                         assert(lane_agrees(model, sorted, unlocked, lanes, l));
                     }
                     lemma_best(model, added, sorted, unlocked, lanes, stored.tx.key);
+                    lemma_next(model, stored.tx.key);
                 }
                 match stored.tx.key {
                     TxKey::Lane(l, nonce) => {
@@ -570,6 +561,7 @@ impl<T, S: BuildHasher + Default> IndexedBest<T, S> {
             self.last_tip = Some(listed.tip);
             proof {
                 lemma_best(model, added, sorted, unlocked, lanes, key);
+                lemma_next(model, key);
                 self.model@ = model.take(key);
                 lemma_taken(
                     model,

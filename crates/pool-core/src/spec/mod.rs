@@ -4,7 +4,7 @@
 //! - rules: what the pool is and what each operation does to it. Start here.
 //! - examples: the rules applied to small pools.
 //! - properties: what is proved about the rules.
-//! - reports: what the operations return.
+//! - results: what the operations return.
 //! - interface: the types to use, with the contract of each operation.
 //! - trusted: what Verus takes for granted.
 
@@ -13,10 +13,10 @@ pub mod examples;
 pub mod interface;
 #[cfg(verus_keep_ghost)]
 pub mod properties;
-pub mod reports;
+pub mod results;
 pub mod rules;
 pub mod trusted;
 
 pub use interface::*;
-pub use reports::*;
+pub use results::*;
 pub use rules::*;

@@ -38,6 +38,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check the form of the contracts
+        run: python3 crates/pool-core/check_contracts.py
+
       - name: Install Verus
         run: |
           curl -sSfL -o "$RUNNER_TEMP/verus.zip" "https://github.com/verus-lang/verus/releases/download/release%2F$VERUS_VERSION/verus-$VERUS_VERSION-x86-linux.zip"

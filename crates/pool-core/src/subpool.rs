@@ -207,14 +207,18 @@ impl<T, S: BuildHasher + Default> Subpool<T, S> {
             txs@.map_values(|tx: &PooledTx<T>| tx.tx.key).to_set() == self@.dom(),
             forall|i: int| 0 <= i < txs.len() ==> self@.contains_key((#[trigger] txs@[i]).tx.key) && self@[txs@[i].tx.key]
                 == *txs@[i],
+            forall|i: int, j: int| 0 <= i < j < txs.len() ==> ranks_below(*#[trigger] txs@[i], *#[trigger] txs@[j], base_fee),
     {
         let mut txs: Vec<&PooledTx<T>> = Vec::with_capacity(self.order.len());
         let mut iter = self.order.iter();
         let ghost entries = iter.remaining();
+        let ghost ranks = entries.map_values(|kv: (&Rank, &Ranked<T>)| *kv.0);
         loop
             invariant
                 self.wf(base_fee),
                 iter.obeys_prophetic_iter_laws(),
+                ranks == entries.map_values(|kv: (&Rank, &Ranked<T>)| *kv.0),
+                forall|i: int, j: int| 0 <= i < j < ranks.len() ==> #[trigger] ranks[i].cmp_spec(&#[trigger] ranks[j]) is Less,
                 txs.len() <= entries.len(),
                 iter.remaining() =~= entries.skip(txs.len() as int),
                 entries.no_duplicates(),
@@ -253,6 +257,15 @@ impl<T, S: BuildHasher + Default> Subpool<T, S> {
             assert forall|i: int| 0 <= i < txs.len() implies self@.contains_key((#[trigger] txs@[i]).tx.key) && self@[txs@[i].tx.key]
                 == *txs@[i] by {
                 assert(keys[i] == entries[i].1.stored.tx.key);
+            }
+            assert forall|i: int, j: int| 0 <= i < j < txs.len() implies ranks_below(
+                *#[trigger] txs@[i],
+                *#[trigger] txs@[j],
+                base_fee,
+            ) by {
+                assert(ranks[i].cmp_spec(&ranks[j]) is Less);
+                assert(self.order@.contains_key(*entries[i].0) && self.order@.contains_key(*entries[j].0));
+                assert(ranks[i] == rank(*txs@[i], base_fee) && ranks[j] == rank(*txs@[j], base_fee));
             }
         }
         txs

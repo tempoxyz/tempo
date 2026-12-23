@@ -40,8 +40,8 @@ proof fn blocks_and_reorgs(lane: NonceId, limits: Limits, five: PooledTx<()>, si
     ensures
         ({
             let pool = lane_pool(lane, map![TxKey::Lane(lane, 5) => five, TxKey::Lane(lane, 6) => six], limits);
-            let executed = pool.apply(Change::Nonce(lane, 6));
-            let reverted = executed.apply(Change::Nonce(lane, 5));
+            let executed = pool.apply(Change::Nonce(lane, 6)).0;
+            let reverted = executed.apply(Change::Nonce(lane, 5)).0;
             &&& executed.txs.dom() == set![TxKey::Lane(lane, 6)]
             &&& executed.is_pending(TxKey::Lane(lane, 6))
             &&& reverted.txs.dom() == set![TxKey::Lane(lane, 6)]
@@ -49,8 +49,8 @@ proof fn blocks_and_reorgs(lane: NonceId, limits: Limits, five: PooledTx<()>, si
         }),
 {
     let pool = lane_pool(lane, map![TxKey::Lane(lane, 5) => five, TxKey::Lane(lane, 6) => six], limits);
-    let executed = pool.apply(Change::Nonce(lane, 6));
-    let reverted = executed.apply(Change::Nonce(lane, 5));
+    let executed = pool.apply(Change::Nonce(lane, 6)).0;
+    let reverted = executed.apply(Change::Nonce(lane, 5)).0;
     assert(executed.txs.dom() =~= set![TxKey::Lane(lane, 6)]);
     assert(executed.txs.contains_key(TxKey::Lane(lane, 6)));
     assert(executed.nonces.contains_key(lane));

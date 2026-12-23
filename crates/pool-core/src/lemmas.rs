@@ -1,58 +1,34 @@
 //! Facts used by the proofs.
 
 use crate::spec::{properties::*, *};
-use alloy_primitives::Address;
+use alloy_primitives::{Address, B256};
 use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
 
-pub open spec fn is_promoted<T>(
-    before: Pool<T>,
-    after: Pool<T>,
-    key: TxKey,
-) -> bool {
-    before.subpool(false).contains(key) && after.subpool(true).contains(key)
+pub open spec fn keys_of<T>(txs: Seq<Arc<PooledTx<T>>>) -> Seq<TxKey> {
+    txs.map_values(|stored: Arc<PooledTx<T>>| stored.tx.key)
 }
 
-/// These are exactly the transactions that are gone.
-pub open spec fn lists_removed<T>(
-    removed: Seq<Arc<PooledTx<T>>>,
-    before: Pool<T>,
-    after: Pool<T>,
-) -> bool {
-    &&& keys_of(removed).no_duplicates()
-    &&& forall|i: int| 0 <= i < removed.len() ==> before.has(*#[trigger] removed[i])
-    &&& forall|key: TxKey| #[trigger]
-        keys_of(removed).contains(key) <==> before.txs.contains_key(key) && !after.txs.contains_key(key)
+pub open spec fn contents<T>(txs: Seq<Arc<PooledTx<T>>>) -> Seq<PooledTx<T>> {
+    txs.map_values(|stored: Arc<PooledTx<T>>| *stored)
 }
 
-/// These are exactly the transactions that went from queued to pending, those of a lane in nonce
-/// order.
-pub open spec fn lists_promoted<T>(
-    promoted: Seq<Arc<PooledTx<T>>>,
-    before: Pool<T>,
-    after: Pool<T>,
-) -> bool {
-    &&& forall|i: int| 0 <= i < promoted.len() ==> after.has(*#[trigger] promoted[i])
-    &&& forall|i: int, j: int| 0 <= i < j < promoted.len() ==> is_later(#[trigger] keys_of(promoted)[i], #[trigger] keys_of(promoted)[j])
-    &&& forall|key: TxKey| #[trigger] keys_of(promoted).contains(key) <==> is_promoted(before, after, key)
+pub proof fn lemma_contents<T>(txs: &Vec<Arc<PooledTx<T>>>)
+    ensures
+        txs.deep_view() == contents(txs@),
+{
+    assert(txs.deep_view() =~= contents(txs@));
 }
 
-/// These are exactly the lane's transactions that satisfy the condition, in nonce order.
-pub open spec fn lists_lane<T>(
-    listed: Seq<Arc<PooledTx<T>>>,
-    pool: Pool<T>,
-    lane: NonceId,
-    condition: spec_fn(TxKey) -> bool,
-) -> bool {
-    let nonces = nonces_of(listed);
-    &&& forall|i: int| 0 <= i < listed.len() ==> pool.has(*#[trigger] listed[i]) && listed[i].tx.key == TxKey::Lane(
-        lane,
-        nonces[i],
-    )
-    &&& forall|i: int, j: int| 0 <= i < j < nonces.len() ==> nonces[i] < nonces[j]
-    &&& forall|n: u64| #[trigger] nonces.contains(n) <==> condition(TxKey::Lane(lane, n))
+pub proof fn lemma_txs_of<T>(pool: Pool<T>, txs: Seq<Arc<PooledTx<T>>>)
+    requires
+        forall|i: int| 0 <= i < txs.len() ==> pool.has(*#[trigger] txs[i]),
+    ensures
+        contents(txs) == pool.txs_of(keys_of(txs)),
+{
+    assert(contents(txs) =~= pool.txs_of(keys_of(txs)));
 }
 
 pub open spec fn nonces_of<T>(listed: Seq<Arc<PooledTx<T>>>) -> Seq<u64> {
@@ -208,7 +184,7 @@ pub proof fn lemma_evicted<T>(pool: Pool<T>, limit: Limit, other: Limit)
 
 pub proof fn lemma_enforce_within<T>(pool: Pool<T>, limit: Limit)
     ensures
-        pool.enforce(limit).txs.submap_of(pool.txs),
+        pool.enforce(limit).0.txs.submap_of(pool.txs),
     decreases pool.txs.len(),
 {
     let victim = pool.victim(limit);
@@ -224,10 +200,13 @@ pub proof fn lemma_enforce_all_step<T>(pool: Pool<T>, limits: Seq<Limit>, new: T
         0 <= i < limits.len(),
     ensures
         pool.enforce_all(limits.take(i + 1), new) == match pool.enforce_all(limits.take(i), new) {
-            Ok(pool) => if pool.enforce(limits[i]).txs.contains_key(new) {
-                Ok(pool.enforce(limits[i]))
-            } else {
-                Err(Reject::Full(limits[i]))
+            Ok((before, evicted)) => {
+                let (after, more) = before.enforce(limits[i]);
+                if after.txs.contains_key(new) {
+                    Ok((after, evicted + more))
+                } else {
+                    Err(Reject::Full(limits[i]))
+                }
             },
             Err(reject) => Err(reject),
         },
@@ -261,12 +240,12 @@ pub proof fn lemma_enforce_both<T>(before: Pool<T>, after: Pool<T>)
         after.limits == before.limits,
         is_consistent(after),
     ensures
-        is_valid(after.enforce(Limit::Queued).enforce(Limit::Pending)),
+        is_valid(after.enforce_subpools().0),
 {
-    let queued = after.enforce(Limit::Queued);
+    let queued = after.enforce(Limit::Queued).0;
     enforce_works(after, Limit::Queued);
     enforce_works(queued, Limit::Pending);
-    assert forall|limit: Limit| !#[trigger] queued.enforce(Limit::Pending).is_over(limit) by {
+    assert forall|limit: Limit| !#[trigger] queued.enforce(Limit::Pending).0.is_over(limit) by {
         if let Limit::Authority(a) = limit {
             assert forall|key: TxKey| #[trigger] after.txs.contains_key(key) implies before.txs.contains_key(key)
                 && before.txs[key] == after.txs[key] by {
@@ -293,8 +272,8 @@ pub proof fn lemma_enforce_all<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey,
         0 <= i <= limits.len(),
         pool.enforce_all(limits.take(i), new) is Ok,
     ensures
-        is_consistent(pool.enforce_all(limits.take(i), new)->Ok_0),
-        is_within_others(pool.enforce_all(limits.take(i), new)->Ok_0, limits.skip(i)),
+        is_consistent(pool.enforce_all(limits.take(i), new)->Ok_0.0),
+        is_within_others(pool.enforce_all(limits.take(i), new)->Ok_0.0, limits.skip(i)),
     decreases i,
 {
     if i == 0 {
@@ -303,8 +282,8 @@ pub proof fn lemma_enforce_all<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey,
     } else {
         lemma_enforce_all_step(pool, limits, new, i - 1);
         lemma_enforce_all(pool, limits, new, i - 1);
-        let before = pool.enforce_all(limits.take(i - 1), new)->Ok_0;
-        let after = pool.enforce_all(limits.take(i), new)->Ok_0;
+        let before = pool.enforce_all(limits.take(i - 1), new)->Ok_0.0;
+        let after = pool.enforce_all(limits.take(i), new)->Ok_0.0;
         enforce_works(before, limits[i - 1]);
         assert forall|limit: Limit| #[trigger] after.is_over(limit) implies limits.skip(i).contains(limit) by {
             assert(before.is_over(limit));
@@ -541,16 +520,16 @@ pub proof fn lemma_all_applied<T>(pool: Pool<T>, changes: Seq<Change>)
     requires
         is_consistent(pool),
     ensures
-        is_consistent(pool.apply_all(changes)),
-        pool.apply_all(changes).txs.submap_of(pool.txs),
-        pool.apply_all(changes).limits == pool.limits,
+        is_consistent(pool.apply_all(changes).0),
+        pool.apply_all(changes).0.txs.submap_of(pool.txs),
+        pool.apply_all(changes).0.limits == pool.limits,
     decreases changes.len(),
 {
     reveal_with_fuel(Seq::fold_left, 2);
     if changes.len() > 0 {
         lemma_all_applied(pool, changes.drop_last());
-        let before = pool.apply_all(changes.drop_last());
-        assert(pool.apply_all(changes) == before.apply(changes.last()));
+        let before = pool.apply_all(changes.drop_last()).0;
+        assert(pool.apply_all(changes).0 == before.apply(changes.last()).0);
         match changes.last() {
             Change::Nonce(lane, next) => {
                 let nonces = if before.nonces.contains_key(lane) { before.nonces.insert(lane, next) } else { before.nonces };
@@ -559,7 +538,27 @@ pub proof fn lemma_all_applied<T>(pool: Pool<T>, changes: Seq<Change>)
             },
             Change::Executed(slot) => lemma_without_consistent(before, set![TxKey::Expiring(slot)]),
         }
-        lemma_submap(pool.apply_all(changes).txs, before.txs, pool.txs);
+        lemma_submap(pool.apply_all(changes).0.txs, before.txs, pool.txs);
+    }
+}
+
+pub proof fn lemma_all_removed<T>(pool: Pool<T>, hashes: Seq<B256>)
+    requires
+        is_consistent(pool),
+    ensures
+        is_consistent(pool.remove_all(hashes).0),
+        pool.remove_all(hashes).0.txs.submap_of(pool.txs),
+        pool.remove_all(hashes).0.limits == pool.limits,
+    decreases hashes.len(),
+{
+    reveal_with_fuel(Seq::fold_left, 2);
+    if hashes.len() > 0 {
+        lemma_all_removed(pool, hashes.drop_last());
+        let before = pool.remove_all(hashes.drop_last()).0;
+        if let Some(stored) = before.get_by_hash(hashes.last()) {
+            lemma_without_consistent(before, set![stored.tx.key]);
+        }
+        lemma_submap(pool.remove_all(hashes).0.txs, before.txs, pool.txs);
     }
 }
 
@@ -634,13 +633,14 @@ pub proof fn lemma_none_over<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey)
         is_within_limits(pool),
         pool.txs.contains_key(new),
     ensures
-        pool.enforce_all(limits, new) == Ok::<_, Reject>(pool),
+        pool.enforce_all(limits, new) == Ok::<_, Reject>((pool, seq![])),
     decreases limits.len(),
 {
     reveal_with_fuel(Seq::fold_left, 2);
     if limits.len() > 0 {
         lemma_none_over(pool, limits.drop_last(), new);
         assert(!pool.is_over(limits.last()));
+        assert(seq![] + seq![] =~= Seq::<TxKey>::empty());
     }
 }
 
@@ -661,7 +661,7 @@ pub proof fn lemma_rejected<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey, i:
     requires
         0 <= i <= limits.len(),
         pool.txs.contains_key(new),
-        pool.enforce_all(limits.take(i), new) == Err::<Pool<T>, _>(Reject::Full(limit)),
+        pool.enforce_all(limits.take(i), new) == Err::<(Pool<T>, Seq<TxKey>), _>(Reject::Full(limit)),
     ensures
         exists|during: Pool<T>| during.txs.submap_of(pool.txs) && during.is_over(limit) && #[trigger] during.victim(limit)
             == new,
@@ -671,7 +671,7 @@ pub proof fn lemma_rejected<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey, i:
     if i > 0 {
         lemma_enforce_all_step(pool, limits, new, i - 1);
         match pool.enforce_all(limits.take(i - 1), new) {
-            Ok(before) => {
+            Ok((before, _)) => {
                 lemma_enforce_all_within(pool, limits, new, i - 1);
                 let during = lemma_evicts(before, limit, new);
                 lemma_submap(during.txs, before.txs, pool.txs);
@@ -688,24 +688,24 @@ proof fn lemma_enforce_all_within<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxK
         pool.txs.contains_key(new),
         pool.enforce_all(limits.take(i), new) is Ok,
     ensures
-        pool.enforce_all(limits.take(i), new)->Ok_0.txs.submap_of(pool.txs),
-        pool.enforce_all(limits.take(i), new)->Ok_0.txs.contains_key(new),
+        pool.enforce_all(limits.take(i), new)->Ok_0.0.txs.submap_of(pool.txs),
+        pool.enforce_all(limits.take(i), new)->Ok_0.0.txs.contains_key(new),
     decreases i,
 {
     reveal_with_fuel(Seq::fold_left, 2);
     if i > 0 {
         lemma_enforce_all_step(pool, limits, new, i - 1);
         lemma_enforce_all_within(pool, limits, new, i - 1);
-        let before = pool.enforce_all(limits.take(i - 1), new)->Ok_0;
+        let before = pool.enforce_all(limits.take(i - 1), new)->Ok_0.0;
         lemma_enforce_within(before, limits[i - 1]);
-        lemma_submap(before.enforce(limits[i - 1]).txs, before.txs, pool.txs);
+        lemma_submap(before.enforce(limits[i - 1]).0.txs, before.txs, pool.txs);
     }
 }
 
 proof fn lemma_evicts<T>(pool: Pool<T>, limit: Limit, key: TxKey) -> (during: Pool<T>)
     requires
         pool.txs.contains_key(key),
-        !pool.enforce(limit).txs.contains_key(key),
+        !pool.enforce(limit).0.txs.contains_key(key),
     ensures
         during.txs.submap_of(pool.txs),
         during.is_over(limit),
@@ -722,98 +722,248 @@ proof fn lemma_evicts<T>(pool: Pool<T>, limit: Limit, key: TxKey) -> (during: Po
     }
 }
 
-// From how the implementation lists transactions to how the reports do
+// Lists
 
-pub proof fn lemma_reports_removed<T>(removed: Seq<Arc<PooledTx<T>>>, before: Pool<T>, after: Pool<T>)
-    requires
-        lists_removed(removed, before, after),
-    ensures
-        lists(removed, before, gone(before, after)),
-{
-    assert(keys_of(removed).to_set() =~= gone(before, after));
+pub open spec fn is_increasing(nonces: Seq<u64>) -> bool {
+    forall|i: int, j: int| 0 <= i < j < nonces.len() ==> nonces[i] < nonces[j]
 }
 
-pub proof fn lemma_reports_promoted<T>(listed: Seq<Arc<PooledTx<T>>>, before: Pool<T>, after: Pool<T>)
+proof fn lemma_filter_increasing(nonces: Seq<u64>, keep: spec_fn(u64) -> bool)
     requires
-        lists_promoted(listed, before, after),
+        is_increasing(nonces),
     ensures
-        lists(listed, after, promoted(before, after)),
-        is_in_nonce_order(listed),
+        is_increasing(nonces.filter(keep)),
+        forall|n: u64| #[trigger] nonces.filter(keep).contains(n) <==> nonces.contains(n) && keep(n),
+    decreases nonces.len(),
 {
-    let keys = keys_of(listed);
-    assert(keys.to_set() =~= promoted(before, after)) by {
-        assert forall|key: TxKey| #[trigger] keys.to_set().contains(key) == promoted(before, after).contains(key) by {
-            assert(keys.contains(key) == is_promoted(before, after, key));
-        }
-    }
-    assert(keys.no_duplicates()) by {
-        assert forall|i: int, j: int| 0 <= i < j < keys.len() implies keys[i] != keys[j] by {
-            assert(is_later(keys[i], keys[j]));
-            assert(keys.contains(keys[i]));
-            assert(is_promoted(before, after, keys[i]));
-        }
-    }
-}
-
-pub proof fn lemma_reports_lane<T>(
-    listed: Seq<Arc<PooledTx<T>>>,
-    pool: Pool<T>,
-    lane: NonceId,
-    condition: spec_fn(TxKey) -> bool,
-    keys: Set<TxKey>,
-)
-    requires
-        lists_lane(listed, pool, lane, condition),
-        forall|key: TxKey| #[trigger] keys.contains(key) <==> (key matches TxKey::Lane(l, _) && l == lane && condition(key)),
-    ensures
-        lists(listed, pool, keys),
-        is_in_nonce_order(listed),
-{
-    let nonces = nonces_of(listed);
-    let of = keys_of(listed);
-    assert forall|i: int| 0 <= i < of.len() implies #[trigger] of[i] == TxKey::Lane(lane, nonces[i]) by {
-        assert(pool.has(*listed[i]));
-    }
-    assert(of.to_set() =~= keys) by {
-        assert forall|key: TxKey| #[trigger] of.to_set().contains(key) == keys.contains(key) by {
-            if of.contains(key) {
-                let i = of.index_of(key);
-                assert(of[i] == TxKey::Lane(lane, nonces[i]));
-                assert(nonces.contains(nonces[i]));
+    reveal(Seq::filter);
+    if nonces.len() > 0 {
+        let rest = nonces.drop_last();
+        let last = nonces.last();
+        lemma_filter_increasing(rest, keep);
+        let before = rest.filter(keep);
+        let after = nonces.filter(keep);
+        assert(after == if keep(last) { before.push(last) } else { before });
+        assert forall|n: u64| #[trigger] nonces.contains(n) <==> rest.contains(n) || n == last by {
+            if rest.contains(n) {
+                assert(nonces[rest.index_of(n)] == n);
             }
-            if keys.contains(key) {
-                assert(condition(TxKey::Lane(lane, key->Lane_1)));
-                assert(nonces.contains(key->Lane_1));
-                assert(of[nonces.index_of(key->Lane_1)] == key);
+            if nonces.contains(n) && n != last {
+                assert(rest[nonces.index_of(n)] == n);
             }
+            assert(nonces[nonces.len() - 1] == last);
         }
-    }
-    assert(of.no_duplicates()) by {
-        assert forall|i: int, j: int| 0 <= i < j < of.len() implies of[i] != of[j] by {
-            assert(nonces[i] < nonces[j]);
+        assert forall|i: int| 0 <= i < before.len() implies #[trigger] before[i] < last by {
+            assert(before.contains(before[i]));
+            let j = rest.index_of(before[i]);
+            assert(nonces[j] < nonces[nonces.len() - 1]);
+        }
+        assert forall|n: u64| #[trigger] after.contains(n) <==> nonces.contains(n) && keep(n) by {
+            if before.contains(n) {
+                assert(after[before.index_of(n)] == n);
+            }
+            if after.contains(n) {
+                let i = after.index_of(n);
+                if i < before.len() {
+                    assert(before[i] == n);
+                }
+            }
+            if n == last && keep(n) {
+                assert(after[before.len() as int] == n);
+            }
         }
     }
 }
 
-/// Adding a transaction promotes others of its lane only.
-pub proof fn lemma_promoted_in_lane<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64, key: TxKey)
+proof fn lemma_same_increasing(a: Seq<u64>, b: Seq<u64>)
     requires
-        pool.admit(tx, state_nonce) is Ok,
-        key != tx.key,
-        promoted(pool, pool.admit(tx, state_nonce)->Ok_0).contains(key),
+        is_increasing(a),
+        is_increasing(b),
+        forall|n: u64| #[trigger] a.contains(n) <==> b.contains(n),
     ensures
-        key matches TxKey::Lane(l, _) && tx.key matches TxKey::Lane(lane, _) && l == lane,
+        a == b,
+    decreases a.len(),
 {
-    let admitted = pool.admit(tx, state_nonce)->Ok_0;
-    if let TxKey::Lane(l, nonce) = key {
-        if !(tx.key matches TxKey::Lane(lane, _) && l == lane) {
-            assert(admitted.nonces[l] == pool.nonces[l]);
-            assert forall|n: u64| pool.nonces[l] <= n <= nonce implies #[trigger] pool.txs.contains_key(TxKey::Lane(l, n)) by {
-                assert(admitted.txs.contains_key(TxKey::Lane(l, n)));
-            }
-            assert(pool.is_pending(key));
+    if a.len() == 0 {
+        if b.len() > 0 {
+            assert(b.contains(b[0]));
+            assert(a.contains(b[0]));
         }
+        assert(a =~= b);
+    } else {
+        assert(a[a.len() - 1] == a.last());
+        assert(a.contains(a.last()));
+        assert(b.contains(a.last()));
+        let i = b.index_of(a.last());
+        assert(b[b.len() - 1] == b.last());
+        assert(b.contains(b.last()));
+        assert(a.contains(b.last()));
+        let j = a.index_of(b.last());
+        assert(a.last() == b.last());
+        let c = a.drop_last();
+        let d = b.drop_last();
+        assert forall|n: u64| #[trigger] c.contains(n) <==> d.contains(n) by {
+            if c.contains(n) {
+                assert(a[c.index_of(n)] == n);
+                assert(a.contains(n));
+                assert(d[b.index_of(n)] == n);
+            }
+            if d.contains(n) {
+                assert(b[d.index_of(n)] == n);
+                assert(b.contains(n));
+                assert(a.contains(n));
+                assert(c[a.index_of(n)] == n);
+            }
+        }
+        lemma_same_increasing(c, d);
+        assert(a =~= c.push(a.last()));
+        assert(b =~= d.push(b.last()));
     }
+}
+
+/// A list of these transactions in nonce order is the one the rules define.
+pub proof fn lemma_lane_where<T>(pool: Pool<T>, lane: NonceId, condition: spec_fn(u64) -> bool, listed: Seq<PooledTx<T>>, nonces: Seq<u64>)
+    requires
+        is_increasing(nonces),
+        listed.len() == nonces.len(),
+        forall|i: int| 0 <= i < listed.len() ==> #[trigger] listed[i] == pool.txs[TxKey::Lane(lane, nonces[i])],
+        forall|n: u64| #[trigger] nonces.contains(n) <==> pool.txs.contains_key(TxKey::Lane(lane, n)) && condition(n),
+    ensures
+        listed == pool.lane_where(lane, condition),
+{
+    let all = Seq::new(u64::MAX as nat + 1, |n: int| n as u64);
+    let keep = |n: u64| pool.txs.contains_key(TxKey::Lane(lane, n)) && condition(n);
+    assert forall|n: u64| #[trigger] all.contains(n) by {
+        assert(all[n as int] == n);
+    }
+    lemma_filter_increasing(all, keep);
+    lemma_same_increasing(all.filter(keep), nonces);
+    assert(listed =~= pool.lane_where(lane, condition));
+}
+
+pub proof fn lemma_same_lane<T>(a: Pool<T>, b: Pool<T>, lane: NonceId, of_a: spec_fn(u64) -> bool, of_b: spec_fn(u64) -> bool)
+    requires
+        a.txs == b.txs,
+        forall|n: u64| #[trigger] a.txs.contains_key(TxKey::Lane(lane, n)) ==> of_a(n) == of_b(n),
+    ensures
+        a.lane_where(lane, of_a) == b.lane_where(lane, of_b),
+{
+    let keep_a = |n: u64| a.txs.contains_key(TxKey::Lane(lane, n)) && of_a(n);
+    let keep_b = |n: u64| b.txs.contains_key(TxKey::Lane(lane, n)) && of_b(n);
+    assert(keep_a =~= keep_b);
+    assert(a.lane_where(lane, of_a) =~= b.lane_where(lane, of_b));
+}
+
+/// A list of these transactions in the order of their ranks is the one the rules define.
+pub proof fn lemma_ranked<T>(pool: Pool<T>, keys: Set<TxKey>, listed: Seq<TxKey>)
+    requires
+        forall|key: TxKey| #[trigger] keys.contains(key) <==> listed.contains(key),
+        forall|i: int, j: int| 0 <= i < j < listed.len() ==> listed[i] != listed[j] && ranks_below(
+            pool.txs[#[trigger] listed[i]],
+            pool.txs[#[trigger] listed[j]],
+            pool.base_fee,
+        ),
+    ensures
+        pool.ranked(keys) == pool.txs_of(listed),
+    decreases listed.len(),
+{
+    if listed.len() == 0 {
+        assert(pool.ranked(keys) =~= pool.txs_of(listed));
+    } else {
+        let first = listed[0];
+        assert(keys.contains(first)) by {
+            assert(listed.contains(first));
+        }
+        assert(pool.is_lowest(first, keys)) by {
+            assert forall|other: TxKey| #[trigger] keys.contains(other) && other != first implies ranks_below(
+                pool.txs[first],
+                pool.txs[other],
+                pool.base_fee,
+            ) by {
+                let i = listed.index_of(other);
+                assert(listed[0] == first && listed[i] == other);
+            }
+        }
+        assert(pool.lowest(keys) == first) by {
+            let lowest = pool.lowest(keys);
+            assert(pool.is_lowest(lowest, keys));
+            assert(keys.contains(lowest));
+        }
+        let rest = listed.drop_first();
+        let others = keys.remove(first);
+        assert forall|key: TxKey| #[trigger] others.contains(key) <==> rest.contains(key) by {
+            if others.contains(key) {
+                let i = listed.index_of(key);
+                assert(rest[i - 1] == key);
+            }
+            if rest.contains(key) {
+                let i = rest.index_of(key);
+                assert(listed[i + 1] == key);
+                assert(listed.contains(key));
+                assert(listed[0] != listed[i + 1]);
+            }
+        }
+        assert forall|i: int, j: int| 0 <= i < j < rest.len() implies rest[i] != rest[j] && ranks_below(
+            pool.txs[#[trigger] rest[i]],
+            pool.txs[#[trigger] rest[j]],
+            pool.base_fee,
+        ) by {
+            assert(rest[i] == listed[i + 1] && rest[j] == listed[j + 1]);
+        }
+        lemma_ranked(pool, others, rest);
+        assert(pool.ranked(keys) =~= pool.txs_of(listed));
+    }
+}
+
+/// There is a best one among ready transactions with different ids.
+pub proof fn lemma_highest<T>(candidates: Candidates<T>, keys: Set<TxKey>) -> (highest: TxKey)
+    requires
+        keys.len() > 0,
+        forall|a: TxKey, b: TxKey| #[trigger] keys.contains(a) && #[trigger] keys.contains(b) && a != b
+            ==> candidates.txs[a].id != candidates.txs[b].id,
+    ensures
+        keys.contains(highest),
+        forall|other: TxKey| #[trigger] keys.contains(other) && other != highest ==> ranks_below(
+            candidates.txs[other],
+            candidates.txs[highest],
+            candidates.base_fee,
+        ),
+    decreases keys.len(),
+{
+    let key = keys.choose();
+    let rest = keys.remove(key);
+    assert(keys.contains(key));
+    if rest.len() == 0 {
+        assert forall|other: TxKey| #[trigger] keys.contains(other) implies other == key by {
+            if other != key {
+                assert(rest.contains(other));
+            }
+        }
+        key
+    } else {
+        let highest = lemma_highest(candidates, rest);
+        assert(keys.contains(highest));
+        let result = if ranks_below(candidates.txs[key], candidates.txs[highest], candidates.base_fee) { highest } else { key };
+        assert forall|other: TxKey| #[trigger] keys.contains(other) && other != result implies ranks_below(
+            candidates.txs[other],
+            candidates.txs[result],
+            candidates.base_fee,
+        ) by {
+            assert(other == key || rest.contains(other));
+        }
+        result
+    }
+}
+
+pub proof fn lemma_next<T>(candidates: Candidates<T>, key: TxKey)
+    requires
+        candidates.is_best(key),
+    ensures
+        candidates.next() == (candidates.take(key), Some(candidates.txs[key])),
+{
+    let best = choose|key: TxKey| candidates.is_best(key);
+    assert(candidates.is_best(best));
+    assert(candidates.is_ready(best));
 }
 
 } // verus!

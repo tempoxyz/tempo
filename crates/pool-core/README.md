@@ -16,7 +16,7 @@ change, read the diff of `src/spec/`.
 - `rules.rs`: what the pool is and what each operation does to it. Start here.
 - `examples.rs`: the rules applied to small pools.
 - `properties.rs`: what is proved about the rules.
-- `reports.rs`: what the operations return.
+- `results.rs`: what the operations return.
 - `interface.rs`: `PoolCore` and `Best`, with the contract of each operation.
 - `trusted.rs`: what Verus takes for granted about `NonceId` and alloy's `B256` and `Address`.
 
@@ -25,10 +25,14 @@ The rest is implementation and proof: `pool.rs` and `best.rs` do the operations,
 
 ## Proved
 
-Each `PoolCore` operation changes the pool exactly as the rule of the same name says, returns exactly
-the transactions it promoted, replaced or removed, and terminates without panicking or overflowing.
-The same holds for `Best`: `next` returns the ready transaction that every other one ranks below, and
-returns none only if none is ready.
+Each operation in `interface.rs` has the same contract. The pool stays `wf()`, and the pool after it
+together with what it returns equals what the rule of the same name gives for the same arguments:
+
+    (final(self)@, removed@) == old(self)@.remove(hashes@)
+
+The rules are functions, so this leaves nothing open, including the order of returned transactions.
+Only `PoolCore::new` and `Best::add` require more than `wf()`. Each operation also terminates without
+panicking or overflowing.
 
 About the rules themselves:
 
@@ -54,8 +58,7 @@ The crate has no `assume`, `admit` or `external_body`.
   - pass a priority fee that is at most the maximum fee,
   - name the lane's account among the authorities of each of its transactions,
   - add a transaction only with a `state_nonce` at least as recent as the last `update`,
-  - pass `update` everything a block or reorg changed, each at most once, or what it returns can be
-    wrong,
+  - pass `update` everything a block or reorg changed,
   - give `Best` only transactions that became pending after it was created, each with its lane's
     nonce. `Best::add` requires that no other transaction has the same id, which holds for
     transactions of one pool.
@@ -63,6 +66,7 @@ The crate has no `assume`, `admit` or `external_body`.
 ## Checks
 
     ./verify.sh              # needs cargo-verus on PATH; expects "0 errors"
+    python3 check_contracts.py  # every contract has the form above
     python3 mutants.py       # injects bugs one at a time; Verus must reject each
 
-CI runs both when this crate changes. A normal build erases the contracts and proofs.
+CI runs all three when this crate changes. A normal build erases the contracts and proofs.
