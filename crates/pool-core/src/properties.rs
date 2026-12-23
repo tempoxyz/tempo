@@ -1,13 +1,14 @@
 //! What follows from the specification. Only the statements matter for a review, not the proofs.
 
 use crate::{lemmas::*, spec::*};
-use alloy_primitives::{Address, B256};
+use alloy_primitives::Address;
 use vstd::prelude::*;
 
 verus! {
 
 /// Every pool a [PoolCore](crate::PoolCore) can be in satisfies this, by [PoolCore::is_consistent](crate::PoolCore::is_consistent).
 pub open spec fn is_consistent<T>(pool: Pool<T>) -> bool {
+    &&& forall|key: TxKey| #[trigger] pool.txs.contains_key(key) ==> pool.txs[key].tx.key == key
     &&& forall|a: TxKey, b: TxKey| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
         && pool.txs[a].id == pool.txs[b].id ==> a == b
     &&& forall|lane: NonceId, nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(lane, nonce))
@@ -106,7 +107,7 @@ pub proof fn take_follows_nonces<T>(
 /// Adding a transaction never changes the next nonce of a lane that was taken from or skipped.
 pub proof fn add_keeps_nonces<T>(
     candidates: Candidates<T>,
-    stored: Stored<T>,
+    stored: PooledTx<T>,
     pool_nonce: u64,
     lane: NonceId,
 )
@@ -122,38 +123,16 @@ pub proof fn add_keeps_nonces<T>(
 // Adding
 
 /// No authority is ever over its limit.
-pub proof fn add_respects_authorities<T>(
-    pool: Pool<T>,
-    lane: NonceId,
-    nonce: u64,
-    tx: Tx<T>,
-    state_nonce: u64,
-)
+pub proof fn add_respects_authorities<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
     requires
         respects_authorities(pool),
     ensures
-        pool.add(lane, nonce, tx, state_nonce) matches Ok(after) ==> respects_authorities(after),
+        pool.add(tx, state_nonce) matches Ok(after) ==> respects_authorities(after),
 {
-    let room = pool.make_room(lane, pool.displaced(lane, nonce, tx, state_nonce), pool.next_nonce(lane, nonce, state_nonce));
-    if let Ok(accepted) = pool.accept(lane, nonce, tx, state_nonce) {
+    let room = pool.make_room(tx, state_nonce);
+    if let Ok(accepted) = pool.accept(tx, state_nonce) {
         lemma_authorities_within(room, pool);
-        lemma_authorities_with(room, TxKey::Lane(lane, nonce), tx);
-        lemma_discard_authorities(accepted);
-    }
-}
-
-pub proof fn add_expiring_respects_authorities<T>(
-    pool: Pool<T>,
-    slot: B256,
-    tx: Tx<T>,
-)
-    requires
-        respects_authorities(pool),
-    ensures
-        pool.add_expiring(slot, tx) matches Ok(after) ==> respects_authorities(after),
-{
-    if let Ok(accepted) = pool.accept_expiring(slot, tx) {
-        lemma_authorities_with(pool, TxKey::Expiring(slot), tx);
+        lemma_authorities_with(room, tx);
         lemma_discard_authorities(accepted);
     }
 }

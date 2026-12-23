@@ -16,7 +16,7 @@ use reth_transaction_pool::{
 };
 use reth_trie_common::bundle_state::BundleAccount;
 use std::sync::Arc;
-use tempo_chainspec::spec::TEMPO_T1_GENERAL_GAS_LIMIT;
+use tempo_chainspec::{hardfork::TempoHardfork, spec::TEMPO_T1_GENERAL_GAS_LIMIT};
 use tempo_pool_core::{
     Best, Limits, NonceId, PoolCore, Reject, SubPoolLimit as CoreSubPoolLimit, Tx, TxKey,
 };
@@ -24,7 +24,7 @@ use tempo_precompiles::{NONCE_PRECOMPILE_ADDRESS, nonce::NonceManager};
 use tokio::sync::broadcast;
 
 type ValidTx = Arc<ValidPoolTransaction<TempoPooledTransaction>>;
-type Stored = tempo_pool_core::Stored<ValidTx>;
+type Stored = tempo_pool_core::PooledTx<ValidTx>;
 type StateUpdateResult = (Vec<ValidTx>, Vec<ValidTx>, Vec<ValidTx>);
 
 /// A sub-pool that keeps track of 2D nonce transactions.
@@ -76,10 +76,10 @@ impl AA2dPool {
         }
         for stored in txs {
             // It can be evicted right after it became pending.
-            if !self.core.is_pending(&stored.key) {
+            if !self.core.is_pending(&stored.tx.key) {
                 continue;
             }
-            let lane_nonce = match &stored.key {
+            let lane_nonce = match &stored.tx.key {
                 TxKey::Lane(id, _) => self.core.next_nonce(id).unwrap_or_default(),
                 TxKey::Expiring(_) => 0,
             };
@@ -122,30 +122,16 @@ impl AA2dPool {
         &mut self,
         transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
         on_chain_nonce: u64,
-        hardfork: tempo_chainspec::hardfork::TempoHardfork,
+        hardfork: TempoHardfork,
     ) -> PoolResult<(AddedTransaction<TempoPooledTransaction>, Vec<ValidTx>)> {
-        // Expiring nonce transactions are only treated as such if the T1 hardfork is active. They
-        // are identified by their expiring nonce hash instead of (sender, nonce_key, nonce), and
-        // are always pending since they don't depend on other nonces.
-        let tx = &transaction.transaction;
-        let nonce = tx.nonce();
-        let result = if hardfork.is_t1()
-            && tx.is_expiring_nonce()
-            && let Some(slot) = tx.expiring_nonce_slot()
-        {
-            self.core
-                .add_expiring(slot.into(), core_tx(transaction.clone()))
-        } else {
-            let id = nonce_id_of(tx);
-            let is_new_key = tx.is_aa_2d() && self.core.next_nonce(&id).is_none();
-            let result = self
-                .core
-                .add(id, nonce, core_tx(transaction.clone()), on_chain_nonce);
-            if is_new_key && result.is_ok() {
-                self.metrics.inc_nonce_key_count(1);
-            }
-            result
-        };
+        let nonce = transaction.nonce();
+        let tx = core_tx(transaction.clone(), hardfork);
+        let is_new_key = transaction.transaction.is_aa_2d()
+            && matches!(&tx.key, TxKey::Lane(id, _) if self.core.next_nonce(id).is_none());
+        let result = self.core.add(tx, on_chain_nonce);
+        if is_new_key && result.is_ok() {
+            self.metrics.inc_nonce_key_count(1);
+        }
         let added = result.map_err(|reject| rejection(&transaction, on_chain_nonce, reject))?;
 
         let mut replaced = None;
@@ -249,7 +235,7 @@ impl AA2dPool {
         self.core
             .lane_from(&AASequenceId::new(address, nonce_key).into(), 0)
             .iter()
-            .take_while(|tx| self.core.is_pending(&tx.stored.key))
+            .take_while(|tx| self.core.is_pending(&tx.stored.tx.key))
             .map(|tx| transaction_of(&tx.stored).clone())
     }
 
@@ -432,7 +418,7 @@ impl AA2dPool {
     {
         let mut removed = Vec::new();
         for hash in hashes {
-            let Some(key) = self.core.get_by_hash(hash).map(|tx| tx.key) else {
+            let Some(key) = self.core.get_by_hash(hash).map(|tx| tx.tx.key) else {
                 continue;
             };
             removed.extend(self.remove(hash));
@@ -541,10 +527,10 @@ impl AA2dPool {
                 counts[i] += 1;
                 sizes[i] += tx.transaction.size();
 
-                assert_eq!(self.core.is_pending(&stored.key), pending);
+                assert_eq!(self.core.is_pending(&stored.tx.key), pending);
                 let by_hash = self.core.get_by_hash(tx.hash()).unwrap();
                 assert!(std::ptr::eq(&**by_hash, stored));
-                match stored.key {
+                match stored.tx.key {
                     TxKey::Lane(id, nonce) => {
                         assert_eq!((nonce_id_of(&tx.transaction), tx.nonce()), (id, nonce));
                     }
@@ -650,9 +636,21 @@ impl AA2dPoolConfig {
 }
 
 /// The transaction with what `core` needs to know about it.
-fn core_tx(transaction: ValidTx) -> Tx<ValidTx> {
+fn core_tx(transaction: ValidTx, hardfork: TempoHardfork) -> Tx<ValidTx> {
     let tx = &transaction.transaction;
+    // Expiring nonce transactions are only treated as such if the T1 hardfork is active. They are
+    // identified by their expiring nonce hash instead of (sender, nonce_key, nonce), and are always
+    // pending since they don't depend on other nonces.
+    let key = if hardfork.is_t1()
+        && tx.is_expiring_nonce()
+        && let Some(slot) = tx.expiring_nonce_slot()
+    {
+        TxKey::Expiring(slot.into())
+    } else {
+        TxKey::Lane(nonce_id_of(tx), tx.nonce())
+    };
     Tx {
+        key,
         hash: *transaction.hash(),
         size: tx.size() as u64,
         max_fee: tx.max_fee_per_gas(),
@@ -664,7 +662,7 @@ fn core_tx(transaction: ValidTx) -> Tx<ValidTx> {
 }
 
 fn transaction_of(stored: &Stored) -> &ValidTx {
-    &stored.pooled.tx.payload
+    &stored.tx.payload
 }
 
 fn transactions_of(txs: &[Arc<Stored>]) -> impl Iterator<Item = ValidTx> + '_ {

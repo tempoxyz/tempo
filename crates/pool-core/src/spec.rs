@@ -49,6 +49,7 @@ pub struct SubPoolLimit {
 /// What the pool knows about a transaction.
 #[derive(Debug)]
 pub struct Tx<T> {
+    pub key: TxKey,
     pub hash: B256,
     /// In-memory size in bytes.
     pub size: u64,
@@ -93,13 +94,6 @@ pub struct PooledTx<T> {
     pub tx: Tx<T>,
     /// Counts up with each submission.
     pub id: u64,
-}
-
-/// A transaction as the operations return it, with its place in the pool.
-#[derive(Debug)]
-pub struct Stored<T> {
-    pub key: TxKey,
-    pub pooled: PooledTx<T>,
 }
 
 pub ghost struct Pool<T> {
@@ -173,9 +167,9 @@ impl<T> Pool<T> {
         }
     }
 
-    pub open spec fn with(self, key: TxKey, tx: Tx<T>) -> Self {
+    pub open spec fn with(self, tx: Tx<T>) -> Self {
         Pool {
-            txs: self.txs.insert(key, PooledTx { tx, id: self.next_id }),
+            txs: self.txs.insert(tx.key, PooledTx { tx, id: self.next_id }),
             next_id: (self.next_id + 1) as u64,
             ..self
         }
@@ -212,21 +206,20 @@ impl<T> Pool<T> {
 
     /// The transaction that makes room for a new one: the one with the same nonce, or, when the
     /// lane's next nonce arrives while an authority is at its limit, the end of the waiting lane.
-    pub open spec fn displaced(
-        self,
-        lane: NonceId,
-        nonce: u64,
-        tx: Tx<T>,
-        state_nonce: u64,
-    ) -> Option<u64> {
-        let end = self.lane_end(lane);
-        if self.txs.contains_key(TxKey::Lane(lane, nonce)) {
-            Some(nonce)
-        } else if nonce == state_nonce && self.fills_gap(lane, nonce) && self.is_blocked(tx)
-            && !self.without(set![TxKey::Lane(lane, end)]).is_blocked(tx) {
-            Some(end)
-        } else {
-            None
+    pub open spec fn displaced(self, tx: Tx<T>, state_nonce: u64) -> Option<TxKey> {
+        match tx.key {
+            TxKey::Lane(lane, nonce) => {
+                let end = TxKey::Lane(lane, self.lane_end(lane));
+                if self.txs.contains_key(tx.key) {
+                    Some(tx.key)
+                } else if nonce == state_nonce && self.fills_gap(lane, nonce) && self.is_blocked(tx)
+                    && !self.without(set![end]).is_blocked(tx) {
+                    Some(end)
+                } else {
+                    None
+                }
+            },
+            TxKey::Expiring(_) => None,
         }
     }
 
@@ -244,12 +237,18 @@ impl<T> Pool<T> {
     }
 
     /// The pool without the displaced transaction, and with the lane's new next nonce.
-    pub open spec fn make_room(self, lane: NonceId, displaced: Option<u64>, next: u64) -> Self {
-        let rest = match displaced {
-            Some(nonce) => self.without(set![TxKey::Lane(lane, nonce)]),
+    pub open spec fn make_room(self, tx: Tx<T>, state_nonce: u64) -> Self {
+        let rest = match self.displaced(tx, state_nonce) {
+            Some(displaced) => self.without(set![displaced]),
             None => self,
         };
-        Pool { nonces: rest.nonces.insert(lane, next), ..rest }
+        match tx.key {
+            TxKey::Lane(lane, nonce) => {
+                let next = self.next_nonce(lane, nonce, state_nonce);
+                Pool { nonces: rest.nonces.insert(lane, next), ..rest }
+            },
+            TxKey::Expiring(_) => rest,
+        }
     }
 
     /// It doesn't raise both fees enough to replace the other transaction.
@@ -264,61 +263,33 @@ impl<T> Pool<T> {
         ((if raised > u128::MAX { u128::MAX as int } else { raised }) + 99) / 100
     }
 
-    /// The pool with the transaction in its lane, before any is evicted for the space it takes. A
-    /// full lane accepts only state_nonce, and that includes replacements.
-    pub open spec fn accept(self, lane: NonceId, nonce: u64, tx: Tx<T>, state_nonce: u64) -> Result<
-        Self,
-        Reject,
-    > {
-        let key = TxKey::Lane(lane, nonce);
-        let room = self.make_room(
-            lane,
-            self.displaced(lane, nonce, tx, state_nonce),
-            self.next_nonce(lane, nonce, state_nonce),
-        );
-        if self.has_hash(tx.hash) {
+    /// The pool with the transaction, before any is evicted for the space it takes. state_nonce is
+    /// the lane's next nonce in the state the transaction was validated against, and means nothing
+    /// for an expiring nonce. A full lane accepts only state_nonce, and that includes replacements.
+    pub open spec fn accept(self, tx: Tx<T>, state_nonce: u64) -> Result<Self, Reject> {
+        let room = self.make_room(tx, state_nonce);
+        if self.has_hash(tx.hash) || tx.key is Expiring && self.txs.contains_key(tx.key) {
             Err(Reject::AlreadyImported)
-        } else if nonce < state_nonce {
+        } else if tx.key matches TxKey::Lane(_, nonce) && nonce < state_nonce {
             Err(Reject::StaleNonce)
-        } else if nonce > state_nonce && self.lane(lane).len() >= self.limits.max_txs_per_lane {
+        } else if tx.key matches TxKey::Lane(lane, nonce) && nonce > state_nonce
+            && self.lane(lane).len() >= self.limits.max_txs_per_lane {
             Err(Reject::LaneFull)
-        } else if self.txs.contains_key(key) && self.is_underpriced(tx, self.txs[key].tx) {
+        } else if self.txs.contains_key(tx.key) && self.is_underpriced(tx, self.txs[tx.key].tx) {
             Err(Reject::Underpriced)
         } else if room.is_blocked(tx) {
             Err(Reject::AuthorityFull(room.first_blocking(tx)))
         } else if self.next_id == u64::MAX {
             Err(Reject::OutOfIds)
         } else {
-            Ok(room.with(key, tx))
+            Ok(room.with(tx))
         }
     }
 
-    pub open spec fn accept_expiring(self, slot: B256, tx: Tx<T>) -> Result<Self, Reject> {
-        if self.txs.contains_key(TxKey::Expiring(slot)) || self.has_hash(tx.hash) {
-            Err(Reject::AlreadyImported)
-        } else if self.is_blocked(tx) {
-            Err(Reject::AuthorityFull(self.first_blocking(tx)))
-        } else if self.next_id == u64::MAX {
-            Err(Reject::OutOfIds)
-        } else {
-            Ok(self.with(TxKey::Expiring(slot), tx))
-        }
-    }
-
-    /// Accept the transaction, then evict until the oversized transactions and the subpools are
-    /// within their limits, which can evict the transaction itself.
-    pub open spec fn add(self, lane: NonceId, nonce: u64, tx: Tx<T>, state_nonce: u64) -> Result<
-        Self,
-        Reject,
-    > {
-        match self.accept(lane, nonce, tx, state_nonce) {
-            Ok(accepted) => Ok(accepted.discard()),
-            Err(reject) => Err(reject),
-        }
-    }
-
-    pub open spec fn add_expiring(self, slot: B256, tx: Tx<T>) -> Result<Self, Reject> {
-        match self.accept_expiring(slot, tx) {
+    /// Accept the transaction, then evict until the subpools are within their limits, which can
+    /// evict the transaction itself.
+    pub open spec fn add(self, tx: Tx<T>, state_nonce: u64) -> Result<Self, Reject> {
+        match self.accept(tx, state_nonce) {
             Ok(accepted) => Ok(accepted.discard()),
             Err(reject) => Err(reject),
         }
@@ -498,8 +469,8 @@ impl<T> Pool<T> {
 }
 
 impl<T> Candidates<T> {
-    pub open spec fn has(self, stored: Stored<T>) -> bool {
-        self.txs.contains_key(stored.key) && self.txs[stored.key] == stored.pooled
+    pub open spec fn has(self, stored: PooledTx<T>) -> bool {
+        self.txs.contains_key(stored.tx.key) && self.txs[stored.tx.key] == stored
     }
 
     /// It can be taken now: its lane has no earlier transaction left to take, or it has no lane.
@@ -542,16 +513,16 @@ impl<T> Candidates<T> {
     /// Add a transaction that became pending, in place of the one it replaced. pool_nonce is its
     /// lane's next nonce in the pool. One that could be taken now but tips more than the last one
     /// taken came too late: the block stays in order without it.
-    pub open spec fn add(self, stored: Stored<T>, pool_nonce: u64) -> Self {
-        let known = match stored.key {
+    pub open spec fn add(self, stored: PooledTx<T>, pool_nonce: u64) -> Self {
+        let known = match stored.tx.key {
             TxKey::Lane(lane, _) if !self.touched.contains(lane) => self.set_nonce(lane, pool_nonce),
             _ => self,
         };
-        let added = Candidates { txs: self.txs.insert(stored.key, stored.pooled), ..known };
-        let tip = tip_of(stored.pooled, self.base_fee);
-        let is_late = added.is_ready(stored.key) && self.last_tip is Some && tip->0 > self.last_tip->0;
+        let added = Candidates { txs: self.txs.insert(stored.tx.key, stored), ..known };
+        let tip = tip_of(stored, self.base_fee);
+        let is_late = added.is_ready(stored.tx.key) && self.last_tip is Some && tip->0 > self.last_tip->0;
         if tip is None || is_late {
-            Candidates { txs: self.txs.remove(stored.key), ..known }
+            Candidates { txs: self.txs.remove(stored.tx.key), ..known }
         } else {
             added
         }
@@ -561,28 +532,28 @@ impl<T> Candidates<T> {
 // What the operations report
 
 pub struct Added<T> {
-    pub stored: Arc<Stored<T>>,
+    pub stored: Arc<PooledTx<T>>,
     /// Like displaced and promoted, this is from before the eviction.
     pub pending: bool,
     /// The transaction that was displaced, which has the new one's nonce if it was replaced.
-    pub displaced: Option<Arc<Stored<T>>>,
+    pub displaced: Option<Arc<PooledTx<T>>>,
     /// The lane's transactions that went from queued to pending, in nonce order.
-    pub promoted: Vec<Arc<Stored<T>>>,
-    pub evicted: Vec<Arc<Stored<T>>>,
+    pub promoted: Vec<Arc<PooledTx<T>>>,
+    pub evicted: Vec<Arc<PooledTx<T>>>,
 }
 
 pub struct Updated<T> {
-    pub mined: Vec<Arc<Stored<T>>>,
+    pub mined: Vec<Arc<PooledTx<T>>>,
     /// The transactions that went from queued to pending, before the eviction. Those of a lane
     /// are in nonce order.
-    pub promoted: Vec<Arc<Stored<T>>>,
-    pub evicted: Vec<Arc<Stored<T>>>,
+    pub promoted: Vec<Arc<PooledTx<T>>>,
+    pub evicted: Vec<Arc<PooledTx<T>>>,
 }
 
 impl<T> Pool<T> {
     /// The pool has this transaction under its key.
-    pub open spec fn has(self, stored: Stored<T>) -> bool {
-        self.txs.contains_key(stored.key) && self.txs[stored.key] == stored.pooled
+    pub open spec fn has(self, stored: PooledTx<T>) -> bool {
+        self.txs.contains_key(stored.tx.key) && self.txs[stored.tx.key] == stored
     }
 }
 
@@ -596,7 +567,7 @@ pub open spec fn is_promoted<T>(
 
 /// These are exactly the transactions that are gone.
 pub open spec fn lists_removed<T>(
-    removed: Seq<Arc<Stored<T>>>,
+    removed: Seq<Arc<PooledTx<T>>>,
     before: Pool<T>,
     after: Pool<T>,
 ) -> bool {
@@ -609,7 +580,7 @@ pub open spec fn lists_removed<T>(
 /// These are exactly the transactions that went from queued to pending, those of a lane in nonce
 /// order.
 pub open spec fn lists_promoted<T>(
-    promoted: Seq<Arc<Stored<T>>>,
+    promoted: Seq<Arc<PooledTx<T>>>,
     before: Pool<T>,
     after: Pool<T>,
 ) -> bool {
@@ -625,13 +596,13 @@ pub open spec fn is_later(first: TxKey, second: TxKey) -> bool {
 
 /// These are exactly the lane's transactions that satisfy the condition, in nonce order.
 pub open spec fn lists<T>(
-    listed: Seq<Arc<Stored<T>>>,
+    listed: Seq<Arc<PooledTx<T>>>,
     pool: Pool<T>,
     lane: NonceId,
     condition: spec_fn(TxKey) -> bool,
 ) -> bool {
     let nonces = nonces_of(listed);
-    &&& forall|i: int| 0 <= i < listed.len() ==> pool.has(*#[trigger] listed[i]) && listed[i].key == TxKey::Lane(
+    &&& forall|i: int| 0 <= i < listed.len() ==> pool.has(*#[trigger] listed[i]) && listed[i].tx.key == TxKey::Lane(
         lane,
         nonces[i],
     )
@@ -639,14 +610,14 @@ pub open spec fn lists<T>(
     &&& forall|n: u64| #[trigger] nonces.contains(n) <==> condition(TxKey::Lane(lane, n))
 }
 
-pub open spec fn nonces_of<T>(listed: Seq<Arc<Stored<T>>>) -> Seq<u64> {
-    listed.map_values(|stored: Arc<Stored<T>>| stored.key->Lane_1)
+pub open spec fn nonces_of<T>(listed: Seq<Arc<PooledTx<T>>>) -> Seq<u64> {
+    listed.map_values(|stored: Arc<PooledTx<T>>| stored.tx.key->Lane_1)
 }
 
-pub open spec fn keys_of<T>(listed: Seq<Arc<Stored<T>>>) -> Seq<
+pub open spec fn keys_of<T>(listed: Seq<Arc<PooledTx<T>>>) -> Seq<
     TxKey,
 > {
-    listed.map_values(|stored: Arc<Stored<T>>| stored.key)
+    listed.map_values(|stored: Arc<PooledTx<T>>| stored.tx.key)
 }
 
 pub open spec fn sum<K>(keys: Set<K>, value: spec_fn(K) -> nat) -> nat

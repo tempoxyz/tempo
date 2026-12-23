@@ -30,7 +30,7 @@ About the specification itself:
 
 - Eviction never leaves a queued transaction that was pending before it, unless it is for the limit of
   oversized transactions, which evicts no others.
-- After add, add_expiring and update the oversized transactions and both subpools are within their
+- After add and update the oversized transactions and both subpools are within their
   limits.
 - If no authority is over the limit, adding a transaction leaves none over it.
 - After a transaction of a lane, a block builder can only take the lane's next nonce.
