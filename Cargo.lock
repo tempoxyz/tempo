@@ -17362,6 +17362,7 @@ dependencies = [
  "reth-trie",
  "reth-trie-common",
  "reth-trie-db",
+ "schnellru",
  "serde",
  "serde_json",
  "sha2 0.10.9",

@@ -299,20 +299,27 @@ impl ZoneIdentity {
         }
     }
 
-    /// `reader` and those of `accounts` that [`can_read`](Self::can_read) lets `reader` read,
-    /// without auditing. It finds the orgs `reader` may read before looking at `accounts`, so for a
-    /// reader of no org the reads don't depend on `accounts`.
-    pub fn readable_accounts(
-        &self,
-        reader: Address,
-        accounts: impl IntoIterator<Item = Address>,
-    ) -> crate::Result<AddressHashSet> {
+    /// The orgs `reader` is the admin or a reader of, without auditing. Scans every org, two reads
+    /// each.
+    pub fn readable_orgs(&self, reader: Address) -> crate::Result<Vec<u64>> {
         let mut orgs = Vec::new();
         for org in 1..=self.org_count.read()? {
             if self.can_read_org(reader, org)? {
                 orgs.push(org);
             }
         }
+        Ok(orgs)
+    }
+
+    /// `reader` and those of `accounts` that [`can_read`](Self::can_read) lets `reader` read,
+    /// without auditing. `orgs` are the reader's [`readable_orgs`](Self::readable_orgs); without
+    /// any, it reads nothing, so the reads don't depend on `accounts`.
+    pub fn readable_accounts(
+        &self,
+        reader: Address,
+        orgs: &[u64],
+        accounts: impl IntoIterator<Item = Address>,
+    ) -> crate::Result<AddressHashSet> {
         let mut readable = AddressHashSet::from_iter([reader]);
         if !orgs.is_empty() {
             let mut others = accounts.into_iter().collect::<AddressHashSet>();
@@ -1054,8 +1061,9 @@ mod tests {
                     .chain([reader])
                     .filter(|account| identity.can_read(reader, *account).unwrap())
                     .collect::<AddressHashSet>();
+                let orgs = identity.readable_orgs(reader).unwrap();
                 assert_eq!(
-                    identity.readable_accounts(reader, accounts).unwrap(),
+                    identity.readable_accounts(reader, &orgs, accounts).unwrap(),
                     expected,
                     "{reader}"
                 );
@@ -1072,8 +1080,9 @@ mod tests {
                 assert_eq!(identity.org_of(ALICE, ALICE), Ok(org));
                 assert_eq!(identity.org_of(registrar, ALICE), Ok(org));
                 assert_eq!(identity.org_of(BOB, ALICE), Ok(org));
+                let orgs = identity.readable_orgs(other_admin).unwrap();
                 assert_eq!(
-                    identity.readable_accounts(other_admin, [ALICE]),
+                    identity.readable_accounts(other_admin, &orgs, [ALICE]),
                     Ok(AddressHashSet::from_iter([other_admin]))
                 );
             });

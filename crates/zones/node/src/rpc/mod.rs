@@ -126,7 +126,7 @@ use crate::{follower::PeerTipRegistry, forced_recovery, role::SharedRoleStatus};
 
 mod read_access;
 
-use read_access::ReadAccess;
+use read_access::{ReadAccess, ReadableOrgs};
 
 /// Retries of `eth_getMultiProof` while the serving L1 node has not imported the block.
 ///
@@ -972,6 +972,7 @@ where
 /// Block `id` as `caller` sees it, with full transactions if `full`: see [`filter_block`].
 async fn caller_block<Api>(
     api: &Api,
+    readable_orgs: Arc<ReadableOrgs>,
     id: BlockId,
     full: bool,
     caller: Address,
@@ -985,11 +986,14 @@ where
     };
     // Read access is checked against state, so the view is built on a blocking task.
     api.spawn_blocking_io(move |api| {
-        Ok(
-            read_access::readable_accounts(api.provider(), caller, block.senders().iter().copied())
-                .map_err(eyre_internal)
-                .and_then(|readable| redact_block(&api, block.as_ref(), full, &readable)),
+        Ok(read_access::readable_accounts(
+            api.provider(),
+            &readable_orgs,
+            caller,
+            block.senders().iter().copied(),
         )
+        .map_err(eyre_internal)
+        .and_then(|readable| redact_block(&api, block.as_ref(), full, &readable)))
     })
     .await?
     .map(Some)
@@ -1230,6 +1234,8 @@ pub struct ZoneRpc<Api: EthApiTypes> {
     /// Maps filter IDs to their owners. The reth filter registry remains the source of truth for
     /// filter liveness.
     filter_owners: Arc<Mutex<HashMap<FilterId, FilterOwner>>>,
+    /// Which orgs' transactions each caller sees in blocks.
+    readable_orgs: Arc<ReadableOrgs>,
     /// TIP-1196 key service behind `zone_issueDepositCodes`. `None` disables the method.
     symmetric_deposit_keys: Option<zone_l1::SharedSymmetricKeyService>,
 }
@@ -1266,6 +1272,7 @@ impl<Api: EthApiTypes + 'static> ZoneRpc<Api> {
             l1_provider,
             l1_state,
             filter_owners: Arc::new(Mutex::new(HashMap::new())),
+            readable_orgs: Arc::default(),
             symmetric_deposit_keys: None,
         };
         rpc.spawn_filter_owner_pruner();
@@ -1344,7 +1351,8 @@ where
     /// Block `id` as `caller` sees it, with full transactions if `full`: see [`caller_block`].
     fn block_by_id(&self, id: BlockId, full: bool, caller: Address) -> BoxFut<'_> {
         Box::pin(async move {
-            match caller_block(&self.eth.api, id, full, caller).await? {
+            let readable_orgs = self.readable_orgs.clone();
+            match caller_block(&self.eth.api, readable_orgs, id, full, caller).await? {
                 Some(block) => to_raw(&block),
                 None => Ok(raw_null()),
             }
@@ -1871,6 +1879,7 @@ where
     fn ws_subscribe_new_heads(&self, auth: AuthContext) -> BoxWsSubscriptionFut<'_> {
         Box::pin(async move {
             let api = self.eth.api.clone();
+            let readable_orgs = self.readable_orgs.clone();
             let caller = auth.caller;
             let stream = self
                 .eth
@@ -1880,12 +1889,14 @@ where
                 // Built in order on a blocking task; a failed view is skipped, not fatal.
                 .then(move |new_chain| {
                     let api = api.clone();
+                    let readable_orgs = readable_orgs.clone();
                     async move {
                         let views = api
                             .spawn_blocking_io(move |api| {
                                 let committed = new_chain.committed();
                                 Ok(read_access::readable_accounts(
                                     api.provider(),
+                                    &readable_orgs,
                                     caller,
                                     committed
                                         .blocks_iter()
