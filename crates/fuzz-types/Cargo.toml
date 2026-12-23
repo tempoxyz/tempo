@@ -17,6 +17,3 @@ alloy-primitives = { workspace = true, features = ["serde"] }
 evm2 = { workspace = true, features = ["serde", "std"] }
 serde = { workspace = true, features = ["std"] }
 tempo-hardfork = { workspace = true, features = ["serde", "std"] }
-
-[dev-dependencies]
-bincode.workspace = true

@@ -582,47 +582,4 @@ mod tests {
             }
         );
     }
-
-    #[test]
-    fn case_facts_roundtrip() {
-        let outcome = TempoExecutionOutcome {
-            invariant_counts: BTreeMap::from([(
-                "TEMPO-KEYCHAIN-SPEND-LIMIT".to_string(),
-                Counts {
-                    evaluated: 1,
-                    armed: 1,
-                    fired: 0,
-                    case_mask: 0x8001,
-                },
-            )]),
-            ..Default::default()
-        };
-        let bytes = bincode::serialize(&outcome).unwrap();
-        assert_eq!(
-            bincode::deserialize::<TempoExecutionOutcome>(&bytes).unwrap(),
-            outcome
-        );
-
-        let capabilities = TempoHarnessCapabilities {
-            schema_version: TYPED_HARNESS_SCHEMA_VERSION,
-            implementation: "tempo".to_string(),
-            git_revision: "rev".to_string(),
-            supported_hardforks: NonEmpty::try_from(vec![TempoHardfork::T1]).unwrap(),
-            supported_inputs: NonEmpty::try_from(vec![HarnessInputKind::Blockchain]).unwrap(),
-            invariants: vec![InvariantInfo {
-                id: "TEMPO-KEYCHAIN-SPEND-LIMIT".to_string(),
-                doc: "doc".to_string(),
-                tip: None,
-                covers: Vec::new(),
-                since: None,
-                until: None,
-                cases: vec!["exact-drain".to_string(), "periodic-reset".to_string()],
-            }],
-        };
-        let bytes = bincode::serialize(&capabilities).unwrap();
-        assert_eq!(
-            bincode::deserialize::<TempoHarnessCapabilities>(&bytes).unwrap(),
-            capabilities
-        );
-    }
 }

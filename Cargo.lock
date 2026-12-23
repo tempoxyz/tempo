@@ -14527,7 +14527,6 @@ name = "tempo-fuzz-types"
 version = "1.19.4"
 dependencies = [
  "alloy-primitives",
- "bincode",
  "evm2",
  "serde",
  "tempo-hardfork",
