@@ -1206,13 +1206,44 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         assert_call(method, index, block, call, allowed).await?;
     }
 
-    // Replacing B's admin also stops it simulating `setEdge` at blocks where it was the admin.
-    let accept_edge = (
-        ZONE_IDENTITY_ADDRESS,
-        Bytes::from(set_edge(org_a, org_b).abi_encode()),
-    );
+    // Replacing B's admin also stops it simulating setters at blocks where it was the admin.
+    let setters = [
+        IZoneIdentity::addMembersCall {
+            orgId: org_b,
+            accounts: vec![Address::repeat_byte(0x42)],
+        }
+        .abi_encode(),
+        IZoneIdentity::removeMemberCall {
+            account: carol.address,
+        }
+        .abi_encode(),
+        set_edge(org_a, org_b).abi_encode(),
+        IZoneIdentity::setL1TargetCall {
+            orgId: org_b,
+            ..set_target(offramp, false, true)
+        }
+        .abi_encode(),
+        IZoneIdentity::setL1PolicyCall {
+            orgId: org_b,
+            tokens: usd.clone(),
+            policy: IZoneIdentity::L1Policy {
+                openDeposit: false,
+                openWithdrawal: false,
+            },
+        }
+        .abi_encode(),
+        IZoneIdentity::setReaderCall {
+            orgId: org_b,
+            readers: vec![auditor.address],
+            allowed: true,
+        }
+        .abi_encode(),
+    ]
+    .map(|input| (ZONE_IDENTITY_ADDRESS, Bytes::from(input)));
     for method in ["eth_call", "eth_estimateGas"] {
-        assert_call(method, 162, before, &accept_edge, true).await?;
+        for setter in &setters {
+            assert_call(method, 162, before, setter, true).await?;
+        }
     }
     let replace_admin = IZoneIdentity::setOrgAdminCall {
         orgId: org_b,
@@ -1221,7 +1252,9 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     let pending = registrar.send(ZONE_IDENTITY_ADDRESS, replace_admin).await?;
     assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
     for method in ["eth_call", "eth_estimateGas"] {
-        assert_call(method, 162, before, &accept_edge, false).await?;
+        for setter in &setters {
+            assert_call(method, 162, before, setter, false).await?;
+        }
     }
 
     // Turning enforcement off on Tempo disables transfers again.
