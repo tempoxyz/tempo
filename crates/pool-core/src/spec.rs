@@ -16,6 +16,7 @@ use vstd::prelude::*;
 
 /// Where the state has a nonce.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u64)] // Aligns the slot, which makes hashing it faster.
 pub enum NonceId {
     /// The account's protocol nonce.
     Account(Address),
