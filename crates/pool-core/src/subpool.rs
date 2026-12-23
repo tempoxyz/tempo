@@ -19,31 +19,31 @@ broadcast use {vstd::std_specs::btree::group_btree_axioms, group_laws_cmp, group
 /// Sorts by tip, then newest first. Ids are unique, so ranks are too.
 pub type Rank = (Option<u64>, u64);
 
-pub struct Ranked<SequenceId, Address, T> {
-    pub stored: Arc<Stored<SequenceId, Address, T>>,
+pub struct Ranked<SequenceId, T> {
+    pub stored: Arc<Stored<SequenceId, T>>,
     /// It has its lane's next nonce, or has no lane. Only kept up to date in pending.
     pub ready: bool,
 }
 
-impl<SequenceId, Address, T> Ranked<SequenceId, Address, T> {
-    pub open spec fn pooled(self) -> PooledTx<Address, T> {
+impl<SequenceId, T> Ranked<SequenceId, T> {
+    pub open spec fn pooled(self) -> PooledTx<T> {
         self.stored.pooled
     }
 }
 
-pub struct Subpool<SequenceId, Address, T> {
-    pub order: BTreeMap<Rank, Ranked<SequenceId, Address, T>>,
+pub struct Subpool<SequenceId, T> {
+    pub order: BTreeMap<Rank, Ranked<SequenceId, T>>,
     pub size: u128,
-    pub txs: Ghost<Map<TxKey<SequenceId>, PooledTx<Address, T>>>,
+    pub txs: Ghost<Map<TxKey<SequenceId>, PooledTx<T>>>,
     pub ready: Ghost<Set<TxKey<SequenceId>>>,
 }
 
-pub open spec fn rank<Address, T>(tx: PooledTx<Address, T>, base_fee: u64) -> Rank {
+pub open spec fn rank<T>(tx: PooledTx<T>, base_fee: u64) -> Rank {
     (tip(tx.tx.max_fee, tx.tx.max_priority_fee, base_fee), (u64::MAX - tx.id) as u64)
 }
 
-pub open spec fn size_of<SequenceId, Address, T>(
-    txs: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
+pub open spec fn size_of<SequenceId, T>(
+    txs: Map<TxKey<SequenceId>, PooledTx<T>>,
 ) -> spec_fn(TxKey<SequenceId>) -> nat {
     |key: TxKey<SequenceId>| txs[key].tx.size as nat
 }
@@ -62,23 +62,23 @@ pub fn rank_of(id: u64, max_fee: u128, max_priority_fee: u128, base_fee: u64) ->
     (tip, u64::MAX - id)
 }
 
-pub open spec fn is_ranked<SequenceId, Address, T>(
-    txs: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
-    ranked: Ranked<SequenceId, Address, T>,
+pub open spec fn is_ranked<SequenceId, T>(
+    txs: Map<TxKey<SequenceId>, PooledTx<T>>,
+    ranked: Ranked<SequenceId, T>,
 ) -> bool {
     &&& txs.contains_key(ranked.stored.key)
     &&& txs[ranked.stored.key] == ranked.stored.pooled
 }
 
-impl<SequenceId, Address, T> View for Subpool<SequenceId, Address, T> {
-    type V = Map<TxKey<SequenceId>, PooledTx<Address, T>>;
+impl<SequenceId, T> View for Subpool<SequenceId, T> {
+    type V = Map<TxKey<SequenceId>, PooledTx<T>>;
 
     closed spec fn view(&self) -> Self::V {
         self.txs@
     }
 }
 
-impl<SequenceId, Address, T> Subpool<SequenceId, Address, T> {
+impl<SequenceId, T> Subpool<SequenceId, T> {
     pub closed spec fn wf(self, base_fee: u64) -> bool {
         &&& btree_map_inv(&self.order)
         &&& forall|key: TxKey<SequenceId>| #[trigger] self@.contains_key(key) ==> {
@@ -103,7 +103,7 @@ impl<SequenceId, Address, T> Subpool<SequenceId, Address, T> {
     }
 }
 
-impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
+impl<SequenceId: Copy, T> Subpool<SequenceId, T> {
     pub proof fn lemma_order(self, base_fee: u64)
         requires
             self.wf(base_fee),
@@ -121,7 +121,7 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
     pub fn new() -> (subpool: Self)
         ensures
             forall|base_fee: u64| #[trigger] subpool.wf(base_fee),
-            subpool@ == Map::<TxKey<SequenceId>, PooledTx<Address, T>>::empty(),
+            subpool@ == Map::<TxKey<SequenceId>, PooledTx<T>>::empty(),
             subpool.ready() == Set::<TxKey<SequenceId>>::empty(),
     {
         Subpool { order: BTreeMap::new(), size: 0, txs: Ghost(Map::empty()), ready: Ghost(Set::empty()) }
@@ -147,16 +147,16 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
 
     /// Its transactions, lowest first. References, since cloning each while walking the tree would
     /// make every cache miss wait for the one before.
-    pub fn list(&self, Ghost(base_fee): Ghost<u64>) -> (txs: Vec<&Stored<SequenceId, Address, T>>)
+    pub fn list(&self, Ghost(base_fee): Ghost<u64>) -> (txs: Vec<&Stored<SequenceId, T>>)
         requires
             self.wf(base_fee),
         ensures
-            txs@.map_values(|tx: &Stored<SequenceId, Address, T>| tx.key).no_duplicates(),
-            txs@.map_values(|tx: &Stored<SequenceId, Address, T>| tx.key).to_set() == self@.dom(),
+            txs@.map_values(|tx: &Stored<SequenceId, T>| tx.key).no_duplicates(),
+            txs@.map_values(|tx: &Stored<SequenceId, T>| tx.key).to_set() == self@.dom(),
             forall|i: int| 0 <= i < txs.len() ==> self@.contains_key((#[trigger] txs@[i]).key) && self@[txs@[i].key]
                 == txs@[i].pooled,
     {
-        let mut txs: Vec<&Stored<SequenceId, Address, T>> = Vec::with_capacity(self.order.len());
+        let mut txs: Vec<&Stored<SequenceId, T>> = Vec::with_capacity(self.order.len());
         let mut iter = self.order.iter();
         let ghost entries = iter.remaining();
         loop
@@ -184,7 +184,7 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
             }
         }
         proof {
-            let keys = txs@.map_values(|tx: &Stored<SequenceId, Address, T>| tx.key);
+            let keys = txs@.map_values(|tx: &Stored<SequenceId, T>| tx.key);
             assert forall|i: int| 0 <= i < txs.len() implies self.order@.contains_key(*entries[i].0) && #[trigger] keys[i]
                 == entries[i].1.stored.key && *txs@[i] == *entries[i].1.stored by {}
             assert forall|i: int, j: int| 0 <= i < keys.len() && 0 <= j < keys.len() && i != j implies keys[i] != keys[j] by {
@@ -206,7 +206,7 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
         txs
     }
 
-    pub fn insert(&mut self, stored: &Arc<Stored<SequenceId, Address, T>>, ready: bool, base_fee: u64)
+    pub fn insert(&mut self, stored: &Arc<Stored<SequenceId, T>>, ready: bool, base_fee: u64)
         requires
             old(self).wf(base_fee),
             !old(self)@.contains_key(stored.key),
@@ -230,7 +230,7 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
         self.put(rank, ranked, tx.size, Ghost(base_fee));
     }
 
-    fn put(&mut self, rank: Rank, ranked: Ranked<SequenceId, Address, T>, size: u64, Ghost(base_fee): Ghost<u64>)
+    fn put(&mut self, rank: Rank, ranked: Ranked<SequenceId, T>, size: u64, Ghost(base_fee): Ghost<u64>)
         requires
             old(self).wf(base_fee),
             !old(self)@.contains_key(ranked.stored.key),
@@ -267,7 +267,7 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
         self.ready = Ghost(ready);
     }
 
-    pub fn remove(&mut self, stored: &Stored<SequenceId, Address, T>, base_fee: u64)
+    pub fn remove(&mut self, stored: &Stored<SequenceId, T>, base_fee: u64)
         requires
             old(self).wf(base_fee),
             old(self)@.contains_key(stored.key),
@@ -288,7 +288,7 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
         size: u64,
         Ghost(key): Ghost<TxKey<SequenceId>>,
         Ghost(base_fee): Ghost<u64>,
-    ) -> (ranked: Ranked<SequenceId, Address, T>)
+    ) -> (ranked: Ranked<SequenceId, T>)
         requires
             old(self).wf(base_fee),
             old(self)@.contains_key(key),
@@ -315,7 +315,7 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
     }
 
     /// Notes whether the transaction can execute right away.
-    pub fn mark(&mut self, stored: &Stored<SequenceId, Address, T>, ready: bool, base_fee: u64)
+    pub fn mark(&mut self, stored: &Stored<SequenceId, T>, ready: bool, base_fee: u64)
         requires
             old(self).wf(base_fee),
             old(self)@.contains_key(stored.key),
@@ -354,7 +354,7 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
             subpool@ == self@,
             subpool.ready() == self.ready(),
     {
-        let mut order: BTreeMap<Rank, Ranked<SequenceId, Address, T>> = BTreeMap::new();
+        let mut order: BTreeMap<Rank, Ranked<SequenceId, T>> = BTreeMap::new();
         let mut iter = self.order.iter();
         let ghost entries = iter.remaining();
         let ghost mut done: int = 0;
@@ -466,7 +466,7 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
                 Some(key) => self@.contains_key(key) && forall|other: TxKey<SequenceId>| #[trigger]
                     self@.contains_key(other) && other != key
                         ==> ranks_below(self@[key], self@[other], base_fee),
-                None => self@ == Map::<TxKey<SequenceId>, PooledTx<Address, T>>::empty(),
+                None => self@ == Map::<TxKey<SequenceId>, PooledTx<T>>::empty(),
             },
     {
         let mut iter = self.order.iter();
@@ -474,7 +474,7 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
         match iter.next() {
             Some((lowest, ranked)) => {
                 proof {
-                    let ranks = entries.map_values(|kv: (&Rank, &Ranked<SequenceId, Address, T>)| *kv.0);
+                    let ranks = entries.map_values(|kv: (&Rank, &Ranked<SequenceId, T>)| *kv.0);
                     assert(entries[0] == (lowest, ranked));
                     assert(self.order@.contains_key(*entries[0].0));
                     assert forall|other: TxKey<SequenceId>| #[trigger] self@.contains_key(other) && other
@@ -493,10 +493,10 @@ impl<SequenceId: Copy, Address, T> Subpool<SequenceId, Address, T> {
 }
 
 /// These transactions of the lane include this one.
-pub open spec fn is_listed_in<SequenceId, Address, T>(
+pub open spec fn is_listed_in<SequenceId, T>(
     key: TxKey<SequenceId>,
     lane: SequenceId,
-    txs: Seq<LaneTx<SequenceId, Address, T>>,
+    txs: Seq<LaneTx<SequenceId, T>>,
     start: int,
     end: int,
 ) -> bool {
@@ -505,9 +505,9 @@ pub open spec fn is_listed_in<SequenceId, Address, T>(
 
 /// No two transactions in the maps have the same key or id.
 #[verifier::opaque]
-pub open spec fn ids_distinct<SequenceId, Address, T>(
-    from: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
-    to: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
+pub open spec fn ids_distinct<SequenceId, T>(
+    from: Map<TxKey<SequenceId>, PooledTx<T>>,
+    to: Map<TxKey<SequenceId>, PooledTx<T>>,
 ) -> bool {
     &&& forall|a: TxKey<SequenceId>, b: TxKey<SequenceId>| #[trigger] from.contains_key(a) && #[trigger] to.contains_key(b) ==> a != b
         && from[a].id != to[b].id
@@ -516,13 +516,13 @@ pub open spec fn ids_distinct<SequenceId, Address, T>(
 }
 
 #[verifier::opaque]
-pub open spec fn is_shifted<SequenceId, Address, T>(
-    from: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
-    from_after: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
-    to: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
-    to_after: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
+pub open spec fn is_shifted<SequenceId, T>(
+    from: Map<TxKey<SequenceId>, PooledTx<T>>,
+    from_after: Map<TxKey<SequenceId>, PooledTx<T>>,
+    to: Map<TxKey<SequenceId>, PooledTx<T>>,
+    to_after: Map<TxKey<SequenceId>, PooledTx<T>>,
     lane: SequenceId,
-    txs: Seq<LaneTx<SequenceId, Address, T>>,
+    txs: Seq<LaneTx<SequenceId, T>>,
     start: int,
     end: int,
 ) -> bool {
@@ -549,11 +549,11 @@ pub open spec fn is_shifted<SequenceId, Address, T>(
 }
 
 /// Moves the lane's transactions from start up to end between the subpools.
-pub fn shift<SequenceId: Copy, Address, T>(
-    from: &mut Subpool<SequenceId, Address, T>,
-    to: &mut Subpool<SequenceId, Address, T>,
+pub fn shift<SequenceId: Copy, T>(
+    from: &mut Subpool<SequenceId, T>,
+    to: &mut Subpool<SequenceId, T>,
     lane: SequenceId,
-    txs: &Vec<LaneTx<SequenceId, Address, T>>,
+    txs: &Vec<LaneTx<SequenceId, T>>,
     start: usize,
     end: usize,
     next: u64,

@@ -1,12 +1,13 @@
 //! What follows from the specification. Only the statements matter for a review, not the proofs.
 
 use crate::{lemmas::*, spec::*};
+use alloy_primitives::Address;
 use vstd::prelude::*;
 
 verus! {
 
 /// Every pool a [PoolCore](crate::PoolCore) can be in satisfies this, by [PoolCore::is_consistent](crate::PoolCore::is_consistent).
-pub open spec fn is_consistent<SequenceId, Address, T>(pool: Pool<SequenceId, Address, T>) -> bool {
+pub open spec fn is_consistent<SequenceId, T>(pool: Pool<SequenceId, T>) -> bool {
     &&& forall|a: TxKey<SequenceId>, b: TxKey<SequenceId>| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
         && pool.txs[a].id == pool.txs[b].id ==> a == b
     &&& forall|lane: SequenceId, nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(lane, nonce))
@@ -18,8 +19,8 @@ pub open spec fn is_consistent<SequenceId, Address, T>(pool: Pool<SequenceId, Ad
 // Eviction
 
 /// Evicting a pending transaction never leaves another one queued, or the other way around.
-pub proof fn eviction_strands_nothing<SequenceId, Address, T>(
-    pool: Pool<SequenceId, Address, T>,
+pub proof fn eviction_strands_nothing<SequenceId, T>(
+    pool: Pool<SequenceId, T>,
     pending: bool,
     key: TxKey<SequenceId>,
 )
@@ -57,7 +58,7 @@ pub proof fn eviction_strands_nothing<SequenceId, Address, T>(
 }
 
 /// Discarding brings both subpools within their limits.
-pub proof fn discard_fits<SequenceId, Address, T>(pool: Pool<SequenceId, Address, T>)
+pub proof fn discard_fits<SequenceId, T>(pool: Pool<SequenceId, T>)
     requires
         is_consistent(pool),
     ensures
@@ -70,7 +71,7 @@ pub proof fn discard_fits<SequenceId, Address, T>(pool: Pool<SequenceId, Address
 
 /// So both subpools are always within their limits: an empty pool is, every operation that adds or
 /// queues transactions ends with a discard, and what is over doesn't depend on the base fee.
-pub proof fn base_fee_keeps_limits<SequenceId, Address, T>(pool: Pool<SequenceId, Address, T>, base_fee: u64, pending: bool)
+pub proof fn base_fee_keeps_limits<SequenceId, T>(pool: Pool<SequenceId, T>, base_fee: u64, pending: bool)
     ensures
         pool.set_base_fee(base_fee).is_over(pending) == pool.is_over(pending),
 {
@@ -80,8 +81,8 @@ pub proof fn base_fee_keeps_limits<SequenceId, Address, T>(pool: Pool<SequenceId
 // Building a block
 
 /// After a transaction of a lane, only the one with the next nonce can be taken from it.
-pub proof fn take_follows_nonces<SequenceId, Address, T>(
-    candidates: Candidates<SequenceId, Address, T>,
+pub proof fn take_follows_nonces<SequenceId, T>(
+    candidates: Candidates<SequenceId, T>,
     lane: SequenceId,
     nonce: u64,
     next: u64,
@@ -95,9 +96,9 @@ pub proof fn take_follows_nonces<SequenceId, Address, T>(
 }
 
 /// Adding a transaction never changes the next nonce of a lane that was taken from or skipped.
-pub proof fn add_keeps_nonces<SequenceId, Address, T>(
-    candidates: Candidates<SequenceId, Address, T>,
-    stored: Stored<SequenceId, Address, T>,
+pub proof fn add_keeps_nonces<SequenceId, T>(
+    candidates: Candidates<SequenceId, T>,
+    stored: Stored<SequenceId, T>,
     pool_nonce: u64,
     lane: SequenceId,
 )
@@ -113,11 +114,11 @@ pub proof fn add_keeps_nonces<SequenceId, Address, T>(
 // Adding
 
 /// No authority is ever over its limit.
-pub proof fn add_respects_authorities<SequenceId, Address, T>(
-    pool: Pool<SequenceId, Address, T>,
+pub proof fn add_respects_authorities<SequenceId, T>(
+    pool: Pool<SequenceId, T>,
     lane: SequenceId,
     nonce: u64,
-    tx: Tx<Address, T>,
+    tx: Tx<T>,
     state_nonce: u64,
 )
     requires
@@ -134,10 +135,10 @@ pub proof fn add_respects_authorities<SequenceId, Address, T>(
     }
 }
 
-pub proof fn add_unordered_respects_authorities<SequenceId, Address, T>(
-    pool: Pool<SequenceId, Address, T>,
+pub proof fn add_unordered_respects_authorities<SequenceId, T>(
+    pool: Pool<SequenceId, T>,
     id: SequenceId,
-    tx: Tx<Address, T>,
+    tx: Tx<T>,
 )
     requires
         respects_authorities(pool),
@@ -151,7 +152,7 @@ pub proof fn add_unordered_respects_authorities<SequenceId, Address, T>(
     }
 }
 
-pub open spec fn respects_authorities<SequenceId, Address, T>(pool: Pool<SequenceId, Address, T>) -> bool {
+pub open spec fn respects_authorities<SequenceId, T>(pool: Pool<SequenceId, T>) -> bool {
     forall|a: Address| #[trigger] pool.named_by(a).len() <= pool.limits.max_txs_per_authority
 }
 

@@ -23,7 +23,7 @@ use tempo_precompiles::{NONCE_PRECOMPILE_ADDRESS, nonce::NonceManager};
 use tokio::sync::broadcast;
 
 type ValidTx = Arc<ValidPoolTransaction<TempoPooledTransaction>>;
-type Stored = tempo_pool_core::Stored<NonceId, Address, ValidTx>;
+type Stored = tempo_pool_core::Stored<NonceId, ValidTx>;
 type StateUpdateResult = (Vec<ValidTx>, Vec<ValidTx>, Vec<ValidTx>);
 
 /// A sub-pool that keeps track of 2D nonce transactions.
@@ -43,14 +43,7 @@ type StateUpdateResult = (Vec<ValidTx>, Vec<ValidTx>, Vec<ValidTx>);
 #[derive(Debug)]
 pub struct AA2dPool {
     /// Holds the transactions and decides which are pending, evicted, rejected or next in a block.
-    core: PoolCore<
-        NonceId,
-        Address,
-        ValidTx,
-        DefaultHashBuilder,
-        FbBuildHasher<20>,
-        FbBuildHasher<32>,
-    >,
+    core: PoolCore<NonceId, ValidTx, DefaultHashBuilder, FbBuildHasher<20>, FbBuildHasher<32>>,
     /// Metrics for tracking pool statistics
     metrics: AA2dPoolMetrics,
     /// Used to broadcast new pending transactions to active [`BestAA2dTransactions`] iterators.
@@ -343,7 +336,7 @@ impl AA2dPool {
         tx_hash: &TxHash,
     ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
         self.core
-            .get_by_hash(&core_hash(tx_hash))
+            .get_by_hash(tx_hash)
             .map(|tx| transaction_of(tx).clone())
     }
 
@@ -381,7 +374,7 @@ impl AA2dPool {
         for tx_hash in tx_hashes {
             let Some(tx) = self
                 .core
-                .get_by_hash(&core_hash(tx_hash))
+                .get_by_hash(tx_hash)
                 .map(|tx| transaction_of(tx))
                 .filter(|tx| tx.propagate)
             else {
@@ -416,9 +409,7 @@ impl AA2dPool {
     where
         I: Iterator<Item = &'a TxHash> + 'a,
     {
-        let removed = self
-            .core
-            .remove(&tx_hashes.map(core_hash).collect::<Vec<_>>());
+        let removed = self.core.remove(&tx_hashes.copied().collect::<Vec<_>>());
         if !removed.evicted.is_empty() {
             self.metrics.inc_removed(removed.evicted.len());
         }
@@ -438,7 +429,7 @@ impl AA2dPool {
     {
         let mut all = Vec::new();
         for hash in hashes {
-            match self.core.get_by_hash(&core_hash(hash)).map(|tx| tx.key) {
+            match self.core.get_by_hash(hash).map(|tx| tx.key) {
                 // From the back, so that no removal moves the ones after it.
                 Some(TxKey::Lane(id, nonce)) => all.extend(
                     self.core
@@ -474,7 +465,7 @@ impl AA2dPool {
 
     /// Returns `true` if the transaction with the given hash is already included in this pool.
     pub(crate) fn contains(&self, tx_hash: &TxHash) -> bool {
-        self.core.get_by_hash(&core_hash(tx_hash)).is_some()
+        self.core.get_by_hash(tx_hash).is_some()
     }
 
     fn pooled(&self) -> impl Iterator<Item = &ValidTx> {
@@ -544,7 +535,7 @@ impl AA2dPool {
                 sizes[i] += tx.transaction.size();
 
                 assert_eq!(self.core.is_pending(&stored.key), pending);
-                let by_hash = self.core.get_by_hash(&core_hash(tx.hash())).unwrap();
+                let by_hash = self.core.get_by_hash(tx.hash()).unwrap();
                 assert!(std::ptr::eq(&**by_hash, stored));
                 match stored.key {
                     TxKey::Lane(id, nonce) => {
@@ -655,20 +646,16 @@ impl AA2dPoolConfig {
 }
 
 /// The transaction with what `core` needs to know about it.
-fn core_tx(transaction: ValidTx) -> Tx<Address, ValidTx> {
+fn core_tx(transaction: ValidTx) -> Tx<ValidTx> {
     let tx = &transaction.transaction;
     Tx {
-        hash: core_hash(transaction.hash()),
+        hash: *transaction.hash(),
         size: tx.size() as u64,
         max_fee: tx.max_fee_per_gas(),
         max_priority_fee: tx.max_priority_fee_per_gas().unwrap_or(u128::MAX),
         authorities: tx.authorities(),
         payload: transaction,
     }
-}
-
-fn core_hash(hash: &TxHash) -> tempo_pool_core::TxHash {
-    tempo_pool_core::TxHash(hash.0)
 }
 
 fn transaction_of(stored: &Stored) -> &ValidTx {
@@ -682,7 +669,7 @@ fn transactions_of(txs: &[Arc<Stored>]) -> impl Iterator<Item = ValidTx> + '_ {
 fn rejection(
     transaction: &ValidPoolTransaction<TempoPooledTransaction>,
     on_chain_nonce: u64,
-    reject: Reject<Address>,
+    reject: Reject,
 ) -> PoolError {
     let kind = match reject {
         Reject::AlreadyImported => PoolErrorKind::AlreadyImported,
@@ -714,7 +701,7 @@ struct NewPending {
 /// The pending transactions, best first, with the ones that become pending while iterating.
 #[derive(Debug)]
 pub(crate) struct BestAA2dTransactions {
-    best: Best<NonceId, Address, ValidTx, DefaultHashBuilder>,
+    best: Best<NonceId, ValidTx, DefaultHashBuilder>,
     /// At most this many transactions are left, not counting unread new ones.
     remaining: usize,
     /// Live feed of new pending transactions arriving after this iterator was created.

@@ -20,20 +20,20 @@ verus! {
 
 broadcast use {group_btree_axioms, group_hash_axioms, group_laws_cmp, group_laws_eq};
 
-pub struct Listed<SequenceId, Address, T> {
+pub struct Listed<SequenceId, T> {
     pub tip: u64,
     pub id: u64,
-    pub stored: Arc<Stored<SequenceId, Address, T>>,
+    pub stored: Arc<Stored<SequenceId, T>>,
     /// It had its lane's next nonce in the pool, or has no lane.
     pub ready: bool,
 }
 
-impl<SequenceId, Address, T> Listed<SequenceId, Address, T> {
+impl<SequenceId, T> Listed<SequenceId, T> {
     pub open spec fn key(self) -> TxKey<SequenceId> {
         self.stored.key
     }
 
-    pub open spec fn pooled(self) -> PooledTx<Address, T> {
+    pub open spec fn pooled(self) -> PooledTx<T> {
         self.stored.pooled
     }
 }
@@ -47,33 +47,33 @@ pub enum Next {
     Never,
 }
 
-pub struct Turn<SequenceId, Address, T> {
+pub struct Turn<SequenceId, T> {
     pub next: Next,
     /// What came up before its turn or was added since, by nonce. It overrides `sorted`, also
     /// where it is None: that transaction is gone.
-    pub waiting: BTreeMap<u64, Option<Arc<Stored<SequenceId, Address, T>>>>,
+    pub waiting: BTreeMap<u64, Option<Arc<Stored<SequenceId, T>>>>,
 }
 
 /// The pool's pending transactions, handed out best first and in nonce order within a lane.
 #[verifier::reject_recursive_types(SequenceId)]
 #[verifier::reject_recursive_types(S)]
-pub struct Best<SequenceId, Address, T, S> {
+pub struct Best<SequenceId, T, S> {
     /// The pool's order, best last. Transactions that aren't ready are only sorted out when they
     /// come up.
-    sorted: Vec<Listed<SequenceId, Address, T>>,
+    sorted: Vec<Listed<SequenceId, T>>,
     /// What became ready since, best first.
-    unlocked: BTreeMap<Place, Arc<Stored<SequenceId, Address, T>>>,
-    lanes: HashMap<SequenceId, Turn<SequenceId, Address, T>, S>,
+    unlocked: BTreeMap<Place, Arc<Stored<SequenceId, T>>>,
+    lanes: HashMap<SequenceId, Turn<SequenceId, T>, S>,
     /// The unordered transactions added since, with their place in unlocked until they are taken.
     /// It overrides sorted.
     added: HashMap<SequenceId, Option<Place>, S>,
     base_fee: u64,
     last_tip: Option<u64>,
-    model: Ghost<Candidates<SequenceId, Address, T>>,
+    model: Ghost<Candidates<SequenceId, T>>,
 }
 
-impl<SequenceId, Address, T, S> View for Best<SequenceId, Address, T, S> {
-    type V = Candidates<SequenceId, Address, T>;
+impl<SequenceId, T, S> View for Best<SequenceId, T, S> {
+    type V = Candidates<SequenceId, T>;
 
     closed spec fn view(&self) -> Self::V {
         self.model@
@@ -82,46 +82,46 @@ impl<SequenceId, Address, T, S> View for Best<SequenceId, Address, T, S> {
 
 type Place = (u64, u64);
 
-type Unlocked<SequenceId, Address, T> = Map<Place, Arc<Stored<SequenceId, Address, T>>>;
+type Unlocked<SequenceId, T> = Map<Place, Arc<Stored<SequenceId, T>>>;
 
-type Waiting<SequenceId, Address, T> = Map<u64, Option<Arc<Stored<SequenceId, Address, T>>>>;
+type Waiting<SequenceId, T> = Map<u64, Option<Arc<Stored<SequenceId, T>>>>;
 
 type Places<SequenceId> = Map<SequenceId, Option<Place>>;
 
-type Turns<SequenceId, Address, T> = Map<SequenceId, Turn<SequenceId, Address, T>>;
+type Turns<SequenceId, T> = Map<SequenceId, Turn<SequenceId, T>>;
 
-spec fn place_in<Address, T>(tx: PooledTx<Address, T>, base_fee: u64) -> Option<Place> {
+spec fn place_in<T>(tx: PooledTx<T>, base_fee: u64) -> Option<Place> {
     match tip_of(tx, base_fee) {
         Some(tip) => Some(((u64::MAX - tip) as u64, tx.id)),
         None => None,
     }
 }
 
-spec fn inner<SequenceId, Address, T>(stored: Arc<Stored<SequenceId, Address, T>>) -> Stored<SequenceId, Address, T> {
+spec fn inner<SequenceId, T>(stored: Arc<Stored<SequenceId, T>>) -> Stored<SequenceId, T> {
     *stored
 }
 
 // The invariant
 
-spec fn next_of<SequenceId, Address, T>(lanes: Turns<SequenceId, Address, T>, l: SequenceId) -> Next {
+spec fn next_of<SequenceId, T>(lanes: Turns<SequenceId, T>, l: SequenceId) -> Next {
     if lanes.contains_key(l) { lanes[l].next } else { Next::Unchanged }
 }
 
-spec fn waiting_of<SequenceId, Address, T>(lanes: Turns<SequenceId, Address, T>, l: SequenceId) -> Waiting<SequenceId, Address, T> {
+spec fn waiting_of<SequenceId, T>(lanes: Turns<SequenceId, T>, l: SequenceId) -> Waiting<SequenceId, T> {
     if lanes.contains_key(l) { lanes[l].waiting@ } else { Map::empty() }
 }
 
-spec fn is_listed<SequenceId, Address, T>(sorted: Seq<Listed<SequenceId, Address, T>>, key: TxKey<SequenceId>) -> bool {
+spec fn is_listed<SequenceId, T>(sorted: Seq<Listed<SequenceId, T>>, key: TxKey<SequenceId>) -> bool {
     exists|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() == key
 }
 
-spec fn is_unlocked<SequenceId, Address, T>(unlocked: Unlocked<SequenceId, Address, T>, key: TxKey<SequenceId>) -> bool {
+spec fn is_unlocked<SequenceId, T>(unlocked: Unlocked<SequenceId, T>, key: TxKey<SequenceId>) -> bool {
     exists|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].key == key
 }
 
 /// The next nonce to take from the lane.
-spec fn is_next<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
+spec fn is_next<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
     l: SequenceId,
     next: Next,
 ) -> bool {
@@ -133,11 +133,11 @@ spec fn is_next<SequenceId, Address, T>(
 }
 
 /// The waiting transactions of a lane that can still be taken are the ones in the model.
-spec fn is_waiting<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
+spec fn is_waiting<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
     l: SequenceId,
     next: Next,
-    waiting: Waiting<SequenceId, Address, T>,
+    waiting: Waiting<SequenceId, T>,
     n: u64,
 ) -> bool {
     let key = TxKey::Lane(l, n);
@@ -158,11 +158,11 @@ spec fn is_live(next: Next, n: u64) -> bool {
 }
 
 /// A listed transaction of a lane is still in the model, unless the lane's turn says otherwise.
-spec fn is_current<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
-    listed: Listed<SequenceId, Address, T>,
+spec fn is_current<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
+    listed: Listed<SequenceId, T>,
     next: Next,
-    waiting: Waiting<SequenceId, Address, T>,
+    waiting: Waiting<SequenceId, T>,
 ) -> bool {
     let n = listed.key()->Lane_1;
     is_live(next, n) ==> {
@@ -171,11 +171,11 @@ spec fn is_current<SequenceId, Address, T>(
     }
 }
 
-spec fn lane_agrees<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
-    sorted: Seq<Listed<SequenceId, Address, T>>,
-    unlocked: Unlocked<SequenceId, Address, T>,
-    lanes: Turns<SequenceId, Address, T>,
+spec fn lane_agrees<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
+    sorted: Seq<Listed<SequenceId, T>>,
+    unlocked: Unlocked<SequenceId, T>,
+    lanes: Turns<SequenceId, T>,
     l: SequenceId,
 ) -> bool {
     let next = next_of(lanes, l);
@@ -201,15 +201,15 @@ spec fn lane_agrees<SequenceId, Address, T>(
 }
 
 /// a is evicted before b, by tip and id.
-spec fn is_below<SequenceId, Address, T>(a: Listed<SequenceId, Address, T>, b: Listed<SequenceId, Address, T>) -> bool {
+spec fn is_below<SequenceId, T>(a: Listed<SequenceId, T>, b: Listed<SequenceId, T>) -> bool {
     a.tip < b.tip || a.tip == b.tip && a.id > b.id
 }
 
-spec fn txs_agree<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
+spec fn txs_agree<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
     added: Places<SequenceId>,
-    sorted: Seq<Listed<SequenceId, Address, T>>,
-    unlocked: Unlocked<SequenceId, Address, T>,
+    sorted: Seq<Listed<SequenceId, T>>,
+    unlocked: Unlocked<SequenceId, T>,
 ) -> bool {
     &&& forall|a: TxKey<SequenceId>, b: TxKey<SequenceId>| #[trigger] model.txs.contains_key(a) && #[trigger] model.txs.contains_key(b)
         && model.txs[a].id == model.txs[b].id ==> a == b
@@ -237,24 +237,24 @@ spec fn txs_agree<SequenceId, Address, T>(
     }
 }
 
-spec fn agrees<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
+spec fn agrees<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
     added: Places<SequenceId>,
-    sorted: Seq<Listed<SequenceId, Address, T>>,
-    unlocked: Unlocked<SequenceId, Address, T>,
-    lanes: Turns<SequenceId, Address, T>,
+    sorted: Seq<Listed<SequenceId, T>>,
+    unlocked: Unlocked<SequenceId, T>,
+    lanes: Turns<SequenceId, T>,
 ) -> bool {
     &&& txs_agree(model, added, sorted, unlocked)
     &&& forall|l: SequenceId| #[trigger] lane_agrees(model, sorted, unlocked, lanes, l)
 }
 
 /// What `unlock` does.
-spec fn with_unlocked<SequenceId, Address, T>(
-    unlocked: Unlocked<SequenceId, Address, T>,
-    waiting: Waiting<SequenceId, Address, T>,
+spec fn with_unlocked<SequenceId, T>(
+    unlocked: Unlocked<SequenceId, T>,
+    waiting: Waiting<SequenceId, T>,
     n: u64,
     base_fee: u64,
-) -> Unlocked<SequenceId, Address, T> {
+) -> Unlocked<SequenceId, T> {
     if waiting.contains_key(n) && waiting[n] is Some && place_in(waiting[n]->0.pooled, base_fee) is Some {
         unlocked.insert(place_in(waiting[n]->0.pooled, base_fee)->0, waiting[n]->0)
     } else {
@@ -263,12 +263,12 @@ spec fn with_unlocked<SequenceId, Address, T>(
 }
 
 /// What `lock` does.
-spec fn without_unlocked<SequenceId, Address, T>(
-    unlocked: Unlocked<SequenceId, Address, T>,
-    waiting: Waiting<SequenceId, Address, T>,
+spec fn without_unlocked<SequenceId, T>(
+    unlocked: Unlocked<SequenceId, T>,
+    waiting: Waiting<SequenceId, T>,
     next: Next,
     base_fee: u64,
-) -> Unlocked<SequenceId, Address, T> {
+) -> Unlocked<SequenceId, T> {
     match next {
         Next::At(n) if waiting.contains_key(n) && waiting[n] is Some && place_in(waiting[n]->0.pooled, base_fee)
             is Some => unlocked.remove(place_in(waiting[n]->0.pooled, base_fee)->0),
@@ -277,7 +277,7 @@ spec fn without_unlocked<SequenceId, Address, T>(
 }
 
 /// Its place in `unlocked`, or None if it can't pay the base fee.
-fn place_of<SequenceId, Address, T>(stored: &Stored<SequenceId, Address, T>, base_fee: u64) -> (place: Option<Place>)
+fn place_of<SequenceId, T>(stored: &Stored<SequenceId, T>, base_fee: u64) -> (place: Option<Place>)
     ensures
         place == place_in(stored.pooled, base_fee),
 {
@@ -289,7 +289,7 @@ fn place_of<SequenceId, Address, T>(stored: &Stored<SequenceId, Address, T>, bas
     }
 }
 
-impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<SequenceId, Address, T, S> {
+impl<SequenceId: Copy + Eq + Hash, T, S: BuildHasher + Default> Best<SequenceId, T, S> {
     pub closed spec fn wf(self) -> bool {
         &&& is_lawful_key::<SequenceId>()
         &&& builds_valid_hashers::<S>()
@@ -305,7 +305,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
     /// The transactions of pending, which is ranked at this base fee. nonces has the next nonce of
     /// each of their lanes.
     pub fn new(
-        pending: &Subpool<SequenceId, Address, T>,
+        pending: &Subpool<SequenceId, T>,
         base_fee: u64,
         Ghost(nonces): Ghost<Map<SequenceId, u64>>,
     ) -> (best: Self)
@@ -334,7 +334,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
         let mut iter = pending.order.iter();
         let ghost entries = iter.remaining();
         let ghost mut done: int = 0;
-        let ghost ranks = entries.map_values(|kv: (&Rank, &Ranked<SequenceId, Address, T>)| *kv.0);
+        let ghost ranks = entries.map_values(|kv: (&Rank, &Ranked<SequenceId, T>)| *kv.0);
         proof {
             pending.lemma_order(base_fee);
         }
@@ -343,7 +343,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
                 iter.obeys_prophetic_iter_laws(),
                 iter.remaining() =~= entries.skip(done),
                 0 <= sorted.len() <= done <= entries.len(),
-                ranks == entries.map_values(|kv: (&Rank, &Ranked<SequenceId, Address, T>)| *kv.0),
+                ranks == entries.map_values(|kv: (&Rank, &Ranked<SequenceId, T>)| *kv.0),
                 forall|i: int, j: int| 0 <= i < j < ranks.len() ==> #[trigger] ranks[i].cmp_spec(&#[trigger] ranks[j]) is Less,
                 forall|i: int| 0 <= i < entries.len() ==> #[trigger] pending.order@.contains_key(*entries[i].0)
                     && pending.order@[*entries[i].0] == *entries[i].1,
@@ -437,7 +437,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
     }
 
     /// Takes the best transaction that can execute next.
-    pub fn next(&mut self) -> (best: Option<Arc<Stored<SequenceId, Address, T>>>)
+    pub fn next(&mut self) -> (best: Option<Arc<Stored<SequenceId, T>>>)
         requires
             old(self).wf(),
         ensures
@@ -603,7 +603,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
     {
         let mut iter = self.unlocked.iter();
         let ghost entries = iter.remaining();
-        let ghost places = entries.map_values(|kv: (&Place, &Arc<Stored<SequenceId, Address, T>>)| *kv.0);
+        let ghost places = entries.map_values(|kv: (&Place, &Arc<Stored<SequenceId, T>>)| *kv.0);
         match iter.next() {
             Some((place, _)) => {
                 proof {
@@ -630,7 +630,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
     }
 
     /// Moves the lane past this nonce, which unlocks the next one.
-    fn advance(&mut self, l: SequenceId, mut turn: Turn<SequenceId, Address, T>, nonce: u64)
+    fn advance(&mut self, l: SequenceId, mut turn: Turn<SequenceId, T>, nonce: u64)
         requires
             is_lawful_key::<SequenceId>(),
             builds_valid_hashers::<S>(),
@@ -659,7 +659,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
         self.lanes.insert(l, turn);
     }
 
-    fn unlock(&mut self, turn: &Turn<SequenceId, Address, T>, nonce: u64)
+    fn unlock(&mut self, turn: &Turn<SequenceId, T>, nonce: u64)
         requires
             btree_map_inv(&old(self).unlocked),
             btree_map_inv(&turn.waiting),
@@ -702,7 +702,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
     }
 
     /// Undoes `unlock`.
-    fn lock(&mut self, turn: &Turn<SequenceId, Address, T>)
+    fn lock(&mut self, turn: &Turn<SequenceId, T>)
         requires
             btree_map_inv(&old(self).unlocked),
             btree_map_inv(&turn.waiting),
@@ -727,7 +727,7 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
 
     /// Adds a transaction that became pending since. `next` is the next nonce of its lane in the
     /// pool.
-    pub fn add(&mut self, stored: Arc<Stored<SequenceId, Address, T>>, next: u64)
+    pub fn add(&mut self, stored: Arc<Stored<SequenceId, T>>, next: u64)
         requires
             old(self).wf(),
             forall|key: TxKey<SequenceId>| #[trigger] old(self)@.txs.contains_key(key) && key != stored.key
@@ -805,10 +805,10 @@ impl<SequenceId: Copy + Eq + Hash, Address, T, S: BuildHasher + Default> Best<Se
 }
 
 /// The entry of pending, as listed.
-spec fn is_copy<SequenceId, Address, T>(
-    listed: Listed<SequenceId, Address, T>,
+spec fn is_copy<SequenceId, T>(
+    listed: Listed<SequenceId, T>,
     rank: Rank,
-    ranked: Ranked<SequenceId, Address, T>,
+    ranked: Ranked<SequenceId, T>,
 ) -> bool {
     &&& rank.0 == Some(listed.tip)
     &&& listed.id == u64::MAX - rank.1
@@ -821,12 +821,12 @@ spec fn after(nonce: u64) -> Next {
 }
 
 /// A transaction that can be taken now is where `next` looks for it.
-proof fn lemma_located<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
+proof fn lemma_located<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
     added: Places<SequenceId>,
-    sorted: Seq<Listed<SequenceId, Address, T>>,
-    unlocked: Unlocked<SequenceId, Address, T>,
-    lanes: Turns<SequenceId, Address, T>,
+    sorted: Seq<Listed<SequenceId, T>>,
+    unlocked: Unlocked<SequenceId, T>,
+    lanes: Turns<SequenceId, T>,
     key: TxKey<SequenceId>,
 )
     requires
@@ -862,12 +862,12 @@ proof fn lemma_located<SequenceId, Address, T>(
 }
 
 /// A ready transaction is the best one if everything it is compared with ranks below it.
-proof fn lemma_best<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
+proof fn lemma_best<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
     added: Places<SequenceId>,
-    sorted: Seq<Listed<SequenceId, Address, T>>,
-    unlocked: Unlocked<SequenceId, Address, T>,
-    lanes: Turns<SequenceId, Address, T>,
+    sorted: Seq<Listed<SequenceId, T>>,
+    unlocked: Unlocked<SequenceId, T>,
+    lanes: Turns<SequenceId, T>,
     key: TxKey<SequenceId>,
 )
     requires
@@ -896,15 +896,15 @@ proof fn lemma_best<SequenceId, Address, T>(
 }
 
 /// An operation on one lane, or on none, leaves the others alone.
-proof fn lemma_untouched<SequenceId, Address, T>(
-    before: Candidates<SequenceId, Address, T>,
-    after: Candidates<SequenceId, Address, T>,
-    sorted: Seq<Listed<SequenceId, Address, T>>,
-    sorted_after: Seq<Listed<SequenceId, Address, T>>,
-    unlocked: Unlocked<SequenceId, Address, T>,
-    unlocked_after: Unlocked<SequenceId, Address, T>,
-    lanes: Turns<SequenceId, Address, T>,
-    lanes_after: Turns<SequenceId, Address, T>,
+proof fn lemma_untouched<SequenceId, T>(
+    before: Candidates<SequenceId, T>,
+    after: Candidates<SequenceId, T>,
+    sorted: Seq<Listed<SequenceId, T>>,
+    sorted_after: Seq<Listed<SequenceId, T>>,
+    unlocked: Unlocked<SequenceId, T>,
+    unlocked_after: Unlocked<SequenceId, T>,
+    lanes: Turns<SequenceId, T>,
+    lanes_after: Turns<SequenceId, T>,
     l: SequenceId,
 )
     requires
@@ -970,13 +970,13 @@ proof fn lemma_untouched<SequenceId, Address, T>(
 }
 
 /// The last listed transaction waits for its turn, or is dropped if it was overridden.
-proof fn lemma_deferred<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
+proof fn lemma_deferred<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
     added: Places<SequenceId>,
-    sorted: Seq<Listed<SequenceId, Address, T>>,
-    unlocked: Unlocked<SequenceId, Address, T>,
-    lanes: Turns<SequenceId, Address, T>,
-    lanes_after: Turns<SequenceId, Address, T>,
+    sorted: Seq<Listed<SequenceId, T>>,
+    unlocked: Unlocked<SequenceId, T>,
+    lanes: Turns<SequenceId, T>,
+    lanes_after: Turns<SequenceId, T>,
     l: SequenceId,
     nonce: u64,
 )
@@ -1054,12 +1054,12 @@ proof fn lemma_deferred<SequenceId, Address, T>(
 }
 
 /// The last listed transaction was added again since, so it is dropped.
-proof fn lemma_overridden<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
+proof fn lemma_overridden<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
     added: Places<SequenceId>,
-    sorted: Seq<Listed<SequenceId, Address, T>>,
-    unlocked: Unlocked<SequenceId, Address, T>,
-    lanes: Turns<SequenceId, Address, T>,
+    sorted: Seq<Listed<SequenceId, T>>,
+    unlocked: Unlocked<SequenceId, T>,
+    lanes: Turns<SequenceId, T>,
 )
     requires
         agrees(model, added, sorted, unlocked, lanes),
@@ -1085,18 +1085,18 @@ proof fn lemma_overridden<SequenceId, Address, T>(
 
 /// A ready transaction is taken, from `sorted` or from `unlocked`, and its lane advanced.
 #[verifier::spinoff_prover]
-proof fn lemma_taken<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
+proof fn lemma_taken<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
     added: Places<SequenceId>,
     added_after: Places<SequenceId>,
-    sorted: Seq<Listed<SequenceId, Address, T>>,
-    sorted_after: Seq<Listed<SequenceId, Address, T>>,
-    unlocked: Unlocked<SequenceId, Address, T>,
-    rest: Unlocked<SequenceId, Address, T>,
-    unlocked_after: Unlocked<SequenceId, Address, T>,
-    lanes: Turns<SequenceId, Address, T>,
-    lanes_after: Turns<SequenceId, Address, T>,
-    stored: Stored<SequenceId, Address, T>,
+    sorted: Seq<Listed<SequenceId, T>>,
+    sorted_after: Seq<Listed<SequenceId, T>>,
+    unlocked: Unlocked<SequenceId, T>,
+    rest: Unlocked<SequenceId, T>,
+    unlocked_after: Unlocked<SequenceId, T>,
+    lanes: Turns<SequenceId, T>,
+    lanes_after: Turns<SequenceId, T>,
+    stored: Stored<SequenceId, T>,
 )
     requires
         agrees(model, added, sorted, unlocked, lanes),
@@ -1210,17 +1210,17 @@ spec fn is_taken<SequenceId>(
     }
 }
 
-proof fn lemma_taken_txs<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
+proof fn lemma_taken_txs<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
     added: Places<SequenceId>,
     added_after: Places<SequenceId>,
-    sorted: Seq<Listed<SequenceId, Address, T>>,
-    sorted_after: Seq<Listed<SequenceId, Address, T>>,
-    unlocked: Unlocked<SequenceId, Address, T>,
-    rest: Unlocked<SequenceId, Address, T>,
-    unlocked_after: Unlocked<SequenceId, Address, T>,
-    lanes: Turns<SequenceId, Address, T>,
-    stored: Stored<SequenceId, Address, T>,
+    sorted: Seq<Listed<SequenceId, T>>,
+    sorted_after: Seq<Listed<SequenceId, T>>,
+    unlocked: Unlocked<SequenceId, T>,
+    rest: Unlocked<SequenceId, T>,
+    unlocked_after: Unlocked<SequenceId, T>,
+    lanes: Turns<SequenceId, T>,
+    stored: Stored<SequenceId, T>,
 )
     requires
         txs_agree(model, added, sorted, unlocked),
@@ -1234,7 +1234,7 @@ proof fn lemma_taken_txs<SequenceId, Address, T>(
         forall|place: Place| #[trigger] rest.contains_key(place) ==> unlocked.contains_key(place) && rest[place]
             == unlocked[place] && rest[place].key != stored.key,
         forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].key != stored.key ==> rest.contains_key(place),
-        unlocked_after == rest || exists|place: Place, unlocks: Arc<Stored<SequenceId, Address, T>>|
+        unlocked_after == rest || exists|place: Place, unlocks: Arc<Stored<SequenceId, T>>|
             {
                 &&& unlocked_after == #[trigger] rest.insert(place, unlocks)
                 &&& !rest.contains_key(place)
@@ -1293,21 +1293,21 @@ proof fn lemma_taken_txs<SequenceId, Address, T>(
     }
 }
 
-proof fn lemma_skipped<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
+proof fn lemma_skipped<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
     added: Places<SequenceId>,
-    sorted: Seq<Listed<SequenceId, Address, T>>,
-    unlocked: Unlocked<SequenceId, Address, T>,
-    unlocked_after: Unlocked<SequenceId, Address, T>,
-    lanes: Turns<SequenceId, Address, T>,
-    lanes_after: Turns<SequenceId, Address, T>,
+    sorted: Seq<Listed<SequenceId, T>>,
+    unlocked: Unlocked<SequenceId, T>,
+    unlocked_after: Unlocked<SequenceId, T>,
+    lanes: Turns<SequenceId, T>,
+    lanes_after: Turns<SequenceId, T>,
     l: SequenceId,
 )
     requires
         agrees(model, added, sorted, unlocked, lanes),
         lanes_after == lanes.insert(l, lanes_after[l]),
         lanes_after[l].next is Never,
-        lanes_after[l].waiting@ == Waiting::<SequenceId, Address, T>::empty(),
+        lanes_after[l].waiting@ == Waiting::<SequenceId, T>::empty(),
         unlocked_after == without_unlocked(unlocked, waiting_of(lanes, l), next_of(lanes, l), model.base_fee),
     ensures
         agrees(model.skip(l), added, sorted, unlocked_after, lanes_after),
@@ -1324,13 +1324,13 @@ proof fn lemma_skipped<SequenceId, Address, T>(
 }
 
 /// An operation on a lane leaves the unordered transactions alone.
-proof fn lemma_unordered_kept<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
-    after: Candidates<SequenceId, Address, T>,
+proof fn lemma_unordered_kept<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
+    after: Candidates<SequenceId, T>,
     added: Places<SequenceId>,
-    sorted: Seq<Listed<SequenceId, Address, T>>,
-    unlocked: Unlocked<SequenceId, Address, T>,
-    unlocked_after: Unlocked<SequenceId, Address, T>,
+    sorted: Seq<Listed<SequenceId, T>>,
+    unlocked: Unlocked<SequenceId, T>,
+    unlocked_after: Unlocked<SequenceId, T>,
     l: SequenceId,
 )
     requires
@@ -1380,13 +1380,13 @@ proof fn lemma_unordered_kept<SequenceId, Address, T>(
 }
 
 /// Locking a lane removes its transaction from `unlocked`, and no other.
-proof fn lemma_locked<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
+proof fn lemma_locked<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
     added: Places<SequenceId>,
-    sorted: Seq<Listed<SequenceId, Address, T>>,
-    unlocked: Unlocked<SequenceId, Address, T>,
-    locked: Unlocked<SequenceId, Address, T>,
-    lanes: Turns<SequenceId, Address, T>,
+    sorted: Seq<Listed<SequenceId, T>>,
+    unlocked: Unlocked<SequenceId, T>,
+    locked: Unlocked<SequenceId, T>,
+    lanes: Turns<SequenceId, T>,
     l: SequenceId,
 )
     requires
@@ -1422,14 +1422,14 @@ proof fn lemma_locked<SequenceId, Address, T>(
 }
 
 /// A lane takes the pool's nonce, which unlocks the transaction with it.
-proof fn lemma_known<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
+proof fn lemma_known<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
     added: Places<SequenceId>,
-    sorted: Seq<Listed<SequenceId, Address, T>>,
-    unlocked: Unlocked<SequenceId, Address, T>,
-    unlocked_after: Unlocked<SequenceId, Address, T>,
-    lanes: Turns<SequenceId, Address, T>,
-    lanes_after: Turns<SequenceId, Address, T>,
+    sorted: Seq<Listed<SequenceId, T>>,
+    unlocked: Unlocked<SequenceId, T>,
+    unlocked_after: Unlocked<SequenceId, T>,
+    lanes: Turns<SequenceId, T>,
+    lanes_after: Turns<SequenceId, T>,
     l: SequenceId,
     next: u64,
 )
@@ -1484,18 +1484,18 @@ proof fn lemma_known<SequenceId, Address, T>(
 
 /// A transaction is added to a lane whose next nonce is settled.
 #[verifier::spinoff_prover]
-proof fn lemma_added<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
+proof fn lemma_added<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
     added: Places<SequenceId>,
-    result: Candidates<SequenceId, Address, T>,
-    sorted: Seq<Listed<SequenceId, Address, T>>,
-    unlocked: Unlocked<SequenceId, Address, T>,
-    unlocked_after: Unlocked<SequenceId, Address, T>,
-    lanes: Turns<SequenceId, Address, T>,
-    lanes_after: Turns<SequenceId, Address, T>,
+    result: Candidates<SequenceId, T>,
+    sorted: Seq<Listed<SequenceId, T>>,
+    unlocked: Unlocked<SequenceId, T>,
+    unlocked_after: Unlocked<SequenceId, T>,
+    lanes: Turns<SequenceId, T>,
+    lanes_after: Turns<SequenceId, T>,
     l: SequenceId,
     nonce: u64,
-    stored: Stored<SequenceId, Address, T>,
+    stored: Stored<SequenceId, T>,
 )
     requires
         agrees(model, added, sorted, unlocked, lanes),
@@ -1596,16 +1596,16 @@ proof fn lemma_added<SequenceId, Address, T>(
     }
 }
 
-proof fn lemma_added_unordered<SequenceId, Address, T>(
-    model: Candidates<SequenceId, Address, T>,
+proof fn lemma_added_unordered<SequenceId, T>(
+    model: Candidates<SequenceId, T>,
     added: Places<SequenceId>,
     added_after: Places<SequenceId>,
-    sorted: Seq<Listed<SequenceId, Address, T>>,
-    unlocked: Unlocked<SequenceId, Address, T>,
-    unlocked_after: Unlocked<SequenceId, Address, T>,
-    lanes: Turns<SequenceId, Address, T>,
+    sorted: Seq<Listed<SequenceId, T>>,
+    unlocked: Unlocked<SequenceId, T>,
+    unlocked_after: Unlocked<SequenceId, T>,
+    lanes: Turns<SequenceId, T>,
     id: SequenceId,
-    stored: Stored<SequenceId, Address, T>,
+    stored: Stored<SequenceId, T>,
     next: u64,
 )
     requires

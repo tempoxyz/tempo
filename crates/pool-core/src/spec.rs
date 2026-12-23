@@ -8,9 +8,10 @@
 //! Each [PoolCore](crate::PoolCore) operation is proved to do what the function of the same name
 //! here says. properties.rs has what is proved about the definitions themselves.
 //!
-//! `SequenceId` and `Address` are type parameters: the rules only compare them. `T` is the
-//! transaction itself, which the rules never look at.
+//! `SequenceId` is a type parameter: the rules only compare it. `T` is the transaction itself, which
+//! the rules never look at.
 
+use alloy_primitives::{Address, B256};
 use std::sync::Arc;
 use vstd::prelude::*;
 
@@ -33,13 +34,10 @@ pub struct SubPoolLimit {
     pub max_size: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct TxHash(pub [u8; 32]);
-
 /// What the pool knows about a transaction.
 #[derive(Debug)]
-pub struct Tx<Address, T> {
-    pub hash: TxHash,
+pub struct Tx<T> {
+    pub hash: B256,
     /// In-memory size in bytes.
     pub size: u64,
     pub max_fee: u128,
@@ -60,7 +58,7 @@ pub enum TxKey<SequenceId> {
 }
 
 /// Why a transaction is turned away.
-pub enum Reject<Address> {
+pub enum Reject {
     /// The pool has a transaction with its hash, or an unordered one of its sequence.
     AlreadyImported,
     /// Its nonce is already used on chain.
@@ -75,21 +73,21 @@ pub enum Reject<Address> {
 }
 
 #[derive(Debug)]
-pub struct PooledTx<Address, T> {
-    pub tx: Tx<Address, T>,
+pub struct PooledTx<T> {
+    pub tx: Tx<T>,
     /// Counts up with each submission.
     pub id: u64,
 }
 
 /// A transaction as the operations return it, with its place in the pool.
 #[derive(Debug)]
-pub struct Stored<SequenceId, Address, T> {
+pub struct Stored<SequenceId, T> {
     pub key: TxKey<SequenceId>,
-    pub pooled: PooledTx<Address, T>,
+    pub pooled: PooledTx<T>,
 }
 
-pub ghost struct Pool<SequenceId, Address, T> {
-    pub txs: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
+pub ghost struct Pool<SequenceId, T> {
+    pub txs: Map<TxKey<SequenceId>, PooledTx<T>>,
     /// The next nonce to execute, for each lane that has transactions.
     pub nonces: Map<SequenceId, u64>,
     pub base_fee: u64,
@@ -99,7 +97,7 @@ pub ghost struct Pool<SequenceId, Address, T> {
 
 // Pending and queued
 
-impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
+impl<SequenceId, T> Pool<SequenceId, T> {
     /// No nonce is missing between the lane's next one and this transaction.
     pub open spec fn is_pending(self, key: TxKey<SequenceId>) -> bool {
         match key {
@@ -122,7 +120,7 @@ impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
         self.txs.dom().filter(|key: TxKey<SequenceId>| key matches TxKey::Lane(l, _) && l == lane)
     }
 
-    pub open spec fn has_hash(self, hash: TxHash) -> bool {
+    pub open spec fn has_hash(self, hash: B256) -> bool {
         exists|key: TxKey<SequenceId>| #[trigger] self.txs.contains_key(key) && self.txs[key].tx.hash == hash
     }
 
@@ -132,17 +130,17 @@ impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
 }
 
 /// A transaction without a separate priority fee offers the whole fee.
-pub open spec fn priority_fee<Address, T>(tx: Tx<Address, T>) -> u128 {
+pub open spec fn priority_fee<T>(tx: Tx<T>) -> u128 {
     if tx.max_fee < tx.max_priority_fee { tx.max_fee } else { tx.max_priority_fee }
 }
 
-pub open spec fn names<Address, T>(tx: Tx<Address, T>, authority: Address) -> bool {
+pub open spec fn names<T>(tx: Tx<T>, authority: Address) -> bool {
     tx.authorities@.contains(Some(authority))
 }
 
 // Changing the state
 
-impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
+impl<SequenceId, T> Pool<SequenceId, T> {
     pub open spec fn empty(limits: Limits) -> Self {
         Pool { txs: Map::empty(), nonces: Map::empty(), base_fee: 0, next_id: 0, limits }
     }
@@ -159,7 +157,7 @@ impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
         }
     }
 
-    pub open spec fn with(self, key: TxKey<SequenceId>, tx: Tx<Address, T>) -> Self {
+    pub open spec fn with(self, key: TxKey<SequenceId>, tx: Tx<T>) -> Self {
         Pool {
             txs: self.txs.insert(key, PooledTx { tx, id: self.next_id }),
             next_id: (self.next_id + 1) as u64,
@@ -170,13 +168,13 @@ impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
 
 // Adding
 
-impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
+impl<SequenceId, T> Pool<SequenceId, T> {
     /// Adding the transaction would put one of its authorities over the limit.
-    pub open spec fn is_blocked(self, tx: Tx<Address, T>) -> bool {
+    pub open spec fn is_blocked(self, tx: Tx<T>) -> bool {
         exists|authority: Address| self.blocks(tx, authority)
     }
 
-    pub open spec fn blocks(self, tx: Tx<Address, T>, authority: Address) -> bool {
+    pub open spec fn blocks(self, tx: Tx<T>, authority: Address) -> bool {
         names(tx, authority) && self.named_by(authority).len() >= self.limits.max_txs_per_authority
     }
 
@@ -202,7 +200,7 @@ impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
         self,
         lane: SequenceId,
         nonce: u64,
-        tx: Tx<Address, T>,
+        tx: Tx<T>,
         state_nonce: u64,
     ) -> Option<u64> {
         let end = self.lane_end(lane);
@@ -239,7 +237,7 @@ impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
     }
 
     /// It doesn't raise both fees enough to replace the other transaction.
-    pub open spec fn is_underpriced(self, tx: Tx<Address, T>, replaced: Tx<Address, T>) -> bool {
+    pub open spec fn is_underpriced(self, tx: Tx<T>, replaced: Tx<T>) -> bool {
         ||| tx.max_fee < self.bumped(replaced.max_fee)
         ||| priority_fee(tx) < self.bumped(priority_fee(replaced))
     }
@@ -252,9 +250,9 @@ impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
 
     /// The pool with the transaction in its lane, before any is evicted for the space it takes. A
     /// full lane accepts only state_nonce, and that includes replacements.
-    pub open spec fn accept(self, lane: SequenceId, nonce: u64, tx: Tx<Address, T>, state_nonce: u64) -> Result<
+    pub open spec fn accept(self, lane: SequenceId, nonce: u64, tx: Tx<T>, state_nonce: u64) -> Result<
         Self,
-        Reject<Address>,
+        Reject,
     > {
         let key = TxKey::Lane(lane, nonce);
         let room = self.make_room(
@@ -279,7 +277,7 @@ impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
         }
     }
 
-    pub open spec fn accept_unordered(self, id: SequenceId, tx: Tx<Address, T>) -> Result<Self, Reject<Address>> {
+    pub open spec fn accept_unordered(self, id: SequenceId, tx: Tx<T>) -> Result<Self, Reject> {
         if self.txs.contains_key(TxKey::Unordered(id)) || self.has_hash(tx.hash) {
             Err(Reject::AlreadyImported)
         } else if self.is_blocked(tx) {
@@ -293,9 +291,9 @@ impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
 
     /// Accept the transaction, then evict until the subpools are within their limits, which can
     /// evict the transaction itself.
-    pub open spec fn add(self, lane: SequenceId, nonce: u64, tx: Tx<Address, T>, state_nonce: u64) -> Result<
+    pub open spec fn add(self, lane: SequenceId, nonce: u64, tx: Tx<T>, state_nonce: u64) -> Result<
         Self,
-        Reject<Address>,
+        Reject,
     > {
         match self.accept(lane, nonce, tx, state_nonce) {
             Ok(accepted) => Ok(accepted.discard()),
@@ -303,7 +301,7 @@ impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
         }
     }
 
-    pub open spec fn add_unordered(self, id: SequenceId, tx: Tx<Address, T>) -> Result<Self, Reject<Address>> {
+    pub open spec fn add_unordered(self, id: SequenceId, tx: Tx<T>) -> Result<Self, Reject> {
         match self.accept_unordered(id, tx) {
             Ok(accepted) => Ok(accepted.discard()),
             Err(reject) => Err(reject),
@@ -311,12 +309,12 @@ impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
     }
 
     /// The first authority in the transaction's list that is at its limit.
-    pub open spec fn first_blocking(self, tx: Tx<Address, T>) -> Address {
+    pub open spec fn first_blocking(self, tx: Tx<T>) -> Address {
         let first = choose|i: int| self.is_first_blocking(tx, i);
         tx.authorities[first]->0
     }
 
-    pub open spec fn is_first_blocking(self, tx: Tx<Address, T>, i: int) -> bool {
+    pub open spec fn is_first_blocking(self, tx: Tx<T>, i: int) -> bool {
         &&& 0 <= i < 4 && tx.authorities[i] is Some && self.blocks(tx, tx.authorities[i]->0)
         &&& forall|j: int| 0 <= j < i && #[trigger] tx.authorities[j] is Some
             ==> !self.blocks(tx, tx.authorities[j]->0)
@@ -325,7 +323,7 @@ impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
 
 // New blocks
 
-impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
+impl<SequenceId, T> Pool<SequenceId, T> {
     /// What is executed or outdated now that this is the sequence's next nonce on chain. An
     /// unordered transaction uses nonce 0 of its sequence.
     pub open spec fn mined(self, id: SequenceId, nonce: u64) -> Set<TxKey<SequenceId>> {
@@ -361,13 +359,13 @@ impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
         self.set_nonces(nonces).discard()
     }
 
-    pub open spec fn keys_of_hashes(self, hashes: Set<TxHash>) -> Set<TxKey<SequenceId>> {
+    pub open spec fn keys_of_hashes(self, hashes: Set<B256>) -> Set<TxKey<SequenceId>> {
         self.txs.dom().filter(|key: TxKey<SequenceId>| hashes.contains(self.txs[key].tx.hash))
     }
 
     /// Remove the transactions with these hashes, then evict what no longer fits: the ones after
     /// them in their lanes are queued now.
-    pub open spec fn remove(self, hashes: Set<TxHash>) -> Self {
+    pub open spec fn remove(self, hashes: Set<B256>) -> Self {
         self.without(self.keys_of_hashes(hashes)).discard()
     }
 
@@ -394,12 +392,12 @@ pub open spec fn saturate(fee: int) -> u64 {
     if fee > u64::MAX { u64::MAX } else { fee as u64 }
 }
 
-pub open spec fn tip_of<Address, T>(tx: PooledTx<Address, T>, base_fee: u64) -> Option<u64> {
+pub open spec fn tip_of<T>(tx: PooledTx<T>, base_fee: u64) -> Option<u64> {
     tip(tx.tx.max_fee, tx.tx.max_priority_fee, base_fee)
 }
 
 /// Transaction a is evicted before b: it tips less, or the same and was submitted later.
-pub open spec fn ranks_below<Address, T>(a: PooledTx<Address, T>, b: PooledTx<Address, T>, base_fee: u64) -> bool {
+pub open spec fn ranks_below<T>(a: PooledTx<T>, b: PooledTx<T>, base_fee: u64) -> bool {
     let tip_a = tip_of(a, base_fee);
     let tip_b = tip_of(b, base_fee);
     if tip_a == tip_b {
@@ -409,7 +407,7 @@ pub open spec fn ranks_below<Address, T>(a: PooledTx<Address, T>, b: PooledTx<Ad
     }
 }
 
-impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
+impl<SequenceId, T> Pool<SequenceId, T> {
     pub open spec fn is_lowest(self, key: TxKey<SequenceId>, pending: bool) -> bool {
         &&& self.subpool(pending).contains(key)
         &&& forall|other: TxKey<SequenceId>| #[trigger] self.subpool(pending).contains(other) && other != key
@@ -461,8 +459,8 @@ impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
 
 /// What a block builder can still take. It starts as the pool's pending transactions, and what
 /// becomes pending later can be added.
-pub ghost struct Candidates<SequenceId, Address, T> {
-    pub txs: Map<TxKey<SequenceId>, PooledTx<Address, T>>,
+pub ghost struct Candidates<SequenceId, T> {
+    pub txs: Map<TxKey<SequenceId>, PooledTx<T>>,
     /// The next nonce to take, for each lane that isn't skipped.
     pub nonces: Map<SequenceId, u64>,
     /// The lanes that were taken from, skipped or added to. The pool no longer changes their nonce.
@@ -472,9 +470,9 @@ pub ghost struct Candidates<SequenceId, Address, T> {
     pub last_tip: Option<u64>,
 }
 
-impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
+impl<SequenceId, T> Pool<SequenceId, T> {
     /// The pending transactions that pay this base fee.
-    pub open spec fn candidates(self, base_fee: u64) -> Candidates<SequenceId, Address, T> {
+    pub open spec fn candidates(self, base_fee: u64) -> Candidates<SequenceId, T> {
         Candidates {
             txs: self.txs.filter_keys(
                 |key: TxKey<SequenceId>| self.is_pending(key) && tip_of(self.txs[key], base_fee) is Some,
@@ -487,8 +485,8 @@ impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
     }
 }
 
-impl<SequenceId, Address, T> Candidates<SequenceId, Address, T> {
-    pub open spec fn has(self, stored: Stored<SequenceId, Address, T>) -> bool {
+impl<SequenceId, T> Candidates<SequenceId, T> {
+    pub open spec fn has(self, stored: Stored<SequenceId, T>) -> bool {
         self.txs.contains_key(stored.key) && self.txs[stored.key] == stored.pooled
     }
 
@@ -532,7 +530,7 @@ impl<SequenceId, Address, T> Candidates<SequenceId, Address, T> {
     /// Add a transaction that became pending, in place of the one it replaced. pool_nonce is its
     /// lane's next nonce in the pool. One that could be taken now but tips more than the last one
     /// taken came too late: the block stays in order without it.
-    pub open spec fn add(self, stored: Stored<SequenceId, Address, T>, pool_nonce: u64) -> Self {
+    pub open spec fn add(self, stored: Stored<SequenceId, T>, pool_nonce: u64) -> Self {
         let known = match stored.key {
             TxKey::Lane(lane, _) if !self.touched.contains(lane) => self.set_nonce(lane, pool_nonce),
             _ => self,
@@ -550,54 +548,54 @@ impl<SequenceId, Address, T> Candidates<SequenceId, Address, T> {
 
 // What the operations report
 
-pub struct Added<SequenceId, Address, T> {
-    pub stored: Arc<Stored<SequenceId, Address, T>>,
+pub struct Added<SequenceId, T> {
+    pub stored: Arc<Stored<SequenceId, T>>,
     /// Like displaced and promoted, this is from before the eviction.
     pub pending: bool,
     /// The transaction that was displaced, which has the new one's nonce if it was replaced.
-    pub displaced: Option<Arc<Stored<SequenceId, Address, T>>>,
+    pub displaced: Option<Arc<Stored<SequenceId, T>>>,
     /// The lane's transactions that went from queued to pending, in nonce order.
-    pub promoted: Vec<Arc<Stored<SequenceId, Address, T>>>,
-    pub evicted: Vec<Arc<Stored<SequenceId, Address, T>>>,
+    pub promoted: Vec<Arc<Stored<SequenceId, T>>>,
+    pub evicted: Vec<Arc<Stored<SequenceId, T>>>,
 }
 
 /// What a removal did.
 #[derive(Debug)]
-pub struct Removed<SequenceId, Address, T> {
+pub struct Removed<SequenceId, T> {
     /// Those with the given hashes.
-    pub removed: Vec<Arc<Stored<SequenceId, Address, T>>>,
+    pub removed: Vec<Arc<Stored<SequenceId, T>>>,
     /// Those that no longer fit in the pool.
-    pub evicted: Vec<Arc<Stored<SequenceId, Address, T>>>,
+    pub evicted: Vec<Arc<Stored<SequenceId, T>>>,
 }
 
-pub struct Updated<SequenceId, Address, T> {
-    pub mined: Vec<Arc<Stored<SequenceId, Address, T>>>,
+pub struct Updated<SequenceId, T> {
+    pub mined: Vec<Arc<Stored<SequenceId, T>>>,
     /// The transactions that went from queued to pending, before the eviction. Those of a lane
     /// are in nonce order.
-    pub promoted: Vec<Arc<Stored<SequenceId, Address, T>>>,
-    pub evicted: Vec<Arc<Stored<SequenceId, Address, T>>>,
+    pub promoted: Vec<Arc<Stored<SequenceId, T>>>,
+    pub evicted: Vec<Arc<Stored<SequenceId, T>>>,
 }
 
-impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
+impl<SequenceId, T> Pool<SequenceId, T> {
     /// The pool has this transaction under its key.
-    pub open spec fn has(self, stored: Stored<SequenceId, Address, T>) -> bool {
+    pub open spec fn has(self, stored: Stored<SequenceId, T>) -> bool {
         self.txs.contains_key(stored.key) && self.txs[stored.key] == stored.pooled
     }
 }
 
-pub open spec fn is_promoted<SequenceId, Address, T>(
-    before: Pool<SequenceId, Address, T>,
-    after: Pool<SequenceId, Address, T>,
+pub open spec fn is_promoted<SequenceId, T>(
+    before: Pool<SequenceId, T>,
+    after: Pool<SequenceId, T>,
     key: TxKey<SequenceId>,
 ) -> bool {
     before.subpool(false).contains(key) && after.subpool(true).contains(key)
 }
 
 /// These are exactly the transactions that are gone.
-pub open spec fn lists_removed<SequenceId, Address, T>(
-    removed: Seq<Arc<Stored<SequenceId, Address, T>>>,
-    before: Pool<SequenceId, Address, T>,
-    after: Pool<SequenceId, Address, T>,
+pub open spec fn lists_removed<SequenceId, T>(
+    removed: Seq<Arc<Stored<SequenceId, T>>>,
+    before: Pool<SequenceId, T>,
+    after: Pool<SequenceId, T>,
 ) -> bool {
     &&& keys_of(removed).no_duplicates()
     &&& forall|i: int| 0 <= i < removed.len() ==> before.has(*#[trigger] removed[i])
@@ -607,10 +605,10 @@ pub open spec fn lists_removed<SequenceId, Address, T>(
 
 /// These are exactly the transactions that went from queued to pending, those of a lane in nonce
 /// order.
-pub open spec fn lists_promoted<SequenceId, Address, T>(
-    promoted: Seq<Arc<Stored<SequenceId, Address, T>>>,
-    before: Pool<SequenceId, Address, T>,
-    after: Pool<SequenceId, Address, T>,
+pub open spec fn lists_promoted<SequenceId, T>(
+    promoted: Seq<Arc<Stored<SequenceId, T>>>,
+    before: Pool<SequenceId, T>,
+    after: Pool<SequenceId, T>,
 ) -> bool {
     &&& forall|i: int| 0 <= i < promoted.len() ==> after.has(*#[trigger] promoted[i])
     &&& forall|i: int, j: int| 0 <= i < j < promoted.len() ==> is_later(#[trigger] keys_of(promoted)[i], #[trigger] keys_of(promoted)[j])
@@ -623,9 +621,9 @@ pub open spec fn is_later<SequenceId>(first: TxKey<SequenceId>, second: TxKey<Se
 }
 
 /// These are exactly the lane's transactions that satisfy the condition, in nonce order.
-pub open spec fn lists<SequenceId, Address, T>(
-    listed: Seq<Arc<Stored<SequenceId, Address, T>>>,
-    pool: Pool<SequenceId, Address, T>,
+pub open spec fn lists<SequenceId, T>(
+    listed: Seq<Arc<Stored<SequenceId, T>>>,
+    pool: Pool<SequenceId, T>,
     lane: SequenceId,
     condition: spec_fn(TxKey<SequenceId>) -> bool,
 ) -> bool {
@@ -638,14 +636,14 @@ pub open spec fn lists<SequenceId, Address, T>(
     &&& forall|n: u64| #[trigger] nonces.contains(n) <==> condition(TxKey::Lane(lane, n))
 }
 
-pub open spec fn nonces_of<SequenceId, Address, T>(listed: Seq<Arc<Stored<SequenceId, Address, T>>>) -> Seq<u64> {
-    listed.map_values(|stored: Arc<Stored<SequenceId, Address, T>>| stored.key->Lane_1)
+pub open spec fn nonces_of<SequenceId, T>(listed: Seq<Arc<Stored<SequenceId, T>>>) -> Seq<u64> {
+    listed.map_values(|stored: Arc<Stored<SequenceId, T>>| stored.key->Lane_1)
 }
 
-pub open spec fn keys_of<SequenceId, Address, T>(listed: Seq<Arc<Stored<SequenceId, Address, T>>>) -> Seq<
+pub open spec fn keys_of<SequenceId, T>(listed: Seq<Arc<Stored<SequenceId, T>>>) -> Seq<
     TxKey<SequenceId>,
 > {
-    listed.map_values(|stored: Arc<Stored<SequenceId, Address, T>>| stored.key)
+    listed.map_values(|stored: Arc<Stored<SequenceId, T>>| stored.key)
 }
 
 pub open spec fn sum<K>(keys: Set<K>, value: spec_fn(K) -> nat) -> nat
@@ -660,18 +658,3 @@ pub open spec fn sum<K>(keys: Set<K>, value: spec_fn(K) -> nat) -> nat
 }
 
 } // verus!
-
-impl PartialEq for TxHash {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl Eq for TxHash {}
-
-// Written at once, as hashers for keys of a fixed size need it.
-impl std::hash::Hash for TxHash {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write(&self.0);
-    }
-}
