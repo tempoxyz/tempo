@@ -29,7 +29,7 @@ mod subpool;
 pub use best::Best;
 pub use lane::LaneTx;
 pub use pool::PoolCore;
-pub use spec::{Added, Limits, PooledTx, Reject, Stored, SubPoolLimit, Tx, TxHash, TxKey, Updated};
+pub use spec::{Added, Limits, PooledTx, Reject, Removed, Stored, SubPoolLimit, Tx, TxHash, TxKey, Updated};
 
 impl<SequenceId, Address, T, S, AddressHasher, TxHasher> std::fmt::Debug
     for PoolCore<SequenceId, Address, T, S, AddressHasher, TxHasher>

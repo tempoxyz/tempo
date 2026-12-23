@@ -68,6 +68,15 @@ pub proof fn discard_fits<SequenceId, Address, T>(pool: Pool<SequenceId, Address
     lemma_trim(pool.trim(false), true);
 }
 
+/// So both subpools are always within their limits: an empty pool is, every operation that adds or
+/// queues transactions ends with a discard, and what is over doesn't depend on the base fee.
+pub proof fn base_fee_keeps_limits<SequenceId, Address, T>(pool: Pool<SequenceId, Address, T>, base_fee: u64, pending: bool)
+    ensures
+        pool.set_base_fee(base_fee).is_over(pending) == pool.is_over(pending),
+{
+    assert(pool.set_base_fee(base_fee).subpool(pending) =~= pool.subpool(pending));
+}
+
 // Building a block
 
 /// After a transaction of a lane, only the one with the next nonce can be taken from it.

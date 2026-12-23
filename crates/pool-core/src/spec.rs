@@ -361,6 +361,16 @@ impl<SequenceId, Address, T> Pool<SequenceId, Address, T> {
         self.set_nonces(nonces).discard()
     }
 
+    pub open spec fn keys_of_hashes(self, hashes: Set<TxHash>) -> Set<TxKey<SequenceId>> {
+        self.txs.dom().filter(|key: TxKey<SequenceId>| hashes.contains(self.txs[key].tx.hash))
+    }
+
+    /// Remove the transactions with these hashes, then evict what no longer fits: the ones after
+    /// them in their lanes are queued now.
+    pub open spec fn remove(self, hashes: Set<TxHash>) -> Self {
+        self.without(self.keys_of_hashes(hashes)).discard()
+    }
+
     pub open spec fn set_base_fee(self, base_fee: u64) -> Self {
         Pool { base_fee, ..self }
     }
@@ -548,6 +558,15 @@ pub struct Added<SequenceId, Address, T> {
     pub displaced: Option<Arc<Stored<SequenceId, Address, T>>>,
     /// The lane's transactions that went from queued to pending, in nonce order.
     pub promoted: Vec<Arc<Stored<SequenceId, Address, T>>>,
+    pub evicted: Vec<Arc<Stored<SequenceId, Address, T>>>,
+}
+
+/// What a removal did.
+#[derive(Debug)]
+pub struct Removed<SequenceId, Address, T> {
+    /// Those with the given hashes.
+    pub removed: Vec<Arc<Stored<SequenceId, Address, T>>>,
+    /// Those that no longer fit in the pool.
     pub evicted: Vec<Arc<Stored<SequenceId, Address, T>>>,
 }
 

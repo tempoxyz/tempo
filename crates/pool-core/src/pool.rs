@@ -737,22 +737,106 @@ impl<
         pool
     }
 
-    /// Takes a transaction out, which can leave later ones of its lane queued.
-    pub fn remove(&mut self, hash: &TxHash) -> (removed: Option<Arc<Stored<SequenceId, Address, T>>>)
+    /// Takes out the transactions with these hashes, which can leave later ones of their lanes queued.
+    pub fn remove(&mut self, hashes: &[TxHash]) -> (removed: Removed<SequenceId, Address, T>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            match removed {
-                Some(removed) => {
-                    &&& removed.pooled.tx.hash == *hash && old(self)@.has(*removed)
-                    &&& final(self)@ == old(self)@.without(set![removed.key])
-                },
-                None => !old(self)@.has_hash(*hash) && final(self)@ == old(self)@,
-            },
+            final(self)@ == old(self)@.remove(hashes@.to_set()),
+            ({
+                let kept = old(self)@.without(old(self)@.keys_of_hashes(hashes@.to_set()));
+                &&& lists_removed(removed.removed@, old(self)@, kept)
+                &&& lists_removed(removed.evicted@, kept, final(self)@)
+            }),
     {
-        let key = self.index.get(hash)?.key;
-        self.take(key)
+        let mut removed = Vec::with_capacity(hashes.len());
+        let ghost start = self@;
+        let mut i = 0;
+        proof {
+            assert(start.without(start.keys_of_hashes(hashes@.take(0).to_set())).txs =~= start.txs);
+            lemma_lanes_used(start, self.lanes@);
+            assert(start.without(start.keys_of_hashes(hashes@.take(0).to_set())).nonces =~= start.nonces);
+        }
+        while i < hashes.len()
+            invariant
+                self.wf(),
+                i <= hashes.len(),
+                self@ == start.without(start.keys_of_hashes(hashes@.take(i as int).to_set())),
+                is_gone(removed@, start, self@),
+            decreases hashes.len() - i,
+        {
+            proof {
+                self.index.lemma_unique();
+            }
+            let ghost before = self@;
+            let ghost previous = keys_of(removed@);
+            let ghost keys = start.keys_of_hashes(hashes@.take(i as int).to_set());
+            let ghost more = start.keys_of_hashes(hashes@.take(i + 1).to_set());
+            proof {
+                assert(hashes@.take(i + 1) =~= hashes@.take(i as int).push(hashes@[i as int]));
+                assert forall|h: TxHash| #[trigger] hashes@.take(i + 1).to_set().contains(h) <==> hashes@.take(i as int).to_set().contains(h)
+                    || h == hashes@[i as int] by {
+                    let a = hashes@.take(i as int);
+                    let b = hashes@.take(i + 1);
+                    if a.contains(h) {
+                        assert(b[a.index_of(h)] == h);
+                    }
+                    if b.contains(h) && h != hashes@[i as int] {
+                        assert(a[b.index_of(h)] == h);
+                    }
+                    assert(b[i as int] == hashes@[i as int]);
+                }
+                assert forall|k: TxKey<SequenceId>| #[trigger] more.contains(k) <==> keys.contains(k)
+                    || start.txs.contains_key(k) && start.txs[k].tx.hash == hashes@[i as int] by {
+                    assert(hashes@.take(i + 1).to_set().contains(start.txs[k].tx.hash) || true);
+                }
+            }
+            if let Some(stored) = self.index.get(&hashes[i]) {
+                let key = stored.key;
+                if let Some(stored) = self.take(key) {
+                    removed.push(stored);
+                }
+                proof {
+                    assert forall|k: TxKey<SequenceId>| #[trigger] more.contains(k) implies keys.insert(key).contains(k) by {
+                        if !keys.contains(k) {
+                            assert(before.txs.contains_key(k));
+                            assert(before.txs[k].tx.hash == before.txs[key].tx.hash);
+                        }
+                    }
+                    assert(more =~= keys.insert(key));
+                    lemma_without_twice(start, keys, key);
+                    let now = keys_of(removed@);
+                    assert(now =~= previous.push(key));
+                    assert(!previous.contains(key));
+                    assert(now.no_duplicates()) by {
+                        assert forall|j: int| 0 <= j < previous.len() implies now[j] != key by {
+                            assert(previous.contains(previous[j]));
+                        }
+                    }
+                    assert forall|k: TxKey<SequenceId>| #[trigger] now.contains(k) <==> start.txs.contains_key(k)
+                        && !self@.txs.contains_key(k) by {
+                        assert(previous.contains(k) || !previous.contains(k));
+                        if k == key {
+                            assert(now[previous.len() as int] == key);
+                        } else if previous.contains(k) {
+                            assert(now[previous.index_of(k)] == k);
+                        }
+                    }
+                }
+            } else {
+                assert forall|k: TxKey<SequenceId>| #[trigger] more.contains(k) implies keys.contains(k) by {
+                    if !keys.contains(k) {
+                        assert(before.txs.contains_key(k));
+                    }
+                }
+                assert(more =~= keys);
+            }
+            i = i + 1;
+        }
+        assert(hashes@.take(hashes.len() as int) =~= hashes@);
+        let evicted = self.discard();
+        Removed { removed, evicted }
     }
 
     fn take(&mut self, key: TxKey<SequenceId>) -> (removed: Option<Arc<Stored<SequenceId, Address, T>>>)
@@ -2418,6 +2502,32 @@ proof fn lemma_set_nonce<SequenceId, Address, T>(
             }
         }
     }
+}
+
+proof fn lemma_without_twice<SequenceId, Address, T>(
+    pool: Pool<SequenceId, Address, T>,
+    keys: Set<TxKey<SequenceId>>,
+    key: TxKey<SequenceId>,
+)
+    ensures
+        pool.without(keys).without(set![key]) == pool.without(keys.insert(key)),
+{
+    let first = pool.without(keys);
+    let twice = first.without(set![key]);
+    let once = pool.without(keys.insert(key));
+    assert(twice.txs =~= once.txs);
+    assert forall|l: SequenceId| #[trigger] twice.nonces.contains_key(l) <==> once.nonces.contains_key(l) by {
+        if once.nonces.contains_key(l) {
+            let n = choose|n: u64| #[trigger] once.txs.contains_key(TxKey::Lane(l, n));
+            assert(first.txs.contains_key(TxKey::Lane(l, n)));
+            assert(twice.txs.contains_key(TxKey::Lane(l, n)));
+        }
+        if twice.nonces.contains_key(l) {
+            let n = choose|n: u64| #[trigger] twice.txs.contains_key(TxKey::Lane(l, n));
+            assert(once.txs.contains_key(TxKey::Lane(l, n)));
+        }
+    }
+    assert(twice.nonces =~= once.nonces);
 }
 
 spec fn is_gone<SequenceId, Address, T>(

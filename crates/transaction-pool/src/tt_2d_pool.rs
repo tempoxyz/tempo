@@ -407,57 +407,58 @@ impl AA2dPool {
         self.iter().map(|tx| tx.sender_ref())
     }
 
-    /// Removes the transaction from the pool, which leaves the pending ones after it in its lane
-    /// queued.
-    fn remove(&mut self, tx_hash: &TxHash) -> Option<ValidTx> {
-        let removed = self.core.remove(&core_hash(tx_hash))?;
-        Some(transaction_of(&removed).clone())
-    }
-
-    /// Removes the transactions with these hashes from the pool.
+    /// Removes the transactions with these hashes from the pool, which leaves the pending ones
+    /// after them in their lanes queued. Returns them and the ones evicted after.
     pub(crate) fn remove_transactions<'a, I>(
         &mut self,
         tx_hashes: I,
-    ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>
+    ) -> (Vec<ValidTx>, Vec<ValidTx>)
     where
         I: Iterator<Item = &'a TxHash> + 'a,
     {
-        tx_hashes
-            .filter_map(|tx_hash| self.remove(tx_hash))
-            .collect()
+        let removed = self
+            .core
+            .remove(&tx_hashes.map(core_hash).collect::<Vec<_>>());
+        if !removed.evicted.is_empty() {
+            self.metrics.inc_removed(removed.evicted.len());
+        }
+        (
+            transactions_of(&removed.removed).collect(),
+            transactions_of(&removed.evicted).collect(),
+        )
     }
 
-    /// Removes and returns all matching transactions and their dependent transactions from the
-    /// pool.
+    /// Like [`Self::remove_transactions`], but also removes the ones after them in their lanes.
     pub(crate) fn remove_transactions_and_descendants<'a, I>(
         &mut self,
         hashes: I,
-    ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>
+    ) -> (Vec<ValidTx>, Vec<ValidTx>)
     where
         I: Iterator<Item = &'a TxHash> + 'a,
     {
-        let mut removed = Vec::new();
+        let mut all = Vec::new();
         for hash in hashes {
-            let Some(key) = self.core.get_by_hash(&core_hash(hash)).map(|tx| tx.key) else {
-                continue;
-            };
-            removed.extend(self.remove(hash));
-            if let TxKey::Lane(id, nonce) = key {
+            match self.core.get_by_hash(&core_hash(hash)).map(|tx| tx.key) {
                 // From the back, so that no removal moves the ones after it.
-                while let Some(last) = self.core.lane_from(&id, nonce).last() {
-                    let hash = *transaction_of(&last.stored).hash();
-                    removed.extend(self.remove(&hash));
-                }
+                Some(TxKey::Lane(id, nonce)) => all.extend(
+                    self.core
+                        .lane_from(&id, nonce)
+                        .iter()
+                        .rev()
+                        .map(|tx| *transaction_of(&tx.stored).hash()),
+                ),
+                Some(TxKey::Unordered(_)) => all.push(*hash),
+                None => {}
             }
         }
-        removed
+        self.remove_transactions(all.iter())
     }
 
-    /// Removes all transactions from the given sender.
+    /// Like [`Self::remove_transactions`], for all transactions from the given sender.
     pub(crate) fn remove_transactions_by_sender(
         &mut self,
         sender_id: Address,
-    ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
+    ) -> (Vec<ValidTx>, Vec<ValidTx>) {
         let hashes = self
             .iter()
             .filter(|tx| tx.sender() == sender_id)
@@ -1564,7 +1565,7 @@ mod tests {
         );
 
         // Remove tx1 (creates a gap)
-        let removed = pool.remove_transactions([&tx1_hash].into_iter());
+        let (removed, _) = pool.remove_transactions([&tx1_hash].into_iter());
         assert_eq!(removed.len(), 1, "Should remove tx1");
 
         // Verify tx1 is removed from pool
@@ -1943,7 +1944,7 @@ mod tests {
         // Remove nonce 2 from the middle
         let tx2_id = AA2dTransactionId::new(seq_id, 2);
         let tx2_hash = *pool.by_id().remove(&tx2_id).unwrap().transaction.hash();
-        let removed = pool.remove_transactions([&tx2_hash].into_iter());
+        let (removed, _) = pool.remove_transactions([&tx2_hash].into_iter());
         assert_eq!(removed.len(), 1, "Should remove transaction");
 
         let (pending_count, queued_count) = pool.pending_and_queued_txn_count();
@@ -2990,7 +2991,7 @@ mod tests {
         )
         .unwrap();
 
-        let removed = pool.remove_transactions_by_sender(sender1);
+        let (removed, _) = pool.remove_transactions_by_sender(sender1);
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].sender(), sender1);
 
@@ -3031,7 +3032,7 @@ mod tests {
         .unwrap();
 
         // Remove tx0 and its descendants (tx1, tx2)
-        let removed = pool.remove_transactions_and_descendants([&tx0_hash].into_iter());
+        let (removed, _) = pool.remove_transactions_and_descendants([&tx0_hash].into_iter());
         assert_eq!(removed.len(), 3);
 
         let (pending, queued) = pool.pending_and_queued_txn_count();
@@ -3159,13 +3160,13 @@ mod tests {
         let random_hash = B256::random();
         let random_sender = Address::random();
 
-        let removed = pool.remove_transactions([&random_hash].into_iter());
+        let (removed, _) = pool.remove_transactions([&random_hash].into_iter());
         assert!(removed.is_empty());
 
-        let removed = pool.remove_transactions_by_sender(random_sender);
+        let (removed, _) = pool.remove_transactions_by_sender(random_sender);
         assert!(removed.is_empty());
 
-        let removed = pool.remove_transactions_and_descendants([&random_hash].into_iter());
+        let (removed, _) = pool.remove_transactions_and_descendants([&random_hash].into_iter());
         assert!(removed.is_empty());
 
         pool.assert_invariants();
@@ -3451,11 +3452,11 @@ mod tests {
             (root_size + child_size, 0)
         );
 
-        let removed = pool.remove_transactions(std::iter::once(&root_hash));
+        let (removed, _) = pool.remove_transactions(std::iter::once(&root_hash));
         assert_eq!(removed.len(), 1);
         assert_eq!(pool.pending_and_queued_txn_size(), (0, child_size));
 
-        let removed = pool.remove_transactions(std::iter::once(&child_hash));
+        let (removed, _) = pool.remove_transactions(std::iter::once(&child_hash));
         assert_eq!(removed.len(), 1);
         assert_eq!(pool.pending_and_queued_txn_size(), (0, 0));
         pool.assert_invariants();
@@ -4492,7 +4493,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(pool.remove_transactions([&first_hash].into_iter()).len(), 1);
+        assert_eq!(
+            pool.remove_transactions([&first_hash].into_iter()).0.len(),
+            1
+        );
         add_expiring(&mut pool, sponsored()).unwrap();
         assert_eq!(pool.core.named_by(&fee_payer.address()), 2);
         pool.assert_invariants();
@@ -5699,7 +5703,7 @@ mod tests {
 
         // Step 2: Remove tx6 to create a gap at nonce 6
         // Pool now has: [5, _, 7, 8] where _ is the gap
-        let removed = pool.remove_transactions(std::iter::once(&tx6_hash));
+        let (removed, _) = pool.remove_transactions(std::iter::once(&tx6_hash));
         assert_eq!(removed.len(), 1, "Should remove exactly tx6");
 
         // Step 3: Trigger nonce change processing to re-evaluate pending status
@@ -5875,7 +5879,7 @@ mod tests {
         pool.assert_invariants();
 
         // Simulate block mining: remove by tx_hash
-        let removed = pool.remove_transactions(std::iter::once(&tx_hash));
+        let (removed, _) = pool.remove_transactions(std::iter::once(&tx_hash));
         assert_eq!(removed.len(), 1, "should remove the tx by its tx_hash");
         assert_eq!(*removed[0].hash(), tx_hash);
 
@@ -6372,7 +6376,7 @@ mod tests {
         assert_expiring_eviction_index_len(&pool, 2);
 
         // Remove one via hash
-        let removed = pool.remove_transactions(std::iter::once(&tx1_hash));
+        let (removed, _) = pool.remove_transactions(std::iter::once(&tx1_hash));
         assert_eq!(removed.len(), 1, "Should remove exactly 1 transaction");
 
         // Verify pending count decremented
@@ -6414,7 +6418,7 @@ mod tests {
         assert_expiring_eviction_index_contains(&pool, expiring_hash);
 
         // Remove via remove_transactions (uses remove_transaction_by_hash_no_demote)
-        let removed = pool.remove_transactions(std::iter::once(&tx_hash));
+        let (removed, _) = pool.remove_transactions(std::iter::once(&tx_hash));
         assert_eq!(removed.len(), 1);
 
         let (pending, _) = pool.pending_and_queued_txn_count();
@@ -6452,7 +6456,7 @@ mod tests {
         assert_expiring_eviction_index_len(&pool, 2);
 
         // Remove via remove_transactions_by_sender
-        let removed = pool.remove_transactions_by_sender(sender);
+        let (removed, _) = pool.remove_transactions_by_sender(sender);
         assert_eq!(removed.len(), 2);
 
         let (pending, _) = pool.pending_and_queued_txn_count();

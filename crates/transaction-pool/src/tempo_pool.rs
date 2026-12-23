@@ -1239,9 +1239,10 @@ where
         &self,
         hashes: Vec<B256>,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self.aa_2d_pool.write().remove_transactions(hashes.iter());
+        let (mut txs, evicted) = self.aa_2d_pool.write().remove_transactions(hashes.iter());
         txs.extend(self.delayed_pool.write().remove_transactions(&hashes));
         self.notify_discarded(&txs);
+        self.notify_discarded(&evicted);
         txs
     }
 
@@ -1249,13 +1250,14 @@ where
         &self,
         hashes: Vec<B256>,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self
+        let (mut txs, evicted) = self
             .aa_2d_pool
             .write()
             .remove_transactions_and_descendants(hashes.iter());
         // A delayed transaction's successors are queued in the 2D pool and are left there.
         txs.extend(self.delayed_pool.write().remove_transactions(&hashes));
         self.notify_discarded(&txs);
+        self.notify_discarded(&evicted);
         txs
     }
 
@@ -1263,7 +1265,7 @@ where
         &self,
         sender: Address,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self
+        let (mut txs, evicted) = self
             .aa_2d_pool
             .write()
             .remove_transactions_by_sender(sender);
@@ -1273,6 +1275,7 @@ where
                 .remove_transactions_by_sender(sender),
         );
         self.notify_discarded(&txs);
+        self.notify_discarded(&evicted);
         txs
     }
 
@@ -1280,8 +1283,9 @@ where
         &self,
         hashes: Vec<TxHash>,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self.aa_2d_pool.write().remove_transactions(hashes.iter());
+        let (mut txs, evicted) = self.aa_2d_pool.write().remove_transactions(hashes.iter());
         txs.extend(self.delayed_pool.write().remove_transactions(&hashes));
+        self.notify_discarded(&evicted);
         txs
     }
 
@@ -3698,10 +3702,11 @@ mod tests {
         ));
     }
 
+    type TestPool = TempoTransactionPool<MockEthProvider<TempoPrimitives, TempoChainSpec>>;
+
     #[test_case::test_case(U256::ZERO; "protocol")]
     #[test_case::test_case(U256::ONE; "2d")]
     fn aa_removals_report_discarded_to_transaction_listener(nonce_key: U256) {
-        type TestPool = TempoTransactionPool<MockEthProvider<TempoPrimitives, TempoChainSpec>>;
         type Removed = Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>;
         let removals: [fn(&TestPool, Address, TxHash) -> Removed; 3] = [
             |pool, _, hash| pool.remove_transactions(vec![hash]),
@@ -3762,6 +3767,51 @@ mod tests {
         assert!(!pool.contains(&self_evicted));
         assert!(pool.contains(&displacing));
         assert_eq!(discarded_hashes(&mut events), [self_evicted, queued]);
+    }
+
+    #[test]
+    fn aa_2d_removal_evicts_what_it_leaves_queued_over_the_limit() {
+        let pool = create_test_pool(create_provider_with_tip());
+        *pool.aa_2d_pool.write() = AA2dPool::new(AA2dPoolConfig {
+            queued_limit: SubPoolLimit {
+                max_txs: 1,
+                max_size: usize::MAX,
+            },
+            ..Default::default()
+        });
+        let removals: [fn(&TestPool, TxHash) -> Vec<_>; 2] = [
+            |pool, hash| pool.remove_transactions(vec![hash]),
+            |pool, hash| pool.prune_transactions(vec![hash]),
+        ];
+        for (remove, reported) in removals.into_iter().zip([true, false]) {
+            let sender = Address::random();
+            let [head, kept, evicted] = [0, 1, 2].map(|nonce| {
+                let tx = TxBuilder::aa(sender)
+                    .nonce_key(U256::ONE)
+                    .nonce(nonce)
+                    .max_priority_fee(3_000_000_000 - u128::from(nonce))
+                    .build();
+                let (hash, result) = add_aa_2d(&pool, tx);
+                assert!(result.is_ok());
+                hash
+            });
+            let mut events = pool.all_transactions_event_listener();
+
+            assert_eq!(tx_hashes(&remove(&pool, head)), [head]);
+
+            assert!(pool.contains(&kept));
+            assert!(!pool.contains(&evicted));
+            let discarded = discarded_hashes(&mut events);
+            assert_eq!(
+                discarded,
+                if reported {
+                    vec![head, evicted]
+                } else {
+                    vec![evicted]
+                }
+            );
+            pool.remove_transactions(vec![kept]);
+        }
     }
 
     #[test]
