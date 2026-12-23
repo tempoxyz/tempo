@@ -521,19 +521,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn violation_accounts_decode_only_when_distinct() {
-        let (first, second) = (Address::repeat_byte(2), Address::repeat_byte(1));
-        let decode = |accounts: &[Address]| {
-            let words: Vec<String> = accounts.iter().map(Address::to_string).collect();
-            distinct_accounts(SeqDeserializer::<_, ValueError>::new(
+    fn violation_accounts_decode_every_short_list_by_its_first_repeat() {
+        let pool = [1, 2, 3].map(Address::repeat_byte);
+        let mut level = vec![Vec::new()];
+        let mut lists = level.clone();
+        for _ in 0..4 {
+            level = level
+                .iter()
+                .flat_map(|list| pool.map(|account| [list.as_slice(), &[account]].concat()))
+                .collect();
+            lists.extend(level.iter().cloned());
+        }
+        for list in lists {
+            let words: Vec<String> = list.iter().map(Address::to_string).collect();
+            let decoded = distinct_accounts(SeqDeserializer::<_, ValueError>::new(
                 words.iter().map(String::as_str),
-            ))
-        };
-
-        assert_eq!(decode(&[first, second]).unwrap(), [first, second]);
-        assert_eq!(
-            decode(&[first, second, first]).unwrap_err().to_string(),
-            format!("account {first} is listed twice")
-        );
+            ));
+            let repeat = list
+                .iter()
+                .enumerate()
+                .find(|&(i, account)| list[..i].contains(account));
+            match repeat {
+                Some((_, account)) => assert_eq!(
+                    decoded.unwrap_err().to_string(),
+                    format!("account {account} is listed twice")
+                ),
+                None => assert_eq!(decoded.unwrap(), list),
+            }
+        }
     }
 }
