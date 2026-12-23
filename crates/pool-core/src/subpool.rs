@@ -1,8 +1,8 @@
 //! One subpool, pending or queued, in eviction order.
 
+use crate::{authorities::*, spec::*};
 #[cfg(verus_keep_ghost)]
-use crate::lemmas::*;
-use crate::{authorities::*, lane::*, spec::*};
+use crate::{lane::*, lemmas::*, spec::trusted::is_lawful_key};
 use alloy_primitives::Address;
 use std::{collections::BTreeMap, hash::BuildHasher, sync::Arc};
 use vstd::prelude::*;
@@ -35,7 +35,7 @@ impl<T> Ranked<T> {
 #[verifier::reject_recursive_types(S)]
 pub struct Subpool<T, S> {
     pub order: BTreeMap<Rank, Ranked<T>>,
-    pub authorities: Authorities<S>,
+    pub authorities: AuthorityIndex<S>,
     pub size: u128,
     pub txs: Ghost<Map<TxKey, PooledTx<T>>>,
     pub ready: Ghost<Set<TxKey>>,
@@ -102,7 +102,7 @@ pub open spec fn is_entry<T>(
 }
 
 pub open spec fn listed_in<T>(order: Map<Rank, Ranked<T>>) -> Map<Rank, Listed> {
-    order.map_values(|ranked: Ranked<T>| ranked.stored.tx.authorities)
+    order.map_values(|ranked: Ranked<T>| ranked.stored.tx.authorities.0)
 }
 
 pub open spec fn named_by<T>(
@@ -170,7 +170,7 @@ impl<T, S: BuildHasher + Default> Subpool<T, S> {
     {
         let subpool = Subpool {
             order: BTreeMap::new(),
-            authorities: Authorities::new(),
+            authorities: AuthorityIndex::new(),
             size: 0,
             txs: Ghost(Map::empty()),
             ready: Ghost(Set::empty()),
@@ -314,9 +314,9 @@ impl<T, S: BuildHasher + Default> Subpool<T, S> {
             assert(txs.dom() =~= self@.dom().insert(key));
         }
         let ghost order = self.order@;
-        self.authorities.insert(rank, &ranked.stored.tx.authorities);
+        self.authorities.insert(rank, &ranked.stored.tx.authorities.0);
         self.order.insert(rank, ranked);
-        assert(listed_in(self.order@) =~= listed_in(order).insert(rank, ranked.stored.tx.authorities));
+        assert(listed_in(self.order@) =~= listed_in(order).insert(rank, ranked.stored.tx.authorities.0));
         self.size = self.size + size as u128;
         self.txs = Ghost(txs);
         self.ready = Ghost(ready);
@@ -364,7 +364,7 @@ impl<T, S: BuildHasher + Default> Subpool<T, S> {
         }
         let ghost order = self.order@;
         let ranked = self.order.remove(&rank).unwrap();
-        self.authorities.remove(rank, &ranked.stored.tx.authorities);
+        self.authorities.remove(rank, &ranked.stored.tx.authorities.0);
         assert(listed_in(self.order@) =~= listed_in(order).remove(rank));
         self.size = self.size - size as u128;
         self.txs = Ghost(txs);
@@ -564,7 +564,7 @@ impl<T, S: BuildHasher + Default> Subpool<T, S> {
                     assert(entries[i] == entries[done]);
                 }
             }
-            self.authorities.insert(*rank, &ranked.stored.tx.authorities);
+            self.authorities.insert(*rank, &ranked.stored.tx.authorities.0);
             proof {
                 done = done + 1;
                 assert(*entries[done - 1].0 == *rank);
@@ -666,10 +666,21 @@ impl<T, S: BuildHasher + Default> Subpool<T, S> {
             self.wf(base_fee),
         ensures
             ranks_of(self.authorities@, authority).len() == named_by(self@, authority).len(),
+            forall|key: TxKey| #[trigger] named_by(self@, authority).contains(key) ==> ranks_of(
+                self.authorities@,
+                authority,
+            ).contains(rank(self@[key], base_fee)),
+            forall|r: Rank| #[trigger] ranks_of(self.authorities@, authority).contains(r) ==> named_by(self@, authority).contains(
+                self.order@[r].stored.tx.key,
+            ),
     {
         let ranks = ranks_of(self.authorities@, authority);
         let keys = named_by(self@, authority);
         let key_at = |r: Rank| self.order@[r].stored.tx.key;
+        assert forall|r: Rank| #[trigger] self.order@.contains_key(r) implies names(self.order@[r].stored.tx, authority)
+            == listed_in(self.order@)[r]@.contains(Some(authority)) by {
+            lemma_names(self.order@[r].stored.tx.authorities, authority);
+        }
         assert forall|r: Rank| #[trigger] ranks.contains(r) implies keys.contains(key_at(r)) && rank(
             self@[key_at(r)],
             base_fee,

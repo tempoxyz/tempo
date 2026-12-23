@@ -11,10 +11,10 @@ M = [
  ("an authority can't use its last slot", "self.named_by(authority) > self.limits.max_txs_per_authority,", "self.named_by(authority) >= self.limits.max_txs_per_authority,"),
  ("a full authority evicts a transaction that doesn't name it", "self.pending.lowest_of(authority, Ghost(self.base_fee))", "self.pending.lowest(Ghost(self.base_fee))"),
  ("a full authority evicts a pending transaction before a queued one", "self.queued.lowest_of(authority, Ghost(self.base_fee))", "None"),
- ("transactions are missing from the index of their authorities", "        self.authorities.insert(rank, &ranked.stored.tx.authorities);\n        self.order", "        self.order"),
- ("removed transactions stay in the index of their authorities", "        self.authorities.remove(rank, &ranked.stored.tx.authorities);\n", ""),
+ ("transactions are missing from the index of their authorities", "        self.authorities.insert(rank, &ranked.stored.tx.authorities.0);\n        self.order", "        self.order"),
+ ("removed transactions stay in the index of their authorities", "        self.authorities.remove(rank, &ranked.stored.tx.authorities.0);\n", ""),
  ("a second transaction of an authority replaces the first in the index", "                ranks.insert(one, ());\n", ""),
- ("a base fee change leaves the ranks of an authority stale", "            self.authorities.insert(*rank, &ranked.stored.tx.authorities);", ""),
+ ("a base fee change leaves the ranks of an authority stale", "            self.authorities.insert(*rank, &ranked.stored.tx.authorities.0);", ""),
  ("a transaction that would be evicted is accepted", "                if victim.id == keep.id {", "                if false {"),
  ("a rejected transaction stays in the pool", "            self.undo(added, known, evicted, Ghost(*old(self)), Ghost(admitted));\n", ""),
  ("a rejected replacement leaves the replaced transaction out", "            evicted.txs.push(replaced);\n            evicted.nonces.push(next);\n", ""),
@@ -46,30 +46,30 @@ M = [
  ("a skipped lane keeps its unlocked transaction", "            self.lock(&turn);\n        }\n        self.lanes.insert(l, Turn", "        }\n        self.lanes.insert(l, Turn"),
  ("the builder takes a late transaction out of order", "            if place.is_some() && !(nonce == at && late) {", "            if place.is_some() {"),
  ("a late replacement leaves the replaced transaction", "                turn.waiting.insert(nonce, None);", ""),
- ("a replacement that raises only one fee is accepted", "< self.bumped(replaced.max_fee) || lower(", "< self.bumped(replaced.max_fee) && lower("),
+ ("a replacement that raises only one fee is accepted", "        tx.max_fee < self.bumped(replaced.max_fee) ||", "        tx.max_fee < self.bumped(replaced.max_fee) &&"),
  ("the price bump is rounded down", "        raised / 100 + if raised % 100 == 0 { 0 } else { 1 }", "        raised / 100"),
  ("add accepts a transaction the pool has", "        if self.index.get(&tx.hash).is_some() {\n", "        if false {\n"),
  ("a second expiring nonce transaction with the same slot is accepted", "                if self.index.get_expiring(&slot).is_some() {", "                if false {"),
  ("the last limit is ignored", "        for i in 0..6usize", "        for i in 0..5usize"),
  ("a removed transaction is still found by hash", "    {\n        self.by_hash.remove(&stored.tx.hash);\n        if", "    {\n        if"),
- ("an update to nonce 0 removes the expiring nonce transaction", "            if nonce > 0 {\n                if let Some(stored) = self.remove_expiring(slot)", "            if true {\n                if let Some(stored) = self.remove_expiring(slot)"),
+ ("an update leaves the executed expiring nonce transaction in the pool", "                let removed = self.remove_expiring(slot);", "                let removed: Option<Arc<PooledTx<T>>> = None;"),
  ("an update doesn't report the expiring nonce transaction it removed", "                    mined.push(stored);\n", ""),
- ("an update leaves the pool over its limits", "        self.enforce(&Limit::Pending, None, &mut evicted, Ghost(kept));\n        Updated", "        Updated"),
+ ("an update leaves the pool over its limits", "        self.enforce(&Limit::Pending, None, &mut evicted, Ghost(kept));\n        proof {\n            if distinct", "        proof {\n            if distinct"),
  ("the builder takes a replaced expiring nonce transaction", "                if self.added.contains_key(id) {", "                if false {"),
  ("a late expiring nonce replacement leaves the replaced transaction", "                    self.unlocked.remove(&replaced);", ""),
  ("a removal forgets the other transactions of an authority", "                if ranks.len() == 1 {", "                if ranks.len() <= 2 {"),
- ("a removal leaves the pool over its limits", "        self.enforce(&Limit::Queued, None, &mut evicted, Ghost(kept));\n        self.enforce(&Limit::Pending, None, &mut evicted, Ghost(kept));\n        Removed", "        self.enforce(&Limit::Pending, None, &mut evicted, Ghost(kept));\n        Removed"),
+ ("a removal leaves the pool over its limits", "        self.enforce(&Limit::Queued, None, &mut evicted, Ghost(kept));\n        self.enforce(&Limit::Pending, None, &mut evicted, Ghost(kept));\n        proof {\n            lemma_reports_removed(removed@", "        self.enforce(&Limit::Pending, None, &mut evicted, Ghost(kept));\n        proof {\n            lemma_reports_removed(removed@"),
  ("a removal skips the first hash", "        let mut i = 0;\n        proof {\n            assert(start.without", "        let mut i = 1;\n        proof {\n            assert(start.without"),
  ("a removal doesn't report what it removed", "                    removed.push(stored);\n", ""),
  # these must fail too, or the contracts would be provable from a contradiction
- ("VACUITY: assert(false) at the end of add", "        added.evicted = evicted.txs;\n        Ok(added)", "        added.evicted = evicted.txs;\n        assert(false);\n        Ok(added)"),
+ ("VACUITY: assert(false) at the end of add", "        }\n        Ok(added)", "        }\n        assert(false);\n        Ok(added)"),
  ("VACUITY: assert(false) at the end of set_nonce", "        NonceUpdate { mined, promoted }", "        assert(false);\n        NonceUpdate { mined, promoted }"),
  ("VACUITY: assert(false) after a rejected transaction is undone", "        self.set_next_id(added.stored.id);\n        assert(self@ == before);", "        self.set_next_id(added.stored.id);\n        assert(false);"),
  ("VACUITY: assert(false) after adding an expiring nonce transaction", "        Added { stored, pending: true,", "        assert(false);\n        Added { stored, pending: true,"),
- ("VACUITY: assert(false) at the end of update", "        Updated { mined, promoted, evicted: evicted.txs }", "        assert(are_distinct(nonces@) ==> false);\n        Updated { mined, promoted, evicted: evicted.txs }"),
+ ("VACUITY: assert(false) at the end of update", "        Updated { mined, promoted, evicted: evicted.txs }", "        assert(are_distinct(changes@) ==> false);\n        Updated { mined, promoted, evicted: evicted.txs }"),
  ("VACUITY: assert(false) at the end of remove", "        Removed { removed, evicted: evicted.txs }", "        assert(false);\n        Removed { removed, evicted: evicted.txs }"),
  ("VACUITY: assert(false) after an eviction", "        evicted.txs.push(gone);", "        evicted.txs.push(gone);\n        assert(false);"),
- ("VACUITY: assert(false) after the builder's transactions are listed", "        let best = Best {", "        assert(false);\n        let best = Best {"),
+ ("VACUITY: assert(false) after the builder's transactions are listed", "        let best = IndexedBest {", "        assert(false);\n        let best = IndexedBest {"),
  ("VACUITY: assert(false) when the builder takes a listed transaction", "            return Some(listed.stored);", "            assert(false);\n            return Some(listed.stored);"),
  ("VACUITY: assert(false) when the builder takes an unlocked transaction", "                return Some(stored);", "                assert(false);\n                return Some(stored);"),
  ("VACUITY: assert(false) when the builder has nothing left", "                return None;\n            };\n            let ghost stored", "                assert(false);\n                return None;\n            };\n            let ghost stored"),
@@ -94,7 +94,7 @@ def check(mutant):
     name, a, b = mutant
     copy = free.get()
     try:
-        files = {f: f.read_text() for f in (copy / "crates/pool-core/src").glob("*.rs")}
+        files = {f: f.read_text() for f in (copy / "crates/pool-core/src").rglob("*.rs")}
         hits = [f for f, code in files.items() if a in code]
         if sum(code.count(a) for code in files.values()) != 1:
             return name, "SETUP ERROR: pattern not unique"

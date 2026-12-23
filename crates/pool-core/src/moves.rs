@@ -1,5 +1,7 @@
 //! Changing one lane together with its transactions' places in the subpools.
 
+#[cfg(verus_keep_ghost)]
+use crate::lemmas::nonces_of;
 use crate::{lane::*, spec::*, subpool::*};
 use std::{hash::BuildHasher, sync::Arc};
 use vstd::prelude::*;

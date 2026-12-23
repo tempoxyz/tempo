@@ -1,8 +1,11 @@
 //! The pool: every transaction indexed by lane, by rank and by authority.
 
-#[cfg(verus_keep_ghost)]
-use crate::{authorities::is_lawful_key, lemmas::*, properties::*};
 use crate::{best::*, index::*, lane::*, moves::*, spec::*, subpool::*};
+#[cfg(verus_keep_ghost)]
+use crate::{
+    lemmas::*,
+    spec::{properties::*, trusted::is_lawful_key},
+};
 use alloy_primitives::{Address, B256};
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -20,7 +23,7 @@ broadcast use group_hash_axioms;
 #[verifier::reject_recursive_types(S)]
 #[verifier::reject_recursive_types(AddressHasher)]
 #[verifier::reject_recursive_types(TxHasher)]
-pub struct PoolCore<T, S, AddressHasher, TxHasher> {
+pub struct IndexedPool<T, S, AddressHasher, TxHasher> {
     lanes: HashMap<NonceId, Lane<T>, S>,
     pending: Subpool<T, AddressHasher>,
     queued: Subpool<T, AddressHasher>,
@@ -31,7 +34,7 @@ pub struct PoolCore<T, S, AddressHasher, TxHasher> {
     model: Ghost<Pool<T>>,
 }
 
-// The invariant
+// Every operation keeps the pool valid
 
 spec fn part<T>(
     pool: Pool<T>,
@@ -78,7 +81,7 @@ spec fn ids_unique<T>(pool: Pool<T>) -> bool {
         && pool.txs[a].id == pool.txs[b].id ==> a == b
 }
 
-impl<T, S, AddressHasher, TxHasher> View for PoolCore<T, S, AddressHasher, TxHasher> {
+impl<T, S, AddressHasher, TxHasher> View for IndexedPool<T, S, AddressHasher, TxHasher> {
     type V = Pool<T>;
 
     closed spec fn view(&self) -> Self::V {
@@ -91,7 +94,7 @@ impl<
     S: BuildHasher + Default,
     AddressHasher: BuildHasher + Default,
     TxHasher: BuildHasher + Default,
-> PoolCore<T, S, AddressHasher, TxHasher> {
+> IndexedPool<T, S, AddressHasher, TxHasher> {
     pub closed spec fn wf(self) -> bool {
         &&& is_lawful_key::<NonceId>()
         &&& is_lawful_key::<Address>()
@@ -568,7 +571,7 @@ impl<
     S: BuildHasher + Default,
     AddressHasher: BuildHasher + Default,
     TxHasher: BuildHasher + Default,
-> PoolCore<T, S, AddressHasher, TxHasher> {
+> IndexedPool<T, S, AddressHasher, TxHasher> {
     pub fn new(limits: Limits) -> (pool: Self)
         requires
             is_lawful_key::<NonceId>(),
@@ -580,8 +583,9 @@ impl<
         ensures
             pool.wf(),
             pool@ == Pool::<T>::empty(limits),
+            is_valid(pool@),
     {
-        let pool = PoolCore {
+        let pool = IndexedPool {
             lanes: HashMap::default(),
             pending: Subpool::new(),
             queued: Subpool::new(),
@@ -597,6 +601,9 @@ impl<
         assert(part(pool@, true) =~= Map::empty());
         assert(part(pool@, false) =~= Map::empty());
         assert(pool.pending.ready() =~= ready(pool@));
+        proof {
+            empty_is_valid::<T>(limits);
+        }
         pool
     }
 
@@ -607,11 +614,8 @@ impl<
         ensures
             final(self).wf(),
             final(self)@ == old(self)@.remove(hashes@.to_set()),
-            ({
-                let kept = old(self)@.without(old(self)@.keys_of_hashes(hashes@.to_set()));
-                &&& lists_removed(removed.removed@, old(self)@, kept)
-                &&& lists_removed(removed.evicted@, kept, final(self)@)
-            }),
+            removed.reports(old(self)@, old(self)@.without(old(self)@.keys_of_hashes(hashes@.to_set())), final(self)@),
+            is_valid(old(self)@) ==> is_valid(final(self)@),
     {
         let mut removed = Vec::with_capacity(hashes.len());
         let ghost start = self@;
@@ -702,6 +706,13 @@ impl<
         let ghost kept = self@;
         self.enforce(&Limit::Queued, None, &mut evicted, Ghost(kept));
         self.enforce(&Limit::Pending, None, &mut evicted, Ghost(kept));
+        proof {
+            lemma_reports_removed(removed@, start, kept);
+            lemma_reports_removed(evicted.txs@, kept, self@);
+            if is_valid(start) {
+                remove_keeps_valid(start, hashes@.to_set());
+            }
+        }
         Removed { removed, evicted: evicted.txs }
     }
 
@@ -891,9 +902,7 @@ impl<
         ensures
             underpriced == self@.is_underpriced(*tx, *replaced),
     {
-        tx.max_fee < self.bumped(replaced.max_fee) || lower(tx.max_fee, tx.max_priority_fee) < self.bumped(
-            lower(replaced.max_fee, replaced.max_priority_fee),
-        )
+        tx.max_fee < self.bumped(replaced.max_fee) || tx.max_priority_fee < self.bumped(replaced.max_priority_fee)
     }
 
     fn bumped(&self, fee: u128) -> (bumped: u128)
@@ -929,7 +938,7 @@ impl<
             added.evicted@.len() == 0,
             added.pending == final(self)@.is_pending(TxKey::Lane(l, nonce)),
             is_removed(old(self)@, TxKey::Lane(l, nonce), added.replaced),
-            lists(
+            lists_lane(
                 added.promoted@,
                 final(self)@,
                 l,
@@ -1117,7 +1126,7 @@ impl<
             is_removed(old(self)@, tx.key, added.replaced),
             added.evicted@.len() == 0,
             match tx.key {
-                TxKey::Lane(lane, _) => lists(
+                TxKey::Lane(lane, _) => lists_lane(
                     added.promoted@,
                     final(self)@,
                     lane,
@@ -1154,21 +1163,17 @@ impl<
                 };
                 let mut added = self.insert(lane, nonce, next, stored);
                 let ghost inserted = self@;
-                if nonce < next {
+                if state_nonce < next {
                     self.set_next(lane, state_nonce);
                     added.pending = self.is_lane_tx_pending(lane, nonce);
+                    if !added.pending {
+                        added.promoted = Vec::new();
+                    }
                     proof {
-                        assert(added.pending == self@.is_pending(key)) by {
-                            assert(self@.txs.contains_key(key));
-                        }
-                        assert(before.txs.contains_key(TxKey::Lane(lane, nonce)) || !before.txs.contains_key(TxKey::Lane(lane, nonce)));
-                        assert forall|n: u64| n != nonce implies !(#[trigger] is_promoted(mid, inserted, TxKey::Lane(lane, n)))
-                            && !is_promoted(mid, self@, TxKey::Lane(lane, n)) by {
-                            assert(mid.txs.contains_key(TxKey::Lane(lane, n)) ==> mid.nonces.contains_key(lane)) by {
-                                assert(old(self)@.txs.contains_key(TxKey::Lane(lane, n)) ==> old(self).lanes@.contains_key(lane));
-                                assert(old(self)@.nonces.contains_key(lane) <==> old(self).lanes@.contains_key(lane));
-                            }
-                            assert(inserted.txs.dom() =~= mid.txs.dom().insert(key));
+                        assert(self@.txs.contains_key(key));
+                        assert(inserted.txs.dom() =~= mid.txs.dom().insert(key));
+                        assert forall|n: u64| n != nonce implies #[trigger] is_promoted(mid, self@, TxKey::Lane(lane, n)) == (
+                        is_promoted(mid, inserted, TxKey::Lane(lane, n)) && added.pending) by {
                             lemma_lowered(mid, inserted, self@, lane, nonce, n);
                         }
                     }
@@ -1179,6 +1184,14 @@ impl<
                     lemma_same_pending(before, mid);
                     assert forall|n: u64| true implies #[trigger] is_promoted(mid, self@, TxKey::Lane(lane, n))
                         == is_promoted(before, self@, TxKey::Lane(lane, n)) by {}
+                    if state_nonce < next {
+                        let ghost promoted = added.promoted@;
+                        let ghost keys = |key: TxKey| key != tx.key && is_promoted(before, self@, key);
+                        assert forall|n: u64| #[trigger] nonces_of(promoted).contains(n) <==> keys(TxKey::Lane(lane, n)) by {
+                            assert(is_promoted(mid, self@, TxKey::Lane(lane, n)) == is_promoted(before, self@, TxKey::Lane(lane, n)));
+                        }
+                        assert(lists_lane(promoted, self@, lane, keys));
+                    }
                 }
                 added
             },
@@ -1196,22 +1209,13 @@ impl<
                 Err(reject) => Err(reject),
             },
             result is Err ==> final(self)@ == old(self)@,
-            result matches Ok(added) ==> {
-                let admitted = old(self)@.admit(tx, state_nonce)->Ok_0;
-                &&& final(self)@.has(*added.stored) && added.stored.tx.key == tx.key
-                &&& added.pending == admitted.is_pending(tx.key)
-                &&& is_removed(old(self)@, tx.key, added.replaced)
-                &&& match tx.key {
-                    TxKey::Lane(lane, _) => lists(
-                        added.promoted@,
-                        admitted,
-                        lane,
-                        |key: TxKey| key != tx.key && is_promoted(old(self)@, admitted, key),
-                    ),
-                    TxKey::Expiring(_) => added.promoted@.len() == 0,
-                }
-                &&& lists_removed(added.evicted@, admitted, final(self)@)
-            },
+            result matches Ok(added) ==> added.reports(
+                tx.key,
+                old(self)@,
+                old(self)@.admit(tx, state_nonce)->Ok_0,
+                final(self)@,
+            ),
+            is_valid(old(self)@) ==> is_valid(final(self)@),
     {
         let known = self.check(&tx, Ghost(self@.admit(tx, state_nonce)), state_nonce)?;
         let mut added = self.admit(tx, state_nonce, known);
@@ -1223,6 +1227,32 @@ impl<
             return Err(reject);
         }
         added.evicted = evicted.txs;
+        proof {
+            let before = old(self)@;
+            let key = tx.key;
+            assert forall|k: TxKey| #[trigger] promoted(before, admitted).remove(key).contains(k) implies k matches TxKey::Lane(l, _)
+                && key matches TxKey::Lane(lane, _) && l == lane by {
+                lemma_promoted_in_lane(before, tx, state_nonce, k);
+            }
+            match key {
+                TxKey::Lane(lane, _) => {
+                    lemma_reports_lane(
+                        added.promoted@,
+                        admitted,
+                        lane,
+                        |key: TxKey| key != tx.key && is_promoted(before, admitted, key),
+                        promoted(before, admitted).remove(key),
+                    );
+                },
+                TxKey::Expiring(_) => {
+                    assert(keys_of(added.promoted@).to_set() =~= promoted(before, admitted).remove(key));
+                },
+            }
+            lemma_reports_removed(added.evicted@, admitted, self@);
+            if is_valid(before) {
+                add_keeps_valid(before, tx, state_nonce);
+            }
+        }
         Ok(added)
     }
 
@@ -1415,7 +1445,7 @@ impl<
                 Limit::Pending
             } else if i == 4 {
                 Limit::Queued
-            } else if let Some(authority) = new.tx.authorities[i] {
+            } else if let Some(authority) = new.tx.authorities.0[i] {
                 Limit::Authority(authority)
             } else {
                 continue ;
@@ -1486,58 +1516,56 @@ impl<
     }
 
     /// Follows the chain: drops what is executed or outdated and moves what that connects or
-    /// strands. What the result lists is only proved if no NonceId is given twice.
-    pub fn update(&mut self, nonces: Vec<(NonceId, u64)>) -> (updated: Updated<T>)
+    /// strands.
+    pub fn update(&mut self, changes: Vec<Change>) -> (updated: Updated<T>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.update(nonces@),
-            are_distinct(nonces@) ==> {
-                let moved = old(self)@.set_nonces(nonces@);
-                &&& lists_removed(updated.mined@, old(self)@, moved)
-                &&& lists_promoted(updated.promoted@, old(self)@, moved)
-                &&& lists_removed(updated.evicted@, moved, final(self)@)
-            },
+            final(self)@ == old(self)@.update(changes@),
+            are_distinct(changes@) ==> updated.reports(old(self)@, old(self)@.apply_all(changes@), final(self)@),
+            is_valid(old(self)@) ==> is_valid(final(self)@),
     {
         let mut mined = Vec::new();
         let mut promoted = Vec::new();
         let ghost start = self@;
-        let ghost distinct = are_distinct(nonces@);
+        let ghost distinct = are_distinct(changes@);
         let mut i = 0;
         proof {
-            assert(nonces@.take(0) =~= Seq::empty());
+            reveal_with_fuel(Seq::fold_left, 2);
+            assert(changes@.take(0) =~= Seq::empty());
         }
-        while i < nonces.len()
+        while i < changes.len()
             invariant
                 self.wf(),
-                i <= nonces.len(),
-                distinct == are_distinct(nonces@),
-                self@ == start.set_nonces(nonces@.take(i as int)),
+                i <= changes.len(),
+                distinct == are_distinct(changes@),
+                self@ == start.apply_all(changes@.take(i as int)),
                 distinct ==> is_gone(mined@, start, self@),
                 distinct ==> lists_promoted(promoted@, start, self@),
-                distinct ==> forall|key: TxKey| (forall|j: int| 0 <= j < i ==> (#[trigger] nonces@[j]).0 != nonce_id_of(key))
+                distinct ==> forall|key: TxKey| (forall|j: int| 0 <= j < i ==> !#[trigger] changes@[j].affects(key))
                     ==> #[trigger] is_same_at(start, self@, key),
-            decreases nonces.len() - i,
+            decreases changes.len() - i,
         {
-            let (id, nonce) = nonces[i];
+            let change = changes[i];
             let ghost before = self@;
             let ghost mined_before = mined@;
             let ghost promoted_before = promoted@;
-            self.set_nonce(id, nonce, &mut mined, &mut promoted);
+            self.apply(change, &mut mined, &mut promoted);
             proof {
-                assert(nonces@.take(i + 1).drop_last() =~= nonces@.take(i as int));
-                assert(nonces@.take(i + 1).last() == (id, nonce));
+                reveal_with_fuel(Seq::fold_left, 2);
+                assert(changes@.take(i + 1).drop_last() =~= changes@.take(i as int));
+                assert(changes@.take(i + 1).last() == change);
                 if distinct {
-                    assert forall|key: TxKey| nonce_id_of(key) == id implies #[trigger] is_same_at(start, before, key) by {
-                        assert forall|j: int| 0 <= j < i implies (#[trigger] nonces@[j]).0 != nonce_id_of(key) by {
-                            assert(nonces@[i as int].0 == id);
+                    assert forall|key: TxKey| change.affects(key) implies #[trigger] is_same_at(start, before, key) by {
+                        assert forall|j: int| 0 <= j < i implies !#[trigger] changes@[j].affects(key) by {
+                            assert(changes@[i as int].affects(key));
                         }
                     }
-                    lemma_step(start, before, self@, id, mined_before, mined@, promoted_before, promoted@);
-                    assert forall|key: TxKey| (forall|j: int| 0 <= j < i + 1 ==> (#[trigger] nonces@[j]).0 != nonce_id_of(key))
+                    lemma_step(start, before, self@, change, mined_before, mined@, promoted_before, promoted@);
+                    assert forall|key: TxKey| (forall|j: int| 0 <= j < i + 1 ==> !#[trigger] changes@[j].affects(key))
                     implies #[trigger] is_same_at(start, self@, key) by {
-                        assert(nonces@[i as int].0 != nonce_id_of(key));
+                        assert(!changes@[i as int].affects(key));
                         assert(is_same_at(start, before, key));
                         assert(is_same_at(before, self@, key));
                     }
@@ -1546,20 +1574,29 @@ impl<
             i = i + 1;
         }
         proof {
-            assert(nonces@.take(nonces.len() as int) =~= nonces@);
+            assert(changes@.take(changes.len() as int) =~= changes@);
         }
         let mut evicted = Evicted { txs: Vec::new(), nonces: Vec::new() };
         let ghost kept = self@;
         self.enforce(&Limit::Queued, None, &mut evicted, Ghost(kept));
         self.enforce(&Limit::Pending, None, &mut evicted, Ghost(kept));
+        proof {
+            if distinct {
+                lemma_reports_removed(mined@, start, kept);
+                lemma_reports_promoted(promoted@, start, kept);
+                lemma_reports_removed(evicted.txs@, kept, self@);
+            }
+            if is_valid(start) {
+                update_keeps_valid(start, changes@);
+            }
+        }
         Updated { mined, promoted, evicted: evicted.txs }
     }
 
     /// Adds what it takes out to mined, and what becomes pending to promoted.
-    fn set_nonce(
+    fn apply(
         &mut self,
-        id: NonceId,
-        nonce: u64,
+        change: Change,
         mined: &mut Vec<Arc<PooledTx<T>>>,
         promoted: &mut Vec<Arc<PooledTx<T>>>,
     )
@@ -1567,36 +1604,41 @@ impl<
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.set_nonce(id, nonce),
+            final(self)@ == old(self)@.apply(change),
             is_extended(old(mined)@, final(mined)@, |more: Seq<Arc<PooledTx<T>>>| is_gone(more, old(self)@, final(self)@)),
             is_extended(old(promoted)@, final(promoted)@, |more: Seq<Arc<PooledTx<T>>>| lists_promoted(more, old(self)@, final(self)@)),
-            forall|key: TxKey| nonce_id_of(key) != id ==> #[trigger] is_same_at(old(self)@, final(self)@, key),
+            forall|key: TxKey| !change.affects(key) ==> #[trigger] is_same_at(old(self)@, final(self)@, key),
     {
         let ghost before = self@;
         let ghost mut gone = Seq::<Arc<PooledTx<T>>>::empty();
-        if let NonceId::Slot(slot) = id {
-            if nonce > 0 {
-                if let Some(stored) = self.remove_expiring(slot) {
+        let ghost mut connected = Seq::<Arc<PooledTx<T>>>::empty();
+        proof {
+            lemma_lanes_used(before, self.lanes@);
+        }
+        match change {
+            Change::Nonce(l, nonce) => {
+                let mut update = self.set_lane_nonce(l, nonce);
+                proof {
+                    lemma_nonce_set(before, self@, l, nonce, update.mined@, update.promoted@);
+                    gone = update.mined@;
+                    connected = update.promoted@;
+                }
+                mined.append(&mut update.mined);
+                promoted.append(&mut update.promoted);
+            },
+            Change::Executed(slot) => {
+                let removed = self.remove_expiring(slot);
+                proof {
+                    lemma_executed(before, self@, slot, removed);
+                }
+                if let Some(stored) = removed {
                     proof {
                         gone = seq![stored];
                     }
                     mined.push(stored);
                 }
-            }
+            },
         }
-        let ghost mid = self@;
-        let ghost lanes = self.lanes@;
-        let mut update = self.set_lane_nonce(id, nonce);
-        proof {
-            lemma_lanes_used(before, old(self).lanes@);
-            lemma_lanes_used(mid, lanes);
-            lemma_set_nonce(before, mid, self@, id, nonce, gone, update.mined@, update.promoted@);
-            assert(old(mined)@ + (gone + update.mined@) =~= mined@ + update.mined@);
-        }
-        let ghost gone = gone + update.mined@;
-        let ghost connected = update.promoted@;
-        mined.append(&mut update.mined);
-        promoted.append(&mut update.promoted);
         proof {
             assert(mined@.take(old(mined)@.len() as int) =~= old(mined)@);
             assert(mined@.skip(old(mined)@.len() as int) =~= gone);
@@ -1612,12 +1654,12 @@ impl<
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self)@ == set_lane_nonce(old(self)@, l, nonce),
-            lists(update.mined@, old(self)@, l, |key: TxKey| old(self)@.txs.contains_key(key) && key->Lane_1 < nonce),
-            lists(update.promoted@, final(self)@, l, |key: TxKey| is_promoted(old(self)@, final(self)@, key)),
+            final(self)@ == old(self)@.apply(Change::Nonce(l, nonce)),
+            lists_lane(update.mined@, old(self)@, l, |key: TxKey| old(self)@.txs.contains_key(key) && key->Lane_1 < nonce),
+            lists_lane(update.promoted@, final(self)@, l, |key: TxKey| is_promoted(old(self)@, final(self)@, key)),
     {
         let ghost before = self@;
-        let ghost after = set_lane_nonce(before, l, nonce);
+        let ghost after = before.apply(Change::Nonce(l, nonce));
         let ghost lanes = self.lanes@;
         assert(before.nonces.contains_key(l) <==> lanes.contains_key(l));
         let Some(mut lane) = self.lanes.remove(&l) else {
@@ -1707,7 +1749,13 @@ impl<
         ensures
             final(self).wf(),
             final(self)@ == old(self)@.set_base_fee(base_fee),
+            is_valid(old(self)@) ==> is_valid(final(self)@),
     {
+        proof {
+            if is_valid(self@) {
+                set_base_fee_keeps_valid(self@, base_fee);
+            }
+        }
         let ghost before = self@;
         let ghost after = before.set_base_fee(base_fee);
         proof {
@@ -1970,7 +2018,7 @@ impl<
     }
 
     /// The pending transactions for a block at this base fee, best first.
-    pub fn best(&self, base_fee: u64) -> (best: Best<T, S>)
+    pub fn best(&self, base_fee: u64) -> (best: IndexedBest<T, S>)
         requires
             self.wf(),
         ensures
@@ -2001,10 +2049,10 @@ impl<
             proof {
                 self.pending.lemma_order(base_fee);
             }
-            Best::new(&self.pending.order, base_fee, Ghost(txs), Ghost(ready), Ghost(self@.nonces))
+            IndexedBest::new(&self.pending.order, base_fee, Ghost(txs), Ghost(ready), Ghost(self@.nonces))
         } else {
             let order = self.pending.at(Ghost(self.base_fee), base_fee);
-            Best::new(&order, base_fee, Ghost(txs), Ghost(ready), Ghost(self@.nonces))
+            IndexedBest::new(&order, base_fee, Ghost(txs), Ghost(ready), Ghost(self@.nonces))
         }
     }
 
@@ -2084,10 +2132,12 @@ impl<
             lists(
                 txs@.map_values(|tx: LaneTx<T>| tx.stored),
                 self@,
-                *l,
-                |key: TxKey| self@.txs.contains_key(key) && key->Lane_1 >= nonce,
+                self@.txs.dom().filter(|key: TxKey| key matches TxKey::Lane(lane, n) && lane == *l && n >= nonce),
             ),
+            is_in_nonce_order(txs@.map_values(|tx: LaneTx<T>| tx.stored)),
     {
+        let ghost condition = |key: TxKey| self@.txs.contains_key(key) && key->Lane_1 >= nonce;
+        let ghost keys = self@.txs.dom().filter(|key: TxKey| key matches TxKey::Lane(lane, n) && lane == *l && n >= nonce);
         match self.lanes.get(l) {
             Some(lane) => {
                 let (index, _) = lane.find(nonce);
@@ -2095,11 +2145,19 @@ impl<
                     assert(lane_matches(self@, *l, *lane));
                     lemma_lane_from(self@, *l, *lane, nonce, index as int);
                 }
-                slice_subrange(lane.txs.as_slice(), index, lane.txs.len())
+                let txs = slice_subrange(lane.txs.as_slice(), index, lane.txs.len());
+                proof {
+                    lemma_reports_lane(txs@.map_values(|tx: LaneTx<T>| tx.stored), self@, *l, condition, keys);
+                }
+                txs
             },
             None => {
                 assert(forall|n: u64| !#[trigger] self@.txs.contains_key(TxKey::Lane(*l, n)));
-                &[]
+                let txs: &[LaneTx<T>] = &[];
+                proof {
+                    lemma_reports_lane(txs@.map_values(|tx: LaneTx<T>| tx.stored), self@, *l, condition, keys);
+                }
+                txs
             },
         }
     }
@@ -2159,13 +2217,6 @@ impl<
     }
 }
 
-fn lower(a: u128, b: u128) -> (lower: u128)
-    ensures
-        lower == if a < b { a } else { b },
-{
-    if a < b { a } else { b }
-}
-
 /// What was evicted, and the next nonce that the lane of each had.
 struct Evicted<T> {
     txs: Vec<Arc<PooledTx<T>>>,
@@ -2175,17 +2226,6 @@ struct Evicted<T> {
 struct NonceUpdate<T> {
     mined: Vec<Arc<PooledTx<T>>>,
     promoted: Vec<Arc<PooledTx<T>>>,
-}
-
-pub open spec fn are_distinct(nonces: Seq<(NonceId, u64)>) -> bool {
-    forall|i: int, j: int| 0 <= i < j < nonces.len() ==> (#[trigger] nonces[i]).0 != (#[trigger] nonces[j]).0
-}
-
-spec fn nonce_id_of(key: TxKey) -> NonceId {
-    match key {
-        TxKey::Lane(l, _) => l,
-        TxKey::Expiring(slot) => NonceId::Slot(slot),
-    }
 }
 
 spec fn is_same_at<T>(
@@ -2203,21 +2243,12 @@ spec fn is_extended<A>(before: Seq<A>, after: Seq<A>, holds: spec_fn(Seq<A>) -> 
     &&& holds(after.skip(before.len() as int))
 }
 
-spec fn set_lane_nonce<T>(pool: Pool<T>, l: NonceId, nonce: u64) -> Pool<
-    T,
-> {
-    let nonces = if pool.nonces.contains_key(l) { pool.nonces.insert(l, nonce) } else { pool.nonces };
-    Pool { nonces, ..pool }.without(
-        pool.txs.dom().filter(|key: TxKey| key matches TxKey::Lane(lane, n) && lane == l && n < nonce),
-    )
-}
-
-/// One nonce of a batch is dealt with.
+/// One change of a batch is dealt with.
 proof fn lemma_step<T>(
     start: Pool<T>,
     before: Pool<T>,
     after: Pool<T>,
-    id: NonceId,
+    change: Change,
     mined_before: Seq<Arc<PooledTx<T>>>,
     mined: Seq<Arc<PooledTx<T>>>,
     promoted_before: Seq<Arc<PooledTx<T>>>,
@@ -2228,8 +2259,8 @@ proof fn lemma_step<T>(
         lists_promoted(promoted_before, start, before),
         is_extended(mined_before, mined, |more: Seq<Arc<PooledTx<T>>>| is_gone(more, before, after)),
         is_extended(promoted_before, promoted, |more: Seq<Arc<PooledTx<T>>>| lists_promoted(more, before, after)),
-        forall|key: TxKey| nonce_id_of(key) == id ==> #[trigger] is_same_at(start, before, key),
-        forall|key: TxKey| nonce_id_of(key) != id ==> #[trigger] is_same_at(before, after, key),
+        forall|key: TxKey| change.affects(key) ==> #[trigger] is_same_at(start, before, key),
+        forall|key: TxKey| !change.affects(key) ==> #[trigger] is_same_at(before, after, key),
     ensures
         is_gone(mined, start, after),
         lists_promoted(promoted, start, after),
@@ -2276,28 +2307,28 @@ proof fn lemma_step<T>(
     let second = keys_of(more);
     assert(keys =~= first + second);
     lemma_contains_concat(first, second);
-    // What was promoted before is of another NonceId, so it is still there.
-    assert forall|i: int| 0 <= i < count implies nonce_id_of(#[trigger] first[i]) != id && after.has(*promoted_before[i]) by {
+    // What was promoted before is not affected, so it is still there.
+    assert forall|i: int| 0 <= i < count implies !change.affects(#[trigger] first[i]) && after.has(*promoted_before[i]) by {
         assert(first.contains(first[i]));
         assert(is_promoted(start, before, first[i]));
-        if nonce_id_of(first[i]) == id {
+        if change.affects(first[i]) {
             assert(is_same_at(start, before, first[i]));
         } else {
             assert(is_same_at(before, after, first[i]));
         }
         assert(before.has(*promoted_before[i]));
     }
-    assert forall|i: int| 0 <= i < second.len() implies nonce_id_of(#[trigger] second[i]) == id by {
+    assert forall|i: int| 0 <= i < second.len() implies change.affects(#[trigger] second[i]) by {
         assert(second.contains(second[i]));
         assert(is_promoted(before, after, second[i]));
-        if nonce_id_of(second[i]) != id {
+        if !change.affects(second[i]) {
             assert(is_same_at(before, after, second[i]));
         }
     }
     assert forall|i: int| 0 <= i < promoted.len() implies after.has(*#[trigger] promoted[i]) by {
         if i < count {
             assert(promoted[i] == promoted_before[i]);
-            assert(nonce_id_of(first[i]) != id);
+            assert(!change.affects(first[i]));
         } else {
             assert(promoted[i] == more[i - count]);
         }
@@ -2308,13 +2339,13 @@ proof fn lemma_step<T>(
         } else if i >= count {
             assert(keys[i] == second[i - count] && keys[j] == second[j - count]);
         } else {
-            assert(nonce_id_of(first[i]) != id && nonce_id_of(second[j - count]) == id);
+            assert(!change.affects(first[i]) && change.affects(second[j - count]));
         }
     }
     assert forall|key: TxKey| #[trigger] keys.contains(key) <==> is_promoted(start, after, key) by {
         assert(first.contains(key) <==> is_promoted(start, before, key));
         assert(second.contains(key) <==> is_promoted(before, after, key));
-        if nonce_id_of(key) == id {
+        if change.affects(key) {
             assert(is_same_at(start, before, key));
         } else {
             assert(is_same_at(before, after, key));
@@ -2336,63 +2367,27 @@ proof fn lemma_contains_concat<A>(a: Seq<A>, b: Seq<A>)
     }
 }
 
-/// Setting a nonce for the expiring nonce transaction, then for the lane, is setting it for both.
-proof fn lemma_set_nonce<T>(
+/// The rest of the pool is the same after a lane's nonce was set.
+proof fn lemma_nonce_set<T>(
     before: Pool<T>,
-    mid: Pool<T>,
     after: Pool<T>,
     id: NonceId,
     nonce: u64,
-    gone: Seq<Arc<PooledTx<T>>>,
     mined: Seq<Arc<PooledTx<T>>>,
     promoted: Seq<Arc<PooledTx<T>>>,
 )
     requires
-        forall|l: NonceId| #[trigger] before.nonces.contains_key(l) ==> exists|n: u64| #[trigger]
-            before.txs.contains_key(TxKey::Lane(l, n)),
         forall|l: NonceId, n: u64| #[trigger] before.txs.contains_key(TxKey::Lane(l, n)) ==> before.nonces.contains_key(l),
-        mid == match id {
-            NonceId::Slot(slot) if nonce > 0 => before.without(set![TxKey::Expiring(slot)]),
-            _ => before,
-        },
-        after == set_lane_nonce(mid, id, nonce),
-        if gone.len() == 0 {
-            forall|slot: B256| nonce > 0 && id == NonceId::Slot(slot) ==> !#[trigger] before.txs.contains_key(TxKey::Expiring(slot))
-        } else {
-            nonce > 0 && gone.len() == 1 && before.has(*gone[0]) && (gone[0].tx.key matches TxKey::Expiring(slot) && id == NonceId::Slot(slot))
-        },
-        lists(mined, mid, id, |key: TxKey| mid.txs.contains_key(key) && key->Lane_1 < nonce),
-        lists(promoted, after, id, |key: TxKey| is_promoted(mid, after, key)),
+        after == before.apply(Change::Nonce(id, nonce)),
+        lists_lane(mined, before, id, |key: TxKey| before.txs.contains_key(key) && key->Lane_1 < nonce),
+        lists_lane(promoted, after, id, |key: TxKey| is_promoted(before, after, key)),
     ensures
-        after == before.set_nonce(id, nonce),
-        is_gone(gone + mined, before, after),
+        is_gone(mined, before, after),
         lists_promoted(promoted, before, after),
-        forall|key: TxKey| nonce_id_of(key) != id ==> #[trigger] is_same_at(before, after, key),
+        forall|key: TxKey| !Change::Nonce(id, nonce).affects(key) ==> #[trigger] is_same_at(before, after, key),
 {
-    let direct = before.set_nonce(id, nonce);
-    assert(after.txs =~= direct.txs);
-    assert(mid.nonces =~= before.nonces) by {
-        assert forall|l: NonceId| #[trigger] before.nonces.contains_key(l) implies mid.nonces.contains_key(l) by {
-            let n = choose|n: u64| #[trigger] before.txs.contains_key(TxKey::Lane(l, n));
-            assert(mid.txs.contains_key(TxKey::Lane(l, n)));
-        }
-    }
-    assert(after.nonces =~= direct.nonces);
-    assert forall|key: TxKey| true implies #[trigger] mid.is_pending(key) == before.is_pending(key) by {
-        if let TxKey::Lane(l, n) = key {
-            assert forall|m: u64| true implies (#[trigger] before.txs.contains_key(TxKey::Lane(l, m))
-                <==> mid.txs.contains_key(TxKey::Lane(l, m))) by {}
-            if before.is_pending(TxKey::Lane(l, n)) {
-                lemma_no_gap(before, l, n);
-                assert(mid.is_pending(TxKey::Lane(l, n)));
-            }
-            if mid.is_pending(TxKey::Lane(l, n)) {
-                lemma_no_gap(mid, l, n);
-                assert(before.is_pending(TxKey::Lane(l, n)));
-            }
-        }
-    }
-    assert forall|key: TxKey| nonce_id_of(key) != id implies #[trigger] is_same_at(before, after, key) by {
+    let change = Change::Nonce(id, nonce);
+    assert forall|key: TxKey| !change.affects(key) implies #[trigger] is_same_at(before, after, key) by {
         assert(before.txs.contains_key(key) <==> after.txs.contains_key(key));
         if before.txs.contains_key(key) {
             if let TxKey::Lane(l, n) = key {
@@ -2413,66 +2408,27 @@ proof fn lemma_set_nonce<T>(
             }
         }
     }
-    let all = gone + mined;
-    let keys = keys_of(all);
+    let keys = keys_of(mined);
     let nonces = nonces_of(mined);
-    assert(keys =~= keys_of(gone) + keys_of(mined));
-    lemma_contains_concat(keys_of(gone), keys_of(mined));
-    assert forall|i: int| 0 <= i < mined.len() implies #[trigger] keys_of(mined)[i] == TxKey::Lane(id, nonces[i]) by {
-        assert(mid.has(*mined[i]));
-    }
-    assert forall|i: int| 0 <= i < all.len() implies before.has(*#[trigger] all[i]) by {
-        if i >= gone.len() {
-            assert(all[i] == mined[i - gone.len()]);
-            assert(mid.has(*mined[i - gone.len()]));
-        } else {
-            assert(all[i] == gone[0]);
-        }
+    assert forall|i: int| 0 <= i < mined.len() implies #[trigger] keys[i] == TxKey::Lane(id, nonces[i]) by {
+        assert(before.has(*mined[i]));
     }
     assert(keys.no_duplicates()) by {
         assert forall|i: int, j: int| 0 <= i < j < keys.len() implies keys[i] != keys[j] by {
-            assert(keys[j] == keys_of(mined)[j - gone.len()]);
-            if i < gone.len() {
-                assert(keys[i] is Expiring);
-            } else {
-                assert(keys[i] == keys_of(mined)[i - gone.len()]);
-                assert(nonces[i - gone.len()] < nonces[j - gone.len()]);
-            }
+            assert(nonces[i] < nonces[j]);
         }
     }
     assert forall|key: TxKey| #[trigger] keys.contains(key) <==> before.txs.contains_key(key) && !after.txs.contains_key(key) by {
-        if gone.len() > 0 {
-            assert(keys_of(gone)[0] == gone[0].tx.key && gone[0].tx.key is Expiring);
+        if keys.contains(key) {
+            let i = keys.index_of(key);
+            assert(keys[i] == TxKey::Lane(id, nonces[i]));
+            assert(nonces.contains(nonces[i]));
         }
-        match key {
-            TxKey::Expiring(other) => {
-                if keys_of(mined).contains(key) {
-                    let i = keys_of(mined).index_of(key);
-                    assert(keys_of(mined)[i] == TxKey::Lane(id, nonces[i]));
-                }
-                if keys_of(gone).contains(key) {
-                    let i = keys_of(gone).index_of(key);
-                    assert(i == 0);
-                }
-            },
-            TxKey::Lane(l, n) => {
-                if keys_of(gone).contains(key) {
-                    let i = keys_of(gone).index_of(key);
-                    assert(i == 0);
-                }
-                if keys_of(mined).contains(key) {
-                    let i = keys_of(mined).index_of(key);
-                    assert(keys_of(mined)[i] == TxKey::Lane(id, nonces[i]));
-                    assert(nonces.contains(n));
-                }
-                if before.txs.contains_key(key) && !after.txs.contains_key(key) {
-                    assert(mid.txs.contains_key(TxKey::Lane(l, n)));
-                    assert(l == id && n < nonce);
-                    assert(nonces.contains(n));
-                    let i = nonces.index_of(n);
-                    assert(keys_of(mined)[i] == key);
-                }
-            },
+        if before.txs.contains_key(key) && !after.txs.contains_key(key) {
+            assert(key matches TxKey::Lane(l, n) && l == id && n < nonce);
+            let n = key->Lane_1;
+            assert(nonces.contains(n));
+            assert(keys[nonces.index_of(n)] == key);
         }
     }
     let keys = keys_of(promoted);
@@ -2487,20 +2443,65 @@ proof fn lemma_set_nonce<T>(
         if keys.contains(key) {
             let i = keys.index_of(key);
             assert(nonces.contains(nonces[i]));
-            assert(is_promoted(mid, after, TxKey::Lane(id, nonces[i])));
+            assert(is_promoted(before, after, TxKey::Lane(id, nonces[i])));
         }
         if is_promoted(before, after, key) {
-            assert(nonce_id_of(key) == id) by {
-                if nonce_id_of(key) != id {
+            assert(change.affects(key)) by {
+                if !change.affects(key) {
                     assert(is_same_at(before, after, key));
                 }
             }
             if let TxKey::Lane(l, n) = key {
-                assert(mid.txs.contains_key(TxKey::Lane(l, n)));
-                assert(is_promoted(mid, after, TxKey::Lane(id, n)));
+                assert(is_promoted(before, after, TxKey::Lane(id, n)));
                 assert(nonces.contains(n));
                 assert(keys[nonces.index_of(n)] == key);
             }
+        }
+    }
+}
+
+/// Nothing waits for an expiring nonce transaction.
+proof fn lemma_executed<T>(before: Pool<T>, after: Pool<T>, slot: B256, removed: Option<Arc<PooledTx<T>>>)
+    requires
+        forall|l: NonceId| #[trigger] before.nonces.contains_key(l) ==> exists|n: u64| #[trigger]
+            before.txs.contains_key(TxKey::Lane(l, n)),
+        after == before.without(set![TxKey::Expiring(slot)]),
+        is_removed(before, TxKey::Expiring(slot), removed),
+    ensures
+        is_gone(if removed is Some { seq![removed->0] } else { seq![] }, before, after),
+        lists_promoted(seq![], before, after),
+        forall|key: TxKey| !Change::Executed(slot).affects(key) ==> #[trigger] is_same_at(before, after, key),
+{
+    assert(after.nonces =~= before.nonces) by {
+        assert forall|l: NonceId| #[trigger] before.nonces.contains_key(l) implies after.nonces.contains_key(l) by {
+            let n = choose|n: u64| #[trigger] before.txs.contains_key(TxKey::Lane(l, n));
+            assert(after.txs.contains_key(TxKey::Lane(l, n)));
+        }
+    }
+    assert forall|key: TxKey| key != TxKey::Expiring(slot) implies #[trigger] is_same_at(before, after, key) by {
+        if let TxKey::Lane(l, n) = key {
+            assert forall|m: u64| true implies (#[trigger] before.txs.contains_key(TxKey::Lane(l, m))
+                <==> after.txs.contains_key(TxKey::Lane(l, m))) by {}
+            if before.is_pending(TxKey::Lane(l, n)) {
+                lemma_no_gap(before, l, n);
+                assert(after.is_pending(TxKey::Lane(l, n)));
+            }
+            if after.is_pending(TxKey::Lane(l, n)) {
+                lemma_no_gap(after, l, n);
+                assert(before.is_pending(TxKey::Lane(l, n)));
+            }
+        }
+    }
+    let gone: Seq<Arc<PooledTx<T>>> = if removed is Some { seq![removed->0] } else { seq![] };
+    assert forall|key: TxKey| #[trigger] keys_of(gone).contains(key) <==> before.txs.contains_key(key) && !after.txs.contains_key(key) by {
+        if removed is Some {
+            assert(keys_of(gone)[0] == TxKey::Expiring(slot));
+        }
+    }
+    let none = Seq::<Arc<PooledTx<T>>>::empty();
+    assert forall|key: TxKey| #[trigger] keys_of(none).contains(key) <==> is_promoted(before, after, key) by {
+        if is_promoted(before, after, key) {
+            assert(is_same_at(before, after, key));
         }
     }
 }
@@ -2660,7 +2661,7 @@ proof fn lemma_lists<T>(
         forall|i: int, j: int| 0 <= i < j < listed.len() ==> nonces_of(listed)[i] < nonces_of(listed)[j],
         forall|n: u64| #[trigger] nonces_of(listed).contains(n) <==> condition(TxKey::Lane(l, n)),
     ensures
-        lists(listed, pool, l, condition),
+        lists_lane(listed, pool, l, condition),
 {
     assert forall|i: int| 0 <= i < listed.len() implies pool.has(*#[trigger] listed[i]) && listed[i].tx.key == TxKey::Lane(
         l,
@@ -2685,7 +2686,7 @@ proof fn lemma_lane_from<T>(
         forall|i: int| 0 <= i < index ==> (#[trigger] lane.txs@[i]).nonce < nonce,
         forall|i: int| index <= i < lane.txs.len() ==> (#[trigger] lane.txs@[i]).nonce >= nonce,
     ensures
-        lists(
+        lists_lane(
             lane.txs@.subrange(index, lane.txs.len() as int).map_values(|tx: LaneTx<T>| tx.stored),
             pool,
             l,
@@ -2758,7 +2759,7 @@ proof fn lemma_promoted<T>(
                 },
         ),
     ensures
-        lists(
+        lists_lane(
             promoted,
             after,
             l,
@@ -2819,27 +2820,37 @@ proof fn lemma_lowered<T>(
     requires
         inserted.txs.dom() == mid.txs.dom().insert(TxKey::Lane(l, nonce)),
         after.txs == inserted.txs,
-        mid.txs.contains_key(TxKey::Lane(l, n)) ==> mid.nonces.contains_key(l),
-        mid.nonces.contains_key(l) ==> mid.nonces[l] == inserted.nonces[l],
-        nonce < inserted.nonces[l],
+        mid.nonces[l] == inserted.nonces[l],
         after.nonces[l] <= inserted.nonces[l],
         n != nonce,
     ensures
-        !is_promoted(mid, inserted, TxKey::Lane(l, n)),
-        !is_promoted(mid, after, TxKey::Lane(l, n)),
+        is_promoted(mid, after, TxKey::Lane(l, n)) == (is_promoted(mid, inserted, TxKey::Lane(l, n)) && after.is_pending(
+            TxKey::Lane(l, nonce),
+        )),
 {
     let key = TxKey::Lane(l, n);
-    if mid.txs.contains_key(key) && (inserted.is_pending(key) || after.is_pending(key)) {
-        if inserted.is_pending(key) {
-            lemma_no_gap(inserted, l, n);
-        } else {
+    let new = TxKey::Lane(l, nonce);
+    if mid.txs.contains_key(key) && !mid.is_pending(key) {
+        let gap = choose|m: u64| mid.nonces[l] <= m <= n && !#[trigger] mid.txs.contains_key(TxKey::Lane(l, m));
+        assert(mid.nonces[l] <= gap <= n && !mid.txs.contains_key(TxKey::Lane(l, gap)));
+        if after.is_pending(key) {
             lemma_no_gap(after, l, n);
+            assert(after.txs.contains_key(TxKey::Lane(l, gap)));
+            assert(gap == nonce);
+            assert(inserted.is_pending(key));
+            assert(after.is_pending(new));
         }
-        assert forall|m: u64| mid.nonces[l] <= m <= n implies #[trigger] mid.txs.contains_key(TxKey::Lane(l, m)) by {
-            assert(inserted.txs.contains_key(TxKey::Lane(l, m)));
-            assert(after.txs.contains_key(TxKey::Lane(l, m)));
+        if inserted.is_pending(key) && after.is_pending(new) {
+            lemma_no_gap(inserted, l, n);
+            lemma_no_gap(after, l, nonce);
+            assert(inserted.txs.contains_key(TxKey::Lane(l, gap)));
+            assert(gap == nonce);
+            assert forall|m: u64| after.nonces[l] <= m <= n implies #[trigger] after.txs.contains_key(TxKey::Lane(l, m)) by {
+                if m > nonce {
+                    assert(inserted.txs.contains_key(TxKey::Lane(l, m)));
+                }
+            }
         }
-        assert(mid.is_pending(key));
     }
 }
 
@@ -3013,7 +3024,7 @@ proof fn lemma_mined<T>(
 )
     requires
         lane_matches(before, l, whole),
-        after == set_lane_nonce(before, l, rest.nonce),
+        after == before.apply(Change::Nonce(l, rest.nonce)),
         forall|other: NonceId| #[trigger] before.nonces.contains_key(other) ==> exists|n: u64| #[trigger]
             before.txs.contains_key(TxKey::Lane(other, n)),
         mined.len() <= whole.txs.len(),
@@ -3033,7 +3044,7 @@ proof fn lemma_mined<T>(
         forall|n: u64| #[trigger] after.txs.contains_key(TxKey::Lane(l, n)) <==> has_nonce(rest.txs@, n),
         forall|i: int| 0 <= i < rest.txs.len() ==> after.txs[TxKey::Lane(l, (#[trigger] rest.txs@[i]).nonce)]
             == pooled(rest.txs@[i]),
-        lists(mined, before, l, |key: TxKey| before.txs.contains_key(key) && key->Lane_1 < rest.nonce),
+        lists_lane(mined, before, l, |key: TxKey| before.txs.contains_key(key) && key->Lane_1 < rest.nonce),
         forall|j: int| 0 <= j < mined.len() ==> (#[trigger] whole.txs@[j]).nonce < rest.nonce,
 {
     let count = mined.len() as int;
@@ -3140,7 +3151,7 @@ proof fn lemma_connected<T>(
             |i: int| (if whole.pending > count { whole.pending - count } else { 0 }) <= i < lane.pending,
         ),
     ensures
-        lists(promoted, after, l, |key: TxKey| is_promoted(before, after, key)),
+        lists_lane(promoted, after, l, |key: TxKey| is_promoted(before, after, key)),
 {
     let nonces = nonces_of(promoted);
     lemma_is_pending(before, l, whole);

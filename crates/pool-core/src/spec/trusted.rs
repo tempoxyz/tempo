@@ -3,7 +3,11 @@
 
 use crate::spec::NonceId;
 use alloy_primitives::{Address, FixedBytes};
+#[cfg(verus_keep_ghost)]
+use std::hash::Hash;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::{laws_eq::obeys_concrete_eq, std_specs::hash::obeys_key_model};
 
 verus! {
 
@@ -15,5 +19,11 @@ pub struct ExAddress(Address);
 
 #[verifier::external_type_specification]
 pub struct ExNonceId(NonceId);
+
+/// Hash and Eq of the type behave, which Verus can't check for a type defined elsewhere.
+pub open spec fn is_lawful_key<K: Eq + Hash>() -> bool {
+    &&& obeys_key_model::<K>()
+    &&& obeys_concrete_eq::<K>()
+}
 
 } // verus!

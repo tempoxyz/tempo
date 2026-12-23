@@ -1,7 +1,7 @@
 //! Finds pooled transactions by hash and by the slot of an expiring nonce.
 
 #[cfg(verus_keep_ghost)]
-use crate::authorities::is_lawful_key;
+use crate::spec::trusted::is_lawful_key;
 use crate::spec::*;
 use alloy_primitives::B256;
 use std::{collections::HashMap, hash::BuildHasher, sync::Arc};

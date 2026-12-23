@@ -1,10 +1,63 @@
 //! Facts used by the proofs.
 
-use crate::{properties::*, spec::*};
+use crate::spec::{properties::*, *};
 use alloy_primitives::Address;
+use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
+
+pub open spec fn is_promoted<T>(
+    before: Pool<T>,
+    after: Pool<T>,
+    key: TxKey,
+) -> bool {
+    before.subpool(false).contains(key) && after.subpool(true).contains(key)
+}
+
+/// These are exactly the transactions that are gone.
+pub open spec fn lists_removed<T>(
+    removed: Seq<Arc<PooledTx<T>>>,
+    before: Pool<T>,
+    after: Pool<T>,
+) -> bool {
+    &&& keys_of(removed).no_duplicates()
+    &&& forall|i: int| 0 <= i < removed.len() ==> before.has(*#[trigger] removed[i])
+    &&& forall|key: TxKey| #[trigger]
+        keys_of(removed).contains(key) <==> before.txs.contains_key(key) && !after.txs.contains_key(key)
+}
+
+/// These are exactly the transactions that went from queued to pending, those of a lane in nonce
+/// order.
+pub open spec fn lists_promoted<T>(
+    promoted: Seq<Arc<PooledTx<T>>>,
+    before: Pool<T>,
+    after: Pool<T>,
+) -> bool {
+    &&& forall|i: int| 0 <= i < promoted.len() ==> after.has(*#[trigger] promoted[i])
+    &&& forall|i: int, j: int| 0 <= i < j < promoted.len() ==> is_later(#[trigger] keys_of(promoted)[i], #[trigger] keys_of(promoted)[j])
+    &&& forall|key: TxKey| #[trigger] keys_of(promoted).contains(key) <==> is_promoted(before, after, key)
+}
+
+/// These are exactly the lane's transactions that satisfy the condition, in nonce order.
+pub open spec fn lists_lane<T>(
+    listed: Seq<Arc<PooledTx<T>>>,
+    pool: Pool<T>,
+    lane: NonceId,
+    condition: spec_fn(TxKey) -> bool,
+) -> bool {
+    let nonces = nonces_of(listed);
+    &&& forall|i: int| 0 <= i < listed.len() ==> pool.has(*#[trigger] listed[i]) && listed[i].tx.key == TxKey::Lane(
+        lane,
+        nonces[i],
+    )
+    &&& forall|i: int, j: int| 0 <= i < j < nonces.len() ==> nonces[i] < nonces[j]
+    &&& forall|n: u64| #[trigger] nonces.contains(n) <==> condition(TxKey::Lane(lane, n))
+}
+
+pub open spec fn nonces_of<T>(listed: Seq<Arc<PooledTx<T>>>) -> Seq<u64> {
+    listed.map_values(|stored: Arc<PooledTx<T>>| stored.tx.key->Lane_1)
+}
 
 pub proof fn lemma_sum_remove<K>(keys: Set<K>, value: spec_fn(K) -> nat, key: K)
     requires
@@ -60,11 +113,6 @@ pub proof fn lemma_sum_bound<K>(keys: Set<K>, value: spec_fn(K) -> nat, bound: n
     } else {
         assert(0 * bound == 0) by (nonlinear_arith);
     }
-}
-
-pub open spec fn is_last(lane: NonceId, nonce: u64, keys: Set<TxKey>) -> bool {
-    &&& keys.contains(TxKey::Lane(lane, nonce))
-    &&& forall|n: u64| #[trigger] keys.contains(TxKey::Lane(lane, n)) ==> n <= nonce
 }
 
 /// The transaction picked for eviction is the lowest ranked, or the last one of its lane.
@@ -213,7 +261,7 @@ pub proof fn lemma_enforce_both<T>(before: Pool<T>, after: Pool<T>)
         after.limits == before.limits,
         is_consistent(after),
     ensures
-        is_within_limits(after.enforce(Limit::Queued).enforce(Limit::Pending)),
+        is_valid(after.enforce(Limit::Queued).enforce(Limit::Pending)),
 {
     let queued = after.enforce(Limit::Queued);
     enforce_works(after, Limit::Queued);
@@ -380,7 +428,7 @@ pub open spec fn slots_before<T>(tx: Tx<T>, slot: int) -> int
     if slot <= 0 {
         0
     } else {
-        slots_before(tx, slot - 1) + if slot <= 4 && tx.authorities[slot - 1] is None { 0int } else { 1 }
+        slots_before(tx, slot - 1) + if slot <= 4 && tx.authorities.0[slot - 1] is None { 0int } else { 1 }
     }
 }
 
@@ -388,21 +436,17 @@ pub proof fn lemma_limits_of<T>(tx: Tx<T>)
     ensures
         limits_of(tx).len() == slots_before(tx, 6),
         forall|i: int| 0 <= i < 6 ==> 0 <= #[trigger] slots_before(tx, i) <= limits_of(tx).len(),
-        forall|i: int| 0 <= i < 4 ==> (tx.authorities@[i] matches Some(a) ==> slots_before(tx, i) < limits_of(tx).len()
+        forall|i: int| 0 <= i < 4 ==> (tx.authorities.0@[i] matches Some(a) ==> slots_before(tx, i) < limits_of(tx).len()
             && limits_of(tx)[#[trigger] slots_before(tx, i)] == Limit::Authority(a)),
         slots_before(tx, 5) == slots_before(tx, 4) + 1,
         slots_before(tx, 6) == slots_before(tx, 4) + 2,
         limits_of(tx)[slots_before(tx, 4)] == Limit::Queued,
         limits_of(tx)[slots_before(tx, 5)] == Limit::Pending,
 {
-    let slots = tx.authorities@;
-    let f = |slot: Option<Address>|
-        match slot {
-            Some(authority) => Some(Limit::Authority(authority)),
-            None => None,
-        };
+    let slots = tx.authorities.0@;
+    let f = |slot: Option<Address>| slot;
     reveal_with_fuel(slots_before, 7);
-    assert(slots.take(0).filter_map(f) =~= Seq::<Limit>::empty()) by {
+    assert(slots.take(0).filter_map(f) =~= Seq::<Address>::empty()) by {
         reveal_with_fuel(Seq::filter_map, 1);
     }
     slots.lemma_filter_map_take_succ(f, 0);
@@ -410,7 +454,58 @@ pub proof fn lemma_limits_of<T>(tx: Tx<T>)
     slots.lemma_filter_map_take_succ(f, 2);
     slots.lemma_filter_map_take_succ(f, 3);
     assert(slots.take(4) =~= slots);
-    assert(limits_of(tx) =~= slots.filter_map(f).push(Limit::Queued).push(Limit::Pending));
+    assert(tx.authorities@ == slots.filter_map(f));
+}
+
+/// The accounts are those that some slot has.
+pub proof fn lemma_names(authorities: Authorities, authority: Address)
+    ensures
+        authorities@.contains(authority) == authorities.0@.contains(Some(authority)),
+{
+    let slots = authorities.0@;
+    let f = |slot: Option<Address>| slot;
+    lemma_filter_map_contains(slots, authority);
+    assert(authorities@ == slots.filter_map(f));
+}
+
+proof fn lemma_filter_map_contains(slots: Seq<Option<Address>>, authority: Address)
+    ensures
+        slots.filter_map(|slot: Option<Address>| slot).contains(authority) == slots.contains(Some(authority)),
+    decreases slots.len(),
+{
+    let f = |slot: Option<Address>| slot;
+    reveal_with_fuel(Seq::filter_map, 2);
+    if slots.len() > 0 {
+        let rest = slots.drop_last();
+        lemma_filter_map_contains(rest, authority);
+        let count = rest.len() as int;
+        slots.lemma_filter_map_take_succ(f, count);
+        assert(slots.take(count) =~= rest && slots.take(count + 1) =~= slots);
+        let before = rest.filter_map(f);
+        let after = slots.filter_map(f);
+        if before.contains(authority) {
+            assert(after[before.index_of(authority)] == authority);
+        }
+        if slots.last() == Some(authority) {
+            assert(after[before.len() as int] == authority);
+            assert(slots[count] == Some(authority));
+        }
+        if after.contains(authority) {
+            let i = after.index_of(authority);
+            if i < before.len() {
+                assert(before[i] == authority);
+            }
+        }
+        if rest.contains(Some(authority)) {
+            assert(slots[rest.index_of(Some(authority))] == Some(authority));
+        }
+        if slots.contains(Some(authority)) {
+            let i = slots.index_of(Some(authority));
+            if i < count {
+                assert(rest[i] == Some(authority));
+            }
+        }
+    }
 }
 
 pub proof fn lemma_admitted<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
@@ -431,8 +526,8 @@ pub proof fn lemma_admitted<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
     assert forall|limit: Limit| #[trigger] after.is_over(limit) implies limits.contains(limit) by {
         if let Limit::Authority(a) = limit {
             if names(tx, a) {
-                let i = tx.authorities@.index_of(Some(a));
-                assert(limits[slots_before(tx, i)] == limit);
+                let i = tx.authorities@.index_of(a);
+                assert(limits[i] == limit);
             } else {
                 assert(!pool.is_over(limit));
                 assert(after.named_by(a).subset_of(pool.named_by(a)));
@@ -442,21 +537,29 @@ pub proof fn lemma_admitted<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
     }
 }
 
-pub proof fn lemma_nonces_set<T>(pool: Pool<T>, nonces: Seq<(NonceId, u64)>)
+pub proof fn lemma_all_applied<T>(pool: Pool<T>, changes: Seq<Change>)
     requires
         is_consistent(pool),
     ensures
-        is_consistent(pool.set_nonces(nonces)),
-        pool.set_nonces(nonces).txs.submap_of(pool.txs),
-        pool.set_nonces(nonces).limits == pool.limits,
-    decreases nonces.len(),
+        is_consistent(pool.apply_all(changes)),
+        pool.apply_all(changes).txs.submap_of(pool.txs),
+        pool.apply_all(changes).limits == pool.limits,
+    decreases changes.len(),
 {
-    if nonces.len() > 0 {
-        let (id, nonce) = nonces.last();
-        lemma_nonces_set(pool, nonces.drop_last());
-        let before = pool.set_nonces(nonces.drop_last());
-        let set = if before.nonces.contains_key(id) { before.nonces.insert(id, nonce) } else { before.nonces };
-        lemma_without_consistent(Pool { nonces: set, ..before }, before.mined(id, nonce));
+    reveal_with_fuel(Seq::fold_left, 2);
+    if changes.len() > 0 {
+        lemma_all_applied(pool, changes.drop_last());
+        let before = pool.apply_all(changes.drop_last());
+        assert(pool.apply_all(changes) == before.apply(changes.last()));
+        match changes.last() {
+            Change::Nonce(lane, next) => {
+                let nonces = if before.nonces.contains_key(lane) { before.nonces.insert(lane, next) } else { before.nonces };
+                let outdated = before.txs.dom().filter(|key: TxKey| key matches TxKey::Lane(l, nonce) && l == lane && nonce < next);
+                lemma_without_consistent(Pool { nonces, ..before }, outdated);
+            },
+            Change::Executed(slot) => lemma_without_consistent(before, set![TxKey::Expiring(slot)]),
+        }
+        lemma_submap(pool.apply_all(changes).txs, before.txs, pool.txs);
     }
 }
 
@@ -477,6 +580,238 @@ pub proof fn lemma_prefix_contains<Address>(authorities: Seq<Option<Address>>, i
             assert(authorities.subrange(0, i + 1)[j] == a);
         } else {
             assert(authorities.subrange(0, i + 1)[i] == a);
+        }
+    }
+}
+
+/// A replacement by a transaction that is no larger and names no one else keeps every limit.
+pub proof fn lemma_smaller<T>(pool: Pool<T>, after: Pool<T>, key: TxKey)
+    requires
+        is_within_limits(pool),
+        pool.txs.contains_key(key),
+        after.txs == pool.txs.insert(key, after.txs[key]),
+        after.nonces == pool.nonces,
+        after.limits == pool.limits,
+        after.txs[key].tx.size <= pool.txs[key].tx.size,
+        forall|account: Address| #[trigger] names(after.txs[key].tx, account) ==> names(pool.txs[key].tx, account),
+    ensures
+        is_within_limits(after),
+{
+    assert(after.txs.dom() =~= pool.txs.dom());
+    assert forall|k: TxKey| #[trigger] after.is_pending(k) == pool.is_pending(k) by {
+        assert forall|k: TxKey| #[trigger] after.txs.contains_key(k) == pool.txs.contains_key(k) by {}
+    }
+    assert(after.subpool(true) =~= pool.subpool(true));
+    assert(after.subpool(false) =~= pool.subpool(false));
+    lemma_sum_le(pool.subpool(true), |k: TxKey| after.txs[k].tx.size as nat, |k: TxKey| pool.txs[k].tx.size as nat);
+    lemma_sum_le(pool.subpool(false), |k: TxKey| after.txs[k].tx.size as nat, |k: TxKey| pool.txs[k].tx.size as nat);
+    assert forall|limit: Limit| !#[trigger] after.is_over(limit) by {
+        assert(!pool.is_over(limit));
+        if let Limit::Authority(account) = limit {
+            assert forall|k: TxKey| #[trigger] after.named_by(account).contains(k) implies pool.named_by(account).contains(k) by {
+                assert(names(after.txs[k].tx, account));
+            }
+            vstd::set_lib::lemma_len_subset(after.named_by(account), pool.named_by(account));
+        }
+    }
+}
+
+proof fn lemma_sum_le<K>(keys: Set<K>, a: spec_fn(K) -> nat, b: spec_fn(K) -> nat)
+    requires
+        forall|key: K| #[trigger] keys.contains(key) ==> a(key) <= b(key),
+    ensures
+        sum(keys, a) <= sum(keys, b),
+    decreases keys.len(),
+{
+    if keys.len() > 0 {
+        lemma_sum_le(keys.remove(keys.choose()), a, b);
+    }
+}
+
+/// Enforcing limits that hold changes nothing.
+pub proof fn lemma_none_over<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey)
+    requires
+        is_within_limits(pool),
+        pool.txs.contains_key(new),
+    ensures
+        pool.enforce_all(limits, new) == Ok::<_, Reject>(pool),
+    decreases limits.len(),
+{
+    reveal_with_fuel(Seq::fold_left, 2);
+    if limits.len() > 0 {
+        lemma_none_over(pool, limits.drop_last(), new);
+        assert(!pool.is_over(limits.last()));
+    }
+}
+
+proof fn lemma_submap<K, V>(a: Map<K, V>, b: Map<K, V>, c: Map<K, V>)
+    requires
+        a.submap_of(b),
+        b.submap_of(c),
+    ensures
+        a.submap_of(c),
+{
+    assert forall|key: K| #[trigger] a.dom().contains(key) implies c.dom().contains(key) && a[key] == c[key] by {
+        assert(b.dom().contains(key));
+    }
+}
+
+/// The new transaction was the victim when the limit rejected it.
+pub proof fn lemma_rejected<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey, i: int, limit: Limit)
+    requires
+        0 <= i <= limits.len(),
+        pool.txs.contains_key(new),
+        pool.enforce_all(limits.take(i), new) == Err::<Pool<T>, _>(Reject::Full(limit)),
+    ensures
+        exists|during: Pool<T>| during.txs.submap_of(pool.txs) && during.is_over(limit) && #[trigger] during.victim(limit)
+            == new,
+    decreases i,
+{
+    reveal_with_fuel(Seq::fold_left, 2);
+    if i > 0 {
+        lemma_enforce_all_step(pool, limits, new, i - 1);
+        match pool.enforce_all(limits.take(i - 1), new) {
+            Ok(before) => {
+                lemma_enforce_all_within(pool, limits, new, i - 1);
+                let during = lemma_evicts(before, limit, new);
+                lemma_submap(during.txs, before.txs, pool.txs);
+                assert(during.victim(limit) == new);
+            },
+            Err(_) => lemma_rejected(pool, limits, new, i - 1, limit),
+        }
+    }
+}
+
+proof fn lemma_enforce_all_within<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey, i: int)
+    requires
+        0 <= i <= limits.len(),
+        pool.txs.contains_key(new),
+        pool.enforce_all(limits.take(i), new) is Ok,
+    ensures
+        pool.enforce_all(limits.take(i), new)->Ok_0.txs.submap_of(pool.txs),
+        pool.enforce_all(limits.take(i), new)->Ok_0.txs.contains_key(new),
+    decreases i,
+{
+    reveal_with_fuel(Seq::fold_left, 2);
+    if i > 0 {
+        lemma_enforce_all_step(pool, limits, new, i - 1);
+        lemma_enforce_all_within(pool, limits, new, i - 1);
+        let before = pool.enforce_all(limits.take(i - 1), new)->Ok_0;
+        lemma_enforce_within(before, limits[i - 1]);
+        lemma_submap(before.enforce(limits[i - 1]).txs, before.txs, pool.txs);
+    }
+}
+
+proof fn lemma_evicts<T>(pool: Pool<T>, limit: Limit, key: TxKey) -> (during: Pool<T>)
+    requires
+        pool.txs.contains_key(key),
+        !pool.enforce(limit).txs.contains_key(key),
+    ensures
+        during.txs.submap_of(pool.txs),
+        during.is_over(limit),
+        during.victim(limit) == key,
+    decreases pool.txs.len(),
+{
+    let victim = pool.victim(limit);
+    if victim == key {
+        pool
+    } else {
+        let after = pool.without(set![victim]);
+        assert(after.txs =~= pool.txs.remove(victim));
+        lemma_evicts(after, limit, key)
+    }
+}
+
+// From how the implementation lists transactions to how the reports do
+
+pub proof fn lemma_reports_removed<T>(removed: Seq<Arc<PooledTx<T>>>, before: Pool<T>, after: Pool<T>)
+    requires
+        lists_removed(removed, before, after),
+    ensures
+        lists(removed, before, gone(before, after)),
+{
+    assert(keys_of(removed).to_set() =~= gone(before, after));
+}
+
+pub proof fn lemma_reports_promoted<T>(listed: Seq<Arc<PooledTx<T>>>, before: Pool<T>, after: Pool<T>)
+    requires
+        lists_promoted(listed, before, after),
+    ensures
+        lists(listed, after, promoted(before, after)),
+        is_in_nonce_order(listed),
+{
+    let keys = keys_of(listed);
+    assert(keys.to_set() =~= promoted(before, after)) by {
+        assert forall|key: TxKey| #[trigger] keys.to_set().contains(key) == promoted(before, after).contains(key) by {
+            assert(keys.contains(key) == is_promoted(before, after, key));
+        }
+    }
+    assert(keys.no_duplicates()) by {
+        assert forall|i: int, j: int| 0 <= i < j < keys.len() implies keys[i] != keys[j] by {
+            assert(is_later(keys[i], keys[j]));
+            assert(keys.contains(keys[i]));
+            assert(is_promoted(before, after, keys[i]));
+        }
+    }
+}
+
+pub proof fn lemma_reports_lane<T>(
+    listed: Seq<Arc<PooledTx<T>>>,
+    pool: Pool<T>,
+    lane: NonceId,
+    condition: spec_fn(TxKey) -> bool,
+    keys: Set<TxKey>,
+)
+    requires
+        lists_lane(listed, pool, lane, condition),
+        forall|key: TxKey| #[trigger] keys.contains(key) <==> (key matches TxKey::Lane(l, _) && l == lane && condition(key)),
+    ensures
+        lists(listed, pool, keys),
+        is_in_nonce_order(listed),
+{
+    let nonces = nonces_of(listed);
+    let of = keys_of(listed);
+    assert forall|i: int| 0 <= i < of.len() implies #[trigger] of[i] == TxKey::Lane(lane, nonces[i]) by {
+        assert(pool.has(*listed[i]));
+    }
+    assert(of.to_set() =~= keys) by {
+        assert forall|key: TxKey| #[trigger] of.to_set().contains(key) == keys.contains(key) by {
+            if of.contains(key) {
+                let i = of.index_of(key);
+                assert(of[i] == TxKey::Lane(lane, nonces[i]));
+                assert(nonces.contains(nonces[i]));
+            }
+            if keys.contains(key) {
+                assert(condition(TxKey::Lane(lane, key->Lane_1)));
+                assert(nonces.contains(key->Lane_1));
+                assert(of[nonces.index_of(key->Lane_1)] == key);
+            }
+        }
+    }
+    assert(of.no_duplicates()) by {
+        assert forall|i: int, j: int| 0 <= i < j < of.len() implies of[i] != of[j] by {
+            assert(nonces[i] < nonces[j]);
+        }
+    }
+}
+
+/// Adding a transaction promotes others of its lane only.
+pub proof fn lemma_promoted_in_lane<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64, key: TxKey)
+    requires
+        pool.admit(tx, state_nonce) is Ok,
+        key != tx.key,
+        promoted(pool, pool.admit(tx, state_nonce)->Ok_0).contains(key),
+    ensures
+        key matches TxKey::Lane(l, _) && tx.key matches TxKey::Lane(lane, _) && l == lane,
+{
+    let admitted = pool.admit(tx, state_nonce)->Ok_0;
+    if let TxKey::Lane(l, nonce) = key {
+        if !(tx.key matches TxKey::Lane(lane, _) && l == lane) {
+            assert(admitted.nonces[l] == pool.nonces[l]);
+            assert forall|n: u64| pool.nonces[l] <= n <= nonce implies #[trigger] pool.txs.contains_key(TxKey::Lane(l, n)) by {
+                assert(admitted.txs.contains_key(TxKey::Lane(l, n)));
+            }
+            assert(pool.is_pending(key));
         }
     }
 }

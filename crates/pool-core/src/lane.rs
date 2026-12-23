@@ -1,15 +1,9 @@
 //! One lane: its transactions in nonce order, the pending ones first.
 
 use crate::spec::*;
-use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
-
-pub struct LaneTx<T> {
-    pub nonce: u64,
-    pub stored: Arc<PooledTx<T>>,
-}
 
 pub struct Lane<T> {
     /// The next nonce to execute.

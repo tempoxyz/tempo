@@ -1,8 +1,8 @@
 //! The ranks of each authority's transactions in a subpool.
 
-#[cfg(verus_keep_ghost)]
-use crate::lemmas::lemma_prefix_contains;
 use crate::subpool::Rank;
+#[cfg(verus_keep_ghost)]
+use crate::{lemmas::lemma_prefix_contains, spec::trusted::is_lawful_key};
 use alloy_primitives::Address;
 #[cfg(verus_keep_ghost)]
 use std::hash::Hash;
@@ -31,7 +31,7 @@ broadcast use {group_hash_axioms, vstd::std_specs::btree::group_btree_axioms, gr
 pub type Listed = [Option<Address>; 4];
 
 #[verifier::reject_recursive_types(S)]
-pub struct Authorities<S> {
+pub struct AuthorityIndex<S> {
     ranks: HashMap<Address, Ranks, S>,
     listed: Ghost<Map<Rank, Listed>>,
 }
@@ -162,12 +162,6 @@ pub open spec fn is_first(ranks: Set<Rank>, rank: Rank) -> bool {
     &&& forall|other: Rank| #[trigger] ranks.contains(other) && other != rank ==> rank.cmp_spec(&other) is Less
 }
 
-/// Hash and Eq of the type behave, which Verus can't check for a type defined elsewhere.
-pub open spec fn is_lawful_key<K: Eq + Hash>() -> bool {
-    &&& obeys_key_model::<K>()
-    &&& obeys_concrete_eq::<K>()
-}
-
 /// The authority is among the first listed ones.
 fn is_listed(authorities: &Listed, first: usize, authority: Address) -> (listed: bool)
     requires
@@ -208,7 +202,7 @@ pub open spec fn ranks_of(listed: Map<Rank, Listed>, a: Address) -> Set<Rank> {
     listed.dom().filter(|rank: Rank| listed[rank]@.contains(Some(a)))
 }
 
-impl<S> View for Authorities<S> {
+impl<S> View for AuthorityIndex<S> {
     type V = Map<Rank, Listed>;
 
     closed spec fn view(&self) -> Self::V {
@@ -216,7 +210,7 @@ impl<S> View for Authorities<S> {
     }
 }
 
-impl<S: BuildHasher + Default> Authorities<S> {
+impl<S: BuildHasher + Default> AuthorityIndex<S> {
     pub closed spec fn wf(self) -> bool {
         &&& is_lawful_key::<Address>()
         &&& builds_valid_hashers::<S>()
@@ -233,7 +227,7 @@ impl<S: BuildHasher + Default> Authorities<S> {
             authorities.wf(),
             authorities@ == Map::<Rank, Listed>::empty(),
     {
-        Authorities { ranks: HashMap::default(), listed: Ghost(Map::empty()) }
+        AuthorityIndex { ranks: HashMap::default(), listed: Ghost(Map::empty()) }
     }
 
     proof fn lemma_ranks(self, a: Address)

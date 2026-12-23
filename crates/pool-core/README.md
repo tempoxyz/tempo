@@ -6,47 +6,58 @@ a block builder gets next. AA2dPool in tempo-transaction-pool is the adapter to 
 node: it turns validated transactions into what the core compares, reads nonces from state changes
 and keeps metrics.
 
-To change the pool's rules, change src/spec.rs and make the proof pass again. To review such a
-change, read the diff of src/spec.rs.
+To change the pool's rules, change `src/spec/` and make the proof pass again. To review such a
+change, read the diff of `src/spec/`.
 
 ## Layout
 
-- src/spec.rs: the specification. The file to review.
-- src/properties.rs: what is proved about the specification itself.
-- src/pool.rs: PoolCore, with each operation's contract and proof.
-- src/best.rs: Best, the transactions of a block being built, in order.
-- src/lane.rs, moves.rs, subpool.rs, authorities.rs, index.rs: the indexes PoolCore is built from.
-- src/lemmas.rs: helper lemmas. Proof only.
-- src/trusted.rs: tells Verus what NonceId and alloy's B256 and Address are.
+`src/spec/` is the specification, and all there is to review:
+
+- `rules.rs`: what the pool is and what each operation does to it. Start here.
+- `examples.rs`: the rules applied to small pools.
+- `properties.rs`: what is proved about the rules.
+- `reports.rs`: what the operations return.
+- `interface.rs`: `PoolCore` and `Best`, with the contract of each operation.
+- `trusted.rs`: what Verus takes for granted about `NonceId` and alloy's `B256` and `Address`.
+
+The rest is implementation and proof: `pool.rs` and `best.rs` do the operations, `lane.rs`,
+`moves.rs`, `subpool.rs`, `authorities.rs` and `index.rs` are the indexes, `lemmas.rs` is proof only.
 
 ## Proved
 
-Each PoolCore operation changes the pool exactly as the function of the same name in spec.rs
-says, returns exactly the transactions it promoted, replaced or removed, and terminates without
-panicking or overflowing. The same holds for Best: next returns the ready transaction that every
-other one ranks below, and returns none only if none is ready.
+Each `PoolCore` operation changes the pool exactly as the rule of the same name says, returns exactly
+the transactions it promoted, replaced or removed, and terminates without panicking or overflowing.
+The same holds for `Best`: `next` returns the ready transaction that every other one ranks below, and
+returns none only if none is ready.
 
-About the specification itself:
+About the rules themselves:
 
 - Every limit (pending, queued, per authority) holds after every operation.
-- Enforcing a limit makes it hold and breaks no other.
+- A lane has at most `max_txs_per_authority` transactions if each names the lane's account.
 - Evicting never makes a pending transaction queued.
+- A replacement that pays the price bump, isn't larger and counts against no other account is
+  accepted and evicts nothing.
+- A transaction is rejected over a limit only if it is the one that would be evicted.
 - After a transaction of a lane, a block builder can only take the lane's next nonce.
 - A transaction that arrives while a block is built never changes the next nonce of a lane that
   was taken from or skipped.
 
-The crate has no assume, admit or external_body.
+The crate has no `assume`, `admit` or `external_body`.
 
 ## Assumed
 
 - Verus, Z3 and vstd's specifications of the standard library.
-- src/trusted.rs.
-- NonceId, Address and B256 have lawful Eq and Hash, and the hashers are deterministic.
-- AA2dPool, which is not verified. It has to:
+- `src/spec/trusted.rs`.
+- `NonceId`, `Address` and `B256` have lawful `Eq` and `Hash`, and the hashers are deterministic.
+- `AA2dPool`, which is not verified. It has to:
   - pass in the right hash, storage slot, size, fees, authorities and nonces of a transaction,
-  - pass every NonceId to update at most once, or what update returns can be wrong,
-  - give Best only transactions that became pending after it was created, each with its lane's
-    nonce. Best::add requires that no other transaction has the same id, which holds for
+  - pass a priority fee that is at most the maximum fee,
+  - name the lane's account among the authorities of each of its transactions,
+  - add a transaction only with a `state_nonce` at least as recent as the last `update`,
+  - pass `update` everything a block or reorg changed, each at most once, or what it returns can be
+    wrong,
+  - give `Best` only transactions that became pending after it was created, each with its lane's
+    nonce. `Best::add` requires that no other transaction has the same id, which holds for
     transactions of one pool.
 
 ## Checks

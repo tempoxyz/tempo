@@ -18,7 +18,8 @@ use reth_trie_common::bundle_state::BundleAccount;
 use std::sync::Arc;
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_pool_core::{
-    Best, Limit, Limits, NonceId, PoolCore, Reject, SubPoolLimit as CoreSubPoolLimit, Tx, TxKey,
+    Authorities, Best, Change, Limit, Limits, NonceId, PoolCore, Reject,
+    SubPoolLimit as CoreSubPoolLimit, Tx, TxKey,
 };
 use tempo_precompiles::{NONCE_PRECOMPILE_ADDRESS, nonce::NonceManager};
 use tokio::sync::broadcast;
@@ -461,31 +462,52 @@ impl AA2dPool {
     }
 
     /// Processes account nonce and nonce-precompile storage updates and updates internal state
-    /// accordingly.
+    /// accordingly. After a reorg, `orphaned` is the state changes of the blocks it dropped.
     ///
     /// Returns the promoted transactions, the ones left below their lane's nonce or whose
     /// expiring nonce was used, and the ones evicted over the subpool limits.
     pub(crate) fn on_state_updates(
         &mut self,
         state: &AddressMap<BundleAccount>,
+        orphaned: Option<&AddressMap<BundleAccount>>,
     ) -> StateUpdateResult {
+        let mut changes = Vec::with_capacity(state.len());
         // Protocol nonce lanes follow the account nonce, which has no `NonceManager` slot.
-        let accounts = state.iter().map(|(address, account)| {
+        for (address, account) in state {
             let nonce = account.info.as_ref().map_or(0, |info| info.nonce);
-            (NonceId::Account(*address), nonce)
-        });
-        // An expiring nonce is used once its slot isn't zero.
+            changes.push(Change::Nonce(NonceId::Account(*address), nonce));
+        }
         let slots = state
             .get(&NONCE_PRECOMPILE_ADDRESS)
-            .into_iter()
-            .flat_map(|account| &account.storage)
-            .map(|(slot, value)| {
-                (
-                    NonceId::Slot((*slot).into()),
-                    value.present_value.saturating_to(),
-                )
-            });
-        let updated = self.core.update(accounts.chain(slots).collect());
+            .map(|account| &account.storage);
+        for (slot, value) in slots.into_iter().flatten() {
+            let slot = (*slot).into();
+            let value = value.present_value;
+            changes.push(Change::Nonce(NonceId::Slot(slot), value.saturating_to()));
+            // An expiring nonce is used once its slot isn't zero.
+            if !value.is_zero() {
+                changes.push(Change::Executed(slot));
+            }
+        }
+        // What only the orphaned blocks changed is back to what it was before them.
+        if let Some(orphaned) = orphaned {
+            for (address, account) in orphaned {
+                if !state.contains_key(address) {
+                    let nonce = account.original_info.as_ref().map_or(0, |info| info.nonce);
+                    changes.push(Change::Nonce(NonceId::Account(*address), nonce));
+                }
+            }
+            let orphaned_slots = orphaned
+                .get(&NONCE_PRECOMPILE_ADDRESS)
+                .map(|account| &account.storage);
+            for (slot, value) in orphaned_slots.into_iter().flatten() {
+                if !slots.is_some_and(|slots| slots.contains_key(slot)) {
+                    let nonce = value.previous_or_original_value.saturating_to();
+                    changes.push(Change::Nonce(NonceId::Slot((*slot).into()), nonce));
+                }
+            }
+        }
+        let updated = self.core.update(changes);
 
         if !updated.promoted.is_empty() {
             self.metrics.inc_promoted(updated.promoted.len());
@@ -623,8 +645,8 @@ fn core_tx(transaction: ValidTx, hardfork: TempoHardfork) -> Tx<ValidTx> {
         hash: *transaction.hash(),
         size: tx.size() as u64,
         max_fee: tx.max_fee_per_gas(),
-        max_priority_fee: tx.max_priority_fee_per_gas().unwrap_or(u128::MAX),
-        authorities: tx.authorities(),
+        max_priority_fee: tx.priority_fee_or_price(),
+        authorities: Authorities(tx.authorities()),
         payload: transaction,
     }
 }
@@ -844,7 +866,7 @@ mod tests {
         ) -> (Vec<ValidTx>, Vec<ValidTx>) {
             let nonces = on_chain_ids
                 .into_iter()
-                .map(|(seq_id, nonce)| (seq_id.into(), nonce));
+                .map(|(seq_id, nonce)| Change::Nonce(seq_id.into(), nonce));
             let updated = self.core.update(nonces.collect());
             (
                 transactions_of(&updated.promoted).collect(),
@@ -4991,7 +5013,7 @@ mod tests {
             BundleAccount::new(None, None, storage, AccountStatus::Changed),
         );
 
-        let (promoted, mined, discarded) = pool.on_state_updates(&state);
+        let (promoted, mined, discarded) = pool.on_state_updates(&state, None);
 
         assert!(promoted.is_empty(), "tx2 was already pending");
         assert_eq!(mined.len(), 2, "tx0 and tx1 should be mined");
@@ -5033,7 +5055,7 @@ mod tests {
             );
         }
 
-        let (promoted, removed, discarded) = pool.on_state_updates(&state);
+        let (promoted, removed, discarded) = pool.on_state_updates(&state, None);
 
         let hashes = |txs: &[Arc<ValidPoolTransaction<TempoPooledTransaction>>]| {
             txs.iter().map(|tx| *tx.hash()).collect::<Vec<_>>()
@@ -5045,6 +5067,60 @@ mod tests {
         assert!(pool.contains(other_2d.hash()));
         assert_eq!(pool.pending_and_queued_txn_count(), (2, 0));
 
+        pool.assert_invariants();
+    }
+
+    #[test]
+    fn reorg_resets_lanes_that_only_the_orphaned_blocks_moved() {
+        let mut pool = AA2dPool::default();
+        let sender = Address::random();
+        let resent = Address::random();
+        let wrap = |tx| Arc::new(wrap_valid_tx(tx, TransactionOrigin::Local));
+        // The orphaned blocks moved each lane from nonce 1 to 3.
+        let protocol = wrap(TxBuilder::aa(sender).nonce(3).build());
+        let two_d = wrap(TxBuilder::aa(sender).nonce_key(U256::ONE).nonce(3).build());
+        let again = wrap(TxBuilder::aa(resent).nonce(3).build());
+        for tx in [&protocol, &two_d, &again] {
+            pool.add_transaction(tx.clone(), 3, TempoHardfork::T1)
+                .unwrap();
+        }
+        assert_eq!(pool.pending_and_queued_txn_count(), (3, 0));
+
+        let info = |nonce| {
+            Some(AccountInfo {
+                nonce,
+                ..Default::default()
+            })
+        };
+        let moved = |from, to| {
+            BundleAccount::new(
+                info(from),
+                info(to),
+                Default::default(),
+                AccountStatus::Changed,
+            )
+        };
+        let mut storage = HashMap::default();
+        storage.insert(
+            two_d.transaction.nonce_key_slot().unwrap(),
+            StorageSlot::new_changed(U256::ONE, U256::from(3)),
+        );
+        let orphaned = AddressMap::from_iter([
+            (sender, moved(1, 3)),
+            (resent, moved(1, 3)),
+            (
+                NONCE_PRECOMPILE_ADDRESS,
+                BundleAccount::new(None, None, storage, AccountStatus::Changed),
+            ),
+        ]);
+        // The new blocks include the transactions of one lane again.
+        let state = AddressMap::from_iter([(resent, moved(1, 3))]);
+
+        let (promoted, mined, discarded) = pool.on_state_updates(&state, Some(&orphaned));
+
+        assert!(promoted.is_empty() && mined.is_empty() && discarded.is_empty());
+        assert_eq!(pool.pending_and_queued_txn_count(), (1, 2));
+        assert!(pool.core.is_pending(&core_tx(again, TempoHardfork::T1).key));
         pool.assert_invariants();
     }
 
@@ -5151,7 +5227,7 @@ mod tests {
             BundleAccount::new(None, None, storage, AccountStatus::Changed),
         );
 
-        let (promoted, mined, discarded) = pool.on_state_updates(&state);
+        let (promoted, mined, discarded) = pool.on_state_updates(&state, None);
 
         assert_eq!(mined.len(), 2, "tx0 and tx1 should be mined");
         assert!(promoted.is_empty());
@@ -5212,7 +5288,7 @@ mod tests {
             BundleAccount::new(None, None, storage, AccountStatus::Changed),
         );
 
-        let (promoted, mined, discarded) = pool.on_state_updates(&state);
+        let (promoted, mined, discarded) = pool.on_state_updates(&state, None);
 
         assert_eq!(promoted.len(), 2);
         assert!(promoted.iter().any(|tx| tx.hash() == &tx2_hash));
@@ -5851,7 +5927,7 @@ mod tests {
             BundleAccount::new(None, None, storage, AccountStatus::Changed),
         );
 
-        let (promoted, mined, discarded) = pool.on_state_updates(&state);
+        let (promoted, mined, discarded) = pool.on_state_updates(&state, None);
 
         assert!(promoted.is_empty());
         assert_eq!(mined.len(), 1);

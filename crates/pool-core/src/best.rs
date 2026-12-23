@@ -1,7 +1,7 @@
 //! The builder's side of the pool: the pending transactions, best first.
 
 #[cfg(verus_keep_ghost)]
-use crate::{authorities::*, lemmas::*, moves::*};
+use crate::{authorities::*, lemmas::*, moves::*, spec::trusted::is_lawful_key};
 use crate::{spec::*, subpool::*};
 use alloy_primitives::B256;
 use std::{
@@ -57,7 +57,7 @@ pub struct Turn<T> {
 
 /// The pool's pending transactions, handed out best first and in nonce order within a lane.
 #[verifier::reject_recursive_types(S)]
-pub struct Best<T, S> {
+pub struct IndexedBest<T, S> {
     /// The pool's order, best last. Transactions that aren't ready are only sorted out when they
     /// come up.
     sorted: Vec<Listed<T>>,
@@ -72,7 +72,7 @@ pub struct Best<T, S> {
     model: Ghost<Candidates<T>>,
 }
 
-impl<T, S> View for Best<T, S> {
+impl<T, S> View for IndexedBest<T, S> {
     type V = Candidates<T>;
 
     closed spec fn view(&self) -> Self::V {
@@ -289,7 +289,7 @@ fn place_of<T>(stored: &PooledTx<T>, base_fee: u64) -> (place: Option<Place>)
     }
 }
 
-impl<T, S: BuildHasher + Default> Best<T, S> {
+impl<T, S: BuildHasher + Default> IndexedBest<T, S> {
     pub closed spec fn wf(self) -> bool {
         &&& is_lawful_key::<NonceId>()
         &&& is_lawful_key::<B256>()
@@ -405,7 +405,7 @@ impl<T, S: BuildHasher + Default> Best<T, S> {
             base_fee,
             last_tip: None,
         };
-        let best = Best {
+        let best = IndexedBest {
             sorted,
             unlocked: BTreeMap::new(),
             lanes: HashMap::default(),

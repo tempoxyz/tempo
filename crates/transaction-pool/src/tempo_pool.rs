@@ -192,14 +192,17 @@ where
         self.delayed_pool.write().take_due(self.tip_timestamp())
     }
 
-    /// Updates the 2d nonce pool with the given state changes.
+    /// Updates the 2d nonce pool with the given state changes, and after a reorg with those of the
+    /// orphaned blocks, which it undoes.
     ///
     /// Returns mined AA transactions.
     pub(crate) fn notify_aa_pool_on_state_updates(
         &self,
         state: &AddressMap<BundleAccount>,
+        orphaned: Option<&AddressMap<BundleAccount>>,
     ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let (promoted, mined, discarded) = self.aa_2d_pool.write().on_state_updates(state);
+        let (promoted, mined, discarded) =
+            self.aa_2d_pool.write().on_state_updates(state, orphaned);
         // Note: mined transactions are notified via the Reth pool's canonical state updates
         self.reth_pool
             .inner()
@@ -2339,7 +2342,7 @@ mod tests {
         };
         let account =
             BundleAccount::new(None, Some(info), Default::default(), AccountStatus::Changed);
-        pool.notify_aa_pool_on_state_updates(&AddressMap::from_iter([(sender, account)]));
+        pool.notify_aa_pool_on_state_updates(&AddressMap::from_iter([(sender, account)]), None);
         assert_eq!(
             pool.get_highest_consecutive_transaction_by_sender(sender, 1)
                 .map(|tx| tx.nonce()),
@@ -2416,7 +2419,7 @@ mod tests {
         let account =
             BundleAccount::new(None, Some(info), Default::default(), AccountStatus::Changed);
         let removed =
-            pool.notify_aa_pool_on_state_updates(&AddressMap::from_iter([(sender, account)]));
+            pool.notify_aa_pool_on_state_updates(&AddressMap::from_iter([(sender, account)]), None);
 
         assert_eq!(tx_hashes(&removed), [below0, below1]);
         assert_eq!(tx_hashes(&pool.pending_transactions()), [promoted]);

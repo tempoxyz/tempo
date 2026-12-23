@@ -21,17 +21,12 @@ mod lane;
 mod lemmas;
 mod moves;
 mod pool;
-#[cfg(verus_keep_ghost)]
-pub mod properties;
 pub mod spec;
 mod subpool;
-mod trusted;
 
-pub use best::Best;
-pub use lane::LaneTx;
-pub use pool::PoolCore;
 pub use spec::{
-    Added, Limit, Limits, NonceId, PooledTx, Reject, Removed, SubPoolLimit, Tx, TxKey, Updated,
+    Added, Authorities, Best, Change, LaneTx, Limit, Limits, NonceId, PoolCore, PooledTx, Reject,
+    Removed, SubPoolLimit, Tx, TxKey, Updated,
 };
 
 impl<T, S, AddressHasher, TxHasher> std::fmt::Debug for PoolCore<T, S, AddressHasher, TxHasher> {
