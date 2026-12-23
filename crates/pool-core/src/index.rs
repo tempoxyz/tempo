@@ -14,8 +14,8 @@ broadcast use group_hash_axioms;
 #[verifier::reject_recursive_types(AddressHasher)]
 #[verifier::reject_recursive_types(TxHasher)]
 pub struct Index<T, AddressHasher, TxHasher> {
-    by_hash: HashMap<B256, Arc<Stored<T>>, TxHasher>,
-    expiring: HashMap<B256, Arc<Stored<T>>, TxHasher>,
+    by_hash: HashMap<B256, Arc<PooledTx<T>>, TxHasher>,
+    expiring: HashMap<B256, Arc<PooledTx<T>>, TxHasher>,
     authorities: Authorities<T, AddressHasher>,
 }
 
@@ -45,15 +45,15 @@ impl<
         &&& self.authorities.wf()
         &&& forall|hash: B256| #[trigger] self.by_hash@.contains_key(hash) ==> {
             let stored = self.by_hash@[hash];
-            self@.contains_key(stored.key) && self@[stored.key] == stored.pooled && stored.pooled.tx.hash == hash
+            self@.contains_key(stored.tx.key) && self@[stored.tx.key] == *stored && stored.tx.hash == hash
         }
         &&& forall|key: TxKey| #[trigger] self@.contains_key(key) ==> {
             let hash = self@[key].tx.hash;
-            self.by_hash@.contains_key(hash) && self.by_hash@[hash].key == key
+            self.by_hash@.contains_key(hash) && self.by_hash@[hash].tx.key == key
         }
         &&& forall|id: B256| #[trigger] self.expiring@.contains_key(id) ==> {
             let stored = self.expiring@[id];
-            stored.key == TxKey::Expiring(id) && self@.contains_key(stored.key) && self@[stored.key] == stored.pooled
+            stored.tx.key == TxKey::Expiring(id) && self@.contains_key(stored.tx.key) && self@[stored.tx.key] == *stored
         }
         &&& forall|id: B256| #[trigger] self@.contains_key(TxKey::Expiring(id)) ==> self.expiring@.contains_key(id)
     }
@@ -76,15 +76,16 @@ impl<
             self.wf(),
         ensures
             hashes_unique(self@),
+            forall|key: TxKey| #[trigger] self@.contains_key(key) ==> self@[key].tx.key == key,
     {
     }
 
-    pub fn get(&self, hash: &B256) -> (stored: Option<&Arc<Stored<T>>>)
+    pub fn get(&self, hash: &B256) -> (stored: Option<&Arc<PooledTx<T>>>)
         requires
             self.wf(),
         ensures
             match stored {
-                Some(stored) => self@.contains_key(stored.key) && self@[stored.key] == stored.pooled && stored.pooled.tx.hash
+                Some(stored) => self@.contains_key(stored.tx.key) && self@[stored.tx.key] == **stored && stored.tx.hash
                     == *hash,
                 None => forall|key: TxKey| #[trigger] self@.contains_key(key) ==> self@[key].tx.hash != *hash,
             },
@@ -92,13 +93,13 @@ impl<
         self.by_hash.get(hash)
     }
 
-    pub fn get_expiring(&self, id: &B256) -> (stored: Option<&Arc<Stored<T>>>)
+    pub fn get_expiring(&self, id: &B256) -> (stored: Option<&Arc<PooledTx<T>>>)
         requires
             self.wf(),
         ensures
             match stored {
-                Some(stored) => stored.key == TxKey::Expiring(*id) && self@.contains_key(stored.key) && self@[stored.key]
-                    == stored.pooled,
+                Some(stored) => stored.tx.key == TxKey::Expiring(*id) && self@.contains_key(stored.tx.key) && self@[stored.tx.key]
+                    == **stored,
                 None => !self@.contains_key(TxKey::Expiring(*id)),
             },
     {
@@ -128,50 +129,50 @@ impl<
         self.authorities.first_blocking(tx, freed, max)
     }
 
-    pub fn insert(&mut self, stored: &Arc<Stored<T>>)
+    pub fn insert(&mut self, stored: &Arc<PooledTx<T>>)
         requires
             old(self).wf(),
-            !old(self)@.contains_key(stored.key),
+            !old(self)@.contains_key(stored.tx.key),
             forall|key: TxKey| #[trigger] old(self)@.contains_key(key) ==> old(self)@[key].tx.hash
-                != stored.pooled.tx.hash,
-            forall|a: Address| #[trigger] names(stored.pooled.tx, a) ==> named_by(old(self)@, a).len() < usize::MAX,
+                != stored.tx.hash,
+            forall|a: Address| #[trigger] names(stored.tx, a) ==> named_by(old(self)@, a).len() < usize::MAX,
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.insert(stored.key, stored.pooled),
+            final(self)@ == old(self)@.insert(stored.tx.key, **stored),
     {
-        self.authorities.insert(Ghost(stored.key), &stored.pooled.tx, Ghost(stored.pooled.id));
-        self.by_hash.insert(stored.pooled.tx.hash, stored.clone());
-        if let TxKey::Expiring(id) = stored.key {
+        self.authorities.insert(Ghost(stored.tx.key), &stored.tx, Ghost(stored.id));
+        self.by_hash.insert(stored.tx.hash, stored.clone());
+        if let TxKey::Expiring(id) = stored.tx.key {
             self.expiring.insert(id, stored.clone());
         }
     }
 
-    pub fn remove(&mut self, stored: &Stored<T>)
+    pub fn remove(&mut self, stored: &PooledTx<T>)
         requires
             old(self).wf(),
-            old(self)@.contains_key(stored.key),
-            old(self)@[stored.key] == stored.pooled,
+            old(self)@.contains_key(stored.tx.key),
+            old(self)@[stored.tx.key] == *stored,
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.remove(stored.key),
+            final(self)@ == old(self)@.remove(stored.tx.key),
     {
-        self.authorities.remove(Ghost(stored.key), &stored.pooled.tx);
-        self.by_hash.remove(&stored.pooled.tx.hash);
-        if let TxKey::Expiring(id) = &stored.key {
+        self.authorities.remove(Ghost(stored.tx.key), &stored.tx);
+        self.by_hash.remove(&stored.tx.hash);
+        if let TxKey::Expiring(id) = &stored.tx.key {
             self.expiring.remove(id);
         }
     }
 
-    pub fn remove_expiring(&mut self, id: &B256) -> (removed: Option<Arc<Stored<T>>>)
+    pub fn remove_expiring(&mut self, id: &B256) -> (removed: Option<Arc<PooledTx<T>>>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             match removed {
                 Some(stored) => {
-                    &&& stored.key == TxKey::Expiring(*id)
-                    &&& old(self)@.contains_key(stored.key) && old(self)@[stored.key] == stored.pooled
-                    &&& final(self)@ == old(self)@.remove(stored.key)
+                    &&& stored.tx.key == TxKey::Expiring(*id)
+                    &&& old(self)@.contains_key(stored.tx.key) && old(self)@[stored.tx.key] == *stored
+                    &&& final(self)@ == old(self)@.remove(stored.tx.key)
                 },
                 None => !old(self)@.contains_key(TxKey::Expiring(*id)) && final(self)@ == old(self)@,
             },
@@ -181,8 +182,8 @@ impl<
             assert(self.expiring@ =~= expiring);
             return None;
         };
-        self.authorities.remove(Ghost(stored.key), &stored.pooled.tx);
-        self.by_hash.remove(&stored.pooled.tx.hash);
+        self.authorities.remove(Ghost(stored.tx.key), &stored.tx);
+        self.by_hash.remove(&stored.tx.hash);
         Some(stored)
     }
 }
