@@ -4,13 +4,13 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::{self, Display},
 };
 
 use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use evm2::interpreter::InstrStop;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use tempo_hardfork::{TempoHardfork, constants::moderato::MODERATO_CHAIN_ID};
 
 pub mod zone;
@@ -293,6 +293,7 @@ pub struct Violation {
     /// How it broke.
     pub detail: String,
     /// The accounts the subject and then the detail name, each once.
+    #[serde(deserialize_with = "distinct_accounts")]
     pub accounts: Vec<Address>,
     /// The function the subject called, `None` unless it is a call. Owned only once deserialized.
     pub function: Option<Cow<'static, str>>,
@@ -500,4 +501,38 @@ pub struct StorageChangeOutput {
     pub slot: U256,
     pub before: U256,
     pub after: U256,
+}
+
+/// Decodes accounts, rejecting one listed twice.
+fn distinct_accounts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Address>, D::Error> {
+    let accounts = Vec::<Address>::deserialize(deserializer)?;
+    let mut seen = BTreeSet::new();
+    match accounts.iter().find(|account| !seen.insert(*account)) {
+        Some(account) => Err(Error::custom(format!("account {account} is listed twice"))),
+        None => Ok(accounts),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::de::value::{Error as ValueError, SeqDeserializer};
+
+    use super::*;
+
+    #[test]
+    fn violation_accounts_decode_only_when_distinct() {
+        let (first, second) = (Address::repeat_byte(2), Address::repeat_byte(1));
+        let decode = |accounts: &[Address]| {
+            let words: Vec<String> = accounts.iter().map(Address::to_string).collect();
+            distinct_accounts(SeqDeserializer::<_, ValueError>::new(
+                words.iter().map(String::as_str),
+            ))
+        };
+
+        assert_eq!(decode(&[first, second]).unwrap(), [first, second]);
+        assert_eq!(
+            decode(&[first, second, first]).unwrap_err().to_string(),
+            format!("account {first} is listed twice")
+        );
+    }
 }
