@@ -8,6 +8,7 @@ use tempo_alloy::rpc::{
     ConfigurableAccountSimulationApproval, ConfigurableAccountSimulationSpec,
     PrimitiveSignatureType, TempoTransactionRequest,
 };
+use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_evm::TempoEvmEnv;
 use tempo_primitives::{
     SignatureType, TempoSignature, TempoTxEnvelope,
@@ -16,7 +17,7 @@ use tempo_primitives::{
         KeyAuthorization, PrimitiveSignature,
     },
 };
-use test_case::test_case;
+use test_case::{test_case, test_matrix};
 
 fn aa_request(key_type: SignatureType) -> TempoTransactionRequest {
     TempoTransactionRequest {
@@ -290,6 +291,43 @@ fn simulation_rejects_invalid_roles(configure: fn(&mut TempoTransactionRequest),
         .try_into_tx_env(&TempoEvmEnv::default())
         .expect_err("eth_call rejects the role");
     assert!(matches!(error, EthApiError::InvalidParams(actual) if actual == message));
+}
+
+/// `eth_simulateV1` signs with the same mock as `eth_call`, and its envelope names the access key.
+#[test_matrix(
+    [
+        SignatureType::Secp256k1,
+        SignatureType::P256,
+        SignatureType::WebAuthn,
+        SignatureType::SlhDsa128s,
+        SignatureType::MlDsa65,
+    ],
+    [None, Some(Address::repeat_byte(0xbb))]
+)]
+fn simulated_block_and_call_share_the_mock_signature(
+    key_type: SignatureType,
+    key_id: Option<Address>,
+) {
+    let mut request = aa_request(key_type);
+    request.key_id = key_id;
+    let tx = TryIntoSimTx::<TempoTxEnvelope>::try_into_sim_tx(request.clone())
+        .expect("eth_simulateV1 accepts the key type hints");
+    let TempoTxEnvelope::AA(tx) = tx else {
+        panic!("AA expected")
+    };
+    let evm_env = TempoEvmEnv {
+        spec: TempoHardfork::T1C,
+        ..Default::default()
+    };
+    let env = request
+        .try_into_tx_env(&evm_env)
+        .expect("eth_call accepts the key type hints");
+    assert_eq!(
+        tx.signature(),
+        env.as_aa().expect("AA expected").signature()
+    );
+    assert_eq!(tx.signature().primitive_signature_type(), Some(key_type));
+    assert_eq!(tx.access_key_id().transpose().unwrap(), key_id);
 }
 
 /// `eth_simulateV1` fills a missing `to` with `Create`; a batch keeps exactly its own calls.
