@@ -426,27 +426,34 @@ fn remove_installed_staged_files(
         .map(|expected| (PathBuf::from(&expected.path), expected))
         .collect();
 
-    for partition in fs::read_dir(staging)? {
-        let destination = target.join(partition?.file_name());
-        // A file or symlink here would fail the move midway, so refuse it before anything moves.
-        match fs::symlink_metadata(&destination) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            metadata => ensure!(
-                metadata?.is_dir(),
-                "consensus destination is not a directory: {}",
-                destination.display(),
-            ),
+    // The archive omits empty partitions, so walk the destination to find leftovers in them.
+    for partition in fs::read_dir(target)? {
+        let partition = partition?;
+        let name = partition.file_name();
+        if !is_snapshot_storage_partition(
+            tempo_consensus::PARTITION_PREFIX,
+            &name.to_string_lossy(),
+        ) {
+            continue;
         }
+        // A file or symlink here would fail the move midway, so refuse it before anything moves.
+        ensure!(
+            partition.file_type()?.is_dir(),
+            "consensus destination is not a directory: {}",
+            partition.path().display(),
+        );
 
-        for file in fs::read_dir(&destination)? {
+        for file in fs::read_dir(partition.path())? {
             let file = file?;
             let path = file.path();
             verify_consensus_output_file(target, &file, &mut expected_files).wrap_err_with(
                 || {
                     format!(
                         "existing consensus file {} does not match the snapshot, \
-                         use --force to replace the consensus state",
-                        path.display()
+                         move {} away and run the command again, \
+                         or use --force to replace all snapshot data",
+                        path.display(),
+                        target.display(),
                     )
                 },
             )?;
@@ -1263,14 +1270,46 @@ mod tests {
             format!("{error:#}"),
             format!(
                 "existing consensus file {} does not match the snapshot, \
-                 use --force to replace the consensus state: checksum mismatch: expected {}, got {}",
+                 move {} away and run the command again, \
+                 or use --force to replace all snapshot data: \
+                 checksum mismatch: expected {}, got {}",
                 existing.display(),
+                target.path().display(),
                 blake3::hash(b"abc").to_hex(),
                 blake3::hash(b"xyz").to_hex(),
             )
         );
         assert_eq!(fs::read(&existing).unwrap(), b"xyz");
         assert!(!target.path().join(missing).exists());
+    }
+
+    #[tokio::test]
+    async fn install_consensus_archive_rejects_unlisted_partition_without_force() {
+        let target = tempfile::tempdir().unwrap();
+        let entries: &[(&str, &[u8])] = &[(METADATA_FILE, b"abc")];
+        let archive = write_test_consensus_archive(entries);
+        let loaded = loaded_test_archive(&archive, entries);
+        let stale = target
+            .path()
+            .join("engine-finalized-blocks-prunable-key/00");
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        fs::write(&stale, b"stale").unwrap();
+
+        let error = install_consensus_archive(target.path(), &loaded, false)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            format!("{error:#}"),
+            format!(
+                "existing consensus file {} does not match the snapshot, \
+                 move {} away and run the command again, \
+                 or use --force to replace all snapshot data: not listed in the manifest",
+                stale.display(),
+                target.path().display(),
+            )
+        );
+        assert!(!target.path().join(METADATA_FILE).exists());
     }
 
     #[cfg(unix)]
