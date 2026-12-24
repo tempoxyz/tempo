@@ -913,6 +913,24 @@ pub proof fn lemma_same_in_lane<T>(a: Pool<T>, b: Pool<T>, lane: NonceId, condit
     lemma_lane_txs(b, lane, condition, a.lane_txs(lane, condition), nonces);
 }
 
+proof fn lemma_set_filter_map<A, B>(set: Set<A>, f: spec_fn(A) -> Option<B>, b: B)
+    ensures
+        set.filter_map(f).contains(b) <==> exists|a: A| #[trigger] set.contains(a) && f(a) == Some(b),
+{
+    broadcast use {Set::lemma_flatten_contains, Set::lemma_map_contains};
+
+    let to_set = |a: A|
+        match f(a) {
+            Some(b) => set!{b},
+            None => set!{},
+        };
+    assert(set.filter_map(f) == set.map(to_set).flatten());
+    if exists|a: A| #[trigger] set.contains(a) && f(a) == Some(b) {
+        let a = choose|a: A| #[trigger] set.contains(a) && f(a) == Some(b);
+        assert(set.map(to_set).contains(to_set(a)) && to_set(a).contains(b));
+    }
+}
+
 /// The nonces of the lane's transactions that the rules list.
 pub proof fn lemma_listed_nonces<T>(pool: Pool<T>, lane: NonceId, condition: spec_fn(u64) -> bool) -> (nonces: Seq<u64>)
     ensures
@@ -921,8 +939,12 @@ pub proof fn lemma_listed_nonces<T>(pool: Pool<T>, lane: NonceId, condition: spe
         forall|i: int| 0 <= i < nonces.len() ==> #[trigger] pool.lane_txs(lane, condition)[i] == pool.txs[TxKey::Lane(lane, nonces[i])],
         forall|n: u64| #[trigger] nonces.contains(n) <==> pool.txs.contains_key(TxKey::Lane(lane, n)) && condition(n),
 {
-    let keys = pool.txs.dom().filter(|key: TxKey| key matches TxKey::Lane(l, nonce) && l == lane && condition(nonce));
-    let found = keys.map(|key: TxKey| key->Lane_1);
+    let nonce_of = |key: TxKey|
+        match key {
+            TxKey::Lane(l, nonce) if l == lane && condition(nonce) => Some(nonce),
+            _ => None,
+        };
+    let found = pool.txs.dom().filter_map(nonce_of);
     let leq = |a: u64, b: u64| a <= b;
     let nonces = found.to_sorted_seq(leq);
     found.lemma_to_seq_to_set_id();
@@ -941,14 +963,10 @@ pub proof fn lemma_listed_nonces<T>(pool: Pool<T>, lane: NonceId, condition: spe
         assert(nonces.contains(n) <==> nonces.to_multiset().count(n) > 0);
         assert(unsorted.contains(n) <==> unsorted.to_multiset().count(n) > 0);
         assert(unsorted.contains(n) <==> unsorted.to_set().contains(n));
+        lemma_set_filter_map(pool.txs.dom(), nonce_of, n);
         if pool.txs.contains_key(TxKey::Lane(lane, n)) && condition(n) {
-            assert(keys.contains(TxKey::Lane(lane, n)));
-            assert(TxKey::Lane(lane, n)->Lane_1 == n);
-            assert(found.contains(n));
-        }
-        if found.contains(n) {
-            let key = choose|key: TxKey| #[trigger] keys.contains(key) && key->Lane_1 == n;
-            assert(key == TxKey::Lane(lane, n));
+            assert(pool.txs.dom().contains(TxKey::Lane(lane, n)));
+            assert(nonce_of(TxKey::Lane(lane, n)) == Some(n));
         }
     }
     assert forall|i: int, j: int| 0 <= i < j < nonces.len() implies nonces[i] < nonces[j] by {

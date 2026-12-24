@@ -192,9 +192,14 @@ impl<T> Pool<T> {
 
     /// The lane's transactions whose nonce satisfies the condition, in nonce order.
     pub open spec fn lane_txs(self, lane: NonceId, condition: spec_fn(u64) -> bool) -> Seq<PooledTx<T>> {
-        let keys = self.txs.dom().filter(|key: TxKey| key matches TxKey::Lane(l, nonce) && l == lane && condition(nonce));
-        let nonces = keys.map(|key: TxKey| key->Lane_1).to_sorted_seq(|a: u64, b: u64| a <= b);
-        nonces.map_values(|nonce: u64| self.txs[TxKey::Lane(lane, nonce)])
+        let nonces = self.txs.dom().filter_map(
+            |key: TxKey|
+                match key {
+                    TxKey::Lane(l, nonce) if l == lane && condition(nonce) => Some(nonce),
+                    _ => None,
+                },
+        );
+        nonces.to_sorted_seq(|a: u64, b: u64| a <= b).map_values(|nonce: u64| self.txs[TxKey::Lane(lane, nonce)])
     }
 }
 
