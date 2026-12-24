@@ -257,6 +257,7 @@ impl Report {
             diff.record("balance", |a| a.info(|info| info.balance));
             diff.record("nonce", |a| a.info(|info| info.nonce));
             diff.record("code", |a| a.info(|info| info.code_hash));
+            diff.record("extension", |a| a.info(|info| info.extension.clone()));
             diff.record("storage_reset", |a| a.0.is_some_and(|a| a.storage_reset));
             for &slot in real.slots().chain(shadow.slots().filter(|slot| {
                 real.0

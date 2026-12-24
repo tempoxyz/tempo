@@ -154,6 +154,7 @@ impl Expectation {
                     "balance" => account.info(|info| info.balance).is_none(),
                     "nonce" => account.info(|info| info.nonce).is_none(),
                     "code" => account.info(|info| info.code_hash).is_none(),
+                    "extension" => account.info(|info| info.extension.clone()).is_none(),
                     "storage_reset" => account.0.is_none_or(|a| !a.storage_reset),
                     "storage" => {
                         account.0.is_none_or(|a| !a.storage_reset)
@@ -521,7 +522,7 @@ mod tests {
     use alloy_consensus::transaction::SignerRecoverable as _;
     use alloy_eips::eip7702::Authorization;
     use alloy_primitives::{Bytes, Signature, address};
-    use evm2::evm::AccountInfo;
+    use evm2::evm::{AccountExtension, AccountInfo};
     use tempo_contracts::{
         precompiles::{ITIP20, TIP_FEE_MANAGER_ADDRESS, ZONE_VERIFIER_ADDRESS},
         zones::{T13_ZONE_VERIFIER_RUNTIME, ZONE_PORTAL_RUNTIME},
@@ -1309,6 +1310,41 @@ mod tests {
                 field(name, Some(account), None)
             ));
         }
+    }
+
+    #[test]
+    fn transaction_result_does_not_hide_reverted_account_extension_changes() {
+        let (rule, mut evidence, tx) = tx_result_fixture();
+        let account = Address::repeat_byte(1);
+        shadow(&mut evidence).changes = changes(
+            account,
+            AccountChange {
+                before: Some(AccountInfo {
+                    extension: AccountExtension::copy_from_slice(&[0x11; 32]),
+                    ..Default::default()
+                }),
+                after: Some(AccountInfo {
+                    extension: AccountExtension::copy_from_slice(&[0x22; 32]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let mut block = Block::default();
+        block.header.inner.base_fee_per_gas = Some(0);
+        block.body.transactions.push(tx.clone());
+        let block = RecoveredBlock::new_unhashed(block, vec![tx.recover_signer().unwrap()]);
+
+        let report = Report::analyze(&evidence, &[&rule], &block, &BTreeMap::new());
+
+        assert_eq!(report.unexplained, 1);
+        assert_eq!(report.outcome(&evidence), ReplayOutcome::Findings);
+        assert!(
+            report
+                .samples
+                .iter()
+                .any(|(_, diff, rule)| { diff.field.name == "extension" && rule.is_none() })
+        );
     }
 
     #[test_case(0, None => true)]
