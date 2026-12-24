@@ -95,10 +95,11 @@ in one rule, and rules out of fork order or after the candidate are errors.
 
 A check receives existing execution evidence and a changed field descriptor, and either accepts
 the difference or leaves it unexplained. Transaction-result rules match a single call without
-pre-call authorizations and both arms' configured results. They accept call-scoped state
-differences only when the reverted arm left that field unchanged, and log differences only when
-that arm emitted its expected pre-call 2D-nonce log (if any) followed by a verified fee transfer.
-The first accepting check owns attribution. Fee-slot provenance alone never accepts a difference.
+pre-call authorizations, empty outputs, and the configured success/revert flip, always verifying
+that the reverted arm emitted only its expected pre-call 2D-nonce log (if any) and verified fee
+transfer (when charged), and accepting call-scoped state differences only when the reverted arm
+left that field unchanged. The first accepting check owns attribution. Fee-slot provenance alone
+never accepts a difference.
 
 ## Adding an expectation
 

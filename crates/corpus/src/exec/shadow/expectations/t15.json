@@ -34,8 +34,7 @@
     "kind": "transaction-result",
     "target": "zone-portal",
     "selector": "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS",
-    "canonical": {"status": "success", "output": "empty"},
-    "shadow": {"status": "revert", "output": "empty"}
+    "flip": "success-to-revert"
   },
   {
     "id": "t15.boundary-dkg-outcome-check",

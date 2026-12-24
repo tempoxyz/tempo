@@ -304,7 +304,9 @@ impl ObservedTx {
     ) -> eyre::Result<Self> {
         let receipt: TempoReceipt = alloy_rlp::decode_exact(&record.receipt)?;
         let target_code_hash = target
-            .and_then(|target| before.account(&target).ok().flatten())
+            .map(|target| before.account(&target))
+            .transpose()?
+            .flatten()
             .map(|account| account.code_hash);
         Ok(Self {
             charged_gas: record.outcome.charged_gas,

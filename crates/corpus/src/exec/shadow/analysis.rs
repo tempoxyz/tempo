@@ -130,13 +130,13 @@ impl Report {
                 TxEvidence::Differs(arms) => {
                     let Arms { real, shadow } = &**arms;
                     let mut diff = Comparison::new(&mut report, &ctx, rules, None, real, shadow);
-                    diff.record("outcome", |tx| tx.outcome.clone());
-                    diff.record("output", |tx| tx.output_hash);
-                    // Keep all logs, in order; mask only a verified gas-derived fee amount.
+                    diff.record(FieldKind::Outcome, |tx| tx.outcome.clone());
+                    diff.record(FieldKind::Output, |tx| tx.output_hash);
+                    // Keep all logs in order, masking only a verified gas-derived fee amount.
                     let (real_logs, shadow_logs) = ctx
                         .verified_fee_log_hashes()
                         .unwrap_or((real.receipt_logs_hash, shadow.receipt_logs_hash));
-                    diff.record_values("receipt_logs", real_logs, shadow_logs);
+                    diff.record_values(FieldKind::ReceiptLogs, real_logs, shadow_logs);
                     report.record_state_diffs(&ctx, &real.changes, &shadow.changes, rules);
                 }
                 TxEvidence::Failed(error) if uncaptured(error) => {
@@ -146,7 +146,7 @@ impl Report {
                 TxEvidence::Failed(error) => report.record(
                     &ctx,
                     Field {
-                        name: "execution",
+                        kind: FieldKind::Execution,
                         address: None,
                         slot: None,
                         fee_associated: false,
@@ -253,29 +253,49 @@ impl Report {
             let real = real.account(address);
             let shadow = shadow.account(address);
             let mut diff = Comparison::new(self, ctx, rules, Some(address), &real, &shadow);
-            diff.record("existence", |a| a.existence());
-            diff.record("balance", |a| a.info(|info| info.balance));
-            diff.record("nonce", |a| a.info(|info| info.nonce));
-            diff.record("code", |a| a.info(|info| info.code_hash));
-            diff.record("extension", |a| a.info(|info| info.extension.clone()));
-            diff.record("storage_reset", |a| a.0.is_some_and(|a| a.storage_reset));
+            diff.record(FieldKind::Existence, |a| a.existence());
+            diff.record(FieldKind::Balance, |a| a.info(|info| info.balance));
+            diff.record(FieldKind::Nonce, |a| a.info(|info| info.nonce));
+            diff.record(FieldKind::Code, |a| a.info(|info| info.code_hash));
+            diff.record(FieldKind::Extension, |a| {
+                a.info(|info| info.extension.clone())
+            });
+            diff.record(FieldKind::StorageReset, |a| {
+                a.0.is_some_and(|a| a.storage_reset)
+            });
             for &slot in real.slots().chain(shadow.slots().filter(|slot| {
                 real.0
                     .is_none_or(|account| !account.storage.contains_key(*slot))
             })) {
                 diff.slot = Some(slot);
-                diff.record("storage", |a| a.storage(slot));
+                diff.record(FieldKind::Storage, |a| a.storage(slot));
             }
         }
     }
 }
 
-/// Identifies a changed field; rules read its typed values from `Context`.
+/// Which compared field differed at a boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum FieldKind {
+    Execution,
+    Outcome,
+    Output,
+    ReceiptLogs,
+    Existence,
+    Balance,
+    Nonce,
+    Code,
+    Extension,
+    StorageReset,
+    Storage,
+}
+
+/// Identifies a changed field so rules can read its typed values from `Context`.
 ///
 /// Fee association records provenance only and is never sufficient to accept a difference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Field {
-    pub name: &'static str,
+    pub kind: FieldKind,
     pub address: Option<Address>,
     pub slot: Option<U256>,
     pub fee_associated: bool,
@@ -319,15 +339,15 @@ impl<'a, T> Comparison<'a, T> {
         }
     }
 
-    fn record<V: Debug + Eq>(&mut self, name: &'static str, get: impl Fn(&T) -> V) {
-        self.record_values(name, get(self.real), get(self.shadow));
+    fn record<V: Debug + Eq>(&mut self, kind: FieldKind, get: impl Fn(&T) -> V) {
+        self.record_values(kind, get(self.real), get(self.shadow));
     }
 
-    fn record_values<V: Debug + Eq>(&mut self, name: &'static str, real: V, shadow: V) {
+    fn record_values<V: Debug + Eq>(&mut self, kind: FieldKind, real: V, shadow: V) {
         self.report.record(
             self.ctx,
             Field {
-                name,
+                kind,
                 address: self.address,
                 slot: self.slot,
                 fee_associated: false,
