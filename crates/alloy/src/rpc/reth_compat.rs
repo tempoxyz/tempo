@@ -53,15 +53,10 @@ impl TryIntoSimTx<TempoTxEnvelope> for TempoTransactionRequest {
     fn try_into_sim_tx(mut self) -> Result<TempoTxEnvelope, ValueError<Self>> {
         match self.output_tx_type() {
             TempoTxType::AA => {
-                let signature = match self.simulated_block_signature() {
-                    Ok(Some(signature)) => signature,
-                    Ok(None) if self.key_type == Some(SignatureType::ConfigurableAccount) => {
-                        return Err(ValueError::new(
-                            self,
-                            EthApiError::InvalidParams(MISSING_CONFIGURATION_WITNESS.into()),
-                        ));
-                    }
-                    Ok(None) => TempoSignature::default(),
+                // The block's hardfork is unknown here, so this assumes T1C. A block before it
+                // rejects a simulated access key.
+                let signature = match self.mock_signature(true) {
+                    Ok(signature) => signature,
                     Err(error) => return Err(ValueError::new(self, error)),
                 };
                 // eth_simulateV1 fills a missing `to` with `Create`, which `build_aa` would append
@@ -119,20 +114,8 @@ impl TryIntoTxEnv<Recovered<TempoTxEnv>, TempoEvmEnv> for TempoTransactionReques
         }
 
         // Before normalization, which defaults a missing `from`.
-        let key_type = self.key_type.unwrap_or(SignatureType::Secp256k1);
-        let key_data = self.key_data.clone();
         let key_id = self.key_id;
-        let signature = match self.simulated_block_signature()? {
-            Some(signature) => signature,
-            None => create_mock_tempo_sig(
-                &key_type,
-                key_data.as_ref(),
-                key_id,
-                caller_addr,
-                evm_env.spec.is_t1c(),
-            )
-            .ok_or_else(|| EthApiError::InvalidParams(MISSING_CONFIGURATION_WITNESS.into()))?,
-        };
+        let signature = self.mock_signature(evm_env.spec.is_t1c())?;
         reth_rpc_convert::normalize_transaction_request(&mut self.inner, evm_env)?;
         if let Some(gas_price) = self.inner.gas_price.take() {
             // AA only supports EIP-1559 fees. Equal caps preserve a flat gas price.
@@ -158,14 +141,13 @@ impl TryIntoTxEnv<Recovered<TempoTxEnv>, TempoEvmEnv> for TempoTransactionReques
 }
 
 impl TempoTransactionRequest {
-    /// Configurable account signatures for a simulated call.
+    /// Mock signatures for a simulated call.
     ///
     /// Installs the mock grant described by `keyAuthorizationSimulation` when a grant is attached,
-    /// and returns the mock outer signature described by `configurableAccountSimulation`, or
-    /// `None` when the request has no `configurableAccountSimulation`. Stateful configurable
-    /// account checks run when the call executes at its position, so only the stateless ones are
-    /// done here.
-    fn simulated_block_signature(&mut self) -> Result<Option<TempoSignature>, EthApiError> {
+    /// and returns the mock outer signature described by `configurableAccountSimulation`, or by
+    /// the key type hints when the request has none. Stateful configurable account checks run when
+    /// the call executes at its position, so only the stateless ones are done here.
+    fn mock_signature(&mut self, is_t1c: bool) -> Result<TempoSignature, EthApiError> {
         let invalid = |message: &str| EthApiError::InvalidParams(message.into());
         // `eth_simulateV1` defaults a missing `from` to the zero address before conversion.
         let from = self.inner.from.filter(|from| !from.is_zero());
@@ -187,7 +169,14 @@ impl TempoTransactionRequest {
                 .map_err(|error| EthApiError::InvalidParams(error.to_string()))?;
         }
         let Some(spec) = self.configurable_account_simulation.as_ref() else {
-            return Ok(None);
+            return create_mock_tempo_sig(
+                &self.key_type.unwrap_or(SignatureType::Secp256k1),
+                self.key_data.as_ref(),
+                self.key_id,
+                self.inner.from.unwrap_or_default(),
+                is_t1c,
+            )
+            .ok_or_else(|| invalid(MISSING_CONFIGURATION_WITNESS));
         };
         let parent = parent()?;
         if self.key_id == Some(parent) {
@@ -200,11 +189,11 @@ impl TempoTransactionRequest {
             ));
         }
         let signature = spec.mock_signature(account)?;
-        Ok(Some(if self.key_id.is_some() {
+        Ok(if self.key_id.is_some() {
             TempoSignature::Keychain(KeychainSignature::new(parent, signature))
         } else {
             TempoSignature::ConfigurableAccount(signature)
-        }))
+        })
     }
 }
 
@@ -268,13 +257,15 @@ fn create_mock_tempo_sig(
     };
     let inner_sig = create_mock_primitive_signature(key_type, key_data, MAX_MOCK_WEBAUTHN_DATA_LEN);
 
-    if key_id.is_some() {
+    if let Some(key_id) = key_id {
         let keychain_sig = if is_t1c {
             KeychainSignature::new(caller_addr, inner_sig)
         } else {
             KeychainSignature::new_v1(caller_addr, inner_sig)
         };
-        Some(TempoSignature::Keychain(keychain_sig))
+        Some(TempoSignature::Keychain(
+            keychain_sig.with_unverified_key_id(key_id),
+        ))
     } else {
         Some(TempoSignature::Primitive(inner_sig))
     }

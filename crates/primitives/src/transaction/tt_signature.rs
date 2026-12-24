@@ -633,6 +633,16 @@ impl KeychainSignature {
         }
     }
 
+    /// Returns this signature with `key_id` as its access key, without verifying it.
+    ///
+    /// Names the access key of a placeholder signature, which recovers to no key. The result must
+    /// not be used to validate a signed transaction. A key ID that is already cached is kept.
+    pub fn with_unverified_key_id(self, key_id: Address) -> Self {
+        #[allow(clippy::useless_conversion)]
+        let _ = self.cached_key_id.set(key_id.into());
+        self
+    }
+
     /// Compute the effective signature hash for key recovery.
     ///
     /// - V1: returns `sig_hash` directly (legacy, deprecated)
@@ -696,10 +706,7 @@ impl KeychainSignature {
             }
             AccountSignature::ConfigurableAccount(signature) => signature.account(),
         };
-        let copy = self.clone();
-        #[allow(clippy::useless_conversion)]
-        let _ = copy.cached_key_id.set(key_id.into());
-        Cow::Owned(copy)
+        Cow::Owned(self.clone().with_unverified_key_id(key_id))
     }
 
     /// Returns true if this is a legacy V1 keychain signature.

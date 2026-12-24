@@ -10,9 +10,14 @@ use alloy::{
     consensus::{BlockHeader, Transaction},
     network::{EthereumWallet, ReceiptResponse},
     primitives::{Address, B256, Bytes, Signature, U256},
-    providers::{Provider, ProviderBuilder},
+    providers::{Provider, ProviderBuilder, RootProvider},
+    rpc::types::{
+        TransactionRequest,
+        simulate::{SimBlock, SimCallResult, SimulatePayload},
+    },
     signers::{SignerSync, local::PrivateKeySigner},
-    sol_types::SolCall,
+    sol_types::{SolCall, SolError},
+    transports::TransportResult,
 };
 use alloy_eips::Encodable2718;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -23,14 +28,15 @@ use reth_ethereum::network::{NetworkSyncUpdater, SyncState};
 use reth_node_api::BuiltPayload;
 use reth_primitives_traits::transaction::TxHashRef;
 use reth_transaction_pool::TransactionPool;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempo_alloy::{TempoNetwork, provider::TempoProviderBuilderExt, rpc::TempoTransactionReceipt};
 use tempo_chainspec::{hardfork::TempoHardfork, spec::TEMPO_T1_BASE_FEE};
 use tempo_contracts::precompiles::{
     DEFAULT_FEE_TOKEN,
     account_keychain::IAccountKeychain::{
-        IAccountKeychainInstance, authorizeAdminKeyCall, burnKeyAuthorizationWitnessCall,
-        revokeKeyCall,
+        IAccountKeychainInstance, SpendingLimitExceeded, authorizeAdminKeyCall,
+        burnKeyAuthorizationWitnessCall, revokeKeyCall,
     },
 };
 use tempo_node::rpc::TempoTransactionRequest;
@@ -40,9 +46,9 @@ use tempo_precompiles::{
     tip20::ITIP20::{self},
 };
 use tempo_primitives::{
-    TempoTransaction, TempoTxEnvelope,
+    SignatureType, TempoTransaction, TempoTxEnvelope,
     transaction::{
-        KeyAuthorization, SignedKeyAuthorization,
+        KeyAuthorization, SignedKeyAuthorization, TokenLimit,
         tempo_transaction::Call,
         tt_signature::{
             KeychainSignature, PrimitiveSignature, TempoSignature, WebAuthnSignature, p256_keypair,
@@ -2596,6 +2602,126 @@ async fn test_aa_keychain_v2_signature() -> eyre::Result<()> {
         "✓ V1 keychain signature rejected post-T1C: {}",
         inject_result.unwrap_err()
     );
+
+    Ok(())
+}
+
+/// The simulate methods run a request as the access key it names, like `eth_call`: they reject an
+/// unregistered key, enforce its spending limit, and charge what the signed transaction costs.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_simulate_runs_as_the_access_key() -> eyre::Result<()> {
+    let Localnet {
+        mut setup,
+        chain_id,
+        funder_signer: root_signer,
+        funder_addr: root_addr,
+        ..
+    } = Localnet::new().await?;
+    let provider = RootProvider::<TempoNetwork>::new_http(setup.node.rpc_url());
+    let (access_key_signing, pub_x, pub_y, access_key_addr) = p256_keypair();
+    let request = |call: &Call| TempoTransactionRequest {
+        inner: TransactionRequest {
+            from: Some(root_addr),
+            ..Default::default()
+        },
+        calls: vec![call.clone()],
+        fee_token: Some(DEFAULT_FEE_TOKEN),
+        key_type: Some(SignatureType::P256),
+        key_id: Some(access_key_addr),
+        ..Default::default()
+    };
+    let simulate =
+        async |method: &'static str, calls: &[&Call]| -> TransportResult<Vec<SimCallResult>> {
+            let payload = SimulatePayload {
+                block_state_calls: vec![SimBlock {
+                    block_overrides: None,
+                    state_overrides: None,
+                    calls: calls.iter().map(|call| request(call)).collect(),
+                }],
+                trace_transfers: false,
+                validation: false,
+                return_full_transactions: false,
+            };
+            let response: Value = provider.raw_request(method.into(), (payload,)).await?;
+            // `tempo_simulateV1` wraps the blocks of `eth_simulateV1`.
+            let blocks = response.get("blocks").unwrap_or(&response);
+            Ok(serde_json::from_value(blocks[0]["calls"].clone()).expect("simulated calls"))
+        };
+    let methods = ["eth_simulateV1", "tempo_simulateV1"];
+    let noop = Call::new(Address::repeat_byte(0x73), Bytes::new());
+
+    let not_registered = provider
+        .call(request(&noop))
+        .await
+        .expect_err("eth_call rejects an unregistered access key");
+    let not_registered = not_registered.as_error_resp().expect("JSON-RPC error");
+    assert_eq!(
+        not_registered.message,
+        "keychain validation failed: AccountKeychainError(KeyNotFound(KeyNotFound))"
+    );
+    for method in methods {
+        let error = simulate(method, &[&noop])
+            .await
+            .expect_err("a simulation rejects an unregistered access key");
+        let error = error.as_error_resp().expect("JSON-RPC error");
+        assert_eq!(error.code, not_registered.code, "{method}");
+        assert_eq!(error.message, not_registered.message, "{method}");
+    }
+
+    let nonce = provider.get_transaction_count(root_addr).await?;
+    let limit = U256::from(1_000_000);
+    let mut authorize = create_basic_aa_tx(chain_id, nonce, vec![noop.clone()], 2_000_000);
+    authorize.key_authorization = Some(create_key_authorization(
+        &root_signer,
+        access_key_addr,
+        create_mock_p256_sig(pub_x, pub_y),
+        chain_id,
+        None,
+        Some(vec![TokenLimit {
+            token: DEFAULT_FEE_TOKEN,
+            limit,
+            period: 0,
+        }]),
+    )?);
+    let signature = sign_aa_tx_secp256k1(&authorize, &root_signer)?;
+    setup
+        .node
+        .mine_signed([authorize.into_signed(signature)])
+        .await?
+        .ensure_success()?;
+
+    let transfer = |amount| create_transfer_call(DEFAULT_FEE_TOKEN, Address::random(), amount);
+    let (spend_limit, over_limit) = (transfer(limit), transfer(U256::from(1)));
+    let mut simulated_gas = Vec::new();
+    for method in methods {
+        let results = simulate(method, &[&noop, &spend_limit, &over_limit]).await?;
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| result.status)
+                .collect::<Vec<_>>(),
+            [true, true, false],
+            "{method}: {results:?}"
+        );
+        let error = results[2]
+            .error
+            .as_ref()
+            .expect("a failed call has an error");
+        assert_eq!(
+            error.data,
+            Some(SpendingLimitExceeded {}.abi_encode().into()),
+            "{method}"
+        );
+        simulated_gas.push(results[0].gas_used);
+    }
+    let access_list = provider.create_access_list(&request(&noop)).await?;
+    let tx = create_basic_aa_tx(chain_id, nonce + 1, vec![noop], 2_000_000);
+    let signature =
+        sign_aa_tx_with_p256_access_key(&tx, &access_key_signing, &pub_x, &pub_y, root_addr)?;
+    let mined = setup.node.mine_signed([tx.into_signed(signature)]).await?;
+    let gas_used = mined.ensure_success()?.receipts[0].gas_used();
+    assert_eq!(access_list.gas_used.to::<u64>(), gas_used);
+    assert_eq!(simulated_gas, [gas_used; 2]);
 
     Ok(())
 }
