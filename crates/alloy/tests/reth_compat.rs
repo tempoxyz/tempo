@@ -8,6 +8,7 @@ use tempo_alloy::rpc::{
     ConfigurableAccountSimulationApproval, ConfigurableAccountSimulationSpec,
     PrimitiveSignatureType, TempoTransactionRequest,
 };
+use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_evm::TempoEvmEnv;
 use tempo_primitives::{
     SignatureType, TempoSignature, TempoTxEnvelope,
@@ -68,6 +69,17 @@ fn spec(
     }
 }
 
+/// A quorum whose first approval omits its key type.
+fn untyped_quorum() -> ConfigurableAccountSimulationSpec {
+    spec(vec![
+        ConfigurableAccountSimulationApproval {
+            key_type: None,
+            ..approval(1)
+        },
+        approval(2),
+    ])
+}
+
 fn grant() -> KeyAuthorization {
     KeyAuthorization::unrestricted(4217, SignatureType::Secp256k1, Address::repeat_byte(8))
 }
@@ -125,6 +137,59 @@ fn simulation_models_owner_webauthn_approvals(
     };
     assert_eq!(approval.webauthn_data.len(), expected_len);
     assert!(approval.webauthn_data.iter().all(|byte| *byte != 0));
+}
+
+/// An omitted owner key type is modeled as the most expensive type active at the fork, for the
+/// outer quorum and the grant's alike.
+#[test_case(TempoHardfork::T14, SignatureType::WebAuthn)]
+#[test_case(TempoHardfork::T15, SignatureType::SlhDsa128s)]
+fn simulation_models_an_omitted_owner_key_type(hardfork: TempoHardfork, expected: SignatureType) {
+    let quorum = untyped_quorum();
+    let mut request = aa_request(SignatureType::ConfigurableAccount);
+    request.configurable_account_simulation = Some(quorum.clone());
+    request.set_key_authorization(grant().into_signed(Signature::test_signature()));
+    request.key_authorization_simulation = Some(quorum);
+
+    let env = request
+        .try_into_tx_env(&TempoEvmEnv {
+            spec: hardfork,
+            ..Default::default()
+        })
+        .expect("a valid claimed quorum converts");
+    let tx = env.as_aa().expect("AA expected");
+    let grant = tx
+        .tx()
+        .key_authorization
+        .as_ref()
+        .expect("the grant is kept");
+    for signature in [
+        tx.signature().as_configurable_account(),
+        grant.signature().as_configurable_account(),
+    ] {
+        let signature = signature.expect("a mock quorum signs");
+        assert_eq!(signature.signatures()[0].signature_type(), expected);
+    }
+}
+
+/// `eth_simulateV1` does not know the hardfork, so it models a type that every hardfork accepts.
+#[test]
+fn simulated_block_models_an_omitted_owner_key_type_as_webauthn() {
+    let mut request = aa_request(SignatureType::ConfigurableAccount);
+    request.configurable_account_simulation = Some(untyped_quorum());
+
+    let tx = TryIntoSimTx::<TempoTxEnvelope>::try_into_sim_tx(request)
+        .expect("a valid claimed quorum converts");
+    let TempoTxEnvelope::AA(tx) = tx else {
+        panic!("AA expected")
+    };
+    let signature = tx
+        .signature()
+        .as_configurable_account()
+        .expect("the mock quorum signs the transaction");
+    assert_eq!(
+        signature.signatures()[0].signature_type(),
+        SignatureType::WebAuthn
+    );
 }
 
 /// The transaction's own `WebAuthn` mock is non-zero too.
