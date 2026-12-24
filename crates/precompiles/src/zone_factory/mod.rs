@@ -159,7 +159,11 @@ impl ZoneFactory {
         )?;
         // TIP-1091 deliberately etches the canonical runtime unconditionally. The 96-bit portal
         // prefix makes pre-existing state computationally infeasible to target with CREATE2.
-        ZonePortalStorage::new(portal).initialize(zone_id, &call.params, token_enablement_hash)?;
+        ZonePortalStorage::new(portal).initialize_from_factory(
+            zone_id,
+            &call.params,
+            token_enablement_hash,
+        )?;
 
         self.zones[zone_id].write(ZoneInfoStorage {
             zone_id,
@@ -595,7 +599,7 @@ mod tests {
 
             // Ensure portal can't be re-initialized
             assert_eq!(
-                portal.initialize(1, &params, B256::ZERO),
+                portal.initialize_from_factory(1, &params, B256::ZERO),
                 Err(ZoneFactoryError::already_initialized().into())
             );
             Ok(())
