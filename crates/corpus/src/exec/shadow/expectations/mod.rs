@@ -236,7 +236,7 @@ impl TransactionResultExpectation {
                     address,
                     NONCE_PRECOMPILE_ADDRESS | CONFIGURABLE_ACCOUNT_ADDRESS
                 ))
-            || (matches!(field.name, "existence" | "code")
+            || (matches!(field.name, "existence" | "code" | "extension")
                 && tx.as_aa().is_some_and(|aa| {
                     let sig = aa.signature();
                     sig.as_configurable_account()
@@ -1383,12 +1383,13 @@ mod tests {
             AccountChange {
                 after: Some(AccountInfo {
                     code_hash: B256::repeat_byte(1),
+                    extension: AccountExtension::copy_from_slice(&[0x11; 32]),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
         );
-        for name in ["existence", "code"] {
+        for name in ["existence", "code", "extension"] {
             assert!(!accepts_tx_result(
                 &rule,
                 &evidence,
