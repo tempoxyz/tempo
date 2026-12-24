@@ -97,9 +97,10 @@ A check receives existing execution evidence and a changed field descriptor, and
 the difference or leaves it unexplained. Transaction-result rules match a non-expiring single call
 without pre-call authorizations, empty outputs, and the expected candidate outcome, verifying
 that the reverted arm has only the exact pre-call nonce update and verified fee-hook state, and
-emitted only its expected 2D-nonce log (if any) and fee transfer (when charged). Call-scoped state
-differences are accepted only when the reverted arm left that field unchanged. The first accepting
-check owns attribution. Fee-slot provenance alone never accepts a difference.
+emitted only its expected nonce log, fee transfer, and—when the fee hook debits an enforced access
+key limit—the matching `AccessKeySpend` log. Call-scoped state differences are accepted only when
+the reverted arm left that field unchanged. The first accepting check owns attribution. Fee-slot
+provenance alone never accepts a difference.
 
 ## Adding an expectation
 

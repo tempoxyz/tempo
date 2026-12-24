@@ -239,6 +239,16 @@ impl AccountKeychain {
         keccak256(data)
     }
 
+    /// Returns the storage slot for an access key's remaining limit in `token`.
+    pub fn spending_limit_remaining_slot(
+        account: Address,
+        key_id: Address,
+        token: Address,
+    ) -> U256 {
+        let key = Self::spending_limit_key(account, key_id);
+        Self::new().spending_limits[key][token].remaining.slot()
+    }
+
     #[inline]
     fn t3_spending_limit_cap(limit: U256) -> Result<u128> {
         if limit > U256::from(u128::MAX) {

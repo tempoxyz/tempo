@@ -22,13 +22,15 @@ use std::collections::{BTreeMap, HashSet};
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
     precompiles::{
-        CONFIGURABLE_ACCOUNT_ADDRESS, INonce, NONCE_PRECOMPILE_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS,
+        ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, IAccountKeychain, INonce,
+        NONCE_PRECOMPILE_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS,
     },
     zones::{
         LegacyZonePortal, T13_ZONE_PORTAL_RUNTIME, T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME,
     },
 };
 use tempo_precompiles::{
+    account_keychain::{AccountKeychain, ZERO_PERIODIC_REMAINING_SENTINEL},
     configurable_account::registration_event,
     storage::{StorageAction, StorageKey},
     tip_fee_manager::amm::compute_amount_out,
@@ -225,7 +227,7 @@ impl TransactionResultExpectation {
         });
         // Always check reverted-arm logs and state so leaked effects matching the succeeded arm
         // are never hidden.
-        let mut pre = Vec::with_capacity(2);
+        let mut pre = Vec::with_capacity(3);
         if let Some(nonce_key) = nonce_key {
             pre.push(Log {
                 address: NONCE_PRECOMPILE_ADDRESS,
@@ -255,6 +257,73 @@ impl TransactionResultExpectation {
         } else {
             let (real_fee, shadow_fee) = ctx.verified_fee_transfers(real, shadow)?;
             let (_, failed_fee) = self.expected.arms(&real_fee, &shadow_fee);
+            let spends_limit = |fee: &PostTxFee<'_>| {
+                fee.pre_actions.iter().any(|action| {
+                    action.address() == ACCOUNT_KEYCHAIN_ADDRESS
+                        && matches!(
+                            action,
+                            StorageAction::Sstore(..)
+                                | StorageAction::Sinc(..)
+                                | StorageAction::Sdec(..)
+                        )
+                })
+            };
+            let (real_spends_limit, failed_spends_limit) =
+                (spends_limit(&real_fee), spends_limit(&failed_fee));
+            if real_spends_limit != failed_spends_limit {
+                return None;
+            }
+            if failed_spends_limit {
+                let aa = tx.as_aa()?;
+                let keychain = aa.signature().as_keychain()?;
+                let key_id = keychain.key_id(&aa.signature_hash()).ok()?;
+                let log = failed.receipt_logs.get(pre.len())?;
+                if log.address != ACCOUNT_KEYCHAIN_ADDRESS {
+                    return None;
+                }
+                let spend = IAccountKeychain::AccessKeySpend::decode_log(log).ok()?;
+                let remaining_slot = AccountKeychain::spending_limit_remaining_slot(
+                    sender,
+                    key_id,
+                    failed_fee.token,
+                );
+                let limit_change = |fee: &PostTxFee<'_>| {
+                    fee.pre_actions.iter().find_map(|action| match *action {
+                        StorageAction::Sstore(address, slot, before, after)
+                            if address == ACCOUNT_KEYCHAIN_ADDRESS && slot == remaining_slot =>
+                        {
+                            Some((before, after))
+                        }
+                        StorageAction::Sinc(address, slot, before, delta)
+                            if address == ACCOUNT_KEYCHAIN_ADDRESS && slot == remaining_slot =>
+                        {
+                            Some((before, before.checked_add(delta)?))
+                        }
+                        StorageAction::Sdec(address, slot, before, delta)
+                            if address == ACCOUNT_KEYCHAIN_ADDRESS && slot == remaining_slot =>
+                        {
+                            Some((before, before.checked_sub(delta)?))
+                        }
+                        _ => None,
+                    })
+                };
+                let (real_before, real_after) = limit_change(&real_fee)?;
+                let (failed_before, failed_after) = limit_change(&failed_fee)?;
+                if failed_fee.payer != sender
+                    || spend.data.account != sender
+                    || spend.data.publicKey != key_id
+                    || spend.data.token != failed_fee.token
+                    || spend.data.amount != failed_fee.max
+                    || real_before != failed_before
+                    || real_after != failed_after
+                    || (failed_after != spend.data.remainingLimit
+                        && !(spend.data.remainingLimit.is_zero()
+                            && failed_after == ZERO_PERIODIC_REMAINING_SENTINEL))
+                {
+                    return None;
+                }
+                pre.push(log.clone());
+            }
             if failed_fee.log != pre.len()
                 || failed.receipt_logs.len() != pre.len() + 1
                 || failed.receipt_logs.get(..pre.len()) != Some(pre.as_slice())
@@ -627,9 +696,13 @@ mod tests {
     use alloy_consensus::transaction::SignerRecoverable as _;
     use alloy_eips::eip7702::Authorization;
     use alloy_primitives::{Bytes, Signature};
+    use alloy_signer::SignerSync as _;
     use evm2::evm::AccountInfo;
     use tempo_contracts::{
-        precompiles::{ITIP20, TIP_FEE_MANAGER_ADDRESS, ZONE_VERIFIER_ADDRESS},
+        precompiles::{
+            ACCOUNT_KEYCHAIN_ADDRESS, IAccountKeychain, ITIP20, TIP_FEE_MANAGER_ADDRESS,
+            ZONE_VERIFIER_ADDRESS,
+        },
         zones::{T13_ZONE_VERIFIER_RUNTIME, ZONE_PORTAL_RUNTIME},
     };
     use tempo_precompiles::{storage::FeeHook, tip20::tip20_slots, zone_factory::portal_address};
@@ -637,8 +710,8 @@ mod tests {
         TempoTransaction,
         transaction::{
             Call, ConfigurableAccountConfig, ConfigurableAccountOwner,
-            ConfigurableAccountSignature, KeyAuthorization, PrimitiveSignature, SignatureType,
-            TempoSignature, TempoSignedAuthorization,
+            ConfigurableAccountSignature, KeyAuthorization, KeychainSignature, KeychainVersion,
+            PrimitiveSignature, SignatureType, TempoSignature, TempoSignedAuthorization,
         },
     };
     use test_case::test_case;
@@ -1071,6 +1144,27 @@ mod tests {
             nonce,
             ..base_tx(vec![call])
         })
+    }
+
+    fn keychain_withdrawal_tx() -> (TempoTxEnvelope, Address) {
+        let tx = TempoTransaction {
+            nonce: 7,
+            ..base_tx(vec![Call::new(
+                portal_address(1),
+                Bytes::from(LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS),
+            )])
+        };
+        let signer = tempo_primitives::test_utils::signers::<1>()[0].clone();
+        let user = Address::repeat_byte(0x44);
+        let signing_hash = KeychainVersion::V2.signing_hash(tx.signature_hash(), user);
+        let signature = signer.sign_hash_sync(&signing_hash).unwrap();
+        let tx = tx
+            .into_signed(TempoSignature::Keychain(KeychainSignature::new(
+                user,
+                PrimitiveSignature::Secp256k1(signature),
+            )))
+            .into();
+        (tx, signer.address())
     }
 
     fn field(kind: FieldKind, address: Option<Address>, slot: Option<U256>) -> Field {
@@ -1744,6 +1838,93 @@ mod tests {
                 StorageAction::Sstore(NONCE_PRECOMPILE_ADDRESS, slot, U256::from(7), U256::from(8)),
             );
         }
+        accepts_tx(&rule, &ev, &tx, field(FieldKind::ReceiptLogs, None, None))
+    }
+
+    #[test_case(None => true)]
+    #[test_case(Some("sentinel") => true)]
+    #[test_case(Some("missing") => false)]
+    #[test_case(Some("altered") => false)]
+    #[test_case(Some("remaining") => false)]
+    #[test_case(Some("reordered") => false)]
+    fn transaction_result_access_key_fee_spend(fault: Option<&str>) -> bool {
+        let (tx, key_id) = keychain_withdrawal_tx();
+        let (rule, mut ev) = tx_fixture(&tx);
+        let sender = tx_sender(&tx).unwrap();
+        let (price, max) = (tx.effective_gas_price(None), U256::from(35_212));
+        let remaining = if fault == Some("sentinel") {
+            U256::ZERO
+        } else {
+            U256::from(64_788)
+        };
+        let mut spend = IAccountKeychain::AccessKeySpend {
+            account: sender,
+            publicKey: key_id,
+            token: Address::ZERO,
+            amount: max,
+            remainingLimit: remaining,
+        };
+        if fault == Some("altered") {
+            spend.publicKey = Address::repeat_byte(0x55);
+        } else if fault == Some("remaining") {
+            spend.remainingLimit = U256::from(1);
+        }
+        let spend_log = Log {
+            address: ACCOUNT_KEYCHAIN_ADDRESS,
+            data: spend.encode_log_data(),
+        };
+        let real_amount = calc_gas_balance_spending(21_000, price);
+        let failed_amount = calc_gas_balance_spending(21_200, price);
+        let remaining_slot =
+            AccountKeychain::spending_limit_remaining_slot(sender, key_id, Address::ZERO);
+        let fee_log = |amount| Log {
+            address: Address::ZERO,
+            data: ITIP20::Transfer {
+                from: sender,
+                to: TIP_FEE_MANAGER_ADDRESS,
+                amount,
+            }
+            .encode_log_data(),
+        };
+        let real_logs = vec![spend_log.clone(), fee_log(real_amount)];
+        let mut failed_logs = if fault == Some("missing") {
+            vec![fee_log(failed_amount)]
+        } else {
+            vec![spend_log, fee_log(failed_amount)]
+        };
+        if fault == Some("reordered") {
+            failed_logs.swap(0, 1);
+        }
+        let fee_index = failed_logs.len() - 1 - usize::from(fault == Some("reordered"));
+        let mut real_actions = post_fee(real_amount, 1);
+        let mut failed_actions = post_fee(failed_amount, fee_index);
+        for actions in [&mut real_actions, &mut failed_actions] {
+            if let StorageAction::Marker(FeeHook::PreTx { payer, .. }) = &mut actions[0] {
+                *payer = sender;
+            }
+            actions.insert(
+                1,
+                StorageAction::Sstore(
+                    ACCOUNT_KEYCHAIN_ADDRESS,
+                    remaining_slot,
+                    if fault == Some("sentinel") {
+                        U256::ZERO
+                    } else {
+                        U256::from(100_000)
+                    },
+                    if fault == Some("sentinel") {
+                        ZERO_PERIODIC_REMAINING_SENTINEL
+                    } else {
+                        remaining
+                    },
+                ),
+            );
+        }
+        let arms = arms(&mut ev);
+        set_logs(&mut arms.real, real_logs, real_actions);
+        set_logs(&mut arms.shadow, failed_logs, failed_actions);
+        arms.shadow.changes = changes(sender, nonce_change(7, 8));
+
         accepts_tx(&rule, &ev, &tx, field(FieldKind::ReceiptLogs, None, None))
     }
     #[test]
