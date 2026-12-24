@@ -678,7 +678,12 @@ where
         // This removes mined 2D nonce transactions and promotes newly
         // unblocked transactions before later pool scans.
         let nonce_pool_start = Instant::now();
-        removed_txs.push(pool.notify_aa_pool_on_state_updates(bundle_state));
+        let pending_base_fee = pool
+            .client()
+            .chain_spec()
+            .next_block_base_fee(tip.tip().header(), tip_timestamp)
+            .unwrap_or_default();
+        removed_txs.push(pool.notify_aa_pool_on_state_updates(bundle_state, pending_base_fee));
         metrics
             .nonce_pool_update_duration_seconds
             .record(nonce_pool_start.elapsed());

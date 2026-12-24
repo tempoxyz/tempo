@@ -58,7 +58,8 @@ const ADMISSION_ATTEMPTS: usize = 10;
 
 /// Transaction pool operations for Tempo nonce lanes.
 pub trait TempoTransactionPoolExt: TransactionPool {
-    /// Returns pending transactions in the address's sequential 2D nonce lane.
+    /// Returns the pending transactions in the address's sequential 2D nonce lane, and the ones
+    /// waiting for the base fee after them.
     fn get_pending_transactions_by_address_and_nonce_key(
         &self,
         address: Address,
@@ -198,8 +199,12 @@ where
     pub(crate) fn notify_aa_pool_on_state_updates(
         &self,
         state: &AddressMap<BundleAccount>,
+        pending_base_fee: u64,
     ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let (promoted, mined, discarded) = self.aa_2d_pool.write().on_state_updates(state);
+        let (promoted, mined, discarded) = self
+            .aa_2d_pool
+            .write()
+            .on_state_updates(state, pending_base_fee);
         // Note: mined transactions are notified via the Reth pool's canonical state updates
         self.reth_pool
             .inner()
@@ -1622,15 +1627,15 @@ where
 
     fn set_block_info(&self, info: BlockInfo) {
         self.reth_pool.set_block_info(info);
-        self.aa_2d_pool.write().set_base_fee(info.pending_basefee);
+        // The maintenance task updates the AA 2D pool's base fee after each block's nonce changes.
         self.delayed_pool.write().set_base_fee(info.pending_basefee);
     }
 
     fn on_canonical_state_change(&self, mut update: CanonicalStateUpdate<'_, Self::Block>) {
-        // Keep the AA 2D and delayed pools' base fee in sync with the Reth pool's block info. Reth
-        // only calls `set_block_info` at startup and after deep reorgs, so without this they
-        // would keep ordering their eviction sets against a stale base fee once the fee starts
-        // moving.
+        // Keep the delayed pool's base fee in sync with the Reth pool's block info. Reth only
+        // calls `set_block_info` at startup, so without this it would keep
+        // ordering its eviction set against a stale base fee once the fee starts moving. The
+        // maintenance task updates the AA 2D pool's base fee after the block's nonce changes.
         let pending_basefee = update.pending_block_base_fee;
         // Reth refreshes the validator's head, which advances the admission epoch. The
         // maintenance task moves the nonce lanes from the block's state changes. The Reth pool
@@ -1638,7 +1643,6 @@ where
         // bookkeeping that nothing removes.
         update.changed_accounts.clear();
         self.reth_pool.on_canonical_state_change(update);
-        self.aa_2d_pool.write().set_base_fee(pending_basefee);
         self.delayed_pool.write().set_base_fee(pending_basefee);
     }
 
@@ -2355,7 +2359,8 @@ mod tests {
         };
         let account =
             BundleAccount::new(None, Some(info), Default::default(), AccountStatus::Changed);
-        pool.notify_aa_pool_on_state_updates(&AddressMap::from_iter([(sender, account)]));
+        let base_fee = pool.aa_2d_pool.read().base_fee();
+        pool.notify_aa_pool_on_state_updates(&AddressMap::from_iter([(sender, account)]), base_fee);
         assert_eq!(
             pool.get_highest_consecutive_transaction_by_sender(sender, 1)
                 .map(|tx| tx.nonce()),
@@ -2431,8 +2436,9 @@ mod tests {
         };
         let account =
             BundleAccount::new(None, Some(info), Default::default(), AccountStatus::Changed);
-        let removed =
-            pool.notify_aa_pool_on_state_updates(&AddressMap::from_iter([(sender, account)]));
+        let base_fee = pool.aa_2d_pool.read().base_fee();
+        let removed = pool
+            .notify_aa_pool_on_state_updates(&AddressMap::from_iter([(sender, account)]), base_fee);
 
         assert_eq!(tx_hashes(&removed), [below0, below1]);
         assert_eq!(tx_hashes(&pool.pending_transactions()), [promoted]);
@@ -2480,11 +2486,43 @@ mod tests {
             update_kind: PoolUpdateKind::Commit,
         });
 
-        assert_eq!(pool.aa_2d_pool.read().base_fee(), pending_block_base_fee);
         assert_eq!(
             pool.reth_pool.block_info().pending_basefee,
             pending_block_base_fee
         );
+        // The maintenance task applies it to the AA 2D pool after the block's nonce changes.
+        assert_eq!(pool.aa_2d_pool.read().base_fee(), initial_base_fee);
+        pool.notify_aa_pool_on_state_updates(&AddressMap::default(), pending_block_base_fee);
+        assert_eq!(pool.aa_2d_pool.read().base_fee(), pending_block_base_fee);
+    }
+
+    #[test]
+    fn base_fee_drop_reports_promoted_aa_2d_transactions() {
+        let pool = create_test_pool(create_provider_with_tip());
+        let tx = TxBuilder::aa(Address::random())
+            .nonce_key(U256::ONE)
+            .build();
+        let max_fee = u64::try_from(tx.max_fee_per_gas()).unwrap();
+        pool.notify_aa_pool_on_state_updates(&AddressMap::default(), max_fee + 1);
+        let mut events = pool.all_transactions_event_listener();
+
+        let (hash, result) = add_aa_2d(&pool, tx);
+        assert_eq!(
+            result.unwrap().state,
+            AddedTransactionState::Queued(QueuedReason::InsufficientBaseFee)
+        );
+        assert!(matches!(
+            next_event_for(&mut events, hash),
+            Some(FullTransactionEvent::Queued(..))
+        ));
+
+        pool.notify_aa_pool_on_state_updates(&AddressMap::default(), max_fee);
+
+        assert!(matches!(
+            next_event_for(&mut events, hash),
+            Some(FullTransactionEvent::Pending(_))
+        ));
+        assert_eq!(tx_hashes(&pool.pending_transactions()), [hash]);
     }
 
     #[test]
