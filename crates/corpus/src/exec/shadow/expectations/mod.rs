@@ -37,7 +37,82 @@ impl Expectation {
         let upgrades = match &self.check {
             Check::Fn(check) => return check(ctx, field),
             Check::TransactionResult(expected) => {
-                return accepts_transaction_result(ctx, field, expected);
+                if !matches!(ctx.boundary, Boundary::Transaction(_)) || field.fee_associated {
+                    return None;
+                }
+                let tx = ctx.tx?;
+                // `to()` and `input()` expose only the first call in an AA batch.
+                if tx.calls().nth(1).is_some() {
+                    return None;
+                }
+                let target = tx.to()?;
+                let target_matches = match expected.target {
+                    // The ZoneFactory only allocates u32 zone IDs.
+                    TransactionTarget::ZonePortal => target
+                        .zone_portal_id()
+                        .is_some_and(|id| u32::try_from(id).is_ok()),
+                };
+                if !target_matches
+                    || tx.input().get(..expected.selector.len())? != expected.selector
+                {
+                    return None;
+                }
+                let (real, shadow) = ctx.observed_txs()?;
+                if !matches_transaction_result(real, &expected.canonical)
+                    || !matches_transaction_result(shadow, &expected.shadow)
+                {
+                    return None;
+                }
+                if matches!(field.name, "outcome" | "output") {
+                    return Some(());
+                }
+                let failed = match (expected.canonical.status, expected.shadow.status) {
+                    (TransactionStatus::Revert, TransactionStatus::Success) => real,
+                    (TransactionStatus::Success, TransactionStatus::Revert) => shadow,
+                    _ => return None,
+                };
+                return match field.name {
+                    "receipt_logs" => (failed.receipt_log_count == 0
+                        || failed.receipt_log_count == 1 && failed.fee_normalized.is_some())
+                    .then_some(()),
+                    "existence" => failed
+                        .changes
+                        .account(field.address?)
+                        .0
+                        .is_none_or(|account| account.before.is_some() == account.after.is_some())
+                        .then_some(()),
+                    "balance" => failed
+                        .changes
+                        .account(field.address?)
+                        .info(|info| info.balance)
+                        .is_none()
+                        .then_some(()),
+                    "nonce" => failed
+                        .changes
+                        .account(field.address?)
+                        .info(|info| info.nonce)
+                        .is_none()
+                        .then_some(()),
+                    "code" => failed
+                        .changes
+                        .account(field.address?)
+                        .info(|info| info.code_hash)
+                        .is_none()
+                        .then_some(()),
+                    "storage_reset" => failed
+                        .changes
+                        .account(field.address?)
+                        .0
+                        .is_none_or(|account| !account.storage_reset)
+                        .then_some(()),
+                    "storage" => {
+                        let account = failed.changes.account(field.address?);
+                        (account.0.is_none_or(|account| !account.storage_reset)
+                            && account.storage(field.slot?).is_none())
+                        .then_some(())
+                    }
+                    _ => None,
+                };
             }
             Check::SkipHeaderChecks => return None,
             Check::RuntimeUpgrade(upgrades) => upgrades,
@@ -132,11 +207,9 @@ impl Context<'_> {
 }
 
 /// The transaction result an expectation attributes on each execution arm.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub(crate) struct TransactionResultExpectation {
     target: TransactionTarget,
-    #[serde(deserialize_with = "selector")]
     selector: [u8; 4],
     canonical: ExpectedTransactionResult,
     shadow: ExpectedTransactionResult,
@@ -166,29 +239,6 @@ enum TransactionStatus {
 #[serde(rename_all = "kebab-case")]
 enum TransactionOutput {
     Empty,
-}
-
-/// Accepts only a transaction difference matching the configured call and both arm results.
-fn accepts_transaction_result(
-    ctx: &Context<'_>,
-    field: &Field,
-    expected: &TransactionResultExpectation,
-) -> Option<()> {
-    if !matches!(ctx.boundary, Boundary::Transaction(_)) || field.fee_associated {
-        return None;
-    }
-    let tx = ctx.tx?;
-    let target = tx.to()?;
-    let target_matches = match expected.target {
-        TransactionTarget::ZonePortal => target.zone_portal_id().is_some(),
-    };
-    if !target_matches || tx.input().get(..expected.selector.len())? != expected.selector {
-        return None;
-    }
-    let (real, shadow) = ctx.observed_txs()?;
-    (matches_transaction_result(real, &expected.canonical)
-        && matches_transaction_result(shadow, &expected.shadow))
-    .then_some(())
 }
 
 fn matches_transaction_result(observed: &ObservedTx, expected: &ExpectedTransactionResult) -> bool {
@@ -810,74 +860,335 @@ mod tests {
         .into()
     }
 
-    #[test]
-    fn transaction_result_expectation_matches_configured_call_and_outcomes() {
+    fn transaction_result_fixture() -> (Expectation, Evidence, TempoTxEnvelope) {
         let expectation = rule("t15.legacy-withdrawal-selector-revert");
         let target = address!("0x5AD0000000000000000000000000000000000001");
-        let selector = LegacyZonePortal::processWithdrawalsCall::SELECTOR;
-        let call = |target: Address, selector: [u8; 4]| Call::new(target, Bytes::from(selector));
-        let tx = signed_tx(vec![call(target, selector)]);
+        let tx = signed_tx(vec![Call::new(
+            target,
+            Bytes::from(LegacyZonePortal::processWithdrawalsCall::SELECTOR),
+        )]);
         let mut evidence = evidence(1);
-        {
-            let arms = differs(&mut evidence, 0, [21_000, 21_200]);
-            arms.real.outcome = (OUTCOME_STATUS_SUCCESS, "Success".into());
-            arms.shadow.outcome = (OUTCOME_STATUS_FAILED, "Revert".into());
-            arms.real.output_hash = keccak256([]);
-            arms.shadow.output_hash = keccak256([]);
-        }
+        let arms = differs(&mut evidence, 0, [21_000, 21_200]);
+        arms.real.outcome = (0, "Success".into());
+        arms.shadow.outcome = (1, "Revert".into());
+        arms.real.output_hash = keccak256([]);
+        arms.shadow.output_hash = keccak256([]);
+        (expectation, evidence, tx)
+    }
+
+    fn accepts_transaction_result_rule(
+        expectation: &Expectation,
+        evidence: &Evidence,
+        boundary: Boundary,
+        tx: &TempoTxEnvelope,
+        field: &Field,
+    ) -> bool {
+        let context = Context {
+            boundary,
+            evidence,
+            watched: &BTreeMap::new(),
+            base_fee: None,
+            tx: Some(tx),
+        };
+        expectation.accepts(&context, field).is_some()
+    }
+
+    #[test_case("outcome")]
+    #[test_case("output")]
+    fn transaction_result_expectation_matches_configured_single_call_and_results(
+        name: &'static str,
+    ) {
+        let (expectation, evidence, tx) = transaction_result_fixture();
         let field = Field {
-            name: "output",
+            name,
             address: None,
             slot: None,
             fee_associated: false,
         };
-        let accepts = |evidence: &Evidence, boundary, tx, field: &Field| {
-            let context = Context {
-                boundary,
-                evidence,
-                watched: &BTreeMap::new(),
-                base_fee: None,
-                tx: Some(tx),
-            };
-            expectation.accepts(&context, field).is_some()
-        };
-        assert!(accepts(&evidence, Boundary::Transaction(0), &tx, &field));
-        assert!(!accepts(&evidence, Boundary::PreBlock, &tx, &field));
-        let fee_field = Field {
-            fee_associated: true,
-            ..field
-        };
-        assert!(!accepts(
+        assert!(accepts_transaction_result_rule(
+            &expectation,
             &evidence,
             Boundary::Transaction(0),
             &tx,
-            &fee_field
+            &field
         ));
+        assert!(!accepts_transaction_result_rule(
+            &expectation,
+            &evidence,
+            Boundary::PreBlock,
+            &tx,
+            &field
+        ));
+    }
 
-        let wrong_target = signed_tx(vec![call(Address::repeat_byte(1), selector)]);
-        assert!(!accepts(
+    #[test]
+    fn transaction_result_expectation_rejects_mismatched_calls_and_results() {
+        let (expectation, mut evidence, tx) = transaction_result_fixture();
+        let target = address!("0x5AD0000000000000000000000000000000000001");
+        let selector = LegacyZonePortal::processWithdrawalsCall::SELECTOR;
+        let field = Field {
+            name: "outcome",
+            address: None,
+            slot: None,
+            fee_associated: false,
+        };
+        assert!(!accepts_transaction_result_rule(
+            &expectation,
+            &evidence,
+            Boundary::Transaction(0),
+            &tx,
+            &Field {
+                fee_associated: true,
+                ..field
+            }
+        ));
+        let wrong_target = signed_tx(vec![Call::new(
+            Address::repeat_byte(1),
+            Bytes::from(selector),
+        )]);
+        assert!(!accepts_transaction_result_rule(
+            &expectation,
             &evidence,
             Boundary::Transaction(0),
             &wrong_target,
             &field
         ));
-        let wrong_selector = signed_tx(vec![call(target, [0, 0, 0, 0])]);
-        assert!(!accepts(
+        let wrong_selector = signed_tx(vec![Call::new(target, Bytes::from([0, 0, 0, 0]))]);
+        assert!(!accepts_transaction_result_rule(
+            &expectation,
             &evidence,
             Boundary::Transaction(0),
             &wrong_selector,
             &field
         ));
-        shadow(&mut evidence).outcome = (OUTCOME_STATUS_FAILED, "OutOfGas".into());
-        assert!(!accepts(&evidence, Boundary::Transaction(0), &tx, &field));
-        shadow(&mut evidence).outcome = (OUTCOME_STATUS_FAILED, "Revert".into());
+        let batch = signed_tx(vec![
+            Call::new(target, Bytes::from(selector)),
+            Call::new(Address::repeat_byte(1), Bytes::new()),
+        ]);
+        assert!(!accepts_transaction_result_rule(
+            &expectation,
+            &evidence,
+            Boundary::Transaction(0),
+            &batch,
+            &field
+        ));
+        let invalid_portal = signed_tx(vec![Call::new(
+            address!("0x5AD000000000000000000000ffffffffffffffff"),
+            Bytes::from(selector),
+        )]);
+        assert!(!accepts_transaction_result_rule(
+            &expectation,
+            &evidence,
+            Boundary::Transaction(0),
+            &invalid_portal,
+            &field
+        ));
+        shadow(&mut evidence).outcome = (1, "OutOfGas".into());
+        assert!(!accepts_transaction_result_rule(
+            &expectation,
+            &evidence,
+            Boundary::Transaction(0),
+            &tx,
+            &field
+        ));
+        shadow(&mut evidence).outcome = (1, "Revert".into());
         shadow(&mut evidence).output_hash = B256::repeat_byte(1);
-        assert!(!accepts(&evidence, Boundary::Transaction(0), &tx, &field));
-        shadow(&mut evidence).output_hash = keccak256([]);
+        assert!(!accepts_transaction_result_rule(
+            &expectation,
+            &evidence,
+            Boundary::Transaction(0),
+            &tx,
+            &Field {
+                name: "output",
+                ..field
+            }
+        ));
+    }
+
+    #[test_case("existence")]
+    #[test_case("balance")]
+    #[test_case("nonce")]
+    #[test_case("code")]
+    #[test_case("storage_reset")]
+    #[test_case("storage")]
+    fn transaction_result_expectation_rejects_reverted_arm_state_changes(name: &'static str) {
+        let (expectation, mut evidence, tx) = transaction_result_fixture();
+        let address = Address::repeat_byte(7);
+        let slot = U256::from(8);
+        let after = match name {
+            "balance" => AccountInfo {
+                balance: U256::ONE,
+                ..Default::default()
+            },
+            "nonce" => AccountInfo {
+                nonce: 1,
+                ..Default::default()
+            },
+            "code" => AccountInfo {
+                code_hash: B256::repeat_byte(1),
+                ..Default::default()
+            },
+            _ => AccountInfo::default(),
+        };
+        shadow(&mut evidence).changes = changes(
+            address,
+            AccountChange {
+                before: (name != "existence").then_some(AccountInfo::default()),
+                after: Some(after),
+                storage_reset: name == "storage_reset",
+                storage: if name == "storage" {
+                    [(slot, (U256::ZERO, U256::ONE))].into()
+                } else {
+                    BTreeMap::new()
+                },
+            },
+        );
+        let field = Field {
+            name,
+            address: Some(address),
+            slot: (name == "storage").then_some(slot),
+            fee_associated: false,
+        };
+        assert!(!accepts_transaction_result_rule(
+            &expectation,
+            &evidence,
+            Boundary::Transaction(0),
+            &tx,
+            &field
+        ));
+    }
+
+    #[test]
+    fn transaction_result_expectation_attributes_only_success_arm_state_changes() {
+        let (expectation, mut evidence, tx) = transaction_result_fixture();
+        let address = Address::repeat_byte(7);
         if let TxEvidence::Differs(arms) = &mut evidence.txs[0] {
-            arms.real.outcome = (OUTCOME_STATUS_FAILED, "Revert".into());
+            arms.real.changes = changes(
+                address,
+                AccountChange {
+                    before: Some(AccountInfo::default()),
+                    after: Some(AccountInfo {
+                        balance: U256::ONE,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
         }
-        assert!(!accepts(&evidence, Boundary::Transaction(0), &tx, &field));
+        let field = Field {
+            name: "balance",
+            address: Some(address),
+            slot: None,
+            fee_associated: false,
+        };
+        assert!(accepts_transaction_result_rule(
+            &expectation,
+            &evidence,
+            Boundary::Transaction(0),
+            &tx,
+            &field
+        ));
+        shadow(&mut evidence).changes = changes(
+            address,
+            AccountChange {
+                before: Some(AccountInfo::default()),
+                after: Some(AccountInfo {
+                    balance: U256::from(2),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(!accepts_transaction_result_rule(
+            &expectation,
+            &evidence,
+            Boundary::Transaction(0),
+            &tx,
+            &field
+        ));
+    }
+
+    #[test]
+    fn transaction_result_expectation_attributes_success_arm_effects_in_either_order() {
+        let (mut expectation, mut evidence, tx) = transaction_result_fixture();
+        if let Check::TransactionResult(expected) = &mut expectation.check {
+            expected.canonical.status = TransactionStatus::Revert;
+            expected.shadow.status = TransactionStatus::Success;
+        }
+        let address = Address::repeat_byte(7);
+        if let TxEvidence::Differs(arms) = &mut evidence.txs[0] {
+            arms.real.outcome = (1, "Revert".into());
+            arms.shadow.outcome = (0, "Success".into());
+            arms.shadow.changes = changes(
+                address,
+                AccountChange {
+                    before: Some(AccountInfo::default()),
+                    after: Some(AccountInfo {
+                        balance: U256::ONE,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        let field = Field {
+            name: "balance",
+            address: Some(address),
+            slot: None,
+            fee_associated: false,
+        };
+        assert!(accepts_transaction_result_rule(
+            &expectation,
+            &evidence,
+            Boundary::Transaction(0),
+            &tx,
+            &field
+        ));
+        if let TxEvidence::Differs(arms) = &mut evidence.txs[0] {
+            arms.real.changes = changes(
+                address,
+                AccountChange {
+                    before: Some(AccountInfo::default()),
+                    after: Some(AccountInfo {
+                        balance: U256::from(2),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(!accepts_transaction_result_rule(
+            &expectation,
+            &evidence,
+            Boundary::Transaction(0),
+            &tx,
+            &field
+        ));
+    }
+
+    #[test_case(0, false => true)]
+    #[test_case(1, true => true)]
+    #[test_case(1, false => false)]
+    #[test_case(2, true => false)]
+    fn transaction_result_expectation_only_attributes_verified_revert_logs(
+        count: usize,
+        fee_verified: bool,
+    ) -> bool {
+        let (expectation, mut evidence, tx) = transaction_result_fixture();
+        shadow(&mut evidence).receipt_log_count = count;
+        shadow(&mut evidence).fee_normalized = fee_verified.then_some(B256::ZERO);
+        accepts_transaction_result_rule(
+            &expectation,
+            &evidence,
+            Boundary::Transaction(0),
+            &tx,
+            &Field {
+                name: "receipt_logs",
+                address: None,
+                slot: None,
+                fee_associated: false,
+            },
+        )
     }
 
     #[test]

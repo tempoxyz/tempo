@@ -279,6 +279,8 @@ struct ObservedTx {
     charged_gas: u64,
     /// Hash of the unmodified ordered logs.
     receipt_logs_hash: B256,
+    /// Number of logs in the receipt.
+    receipt_log_count: usize,
     /// Hash of the transaction's output bytes (empty when there is no output).
     output_hash: B256,
     /// Hash of the ordered logs with only the verified post-fee transfer amount zeroed.
@@ -300,6 +302,7 @@ impl ObservedTx {
         Ok(Self {
             charged_gas: record.outcome.charged_gas,
             receipt_logs_hash: hash_logs(&receipt.logs),
+            receipt_log_count: receipt.logs.len(),
             output_hash: keccak256(record.outcome.output.as_deref().unwrap_or_default()),
             fee_normalized: normalized_fee_transfer(&receipt.logs, &actions),
             actions,

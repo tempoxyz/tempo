@@ -94,8 +94,10 @@ files are strict: unknown fields, kinds or constant names, duplicate ids, an acc
 in one rule, and rules out of fork order or after the candidate are errors.
 
 A check receives existing execution evidence and a changed field descriptor, and either accepts
-the difference or leaves it unexplained. The first accepting check owns attribution. Fee-slot
-provenance alone never accepts a difference.
+the difference or leaves it unexplained. Transaction-result rules match a single call and both
+arms' configured results. They accept state differences only when the reverted arm left that field
+unchanged, and log differences only when that arm emitted no logs beyond a verified fee transfer.
+The first accepting check owns attribution. Fee-slot provenance alone never accepts a difference.
 
 ## Adding an expectation
 
