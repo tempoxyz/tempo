@@ -19,7 +19,7 @@ import re
 import sys
 
 BLOCK = re.compile(
-    r"(\d{4}-\d\d-\d\dT\S+?Z).*Block added to canonical chain.*?txs=(\d+) "
+    r"(\d{4}-\d\d-\d\dT\S+?Z).*Block added to canonical chain.*?hash=(0x[0-9a-fA-F]+) .*?txs=(\d+) "
     r"gas_used=([\d.]+)([KMG])gas.*?elapsed=([\d.]+)(ns|µs|ms|s)\b"
 )
 PHASE = re.compile(r"\| (feature-\d+) \| (\S+Z) \| \d+ \| (\S+Z) \| \d+ \| (\S+Z) \|")
@@ -45,13 +45,14 @@ def feature_windows(results):
 
 def samples(results, windows):
     out = []
+    blocks = set()
     for path in glob.glob(os.path.join(results, "cloud-artifacts", "*", "validator-*", "tempo-node.log")):
         with open(path, encoding="utf-8", errors="ignore") as log:
             for line in log:
                 m = BLOCK.search(line)
                 if not m:
                     continue
-                when, txs, gas, unit, elapsed, eunit = m.groups()
+                when, block_hash, txs, gas, unit, elapsed, eunit = m.groups()
                 gas = float(gas) * GAS[unit]
                 secs = float(elapsed) * SECS[eunit]
                 # Skip empty blocks and the proposer's own (near-zero) insert of a block it built.
@@ -59,8 +60,9 @@ def samples(results, windows):
                     continue
                 if not any(a <= ts(when) <= b for a, b in windows):
                     continue
+                blocks.add(block_hash)
                 out.append((int(txs), gas, secs * 1000))
-    return out
+    return out, len(blocks)
 
 
 def pct(values, q):
@@ -89,7 +91,7 @@ def main():
             lines.append(f"| {name} | - | - | - | - | - | - | no feature phase in summary.md |")
             failed = True
             continue
-        rows = samples(results, windows)
+        rows, block_count = samples(results, windows)
         if not rows:
             lines.append(f"| {name} | 0 | - | - | - | - | - | no loaded blocks |")
             failed = True
@@ -97,14 +99,14 @@ def main():
         execs = [r[2] for r in rows]
         worst = [r[2] * args.serial_txs / r[0] if 0 < r[0] <= args.serial_txs else r[2] for r in rows]
         p99 = pct(worst, 0.99)
-        if len(rows) < args.min_blocks:
+        if block_count < args.min_blocks:
             result, ok = f"inconclusive (< {args.min_blocks} blocks)", False
         else:
             ok = p99 <= args.threshold_ms
             result = "pass" if ok else "over threshold"
         failed |= not ok
         lines.append(
-            f"| {name} | {len(rows)} | {pct([r[0] for r in rows], 0.5)} | {pct(execs, 0.5):.0f} ms "
+            f"| {name} | {block_count} | {pct([r[0] for r in rows], 0.5)} | {pct(execs, 0.5):.0f} ms "
             f"| {p99:.0f} ms | {max(worst):.0f} ms | {pct([r[1] / r[2] / 1e3 for r in rows], 0.5):.0f} | {result} |"
         )
     if failed and not args.enforce:
