@@ -925,18 +925,17 @@ mod tests {
     use crate::node::TempoNode;
     use alloy::{
         consensus::{BlockBody, Header},
-        primitives::{Signature, TxKind},
+        primitives::{Signature, TxKind, keccak256, map::AddressMap},
     };
     use reth_db_common::init::init_genesis;
-    use reth_primitives_traits::Block as _;
+    use reth_primitives_traits::{Account, Block as _};
     use reth_provider::{
         BlockWriter, ExecutionOutcome, MetadataWriter, PruneCheckpointWriter,
-        StageCheckpointWriter, providers::BlockchainProvider,
-        test_utils::create_test_provider_factory_with_node_types,
+        providers::BlockchainProvider, test_utils::create_test_provider_factory_with_node_types,
     };
     use reth_prune_types::{PruneCheckpoint, PruneSegment};
-    use reth_stages_types::{StageCheckpoint, StageId};
     use reth_storage_api::metadata::keys;
+    use reth_trie_common::HashedPostState;
     use tempo_chainspec::spec::DEV;
     use tempo_primitives::{
         TempoTxType,
@@ -984,7 +983,8 @@ mod tests {
                 ..Default::default()
             },
         };
-        let block = RecoveredBlock::new_sealed(block.seal_slow(), vec![Address::random()]);
+        let sender = Address::random();
+        let block = RecoveredBlock::new_sealed(block.seal_slow(), vec![sender]);
         let receipt = TempoReceipt {
             tx_type: TempoTxType::AA,
             success: true,
@@ -992,22 +992,26 @@ mod tests {
             logs: vec![],
         };
 
-        // Keep the block and its receipts but prune the history needed for its parent state.
+        // The CREATE bumps the sender's account nonce from 0 to 1.
+        let account = Some(Account {
+            nonce: 1,
+            ..Default::default()
+        });
         let provider_rw = factory.provider_rw()?;
         provider_rw.append_blocks_with_state(
             vec![block.clone()],
-            &ExecutionOutcome::new(
-                Default::default(),
+            &ExecutionOutcome::new_init(
+                AddressMap::from_iter([(sender, (None, account.clone(), Default::default()))]),
+                HashMap::from_iter([(1, AddressMap::from_iter([(sender, (Some(None), vec![]))]))]),
+                [],
                 vec![vec![receipt.clone()]],
                 1,
                 Vec::new(),
             ),
-            Default::default(),
+            HashedPostState::default()
+                .with_accounts([(keccak256(sender), account)])
+                .into_sorted(),
         )?;
-        provider_rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(1))?;
-        for segment in [PruneSegment::AccountHistory, PruneSegment::StorageHistory] {
-            provider_rw.save_prune_checkpoint(segment, PruneCheckpoint::pruned_through(1))?;
-        }
         provider_rw.commit()?;
 
         let tx = block.transactions_recovered().next().unwrap();
@@ -1024,6 +1028,15 @@ mod tests {
         };
         let provider = BlockchainProvider::new(factory.clone())?;
         let converter = TempoReceiptConverter::new(DEV.clone(), provider);
+        let receipts = converter.convert_receipts_with_block(vec![input.clone()], &block)?;
+        assert_eq!(receipts[0].inner.contract_address, Some(sender.create(0)));
+
+        // Prune the history needed for the parent state but keep the block and its receipts.
+        let provider_rw = factory.provider_rw()?;
+        for segment in [PruneSegment::AccountHistory, PruneSegment::StorageHistory] {
+            provider_rw.save_prune_checkpoint(segment, PruneCheckpoint::pruned_through(1))?;
+        }
+        provider_rw.commit()?;
         let receipts = converter.convert_receipts_with_block(vec![input.clone()], &block)?;
         assert_eq!(receipts[0].inner.contract_address, None);
 
