@@ -45,8 +45,12 @@ impl ZoneVerifier {
 
         match call.verifierConfig.as_ref() {
             MODE_NITRO_V1 if !call.proof.is_empty() => {}
-            // Allow temporary rollout fallback. A later hardfork will remove `NoProof` mode.
-            mode => return Ok(matches!(mode, MODE_NO_PROOF) && call.proof.is_empty()),
+            // `NoProof` is a temporary rollout fallback, disabled from T16.
+            mode => {
+                return Ok(matches!(mode, MODE_NO_PROOF)
+                    && call.proof.is_empty()
+                    && !self.storage.spec().is_t16());
+            }
         }
 
         let block_timestamp = self.storage.timestamp().saturating_to::<u64>();
@@ -273,14 +277,15 @@ mod tests {
         });
     }
 
-    #[test]
-    fn no_proof_requires_canonical_portal_and_empty_proof() {
-        with_storage(TempoHardfork::T13, || {
+    #[test_case(TempoHardfork::T15 => true)]
+    #[test_case(TempoHardfork::T16 => false)]
+    fn no_proof_requires_canonical_portal_and_empty_proof(hardfork: TempoHardfork) -> bool {
+        with_storage(hardfork, || {
             let verifier = ZoneVerifier::new();
             let mut candidate = call();
             candidate.verifierConfig = Bytes::from_static(MODE_NO_PROOF);
             let portal = portal_address(candidate.zoneId);
-            assert!(verifier.verify(portal, candidate.clone()).unwrap());
+            let accepted = verifier.verify(portal, candidate.clone()).unwrap();
             assert!(!verifier.verify(Address::ZERO, candidate.clone()).unwrap());
             candidate.proof = Bytes::from_static(&[1]);
             assert!(!verifier.verify(portal, candidate.clone()).unwrap());
@@ -289,7 +294,8 @@ mod tests {
                 candidate.verifierConfig = Bytes::copy_from_slice(config);
                 assert!(!verifier.verify(portal, candidate.clone()).unwrap());
             }
-        });
+            accepted
+        })
     }
 
     #[test_case(MAX_FUTURE_SKEW_MILLIS => true)]
