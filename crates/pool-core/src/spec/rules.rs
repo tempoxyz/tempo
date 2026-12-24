@@ -388,7 +388,7 @@ impl<T> Pool<T> {
     }
 
     /// Enforce the limits that taking transactions out or a new nonce can break. No account gets more
-    /// transactions from that, so every other limit still holds, see update_keeps_valid.
+    /// transactions from that, so every other limit still holds.
     pub open spec fn enforce_subpools(self) -> (Self, Seq<PooledTx<T>>) {
         let (within, queued) = self.enforce(Limit::Queued);
         let (after, pending) = within.enforce(Limit::Pending);

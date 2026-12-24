@@ -1,7 +1,9 @@
 //! What follows from the specification. Only the statements matter for a review, not the proofs.
+//! That every operation keeps the pool valid, limits included, is in its contract: see wf in
+//! interface.
 
 use crate::{lemmas::*, spec::*};
-use alloy_primitives::{Address, B256};
+use alloy_primitives::Address;
 use vstd::prelude::*;
 
 verus! {
@@ -28,74 +30,6 @@ pub proof fn enforce_works<T>(pool: Pool<T>, limit: Limit)
         assert forall|other: Limit| !pool.is_over(other) implies !#[trigger] pool.enforce(limit).0.is_over(other) by {
             lemma_evicted(pool, limit, other);
         }
-    }
-}
-
-// Every operation keeps the pool valid
-
-pub proof fn new_is_valid<T>(limits: Limits)
-    ensures
-        is_valid(Pool::<T>::new(limits)),
-{
-    let pool = Pool::<T>::new(limits);
-    lemma_subpool_size(pool, true);
-    lemma_subpool_size(pool, false);
-    assert(pool.subpool(true) =~= Set::empty());
-    assert(pool.subpool(false) =~= Set::empty());
-    assert forall|limit: Limit| !#[trigger] pool.is_over(limit) by {
-        assert(pool.counted(limit) =~= Set::empty());
-    }
-}
-
-pub proof fn add_keeps_valid<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
-    requires
-        is_valid(pool),
-    ensures
-        is_valid(pool.add(tx, state_nonce).0),
-{
-    if pool.add(tx, state_nonce).1 is Ok {
-        let admitted = pool.admit(tx, state_nonce)->Ok_0;
-        let limits = limits_of(tx);
-        lemma_admitted(pool, tx, state_nonce);
-        assert(limits.take(limits.len() as int) =~= limits);
-        lemma_enforce_all(admitted, limits, tx.key, limits.len() as int);
-    }
-}
-
-pub proof fn update_keeps_valid<T>(pool: Pool<T>, changes: Seq<Change>)
-    requires
-        is_valid(pool),
-    ensures
-        is_valid(pool.update(changes).0),
-{
-    lemma_all_applied(pool, changes);
-    let after = with_changes(pool, changes).0;
-    lemma_enforce_both(pool, after);
-}
-
-pub proof fn remove_keeps_valid<T>(pool: Pool<T>, hashes: Seq<B256>)
-    requires
-        is_valid(pool),
-    ensures
-        is_valid(pool.remove(hashes).0),
-{
-    lemma_all_removed(pool, hashes);
-    let after = without_hashes(pool, hashes).0;
-    lemma_enforce_both(pool, after);
-}
-
-pub proof fn set_base_fee_keeps_valid<T>(pool: Pool<T>, base_fee: u64)
-    requires
-        is_valid(pool),
-    ensures
-        is_valid(pool.set_base_fee(base_fee)),
-{
-    let after = pool.set_base_fee(base_fee);
-    assert(after.subpool(true) =~= pool.subpool(true));
-    assert(after.subpool(false) =~= pool.subpool(false));
-    assert forall|limit: Limit| !#[trigger] after.is_over(limit) by {
-        assert(!pool.is_over(limit));
-        assert(after.counted(limit) =~= pool.counted(limit));
     }
 }
 
