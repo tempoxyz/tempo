@@ -88,10 +88,6 @@ hides no compared effect. The executor can only skip all such checks at once, so
 skips them all on a block whose canonical fork predates any skip rule's fork. Each such block
 counts the skip rules as expected differences, so it never reports a plain `Match`.
 
-The T15 `legacy-withdrawal-selector-revert` rule accepts differences from a successful pre-T15
-`processWithdrawals` call sent to a ZonePortal when the T15 runtime rejects its legacy selector with
-an empty revert. Fee-associated storage differences remain subject to the fee-state check.
-
 A rule's `kind` selects a check implemented in Rust, and its other fields configure it, naming
 `tempo-contracts` constants such as `ZONE_PORTAL_IMPL_ADDRESS` or `T14_ZONE_PORTAL_RUNTIME`. Rule
 files are strict: unknown fields, kinds or constant names, duplicate ids, an account listed twice
@@ -99,9 +95,7 @@ in one rule, and rules out of fork order or after the candidate are errors.
 
 A check receives existing execution evidence and a changed field descriptor, and either accepts
 the difference or leaves it unexplained. The first accepting check owns attribution. Fee-slot
-provenance alone never accepts a difference. The T15 legacy withdrawal rule requires the exact
-ZonePortal selector, a successful canonical result, and an empty-revert candidate result; it does not
-accept fee-associated storage differences.
+provenance alone never accepts a difference.
 
 ## Adding an expectation
 

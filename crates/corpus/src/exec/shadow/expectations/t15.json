@@ -31,7 +31,11 @@
   {
     "id": "t15.legacy-withdrawal-selector-revert",
     "fork": "T15",
-    "kind": "legacy-withdrawal-selector-revert"
+    "kind": "transaction-result",
+    "target": "zone-portal",
+    "selector": "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS",
+    "canonical": {"status": "success", "output": "empty"},
+    "shadow": {"status": "revert", "output": "empty"}
   },
   {
     "id": "t15.boundary-dkg-outcome-check",
