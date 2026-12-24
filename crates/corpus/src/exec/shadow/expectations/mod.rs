@@ -17,13 +17,19 @@ use serde::{Deserialize, Deserializer, de::Error as _};
 use std::collections::{BTreeMap, HashSet};
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
-    precompiles::ZONE_PORTAL_IMPL_ADDRESS,
+    precompiles::{
+        ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, NONCE_PRECOMPILE_ADDRESS,
+        ZONE_PORTAL_IMPL_ADDRESS,
+    },
     zones::{
         LegacyZonePortal, T13_ZONE_PORTAL_RUNTIME, T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME,
     },
 };
 use tempo_precompiles::{storage::StorageAction, tip_fee_manager::amm::compute_amount_out};
-use tempo_primitives::{TempoAddressExt, TempoTxEnvelope, transaction::calc_gas_balance_spending};
+use tempo_primitives::{
+    TempoAddressExt, TempoTxEnvelope,
+    transaction::{TEMPO_EXPIRING_NONCE_KEY, calc_gas_balance_spending},
+};
 
 #[derive(Debug)]
 pub(crate) struct Expectation {
@@ -72,13 +78,67 @@ impl Expectation {
                     _ => return None,
                 };
                 if field.name == "receipt_logs" {
-                    return (failed.receipt_log_count == 1
-                        && ctx.verified_fee_transfers(real, shadow).is_some())
-                    .then_some(());
+                    let nonce_key = tx
+                        .nonce_key_ref()
+                        .filter(|key| !key.is_zero() && **key != TEMPO_EXPIRING_NONCE_KEY);
+                    if let Some(nonce_key) = nonce_key {
+                        let expected_nonce_increment =
+                            (ctx.sender?, *nonce_key, tx.nonce().checked_add(1)?);
+                        if failed.receipt_log_count != 2
+                            || real.nonce_increment_count != 1
+                            || shadow.nonce_increment_count != 1
+                            || real.nonce_increment != Some(expected_nonce_increment)
+                            || shadow.nonce_increment != Some(expected_nonce_increment)
+                        {
+                            return None;
+                        }
+                    } else if failed.receipt_log_count != 1 {
+                        return None;
+                    }
+                    return ctx.verified_fee_transfers(real, shadow).map(|_| ());
                 }
                 let address = field.address?;
                 if field.name == "nonce" && address == ctx.sender? {
                     return None;
+                }
+                if matches!(field.name, "existence" | "nonce" | "code")
+                    && (tx.authorization_list().is_some_and(|authorizations| {
+                        authorizations.iter().any(|authorization| {
+                            authorization
+                                .recover_authority()
+                                .is_ok_and(|authority| authority == address)
+                        })
+                    }) || tx.tempo_authorization_list().is_some_and(|authorizations| {
+                        authorizations.iter().any(|authorization| {
+                            authorization
+                                .recover_authority()
+                                .is_ok_and(|authority| authority == address)
+                        })
+                    }))
+                {
+                    return None;
+                }
+                if field.name == "storage" {
+                    let aa = tx.as_aa();
+                    let pre_execution_storage = (address == NONCE_PRECOMPILE_ADDRESS
+                        && tx.nonce_key_ref().is_some_and(|key| !key.is_zero()))
+                        || (address == ACCOUNT_KEYCHAIN_ADDRESS
+                            && aa.is_some_and(|aa| aa.tx().key_authorization.is_some()))
+                        || (address == CONFIGURABLE_ACCOUNT_ADDRESS
+                            && aa.is_some_and(|aa| {
+                                aa.signature().is_or_wraps_configurable_account()
+                                    || aa.tx().key_authorization.as_ref().is_some_and(|auth| {
+                                        auth.signature().is_configurable_account()
+                                    })
+                                    || aa
+                                        .tx()
+                                        .tempo_authorization_list
+                                        .iter()
+                                        .any(|auth| auth.signature().is_configurable_account())
+                            }));
+                    if pre_execution_storage {
+                        return None;
+                    }
                 }
                 let account = failed.changes.account(address);
                 return match field.name {
@@ -457,15 +517,23 @@ mod tests {
         types::{Change, Delta},
     };
     use alloy_consensus::transaction::SignerRecoverable as _;
+    use alloy_eips::eip7702::Authorization;
     use alloy_primitives::{Address, Bytes, KECCAK256_EMPTY, Signature, address};
     use alloy_sol_types::SolEvent as _;
     use evm2::evm::AccountInfo;
     use tempo_contracts::{
-        precompiles::ZONE_VERIFIER_ADDRESS,
+        precompiles::{INonce, ZONE_VERIFIER_ADDRESS},
         zones::{T13_ZONE_VERIFIER_RUNTIME, ZONE_PORTAL_RUNTIME},
     };
     use tempo_precompiles::storage::FeeHook;
-    use tempo_primitives::{TempoTransaction, transaction::Call};
+    use tempo_primitives::{
+        TempoTransaction,
+        transaction::{
+            Call, ConfigurableAccountConfig, ConfigurableAccountOwner,
+            ConfigurableAccountSignature, KeyAuthorization, PrimitiveSignature, SignatureType,
+            TempoSignature, TempoSignedAuthorization,
+        },
+    };
     use test_case::test_case;
 
     fn changes(address: Address, change: AccountChange) -> StepChanges {
@@ -906,11 +974,17 @@ mod tests {
     }
 
     fn signed_tx(calls: Vec<Call>) -> TempoTxEnvelope {
+        signed_tx_with_nonce_key(calls, U256::ZERO, 0)
+    }
+
+    fn signed_tx_with_nonce_key(calls: Vec<Call>, nonce_key: U256, nonce: u64) -> TempoTxEnvelope {
         TempoTransaction {
             max_priority_fee_per_gas: 1_000_000_000_000,
             max_fee_per_gas: 1_000_000_000_000,
             gas_limit: 35_212,
             calls,
+            nonce_key,
+            nonce,
             ..Default::default()
         }
         .into_signed(Signature::test_signature().into())
@@ -919,11 +993,7 @@ mod tests {
 
     fn transaction_result_fixture() -> (Expectation, Evidence, TempoTxEnvelope) {
         let expectation = rule("t15.legacy-withdrawal-selector-revert");
-        let target = address!("0x5AD0000000000000000000000000000000000001");
-        let tx = signed_tx(vec![Call::new(
-            target,
-            Bytes::from(LegacyZonePortal::processWithdrawalsCall::SELECTOR),
-        )]);
+        let tx = withdrawal_tx(U256::ZERO, 0);
         let mut evidence = evidence(1);
         let arms = differs(&mut evidence, 0, [21_000, 21_200]);
         arms.real.outcome = (0, "Success".into());
@@ -931,6 +1001,43 @@ mod tests {
         arms.real.output_hash = keccak256([]);
         arms.shadow.output_hash = keccak256([]);
         (expectation, evidence, tx)
+    }
+
+    fn withdrawal_tx(nonce_key: U256, nonce: u64) -> TempoTxEnvelope {
+        signed_tx_with_nonce_key(
+            vec![Call::new(
+                address!("0x5AD0000000000000000000000000000000000001"),
+                Bytes::from(LegacyZonePortal::processWithdrawalsCall::SELECTOR),
+            )],
+            nonce_key,
+            nonce,
+        )
+    }
+
+    fn transaction_result_rejects_storage_change(tx: &TempoTxEnvelope, address: Address) -> bool {
+        let (expectation, mut evidence, _) = transaction_result_fixture();
+        let slot = U256::from(8);
+        if let TxEvidence::Differs(arms) = &mut evidence.txs[0] {
+            arms.real.changes = changes(
+                address,
+                AccountChange {
+                    storage: [(slot, (U256::ZERO, U256::ONE))].into(),
+                    ..Default::default()
+                },
+            );
+        }
+        !accepts_transaction_result_rule(
+            &expectation,
+            &evidence,
+            Boundary::Transaction(0),
+            tx,
+            &Field {
+                name: "storage",
+                address: Some(address),
+                slot: Some(slot),
+                fee_associated: false,
+            },
+        )
     }
 
     fn accepts_transaction_result_rule(
@@ -1151,6 +1258,111 @@ mod tests {
     }
 
     #[test]
+    fn transaction_result_expectation_rejects_pre_execution_storage_changes() {
+        assert!(transaction_result_rejects_storage_change(
+            &withdrawal_tx(U256::from(2), 7),
+            NONCE_PRECOMPILE_ADDRESS
+        ));
+        let key_authorization =
+            KeyAuthorization::unrestricted(0, SignatureType::Secp256k1, Address::repeat_byte(9))
+                .into_signed(Signature::test_signature());
+        let tx = TempoTransaction {
+            calls: vec![Call::new(
+                address!("0x5AD0000000000000000000000000000000000001"),
+                Bytes::from(LegacyZonePortal::processWithdrawalsCall::SELECTOR),
+            )],
+            key_authorization: Some(key_authorization),
+            ..Default::default()
+        }
+        .into_signed(Signature::test_signature().into())
+        .into();
+        assert!(transaction_result_rejects_storage_change(
+            &tx,
+            ACCOUNT_KEYCHAIN_ADDRESS
+        ));
+        let config = ConfigurableAccountConfig {
+            salt: B256::ZERO,
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner {
+                owner: Address::repeat_byte(9),
+                weight: 1,
+            }],
+        };
+        let signature = ConfigurableAccountSignature::try_new(
+            Address::repeat_byte(8),
+            config,
+            vec![PrimitiveSignature::Secp256k1(Signature::test_signature())],
+        )
+        .unwrap();
+        let tx = TempoTransaction {
+            calls: vec![Call::new(
+                address!("0x5AD0000000000000000000000000000000000001"),
+                Bytes::from(LegacyZonePortal::processWithdrawalsCall::SELECTOR),
+            )],
+            ..Default::default()
+        }
+        .into_signed(TempoSignature::ConfigurableAccount(signature))
+        .into();
+        assert!(transaction_result_rejects_storage_change(
+            &tx,
+            CONFIGURABLE_ACCOUNT_ADDRESS
+        ));
+    }
+
+    #[test]
+    fn transaction_result_expectation_rejects_pre_execution_authorization_changes() {
+        let authorization = TempoSignedAuthorization::new_unchecked(
+            Authorization {
+                chain_id: U256::ZERO,
+                address: Address::repeat_byte(8),
+                nonce: 0,
+            },
+            Signature::test_signature().into(),
+        );
+        let authority = authorization.recover_authority().unwrap();
+        let tx = TempoTransaction {
+            calls: vec![Call::new(
+                address!("0x5AD0000000000000000000000000000000000001"),
+                Bytes::from(LegacyZonePortal::processWithdrawalsCall::SELECTOR),
+            )],
+            tempo_authorization_list: vec![authorization],
+            ..Default::default()
+        }
+        .into_signed(Signature::test_signature().into())
+        .into();
+        let (expectation, mut evidence, _) = transaction_result_fixture();
+        if let TxEvidence::Differs(arms) = &mut evidence.txs[0] {
+            arms.real.changes = changes(
+                authority,
+                AccountChange {
+                    before: Some(AccountInfo::default()),
+                    after: Some(AccountInfo {
+                        nonce: 1,
+                        code_hash: B256::repeat_byte(1),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        for name in ["nonce", "code"] {
+            assert!(!accepts_transaction_result_rule(
+                &expectation,
+                &evidence,
+                Boundary::Transaction(0),
+                &tx,
+                &Field {
+                    name,
+                    address: Some(authority),
+                    slot: None,
+                    fee_associated: false,
+                }
+            ));
+        }
+    }
+
+    #[test]
     fn transaction_result_expectation_attributes_non_sender_nonce_differences() {
         let (expectation, mut evidence, tx) = transaction_result_fixture();
         let address = Address::repeat_byte(7);
@@ -1326,6 +1538,69 @@ mod tests {
                 fee_associated: false,
             },
         )
+    }
+
+    #[test]
+    fn transaction_result_expectation_accepts_shared_2d_nonce_log() {
+        let tx = withdrawal_tx(U256::from(2), 7);
+        let sender = tx.recover_signer().unwrap();
+        let fee_price = tx.effective_gas_price(None);
+        let (real_amount, shadow_amount) = (
+            calc_gas_balance_spending(21_000, fee_price),
+            calc_gas_balance_spending(21_200, fee_price),
+        );
+        let nonce_log = alloy_primitives::Log {
+            address: NONCE_PRECOMPILE_ADDRESS,
+            data: INonce::NonceIncremented {
+                account: sender,
+                nonceKey: U256::from(2),
+                newNonce: 8,
+            }
+            .encode_log_data(),
+        };
+        let fee_log = |amount| alloy_primitives::Log {
+            address: Address::ZERO,
+            data: tempo_contracts::precompiles::ITIP20::Transfer {
+                from: Address::ZERO,
+                to: tempo_contracts::precompiles::TIP_FEE_MANAGER_ADDRESS,
+                amount,
+            }
+            .encode_log_data(),
+        };
+        let real_logs = vec![
+            nonce_log.clone(),
+            alloy_primitives::Log::empty(),
+            fee_log(real_amount),
+        ];
+        let shadow_logs = vec![nonce_log, fee_log(shadow_amount)];
+        let (expectation, mut evidence, _) = transaction_result_fixture();
+        let TxEvidence::Differs(arms) = &mut evidence.txs[0] else {
+            unreachable!("fixture creates differing arms");
+        };
+        arms.real.receipt_log_count = real_logs.len();
+        arms.shadow.receipt_log_count = shadow_logs.len();
+        for observed in [&mut arms.real, &mut arms.shadow] {
+            observed.nonce_increment = Some((sender, U256::from(2), 8));
+            observed.nonce_increment_count = 1;
+        }
+        arms.real.actions = post_fee(real_amount, 2);
+        arms.shadow.actions = post_fee(shadow_amount, 1);
+        arms.real.fee_normalized =
+            super::super::normalized_fee_transfer(&real_logs, &arms.real.actions);
+        arms.shadow.fee_normalized =
+            super::super::normalized_fee_transfer(&shadow_logs, &arms.shadow.actions);
+        assert!(accepts_transaction_result_rule(
+            &expectation,
+            &evidence,
+            Boundary::Transaction(0),
+            &tx,
+            &Field {
+                name: "receipt_logs",
+                address: None,
+                slot: None,
+                fee_associated: false,
+            },
+        ));
     }
 
     #[test]

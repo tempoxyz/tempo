@@ -44,7 +44,9 @@ use tempo_chainspec::{
     hardfork::TempoHardfork,
     spec::{TempoChainSpec, TempoHardforks as _},
 };
-use tempo_contracts::precompiles::{ITIP20, TIP_FEE_MANAGER_ADDRESS};
+use tempo_contracts::precompiles::{
+    INonce, ITIP20, NONCE_PRECOMPILE_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+};
 use tempo_evm::TempoEvmConfig;
 use tempo_precompiles::storage::StorageAction;
 use tempo_primitives::{Block, TempoReceipt};
@@ -281,6 +283,10 @@ struct ObservedTx {
     receipt_logs_hash: B256,
     /// Number of logs in the receipt.
     receipt_log_count: usize,
+    /// A decoded 2D nonce event, if present.
+    nonce_increment: Option<(Address, U256, u64)>,
+    /// Number of decoded 2D nonce events in the receipt.
+    nonce_increment_count: usize,
     /// Hash of the transaction's output bytes (empty when there is no output).
     output_hash: B256,
     /// Hash of the ordered logs with only the verified post-fee transfer amount zeroed.
@@ -299,10 +305,22 @@ impl ObservedTx {
         actions: Vec<StorageAction>,
     ) -> eyre::Result<Self> {
         let receipt: TempoReceipt = alloy_rlp::decode_exact(&record.receipt)?;
+        let mut nonce_increment = None;
+        let mut nonce_increment_count = 0;
+        for log in &receipt.logs {
+            if log.address == NONCE_PRECOMPILE_ADDRESS
+                && let Ok(log) = INonce::NonceIncremented::decode_log(log)
+            {
+                nonce_increment = Some((log.data.account, log.data.nonceKey, log.data.newNonce));
+                nonce_increment_count += 1;
+            }
+        }
         Ok(Self {
             charged_gas: record.outcome.charged_gas,
             receipt_logs_hash: hash_logs(&receipt.logs),
             receipt_log_count: receipt.logs.len(),
+            nonce_increment,
+            nonce_increment_count,
             output_hash: keccak256(record.outcome.output.as_deref().unwrap_or_default()),
             fee_normalized: normalized_fee_transfer(&receipt.logs, &actions),
             actions,
