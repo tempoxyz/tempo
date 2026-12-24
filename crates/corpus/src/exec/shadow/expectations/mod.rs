@@ -141,12 +141,15 @@ static FEE_STATE: Expectation = Expectation {
         // A different fee route cannot be inferred from a changed fee amount alone.
         let route = |actions: &[StorageAction], mut amount: U256| -> Option<Vec<U256>> {
             let mut keys = Vec::new();
-            for action in actions {
-                if let StorageAction::FeeAmmSwap(key, _, amount_in) = action {
-                    if *amount_in != amount || keys.len() == 2 {
+            for (action, rolled_back) in StorageAction::with_rollbacks(actions) {
+                // Like `fee_wrote`, only committed swaps count.
+                if let StorageAction::FeeAmmSwap(key, _, amount_in, _) = action
+                    && !rolled_back
+                {
+                    if amount_in != amount || keys.len() == 2 {
                         return None;
                     }
-                    keys.push(*key);
+                    keys.push(key);
                     amount = compute_amount_out(amount).ok()?;
                 }
             }

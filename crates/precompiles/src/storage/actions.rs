@@ -43,9 +43,12 @@ pub enum StorageAction {
     /// `key` - Storage slot key.
     /// `sload_value` - Packed pool slot value before the swap.
     /// `amount_in` - Amount of tokens to swap in.
+    /// `value` - Packed pool slot value after the swap.
     ///
     /// `amount_out` can be calculated using [`compute_amount_out`](crate::tip_fee_manager::amm::compute_amount_out).
-    FeeAmmSwap(U256, U256, U256),
+    /// Replay recomputes the new slot from the current pool, so `value` is what this execution
+    /// wrote, not a precondition.
+    FeeAmmSwap(U256, U256, U256, U256),
     /// Records a liquidity check for a FeeAMM pool.
     ///
     /// `key` - Storage slot key.
@@ -59,6 +62,16 @@ pub enum StorageAction {
     ConfigCommitment(Address, B256, B256),
     /// Marks where a step of the transaction's fee lifecycle starts or ends. It changes no state.
     Marker(FeeHook),
+    /// Starts the actions of a precompile checkpoint that was reverted, up to the matching
+    /// [`Self::RollbackEnd`]. Rollbacks nest.
+    ///
+    /// The actions inside still happened and their reads still constrain replay, but their
+    /// writes were undone when the checkpoint reverted: after the matching end, every slot and
+    /// commitment they wrote holds its value from before the start again.
+    RollbackStart,
+    /// Ends the actions of the reverted checkpoint the last unmatched [`Self::RollbackStart`]
+    /// started.
+    RollbackEnd,
 }
 
 /// Brackets a protocol fee hook. The actions between a hook's start marker and the next
@@ -87,10 +100,29 @@ impl StorageAction {
             | Self::Sinc(address, ..)
             | Self::Sdec(address, ..)
             | Self::ConfigCommitment(address, ..) => *address,
-            Self::FeeAmmSwap(..) | Self::FeeAmmLiquidityCheck(..) | Self::Marker(_) => {
-                TIP_FEE_MANAGER_ADDRESS
-            }
+            Self::FeeAmmSwap(..)
+            | Self::FeeAmmLiquidityCheck(..)
+            | Self::Marker(_)
+            | Self::RollbackStart
+            | Self::RollbackEnd => TIP_FEE_MANAGER_ADDRESS,
         }
+    }
+
+    /// Pairs each action in `actions` with whether a reverted checkpoint undid it, skipping the
+    /// rollback markers themselves.
+    pub fn with_rollbacks(actions: &[Self]) -> impl Iterator<Item = (Self, bool)> + '_ {
+        let mut depth = 0usize;
+        actions.iter().filter_map(move |&action| match action {
+            Self::RollbackStart => {
+                depth += 1;
+                None
+            }
+            Self::RollbackEnd => {
+                depth = depth.saturating_sub(1);
+                None
+            }
+            action => Some((action, depth > 0)),
+        })
     }
 }
 
@@ -116,6 +148,8 @@ pub struct StorageActionsState {
     /// Whether execution ran code whose storage accesses are not recorded, such as a nested call
     /// from a precompile, so that the actions cannot replay the transaction.
     unreplayable: bool,
+    /// Buffer lengths at each open checkpoint, innermost last.
+    checkpoints: Vec<usize>,
 }
 
 impl StorageActions {
@@ -150,6 +184,7 @@ impl StorageActions {
                 let mut state = state.borrow_mut();
                 state.actions.clear();
                 state.unreplayable = false;
+                state.checkpoints.clear();
             }
         }
     }
@@ -164,7 +199,10 @@ impl StorageActions {
         match self {
             Self::Disabled => None,
             Self::Enabled(state) => {
-                Some(std::mem::replace(&mut state.borrow_mut().actions, actions))
+                let mut state = state.borrow_mut();
+                // Open checkpoints index into the replaced buffer.
+                state.checkpoints.clear();
+                Some(std::mem::replace(&mut state.actions, actions))
             }
         }
     }
@@ -241,6 +279,36 @@ impl StorageActions {
             state.borrow_mut().actions.push(action);
         }
     }
+
+    /// Opens a checkpoint over the actions recorded from now on.
+    pub fn checkpoint(&self) {
+        if let Self::Enabled(state) = self {
+            let mut state = state.borrow_mut();
+            let len = state.actions.len();
+            state.checkpoints.push(len);
+        }
+    }
+
+    /// Commits the innermost checkpoint: its actions stay part of the enclosing scope.
+    pub fn checkpoint_commit(&self) {
+        if let Self::Enabled(state) = self {
+            state.borrow_mut().checkpoints.pop();
+        }
+    }
+
+    /// Reverts the innermost checkpoint, bracketing the actions it recorded with
+    /// [`StorageAction::RollbackStart`] and [`StorageAction::RollbackEnd`].
+    pub fn checkpoint_revert(&self) {
+        if let Self::Enabled(state) = self {
+            let mut state = state.borrow_mut();
+            if let Some(start) = state.checkpoints.pop()
+                && start < state.actions.len()
+            {
+                state.actions.insert(start, StorageAction::RollbackStart);
+                state.actions.push(StorageAction::RollbackEnd);
+            }
+        }
+    }
 }
 
 /// Unrecorded storage-actions scope guard.
@@ -301,7 +369,12 @@ mod tests {
                     U256::from(2),
                     U256::from(3),
                 ));
-                actions.record_always(StorageAction::FeeAmmSwap(key, U256::from(3), U256::from(4)));
+                actions.record_always(StorageAction::FeeAmmSwap(
+                    key,
+                    U256::from(3),
+                    U256::from(4),
+                    U256::from(5),
+                ));
             });
 
             actions.record(StorageAction::Sdec(
@@ -323,7 +396,7 @@ mod tests {
             actions.take(),
             Some(vec![
                 StorageAction::Sload(address, key, U256::ONE),
-                StorageAction::FeeAmmSwap(key, U256::from(3), U256::from(4)),
+                StorageAction::FeeAmmSwap(key, U256::from(3), U256::from(4), U256::from(5)),
                 StorageAction::Sstore(address, key, U256::ONE, U256::from(8)),
             ])
         );
@@ -401,5 +474,48 @@ mod tests {
         actions.clear();
         actions.record(action);
         assert_eq!(actions.take_replay(), Some(vec![action]));
+    }
+
+    #[test]
+    fn test_reverted_checkpoints_bracket_their_actions() {
+        let actions = StorageActions::enabled();
+        let read = |v: u64| StorageAction::Sload(Address::ZERO, U256::ONE, U256::from(v));
+
+        actions.record(read(0));
+        actions.checkpoint();
+        actions.record(read(1));
+        actions.checkpoint();
+        actions.record(read(2));
+        actions.checkpoint_revert();
+        actions.checkpoint();
+        actions.checkpoint_revert();
+        actions.checkpoint_commit();
+        actions.checkpoint();
+        actions.record(read(3));
+        actions.checkpoint_revert();
+
+        let recorded = actions.take().unwrap();
+        assert_eq!(
+            recorded,
+            vec![
+                read(0),
+                read(1),
+                StorageAction::RollbackStart,
+                read(2),
+                StorageAction::RollbackEnd,
+                StorageAction::RollbackStart,
+                read(3),
+                StorageAction::RollbackEnd,
+            ]
+        );
+        assert_eq!(
+            StorageAction::with_rollbacks(&recorded).collect::<Vec<_>>(),
+            vec![
+                (read(0), false),
+                (read(1), false),
+                (read(2), true),
+                (read(3), true)
+            ]
+        );
     }
 }
