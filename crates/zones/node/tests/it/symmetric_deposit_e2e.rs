@@ -52,7 +52,7 @@ async fn test_symmetric_deposit_is_opened_minted_and_proven() -> eyre::Result<()
     .await?;
     zone.wait_for_l2_tempo_finalized(0, L1_TIMEOUT).await?;
     let provider = zone.provider();
-    let from = provider.get_block_number().await? + 1;
+    let mut from = provider.get_block_number().await? + 1;
 
     // The depositor asks the sequencer for a code and deposits it like any other payload.
     let sender = ZoneAccount::from_l1_and_zone(&l1, &zone, portal_address);
@@ -89,6 +89,19 @@ async fn test_symmetric_deposit_is_opened_minted_and_proven() -> eyre::Result<()
         L1_TIMEOUT,
     )
     .await?;
+
+    // Prove from the block with the deposit, because an earlier one can finalize withdrawals too.
+    let token = ITIP20::new(ZONE_TOKEN_ADDRESS, &provider);
+    while token
+        .balanceOf(recipient)
+        .from(recipient)
+        .block(BlockId::number(from))
+        .call()
+        .await?
+        .is_zero()
+    {
+        from += 1;
+    }
 
     // Prove through the first block that finalizes withdrawals after the deposit.
     let outbox = IZoneOutbox::new(ZONE_OUTBOX_ADDRESS, &provider);
