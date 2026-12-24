@@ -15,6 +15,7 @@ use alloy_rpc_types_eth::{Block as RpcBlock, Transaction};
 use alloy_transport::{TransportErrorKind, TransportResult};
 use commonware_consensus::{Reporter, types::Height};
 use commonware_runtime::{Clock, ContextCell, Metrics, Spawner, spawn_cell};
+use commonware_utils::SystemTimeExt as _;
 use eyre::{Report, WrapErr as _, ensure};
 use futures::{FutureExt as _, StreamExt as _, future::BoxFuture};
 use rand_08::Rng as _;
@@ -58,6 +59,8 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the upstream node may take to answer `consensus_subscribe`.
 const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the upstream node may take to answer `consensus_getLatest`.
+const LATEST_FINALIZATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest websocket message, and frame, accepted from the upstream node.
 ///
 /// Blocks arrive as JSON, which is several times larger than their RLP encoding, and the
@@ -79,6 +82,10 @@ where
     pub(super) pending_connect:
         OptionFuture<BoxFuture<'static, (u64, eyre::Result<TConnector::Client>)>>,
     pub(super) pending_stream: OptionFuture<BoxFuture<'static, eyre::Result<EventStream>>>,
+    /// The request for the upstream node's latest finalization, sent each time an event
+    /// subscription is established.
+    pub(super) pending_latest_finalization:
+        OptionFuture<BoxFuture<'static, eyre::Result<Option<CertifiedBlock>>>>,
     pub(super) event_stream: Option<EventStream>,
     pub(super) reconnect_jitter: fn() -> Duration,
     pub(super) retry_attempt: u64,
@@ -102,6 +109,7 @@ where
         mailbox: rx,
         pending_connect: OptionFuture::none(),
         pending_stream: OptionFuture::none(),
+        pending_latest_finalization: OptionFuture::none(),
         event_stream: None,
         reconnect_jitter,
         retry_attempt: 1,
@@ -156,6 +164,13 @@ where
                         debug_span!("consensus_event_subscription")
                             .in_scope(|| debug!("subscription for consensus events established"));
                             self.event_stream = Some(stream);
+                            // The subscription only delivers blocks finalized from now on. If
+                            // the upstream node finalized its tip before this point and
+                            // finalizes nothing after it, no event ever carries that tip.
+                            if let Some(client) = &self.connection {
+                                self.pending_latest_finalization
+                                    .replace(client.get_latest_finalization());
+                            }
                         }
                         Err(error) => {
                             self.connection.take();
@@ -165,6 +180,30 @@ where
                                 reason = %error,
                                 reconnect_in = %display_duration(reconnect_in),
                                 "failed subscribing to events; reconnecting to upstream node",
+                            ));
+                        }
+                    }
+                }
+
+                latest = &mut self.pending_latest_finalization => {
+                    match latest {
+                        Ok(Some(block)) => {
+                            debug_span!("latest_finalization").in_scope(|| debug!(
+                                %block, "fetched the latest finalization, forwarding to reporter"
+                            ));
+                            let seen = self.context.current().epoch_millis();
+                            let _ = reporter.report(Event::Finalized { block, seen });
+                        }
+                        Ok(None) => {
+                            debug_span!("latest_finalization")
+                                .in_scope(|| debug!("upstream node has no finalization yet"));
+                        }
+                        // The subscription still delivers every later finalization, so it is
+                        // kept.
+                        Err(error) => {
+                            warn_span!("latest_finalization").in_scope(|| warn!(
+                                %error,
+                                "failed fetching the latest finalization from upstream node",
                             ));
                         }
                     }
@@ -463,6 +502,20 @@ impl UpstreamClient for WsClient {
                 .take_while(|item| futures::future::ready(item.is_some()))
                 .filter_map(futures::future::ready)
                 .boxed())
+        }
+        .boxed()
+    }
+
+    fn get_latest_finalization(&self) -> BoxFuture<'static, eyre::Result<Option<CertifiedBlock>>> {
+        let client = self.provider.clone();
+        async move {
+            let state = tokio::time::timeout(
+                LATEST_FINALIZATION_TIMEOUT,
+                TempoConsensusApiClient::get_latest(&client),
+            )
+            .await
+            .map_err(|_| eyre::eyre!("timed out getting the latest finalization"))??;
+            Ok(state.finalized)
         }
         .boxed()
     }

@@ -9,10 +9,12 @@ use commonware_consensus::types::Height;
 use commonware_macros::test_traced;
 use commonware_runtime::{Clock as _, Runner as _, Spawner as _, Supervisor as _, deterministic};
 use futures::FutureExt as _;
-use tempo_node::rpc::consensus::Event;
+use tempo_node::rpc::consensus::{
+    CertifiedBlock, Event, Limits, TempoConsensusApiServer as _, TempoConsensusRpc,
+};
 
 use super::actor;
-use crate::consensus::Digest;
+use crate::{consensus::Digest, feed::FeedStateHandle, follow::test_utils::make_block};
 use utils::{StubClient, StubConnector, StubReporter};
 
 const WAIT_ATTEMPTS: usize = 100;
@@ -30,6 +32,18 @@ async fn wait_until<T: commonware_runtime::Clock>(context: &T, mut cond: impl Fn
     }
 
     assert!(cond(), "condition was not met before the test deadline");
+}
+
+fn certified_block(height: u64) -> CertifiedBlock {
+    let block = make_block(height, None);
+    CertifiedBlock {
+        epoch: 0,
+        view: height,
+        digest: block.digest().0,
+        // The upstream actor forwards certificates without decoding them.
+        certificate: String::new(),
+        block: block.into_execution_block(),
+    }
 }
 
 #[test_traced]
@@ -282,5 +296,105 @@ fn repeated_stream_terminations_escalate_backoff() {
         wait_until(&context, || client.subscriptions() == 3).await;
 
         assert_eq!(connector.attempts(), vec![1]);
+    });
+}
+
+#[test_traced]
+fn finalization_published_before_subscribing_reaches_reporter() {
+    commonware_runtime::tokio::Runner::default().start(|context| async move {
+        let certified = certified_block(1);
+        let feed = FeedStateHandle::new();
+        // The upstream node finalizes this block before the follower subscribes, and nothing
+        // after it.
+        feed.publish_certified(certified.clone(), 0);
+        let server = jsonrpsee::server::Server::builder()
+            .build("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = server.local_addr().unwrap();
+        let _handle = server.start(TempoConsensusRpc::new(feed, Limits::default()).into_rpc());
+
+        let connector = actor::WebSocketConnector::new(format!("ws://{addr}").parse().unwrap());
+        let reporter = StubReporter::default();
+        let (actor, _mailbox) = actor::init(context.child("upstream"), connector, no_jitter);
+        actor.start(reporter.clone());
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while reporter.events().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the block finalized before the subscription must reach the reporter");
+
+        assert!(matches!(
+            reporter.events().as_slice(),
+            [Event::Finalized { block, .. }] if *block == certified
+        ));
+    });
+}
+
+#[test_traced]
+fn resubscribing_fetches_latest_finalization_again() {
+    deterministic::Runner::default().start(|context| async move {
+        let first = certified_block(1);
+        let second = certified_block(2);
+        let client = StubClient::connected();
+        client.set_latest_finalization(first.clone());
+        let terminate_stream = client.queue_gated_termination();
+        client.queue_subscription();
+        let connector = StubConnector::new(client.clone());
+        let reporter = StubReporter::default();
+        let (actor, _mailbox) = actor::init(context.child("upstream"), connector, no_jitter);
+        actor.start(reporter.clone());
+
+        wait_until(&context, || reporter.events().len() == 1).await;
+
+        // The upstream node finalizes another block while the follower has no subscription.
+        terminate_stream
+            .send(())
+            .expect("event stream should still be active");
+        client.set_latest_finalization(second.clone());
+        context.sleep(actor::reconnect_backoff(1)).await;
+        wait_until(&context, || reporter.events().len() == 2).await;
+
+        assert_eq!(client.subscriptions(), 2);
+        assert!(matches!(
+            reporter.events().as_slice(),
+            [
+                Event::Finalized { block: before, .. },
+                Event::Finalized { block: after, .. },
+            ] if *before == first && *after == second
+        ));
+    });
+}
+
+#[test_traced]
+fn failed_latest_finalization_fetch_keeps_subscription() {
+    deterministic::Runner::default().start(|context| async move {
+        let client = StubClient::connected();
+        client.fail_latest_finalization();
+        client.queue_event(Event::Nullified {
+            epoch: 1,
+            view: 2,
+            seen: 3,
+        });
+        let connector = StubConnector::new(client.clone());
+        let reporter = StubReporter::default();
+        let (actor, _mailbox) =
+            actor::init(context.child("upstream"), connector.clone(), no_jitter);
+        actor.start(reporter.clone());
+
+        wait_until(&context, || client.latest_finalization_reads() == 1).await;
+        wait_until(&context, || reporter.events().len() == 1).await;
+        context.sleep(actor::reconnect_backoff(1)).await;
+
+        assert!(matches!(
+            reporter.events().as_slice(),
+            [Event::Nullified { .. }]
+        ));
+        assert_eq!(client.subscriptions(), 1);
+        assert_eq!(connector.attempts(), vec![1]);
+        assert_eq!(client.latest_finalization_reads(), 1);
     });
 }
