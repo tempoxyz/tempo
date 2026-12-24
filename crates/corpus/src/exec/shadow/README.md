@@ -97,6 +97,15 @@ A check receives existing execution evidence and a changed field descriptor, and
 the difference or leaves it unexplained. The first accepting check owns attribution. Fee-slot
 provenance alone never accepts a difference.
 
+A `transaction-result` rule matches a single-call transaction by `target` (a named address or a
+runtime constant matching the target's deployed code hash on both arms), optional 4-byte
+`selector`, `expected` candidate outcome (`revert` or `success`), `Revert` stop reason on the
+failed arm, and empty outputs on both arms. It leaves `fee_associated` differences to
+`fee.post-tx-state` and accepts all other non-execution differences on the matched transaction.
+Adding one assumes EVM revert rollback holds on the failed arm and that the author has reviewed the
+matched historical traffic: leaked non-fee logs/writes or pre-call differences on a matched
+transaction are not flagged separately.
+
 ## Adding an expectation
 
 1. Add the rule to the file of its introducing fork and of every later candidate that still

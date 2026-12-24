@@ -25,7 +25,7 @@ use super::{
     db::{Keys, Missing, Recording, View},
 };
 use crate::types::{Delta, Input, Transaction};
-use alloy_consensus::BlockHeader as _;
+use alloy_consensus::{BlockHeader as _, Transaction as _};
 use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_rlp::{encode_list, list_length};
 use alloy_sol_types::SolEvent as _;
@@ -192,6 +192,7 @@ impl ShadowReplayer {
         shadow.apply(&shadow_pre)?;
 
         for (index, record) in executed.transactions.iter().enumerate() {
+            let target = block.body().transactions[index].to();
             let run =
                 |config, view| block::run_standalone_recording(config, block, view, index, record);
             let tx = match run(&self.shadow_config, &shadow) {
@@ -225,8 +226,8 @@ impl ShadowReplayer {
                     match result {
                         Err(error) => TxEvidence::Failed(error),
                         Ok((candidate, shadow_actions)) => TxEvidence::Differs(Box::new(Arms {
-                            real: ObservedTx::new(&real, canonical, real_actions)?,
-                            shadow: ObservedTx::new(&shadow, candidate, shadow_actions)?,
+                            real: ObservedTx::new(&real, target, canonical, real_actions)?,
+                            shadow: ObservedTx::new(&shadow, target, candidate, shadow_actions)?,
                         })),
                     }
                 }
@@ -279,6 +280,8 @@ struct ObservedTx {
     charged_gas: u64,
     /// Hash of the unmodified ordered logs.
     receipt_logs_hash: B256,
+    /// Code hash of the transaction's target account before execution, if it existed.
+    target_code_hash: Option<B256>,
     /// Hash of the transaction's output bytes (empty when there is no output).
     output_hash: B256,
     /// Hash of the ordered logs with only the verified post-fee transfer amount zeroed.
@@ -293,15 +296,22 @@ impl ObservedTx {
     /// The evidence of `record`, which executed on `before` and recorded `actions`.
     fn new(
         before: &View<'_>,
+        target: Option<Address>,
         record: Transaction,
         actions: Vec<StorageAction>,
     ) -> eyre::Result<Self> {
         let receipt: TempoReceipt = alloy_rlp::decode_exact(&record.receipt)?;
+        // An uncaptured call target means canonical never loaded it, so leave its code hash unknown.
+        let target_code_hash = target.and_then(|target| match before.account(&target) {
+            Ok(Some(account)) => Some(account.code_hash),
+            Ok(None) | Err(Missing(_)) => None,
+        });
         Ok(Self {
             charged_gas: record.outcome.charged_gas,
             receipt_logs_hash: hash_logs(&receipt.logs),
-            output_hash: keccak256(record.outcome.output.as_deref().unwrap_or_default()),
             fee_normalized: normalized_fee_transfer(&receipt.logs, &actions),
+            target_code_hash,
+            output_hash: keccak256(record.outcome.output.as_deref().unwrap_or_default()),
             actions,
             changes: StepChanges::new(before, &record.delta)?,
             outcome: (record.outcome.status, record.outcome.reason),
@@ -534,5 +544,39 @@ mod tests {
         let mut swapped = candidate;
         swapped.swap(0, 1);
         assert!(normalized_fee_transfer(&swapped, &candidate_actions).is_none());
+    }
+
+    #[test]
+    fn observed_tx_treats_uncaptured_target_as_unknown_code_hash() {
+        let before = View::new(crate::exec::db::tests::input(&[], &[]));
+        let receipt: TempoReceipt = TempoReceipt {
+            tx_type: tempo_primitives::TempoTxType::Legacy,
+            success: false,
+            cumulative_gas_used: 0,
+            logs: vec![],
+        };
+        let record = Transaction {
+            ordinal: 0,
+            index: 0,
+            hash: [0; 32],
+            before: vec![],
+            after: vec![],
+            outcome: crate::types::Outcome {
+                status: 1,
+                reason: "OutOfGas".into(),
+                created: None,
+                gas: [0; 4],
+                charged_gas: 0,
+                output: None,
+            },
+            receipt: alloy_rlp::encode(receipt),
+            delta: Delta::default(),
+        };
+        assert_eq!(
+            ObservedTx::new(&before, Some(Address::repeat_byte(7)), record, vec![])
+                .unwrap()
+                .target_code_hash,
+            None
+        );
     }
 }

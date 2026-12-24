@@ -29,6 +29,14 @@
     ]
   },
   {
+    "id": "t15.legacy-withdrawal-selector-revert",
+    "fork": "T15",
+    "kind": "transaction-result",
+    "target": "ZONE_PORTAL_PROXY_RUNTIME",
+    "selector": "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS",
+    "expected": "revert"
+  },
+  {
     "id": "t15.boundary-dkg-outcome-check",
     "fork": "T15",
     "kind": "skip-header-checks"

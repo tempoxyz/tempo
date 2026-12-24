@@ -6,7 +6,10 @@ use crate::{
         chain::Evm,
         db::{View, change_from_update},
     },
-    types::{Block as BlockInput, Case, Delta, Outcome, Phases, Transaction},
+    types::{
+        Block as BlockInput, Case, Delta, OUTCOME_STATUS_FAILED, OUTCOME_STATUS_SUCCESS, Outcome,
+        Phases, Transaction,
+    },
 };
 use alloy_consensus::{
     BlockHeader,
@@ -124,7 +127,11 @@ fn transact<E: Evm>(
     let output = executor.execute_transaction_without_commit(tx)?;
     let r = &output.result().result;
     let outcome = Outcome {
-        status: u8::from(!r.status),
+        status: if r.status {
+            OUTCOME_STATUS_SUCCESS
+        } else {
+            OUTCOME_STATUS_FAILED
+        },
         reason: format!("{:?}", r.stop),
         created: r.created_address.map(|a| a.into_array()),
         gas: [
