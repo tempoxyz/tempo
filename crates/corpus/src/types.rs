@@ -11,6 +11,11 @@ use std::{
 };
 use wincode::{SchemaRead, SchemaWrite};
 
+/// EIP-658 success status in a stored transaction outcome.
+pub(crate) const OUTCOME_STATUS_SUCCESS: u8 = 1;
+/// EIP-658 failure status in a stored transaction outcome.
+pub(crate) const OUTCOME_STATUS_FAILED: u8 = 0;
+
 /// One block's input: what [`StoredInput`] holds, and the Tempo L1 state a zone block reads.
 ///
 /// It is stored as two wincode values, the [`StoredInput`] then the [`L1Reads`] when there are

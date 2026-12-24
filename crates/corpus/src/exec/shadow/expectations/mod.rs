@@ -8,6 +8,7 @@ use super::{
     analysis::Field,
     fees::{fee_hook_slot_change, post_tx_fee},
 };
+use crate::types::{OUTCOME_STATUS_FAILED, OUTCOME_STATUS_SUCCESS};
 use alloy_consensus::Transaction as _;
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256, keccak256};
 use alloy_sol_types::SolCall as _;
@@ -181,7 +182,7 @@ fn accepts_transaction_result(
     let target_matches = match expected.target {
         TransactionTarget::ZonePortal => target.zone_portal_id().is_some(),
     };
-    if !target_matches || tx.input().get(..4)? != expected.selector {
+    if !target_matches || tx.input().get(..expected.selector.len())? != expected.selector {
         return None;
     }
     let (real, shadow) = ctx.observed_txs()?;
@@ -192,8 +193,10 @@ fn accepts_transaction_result(
 
 fn matches_transaction_result(observed: &ObservedTx, expected: &ExpectedTransactionResult) -> bool {
     let status_matches = match expected.status {
-        TransactionStatus::Success => observed.outcome.0 == 1,
-        TransactionStatus::Revert => observed.outcome.0 == 0 && observed.outcome.1 == "Revert",
+        TransactionStatus::Success => observed.outcome.0 == OUTCOME_STATUS_SUCCESS,
+        TransactionStatus::Revert => {
+            observed.outcome.0 == OUTCOME_STATUS_FAILED && observed.outcome.1 == "Revert"
+        }
     };
     let output_matches = match expected.output {
         TransactionOutput::Empty => observed.output_hash == KECCAK256_EMPTY,
@@ -817,8 +820,8 @@ mod tests {
         let mut evidence = evidence(1);
         {
             let arms = differs(&mut evidence, 0, [21_000, 21_200]);
-            arms.real.outcome = (1, "Success".into());
-            arms.shadow.outcome = (0, "Revert".into());
+            arms.real.outcome = (OUTCOME_STATUS_SUCCESS, "Success".into());
+            arms.shadow.outcome = (OUTCOME_STATUS_FAILED, "Revert".into());
             arms.real.output_hash = keccak256([]);
             arms.shadow.output_hash = keccak256([]);
         }
@@ -865,14 +868,14 @@ mod tests {
             &wrong_selector,
             &field
         ));
-        shadow(&mut evidence).outcome = (0, "OutOfGas".into());
+        shadow(&mut evidence).outcome = (OUTCOME_STATUS_FAILED, "OutOfGas".into());
         assert!(!accepts(&evidence, Boundary::Transaction(0), &tx, &field));
-        shadow(&mut evidence).outcome = (0, "Revert".into());
+        shadow(&mut evidence).outcome = (OUTCOME_STATUS_FAILED, "Revert".into());
         shadow(&mut evidence).output_hash = B256::repeat_byte(1);
         assert!(!accepts(&evidence, Boundary::Transaction(0), &tx, &field));
         shadow(&mut evidence).output_hash = keccak256([]);
         if let TxEvidence::Differs(arms) = &mut evidence.txs[0] {
-            arms.real.outcome = (0, "Revert".into());
+            arms.real.outcome = (OUTCOME_STATUS_FAILED, "Revert".into());
         }
         assert!(!accepts(&evidence, Boundary::Transaction(0), &tx, &field));
     }
