@@ -1,5 +1,11 @@
 # Changelog
 
+## `tempo-contracts@2.0.0`
+
+### Patch Changes
+
+- The T15 ZonePortal returns plain withdrawals to `ReceivePolicyGuard` to the zone without waiting for withdrawal capacity. (by @Rjected, [#9948](https://github.com/tempoxyz/tempo/pull/9948))
+
 ## `tempo-contracts@1.18.0`
 
 ### Minor Changes
