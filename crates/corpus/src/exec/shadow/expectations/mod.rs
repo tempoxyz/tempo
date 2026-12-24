@@ -9,7 +9,7 @@ use super::{
     fees::{fee_hook_slot_change, post_tx_fee},
 };
 use alloy_consensus::Transaction as _;
-use alloy_primitives::{Address, B256, U256, keccak256};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256, keccak256};
 use alloy_sol_types::SolCall as _;
 use eyre::{OptionExt as _, WrapErr as _};
 use serde::{Deserialize, Deserializer, de::Error as _};
@@ -196,7 +196,7 @@ fn matches_transaction_result(observed: &ObservedTx, expected: &ExpectedTransact
         TransactionStatus::Revert => observed.outcome.0 == 0 && observed.outcome.1 == "Revert",
     };
     let output_matches = match expected.output {
-        TransactionOutput::Empty => observed.output_hash == keccak256([]),
+        TransactionOutput::Empty => observed.output_hash == KECCAK256_EMPTY,
     };
     status_matches && output_matches
 }
@@ -291,19 +291,8 @@ fn parse(candidate: TempoHardfork, json: &'static str) -> eyre::Result<Rules> {
     let mut previous = TempoHardfork::Genesis;
     let mut rules = Vec::new();
     for rule in serde_json::from_str::<Vec<Rule<'static>>>(json)? {
-        let (id, fork) = match &rule {
-            Rule::RuntimeUpgrade { id, fork, .. }
-            | Rule::TransactionResult { id, fork, .. }
-            | Rule::SkipHeaderChecks { id, fork } => (*id, *fork),
-        };
-        eyre::ensure!(ids.insert(id), "duplicate expectation {id}");
-        eyre::ensure!(
-            previous <= fork && fork <= candidate,
-            "expectation {id} for {fork} is out of fork order or after {candidate}"
-        );
-        previous = fork;
-        let check = match rule {
-            Rule::RuntimeUpgrade { accounts, .. } => {
+        let (id, fork, check) = match rule {
+            Rule::RuntimeUpgrade { id, fork, accounts } => {
                 let mut addresses = HashSet::new();
                 if let Some(upgrade) = accounts
                     .iter()
@@ -311,22 +300,33 @@ fn parse(candidate: TempoHardfork, json: &'static str) -> eyre::Result<Rules> {
                 {
                     eyre::bail!("expectation {id} lists account {} twice", upgrade.address);
                 }
-                Check::RuntimeUpgrade(accounts)
+                (id, fork, Check::RuntimeUpgrade(accounts))
             }
             Rule::TransactionResult {
+                id,
+                fork,
                 target,
                 selector,
                 canonical,
                 shadow,
-                ..
-            } => Check::TransactionResult(TransactionResultExpectation {
-                target,
-                selector,
-                canonical,
-                shadow,
-            }),
-            Rule::SkipHeaderChecks { .. } => Check::SkipHeaderChecks,
+            } => (
+                id,
+                fork,
+                Check::TransactionResult(TransactionResultExpectation {
+                    target,
+                    selector,
+                    canonical,
+                    shadow,
+                }),
+            ),
+            Rule::SkipHeaderChecks { id, fork } => (id, fork, Check::SkipHeaderChecks),
         };
+        eyre::ensure!(ids.insert(id), "duplicate expectation {id}");
+        eyre::ensure!(
+            previous <= fork && fork <= candidate,
+            "expectation {id} for {fork} is out of fork order or after {candidate}"
+        );
+        previous = fork;
         rules.push((fork, Expectation { id, check }));
     }
     Ok(Rules(rules))
@@ -408,7 +408,7 @@ mod tests {
         exec::db::Keys,
         types::{Change, Delta},
     };
-    use alloy_primitives::{Address, Bytes, KECCAK256_EMPTY, Signature};
+    use alloy_primitives::{Address, Bytes, KECCAK256_EMPTY, Signature, address};
     use evm2::evm::AccountInfo;
     use tempo_contracts::{
         precompiles::ZONE_VERIFIER_ADDRESS,
@@ -658,6 +658,13 @@ mod tests {
         arms
     }
 
+    fn shadow(evidence: &mut Evidence) -> &mut ObservedTx {
+        match &mut evidence.txs[0] {
+            TxEvidence::Differs(arms) => &mut arms.shadow,
+            _ => unreachable!("set above"),
+        }
+    }
+
     fn write_slot(tx: &mut ObservedTx, value: u64) {
         let address = Address::ZERO;
         let slot = U256::ZERO;
@@ -802,8 +809,6 @@ mod tests {
 
     #[test]
     fn transaction_result_expectation_matches_configured_call_and_outcomes() {
-        use alloy_primitives::address;
-
         let expectation = rule("t15.legacy-withdrawal-selector-revert");
         let target = address!("0x5AD0000000000000000000000000000000000001");
         let selector = LegacyZonePortal::processWithdrawalsCall::SELECTOR;
@@ -860,17 +865,13 @@ mod tests {
             &wrong_selector,
             &field
         ));
-        if let TxEvidence::Differs(arms) = &mut evidence.txs[0] {
-            arms.shadow.outcome = (0, "OutOfGas".into());
-        }
+        shadow(&mut evidence).outcome = (0, "OutOfGas".into());
         assert!(!accepts(&evidence, Boundary::Transaction(0), &tx, &field));
-        if let TxEvidence::Differs(arms) = &mut evidence.txs[0] {
-            arms.shadow.outcome = (0, "Revert".into());
-            arms.shadow.output_hash = B256::repeat_byte(1);
-        }
+        shadow(&mut evidence).outcome = (0, "Revert".into());
+        shadow(&mut evidence).output_hash = B256::repeat_byte(1);
         assert!(!accepts(&evidence, Boundary::Transaction(0), &tx, &field));
+        shadow(&mut evidence).output_hash = keccak256([]);
         if let TxEvidence::Differs(arms) = &mut evidence.txs[0] {
-            arms.shadow.output_hash = keccak256([]);
             arms.real.outcome = (0, "Revert".into());
         }
         assert!(!accepts(&evidence, Boundary::Transaction(0), &tx, &field));
@@ -895,12 +896,6 @@ mod tests {
         let report = |evidence: &Evidence| Report::analyze(evidence, &[], &block, &BTreeMap::new());
         assert_eq!(report(&evidence).outcome(&evidence), ReplayOutcome::Match);
 
-        fn shadow(evidence: &mut Evidence) -> &mut ObservedTx {
-            match &mut evidence.txs[0] {
-                TxEvidence::Differs(arms) => &mut arms.shadow,
-                _ => unreachable!("set above"),
-            }
-        }
         shadow(&mut evidence).fee_normalized = Some(B256::repeat_byte(4));
         assert_eq!(report(&evidence).unexplained, 1);
         shadow(&mut evidence).fee_normalized = Some(normalized);
