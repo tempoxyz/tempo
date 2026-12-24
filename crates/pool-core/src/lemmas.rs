@@ -1102,11 +1102,11 @@ pub proof fn lemma_ranked<T>(pool: Pool<T>, keys: Set<TxKey>, listed: Seq<TxKey>
         forall|key: TxKey| #[trigger] keys.contains(key) <==> listed.contains(key),
         forall|i: int, j: int| 0 <= i < j < listed.len() ==> listed[i] != listed[j] && pool.txs[#[trigger] listed[i]].ranks_below(pool.txs[#[trigger] listed[j]], pool.base_fee),
     ensures
-        pool.ranked(keys) == pool.txs_of(listed),
+        pool.sorted_by_rank(keys) == pool.txs_of(listed),
     decreases listed.len(),
 {
     if listed.len() == 0 {
-        assert(pool.ranked(keys) =~= pool.txs_of(listed));
+        assert(pool.sorted_by_rank(keys) =~= pool.txs_of(listed));
     } else {
         let first = listed[0];
         assert(keys.contains(first)) by {
@@ -1141,7 +1141,7 @@ pub proof fn lemma_ranked<T>(pool: Pool<T>, keys: Set<TxKey>, listed: Seq<TxKey>
             assert(rest[i] == listed[i + 1] && rest[j] == listed[j + 1]);
         }
         lemma_ranked(pool, others, rest);
-        assert(pool.ranked(keys) =~= pool.txs_of(listed));
+        assert(pool.sorted_by_rank(keys) =~= pool.txs_of(listed));
     }
 }
 

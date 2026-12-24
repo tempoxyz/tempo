@@ -169,7 +169,7 @@ impl<T> Pool<T> {
     }
 
     /// Forget the nonces of lanes that have no transactions left.
-    pub open spec fn without_empty_lanes(self) -> Self {
+    pub open spec fn forget_empty_lanes(self) -> Self {
         Pool {
             nonces: self.nonces.filter_keys(
                 |lane: NonceId| exists|nonce: u64| #[trigger] self.txs.contains_key(TxKey::Lane(lane, nonce)),
@@ -180,7 +180,7 @@ impl<T> Pool<T> {
 
     /// Take out this transaction.
     pub open spec fn without(self, key: TxKey) -> Self {
-        Pool { txs: self.txs.remove(key), ..self }.without_empty_lanes()
+        Pool { txs: self.txs.remove(key), ..self }.forget_empty_lanes()
     }
 
     /// The lane continues at this nonce. Its transactions below it are outdated and leave.
@@ -189,7 +189,7 @@ impl<T> Pool<T> {
             txs: self.txs.filter_keys(|key: TxKey| !(key matches TxKey::Lane(l, nonce) && l == lane && nonce < next)),
             nonces: self.nonces.insert(lane, next),
             ..self
-        }.without_empty_lanes()
+        }.forget_empty_lanes()
     }
 
     pub open spec fn txs_of(self, keys: Seq<TxKey>) -> Seq<PooledTx<T>> {
@@ -239,12 +239,12 @@ impl<T> Pool<T> {
     }
 
     /// These transactions, lowest ranked first.
-    pub open spec fn ranked(self, keys: Set<TxKey>) -> Seq<PooledTx<T>>
+    pub open spec fn sorted_by_rank(self, keys: Set<TxKey>) -> Seq<PooledTx<T>>
         decreases keys.len(),
     {
         let lowest = self.lowest(keys);
         if keys.contains(lowest) {
-            seq![self.txs[lowest]] + self.ranked(keys.remove(lowest))
+            seq![self.txs[lowest]] + self.sorted_by_rank(keys.remove(lowest))
         } else {
             seq![]
         }
@@ -252,7 +252,7 @@ impl<T> Pool<T> {
 
     /// The pending transactions, or the queued ones, lowest ranked first.
     pub open spec fn list(self, pending: bool) -> Seq<PooledTx<T>> {
-        self.ranked(self.subpool(pending))
+        self.sorted_by_rank(self.subpool(pending))
     }
 }
 
