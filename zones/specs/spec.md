@@ -1114,7 +1114,8 @@ From T15, an org query has `ZoneIdentity` as its only address and names one org 
 To avoid leaking how much activity occurred in a block, some fields of returned logs are redacted:
 
 - `transactionIndex` is set to `0` on every log, so the caller cannot infer its transaction's position among, or the number of, other transactions in the block.
-- `logIndex` is renumbered per transaction rather than exposing the log's global position in the block. `(transactionHash, logIndex)` is stable and consistent for a given log across `eth_getLogs`, `eth_getFilterLogs`, `eth_getFilterChanges`, `eth_getTransactionReceipt`, and `eth_subscribe("logs")`.
+- `logIndex` is renumbered per transaction rather than exposing the log's global position in the block. It is consistent for a given log across `eth_getLogs`, `eth_getFilterLogs`, `eth_getFilterChanges`, `eth_getTransactionReceipt`, and `eth_subscribe("logs")`.
+- `transactionHash` is `null` on every log except `WithdrawalRequested`, whose sender needs it to derive the withdrawal's `senderTag`. A sender keeps the hashes of its other transactions from submission.
 
 
 ### WebSocket Subscriptions

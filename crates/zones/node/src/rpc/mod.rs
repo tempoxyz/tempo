@@ -1922,11 +1922,10 @@ where
                     futures::stream::iter(all_logs.into_iter().map(Ok).collect::<Vec<_>>())
                 });
 
-            // Renumber `log_index` per-transaction so a log seen live over the
-            // subscription carries the same `(transactionHash, logIndex)` it would
-            // via `eth_getLogs`/`eth_getTransactionReceipt`.
-            // Logs arrive in block order grouped by tx, which is what `LogOrderingRedactor` needs.
-            let mut log_redactor = zone_rpc::filter::LogOrderingRedactor::default();
+            // Redact logs so a log seen live over the subscription carries the same
+            // fields it would via `eth_getLogs`/`eth_getTransactionReceipt`.
+            // Logs arrive in block order grouped by tx, which is what `LogRedactor` needs.
+            let mut log_redactor = zone_rpc::filter::LogRedactor::default();
             let stream = stream.filter_map(move |log| {
                 std::future::ready(match log {
                     Ok(log) => scope
