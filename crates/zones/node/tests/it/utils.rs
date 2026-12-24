@@ -95,6 +95,8 @@ use zone_primitives::constants::{ZONE_INBOX_ADDRESS, zone_chain_id};
 
 #[path = "../../../rpc/test-utils/auth_tokens.rs"]
 mod auth_tokens;
+#[path = "../../../../node/tests/it/utils/exit.rs"]
+mod exit;
 mod harness;
 mod network;
 
@@ -1410,6 +1412,7 @@ impl ZoneTestNode {
             seed_raw_tip403_token_policy(&mut cache, 0, PATH_USD_ADDRESS, ALLOW_ALL_POLICY_ID)?;
         }
 
+        exit::skip_static_destructors();
         let node_handle = NodeBuilder::new(node_config)
             .testing_node(tasks.clone())
             .node(zone_node)
@@ -2395,6 +2398,7 @@ impl L1TestNode {
 
         f(&mut node_config);
 
+        exit::skip_static_destructors();
         let node_handle = NodeBuilder::new(node_config)
             .testing_node(tasks.clone())
             .node(tempo_node::node::TempoNode::default())

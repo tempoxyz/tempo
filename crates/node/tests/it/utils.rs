@@ -305,6 +305,8 @@ use tempo_node::{node::TempoNode, rpc::error::TempoEthApiError};
 use tempo_payload_types::{TempoBuiltPayload, TempoPayloadAttributes};
 use tempo_precompiles::{PATH_USD_ADDRESS, TIP20_FACTORY_ADDRESS, tip20::ISSUER_ROLE};
 
+mod exit;
+
 /// Creates a test TIP20 token with issuer role granted to the caller
 pub(crate) async fn setup_test_token<P>(
     provider: P,
@@ -437,6 +439,7 @@ pub(crate) fn tempo_test_setup(
     num_nodes: usize,
     chain_spec: Arc<TempoChainSpec>,
 ) -> E2ETestSetupBuilder<TempoNode> {
+    exit::skip_static_destructors();
     E2ETestSetupBuilder::new_with_attributes_generator(num_nodes, chain_spec, |timestamp| {
         TempoPayloadAttributes::new(None, timestamp, 0, Bytes::new(), None)
     })
