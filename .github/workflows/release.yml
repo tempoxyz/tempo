@@ -95,8 +95,6 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Private git dependencies
-        uses: $/.github/actions/private-git-deps
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
       - name: Verify crate version matches tag
         # Check that the Cargo version starts with the tag,
@@ -147,8 +145,6 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Private git dependencies
-        uses: $/.github/actions/private-git-deps
 
       - name: Install Rust toolchain
         uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
@@ -361,8 +357,6 @@ jobs:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
           persist-credentials: true
-      - name: Private git dependencies
-        uses: $/.github/actions/private-git-deps
 
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
@@ -499,7 +493,7 @@ jobs:
       - name: Fetch Cloudflare token for the binaries bucket
         id: cloudflare-sts
         if: github.repository == 'tempoxyz/tempo' || github.repository == 'tempoxyz/tempo-private-fork'
-        uses: tempoxyz/gh-actions/actions/cloudflare-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/cloudflare-sts@6e56e8ec3434b5603fdcd374f4461f510ed75fd2 # 2026-12-24T01-23-59Z-6e56e8ec
         with:
           account: prd
           policy: upload-binaries

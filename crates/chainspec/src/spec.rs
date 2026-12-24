@@ -986,9 +986,17 @@ mod tests {
             assert!(cs.is_t14_active_at_timestamp(1796742000));
             assert_eq!(cs.tempo_hardfork_at(1796742000), TempoHardfork::T14);
             assert_eq!(cs.tempo_hardfork_at(1796742001), TempoHardfork::T14);
-            assert!(!cs.is_t15_active_at_timestamp(u64::MAX));
+
+            // Before T15 activation (1799766000 = Jan 12th 2027 16:00 CET)
+            assert!(!cs.is_t15_active_at_timestamp(1799765999));
+            assert_eq!(cs.tempo_hardfork_at(1799765999), TempoHardfork::T14);
+
+            // At and after T15 activation
+            assert!(cs.is_t15_active_at_timestamp(1799766000));
+            assert_eq!(cs.tempo_hardfork_at(1799766000), TempoHardfork::T15);
+            assert_eq!(cs.tempo_hardfork_at(1799766001), TempoHardfork::T15);
             assert!(!cs.is_t16_active_at_timestamp(u64::MAX));
-            assert_eq!(cs.tempo_hardfork_at(u64::MAX), TempoHardfork::T14);
+            assert_eq!(cs.tempo_hardfork_at(u64::MAX), TempoHardfork::T15);
         }
 
         #[test]
@@ -1124,9 +1132,17 @@ mod tests {
             assert!(cs.is_t14_active_at_timestamp(1795532400));
             assert_eq!(cs.tempo_hardfork_at(1795532400), TempoHardfork::T14);
             assert_eq!(cs.tempo_hardfork_at(1795532401), TempoHardfork::T14);
-            assert!(!cs.is_t15_active_at_timestamp(u64::MAX));
+
+            // Before T15 activation (1799334000 = Jan 7th 2027 16:00 CET)
+            assert!(!cs.is_t15_active_at_timestamp(1799333999));
+            assert_eq!(cs.tempo_hardfork_at(1799333999), TempoHardfork::T14);
+
+            // At and after T15 activation
+            assert!(cs.is_t15_active_at_timestamp(1799334000));
+            assert_eq!(cs.tempo_hardfork_at(1799334000), TempoHardfork::T15);
+            assert_eq!(cs.tempo_hardfork_at(1799334001), TempoHardfork::T15);
             assert!(!cs.is_t16_active_at_timestamp(u64::MAX));
-            assert_eq!(cs.tempo_hardfork_at(u64::MAX), TempoHardfork::T14);
+            assert_eq!(cs.tempo_hardfork_at(u64::MAX), TempoHardfork::T15);
         }
 
         #[test]

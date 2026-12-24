@@ -77,6 +77,7 @@ pub mod receive_policy_guard;
 mod signature_verifier;
 pub mod storage;
 mod storage_credits;
+pub mod symmetric_deposit;
 pub mod tempo_state;
 pub mod tip403_proxy;
 #[cfg(feature = "std")]
@@ -87,7 +88,10 @@ pub mod zone_state;
 pub mod ztip20;
 
 pub use chaum_pedersen::verify as verify_chaum_pedersen;
-pub use inbox::{ADVANCE_TEMPO_HEADERS_SELECTOR, ADVANCE_TEMPO_SELECTOR, ZoneInbox};
+pub use inbox::{
+    ADVANCE_TEMPO_HEADERS_SELECTOR, ADVANCE_TEMPO_SELECTOR, ADVANCE_TEMPO_SYMMETRIC_SELECTOR,
+    ZoneInbox,
+};
 pub use outbox::ZoneOutbox;
 pub use storage::{L1State, L1StateError, L1StorageReader};
 pub use tempo_contracts::precompiles::TIP403_REGISTRY_ADDRESS;
@@ -255,7 +259,7 @@ where
                 message,
                 gas,
                 &self.env,
-                execution::NoCallRules,
+                address_registry::ZoneAddressRegistryRules,
                 |data, caller| {
                     address_registry::ZoneAddressRegistry::new().call(&self.l1, data, caller)
                 },

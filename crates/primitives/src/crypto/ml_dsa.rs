@@ -3,11 +3,8 @@
 //! A `0x0a` signature is a pure-mode FIPS 204 signature with an empty context over the same
 //! 32-byte digest a classical signature signs in its role, like an SLH-DSA `0x06` signature.
 
-use alloy_primitives::{Address, B256};
-use sha3::{
-    Shake256,
-    digest::{ExtendableOutput, Update},
-};
+use crate::transaction::tt_signature::SIGNATURE_TYPE_ML_DSA_65;
+use alloy_primitives::{Address, B256, Keccak256};
 
 /// Public key length of ML-DSA-65: `pkEncode(rho, t1)`.
 pub const ML_DSA_65_PUBLIC_KEY_LENGTH: usize = 1_952;
@@ -15,22 +12,28 @@ pub const ML_DSA_65_PUBLIC_KEY_LENGTH: usize = 1_952;
 /// Signature length of ML-DSA-65.
 pub const ML_DSA_65_SIGNATURE_LENGTH: usize = 3_309;
 
-/// Domain prefix of the ML-DSA-65 address derivation.
-pub const ML_DSA_65_ADDRESS_DOMAIN: &[u8] = b"tempo:ml-dsa-65:address:v1";
+/// Chain-neutral address-derivation domain string of ML-DSA-65 (TIP-1190 `ADDRESS_DOMAIN[0x0a]`).
+/// It is never used as a raw prefix; derivation uses its hash [`ML_DSA_65_ADDRESS_DOMAIN_TAG`].
+pub const ML_DSA_65_ADDRESS_DOMAIN: &[u8] = b"ml-dsa-65:address:v1";
+
+/// Fixed-length address-derivation prefix of ML-DSA-65 (TIP-1190 `DOMAIN_TAG[0x0a]`):
+/// `keccak256(ML_DSA_65_ADDRESS_DOMAIN)`.
+pub const ML_DSA_65_ADDRESS_DOMAIN_TAG: B256 =
+    alloy_primitives::b256!("0x16cb736a1b109893560f3122b5f4c6282910866d5448fe3f068bacf105c6d615");
 
 /// FIPS 204 context of every `0x0a` signature: empty, because the signed role digest is already
 /// domain separated.
 const CONTEXT: &[u8] = &[];
 
 /// Derives the 20-byte address of an ML-DSA-65 public key:
-/// `last20(SHAKE256("tempo:ml-dsa-65:address:v1" || public_key, 256))`.
+/// `last20(keccak256(0x0a || DOMAIN_TAG[0x0a] || public_key))`, where `DOMAIN_TAG[0x0a]` is
+/// [`ML_DSA_65_ADDRESS_DOMAIN_TAG`].
 pub fn derive_ml_dsa_65_address(public_key: &[u8]) -> Address {
-    let mut digest = B256::ZERO;
-    Shake256::default()
-        .chain(ML_DSA_65_ADDRESS_DOMAIN)
-        .chain(public_key)
-        .finalize_xof_into(digest.as_mut_slice());
-    Address::from_word(digest)
+    let mut hasher = Keccak256::new();
+    hasher.update([SIGNATURE_TYPE_ML_DSA_65]);
+    hasher.update(ML_DSA_65_ADDRESS_DOMAIN_TAG);
+    hasher.update(public_key);
+    Address::from_word(hasher.finalize())
 }
 
 /// Whether `signature` is a pure-mode ML-DSA-65 signature (FIPS 204 Algorithm 3, empty context)
@@ -248,14 +251,41 @@ mod tests {
         }
     }
 
-    /// TIP-1193 address of the ACVP tcId 32 key, computed independently with Python's hashlib.
+    /// The domain tag is the Keccak-256 hash of the domain string (TIP-1190 `DOMAIN_TAG[0x0a]`).
+    #[test]
+    fn domain_tag_is_hash_of_domain() {
+        assert_eq!(
+            ML_DSA_65_ADDRESS_DOMAIN_TAG,
+            alloy_primitives::keccak256(ML_DSA_65_ADDRESS_DOMAIN)
+        );
+    }
+
+    /// TIP-1193 address of the ACVP tcId 32 key, computed independently with @noble/hashes'
+    /// keccak_256.
     #[test]
     fn address_matches_independent_derivation() {
         let line = include_str!("fixtures/acvp_ml_dsa_65_sigver_pure.txt");
         let pk = alloy_primitives::hex::decode(line.split(' ').nth(2).unwrap()).unwrap();
         assert_eq!(
             derive_ml_dsa_65_address(&pk),
-            alloy_primitives::address!("0xc7be3c2ae40d479ca56960d6df896af7f0f1242f")
+            alloy_primitives::address!("0x93a8e30c5df30f7dd9ac949d6fcae577954cf792")
         );
+    }
+
+    /// The no_std verifier fits a 128 KiB stack: with `ml-dsa`'s `alloc` feature its key state
+    /// lives on the heap. Without it, one verification needs about 190 KiB of stack.
+    #[cfg(feature = "std")]
+    #[test]
+    fn ml_dsa_verifier_fits_small_stack() {
+        let digest = B256::repeat_byte(0x44);
+        let key = signing_key(11);
+        let (pk, sig) = (public_key(&key), sign(&key, &digest));
+        let valid = std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || verify_with_ml_dsa(&pk, &sig, &digest))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(valid);
     }
 }

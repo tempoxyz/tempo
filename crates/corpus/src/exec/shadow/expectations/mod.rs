@@ -4,7 +4,7 @@
 //! rules come from one JSON file per candidate hardfork, compiled into the binary.
 
 use super::{
-    Arms, Boundary, Evidence, ObservedTx, TxEvidence,
+    Arms, Boundary, Evidence, ObservedTx, ReplayOutcome, TxEvidence,
     analysis::Field,
     fees::{fee_hook_slot_change, post_tx_fee},
 };
@@ -12,7 +12,7 @@ use alloy_consensus::Transaction as _;
 use alloy_primitives::{Address, B256, U256, keccak256};
 use eyre::{OptionExt as _, WrapErr as _};
 use serde::{Deserialize, Deserializer, de::Error as _};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
     precompiles::ZONE_PORTAL_IMPL_ADDRESS,
@@ -92,6 +92,7 @@ pub(crate) struct RuntimeUpgrade {
 pub(crate) struct Context<'a> {
     pub boundary: Boundary,
     pub evidence: &'a Evidence,
+    pub watched: &'a BTreeMap<Address, ReplayOutcome>,
     pub base_fee: Option<u64>,
     pub tx: Option<&'a TempoTxEnvelope>,
 }
@@ -284,11 +285,15 @@ named_constants!(runtime -> B256 = keccak256 {
 mod tests {
     use super::{
         super::{
-            Block, Failure, RecoveredBlock, ReplayOutcome,
+            Block, Failure, RecoveredBlock,
             analysis::{AccountChange, MAX_SAMPLES, Report, StepChanges},
             tests::missing_account,
         },
         *,
+    };
+    use crate::{
+        exec::db::Keys,
+        types::{Change, Delta},
     };
     use alloy_primitives::{Address, Bytes, KECCAK256_EMPTY, Signature};
     use evm2::evm::AccountInfo;
@@ -328,6 +333,7 @@ mod tests {
         let ctx = Context {
             boundary: Boundary::PreBlock,
             evidence: &evidence,
+            watched: &BTreeMap::new(),
             base_fee: None,
             tx: None,
         };
@@ -501,7 +507,7 @@ mod tests {
             pre_block: Some(Arms::default()),
             txs: (0..txs).map(|_| TxEvidence::Same).collect(),
             post_block: Some(Arms::default()),
-            failure: None,
+            ..Default::default()
         }
     }
 
@@ -540,6 +546,21 @@ mod tests {
         );
     }
 
+    /// Analyzes `evidence`, returning the block verdict and each address's own.
+    fn watch<const N: usize>(
+        evidence: &Evidence,
+        rules: &[&Expectation],
+        block: &RecoveredBlock<Block>,
+        addresses: [Address; N],
+    ) -> (Report, ReplayOutcome, [ReplayOutcome; N]) {
+        let mut watched = addresses
+            .map(|address| (address, ReplayOutcome::Match))
+            .into();
+        let report = Report::analyze(evidence, rules, block, &watched);
+        let outcome = report.watched_outcome(evidence, &mut watched);
+        (report, outcome, addresses.map(|address| watched[&address]))
+    }
+
     #[test]
     fn equal_boundaries_do_not_invoke_rules() {
         let rule = Expectation {
@@ -548,7 +569,7 @@ mod tests {
         };
         let mut evidence = evidence(2);
         differs(&mut evidence, 1, [21_000, 21_000]);
-        let report = Report::analyze(&evidence, &[&rule], &block(2));
+        let report = Report::analyze(&evidence, &[&rule], &block(2), &BTreeMap::new());
         assert_eq!(report.outcome(&evidence), ReplayOutcome::Match);
         assert_eq!(report.boundaries_evaluated, 4);
         assert_eq!(report.boundaries_not_evaluated, 0);
@@ -561,23 +582,56 @@ mod tests {
             id: "t14.proposer-fee-recipient-check",
             check: Check::SkipHeaderChecks,
         };
-        let report = Report::analyze(&evidence, &[&rule], &block(1));
+        let (report, outcome, verdicts) = watch(&evidence, &[&rule], &block(1), [Address::ZERO]);
         assert_eq!(
             report.expected,
             [("t14.proposer-fee-recipient-check", 1)].into()
         );
         assert_eq!(report.outcome(&evidence), ReplayOutcome::Expected);
+        assert_eq!(outcome, ReplayOutcome::Expected);
+        assert_eq!(verdicts, [ReplayOutcome::Expected]);
+    }
+
+    #[test]
+    fn block_changes_only_affect_the_changed_address() {
+        let mut evidence = evidence(1);
+        let upgrade = rule("t14.zone-portal-upgrade");
+        let address = ZONE_PORTAL_IMPL_ADDRESS;
+        evidence.pre_block = Some(Arms {
+            real: changes(
+                address,
+                code_change(None, keccak256(&T13_ZONE_PORTAL_RUNTIME)),
+            ),
+            shadow: changes(
+                address,
+                code_change(None, keccak256(&T14_ZONE_PORTAL_RUNTIME)),
+            ),
+        });
+        let changed = Address::repeat_byte(1);
+        evidence.post_block.as_mut().unwrap().shadow =
+            changes(changed, code_change(None, B256::repeat_byte(1)));
+        let addresses = [address, changed, Address::ZERO];
+        let (_, outcome, verdicts) = watch(&evidence, &[&upgrade], &block(1), addresses);
+        assert_eq!(outcome, ReplayOutcome::Findings);
+        assert_eq!(
+            verdicts,
+            [
+                ReplayOutcome::Expected,
+                ReplayOutcome::Findings,
+                ReplayOutcome::Match
+            ]
+        );
     }
 
     #[test]
     fn gas_only_difference_does_not_hide_unverified_fee_state() {
         let mut evidence = evidence(2);
         differs(&mut evidence, 0, [21_000, 21_200]);
-        let report = Report::analyze(&evidence, &[], &block(2));
+        let report = Report::analyze(&evidence, &[], &block(2), &BTreeMap::new());
         assert_eq!(report.outcome(&evidence), ReplayOutcome::Match);
 
         write_slot(&mut differs(&mut evidence, 0, [21_000, 21_200]).shadow, 800);
-        let report = Report::analyze(&evidence, &[&FEE_STATE], &block(2));
+        let report = Report::analyze(&evidence, &[&FEE_STATE], &block(2), &BTreeMap::new());
         assert_eq!(report.unexplained, 1);
         assert_eq!(report.outcome(&evidence), ReplayOutcome::Findings);
         let field = report.samples[0].1.field;
@@ -631,7 +685,7 @@ mod tests {
             tx.fee_normalized = Some(normalized);
         }
         let block = block(1);
-        let report = |evidence: &Evidence| Report::analyze(evidence, &[], &block);
+        let report = |evidence: &Evidence| Report::analyze(evidence, &[], &block, &BTreeMap::new());
         assert_eq!(report(&evidence).outcome(&evidence), ReplayOutcome::Match);
 
         fn shadow(evidence: &mut Evidence) -> &mut ObservedTx {
@@ -671,7 +725,7 @@ mod tests {
             [&first, &second, &unreachable],
             [&second, &first, &unreachable],
         ] {
-            let report = Report::analyze(&evidence, &rules, &block(1));
+            let report = Report::analyze(&evidence, &rules, &block(1), &BTreeMap::new());
             assert_eq!(report.unexplained, 0);
             assert_eq!(report.expected, [(rules[0].id, 1)].into());
         }
@@ -681,7 +735,7 @@ mod tests {
     fn uncaptured_shadow_reads_are_inconclusive() {
         let mut evidence = evidence(2);
         evidence.txs[0] = TxEvidence::Failed(missing_account());
-        let report = Report::analyze(&evidence, &[], &block(2));
+        let report = Report::analyze(&evidence, &[], &block(2), &BTreeMap::new());
         assert_eq!(report.unexplained, 0);
         assert_eq!(report.outcome(&evidence), ReplayOutcome::Inconclusive);
 
@@ -692,9 +746,21 @@ mod tests {
             }),
             ..Default::default()
         };
-        let report = Report::analyze(&evidence, &[], &block(2));
+        let report = Report::analyze(&evidence, &[], &block(2), &BTreeMap::new());
         assert_eq!(report.boundaries_not_evaluated, 4);
         assert_eq!(report.outcome(&evidence), ReplayOutcome::Inconclusive);
+    }
+
+    #[test_case(missing_account() => ReplayOutcome::Inconclusive)]
+    #[test_case(eyre::eyre!("rejected") => ReplayOutcome::Findings)]
+    fn watched_post_block_failure(error: eyre::Report) -> ReplayOutcome {
+        let mut evidence = evidence(1);
+        evidence.post_block = None;
+        let evidence = evidence.fail(Boundary::PostBlock, error);
+        let (report, outcome, verdicts) = watch(&evidence, &[], &block(1), [Address::ZERO]);
+        assert_eq!(outcome, report.outcome(&evidence));
+        assert_eq!(verdicts, [outcome]);
+        outcome
     }
 
     #[test]
@@ -703,7 +769,7 @@ mod tests {
         evidence.txs[0] = TxEvidence::Failed(eyre::eyre!("rejected"));
         differs(&mut evidence, 1, [21_000, 21_000]).shadow.outcome = (1, "Revert".into());
 
-        let report = Report::analyze(&evidence, &[], &block(2));
+        let report = Report::analyze(&evidence, &[], &block(2), &BTreeMap::new());
 
         assert_eq!(report.unexplained, 2);
         assert_eq!(report.boundaries_evaluated, 4);
@@ -722,9 +788,54 @@ mod tests {
         ] {
             tx.changes = changes(Address::ZERO, code_change(None, hash));
         }
-        let report = Report::analyze(&evidence, &[], &block(1));
+        let report = Report::analyze(&evidence, &[], &block(1), &BTreeMap::new());
         assert_eq!(report.unexplained, 1);
         assert_eq!(report.samples[0].1.field.name, "code");
+    }
+
+    #[test]
+    fn canonical_touches_inherit_the_worst_transaction_issue() {
+        let [read, removed, slot, rejected] = [1, 2, 3, 4].map(Address::repeat_byte);
+        let mut watched = [read, removed, slot, rejected, Address::ZERO]
+            .map(|address| (address, ReplayOutcome::Match))
+            .into();
+        let mut evidence = evidence(4);
+        differs(&mut evidence, 0, [21_000, 21_000]).shadow.outcome = (1, "Revert".into());
+        let keys = Keys {
+            accounts: [read].into(),
+            ..Default::default()
+        };
+        let change = Change {
+            info: None,
+            created: false,
+            storage: Default::default(),
+            code: None,
+        };
+        let delta = Delta(vec![[(removed.into_array(), change)].into()]);
+        evidence.record_touches(0, keys, &delta, &watched);
+        evidence.txs[2] = TxEvidence::Failed(missing_account());
+        let keys = Keys {
+            accounts: [read, rejected].into(),
+            storage: [(slot, U256::ZERO)].into(),
+            ..Default::default()
+        };
+        evidence.record_touches(2, keys, &Delta::default(), &watched);
+        evidence.txs[3] = TxEvidence::Failed(eyre::eyre!("rejected"));
+        evidence.touched.insert(3, [rejected].into());
+
+        let report = Report::analyze(&evidence, &[], &block(4), &watched);
+        assert_eq!(report.outcome(&evidence), ReplayOutcome::Findings);
+        assert_eq!(
+            report.watched_outcome(&evidence, &mut watched),
+            ReplayOutcome::Findings
+        );
+        assert_eq!(watched[&read], ReplayOutcome::Findings);
+        assert_eq!(watched[&removed], ReplayOutcome::Findings);
+        assert_eq!(watched[&slot], ReplayOutcome::Inconclusive);
+        assert_eq!(watched[&rejected], ReplayOutcome::Findings);
+        assert_eq!(watched[&Address::ZERO], ReplayOutcome::Match);
+        let (_, outcome, _) = watch(&evidence, &[], &block(4), [Address::ZERO]);
+        assert_eq!(outcome, ReplayOutcome::Match);
     }
 
     #[test]
@@ -735,7 +846,9 @@ mod tests {
                 .shadow
                 .output_hash = B256::repeat_byte(1);
         }
-        let report = Report::analyze(&evidence, &[], &block(20));
+        evidence.touched.insert(19, [Address::ZERO].into());
+        let (report, outcome, _) = watch(&evidence, &[], &block(20), [Address::ZERO]);
+        assert_eq!(outcome, ReplayOutcome::Findings);
         assert_eq!(report.unexplained, 20);
         assert_eq!(report.samples.len(), MAX_SAMPLES);
         assert_eq!(report.boundaries_evaluated, 22);
@@ -753,8 +866,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        let report = Report::analyze(&evidence, &[], &block(2));
+        let (report, outcome, verdicts) = watch(&evidence, &[], &block(2), [Address::ZERO]);
         assert_eq!(report.unexplained, 1);
         assert_eq!(report.samples[0].1.field.name, "storage_reset");
+        assert_eq!(outcome, ReplayOutcome::Findings);
+        assert_eq!(verdicts, [ReplayOutcome::Findings]);
     }
 }
