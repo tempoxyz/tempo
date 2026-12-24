@@ -1364,6 +1364,8 @@ impl ZoneTestNode {
             )
             .apply(|mut c| {
                 c.network.discovery.disable_discovery = true;
+                // In MiB. Each node allocates the cache up front, 4 GiB by default.
+                c.engine.cross_block_cache_size = 1;
                 // A node attached to a real portal may have the standalone sequencer started
                 // after launch. Match production by making every settleable block durable
                 // immediately. Synthetic P2P nodes need the same policy for replication.
@@ -2373,6 +2375,9 @@ impl L1TestNode {
             .apply(|mut c| {
                 c.dev.block_time = Some(Duration::from_millis(250));
                 c.dev.finality_depth = std::num::NonZeroUsize::MIN;
+                // In MiB. Each node allocates the cache up front, 4 GiB by default.
+                c.engine.cross_block_cache_size = 1;
+                c.debug.lazy_kzg_settings = true;
                 // Witness collection must prove older L1 checkpoints during catch-up.
                 c.rpc.rpc_eth_proof_window = 100_000;
                 // Fixtures submit their setup transactions back to back from one signer.
