@@ -102,7 +102,7 @@ impl TempoPooledTransaction {
                 .map(|(signer, _)| signer),
             _ => tx.recover_signer(),
         };
-        let signer = match cache {
+        let signer = match cache.filter(|_| !skips_sender_cache(&transaction)) {
             Some(cache) => cache.recover_with(&transaction, recover),
             None => recover(&transaction),
         }
@@ -1001,6 +1001,19 @@ impl PoolTransaction for TempoPooledTransaction {
         Self::new(tx)
     }
 
+    fn try_recover_with_cache(
+        pooled: Self::Pooled,
+        cache: &SenderRecoveryCache,
+    ) -> Result<Self, Self::Pooled> {
+        if skips_sender_cache(&pooled) {
+            return Self::try_recover(pooled);
+        }
+        match cache.recover(&pooled) {
+            Ok(signer) => Ok(Self::from_pooled(Recovered::new_unchecked(pooled, signer))),
+            Err(_) => Err(pooled),
+        }
+    }
+
     fn recover_raw_transaction(data: &[u8]) -> Result<Self, RawPoolTransactionError> {
         Self::from_raw_transaction(data, None)
     }
@@ -1297,6 +1310,17 @@ impl KeyAuthorizationTargetSubject {
     pub fn matches_key_update(&self, key_updates: &RevokedKeys) -> bool {
         key_updates.contains(self.account, self.key_id)
     }
+}
+
+/// Whether pool ingress recovers `transaction` without the sender cache.
+///
+/// Recovering a keychain signature caches its verified access key ID on the transaction, which
+/// validation, pool accounting, RPC responses and built blocks reuse. A sender-cache hit would skip
+/// that and leave each of them to verify the signature again.
+fn skips_sender_cache(transaction: &TempoTxEnvelope) -> bool {
+    transaction
+        .as_aa()
+        .is_some_and(|aa| aa.signature().is_keychain())
 }
 
 /// Returns an estimate of the memory held by the [`TempoTxEnv`] cached for `transaction`.
@@ -1820,6 +1844,29 @@ mod tests {
             assert_eq!(pooled.expiring_nonce_hash, expected.expiring_nonce_hash);
             assert_eq!(pooled.encoded_length(), expected.encoded_length());
             assert_eq!(cache.get(pooled.hash()), Some(expected.sender()));
+        }
+    }
+
+    #[test]
+    fn keychain_transaction_carries_verified_key_id_after_sender_cache_hit() {
+        let user = Address::random();
+        let access_key = PrivateKeySigner::random();
+        let raw = TxBuilder::aa(user)
+            .build_keychain(user, &access_key)
+            .encoded_2718();
+        let decode = || TempoPooledTransaction::decode_raw_transaction(&raw).unwrap();
+        let cache = SenderRecoveryCache::new(16);
+        assert_eq!(cache.recover(&decode()).unwrap(), user);
+
+        let raw_ingress =
+            TempoPooledTransaction::recover_raw_transaction_with_cache(&raw, &cache).unwrap();
+        let p2p_ingress = TempoPooledTransaction::try_recover_with_cache(decode(), &cache).unwrap();
+        for pooled in [raw_ingress, p2p_ingress] {
+            assert_eq!(pooled.sender(), user);
+            // Pool accounting, RPC responses and built blocks reuse the verified key ID.
+            let signature = pooled.inner().as_aa().unwrap().signature();
+            let signature = serde_json::to_value(signature.as_keychain().unwrap()).unwrap();
+            assert_eq!(signature["keyId"], serde_json::json!(access_key.address()));
         }
     }
 

@@ -14895,6 +14895,7 @@ dependencies = [
  "reth-tracing",
  "reth-transaction-pool",
  "reth-trie-common",
+ "serde_json",
  "tempo-chainspec",
  "tempo-contracts",
  "tempo-evm",
