@@ -117,7 +117,11 @@ macro_rules! stub {
 }
 
 impl ZoneRpcApi for MockZoneRpcApi {
-    fn get_keychain_key(&self, account: Address, key_id: Address) -> BoxEyreFut<'_, KeyInfo> {
+    fn get_keychain_key_and_commitment(
+        &self,
+        account: Address,
+        key_id: Address,
+    ) -> BoxEyreFut<'_, (KeyInfo, Option<B256>)> {
         if let Some(message) = self.key_lookup_error {
             return Box::pin(async move { Err(eyre::eyre!(message)) });
         }
@@ -133,7 +137,8 @@ impl ZoneRpcApi for MockZoneRpcApi {
                 enforceLimits: false,
                 isRevoked: false,
             });
-        Box::pin(async move { Ok(key_info) })
+        let commitment = Self::get_config_commitment(self, key_id);
+        Box::pin(async move { Ok((key_info, commitment.await?)) })
     }
 
     fn get_config_commitment(&self, account: Address) -> BoxEyreFut<'_, Option<B256>> {

@@ -25,9 +25,14 @@ use crate::{
 ///   `logsBloom`, clearing transaction lists) on typed responses *before*
 ///   serializing to JSON.
 pub trait ZoneRpcApi: Send + Sync + 'static {
-    /// `AccountKeychain.getKey(account, keyId)` — returns the current keychain
-    /// authorization for a recovered access key. Fails when Tempo state cannot be read in time.
-    fn get_keychain_key(&self, account: Address, key_id: Address) -> BoxEyreFut<'_, KeyInfo>;
+    /// `AccountKeychain.getKey(account, keyId)` and [`Self::get_config_commitment`] of `key_id`,
+    /// read at one zone head so both come from the same state. Fails when Tempo state cannot be
+    /// read in time.
+    fn get_keychain_key_and_commitment(
+        &self,
+        account: Address,
+        key_id: Address,
+    ) -> BoxEyreFut<'_, (KeyInfo, Option<B256>)>;
 
     /// Returns the TIP-1108 commitment that zone execution reads for `account` at the current
     /// anchor, zero when it has none, or `None` while the zone has not activated configurable
@@ -844,7 +849,11 @@ mod tests {
     }
 
     impl ZoneRpcApi for MockZoneRpcApi {
-        fn get_keychain_key(&self, _account: Address, _key_id: Address) -> BoxEyreFut<'_, KeyInfo> {
+        fn get_keychain_key_and_commitment(
+            &self,
+            _account: Address,
+            _key_id: Address,
+        ) -> BoxEyreFut<'_, (KeyInfo, Option<B256>)> {
             Box::pin(async { Err(eyre::eyre!("not implemented")) })
         }
 

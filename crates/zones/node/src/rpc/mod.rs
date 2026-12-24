@@ -1413,61 +1413,61 @@ where
     Api::Provider: ChainSpecProvider<ChainSpec: TempoHardforks>,
     Api::Evm: ConfigureEvm<BlockExecutorFactory: BlockExecutorFactory<EvmEnv = TempoEvmEnv>>,
 {
-    fn get_keychain_key(&self, account: Address, key_id: Address) -> BoxEyreFut<'_, KeyInfo> {
+    fn get_keychain_key_and_commitment(
+        &self,
+        account: Address,
+        key_id: Address,
+    ) -> BoxEyreFut<'_, (KeyInfo, Option<B256>)> {
         Box::pin(async move {
-            // The call loads `account`, whose Tempo commitment zone execution reads. Reading it
-            // through the bounded path first keeps the call from waiting on Tempo.
-            Self::get_config_commitment(self, account).await?;
-            let request = TempoTransactionRequest {
-                inner: TransactionRequest {
-                    from: Some(account),
-                    to: Some(ACCOUNT_KEYCHAIN_ADDRESS.into()),
-                    input: getKeyCall {
-                        account,
-                        keyId: key_id,
-                    }
-                    .abi_encode()
-                    .into(),
+            let provider = self.eth.api.provider();
+            let head = zone_head(provider)?;
+            let key_info = async {
+                // The call loads `account`, whose Tempo commitment zone execution reads. Reading
+                // it through the bounded path first keeps the call from waiting on Tempo.
+                config_commitment_at(provider, &self.l1_state, account, head).await?;
+                let request = TempoTransactionRequest {
+                    inner: TransactionRequest {
+                        from: Some(account),
+                        to: Some(ACCOUNT_KEYCHAIN_ADDRESS.into()),
+                        input: getKeyCall {
+                            account,
+                            keyId: key_id,
+                        }
+                        .abi_encode()
+                        .into(),
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
+                };
+
+                let output = tokio::time::timeout(
+                    L1_COMMITMENT_READ_TIMEOUT,
+                    EthCall::call(
+                        &self.eth.api,
+                        request,
+                        Some(head.0.into()),
+                        EvmOverrides::default(),
+                    ),
+                )
+                .await
+                .wrap_err("timed out calling AccountKeychain.getKey")?
+                .wrap_err("AccountKeychain.getKey eth_call failed")?;
+
+                IAccountKeychain::getKeyCall::abi_decode_returns(output.as_ref())
+                    .map_err(Into::into)
             };
-
-            let output = tokio::time::timeout(
-                L1_COMMITMENT_READ_TIMEOUT,
-                EthCall::call(&self.eth.api, request, None, EvmOverrides::default()),
+            tokio::try_join!(
+                key_info,
+                config_commitment_at(provider, &self.l1_state, key_id, head),
             )
-            .await
-            .wrap_err("timed out calling AccountKeychain.getKey")?
-            .wrap_err("AccountKeychain.getKey eth_call failed")?;
-
-            IAccountKeychain::getKeyCall::abi_decode_returns(output.as_ref()).map_err(Into::into)
         })
     }
 
     fn get_config_commitment(&self, account: Address) -> BoxEyreFut<'_, Option<B256>> {
         Box::pin(async move {
             let provider = self.eth.api.provider();
-            let header = provider
-                .latest_header()?
-                .ok_or_eyre("zone has no latest header")?;
-            if !provider
-                .chain_spec()
-                .tempo_hardfork_at(header.timestamp())
-                .is_t14()
-            {
-                return Ok(None);
-            }
-            let anchor = provider
-                .state_by_block_hash(header.hash())?
-                .tempo_block_number()?;
-            let commitment = tokio::time::timeout(
-                L1_COMMITMENT_READ_TIMEOUT,
-                self.l1_state.read_l1_commitment_async(account, anchor),
-            )
-            .await
-            .wrap_err("timed out reading the Tempo commitment")??;
-            Ok(Some(commitment))
+            let head = zone_head(provider)?;
+            config_commitment_at(provider, &self.l1_state, account, head).await
         })
     }
 
@@ -2533,6 +2533,38 @@ fn apply_public_fee_policy(request: &mut TempoTransactionRequest) {
     if request.max_fee_per_gas().is_none() {
         request.set_max_fee_per_gas(u128::from(TEMPO_T0_BASE_FEE) + priority_fee);
     }
+}
+
+/// Hash and timestamp of the latest zone block.
+fn zone_head<P: BlockReaderIdExt>(provider: &P) -> eyre::Result<(B256, u64)> {
+    let header = provider
+        .latest_header()?
+        .ok_or_eyre("zone has no latest header")?;
+    Ok((header.hash(), header.timestamp()))
+}
+
+/// Reads `account`'s TIP-1108 commitment at the Tempo anchor of zone block `(hash, timestamp)`,
+/// or `None` while the zone has not activated configurable accounts (T14).
+async fn config_commitment_at<P>(
+    provider: &P,
+    l1_state: &L1StateProvider,
+    account: Address,
+    (hash, timestamp): (B256, u64),
+) -> eyre::Result<Option<B256>>
+where
+    P: StateProviderFactory + ChainSpecProvider<ChainSpec: TempoHardforks>,
+{
+    if !provider.chain_spec().tempo_hardfork_at(timestamp).is_t14() {
+        return Ok(None);
+    }
+    let anchor = provider.state_by_block_hash(hash)?.tempo_block_number()?;
+    let commitment = tokio::time::timeout(
+        L1_COMMITMENT_READ_TIMEOUT,
+        l1_state.read_l1_commitment_async(account, anchor),
+    )
+    .await
+    .wrap_err("timed out reading the Tempo commitment")??;
+    Ok(Some(commitment))
 }
 
 /// Strip privacy-sensitive fields from a block returned by the redacted RPC.
