@@ -1806,11 +1806,11 @@ mod tests {
                 timestamp_millis: 0,
             });
         }
-        let processor = test_processor(
+        let processor = Arc::new(test_processor(
             l1.clone(),
             SharedWithdrawalStore::new(),
             Arc::new(Notify::new()),
-        );
+        ));
         let shutdown = sync::CancellationToken::new();
         let passes_reach = |unread: usize, within: Duration| {
             let l1 = l1.clone();
