@@ -85,9 +85,9 @@ proof fn ahead_of_the_update(lane: NonceId, limits: Limits, six: PooledTx<()>, s
 /// At base fee 10, what counts is the tip that is left, then who came first.
 proof fn ranking(a: TxKey, b: TxKey)
     ensures
-        tip(30, 5, 10) == Some(5u64),
-        tip(12, 5, 10) == Some(2u64),
-        tip(9, 5, 10) == None::<u64>,
+        stored(a, 0, 30, 5).tx.tip(10) == Some(5u64),
+        stored(a, 0, 12, 5).tx.tip(10) == Some(2u64),
+        stored(a, 0, 9, 5).tx.tip(10) == None::<u64>,
         // a higher tip wins, whatever the maximum fee is
         stored(a, 0, 100, 4).ranks_below(stored(b, 1, 20, 5), 10),
         // of the same tip, the later one is evicted first

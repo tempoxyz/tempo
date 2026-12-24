@@ -2094,7 +2094,7 @@ impl<T> IndexedPool<T> {
             reveal(ids_unique);
             let candidates = self@.best(base_fee);
             assert(candidates.txs =~= self.pending@.filter_keys(
-                |key: TxKey| self.pending@[key].tip(base_fee) is Some,
+                |key: TxKey| self.pending@[key].tx.tip(base_fee) is Some,
             ));
             assert forall|key: TxKey| #[trigger] self.pending@.contains_key(key) implies (
             self.pending.ready().contains(key) <==> match key {

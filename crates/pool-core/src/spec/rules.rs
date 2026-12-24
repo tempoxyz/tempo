@@ -117,27 +117,25 @@ impl<T> Pool<T> {
 
 // Ranking
 
-/// The tip per gas a block at this base fee collects, or None if the transaction can't pay it. More
-/// than u64::MAX counts as that.
-pub open spec fn tip(max_fee: u128, max_priority_fee: u128, base_fee: u64) -> Option<u64> {
-    if max_fee < base_fee {
-        None
-    } else {
-        let left = max_fee - base_fee;
-        let tip = if left < max_priority_fee { left } else { max_priority_fee as int };
-        Some(if tip > u64::MAX { u64::MAX } else { tip as u64 })
+impl<T> Tx<T> {
+    /// The tip per gas a block at this base fee collects, or None if the transaction can't pay it.
+    /// More than u64::MAX counts as that.
+    pub open spec fn tip(self, base_fee: u64) -> Option<u64> {
+        if self.max_fee < base_fee {
+            None
+        } else {
+            let left = self.max_fee - base_fee;
+            let tip = if left < self.max_priority_fee { left } else { self.max_priority_fee as int };
+            Some(if tip > u64::MAX { u64::MAX } else { tip as u64 })
+        }
     }
 }
 
 impl<T> PooledTx<T> {
-    pub open spec fn tip(self, base_fee: u64) -> Option<u64> {
-        tip(self.tx.max_fee, self.tx.max_priority_fee, base_fee)
-    }
-
     /// It is evicted before the other one: it tips less, or the same and was submitted later.
     pub open spec fn ranks_below(self, other: PooledTx<T>, base_fee: u64) -> bool {
-        let tip = self.tip(base_fee);
-        let other_tip = other.tip(base_fee);
+        let tip = self.tx.tip(base_fee);
+        let other_tip = other.tx.tip(base_fee);
         if tip == other_tip {
             self.id > other.id
         } else {
@@ -389,7 +387,8 @@ impl<T> Pool<T> {
         )
     }
 
-    /// Enforce the limits that taking transactions out or a new nonce can break.
+    /// Enforce the limits that taking transactions out or a new nonce can break. No account gets more
+    /// transactions from that, so every other limit still holds, see update_keeps_valid.
     pub open spec fn enforce_subpools(self) -> (Self, Seq<PooledTx<T>>) {
         let (within, queued) = self.enforce(Limit::Queued);
         let (after, pending) = within.enforce(Limit::Pending);
@@ -599,7 +598,7 @@ impl<T> Pool<T> {
     pub open spec fn best(self, base_fee: u64) -> Candidates<T> {
         Candidates {
             txs: self.txs.filter_keys(
-                |key: TxKey| self.is_pending(key) && self.txs[key].tip(base_fee) is Some,
+                |key: TxKey| self.is_pending(key) && self.txs[key].tx.tip(base_fee) is Some,
             ),
             nonces: self.nonces,
             touched: Set::empty(),
@@ -637,7 +636,7 @@ impl<T> Candidates<T> {
     pub open spec fn take(self, key: TxKey) -> Self {
         let taken = Candidates {
             txs: self.txs.remove(key),
-            last_tip: self.txs[key].tip(self.base_fee),
+            last_tip: self.txs[key].tx.tip(self.base_fee),
             ..self
         };
         match key {
@@ -666,7 +665,7 @@ impl<T> Candidates<T> {
             _ => self,
         };
         let added = Candidates { txs: self.txs.insert(stored.tx.key, stored), ..known };
-        let tip = stored.tip(self.base_fee);
+        let tip = stored.tx.tip(self.base_fee);
         let is_late = added.is_ready(stored.tx.key) && self.last_tip is Some && tip->0 > self.last_tip->0;
         if tip is None || is_late {
             Candidates { txs: self.txs.remove(stored.tx.key), ..known }

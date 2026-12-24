@@ -146,6 +146,17 @@ pub proof fn lemma_subpool_size<T>(pool: Pool<T>, pending: bool)
     assert((|total: nat, key: TxKey| total + size(key)) =~= (|total: nat, key: TxKey| total + pool.txs[key].tx.size as nat));
 }
 
+/// The tip of a transaction with these fees.
+pub open spec fn tip(max_fee: u128, max_priority_fee: u128, base_fee: u64) -> Option<u64> {
+    if max_fee < base_fee {
+        None
+    } else {
+        let left = max_fee - base_fee;
+        let tip = if left < max_priority_fee { left } else { max_priority_fee as int };
+        Some(if tip > u64::MAX { u64::MAX } else { tip as u64 })
+    }
+}
+
 pub proof fn lemma_sum_remove<K>(keys: Set<K>, value: spec_fn(K) -> nat, key: K)
     requires
         keys.contains(key),
