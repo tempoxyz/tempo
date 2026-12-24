@@ -6,7 +6,7 @@
 use super::{
     Arms, Boundary, Evidence, ObservedTx, ReplayOutcome, TxEvidence,
     analysis::Field,
-    fees::{fee_hook_slot_change, post_tx_fee},
+    fees::{PostTxFee, fee_hook_slot_change, post_tx_fee},
 };
 use crate::types::{OUTCOME_STATUS_FAILED, OUTCOME_STATUS_SUCCESS};
 use alloy_consensus::Transaction as _;
@@ -72,8 +72,8 @@ impl Expectation {
                     _ => return None,
                 };
                 return match field.name {
-                    "receipt_logs" => (failed.receipt_log_count == 0
-                        || failed.receipt_log_count == 1 && failed.fee_normalized.is_some())
+                    "receipt_logs" => (failed.receipt_log_count == 1
+                        && failed.fee_normalized.is_some())
                     .then_some(()),
                     "existence" => failed
                         .changes
@@ -193,16 +193,23 @@ impl Context<'_> {
         Some((&arms.real, &arms.shadow))
     }
 
-    /// Returns normalized log hashes only when both fee transfers match their gas charges.
-    /// Normalization already checked each logged amount against its recorded hook charge.
+    /// The fee transfer, if its hook charge matches gas and its receipt log is valid.
+    fn verified_fee_transfer<'a>(&self, observed: &'a ObservedTx) -> Option<PostTxFee<'a>> {
+        let fee = post_tx_fee(&observed.actions)?;
+        let price = self.tx?.effective_gas_price(self.base_fee);
+        (observed.fee_normalized.is_some()
+            && fee.charged == calc_gas_balance_spending(observed.charged_gas, price))
+        .then_some(fee)
+    }
+
+    /// Returns normalized log hashes only when both fee transfers match gas and share an index.
     pub(super) fn verified_fee_log_hashes(&self) -> Option<(B256, B256)> {
         let (real, shadow) = self.observed_txs()?;
-        let (real_fee, shadow_fee) = (post_tx_fee(&real.actions)?, post_tx_fee(&shadow.actions)?);
-        let price = self.tx?.effective_gas_price(self.base_fee);
-        (real_fee.log == shadow_fee.log
-            && real_fee.charged == calc_gas_balance_spending(real.charged_gas, price)
-            && shadow_fee.charged == calc_gas_balance_spending(shadow.charged_gas, price))
-        .then_some((real.fee_normalized?, shadow.fee_normalized?))
+        let (real_fee, shadow_fee) = (
+            self.verified_fee_transfer(real)?,
+            self.verified_fee_transfer(shadow)?,
+        );
+        (real_fee.log == shadow_fee.log).then_some((real.fee_normalized?, shadow.fee_normalized?))
     }
 }
 
@@ -263,8 +270,10 @@ static FEE_STATE: Expectation = Expectation {
         }
         let (address, slot) = (field.address?, field.slot?);
         let (real, shadow) = ctx.observed_txs()?;
-        ctx.verified_fee_log_hashes()?;
-        let (real_fee, shadow_fee) = (post_tx_fee(&real.actions)?, post_tx_fee(&shadow.actions)?);
+        let (real_fee, shadow_fee) = (
+            ctx.verified_fee_transfer(real)?,
+            ctx.verified_fee_transfer(shadow)?,
+        );
         if (real_fee.token, real_fee.payer, real_fee.max)
             != (shadow_fee.token, shadow_fee.payer, shadow_fee.max)
         {
@@ -832,6 +841,64 @@ mod tests {
         assert!(field.fee_associated);
     }
 
+    #[test]
+    fn fee_state_accepts_verified_transfers_at_different_log_positions() {
+        let mut evidence = evidence(1);
+        let gas = [21_200, 21_000];
+        let tx = signed_tx(vec![]);
+        let price = tx.effective_gas_price(Some(0));
+        let charges = gas.map(|gas| calc_gas_balance_spending(gas, price));
+        let maximum = charges[0];
+        let before = U256::MAX;
+        let slot = U256::ZERO;
+        let arms = differs(&mut evidence, 0, gas);
+        for (arm, charged, log) in [
+            (&mut arms.real, charges[0], 1),
+            (&mut arms.shadow, charges[1], 0),
+        ] {
+            arm.actions = vec![
+                StorageAction::Marker(FeeHook::PreTx {
+                    payer: Address::ZERO,
+                    token: Address::ZERO,
+                    amount: maximum,
+                }),
+                StorageAction::Marker(FeeHook::End),
+                StorageAction::Marker(FeeHook::PostTx {
+                    refund: maximum - charged,
+                    log,
+                }),
+                StorageAction::Sstore(Address::ZERO, slot, before, before - charged),
+                StorageAction::Marker(FeeHook::End),
+            ];
+            arm.fee_normalized = Some(B256::ZERO);
+            arm.changes = changes(
+                Address::ZERO,
+                AccountChange {
+                    before: Some(AccountInfo::default()),
+                    after: Some(AccountInfo::default()),
+                    storage: [(slot, (before, before - charged))].into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let context = Context {
+            boundary: Boundary::Transaction(0),
+            evidence: &evidence,
+            watched: &BTreeMap::new(),
+            base_fee: Some(0),
+            tx: Some(&tx),
+        };
+        let field = Field {
+            name: "storage",
+            address: Some(Address::ZERO),
+            slot: Some(slot),
+            fee_associated: true,
+        };
+
+        assert!(FEE_STATE.accepts(&context, &field).is_some());
+        assert!(context.verified_fee_log_hashes().is_none());
+    }
+
     fn post_fee(charged: U256, log: usize) -> Vec<StorageAction> {
         vec![
             StorageAction::Marker(FeeHook::PreTx {
@@ -1166,7 +1233,7 @@ mod tests {
         ));
     }
 
-    #[test_case(0, false => true)]
+    #[test_case(0, false => false)]
     #[test_case(1, true => true)]
     #[test_case(1, false => false)]
     #[test_case(2, true => false)]
