@@ -169,14 +169,14 @@ impl AA2dPool {
 
     /// Returns how many pending and queued transactions are in the pool.
     pub(crate) fn pending_and_queued_txn_count(&self) -> (usize, usize) {
-        (self.core.len(true), self.core.len(false))
+        (self.core.subpool_len(true), self.core.subpool_len(false))
     }
 
     /// Returns the reported size of pending and queued transactions in bytes.
     pub(crate) fn pending_and_queued_txn_size(&self) -> (usize, usize) {
         (
-            self.core.size(true) as usize,
-            self.core.size(false) as usize,
+            self.core.subpool_size(true) as usize,
+            self.core.subpool_size(false) as usize,
         )
     }
 
@@ -301,7 +301,7 @@ impl AA2dPool {
     pub(crate) fn best_transactions_with_base_fee(&self, base_fee: u64) -> BestAA2dTransactions {
         BestAA2dTransactions {
             best: self.core.best(base_fee),
-            remaining: self.core.len(true),
+            remaining: self.core.subpool_len(true),
             new_transaction_receiver: Some(self.new_transaction_notifier.subscribe()),
         }
     }
@@ -4251,6 +4251,13 @@ mod tests {
         pool.assert_invariants();
     }
 
+    /// How many of the pool's transactions count against the account.
+    fn authority_len(pool: &AA2dPool, account: &Address) -> usize {
+        pool.iter()
+            .filter(|tx| tx.transaction.authorities().contains(&Some(*account)))
+            .count()
+    }
+
     fn authority_limit_pool(max_txs_per_authority: usize) -> AA2dPool {
         AA2dPool::new(AA2dPoolConfig {
             max_txs_per_authority,
@@ -4357,7 +4364,7 @@ mod tests {
         assert_eq!(hashes_of(&added.discarded), hashes[2..]);
         assert_eq!(pool.pending_and_queued_txn_count(), (4, 0));
         for authority in [sender, access_key.address(), fee_payer.address()] {
-            assert_eq!(pool.core.authority_len(&authority), 3);
+            assert_eq!(authority_len(&pool, &authority), 3);
         }
 
         // Once nonce 0 is mined, adding it again as validated before that block sets the lane back,
@@ -4494,7 +4501,7 @@ mod tests {
             1
         );
         add_expiring(&mut pool, sponsored()).unwrap();
-        assert_eq!(pool.core.authority_len(&fee_payer.address()), 2);
+        assert_eq!(authority_len(&pool, &fee_payer.address()), 2);
         pool.assert_invariants();
     }
 
@@ -4553,13 +4560,13 @@ mod tests {
             "unexpected error: {:?}",
             err.kind
         );
-        assert_eq!(pool.core.authority_len(&sender), 1);
-        assert_eq!(pool.core.authority_len(&fee_payer.address()), 2);
+        assert_eq!(authority_len(&pool, &sender), 1);
+        assert_eq!(authority_len(&pool, &fee_payer.address()), 2);
 
         // One that pays more takes the place of one of them.
         add_expiring(&mut pool, sponsor(build(2 * FEE).build(), &fee_payer)).unwrap();
-        assert_eq!(pool.core.authority_len(&sender), 1);
-        assert_eq!(pool.core.authority_len(&fee_payer.address()), 2);
+        assert_eq!(authority_len(&pool, &sender), 1);
+        assert_eq!(authority_len(&pool, &fee_payer.address()), 2);
         assert_eq!(pool.pending_and_queued_txn_count(), (2, 0));
         pool.assert_invariants();
     }

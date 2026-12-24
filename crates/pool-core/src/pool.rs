@@ -1907,9 +1907,9 @@ impl<T> IndexedPool<T> {
         requires
             self.wf(),
         ensures
-            exceeds == self@.exceeds(pending, *limit),
+            exceeds == (self@.subpool_len(pending) > limit.max_txs || self@.subpool_size(pending) > limit.max_size),
     {
-        self.len(pending) > limit.max_txs || self.size(pending) > limit.max_size as u128
+        self.subpool_len(pending) > limit.max_txs || self.subpool_size(pending) > limit.max_size as u128
     }
 
     fn victim(&self, limit: &Limit) -> (victim: &Arc<PooledTx<T>>)
@@ -2156,15 +2156,6 @@ impl<T> IndexedPool<T> {
         self.index.get(hash)
     }
 
-    pub fn get_expiring(&self, slot: &B256) -> (stored: Option<&Arc<PooledTx<T>>>)
-        requires
-            self.wf(),
-        ensures
-            stored.deep_view() == self@.get_expiring(*slot),
-    {
-        self.index.get_expiring(slot)
-    }
-
     /// The lane's transaction with this nonce.
     pub fn get(&self, l: NonceId, nonce: u64) -> (stored: Option<&Arc<PooledTx<T>>>)
         requires
@@ -2241,22 +2232,22 @@ impl<T> IndexedPool<T> {
     }
 
     /// How many transactions are pending, or queued.
-    pub fn len(&self, pending: bool) -> (len: usize)
+    pub fn subpool_len(&self, pending: bool) -> (len: usize)
         requires
             self.wf(),
         ensures
-            len == self@.len(pending),
+            len == self@.subpool_len(pending),
     {
         assert(self@.subpool(pending) =~= part(self@, pending).dom());
         if pending { self.pending.len() } else { self.queued.len() }
     }
 
     /// The size in bytes of the pending transactions, or the queued ones.
-    pub fn size(&self, pending: bool) -> (size: u128)
+    pub fn subpool_size(&self, pending: bool) -> (size: u128)
         requires
             self.wf(),
         ensures
-            size == self@.size(pending),
+            size == self@.subpool_size(pending),
     {
         proof {
             let part = part(self@, pending);
@@ -2267,11 +2258,11 @@ impl<T> IndexedPool<T> {
     }
 
     /// How many transactions name the authority.
-    pub fn authority_len(&self, authority: &Address) -> (len: usize)
+    fn authority_len(&self, authority: &Address) -> (len: usize)
         requires
             self.wf(),
         ensures
-            len == self@.authority_len(*authority),
+            len == self@.named_by(*authority).len(),
     {
         proof {
             let pending = named_by(part(self@, true), *authority);

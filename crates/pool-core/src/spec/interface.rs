@@ -10,7 +10,7 @@ use crate::{
     pool::IndexedPool,
     spec::{results::*, rules::*},
 };
-use alloy_primitives::{Address, B256};
+use alloy_primitives::B256;
 use std::sync::Arc;
 use vstd::prelude::*;
 
@@ -127,15 +127,6 @@ impl<T> PoolCore<T> {
         self.inner.get_by_hash(hash)
     }
 
-    pub fn get_expiring(&self, slot: &B256) -> (stored: Option<&Arc<PooledTx<T>>>)
-        requires
-            self.wf(),
-        ensures
-            stored.deep_view() == self@.get_expiring(*slot),
-    {
-        self.inner.get_expiring(slot)
-    }
-
     pub fn get(&self, lane: NonceId, nonce: u64) -> (stored: Option<&Arc<PooledTx<T>>>)
         requires
             self.wf(),
@@ -174,33 +165,24 @@ impl<T> PoolCore<T> {
     }
 
     /// How many transactions are pending, or queued.
-    pub fn len(&self, pending: bool) -> (len: usize)
+    pub fn subpool_len(&self, pending: bool) -> (len: usize)
         requires
             self.wf(),
         ensures
-            len == self@.len(pending),
+            len == self@.subpool_len(pending),
     {
-        self.inner.len(pending)
+        self.inner.subpool_len(pending)
     }
 
-    pub fn size(&self, pending: bool) -> (size: u128)
+    pub fn subpool_size(&self, pending: bool) -> (size: u128)
         requires
             self.wf(),
         ensures
-            size == self@.size(pending),
+            size == self@.subpool_size(pending),
     {
-        self.inner.size(pending)
+        self.inner.subpool_size(pending)
     }
 
-    /// How many transactions name the authority.
-    pub fn authority_len(&self, authority: &Address) -> (len: usize)
-        requires
-            self.wf(),
-        ensures
-            len == self@.authority_len(*authority),
-    {
-        self.inner.authority_len(authority)
-    }
 }
 
 /// Hands out the pending transactions, best first.

@@ -228,15 +228,12 @@ impl<T> Pool<T> {
         self.txs.dom().filter(|key: TxKey| self.txs[key].tx.names(authority))
     }
 
-    pub open spec fn authority_len(self, authority: Address) -> nat {
-        self.named_by(authority).len()
-    }
-
-    pub open spec fn len(self, pending: bool) -> nat {
+    pub open spec fn subpool_len(self, pending: bool) -> nat {
         self.subpool(pending).len()
     }
 
-    pub open spec fn size(self, pending: bool) -> nat {
+    /// The in-memory size of its transactions in bytes.
+    pub open spec fn subpool_size(self, pending: bool) -> nat {
         sum(self.subpool(pending), |key: TxKey| self.txs[key].tx.size as nat)
     }
 
@@ -252,13 +249,15 @@ impl<T> Pool<T> {
     pub open spec fn is_over(self, limit: Limit) -> bool {
         match limit {
             Limit::Authority(_) => self.counted(limit).len() > self.limits.max_txs_per_authority,
-            Limit::Queued => self.exceeds(false, self.limits.queued),
-            Limit::Pending => self.exceeds(true, self.limits.pending),
+            Limit::Queued => {
+                ||| self.subpool_len(false) > self.limits.queued.max_txs
+                ||| self.subpool_size(false) > self.limits.queued.max_size
+            },
+            Limit::Pending => {
+                ||| self.subpool_len(true) > self.limits.pending.max_txs
+                ||| self.subpool_size(true) > self.limits.pending.max_size
+            },
         }
-    }
-
-    pub open spec fn exceeds(self, pending: bool, limit: SubPoolLimit) -> bool {
-        self.len(pending) > limit.max_txs || self.size(pending) > limit.max_size
     }
 
     /// Queued transactions go first. Only if none counts towards the limit, pending ones do.
@@ -490,7 +489,7 @@ impl<T> Pool<T> {
                 (after, updated)
             },
             Change::Executed(slot) => {
-                let mined = match self.get_expiring(slot) {
+                let mined = match self.txs.get(TxKey::Expiring(slot)) {
                     Some(stored) => seq![stored],
                     None => seq![],
                 };
@@ -552,10 +551,6 @@ impl<T> Pool<T> {
 impl<T> Pool<T> {
     pub open spec fn get(self, lane: NonceId, nonce: u64) -> Option<PooledTx<T>> {
         self.txs.get(TxKey::Lane(lane, nonce))
-    }
-
-    pub open spec fn get_expiring(self, slot: B256) -> Option<PooledTx<T>> {
-        self.txs.get(TxKey::Expiring(slot))
     }
 
     /// No two transactions have the same hash, see is_consistent.
