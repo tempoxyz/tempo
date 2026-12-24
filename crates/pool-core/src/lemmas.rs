@@ -822,53 +822,6 @@ pub open spec fn is_increasing(nonces: Seq<u64>) -> bool {
     forall|i: int, j: int| 0 <= i < j < nonces.len() ==> nonces[i] < nonces[j]
 }
 
-proof fn lemma_filter_increasing(nonces: Seq<u64>, keep: spec_fn(u64) -> bool)
-    requires
-        is_increasing(nonces),
-    ensures
-        is_increasing(nonces.filter(keep)),
-        forall|n: u64| #[trigger] nonces.filter(keep).contains(n) <==> nonces.contains(n) && keep(n),
-    decreases nonces.len(),
-{
-    reveal(Seq::filter);
-    if nonces.len() > 0 {
-        let rest = nonces.drop_last();
-        let last = nonces.last();
-        lemma_filter_increasing(rest, keep);
-        let before = rest.filter(keep);
-        let after = nonces.filter(keep);
-        assert(after == if keep(last) { before.push(last) } else { before });
-        assert forall|n: u64| #[trigger] nonces.contains(n) <==> rest.contains(n) || n == last by {
-            if rest.contains(n) {
-                assert(nonces[rest.index_of(n)] == n);
-            }
-            if nonces.contains(n) && n != last {
-                assert(rest[nonces.index_of(n)] == n);
-            }
-            assert(nonces[nonces.len() - 1] == last);
-        }
-        assert forall|i: int| 0 <= i < before.len() implies #[trigger] before[i] < last by {
-            assert(before.contains(before[i]));
-            let j = rest.index_of(before[i]);
-            assert(nonces[j] < nonces[nonces.len() - 1]);
-        }
-        assert forall|n: u64| #[trigger] after.contains(n) <==> nonces.contains(n) && keep(n) by {
-            if before.contains(n) {
-                assert(after[before.index_of(n)] == n);
-            }
-            if after.contains(n) {
-                let i = after.index_of(n);
-                if i < before.len() {
-                    assert(before[i] == n);
-                }
-            }
-            if n == last && keep(n) {
-                assert(after[before.len() as int] == n);
-            }
-        }
-    }
-}
-
 proof fn lemma_same_increasing(a: Seq<u64>, b: Seq<u64>)
     requires
         is_increasing(a),
@@ -925,13 +878,8 @@ pub proof fn lemma_lane_txs<T>(pool: Pool<T>, lane: NonceId, condition: spec_fn(
     ensures
         listed == pool.lane_txs(lane, condition),
 {
-    let all = Seq::new(u64::MAX as nat + 1, |n: int| n as u64);
-    let keep = |n: u64| pool.txs.contains_key(TxKey::Lane(lane, n)) && condition(n);
-    assert forall|n: u64| #[trigger] all.contains(n) by {
-        assert(all[n as int] == n);
-    }
-    lemma_filter_increasing(all, keep);
-    lemma_same_increasing(all.filter(keep), nonces);
+    let ours = lemma_listed_nonces(pool, lane, condition);
+    lemma_same_increasing(ours, nonces);
     assert(listed =~= pool.lane_txs(lane, condition));
 }
 
@@ -942,10 +890,8 @@ pub proof fn lemma_same_lane<T>(a: Pool<T>, b: Pool<T>, lane: NonceId, of_a: spe
     ensures
         a.lane_txs(lane, of_a) == b.lane_txs(lane, of_b),
 {
-    let keep_a = |n: u64| a.txs.contains_key(TxKey::Lane(lane, n)) && of_a(n);
-    let keep_b = |n: u64| b.txs.contains_key(TxKey::Lane(lane, n)) && of_b(n);
-    assert(keep_a =~= keep_b);
-    assert(a.lane_txs(lane, of_a) =~= b.lane_txs(lane, of_b));
+    let nonces = lemma_listed_nonces(a, lane, of_a);
+    lemma_lane_txs(b, lane, of_b, a.lane_txs(lane, of_a), nonces);
 }
 
 /// Where the lane has the same transactions for the conditions, it has the same list.
@@ -975,13 +921,40 @@ pub proof fn lemma_listed_nonces<T>(pool: Pool<T>, lane: NonceId, condition: spe
         forall|i: int| 0 <= i < nonces.len() ==> #[trigger] pool.lane_txs(lane, condition)[i] == pool.txs[TxKey::Lane(lane, nonces[i])],
         forall|n: u64| #[trigger] nonces.contains(n) <==> pool.txs.contains_key(TxKey::Lane(lane, n)) && condition(n),
 {
-    let all = Seq::new(u64::MAX as nat + 1, |n: int| n as u64);
-    let keep = |n: u64| pool.txs.contains_key(TxKey::Lane(lane, n)) && condition(n);
-    assert forall|n: u64| #[trigger] all.contains(n) by {
-        assert(all[n as int] == n);
+    let keys = pool.txs.dom().filter(|key: TxKey| key matches TxKey::Lane(l, nonce) && l == lane && condition(nonce));
+    let found = keys.map(|key: TxKey| key->Lane_1);
+    let leq = |a: u64, b: u64| a <= b;
+    let nonces = found.to_sorted_seq(leq);
+    found.lemma_to_seq_to_set_id();
+    found.lemma_to_seq_no_duplicates();
+    found.to_seq().lemma_sort_by_ensures(leq);
+    // Sorting keeps what is in the list, and that nothing is in it twice.
+    let unsorted = found.to_seq();
+    unsorted.to_multiset_ensures();
+    nonces.to_multiset_ensures();
+    unsorted.lemma_multiset_has_no_duplicates();
+    assert forall|n: u64| nonces.to_multiset().contains(n) implies nonces.to_multiset().count(n) == 1 by {
+        assert(unsorted.to_multiset().contains(n));
     }
-    lemma_filter_increasing(all, keep);
-    all.filter(keep)
+    nonces.lemma_multiset_has_no_duplicates_conv();
+    assert forall|n: u64| #[trigger] nonces.contains(n) <==> pool.txs.contains_key(TxKey::Lane(lane, n)) && condition(n) by {
+        assert(nonces.contains(n) <==> nonces.to_multiset().count(n) > 0);
+        assert(unsorted.contains(n) <==> unsorted.to_multiset().count(n) > 0);
+        assert(unsorted.contains(n) <==> unsorted.to_set().contains(n));
+        if pool.txs.contains_key(TxKey::Lane(lane, n)) && condition(n) {
+            assert(keys.contains(TxKey::Lane(lane, n)));
+            assert(TxKey::Lane(lane, n)->Lane_1 == n);
+            assert(found.contains(n));
+        }
+        if found.contains(n) {
+            let key = choose|key: TxKey| #[trigger] keys.contains(key) && key->Lane_1 == n;
+            assert(key == TxKey::Lane(lane, n));
+        }
+    }
+    assert forall|i: int, j: int| 0 <= i < j < nonces.len() implies nonces[i] < nonces[j] by {
+        assert(leq(nonces[i], nonces[j]));
+    }
+    nonces
 }
 
 /// Without the first ones, which are outdated, the list is that of the pool without them.
