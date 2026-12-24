@@ -419,7 +419,7 @@ impl<'a> AccountDelta<'a> {
         )
     }
 
-    fn existence(self) -> Option<(bool, bool)> {
+    pub(super) fn existence(self) -> Option<(bool, bool)> {
         let account = self.0?;
         Self::changed(account.before.is_some(), account.after.is_some())
     }
