@@ -366,6 +366,10 @@ pub(crate) async fn authenticate_token(
     if signature.is_legacy_keychain() {
         return Err(AuthError::InvalidSignature.into());
     }
+    // As for transactions, a signature type is valid only from the hardfork that activates it.
+    if !signature.is_active_at(api.tempo_hardfork()?) {
+        return Err(AuthError::InvalidSignature.into());
+    }
     let caller = signature
         .recover_signer(&token.digest)
         .map_err(|_| AuthError::InvalidSignature)?;
@@ -481,10 +485,21 @@ mod tests {
     use p256::{ecdsa::SigningKey as P256SigningKey, elliptic_curve::rand_core::OsRng};
     use parking_lot::Mutex;
     use std::collections::HashMap;
-    use tempo_contracts::precompiles::account_keychain::IAccountKeychain::{
-        KeyInfo, SignatureType as KeyInfoSignatureType,
+    use tempo_contracts::{
+        TempoHardfork,
+        precompiles::account_keychain::IAccountKeychain::{
+            KeyInfo, SignatureType as KeyInfoSignatureType,
+        },
     };
-    use tempo_primitives::transaction::tt_signature::{KeychainSignature, TempoSignature};
+    use tempo_primitives::{
+        SignatureType,
+        crypto::post_quantum_test_utils,
+        transaction::{
+            ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountSignature,
+            configurable_account_digest,
+            tt_signature::{KeychainSignature, TempoSignature},
+        },
+    };
 
     #[allow(dead_code)]
     mod auth_tokens {
@@ -518,12 +533,21 @@ mod tests {
     const CHAIN_ID: u64 = 99;
     const PORTAL: Address = Address::repeat_byte(0x22);
 
-    #[derive(Default)]
     struct TestApi {
         key_infos: Mutex<HashMap<(Address, Address), KeyInfo>>,
         commitments: Mutex<HashMap<Address, B256>>,
-        /// Whether the zone has not activated configurable accounts yet.
-        before_t14: bool,
+        /// The hardfork active at the zone's latest block.
+        hardfork: TempoHardfork,
+    }
+
+    impl Default for TestApi {
+        fn default() -> Self {
+            Self {
+                key_infos: Mutex::default(),
+                commitments: Mutex::default(),
+                hardfork: TempoHardfork::T15,
+            }
+        }
     }
 
     impl TestApi {
@@ -560,7 +584,7 @@ mod tests {
         }
 
         fn get_config_commitment(&self, account: Address) -> BoxEyreFut<'_, Option<B256>> {
-            let commitment = (!self.before_t14).then(|| {
+            let commitment = self.hardfork.is_t14().then(|| {
                 self.commitments
                     .lock()
                     .get(&account)
@@ -568,6 +592,10 @@ mod tests {
                     .unwrap_or_default()
             });
             Box::pin(async move { Ok(commitment) })
+        }
+
+        fn tempo_hardfork(&self) -> eyre::Result<TempoHardfork> {
+            Ok(self.hardfork)
         }
 
         stub!(block_number);
@@ -873,8 +901,6 @@ mod tests {
     /// authenticates as its root account when it signs the Keychain V2 digest.
     #[tokio::test]
     async fn post_quantum_tokens_authenticate() {
-        use tempo_primitives::{SignatureType, crypto::post_quantum_test_utils};
-
         let root = Address::repeat_byte(0x55);
         let now = now_secs();
         let (fields, digest) = build_token_fields(ZONE_ID, CHAIN_ID, now, now + 600);
@@ -920,6 +946,75 @@ mod tests {
                 err,
                 AuthenticateError::Invalid(AuthError::InvalidSignature)
             ));
+        }
+    }
+
+    /// Post-quantum signatures are inactive before T15 (TIP-1190, TIP-1193) as a root, as an
+    /// access key, and as a configurable account's owner. SLH-DSA is left to `is_active_at`'s own
+    /// tests, as signing with it is slow in debug builds.
+    #[tokio::test]
+    async fn post_quantum_tokens_are_rejected_before_t15() {
+        let signature_type = SignatureType::MlDsa65;
+        let key = post_quantum_test_utils::address(signature_type, 7);
+        let sign = |digest: B256| post_quantum_test_utils::sign(signature_type, 7, &digest);
+        let root = Address::repeat_byte(0x55);
+        let now = now_secs();
+        let (fields, digest) = build_token_fields(ZONE_ID, CHAIN_ID, now, now + 600);
+        let config = ConfigurableAccountConfig {
+            salt: B256::ZERO,
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner {
+                owner: key,
+                weight: 1,
+            }],
+        };
+        let account = config.derive_account().expect("valid configuration");
+        let approval = sign(configurable_account_digest(digest, account, config.version));
+        let mut api = TestApi::with_key_info(
+            root,
+            key,
+            KeyInfo {
+                signatureType: signature_type.into(),
+                keyId: key,
+                expiry: u64::MAX,
+                enforceLimits: false,
+                isRevoked: false,
+            },
+        );
+
+        for (signature, caller) in [
+            (TempoSignature::Primitive(sign(digest)), key),
+            (
+                TempoSignature::Keychain(KeychainSignature::new(
+                    root,
+                    sign(KeychainSignature::signing_hash(digest, root)),
+                )),
+                root,
+            ),
+            (
+                TempoSignature::ConfigurableAccount(
+                    ConfigurableAccountSignature::try_new(account, config, vec![approval])
+                        .expect("valid signature"),
+                ),
+                account,
+            ),
+        ] {
+            let token = build_token_with_signature(signature, &fields);
+            api.hardfork = TempoHardfork::T14;
+            let err = authenticate_token(&token, &test_config(), &api)
+                .await
+                .expect_err("post-quantum signatures are inactive before T15");
+            assert!(matches!(
+                err,
+                AuthenticateError::Invalid(AuthError::InvalidSignature)
+            ));
+
+            api.hardfork = TempoHardfork::T15;
+            let auth = authenticate_token(&token, &test_config(), &api)
+                .await
+                .expect("post-quantum signatures are active from T15");
+            assert_eq!(auth.caller, caller);
         }
     }
 
@@ -1006,7 +1101,7 @@ mod tests {
         );
 
         let before_t14 = TestApi {
-            before_t14: true,
+            hardfork: TempoHardfork::T13,
             ..api(KeyInfoSignatureType::ConfigurableAccount)
         };
         invalid(
@@ -1021,7 +1116,7 @@ mod tests {
         let now = now_secs();
         let (fields, digest) = build_token_fields(ZONE_ID, CHAIN_ID, now, now + 600);
         let api = TestApi {
-            before_t14: true,
+            hardfork: TempoHardfork::T13,
             ..Default::default()
         };
 

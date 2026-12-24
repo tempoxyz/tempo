@@ -67,7 +67,7 @@ use tempo_alloy::{
     rpc::{TempoCallBuilderExt as _, TempoHeaderResponse, TempoTransactionRequest},
 };
 use tempo_chainspec::{
-    TempoHardforks,
+    TempoHardfork, TempoHardforks,
     constants::gas,
     is_valid_native_account,
     spec::{TEMPO_T0_BASE_FEE, TEMPO_T1_BASE_FEE},
@@ -1469,6 +1469,14 @@ where
             .wrap_err("timed out reading the Tempo commitment")??;
             Ok(Some(commitment))
         })
+    }
+
+    fn tempo_hardfork(&self) -> eyre::Result<TempoHardfork> {
+        let provider = self.eth.api.provider();
+        let header = provider
+            .latest_header()?
+            .ok_or_eyre("zone has no latest header")?;
+        Ok(provider.chain_spec().tempo_hardfork_at(header.timestamp()))
     }
 
     fn block_number(&self) -> BoxFut<'_> {
