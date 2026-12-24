@@ -59,7 +59,7 @@ use tempo_payload_types::{
 };
 use tempo_primitives::{TempoHeader, TempoPrimitives, TempoTxEnvelope, TempoTxType};
 use tempo_transaction_pool::{
-    AA2dPool, AA2dPoolConfig, AddressFilter, TempoTransactionPool,
+    AA2dPool, AddressFilter, TempoTransactionPool,
     amm::AmmLiquidityCache,
     delayed_pool::{DEFAULT_DELAYED_MAX_COUNT, DelayedPoolConfig},
     ordering::TempoTipOrdering,
@@ -817,13 +817,7 @@ impl TempoPoolBuilder {
             });
         }
 
-        let aa_2d_config = AA2dPoolConfig {
-            price_bump_config: pool_config.price_bumps,
-            pending_limit: pool_config.pending_limit,
-            queued_limit: pool_config.queued_limit,
-            max_txs_per_authority: pool_config.max_account_slots,
-        };
-        let aa_2d_pool = AA2dPool::new(aa_2d_config);
+        let aa_2d_pool = AA2dPool::new(&pool_config);
         let delayed_pool_config = DelayedPoolConfig {
             max_count: self.delayed_max_count,
             max_txs_per_authority: pool_config.max_account_slots,

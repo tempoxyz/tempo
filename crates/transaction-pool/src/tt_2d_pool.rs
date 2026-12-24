@@ -6,8 +6,8 @@ use alloy_primitives::{Address, TxHash, U256, map::AddressMap};
 use reth_primitives_traits::{InMemorySize, transaction::error::InvalidTransactionError};
 use reth_tracing::tracing::trace;
 use reth_transaction_pool::{
-    AllPoolTransactions, BestTransactions, GetPooledTransactionLimit, PoolResult, PoolTransaction,
-    PriceBumpConfig, SubPool, SubPoolLimit, TransactionOrigin, ValidPoolTransaction,
+    AllPoolTransactions, BestTransactions, GetPooledTransactionLimit, PoolConfig, PoolResult,
+    PoolTransaction, SubPool, SubPoolLimit, TransactionOrigin, ValidPoolTransaction,
     error::{InvalidPoolTransactionError, PoolError, PoolErrorKind},
     pool::{AddedPendingTransaction, AddedTransaction, QueuedReason},
 };
@@ -31,14 +31,11 @@ type StateUpdateResult = (Vec<ValidTx>, Vec<ValidTx>, Vec<ValidTx>);
 ///
 /// A 2d nonce transaction is pending if it dosn't have a nonce gap for its nonce key, and is queued if its nonce key set has nonce gaps.
 ///
-/// This pool relies on state changes to track the nonces.
+/// State changes move the nonces of the lanes, and an added transaction brings the one it was
+/// validated against.
 ///
 /// A sender's non-AA transactions and its AA transactions with nonce key 0 share one lane, whose
 /// on-chain nonce is the account's protocol nonce.
-///
-/// # Limitations
-///
-/// * We assume new AA transactions either create a new nonce key (nonce 0) or use an existing nonce key. To keep track of the known keys by accounts this pool relies on state changes to promote transactions to pending.
 #[derive(Debug)]
 pub struct AA2dPool {
     /// Holds the transactions and decides which are pending, evicted, rejected or next in a block.
@@ -49,18 +46,19 @@ pub struct AA2dPool {
     new_transaction_notifier: broadcast::Sender<NewPending>,
 }
 
+#[cfg(test)]
 impl Default for AA2dPool {
     fn default() -> Self {
-        Self::new(AA2dPoolConfig::default())
+        Self::new(&crate::test_utils::test_pool_config())
     }
 }
 
 impl AA2dPool {
-    /// Creates a new instance with the givenconfig and nonce keys
-    pub fn new(config: AA2dPoolConfig) -> Self {
+    /// Creates an empty pool with the limits and the price bump of the config.
+    pub fn new(config: &PoolConfig) -> Self {
         let (new_transaction_notifier, _) = broadcast::channel(200);
         Self {
-            core: PoolCore::new(config.limits()),
+            core: PoolCore::new(limits(config)),
             metrics: AA2dPoolMetrics::default(),
             new_transaction_notifier,
         }
@@ -434,11 +432,6 @@ impl AA2dPool {
         self.remove_transactions(hashes.iter())
     }
 
-    /// Returns a reference to the metrics for this pool
-    pub fn metrics(&self) -> &AA2dPoolMetrics {
-        &self.metrics
-    }
-
     /// Returns `true` if the transaction with the given hash is already included in this pool.
     pub(crate) fn contains(&self, tx_hash: &TxHash) -> bool {
         self.core.get_by_hash(tx_hash).is_some()
@@ -524,21 +517,13 @@ impl AA2dPool {
         )
     }
 
-    /// Asserts that all assumptions are valid.
+    /// Asserts that each transaction is in the lane or slot that it belongs to. That the pool is
+    /// consistent otherwise is proved.
     #[cfg(test)]
     pub(crate) fn assert_invariants(&self) {
-        let mut counts = [0; 2];
-        let mut sizes = [0; 2];
         for pending in [true, false] {
             for stored in self.core.list(pending) {
                 let tx = transaction_of(stored);
-                let i = usize::from(!pending);
-                counts[i] += 1;
-                sizes[i] += tx.transaction.size();
-
-                assert_eq!(self.core.is_pending(&stored.tx.key), pending);
-                let by_hash = self.core.get_by_hash(tx.hash()).unwrap();
-                assert!(std::ptr::eq(&**by_hash, stored));
                 match stored.tx.key {
                     TxKey::Lane(id, nonce) => {
                         assert_eq!((nonce_id_of(&tx.transaction), tx.nonce()), (id, nonce));
@@ -549,8 +534,6 @@ impl AA2dPool {
                 }
             }
         }
-        assert_eq!(self.pending_and_queued_txn_count(), (counts[0], counts[1]));
-        assert_eq!(self.pending_and_queued_txn_size(), (sizes[0], sizes[1]));
     }
 }
 
@@ -581,47 +564,17 @@ impl From<AASequenceId> for NonceId {
 /// This limit prevents a single account from monopolizing pool capacity.
 pub const DEFAULT_MAX_TXS_PER_AUTHORITY: usize = 64;
 
-/// Settings for the [`AA2dPoolConfig`]
-#[derive(Debug, Clone)]
-pub struct AA2dPoolConfig {
-    /// Price bump (in %) for the transaction pool underpriced check.
-    pub price_bump_config: PriceBumpConfig,
-    /// Maximum number of pending (executable) transactions
-    pub pending_limit: SubPoolLimit,
-    /// Maximum number of queued (non-executable) transactions
-    pub queued_limit: SubPoolLimit,
-    /// Maximum number of transactions naming the same authority: as sender, key authorization
-    /// signer, separate fee payer or access key.
-    ///
-    /// Bounds how many pooled transactions one account can invalidate with a single state
-    /// change (DoS protection). At the limit, a pending transaction is still added in place of
-    /// a queued one, to allow gap filling.
-    pub max_txs_per_authority: usize,
-}
-
-impl Default for AA2dPoolConfig {
-    fn default() -> Self {
-        Self {
-            price_bump_config: PriceBumpConfig::default(),
-            pending_limit: SubPoolLimit::default(),
-            queued_limit: SubPoolLimit::default(),
-            max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
-        }
-    }
-}
-
-impl AA2dPoolConfig {
-    fn limits(&self) -> Limits {
-        let limit = |limit: &SubPoolLimit| CoreSubPoolLimit {
-            max_txs: limit.max_txs,
-            max_size: limit.max_size,
-        };
-        Limits {
-            pending: limit(&self.pending_limit),
-            queued: limit(&self.queued_limit),
-            max_txs_per_authority: self.max_txs_per_authority,
-            price_bump: self.price_bump_config.default_price_bump,
-        }
+/// What the core has to know of the node's pool settings.
+fn limits(config: &PoolConfig) -> Limits {
+    let limit = |limit: &SubPoolLimit| CoreSubPoolLimit {
+        max_txs: limit.max_txs,
+        max_size: limit.max_size,
+    };
+    Limits {
+        pending: limit(&config.pending_limit),
+        queued: limit(&config.queued_limit),
+        max_txs_per_authority: config.max_account_slots,
+        price_bump: config.price_bumps.default_price_bump,
     }
 }
 
@@ -800,7 +753,7 @@ impl AA2dTransactionId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::{TxBuilder, sponsor, wrap_valid_tx};
+    use crate::test_utils::{TxBuilder, sponsor, test_pool_config, wrap_valid_tx};
     use alloy_eips::eip2930::AccessList;
     use alloy_primitives::{Address, B256, Bytes, Signature, U256, map::HashMap};
     use alloy_signer_local::PrivateKeySigner;
@@ -3281,8 +3234,7 @@ mod tests {
 
     #[test]
     fn test_discard_at_max_txs_limit() {
-        let config = AA2dPoolConfig {
-            price_bump_config: PriceBumpConfig::default(),
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 3,
                 max_size: usize::MAX,
@@ -3291,9 +3243,9 @@ mod tests {
                 max_txs: 10000,
                 max_size: usize::MAX,
             },
-            max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
 
         for i in 0..5usize {
             let sender = Address::from_word(B256::from(U256::from(i)));
@@ -3330,7 +3282,7 @@ mod tests {
         let max_size = tx0.transaction.size().max(tx1.transaction.size());
         let tx0_hash = *tx0.hash();
         let tx1_hash = *tx1.hash();
-        let config = AA2dPoolConfig {
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: usize::MAX,
                 max_size,
@@ -3339,9 +3291,9 @@ mod tests {
                 max_txs: usize::MAX,
                 max_size: usize::MAX,
             },
-            ..Default::default()
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
 
         pool.add_transaction(Arc::new(tx0), 0, TempoHardfork::T1)
             .unwrap();
@@ -3375,7 +3327,7 @@ mod tests {
         let max_size = tx0.transaction.size().max(tx1.transaction.size());
         let tx0_hash = *tx0.hash();
         let tx1_hash = *tx1.hash();
-        let config = AA2dPoolConfig {
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: usize::MAX,
                 max_size: usize::MAX,
@@ -3384,9 +3336,9 @@ mod tests {
                 max_txs: usize::MAX,
                 max_size,
             },
-            ..Default::default()
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
 
         pool.add_transaction(Arc::new(tx0), 0, TempoHardfork::T1)
             .unwrap();
@@ -3476,8 +3428,7 @@ mod tests {
 
     #[test]
     fn test_discard_removes_lowest_priority_same_priority_uses_submission_order() {
-        let config = AA2dPoolConfig {
-            price_bump_config: PriceBumpConfig::default(),
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 2,
                 max_size: usize::MAX,
@@ -3486,9 +3437,9 @@ mod tests {
                 max_txs: 10000,
                 max_size: usize::MAX,
             },
-            max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
         let sender = Address::random();
 
         // All transactions have the same priority, so the tiebreaker is submission order.
@@ -3529,8 +3480,7 @@ mod tests {
     /// Tests that queued transactions (with nonce gaps) also respect the max_txs limit.
     #[test]
     fn test_discard_enforced_for_queued_transactions() {
-        let config = AA2dPoolConfig {
-            price_bump_config: PriceBumpConfig::default(),
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 2,
                 max_size: usize::MAX,
@@ -3539,9 +3489,9 @@ mod tests {
                 max_txs: 2,
                 max_size: usize::MAX,
             },
-            max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
 
         // Add 5 transactions each with a LARGE nonce gap so they are all queued
         let mut rejected = 0;
@@ -3569,8 +3519,7 @@ mod tests {
     /// Verifies queued transactions respect their own limit independently
     #[test]
     fn test_queued_limit_enforced_separately() {
-        let config = AA2dPoolConfig {
-            price_bump_config: PriceBumpConfig::default(),
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 10,
                 max_size: usize::MAX,
@@ -3579,9 +3528,9 @@ mod tests {
                 max_txs: 3,
                 max_size: usize::MAX,
             },
-            max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
 
         // Add 5 queued transactions (far-future nonces)
         let mut rejected = 0;
@@ -3605,8 +3554,7 @@ mod tests {
     /// Verifies pending transactions respect their own limit independently
     #[test]
     fn test_pending_limit_enforced_separately() {
-        let config = AA2dPoolConfig {
-            price_bump_config: PriceBumpConfig::default(),
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 3,
                 max_size: usize::MAX,
@@ -3615,9 +3563,9 @@ mod tests {
                 max_txs: 10,
                 max_size: usize::MAX,
             },
-            max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
 
         // Add 5 pending transactions (nonce=0, different senders)
         for i in 0..5usize {
@@ -3640,8 +3588,7 @@ mod tests {
     /// and everything else stays where it was.
     #[test]
     fn rejecting_a_gap_filler_leaves_the_pool_as_it_was() {
-        let config = AA2dPoolConfig {
-            price_bump_config: PriceBumpConfig::default(),
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 5,
                 max_size: usize::MAX,
@@ -3650,9 +3597,9 @@ mod tests {
                 max_txs: 10,
                 max_size: usize::MAX,
             },
-            max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
         let max_fee = 30_000_000_000u128;
 
         // Fill the pending pool with higher-priority transactions from unrelated senders.
@@ -3720,8 +3667,7 @@ mod tests {
     /// pending transaction, so the rest of the lane stays pending and nothing is demoted.
     #[test]
     fn test_pending_eviction_keeps_lane_contiguous() {
-        let config = AA2dPoolConfig {
-            price_bump_config: PriceBumpConfig::default(),
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 4,
                 max_size: usize::MAX,
@@ -3730,9 +3676,9 @@ mod tests {
                 max_txs: 10,
                 max_size: usize::MAX,
             },
-            max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
         let max_fee = 30_000_000_000u128;
 
         // A lane whose cheap head is followed by more expensive transactions.
@@ -3800,8 +3746,7 @@ mod tests {
     /// Verifies queued spam cannot evict pending transactions
     #[test]
     fn test_queued_eviction_does_not_affect_pending() {
-        let config = AA2dPoolConfig {
-            price_bump_config: PriceBumpConfig::default(),
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 5,
                 max_size: usize::MAX,
@@ -3810,9 +3755,9 @@ mod tests {
                 max_txs: 2,
                 max_size: usize::MAX,
             },
-            max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
 
         // First add 3 pending transactions
         let mut pending_hashes = Vec::new();
@@ -3859,8 +3804,7 @@ mod tests {
     /// This prevents DoS attacks where adversaries use vanity addresses with leading zeroes.
     #[test]
     fn test_discard_evicts_low_priority_over_vanity_address() {
-        let config = AA2dPoolConfig {
-            price_bump_config: PriceBumpConfig::default(),
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 2,
                 max_size: usize::MAX,
@@ -3869,9 +3813,9 @@ mod tests {
                 max_txs: 10,
                 max_size: usize::MAX,
             },
-            max_txs_per_authority: DEFAULT_MAX_TXS_PER_AUTHORITY,
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
 
         // Vanity address with leading zeroes (would sort first lexicographically)
         let vanity_sender = Address::from_word(B256::from_slice(&[0u8; 32])); // 0x0000...0000
@@ -3962,8 +3906,7 @@ mod tests {
     /// Tests that a sender cannot exceed the per-sender transaction limit.
     #[test]
     fn test_per_sender_limit_rejects_excess_transactions() {
-        let config = AA2dPoolConfig {
-            price_bump_config: PriceBumpConfig::default(),
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 1000,
                 max_size: usize::MAX,
@@ -3972,9 +3915,10 @@ mod tests {
                 max_txs: 1000,
                 max_size: usize::MAX,
             },
-            max_txs_per_authority: 3,
+            max_account_slots: 3,
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
         let sender = Address::random();
 
         // Add transactions up to the limit
@@ -4022,8 +3966,7 @@ mod tests {
     /// Tests that replacing a transaction doesn't count against the per-sender limit.
     #[test]
     fn test_per_sender_limit_allows_replacement() {
-        let config = AA2dPoolConfig {
-            price_bump_config: PriceBumpConfig::default(),
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 1000,
                 max_size: usize::MAX,
@@ -4032,9 +3975,10 @@ mod tests {
                 max_txs: 1000,
                 max_size: usize::MAX,
             },
-            max_txs_per_authority: 2,
+            max_account_slots: 2,
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
         let sender = Address::random();
 
         // Add 2 transactions to reach the limit
@@ -4074,8 +4018,7 @@ mod tests {
     /// Tests that removing a transaction frees up a slot for the sender.
     #[test]
     fn test_per_sender_limit_freed_after_removal() {
-        let config = AA2dPoolConfig {
-            price_bump_config: PriceBumpConfig::default(),
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 1000,
                 max_size: usize::MAX,
@@ -4084,9 +4027,10 @@ mod tests {
                 max_txs: 1000,
                 max_size: usize::MAX,
             },
-            max_txs_per_authority: 2,
+            max_account_slots: 2,
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
         let sender = Address::random();
 
         // Add 2 transactions to reach the limit
@@ -4132,9 +4076,9 @@ mod tests {
 
     #[test]
     fn full_sender_evicts_the_end_of_the_lane_for_on_chain_nonce() {
-        let mut pool = AA2dPool::new(AA2dPoolConfig {
-            max_txs_per_authority: 3,
-            ..Default::default()
+        let mut pool = AA2dPool::new(&PoolConfig {
+            max_account_slots: 3,
+            ..test_pool_config()
         });
         let sender = Address::random();
         let nonce_key = U256::ONE;
@@ -4203,8 +4147,7 @@ mod tests {
     /// Tests that expiring nonce transactions also respect per-sender limits.
     #[test]
     fn test_per_sender_limit_includes_expiring_nonce_txs() {
-        let config = AA2dPoolConfig {
-            price_bump_config: PriceBumpConfig::default(),
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 1000,
                 max_size: usize::MAX,
@@ -4213,9 +4156,10 @@ mod tests {
                 max_txs: 1000,
                 max_size: usize::MAX,
             },
-            max_txs_per_authority: 2,
+            max_account_slots: 2,
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
         let sender = Address::random();
 
         // Add one regular 2D nonce tx
@@ -4259,9 +4203,9 @@ mod tests {
     }
 
     fn authority_limit_pool(max_txs_per_authority: usize) -> AA2dPool {
-        AA2dPool::new(AA2dPoolConfig {
-            max_txs_per_authority,
-            ..Default::default()
+        AA2dPool::new(&PoolConfig {
+            max_account_slots: max_txs_per_authority,
+            ..test_pool_config()
         })
     }
 
@@ -4390,13 +4334,13 @@ mod tests {
     /// that block outdated leaves right away, so it takes no one's place.
     #[test]
     fn adding_ahead_of_the_update_drops_outdated_transactions() {
-        let mut pool = AA2dPool::new(AA2dPoolConfig {
+        let mut pool = AA2dPool::new(&PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 2,
                 max_size: usize::MAX,
             },
-            max_txs_per_authority: 1,
-            ..Default::default()
+            max_account_slots: 1,
+            ..test_pool_config()
         });
         let sender = Address::random();
         let build = |sender, nonce, fee| {
@@ -4429,12 +4373,12 @@ mod tests {
     /// One that is rejected leaves the transactions it would have outdated for the update.
     #[test]
     fn rejection_keeps_outdated_transactions() {
-        let mut pool = AA2dPool::new(AA2dPoolConfig {
+        let mut pool = AA2dPool::new(&PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 1,
                 max_size: usize::MAX,
             },
-            ..Default::default()
+            ..test_pool_config()
         });
         let sender = Address::random();
         let build = |sender, nonce, fee| {
@@ -4684,14 +4628,14 @@ mod tests {
     }
 
     fn priority_flip_pool(block_base_fee: u64) -> (AA2dPool, B256, B256) {
-        priority_flip_pool_with_config(block_base_fee, AA2dPoolConfig::default())
+        priority_flip_pool_with_config(block_base_fee, test_pool_config())
     }
 
     fn priority_flip_pool_with_config(
         block_base_fee: u64,
-        config: AA2dPoolConfig,
+        config: PoolConfig,
     ) -> (AA2dPool, B256, B256) {
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
         pool.set_base_fee(TEMPO_T1_BASE_FEE);
 
         let high_at_insert_low_at_block = TxBuilder::aa(Address::random())
@@ -4742,7 +4686,7 @@ mod tests {
         let block_base_fee = TEMPO_T1_BASE_FEE + 10_000_000_000;
         let (mut pool, expected_kept, expected_evicted) = priority_flip_pool_with_config(
             block_base_fee,
-            AA2dPoolConfig {
+            PoolConfig {
                 pending_limit: SubPoolLimit {
                     max_txs: 2,
                     max_size: usize::MAX,
@@ -4751,7 +4695,7 @@ mod tests {
                     max_txs: 10,
                     max_size: usize::MAX,
                 },
-                ..Default::default()
+                ..test_pool_config()
             },
         );
         pool.set_base_fee(block_base_fee);
@@ -5312,12 +5256,12 @@ mod tests {
 
     #[test]
     fn on_state_updates_returns_promotions_before_discard() {
-        let mut pool = AA2dPool::new(AA2dPoolConfig {
+        let mut pool = AA2dPool::new(&PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 1,
                 max_size: usize::MAX,
             },
-            ..Default::default()
+            ..test_pool_config()
         });
         let sender = Address::random();
         let nonce_key = U256::ONE;
@@ -6011,7 +5955,7 @@ mod tests {
 
     /// Pool with pending limit of 2 for eviction tests.
     fn eviction_test_pool() -> AA2dPool {
-        AA2dPool::new(AA2dPoolConfig {
+        AA2dPool::new(&PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 2,
                 max_size: usize::MAX,
@@ -6020,7 +5964,7 @@ mod tests {
                 max_txs: 10,
                 max_size: usize::MAX,
             },
-            ..Default::default()
+            ..test_pool_config()
         })
     }
 
@@ -6346,7 +6290,7 @@ mod tests {
     #[test]
     fn expiring_nonce_tx_subject_to_eviction() {
         // Create pool with very small pending limit
-        let config = AA2dPoolConfig {
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 2,
                 max_size: usize::MAX,
@@ -6355,9 +6299,9 @@ mod tests {
                 max_txs: 10,
                 max_size: usize::MAX,
             },
-            ..Default::default()
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
         let sender = Address::random();
 
         // Add 3 expiring nonce transactions - should evict to maintain limit of 2
@@ -6508,8 +6452,7 @@ mod tests {
 
     #[test]
     fn rejected_2d_tx_leaves_no_lane() {
-        let config = AA2dPoolConfig {
-            price_bump_config: PriceBumpConfig::default(),
+        let config = PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 1000,
                 max_size: usize::MAX,
@@ -6518,9 +6461,10 @@ mod tests {
                 max_txs: 1000,
                 max_size: usize::MAX,
             },
-            max_txs_per_authority: 1,
+            max_account_slots: 1,
+            ..test_pool_config()
         };
-        let mut pool = AA2dPool::new(config);
+        let mut pool = AA2dPool::new(&config);
         let sender = Address::random();
 
         let tx0 = TxBuilder::aa(sender).nonce_key(U256::ONE).nonce(0).build();

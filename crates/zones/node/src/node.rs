@@ -86,7 +86,7 @@ use tempo_primitives::{
     self as primitives, TempoHeader, TempoPrimitives, TempoTxEnvelope, TempoTxType,
 };
 use tempo_transaction_pool::{
-    AA2dPool, AA2dPoolConfig, TempoTransactionPool, TempoTransactionPoolExt,
+    AA2dPool, TempoTransactionPool, TempoTransactionPoolExt,
     amm::AmmLiquidityCache,
     delayed_pool::DelayedPoolConfig,
     ordering::TempoTipOrdering,
@@ -2037,13 +2037,7 @@ where
         let validator =
             TransactionValidationTaskExecutor::spawn(validator, &task_executor, additional_tasks);
 
-        let aa_2d_config = AA2dPoolConfig {
-            price_bump_config: pool_config.price_bumps,
-            pending_limit: pool_config.pending_limit,
-            queued_limit: pool_config.queued_limit,
-            max_txs_per_authority: pool_config.max_account_slots,
-        };
-        let aa_2d_pool = AA2dPool::new(aa_2d_config);
+        let aa_2d_pool = AA2dPool::new(&pool_config);
         let amm_liquidity_cache = AmmLiquidityCache::new(ctx.provider())?;
 
         let validator = validator.map(|v| {

@@ -1779,9 +1779,8 @@ mod tests {
     }
 
     use crate::{
-        test_utils::{MockProviderStorageExt, TxBuilder, wrap_valid_tx},
+        test_utils::{MockProviderStorageExt, TxBuilder, test_pool_config, wrap_valid_tx},
         transaction::KeychainSubject,
-        tt_2d_pool::AA2dPoolConfig,
     };
     use alloy_consensus::Header;
     use alloy_primitives::{Signature, U256, address, uint};
@@ -1979,7 +1978,7 @@ mod tests {
             InMemoryBlobStore::default(),
             PoolConfig::default(),
         );
-        TempoTransactionPool::new(reth_pool, AA2dPool::new(Default::default()))
+        TempoTransactionPool::new(reth_pool, AA2dPool::default())
     }
 
     fn add_validated(
@@ -3170,7 +3169,7 @@ mod tests {
             InMemoryBlobStore::default(),
             PoolConfig::default(),
         );
-        let pool = TempoTransactionPool::new(reth_pool, AA2dPool::new(Default::default()));
+        let pool = TempoTransactionPool::new(reth_pool, AA2dPool::default());
 
         let validated = TransactionValidationOutcome::Valid {
             balance: *pooled.cost(),
@@ -3770,12 +3769,12 @@ mod tests {
     #[test]
     fn aa_2d_queued_eviction_rejects_self_or_emits_discarded() {
         let pool = create_test_pool(create_provider_with_tip());
-        *pool.aa_2d_pool.write() = AA2dPool::new(AA2dPoolConfig {
+        *pool.aa_2d_pool.write() = AA2dPool::new(&PoolConfig {
             queued_limit: SubPoolLimit {
                 max_txs: 1,
                 max_size: usize::MAX,
             },
-            ..Default::default()
+            ..test_pool_config()
         });
         let mut events = pool.all_transactions_event_listener();
         let add_queued = |priority_fee| {
@@ -3806,12 +3805,12 @@ mod tests {
     #[test]
     fn aa_2d_removal_evicts_what_it_leaves_queued_over_the_limit() {
         let pool = create_test_pool(create_provider_with_tip());
-        *pool.aa_2d_pool.write() = AA2dPool::new(AA2dPoolConfig {
+        *pool.aa_2d_pool.write() = AA2dPool::new(&PoolConfig {
             queued_limit: SubPoolLimit {
                 max_txs: 1,
                 max_size: usize::MAX,
             },
-            ..Default::default()
+            ..test_pool_config()
         });
         let removals: [fn(&TestPool, TxHash) -> Vec<_>; 2] = [
             |pool, hash| pool.remove_transactions(vec![hash]),
@@ -3851,12 +3850,12 @@ mod tests {
     #[test]
     fn aa_2d_promoted_then_evicted_transaction_ends_discarded() {
         let pool = create_test_pool(create_provider_with_tip());
-        *pool.aa_2d_pool.write() = AA2dPool::new(AA2dPoolConfig {
+        *pool.aa_2d_pool.write() = AA2dPool::new(&PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 1,
                 max_size: usize::MAX,
             },
-            ..Default::default()
+            ..test_pool_config()
         });
         let mut events = pool.all_transactions_event_listener();
         let sender = Address::random();
@@ -3898,12 +3897,12 @@ mod tests {
         let lane_tx = TxBuilder::aa(sender).nonce_key(U256::ONE).nonce(1);
         let replaced = lane_tx.clone().build();
         let pool = create_test_pool(create_provider_with_tip());
-        *pool.aa_2d_pool.write() = AA2dPool::new(AA2dPoolConfig {
+        *pool.aa_2d_pool.write() = AA2dPool::new(&PoolConfig {
             queued_limit: SubPoolLimit {
                 max_txs: usize::MAX,
                 max_size: replaced.size(),
             },
-            ..Default::default()
+            ..test_pool_config()
         });
         let mut events = pool.all_transactions_event_listener();
 
@@ -4048,7 +4047,7 @@ mod tests {
                 InMemoryBlobStore::default(),
                 PoolConfig::default(),
             ),
-            AA2dPool::new(Default::default()),
+            AA2dPool::default(),
         )
         .with_delayed_pool_config(delayed_config);
         set_tip(&pool, tip);
