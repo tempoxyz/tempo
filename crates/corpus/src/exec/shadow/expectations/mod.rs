@@ -6,7 +6,7 @@
 use super::{
     Arms, Boundary, Evidence, ObservedTx, ReplayOutcome, TxEvidence,
     analysis::{Field, FieldKind},
-    fees::{PostTxFee, fee_hook_slot_change, post_tx_fee},
+    fees::{PostTxFee, fee_hook_slot_change, fee_hooks_slot_change, post_tx_fee},
 };
 use crate::types::{OUTCOME_STATUS_FAILED, OUTCOME_STATUS_SUCCESS};
 use alloy_consensus::Transaction as _;
@@ -198,6 +198,7 @@ impl TransactionResultExpectation {
         {
             return None;
         }
+        let sender = ctx.sender?;
         // Always check reverted-arm logs so leaked logs matching the succeeded arm are not hidden
         // when normalized fee log hashes agree.
         let pre = if let Some(nonce_key) = tx
@@ -207,7 +208,7 @@ impl TransactionResultExpectation {
             Some(Log {
                 address: NONCE_PRECOMPILE_ADDRESS,
                 data: INonce::NonceIncremented {
-                    account: ctx.sender?,
+                    account: sender,
                     nonceKey: nonce_key,
                     newNonce: tx.nonce().checked_add(1)?,
                 }
@@ -232,49 +233,61 @@ impl TransactionResultExpectation {
         if !logs_ok || succeeded.receipt_logs.get(..pre.len()) != Some(pre) {
             return None;
         }
+        let configurable_account = tx.as_aa().and_then(|aa| {
+            let sig = aa.signature();
+            sig.as_configurable_account()
+                .or_else(|| {
+                    sig.as_keychain()
+                        .and_then(|k| k.signature.as_configurable_account())
+                })
+                .map(|sig| sig.account())
+        });
+        // Always check reverted-arm state so leaked writes matching the succeeded arm are not
+        // hidden when both arms produce the same net change.
+        let failed_state_ok = failed.changes.0.iter().all(|(&addr, change)| {
+            let acc = failed.changes.account(addr);
+            !change.storage_reset
+                && acc.info(|i| i.balance).is_none()
+                && (addr == sender || acc.info(|i| i.nonce).is_none())
+                && (addr == sender
+                    || configurable_account == Some(addr)
+                    || acc.existence().is_none())
+                && (configurable_account == Some(addr)
+                    || (acc.info(|i| i.code_hash).is_none()
+                        && acc.info(|i| i.extension.clone()).is_none()))
+                && change.storage.keys().all(|&slot| {
+                    let Some(net) = acc.storage(slot) else {
+                        return true;
+                    };
+                    matches!(
+                        addr,
+                        NONCE_PRECOMPILE_ADDRESS | CONFIGURABLE_ACCOUNT_ADDRESS
+                    ) || fee_hooks_slot_change(&failed.actions, addr, slot) == Some(net)
+                })
+        });
+        if !failed_state_ok {
+            return None;
+        }
         let address = match field.kind {
             FieldKind::Outcome | FieldKind::Output | FieldKind::ReceiptLogs => return Some(()),
             FieldKind::Execution => return None,
             _ => field.address?,
         };
-        if (field.kind == FieldKind::Nonce && address == ctx.sender?)
-            || (field.kind == FieldKind::Storage
-                && matches!(
-                    address,
-                    NONCE_PRECOMPILE_ADDRESS | CONFIGURABLE_ACCOUNT_ADDRESS
-                ))
-            || (matches!(
-                field.kind,
-                FieldKind::Existence | FieldKind::Code | FieldKind::Extension
-            ) && tx.as_aa().is_some_and(|aa| {
-                let sig = aa.signature();
-                sig.as_configurable_account()
-                    .or_else(|| {
-                        sig.as_keychain()
-                            .and_then(|k| k.signature.as_configurable_account())
-                    })
-                    .is_some_and(|sig| sig.account() == address)
-            }))
-        {
-            return None;
-        }
-        let account = failed.changes.account(address);
-        let unchanged = match field.kind {
-            FieldKind::Existence => account.existence().is_none(),
-            FieldKind::Balance => account.info(|info| info.balance).is_none(),
-            FieldKind::Nonce => account.info(|info| info.nonce).is_none(),
-            FieldKind::Code => account.info(|info| info.code_hash).is_none(),
-            FieldKind::Extension => account.info(|info| info.extension.clone()).is_none(),
-            FieldKind::StorageReset => account.0.is_none_or(|a| !a.storage_reset),
-            FieldKind::Storage => {
-                account.0.is_none_or(|a| !a.storage_reset) && account.storage(field.slot?).is_none()
-            }
+        let excluded = match field.kind {
+            FieldKind::Nonce => address == sender,
+            FieldKind::Existence => address == sender || configurable_account == Some(address),
+            FieldKind::Code | FieldKind::Extension => configurable_account == Some(address),
+            FieldKind::Storage => matches!(
+                address,
+                NONCE_PRECOMPILE_ADDRESS | CONFIGURABLE_ACCOUNT_ADDRESS
+            ),
+            FieldKind::Balance | FieldKind::StorageReset => false,
             FieldKind::Execution
             | FieldKind::Outcome
             | FieldKind::Output
             | FieldKind::ReceiptLogs => unreachable!("handled above"),
         };
-        unchanged.then_some(())
+        (!excluded).then_some(())
     }
 }
 
@@ -1226,6 +1239,7 @@ mod tests {
         );
         let f = field(kind, Some(addr), (kind == Storage).then_some(slot));
         assert!(!accepts_tx(&rule, &ev, &tx, f));
+        assert!(!accepts_tx(&rule, &ev, &tx, field(Outcome, None, None)));
     }
 
     #[test_case(false)]
@@ -1406,23 +1420,89 @@ mod tests {
     }
 
     #[test]
-    fn transaction_result_rejects_leaked_reverted_logs_even_when_normalized_hashes_match() {
+    fn transaction_result_rejects_leaked_reverted_effects_matching_canonical() {
+        let make_block = |tx: &TempoTxEnvelope| {
+            let mut block = Block::default();
+            block.header.inner.base_fee_per_gas = Some(0);
+            block.body.transactions.push(tx.clone());
+            RecoveredBlock::new_unhashed(block, vec![tx.recover_signer().unwrap()])
+        };
+
+        // Reverted shadow arm leaks the same application log as canonical, so normalized hashes match.
         let (rule, mut ev, tx) = tx_result_fixture();
         let shadow_amt = calc_gas_balance_spending(21_200, tx.effective_gas_price(Some(0)));
-        // Reverted shadow arm leaks the same application log as canonical, so normalized log hashes match.
         set_logs(
             shadow(&mut ev),
             vec![Log::empty(), fee_log(Address::ZERO, shadow_amt)],
             post_fee(shadow_amt, 1),
         );
-        let mut block = Block::default();
-        block.header.inner.base_fee_per_gas = Some(0);
-        block.body.transactions.push(tx.clone());
-        let block = RecoveredBlock::new_unhashed(block, vec![tx.recover_signer().unwrap()]);
-
-        let report = Report::analyze(&ev, &[&rule], &block, &BTreeMap::new());
+        let report = Report::analyze(&ev, &[&rule], &make_block(&tx), &BTreeMap::new());
         assert_eq!(report.outcome(&ev), ReplayOutcome::Findings);
         assert_eq!(report.samples[0].1.field.kind, FieldKind::Outcome);
+
+        // Reverted shadow arm leaks the same application storage write as canonical, so no storage diff fires.
+        let (rule, mut ev, tx) = tx_result_fixture();
+        let leaked = changes(
+            Address::repeat_byte(7),
+            AccountChange {
+                storage: [(U256::from(8), (U256::ZERO, U256::ONE))].into(),
+                ..Default::default()
+            },
+        );
+        let TxEvidence::Differs(arms) = &mut ev.txs[0] else {
+            unreachable!();
+        };
+        arms.real.changes = leaked;
+        arms.shadow.changes = changes(
+            Address::repeat_byte(7),
+            AccountChange {
+                storage: [(U256::from(8), (U256::ZERO, U256::ONE))].into(),
+                ..Default::default()
+            },
+        );
+        let report = Report::analyze(&ev, &[&rule], &make_block(&tx), &BTreeMap::new());
+        assert_eq!(report.outcome(&ev), ReplayOutcome::Findings);
+        assert_eq!(report.samples[0].1.field.kind, FieldKind::Outcome);
+
+        // Legitimate reverted-arm sender nonce and fee-hook storage changes still allow acceptance.
+        let (rule, mut ev, tx) = tx_result_fixture();
+        let sender = tx.recover_signer().unwrap();
+        let fee_slot = U256::from(9);
+        let shadow_amt = calc_gas_balance_spending(21_200, tx.effective_gas_price(Some(0)));
+        let s = shadow(&mut ev);
+        s.actions.insert(
+            3,
+            StorageAction::Sstore(Address::ZERO, fee_slot, U256::MAX, U256::MAX - shadow_amt),
+        );
+        s.changes = StepChanges(
+            [
+                (
+                    sender,
+                    AccountChange {
+                        before: Some(AccountInfo::default()),
+                        after: Some(AccountInfo {
+                            nonce: 1,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    Address::ZERO,
+                    AccountChange {
+                        storage: [(fee_slot, (U256::MAX, U256::MAX - shadow_amt))].into(),
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into(),
+        );
+        assert!(accepts_tx(
+            &rule,
+            &ev,
+            &tx,
+            field(FieldKind::Outcome, None, None)
+        ));
     }
     #[test]
     fn only_verified_fee_amount_is_masked_in_ordered_receipt_logs() {

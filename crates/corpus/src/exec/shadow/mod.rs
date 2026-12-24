@@ -303,11 +303,11 @@ impl ObservedTx {
         actions: Vec<StorageAction>,
     ) -> eyre::Result<Self> {
         let receipt: TempoReceipt = alloy_rlp::decode_exact(&record.receipt)?;
-        let target_code_hash = target
-            .map(|target| before.account(&target))
-            .transpose()?
-            .flatten()
-            .map(|account| account.code_hash);
+        // An uncaptured call target means canonical never loaded it, so leave its code hash unknown.
+        let target_code_hash = target.and_then(|target| match before.account(&target) {
+            Ok(Some(account)) => Some(account.code_hash),
+            Ok(None) | Err(Missing(_)) => None,
+        });
         Ok(Self {
             charged_gas: record.outcome.charged_gas,
             receipt_logs_hash: hash_logs(&receipt.logs),
@@ -547,5 +547,36 @@ mod tests {
         let mut swapped = candidate;
         swapped.swap(0, 1);
         assert!(normalized_fee_transfer(&swapped, &candidate_actions).is_none());
+    }
+
+    #[test]
+    fn observed_tx_treats_uncaptured_target_as_unknown_code_hash() {
+        let before = View::new(crate::exec::db::tests::input(&[], &[]));
+        let receipt: TempoReceipt = TempoReceipt {
+            tx_type: tempo_primitives::TempoTxType::Legacy,
+            success: false,
+            cumulative_gas_used: 0,
+            logs: Vec::new(),
+        };
+        let record = Transaction {
+            ordinal: 0,
+            index: 0,
+            hash: [0; 32],
+            before: Vec::new(),
+            after: Vec::new(),
+            outcome: crate::types::Outcome {
+                status: 1,
+                reason: "OutOfGas".into(),
+                created: None,
+                gas: [0; 4],
+                charged_gas: 0,
+                output: None,
+            },
+            receipt: alloy_rlp::encode(receipt),
+            delta: Delta::default(),
+        };
+        let observed =
+            ObservedTx::new(&before, Some(Address::repeat_byte(7)), record, vec![]).unwrap();
+        assert_eq!(observed.target_code_hash, None);
     }
 }

@@ -90,10 +90,19 @@ fn written_slot(action: &StorageAction) -> Option<(Address, U256)> {
     }
 }
 
-/// Derives a slot's entry and exit values from one hook's ordered writes.
-/// Rejects discontinuous writes rather than attributing them to fees.
-pub(super) fn fee_hook_slot_change(
+/// Derives a slot's entry and exit values across all completed fee hooks in `actions`.
+pub(super) fn fee_hooks_slot_change(
     actions: &[StorageAction],
+    address: Address,
+    slot: U256,
+) -> Option<(U256, U256)> {
+    fee_hook_slot_change(fee_hooks(actions).flat_map(|(_, a)| a), address, slot)
+}
+
+/// Derives a slot's entry and exit values from ordered writes.
+/// Rejects discontinuous writes rather than attributing them to fees.
+pub(super) fn fee_hook_slot_change<'a>(
+    actions: impl IntoIterator<Item = &'a StorageAction>,
     address: Address,
     slot: U256,
 ) -> Option<(U256, U256)> {
