@@ -94,12 +94,12 @@ files are strict: unknown fields, kinds or constant names, duplicate ids, an acc
 in one rule, and rules out of fork order or after the candidate are errors.
 
 A check receives existing execution evidence and a changed field descriptor, and either accepts
-the difference or leaves it unexplained. Transaction-result rules match a single call without
-pre-call authorizations, empty outputs, and the configured success/revert flip, always verifying
-that the reverted arm emitted only its expected pre-call 2D-nonce log (if any) and verified fee
-transfer (when charged), and accepting call-scoped state differences only when the reverted arm
-left that field unchanged. The first accepting check owns attribution. Fee-slot provenance alone
-never accepts a difference.
+the difference or leaves it unexplained. Transaction-result rules match a non-expiring single call
+without pre-call authorizations, empty outputs, and the configured success/revert flip, verifying
+that the reverted arm has only the exact pre-call nonce update and verified fee-hook state, and
+emitted only its expected 2D-nonce log (if any) and fee transfer (when charged). Call-scoped state
+differences are accepted only when the reverted arm left that field unchanged. The first accepting
+check owns attribution. Fee-slot provenance alone never accepts a difference.
 
 ## Adding an expectation
 
