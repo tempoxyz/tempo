@@ -32,7 +32,7 @@
     "id": "t15.legacy-withdrawal-selector-revert",
     "fork": "T15",
     "kind": "transaction-result",
-    "target": "zone-portal",
+    "target": "ZONE_PORTAL_PROXY_RUNTIME",
     "selector": "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS",
     "flip": "success-to-revert"
   },

@@ -32,7 +32,7 @@ use tempo_precompiles::{
     tip_fee_manager::amm::compute_amount_out,
     zone_factory::ZONE_PORTAL_PROXY_RUNTIME,
 };
-use tempo_primitives::{TempoAddressExt, TempoTxEnvelope, transaction::calc_gas_balance_spending};
+use tempo_primitives::{TempoTxEnvelope, transaction::calc_gas_balance_spending};
 
 const LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS: [u8; 4] =
     LegacyZonePortal::processWithdrawalsCall::SELECTOR;
@@ -209,19 +209,15 @@ impl TransactionResultExpectation {
         let nonce_key = tx.nonce_key().filter(|key| !key.is_zero());
         let nonce_slot = nonce_key.map(|key| key.mapping_slot(sender.mapping_slot(U256::ZERO)));
         let expected_sender_nonce = nonce_key.is_none().then_some((tx.nonce(), next_nonce));
-        let pre = if let Some(nonce_key) = nonce_key {
-            Some(Log {
-                address: NONCE_PRECOMPILE_ADDRESS,
-                data: INonce::NonceIncremented {
-                    account: sender,
-                    nonceKey: nonce_key,
-                    newNonce: next_nonce,
-                }
-                .encode_log_data(),
-            })
-        } else {
-            None
-        };
+        let pre = nonce_key.map(|nonce_key| Log {
+            address: NONCE_PRECOMPILE_ADDRESS,
+            data: INonce::NonceIncremented {
+                account: sender,
+                nonceKey: nonce_key,
+                newNonce: next_nonce,
+            }
+            .encode_log_data(),
+        });
         let pre = pre.as_slice();
         let price = tx.effective_gas_price(ctx.base_fee);
         let logs_ok = if calc_gas_balance_spending(tx.gas_limit(), price).is_zero() {
@@ -331,20 +327,16 @@ impl TransactionResultExpectation {
 enum TransactionTarget {
     /// A single known contract or precompile address.
     Address(Address),
-    /// Any deployed ZonePortal proxy (u32 zone ID and precomputed proxy runtime hash).
-    ZonePortal(B256),
+    /// Any deployed contract with the given runtime code hash on both arms.
+    Contract(B256),
 }
 
 impl TransactionTarget {
     fn matches(self, target: Address, real: &ObservedTx, shadow: &ObservedTx) -> bool {
         match self {
             Self::Address(expected) => target == expected,
-            Self::ZonePortal(code_hash) => {
-                // The ZoneFactory only allocates u32 zone IDs.
-                target
-                    .zone_portal_id()
-                    .is_some_and(|id| u32::try_from(id).is_ok())
-                    && real.target_code_hash == Some(code_hash)
+            Self::Contract(code_hash) => {
+                real.target_code_hash == Some(code_hash)
                     && shadow.target_code_hash == Some(code_hash)
             }
         }
@@ -353,10 +345,12 @@ impl TransactionTarget {
 
 impl<'de> Deserialize<'de> for TransactionTarget {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match <&str>::deserialize(deserializer)? {
-            "zone-portal" => Ok(Self::ZonePortal(keccak256(ZONE_PORTAL_PROXY_RUNTIME))),
-            name => address(BorrowedStrDeserializer::<D::Error>::new(name)).map(Self::Address),
-        }
+        let name = <&str>::deserialize(deserializer)?;
+        address(BorrowedStrDeserializer::<D::Error>::new(name))
+            .map(Self::Address)
+            .or_else(|_| {
+                runtime(BorrowedStrDeserializer::<D::Error>::new(name)).map(Self::Contract)
+            })
     }
 }
 
@@ -561,6 +555,7 @@ named_constants!(runtime -> B256 = keccak256 {
     T13_ZONE_PORTAL_RUNTIME,
     T14_ZONE_PORTAL_RUNTIME,
     T15_ZONE_PORTAL_RUNTIME,
+    ZONE_PORTAL_PROXY_RUNTIME,
 });
 
 #[cfg(test)]
@@ -579,13 +574,13 @@ mod tests {
     };
     use alloy_consensus::transaction::SignerRecoverable as _;
     use alloy_eips::eip7702::Authorization;
-    use alloy_primitives::{Bytes, Signature, address};
+    use alloy_primitives::{Bytes, Signature};
     use evm2::evm::{AccountExtension, AccountInfo};
     use tempo_contracts::{
         precompiles::{ITIP20, TIP_FEE_MANAGER_ADDRESS, ZONE_VERIFIER_ADDRESS},
         zones::{T13_ZONE_VERIFIER_RUNTIME, ZONE_PORTAL_RUNTIME},
     };
-    use tempo_precompiles::storage::FeeHook;
+    use tempo_precompiles::{storage::FeeHook, zone_factory::portal_address};
     use tempo_primitives::{
         TempoTransaction,
         transaction::{
@@ -972,8 +967,6 @@ mod tests {
         assert!(field.fee_associated);
     }
 
-    const ZONE_PORTAL: Address = address!("0x5AD0000000000000000000000000000000000001");
-
     fn post_fee(charged: U256, log: usize) -> Vec<StorageAction> {
         let max = U256::from(35_212);
         vec![
@@ -1012,7 +1005,7 @@ mod tests {
         TempoTransaction {
             nonce_key: U256::from(nonce_key),
             nonce,
-            ..base_tx(vec![Call::new(ZONE_PORTAL, sel)])
+            ..base_tx(vec![Call::new(portal_address(1), sel)])
         }
         .into_signed(Signature::test_signature().into())
         .into()
@@ -1128,8 +1121,8 @@ mod tests {
         assert!(ctx.verified_fee_log_hashes().is_none());
     }
 
-    #[test_case("zone-portal", "same", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS" => "unknown variant `same`, expected `success-to-revert` or `revert-to-success`")]
-    #[test_case("zone-portal", "success-to-revert", "UNKNOWN" => "unknown constant UNKNOWN")]
+    #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "same", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS" => "unknown variant `same`, expected `success-to-revert` or `revert-to-success`")]
+    #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "success-to-revert", "UNKNOWN" => "unknown constant UNKNOWN")]
     #[test_case("UNKNOWN", "success-to-revert", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS" => "unknown constant UNKNOWN")]
     fn invalid_transaction_result_rule(target: &str, flip: &str, selector: &str) -> String {
         let json = format!(
@@ -1167,7 +1160,7 @@ mod tests {
         assert!(rule.accepts(&pre, &outcome).is_none());
 
         let sel = Bytes::from(LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS);
-        let call = Call::new(ZONE_PORTAL, sel.clone());
+        let call = Call::new(portal_address(1), sel.clone());
         let with_auth = |mut inner: TempoTransaction| -> TempoTxEnvelope {
             inner.calls = vec![call.clone()];
             inner.into_signed(Signature::test_signature().into()).into()
@@ -1183,15 +1176,12 @@ mod tests {
         let key_auth =
             KeyAuthorization::unrestricted(0, SignatureType::Secp256k1, Address::repeat_byte(9))
                 .into_signed(Signature::test_signature());
-        let bad_portal = address!("0x5AD000000000000000000000ffffffffffffffff");
         for bad in [
-            signed_tx(vec![Call::new(Address::repeat_byte(1), sel.clone())]),
-            signed_tx(vec![Call::new(ZONE_PORTAL, Bytes::from([0; 4]))]),
+            signed_tx(vec![Call::new(portal_address(1), Bytes::from([0; 4]))]),
             signed_tx(vec![
                 call.clone(),
                 Call::new(Address::repeat_byte(1), Bytes::new()),
             ]),
-            signed_tx(vec![Call::new(bad_portal, sel)]),
             with_auth(TempoTransaction {
                 tempo_authorization_list: vec![auth],
                 ..base_tx(vec![])
@@ -1204,12 +1194,26 @@ mod tests {
             assert!(!accepts_tx(&rule, &ev, &bad, outcome));
         }
 
-        // ZonePortal requires matching proxy bytecode on both arms, Revert stop reason, and empty outputs.
+        // Contract target matches any address with the configured runtime code hash on both arms.
+        let (_, mut other_ev, _) = tx_result_fixture();
+        let other_addr_tx = signed_tx(vec![Call::new(Address::repeat_byte(1), sel)]);
+        shadow(&mut other_ev).changes =
+            changes(other_addr_tx.recover_signer().unwrap(), nonce_change(0, 1));
+        assert!(accepts_tx(&rule, &other_ev, &other_addr_tx, outcome));
         for hash in [None, Some(B256::ZERO)] {
-            shadow(&mut ev).target_code_hash = hash;
+            let TxEvidence::Differs(arms) = &mut ev.txs[0] else {
+                unreachable!();
+            };
+            arms.real.target_code_hash = hash;
             assert!(!accepts_tx(&rule, &ev, &tx, outcome));
+            let TxEvidence::Differs(arms) = &mut ev.txs[0] else {
+                unreachable!();
+            };
+            arms.real.target_code_hash = Some(keccak256(ZONE_PORTAL_PROXY_RUNTIME));
+            arms.shadow.target_code_hash = hash;
+            assert!(!accepts_tx(&rule, &ev, &tx, outcome));
+            shadow(&mut ev).target_code_hash = Some(keccak256(ZONE_PORTAL_PROXY_RUNTIME));
         }
-        shadow(&mut ev).target_code_hash = Some(keccak256(ZONE_PORTAL_PROXY_RUNTIME));
         shadow(&mut ev).outcome = (OUTCOME_STATUS_FAILED, "OutOfGas".into());
         assert!(!accepts_tx(&rule, &ev, &tx, outcome));
         shadow(&mut ev).outcome = (OUTCOME_STATUS_FAILED, "Revert".into());
@@ -1229,7 +1233,10 @@ mod tests {
             ZONE_PORTAL_IMPL_ADDRESS,
             Bytes::from([1, 2, 3, 4]),
         )]);
-        let bad_tx = signed_tx(vec![Call::new(ZONE_PORTAL, Bytes::from([1, 2, 3, 4]))]);
+        let bad_tx = signed_tx(vec![Call::new(
+            portal_address(1),
+            Bytes::from([1, 2, 3, 4]),
+        )]);
         let sender = ok_tx.recover_signer().unwrap();
         shadow(&mut addr_ev).changes = changes(sender, nonce_change(0, 1));
         assert!(accepts_tx(addr_rule, &addr_ev, &ok_tx, outcome));
@@ -1418,7 +1425,7 @@ mod tests {
             )
             .unwrap();
             let call = Call::new(
-                ZONE_PORTAL,
+                portal_address(1),
                 Bytes::from(LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS),
             );
             let tx = base_tx(vec![call])
