@@ -4,9 +4,11 @@
 //! slots, and fee paths outside these hooks are not tracked.
 
 use alloy_primitives::{Address, U256};
+use tempo_contracts::precompiles::TIP_FEE_MANAGER_ADDRESS;
 use tempo_precompiles::{
-    storage::{FeeHook, StorageAction},
+    storage::{FeeHook, StorageAction, StorageKey},
     tip_fee_manager::amm::{Pool, compute_amount_out},
+    tip20::tip20_slots,
 };
 
 /// The post-transaction fee hook, if it returned, with the pre-transaction charge it settles.
@@ -99,7 +101,7 @@ pub(super) fn fee_hooks_slot_change(
     fee_hook_slot_change(fee_hooks(actions).flat_map(|(_, a)| a), address, slot)
 }
 
-/// Derives the post-transaction fee effect, allowing an unwritten slot only for zero refund.
+/// Allows a missing post-hook write only for zero-refund fee-token balances.
 pub(super) fn post_tx_fee_slot_change(
     fee: &PostTxFee<'_>,
     address: Address,
@@ -113,7 +115,10 @@ pub(super) fn post_tx_fee_slot_change(
     {
         fee_hook_slot_change(fee.actions, address, slot)
     } else {
-        (fee.max == fee.charged).then_some((no_write_value, no_write_value))
+        let balance_slot = address == fee.token
+            && (slot == fee.payer.mapping_slot(tip20_slots::BALANCES)
+                || slot == TIP_FEE_MANAGER_ADDRESS.mapping_slot(tip20_slots::BALANCES));
+        (fee.max == fee.charged && balance_slot).then_some((no_write_value, no_write_value))
     }
 }
 
@@ -200,11 +205,13 @@ mod tests {
     }
 
     #[test]
-    fn missing_post_fee_write_requires_zero_refund() {
+    fn missing_post_fee_write_requires_zero_refund_balance_slot() {
         let actions = [];
+        let payer = Address::repeat_byte(1);
+        let token = Address::repeat_byte(2);
         let fee = |charged| PostTxFee {
-            payer: Address::ZERO,
-            token: Address::ZERO,
+            payer,
+            token,
             max: U256::from(10),
             charged,
             log: 0,
@@ -213,17 +220,35 @@ mod tests {
         assert_eq!(
             post_tx_fee_slot_change(
                 &fee(U256::from(10)),
-                Address::ZERO,
-                U256::ZERO,
+                token,
+                payer.mapping_slot(tip20_slots::BALANCES),
                 U256::from(7)
             ),
             Some((U256::from(7), U256::from(7)))
         );
         assert_eq!(
             post_tx_fee_slot_change(
-                &fee(U256::from(9)),
-                Address::ZERO,
+                &fee(U256::from(10)),
+                token,
+                TIP_FEE_MANAGER_ADDRESS.mapping_slot(tip20_slots::BALANCES),
+                U256::from(7)
+            ),
+            Some((U256::from(7), U256::from(7)))
+        );
+        assert_eq!(
+            post_tx_fee_slot_change(
+                &fee(U256::from(10)),
+                TIP_FEE_MANAGER_ADDRESS,
                 U256::ZERO,
+                U256::from(7)
+            ),
+            None
+        );
+        assert_eq!(
+            post_tx_fee_slot_change(
+                &fee(U256::from(9)),
+                token,
+                payer.mapping_slot(tip20_slots::BALANCES),
                 U256::from(7)
             ),
             None

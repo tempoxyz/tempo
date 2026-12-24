@@ -632,7 +632,7 @@ mod tests {
         precompiles::{ITIP20, TIP_FEE_MANAGER_ADDRESS, ZONE_VERIFIER_ADDRESS},
         zones::{T13_ZONE_VERIFIER_RUNTIME, ZONE_PORTAL_RUNTIME},
     };
-    use tempo_precompiles::{storage::FeeHook, zone_factory::portal_address};
+    use tempo_precompiles::{storage::FeeHook, tip20::tip20_slots, zone_factory::portal_address};
     use tempo_primitives::{
         TempoTransaction,
         transaction::{
@@ -1152,6 +1152,7 @@ mod tests {
     #[test]
     fn fee_state_accepts_call_writes_between_hooks_and_zero_refund() {
         let (mut ev, tx) = (evidence(1), sign(base_tx(vec![])));
+        let slot = Address::ZERO.mapping_slot(tip20_slots::BALANCES);
         let (price, initial, max, call_spend) = (
             tx.effective_gas_price(Some(0)),
             U256::from(100_000),
@@ -1166,18 +1167,18 @@ mod tests {
                 arm.actions = post_fee(charged, log);
                 arm.actions.insert(
                     1,
-                    StorageAction::Sstore(Address::ZERO, U256::ZERO, initial, debited),
+                    StorageAction::Sstore(Address::ZERO, slot, initial, debited),
                 );
                 arm.actions.insert(
                     3,
-                    StorageAction::Sstore(Address::ZERO, U256::ZERO, debited, after_call),
+                    StorageAction::Sstore(Address::ZERO, slot, debited, after_call),
                 );
                 if charged < max {
                     arm.actions.insert(
                         5,
                         StorageAction::Sstore(
                             Address::ZERO,
-                            U256::ZERO,
+                            slot,
                             after_call,
                             after_call + (max - charged),
                         ),
@@ -1186,7 +1187,7 @@ mod tests {
                 arm.fee_normalized = Some(B256::ZERO);
                 arm.changes = changes(
                     Address::ZERO,
-                    storage_change(U256::ZERO, initial, initial - call_spend - charged),
+                    storage_change(slot, initial, initial - call_spend - charged),
                 );
             }
         }
@@ -1200,7 +1201,7 @@ mod tests {
         };
         let f = Field {
             fee_associated: true,
-            ..field(FieldKind::Storage, Some(Address::ZERO), Some(U256::ZERO))
+            ..field(FieldKind::Storage, Some(Address::ZERO), Some(slot))
         };
         assert!(FEE_STATE.accepts(&ctx, &f).is_some() && ctx.verified_fee_log_hashes().is_none());
         let TxEvidence::Differs(a) = &mut ev.txs[0] else {
@@ -1218,7 +1219,7 @@ mod tests {
         a.shadow.changes = changes(
             Address::ZERO,
             storage_change(
-                U256::ZERO,
+                slot,
                 initial,
                 initial - call_spend - U256::from(21_000) + U256::ONE,
             ),
@@ -1232,6 +1233,64 @@ mod tests {
             sender: None,
         };
         assert!(FEE_STATE.accepts(&ctx, &f).is_none());
+    }
+
+    #[test]
+    fn fee_state_rejects_missing_validator_credit_without_refund() {
+        let (mut ev, tx) = (evidence(1), sign(base_tx(vec![])));
+        let slot = U256::from(77);
+        let price = tx.effective_gas_price(Some(0));
+        {
+            let a = differs(&mut ev, 0, [21_000, 35_212]);
+            for (arm, gas, log) in [(&mut a.real, 21_000, 1), (&mut a.shadow, 35_212, 0)] {
+                let charged = calc_gas_balance_spending(gas, price);
+                arm.actions = post_fee(charged, log);
+                arm.actions.insert(
+                    3,
+                    StorageAction::Sstore(TIP_FEE_MANAGER_ADDRESS, slot, U256::ZERO, charged),
+                );
+                arm.fee_normalized = Some(B256::ZERO);
+                arm.changes = changes(
+                    TIP_FEE_MANAGER_ADDRESS,
+                    storage_change(slot, U256::ZERO, charged),
+                );
+            }
+        }
+        let ctx = Context {
+            boundary: Boundary::Transaction(0),
+            evidence: &ev,
+            watched: &BTreeMap::new(),
+            base_fee: Some(0),
+            tx: Some(&tx),
+            sender: None,
+        };
+        let field = Field {
+            fee_associated: true,
+            ..field(
+                FieldKind::Storage,
+                Some(TIP_FEE_MANAGER_ADDRESS),
+                Some(slot),
+            )
+        };
+        assert!(FEE_STATE.accepts(&ctx, &field).is_some());
+
+        let TxEvidence::Differs(a) = &mut ev.txs[0] else {
+            unreachable!();
+        };
+        a.shadow.actions.remove(3);
+        a.shadow.changes = changes(
+            TIP_FEE_MANAGER_ADDRESS,
+            storage_change(slot, U256::ZERO, U256::ZERO),
+        );
+        let ctx = Context {
+            boundary: Boundary::Transaction(0),
+            evidence: &ev,
+            watched: &BTreeMap::new(),
+            base_fee: Some(0),
+            tx: Some(&tx),
+            sender: None,
+        };
+        assert!(FEE_STATE.accepts(&ctx, &field).is_none());
     }
 
     #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "same", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS" => "unknown variant `same`, expected `revert` or `success`")]
