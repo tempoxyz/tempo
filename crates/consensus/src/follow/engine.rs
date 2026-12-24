@@ -84,6 +84,10 @@ pub struct Config<TUpstream> {
     /// Number of recently finalized blocks retained in the prunable archive
     /// passed to the marshal actor. Older blocks are served from reth.
     pub finalized_blocks_retention: u64,
+
+    /// Number of entries the finalizations archive's hash table is created with, a power of two.
+    /// The table grows as it fills.
+    pub finalizations_table_initial_size: u32,
 }
 
 impl<TUpstream> Config<TUpstream> {
@@ -128,6 +132,7 @@ impl<TUpstream> Config<TUpstream> {
                 view_retention_timeout: commonware_consensus::types::ViewDelta::new(1),
                 max_pending_acks,
                 finalized_blocks_retention: self.finalized_blocks_retention,
+                finalizations_table_initial_size: self.finalizations_table_initial_size,
                 epoch_strategy: epoch_strategy.clone(),
                 scheme_provider: scheme_provider.clone(),
             },
