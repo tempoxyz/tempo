@@ -13,7 +13,10 @@ use alloy_consensus::Transaction as _;
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, Log, TxKind, U256, keccak256};
 use alloy_sol_types::{SolCall as _, SolEvent as _};
 use eyre::{OptionExt as _, WrapErr as _};
-use serde::{Deserialize, Deserializer, de::Error as _};
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error as _, value::BorrowedStrDeserializer},
+};
 use std::collections::{BTreeMap, HashSet};
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
@@ -24,7 +27,10 @@ use tempo_contracts::{
         LegacyZonePortal, T13_ZONE_PORTAL_RUNTIME, T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME,
     },
 };
-use tempo_precompiles::{storage::StorageAction, tip_fee_manager::amm::compute_amount_out};
+use tempo_precompiles::{
+    storage::StorageAction, tip_fee_manager::amm::compute_amount_out,
+    zone_factory::ZONE_PORTAL_PROXY_RUNTIME,
+};
 use tempo_primitives::{TempoAddressExt, TempoTxEnvelope, transaction::calc_gas_balance_spending};
 
 const LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS: [u8; 4] =
@@ -41,129 +47,7 @@ impl Expectation {
     pub(super) fn accepts(&self, ctx: &Context<'_>, field: &Field) -> Option<()> {
         let upgrades = match &self.check {
             Check::Fn(check) => return check(ctx, field),
-            Check::TransactionResult(expected) => {
-                if !matches!(ctx.boundary, Boundary::Transaction(_)) || field.fee_associated {
-                    return None;
-                }
-                let tx = ctx.tx?;
-                let configurable_accounts = tx.as_aa().map(|aa| {
-                    [
-                        aa.signature()
-                            .as_configurable_account()
-                            .map(|signature| signature.account()),
-                        aa.signature()
-                            .as_keychain()
-                            .and_then(|keychain| keychain.signature.as_configurable_account())
-                            .map(|signature| signature.account()),
-                    ]
-                });
-                let mut calls = tx.calls();
-                let (TxKind::Call(target), input) = calls.next()? else {
-                    return None;
-                };
-                // Reject multi-call batches and pre-call authorization effects that survive revert.
-                if calls.next().is_some()
-                    || tx.authorization_list().is_some_and(|list| !list.is_empty())
-                    || tx
-                        .tempo_authorization_list()
-                        .is_some_and(|list| !list.is_empty())
-                    || tx
-                        .as_aa()
-                        .is_some_and(|aa| aa.tx().key_authorization.is_some())
-                {
-                    return None;
-                }
-                let target_matches = match expected.target {
-                    // The ZoneFactory only allocates u32 zone IDs.
-                    TransactionTarget::ZonePortal => target
-                        .zone_portal_id()
-                        .is_some_and(|id| u32::try_from(id).is_ok()),
-                };
-                if !target_matches || !input.starts_with(&expected.selector) {
-                    return None;
-                }
-                let (real, shadow) = ctx.observed_txs()?;
-                if !real.zone_portal_deployed
-                    || !shadow.zone_portal_deployed
-                    || !matches_transaction_result(real, &expected.canonical)
-                    || !matches_transaction_result(shadow, &expected.shadow)
-                {
-                    return None;
-                }
-                if matches!(field.name, "outcome" | "output") {
-                    return Some(());
-                }
-                let (succeeded, failed) = match (expected.canonical.status, expected.shadow.status)
-                {
-                    (TransactionStatus::Revert, TransactionStatus::Success) => (shadow, real),
-                    (TransactionStatus::Success, TransactionStatus::Revert) => (real, shadow),
-                    _ => return None,
-                };
-                if field.name == "receipt_logs" {
-                    let (real_fee, shadow_fee) = ctx.verified_fee_transfers(real, shadow)?;
-                    let failed_fee = if std::ptr::eq(failed, real) {
-                        real_fee
-                    } else {
-                        shadow_fee
-                    };
-                    let pre = match tx
-                        .nonce_key()
-                        .filter(|key| !key.is_zero() && !tx.is_expiring_nonce())
-                    {
-                        Some(nonce_key) => Some(Log {
-                            address: NONCE_PRECOMPILE_ADDRESS,
-                            data: INonce::NonceIncremented {
-                                account: ctx.sender?,
-                                nonceKey: nonce_key,
-                                newNonce: tx.nonce().checked_add(1)?,
-                            }
-                            .encode_log_data(),
-                        }),
-                        None => None,
-                    };
-                    let pre = pre.as_slice();
-                    return (failed_fee.log == pre.len()
-                        && failed.receipt_logs.len() == pre.len() + 1
-                        && failed.receipt_logs.get(..pre.len()) == Some(pre)
-                        && succeeded.receipt_logs.get(..pre.len()) == Some(pre))
-                    .then_some(());
-                }
-                let address = field.address?;
-                if (field.name == "nonce" && address == ctx.sender?)
-                    || (field.name == "storage"
-                        && matches!(
-                            address,
-                            NONCE_PRECOMPILE_ADDRESS | CONFIGURABLE_ACCOUNT_ADDRESS
-                        ))
-                {
-                    return None;
-                }
-                if matches!(field.name, "existence" | "code")
-                    && configurable_accounts.is_some_and(|accounts| {
-                        accounts
-                            .into_iter()
-                            .flatten()
-                            .any(|account| account == address)
-                    })
-                {
-                    return None;
-                }
-                let account = failed.changes.account(address);
-                let unchanged = match field.name {
-                    "existence" => account.existence().is_none(),
-                    "balance" => account.info(|info| info.balance).is_none(),
-                    "nonce" => account.info(|info| info.nonce).is_none(),
-                    "code" => account.info(|info| info.code_hash).is_none(),
-                    "extension" => account.info(|info| info.extension.clone()).is_none(),
-                    "storage_reset" => account.0.is_none_or(|a| !a.storage_reset),
-                    "storage" => {
-                        account.0.is_none_or(|a| !a.storage_reset)
-                            && account.storage(field.slot?).is_none()
-                    }
-                    _ => false,
-                };
-                return unchanged.then_some(());
-            }
+            Check::TransactionResult(expected) => return expected.accepts(ctx, field),
             Check::SkipHeaderChecks => return None,
             Check::RuntimeUpgrade(upgrades) => upgrades,
         };
@@ -273,15 +157,169 @@ impl Context<'_> {
 #[derive(Debug)]
 pub(crate) struct TransactionResultExpectation {
     target: TransactionTarget,
-    selector: [u8; 4],
-    canonical: ExpectedTransactionResult,
-    shadow: ExpectedTransactionResult,
+    selector: Option<[u8; 4]>,
+    flip: ResultFlip,
+    canonical_output: TransactionOutput,
+    shadow_output: TransactionOutput,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+impl TransactionResultExpectation {
+    fn accepts(&self, ctx: &Context<'_>, field: &Field) -> Option<()> {
+        if !matches!(ctx.boundary, Boundary::Transaction(_)) || field.fee_associated {
+            return None;
+        }
+        let tx = ctx.tx?;
+        let mut calls = tx.calls();
+        let (TxKind::Call(target), input) = calls.next()? else {
+            return None;
+        };
+        // Reject multi-call batches and pre-call authorization effects that survive revert.
+        if calls.next().is_some()
+            || tx.authorization_list().is_some_and(|list| !list.is_empty())
+            || tx
+                .tempo_authorization_list()
+                .is_some_and(|list| !list.is_empty())
+            || tx
+                .as_aa()
+                .is_some_and(|aa| aa.tx().key_authorization.is_some())
+            || self.selector.is_some_and(|s| !input.starts_with(&s))
+        {
+            return None;
+        }
+        let (real, shadow) = ctx.observed_txs()?;
+        let (succeeded, failed) = self.flip.arms(real, shadow);
+        if !self.target.matches(target, real, shadow)
+            || succeeded.outcome.0 != OUTCOME_STATUS_SUCCESS
+            || failed.outcome.0 != OUTCOME_STATUS_FAILED
+            || failed.outcome.1 != "Revert"
+            || !self.canonical_output.matches(real.output_hash)
+            || !self.shadow_output.matches(shadow.output_hash)
+        {
+            return None;
+        }
+        if matches!(field.name, "outcome" | "output") {
+            return Some(());
+        }
+        if field.name == "receipt_logs" {
+            let (real_fee, shadow_fee) = ctx.verified_fee_transfers(real, shadow)?;
+            let failed_fee = if std::ptr::eq(failed, real) {
+                real_fee
+            } else {
+                shadow_fee
+            };
+            let pre = match tx
+                .nonce_key()
+                .filter(|key| !key.is_zero() && !tx.is_expiring_nonce())
+            {
+                Some(nonce_key) => Some(Log {
+                    address: NONCE_PRECOMPILE_ADDRESS,
+                    data: INonce::NonceIncremented {
+                        account: ctx.sender?,
+                        nonceKey: nonce_key,
+                        newNonce: tx.nonce().checked_add(1)?,
+                    }
+                    .encode_log_data(),
+                }),
+                None => None,
+            };
+            let pre = pre.as_slice();
+            return (failed_fee.log == pre.len()
+                && failed.receipt_logs.len() == pre.len() + 1
+                && failed.receipt_logs.get(..pre.len()) == Some(pre)
+                && succeeded.receipt_logs.get(..pre.len()) == Some(pre))
+            .then_some(());
+        }
+        let address = field.address?;
+        if (field.name == "nonce" && address == ctx.sender?)
+            || (field.name == "storage"
+                && matches!(
+                    address,
+                    NONCE_PRECOMPILE_ADDRESS | CONFIGURABLE_ACCOUNT_ADDRESS
+                ))
+            || (matches!(field.name, "existence" | "code")
+                && tx.as_aa().is_some_and(|aa| {
+                    let sig = aa.signature();
+                    sig.as_configurable_account()
+                        .or_else(|| {
+                            sig.as_keychain()
+                                .and_then(|k| k.signature.as_configurable_account())
+                        })
+                        .is_some_and(|sig| sig.account() == address)
+                }))
+        {
+            return None;
+        }
+        let account = failed.changes.account(address);
+        let unchanged = match field.name {
+            "existence" => account.existence().is_none(),
+            "balance" => account.info(|info| info.balance).is_none(),
+            "nonce" => account.info(|info| info.nonce).is_none(),
+            "code" => account.info(|info| info.code_hash).is_none(),
+            "extension" => account.info(|info| info.extension.clone()).is_none(),
+            "storage_reset" => account.0.is_none_or(|a| !a.storage_reset),
+            "storage" => {
+                account.0.is_none_or(|a| !a.storage_reset) && account.storage(field.slot?).is_none()
+            }
+            _ => false,
+        };
+        unchanged.then_some(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 enum TransactionTarget {
+    /// A single known contract or precompile address.
+    Address(Address),
+    /// Any deployed ZonePortal proxy (u32 zone ID and proxy runtime bytecode).
     ZonePortal,
+}
+
+impl TransactionTarget {
+    fn matches(self, target: Address, real: &ObservedTx, shadow: &ObservedTx) -> bool {
+        match self {
+            Self::Address(expected) => target == expected,
+            Self::ZonePortal => {
+                // The ZoneFactory only allocates u32 zone IDs.
+                target
+                    .zone_portal_id()
+                    .is_some_and(|id| u32::try_from(id).is_ok())
+                    && {
+                        let code_hash = Some(keccak256(ZONE_PORTAL_PROXY_RUNTIME));
+                        real.target_code_hash == code_hash && shadow.target_code_hash == code_hash
+                    }
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TransactionTarget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match <&str>::deserialize(deserializer)? {
+            "zone-portal" => Ok(Self::ZonePortal),
+            name => address(BorrowedStrDeserializer::<D::Error>::new(name)).map(Self::Address),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ResultFlip {
+    /// Canonical succeeds and shadow reverts.
+    SuccessToRevert,
+    /// Canonical reverts and shadow succeeds.
+    RevertToSuccess,
+}
+
+impl ResultFlip {
+    fn arms<'a>(
+        self,
+        real: &'a ObservedTx,
+        shadow: &'a ObservedTx,
+    ) -> (&'a ObservedTx, &'a ObservedTx) {
+        match self {
+            Self::SuccessToRevert => (real, shadow),
+            Self::RevertToSuccess => (shadow, real),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -291,7 +329,7 @@ struct ExpectedTransactionResult {
     output: TransactionOutput,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum TransactionStatus {
     Success,
@@ -304,17 +342,12 @@ enum TransactionOutput {
     Empty,
 }
 
-fn matches_transaction_result(observed: &ObservedTx, expected: &ExpectedTransactionResult) -> bool {
-    let status_matches = match expected.status {
-        TransactionStatus::Success => observed.outcome.0 == OUTCOME_STATUS_SUCCESS,
-        TransactionStatus::Revert => {
-            observed.outcome.0 == OUTCOME_STATUS_FAILED && observed.outcome.1 == "Revert"
+impl TransactionOutput {
+    fn matches(self, output_hash: B256) -> bool {
+        match self {
+            Self::Empty => output_hash == KECCAK256_EMPTY,
         }
-    };
-    let output_matches = match expected.output {
-        TransactionOutput::Empty => observed.output_hash == KECCAK256_EMPTY,
-    };
-    status_matches && output_matches
+    }
 }
 
 /// Accepts only the storage effect of a verified, gas-derived post-transaction fee hook.
@@ -420,18 +453,24 @@ fn parse(candidate: TempoHardfork, json: &'static str) -> eyre::Result<Rules> {
                 canonical,
                 shadow,
             } => {
-                eyre::ensure!(
-                    canonical.status != shadow.status,
-                    "expectation {id} must pair success with revert"
-                );
+                let flip = match (canonical.status, shadow.status) {
+                    (TransactionStatus::Success, TransactionStatus::Revert) => {
+                        ResultFlip::SuccessToRevert
+                    }
+                    (TransactionStatus::Revert, TransactionStatus::Success) => {
+                        ResultFlip::RevertToSuccess
+                    }
+                    _ => eyre::bail!("expectation {id} must pair success with revert"),
+                };
                 (
                     id,
                     fork,
                     Check::TransactionResult(TransactionResultExpectation {
                         target,
                         selector,
-                        canonical,
-                        shadow,
+                        flip,
+                        canonical_output: canonical.output,
+                        shadow_output: shadow.output,
                     }),
                 )
             }
@@ -461,8 +500,8 @@ enum Rule<'a> {
         id: &'a str,
         fork: TempoHardfork,
         target: TransactionTarget,
-        #[serde(deserialize_with = "selector")]
-        selector: [u8; 4],
+        #[serde(default, deserialize_with = "opt_selector")]
+        selector: Option<[u8; 4]>,
         canonical: ExpectedTransactionResult,
         shadow: ExpectedTransactionResult,
     },
@@ -491,6 +530,12 @@ fn runtimes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<B256>, D::
         .into_iter()
         .map(|runtime| runtime.0)
         .collect())
+}
+
+fn opt_selector<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<[u8; 4]>, D::Error> {
+    Option::<&str>::deserialize(deserializer)?
+        .map(|name| selector(BorrowedStrDeserializer::<D::Error>::new(name)))
+        .transpose()
 }
 
 named_constants!(selector -> [u8; 4] = std::convert::identity {
@@ -960,10 +1005,11 @@ mod tests {
     fn tx_result_fixture() -> (Expectation, Evidence, TempoTxEnvelope) {
         let mut evidence = evidence(1);
         let arms = differs(&mut evidence, 0, [21_000, 21_200]);
+        let proxy_hash = Some(keccak256(ZONE_PORTAL_PROXY_RUNTIME));
         arms.real.outcome = (OUTCOME_STATUS_SUCCESS, "Success".into());
         arms.shadow.outcome = (OUTCOME_STATUS_FAILED, "Revert".into());
-        arms.real.zone_portal_deployed = true;
-        arms.shadow.zone_portal_deployed = true;
+        arms.real.target_code_hash = proxy_hash;
+        arms.shadow.target_code_hash = proxy_hash;
         arms.real.output_hash = KECCAK256_EMPTY;
         arms.shadow.output_hash = KECCAK256_EMPTY;
         (
@@ -974,14 +1020,45 @@ mod tests {
     }
 
     #[test]
-    fn transaction_result_requires_a_deployed_zone_portal() {
-        let (rule, mut evidence, tx) = tx_result_fixture();
-        shadow(&mut evidence).zone_portal_deployed = false;
-        assert!(!accepts_tx_result(
-            &rule,
-            &evidence,
+    fn transaction_result_target_matching() {
+        let (portal_rule, mut evidence, tx) = tx_result_fixture();
+        for code_hash in [None, Some(B256::ZERO)] {
+            shadow(&mut evidence).target_code_hash = code_hash;
+            assert!(!accepts_tx_result(
+                &portal_rule,
+                &evidence,
+                Boundary::Transaction(0),
+                &tx,
+                field("outcome", None, None)
+            ));
+        }
+
+        // Address target matches exact address regardless of target_code_hash and allows omitting selector.
+        let json = r#"[{"id":"a","fork":"T15","kind":"transaction-result","target":"ZONE_PORTAL_IMPL_ADDRESS","canonical":{"status":"success","output":"empty"},"shadow":{"status":"revert","output":"empty"}}]"#;
+        let addr_rule = &parse(TempoHardfork::T15, json).unwrap().0[0].1;
+        let (_, mut addr_evidence, _) = tx_result_fixture();
+        let TxEvidence::Differs(arms) = &mut addr_evidence.txs[0] else {
+            unreachable!();
+        };
+        arms.real.target_code_hash = None;
+        arms.shadow.target_code_hash = None;
+        let matching = signed_tx(vec![Call::new(
+            ZONE_PORTAL_IMPL_ADDRESS,
+            Bytes::from([1, 2, 3, 4]),
+        )]);
+        let wrong_addr = signed_tx(vec![Call::new(ZONE_PORTAL, Bytes::from([1, 2, 3, 4]))]);
+        assert!(accepts_tx_result(
+            addr_rule,
+            &addr_evidence,
             Boundary::Transaction(0),
-            &tx,
+            &matching,
+            field("outcome", None, None)
+        ));
+        assert!(!accepts_tx_result(
+            addr_rule,
+            &addr_evidence,
+            Boundary::Transaction(0),
+            &wrong_addr,
             field("outcome", None, None)
         ));
     }
@@ -1044,11 +1121,17 @@ mod tests {
         assert!(context.verified_fee_log_hashes().is_none());
     }
 
-    #[test_case("success", "success", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS" => "expectation a must pair success with revert")]
-    #[test_case("success", "revert", "UNKNOWN" => "unknown constant UNKNOWN at line 1 column 193")]
-    fn invalid_transaction_result_rule(canonical: &str, shadow: &str, selector: &str) -> String {
+    #[test_case("zone-portal", "success", "success", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS" => "expectation a must pair success with revert")]
+    #[test_case("zone-portal", "success", "revert", "UNKNOWN" => "unknown constant UNKNOWN at line 1 column 193")]
+    #[test_case("UNKNOWN", "success", "revert", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS" => "unknown constant UNKNOWN at line 1 column 220")]
+    fn invalid_transaction_result_rule(
+        target: &str,
+        canonical: &str,
+        shadow: &str,
+        selector: &str,
+    ) -> String {
         let json = format!(
-            r#"[{{"id":"a","fork":"T15","kind":"transaction-result","target":"zone-portal","selector":"{selector}","canonical":{{"status":"{canonical}","output":"empty"}},"shadow":{{"status":"{shadow}","output":"empty"}}}}]"#
+            r#"[{{"id":"a","fork":"T15","kind":"transaction-result","target":"{target}","selector":"{selector}","canonical":{{"status":"{canonical}","output":"empty"}},"shadow":{{"status":"{shadow}","output":"empty"}}}}]"#
         );
         format!("{:#}", parse(TempoHardfork::T15, json.leak()).unwrap_err())
     }
@@ -1205,7 +1288,7 @@ mod tests {
         let (mut rule, mut evidence, tx) = tx_result_fixture();
         if canonical_reverts {
             if let Check::TransactionResult(expected) = &mut rule.check {
-                std::mem::swap(&mut expected.canonical, &mut expected.shadow);
+                expected.flip = ResultFlip::RevertToSuccess;
             }
             let TxEvidence::Differs(arms) = &mut evidence.txs[0] else {
                 unreachable!();
@@ -1291,7 +1374,11 @@ mod tests {
         .into_signed(TempoSignature::ConfigurableAccount(signature))
         .into();
         let (rule, mut evidence, _) = tx_result_fixture();
-        shadow(&mut evidence).changes = changes(
+        let TxEvidence::Differs(arms) = &mut evidence.txs[0] else {
+            unreachable!();
+        };
+        // Put the registration on the succeeded arm so the reverted arm is unchanged and only the guard rejects it.
+        arms.real.changes = changes(
             account,
             AccountChange {
                 after: Some(AccountInfo {

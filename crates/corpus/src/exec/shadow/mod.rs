@@ -46,7 +46,7 @@ use tempo_chainspec::{
 };
 use tempo_contracts::precompiles::{ITIP20, TIP_FEE_MANAGER_ADDRESS};
 use tempo_evm::TempoEvmConfig;
-use tempo_precompiles::{storage::StorageAction, zone_factory::ZONE_PORTAL_PROXY_RUNTIME};
+use tempo_precompiles::storage::StorageAction;
 use tempo_primitives::{Block, TempoReceipt};
 use tracing::{debug, warn};
 
@@ -282,8 +282,8 @@ struct ObservedTx {
     receipt_logs_hash: B256,
     /// Receipt logs in emission order.
     receipt_logs: Vec<alloy_primitives::Log>,
-    /// Whether the transaction target held the ZonePortal proxy code before execution.
-    zone_portal_deployed: bool,
+    /// Code hash of the transaction's target account before execution, if it existed.
+    target_code_hash: Option<B256>,
     /// Hash of the transaction's output bytes (empty when there is no output).
     output_hash: B256,
     /// Hash of the ordered logs with only the verified post-fee transfer amount zeroed.
@@ -303,18 +303,15 @@ impl ObservedTx {
         actions: Vec<StorageAction>,
     ) -> eyre::Result<Self> {
         let receipt: TempoReceipt = alloy_rlp::decode_exact(&record.receipt)?;
-        let zone_portal_code_hash = keccak256(ZONE_PORTAL_PROXY_RUNTIME);
-        let zone_portal_deployed = target.is_some_and(|target| {
-            before.account(&target).is_ok_and(|account| {
-                account.is_some_and(|account| account.code_hash == zone_portal_code_hash)
-            })
-        });
+        let target_code_hash = target
+            .and_then(|target| before.account(&target).ok().flatten())
+            .map(|account| account.code_hash);
         Ok(Self {
             charged_gas: record.outcome.charged_gas,
             receipt_logs_hash: hash_logs(&receipt.logs),
             fee_normalized: normalized_fee_transfer(&receipt.logs, &actions),
             receipt_logs: receipt.logs,
-            zone_portal_deployed,
+            target_code_hash,
             output_hash: keccak256(record.outcome.output.as_deref().unwrap_or_default()),
             actions,
             changes: StepChanges::new(before, &record.delta)?,
