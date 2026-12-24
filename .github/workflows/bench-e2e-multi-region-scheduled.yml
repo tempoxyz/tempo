@@ -211,6 +211,120 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+  # Raises reth on-call's incident.io alert (Reth CI source) when the scheduled
+  # run fails, and resolves the same alert on the next successful scheduled run.
+  # Runs where main has not changed leave the alert as it is.
+  incident-io:
+    needs: [resolve-refs, bench-e2e-multi-region, save-state]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'schedule' &&
+      github.repository == 'tempoxyz/tempo'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+
+      - name: Send incident.io alert event
+        env:
+          INCIDENT_IO_URL: ${{ secrets.INCIDENT_IO_RETH_CI_URL }}
+          INCIDENT_IO_TOKEN: ${{ secrets.INCIDENT_IO_RETH_CI_TOKEN }}
+          REFS_RESULT: ${{ needs.resolve-refs.result }}
+          BENCH_RESULT: ${{ needs.bench-e2e-multi-region.result }}
+          SAVE_RESULT: ${{ needs.save-state.result }}
+          BASELINE_REF: ${{ needs.resolve-refs.outputs.baseline-ref }}
+          FEATURE_REF: ${{ needs.resolve-refs.outputs.feature-ref }}
+          SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          FAILED_JOBS=""
+          [ "$REFS_RESULT" = "failure" ] && FAILED_JOBS+="resolve-refs "
+          [ "$BENCH_RESULT" = "failure" ] && FAILED_JOBS+="bench-e2e-multi-region "
+          [ "$SAVE_RESULT" = "failure" ] && FAILED_JOBS+="save-state "
+          FAILED_JOBS="${FAILED_JOBS% }"
+
+          if [ -n "$FAILED_JOBS" ]; then
+            STATUS="firing"
+          elif [ "$BENCH_RESULT" = "success" ] && [ "$SAVE_RESULT" = "success" ]; then
+            STATUS="resolved"
+          else
+            echo "Benchmark did not run (resolve-refs: $REFS_RESULT, bench: $BENCH_RESULT, save-state: $SAVE_RESULT); leaving the incident.io alert unchanged"
+            exit 0
+          fi
+
+          if [ -z "$INCIDENT_IO_URL" ] || [ -z "$INCIDENT_IO_TOKEN" ]; then
+            echo "::notice::INCIDENT_IO_RETH_CI_URL or INCIDENT_IO_RETH_CI_TOKEN is not set; skipping incident.io alert"
+            exit 0
+          fi
+
+          DEDUP_KEY="tempo:bench-e2e-multi-region-nightly"
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+
+          if [ "$STATUS" = "resolved" ]; then
+            TITLE="Tempo nightly multi-region bench recovered"
+            DETAIL="The scheduled multi-region bench (bench-e2e-multi-region-scheduled.yml) succeeded."
+          else
+            TITLE="Tempo nightly multi-region bench failed: ${FAILED_JOBS// /, }"
+            DETAIL="The scheduled multi-region bench (bench-e2e-multi-region-scheduled.yml) failed in: ${FAILED_JOBS// /, }."
+          fi
+          DESCRIPTION=$(printf '%s\nBaseline: %s\nFeature: %s\nCommit: %s\nBranch: %s\nAttempt: %s\nRun: %s' \
+            "$DETAIL" "${BASELINE_REF:-unknown}" "${FEATURE_REF:-unknown}" "$SHA" "$BRANCH" "$GITHUB_RUN_ATTEMPT" "$RUN_URL")
+
+          PAYLOAD=$(jq -n \
+            --arg title "$TITLE" \
+            --arg description "$DESCRIPTION" \
+            --arg status "$STATUS" \
+            --arg dedup "$DEDUP_KEY" \
+            --arg run_url "$RUN_URL" \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg failed_jobs "$FAILED_JOBS" \
+            --arg baseline_ref "$BASELINE_REF" \
+            --arg feature_ref "$FEATURE_REF" \
+            --arg sha "$SHA" \
+            --arg branch "$BRANCH" \
+            --arg run_id "$GITHUB_RUN_ID" \
+            --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+            '{
+              title: $title,
+              description: $description,
+              status: $status,
+              deduplication_key: $dedup,
+              source_url: $run_url,
+              metadata: {
+                team: "reth",
+                repository: $repository,
+                workflow: "bench-e2e-multi-region-scheduled.yml",
+                failed_jobs: $failed_jobs,
+                baseline_ref: $baseline_ref,
+                feature_ref: $feature_ref,
+                sha: $sha,
+                branch: $branch,
+                run_id: $run_id,
+                run_attempt: $run_attempt,
+                run_url: $run_url
+              }
+            }')
+
+          # A failed resolve must not fail an otherwise green run; a failed page must.
+          if ! curl -fsS --retry 3 --retry-all-errors --max-time 30 \
+            -X POST "$INCIDENT_IO_URL" \
+            -H "Authorization: Bearer $INCIDENT_IO_TOKEN" \
+            -H "Content-Type: application/json" \
+            --data "$PAYLOAD"; then
+            if [ "$STATUS" = "resolved" ]; then
+              echo "::warning::Failed to send the incident.io resolved event"
+              exit 0
+            fi
+            echo "::error::Failed to send the incident.io firing event"
+            exit 1
+          fi
+          echo
+          echo "Sent incident.io $STATUS event for $DEDUP_KEY"
+
   notify-failure:
     needs: [resolve-refs, bench-e2e-multi-region, save-state]
     if: >-
@@ -259,3 +373,4 @@ jobs:
               unfurl_media: false,
             });
             core.info('Nightly failure alert posted to ' + result.channel + ' at ' + result.ts);
+
