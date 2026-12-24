@@ -1650,6 +1650,7 @@ impl<T> IndexedPool<T> {
                 reveal_with_fuel(Seq::fold_left, 2);
                 assert(changes@.take(i + 1).drop_last() =~= changes@.take(i as int));
                 assert(changes@.take(i + 1).last() == change);
+                lemma_change(start, changes@.take(i + 1));
             }
             i = i + 1;
         }

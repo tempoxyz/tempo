@@ -614,6 +614,7 @@ pub proof fn lemma_all_applied<T>(pool: Pool<T>, changes: Seq<Change>)
     reveal_with_fuel(Seq::fold_left, 2);
     if changes.len() > 0 {
         lemma_all_applied(pool, changes.drop_last());
+        lemma_change(pool, changes);
         let before = with_changes(pool, changes.drop_last()).0;
         assert(with_changes(pool, changes).0 == before.apply(changes.last()).0);
         match changes.last() {
@@ -665,22 +666,79 @@ impl<T> Candidates<T> {
     }
 }
 
+impl<T> Pool<T> {
+    /// What update does for one change.
+    pub open spec fn apply(self, change: Change) -> (Self, UpdatedView<T>) {
+        match change {
+            Change::Nonce(lane, next) => {
+                let after = self.with_nonce(lane, next);
+                let updated = UpdatedView {
+                    mined: self.lane_txs(lane, |n: u64| n < next),
+                    promoted: after.lane_txs(lane, |n: u64| self.is_promoted(TxKey::Lane(lane, n), after)),
+                    evicted: seq![],
+                };
+                (after, updated)
+            },
+            Change::Executed(slot) => {
+                let mined = match self.txs.get(TxKey::Expiring(slot)) {
+                    Some(stored) => seq![stored],
+                    None => seq![],
+                };
+                (self.without(TxKey::Expiring(slot)), UpdatedView { mined, promoted: seq![], evicted: seq![] })
+            },
+        }
+    }
+}
+
 /// The pool while update applies these changes, and what they did.
 pub open spec fn with_changes<T>(pool: Pool<T>, changes: Seq<Change>) -> (Pool<T>, UpdatedView<T>) {
     changes.fold_left(
         (pool, UpdatedView { mined: seq![], promoted: seq![], evicted: seq![] }),
         |acc: (Pool<T>, UpdatedView<T>), change: Change|
             {
-                let (pool, so_far) = acc;
-                let (after, more) = pool.apply(change);
-                let updated = UpdatedView {
-                    mined: so_far.mined + more.mined,
-                    promoted: so_far.promoted + more.promoted,
-                    evicted: seq![],
-                };
-                (after, updated)
+                let (pool, updated) = acc;
+                match change {
+                    Change::Nonce(lane, next) => {
+                        let after = pool.with_nonce(lane, next);
+                        let mined = pool.lane_txs(lane, |n: u64| n < next);
+                        let promoted = after.lane_txs(lane, |n: u64| pool.is_promoted(TxKey::Lane(lane, n), after));
+                        let updated = UpdatedView {
+                            mined: updated.mined + mined,
+                            promoted: updated.promoted + promoted,
+                            ..updated
+                        };
+                        (after, updated)
+                    },
+                    Change::Executed(slot) => {
+                        let mined = match pool.txs.get(TxKey::Expiring(slot)) {
+                            Some(stored) => seq![stored],
+                            None => seq![],
+                        };
+                        (pool.without(TxKey::Expiring(slot)), UpdatedView { mined: updated.mined + mined, ..updated })
+                    },
+                }
             },
     )
+}
+
+pub proof fn lemma_change<T>(pool: Pool<T>, changes: Seq<Change>)
+    requires
+        changes.len() > 0,
+    ensures
+        ({
+            let (before, so_far) = with_changes(pool, changes.drop_last());
+            let (after, more) = before.apply(changes.last());
+            with_changes(pool, changes) == (
+                after,
+                UpdatedView { mined: so_far.mined + more.mined, promoted: so_far.promoted + more.promoted, ..so_far },
+            )
+        }),
+{
+    reveal_with_fuel(Seq::fold_left, 2);
+    let (before, so_far) = with_changes(pool, changes.drop_last());
+    if changes.last() is Executed {
+        assert(so_far.promoted + seq![] =~= so_far.promoted);
+    }
 }
 
 /// The pool while remove takes out these transactions, and those it took out.

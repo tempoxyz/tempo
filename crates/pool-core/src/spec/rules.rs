@@ -507,42 +507,34 @@ pub enum Change {
 }
 
 impl<T> Pool<T> {
-    /// Take out what is executed or outdated now, which can queue or promote others.
-    pub open spec fn apply(self, change: Change) -> (Self, UpdatedView<T>) {
-        match change {
-            Change::Nonce(lane, next) => {
-                let after = self.with_nonce(lane, next);
-                let updated = UpdatedView {
-                    mined: self.lane_txs(lane, |n: u64| n < next),
-                    promoted: after.lane_txs(lane, |n: u64| self.is_promoted(TxKey::Lane(lane, n), after)),
-                    evicted: seq![],
-                };
-                (after, updated)
-            },
-            Change::Executed(slot) => {
-                let mined = match self.txs.get(TxKey::Expiring(slot)) {
-                    Some(stored) => seq![stored],
-                    None => seq![],
-                };
-                (self.without(TxKey::Expiring(slot)), UpdatedView { mined, promoted: seq![], evicted: seq![] })
-            },
-        }
-    }
-
-    /// Apply what changed on chain, in this order, then enforce the limits again.
+    /// Take out what a block executed or outdated, change by change, which can queue or promote others.
+    /// Then enforce the limits again.
     pub open spec fn update(self, changes: Seq<Change>) -> (Self, UpdatedView<T>) {
         let (applied, updated) = changes.fold_left(
             (self, UpdatedView { mined: seq![], promoted: seq![], evicted: seq![] }),
             |acc: (Self, UpdatedView<T>), change: Change|
                 {
-                    let (pool, so_far) = acc;
-                    let (after, more) = pool.apply(change);
-                    let updated = UpdatedView {
-                        mined: so_far.mined + more.mined,
-                        promoted: so_far.promoted + more.promoted,
-                        evicted: seq![],
-                    };
-                    (after, updated)
+                    let (pool, updated) = acc;
+                    match change {
+                        Change::Nonce(lane, next) => {
+                            let after = pool.with_nonce(lane, next);
+                            let mined = pool.lane_txs(lane, |n: u64| n < next);
+                            let promoted = after.lane_txs(lane, |n: u64| pool.is_promoted(TxKey::Lane(lane, n), after));
+                            let updated = UpdatedView {
+                                mined: updated.mined + mined,
+                                promoted: updated.promoted + promoted,
+                                ..updated
+                            };
+                            (after, updated)
+                        },
+                        Change::Executed(slot) => {
+                            let mined = match pool.txs.get(TxKey::Expiring(slot)) {
+                                Some(stored) => seq![stored],
+                                None => seq![],
+                            };
+                            (pool.without(TxKey::Expiring(slot)), UpdatedView { mined: updated.mined + mined, ..updated })
+                        },
+                    }
                 },
         );
         let (after, evicted) = applied.enforce_subpools();
