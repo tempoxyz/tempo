@@ -3,7 +3,7 @@
 //! This module provides common helpers for creating test transactions,
 //! wrapping them in pool structures, and setting up mock providers.
 
-use crate::transaction::TempoPooledTransaction;
+use crate::{transaction::TempoPooledTransaction, tt_2d_pool::DEFAULT_MAX_TXS_PER_AUTHORITY};
 use alloy_consensus::{Transaction, TxEip1559};
 use alloy_eips::eip2930::AccessList;
 use alloy_primitives::{Address, B256, Signature, TxKind, U256};
@@ -11,7 +11,7 @@ use alloy_signer::SignerSync;
 use core::num::NonZeroU64;
 use reth_primitives_traits::{Recovered, SignerRecoverable};
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
-use reth_transaction_pool::{TransactionOrigin, ValidPoolTransaction};
+use reth_transaction_pool::{PoolConfig, TransactionOrigin, ValidPoolTransaction};
 use std::time::Instant;
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork, spec::DEV};
 use tempo_precompiles::storage::{StorageCtx, hashmap::HashMapStorageProvider};
@@ -351,6 +351,14 @@ pub(crate) fn sponsor(
         TempoTxEnvelope::AA(signed),
         sender,
     ))
+}
+
+/// The default settings, with the node's limit per account.
+pub(crate) fn test_pool_config() -> PoolConfig {
+    PoolConfig {
+        max_account_slots: DEFAULT_MAX_TXS_PER_AUTHORITY,
+        ..Default::default()
+    }
 }
 
 /// Helper to wrap a transaction in ValidPoolTransaction.

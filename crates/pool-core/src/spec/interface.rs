@@ -1,0 +1,240 @@
+//! The pool and what a block builder takes from it, with the contract of each operation.
+//!
+//! pool@ is the [Pool] that a [PoolCore] stands for, best@ the [Candidates] of a [Best]. Every
+//! contract says the same: the operation keeps wf() and does what the rule of its name says, which
+//! check_contracts.py checks. The bodies only call the indexed implementation, which Verus proves
+//! to meet the same contract.
+
+use crate::{
+    best::IndexedBest,
+    pool::IndexedPool,
+    spec::{results::*, rules::*},
+};
+use alloy_primitives::B256;
+use std::sync::Arc;
+use vstd::prelude::*;
+
+verus! {
+
+pub struct PoolCore<T> {
+    inner: IndexedPool<T>,
+}
+
+impl<T> View for PoolCore<T> {
+    type V = Pool<T>;
+
+    closed spec fn view(&self) -> Pool<T> {
+        self.inner@
+    }
+}
+
+impl<T> PoolCore<T> {
+    /// Every operation can rely on this and has to keep it.
+    pub open spec fn wf(self) -> bool {
+        self.is_indexed() && is_valid(self@)
+    }
+
+    /// The indexes agree with pool@.
+    pub closed spec fn is_indexed(self) -> bool {
+        self.inner.wf()
+    }
+
+    pub fn new(limits: Limits) -> (pool: Self)
+        ensures
+            pool.wf(),
+            pool@ == Pool::<T>::new(limits),
+    {
+        PoolCore { inner: IndexedPool::new(limits) }
+    }
+
+    pub fn add(&mut self, tx: Tx<T>, state_nonce: u64) -> (result: Result<Added<T>, Reject>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            (final(self)@, result.deep_view()) == old(self)@.add(tx, state_nonce),
+    {
+        self.inner.add(tx, state_nonce)
+    }
+
+    pub fn update(&mut self, changes: Vec<Change>) -> (updated: Updated<T>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            (final(self)@, updated.deep_view()) == old(self)@.update(changes@),
+    {
+        self.inner.update(changes)
+    }
+
+    pub fn remove(&mut self, hashes: &[B256]) -> (removed: Removed<T>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            (final(self)@, removed.deep_view()) == old(self)@.remove(hashes@),
+    {
+        self.inner.remove(hashes)
+    }
+
+    pub fn set_base_fee(&mut self, base_fee: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.set_base_fee(base_fee),
+    {
+        self.inner.set_base_fee(base_fee)
+    }
+
+    /// The pending transactions for a block at this base fee.
+    pub fn best(&self, base_fee: u64) -> (best: Best<T>)
+        requires
+            self.wf(),
+        ensures
+            best.wf(),
+            best@ == self@.best(base_fee),
+    {
+        Best { inner: self.inner.best(base_fee) }
+    }
+
+    /// It is in the pool, and pending.
+    pub fn is_pending(&self, key: &TxKey) -> (pending: bool)
+        requires
+            self.wf(),
+        ensures
+            pending == self@.is_pending(*key),
+    {
+        self.inner.is_pending(key)
+    }
+
+    /// The pending transactions, or the queued ones, lowest ranked first.
+    pub fn list(&self, pending: bool) -> (txs: Vec<&PooledTx<T>>)
+        requires
+            self.wf(),
+        ensures
+            txs.deep_view() == self@.list(pending),
+    {
+        self.inner.list(pending)
+    }
+
+    pub fn get_by_hash(&self, hash: &B256) -> (stored: Option<&Arc<PooledTx<T>>>)
+        requires
+            self.wf(),
+        ensures
+            stored.deep_view() == self@.get_by_hash(*hash),
+    {
+        self.inner.get_by_hash(hash)
+    }
+
+    pub fn get(&self, lane: NonceId, nonce: u64) -> (stored: Option<&Arc<PooledTx<T>>>)
+        requires
+            self.wf(),
+        ensures
+            stored.deep_view() == self@.get(lane, nonce),
+    {
+        self.inner.get(lane, nonce)
+    }
+
+    pub fn next_nonce(&self, lane: &NonceId) -> (nonce: Option<u64>)
+        requires
+            self.wf(),
+        ensures
+            nonce == self@.next_nonce(*lane),
+    {
+        self.inner.next_nonce(lane)
+    }
+
+    /// The lane's transactions from this nonce on.
+    pub fn lane_from(&self, lane: &NonceId, nonce: u64) -> (txs: Vec<&PooledTx<T>>)
+        requires
+            self.wf(),
+        ensures
+            txs.deep_view() == self@.lane_from(*lane, nonce),
+    {
+        self.inner.lane_from(lane, nonce)
+    }
+
+    pub fn base_fee(&self) -> (base_fee: u64)
+        requires
+            self.wf(),
+        ensures
+            base_fee == self@.base_fee,
+    {
+        self.inner.base_fee()
+    }
+
+    /// How many transactions are pending, or queued.
+    pub fn subpool_len(&self, pending: bool) -> (len: usize)
+        requires
+            self.wf(),
+        ensures
+            len == self@.subpool_len(pending),
+    {
+        self.inner.subpool_len(pending)
+    }
+
+    pub fn subpool_size(&self, pending: bool) -> (size: u128)
+        requires
+            self.wf(),
+        ensures
+            size == self@.subpool_size(pending),
+    {
+        self.inner.subpool_size(pending)
+    }
+
+}
+
+/// Hands out the pending transactions, best first.
+pub struct Best<T> {
+    inner: IndexedBest<T>,
+}
+
+impl<T> View for Best<T> {
+    type V = Candidates<T>;
+
+    closed spec fn view(&self) -> Candidates<T> {
+        self.inner@
+    }
+}
+
+impl<T> Best<T> {
+    pub closed spec fn wf(self) -> bool {
+        self.inner.wf()
+    }
+
+    /// Takes the best one that is ready.
+    pub fn next(&mut self) -> (best: Option<Arc<PooledTx<T>>>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            (final(self)@, best.deep_view()) == old(self)@.next(),
+    {
+        self.inner.next()
+    }
+
+    pub fn skip(&mut self, lane: NonceId)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.skip(lane),
+    {
+        self.inner.skip(lane)
+    }
+
+    pub fn add(&mut self, stored: Arc<PooledTx<T>>, pool_nonce: u64)
+        requires
+            old(self).wf(),
+            forall|key: TxKey| #[trigger] old(self)@.txs.contains_key(key) && key != stored.tx.key
+                ==> old(self)@.txs[key].id != stored.id,
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.add(*stored, pool_nonce),
+    {
+        self.inner.add(stored, pool_nonce)
+    }
+}
+
+} // verus!

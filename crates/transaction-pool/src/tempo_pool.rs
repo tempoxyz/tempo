@@ -192,14 +192,17 @@ where
         self.delayed_pool.write().take_due(self.tip_timestamp())
     }
 
-    /// Updates the 2d nonce pool with the given state changes.
+    /// Updates the 2d nonce pool with the given state changes, and after a reorg with those of the
+    /// orphaned blocks, which it undoes.
     ///
     /// Returns mined AA transactions.
     pub(crate) fn notify_aa_pool_on_state_updates(
         &self,
         state: &AddressMap<BundleAccount>,
+        orphaned: Option<&AddressMap<BundleAccount>>,
     ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let (promoted, mined, discarded) = self.aa_2d_pool.write().on_state_updates(state);
+        let (promoted, mined, discarded) =
+            self.aa_2d_pool.write().on_state_updates(state, orphaned);
         // Note: mined transactions are notified via the Reth pool's canonical state updates
         self.reth_pool
             .inner()
@@ -700,28 +703,8 @@ where
                 let hardfork = self.reth_pool.validator().validator().active_hardfork();
 
                 let tx = Arc::new(tx);
-                let (added, mut discarded) = {
-                    let mut aa_2d_pool = self.aa_2d_pool.write();
-                    let mut added = aa_2d_pool.add_transaction(tx, state_nonce, hardfork)?;
-                    // Taken so `notify_event_listeners` doesn't report them a second time.
-                    let discarded = match &mut added {
-                        AddedTransaction::Pending(pending) => {
-                            std::mem::take(&mut pending.discarded)
-                        }
-                        AddedTransaction::Parked { .. } => aa_2d_pool.discard(),
-                    };
-                    (added, discarded)
-                };
+                let (added, discarded) = self.aa_2d_pool.write().add(tx, state_nonce, hardfork)?;
                 let hash = *added.hash();
-                if discarded.iter().any(|tx| *tx.hash() == hash) {
-                    // The insert's own events are skipped, so the transaction it replaced is
-                    // reported as discarded instead.
-                    discarded.extend(added.replaced().cloned());
-                    self.reth_pool
-                        .inner()
-                        .notify_on_transaction_updates(Vec::new(), discarded);
-                    return Err(PoolError::new(hash, PoolErrorKind::DiscardedOnInsert));
-                }
                 if let Some(pending) = added.as_pending() {
                     self.reth_pool.inner().on_new_pending_transaction(pending);
                 }
@@ -729,12 +712,17 @@ where
                 let state = added.transaction_state();
                 // notify regular event listeners
                 self.reth_pool.inner().notify_event_listeners(&added);
+                // Reth announces what a pending transaction promoted, but not what a queued one did.
+                let promoted = match &added {
+                    AddedTransaction::Parked { promoted, .. } => promoted.clone(),
+                    AddedTransaction::Pending(_) => Vec::new(),
+                };
                 // Sent after the insert's events so a promoted transaction that was evicted
                 // again ends as discarded.
-                if !discarded.is_empty() {
+                if !promoted.is_empty() || !discarded.is_empty() {
                     self.reth_pool
                         .inner()
-                        .notify_on_transaction_updates(Vec::new(), discarded);
+                        .notify_on_transaction_updates(promoted, discarded);
                 }
                 self.reth_pool
                     .inner()
@@ -1249,9 +1237,10 @@ where
         &self,
         hashes: Vec<B256>,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self.aa_2d_pool.write().remove_transactions(hashes.iter());
+        let (mut txs, evicted) = self.aa_2d_pool.write().remove_transactions(hashes.iter());
         txs.extend(self.delayed_pool.write().remove_transactions(&hashes));
         self.notify_discarded(&txs);
+        self.notify_discarded(&evicted);
         txs
     }
 
@@ -1259,13 +1248,14 @@ where
         &self,
         hashes: Vec<B256>,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self
+        let (mut txs, evicted) = self
             .aa_2d_pool
             .write()
             .remove_transactions_and_descendants(hashes.iter());
         // A delayed transaction's successors are queued in the 2D pool and are left there.
         txs.extend(self.delayed_pool.write().remove_transactions(&hashes));
         self.notify_discarded(&txs);
+        self.notify_discarded(&evicted);
         txs
     }
 
@@ -1273,7 +1263,7 @@ where
         &self,
         sender: Address,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self
+        let (mut txs, evicted) = self
             .aa_2d_pool
             .write()
             .remove_transactions_by_sender(sender);
@@ -1283,6 +1273,7 @@ where
                 .remove_transactions_by_sender(sender),
         );
         self.notify_discarded(&txs);
+        self.notify_discarded(&evicted);
         txs
     }
 
@@ -1290,8 +1281,9 @@ where
         &self,
         hashes: Vec<TxHash>,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        let mut txs = self.aa_2d_pool.write().remove_transactions(hashes.iter());
+        let (mut txs, evicted) = self.aa_2d_pool.write().remove_transactions(hashes.iter());
         txs.extend(self.delayed_pool.write().remove_transactions(&hashes));
+        self.notify_discarded(&evicted);
         txs
     }
 
@@ -1787,9 +1779,8 @@ mod tests {
     }
 
     use crate::{
-        test_utils::{MockProviderStorageExt, TxBuilder, wrap_valid_tx},
+        test_utils::{MockProviderStorageExt, TxBuilder, test_pool_config, wrap_valid_tx},
         transaction::KeychainSubject,
-        tt_2d_pool::AA2dPoolConfig,
     };
     use alloy_consensus::Header;
     use alloy_primitives::{Signature, U256, address, uint};
@@ -1987,7 +1978,7 @@ mod tests {
             InMemoryBlobStore::default(),
             PoolConfig::default(),
         );
-        TempoTransactionPool::new(reth_pool, AA2dPool::new(Default::default()))
+        TempoTransactionPool::new(reth_pool, AA2dPool::default())
     }
 
     fn add_validated(
@@ -2355,7 +2346,7 @@ mod tests {
         };
         let account =
             BundleAccount::new(None, Some(info), Default::default(), AccountStatus::Changed);
-        pool.notify_aa_pool_on_state_updates(&AddressMap::from_iter([(sender, account)]));
+        pool.notify_aa_pool_on_state_updates(&AddressMap::from_iter([(sender, account)]), None);
         assert_eq!(
             pool.get_highest_consecutive_transaction_by_sender(sender, 1)
                 .map(|tx| tx.nonce()),
@@ -2432,7 +2423,7 @@ mod tests {
         let account =
             BundleAccount::new(None, Some(info), Default::default(), AccountStatus::Changed);
         let removed =
-            pool.notify_aa_pool_on_state_updates(&AddressMap::from_iter([(sender, account)]));
+            pool.notify_aa_pool_on_state_updates(&AddressMap::from_iter([(sender, account)]), None);
 
         assert_eq!(tx_hashes(&removed), [below0, below1]);
         assert_eq!(tx_hashes(&pool.pending_transactions()), [promoted]);
@@ -2450,6 +2441,42 @@ mod tests {
         }]);
         assert_eq!(tx_hashes(&pool.pending_transactions()), [promoted]);
         assert_eq!(events.next().now_or_never(), None);
+    }
+
+    #[test]
+    fn queued_insert_announces_what_it_promotes() {
+        let pool = create_test_pool(create_provider_with_tip());
+        let sender = Address::random();
+        let promoted = [1, 2].map(|nonce| {
+            let (hash, result) = add_aa_2d(&pool, TxBuilder::aa(sender).nonce(nonce).build());
+            assert!(result.is_ok());
+            hash
+        });
+        let mut events = pool.transaction_event_listener(promoted[0]).unwrap();
+        let mut pending = pool.pending_transactions_listener();
+
+        // Validated once nonce 0 was executed, but before the pool is updated for that.
+        let tx = TxBuilder::aa(sender).nonce(4).build();
+        let outcome = TransactionValidationOutcome::Valid {
+            balance: *tx.cost(),
+            state_nonce: 1,
+            bytecode_hash: None,
+            transaction: ValidTransaction::new(tx, None),
+            propagate: true,
+            authorities: None,
+        };
+        let added = pool
+            .add_validated_transaction(TransactionOrigin::External, outcome)
+            .unwrap();
+
+        assert!(matches!(added.state, AddedTransactionState::Queued(_)));
+        assert_eq!(pending.try_recv(), Ok(promoted[0]));
+        assert_eq!(pending.try_recv(), Ok(promoted[1]));
+        assert!(pending.try_recv().is_err());
+        assert_eq!(
+            events.next().now_or_never().flatten(),
+            Some(TransactionEvent::Pending)
+        );
     }
 
     #[test]
@@ -3142,7 +3169,7 @@ mod tests {
             InMemoryBlobStore::default(),
             PoolConfig::default(),
         );
-        let pool = TempoTransactionPool::new(reth_pool, AA2dPool::new(Default::default()));
+        let pool = TempoTransactionPool::new(reth_pool, AA2dPool::default());
 
         let validated = TransactionValidationOutcome::Valid {
             balance: *pooled.cost(),
@@ -3229,7 +3256,7 @@ mod tests {
                 .key_authorization(matching)
                 .build();
             let untouched = crate::test_utils::TxBuilder::aa(sender)
-                .nonce(1)
+                .nonce_key(U256::ONE)
                 .key_authorization(untouched)
                 .build();
 
@@ -3708,10 +3735,11 @@ mod tests {
         ));
     }
 
+    type TestPool = TempoTransactionPool<MockEthProvider<TempoPrimitives, TempoChainSpec>>;
+
     #[test_case::test_case(U256::ZERO; "protocol")]
     #[test_case::test_case(U256::ONE; "2d")]
     fn aa_removals_report_discarded_to_transaction_listener(nonce_key: U256) {
-        type TestPool = TempoTransactionPool<MockEthProvider<TempoPrimitives, TempoChainSpec>>;
         type Removed = Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>;
         let removals: [fn(&TestPool, Address, TxHash) -> Removed; 3] = [
             |pool, _, hash| pool.remove_transactions(vec![hash]),
@@ -3739,14 +3767,14 @@ mod tests {
     }
 
     #[test]
-    fn aa_2d_queued_eviction_rejects_self_and_emits_discarded() {
+    fn aa_2d_queued_eviction_rejects_self_or_emits_discarded() {
         let pool = create_test_pool(create_provider_with_tip());
-        *pool.aa_2d_pool.write() = AA2dPool::new(AA2dPoolConfig {
+        *pool.aa_2d_pool.write() = AA2dPool::new(&PoolConfig {
             queued_limit: SubPoolLimit {
                 max_txs: 1,
                 max_size: usize::MAX,
             },
-            ..Default::default()
+            ..test_pool_config()
         });
         let mut events = pool.all_transactions_event_listener();
         let add_queued = |priority_fee| {
@@ -3760,7 +3788,7 @@ mod tests {
 
         let (queued, result) = add_queued(2_000_000_000);
         assert!(result.is_ok());
-        let (self_evicted, result) = add_queued(1_000_000_000);
+        let (rejected, result) = add_queued(1_000_000_000);
         assert!(matches!(
             result.unwrap_err().kind,
             PoolErrorKind::DiscardedOnInsert
@@ -3769,20 +3797,65 @@ mod tests {
         assert!(result.is_ok());
 
         assert!(!pool.contains(&queued));
-        assert!(!pool.contains(&self_evicted));
+        assert!(!pool.contains(&rejected));
         assert!(pool.contains(&displacing));
-        assert_eq!(discarded_hashes(&mut events), [self_evicted, queued]);
+        assert_eq!(discarded_hashes(&mut events), [queued]);
+    }
+
+    #[test]
+    fn aa_2d_removal_evicts_what_it_leaves_queued_over_the_limit() {
+        let pool = create_test_pool(create_provider_with_tip());
+        *pool.aa_2d_pool.write() = AA2dPool::new(&PoolConfig {
+            queued_limit: SubPoolLimit {
+                max_txs: 1,
+                max_size: usize::MAX,
+            },
+            ..test_pool_config()
+        });
+        let removals: [fn(&TestPool, TxHash) -> Vec<_>; 2] = [
+            |pool, hash| pool.remove_transactions(vec![hash]),
+            |pool, hash| pool.prune_transactions(vec![hash]),
+        ];
+        for (remove, reported) in removals.into_iter().zip([true, false]) {
+            let sender = Address::random();
+            let [head, kept, evicted] = [0, 1, 2].map(|nonce| {
+                let tx = TxBuilder::aa(sender)
+                    .nonce_key(U256::ONE)
+                    .nonce(nonce)
+                    .max_priority_fee(3_000_000_000 - u128::from(nonce))
+                    .build();
+                let (hash, result) = add_aa_2d(&pool, tx);
+                assert!(result.is_ok());
+                hash
+            });
+            let mut events = pool.all_transactions_event_listener();
+
+            assert_eq!(tx_hashes(&remove(&pool, head)), [head]);
+
+            assert!(pool.contains(&kept));
+            assert!(!pool.contains(&evicted));
+            let discarded = discarded_hashes(&mut events);
+            assert_eq!(
+                discarded,
+                if reported {
+                    vec![head, evicted]
+                } else {
+                    vec![evicted]
+                }
+            );
+            pool.remove_transactions(vec![kept]);
+        }
     }
 
     #[test]
     fn aa_2d_promoted_then_evicted_transaction_ends_discarded() {
         let pool = create_test_pool(create_provider_with_tip());
-        *pool.aa_2d_pool.write() = AA2dPool::new(AA2dPoolConfig {
+        *pool.aa_2d_pool.write() = AA2dPool::new(&PoolConfig {
             pending_limit: SubPoolLimit {
                 max_txs: 1,
                 max_size: usize::MAX,
             },
-            ..Default::default()
+            ..test_pool_config()
         });
         let mut events = pool.all_transactions_event_listener();
         let sender = Address::random();
@@ -3819,23 +3892,23 @@ mod tests {
     }
 
     #[test]
-    fn aa_2d_self_evicted_replacement_discards_replaced_transaction() {
+    fn aa_2d_replacement_that_does_not_fit_keeps_replaced_transaction() {
         let sender = Address::random();
         let lane_tx = TxBuilder::aa(sender).nonce_key(U256::ONE).nonce(1);
         let replaced = lane_tx.clone().build();
         let pool = create_test_pool(create_provider_with_tip());
-        *pool.aa_2d_pool.write() = AA2dPool::new(AA2dPoolConfig {
+        *pool.aa_2d_pool.write() = AA2dPool::new(&PoolConfig {
             queued_limit: SubPoolLimit {
                 max_txs: usize::MAX,
                 max_size: replaced.size(),
             },
-            ..Default::default()
+            ..test_pool_config()
         });
         let mut events = pool.all_transactions_event_listener();
 
         let (replaced, result) = add_aa_2d(&pool, replaced);
         assert!(result.is_ok());
-        // A larger replacement pushes the queued subpool over its size limit and evicts itself.
+        // A larger replacement would push the queued subpool over its size limit.
         let replacement = lane_tx
             .max_fee(40_000_000_000)
             .max_priority_fee(2_000_000_000)
@@ -3847,9 +3920,9 @@ mod tests {
             PoolErrorKind::DiscardedOnInsert
         ));
 
-        assert!(!pool.contains(&replaced));
+        assert!(pool.contains(&replaced));
         assert!(!pool.contains(&replacement));
-        assert_eq!(discarded_hashes(&mut events), [replacement, replaced]);
+        assert!(discarded_hashes(&mut events).is_empty());
     }
 
     /// Adds `tx` with an on-chain nonce of 0 and returns its hash with the insert result.
@@ -3974,7 +4047,7 @@ mod tests {
                 InMemoryBlobStore::default(),
                 PoolConfig::default(),
             ),
-            AA2dPool::new(Default::default()),
+            AA2dPool::default(),
         )
         .with_delayed_pool_config(delayed_config);
         set_tip(&pool, tip);
