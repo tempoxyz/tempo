@@ -6,7 +6,7 @@
 use super::{
     Arms, Boundary, Evidence, ObservedTx, ReplayOutcome, TxEvidence,
     analysis::{Field, FieldKind},
-    fees::{PostTxFee, fee_hook_slot_change, fee_hooks_slot_change, post_tx_fee},
+    fees::{PostTxFee, fee_hooks_slot_change, post_tx_fee},
 };
 use crate::types::{OUTCOME_STATUS_FAILED, OUTCOME_STATUS_SUCCESS};
 use alloy_consensus::Transaction as _;
@@ -372,7 +372,7 @@ impl ResultFlip {
     }
 }
 
-/// Accepts only the storage effect of a verified, gas-derived post-transaction fee hook.
+/// Accepts storage effects matching verified fee hooks and gas-derived charges.
 static FEE_STATE: Expectation = Expectation {
     id: "fee.post-tx-state",
     check: Check::Fn(|ctx, field| {
@@ -401,10 +401,9 @@ static FEE_STATE: Expectation = Expectation {
         {
             return None;
         }
-        let (real_before, real_after) = fee_hook_slot_change(real_fee.actions, address, slot)?;
-        let (shadow_before, shadow_after) =
-            fee_hook_slot_change(shadow_fee.actions, address, slot)?;
-        // Compare application state at hook entry, not merely the transaction's initial state.
+        let (real_before, real_after) = fee_hooks_slot_change(&real.actions, address, slot)?;
+        let (shadow_before, shadow_after) = fee_hooks_slot_change(&shadow.actions, address, slot)?;
+        // Compare slot values before their first fee writes, so call effects stay distinct.
         if real_before != shadow_before {
             return None;
         }
@@ -1119,6 +1118,57 @@ mod tests {
         };
         assert!(FEE_STATE.accepts(&ctx, &f).is_some());
         assert!(ctx.verified_fee_log_hashes().is_none());
+    }
+
+    #[test]
+    fn fee_state_accepts_a_zero_refund_without_a_post_fee_write() {
+        let mut ev = evidence(1);
+        let tx = signed_tx(vec![]);
+        let price = tx.effective_gas_price(Some(0));
+        let initial = U256::from(100_000);
+        let max = U256::from(35_212);
+        let slot = U256::ZERO;
+        let arms = differs(&mut ev, 0, [35_212, 21_000]);
+
+        for (arm, gas) in [(&mut arms.real, 35_212), (&mut arms.shadow, 21_000)] {
+            let charged = calc_gas_balance_spending(gas, price);
+            let debited = initial - max;
+            let refund = max - charged;
+            let mut actions = post_fee(charged, 0);
+            actions.insert(
+                1,
+                StorageAction::Sstore(Address::ZERO, slot, initial, debited),
+            );
+            if !refund.is_zero() {
+                actions.insert(
+                    4,
+                    StorageAction::Sstore(Address::ZERO, slot, debited, initial - charged),
+                );
+            }
+            arm.actions = actions;
+            arm.fee_normalized = Some(B256::ZERO);
+            arm.changes = changes(
+                Address::ZERO,
+                AccountChange {
+                    storage: [(slot, (initial, initial - charged))].into(),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let ctx = Context {
+            boundary: Boundary::Transaction(0),
+            evidence: &ev,
+            watched: &BTreeMap::new(),
+            base_fee: Some(0),
+            tx: Some(&tx),
+            sender: None,
+        };
+        let field = Field {
+            fee_associated: true,
+            ..field(FieldKind::Storage, Some(Address::ZERO), Some(slot))
+        };
+        assert!(FEE_STATE.accepts(&ctx, &field).is_some());
     }
 
     #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "same", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS" => "unknown variant `same`, expected `success-to-revert` or `revert-to-success`")]
