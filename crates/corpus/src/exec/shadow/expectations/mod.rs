@@ -1288,7 +1288,7 @@ mod tests {
             },
             ..Default::default()
         };
-        shadow(&mut ev).changes = changes(
+        shadow(&mut ev).changes.0.insert(
             addr,
             AccountChange {
                 before: (kind != Existence).then_some(AccountInfo::default()),
@@ -1317,8 +1317,14 @@ mod tests {
             "sender existence" => (
                 sender,
                 AccountChange {
-                    before: None,
-                    after: Some(AccountInfo::default()),
+                    before: Some(AccountInfo {
+                        nonce: 0,
+                        ..Default::default()
+                    }),
+                    after: Some(AccountInfo {
+                        nonce: 1,
+                        ..Default::default()
+                    }),
                     storage_reset: true,
                     ..Default::default()
                 },
@@ -1336,7 +1342,7 @@ mod tests {
             ),
             _ => unreachable!(),
         };
-        shadow(&mut ev).changes = changes(address, change);
+        shadow(&mut ev).changes.0.insert(address, change);
         assert!(!accepts_tx(
             &rule,
             &ev,
@@ -1575,24 +1581,20 @@ mod tests {
 
         // Reverted shadow arm leaks the same application storage write as canonical, so no storage diff fires.
         let (rule, mut ev, tx) = tx_result_fixture();
-        let leaked = changes(
-            Address::repeat_byte(7),
-            AccountChange {
-                storage: [(U256::from(8), (U256::ZERO, U256::ONE))].into(),
-                ..Default::default()
-            },
-        );
+        let sender = tx.recover_signer().unwrap();
         let TxEvidence::Differs(arms) = &mut ev.txs[0] else {
             unreachable!();
         };
-        arms.real.changes = leaked;
-        arms.shadow.changes = changes(
-            Address::repeat_byte(7),
-            AccountChange {
-                storage: [(U256::from(8), (U256::ZERO, U256::ONE))].into(),
-                ..Default::default()
-            },
-        );
+        for arm in [&mut arms.real, &mut arms.shadow] {
+            arm.changes.0.insert(sender, nonce_change(0, 1));
+            arm.changes.0.insert(
+                Address::repeat_byte(7),
+                AccountChange {
+                    storage: [(U256::from(8), (U256::ZERO, U256::ONE))].into(),
+                    ..Default::default()
+                },
+            );
+        }
         let report = Report::analyze(&ev, &[&rule], &make_block(&tx), &BTreeMap::new());
         assert_eq!(report.outcome(&ev), ReplayOutcome::Findings);
         assert_eq!(report.samples[0].1.field.kind, FieldKind::Outcome);
