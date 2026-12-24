@@ -1,4 +1,7 @@
-use alloy::genesis::{Genesis, GenesisAccount};
+use alloy::{
+    genesis::{Genesis, GenesisAccount},
+    rpc::client::RpcClient,
+};
 use alloy_consensus::{Header, Sealable as _};
 use alloy_eips::NumHash;
 use alloy_network::{ReceiptResponse as _, TransactionBuilder as _};
@@ -130,8 +133,8 @@ pub(crate) fn l1_dev_signer() -> alloy_signer_local::PrivateKeySigner {
     signer_at(0)
 }
 
-/// How many [`TEST_MNEMONIC`] accounts the dev org holds.
-const DEV_ORG_ACCOUNTS: u32 = 1_000;
+/// How many [`TEST_MNEMONIC`] accounts the dev org holds. Every test process derives all of them.
+const DEV_ORG_ACCOUNTS: u32 = 320;
 
 /// Tokens the dev org opens, beyond pathUSD: those `enable_token.rs` enables.
 const DEV_ORG_EXTRA_TOKENS: [Address; 3] = [
@@ -205,7 +208,7 @@ fn portal_admin_signer() -> alloy_signer_local::PrivateKeySigner {
 pub(crate) const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Default poll interval for e2e tests.
-pub(crate) const DEFAULT_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+pub(crate) const DEFAULT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Longer timeout for real L1 tests — the L1 dev node produces blocks every
 /// 250ms and the L1Subscriber needs to connect, backfill, and subscribe.
@@ -229,12 +232,17 @@ pub(crate) const TEST_MNEMONIC: &str =
 
 pub(crate) use tempo_contracts::precompiles::STABLECOIN_DEX_ADDRESS;
 
+/// Connects to a test node, polling for receipts every [`DEFAULT_POLL`] instead of alloy's 250ms.
+pub(crate) fn rpc_client(http_url: &url::Url) -> RpcClient {
+    RpcClient::new_http(http_url.clone()).with_poll_interval(DEFAULT_POLL)
+}
+
 pub(crate) fn local_dev_zone_account(zone: &ZoneTestNode) -> eyre::Result<(DynProvider, Address)> {
     let dev_signer = l1_dev_signer();
     let dev_address = dev_signer.address();
     let provider = ProviderBuilder::new()
         .wallet(dev_signer)
-        .connect_http(zone.http_url().clone())
+        .connect_client(rpc_client(zone.http_url()))
         .erased();
     Ok((provider, dev_address))
 }
@@ -246,7 +254,7 @@ pub(crate) fn local_dev_tempo_zone_account(
     let dev_address = dev_signer.address();
     let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
         .wallet(dev_signer)
-        .connect_http(zone.http_url().clone())
+        .connect_client(rpc_client(zone.http_url()))
         .erased();
     Ok((provider, dev_address))
 }
@@ -1910,7 +1918,7 @@ impl L1TestNode {
     ) -> alloy_provider::DynProvider {
         ProviderBuilder::new()
             .wallet(signer)
-            .connect_http(self.http_url.clone())
+            .connect_client(rpc_client(&self.http_url))
             .erased()
     }
 
@@ -2770,7 +2778,7 @@ impl ZoneAccount {
 
         let l2_provider = ProviderBuilder::new()
             .wallet(signer)
-            .connect_http(zone.http_url().clone())
+            .connect_client(rpc_client(zone.http_url()))
             .erased();
 
         Self {
@@ -4384,7 +4392,7 @@ impl RedactedRpcTestCtx {
     ) -> eyre::Result<()> {
         let provider = ProviderBuilder::new()
             .wallet(root_signer.clone())
-            .connect_http(self.zone.http_url().clone());
+            .connect_client(rpc_client(self.zone.http_url()));
         let keychain = IAccountKeychainInstance::new(ACCOUNT_KEYCHAIN_ADDRESS, &provider);
         let pending = keychain
             .authorizeKey_1(
@@ -4414,7 +4422,7 @@ impl RedactedRpcTestCtx {
     ) -> eyre::Result<()> {
         let provider = ProviderBuilder::new()
             .wallet(root_signer.clone())
-            .connect_http(self.zone.http_url().clone());
+            .connect_client(rpc_client(self.zone.http_url()));
         let keychain = IAccountKeychainInstance::new(ACCOUNT_KEYCHAIN_ADDRESS, &provider);
         let pending = keychain.revokeKey(key_id).send().await?;
         self.fixture.inject_empty_block(self.zone.deposit_queue());

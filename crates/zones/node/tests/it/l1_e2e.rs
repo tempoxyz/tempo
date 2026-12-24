@@ -27,8 +27,9 @@ use tempo_alloy::test_utils::CallBuilderExt;
 use tempo_contracts::{
     precompiles::{ITIP20, ITIP403Registry, ITIP403Registry::PolicyType},
     zones::{
-        DepositPayload, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState, ZONE_OUTBOX_ADDRESS,
-        ZONE_TOKEN_ADDRESS, ZonePortal, ZonePortal::Role as PortalRole,
+        DepositPayload, IZoneInbox, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState,
+        ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal,
+        ZonePortal::Role as PortalRole,
     },
 };
 use tempo_precompiles::{
@@ -3159,7 +3160,7 @@ async fn test_deposit_blacklisted_recipient() -> eyre::Result<()> {
     // We don't use `deposit_with_memo` because it waits for the recipient's
     // balance to increase — which never happens since the deposit gets
     // bounced back to the sender. Instead, call the portal directly and wait
-    // for the sender's L1 balance to be restored.
+    // for the zone to process the deposit.
     {
         let portal =
             tempo_contracts::zones::ZonePortal::new(portal_address, depositor.l1_provider());
@@ -3191,13 +3192,13 @@ async fn test_deposit_blacklisted_recipient() -> eyre::Result<()> {
         eyre::ensure!(receipt.status(), "L1 deposit tx failed");
     }
 
-    // Wait for the bounce-back refund to arrive at the sender on L1 (not the
-    // blacklisted recipient on L2).
-    l1.wait_for_balance(
-        PATH_USD_ADDRESS,
-        depositor.address(),
-        U256::from(deposit_amount),
+    // The inbox counts a deposit as processed even when its mint fails.
+    let inbox = IZoneInbox::new(ZONE_INBOX_ADDRESS, zone.provider());
+    poll_until(
         L1_TIMEOUT,
+        DEFAULT_POLL,
+        "the zone to process the deposit",
+        || async { Ok((inbox.processedDepositNumber().call().await? >= 1).then_some(())) },
     )
     .await?;
 

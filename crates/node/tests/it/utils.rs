@@ -291,7 +291,7 @@ use std::{
     },
     time::Duration,
 };
-use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt};
+use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt, test_utils::CallBuilderExt};
 use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
     spec::{TEMPO_T1_BASE_FEE, TempoChainSpec},
@@ -326,9 +326,7 @@ where
         )
         .from(caller)
         .gas(5_000_000)
-        .send()
-        .await?
-        .get_receipt()
+        .mined()
         .await?;
     let event = ITIP20Factory::TokenCreated::decode_log(&receipt.logs()[1].inner).unwrap();
 
@@ -340,9 +338,7 @@ where
         .grantRole(ISSUER_ROLE, caller)
         .from(caller)
         .gas(1_000_000)
-        .send()
-        .await?
-        .get_receipt()
+        .mined()
         .await?;
 
     Ok(token)
@@ -623,7 +619,6 @@ impl TestNodeBuilder {
         let hardfork = chain_spec.tempo_hardfork_at(0);
 
         let (node, _wallet) = tempo_test_setup(1, Arc::new(chain_spec))
-            .with_dev_mode(true)
             .build_single()
             .await?;
 
@@ -650,7 +645,6 @@ impl TestNodeBuilder {
         let chain_spec = self.build_chain_spec()?;
 
         let (nodes, _wallet) = tempo_test_setup(self.node_count, Arc::new(chain_spec))
-            .with_dev_mode(true)
             .build()
             .await?;
 

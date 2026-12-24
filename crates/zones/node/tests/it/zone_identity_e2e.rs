@@ -29,7 +29,7 @@ use zone_chainspec::{ZoneChainSpec, test_utils::set_tempo_fork};
 
 use crate::utils::{
     DEFAULT_TIMEOUT, L1_TIMEOUT, L1Fixture, L1TestNode, WITHDRAWAL_TX_GAS, ZoneAccount, ZoneLaunch,
-    ZoneTestNode, build_auth_token, now_secs, signer_at, spawn_sequencer,
+    ZoneTestNode, build_auth_token, now_secs, rpc_client, signer_at, spawn_sequencer,
     start_local_zone_with_fixture_and_withdrawal_batch_interval, start_redacted_rpc_url,
 };
 
@@ -53,7 +53,7 @@ impl Party {
             address: signer.address(),
             provider: ProviderBuilder::new()
                 .wallet(signer)
-                .connect_http(zone.http_url().clone())
+                .connect_client(rpc_client(zone.http_url()))
                 .erased(),
         }
     }
