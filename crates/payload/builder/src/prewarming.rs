@@ -8,7 +8,7 @@ use std::{
 };
 
 use alloy_consensus::transaction::Recovered;
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256};
 use reth_engine_tree::tree::{CachedStateProvider, SavedCache};
 use reth_evm::{BlockExecutorFactory, EvmEnv, EvmEnvFor, database::StateProviderDatabase};
 use reth_storage_api::{EvmStateProviderBox, StateProvider as _, StateProviderFactory};
@@ -17,7 +17,10 @@ use reth_transaction_pool::{
     BestTransactions, PoolTransaction, error::InvalidPoolTransactionError,
 };
 use tempo_evm::{ExpiringNonceReplay, StorageActionReplay, TempoEvmConfig, evm::TempoEvm};
-use tempo_transaction_pool::{AASequenceId, StateAwarePoolTransaction, best::BestTransaction};
+use tempo_transaction_pool::{
+    AASequenceId, FeePayerBudgets, StateAwarePoolTransaction,
+    best::{BestTransaction, read_fee_balance},
+};
 use tracing::{instrument, trace};
 
 pub(crate) type PrewarmEvmState = Option<TempoEvm<'static>>;
@@ -37,9 +40,13 @@ pub(crate) struct BestTransactionsPrewarming {
 
 impl BestTransactionsPrewarming {
     /// Spawns prewarming for `best_txs` and returns a new [`BestTransactions`] iterator.
+    ///
+    /// `fallback_fee_tokens` lists the tokens execution may fall back to when no transaction
+    /// field or fee-manager rule selects the fee token.
     pub(crate) fn new<Txs, Provider>(
         prewarm: PrewarmingExecutionContext<Provider>,
         best_txs: Txs,
+        fallback_fee_tokens: &'static [Address],
     ) -> Self
     where
         Txs: BestTransactions<Item = BestTransaction> + 'static,
@@ -67,6 +74,7 @@ impl BestTransactionsPrewarming {
                         commands_tx,
                         prewarm,
                         next_expiring_nonce_offset: 0,
+                        fee_payer_budgets: FeePayerBudgets::new(fallback_fee_tokens),
                     },
                 );
             });
@@ -86,6 +94,17 @@ impl BestTransactionsPrewarming {
     {
         let stateful_pool = WorkerStatefulPool::new(executor.prewarming_pool().clone());
         let pool = &stateful_pool;
+        let parent_state = match ctx
+            .prewarm
+            .provider
+            .state_by_block_hash(ctx.prewarm.parent_hash)
+        {
+            Ok(state) => Some(state),
+            Err(err) => {
+                trace!(target: "payload_builder", %err, "failed to open parent state for fee payer budgets");
+                None
+            }
+        };
 
         pool.in_place_scope(|scope| {
             if ctx.prewarm.parallel {
@@ -121,8 +140,17 @@ impl BestTransactionsPrewarming {
                         .send(Some(PrewarmedTransaction::without_replay(tx.clone())));
                 }
 
+                // Read after forwarding, so a cold balance read never delays the builder.
+                let fundable = ctx.fee_payer_budgets.try_reserve(&tx, |token, slot| {
+                    read_fee_balance(parent_state.as_deref()?, token, slot)
+                });
+
                 scope.spawn(move |_| {
-                    let tx = Self::prewarm_transaction(pool, prewarm, tx, expiring_nonce_offset);
+                    let tx = if fundable {
+                        Self::prewarm_transaction(pool, prewarm, tx, expiring_nonce_offset)
+                    } else {
+                        PrewarmedTransaction::without_replay(tx)
+                    };
                     if let Some(transactions_tx) = transactions_tx {
                         let _ = transactions_tx.send(Some(tx));
                     }
@@ -334,6 +362,7 @@ struct BestTransactionsPrewarmingContext<Txs, Provider> {
     commands_rx: Receiver<BestTransactionsCommand>,
     prewarm: PrewarmingExecutionContext<Provider>,
     next_expiring_nonce_offset: usize,
+    fee_payer_budgets: FeePayerBudgets,
 }
 
 /// Prewarmed transaction returned from [`BestTransactionsPrewarming`] iterator.
@@ -702,7 +731,7 @@ mod tests {
     ) -> TestPrewarming {
         let context = prewarming_context(executor.clone(), false);
         let prewarming =
-            BestTransactionsPrewarming::new(context, TestBestTransactions::new(txs, log));
+            BestTransactionsPrewarming::new(context, TestBestTransactions::new(txs, log), &[]);
         TestPrewarming {
             prewarming: Some(prewarming),
             executor,
@@ -806,6 +835,70 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn transactions_over_fee_payer_budget_are_forwarded_in_order_without_replay() {
+        for parallel in [false, true] {
+            let executor = TaskExecutor::test();
+            let payer = Address::random();
+            // Nonzero max fees in pathUSD, which the empty parent state can't cover.
+            let txs = (0..4u64)
+                .map(|nonce_key| {
+                    let tx = TempoTransaction {
+                        chain_id: 42431,
+                        fee_token: Some(PATH_USD_ADDRESS),
+                        max_fee_per_gas: 1,
+                        gas_limit: 500_000,
+                        calls: vec![Call::new(Address::random(), Bytes::new())],
+                        nonce_key: U256::from(nonce_key + 1),
+                        ..Default::default()
+                    };
+                    let envelope =
+                        TempoTxEnvelope::AA(tx.into_signed(Signature::test_signature().into()));
+                    let pooled =
+                        TempoPooledTransaction::new(Recovered::new_unchecked(envelope, payer));
+                    pooled.set_resolved_fee_token(tempo_evm::ResolvedFeeToken::Selected(
+                        PATH_USD_ADDRESS,
+                    ));
+                    assert!(pooled.fee_balance_slot().is_some());
+                    assert!(!pooled.fee_token_cost().is_zero());
+                    Arc::new(ValidPoolTransaction {
+                        transaction_id: TransactionId::new(0u64.into(), 0),
+                        transaction: pooled,
+                        propagate: true,
+                        timestamp: Instant::now(),
+                        origin: TransactionOrigin::External,
+                        authority_ids: None,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let expected = txs.iter().map(|tx| *tx.hash()).collect::<Vec<_>>();
+            let log = Arc::new(Mutex::new(TestLog::default()));
+
+            let mut prewarming = TestPrewarming {
+                prewarming: Some(BestTransactionsPrewarming::new(
+                    prewarming_context(executor.clone(), parallel),
+                    TestBestTransactions::new(txs, log),
+                    &[],
+                )),
+                executor,
+            };
+            let mut actual = (0..expected.len())
+                .map(|_| {
+                    let prewarmed = prewarming.next().expect("transaction");
+                    assert!(prewarmed.replay.is_none());
+                    *prewarmed.tx.hash()
+                })
+                .collect::<Vec<_>>();
+            // Parallel results arrive in completion order.
+            let mut expected = expected;
+            if parallel {
+                actual.sort();
+                expected.sort();
+            }
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]

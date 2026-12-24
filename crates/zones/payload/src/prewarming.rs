@@ -10,6 +10,7 @@ use futures::{
     future::{AbortHandle, Abortable, ready},
     stream,
 };
+use parking_lot::Mutex;
 use reth_evm::{
     BlockExecutor as _, ConfigureEvm, EvmEnv as _, database::StateProviderDatabase,
     execute::BlockBuilder,
@@ -22,7 +23,10 @@ use std::{collections::VecDeque, error::Error, future::Future, sync::Arc, time::
 use tempo_contracts::zones::DepositType;
 use tempo_evm::{TempoNextBlockEnvAttributes, TempoTxEnv};
 use tempo_primitives::TempoHeader;
-use tempo_transaction_pool::best::BestTransaction;
+use tempo_transaction_pool::{
+    FeePayerBudgets,
+    best::{BestTransaction, read_fee_balance},
+};
 use tokio::sync::mpsc;
 use tracing::{debug, trace};
 use zone_evm::ZoneEvmConfig;
@@ -43,7 +47,8 @@ enum Simulation {
     /// A single-deposit `advanceTempo`, run through the Zone block executor.
     Deposit(Box<PreparedL1Block>),
     /// A pool tx on the bare EVM, since the Zone executor rejects txs before `advanceTempo`.
-    Pool(BestTransaction),
+    /// Skipped once its fee payer's budget can't cover it.
+    Pool(BestTransaction, Arc<Mutex<FeePayerBudgets>>),
 }
 
 /// Immutable canonical inputs used to construct isolated prewarming workers.
@@ -125,9 +130,13 @@ where
         inner: I,
     ) -> PoolLookahead<I> {
         let (context, prewarming) = (self.clone(), Prewarming::default());
+        // Zones resolve fee tokens without a fallback list.
+        let budgets = Arc::new(Mutex::new(FeePayerBudgets::new(&[])));
         PoolLookahead::new(
             inner,
-            Box::new(move |tx| context.spawn(&prewarming.0, Simulation::Pool(tx.clone()))),
+            Box::new(move |tx| {
+                context.spawn(&prewarming.0, Simulation::Pool(tx.clone(), budgets.clone()))
+            }),
         )
     }
 
@@ -154,12 +163,20 @@ where
             .evm_config
             .next_evm_env(&self.parent_header, &self.next_block_env_attributes)?
             .with_nonce_check_disabled();
+        let state = self
+            .provider
+            .state_by_block_hash(self.parent_header.hash())?;
+        // Budgets are checked here rather than in the lookahead, so balance reads stay off the
+        // builder thread. Skipped txs still reach the builder.
+        if let Simulation::Pool(tx, budgets) = &simulation
+            && !budgets
+                .lock()
+                .try_reserve(tx, |token, slot| read_fee_balance(&*state, token, slot))
+        {
+            return Ok(());
+        }
         let evm = self.evm_config.evm_with_env(
-            StateProviderDatabase::new(
-                self.provider
-                    .state_by_block_hash(self.parent_header.hash())?
-                    .into_evm_state_provider(),
-            ),
+            StateProviderDatabase::new(state.into_evm_state_provider()),
             evm_env.clone(),
         );
 
@@ -174,7 +191,7 @@ where
                     build_advance_tempo_tx_owned(*partial, self.chain_id),
                 )?;
             }
-            Simulation::Pool(tx) => {
+            Simulation::Pool(tx, _) => {
                 let tx = tx.to_consensus();
                 let signer = tx.signer();
                 // A reverted tx still warmed whatever it read.
