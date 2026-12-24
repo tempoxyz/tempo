@@ -375,11 +375,7 @@ pub proof fn lemma_lowest<T>(
         keys.len() > 0,
     ensures
         keys.contains(lowest),
-        forall|other: TxKey| #[trigger] keys.contains(other) && other != lowest ==> ranks_below(
-            pool.txs[lowest],
-            pool.txs[other],
-            pool.base_fee,
-        ),
+        forall|other: TxKey| #[trigger] keys.contains(other) && other != lowest ==> pool.txs[lowest].ranks_below(pool.txs[other], pool.base_fee),
     decreases keys.len(),
 {
     let key = keys.choose();
@@ -394,12 +390,8 @@ pub proof fn lemma_lowest<T>(
     } else {
         let lowest = lemma_lowest(pool, rest);
         assert(pool.txs.contains_key(key) && pool.txs.contains_key(lowest));
-        let result = if ranks_below(pool.txs[key], pool.txs[lowest], pool.base_fee) { key } else { lowest };
-        assert forall|other: TxKey| #[trigger] keys.contains(other) && other != result implies ranks_below(
-            pool.txs[result],
-            pool.txs[other],
-            pool.base_fee,
-        ) by {
+        let result = if pool.txs[key].ranks_below(pool.txs[lowest], pool.base_fee) { key } else { lowest };
+        assert forall|other: TxKey| #[trigger] keys.contains(other) && other != result implies pool.txs[result].ranks_below(pool.txs[other], pool.base_fee) by {
             assert(other == key || rest.contains(other));
             assert(pool.txs.contains_key(other));
         }
@@ -543,7 +535,7 @@ pub proof fn lemma_admitted<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
     lemma_limits_of(tx);
     assert forall|limit: Limit| #[trigger] after.is_over(limit) implies limits.contains(limit) by {
         if let Limit::Authority(a) = limit {
-            if names(tx, a) {
+            if tx.names(a) {
                 let i = tx.authorities@.index_of(Some(a));
                 assert(limits[slots_before(tx, i)] == limit);
             } else {
@@ -686,7 +678,7 @@ pub proof fn lemma_smaller<T>(pool: Pool<T>, after: Pool<T>, key: TxKey)
         after.nonces == pool.nonces,
         after.limits == pool.limits,
         after.txs[key].tx.size <= pool.txs[key].tx.size,
-        forall|account: Address| #[trigger] names(after.txs[key].tx, account) ==> names(pool.txs[key].tx, account),
+        forall|account: Address| #[trigger] after.txs[key].tx.names(account) ==> pool.txs[key].tx.names(account),
     ensures
         is_within_limits(after),
 {
@@ -702,7 +694,7 @@ pub proof fn lemma_smaller<T>(pool: Pool<T>, after: Pool<T>, key: TxKey)
         assert(!pool.is_over(limit));
         if let Limit::Authority(account) = limit {
             assert forall|k: TxKey| #[trigger] after.named_by(account).contains(k) implies pool.named_by(account).contains(k) by {
-                assert(names(after.txs[k].tx, account));
+                assert(after.txs[k].tx.names(account));
             }
             vstd::set_lib::lemma_len_subset(after.named_by(account), pool.named_by(account));
         }
@@ -1034,11 +1026,7 @@ pub proof fn lemma_listed_after<T>(
 pub proof fn lemma_ranked<T>(pool: Pool<T>, keys: Set<TxKey>, listed: Seq<TxKey>)
     requires
         forall|key: TxKey| #[trigger] keys.contains(key) <==> listed.contains(key),
-        forall|i: int, j: int| 0 <= i < j < listed.len() ==> listed[i] != listed[j] && ranks_below(
-            pool.txs[#[trigger] listed[i]],
-            pool.txs[#[trigger] listed[j]],
-            pool.base_fee,
-        ),
+        forall|i: int, j: int| 0 <= i < j < listed.len() ==> listed[i] != listed[j] && pool.txs[#[trigger] listed[i]].ranks_below(pool.txs[#[trigger] listed[j]], pool.base_fee),
     ensures
         pool.ranked(keys) == pool.txs_of(listed),
     decreases listed.len(),
@@ -1051,11 +1039,7 @@ pub proof fn lemma_ranked<T>(pool: Pool<T>, keys: Set<TxKey>, listed: Seq<TxKey>
             assert(listed.contains(first));
         }
         assert(pool.is_lowest(first, keys)) by {
-            assert forall|other: TxKey| #[trigger] keys.contains(other) && other != first implies ranks_below(
-                pool.txs[first],
-                pool.txs[other],
-                pool.base_fee,
-            ) by {
+            assert forall|other: TxKey| #[trigger] keys.contains(other) && other != first implies pool.txs[first].ranks_below(pool.txs[other], pool.base_fee) by {
                 let i = listed.index_of(other);
                 assert(listed[0] == first && listed[i] == other);
             }
@@ -1079,11 +1063,7 @@ pub proof fn lemma_ranked<T>(pool: Pool<T>, keys: Set<TxKey>, listed: Seq<TxKey>
                 assert(listed[0] != listed[i + 1]);
             }
         }
-        assert forall|i: int, j: int| 0 <= i < j < rest.len() implies rest[i] != rest[j] && ranks_below(
-            pool.txs[#[trigger] rest[i]],
-            pool.txs[#[trigger] rest[j]],
-            pool.base_fee,
-        ) by {
+        assert forall|i: int, j: int| 0 <= i < j < rest.len() implies rest[i] != rest[j] && pool.txs[#[trigger] rest[i]].ranks_below(pool.txs[#[trigger] rest[j]], pool.base_fee) by {
             assert(rest[i] == listed[i + 1] && rest[j] == listed[j + 1]);
         }
         lemma_ranked(pool, others, rest);
@@ -1099,11 +1079,7 @@ pub proof fn lemma_highest<T>(candidates: Candidates<T>, keys: Set<TxKey>) -> (h
             ==> candidates.txs[a].id != candidates.txs[b].id,
     ensures
         keys.contains(highest),
-        forall|other: TxKey| #[trigger] keys.contains(other) && other != highest ==> ranks_below(
-            candidates.txs[other],
-            candidates.txs[highest],
-            candidates.base_fee,
-        ),
+        forall|other: TxKey| #[trigger] keys.contains(other) && other != highest ==> candidates.txs[other].ranks_below(candidates.txs[highest], candidates.base_fee),
     decreases keys.len(),
 {
     let key = keys.choose();
@@ -1119,12 +1095,8 @@ pub proof fn lemma_highest<T>(candidates: Candidates<T>, keys: Set<TxKey>) -> (h
     } else {
         let highest = lemma_highest(candidates, rest);
         assert(keys.contains(highest));
-        let result = if ranks_below(candidates.txs[key], candidates.txs[highest], candidates.base_fee) { highest } else { key };
-        assert forall|other: TxKey| #[trigger] keys.contains(other) && other != result implies ranks_below(
-            candidates.txs[other],
-            candidates.txs[result],
-            candidates.base_fee,
-        ) by {
+        let result = if candidates.txs[key].ranks_below(candidates.txs[highest], candidates.base_fee) { highest } else { key };
+        assert forall|other: TxKey| #[trigger] keys.contains(other) && other != result implies candidates.txs[other].ranks_below(candidates.txs[result], candidates.base_fee) by {
             assert(other == key || rest.contains(other));
         }
         result

@@ -129,18 +129,20 @@ pub open spec fn tip(max_fee: u128, max_priority_fee: u128, base_fee: u64) -> Op
     }
 }
 
-pub open spec fn tip_of<T>(tx: PooledTx<T>, base_fee: u64) -> Option<u64> {
-    tip(tx.tx.max_fee, tx.tx.max_priority_fee, base_fee)
-}
+impl<T> PooledTx<T> {
+    pub open spec fn tip(self, base_fee: u64) -> Option<u64> {
+        tip(self.tx.max_fee, self.tx.max_priority_fee, base_fee)
+    }
 
-/// Transaction a is evicted before b: it tips less, or the same and was submitted later.
-pub open spec fn ranks_below<T>(a: PooledTx<T>, b: PooledTx<T>, base_fee: u64) -> bool {
-    let tip_a = tip_of(a, base_fee);
-    let tip_b = tip_of(b, base_fee);
-    if tip_a == tip_b {
-        a.id > b.id
-    } else {
-        tip_a is None || tip_b is Some && tip_a->0 < tip_b->0
+    /// It is evicted before the other one: it tips less, or the same and was submitted later.
+    pub open spec fn ranks_below(self, other: PooledTx<T>, base_fee: u64) -> bool {
+        let tip = self.tip(base_fee);
+        let other_tip = other.tip(base_fee);
+        if tip == other_tip {
+            self.id > other.id
+        } else {
+            tip is None || other_tip is Some && tip->0 < other_tip->0
+        }
     }
 }
 
@@ -148,7 +150,7 @@ impl<T> Pool<T> {
     pub open spec fn is_lowest(self, key: TxKey, keys: Set<TxKey>) -> bool {
         &&& keys.contains(key)
         &&& forall|other: TxKey| #[trigger] keys.contains(other) && other != key
-            ==> ranks_below(self.txs[key], self.txs[other], self.base_fee)
+            ==> self.txs[key].ranks_below(self.txs[other], self.base_fee)
     }
 
     /// The lowest ranked of these transactions. Ranks are never equal, see has_one_lowest.
@@ -214,13 +216,16 @@ pub enum Limit {
     Pending,
 }
 
-pub open spec fn names<T>(tx: Tx<T>, authority: Address) -> bool {
-    tx.authorities@.contains(Some(authority))
+impl<T> Tx<T> {
+    /// It counts against this account.
+    pub open spec fn names(self, authority: Address) -> bool {
+        self.authorities@.contains(Some(authority))
+    }
 }
 
 impl<T> Pool<T> {
     pub open spec fn named_by(self, authority: Address) -> Set<TxKey> {
-        self.txs.dom().filter(|key: TxKey| names(self.txs[key].tx, authority))
+        self.txs.dom().filter(|key: TxKey| self.txs[key].tx.names(authority))
     }
 
     pub open spec fn authority_len(self, authority: Address) -> nat {
@@ -609,7 +614,7 @@ impl<T> Pool<T> {
     pub open spec fn best(self, base_fee: u64) -> Candidates<T> {
         Candidates {
             txs: self.txs.filter_keys(
-                |key: TxKey| self.is_pending(key) && tip_of(self.txs[key], base_fee) is Some,
+                |key: TxKey| self.is_pending(key) && self.txs[key].tip(base_fee) is Some,
             ),
             nonces: self.nonces,
             touched: Set::empty(),
@@ -632,7 +637,7 @@ impl<T> Candidates<T> {
     pub open spec fn is_best(self, key: TxKey) -> bool {
         &&& self.is_ready(key)
         &&& forall|other: TxKey| #[trigger] self.is_ready(other) && other != key
-            ==> ranks_below(self.txs[other], self.txs[key], self.base_fee)
+            ==> self.txs[other].ranks_below(self.txs[key], self.base_fee)
     }
 
     /// Take the best one, if any is ready. There is only one best, see has_one_best.
@@ -648,7 +653,7 @@ impl<T> Candidates<T> {
     pub open spec fn take(self, key: TxKey) -> Self {
         let taken = Candidates {
             txs: self.txs.remove(key),
-            last_tip: tip_of(self.txs[key], self.base_fee),
+            last_tip: self.txs[key].tip(self.base_fee),
             ..self
         };
         match key {
@@ -676,7 +681,7 @@ impl<T> Candidates<T> {
             _ => self,
         };
         let added = Candidates { txs: self.txs.insert(stored.tx.key, stored), ..known };
-        let tip = tip_of(stored, self.base_fee);
+        let tip = stored.tip(self.base_fee);
         let is_late = added.is_ready(stored.tx.key) && self.last_tip is Some && tip->0 > self.last_tip->0;
         if tip is None || is_late {
             Candidates { txs: self.txs.remove(stored.tx.key), ..known }

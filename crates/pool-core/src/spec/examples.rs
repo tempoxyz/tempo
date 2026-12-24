@@ -89,11 +89,11 @@ proof fn ranking(a: TxKey, b: TxKey)
         tip(12, 5, 10) == Some(2u64),
         tip(9, 5, 10) == None::<u64>,
         // a higher tip wins, whatever the maximum fee is
-        ranks_below(stored(a, 0, 100, 4), stored(b, 1, 20, 5), 10),
+        stored(a, 0, 100, 4).ranks_below(stored(b, 1, 20, 5), 10),
         // of the same tip, the later one is evicted first
-        ranks_below(stored(a, 1, 100, 5), stored(b, 0, 20, 5), 10),
+        stored(a, 1, 100, 5).ranks_below(stored(b, 0, 20, 5), 10),
         // one that can't pay the base fee ranks below one that tips nothing
-        ranks_below(stored(a, 0, 9, 9), stored(b, 1, 10, 0), 10),
+        stored(a, 0, 9, 9).ranks_below(stored(b, 1, 10, 0), 10),
 {
 }
 
@@ -118,8 +118,8 @@ proof fn eviction_from_the_end(lane: NonceId, limits: Limits)
     assert(both.len() == 2);
     assert(pool.counted(Limit::Pending).intersect(pool.subpool(false)) =~= Set::empty());
     assert(pool.evictable(Limit::Pending) == both);
-    assert(ranks_below(five, six, 10));
-    assert(!ranks_below(six, five, 10));
+    assert(five.ranks_below(six, 10));
+    assert(!six.ranks_below(five, 10));
     let lowest = choose|key: TxKey| pool.is_lowest(key, both);
     assert(pool.is_lowest(five.tx.key, both));
     assert(both.contains(lowest) && both.contains(six.tx.key) && both.contains(five.tx.key));
@@ -135,9 +135,9 @@ proof fn eviction_from_the_end(lane: NonceId, limits: Limits)
 proof fn queued_first(lane: NonceId, limits: Limits, account: Address, five: PooledTx<()>, seven: PooledTx<()>)
     requires
         limits.max_txs_per_authority == 1,
-        names(five.tx, account),
-        names(seven.tx, account),
-        ranks_below(five, seven, 10),
+        five.tx.names(account),
+        seven.tx.names(account),
+        five.ranks_below(seven, 10),
     ensures
         ({
             let pool = lane_pool(lane, map![TxKey::Lane(lane, 5) => five, TxKey::Lane(lane, 7) => seven], limits);

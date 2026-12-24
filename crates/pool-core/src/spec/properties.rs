@@ -101,10 +101,7 @@ pub proof fn set_base_fee_keeps_valid<T>(pool: Pool<T>, base_fee: u64)
 pub proof fn lanes_are_limited<T>(pool: Pool<T>, lane: NonceId, account: Address)
     requires
         is_valid(pool),
-        forall|nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(lane, nonce)) ==> names(
-            pool.txs[TxKey::Lane(lane, nonce)].tx,
-            account,
-        ),
+        forall|nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(lane, nonce)) ==> pool.txs[TxKey::Lane(lane, nonce)].tx.names(account),
     ensures
         pool.txs.dom().filter(|key: TxKey| key matches TxKey::Lane(l, _) && l == lane).len()
             <= pool.limits.max_txs_per_authority,
@@ -132,7 +129,7 @@ pub proof fn replacement_is_accepted<T>(pool: Pool<T>, tx: Tx<T>, lane: NonceId,
             let replaced = pool.txs[tx.key].tx;
             &&& !pool.is_underpriced(tx, replaced)
             &&& tx.size <= replaced.size
-            &&& forall|account: Address| #[trigger] names(tx, account) ==> names(replaced, account)
+            &&& forall|account: Address| #[trigger] tx.names(account) ==> replaced.names(account)
         }),
     ensures
         ({
@@ -237,11 +234,7 @@ pub proof fn has_one_best<T>(candidates: Candidates<T>, ready: TxKey)
     assert(keys.contains(ready));
     let best = lemma_highest(candidates, keys);
     assert(candidates.is_best(best)) by {
-        assert forall|other: TxKey| #[trigger] candidates.is_ready(other) && other != best implies ranks_below(
-            candidates.txs[other],
-            candidates.txs[best],
-            candidates.base_fee,
-        ) by {
+        assert forall|other: TxKey| #[trigger] candidates.is_ready(other) && other != best implies candidates.txs[other].ranks_below(candidates.txs[best], candidates.base_fee) by {
             assert(keys.contains(other));
         }
     }

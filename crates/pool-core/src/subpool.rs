@@ -108,7 +108,7 @@ pub open spec fn named_by<T>(
     txs: Map<TxKey, PooledTx<T>>,
     authority: Address,
 ) -> Set<TxKey> {
-    txs.dom().filter(|key: TxKey| names(txs[key].tx, authority))
+    txs.dom().filter(|key: TxKey| txs[key].tx.names(authority))
 }
 
 /// It is one of these keys, and the transactions with the others rank higher.
@@ -119,11 +119,7 @@ pub open spec fn is_lowest_of<T>(
     base_fee: u64,
 ) -> bool {
     &&& keys.contains(lowest.tx.key) && txs[lowest.tx.key] == lowest
-    &&& forall|other: TxKey| #[trigger] keys.contains(other) && other != lowest.tx.key ==> ranks_below(
-        lowest,
-        txs[other],
-        base_fee,
-    )
+    &&& forall|other: TxKey| #[trigger] keys.contains(other) && other != lowest.tx.key ==> lowest.ranks_below(txs[other], base_fee)
 }
 
 impl<T> View for Subpool<T> {
@@ -205,7 +201,7 @@ impl<T> Subpool<T> {
             txs@.map_values(|tx: &PooledTx<T>| tx.tx.key).to_set() == self@.dom(),
             forall|i: int| 0 <= i < txs.len() ==> self@.contains_key((#[trigger] txs@[i]).tx.key) && self@[txs@[i].tx.key]
                 == *txs@[i],
-            forall|i: int, j: int| 0 <= i < j < txs.len() ==> ranks_below(*#[trigger] txs@[i], *#[trigger] txs@[j], base_fee),
+            forall|i: int, j: int| 0 <= i < j < txs.len() ==> (*#[trigger] txs@[i]).ranks_below(*#[trigger] txs@[j], base_fee),
     {
         let mut txs: Vec<&PooledTx<T>> = Vec::with_capacity(self.order.len());
         let mut iter = self.order.iter();
@@ -256,11 +252,7 @@ impl<T> Subpool<T> {
                 == *txs@[i] by {
                 assert(keys[i] == entries[i].1.stored.tx.key);
             }
-            assert forall|i: int, j: int| 0 <= i < j < txs.len() implies ranks_below(
-                *#[trigger] txs@[i],
-                *#[trigger] txs@[j],
-                base_fee,
-            ) by {
+            assert forall|i: int, j: int| 0 <= i < j < txs.len() implies (*#[trigger] txs@[i]).ranks_below(*#[trigger] txs@[j], base_fee) by {
                 assert(ranks[i].cmp_spec(&ranks[j]) is Less);
                 assert(self.order@.contains_key(*entries[i].0) && self.order@.contains_key(*entries[j].0));
                 assert(ranks[i] == rank(*txs@[i], base_fee) && ranks[j] == rank(*txs@[j], base_fee));
@@ -617,7 +609,7 @@ impl<T> Subpool<T> {
                     assert(entries[0] == (lowest, ranked));
                     assert(self.order@.contains_key(*entries[0].0));
                     assert forall|other: TxKey| #[trigger] self@.contains_key(other) && other
-                        != ranked.stored.tx.key implies ranks_below(self@[ranked.stored.tx.key], self@[other], base_fee) by {
+                        != ranked.stored.tx.key implies self@[ranked.stored.tx.key].ranks_below(self@[other], base_fee) by {
                         let r = rank(self@[other], base_fee);
                         assert(entries.contains((&r, &self.order@[r])));
                         let i = entries.index_of((&r, &self.order@[r]));
@@ -662,7 +654,7 @@ impl<T> Subpool<T> {
         let lowest = &self.order.get(&rank).unwrap().stored;
         proof {
             assert forall|other: TxKey| #[trigger] named_by(self@, *authority).contains(other) && other
-                != lowest.tx.key implies ranks_below(**lowest, self@[other], base_fee) by {
+                != lowest.tx.key implies (**lowest).ranks_below(self@[other], base_fee) by {
                 let r = self::rank(self@[other], base_fee);
                 assert(ranks.contains(r));
                 assert(rank.cmp_spec(&r) is Less);
@@ -688,7 +680,7 @@ impl<T> Subpool<T> {
         let ranks = ranks_of(self.authorities@, authority);
         let keys = named_by(self@, authority);
         let key_at = |r: Rank| self.order@[r].stored.tx.key;
-        assert forall|r: Rank| #[trigger] self.order@.contains_key(r) implies names(self.order@[r].stored.tx, authority)
+        assert forall|r: Rank| #[trigger] self.order@.contains_key(r) implies self.order@[r].stored.tx.names(authority)
             == listed_in(self.order@)[r]@.contains(Some(authority)) by {}
         assert forall|r: Rank| #[trigger] ranks.contains(r) implies keys.contains(key_at(r)) && rank(
             self@[key_at(r)],

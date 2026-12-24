@@ -92,7 +92,7 @@ type Places = Map<B256, Option<Place>>;
 type Turns<T> = Map<NonceId, Turn<T>>;
 
 spec fn place_in<T>(tx: PooledTx<T>, base_fee: u64) -> Option<Place> {
-    match tip_of(tx, base_fee) {
+    match tx.tip(base_fee) {
         Some(tip) => Some(((u64::MAX - tip) as u64, tx.id)),
         None => None,
     }
@@ -214,8 +214,8 @@ spec fn txs_agree<T>(
 ) -> bool {
     &&& forall|a: TxKey, b: TxKey| #[trigger] model.txs.contains_key(a) && #[trigger] model.txs.contains_key(b)
         && model.txs[a].id == model.txs[b].id ==> a == b
-    &&& forall|key: TxKey| #[trigger] model.txs.contains_key(key) ==> tip_of(model.txs[key], model.base_fee) is Some
-    &&& forall|i: int| 0 <= i < sorted.len() ==> tip_of((#[trigger] sorted[i]).pooled(), model.base_fee) == Some(sorted[i].tip)
+    &&& forall|key: TxKey| #[trigger] model.txs.contains_key(key) ==> model.txs[key].tip(model.base_fee) is Some
+    &&& forall|i: int| 0 <= i < sorted.len() ==> ((#[trigger] sorted[i]).pooled()).tip(model.base_fee) == Some(sorted[i].tip)
         && sorted[i].id == sorted[i].pooled().id
     &&& forall|i: int, j: int| 0 <= i < j < sorted.len() ==> is_below(#[trigger] sorted[i], #[trigger] sorted[j])
     &&& forall|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() is Expiring && !added.contains_key(
@@ -324,7 +324,7 @@ impl<T> IndexedBest<T> {
         ensures
             best.wf(),
             best@ == (Candidates {
-                txs: txs.filter_keys(|key: TxKey| tip_of(txs[key], base_fee) is Some),
+                txs: txs.filter_keys(|key: TxKey| txs[key].tip(base_fee) is Some),
                 nonces,
                 touched: Set::empty(),
                 base_fee,
@@ -396,7 +396,7 @@ impl<T> IndexedBest<T> {
             }
         }
         let ghost model = Candidates {
-            txs: txs.filter_keys(|key: TxKey| tip_of(txs[key], base_fee) is Some),
+            txs: txs.filter_keys(|key: TxKey| txs[key].tip(base_fee) is Some),
             nonces,
             touched: Set::empty(),
             base_fee,
@@ -862,24 +862,12 @@ proof fn lemma_best<T>(
     requires
         agrees(model, added, sorted, unlocked, lanes),
         model.is_ready(key),
-        forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].tx.key != key ==> ranks_below(
-            *unlocked[place],
-            model.txs[key],
-            model.base_fee,
-        ),
-        forall|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() != key && model.has(*sorted[i].stored) ==> ranks_below(
-            sorted[i].pooled(),
-            model.txs[key],
-            model.base_fee,
-        ),
+        forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].tx.key != key ==> (*unlocked[place]).ranks_below(model.txs[key], model.base_fee),
+        forall|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() != key && model.has(*sorted[i].stored) ==> sorted[i].pooled().ranks_below(model.txs[key], model.base_fee),
     ensures
         model.is_best(key),
 {
-    assert forall|other: TxKey| #[trigger] model.is_ready(other) && other != key implies ranks_below(
-        model.txs[other],
-        model.txs[key],
-        model.base_fee,
-    ) by {
+    assert forall|other: TxKey| #[trigger] model.is_ready(other) && other != key implies model.txs[other].ranks_below(model.txs[key], model.base_fee) by {
         lemma_located(model, added, sorted, unlocked, lanes, other);
     }
 }
@@ -1525,7 +1513,7 @@ proof fn lemma_added<T>(
     let waiting = lanes_after[l].waiting@;
     assert(result.nonces == model.nonces && result.touched == model.touched && result.base_fee == model.base_fee);
     assert(result.txs == model.txs.insert(key, stored) || result.txs == model.txs.remove(key));
-    assert(result.txs.contains_key(key) ==> tip_of(stored, model.base_fee) is Some);
+    assert(result.txs.contains_key(key) ==> stored.tip(model.base_fee) is Some);
     assert(forall|place: Place| #[trigger] unlocked.contains_key(place) ==> model.has(*unlocked[place]));
     if next == Next::At(nonce) {
         let locked = without_unlocked(unlocked, waiting_of(lanes, l), next, model.base_fee);

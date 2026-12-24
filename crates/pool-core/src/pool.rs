@@ -1976,11 +1976,7 @@ impl<T> IndexedPool<T> {
             self@.subpool(pending).contains(lowest.tx.key),
             self@.victim(limit) == if pending { self@.last_pending(lowest.tx.key) } else { lowest.tx.key },
     {
-        assert forall|other: TxKey| #[trigger] keys.contains(other) && other != lowest.tx.key implies ranks_below(
-            self@.txs[lowest.tx.key],
-            self@.txs[other],
-            self@.base_fee,
-        ) by {
+        assert forall|other: TxKey| #[trigger] keys.contains(other) && other != lowest.tx.key implies self@.txs[lowest.tx.key].ranks_below(self@.txs[other], self@.base_fee) by {
             assert(part(self@, pending).contains_key(other));
         }
         assert(self@.subpool(pending).contains(lowest.tx.key));
@@ -2098,7 +2094,7 @@ impl<T> IndexedPool<T> {
             reveal(ids_unique);
             let candidates = self@.best(base_fee);
             assert(candidates.txs =~= self.pending@.filter_keys(
-                |key: TxKey| tip_of(self.pending@[key], base_fee) is Some,
+                |key: TxKey| self.pending@[key].tip(base_fee) is Some,
             ));
             assert forall|key: TxKey| #[trigger] self.pending@.contains_key(key) implies (
             self.pending.ready().contains(key) <==> match key {
