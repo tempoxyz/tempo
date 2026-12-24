@@ -1641,7 +1641,7 @@ impl<T> IndexedPool<T> {
             invariant
                 self.wf(),
                 i <= changes.len(),
-                (self@, updated_view(mined@, promoted@)) == start.apply_all(changes@.take(i as int)),
+                (self@, updated_view(mined@, promoted@)) == with_changes(start, changes@.take(i as int)),
             decreases changes.len() - i,
         {
             let change = changes[i];

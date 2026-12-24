@@ -67,7 +67,7 @@ pub proof fn update_keeps_valid<T>(pool: Pool<T>, changes: Seq<Change>)
         is_valid(pool.update(changes).0),
 {
     lemma_all_applied(pool, changes);
-    let after = pool.apply_all(changes).0;
+    let after = with_changes(pool, changes).0;
     lemma_enforce_both(pool, after);
 }
 

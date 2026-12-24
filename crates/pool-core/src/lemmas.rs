@@ -559,24 +559,66 @@ pub proof fn lemma_all_applied<T>(pool: Pool<T>, changes: Seq<Change>)
     requires
         is_consistent(pool),
     ensures
-        is_consistent(pool.apply_all(changes).0),
-        pool.apply_all(changes).0.txs.submap_of(pool.txs),
-        pool.apply_all(changes).0.limits == pool.limits,
+        is_consistent(with_changes(pool, changes).0),
+        with_changes(pool, changes).0.txs.submap_of(pool.txs),
+        with_changes(pool, changes).0.limits == pool.limits,
     decreases changes.len(),
 {
     reveal_with_fuel(Seq::fold_left, 2);
     if changes.len() > 0 {
         lemma_all_applied(pool, changes.drop_last());
-        let before = pool.apply_all(changes.drop_last()).0;
-        assert(pool.apply_all(changes).0 == before.apply(changes.last()).0);
+        let before = with_changes(pool, changes.drop_last()).0;
+        assert(with_changes(pool, changes).0 == before.apply(changes.last()).0);
         match changes.last() {
             Change::Nonce(lane, next) => {
                 lemma_with_nonce_consistent(before, lane, next);
             },
             Change::Executed(slot) => lemma_without_consistent(before, set![TxKey::Expiring(slot)]),
         }
-        lemma_submap(pool.apply_all(changes).0.txs, before.txs, pool.txs);
+        lemma_submap(with_changes(pool, changes).0.txs, before.txs, pool.txs);
     }
+}
+
+impl<T> Pool<T> {
+    /// The pool has this transaction under its key.
+    pub open spec fn has(self, stored: PooledTx<T>) -> bool {
+        self.txs.contains_key(stored.tx.key) && self.txs[stored.tx.key] == stored
+    }
+
+    /// The last pending transaction of this pending one's lane. An expiring nonce one is alone.
+    pub open spec fn last_pending(self, key: TxKey) -> TxKey {
+        match key {
+            TxKey::Lane(lane, _) => {
+                let last = choose|last: u64| is_last(lane, last, self.subpool(true));
+                TxKey::Lane(lane, last)
+            },
+            TxKey::Expiring(_) => key,
+        }
+    }
+}
+
+impl<T> Candidates<T> {
+    pub open spec fn has(self, stored: PooledTx<T>) -> bool {
+        self.txs.contains_key(stored.tx.key) && self.txs[stored.tx.key] == stored
+    }
+}
+
+/// The pool while update applies these changes, and what they did.
+pub open spec fn with_changes<T>(pool: Pool<T>, changes: Seq<Change>) -> (Pool<T>, UpdatedView<T>) {
+    changes.fold_left(
+        (pool, UpdatedView { mined: seq![], promoted: seq![], evicted: seq![] }),
+        |acc: (Pool<T>, UpdatedView<T>), change: Change|
+            {
+                let (pool, so_far) = acc;
+                let (after, more) = pool.apply(change);
+                let updated = UpdatedView {
+                    mined: so_far.mined + more.mined,
+                    promoted: so_far.promoted + more.promoted,
+                    evicted: seq![],
+                };
+                (after, updated)
+            },
+    )
 }
 
 /// The pool while remove takes out these transactions, and those it took out.
