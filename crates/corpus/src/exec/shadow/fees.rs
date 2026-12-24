@@ -99,6 +99,24 @@ pub(super) fn fee_hooks_slot_change(
     fee_hook_slot_change(fee_hooks(actions).flat_map(|(_, a)| a), address, slot)
 }
 
+/// Derives the post-transaction fee effect, allowing an unwritten slot only for zero refund.
+pub(super) fn post_tx_fee_slot_change(
+    fee: &PostTxFee<'_>,
+    address: Address,
+    slot: U256,
+    no_write_value: U256,
+) -> Option<(U256, U256)> {
+    if fee
+        .actions
+        .iter()
+        .any(|action| written_slot(action) == Some((address, slot)))
+    {
+        fee_hook_slot_change(fee.actions, address, slot)
+    } else {
+        (fee.max == fee.charged).then_some((no_write_value, no_write_value))
+    }
+}
+
 /// Derives a slot's entry and exit values from ordered writes.
 /// Rejects discontinuous writes rather than attributing them to fees.
 fn fee_hook_slot_change<'a>(
@@ -178,6 +196,37 @@ mod tests {
                 slot,
             ),
             Some((old, expected.encode_to_slot().unwrap()))
+        );
+    }
+
+    #[test]
+    fn missing_post_fee_write_requires_zero_refund() {
+        let actions = [];
+        let fee = |charged| PostTxFee {
+            payer: Address::ZERO,
+            token: Address::ZERO,
+            max: U256::from(10),
+            charged,
+            log: 0,
+            actions: &actions,
+        };
+        assert_eq!(
+            post_tx_fee_slot_change(
+                &fee(U256::from(10)),
+                Address::ZERO,
+                U256::ZERO,
+                U256::from(7)
+            ),
+            Some((U256::from(7), U256::from(7)))
+        );
+        assert_eq!(
+            post_tx_fee_slot_change(
+                &fee(U256::from(9)),
+                Address::ZERO,
+                U256::ZERO,
+                U256::from(7)
+            ),
+            None
         );
     }
 

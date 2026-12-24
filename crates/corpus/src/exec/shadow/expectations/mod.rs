@@ -6,7 +6,7 @@
 use super::{
     Arms, Boundary, Evidence, ObservedTx, ReplayOutcome, TxEvidence,
     analysis::{Field, FieldKind},
-    fees::{PostTxFee, fee_hooks_slot_change, post_tx_fee},
+    fees::{PostTxFee, fee_hooks_slot_change, post_tx_fee, post_tx_fee_slot_change},
 };
 use crate::types::{OUTCOME_STATUS_FAILED, OUTCOME_STATUS_SUCCESS};
 use alloy_consensus::Transaction as _;
@@ -379,14 +379,16 @@ static FEE_STATE: Expectation = Expectation {
         {
             return None;
         }
-        let (real_before, real_after) = fee_hooks_slot_change(&real.actions, address, slot)?;
-        let (shadow_before, shadow_after) = fee_hooks_slot_change(&shadow.actions, address, slot)?;
-        // Compare slot values before their first fee writes, so call effects stay distinct.
+        let real_net = real.changes.account(address).storage(slot)?;
+        let shadow_net = shadow.changes.account(address).storage(slot)?;
+        let (real_before, real_after) =
+            post_tx_fee_slot_change(&real_fee, address, slot, real_net.1)?;
+        let (shadow_before, shadow_after) =
+            post_tx_fee_slot_change(&shadow_fee, address, slot, shadow_net.1)?;
+        // Compare post-hook entry values so call effects are not attributed to fee differences.
         if real_before != shadow_before {
             return None;
         }
-        let real_net = real.changes.account(address).storage(slot)?;
-        let shadow_net = shadow.changes.account(address).storage(slot)?;
         (real_net.0 == shadow_net.0 && real_net.1 == real_after && shadow_net.1 == shadow_after)
             .then_some(())
     }),
@@ -1075,32 +1077,45 @@ mod tests {
     }
 
     #[test]
-    fn fee_state_accepts_different_log_positions_and_zero_refund() {
+    fn fee_state_accepts_call_writes_between_hooks_and_zero_refund() {
         let (mut ev, tx) = (evidence(1), sign(base_tx(vec![])));
-        let (price, initial, max) = (
+        let (price, initial, max, call_spend) = (
             tx.effective_gas_price(Some(0)),
             U256::from(100_000),
             U256::from(35_212),
+            U256::from(5_000),
         );
-        let a = differs(&mut ev, 0, [35_212, 21_000]);
-        for (arm, gas, log) in [(&mut a.real, 35_212, 1), (&mut a.shadow, 21_000, 0)] {
-            let (charged, debited) = (calc_gas_balance_spending(gas, price), initial - max);
-            arm.actions = post_fee(charged, log);
-            arm.actions.insert(
-                1,
-                StorageAction::Sstore(Address::ZERO, U256::ZERO, initial, debited),
-            );
-            if charged < max {
+        {
+            let a = differs(&mut ev, 0, [35_212, 21_000]);
+            for (arm, gas, log) in [(&mut a.real, 35_212, 1), (&mut a.shadow, 21_000, 0)] {
+                let (charged, debited) = (calc_gas_balance_spending(gas, price), initial - max);
+                let after_call = debited - call_spend;
+                arm.actions = post_fee(charged, log);
                 arm.actions.insert(
-                    4,
-                    StorageAction::Sstore(Address::ZERO, U256::ZERO, debited, initial - charged),
+                    1,
+                    StorageAction::Sstore(Address::ZERO, U256::ZERO, initial, debited),
+                );
+                arm.actions.insert(
+                    3,
+                    StorageAction::Sstore(Address::ZERO, U256::ZERO, debited, after_call),
+                );
+                if charged < max {
+                    arm.actions.insert(
+                        5,
+                        StorageAction::Sstore(
+                            Address::ZERO,
+                            U256::ZERO,
+                            after_call,
+                            after_call + (max - charged),
+                        ),
+                    );
+                }
+                arm.fee_normalized = Some(B256::ZERO);
+                arm.changes = changes(
+                    Address::ZERO,
+                    storage_change(U256::ZERO, initial, initial - call_spend - charged),
                 );
             }
-            arm.fee_normalized = Some(B256::ZERO);
-            arm.changes = changes(
-                Address::ZERO,
-                storage_change(U256::ZERO, initial, initial - charged),
-            );
         }
         let ctx = Context {
             boundary: Boundary::Transaction(0),
@@ -1115,6 +1130,35 @@ mod tests {
             ..field(FieldKind::Storage, Some(Address::ZERO), Some(U256::ZERO))
         };
         assert!(FEE_STATE.accepts(&ctx, &f).is_some() && ctx.verified_fee_log_hashes().is_none());
+        let TxEvidence::Differs(a) = &mut ev.txs[0] else {
+            unreachable!();
+        };
+        let StorageAction::Sstore(_, _, _, after) = &mut a.shadow.actions[3] else {
+            unreachable!();
+        };
+        *after += U256::ONE;
+        let StorageAction::Sstore(_, _, before, after) = &mut a.shadow.actions[5] else {
+            unreachable!();
+        };
+        *before += U256::ONE;
+        *after += U256::ONE;
+        a.shadow.changes = changes(
+            Address::ZERO,
+            storage_change(
+                U256::ZERO,
+                initial,
+                initial - call_spend - U256::from(21_000) + U256::ONE,
+            ),
+        );
+        let ctx = Context {
+            boundary: Boundary::Transaction(0),
+            evidence: &ev,
+            watched: &BTreeMap::new(),
+            base_fee: Some(0),
+            tx: Some(&tx),
+            sender: None,
+        };
+        assert!(FEE_STATE.accepts(&ctx, &f).is_none());
     }
 
     #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "same", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS" => "unknown variant `same`, expected `revert` or `success`")]
