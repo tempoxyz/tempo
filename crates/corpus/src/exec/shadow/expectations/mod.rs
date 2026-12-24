@@ -6,13 +6,12 @@
 use super::{
     Arms, Boundary, Evidence, ObservedTx, ReplayOutcome, TxEvidence,
     analysis::{Field, FieldKind},
-    fees::{PostTxFee, fee_hooks_slot_change, post_tx_fee, post_tx_fee_slot_change},
+    fees::{PostTxFee, fee_hook_slot_change, post_tx_fee},
 };
 use crate::types::{OUTCOME_STATUS_FAILED, OUTCOME_STATUS_SUCCESS};
 use alloy_consensus::Transaction as _;
-use alloy_primitives::{Address, B256, IntoLogData, KECCAK256_EMPTY, Log, TxKind, U256, keccak256};
-use alloy_sol_types::{SolCall as _, SolEvent as _};
-use evm2::evm::AccountExtension;
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, TxKind, keccak256};
+use alloy_sol_types::SolCall as _;
 use eyre::{OptionExt as _, WrapErr as _};
 use serde::{
     Deserialize, Deserializer,
@@ -21,26 +20,16 @@ use serde::{
 use std::collections::{BTreeMap, HashSet};
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
-    precompiles::{
-        ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, IAccountKeychain, INonce,
-        NONCE_PRECOMPILE_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS,
-    },
+    precompiles::ZONE_PORTAL_IMPL_ADDRESS,
     zones::{
         LegacyZonePortal, T13_ZONE_PORTAL_RUNTIME, T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME,
     },
 };
 use tempo_precompiles::{
-    account_keychain::{AccountKeychain, ZERO_PERIODIC_REMAINING_SENTINEL},
-    configurable_account::registration_event,
-    storage::{StorageAction, StorageKey},
-    tip_fee_manager::amm::compute_amount_out,
+    storage::StorageAction, tip_fee_manager::amm::compute_amount_out,
     zone_factory::ZONE_PORTAL_PROXY_RUNTIME,
 };
-use tempo_primitives::{
-    TempoTxEnvelope,
-    account::{CONFIGURABLE_ACCOUNT_CODE_HASH, encode_config_commitment},
-    transaction::calc_gas_balance_spending,
-};
+use tempo_primitives::{TempoTxEnvelope, transaction::calc_gas_balance_spending};
 
 const LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS: [u8; 4] =
     LegacyZonePortal::processWithdrawalsCall::SELECTOR;
@@ -125,7 +114,6 @@ pub(crate) struct Context<'a> {
     pub watched: &'a BTreeMap<Address, ReplayOutcome>,
     pub base_fee: Option<u64>,
     pub tx: Option<&'a TempoTxEnvelope>,
-    pub sender: Option<Address>,
 }
 
 impl Context<'_> {
@@ -166,6 +154,10 @@ impl Context<'_> {
 }
 
 /// A configured candidate outcome on a single call with empty outputs.
+///
+/// Assumes EVM revert rollback holds on the failed arm and the author reviewed matched historical
+/// traffic: leaves `fee_associated` differences to `fee.post-tx-state` and accepts all other
+/// non-execution differences on matched transactions without checking reverted-arm logs or state.
 #[derive(Debug)]
 pub(crate) struct TransactionResultExpectation {
     target: TransactionTarget,
@@ -176,271 +168,27 @@ pub(crate) struct TransactionResultExpectation {
 impl TransactionResultExpectation {
     fn accepts(&self, ctx: &Context<'_>, field: &Field) -> Option<()> {
         if !matches!(ctx.boundary, Boundary::Transaction(_))
-            || (field.fee_associated && field.kind != FieldKind::Storage)
+            || field.kind == FieldKind::Execution
+            || field.fee_associated
         {
             return None;
         }
-        let tx = ctx.tx?;
-        let mut calls = tx.calls();
+        let mut calls = ctx.tx?.calls();
         let (TxKind::Call(target), input) = calls.next()? else {
             return None;
         };
-        // Reject multi-call batches, expiring nonces, and pre-call authorizations that survive revert.
-        if calls.next().is_some()
-            || tx.is_expiring_nonce()
-            || tx.authorization_list().is_some_and(|list| !list.is_empty())
-            || tx
-                .tempo_authorization_list()
-                .is_some_and(|list| !list.is_empty())
-            || tx
-                .as_aa()
-                .is_some_and(|aa| aa.tx().key_authorization.is_some())
-            || self.selector.is_some_and(|s| !input.starts_with(&s))
-        {
+        if calls.next().is_some() || self.selector.is_some_and(|s| !input.starts_with(&s)) {
             return None;
         }
         let (real, shadow) = ctx.observed_txs()?;
         let (succeeded, failed) = self.expected.arms(real, shadow);
-        if !self.target.matches(target, real, shadow)
-            || succeeded.outcome.0 != OUTCOME_STATUS_SUCCESS
-            || failed.outcome.0 != OUTCOME_STATUS_FAILED
-            || failed.outcome.1 != "Revert"
-            || real.output_hash != KECCAK256_EMPTY
-            || shadow.output_hash != KECCAK256_EMPTY
-        {
-            return None;
-        }
-        let sender = ctx.sender?;
-        let next_nonce = tx.nonce().checked_add(1)?;
-        let nonce_key = tx.nonce_key().filter(|key| !key.is_zero());
-        let nonce_slot = nonce_key.map(|key| key.mapping_slot(sender.mapping_slot(U256::ZERO)));
-        let expected_sender_nonce = nonce_key.is_none().then_some((tx.nonce(), next_nonce));
-        let ca = tx.as_aa().and_then(|aa| {
-            let sig = aa.signature();
-            sig.as_configurable_account()
-                .or_else(|| sig.as_keychain()?.signature.as_configurable_account())
-        });
-        let ca_reg = ca.filter(|sig| {
-            let action =
-                StorageAction::ConfigCommitment(sig.account(), B256::ZERO, sig.config_commitment());
-            failed.actions.contains(&action) && succeeded.actions.contains(&action)
-        });
-        // Always check reverted-arm logs and state so leaked effects matching the succeeded arm
-        // are never hidden.
-        let mut pre = Vec::with_capacity(3);
-        if let Some(nonce_key) = nonce_key {
-            pre.push(Log {
-                address: NONCE_PRECOMPILE_ADDRESS,
-                data: INonce::NonceIncremented {
-                    account: sender,
-                    nonceKey: nonce_key,
-                    newNonce: next_nonce,
-                }
-                .encode_log_data(),
-            });
-        }
-        if let Some(sig) = ca_reg {
-            pre.push(Log {
-                address: CONFIGURABLE_ACCOUNT_ADDRESS,
-                data: registration_event(sig.account(), sig.config()).into_log_data(),
-            });
-        }
-        let price = tx.effective_gas_price(ctx.base_fee);
-        let fees = if calc_gas_balance_spending(tx.gas_limit(), price).is_zero() {
-            if post_tx_fee(&real.actions).is_some()
-                || post_tx_fee(&shadow.actions).is_some()
-                || failed.receipt_logs != pre
-            {
-                return None;
-            }
-            None
-        } else {
-            let (real_fee, shadow_fee) = ctx.verified_fee_transfers(real, shadow)?;
-            let (_, failed_fee) = self.expected.arms(&real_fee, &shadow_fee);
-            let spends_limit = |fee: &PostTxFee<'_>| {
-                fee.pre_actions.iter().any(|action| {
-                    action.address() == ACCOUNT_KEYCHAIN_ADDRESS
-                        && matches!(
-                            action,
-                            StorageAction::Sstore(..)
-                                | StorageAction::Sinc(..)
-                                | StorageAction::Sdec(..)
-                        )
-                })
-            };
-            let (real_spends_limit, failed_spends_limit) =
-                (spends_limit(&real_fee), spends_limit(&failed_fee));
-            if real_spends_limit != failed_spends_limit {
-                return None;
-            }
-            if failed_spends_limit {
-                let aa = tx.as_aa()?;
-                let keychain = aa.signature().as_keychain()?;
-                let key_id = keychain.key_id(&aa.signature_hash()).ok()?;
-                let log = failed.receipt_logs.get(pre.len())?;
-                if log.address != ACCOUNT_KEYCHAIN_ADDRESS {
-                    return None;
-                }
-                let spend = IAccountKeychain::AccessKeySpend::decode_log(log).ok()?;
-                let remaining_slot = AccountKeychain::spending_limit_remaining_slot(
-                    sender,
-                    key_id,
-                    failed_fee.token,
-                );
-                let limit_change = |fee: &PostTxFee<'_>| {
-                    fee.pre_actions.iter().find_map(|action| match *action {
-                        StorageAction::Sstore(address, slot, before, after)
-                            if address == ACCOUNT_KEYCHAIN_ADDRESS && slot == remaining_slot =>
-                        {
-                            Some((before, after))
-                        }
-                        StorageAction::Sinc(address, slot, before, delta)
-                            if address == ACCOUNT_KEYCHAIN_ADDRESS && slot == remaining_slot =>
-                        {
-                            Some((before, before.checked_add(delta)?))
-                        }
-                        StorageAction::Sdec(address, slot, before, delta)
-                            if address == ACCOUNT_KEYCHAIN_ADDRESS && slot == remaining_slot =>
-                        {
-                            Some((before, before.checked_sub(delta)?))
-                        }
-                        _ => None,
-                    })
-                };
-                let (real_before, real_after) = limit_change(&real_fee)?;
-                let (failed_before, failed_after) = limit_change(&failed_fee)?;
-                if failed_fee.payer != sender
-                    || spend.data.account != sender
-                    || spend.data.publicKey != key_id
-                    || spend.data.token != failed_fee.token
-                    || spend.data.amount != failed_fee.max
-                    || real_before != failed_before
-                    || real_after != failed_after
-                    || (failed_after != spend.data.remainingLimit
-                        && !(spend.data.remainingLimit.is_zero()
-                            && failed_after == ZERO_PERIODIC_REMAINING_SENTINEL))
-                {
-                    return None;
-                }
-                pre.push(log.clone());
-            }
-            if failed_fee.log != pre.len()
-                || failed.receipt_logs.len() != pre.len() + 1
-                || failed.receipt_logs.get(..pre.len()) != Some(pre.as_slice())
-            {
-                return None;
-            }
-            Some((real_fee, shadow_fee))
-        };
-        if succeeded.receipt_logs.get(..pre.len()) != Some(pre.as_slice())
-            || failed.changes.account(sender).info(|info| info.nonce) != expected_sender_nonce
-        {
-            return None;
-        }
-        let ca_ext = ca_reg.map(|sig| {
-            (
-                sig.account(),
-                AccountExtension::from(encode_config_commitment(sig.config_commitment())),
-            )
-        });
-        if let Some((ca_addr, ref ext)) = ca_ext {
-            let acc = failed.changes.account(ca_addr);
-            if acc.info(|i| i.code_hash) != Some((KECCAK256_EMPTY, CONFIGURABLE_ACCOUNT_CODE_HASH))
-                || acc.info(|i| i.extension.clone())
-                    != Some((AccountExtension::default(), ext.clone()))
-            {
-                return None;
-            }
-        }
-        let nonce_delta = (U256::from(tx.nonce()), U256::from(next_nonce));
-        let has_2d_nonce = nonce_slot.is_none_or(|slot| {
-            failed.changes.0.contains_key(&NONCE_PRECOMPILE_ADDRESS)
-                && failed.actions.contains(&StorageAction::Sstore(
-                    NONCE_PRECOMPILE_ADDRESS,
-                    slot,
-                    nonce_delta.0,
-                    nonce_delta.1,
-                ))
-        });
-        if !has_2d_nonce
-            || !failed.changes.0.iter().all(|(&addr, change)| {
-                let acc = failed.changes.account(addr);
-                let is_ca_reg = ca_ext.as_ref().is_some_and(|(a, _)| *a == addr);
-                let created = ((addr == sender && expected_sender_nonce.is_some()) || is_ca_reg)
-                    && change.before.is_none()
-                    && change.after.is_some()
-                    && change.storage.is_empty();
-                let storage_ok = if addr == NONCE_PRECOMPILE_ADDRESS {
-                    nonce_slot.is_some_and(|slot| {
-                        change.storage.len() == 1 && change.storage.get(&slot) == Some(&nonce_delta)
-                    })
-                } else {
-                    change.storage.keys().all(|&slot| {
-                        acc.storage(slot).is_none_or(|net| {
-                            fee_hooks_slot_change(&failed.actions, addr, slot) == Some(net)
-                        })
-                    })
-                };
-                (!change.storage_reset || created)
-                    && acc.info(|i| i.balance).is_none()
-                    && (addr == sender || acc.info(|i| i.nonce).is_none())
-                    && (created || acc.existence().is_none())
-                    && (is_ca_reg
-                        || (acc.info(|i| i.code_hash).is_none()
-                            && acc.info(|i| i.extension.clone()).is_none()))
-                    && storage_ok
-            })
-        {
-            return None;
-        }
-        if matches!(
-            field.kind,
-            FieldKind::Outcome | FieldKind::Output | FieldKind::ReceiptLogs
-        ) {
-            return Some(());
-        }
-        let address = field.address?;
-        let ca_addr = ca.map(|sig| sig.account());
-        match field.kind {
-            FieldKind::Nonce => {
-                address != sender
-                    || succeeded
-                        .changes
-                        .account(sender)
-                        .info(|i| i.nonce)
-                        .is_some_and(|(before, after)| match expected_sender_nonce {
-                            Some((n, next)) => before == n && after > next,
-                            None => after > before,
-                        })
-            }
-            FieldKind::Existence => address != sender && ca_addr != Some(address),
-            FieldKind::Code | FieldKind::Extension => ca_addr != Some(address),
-            FieldKind::Storage if field.fee_associated => {
-                if matches!(
-                    address,
-                    NONCE_PRECOMPILE_ADDRESS | CONFIGURABLE_ACCOUNT_ADDRESS
-                ) {
-                    return None;
-                }
-                let ((real_fee, shadow_fee), slot) = (fees?, field.slot?);
-                if fee_route(&real_fee)? != fee_route(&shadow_fee)? {
-                    return None;
-                }
-                let (succeeded_fee, _) = self.expected.arms(real_fee, shadow_fee);
-                let (s_before, s_after) = *succeeded.changes.0.get(&address)?.storage.get(&slot)?;
-                let (f_before, _) = *failed.changes.0.get(&address)?.storage.get(&slot)?;
-                s_before == f_before
-                    && post_tx_fee_slot_change(&succeeded_fee, address, slot, s_after)
-                        .is_some_and(|(_, after)| after == s_after)
-            }
-            FieldKind::Storage => !matches!(
-                address,
-                NONCE_PRECOMPILE_ADDRESS | CONFIGURABLE_ACCOUNT_ADDRESS
-            ),
-            FieldKind::Balance | FieldKind::StorageReset => true,
-            _ => false,
-        }
-        .then_some(())
+        (self.target.matches(target, real, shadow)
+            && succeeded.outcome.0 == OUTCOME_STATUS_SUCCESS
+            && failed.outcome.0 == OUTCOME_STATUS_FAILED
+            && failed.outcome.1 == "Revert"
+            && real.output_hash == KECCAK256_EMPTY
+            && shadow.output_hash == KECCAK256_EMPTY)
+            .then_some(())
     }
 }
 
@@ -491,22 +239,6 @@ impl ExpectedOutcome {
     }
 }
 
-/// Extracts the verified FeeAMM swap route for a post-transaction fee hook.
-fn fee_route(fee: &PostTxFee<'_>) -> Option<Vec<U256>> {
-    let mut amount = fee.charged;
-    let mut keys = Vec::new();
-    for action in fee.actions {
-        if let StorageAction::FeeAmmSwap(key, _, amount_in) = action {
-            if *amount_in != amount || keys.len() == 2 {
-                return None;
-            }
-            keys.push(*key);
-            amount = compute_amount_out(amount).ok()?;
-        }
-    }
-    Some(keys)
-}
-
 /// Accepts storage effects matching verified fee hooks and gas-derived charges.
 static FEE_STATE: Expectation = Expectation {
     id: "fee.post-tx-state",
@@ -517,20 +249,33 @@ static FEE_STATE: Expectation = Expectation {
         let (address, slot) = (field.address?, field.slot?);
         let (real, shadow) = ctx.observed_txs()?;
         let (real_fee, shadow_fee) = ctx.verified_fee_transfers(real, shadow)?;
+        let route = |fee: &PostTxFee<'_>| {
+            let mut amount = fee.charged;
+            let mut keys = Vec::new();
+            for action in fee.actions {
+                if let StorageAction::FeeAmmSwap(key, _, amount_in) = action {
+                    if *amount_in != amount || keys.len() == 2 {
+                        return None;
+                    }
+                    keys.push(*key);
+                    amount = compute_amount_out(amount).ok()?;
+                }
+            }
+            Some(keys)
+        };
         // A different fee route cannot be inferred from a changed fee amount alone.
-        if fee_route(&real_fee)? != fee_route(&shadow_fee)? {
+        if route(&real_fee)? != route(&shadow_fee)? {
             return None;
         }
-        let real_net = real.changes.account(address).storage(slot)?;
-        let shadow_net = shadow.changes.account(address).storage(slot)?;
-        let (real_before, real_after) =
-            post_tx_fee_slot_change(&real_fee, address, slot, real_net.1)?;
+        let (real_before, real_after) = fee_hook_slot_change(real_fee.actions, address, slot)?;
         let (shadow_before, shadow_after) =
-            post_tx_fee_slot_change(&shadow_fee, address, slot, shadow_net.1)?;
+            fee_hook_slot_change(shadow_fee.actions, address, slot)?;
         // Compare post-hook entry values so call effects are not attributed to fee differences.
         if real_before != shadow_before {
             return None;
         }
+        let real_net = real.changes.account(address).storage(slot)?;
+        let shadow_net = shadow.changes.account(address).storage(slot)?;
         (real_net.0 == shadow_net.0 && real_net.1 == real_after && shadow_net.1 == shadow_after)
             .then_some(())
     }),
@@ -693,45 +438,18 @@ mod tests {
         exec::db::Keys,
         types::{Change, Delta},
     };
-    use alloy_consensus::transaction::SignerRecoverable as _;
-    use alloy_eips::eip7702::Authorization;
-    use alloy_primitives::{Bytes, Signature};
-    use alloy_signer::SignerSync as _;
+    use alloy_primitives::{Bytes, Signature, U256};
     use evm2::evm::AccountInfo;
     use tempo_contracts::{
-        precompiles::{
-            ACCOUNT_KEYCHAIN_ADDRESS, IAccountKeychain, ITIP20, TIP_FEE_MANAGER_ADDRESS,
-            ZONE_VERIFIER_ADDRESS,
-        },
+        precompiles::ZONE_VERIFIER_ADDRESS,
         zones::{T13_ZONE_VERIFIER_RUNTIME, ZONE_PORTAL_RUNTIME},
     };
-    use tempo_precompiles::{storage::FeeHook, tip20::tip20_slots, zone_factory::portal_address};
-    use tempo_primitives::{
-        TempoTransaction,
-        transaction::{
-            Call, ConfigurableAccountConfig, ConfigurableAccountOwner,
-            ConfigurableAccountSignature, KeyAuthorization, KeychainSignature, KeychainVersion,
-            PrimitiveSignature, SignatureType, TempoSignature, TempoSignedAuthorization,
-        },
-    };
+    use tempo_precompiles::{storage::FeeHook, zone_factory::portal_address};
+    use tempo_primitives::{TempoTransaction, transaction::Call};
     use test_case::test_case;
 
     fn changes(address: Address, change: AccountChange) -> StepChanges {
         StepChanges([(address, change)].into())
-    }
-
-    fn nonce_change(before: u64, after: u64) -> AccountChange {
-        AccountChange {
-            before: Some(AccountInfo {
-                nonce: before,
-                ..Default::default()
-            }),
-            after: Some(AccountInfo {
-                nonce: after,
-                ..Default::default()
-            }),
-            ..Default::default()
-        }
     }
 
     fn code_change(before: Option<AccountInfo>, code_hash: B256) -> AccountChange {
@@ -761,7 +479,6 @@ mod tests {
             watched: &BTreeMap::new(),
             base_fee: None,
             tx: None,
-            sender: None,
         };
         rule.accepts(&ctx, field).is_some()
     }
@@ -940,7 +657,7 @@ mod tests {
     fn block(txs: usize) -> RecoveredBlock<Block> {
         let mut block = Block::default();
         block.header.inner.base_fee_per_gas = Some(0);
-        block.body.transactions = vec![sign(base_tx(vec![])); txs];
+        block.body.transactions = vec![signed_tx(vec![]); txs];
         let senders = vec![Address::ZERO; txs];
         RecoveredBlock::new_unhashed(block, senders)
     }
@@ -969,24 +686,6 @@ mod tests {
             unreachable!("set above");
         };
         arms
-    }
-
-    fn arms(evidence: &mut Evidence) -> &mut Arms<ObservedTx> {
-        match &mut evidence.txs[0] {
-            TxEvidence::Differs(arms) => arms,
-            _ => unreachable!("set above"),
-        }
-    }
-
-    fn shadow(evidence: &mut Evidence) -> &mut ObservedTx {
-        &mut arms(evidence).shadow
-    }
-
-    fn storage_change(slot: U256, before: U256, after: U256) -> AccountChange {
-        AccountChange {
-            storage: [(slot, (before, after))].into(),
-            ..Default::default()
-        }
     }
 
     fn write_slot(tx: &mut ObservedTx, value: u64) {
@@ -1120,7 +819,7 @@ mod tests {
         ]
     }
 
-    fn base_tx(calls: Vec<Call>) -> TempoTransaction {
+    fn signed_tx(calls: Vec<Call>) -> TempoTxEnvelope {
         TempoTransaction {
             max_priority_fee_per_gas: 1_000_000_000_000,
             max_fee_per_gas: 1_000_000_000_000,
@@ -1128,805 +827,186 @@ mod tests {
             calls,
             ..Default::default()
         }
+        .into_signed(Signature::test_signature().into())
+        .into()
     }
 
-    fn sign(tx: TempoTransaction) -> TempoTxEnvelope {
-        tx.into_signed(Signature::test_signature().into()).into()
-    }
-
-    fn withdrawal_tx(nonce_key: u64, nonce: u64) -> TempoTxEnvelope {
-        let call = Call::new(
-            portal_address(1),
-            Bytes::from(LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS),
-        );
-        sign(TempoTransaction {
-            nonce_key: U256::from(nonce_key),
-            nonce,
-            ..base_tx(vec![call])
-        })
-    }
-
-    fn keychain_withdrawal_tx() -> (TempoTxEnvelope, Address) {
-        let tx = TempoTransaction {
-            nonce: 7,
-            ..base_tx(vec![Call::new(
-                portal_address(1),
-                Bytes::from(LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS),
-            )])
-        };
-        let signer = tempo_primitives::test_utils::signers::<1>()[0].clone();
-        let user = Address::repeat_byte(0x44);
-        let signing_hash = KeychainVersion::V2.signing_hash(tx.signature_hash(), user);
-        let signature = signer.sign_hash_sync(&signing_hash).unwrap();
-        let tx = tx
-            .into_signed(TempoSignature::Keychain(KeychainSignature::new(
-                user,
-                PrimitiveSignature::Secp256k1(signature),
-            )))
-            .into();
-        (tx, signer.address())
-    }
-
-    fn field(kind: FieldKind, address: Option<Address>, slot: Option<U256>) -> Field {
-        Field {
-            kind,
-            address,
-            slot,
-            fee_associated: false,
-        }
-    }
-
-    fn fee_log(address: Address, amount: U256) -> Log {
-        let data = ITIP20::Transfer {
-            from: Address::ZERO,
-            to: TIP_FEE_MANAGER_ADDRESS,
-            amount,
-        }
-        .encode_log_data();
-        Log { address, data }
-    }
-
-    fn set_logs(arm: &mut ObservedTx, logs: Vec<Log>, actions: Vec<StorageAction>) {
-        arm.receipt_logs_hash = super::super::hash_logs(&logs);
-        arm.fee_normalized = super::super::normalized_fee_transfer(&logs, &actions);
-        (arm.receipt_logs, arm.actions) = (logs, actions);
-    }
-
-    fn tx_sender(tx: &TempoTxEnvelope) -> Option<Address> {
-        tx.as_aa()
-            .and_then(|aa| {
-                aa.signature()
-                    .as_configurable_account()
-                    .map(|s| s.account())
-            })
-            .or_else(|| tx.recover_signer().ok())
-    }
-
-    fn tx_fixture(tx: &TempoTxEnvelope) -> (Expectation, Evidence) {
-        let price = tx.effective_gas_price(None);
+    #[test]
+    fn fee_state_accepts_verified_transfers_at_different_log_positions() {
         let mut ev = evidence(1);
-        let a = differs(&mut ev, 0, [21_000, 21_200]);
-        let proxy = Some(keccak256(ZONE_PORTAL_PROXY_RUNTIME));
-        a.real.outcome = (OUTCOME_STATUS_SUCCESS, "Success".into());
-        a.shadow.outcome = (OUTCOME_STATUS_FAILED, "Revert".into());
-        (a.real.target_code_hash, a.shadow.target_code_hash) = (proxy, proxy);
-        (a.real.output_hash, a.shadow.output_hash) = (KECCAK256_EMPTY, KECCAK256_EMPTY);
-        if let Some(sender) = tx_sender(tx) {
-            a.shadow.changes = changes(sender, nonce_change(0, 1));
+        let a = differs(&mut ev, 0, [1_000, 1_200]);
+        for (arm, gas, log, after) in [(&mut a.real, 1_000, 1, 900), (&mut a.shadow, 1_200, 0, 800)]
+        {
+            write_slot(arm, after);
+            arm.actions = post_fee(U256::from(gas), log);
+            arm.actions.insert(
+                3,
+                StorageAction::Sstore(
+                    Address::ZERO,
+                    U256::ZERO,
+                    U256::from(1_000),
+                    U256::from(after),
+                ),
+            );
+            arm.fee_normalized = Some(B256::repeat_byte(1));
         }
-        let (r_amt, s_amt) = (
-            calc_gas_balance_spending(21_000, price),
-            calc_gas_balance_spending(21_200, price),
-        );
-        set_logs(
-            &mut a.real,
-            vec![Log::empty(), fee_log(Address::ZERO, r_amt)],
-            post_fee(r_amt, 1),
-        );
-        set_logs(
-            &mut a.shadow,
-            vec![fee_log(Address::ZERO, s_amt)],
-            post_fee(s_amt, 0),
-        );
-        (rule("t15.legacy-withdrawal-selector-revert"), ev)
-    }
-
-    fn accepts_tx(rule: &Expectation, ev: &Evidence, tx: &TempoTxEnvelope, f: Field) -> bool {
+        let field = Field {
+            kind: FieldKind::Storage,
+            address: Some(Address::ZERO),
+            slot: Some(U256::ZERO),
+            fee_associated: true,
+        };
+        let tx = signed_tx(vec![]);
         let ctx = Context {
             boundary: Boundary::Transaction(0),
-            evidence: ev,
+            evidence: &ev,
             watched: &BTreeMap::new(),
             base_fee: None,
-            tx: Some(tx),
-            sender: tx_sender(tx),
-        };
-        rule.accepts(&ctx, &f).is_some()
-    }
-
-    #[test]
-    fn fee_state_accepts_call_writes_between_hooks_and_zero_refund() {
-        let (mut ev, tx) = (evidence(1), sign(base_tx(vec![])));
-        let slot = Address::ZERO.mapping_slot(tip20_slots::BALANCES);
-        let (price, initial, max, call_spend) = (
-            tx.effective_gas_price(Some(0)),
-            U256::from(100_000),
-            U256::from(35_212),
-            U256::from(5_000),
-        );
-        {
-            let a = differs(&mut ev, 0, [35_212, 21_000]);
-            for (arm, gas, log) in [(&mut a.real, 35_212, 1), (&mut a.shadow, 21_000, 0)] {
-                let (charged, debited) = (calc_gas_balance_spending(gas, price), initial - max);
-                let after_call = debited - call_spend;
-                arm.actions = post_fee(charged, log);
-                arm.actions.insert(
-                    1,
-                    StorageAction::Sstore(Address::ZERO, slot, initial, debited),
-                );
-                arm.actions.insert(
-                    3,
-                    StorageAction::Sstore(Address::ZERO, slot, debited, after_call),
-                );
-                if charged < max {
-                    arm.actions.insert(
-                        5,
-                        StorageAction::Sstore(
-                            Address::ZERO,
-                            slot,
-                            after_call,
-                            after_call + (max - charged),
-                        ),
-                    );
-                }
-                arm.fee_normalized = Some(B256::ZERO);
-                arm.changes = changes(
-                    Address::ZERO,
-                    storage_change(slot, initial, initial - call_spend - charged),
-                );
-            }
-        }
-        let ctx = Context {
-            boundary: Boundary::Transaction(0),
-            evidence: &ev,
-            watched: &BTreeMap::new(),
-            base_fee: Some(0),
             tx: Some(&tx),
-            sender: None,
-        };
-        let f = Field {
-            fee_associated: true,
-            ..field(FieldKind::Storage, Some(Address::ZERO), Some(slot))
-        };
-        assert!(FEE_STATE.accepts(&ctx, &f).is_some() && ctx.verified_fee_log_hashes().is_none());
-        let TxEvidence::Differs(a) = &mut ev.txs[0] else {
-            unreachable!();
-        };
-        let StorageAction::Sstore(_, _, _, after) = &mut a.shadow.actions[3] else {
-            unreachable!();
-        };
-        *after += U256::ONE;
-        let StorageAction::Sstore(_, _, before, after) = &mut a.shadow.actions[5] else {
-            unreachable!();
-        };
-        *before += U256::ONE;
-        *after += U256::ONE;
-        a.shadow.changes = changes(
-            Address::ZERO,
-            storage_change(
-                slot,
-                initial,
-                initial - call_spend - U256::from(21_000) + U256::ONE,
-            ),
-        );
-        let ctx = Context {
-            boundary: Boundary::Transaction(0),
-            evidence: &ev,
-            watched: &BTreeMap::new(),
-            base_fee: Some(0),
-            tx: Some(&tx),
-            sender: None,
-        };
-        assert!(FEE_STATE.accepts(&ctx, &f).is_none());
-    }
-
-    #[test]
-    fn fee_state_rejects_missing_validator_credit_without_refund() {
-        let (mut ev, tx) = (evidence(1), sign(base_tx(vec![])));
-        let slot = U256::from(77);
-        let price = tx.effective_gas_price(Some(0));
-        {
-            let a = differs(&mut ev, 0, [21_000, 35_212]);
-            for (arm, gas, log) in [(&mut a.real, 21_000, 1), (&mut a.shadow, 35_212, 0)] {
-                let charged = calc_gas_balance_spending(gas, price);
-                arm.actions = post_fee(charged, log);
-                arm.actions.insert(
-                    3,
-                    StorageAction::Sstore(TIP_FEE_MANAGER_ADDRESS, slot, U256::ZERO, charged),
-                );
-                arm.fee_normalized = Some(B256::ZERO);
-                arm.changes = changes(
-                    TIP_FEE_MANAGER_ADDRESS,
-                    storage_change(slot, U256::ZERO, charged),
-                );
-            }
-        }
-        let ctx = Context {
-            boundary: Boundary::Transaction(0),
-            evidence: &ev,
-            watched: &BTreeMap::new(),
-            base_fee: Some(0),
-            tx: Some(&tx),
-            sender: None,
-        };
-        let field = Field {
-            fee_associated: true,
-            ..field(
-                FieldKind::Storage,
-                Some(TIP_FEE_MANAGER_ADDRESS),
-                Some(slot),
-            )
         };
         assert!(FEE_STATE.accepts(&ctx, &field).is_some());
-
-        let TxEvidence::Differs(a) = &mut ev.txs[0] else {
-            unreachable!();
-        };
-        a.shadow.actions.remove(3);
-        a.shadow.changes = changes(
-            TIP_FEE_MANAGER_ADDRESS,
-            storage_change(slot, U256::ZERO, U256::ZERO),
-        );
-        let ctx = Context {
-            boundary: Boundary::Transaction(0),
-            evidence: &ev,
-            watched: &BTreeMap::new(),
-            base_fee: Some(0),
-            tx: Some(&tx),
-            sender: None,
-        };
-        assert!(FEE_STATE.accepts(&ctx, &field).is_none());
     }
 
-    #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "same", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS" => "unknown variant `same`, expected `revert` or `success`")]
-    #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "revert", "UNKNOWN" => "unknown constant UNKNOWN")]
-    #[test_case("UNKNOWN", "revert", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS" => "unknown constant UNKNOWN")]
-    fn invalid_transaction_result_rule(target: &str, expected: &str, selector: &str) -> String {
+    #[test_case("UNKNOWN_TARGET", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS", "revert" => "unknown constant UNKNOWN_TARGET")]
+    #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "UNKNOWN_SELECTOR", "revert" => "unknown constant UNKNOWN_SELECTOR")]
+    #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS", "halt" => "unknown variant `halt`, expected `revert` or `success`")]
+    fn invalid_transaction_result_rule(target: &str, selector: &str, expected: &str) -> String {
         let json = format!(
             r#"[{{"id":"a","fork":"T15","kind":"transaction-result","target":"{target}","selector":"{selector}","expected":"{expected}"}}]"#
         );
-        format!("{:#}", parse(TempoHardfork::T15, json.leak()).unwrap_err())
-            .split(" at line ")
-            .next()
-            .unwrap()
-            .to_owned()
+        let err = format!("{:#}", parse(TempoHardfork::T15, json.leak()).unwrap_err());
+        err.split(" at line ").next().unwrap().to_owned()
     }
 
     #[test]
-    fn transaction_result_matching_and_targets() {
-        use FieldKind::*;
-        let tx = withdrawal_tx(0, 0);
-        let (rule, mut ev) = tx_fixture(&tx);
-        let (outcome, output) = (field(Outcome, None, None), field(Output, None, None));
-        let call_tx = |calls| sign(base_tx(calls));
-        assert!(accepts_tx(&rule, &ev, &tx, outcome) && accepts_tx(&rule, &ev, &tx, output));
-        assert!(!accepts_tx(
-            &rule,
+    fn transaction_result_accepts_matching_calls_only() {
+        let legacy = rule("t15.legacy-withdrawal-selector-revert");
+        let proxy = Some(keccak256(ZONE_PORTAL_PROXY_RUNTIME));
+        let make_ev = |real_ok, reason: &str, code: [Option<B256>; 2], out: [B256; 2]| {
+            let mut ev = evidence(1);
+            let a = differs(&mut ev, 0, [21_000, 21_200]);
+            let ok = (OUTCOME_STATUS_SUCCESS, "Success".into());
+            let fail = (OUTCOME_STATUS_FAILED, reason.into());
+            (a.real.outcome, a.shadow.outcome) = if real_ok { (ok, fail) } else { (fail, ok) };
+            (a.real.target_code_hash, a.shadow.target_code_hash) = (code[0], code[1]);
+            (a.real.output_hash, a.shadow.output_hash) = (out[0], out[1]);
+            ev
+        };
+        let check = |r: &Expectation, ev: &Evidence, tx: &TempoTxEnvelope, boundary, f: Field| {
+            let ctx = Context {
+                boundary,
+                evidence: ev,
+                watched: &BTreeMap::new(),
+                base_fee: None,
+                tx: Some(tx),
+            };
+            r.accepts(&ctx, &f).is_some()
+        };
+        let field = |kind, fee_associated| Field {
+            kind,
+            address: Some(portal_address(1)),
+            slot: (kind == FieldKind::Storage).then_some(U256::ZERO),
+            fee_associated,
+        };
+        let call = |to, data: &[u8]| Call::new(to, Bytes::copy_from_slice(data));
+        let sel = &LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS;
+        let tx = signed_tx(vec![call(portal_address(1), sel)]);
+        let ev = make_ev(true, "Revert", [proxy, proxy], [KECCAK256_EMPTY; 2]);
+        let tx0 = Boundary::Transaction(0);
+        let outcome = field(FieldKind::Outcome, false);
+
+        for kind in [
+            FieldKind::Outcome,
+            FieldKind::Output,
+            FieldKind::ReceiptLogs,
+            FieldKind::Existence,
+            FieldKind::Balance,
+            FieldKind::Nonce,
+            FieldKind::Code,
+            FieldKind::StorageReset,
+            FieldKind::Storage,
+        ] {
+            assert!(check(&legacy, &ev, &tx, tx0, field(kind, false)));
+        }
+        // Matches any deployed address carrying the target runtime bytecode on both arms.
+        let other = signed_tx(vec![call(Address::repeat_byte(0x99), sel)]);
+        assert!(check(&legacy, &ev, &other, tx0, outcome));
+
+        // Rejects fee-associated fields, execution failures, and non-transaction boundaries.
+        assert!(!check(
+            &legacy,
             &ev,
             &tx,
-            Field {
-                fee_associated: true,
-                ..outcome
-            }
+            tx0,
+            field(FieldKind::Storage, true)
         ));
-        assert!(!accepts_pre_block(
-            &rule,
-            &outcome,
-            StepChanges::default(),
-            StepChanges::default()
+        assert!(!check(
+            &legacy,
+            &ev,
+            &tx,
+            tx0,
+            field(FieldKind::Execution, false)
+        ));
+        assert!(!check(
+            &legacy,
+            &ev,
+            &tx,
+            Boundary::PreBlock,
+            field(FieldKind::Code, false)
         ));
 
-        let sel = Bytes::from(LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS);
-        let call = Call::new(portal_address(1), sel.clone());
-        let auth = TempoSignedAuthorization::new_unchecked(
-            Authorization {
-                chain_id: U256::ZERO,
-                address: Address::repeat_byte(8),
-                nonce: 0,
-            },
-            Signature::test_signature().into(),
-        );
-        let key_auth =
-            KeyAuthorization::unrestricted(0, SignatureType::Secp256k1, Address::repeat_byte(9))
-                .into_signed(Signature::test_signature());
-        for bad in [
-            call_tx(vec![Call::new(portal_address(1), Bytes::from([0; 4]))]),
-            call_tx(vec![
-                call.clone(),
-                Call::new(Address::repeat_byte(1), Bytes::new()),
-            ]),
-            sign(TempoTransaction {
-                tempo_authorization_list: vec![auth],
-                ..base_tx(vec![call.clone()])
-            }),
-            sign(TempoTransaction {
-                key_authorization: Some(key_auth),
-                ..base_tx(vec![call.clone()])
-            }),
-        ] {
-            assert!(!accepts_tx(&rule, &ev, &bad, outcome));
-        }
-
-        // Contract target matches any address with matching runtime code hash on both arms.
-        let other = call_tx(vec![Call::new(Address::repeat_byte(1), sel)]);
-        assert!(accepts_tx(&rule, &tx_fixture(&other).1, &other, outcome));
-        let proxy = Some(keccak256(ZONE_PORTAL_PROXY_RUNTIME));
-        for (real_hash, shadow_hash) in [
-            (None, proxy),
-            (Some(B256::ZERO), proxy),
-            (proxy, None),
-            (proxy, Some(B256::ZERO)),
-        ] {
+        let wrong_sel = signed_tx(vec![call(portal_address(1), &[0xde, 0xad, 0xbe, 0xef])]);
+        let batch = signed_tx(vec![
+            call(portal_address(1), sel),
+            call(portal_address(1), sel),
+        ]);
+        let wrong_code = Some(keccak256(T15_ZONE_PORTAL_RUNTIME));
+        let non_empty = B256::repeat_byte(1);
+        for (bad_ev, bad_tx) in [
+            (&ev, &wrong_sel),
+            (&ev, &batch),
             (
-                arms(&mut ev).real.target_code_hash,
-                arms(&mut ev).shadow.target_code_hash,
-            ) = (real_hash, shadow_hash);
-            assert!(!accepts_tx(&rule, &ev, &tx, outcome));
-        }
-        (
-            arms(&mut ev).real.target_code_hash,
-            arms(&mut ev).shadow.target_code_hash,
-        ) = (proxy, proxy);
-        shadow(&mut ev).outcome = (OUTCOME_STATUS_FAILED, "OutOfGas".into());
-        assert!(!accepts_tx(&rule, &ev, &tx, outcome));
-        shadow(&mut ev).outcome = (OUTCOME_STATUS_FAILED, "Revert".into());
-        shadow(&mut ev).output_hash = B256::repeat_byte(1);
-        assert!(!accepts_tx(&rule, &ev, &tx, output));
-
-        // Address target matches exact address regardless of target_code_hash and allows omitting selector.
-        let json = r#"[{"id":"a","fork":"T15","kind":"transaction-result","target":"ZONE_PORTAL_IMPL_ADDRESS","expected":"revert"}]"#;
-        let addr_rule = &parse(TempoHardfork::T15, json).unwrap().0[0].1;
-        let ok_tx = call_tx(vec![Call::new(
-            ZONE_PORTAL_IMPL_ADDRESS,
-            Bytes::from([1; 4]),
-        )]);
-        let bad_tx = call_tx(vec![Call::new(portal_address(1), Bytes::from([1; 4]))]);
-        let mut addr_ev = tx_fixture(&ok_tx).1;
-        (
-            arms(&mut addr_ev).real.target_code_hash,
-            arms(&mut addr_ev).shadow.target_code_hash,
-        ) = (None, None);
-        assert!(
-            accepts_tx(addr_rule, &addr_ev, &ok_tx, outcome)
-                && !accepts_tx(addr_rule, &addr_ev, &bad_tx, outcome)
-        );
-
-        // Zero-fee transactions require no fee hooks and only expected pre-call logs on the reverted arm.
-        let zero_tx = sign(TempoTransaction {
-            calls: vec![call],
-            ..Default::default()
-        });
-        let mut zero_ev = tx_fixture(&zero_tx).1;
-        set_logs(&mut arms(&mut zero_ev).real, vec![Log::empty()], vec![]);
-        set_logs(&mut arms(&mut zero_ev).shadow, vec![], vec![]);
-        assert!(accepts_tx(&rule, &zero_ev, &zero_tx, outcome));
-        shadow(&mut zero_ev).receipt_logs = vec![Log::empty()];
-        assert!(!accepts_tx(&rule, &zero_ev, &zero_tx, outcome));
-    }
-
-    #[test]
-    fn transaction_result_state_validation_and_attribution() {
-        use FieldKind::*;
-        let tx = withdrawal_tx(0, 0);
-        let (sender, other, slot) = (
-            tx_sender(&tx).unwrap(),
-            Address::repeat_byte(7),
-            U256::from(8),
-        );
-        let outcome = field(Outcome, None, None);
-
-        // Any unexpected reverted-arm state field rejects both the field and Outcome.
-        for kind in [
-            Existence,
-            Balance,
-            Nonce,
-            Code,
-            Extension,
-            StorageReset,
-            Storage,
-        ] {
-            let (rule, mut ev) = tx_fixture(&tx);
-            let mut after = AccountInfo {
-                balance: U256::from(u64::from(kind == Balance)),
-                nonce: u64::from(kind == Nonce),
-                ..Default::default()
-            };
-            if kind == Code {
-                after.code_hash = B256::repeat_byte(1);
-            }
-            if kind == Extension {
-                after.extension = AccountExtension::copy_from_slice(&[0x22; 32]);
-            }
-            shadow(&mut ev).changes.0.insert(
-                other,
-                AccountChange {
-                    before: (kind != Existence).then_some(AccountInfo::default()),
-                    after: Some(after),
-                    storage_reset: kind == StorageReset,
-                    storage: (kind == Storage)
-                        .then_some((slot, (U256::ZERO, U256::ONE)))
-                        .into_iter()
-                        .collect(),
-                },
-            );
-            let f = field(kind, Some(other), (kind == Storage).then_some(slot));
-            assert!(!accepts_tx(&rule, &ev, &tx, f) && !accepts_tx(&rule, &ev, &tx, outcome));
-        }
-
-        // Unverified pre-call state (wrong nonce, sender reset, stray precompile storage) is rejected.
-        let stray = || storage_change(U256::from(99), U256::ZERO, U256::ONE);
-        for (addr, change) in [
-            (sender, nonce_change(0, 2)),
-            (
-                sender,
-                AccountChange {
-                    storage_reset: true,
-                    ..nonce_change(0, 1)
-                },
-            ),
-            (NONCE_PRECOMPILE_ADDRESS, stray()),
-            (CONFIGURABLE_ACCOUNT_ADDRESS, stray()),
-        ] {
-            let (rule, mut ev) = tx_fixture(&tx);
-            shadow(&mut ev).changes.0.insert(addr, change);
-            assert!(!accepts_tx(&rule, &ev, &tx, outcome));
-        }
-
-        // Leaked reverted-arm logs or writes matching canonical still produce Findings via Report.
-        let mut blk = Block::default();
-        blk.header.inner.base_fee_per_gas = Some(0);
-        blk.body.transactions.push(tx.clone());
-        let blk = RecoveredBlock::new_unhashed(blk, vec![sender]);
-        let shadow_amt = calc_gas_balance_spending(21_200, tx.effective_gas_price(Some(0)));
-        let (rule, mut log_ev) = tx_fixture(&tx);
-        set_logs(
-            shadow(&mut log_ev),
-            vec![Log::empty(), fee_log(Address::ZERO, shadow_amt)],
-            post_fee(shadow_amt, 1),
-        );
-        let (_, mut write_ev) = tx_fixture(&tx);
-        let a = arms(&mut write_ev);
-        for arm in [&mut a.real, &mut a.shadow] {
-            arm.changes.0.insert(sender, nonce_change(0, 1));
-            arm.changes
-                .0
-                .insert(other, storage_change(slot, U256::ZERO, U256::ONE));
-        }
-        for ev in [&log_ev, &write_ev] {
-            let report = Report::analyze(ev, &[&rule], &blk, &BTreeMap::new());
-            assert_eq!(
-                (report.outcome(ev), report.samples[0].1.field.kind),
-                (ReplayOutcome::Findings, Outcome)
-            );
-        }
-
-        // Legitimate reverted-arm fee-hook storage, call credits to fee payer, and sender callback
-        // nonces pass while pre-call fields stay excluded for both expected candidate outcomes.
-        let real_amt = calc_gas_balance_spending(21_000, tx.effective_gas_price(Some(0)));
-        let fee_slot = U256::from(9);
-        let (initial, max, credit) = (U256::from(100_000), U256::from(35_212), U256::from(100));
-        for canonical_reverts in [false, true] {
-            let (mut rule, mut ev) = tx_fixture(&tx);
-            let a = arms(&mut ev);
-            a.shadow.actions.insert(
-                3,
-                StorageAction::Sstore(Address::ZERO, fee_slot, initial, initial - shadow_amt),
-            );
-            a.shadow.changes.0.insert(
-                Address::ZERO,
-                storage_change(fee_slot, initial, initial - shadow_amt),
-            );
-            a.real.actions.insert(
-                3,
-                StorageAction::Sstore(
-                    Address::ZERO,
-                    fee_slot,
-                    initial - max + credit,
-                    initial - real_amt + credit,
-                ),
-            );
-            a.real.changes.0.insert(
-                Address::ZERO,
-                storage_change(fee_slot, initial, initial - real_amt + credit),
-            );
-            if canonical_reverts {
-                if let Check::TransactionResult(e) = &mut rule.check {
-                    e.expected = ExpectedOutcome::Success;
-                }
-                std::mem::swap(&mut a.real, &mut a.shadow);
-            }
-            let fee_storage = Field {
-                fee_associated: true,
-                ..field(Storage, Some(Address::ZERO), Some(fee_slot))
-            };
-            for (f, expected) in [
-                (outcome, true),
-                (fee_storage, true),
-                (field(Balance, Some(other), None), true),
-                (field(Nonce, Some(other), None), true),
-                (field(Storage, Some(other), Some(slot)), true),
-                (field(Nonce, Some(sender), None), false),
-                (
-                    field(Storage, Some(NONCE_PRECOMPILE_ADDRESS), Some(slot)),
-                    false,
-                ),
-                (
-                    field(Storage, Some(CONFIGURABLE_ACCOUNT_ADDRESS), Some(slot)),
-                    false,
-                ),
-            ] {
-                assert_eq!(accepts_tx(&rule, &ev, &tx, f), expected);
-            }
-            let succeeded = if canonical_reverts {
-                &mut arms(&mut ev).shadow
-            } else {
-                &mut arms(&mut ev).real
-            };
-            succeeded.changes.0.insert(sender, nonce_change(0, 2));
-            assert!(accepts_tx(
-                &rule,
-                &ev,
+                &make_ev(true, "Revert", [None, proxy], [KECCAK256_EMPTY; 2]),
                 &tx,
-                field(Nonce, Some(sender), None)
-            ));
+            ),
+            (
+                &make_ev(true, "Revert", [proxy, None], [KECCAK256_EMPTY; 2]),
+                &tx,
+            ),
+            (
+                &make_ev(true, "Revert", [proxy, wrong_code], [KECCAK256_EMPTY; 2]),
+                &tx,
+            ),
+            (
+                &make_ev(true, "OutOfGas", [proxy, proxy], [KECCAK256_EMPTY; 2]),
+                &tx,
+            ),
+            (
+                &make_ev(true, "Revert", [proxy, proxy], [non_empty, KECCAK256_EMPTY]),
+                &tx,
+            ),
+            (
+                &make_ev(true, "Revert", [proxy, proxy], [KECCAK256_EMPTY, non_empty]),
+                &tx,
+            ),
+            (
+                &make_ev(false, "Revert", [proxy, proxy], [KECCAK256_EMPTY; 2]),
+                &tx,
+            ),
+        ] {
+            assert!(!check(&legacy, bad_ev, bad_tx, tx0, outcome));
         }
 
-        // First-use configurable-account registration logs and state on both arms are accepted,
-        // while registration fields remain excluded from call attribution.
-        let config = ConfigurableAccountConfig {
-            salt: B256::ZERO,
-            version: 0,
-            threshold: 1,
-            owners: vec![ConfigurableAccountOwner {
-                owner: Address::repeat_byte(9),
-                weight: 1,
-            }],
-        };
-        let account = config.derive_account().unwrap();
-        let sig = ConfigurableAccountSignature::try_new(
-            account,
-            config,
-            vec![PrimitiveSignature::Secp256k1(Signature::test_signature())],
-        )
-        .unwrap();
-        let commitment = sig.config_commitment();
-        let reg_log = Log {
-            address: CONFIGURABLE_ACCOUNT_ADDRESS,
-            data: registration_event(account, sig.config()).into_log_data(),
-        };
-        let ca_tx: TempoTxEnvelope = base_tx(vec![Call::new(
-            portal_address(1),
-            Bytes::from(LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS),
-        )])
-        .into_signed(TempoSignature::ConfigurableAccount(sig))
-        .into();
-        let (_, mut ca_ev) = tx_fixture(&ca_tx);
-        let a = arms(&mut ca_ev);
-        set_logs(
-            &mut a.real,
-            vec![
-                reg_log.clone(),
-                Log::empty(),
-                fee_log(Address::ZERO, real_amt),
-            ],
-            post_fee(real_amt, 2),
-        );
-        set_logs(
-            &mut a.shadow,
-            vec![reg_log, fee_log(Address::ZERO, shadow_amt)],
-            post_fee(shadow_amt, 1),
-        );
-        for arm in [&mut a.real, &mut a.shadow] {
-            arm.actions.insert(
-                2,
-                StorageAction::ConfigCommitment(account, B256::ZERO, commitment),
-            );
-        }
-        a.shadow.changes = changes(
-            account,
-            AccountChange {
-                after: Some(AccountInfo {
-                    nonce: 1,
-                    code_hash: CONFIGURABLE_ACCOUNT_CODE_HASH,
-                    extension: AccountExtension::from(encode_config_commitment(commitment)),
-                    ..Default::default()
-                }),
-                storage_reset: true,
-                ..Default::default()
-            },
-        );
-        assert!(
-            accepts_tx(&rule, &ca_ev, &ca_tx, outcome)
-                && accepts_tx(&rule, &ca_ev, &ca_tx, field(ReceiptLogs, None, None))
-        );
-        for kind in [Existence, Code, Extension] {
-            assert!(!accepts_tx(
-                &rule,
-                &ca_ev,
-                &ca_tx,
-                field(kind, Some(account), None)
-            ));
-        }
+        // Address target with omitted selector and expected=success.
+        let json = r#"[{"id":"a","fork":"T15","kind":"transaction-result","target":"ZONE_PORTAL_IMPL_ADDRESS","expected":"success"}]"#;
+        let addr_rule = &parse(TempoHardfork::T15, json).unwrap().0[0].1;
+        let success_ev = make_ev(false, "Revert", [None, None], [KECCAK256_EMPTY; 2]);
+        let impl_tx = signed_tx(vec![call(ZONE_PORTAL_IMPL_ADDRESS, &[0x12, 0x34])]);
+        assert!(check(addr_rule, &success_ev, &impl_tx, tx0, outcome));
+        assert!(!check(addr_rule, &success_ev, &tx, tx0, outcome));
+        assert!(!check(addr_rule, &ev, &impl_tx, tx0, outcome));
     }
 
-    #[test_case(0, None => true)]
-    #[test_case(0, Some("gas") => false)]
-    #[test_case(0, Some("token") => false)]
-    #[test_case(0, Some("missing") => false)]
-    #[test_case(0, Some("state") => false)]
-    #[test_case(2, None => true)]
-    #[test_case(2, Some("extra") => false)]
-    #[test_case(2, Some("missing") => false)]
-    #[test_case(2, Some("state") => false)]
-    #[test_case(2, Some("reordered") => false)]
-    #[test_case(2, Some("malformed") => false)]
-    fn transaction_result_receipt_logs(nonce_key: u64, fault: Option<&str>) -> bool {
-        let tx = withdrawal_tx(nonce_key, 7);
-        let (rule, mut ev) = tx_fixture(&tx);
-        let (sender, price) = (tx_sender(&tx).unwrap(), tx.effective_gas_price(None));
-        let real_amt = calc_gas_balance_spending(21_000, price);
-        let shadow_amt =
-            calc_gas_balance_spending(if fault == Some("gas") { 21_000 } else { 21_200 }, price);
-        let token = if fault == Some("token") {
-            Address::repeat_byte(9)
-        } else {
-            Address::ZERO
-        };
-        let nonce_log = (nonce_key != 0).then(|| Log {
-            address: NONCE_PRECOMPILE_ADDRESS,
-            data: INonce::NonceIncremented {
-                account: sender,
-                nonceKey: U256::from(nonce_key),
-                newNonce: 8,
-            }
-            .encode_log_data(),
-        });
-        let mut real_logs: Vec<_> = nonce_log.clone().into_iter().collect();
-        real_logs.extend([Log::empty(), fee_log(Address::ZERO, real_amt)]);
-        let mut shadow_logs: Vec<_> = nonce_log
-            .filter(|_| fault != Some("missing"))
-            .into_iter()
-            .collect();
-        if fault == Some("extra") {
-            shadow_logs.push(Log::empty());
-        }
-        if !(nonce_key == 0 && fault == Some("missing")) {
-            shadow_logs.push(fee_log(token, shadow_amt));
-        }
-        if fault == Some("reordered") {
-            shadow_logs.swap(0, 1);
-        }
-        if fault == Some("malformed") {
-            let mut data = shadow_logs[0].data.data.to_vec();
-            data[0] = 1;
-            shadow_logs[0].data.data = data.into();
-        }
-        let fee_idx = if fault == Some("reordered") {
-            0
-        } else {
-            shadow_logs.len().saturating_sub(1)
-        };
-        let mut shadow_actions = post_fee(shadow_amt, fee_idx);
-        if let StorageAction::Marker(FeeHook::PreTx { token: t, .. }) = &mut shadow_actions[0] {
-            *t = token;
-        }
-        let real_actions = post_fee(real_amt, real_logs.len() - 1);
-        let a = arms(&mut ev);
-        set_logs(&mut a.real, real_logs, real_actions);
-        set_logs(&mut a.shadow, shadow_logs, shadow_actions);
-        if fault == Some("state") {
-            a.shadow.changes = StepChanges::default();
-        } else if nonce_key == 0 {
-            a.shadow.changes = changes(sender, nonce_change(7, 8));
-        } else {
-            let slot = U256::from(nonce_key).mapping_slot(sender.mapping_slot(U256::ZERO));
-            a.shadow.changes = changes(
-                NONCE_PRECOMPILE_ADDRESS,
-                storage_change(slot, U256::from(7), U256::from(8)),
-            );
-            a.shadow.actions.insert(
-                2,
-                StorageAction::Sstore(NONCE_PRECOMPILE_ADDRESS, slot, U256::from(7), U256::from(8)),
-            );
-        }
-        accepts_tx(&rule, &ev, &tx, field(FieldKind::ReceiptLogs, None, None))
-    }
-
-    #[test_case(None => true)]
-    #[test_case(Some("sentinel") => true)]
-    #[test_case(Some("missing") => false)]
-    #[test_case(Some("altered") => false)]
-    #[test_case(Some("remaining") => false)]
-    #[test_case(Some("reordered") => false)]
-    fn transaction_result_access_key_fee_spend(fault: Option<&str>) -> bool {
-        let (tx, key_id) = keychain_withdrawal_tx();
-        let (rule, mut ev) = tx_fixture(&tx);
-        let sender = tx_sender(&tx).unwrap();
-        let (price, max) = (tx.effective_gas_price(None), U256::from(35_212));
-        let remaining = if fault == Some("sentinel") {
-            U256::ZERO
-        } else {
-            U256::from(64_788)
-        };
-        let mut spend = IAccountKeychain::AccessKeySpend {
-            account: sender,
-            publicKey: key_id,
-            token: Address::ZERO,
-            amount: max,
-            remainingLimit: remaining,
-        };
-        if fault == Some("altered") {
-            spend.publicKey = Address::repeat_byte(0x55);
-        } else if fault == Some("remaining") {
-            spend.remainingLimit = U256::from(1);
-        }
-        let spend_log = Log {
-            address: ACCOUNT_KEYCHAIN_ADDRESS,
-            data: spend.encode_log_data(),
-        };
-        let real_amount = calc_gas_balance_spending(21_000, price);
-        let failed_amount = calc_gas_balance_spending(21_200, price);
-        let remaining_slot =
-            AccountKeychain::spending_limit_remaining_slot(sender, key_id, Address::ZERO);
-        let fee_log = |amount| Log {
-            address: Address::ZERO,
-            data: ITIP20::Transfer {
-                from: sender,
-                to: TIP_FEE_MANAGER_ADDRESS,
-                amount,
-            }
-            .encode_log_data(),
-        };
-        let real_logs = vec![spend_log.clone(), fee_log(real_amount)];
-        let mut failed_logs = if fault == Some("missing") {
-            vec![fee_log(failed_amount)]
-        } else {
-            vec![spend_log, fee_log(failed_amount)]
-        };
-        if fault == Some("reordered") {
-            failed_logs.swap(0, 1);
-        }
-        let fee_index = failed_logs.len() - 1 - usize::from(fault == Some("reordered"));
-        let mut real_actions = post_fee(real_amount, 1);
-        let mut failed_actions = post_fee(failed_amount, fee_index);
-        for actions in [&mut real_actions, &mut failed_actions] {
-            if let StorageAction::Marker(FeeHook::PreTx { payer, .. }) = &mut actions[0] {
-                *payer = sender;
-            }
-            actions.insert(
-                1,
-                StorageAction::Sstore(
-                    ACCOUNT_KEYCHAIN_ADDRESS,
-                    remaining_slot,
-                    if fault == Some("sentinel") {
-                        U256::ZERO
-                    } else {
-                        U256::from(100_000)
-                    },
-                    if fault == Some("sentinel") {
-                        ZERO_PERIODIC_REMAINING_SENTINEL
-                    } else {
-                        remaining
-                    },
-                ),
-            );
-        }
-        let arms = arms(&mut ev);
-        set_logs(&mut arms.real, real_logs, real_actions);
-        set_logs(&mut arms.shadow, failed_logs, failed_actions);
-        arms.shadow.changes = changes(sender, nonce_change(7, 8));
-
-        accepts_tx(&rule, &ev, &tx, field(FieldKind::ReceiptLogs, None, None))
-    }
     #[test]
     fn only_verified_fee_amount_is_masked_in_ordered_receipt_logs() {
         let original = B256::repeat_byte(1);
@@ -1946,6 +1026,12 @@ mod tests {
         let report = |evidence: &Evidence| Report::analyze(evidence, &[], &block, &BTreeMap::new());
         assert_eq!(report(&evidence).outcome(&evidence), ReplayOutcome::Match);
 
+        fn shadow(evidence: &mut Evidence) -> &mut ObservedTx {
+            match &mut evidence.txs[0] {
+                TxEvidence::Differs(arms) => &mut arms.shadow,
+                _ => unreachable!("set above"),
+            }
+        }
         shadow(&mut evidence).fee_normalized = Some(B256::repeat_byte(4));
         assert_eq!(report(&evidence).unexplained, 1);
         shadow(&mut evidence).fee_normalized = Some(normalized);

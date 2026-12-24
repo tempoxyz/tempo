@@ -4,11 +4,9 @@
 //! slots, and fee paths outside these hooks are not tracked.
 
 use alloy_primitives::{Address, U256};
-use tempo_contracts::precompiles::{ACCOUNT_KEYCHAIN_ADDRESS, TIP_FEE_MANAGER_ADDRESS};
 use tempo_precompiles::{
-    storage::{FeeHook, StorageAction, StorageKey},
+    storage::{FeeHook, StorageAction},
     tip_fee_manager::amm::{Pool, compute_amount_out},
-    tip20::tip20_slots,
 };
 
 /// The post-transaction fee hook, if it returned, with the pre-transaction charge it settles.
@@ -23,9 +21,7 @@ pub(super) struct PostTxFee<'a> {
     pub(super) charged: U256,
     /// Index of its fee transfer log.
     pub(super) log: usize,
-    /// Actions recorded by its pre-transaction hook, in order.
-    pub(super) pre_actions: &'a [StorageAction],
-    /// Actions recorded by its post-transaction hook, in order.
+    /// Actions the hook recorded, in order.
     pub(super) actions: &'a [StorageAction],
 }
 
@@ -49,14 +45,11 @@ fn fee_hooks(actions: &[StorageAction]) -> impl Iterator<Item = (FeeHook, &[Stor
 /// The post-transaction fee hook, if both fee hooks returned.
 pub(super) fn post_tx_fee(actions: &[StorageAction]) -> Option<PostTxFee<'_>> {
     let mut hooks = fee_hooks(actions);
-    let (
-        FeeHook::PreTx {
-            payer,
-            token,
-            amount,
-        },
-        pre_actions,
-    ) = hooks.next()?
+    let FeeHook::PreTx {
+        payer,
+        token,
+        amount,
+    } = hooks.next()?.0
     else {
         return None;
     };
@@ -69,7 +62,6 @@ pub(super) fn post_tx_fee(actions: &[StorageAction]) -> Option<PostTxFee<'_>> {
         max: amount,
         charged: amount.checked_sub(refund)?,
         log,
-        pre_actions,
         actions: post_actions,
     })
 }
@@ -98,46 +90,10 @@ fn written_slot(action: &StorageAction) -> Option<(Address, U256)> {
     }
 }
 
-/// Derives a slot's entry and exit values across all completed fee hooks in `actions`.
-pub(super) fn fee_hooks_slot_change(
-    actions: &[StorageAction],
-    address: Address,
-    slot: U256,
-) -> Option<(U256, U256)> {
-    fee_hook_slot_change(fee_hooks(actions).flat_map(|(_, a)| a), address, slot)
-}
-
-/// Allows missing post-hook writes for zero-refund balances and account-keychain pre-hook slots.
-pub(super) fn post_tx_fee_slot_change(
-    fee: &PostTxFee<'_>,
-    address: Address,
-    slot: U256,
-    no_write_value: U256,
-) -> Option<(U256, U256)> {
-    if fee
-        .actions
-        .iter()
-        .any(|action| written_slot(action) == Some((address, slot)))
-    {
-        fee_hook_slot_change(fee.actions, address, slot)
-    } else {
-        let balance_slot = address == fee.token
-            && (slot == fee.payer.mapping_slot(tip20_slots::BALANCES)
-                || slot == TIP_FEE_MANAGER_ADDRESS.mapping_slot(tip20_slots::BALANCES));
-        let spending_limit_slot = address == ACCOUNT_KEYCHAIN_ADDRESS
-            && fee
-                .pre_actions
-                .iter()
-                .any(|action| written_slot(action) == Some((address, slot)));
-        (fee.max == fee.charged && (balance_slot || spending_limit_slot))
-            .then_some((no_write_value, no_write_value))
-    }
-}
-
-/// Derives a slot's entry and exit values from ordered writes.
+/// Derives a slot's entry and exit values from one hook's ordered writes.
 /// Rejects discontinuous writes rather than attributing them to fees.
-fn fee_hook_slot_change<'a>(
-    actions: impl IntoIterator<Item = &'a StorageAction>,
+pub(super) fn fee_hook_slot_change(
+    actions: &[StorageAction],
     address: Address,
     slot: U256,
 ) -> Option<(U256, U256)> {
@@ -213,94 +169,6 @@ mod tests {
                 slot,
             ),
             Some((old, expected.encode_to_slot().unwrap()))
-        );
-    }
-
-    #[test]
-    fn missing_post_fee_write_requires_zero_refund_balance_slot() {
-        let actions = [];
-        let payer = Address::repeat_byte(1);
-        let token = Address::repeat_byte(2);
-        let fee = |charged| PostTxFee {
-            payer,
-            token,
-            max: U256::from(10),
-            charged,
-            log: 0,
-            pre_actions: &actions,
-            actions: &actions,
-        };
-        assert_eq!(
-            post_tx_fee_slot_change(
-                &fee(U256::from(10)),
-                token,
-                payer.mapping_slot(tip20_slots::BALANCES),
-                U256::from(7)
-            ),
-            Some((U256::from(7), U256::from(7)))
-        );
-        assert_eq!(
-            post_tx_fee_slot_change(
-                &fee(U256::from(10)),
-                token,
-                TIP_FEE_MANAGER_ADDRESS.mapping_slot(tip20_slots::BALANCES),
-                U256::from(7)
-            ),
-            Some((U256::from(7), U256::from(7)))
-        );
-        assert_eq!(
-            post_tx_fee_slot_change(
-                &fee(U256::from(10)),
-                TIP_FEE_MANAGER_ADDRESS,
-                U256::ZERO,
-                U256::from(7)
-            ),
-            None
-        );
-        assert_eq!(
-            post_tx_fee_slot_change(
-                &fee(U256::from(9)),
-                token,
-                payer.mapping_slot(tip20_slots::BALANCES),
-                U256::from(7)
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn missing_zero_refund_spending_limit_write_is_identity() {
-        let payer = Address::repeat_byte(1);
-        let token = Address::repeat_byte(2);
-        let slot = U256::from(3);
-        let pre_actions = [StorageAction::Sstore(
-            ACCOUNT_KEYCHAIN_ADDRESS,
-            slot,
-            U256::from(100),
-            U256::from(90),
-        )];
-        let fee = PostTxFee {
-            payer,
-            token,
-            max: U256::from(10),
-            charged: U256::from(10),
-            log: 0,
-            pre_actions: &pre_actions,
-            actions: &[],
-        };
-
-        assert_eq!(
-            post_tx_fee_slot_change(&fee, ACCOUNT_KEYCHAIN_ADDRESS, slot, U256::from(90)),
-            Some((U256::from(90), U256::from(90)))
-        );
-        assert_eq!(
-            post_tx_fee_slot_change(
-                &fee,
-                ACCOUNT_KEYCHAIN_ADDRESS,
-                slot + U256::ONE,
-                U256::from(90)
-            ),
-            None
         );
     }
 

@@ -101,22 +101,15 @@ impl Report {
             *report.expected.entry(rule.id).or_default() += 1;
         }
         let base_fee = block.header().base_fee_per_gas();
-        let context = |boundary| {
-            let (tx, sender) = match boundary {
-                Boundary::Transaction(index) => (
-                    block.body().transactions.get(index),
-                    block.senders().get(index).copied(),
-                ),
-                _ => (None, None),
-            };
-            Context {
-                boundary,
-                evidence,
-                watched,
-                base_fee,
-                tx,
-                sender,
-            }
+        let context = |boundary| Context {
+            boundary,
+            evidence,
+            watched,
+            base_fee,
+            tx: match boundary {
+                Boundary::Transaction(index) => block.body().transactions.get(index),
+                _ => None,
+            },
         };
         if let Some(Arms { real, shadow }) = &evidence.pre_block {
             report.record_state_diffs(&context(Boundary::PreBlock), real, shadow, rules);
@@ -257,9 +250,6 @@ impl Report {
             diff.record(FieldKind::Balance, |a| a.info(|info| info.balance));
             diff.record(FieldKind::Nonce, |a| a.info(|info| info.nonce));
             diff.record(FieldKind::Code, |a| a.info(|info| info.code_hash));
-            diff.record(FieldKind::Extension, |a| {
-                a.info(|info| info.extension.clone())
-            });
             diff.record(FieldKind::StorageReset, |a| {
                 a.0.is_some_and(|a| a.storage_reset)
             });
@@ -285,7 +275,6 @@ pub(super) enum FieldKind {
     Balance,
     Nonce,
     Code,
-    Extension,
     StorageReset,
     Storage,
 }
@@ -440,7 +429,7 @@ impl<'a> AccountDelta<'a> {
         )
     }
 
-    pub(super) fn existence(self) -> Option<(bool, bool)> {
+    fn existence(self) -> Option<(bool, bool)> {
         let account = self.0?;
         Self::changed(account.before.is_some(), account.after.is_some())
     }

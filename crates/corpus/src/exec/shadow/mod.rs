@@ -280,8 +280,6 @@ struct ObservedTx {
     charged_gas: u64,
     /// Hash of the unmodified ordered logs.
     receipt_logs_hash: B256,
-    /// Receipt logs in emission order.
-    receipt_logs: Vec<alloy_primitives::Log>,
     /// Code hash of the transaction's target account before execution, if it existed.
     target_code_hash: Option<B256>,
     /// Hash of the transaction's output bytes (empty when there is no output).
@@ -312,7 +310,6 @@ impl ObservedTx {
             charged_gas: record.outcome.charged_gas,
             receipt_logs_hash: hash_logs(&receipt.logs),
             fee_normalized: normalized_fee_transfer(&receipt.logs, &actions),
-            receipt_logs: receipt.logs,
             target_code_hash,
             output_hash: keccak256(record.outcome.output.as_deref().unwrap_or_default()),
             actions,

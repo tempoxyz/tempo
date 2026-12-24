@@ -94,13 +94,17 @@ files are strict: unknown fields, kinds or constant names, duplicate ids, an acc
 in one rule, and rules out of fork order or after the candidate are errors.
 
 A check receives existing execution evidence and a changed field descriptor, and either accepts
-the difference or leaves it unexplained. Transaction-result rules match a non-expiring single call
-without pre-call authorizations, empty outputs, and the expected candidate outcome, verifying
-that the reverted arm has only the exact pre-call nonce update and verified fee-hook state, and
-emitted only its expected nonce log, fee transfer, and—when the fee hook debits an enforced access
-key limit—the matching `AccessKeySpend` log. Call-scoped state differences are accepted only when
-the reverted arm left that field unchanged. The first accepting check owns attribution. Fee-slot
+the difference or leaves it unexplained. The first accepting check owns attribution. Fee-slot
 provenance alone never accepts a difference.
+
+A `transaction-result` rule matches a single-call transaction by `target` (a named address or a
+runtime constant matching the target's deployed code hash on both arms), optional 4-byte
+`selector`, `expected` candidate outcome (`revert` or `success`), `Revert` stop reason on the
+failed arm, and empty outputs on both arms. It leaves `fee_associated` differences to
+`fee.post-tx-state` and accepts all other non-execution differences on the matched transaction.
+Adding one assumes EVM revert rollback holds on the failed arm and that the author has reviewed the
+matched historical traffic: leaked non-fee logs/writes or pre-call differences on a matched
+transaction are not flagged separately.
 
 ## Adding an expectation
 
