@@ -157,12 +157,12 @@ impl Context<'_> {
     }
 }
 
-/// A configured success/revert flip on a single call with empty outputs.
+/// A configured candidate outcome on a single call with empty outputs.
 #[derive(Debug)]
 pub(crate) struct TransactionResultExpectation {
     target: TransactionTarget,
     selector: Option<[u8; 4]>,
-    flip: ResultFlip,
+    expected: ExpectedOutcome,
 }
 
 impl TransactionResultExpectation {
@@ -190,7 +190,7 @@ impl TransactionResultExpectation {
             return None;
         }
         let (real, shadow) = ctx.observed_txs()?;
-        let (succeeded, failed) = self.flip.arms(real, shadow);
+        let (succeeded, failed) = self.expected.arms(real, shadow);
         if !self.target.matches(target, real, shadow)
             || succeeded.outcome.0 != OUTCOME_STATUS_SUCCESS
             || failed.outcome.0 != OUTCOME_STATUS_FAILED
@@ -224,7 +224,7 @@ impl TransactionResultExpectation {
                 && failed.receipt_logs == pre
         } else {
             let (real_fee, shadow_fee) = ctx.verified_fee_transfers(real, shadow)?;
-            let (_, failed_fee) = self.flip.arms(real_fee, shadow_fee);
+            let (_, failed_fee) = self.expected.arms(real_fee, shadow_fee);
             failed_fee.log == pre.len()
                 && failed.receipt_logs.len() == pre.len() + 1
                 && failed.receipt_logs.get(..pre.len()) == Some(pre)
@@ -334,18 +334,18 @@ impl<'de> Deserialize<'de> for TransactionTarget {
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-enum ResultFlip {
-    /// Canonical succeeds and shadow reverts.
-    SuccessToRevert,
-    /// Canonical reverts and shadow succeeds.
-    RevertToSuccess,
+enum ExpectedOutcome {
+    /// Candidate reverts where canonical succeeded.
+    Revert,
+    /// Candidate succeeds where canonical reverted.
+    Success,
 }
 
-impl ResultFlip {
+impl ExpectedOutcome {
     fn arms<T>(self, real: T, shadow: T) -> (T, T) {
         match self {
-            Self::SuccessToRevert => (real, shadow),
-            Self::RevertToSuccess => (shadow, real),
+            Self::Revert => (real, shadow),
+            Self::Success => (shadow, real),
         }
     }
 }
@@ -449,14 +449,14 @@ fn parse(candidate: TempoHardfork, json: &'static str) -> eyre::Result<Rules> {
                 fork,
                 target,
                 selector,
-                flip,
+                expected,
             } => (
                 id,
                 fork,
                 Check::TransactionResult(TransactionResultExpectation {
                     target,
                     selector,
-                    flip,
+                    expected,
                 }),
             ),
             Rule::SkipHeaderChecks { id, fork } => (id, fork, Check::SkipHeaderChecks),
@@ -487,7 +487,7 @@ enum Rule<'a> {
         target: TransactionTarget,
         #[serde(default, deserialize_with = "opt_selector")]
         selector: Option<[u8; 4]>,
-        flip: ResultFlip,
+        expected: ExpectedOutcome,
     },
     SkipHeaderChecks {
         id: &'a str,
@@ -1117,12 +1117,12 @@ mod tests {
         assert!(FEE_STATE.accepts(&ctx, &f).is_some() && ctx.verified_fee_log_hashes().is_none());
     }
 
-    #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "same", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS" => "unknown variant `same`, expected `success-to-revert` or `revert-to-success`")]
-    #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "success-to-revert", "UNKNOWN" => "unknown constant UNKNOWN")]
-    #[test_case("UNKNOWN", "success-to-revert", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS" => "unknown constant UNKNOWN")]
-    fn invalid_transaction_result_rule(target: &str, flip: &str, selector: &str) -> String {
+    #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "same", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS" => "unknown variant `same`, expected `revert` or `success`")]
+    #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "revert", "UNKNOWN" => "unknown constant UNKNOWN")]
+    #[test_case("UNKNOWN", "revert", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS" => "unknown constant UNKNOWN")]
+    fn invalid_transaction_result_rule(target: &str, expected: &str, selector: &str) -> String {
         let json = format!(
-            r#"[{{"id":"a","fork":"T15","kind":"transaction-result","target":"{target}","selector":"{selector}","flip":"{flip}"}}]"#
+            r#"[{{"id":"a","fork":"T15","kind":"transaction-result","target":"{target}","selector":"{selector}","expected":"{expected}"}}]"#
         );
         format!("{:#}", parse(TempoHardfork::T15, json.leak()).unwrap_err())
             .split(" at line ")
@@ -1213,7 +1213,7 @@ mod tests {
         assert!(!accepts_tx(&rule, &ev, &tx, output));
 
         // Address target matches exact address regardless of target_code_hash and allows omitting selector.
-        let json = r#"[{"id":"a","fork":"T15","kind":"transaction-result","target":"ZONE_PORTAL_IMPL_ADDRESS","flip":"success-to-revert"}]"#;
+        let json = r#"[{"id":"a","fork":"T15","kind":"transaction-result","target":"ZONE_PORTAL_IMPL_ADDRESS","expected":"revert"}]"#;
         let addr_rule = &parse(TempoHardfork::T15, json).unwrap().0[0].1;
         let ok_tx = call_tx(vec![Call::new(
             ZONE_PORTAL_IMPL_ADDRESS,
@@ -1340,7 +1340,7 @@ mod tests {
         }
 
         // Legitimate reverted-arm sender nonce and fee-hook storage changes pass, and attribution
-        // excludes pre-call fields on both flip directions.
+        // excludes pre-call fields for both expected candidate outcomes.
         for canonical_reverts in [false, true] {
             let (mut rule, mut ev) = tx_fixture(&tx);
             let (fee_slot, s) = (U256::from(9), shadow(&mut ev));
@@ -1355,7 +1355,7 @@ mod tests {
             if canonical_reverts {
                 let a = arms(&mut ev);
                 if let Check::TransactionResult(e) = &mut rule.check {
-                    e.flip = ResultFlip::RevertToSuccess;
+                    e.expected = ExpectedOutcome::Success;
                 }
                 std::mem::swap(&mut a.real, &mut a.shadow);
             }

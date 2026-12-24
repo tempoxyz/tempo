@@ -95,7 +95,7 @@ in one rule, and rules out of fork order or after the candidate are errors.
 
 A check receives existing execution evidence and a changed field descriptor, and either accepts
 the difference or leaves it unexplained. Transaction-result rules match a non-expiring single call
-without pre-call authorizations, empty outputs, and the configured success/revert flip, verifying
+without pre-call authorizations, empty outputs, and the expected candidate outcome, verifying
 that the reverted arm has only the exact pre-call nonce update and verified fee-hook state, and
 emitted only its expected 2D-nonce log (if any) and fee transfer (when charged). Call-scoped state
 differences are accepted only when the reverted arm left that field unchanged. The first accepting
