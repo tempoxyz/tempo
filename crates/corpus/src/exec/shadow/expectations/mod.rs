@@ -46,6 +46,17 @@ impl Expectation {
                     return None;
                 }
                 let tx = ctx.tx?;
+                let configurable_accounts = tx.as_aa().map(|aa| {
+                    [
+                        aa.signature()
+                            .as_configurable_account()
+                            .map(|signature| signature.account()),
+                        aa.signature()
+                            .as_keychain()
+                            .and_then(|keychain| keychain.signature.as_configurable_account())
+                            .map(|signature| signature.account()),
+                    ]
+                });
                 let mut calls = tx.calls();
                 let (TxKind::Call(target), input) = calls.next()? else {
                     return None;
@@ -72,7 +83,9 @@ impl Expectation {
                     return None;
                 }
                 let (real, shadow) = ctx.observed_txs()?;
-                if !matches_transaction_result(real, &expected.canonical)
+                if !real.zone_portal_deployed
+                    || !shadow.zone_portal_deployed
+                    || !matches_transaction_result(real, &expected.canonical)
                     || !matches_transaction_result(shadow, &expected.shadow)
                 {
                     return None;
@@ -122,6 +135,16 @@ impl Expectation {
                             address,
                             NONCE_PRECOMPILE_ADDRESS | CONFIGURABLE_ACCOUNT_ADDRESS
                         ))
+                {
+                    return None;
+                }
+                if matches!(field.name, "existence" | "code")
+                    && configurable_accounts.is_some_and(|accounts| {
+                        accounts
+                            .into_iter()
+                            .flatten()
+                            .any(|account| account == address)
+                    })
                 {
                     return None;
                 }
@@ -506,7 +529,11 @@ mod tests {
     use tempo_precompiles::storage::FeeHook;
     use tempo_primitives::{
         TempoTransaction,
-        transaction::{Call, KeyAuthorization, SignatureType, TempoSignedAuthorization},
+        transaction::{
+            Call, ConfigurableAccountConfig, ConfigurableAccountOwner,
+            ConfigurableAccountSignature, KeyAuthorization, PrimitiveSignature, SignatureType,
+            TempoSignature, TempoSignedAuthorization,
+        },
     };
     use test_case::test_case;
 
@@ -934,6 +961,8 @@ mod tests {
         let arms = differs(&mut evidence, 0, [21_000, 21_200]);
         arms.real.outcome = (OUTCOME_STATUS_SUCCESS, "Success".into());
         arms.shadow.outcome = (OUTCOME_STATUS_FAILED, "Revert".into());
+        arms.real.zone_portal_deployed = true;
+        arms.shadow.zone_portal_deployed = true;
         arms.real.output_hash = KECCAK256_EMPTY;
         arms.shadow.output_hash = KECCAK256_EMPTY;
         (
@@ -941,6 +970,19 @@ mod tests {
             evidence,
             withdrawal_tx(0, 0),
         )
+    }
+
+    #[test]
+    fn transaction_result_requires_a_deployed_zone_portal() {
+        let (rule, mut evidence, tx) = tx_result_fixture();
+        shadow(&mut evidence).zone_portal_deployed = false;
+        assert!(!accepts_tx_result(
+            &rule,
+            &evidence,
+            Boundary::Transaction(0),
+            &tx,
+            field("outcome", None, None)
+        ));
     }
 
     fn accepts_tx_result(
@@ -1220,6 +1262,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn transaction_result_rejects_configurable_account_registration() {
+        let config = ConfigurableAccountConfig {
+            salt: B256::ZERO,
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner {
+                owner: Address::repeat_byte(9),
+                weight: 1,
+            }],
+        };
+        let account = config.derive_account().unwrap();
+        let signature = ConfigurableAccountSignature::try_new(
+            account,
+            config,
+            vec![PrimitiveSignature::Secp256k1(Signature::test_signature())],
+        )
+        .unwrap();
+        let tx = TempoTransaction {
+            calls: vec![Call::new(
+                ZONE_PORTAL,
+                Bytes::from(LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS),
+            )],
+            ..Default::default()
+        }
+        .into_signed(TempoSignature::ConfigurableAccount(signature))
+        .into();
+        let (rule, mut evidence, _) = tx_result_fixture();
+        shadow(&mut evidence).changes = changes(
+            account,
+            AccountChange {
+                after: Some(AccountInfo {
+                    code_hash: B256::repeat_byte(1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        for name in ["existence", "code"] {
+            assert!(!accepts_tx_result(
+                &rule,
+                &evidence,
+                Boundary::Transaction(0),
+                &tx,
+                field(name, Some(account), None)
+            ));
+        }
+    }
+
     #[test_case(0, None => true)]
     #[test_case(0, Some("gas") => false)]
     #[test_case(0, Some("token") => false)]
@@ -1228,6 +1319,8 @@ mod tests {
     #[test_case(2, None => true)]
     #[test_case(2, Some("extra") => false)]
     #[test_case(2, Some("missing") => false)]
+    #[test_case(2, Some("reordered") => false)]
+    #[test_case(2, Some("malformed") => false)]
     fn transaction_result_receipt_logs(nonce_key: u64, fault: Option<&str>) -> bool {
         let (rule, mut evidence, _) = tx_result_fixture();
         let tx = withdrawal_tx(nonce_key, 7);
@@ -1271,7 +1364,20 @@ mod tests {
         if !(nonce_key == 0 && fault == Some("missing")) {
             shadow_logs.push(fee_log(shadow_token, shadow_amount));
         }
-        let mut shadow_actions = post_fee(shadow_amount, shadow_logs.len().saturating_sub(1));
+        if fault == Some("reordered") {
+            shadow_logs.swap(0, 1);
+        }
+        if fault == Some("malformed") {
+            let mut data = shadow_logs[0].data.data.to_vec();
+            data[0] = 1;
+            shadow_logs[0].data.data = data.into();
+        }
+        let fee_log_index = if fault == Some("reordered") {
+            0
+        } else {
+            shadow_logs.len().saturating_sub(1)
+        };
+        let mut shadow_actions = post_fee(shadow_amount, fee_log_index);
         if let StorageAction::Marker(FeeHook::PreTx { token, .. }) = &mut shadow_actions[0] {
             *token = shadow_token;
         }

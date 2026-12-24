@@ -25,7 +25,7 @@ use super::{
     db::{Keys, Missing, Recording, View},
 };
 use crate::types::{Delta, Input, Transaction};
-use alloy_consensus::BlockHeader as _;
+use alloy_consensus::{BlockHeader as _, Transaction as _};
 use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_rlp::{encode_list, list_length};
 use alloy_sol_types::SolEvent as _;
@@ -46,7 +46,7 @@ use tempo_chainspec::{
 };
 use tempo_contracts::precompiles::{ITIP20, TIP_FEE_MANAGER_ADDRESS};
 use tempo_evm::TempoEvmConfig;
-use tempo_precompiles::storage::StorageAction;
+use tempo_precompiles::{storage::StorageAction, zone_factory::ZONE_PORTAL_PROXY_RUNTIME};
 use tempo_primitives::{Block, TempoReceipt};
 use tracing::{debug, warn};
 
@@ -192,6 +192,7 @@ impl ShadowReplayer {
         shadow.apply(&shadow_pre)?;
 
         for (index, record) in executed.transactions.iter().enumerate() {
+            let target = block.body().transactions[index].to();
             let run =
                 |config, view| block::run_standalone_recording(config, block, view, index, record);
             let tx = match run(&self.shadow_config, &shadow) {
@@ -225,8 +226,8 @@ impl ShadowReplayer {
                     match result {
                         Err(error) => TxEvidence::Failed(error),
                         Ok((candidate, shadow_actions)) => TxEvidence::Differs(Box::new(Arms {
-                            real: ObservedTx::new(&real, canonical, real_actions)?,
-                            shadow: ObservedTx::new(&shadow, candidate, shadow_actions)?,
+                            real: ObservedTx::new(&real, target, canonical, real_actions)?,
+                            shadow: ObservedTx::new(&shadow, target, candidate, shadow_actions)?,
                         })),
                     }
                 }
@@ -281,6 +282,8 @@ struct ObservedTx {
     receipt_logs_hash: B256,
     /// Receipt logs in emission order.
     receipt_logs: Vec<alloy_primitives::Log>,
+    /// Whether the transaction target held the ZonePortal proxy code before execution.
+    zone_portal_deployed: bool,
     /// Hash of the transaction's output bytes (empty when there is no output).
     output_hash: B256,
     /// Hash of the ordered logs with only the verified post-fee transfer amount zeroed.
@@ -295,15 +298,23 @@ impl ObservedTx {
     /// The evidence of `record`, which executed on `before` and recorded `actions`.
     fn new(
         before: &View<'_>,
+        target: Option<Address>,
         record: Transaction,
         actions: Vec<StorageAction>,
     ) -> eyre::Result<Self> {
         let receipt: TempoReceipt = alloy_rlp::decode_exact(&record.receipt)?;
+        let zone_portal_code_hash = keccak256(ZONE_PORTAL_PROXY_RUNTIME);
+        let zone_portal_deployed = target.is_some_and(|target| {
+            before.account(&target).is_ok_and(|account| {
+                account.is_some_and(|account| account.code_hash == zone_portal_code_hash)
+            })
+        });
         Ok(Self {
             charged_gas: record.outcome.charged_gas,
             receipt_logs_hash: hash_logs(&receipt.logs),
             fee_normalized: normalized_fee_transfer(&receipt.logs, &actions),
             receipt_logs: receipt.logs,
+            zone_portal_deployed,
             output_hash: keccak256(record.outcome.output.as_deref().unwrap_or_default()),
             actions,
             changes: StepChanges::new(before, &record.delta)?,
