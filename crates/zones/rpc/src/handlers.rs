@@ -7,7 +7,7 @@ use alloy_primitives::{Address, B256, Bytes, keccak256};
 use alloy_rpc_types_eth::{BlockId, BlockNumberOrTag, Filter, FilterId, state::StateOverride};
 use serde_json::{Value, value::RawValue};
 use tempo_alloy::rpc::TempoTransactionRequest;
-use tempo_contracts::precompiles::account_keychain::IAccountKeychain::KeyInfo;
+use tempo_contracts::{TempoHardfork, precompiles::account_keychain::IAccountKeychain::KeyInfo};
 use tracing::warn;
 
 use crate::{
@@ -33,6 +33,10 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     /// anchor, zero when it has none, or `None` while the zone has not activated configurable
     /// accounts (T14). Fails when Tempo state cannot be read in time.
     fn get_config_commitment(&self, account: Address) -> BoxEyreFut<'_, Option<B256>>;
+
+    /// Returns the Tempo hardfork active at the latest zone block, which decides the signature
+    /// types tokens may use. Fails when the latest header cannot be read.
+    fn tempo_hardfork(&self) -> eyre::Result<TempoHardfork>;
 
     /// `eth_blockNumber` — returns the latest block number.
     fn block_number(&self) -> BoxFut<'_>;
@@ -850,6 +854,10 @@ mod tests {
 
         fn get_config_commitment(&self, _account: Address) -> BoxEyreFut<'_, Option<B256>> {
             Box::pin(async { Err(eyre::eyre!("not implemented")) })
+        }
+
+        fn tempo_hardfork(&self) -> eyre::Result<TempoHardfork> {
+            Err(eyre::eyre!("not implemented"))
         }
 
         stub!(block_number);
