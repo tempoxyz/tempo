@@ -556,14 +556,14 @@ mod tests {
             tx_type: tempo_primitives::TempoTxType::Legacy,
             success: false,
             cumulative_gas_used: 0,
-            logs: Vec::new(),
+            logs: vec![],
         };
         let record = Transaction {
             ordinal: 0,
             index: 0,
             hash: [0; 32],
-            before: Vec::new(),
-            after: Vec::new(),
+            before: vec![],
+            after: vec![],
             outcome: crate::types::Outcome {
                 status: 1,
                 reason: "OutOfGas".into(),
@@ -575,8 +575,11 @@ mod tests {
             receipt: alloy_rlp::encode(receipt),
             delta: Delta::default(),
         };
-        let observed =
-            ObservedTx::new(&before, Some(Address::repeat_byte(7)), record, vec![]).unwrap();
-        assert_eq!(observed.target_code_hash, None);
+        assert_eq!(
+            ObservedTx::new(&before, Some(Address::repeat_byte(7)), record, vec![])
+                .unwrap()
+                .target_code_hash,
+            None
+        );
     }
 }

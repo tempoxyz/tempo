@@ -101,7 +101,7 @@ pub(super) fn fee_hooks_slot_change(
 
 /// Derives a slot's entry and exit values from ordered writes.
 /// Rejects discontinuous writes rather than attributing them to fees.
-pub(super) fn fee_hook_slot_change<'a>(
+fn fee_hook_slot_change<'a>(
     actions: impl IntoIterator<Item = &'a StorageAction>,
     address: Address,
     slot: U256,
