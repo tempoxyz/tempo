@@ -5,7 +5,6 @@
 
 use std::{sync::Arc, time::Duration};
 
-use alloy_chains::Chain;
 use alloy_primitives::Address;
 use alloy_provider::{DynProvider, Provider, ProviderBuilder};
 use alloy_signer_local::PrivateKeySigner;
@@ -231,14 +230,6 @@ async fn connect_l1_provider(
         .wallet(signer)
         .connect_client(client)
         .erased();
-    let l1_chain = Chain::from_id(provider.get_chain_id().await?);
-    if !provider.client().is_local()
-        && let Some(avg_block_time) = l1_chain.average_blocktime_hint()
-    {
-        provider
-            .client()
-            .set_poll_interval(avg_block_time.mul_f32(0.6));
-    }
 
     Ok(provider)
 }
@@ -271,16 +262,14 @@ mod tests {
                 continue;
             };
             let request: Value = serde_json::from_str(&text).unwrap();
-            let rpc_result = match request["method"].as_str() {
-                Some("eth_chainId") => "0xa5bf",
-                Some("eth_blockNumber") => result,
-                _ => continue,
-            };
+            if request["method"] != "eth_blockNumber" {
+                continue;
+            }
 
             let response = json!({
                 "jsonrpc": "2.0",
                 "id": request["id"].clone(),
-                "result": rpc_result,
+                "result": result,
             });
             ws.send(Message::Text(response.to_string().into()))
                 .await
@@ -327,11 +316,6 @@ mod tests {
                 .unwrap();
 
         assert_eq!(provider.get_block_number().await.unwrap(), 1);
-        assert_eq!(
-            provider.client().poll_interval(),
-            Duration::from_millis(250),
-            "chain metadata must not override Alloy's local transport interval"
-        );
 
         let second_block = timeout(Duration::from_secs(2), provider.get_block_number())
             .await
@@ -342,6 +326,31 @@ mod tests {
             connections.load(Ordering::SeqCst) >= 2,
             "provider should have opened a replacement WSS connection"
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn l1_provider_connects_without_answered_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+
+        // Every connection closes after reading one request without answering it.
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(stream).await.unwrap();
+                ws.next().await;
+            }
+        });
+
+        timeout(
+            Duration::from_secs(10),
+            connect_l1_provider(&url, Duration::from_millis(10), PrivateKeySigner::random()),
+        )
+        .await
+        .unwrap()
+        .expect("connecting must not wait on an L1 request");
 
         server.abort();
     }
