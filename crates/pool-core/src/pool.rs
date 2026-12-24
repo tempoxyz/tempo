@@ -442,14 +442,14 @@ proof fn lemma_without<T>(
         lanes.contains_key(l),
     ensures
         ({
-            let after = pool.without(set![TxKey::Lane(l, nonce)]);
+            let after = pool.without(TxKey::Lane(l, nonce));
             &&& after.txs == pool.txs.remove(TxKey::Lane(l, nonce))
             &&& same_other_lanes(pool, after, l)
             &&& after.nonces.contains_key(l) <==> exists|n: u64| n != nonce && #[trigger] has_nonce(lanes[l].txs@, n)
             &&& after.nonces.contains_key(l) ==> after.nonces[l] == pool.nonces[l]
         }),
 {
-    let after = pool.without(set![TxKey::Lane(l, nonce)]);
+    let after = pool.without(TxKey::Lane(l, nonce));
     assert(after.txs =~= pool.txs.remove(TxKey::Lane(l, nonce)));
     let lane = lanes[l];
     assert(lane_matches(pool, l, lane));
@@ -484,9 +484,9 @@ proof fn lemma_without_absent<T>(
         lanes_match(pool, lanes),
         !pool.txs.contains_key(key),
     ensures
-        pool.without(set![key]) == pool,
+        pool.without(key) == pool,
 {
-    let after = pool.without(set![key]);
+    let after = pool.without(key);
     assert(after.txs =~= pool.txs);
     assert forall|l: NonceId| #[trigger] pool.nonces.contains_key(l) implies after.nonces.contains_key(l) by {
         let lane = lanes[l];
@@ -665,7 +665,7 @@ impl<T> IndexedPool<T> {
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.without(set![key]),
+            final(self)@ == old(self)@.without(key),
             is_removed(old(self)@, key, removed),
     {
         match key {
@@ -679,12 +679,12 @@ impl<T> IndexedPool<T> {
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.without(set![TxKey::Expiring(slot)]),
+            final(self)@ == old(self)@.without(TxKey::Expiring(slot)),
             is_removed(old(self)@, TxKey::Expiring(slot), removed),
     {
         let ghost key = TxKey::Expiring(slot);
         let ghost before = self@;
-        let ghost after = before.without(set![key]);
+        let ghost after = before.without(key);
         proof {
             assert(before.txs.contains_key(TxKey::Expiring(slot)) <==> part(before, true).contains_key(key));
         }
@@ -722,12 +722,12 @@ impl<T> IndexedPool<T> {
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.without(set![TxKey::Lane(l, nonce)]),
+            final(self)@ == old(self)@.without(TxKey::Lane(l, nonce)),
             is_removed(old(self)@, TxKey::Lane(l, nonce), removed),
     {
         let ghost key = TxKey::Lane(l, nonce);
         let ghost before = self@;
-        let ghost after = before.without(set![key]);
+        let ghost after = before.without(key);
         let ghost lanes = self.lanes@;
         assert(before.txs.contains_key(TxKey::Lane(l, nonce)) || !before.txs.contains_key(TxKey::Lane(l, nonce)));
         let Some(mut lane) = self.lanes.remove(&l) else {
@@ -1577,7 +1577,7 @@ impl<T> IndexedPool<T> {
             is_trimmed(start, old(self)@, *old(evicted)),
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.without(set![key]),
+            final(self)@ == old(self)@.without(key),
             final(self)@.txs == old(self)@.txs.remove(key),
             is_trimmed(start, final(self)@, *final(evicted)),
             keys_of(final(evicted).txs@) == keys_of(old(evicted).txs@).push(key),
@@ -1867,7 +1867,7 @@ impl<T> IndexedPool<T> {
             decreases self@.txs.len(),
         {
             let victim = self.victim(limit);
-            let ghost without = self@.without(set![victim.tx.key]);
+            let ghost without = self@.without(victim.tx.key);
             assert(without.txs =~= self@.txs.remove(victim.tx.key));
             if let Some(keep) = keep {
                 proof {
@@ -2011,7 +2011,7 @@ impl<T> IndexedPool<T> {
             self@.subpool(true).contains(TxKey::Lane(*l, nonce)),
         ensures
             self@.has(**last),
-            last.tx.key matches TxKey::Lane(lane, n) && lane == *l && is_last(*l, n, self@.subpool(true)),
+            last.tx.key matches TxKey::Lane(lane, n) && lane == *l && self@.is_last_pending(*l, n),
     {
         assert(self@.txs.contains_key(TxKey::Lane(*l, nonce)));
         let lane = self.lanes.get(l).unwrap();
@@ -2252,6 +2252,7 @@ impl<T> IndexedPool<T> {
         proof {
             let part = part(self@, pending);
             assert(self@.subpool(pending) =~= part.dom());
+            lemma_subpool_size(self@, pending);
             lemma_sum_same(part.dom(), size_of(part), |key: TxKey| self@.txs[key].tx.size as nat);
         }
         if pending { self.pending.size() } else { self.queued.size() }
@@ -3228,7 +3229,7 @@ proof fn lemma_undo_start<T>(
         trimmed.txs.contains_key(key),
         is_gone(listed, admitted, trimmed),
         same_nonces(trimmed, admitted),
-        now == trimmed.without(set![key]),
+        now == trimmed.without(key),
         trimmed.base_fee == before.base_fee,
         trimmed.limits == before.limits,
         trimmed.next_id == admitted.next_id,

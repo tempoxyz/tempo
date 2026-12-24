@@ -21,9 +21,9 @@ pub proof fn enforce_works<T>(pool: Pool<T>, limit: Limit)
     if pool.is_over(limit) {
         has_victim(pool, limit);
         let victim = pool.victim(limit);
-        let after = pool.without(set![victim]);
+        let after = pool.without(victim);
         assert(after.txs =~= pool.txs.remove(victim));
-        lemma_without_consistent(pool, set![victim]);
+        lemma_without_consistent(pool, victim);
         enforce_works(after, limit);
         assert forall|other: Limit| !pool.is_over(other) implies !#[trigger] pool.enforce(limit).0.is_over(other) by {
             lemma_evicted(pool, limit, other);
@@ -38,6 +38,8 @@ pub proof fn new_is_valid<T>(limits: Limits)
         is_valid(Pool::<T>::new(limits)),
 {
     let pool = Pool::<T>::new(limits);
+    lemma_subpool_size(pool, true);
+    lemma_subpool_size(pool, false);
     assert(pool.subpool(true) =~= Set::empty());
     assert(pool.subpool(false) =~= Set::empty());
     assert forall|limit: Limit| !#[trigger] pool.is_over(limit) by {
@@ -197,11 +199,11 @@ pub proof fn has_one_last_pending<T>(pool: Pool<T>, lane: NonceId, nonce: u64)
     requires
         pool.subpool(true).contains(TxKey::Lane(lane, nonce)),
     ensures
-        exists|last: u64| is_last(lane, last, pool.subpool(true)),
-        forall|a: u64, b: u64| #[trigger] is_last(lane, a, pool.subpool(true)) && #[trigger] is_last(lane, b, pool.subpool(true))
+        exists|last: u64| pool.is_last_pending(lane, last),
+        forall|a: u64, b: u64| #[trigger] pool.is_last_pending(lane, a) && #[trigger] pool.is_last_pending(lane, b)
             ==> a == b,
 {
-    let last = lemma_last(pool.subpool(true), lane, nonce);
+    let last = lemma_last(pool, lane, nonce);
 }
 
 /// Evicting a pending transaction never leaves another one queued, or the other way around.
@@ -212,7 +214,7 @@ pub proof fn eviction_strands_nothing<T>(pool: Pool<T>, limit: Limit, key: TxKey
         pool.txs.contains_key(key),
         key != pool.victim(limit),
     ensures
-        pool.without(set![pool.victim(limit)]).is_pending(key) == pool.is_pending(key),
+        pool.without(pool.victim(limit)).is_pending(key) == pool.is_pending(key),
 {
     has_victim(pool, limit);
     lemma_strands_nothing(pool, pool.victim(limit), key);

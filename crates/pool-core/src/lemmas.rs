@@ -105,6 +105,47 @@ pub open spec fn nonces_of<T>(listed: Seq<Arc<PooledTx<T>>>) -> Seq<u64> {
     listed.map_values(|stored: Arc<PooledTx<T>>| stored.tx.key->Lane_1)
 }
 
+/// The values of these keys added up.
+pub open spec fn sum<K>(keys: Set<K>, value: spec_fn(K) -> nat) -> nat
+    decreases keys.len(),
+{
+    if keys.len() == 0 {
+        0
+    } else {
+        let key = keys.choose();
+        value(key) + sum(keys.remove(key), value)
+    }
+}
+
+/// That is what the fold of the rules is.
+pub proof fn lemma_fold_is_sum<K>(keys: Set<K>, value: spec_fn(K) -> nat)
+    ensures
+        keys.fold(0nat, |total: nat, key: K| total + value(key)) == sum(keys, value),
+    decreases keys.len(),
+{
+    let add = |total: nat, key: K| total + value(key);
+    if keys.len() == 0 {
+        assert(keys =~= Set::empty());
+        assert(keys.to_iset() =~= ISet::empty());
+        vstd::iset::fold::lemma_fold_empty(0nat, add);
+    } else {
+        let key = keys.choose();
+        let rest = keys.remove(key);
+        lemma_fold_is_sum(rest, value);
+        assert(rest.to_iset().insert(key) =~= keys.to_iset());
+        vstd::iset::fold::lemma_fold_insert(rest.to_iset(), 0nat, add, key);
+    }
+}
+
+pub proof fn lemma_subpool_size<T>(pool: Pool<T>, pending: bool)
+    ensures
+        pool.subpool_size(pending) == sum(pool.subpool(pending), |key: TxKey| pool.txs[key].tx.size as nat),
+{
+    let size = |key: TxKey| pool.txs[key].tx.size as nat;
+    lemma_fold_is_sum(pool.subpool(pending), size);
+    assert((|total: nat, key: TxKey| total + size(key)) =~= (|total: nat, key: TxKey| total + pool.txs[key].tx.size as nat));
+}
+
 pub proof fn lemma_sum_remove<K>(keys: Set<K>, value: spec_fn(K) -> nat, key: K)
     requires
         keys.contains(key),
@@ -181,12 +222,12 @@ pub proof fn lemma_last_pending<T>(pool: Pool<T>, key: TxKey)
     ensures
         pool.subpool(true).contains(pool.last_pending(key)),
         key matches TxKey::Lane(l, _) ==> pool.last_pending(key) matches TxKey::Lane(lane, last) && lane == l
-            && is_last(l, last, pool.subpool(true)),
+            && pool.is_last_pending(l, last),
 {
     if let TxKey::Lane(l, nonce) = key {
-        let last = lemma_last(pool.subpool(true), l, nonce);
-        assert(is_last(l, last, pool.subpool(true)));
-        assert(is_last(l, pool.last_pending(key)->Lane_1, pool.subpool(true)));
+        let last = lemma_last(pool, l, nonce);
+        assert(pool.is_last_pending(l, last));
+        assert(pool.is_last_pending(l, pool.last_pending(key)->Lane_1));
     }
 }
 
@@ -194,7 +235,7 @@ pub proof fn lemma_is_last_pending<T>(pool: Pool<T>, key: TxKey, last: u64)
     requires
         key is Lane,
         pool.subpool(true).contains(key),
-        is_last(key->Lane_0, last, pool.subpool(true)),
+        pool.is_last_pending(key->Lane_0, last),
     ensures
         pool.last_pending(key) == TxKey::Lane(key->Lane_0, last),
 {
@@ -209,12 +250,11 @@ pub proof fn has_victim<T>(pool: Pool<T>, limit: Limit)
     ensures
         pool.txs.contains_key(pool.victim(limit)),
         pool.counted(limit).len() > 0,
-        pool.is_pending(pool.victim(limit)) ==> (pool.victim(limit) matches TxKey::Lane(lane, nonce) ==> is_last(
-            lane,
-            nonce,
-            pool.subpool(true),
-        )),
+        pool.is_pending(pool.victim(limit)) ==> (pool.victim(limit) matches TxKey::Lane(lane, nonce) ==> pool.is_last_pending(
+            lane, nonce)),
 {
+    lemma_subpool_size(pool, true);
+    lemma_subpool_size(pool, false);
     let from = pool.evictable(limit);
     let lowest = lemma_lowest(pool, from);
     lemma_victim(pool, limit, lowest);
@@ -232,15 +272,19 @@ pub proof fn lemma_evicted<T>(pool: Pool<T>, limit: Limit, other: Limit)
         pool.is_over(limit),
         !pool.is_over(other),
     ensures
-        !pool.without(set![pool.victim(limit)]).is_over(other),
+        !pool.without(pool.victim(limit)).is_over(other),
 {
     has_victim(pool, limit);
     let victim = pool.victim(limit);
-    let after = pool.without(set![victim]);
+    let after = pool.without(victim);
     assert(after.txs =~= pool.txs.remove(victim));
     assert forall|key: TxKey| #[trigger] after.txs.contains_key(key) implies after.is_pending(key) == pool.is_pending(key) by {
         lemma_strands_nothing(pool, victim, key);
     }
+    lemma_subpool_size(pool, true);
+    lemma_subpool_size(pool, false);
+    lemma_subpool_size(after, true);
+    lemma_subpool_size(after, false);
     let counted = pool.counted(other);
     assert(after.counted(other) =~= counted.remove(victim));
     let size = |key: TxKey| pool.txs[key].tx.size as nat;
@@ -259,7 +303,7 @@ pub proof fn lemma_enforce_within<T>(pool: Pool<T>, limit: Limit)
 {
     let victim = pool.victim(limit);
     if pool.is_over(limit) && pool.txs.contains_key(victim) {
-        let after = pool.without(set![victim]);
+        let after = pool.without(victim);
         assert(after.txs =~= pool.txs.remove(victim));
         lemma_enforce_within(after, limit);
     }
@@ -399,18 +443,18 @@ pub proof fn lemma_lowest<T>(
     }
 }
 
-pub proof fn lemma_last(keys: Set<TxKey>, lane: NonceId, nonce: u64) -> (last: u64)
+pub proof fn lemma_last<T>(pool: Pool<T>, lane: NonceId, nonce: u64) -> (last: u64)
     requires
-        keys.contains(TxKey::Lane(lane, nonce)),
+        pool.subpool(true).contains(TxKey::Lane(lane, nonce)),
     ensures
-        is_last(lane, last, keys),
+        pool.is_last_pending(lane, last),
     decreases u64::MAX - nonce,
 {
-    if is_last(lane, nonce, keys) {
+    if pool.is_last_pending(lane, nonce) {
         nonce
     } else {
-        let later = choose|n: u64| #[trigger] keys.contains(TxKey::Lane(lane, n)) && n > nonce;
-        lemma_last(keys, lane, later)
+        let later = choose|n: u64| #[trigger] pool.subpool(true).contains(TxKey::Lane(lane, n)) && n > nonce;
+        lemma_last(pool, lane, later)
     }
 }
 
@@ -418,13 +462,13 @@ pub proof fn lemma_strands_nothing<T>(pool: Pool<T>, gone: TxKey, key: TxKey)
     requires
         is_consistent(pool),
         pool.txs.contains_key(gone),
-        pool.is_pending(gone) ==> (gone matches TxKey::Lane(lane, nonce) ==> is_last(lane, nonce, pool.subpool(true))),
+        pool.is_pending(gone) ==> (gone matches TxKey::Lane(lane, nonce) ==> pool.is_last_pending(lane, nonce)),
         pool.txs.contains_key(key),
         key != gone,
     ensures
-        pool.without(set![gone]).is_pending(key) == pool.is_pending(key),
+        pool.without(gone).is_pending(key) == pool.is_pending(key),
 {
-    let after = pool.without(set![gone]);
+    let after = pool.without(gone);
     if let TxKey::Lane(lane, nonce) = key {
         assert(after.txs.contains_key(TxKey::Lane(lane, nonce)));
         assert(pool.txs.contains_key(TxKey::Lane(lane, nonce)));
@@ -453,12 +497,12 @@ pub proof fn lemma_strands_nothing<T>(pool: Pool<T>, gone: TxKey, key: TxKey)
     }
 }
 
-pub proof fn lemma_without_consistent<T>(pool: Pool<T>, keys: Set<TxKey>)
+pub proof fn lemma_without_consistent<T>(pool: Pool<T>, key: TxKey)
     requires
         is_consistent(pool),
     ensures
-        is_consistent(pool.without(keys)),
-        pool.without(keys).txs.submap_of(pool.txs),
+        is_consistent(pool.without(key)),
+        pool.without(key).txs.submap_of(pool.txs),
 {
 }
 
@@ -565,13 +609,28 @@ pub proof fn lemma_all_applied<T>(pool: Pool<T>, changes: Seq<Change>)
             Change::Nonce(lane, next) => {
                 lemma_with_nonce_consistent(before, lane, next);
             },
-            Change::Executed(slot) => lemma_without_consistent(before, set![TxKey::Expiring(slot)]),
+            Change::Executed(slot) => lemma_without_consistent(before, TxKey::Expiring(slot)),
         }
         lemma_submap(with_changes(pool, changes).0.txs, before.txs, pool.txs);
     }
 }
 
 impl<T> Pool<T> {
+    /// enforce_for with a list of limits, to reason about the first few.
+    pub open spec fn enforce_all(self, limits: Seq<Limit>, new: TxKey) -> Result<(Self, Seq<TxKey>), Reject> {
+        limits.fold_left(
+            Ok((self, seq![])),
+            |acc: Result<(Self, Seq<TxKey>), Reject>, limit: Limit|
+                match acc {
+                    Ok((pool, evicted)) => {
+                        let (after, more) = pool.enforce(limit);
+                        if after.txs.contains_key(new) { Ok((after, evicted + more)) } else { Err(Reject::Full(limit)) }
+                    },
+                    Err(reject) => Err(reject),
+                },
+        )
+    }
+
     /// The pool has this transaction under its key.
     pub open spec fn has(self, stored: PooledTx<T>) -> bool {
         self.txs.contains_key(stored.tx.key) && self.txs[stored.tx.key] == stored
@@ -581,7 +640,7 @@ impl<T> Pool<T> {
     pub open spec fn last_pending(self, key: TxKey) -> TxKey {
         match key {
             TxKey::Lane(lane, _) => {
-                let last = choose|last: u64| is_last(lane, last, self.subpool(true));
+                let last = choose|last: u64| self.is_last_pending(lane, last);
                 TxKey::Lane(lane, last)
             },
             TxKey::Expiring(_) => key,
@@ -621,7 +680,7 @@ pub open spec fn without_hashes<T>(pool: Pool<T>, hashes: Seq<B256>) -> (Pool<T>
             {
                 let (pool, removed) = acc;
                 match pool.get_by_hash(hash) {
-                    Some(stored) => (pool.without(set![stored.tx.key]), removed.push(stored)),
+                    Some(stored) => (pool.without(stored.tx.key), removed.push(stored)),
                     None => (pool, removed),
                 }
             },
@@ -642,7 +701,7 @@ pub proof fn lemma_all_removed<T>(pool: Pool<T>, hashes: Seq<B256>)
         lemma_all_removed(pool, hashes.drop_last());
         let before = without_hashes(pool, hashes.drop_last()).0;
         if let Some(stored) = before.get_by_hash(hashes.last()) {
-            lemma_without_consistent(before, set![stored.tx.key]);
+            lemma_without_consistent(before, stored.tx.key);
         }
         lemma_submap(without_hashes(pool, hashes).0.txs, before.txs, pool.txs);
     }
@@ -688,6 +747,10 @@ pub proof fn lemma_smaller<T>(pool: Pool<T>, after: Pool<T>, key: TxKey)
     }
     assert(after.subpool(true) =~= pool.subpool(true));
     assert(after.subpool(false) =~= pool.subpool(false));
+    lemma_subpool_size(pool, true);
+    lemma_subpool_size(pool, false);
+    lemma_subpool_size(after, true);
+    lemma_subpool_size(after, false);
     lemma_sum_le(pool.subpool(true), |k: TxKey| after.txs[k].tx.size as nat, |k: TxKey| pool.txs[k].tx.size as nat);
     lemma_sum_le(pool.subpool(false), |k: TxKey| after.txs[k].tx.size as nat, |k: TxKey| pool.txs[k].tx.size as nat);
     assert forall|limit: Limit| !#[trigger] after.is_over(limit) by {
@@ -802,7 +865,7 @@ proof fn lemma_evicts<T>(pool: Pool<T>, limit: Limit, key: TxKey) -> (during: Po
     if victim == key {
         pool
     } else {
-        let after = pool.without(set![victim]);
+        let after = pool.without(victim);
         assert(after.txs =~= pool.txs.remove(victim));
         lemma_evicts(after, limit, key)
     }

@@ -124,8 +124,8 @@ proof fn eviction_from_the_end(lane: NonceId, limits: Limits)
     assert(pool.is_lowest(five.tx.key, both));
     assert(both.contains(lowest) && both.contains(six.tx.key) && both.contains(five.tx.key));
     assert(lowest == five.tx.key);
-    let last = choose|last: u64| is_last(lane, last, pool.subpool(true));
-    assert(is_last(lane, 6, pool.subpool(true)));
+    let last = choose|last: u64| pool.is_last_pending(lane, last);
+    assert(pool.is_last_pending(lane, 6));
     assert(both.contains(TxKey::Lane(lane, last)));
     assert(both.contains(TxKey::Lane(lane, 6)));
     assert(last == 6);
