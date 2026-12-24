@@ -108,7 +108,7 @@ impl Expectation {
                         }),
                         None => None,
                     };
-                    let pre = pre.as_ref().map_or(&[][..], std::slice::from_ref);
+                    let pre = pre.as_slice();
                     return (failed_fee.log == pre.len()
                         && failed.receipt_logs.len() == pre.len() + 1
                         && failed.receipt_logs.get(..pre.len()) == Some(pre)
