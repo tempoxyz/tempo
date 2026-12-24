@@ -1,7 +1,7 @@
 //! Which accounts' and orgs' private data a caller may read through the redacted RPC.
 
 use alloy_consensus::BlockHeader as _;
-use alloy_primitives::{Address, BlockNumber};
+use alloy_primitives::{Address, BlockNumber, map::AddressHashSet};
 use eyre::OptionExt as _;
 use reth_provider::ChainSpecProvider;
 use reth_storage_api::{BlockReaderIdExt, StateProviderFactory};
@@ -55,6 +55,25 @@ where
     })
 }
 
+/// `reader` and those of `accounts` whose data `canRead` lets `reader` read at the latest block
+/// (see [`ZoneIdentity::readable_accounts`]); only `reader` pre-T15.
+pub(super) fn readable_accounts<P>(
+    provider: &P,
+    reader: Address,
+    accounts: impl IntoIterator<Item = Address>,
+) -> eyre::Result<AddressHashSet>
+where
+    P: BlockReaderIdExt + StateProviderFactory + ChainSpecProvider<ChainSpec: TempoHardforks>,
+{
+    Ok(with_identity(provider, |identity| {
+        identity.readable_accounts(reader, accounts)
+    })?
+    .map_or_else(
+        || AddressHashSet::from_iter([reader]),
+        |(_, readable)| readable,
+    ))
+}
+
 /// The latest block's number if `allows` holds for its `ZoneIdentity`; `None` otherwise or pre-T15.
 pub(super) fn identity_allows<P>(
     provider: &P,
@@ -63,15 +82,26 @@ pub(super) fn identity_allows<P>(
 where
     P: BlockReaderIdExt + StateProviderFactory + ChainSpecProvider<ChainSpec: TempoHardforks>,
 {
+    Ok(with_identity(provider, allows)?.and_then(|(latest, allowed)| allowed.then_some(latest)))
+}
+
+/// The latest block's number and what `read` returns for its `ZoneIdentity`; `None` pre-T15.
+fn with_identity<P, T>(
+    provider: &P,
+    read: impl FnOnce(ZoneIdentity) -> zone_precompiles::Result<T>,
+) -> eyre::Result<Option<(BlockNumber, T)>>
+where
+    P: BlockReaderIdExt + StateProviderFactory + ChainSpecProvider<ChainSpec: TempoHardforks>,
+{
     let latest = provider.latest_header()?.ok_or_eyre("no latest block")?;
     let spec = provider.chain_spec().tempo_hardfork_at(latest.timestamp());
     if !spec.is_t15() {
         return Ok(None);
     }
-    let allowed = provider
+    let value = provider
         .state_by_block_hash(latest.hash())?
         .with_read_only_storage_ctx(spec, StorageActions::disabled(), || {
-            allows(ZoneIdentity::new())
+            read(ZoneIdentity::new())
         })?;
-    Ok(allowed.then_some(latest.number()))
+    Ok(Some((latest.number(), value)))
 }

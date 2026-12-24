@@ -687,6 +687,24 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
                 "{method} of {hash} as signer {index}: {body}"
             );
         }
+        // The block lists the transaction exactly when its sender's data is readable.
+        let receipt = rpc(163, "eth_getTransactionReceipt", serde_json::json!([hash])).await?;
+        let block_hash = &receipt["result"]["blockHash"];
+        for full in [false, true] {
+            let body = rpc(
+                index,
+                "eth_getBlockByHash",
+                serde_json::json!([block_hash, full]),
+            )
+            .await?;
+            let view: zone_rpc::block_view::RpcBlock =
+                serde_json::from_value(body["result"].clone())?;
+            assert_eq!(
+                view.transactions.hashes().any(|listed| listed == hash),
+                readable,
+                "block of {hash} as signer {index}, full={full}: {body}"
+            );
+        }
         eyre::Ok(())
     };
     for (index, readable) in [(163, true), (161, true), (170, true), (162, false)] {
@@ -807,9 +825,39 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     };
     let response = serde_json::from_str::<serde_json::Value>(&response)?;
     assert!(response["result"].is_string(), "{response}");
+    let mut heads_ws = connect_ws().await?;
+    let subscribe_heads = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "eth_subscribe",
+        "params": ["newHeads"],
+        "id": 1
+    });
+    heads_ws
+        .send(Message::Text(subscribe_heads.to_string().into()))
+        .await?;
+    let Some(Ok(Message::Text(response))) = next_ws_message(&mut heads_ws).await? else {
+        eyre::bail!("expected a subscription response");
+    };
+    let response = serde_json::from_str::<serde_json::Value>(&response)?;
+    assert!(response["result"].is_string(), "{response}");
+    // Whether `newHeads` lists `hash` in its block.
+    let head_lists = async |ws: &mut RedactedWs, hash: B256| {
+        let receipt = rpc(163, "eth_getTransactionReceipt", serde_json::json!([hash])).await?;
+        loop {
+            let Some(Ok(Message::Text(head))) = next_ws_message(ws).await? else {
+                eyre::bail!("expected a newHeads notification");
+            };
+            let head = serde_json::from_str::<serde_json::Value>(&head)?["params"]["result"].take();
+            if head["hash"] == receipt["result"]["blockHash"] {
+                let listed = serde_json::from_value::<Vec<B256>>(head["transactions"].clone())?;
+                return eyre::Ok(listed.contains(&hash));
+            }
+        }
+    };
     let to_carol = alice.transfer(carol.address, 1).await?;
     let polled_tx = *to_carol.tx_hash();
     assert_eq!(mine(&mut fixture, &zone, vec![to_carol]).await?, [true]);
+    assert!(head_lists(&mut heads_ws, polled_tx).await?);
     assert_eq!(filter_changes().await?, [polled_tx]);
     let Some(Ok(Message::Text(notification))) = next_ws_message(&mut reader_ws).await? else {
         eyre::bail!("expected a log notification");
@@ -1177,7 +1225,9 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         [auditor_updated.clone(), auditor_updated]
     );
     let to_carol = alice.transfer(carol.address, 1).await?;
+    let revoked_tx = *to_carol.tx_hash();
     assert_eq!(mine(&mut fixture, &zone, vec![to_carol]).await?, [true]);
+    assert!(!head_lists(&mut heads_ws, revoked_tx).await?);
     assert_eq!(filter_changes().await?, Vec::<B256>::new());
     // A new subscription is refused.
     let mut reader_ws = connect_ws().await?;
@@ -1256,6 +1306,19 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
             assert_call(method, 162, before, setter, false).await?;
         }
     }
+
+    // An open `newHeads` subscription picks up a new grant.
+    let add_reader = IZoneIdentity::setReaderCall {
+        orgId: org_a,
+        readers: vec![auditor.address],
+        allowed: true,
+    };
+    let pending = admin_a.send(ZONE_IDENTITY_ADDRESS, add_reader).await?;
+    assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
+    let to_carol = alice.transfer(carol.address, 1).await?;
+    let granted_tx = *to_carol.tx_hash();
+    assert_eq!(mine(&mut fixture, &zone, vec![to_carol]).await?, [true]);
+    assert!(head_lists(&mut heads_ws, granted_tx).await?);
 
     // Turning enforcement off on Tempo disables transfers again.
     fixture.seed_identity_config(registrar.address, false);
