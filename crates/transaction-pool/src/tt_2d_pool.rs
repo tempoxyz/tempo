@@ -834,6 +834,7 @@ impl AA2dPool {
             by_id: self.by_id.clone(),
             expiring_nonce_order,
             invalid: Default::default(),
+            yielded_expiring: Default::default(),
             new_transaction_receiver: Some(self.new_transaction_notifier.subscribe()),
             last_priority: None,
             base_fee,
@@ -2421,6 +2422,10 @@ pub(crate) struct BestAA2dTransactions {
 
     /// There might be the case where a yielded transactions is invalid, this will track it.
     invalid: HashSet<AASequenceId>,
+    /// Hashes of yielded expiring nonce transactions. A transaction evicted on insert is still
+    /// sent to live iterators, so resubmitting it delivers it again. Keyed by transaction hash,
+    /// not expiring nonce hash, so a sponsor variant is still yielded if an earlier one fails.
+    yielded_expiring: HashSet<TxHash>,
     /// Live feed of new pending transactions arriving after this iterator was created.
     new_transaction_receiver: Option<broadcast::Receiver<AA2dStoredTransaction>>,
     /// Priority of the most recently yielded transaction, used to maintain ordering invariant.
@@ -2589,7 +2594,9 @@ impl Iterator for BestAA2dTransactions {
                     best
                 }
                 PoppedAA2dTransaction::Expiring(best) => {
-                    if !can_pay_base_fee(&best, self.base_fee) {
+                    if !can_pay_base_fee(&best, self.base_fee)
+                        || !self.yielded_expiring.insert(*best.transaction.hash())
+                    {
                         continue;
                     }
                     best
@@ -8722,5 +8729,64 @@ mod tests {
         assert!(first.is_some(), "should yield the expiring nonce tx");
         assert_eq!(*first.unwrap().hash(), tx_hash);
         assert!(best.next().is_none());
+    }
+
+    #[test]
+    fn best_transactions_live_resubmitted_expiring_nonce_yields_once() {
+        let mut pool = AA2dPool::new(AA2dPoolConfig {
+            pending_limit: SubPoolLimit {
+                max_txs: 1,
+                max_size: usize::MAX,
+            },
+            ..Default::default()
+        });
+        let filler = TxBuilder::aa(Address::random())
+            .nonce_key(U256::ONE)
+            .max_priority_fee(2_000_000_000)
+            .build();
+        let filler_hash = *filler.hash();
+        pool.add_transaction(
+            Arc::new(wrap_valid_tx(filler, TransactionOrigin::Local)),
+            0,
+            TempoHardfork::T1,
+        )
+        .unwrap();
+
+        let best = pool.best_transactions();
+
+        // A sponsor variant shares the expiring nonce hash but is a different transaction.
+        let unsponsored = TxBuilder::aa(Address::random())
+            .nonce_key(U256::MAX)
+            .build();
+        let tx = sponsor(unsponsored.clone(), &PrivateKeySigner::random());
+        let variant = sponsor(unsponsored, &PrivateKeySigner::random());
+        assert_eq!(
+            tx.precomputed_expiring_nonce_hash(),
+            variant.precomputed_expiring_nonce_hash()
+        );
+        let (tx_hash, variant_hash) = (*tx.hash(), *variant.hash());
+
+        // The full pool evicts each submission on insert, so the same tx can be added again.
+        for submitted in [&tx, &tx, &tx, &variant] {
+            let added = pool
+                .add_transaction(
+                    Arc::new(wrap_valid_tx(submitted.clone(), TransactionOrigin::Local)),
+                    0,
+                    TempoHardfork::T1,
+                )
+                .unwrap();
+            let AddedTransaction::Pending(added) = added else {
+                panic!("expected pending transaction")
+            };
+            let discarded = added
+                .discarded
+                .iter()
+                .map(|tx| *tx.hash())
+                .collect::<Vec<_>>();
+            assert_eq!(discarded, [*submitted.hash()]);
+        }
+
+        let yielded = best.map(|tx| *tx.hash()).collect::<Vec<_>>();
+        assert_eq!(yielded, [filler_hash, tx_hash, variant_hash]);
     }
 }
