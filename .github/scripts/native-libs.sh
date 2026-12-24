@@ -16,27 +16,26 @@
 set -euo pipefail
 
 TARGET=x86_64-unknown-linux-gnu
+CRATES_IO=registry+https://github.com/rust-lang/crates.io-index
 
-# Prints the features `cargo tree` resolves for `$1`, one per line, or nothing if the crate
-# is not part of the selection.
+# Prints the features `cargo tree` resolves for the crates.io release of `$1`, one per line, or
+# nothing if it is not part of the selection. A bare name would be ambiguous, and so print
+# nothing, when Cargo.lock also pins a fork of the crate.
 resolved_features() {
     local krate=$1
     shift
-    cargo tree --locked "$@" --target "$TARGET" -e features -i "$krate" --prefix none 2>/dev/null |
+    cargo tree --locked --color never "$@" --target "$TARGET" -e features -i "$CRATES_IO#$krate" \
+        --prefix none 2>/dev/null |
         sed -nE "s/^$krate feature \"([a-z0-9_-]+)\"$/\1/p" | sort -u || true
 }
 
-# Prints the Cargo.lock entries (name, version, source, checksum) of `$1`.
-lock_entries() {
-    awk -v name="$1" '$0 == "[[package]]" { p = 0 } $0 == "name = \"" name "\"" { p = 1 }
-        p && /^(name|version|source|checksum) = / { print }' Cargo.lock
-}
-
-# Succeeds if `$1` is locked exactly once, from crates.io. Patched, git or path sources would
-# not match the registry release the prebuilt libraries are built from.
+# Succeeds if the selection has a single `$1`, from crates.io. Patched, git or path sources
+# would not match the registry release the prebuilt libraries are built from.
 from_registry() {
-    [[ $(lock_entries "$1" | grep -c '^source = "registry+https://github.com/rust-lang/crates.io-index"$') == 1 &&
-        $(lock_entries "$1" | grep -c '^name = ') == 1 ]]
+    local krate=$1
+    shift
+    [[ $(cargo tree --locked --color never "$@" --target "$TARGET" --prefix none --format '{p}' |
+        sed -n "s/ (\*)$//; /^$krate v/p" | sort -u) =~ ^[^[:space:]]+\ [^[:space:]]+$ ]]
 }
 
 # Prints a "name version checksum" line per registry package in the lockfile `$1`.
@@ -44,10 +43,9 @@ locked_packages() {
     awk '/^name = / { n = $3 } /^version = / { v = $3 } /^checksum = / { print n, v, $3 }' "$1" | sort
 }
 
-# Prints the locked version of `$1` without build metadata.
+# Prints the locked crates.io version of `$1` without build metadata.
 locked_version() {
-    awk -v name="$1" '$0 == "name = \"" name "\"" { getline; gsub(/"|version = /, ""); print; exit }' Cargo.lock |
-        sed 's/+.*//'
+    locked_packages Cargo.lock | awk -v name="\"$1\"" '$1 == name { gsub(/"|\+.*/, "", $2); print $2 }'
 }
 
 # Prints a dependency entry for `$1` with the features in `$2`.
@@ -76,8 +74,8 @@ write_crate() {
     fi
     jemalloc=$(resolved_features tikv-jemalloc-sys "$@")
     for krate in librocksdb-sys ${jemalloc:+tikv-jemalloc-sys}; do
-        if ! from_registry "$krate"; then
-            echo "$krate is not locked to a single crates.io release; building it from source" >&2
+        if ! from_registry "$krate" "$@"; then
+            echo "$krate does not resolve to a single crates.io release; building it from source" >&2
             return 1
         fi
     done
@@ -162,6 +160,7 @@ build() {
 cmd_env() {
     local dir=$1 out=$1/out
     if [[ ! -f $out/librocksdb.a ]]; then
+        echo "::warning::No prebuilt native libraries for this job; rocksdb and jemalloc are built from source"
         return 0
     fi
     # librocksdb-sys only links the C++ runtime when it compiles rocksdb itself.

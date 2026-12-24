@@ -177,6 +177,12 @@ jobs:
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           version: v0.15.0
+      - name: Cache Cargo sources
+        uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          cache-targets: false
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
       - uses: $/.github/actions/native-libs
         with:
           cargo-args: -p tempo-xtask
@@ -235,6 +241,12 @@ jobs:
             echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
             echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           fi
+      - name: Cache Cargo sources
+        uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          cache-targets: false
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
       - uses: $/.github/actions/native-libs
         with:
           cargo-args: --workspace
@@ -290,6 +302,12 @@ jobs:
             echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
             echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           fi
+      - name: Cache Cargo sources
+        uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          cache-targets: false
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
       - uses: $/.github/actions/native-libs
         with:
           cargo-args: -p tempo-e2e
@@ -356,6 +374,12 @@ jobs:
           fi
       - name: Install LLVM
         run: .github/scripts/install_llvm.sh
+      - name: Cache Cargo sources
+        uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          cache-targets: false
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
       - uses: $/.github/actions/native-libs
         with:
           cargo-args: -p tempo --features jit
@@ -394,6 +418,12 @@ jobs:
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           version: v0.15.0
+      - name: Cache Cargo sources
+        uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          cache-targets: false
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
       - uses: $/.github/actions/native-libs
         with:
           cargo-args: -p tempo
@@ -451,6 +481,12 @@ jobs:
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           version: v0.15.0
+      - name: Cache Cargo sources
+        uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          cache-targets: false
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
       - uses: $/.github/actions/native-libs
         with:
           cargo-args: -p tempo
