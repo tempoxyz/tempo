@@ -29,6 +29,11 @@
     ]
   },
   {
+    "id": "t15.legacy-withdrawal-selector-revert",
+    "fork": "T15",
+    "kind": "legacy-withdrawal-selector-revert"
+  },
+  {
     "id": "t15.boundary-dkg-outcome-check",
     "fork": "T15",
     "kind": "skip-header-checks"

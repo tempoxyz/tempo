@@ -16,10 +16,14 @@ use std::collections::{BTreeMap, HashSet};
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
     precompiles::ZONE_PORTAL_IMPL_ADDRESS,
-    zones::{T13_ZONE_PORTAL_RUNTIME, T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME},
+    zones::{
+        LegacyZonePortal, T13_ZONE_PORTAL_RUNTIME, T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME,
+    },
 };
 use tempo_precompiles::{storage::StorageAction, tip_fee_manager::amm::compute_amount_out};
-use tempo_primitives::{TempoTxEnvelope, transaction::calc_gas_balance_spending};
+use tempo_primitives::{
+    TempoTxEnvelope, address::TempoAddressExt, transaction::calc_gas_balance_spending,
+};
 
 #[derive(Debug)]
 pub(crate) struct Expectation {
@@ -32,6 +36,9 @@ impl Expectation {
     pub(super) fn accepts(&self, ctx: &Context<'_>, field: &Field) -> Option<()> {
         let upgrades = match &self.check {
             Check::Fn(check) => return check(ctx, field),
+            Check::LegacyWithdrawalSelectorRevert => {
+                return accepts_legacy_withdrawal_selector_revert(ctx, field);
+            }
             Check::SkipHeaderChecks => return None,
             Check::RuntimeUpgrade(upgrades) => upgrades,
         };
@@ -68,6 +75,8 @@ pub(crate) enum Check {
     Fn(fn(&Context<'_>, &Field) -> Option<()>),
     /// Pre-block code changes the candidate makes to these accounts.
     RuntimeUpgrade(Vec<RuntimeUpgrade>),
+    /// T15 rejects the pre-T15 ZonePortal `processWithdrawals` selector.
+    LegacyWithdrawalSelectorRevert,
     /// The candidate skips the header checks the rule's fork introduces, which read state blocks
     /// of earlier forks never read. Explains no field difference.
     SkipHeaderChecks,
@@ -120,6 +129,27 @@ impl Context<'_> {
             && shadow_fee.charged == calc_gas_balance_spending(shadow.charged_gas, price))
         .then_some((real.fee_normalized?, shadow.fee_normalized?))
     }
+}
+
+/// Accepts only the differences caused by T15 rejecting a legacy ZonePortal withdrawal call.
+fn accepts_legacy_withdrawal_selector_revert(ctx: &Context<'_>, field: &Field) -> Option<()> {
+    if !matches!(ctx.boundary, Boundary::Transaction(_)) || field.fee_associated {
+        return None;
+    }
+    let tx = ctx.tx?;
+    let to = tx.to()?;
+    if to.zone_portal_id().is_none()
+        || tx.input().get(..4)? != LegacyZonePortal::processWithdrawalsCall::SELECTOR.as_slice()
+    {
+        return None;
+    }
+    let (real, shadow) = ctx.observed_txs()?;
+    let empty_output = keccak256([]);
+    (real.outcome.0 == 1
+        && real.output_hash == empty_output
+        && shadow.outcome == (0, "Revert".into())
+        && shadow.output_hash == empty_output)
+        .then_some(())
 }
 
 /// Accepts only the storage effect of a verified, gas-derived post-transaction fee hook.
@@ -212,7 +242,11 @@ fn parse(candidate: TempoHardfork, json: &'static str) -> eyre::Result<Rules> {
     let mut previous = TempoHardfork::Genesis;
     let mut rules = Vec::new();
     for rule in serde_json::from_str::<Vec<Rule<'static>>>(json)? {
-        let (Rule::RuntimeUpgrade { id, fork, .. } | Rule::SkipHeaderChecks { id, fork }) = rule;
+        let (
+            Rule::RuntimeUpgrade { id, fork, .. }
+            | Rule::LegacyWithdrawalSelectorRevert { id, fork }
+            | Rule::SkipHeaderChecks { id, fork },
+        ) = rule;
         eyre::ensure!(ids.insert(id), "duplicate expectation {id}");
         eyre::ensure!(
             previous <= fork && fork <= candidate,
@@ -230,6 +264,7 @@ fn parse(candidate: TempoHardfork, json: &'static str) -> eyre::Result<Rules> {
                 }
                 Check::RuntimeUpgrade(accounts)
             }
+            Rule::LegacyWithdrawalSelectorRevert { .. } => Check::LegacyWithdrawalSelectorRevert,
             Rule::SkipHeaderChecks { .. } => Check::SkipHeaderChecks,
         };
         rules.push((fork, Expectation { id, check }));
@@ -245,6 +280,10 @@ enum Rule<'a> {
         id: &'a str,
         fork: TempoHardfork,
         accounts: Vec<RuntimeUpgrade>,
+    },
+    LegacyWithdrawalSelectorRevert {
+        id: &'a str,
+        fork: TempoHardfork,
     },
     SkipHeaderChecks {
         id: &'a str,
@@ -422,6 +461,104 @@ mod tests {
     }
 
     #[test]
+    fn legacy_withdrawal_selector_revert_rule_is_narrow() {
+        let portal = Address::from([
+            0x5a, 0xd0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ]);
+        let selector = LegacyZonePortal::processWithdrawalsCall::SELECTOR;
+        let input = Bytes::copy_from_slice(selector.as_slice());
+        let empty_output = keccak256([]);
+        let outcome = Field {
+            name: "outcome",
+            address: None,
+            slot: None,
+            fee_associated: false,
+        };
+        let expected = |to, input, shadow_outcome, shadow_output, field| {
+            let tx = signed_tx(vec![Call::new(to, input)]);
+            let mut evidence = evidence(1);
+            let arms = differs(&mut evidence, 0, [21_000, 21_200]);
+            arms.real.outcome = (1, "Return".into());
+            arms.real.output_hash = empty_output;
+            arms.shadow.outcome = shadow_outcome;
+            arms.shadow.output_hash = shadow_output;
+            let watched = BTreeMap::new();
+            let ctx = Context {
+                boundary: Boundary::Transaction(0),
+                evidence: &evidence,
+                watched: &watched,
+                base_fee: None,
+                tx: Some(&tx),
+            };
+            rule("t15.legacy-withdrawal-selector-revert")
+                .accepts(&ctx, &field)
+                .is_some()
+        };
+
+        assert!(expected(
+            portal,
+            input.clone(),
+            (0, "Revert".into()),
+            empty_output,
+            outcome
+        ));
+        assert!(expected(
+            portal,
+            input.clone(),
+            (0, "Revert".into()),
+            empty_output,
+            Field {
+                name: "storage",
+                address: Some(portal),
+                slot: Some(U256::ZERO),
+                fee_associated: false,
+            }
+        ));
+        assert!(!expected(
+            Address::repeat_byte(1),
+            input.clone(),
+            (0, "Revert".into()),
+            empty_output,
+            outcome
+        ));
+        let mut unrelated_selector = selector.to_vec();
+        unrelated_selector[0] ^= 1;
+        assert!(!expected(
+            portal,
+            unrelated_selector.into(),
+            (0, "Revert".into()),
+            empty_output,
+            outcome
+        ));
+        assert!(!expected(
+            portal,
+            input.clone(),
+            (0, "OutOfGas".into()),
+            empty_output,
+            outcome
+        ));
+        assert!(!expected(
+            portal,
+            input.clone(),
+            (0, "Revert".into()),
+            keccak256(b"revert data"),
+            outcome
+        ));
+        assert!(!expected(
+            portal,
+            input,
+            (0, "Revert".into()),
+            empty_output,
+            Field {
+                name: "storage",
+                address: Some(portal),
+                slot: Some(U256::ZERO),
+                fee_associated: true,
+            }
+        ));
+    }
+
+    #[test]
     fn selects_only_newly_active_forks() {
         use TempoHardfork::*;
         let ids = |canonical, candidate| {
@@ -441,8 +578,26 @@ mod tests {
         ];
         assert_eq!(ids(T13, T14), [fee, t14, fee_recipient]);
         assert_eq!(ids(T14, T14), [fee]);
-        assert_eq!(ids(T14, T15), [fee, t15, dkg_outcome]);
-        assert_eq!(ids(T13, T15), [fee, t14, fee_recipient, t15, dkg_outcome]);
+        assert_eq!(
+            ids(T14, T15),
+            [
+                fee,
+                t15,
+                "t15.legacy-withdrawal-selector-revert",
+                dkg_outcome
+            ]
+        );
+        assert_eq!(
+            ids(T13, T15),
+            [
+                fee,
+                t14,
+                fee_recipient,
+                t15,
+                "t15.legacy-withdrawal-selector-revert",
+                dkg_outcome,
+            ]
+        );
         assert_eq!(
             load(T13).unwrap_err().to_string(),
             "no shadow expectations for T13"
@@ -476,7 +631,7 @@ mod tests {
     #[test_case(&[("a", "T14", &[PORTAL])], Some((r#""to""#, r#""extra": 1, "to""#)) => "unknown field `extra`, expected one of `address`, `from`, `to` at line 1 column 167")]
     #[test_case(&[("a", "T14", &[PORTAL])], Some((r#""kind""#, r#""extra": 1, "kind""#)) => "unknown field `extra`, expected one of `id`, `fork`, `accounts` at line 1 column 167")]
     #[test_case(&[("a", "T14", &[PORTAL])], Some(("runtime-upgrade", "skip-header-checks")) => "unknown field `accounts`, expected `id` or `fork` at line 1 column 158")]
-    #[test_case(&[("a", "T14", &[PORTAL])], Some(("runtime-upgrade", "storage")) => "unknown variant `storage`, expected `runtime-upgrade` or `skip-header-checks` at line 1 column 45")]
+    #[test_case(&[("a", "T14", &[PORTAL])], Some(("runtime-upgrade", "storage")) => "unknown variant `storage`, expected `runtime-upgrade`, `legacy-withdrawal-selector-revert` or `skip-header-checks` at line 1 column 45")]
     fn invalid_rule_file(rules: &[(&str, &str, &[&str])], edit: Option<(&str, &str)>) -> String {
         let rules = rules.iter().map(|(id, fork, addresses)| {
             let accounts = addresses.iter().map(|address| {
