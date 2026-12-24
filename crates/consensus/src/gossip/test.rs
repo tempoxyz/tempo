@@ -13,7 +13,7 @@ use std::{
 use alloy_primitives::{B256, B512, Bytes};
 use commonware_consensus::{
     Reporter as _,
-    marshal::Update,
+    simplex::marshal::Update,
     types::{Epoch, Epocher as _, FixedEpocher, Height, Round, View},
 };
 use commonware_macros::test_traced;

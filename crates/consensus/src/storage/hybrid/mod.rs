@@ -17,23 +17,18 @@
 //! If reth is lagging the marshal actor, the cache temporarily holds more than
 //! `retention_blocks` items.
 //!
-//! # Section-rounding
+//! # Sections
 //!
-//! The prunable archive prunes in whole sections of
-//! `items_per_section` items (4096 in production); `prune(min)` rounds
-//! `min` down to a section boundary.
+//! `prune(min)` hides every block below `min` at once, but the prunable archive
+//! frees storage in whole sections of `items_per_section` items (4096 in
+//! production).
 //!
 //! Consequences:
 //!
-//! - Retention is approximate: the cache holds between `retention_blocks`
-//!   and `retention_blocks + items_per_section − 1` items, evicted in
-//!   one-section batches.
-//! - The cache/reth boundary is the section-aligned `oldest_allowed`,
-//!   not `tip − retention`. Reads in `[oldest_allowed, tip − retention)`
-//!   still hit the cache. Same answer, slightly wasteful path.
-//! - A re-`put` below the requested floor may still land in the cache
-//!   (live tail section) or be silently absorbed (see "Stale puts"
-//!   below).
+//! - The cache/reth boundary is exactly `oldest_allowed`, the requested floor.
+//!   A re-`put` below it is silently absorbed (see "Stale puts" below).
+//! - Storage holds up to `items_per_section − 1` blocks below the floor. They
+//!   are readable again after a restart, until the next eviction.
 //!
 //! Pick `retention_blocks` as a few multiples of `items_per_section` so
 //! section overshoot is a small fraction of the working set.
@@ -42,13 +37,12 @@
 //!
 //! The prunable archive silently ignores puts below its prune floor, so
 //! [`Hybrid::put`] treats them as successful no-ops. The eviction invariant
-//! `oldest_allowed ≤ section_aligned(reth.finalized − retention + 1)
-//! ≤ reth.finalized` guarantees that a put at `H < oldest_allowed`
-//! also has `H ≤ reth.finalized`, so the block is durable in reth and
-//! a subsequent [`Blocks::get`] will hit the reth fallback. Rejecting
-//! the put would crash the node on a recoverable condition (e.g.
-//! follow-mode catching up while reth has synced past the cache
-//! window).
+//! `oldest_allowed ≤ reth.finalized − retention + 1 ≤ reth.finalized`
+//! guarantees that a put at `H < oldest_allowed` also has
+//! `H ≤ reth.finalized`, so the block is durable in reth and a subsequent
+//! [`Blocks::get`] will hit the reth fallback. Rejecting the put would crash
+//! the node on a recoverable condition (e.g. follow-mode catching up while
+//! reth has synced past the cache window).
 //!
 //! # Gap tracking
 //!
@@ -93,10 +87,14 @@
 //!
 //! [`alias::marshal::init`]: crate::alias::marshal::init
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use alloy_primitives::B256;
-use commonware_consensus::{Heightable as _, marshal::store::Blocks, types::Height};
+use commonware_consensus::{
+    Heightable as _,
+    simplex::marshal::store::{self, Blocks},
+    types::Height,
+};
 use commonware_runtime::{Clock, Metrics, Storage};
 use commonware_storage::{
     archive::{self, Identifier, prunable},
@@ -248,6 +246,15 @@ pub(crate) enum Error {
     Provider(#[from] reth_provider::ProviderError),
 }
 
+impl commonware_storage::Error for Error {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Archive(error) => error.is_closed_or_aborted(),
+            Self::Provider(_) => false,
+        }
+    }
+}
+
 /// Where [`Hybrid::header_by_height`] reads a header from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HeaderSource {
@@ -262,6 +269,45 @@ pub(crate) enum HeaderSource {
 // TODO: Look into whether to take TwoCap or another translator. TwoCap is used
 // by commonware itself, but higher caps can reduce the likelihood of collisions.
 pub(crate) type Prunable<TContext> = prunable::Archive<TwoCap, TContext, Digest, Block>;
+
+/// Reads finalized blocks by height without waiting for writes to [`Hybrid`].
+///
+/// Reads the prunable archive before the execution layer, so a block evicted
+/// between the two reads is still found: eviction only drops blocks the
+/// execution layer has already finalized.
+pub(crate) struct Reader<TContext, TExecutionBlockProvider>
+where
+    TContext: Storage + Metrics + Clock,
+{
+    prunable: prunable::Reader<TContext, Digest, Block>,
+    execution_block_provider: Arc<TExecutionBlockProvider>,
+    /// Dead once the store is dropped. Reads must miss from then on, but the
+    /// execution layer outlives the store and would still serve them.
+    store: Weak<()>,
+}
+
+impl<TContext, TExecutionBlockProvider> store::BlockReader
+    for Reader<TContext, TExecutionBlockProvider>
+where
+    TContext: Storage + Metrics + Clock + Send + Sync + 'static,
+    TExecutionBlockProvider: FinalizedBlocksProvider + 'static,
+{
+    type Block = Arc<Block>;
+    type Error = Error;
+
+    async fn get(&self, height: Height) -> Result<Option<Self::Block>, Self::Error> {
+        if let Some(block) = self.prunable.get(height.get()).await? {
+            return Ok(Some(Arc::new(block)));
+        }
+        if self.store.strong_count() == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .execution_block_provider
+            .block_by_height(height.get())?
+            .map(Arc::new))
+    }
+}
 
 /// Configuration for [`Hybrid`].
 pub(crate) struct Config<TContext, TExecutionBlockProvider>
@@ -298,13 +344,16 @@ where
     /// Execution layer block provider used to look up finalized blocks below
     /// the cache window and to read reth's finalized watermark for cache
     /// eviction.
-    execution_block_provider: TExecutionBlockProvider,
+    execution_block_provider: Arc<TExecutionBlockProvider>,
 
     /// Number of most-recently-finalized blocks (relative to the EL's
     /// finalized watermark) to keep in the prunable cache. Anything
     /// older is dropped from the cache and served out of
     /// [`Self::execution_block_provider`] instead.
     retention_blocks: u64,
+
+    /// Tells every [`Reader`] whether this store still exists.
+    alive: Arc<()>,
 }
 
 impl<TContext, P> Hybrid<TContext, P>
@@ -320,8 +369,9 @@ where
         } = config;
         Self {
             prunable,
-            execution_block_provider: provider,
+            execution_block_provider: Arc::new(provider),
             retention_blocks,
+            alive: Arc::new(()),
         }
     }
 
@@ -397,10 +447,8 @@ where
         let Some(min_to_keep) = execution_finalized.checked_sub(self.retention_blocks) else {
             return Ok(self);
         };
-        // `prune(min)` keeps `min` and above, and the archive rounds `min`
-        // *down* to a section boundary, so the actual retained window can
-        // exceed `retention_blocks` by up to `items_per_section − 1` items.
-        // See the module docs ("Section-rounding") for the full story.
+        // `prune(min)` keeps `min` and above readable. Storage is freed in whole
+        // sections; see the module docs ("Sections") for the full story.
         let prune_floor = min_to_keep.saturating_add(1);
         self.prunable = prunable::Archive::prune(self.prunable, prune_floor).await?;
         Ok(self)
@@ -413,7 +461,16 @@ where
     TExecutionBlockProvider: FinalizedBlocksProvider + 'static,
 {
     type Block = Arc<Block>;
+    type Reader = Reader<TContext, TExecutionBlockProvider>;
     type Error = Error;
+
+    fn reader(&self) -> Self::Reader {
+        Reader {
+            prunable: self.prunable.reader(),
+            execution_block_provider: self.execution_block_provider.clone(),
+            store: Arc::downgrade(&self.alive),
+        }
+    }
 
     #[instrument(skip_all, err)]
     async fn put(mut self, digest: Digest, block: &Self::Block) -> Result<Self, Self::Error> {

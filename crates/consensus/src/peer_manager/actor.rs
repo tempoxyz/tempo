@@ -11,7 +11,7 @@ use alloy_primitives::B256;
 use commonware_codec::ReadExt as _;
 use commonware_consensus::types::{Epocher, FixedEpocher, Height};
 use commonware_cryptography::ed25519::PublicKey;
-use commonware_p2p::{Address, AddressableManager, AddressableTrackedPeers, Provider};
+use commonware_p2p::{Address, AddressableManager, Provider, TrackedPeers};
 use commonware_runtime::{
     Clock, ContextCell, Metrics, Spawner, spawn_cell,
     telemetry::metrics::{Gauge, MetricsExt as _},
@@ -38,13 +38,16 @@ use super::{
     ingress::{Message, MessageWithCause},
 };
 
-pub(crate) struct Actor<TContext, TPeerManager, TExecutionNode>
+pub(crate) struct Actor<TContext, TPeerManager, TPeerEntry, TExecutionNode>
 where
-    TPeerManager: AddressableManager<PublicKey = PublicKey>,
+    TPeerManager: AddressableManager<Name = PublicKey>,
+    TPeerEntry:
+        commonware_stream::Entry<Suite = TPeerManager::Suite, Key = ()> + Send + Sync + 'static,
 {
     context: ContextCell<TContext>,
 
     oracle: TPeerManager,
+    peer_entry: TPeerEntry,
     execution_node: Arc<TExecutionNode>,
     epoch_strategy: FixedEpocher,
     /// The latest finalized block reported by the executor.
@@ -59,20 +62,24 @@ where
     peer_update_timer: Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
 }
 
-impl<TContext, TPeerManager, TExecutionNode> Actor<TContext, TPeerManager, TExecutionNode>
+impl<TContext, TPeerManager, TPeerEntry, TExecutionNode>
+    Actor<TContext, TPeerManager, TPeerEntry, TExecutionNode>
 where
     TContext: Clock + Metrics + Spawner,
-    TPeerManager: AddressableManager<PublicKey = PublicKey>,
+    TPeerManager: AddressableManager<Name = PublicKey>,
+    TPeerEntry:
+        commonware_stream::Entry<Suite = TPeerManager::Suite, Key = ()> + Send + Sync + 'static,
     TExecutionNode: ExecutionLayer,
 {
     pub(super) fn new(
         context: TContext,
         super::Config {
             oracle,
+            peer_entry,
             execution_node,
             epoch_strategy,
             max_peers,
-        }: super::Config<TPeerManager, TExecutionNode>,
+        }: super::Config<TPeerManager, TPeerEntry, TExecutionNode>,
         mailbox: mpsc::UnboundedReceiver<MessageWithCause>,
     ) -> Self {
         let peers = context.gauge(
@@ -84,6 +91,7 @@ where
         Self {
             context,
             oracle,
+            peer_entry,
             execution_node,
             epoch_strategy,
             latest_finalized: None,
@@ -94,6 +102,12 @@ where
 
             peer_update_timer,
         }
+    }
+
+    /// Tracks `peers` on the p2p network, all under the same handshake configuration.
+    fn track(&mut self, id: u64, peers: &Peers) {
+        self.oracle
+            .track(id, self.peer_entry.peers(TrackedPeers::from(peers.clone())));
     }
 
     async fn run(mut self) {
@@ -228,11 +242,11 @@ where
                     self.oracle.overwrite(peers.to_flat_map());
                 }
                 WhatHasChanged::Peers => {
-                    self.oracle.track(height, peers.clone());
+                    self.track(height, &peers);
                 }
             }
         } else {
-            self.oracle.track(height, peers.clone());
+            self.track(height, &peers);
         }
 
         self.peers.metric().set(peers.len() as i64);
@@ -288,7 +302,7 @@ impl Peers {
     }
 }
 
-impl From<Peers> for AddressableTrackedPeers<PublicKey> {
+impl From<Peers> for TrackedPeers<ordered::Map<PublicKey, Address>> {
     fn from(value: Peers) -> Self {
         Self {
             primary: value.primary,
@@ -433,7 +447,7 @@ mod tests {
         },
         ed25519::PrivateKey,
     };
-    use commonware_p2p::{PeerSetSubscription, TrackedPeers};
+    use commonware_p2p::{AddressedPeerSet, PeerSetSubscription, TrackedPeers};
     use commonware_runtime::{Runner as _, deterministic::Runner};
     use commonware_utils::{N3f1, TryFromIterator as _};
     use rand::SeedableRng as _;
@@ -504,15 +518,26 @@ mod tests {
         }
     }
 
+    /// Tracks peers without a handshake configuration.
+    #[derive(Clone)]
+    struct NoHandshake;
+
+    impl commonware_stream::Entry for NoHandshake {
+        type Suite = ();
+        type Key = ();
+
+        fn suite(&self, _key: &()) {}
+    }
+
     #[derive(Clone, Debug, Default)]
     struct RecordingOracle {
         tracked: Arc<Mutex<Vec<(u64, Peers)>>>,
     }
 
     impl Provider for RecordingOracle {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
-        async fn peer_set(&mut self, _id: u64) -> Option<TrackedPeers<PublicKey>> {
+        async fn peer_set(&mut self, _id: u64) -> Option<TrackedPeers<ordered::Set<PublicKey>>> {
             panic!("constructor must not wait for a peer set")
         }
 
@@ -522,16 +547,25 @@ mod tests {
     }
 
     impl AddressableManager for RecordingOracle {
+        type Suite = ();
+
         fn track<R>(&mut self, id: u64, peers: R) -> Feedback
         where
-            R: Into<AddressableTrackedPeers<PublicKey>> + Send,
+            R: Into<AddressedPeerSet<PublicKey, ()>> + Send,
         {
-            let peers = peers.into();
+            let peers = peers.into().into_inner();
+            let without_suites = |peers: ordered::Map<PublicKey, (Address, ())>| {
+                ordered::Map::from_iter_dedup(
+                    peers
+                        .into_iter()
+                        .map(|(name, (address, ()))| (name, address)),
+                )
+            };
             self.tracked.lock().unwrap().push((
                 id,
                 Peers {
-                    primary: peers.primary,
-                    secondary: peers.secondary,
+                    primary: without_suites(peers.primary),
+                    secondary: without_suites(peers.secondary),
                 },
             ));
             Feedback::Ok
@@ -697,12 +731,18 @@ mod tests {
         context: commonware_runtime::deterministic::Context,
         execution: Arc<TestExecutionNode>,
         oracle: RecordingOracle,
-    ) -> Actor<commonware_runtime::deterministic::Context, RecordingOracle, TestExecutionNode> {
+    ) -> Actor<
+        commonware_runtime::deterministic::Context,
+        RecordingOracle,
+        NoHandshake,
+        TestExecutionNode,
+    > {
         crate::peer_manager::init(
             context,
             crate::peer_manager::Config {
                 execution_node: execution,
                 oracle,
+                peer_entry: NoHandshake,
                 epoch_strategy: FixedEpocher::new(commonware_utils::NZU64!(10)),
                 max_peers: commonware_utils::NZU32!(128),
             },

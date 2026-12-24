@@ -20,9 +20,7 @@ use crate::{consensus::block::Error as BlockError, storage::PRUNABLE_ITEMS_PER_S
 use utils::{StubProvider, fresh_prunable_with_section_size, make_block, make_chain};
 
 /// Force every height into its own section so the prunable archive's
-/// `prune(min)` (which rounds down to the nearest section boundary) acts
-/// at single-height granularity. Required for any test that asserts on
-/// pruning/retention behavior.
+/// `prune(min)` frees storage at single-height granularity.
 const PER_HEIGHT_SECTION: std::num::NonZeroU64 = NZU64!(1);
 
 /// Default retention used by most tests; small enough to exercise the
@@ -295,6 +293,40 @@ fn get_falls_back_to_reth_on_prunable_miss() {
             .expect("get by digest")
             .expect("present in reth");
         assert_eq!(*fetched, *only_in_reth);
+    });
+}
+
+#[test_traced]
+fn reader_reads_both_sources_until_the_store_is_dropped() {
+    let executor = deterministic::Runner::default();
+    executor.start(|context| async move {
+        let (mut hybrid, provider) = SetupHybrid::default().build(&context).await;
+
+        let chain = make_chain(1, 5);
+        let (in_reth, in_prunable) = (&chain[0], &chain[4]);
+        provider.add_block(in_reth);
+        provider.set_reth_finalized(in_reth.height().get());
+        hybrid = hybrid.put_block(in_prunable.clone()).await.expect("put");
+
+        hybrid = hybrid.sync().await.expect("sync");
+
+        let reader = hybrid.reader();
+        for block in [in_reth, in_prunable] {
+            let read = store::BlockReader::get(&reader, block.height())
+                .await
+                .expect("read")
+                .expect("present");
+            assert_eq!(*read, *block);
+        }
+
+        // Reth still has the block, but the reader must not outlive the store.
+        drop(hybrid);
+        for block in [in_reth, in_prunable] {
+            let read = store::BlockReader::get(&reader, block.height())
+                .await
+                .expect("read");
+            assert!(read.is_none());
+        }
     });
 }
 
@@ -745,7 +777,7 @@ fn prune_respects_section_boundary() {
             );
         }
 
-        // A re-put at height 7 (section-aligned `oldest_allowed = 8`,
+        // A re-put at height 7 (`oldest_allowed = 8`,
         // so 7 is below it) must succeed silently — the block is below
         // the cache window, and reth's finality contract guarantees
         // it's durable in reth's storage.
@@ -797,7 +829,7 @@ fn prune_respects_section_boundary() {
 }
 
 #[test_traced]
-fn mid_section_prune_floor_keeps_live_tail_in_cache() {
+fn mid_section_prune_floor_is_exact() {
     const SECTION: u64 = 4;
     const RETENTION: u64 = 5;
 
@@ -818,8 +850,7 @@ fn mid_section_prune_floor_keeps_live_tail_in_cache() {
         }
 
         // Phase 1: advance reth to 10 → requested floor = 6, which sits
-        // inside section [4, 7]. Archive rounds 6 down to 4 and drops
-        // only section [0, 3]. Trigger eviction with one more put.
+        // inside section [4, 7]. Trigger eviction with one more put.
         provider.set_reth_finalized(10);
         let trigger = make_block(11, blocks.last().unwrap().digest().0);
         hybrid = hybrid.put_block(trigger).await.expect("put trigger");
@@ -829,11 +860,8 @@ fn mid_section_prune_floor_keeps_live_tail_in_cache() {
         // eviction must be served from the cache, not from reth.
         provider.set_fail(true);
 
-        // Heights 4..=11 must come from the prunable cache. Heights 4
-        // and 5 are the "live tail": below the requested retention
-        // floor (6) but at or above the section-aligned oldest_allowed
-        // (4).
-        for height in 4..=11 {
+        // Heights at or above the floor must come from the prunable cache.
+        for height in 6..=11 {
             let block = hybrid
                 .get(Identifier::Index(height))
                 .await
@@ -844,11 +872,9 @@ fn mid_section_prune_floor_keeps_live_tail_in_cache() {
             assert_eq!(block.height().get(), height);
         }
 
-        // Heights 1..=3 sat in the dropped section [0, 3] and now fall
-        // through to reth, which is failing — confirms the eviction
-        // boundary is exactly the section start, not the requested
-        // floor.
-        for height in 1..=3 {
+        // Heights below the floor fall through to reth, which is failing.
+        // This includes 4 and 5, whose section [4, 7] is still stored.
+        for height in 1..=5 {
             let result = hybrid.get(Identifier::Index(height)).await;
             assert!(
                 matches!(result, Err(Error::Provider(_))),
@@ -859,7 +885,7 @@ fn mid_section_prune_floor_keeps_live_tail_in_cache() {
 }
 
 #[test_traced]
-fn mid_section_silent_no_op_floor_is_section_aligned_not_requested() {
+fn stale_puts_below_a_mid_section_floor_silently_succeed() {
     const SECTION: u64 = 4;
     const RETENTION: u64 = 5;
 
@@ -872,9 +898,8 @@ fn mid_section_silent_no_op_floor_is_section_aligned_not_requested() {
         .build(&context)
         .await;
 
-        // Same setup as the live-tail test: seed 1..=10, advance reth
-        // to 10, trigger eviction. After this oldest_allowed=4 and
-        // requested_floor=6.
+        // Same setup as the test above: seed 1..=10, advance reth to 10,
+        // trigger eviction. After this oldest_allowed=6.
         let blocks = make_chain(1, 10);
         for block in &blocks {
             hybrid = hybrid.put_block(block.clone()).await.expect("put");
@@ -883,11 +908,10 @@ fn mid_section_silent_no_op_floor_is_section_aligned_not_requested() {
         let trigger = make_block(11, blocks.last().unwrap().digest().0);
         hybrid = hybrid.put_block(trigger).await.expect("put trigger");
 
-        // Heights 1..=3 sit below the section-aligned `oldest_allowed`
-        // (4) and must silently no-op — rejecting these puts
-        // here would crash the marshal on a
-        // perfectly recoverable condition.
-        for height in 1..=3 {
+        // Heights 1..=5 sit below `oldest_allowed` and must silently no-op —
+        // rejecting these puts here would crash the marshal on a perfectly
+        // recoverable condition.
+        for height in 1..=5 {
             hybrid = hybrid
                 .put_block(blocks[(height - 1) as usize].clone())
                 .await
@@ -895,25 +919,11 @@ fn mid_section_silent_no_op_floor_is_section_aligned_not_requested() {
                     panic!("stale put at height {height} must succeed silently, got {err:?}")
                 });
         }
-
-        // Heights 4 and 5 sit in the live tail of the partially-evicted
-        // section. The archive accepts these puts directly (4 ≥
-        // oldest_allowed=4); they do NOT take the silent no-op
-        // path even though they are below the requested retention
-        // floor of 6.
-        for height in 4..=5 {
-            hybrid = hybrid
-                .put_block(blocks[(height - 1) as usize].clone())
-                .await
-                .unwrap_or_else(|err| {
-                    panic!("re-put at live-tail height {height} must dedupe, got {err:?}")
-                });
-        }
     });
 }
 
 #[test_traced]
-fn eviction_no_op_when_advancing_reth_within_same_section() {
+fn eviction_advances_with_reth_within_the_same_section() {
     const SECTION: u64 = 4;
     const RETENTION: u64 = 5;
 
@@ -932,12 +942,12 @@ fn eviction_no_op_when_advancing_reth_within_same_section() {
             hybrid = hybrid.put_block(block.clone()).await.expect("put");
         }
 
-        // Phase 1: reth=10 → rounded floor = 4 → drop section [0, 3].
-        // Trigger eviction with put at 16; cache now spans 4..=16.
+        // Phase 1: reth=10 → floor = 6. Trigger eviction with put at 16;
+        // cache now spans 6..=16.
         provider.set_reth_finalized(10);
         let next16 = make_block(16, blocks.last().unwrap().digest().0);
         hybrid = hybrid.put_block(next16.clone()).await.expect("put 16");
-        for height in 4..=16 {
+        for height in 6..=16 {
             assert!(
                 hybrid
                     .get(Identifier::Index(height))
@@ -948,13 +958,12 @@ fn eviction_no_op_when_advancing_reth_within_same_section() {
             );
         }
 
-        // Phase 2: reth=11 → requested floor = 7, still rounded to 4 →
-        // no further eviction. Trigger with put at 17; section [4, 7]
-        // must still be in the cache.
+        // Phase 2: reth=11 → floor = 7, still inside section [4, 7].
+        // Trigger with put at 17; only height 6 leaves the cache.
         provider.set_reth_finalized(11);
         let next17 = make_block(17, next16.digest().0);
         hybrid = hybrid.put_block(next17.clone()).await.expect("put 17");
-        for height in 4..=17 {
+        for height in 7..=17 {
             assert!(
                 hybrid
                     .get(Identifier::Index(height))
@@ -965,7 +974,12 @@ fn eviction_no_op_when_advancing_reth_within_same_section() {
             );
         }
 
-        // Phase 3: reth=12 → rounded floor = 8 → drop section [4, 7].
+        assert!(
+            hybrid.get(Identifier::Index(6)).await.unwrap().is_none(),
+            "height 6 should be dropped after intra-section reth advance"
+        );
+
+        // Phase 3: reth=12 → floor = 8 → drop section [4, 7].
         // Trigger with put at 18; cache snaps to 8..=18.
         provider.set_reth_finalized(12);
         let next18 = make_block(18, next17.digest().0);

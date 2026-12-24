@@ -8,7 +8,7 @@ use std::iter::repeat_with;
 
 use commonware_consensus::{
     simplex::{
-        scheme::bls12381_threshold::vrf::Scheme,
+        scheme::bls12381_threshold::vrf::{CertificateVerifier, Scheme},
         types::{Finalization, Finalize, Proposal},
     },
     types::{Epoch, Round, View},
@@ -33,6 +33,12 @@ use crate::consensus::Digest;
 pub(crate) struct DkgFixture {
     pub(crate) outcome: OnchainDkgOutcome,
     pub(crate) schemes: Vec<Scheme<PublicKey, MinSig>>,
+}
+
+impl DkgFixture {
+    pub(crate) fn verifier(&self) -> CertificateVerifier<MinSig> {
+        CertificateVerifier::new(crate::config::NAMESPACE, *self.outcome.network_identity())
+    }
 }
 
 pub(crate) fn dkg_fixture(rng: &mut impl CryptoRng, epoch: Epoch) -> DkgFixture {
@@ -78,17 +84,21 @@ pub(crate) fn make_certificate(
     epoch: Epoch,
     view: u64,
     schemes: &[Scheme<PublicKey, MinSig>],
-) -> Finalization<Scheme<PublicKey, MinSig>, Digest> {
+) -> Finalization<CertificateVerifier<MinSig>, Digest> {
     let proposal = Proposal::new(Round::new(epoch, View::new(view)), View::zero(), payload);
     let votes = schemes
         .iter()
         .map(|scheme| Finalize::sign(scheme, proposal.clone()).expect("signer should sign"))
         .collect::<Vec<_>>();
 
-    Finalization::from_finalizes(
+    let finalization = Finalization::from_finalizes(
         &schemes[0],
         commonware_utils::non_empty![@&votes],
         &Sequential,
     )
-    .expect("all test signers form a quorum")
+    .expect("all test signers form a quorum");
+    Finalization {
+        proposal: finalization.proposal,
+        certificate: finalization.certificate,
+    }
 }

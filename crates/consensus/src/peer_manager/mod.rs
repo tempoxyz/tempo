@@ -48,6 +48,7 @@ use commonware_consensus::types::FixedEpocher;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::AddressableManager;
 use commonware_runtime::{Clock, Metrics, Spawner};
+use commonware_stream::Entry;
 use futures::channel::mpsc;
 use reth_provider::HeaderProvider as _;
 use tempo_node::TempoFullNode;
@@ -62,9 +63,11 @@ pub(crate) use actor::Actor;
 pub(crate) use ingress::Mailbox;
 
 /// Configuration of the peer manager actor.
-pub(crate) struct Config<TOracle, TExecutionNode> {
+pub(crate) struct Config<TOracle, TPeerEntry, TExecutionNode> {
     /// The mailbox to the P2P network to register the peer sets.
     pub(crate) oracle: TOracle,
+    /// The handshake configuration every peer is tracked under.
+    pub(crate) peer_entry: TPeerEntry,
     /// A handle to the full execution node to read block headers and look up
     /// the Validator Config contract
     pub(crate) execution_node: Arc<TExecutionNode>,
@@ -77,13 +80,17 @@ pub(crate) struct Config<TOracle, TExecutionNode> {
 
 /// Initializes the actor. It reads no peers until the executor reports a
 /// finalized block.
-pub(crate) fn init<TContext, TPeerManager, TExecutionNode>(
+pub(crate) fn init<TContext, TPeerManager, TPeerEntry, TExecutionNode>(
     context: TContext,
-    config: Config<TPeerManager, TExecutionNode>,
-) -> (Actor<TContext, TPeerManager, TExecutionNode>, Mailbox)
+    config: Config<TPeerManager, TPeerEntry, TExecutionNode>,
+) -> (
+    Actor<TContext, TPeerManager, TPeerEntry, TExecutionNode>,
+    Mailbox,
+)
 where
     TContext: Clock + Metrics + Spawner,
-    TPeerManager: AddressableManager<PublicKey = PublicKey>,
+    TPeerManager: AddressableManager<Name = PublicKey>,
+    TPeerEntry: Entry<Suite = TPeerManager::Suite, Key = ()> + Send + Sync + 'static,
     TExecutionNode: ExecutionLayer,
 {
     let (tx, rx) = mpsc::unbounded();

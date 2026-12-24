@@ -115,11 +115,11 @@ fn network_storage_failures_panic_and_allow_recovery() {
             harness.start().await;
             assert!(!harness.has_dealer_log(state.epoch).await);
 
-            let faults = context.storage_fault_config();
+            let faults = context.storage();
             if fail_open {
-                faults.write().open_rate = Some(probability!(1.0));
+                faults.set_open_rate(Some(probability!(1.0)));
             } else {
-                faults.write().sync_rate = Some(probability!(1.0));
+                faults.set_sync_rate(Some(probability!(1.0)));
             }
             // Rejected protocol messages must not attempt a write or stop the
             // actor, even when every storage operation would fail.
@@ -187,7 +187,7 @@ fn network_storage_failures_panic_and_allow_recovery() {
                 "a dealing must be persisted before its ACK is sent",
             );
 
-            *faults.write() = FaultConfig::default();
+            faults.set_config(FaultConfig::default());
             harness.stop().await;
             assert_eq!(harness.storage().current(), state);
             harness.start().await;
@@ -520,11 +520,11 @@ fn local_share_storage_failures_panic_and_allow_recovery() {
 
             harness.start().await;
             assert!(!harness.has_dealer_log(state.epoch).await);
-            let faults = context.storage_fault_config();
+            let faults = context.storage();
             if fail_open {
-                faults.write().open_rate = Some(probability!(1.0));
+                faults.set_open_rate(Some(probability!(1.0)));
             } else {
-                faults.write().sync_rate = Some(probability!(1.0));
+                faults.set_sync_rate(Some(probability!(1.0)));
             }
 
             // An early finalized block triggers delivery of our own dealing and
@@ -549,7 +549,7 @@ fn local_share_storage_failures_panic_and_allow_recovery() {
                 "the failed block must not be acknowledged"
             );
 
-            *faults.write() = FaultConfig::default();
+            faults.set_config(FaultConfig::default());
             harness.stop().await;
             assert_eq!(harness.storage().current(), state);
             assert!(
@@ -2593,7 +2593,10 @@ fn boundary_outcome_must_be_for_the_next_epoch() {
         let (acknowledgement, _waiter) = commonware_utils::acknowledgement::Exact::handle();
         let _ = commonware_consensus::Reporter::report(
             &mut harness.mailbox().clone(),
-            commonware_consensus::marshal::Update::Block(block(boundary).into(), acknowledgement),
+            commonware_consensus::simplex::marshal::Update::Block(
+                block(boundary).into(),
+                acknowledgement,
+            ),
         );
         harness.wait_for_exit().await;
 

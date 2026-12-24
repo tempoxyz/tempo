@@ -5,7 +5,7 @@
 use alloy_primitives::bytes::{BufMut as _, BytesMut};
 use commonware_codec::{DecodeExt as _, Encode as _, Read};
 use commonware_consensus::simplex::types::Finalization;
-use commonware_cryptography::{Digest, certificate::Scheme};
+use commonware_cryptography::{Digest, certificate::Verifier};
 use reth_ethereum::network::eth_wire::{Capability, protocol::Protocol};
 
 /// Name used during the `RLPx` handshake.
@@ -62,7 +62,7 @@ pub enum FrameError {
 }
 
 /// Encodes a certificate as a `NewFinalization` frame.
-pub fn encode<S: Scheme, D: Digest>(finalization: &Finalization<S, D>) -> BytesMut {
+pub fn encode<S: Verifier, D: Digest>(finalization: &Finalization<S, D>) -> BytesMut {
     let certificate = finalization.encode();
     let mut frame = BytesMut::with_capacity(1 + certificate.len());
     frame.put_u8(NEW_FINALIZATION);
@@ -73,7 +73,7 @@ pub fn encode<S: Scheme, D: Digest>(finalization: &Finalization<S, D>) -> BytesM
 /// Decodes a `NewFinalization` frame.
 pub fn decode<S, D>(frame: &[u8]) -> Result<Finalization<S, D>, FrameError>
 where
-    S: Scheme,
+    S: Verifier,
     D: Digest,
     S::Certificate: Read<Cfg = ()>,
 {

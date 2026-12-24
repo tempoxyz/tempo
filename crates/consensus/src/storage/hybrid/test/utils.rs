@@ -212,9 +212,9 @@ pub(in crate::storage) fn fresh_page_cache() -> CacheRef {
 ///
 /// Tests that exercise the retention/prune machinery need a small
 /// `items_per_section` (1, 2, …) so that section boundaries align with
-/// individual heights — the prunable archive's `prune(min)` is rounded down
-/// to the nearest section boundary, so a 4 096-item section would never
-/// drop a handful of low-numbered test heights.
+/// individual heights — the prunable archive frees storage in whole
+/// sections, so a 4 096-item section would never drop a handful of
+/// low-numbered test heights.
 pub(in crate::storage) async fn fresh_prunable_with_section_size<TContext>(
     context: &TContext,
     items_per_section: std::num::NonZeroU64,

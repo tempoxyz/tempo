@@ -1,8 +1,7 @@
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Reporter,
-    marshal::Update,
-    simplex::types::Context,
+    simplex::{marshal::Update, types::Context},
     types::{Round, View},
 };
 use commonware_cryptography::{Digested, ed25519::PublicKey};

@@ -13,13 +13,16 @@ use std::{
 use bytes::Bytes;
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_consensus::{
-    marshal::resolver::handler,
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Finalization},
+    simplex::{
+        marshal::resolver::handler, scheme::bls12381_threshold::vrf::CertificateVerifier,
+        types::Finalization,
+    },
     types::Height,
 };
 use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
 use commonware_resolver::opaque;
 use commonware_runtime::{Clock, Metrics, Spawner, telemetry::metrics::Registered};
+use commonware_utils::NZDuration;
 use eyre::Report;
 use parking_lot::Mutex;
 use prometheus_client::metrics::counter::Counter;
@@ -96,7 +99,7 @@ where
         mailbox_size,
         // Opaque applies this floor after consumer-rejected deliveries. The
         // fetcher adds its exponential backoff after missing responses.
-        INITIAL_RETRY_DELAY,
+        NZDuration!(INITIAL_RETRY_DELAY),
     );
     (resolver, receiver)
 }
@@ -277,7 +280,7 @@ async fn resolve_finalized<U: Upstream>(upstream: &U, height: Height) -> Option<
     let finalization = alloy_primitives::hex::decode(&certified_block.certificate)
         .map_err(Report::new)
         .and_then(|bytes| {
-            <Finalization<Scheme<PublicKey, MinSig>, Digest>>::decode(bytes).map_err(Report::new)
+            <Finalization<CertificateVerifier<MinSig>, Digest>>::decode(bytes).map_err(Report::new)
         })
         .inspect_err(|error| warn!(%error, "failed decoding certificate"))
         .ok()?;

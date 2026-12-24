@@ -15,7 +15,7 @@ use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use commonware_broadcast::buffered;
 use commonware_consensus::{
     Reporters,
-    simplex::scheme::bls12381_threshold::vrf::Scheme,
+    simplex::scheme::bls12381_threshold::vrf::CertificateVerifier,
     types::{Epoch, FixedEpocher},
 };
 use commonware_cryptography::ed25519::PublicKey;
@@ -99,7 +99,7 @@ impl<TUpstream> Config<TUpstream> {
         // Pin the binary's identity before marshal or any actor registers an epoch scheme.
         scheme_provider.register(
             Epoch::new(self.network_identity.from_epoch),
-            Scheme::certificate_verifier(crate::config::NAMESPACE, self.network_identity.identity),
+            CertificateVerifier::new(crate::config::NAMESPACE, self.network_identity.identity),
         );
 
         let page_cache_ref = CacheRef::new(
@@ -258,7 +258,7 @@ where
     driver: driver::Driver<TContext, FollowExecutionProvider, crate::alias::marshal::Mailbox>,
     driver_mailbox: driver::Mailbox,
     resolver: resolver::Mailbox,
-    resolver_rx: commonware_consensus::marshal::resolver::handler::Receiver<Digest>,
+    resolver_rx: commonware_consensus::simplex::marshal::resolver::handler::Receiver<Digest>,
     marshal: crate::alias::marshal::Actor<TContext>,
     executor: executor::Actor<
         TContext,

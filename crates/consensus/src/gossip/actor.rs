@@ -155,7 +155,7 @@ where
     };
 
     Actor {
-        verify_limiter: RateLimiter::direct_with_clock(quota, limiter_context),
+        verify_limiter: RateLimiter::new(quota, limiter_context),
         context: ContextCell::new(context),
         config,
         mailbox,
@@ -479,9 +479,11 @@ where
             return;
         };
 
-        if let Err(not_until) = self.verify_limiter.check() {
+        if let Err(retry_at) = self.verify_limiter.check() {
             self.metrics.shed.inc();
-            let wait = not_until.wait_time_from(self.context.current());
+            let wait = retry_at
+                .duration_since(self.context.current())
+                .unwrap_or_default();
             self.budget_wakeup.replace(self.context.sleep(wait).boxed());
             return;
         }

@@ -8,7 +8,7 @@ use alloy_rpc_types_engine::{
 };
 use commonware_consensus::{
     Reporter,
-    marshal::{Identifier, core::DigestFallback},
+    simplex::marshal::{Identifier, core::DigestFallback},
     types::{Height, Round},
 };
 use commonware_cryptography::{Digested, ed25519::PublicKey};

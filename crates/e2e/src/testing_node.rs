@@ -47,6 +47,17 @@ use tracing::{debug, instrument};
 /// Gossiped certificates verified per second. Matches the production default.
 const GOSSIP_VERIFY_RATE: std::num::NonZeroU32 = commonware_utils::NZU32!(32);
 
+/// Tracks peers without a handshake configuration, as the simulated network has no handshake.
+#[derive(Clone)]
+struct NoHandshake;
+
+impl commonware_stream::Entry for NoHandshake {
+    type Suite = ();
+    type Key = ();
+
+    fn suite(&self, _key: &()) {}
+}
+
 /// A testing node that can start and stop both consensus and execution layers.
 pub struct TestingNode<TClock>
 where
@@ -336,6 +347,7 @@ where
             gossip,
             blocker: self.oracle.control(self.public_key()),
             peer_manager: self.oracle.socket_manager(),
+            peer_entry: NoHandshake,
             partition_prefix: self.partition_prefix.clone(),
             signer: self.private_key.clone(),
             share: self.share.clone(),

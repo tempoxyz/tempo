@@ -1,9 +1,9 @@
 use commonware_consensus::{
     Heightable as _,
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Finalization},
+    simplex::{scheme::bls12381_threshold::vrf::CertificateVerifier, types::Finalization},
     types::FixedEpocher,
 };
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
+use commonware_cryptography::bls12381::primitives::variant::MinSig;
 use commonware_runtime::{Clock, Metrics, Spawner, Storage, buffer::paged::CacheRef};
 use commonware_storage::archive::{Archive as _, Identifier, immutable};
 use eyre::{OptionExt as _, WrapErr as _, eyre};
@@ -18,7 +18,7 @@ use crate::{
 };
 
 type FinalizationsArchive<TContext> =
-    immutable::Archive<TContext, Digest, Finalization<Scheme<PublicKey, MinSig>, Digest>>;
+    immutable::Archive<TContext, Digest, Finalization<CertificateVerifier<MinSig>, Digest>>;
 
 /// Consensus state prepared for inclusion in an execution snapshot.
 pub struct State {
@@ -43,7 +43,7 @@ pub struct ArchiveEntry(ArchiveEntryKind);
 
 struct Certificate {
     height: u64,
-    finalization: Finalization<Scheme<PublicKey, MinSig>, Digest>,
+    finalization: Finalization<CertificateVerifier<MinSig>, Digest>,
 }
 enum ArchiveEntryKind {
     Certificate(Box<Certificate>),
@@ -483,7 +483,7 @@ mod tests {
     fn make_finalization(
         height: u64,
         digest: Digest,
-    ) -> Finalization<Scheme<PublicKey, MinSig>, Digest> {
+    ) -> Finalization<CertificateVerifier<MinSig>, Digest> {
         let signature_bytes = [0u8; <VrfSignature<MinSig> as FixedSize>::SIZE];
         Finalization {
             proposal: Proposal::new(

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use commonware_consensus::{
     Reporter as _,
-    marshal::Update,
+    simplex::marshal::Update,
     types::{Epoch, Epocher as _, FixedEpocher, Height},
 };
 use commonware_cryptography::certificate::Provider as _;
@@ -96,7 +96,7 @@ fn startup_rejects_an_unobserved_snapshot_identity_before_loading_boundaries() {
         );
         let provider = StubExecutionProvider::default();
         let schemes = SchemeProvider::new();
-        schemes.register(Epoch::new(1), snapshot.schemes[0].clone());
+        schemes.register(Epoch::new(1), snapshot.verifier());
         let error = try_init(
             context.child("driver"),
             Config {

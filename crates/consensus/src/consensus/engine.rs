@@ -10,7 +10,8 @@ use std::{
 
 use commonware_broadcast::buffered;
 use commonware_consensus::{
-    Reporters, marshal,
+    Reporters,
+    simplex::marshal,
     types::{FixedEpocher, ViewDelta},
 };
 use commonware_cryptography::{
@@ -24,6 +25,7 @@ use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Network, Spawner, Storage, buffer::paged::CacheRef,
     spawn_cell,
 };
+use commonware_stream::Entry;
 use commonware_utils::NZDuration;
 use eyre::{OptionExt as _, WrapErr as _, ensure};
 use rand_core::{CryptoRng, Rng};
@@ -50,7 +52,7 @@ const SYNCER_ACTIVITY_TIMEOUT_MULTIPLIER: u64 = 10;
 ///
 // XXX: Mostly a one-to-one copy of alto for now. We also put the context in here
 // because there doesn't really seem to be a point putting it into an extra initializer.
-pub struct Builder<TBlocker, TPeerManager> {
+pub struct Builder<TBlocker, TPeerManager, TPeerEntry> {
     pub execution_node: Option<Arc<TempoFullNode>>,
 
     /// Reads the state of blocks that the execution node's engine has
@@ -63,6 +65,8 @@ pub struct Builder<TBlocker, TPeerManager> {
 
     pub blocker: TBlocker,
     pub peer_manager: TPeerManager,
+    /// The handshake configuration to track peers under on `peer_manager`.
+    pub peer_entry: TPeerEntry,
 
     pub partition_prefix: String,
     pub signer: PrivateKey,
@@ -96,10 +100,11 @@ pub struct Builder<TBlocker, TPeerManager> {
     pub finalized_blocks_retention: u64,
 }
 
-impl<TBlocker, TPeerManager> Builder<TBlocker, TPeerManager>
+impl<TBlocker, TPeerManager, TPeerEntry> Builder<TBlocker, TPeerManager, TPeerEntry>
 where
-    TBlocker: Blocker<PublicKey = PublicKey> + Sync,
-    TPeerManager: AddressableManager<PublicKey = PublicKey> + Sync,
+    TBlocker: Blocker<Name = PublicKey> + Sync,
+    TPeerManager: AddressableManager<Name = PublicKey> + Sync,
+    TPeerEntry: Entry<Suite = TPeerManager::Suite, Key = ()> + Send + Sync + 'static,
 {
     pub fn with_execution_node(mut self, execution_node: Arc<TempoFullNode>) -> Self {
         self.execution_node = Some(execution_node);
@@ -110,16 +115,9 @@ where
     pub async fn try_init<TContext>(
         self,
         context: TContext,
-    ) -> eyre::Result<Engine<TContext, TBlocker, TPeerManager>>
+    ) -> eyre::Result<Engine<TContext, TBlocker, TPeerManager, TPeerEntry>>
     where
-        TContext: Clock
-            + governor::clock::Clock
-            + Rng
-            + CryptoRng
-            + Spawner
-            + Storage
-            + Metrics
-            + Network,
+        TContext: Clock + Rng + CryptoRng + Spawner + Storage + Metrics + Network,
     {
         let execution_node = self
             .execution_node
@@ -187,6 +185,7 @@ where
             peer_manager::Config {
                 execution_node: execution_node.clone(),
                 oracle: self.peer_manager.clone(),
+                peer_entry: self.peer_entry,
                 epoch_strategy: epoch_strategy.clone(),
                 max_peers: self.max_peers,
             },
@@ -209,7 +208,7 @@ where
         let (broadcast, broadcast_mailbox) = buffered::Engine::new(
             context.child("broadcast"),
             buffered::Config {
-                public_key: self.signer.public_key(),
+                name: self.signer.public_key(),
                 mailbox_size: self.mailbox_size,
                 deque_size: self.deque_size,
                 peer_provider: peer_manager_mailbox.clone(),
@@ -223,8 +222,8 @@ where
         // XXX: All hard-coded values here are the same as prior to commonware
         // making the resolver configurable in
         // https://github.com/commonwarexyz/monorepo/commit/92870f39b4a9e64a28434b3729ebff5aba67fb4e
-        let resolver_config = commonware_consensus::marshal::resolver::p2p::Config {
-            public_key: self.signer.public_key(),
+        let resolver_config = commonware_consensus::simplex::marshal::resolver::p2p::Config {
+            name: self.signer.public_key(),
             peer_provider: peer_manager_mailbox.clone(),
             mailbox_size: self.mailbox_size,
             blocker: self.blocker.clone(),
@@ -356,12 +355,12 @@ where
     }
 }
 
-pub struct Engine<TContext, TBlocker, TPeerManager>
+pub struct Engine<TContext, TBlocker, TPeerManager, TPeerEntry>
 where
-    TContext:
-        Clock + governor::clock::Clock + Rng + CryptoRng + Metrics + Network + Spawner + Storage,
-    TBlocker: Blocker<PublicKey = PublicKey>,
-    TPeerManager: AddressableManager<PublicKey = PublicKey>,
+    TContext: Clock + Rng + CryptoRng + Metrics + Network + Spawner + Storage,
+    TBlocker: Blocker<Name = PublicKey>,
+    TPeerManager: AddressableManager<Name = PublicKey>,
+    TPeerEntry: Entry<Suite = TPeerManager::Suite, Key = ()> + Send + Sync + 'static,
 {
     context: ContextCell<TContext>,
 
@@ -396,7 +395,7 @@ where
 
     epoch_manager_config: epoch::manager::Config<TContext, TBlocker>,
 
-    peer_manager: peer_manager::Actor<TContext, TPeerManager, TempoFullNode>,
+    peer_manager: peer_manager::Actor<TContext, TPeerManager, TPeerEntry, TempoFullNode>,
 
     feed: crate::feed::Actor<TContext>,
     feed_mailbox: crate::feed::Mailbox,
@@ -411,38 +410,39 @@ where
     >,
 }
 
-impl<TContext, TBlocker, TPeerManager> Engine<TContext, TBlocker, TPeerManager>
+impl<TContext, TBlocker, TPeerManager, TPeerEntry>
+    Engine<TContext, TBlocker, TPeerManager, TPeerEntry>
 where
-    TContext:
-        Clock + governor::clock::Clock + Rng + CryptoRng + Metrics + Network + Spawner + Storage,
-    TBlocker: Blocker<PublicKey = PublicKey> + Sync,
-    TPeerManager: AddressableManager<PublicKey = PublicKey> + Sync,
+    TContext: Clock + Rng + CryptoRng + Metrics + Network + Spawner + Storage,
+    TBlocker: Blocker<Name = PublicKey> + Sync,
+    TPeerManager: AddressableManager<Name = PublicKey> + Sync,
+    TPeerEntry: Entry<Suite = TPeerManager::Suite, Key = ()> + Send + Sync + 'static,
 {
     pub fn start(
         mut self,
         votes_network: (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
         certificates_network: (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
         resolver_network: (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
         broadcast_network: (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
         marshal_network: (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
         dkg_channel: (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
     ) -> Handle<eyre::Result<()>> {
         spawn_cell!(
@@ -461,28 +461,28 @@ where
     async fn run(
         self,
         votes_channel: (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
         certificates_channel: (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
         resolver_channel: (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
         broadcast_channel: (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
         marshal_channel: (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
         dkg_channel: (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
     ) -> eyre::Result<()> {
         let peer_manager = self.peer_manager.start();

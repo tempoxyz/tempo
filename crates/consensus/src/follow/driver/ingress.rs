@@ -1,5 +1,5 @@
 use commonware_actor::Feedback;
-use commonware_consensus::{Reporter, marshal};
+use commonware_consensus::{Reporter, simplex::marshal};
 use tempo_node::rpc::consensus::Event;
 use tokio::sync::{mpsc, oneshot};
 
@@ -97,7 +97,7 @@ mod tests {
     use commonware_actor::Feedback;
     use commonware_consensus::{
         Reporter as _,
-        marshal::Update,
+        simplex::marshal::Update,
         types::{Epoch, Height, Round, View},
     };
     use tempo_node::rpc::consensus::Event;

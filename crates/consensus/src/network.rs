@@ -1,22 +1,24 @@
 //! The consensus p2p network and the size limit of its messages.
 use std::num::NonZeroU32;
 
-use commonware_consensus::{
+use commonware_consensus::simplex::{
+    self,
     marshal::{self, standard::Standard},
-    simplex::{self, scheme::bls12381_threshold::vrf::Scheme},
+    scheme::bls12381_threshold::vrf::Scheme,
 };
 use commonware_cryptography::{
-    ChaCha20Poly1305,
+    Blake3, ChaCha20Poly1305, Signer as _,
     bls12381::primitives::variant::MinSig,
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_p2p::{authenticated::lookup, utils::mux};
+use commonware_parallel::Sequential;
 use commonware_runtime::Supervisor as _;
 use commonware_stream::{
-    SakeCups,
-    cups::{self, Cups},
-    sake::{self, Sake},
+    SakeCups, SakeCupsSuite, cups,
+    sake::{self, Sake, X25519},
 };
+use commonware_utils::NZDuration;
 use eyre::OptionExt as _;
 
 use crate::{
@@ -56,38 +58,44 @@ fn p2p_upgrader(
     signing_key: PrivateKey,
     synchrony_bound: std::time::Duration,
     max_handshake_age: std::time::Duration,
-) -> SakeCups<PrivateKey, ChaCha20Poly1305> {
-    Cups::new(
-        Sake {
-            signer: signing_key,
-            synchrony_bound,
-            max_handshake_age,
-            version: sake::Version::V0,
-        },
-        cups::Version::V0,
-    )
+) -> (
+    SakeCups<PublicKey, ChaCha20Poly1305>,
+    cups::Entry<sake::Keyed<PublicKey, X25519>>,
+) {
+    let upgrader = SakeCups::new(Sake::new(
+        sake::Identity::new(signing_key.public_key()).with::<Blake3>(signing_key, X25519),
+        synchrony_bound,
+        max_handshake_age,
+        Sequential,
+    ));
+    let entry = upgrader.keyed(X25519, sake::KeyedVersion::V0, cups::Version::V0);
+    (upgrader, entry)
 }
 
 /// Starts the consensus p2p network with every message size limited to `max_message_size`.
+///
+/// Peers must be tracked on the returned oracle under the returned entry.
 pub(crate) async fn instantiate(
     context: &commonware_runtime::tokio::Context,
     config: &Args,
     signing_key: PrivateKey,
     max_message_size: u32,
 ) -> eyre::Result<(
-    lookup::Network<commonware_runtime::tokio::Context, SakeCups<PrivateKey, ChaCha20Poly1305>>,
-    lookup::Oracle<PublicKey>,
+    lookup::Network<commonware_runtime::tokio::Context, SakeCups<PublicKey, ChaCha20Poly1305>>,
+    lookup::Oracle<PublicKey, SakeCupsSuite>,
+    cups::Entry<sake::Keyed<PublicKey, X25519>>,
 )> {
     // TODO: Find out why `union_unique` should be used. This is the only place
     // where `NAMESPACE` is used at all. We follow alto's example for now.
     let namespace = commonware_utils::union_unique(crate::config::NAMESPACE, b"_P2P");
+    let (handshake, entry) = p2p_upgrader(
+        signing_key,
+        config.synchrony_bound.into_duration(),
+        config.handshake_stale_after.into_duration(),
+    );
     let cfg = lookup::Config {
         namespace,
-        handshake: p2p_upgrader(
-            signing_key,
-            config.synchrony_bound.into_duration(),
-            config.handshake_stale_after.into_duration(),
-        ),
+        handshake,
         listen: config.listen_address,
         max_message_size,
         mailbox_size: config.mailbox_size,
@@ -100,12 +108,12 @@ pub(crate) async fn instantiate(
             .max_peers_per_set
             .try_into()
             .expect("a u32 always fits in usize on supported targets"),
-        handshake_timeout: config.handshake_timeout.into_duration(),
-        dial_timeout: config.dial_timeout.into_duration(),
+        handshake_timeout: NZDuration!(config.handshake_timeout.into_duration()),
+        dial_timeout: NZDuration!(config.dial_timeout.into_duration()),
         max_concurrent_handshakes: config.max_concurrent_handshakes,
         block_duration: config.time_to_unblock_byzantine_peer.into_duration(),
-        dial_frequency: config.wait_before_peers_redial.into_duration(),
-        ping_frequency: config.wait_before_peers_reping.into_duration(),
+        dial_frequency: NZDuration!(config.wait_before_peers_redial.into_duration()),
+        ping_frequency: NZDuration!(config.wait_before_peers_reping.into_duration()),
         peer_connection_cooldown: config.connection_per_peer_min_period.into_duration(),
         allowed_handshake_rate_per_ip: commonware_runtime::Quota::with_period(
             config.handshake_per_ip_min_period.into_duration(),
@@ -117,7 +125,8 @@ pub(crate) async fn instantiate(
         .ok_or_eyre("handshake per subnet min period must be non-zero")?,
     };
 
-    Ok(lookup::Network::new(context.child("network"), cfg))
+    let (network, oracle) = lookup::Network::new(context.child("network"), cfg);
+    Ok((network, oracle, entry))
 }
 
 #[cfg(test)]

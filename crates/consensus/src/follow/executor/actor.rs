@@ -27,7 +27,7 @@ use std::{
 use alloy_rpc_types_engine::{ForkchoiceState, ForkchoiceUpdateError};
 use commonware_consensus::{
     Heightable as _,
-    marshal::Update,
+    simplex::marshal::Update,
     types::{Epocher as _, FixedEpocher, Height},
 };
 use commonware_runtime::{Clock, ContextCell, FutureExt as _, Handle, Pacer, Spawner, spawn_cell};
