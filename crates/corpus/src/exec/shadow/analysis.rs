@@ -101,15 +101,22 @@ impl Report {
             *report.expected.entry(rule.id).or_default() += 1;
         }
         let base_fee = block.header().base_fee_per_gas();
-        let context = |boundary| Context {
-            boundary,
-            evidence,
-            watched,
-            base_fee,
-            tx: match boundary {
-                Boundary::Transaction(index) => block.body().transactions.get(index),
-                _ => None,
-            },
+        let context = |boundary| {
+            let (tx, sender) = match boundary {
+                Boundary::Transaction(index) => (
+                    block.body().transactions.get(index),
+                    block.senders().get(index).copied(),
+                ),
+                _ => (None, None),
+            };
+            Context {
+                boundary,
+                evidence,
+                watched,
+                base_fee,
+                tx,
+                sender,
+            }
         };
         if let Some(Arms { real, shadow }) = &evidence.pre_block {
             report.record_state_diffs(&context(Boundary::PreBlock), real, shadow, rules);

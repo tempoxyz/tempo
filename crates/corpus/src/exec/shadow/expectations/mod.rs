@@ -71,46 +71,31 @@ impl Expectation {
                     (TransactionStatus::Success, TransactionStatus::Revert) => shadow,
                     _ => return None,
                 };
+                if field.name == "receipt_logs" {
+                    return (failed.receipt_log_count == 1
+                        && ctx.verified_fee_transfers(real, shadow).is_some())
+                    .then_some(());
+                }
+                let address = field.address?;
+                if field.name == "nonce" && address == ctx.sender? {
+                    return None;
+                }
+                let account = failed.changes.account(address);
                 return match field.name {
-                    "receipt_logs" => (failed.receipt_log_count == 1
-                        && failed.fee_normalized.is_some())
-                    .then_some(()),
-                    "existence" => failed
-                        .changes
-                        .account(field.address?)
+                    "existence" => account
                         .0
                         .is_none_or(|account| account.before.is_some() == account.after.is_some())
                         .then_some(()),
-                    "balance" => failed
-                        .changes
-                        .account(field.address?)
-                        .info(|info| info.balance)
-                        .is_none()
-                        .then_some(()),
-                    "nonce" => failed
-                        .changes
-                        .account(field.address?)
-                        .info(|info| info.nonce)
-                        .is_none()
-                        .then_some(()),
-                    "code" => failed
-                        .changes
-                        .account(field.address?)
-                        .info(|info| info.code_hash)
-                        .is_none()
-                        .then_some(()),
-                    "storage_reset" => failed
-                        .changes
-                        .account(field.address?)
+                    "balance" => account.info(|info| info.balance).is_none().then_some(()),
+                    "nonce" => account.info(|info| info.nonce).is_none().then_some(()),
+                    "code" => account.info(|info| info.code_hash).is_none().then_some(()),
+                    "storage_reset" => account
                         .0
                         .is_none_or(|account| !account.storage_reset)
                         .then_some(()),
-                    "storage" => {
-                        let account = failed.changes.account(field.address?);
-                        (account.0.is_none_or(|account| !account.storage_reset)
-                            && account.storage(field.slot?).is_none())
-                        .then_some(())
-                    }
+                    "storage" => (account.0.is_none_or(|account| !account.storage_reset)
+                        && account.storage(field.slot?).is_none())
+                    .then_some(()),
                     _ => None,
                 };
             }
@@ -179,6 +164,7 @@ pub(crate) struct Context<'a> {
     pub watched: &'a BTreeMap<Address, ReplayOutcome>,
     pub base_fee: Option<u64>,
     pub tx: Option<&'a TempoTxEnvelope>,
+    pub sender: Option<Address>,
 }
 
 impl Context<'_> {
@@ -193,22 +179,25 @@ impl Context<'_> {
         Some((&arms.real, &arms.shadow))
     }
 
-    /// The fee transfer, if its hook charge matches gas and its receipt log is valid.
-    fn verified_fee_transfer<'a>(&self, observed: &'a ObservedTx) -> Option<PostTxFee<'a>> {
-        let fee = post_tx_fee(&observed.actions)?;
+    /// Returns both fee transfers when each hook charge matches gas and its receipt log is valid.
+    fn verified_fee_transfers<'a>(
+        &self,
+        real: &'a ObservedTx,
+        shadow: &'a ObservedTx,
+    ) -> Option<(PostTxFee<'a>, PostTxFee<'a>)> {
+        let (real_fee, shadow_fee) = (post_tx_fee(&real.actions)?, post_tx_fee(&shadow.actions)?);
         let price = self.tx?.effective_gas_price(self.base_fee);
-        (observed.fee_normalized.is_some()
-            && fee.charged == calc_gas_balance_spending(observed.charged_gas, price))
-        .then_some(fee)
+        (real.fee_normalized.is_some()
+            && real_fee.charged == calc_gas_balance_spending(real.charged_gas, price)
+            && shadow.fee_normalized.is_some()
+            && shadow_fee.charged == calc_gas_balance_spending(shadow.charged_gas, price))
+        .then_some((real_fee, shadow_fee))
     }
 
     /// Returns normalized log hashes only when both fee transfers match gas and share an index.
     pub(super) fn verified_fee_log_hashes(&self) -> Option<(B256, B256)> {
         let (real, shadow) = self.observed_txs()?;
-        let (real_fee, shadow_fee) = (
-            self.verified_fee_transfer(real)?,
-            self.verified_fee_transfer(shadow)?,
-        );
+        let (real_fee, shadow_fee) = self.verified_fee_transfers(real, shadow)?;
         (real_fee.log == shadow_fee.log).then_some((real.fee_normalized?, shadow.fee_normalized?))
     }
 }
@@ -270,10 +259,7 @@ static FEE_STATE: Expectation = Expectation {
         }
         let (address, slot) = (field.address?, field.slot?);
         let (real, shadow) = ctx.observed_txs()?;
-        let (real_fee, shadow_fee) = (
-            ctx.verified_fee_transfer(real)?,
-            ctx.verified_fee_transfer(shadow)?,
-        );
+        let (real_fee, shadow_fee) = ctx.verified_fee_transfers(real, shadow)?;
         if (real_fee.token, real_fee.payer, real_fee.max)
             != (shadow_fee.token, shadow_fee.payer, shadow_fee.max)
         {
@@ -470,7 +456,9 @@ mod tests {
         exec::db::Keys,
         types::{Change, Delta},
     };
+    use alloy_consensus::transaction::SignerRecoverable as _;
     use alloy_primitives::{Address, Bytes, KECCAK256_EMPTY, Signature, address};
+    use alloy_sol_types::SolEvent as _;
     use evm2::evm::AccountInfo;
     use tempo_contracts::{
         precompiles::ZONE_VERIFIER_ADDRESS,
@@ -511,6 +499,7 @@ mod tests {
             watched: &BTreeMap::new(),
             base_fee: None,
             tx: None,
+            sender: None,
         };
         rule.accepts(&ctx, field).is_some()
     }
@@ -887,6 +876,7 @@ mod tests {
             watched: &BTreeMap::new(),
             base_fee: Some(0),
             tx: Some(&tx),
+            sender: None,
         };
         let field = Field {
             name: "storage",
@@ -956,6 +946,7 @@ mod tests {
             watched: &BTreeMap::new(),
             base_fee: None,
             tx: Some(tx),
+            sender: tx.recover_signer().ok(),
         };
         expectation.accepts(&context, field).is_some()
     }
@@ -1126,77 +1117,115 @@ mod tests {
     }
 
     #[test]
-    fn transaction_result_expectation_attributes_only_success_arm_state_changes() {
+    fn transaction_result_expectation_keeps_sender_nonce_differences_unexplained() {
+        let (expectation, mut evidence, tx) = transaction_result_fixture();
+        let sender = tx.recover_signer().unwrap();
+        if let TxEvidence::Differs(arms) = &mut evidence.txs[0] {
+            arms.real.changes = changes(
+                sender,
+                AccountChange {
+                    before: Some(AccountInfo {
+                        nonce: 7,
+                        ..Default::default()
+                    }),
+                    after: Some(AccountInfo {
+                        nonce: 8,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(!accepts_transaction_result_rule(
+            &expectation,
+            &evidence,
+            Boundary::Transaction(0),
+            &tx,
+            &Field {
+                name: "nonce",
+                address: Some(sender),
+                slot: None,
+                fee_associated: false,
+            }
+        ));
+    }
+
+    #[test]
+    fn transaction_result_expectation_attributes_non_sender_nonce_differences() {
         let (expectation, mut evidence, tx) = transaction_result_fixture();
         let address = Address::repeat_byte(7);
         if let TxEvidence::Differs(arms) = &mut evidence.txs[0] {
             arms.real.changes = changes(
                 address,
                 AccountChange {
-                    before: Some(AccountInfo::default()),
+                    before: Some(AccountInfo {
+                        nonce: 7,
+                        ..Default::default()
+                    }),
                     after: Some(AccountInfo {
-                        balance: U256::ONE,
+                        nonce: 8,
                         ..Default::default()
                     }),
                     ..Default::default()
                 },
             );
         }
-        let field = Field {
-            name: "balance",
-            address: Some(address),
-            slot: None,
-            fee_associated: false,
-        };
         assert!(accepts_transaction_result_rule(
             &expectation,
             &evidence,
             Boundary::Transaction(0),
             &tx,
-            &field
-        ));
-        shadow(&mut evidence).changes = changes(
-            address,
-            AccountChange {
-                before: Some(AccountInfo::default()),
-                after: Some(AccountInfo {
-                    balance: U256::from(2),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        );
-        assert!(!accepts_transaction_result_rule(
-            &expectation,
-            &evidence,
-            Boundary::Transaction(0),
-            &tx,
-            &field
+            &Field {
+                name: "nonce",
+                address: Some(address),
+                slot: None,
+                fee_associated: false,
+            }
         ));
     }
 
-    #[test]
-    fn transaction_result_expectation_attributes_success_arm_effects_in_either_order() {
+    #[test_case(false)]
+    #[test_case(true)]
+    fn transaction_result_expectation_only_attributes_success_arm_state_changes(
+        canonical_reverts: bool,
+    ) {
         let (mut expectation, mut evidence, tx) = transaction_result_fixture();
         if let Check::TransactionResult(expected) = &mut expectation.check {
-            expected.canonical.status = TransactionStatus::Revert;
-            expected.shadow.status = TransactionStatus::Success;
+            expected.canonical.status = if canonical_reverts {
+                TransactionStatus::Revert
+            } else {
+                TransactionStatus::Success
+            };
+            expected.shadow.status = if canonical_reverts {
+                TransactionStatus::Success
+            } else {
+                TransactionStatus::Revert
+            };
         }
         let address = Address::repeat_byte(7);
-        if let TxEvidence::Differs(arms) = &mut evidence.txs[0] {
-            arms.real.outcome = (1, "Revert".into());
-            arms.shadow.outcome = (0, "Success".into());
-            arms.shadow.changes = changes(
+        let balance_change = |balance| {
+            changes(
                 address,
                 AccountChange {
                     before: Some(AccountInfo::default()),
                     after: Some(AccountInfo {
-                        balance: U256::ONE,
+                        balance,
                         ..Default::default()
                     }),
                     ..Default::default()
                 },
-            );
+            )
+        };
+        if canonical_reverts {
+            if let TxEvidence::Differs(arms) = &mut evidence.txs[0] {
+                arms.real.outcome = (1, "Revert".into());
+                arms.shadow.outcome = (0, "Success".into());
+                arms.shadow.changes = balance_change(U256::ONE);
+            }
+        } else {
+            if let TxEvidence::Differs(arms) = &mut evidence.txs[0] {
+                arms.real.changes = balance_change(U256::ONE);
+            }
         }
         let field = Field {
             name: "balance",
@@ -1212,17 +1241,11 @@ mod tests {
             &field
         ));
         if let TxEvidence::Differs(arms) = &mut evidence.txs[0] {
-            arms.real.changes = changes(
-                address,
-                AccountChange {
-                    before: Some(AccountInfo::default()),
-                    after: Some(AccountInfo {
-                        balance: U256::from(2),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            );
+            if canonical_reverts {
+                arms.real.changes = balance_change(U256::from(2));
+            } else {
+                arms.shadow.changes = balance_change(U256::from(2));
+            }
         }
         assert!(!accepts_transaction_result_rule(
             &expectation,
@@ -1234,16 +1257,63 @@ mod tests {
     }
 
     #[test_case(0, false => false)]
-    #[test_case(1, true => true)]
     #[test_case(1, false => false)]
     #[test_case(2, true => false)]
-    fn transaction_result_expectation_only_attributes_verified_revert_logs(
+    fn transaction_result_expectation_rejects_missing_or_extra_revert_logs(
         count: usize,
-        fee_verified: bool,
+        has_normalized_fee: bool,
     ) -> bool {
         let (expectation, mut evidence, tx) = transaction_result_fixture();
         shadow(&mut evidence).receipt_log_count = count;
-        shadow(&mut evidence).fee_normalized = fee_verified.then_some(B256::ZERO);
+        shadow(&mut evidence).fee_normalized = has_normalized_fee.then_some(B256::ZERO);
+        accepts_transaction_result_rule(
+            &expectation,
+            &evidence,
+            Boundary::Transaction(0),
+            &tx,
+            &Field {
+                name: "receipt_logs",
+                address: None,
+                slot: None,
+                fee_associated: false,
+            },
+        )
+    }
+
+    #[test_case(true => true)]
+    #[test_case(false => false)]
+    fn transaction_result_expectation_requires_gas_verified_revert_fee_log(
+        fee_matches_gas: bool,
+    ) -> bool {
+        let (expectation, mut evidence, tx) = transaction_result_fixture();
+        let price = tx.effective_gas_price(None);
+        let real_amount = calc_gas_balance_spending(21_000, price);
+        let shadow_amount =
+            calc_gas_balance_spending(if fee_matches_gas { 21_200 } else { 21_000 }, price);
+        let fee_log = |amount| alloy_primitives::Log {
+            address: Address::ZERO,
+            data: tempo_contracts::precompiles::ITIP20::Transfer {
+                from: Address::ZERO,
+                to: tempo_contracts::precompiles::TIP_FEE_MANAGER_ADDRESS,
+                amount,
+            }
+            .encode_log_data(),
+        };
+        let (real_logs, shadow_logs) = (
+            vec![alloy_primitives::Log::empty(), fee_log(real_amount)],
+            vec![fee_log(shadow_amount)],
+        );
+        let (real_actions, shadow_actions) = (post_fee(real_amount, 1), post_fee(shadow_amount, 0));
+        let TxEvidence::Differs(arms) = &mut evidence.txs[0] else {
+            unreachable!("fixture creates differing arms");
+        };
+        arms.real.receipt_log_count = real_logs.len();
+        arms.shadow.receipt_log_count = shadow_logs.len();
+        arms.real.fee_normalized = super::super::normalized_fee_transfer(&real_logs, &real_actions);
+        arms.shadow.fee_normalized =
+            super::super::normalized_fee_transfer(&shadow_logs, &shadow_actions);
+        arms.real.actions = real_actions;
+        arms.shadow.actions = shadow_actions;
         accepts_transaction_result_rule(
             &expectation,
             &evidence,
