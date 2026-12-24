@@ -267,7 +267,7 @@ jobs:
         run: cargo nextest run --profile ci --workspace --exclude tempo-nitro-attestation-fuzz --lib --bins --tests -E 'not (package(tempo-e2e) | (package(tempo-node) & binary(it) & test(/test_matrices_(testnet|devnet)/)))' --partition count:${{ matrix.partition }}/2
 
   e2e:
-    name: e2e (${{ matrix.partition }}/4)
+    name: e2e (${{ matrix.partition }}/2)
     needs: changes
     if: needs.changes.outputs.node == 'true'
     runs-on: runs-on=${{ github.run_id }}-e2e-${{ github.run_attempt }}-${{ strategy.job-index }}/runner=32cpu-linux-x64/family=m8i/volume=200gb:gp3:250mbs:8000iops/extras=s3-cache
@@ -278,7 +278,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3, 4]
+        partition: [1, 2]
     env:
       CARGO_INCREMENTAL: "0"
       SCCACHE_GHA_ENABLED: "true"
@@ -326,9 +326,9 @@ jobs:
         continue-on-error: true
         run: uv run --no-project python -m unittest discover -s .github/scripts -p 'test_warn_flaky_e2e.py'
       - name: Build e2e tests
-        run: cargo nextest run --profile ci -p tempo-e2e --partition slice:${{ matrix.partition }}/4 --no-run
+        run: cargo nextest run --profile ci -p tempo-e2e --partition slice:${{ matrix.partition }}/2 --no-run
       - name: Run e2e tests
-        run: cargo nextest run --profile ci -p tempo-e2e --partition slice:${{ matrix.partition }}/4
+        run: cargo nextest run --profile ci -p tempo-e2e --partition slice:${{ matrix.partition }}/2
       - name: Warn about flaky e2e tests
         if: ${{ !cancelled() }}
         continue-on-error: true
