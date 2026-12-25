@@ -167,13 +167,12 @@ pub(crate) struct TransactionResultExpectation {
     calls: Vec<CallExpectation>,
 }
 
-/// The result expected on each arm for a call.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CallExpectation {
     #[serde(default, deserialize_with = "opt_selector")]
     selector: Option<[u8; 4]>,
-    /// Explains the expectation to reviewers.
+    /// For reviewers only.
     #[serde(default, rename = "desc")]
     _desc: Option<String>,
     canonical: CallResult,
@@ -238,9 +237,8 @@ impl<'de> Deserialize<'de> for TransactionTarget {
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum CallResult {
-    /// Succeeds with empty output.
     Success,
-    /// Reverts with exactly this error selector, or with empty output if `null`.
+    /// `None` means empty output.
     Revert(#[serde(deserialize_with = "opt_selector")] Option<[u8; 4]>),
 }
 
@@ -1012,7 +1010,6 @@ mod tests {
             assert!(!check(&reverts, bad_ev, bad_tx, tx0, outcome));
         }
 
-        // Each call accepts only its own error.
         let submit = signed_tx(vec![call(portal_address(1), &ZONE_PORTAL_SUBMIT_BATCH)]);
         let invalid_proof = keccak256(ZONE_PORTAL_INVALID_PROOF);
         for (output, accepted) in [
@@ -1024,7 +1021,7 @@ mod tests {
             assert_eq!(check(&reverts, &ev, &submit, tx0, outcome), accepted);
         }
 
-        // Address target with omitted selector, where only the candidate succeeds.
+        // Address target with omitted selector.
         let json = r#"[{"id":"a","fork":"T15","kind":"transaction-result","target":"ZONE_PORTAL_IMPL_ADDRESS","calls":[{"canonical":{"revert":null},"candidate":"success"}]}]"#;
         let addr_rule = &parse(TempoHardfork::T15, json).unwrap().0[0].1;
         let success_ev = make_ev(false, "Revert", [None, None], [KECCAK256_EMPTY; 2]);
