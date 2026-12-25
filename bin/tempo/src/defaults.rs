@@ -282,6 +282,8 @@ fn init_discovery_defaults() {
 
 fn init_rpc_defaults() {
     DefaultRpcServerArgs::default()
+        // TIP-1016 deployments can exceed Reth's default RPC gas cap in state gas alone.
+        .with_rpc_gas_cap(u64::from(u32::MAX))
         .with_gas_price_oracle(GasPriceOracleArgs {
             // Include zero-tip transactions regardless of the Reth SDK defaults.
             ignore_price: 0,
