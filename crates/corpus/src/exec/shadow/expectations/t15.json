@@ -37,10 +37,13 @@
     "expected": "revert"
   },
   {
-    "id": "t15.zone-settlement-uncaptured",
+    "id": "t15.settlement-invalid-proof",
     "fork": "T15",
-    "kind": "ignore-uncaptured",
-    "selector": "ZONE_PORTAL_SUBMIT_BATCH"
+    "kind": "transaction-result",
+    "target": "ZONE_PORTAL_PROXY_RUNTIME",
+    "selector": "ZONE_PORTAL_SUBMIT_BATCH",
+    "error": "ZONE_PORTAL_INVALID_PROOF",
+    "expected": "revert"
   },
   {
     "id": "t15.boundary-dkg-outcome-check",

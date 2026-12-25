@@ -34,7 +34,6 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
 };
-use tempo_chainspec::zone_verifier::PcrPolicy;
 use tempo_evm::{ExecutorState, TempoBlockExecutor, TempoEvmConfig};
 use tempo_precompiles::storage::StorageAction;
 use tempo_primitives::{Block, TempoPrimitives, TempoTxEnvelope};
@@ -244,18 +243,16 @@ pub fn run_standalone<E: Evm>(
     Ok(standalone::<E>(executor, block, ordinal, index, before)?.0)
 }
 
-/// [`run_standalone`] on Tempo L1 with zone proofs checked against `pcrs`, also returning the storage
-/// actions the transaction's precompiles took.
+/// [`run_standalone`] on Tempo L1, also returning the storage actions the transaction's precompiles
+/// took.
 pub fn run_standalone_recording(
     config: &TempoEvmConfig,
     block: &RecoveredBlock<Block>,
     db: impl Database,
     index: usize,
     record: &Transaction,
-    pcrs: Arc<PcrPolicy>,
 ) -> eyre::Result<(Transaction, Vec<StorageAction>)> {
-    let mut executor = executor(config, db, block, true)?;
-    executor.evm_mut().ext_mut().zone_verifier_pcrs = pcrs;
+    let executor = executor(config, db, block, true)?;
     standalone::<TempoEvmConfig>(executor, block, record.ordinal, index, &record.before)
 }
 

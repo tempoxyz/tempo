@@ -43,10 +43,6 @@ setup survives unless a canonical transaction writes the same field, and no cand
 result carries into a later transaction. The candidate's post-block changes run on the candidate
 view from the executor state the last transaction left.
 
-Both sides check zone proofs against the prover PCRs approved at the block's canonical hardfork,
-because historical proofs come from that fork's prover image. Replay therefore does not test the
-candidate's own PCRs.
-
 Nothing is persisted, and every block starts from its own recorded pre-state. Replay executes
 only canonical transactions; it does not generate candidate-only transactions.
 
@@ -104,15 +100,12 @@ provenance alone never accepts a difference.
 A `transaction-result` rule matches a single-call transaction by `target` (a named address or a
 runtime constant matching the target's deployed code hash on both arms), optional 4-byte
 `selector`, `expected` candidate outcome (`revert` or `success`), `Revert` stop reason on the
-failed arm, and empty outputs on both arms. It leaves `fee_associated` differences to
+failed arm, and empty outputs on both arms, or the optional `error` selector as the failed arm's
+output. It leaves `fee_associated` differences to
 `fee.post-tx-state` and accepts all other non-execution differences on the matched transaction.
 Adding one assumes EVM revert rollback holds on the failed arm and that the author has reviewed the
 matched historical traffic: leaked non-fee logs/writes or pre-call differences on a matched
 transaction are not flagged separately.
-
-An `ignore-uncaptured` rule counts a transaction as expected instead of incomplete when the
-candidate reads state the corpus lacks and every call goes to a zone portal with the rule's
-`selector`. The transaction's effects are not compared. Reverts and other failures remain findings.
 
 ## Adding an expectation
 

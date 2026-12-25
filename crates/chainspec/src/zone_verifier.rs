@@ -72,15 +72,6 @@ impl PcrPolicy {
             .map(|entry| entry.pcrs)
     }
 
-    /// Returns a policy that accepts the measurements of [`Self::at`] `hardfork` under every hardfork.
-    pub fn pinned_at(&self, hardfork: TempoHardfork) -> Self {
-        let entry = self.at(hardfork).map(|pcrs| Entry {
-            fork: TempoHardfork::Genesis,
-            pcrs,
-        });
-        Self(entry.into_iter().collect())
-    }
-
     fn from_raw(entries: Vec<RawEntry>) -> Result<Self, PolicyError> {
         if entries.is_empty() {
             return Err(PolicyError::Empty);
@@ -204,10 +195,6 @@ mod tests {
         assert_eq!(policy.at(TempoHardfork::T12), None);
         assert_eq!(policy.at(TempoHardfork::T13), Some(pcrs(0x11)));
         assert_eq!(policy.at(TempoHardfork::T14), Some(pcrs(0x22)));
-        for fork in [TempoHardfork::T12, TempoHardfork::T13, TempoHardfork::T14] {
-            let pinned = policy.pinned_at(fork);
-            assert_eq!(pinned.at(TempoHardfork::T14), policy.at(fork));
-        }
     }
 
     #[test_case(json!([{"hardfork": "T14", "nitroV1": image("11")}]), MAINNET_CHAIN_ID => matches Err(PolicyError::BuiltInChain(MAINNET_CHAIN_ID)))]

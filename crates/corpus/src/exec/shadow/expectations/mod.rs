@@ -11,7 +11,7 @@ use super::{
 use crate::types::{OUTCOME_STATUS_FAILED, OUTCOME_STATUS_SUCCESS};
 use alloy_consensus::Transaction as _;
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, TxKind, keccak256};
-use alloy_sol_types::SolCall as _;
+use alloy_sol_types::{SolCall as _, SolError as _};
 use eyre::{OptionExt as _, WrapErr as _};
 use serde::{
     Deserialize, Deserializer,
@@ -23,20 +23,19 @@ use tempo_contracts::{
     precompiles::ZONE_PORTAL_IMPL_ADDRESS,
     zones::{
         LegacyZonePortal, T13_ZONE_PORTAL_RUNTIME, T14_ZONE_PORTAL_RUNTIME,
-        T15_ZONE_PORTAL_RUNTIME, submitBatchCall,
+        T15_ZONE_PORTAL_RUNTIME, ZonePortal, submitBatchCall,
     },
 };
 use tempo_precompiles::{
     storage::StorageAction, tip_fee_manager::amm::compute_amount_out,
     zone_factory::ZONE_PORTAL_PROXY_RUNTIME,
 };
-use tempo_primitives::{
-    TempoAddressExt as _, TempoTxEnvelope, transaction::calc_gas_balance_spending,
-};
+use tempo_primitives::{TempoTxEnvelope, transaction::calc_gas_balance_spending};
 
 const LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS: [u8; 4] =
     LegacyZonePortal::processWithdrawalsCall::SELECTOR;
 const ZONE_PORTAL_SUBMIT_BATCH: [u8; 4] = submitBatchCall::SELECTOR;
+const ZONE_PORTAL_INVALID_PROOF: [u8; 4] = ZonePortal::InvalidProof::SELECTOR;
 
 #[derive(Debug)]
 pub(crate) struct Expectation {
@@ -50,7 +49,7 @@ impl Expectation {
         let upgrades = match &self.check {
             Check::Fn(check) => return check(ctx, field),
             Check::TransactionResult(expected) => return expected.accepts(ctx, field),
-            Check::SkipHeaderChecks | Check::IgnoreUncaptured(_) => return None,
+            Check::SkipHeaderChecks => return None,
             Check::RuntimeUpgrade(upgrades) => upgrades,
         };
         if ctx.boundary != Boundary::PreBlock
@@ -81,16 +80,6 @@ impl Expectation {
             && after == upgrade.to)
             .then_some(())
     }
-
-    /// Whether `tx` may read state the corpus did not capture without being compared.
-    pub(super) fn ignores_uncaptured(&self, tx: &TempoTxEnvelope) -> bool {
-        let Check::IgnoreUncaptured(selector) = &self.check else {
-            return false;
-        };
-        tx.calls().all(|(to, input)| {
-            to.to().is_some_and(|to| to.zone_portal_id().is_some()) && input.starts_with(selector)
-        })
-    }
 }
 
 #[derive(Debug)]
@@ -104,8 +93,6 @@ pub(crate) enum Check {
     /// The candidate skips the header checks the rule's fork introduces, which read state blocks
     /// of earlier forks never read. Explains no field difference.
     SkipHeaderChecks,
-    /// Zone portal calls with this selector whose uncaptured reads count as expected.
-    IgnoreUncaptured([u8; 4]),
 }
 
 /// A code change the candidate's pre-block setup makes to `address`.
@@ -169,7 +156,7 @@ impl Context<'_> {
     }
 }
 
-/// A configured candidate outcome on a single call with empty outputs.
+/// A configured candidate outcome on a single call with empty outputs, except for a revert `error`.
 ///
 /// Assumes EVM revert rollback holds on the failed arm and the author reviewed matched historical
 /// traffic: leaves `fee_associated` differences to `fee.post-tx-state` and accepts all other
@@ -178,6 +165,7 @@ impl Context<'_> {
 pub(crate) struct TransactionResultExpectation {
     target: TransactionTarget,
     selector: Option<[u8; 4]>,
+    error: Option<[u8; 4]>,
     expected: ExpectedOutcome,
 }
 
@@ -202,9 +190,9 @@ impl TransactionResultExpectation {
             && succeeded.outcome.0 == OUTCOME_STATUS_SUCCESS
             && failed.outcome.0 == OUTCOME_STATUS_FAILED
             && failed.outcome.1 == "Revert"
-            && real.output_hash == KECCAK256_EMPTY
-            && shadow.output_hash == KECCAK256_EMPTY)
-            .then_some(())
+            && succeeded.output_hash == KECCAK256_EMPTY
+            && failed.output_hash == self.error.map_or(KECCAK256_EMPTY, keccak256))
+        .then_some(())
     }
 }
 
@@ -354,6 +342,7 @@ fn parse(candidate: TempoHardfork, json: &'static str) -> eyre::Result<Rules> {
                 fork,
                 target,
                 selector,
+                error,
                 expected,
             } => (
                 id,
@@ -361,13 +350,11 @@ fn parse(candidate: TempoHardfork, json: &'static str) -> eyre::Result<Rules> {
                 Check::TransactionResult(TransactionResultExpectation {
                     target,
                     selector,
+                    error,
                     expected,
                 }),
             ),
             Rule::SkipHeaderChecks { id, fork } => (id, fork, Check::SkipHeaderChecks),
-            Rule::IgnoreUncaptured { id, fork, selector } => {
-                (id, fork, Check::IgnoreUncaptured(selector))
-            }
         };
         eyre::ensure!(ids.insert(id), "duplicate expectation {id}");
         eyre::ensure!(
@@ -395,17 +382,13 @@ enum Rule<'a> {
         target: TransactionTarget,
         #[serde(default, deserialize_with = "opt_selector")]
         selector: Option<[u8; 4]>,
+        #[serde(default, deserialize_with = "opt_selector")]
+        error: Option<[u8; 4]>,
         expected: ExpectedOutcome,
     },
     SkipHeaderChecks {
         id: &'a str,
         fork: TempoHardfork,
-    },
-    IgnoreUncaptured {
-        id: &'a str,
-        fork: TempoHardfork,
-        #[serde(deserialize_with = "selector")]
-        selector: [u8; 4],
     },
 }
 
@@ -439,6 +422,7 @@ fn opt_selector<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<[u8
 named_constants!(selector -> [u8; 4] = std::convert::identity {
     LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS,
     ZONE_PORTAL_SUBMIT_BATCH,
+    ZONE_PORTAL_INVALID_PROOF,
 });
 
 named_constants!(address -> Address = Address::from { ZONE_PORTAL_IMPL_ADDRESS });
@@ -607,7 +591,7 @@ mod tests {
             fee_recipient,
             t15,
             transaction_result,
-            settlement,
+            invalid_proof,
             dkg_outcome,
         ] = [
             FEE_STATE.id,
@@ -615,14 +599,14 @@ mod tests {
             "t14.proposer-fee-recipient-check",
             "t15.zone-runtime-upgrade",
             "t15.legacy-withdrawal-selector-revert",
-            "t15.zone-settlement-uncaptured",
+            "t15.settlement-invalid-proof",
             "t15.boundary-dkg-outcome-check",
         ];
         assert_eq!(ids(T13, T14), [fee, t14, fee_recipient]);
         assert_eq!(ids(T14, T14), [fee]);
         assert_eq!(
             ids(T14, T15),
-            [fee, t15, transaction_result, settlement, dkg_outcome]
+            [fee, t15, transaction_result, invalid_proof, dkg_outcome]
         );
         assert_eq!(
             ids(T13, T15),
@@ -632,7 +616,7 @@ mod tests {
                 fee_recipient,
                 t15,
                 transaction_result,
-                settlement,
+                invalid_proof,
                 dkg_outcome
             ]
         );
@@ -669,7 +653,7 @@ mod tests {
     #[test_case(&[("a", "T14", &[PORTAL])], Some((r#""to""#, r#""extra": 1, "to""#)) => "unknown field `extra`, expected one of `address`, `from`, `to` at line 1 column 167")]
     #[test_case(&[("a", "T14", &[PORTAL])], Some((r#""kind""#, r#""extra": 1, "kind""#)) => "unknown field `extra`, expected one of `id`, `fork`, `accounts` at line 1 column 167")]
     #[test_case(&[("a", "T14", &[PORTAL])], Some(("runtime-upgrade", "skip-header-checks")) => "unknown field `accounts`, expected `id` or `fork` at line 1 column 158")]
-    #[test_case(&[("a", "T14", &[PORTAL])], Some(("runtime-upgrade", "storage")) => "unknown variant `storage`, expected one of `runtime-upgrade`, `transaction-result`, `skip-header-checks`, `ignore-uncaptured` at line 1 column 45")]
+    #[test_case(&[("a", "T14", &[PORTAL])], Some(("runtime-upgrade", "storage")) => "unknown variant `storage`, expected one of `runtime-upgrade`, `transaction-result`, `skip-header-checks` at line 1 column 45")]
     fn invalid_rule_file(rules: &[(&str, &str, &[&str])], edit: Option<(&str, &str)>) -> String {
         let rules = rules.iter().map(|(id, fork, addresses)| {
             let accounts = addresses.iter().map(|address| {
@@ -1029,6 +1013,19 @@ mod tests {
             assert!(!check(&legacy, bad_ev, bad_tx, tx0, outcome));
         }
 
+        // A rule with an error accepts only that revert output.
+        let settlement = rule("t15.settlement-invalid-proof");
+        let submit = signed_tx(vec![call(portal_address(1), &ZONE_PORTAL_SUBMIT_BATCH)]);
+        let invalid_proof = keccak256(ZONE_PORTAL_INVALID_PROOF);
+        for (output, accepted) in [
+            (invalid_proof, true),
+            (non_empty, false),
+            (KECCAK256_EMPTY, false),
+        ] {
+            let ev = make_ev(true, "Revert", [proxy, proxy], [KECCAK256_EMPTY, output]);
+            assert_eq!(check(&settlement, &ev, &submit, tx0, outcome), accepted);
+        }
+
         // Address target with omitted selector and expected=success.
         let json = r#"[{"id":"a","fork":"T15","kind":"transaction-result","target":"ZONE_PORTAL_IMPL_ADDRESS","expected":"success"}]"#;
         let addr_rule = &parse(TempoHardfork::T15, json).unwrap().0[0].1;
@@ -1119,39 +1116,6 @@ mod tests {
         let report = Report::analyze(&evidence, &[], &block(2), &BTreeMap::new());
         assert_eq!(report.boundaries_not_evaluated, 4);
         assert_eq!(report.outcome(&evidence), ReplayOutcome::Inconclusive);
-    }
-
-    #[test]
-    fn ignores_uncaptured_reads_of_settlement_calls_only() {
-        let ignore = rule("t15.zone-settlement-uncaptured");
-        let outcome = |to, selector: [u8; 4], error| {
-            let mut evidence = evidence(1);
-            evidence.txs[0] = TxEvidence::Failed(error);
-            evidence.touched.insert(0, [to].into());
-            let tx = signed_tx(vec![Call::new(to, Bytes::copy_from_slice(&selector))]);
-            let mut block = Block::default();
-            block.body.transactions.push(tx);
-            let block = RecoveredBlock::new_unhashed(block, vec![Address::ZERO]);
-            let (report, outcome, verdicts) = watch(&evidence, &[&ignore], &block, [to]);
-            assert_eq!(report.outcome(&evidence), outcome);
-            assert_eq!(verdicts, [outcome]);
-            outcome
-        };
-        let (portal, submit) = (portal_address(1), ZONE_PORTAL_SUBMIT_BATCH);
-        assert_eq!(
-            outcome(portal, submit, missing_account()),
-            ReplayOutcome::Expected
-        );
-        for (to, selector) in [(portal, [0; 4]), (Address::ZERO, submit)] {
-            assert_eq!(
-                outcome(to, selector, missing_account()),
-                ReplayOutcome::Inconclusive
-            );
-        }
-        assert_eq!(
-            outcome(portal, submit, eyre::eyre!("rejected")),
-            ReplayOutcome::Findings
-        );
     }
 
     #[test_case(missing_account() => ReplayOutcome::Inconclusive)]
