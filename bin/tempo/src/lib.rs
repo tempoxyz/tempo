@@ -69,11 +69,7 @@ use reth_cli_runner::{CliRunner, CliRunnerConfig};
 use reth_ethereum::{chainspec::EthChainSpec as _, cli::Commands};
 use reth_network_api::Peers;
 use reth_node_builder::{NodeHandle, WithLaunchContext};
-use std::{
-    sync::Arc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, thread, time::Duration};
 use tempo_chainspec::spec::{DEV, TempoChainSpec};
 use tempo_consensus::{
     feed as consensus_feed, readiness::Readiness, run_consensus_stack, run_follow_stack,
@@ -422,12 +418,11 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
             let mut metrics_server = tempo_consensus::metrics::install(
                 ctx.child("metrics"),
                 args.consensus.metrics_address,
-                Readiness {
-                    execution_node: node.clone(),
-                    feed_state: cl_feed_state_clone.clone(),
-                    requires_progress: args.follow.is_none(),
-                    started_at: Instant::now(),
-                },
+                Readiness::new(
+                    node.clone(),
+                    cl_feed_state_clone.clone(),
+                    args.follow.is_none(),
+                ),
             )
             .fuse();
 

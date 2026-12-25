@@ -111,6 +111,8 @@ struct StubClientInner {
     subscription_plans: Mutex<VecDeque<SubscriptionPlan>>,
     block_reads: AtomicUsize,
     finalization_reads: AtomicUsize,
+    latest: Mutex<Option<CertifiedBlock>>,
+    latest_reads: AtomicUsize,
 }
 
 impl StubClient {
@@ -215,6 +217,14 @@ impl StubClient {
         self.inner.block_reads.load(Ordering::SeqCst)
     }
 
+    pub(super) fn set_latest(&self, block: CertifiedBlock) {
+        self.inner.latest.lock().replace(block);
+    }
+
+    pub(super) fn latest_reads(&self) -> usize {
+        self.inner.latest_reads.load(Ordering::SeqCst)
+    }
+
     pub(super) fn finalization_reads(&self) -> usize {
         self.inner.finalization_reads.load(Ordering::SeqCst)
     }
@@ -238,6 +248,12 @@ impl UpstreamClient for StubClient {
             plan.result
         }
         .boxed()
+    }
+
+    fn get_latest(&self) -> BoxFuture<'static, eyre::Result<CertifiedBlock>> {
+        self.inner.latest_reads.fetch_add(1, Ordering::SeqCst);
+        let latest = self.inner.latest.lock().clone();
+        async move { latest.ok_or_else(|| eyre::eyre!("no finalized tip")) }.boxed()
     }
 
     fn get_finalization(

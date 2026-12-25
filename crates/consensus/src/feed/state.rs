@@ -1,12 +1,14 @@
 //! Shared state for the feed module.
 
 use crate::alias::marshal;
-use alloy_consensus::BlockHeader as _;
 use alloy_primitives::hex;
 use commonware_codec::Encode;
 use commonware_consensus::types::Height;
 use parking_lot::RwLock;
-use std::sync::{Arc, OnceLock};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 use tempo_node::rpc::consensus::{
     CertifiedBlock, ConsensusFeed, ConsensusState, Event, Query, SharedEvent, types::Response,
 };
@@ -27,17 +29,24 @@ const BROADCAST_CHANNEL_SIZE: usize = 128;
 pub(super) struct FeedState {
     /// Latest finalized block.
     pub(super) latest_finalized: Option<CertifiedBlock>,
-    /// Height of the first finalized block published after startup.
-    first_finalized_height: Option<u64>,
 }
 
-/// Heights of the finalized blocks published to the feed since startup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FinalizedHeights {
-    /// The first published block. This can be the tip stored before a restart.
+/// The finalized tip as observed since startup.
+#[derive(Clone, Copy, Debug)]
+pub struct ObservedTip {
+    /// The first observed height. This can be the tip stored before a restart.
     pub first: u64,
-    /// The latest published block.
+    /// The highest observed height.
     pub latest: u64,
+    /// When the network last reported its tip. `None` if only the stored tip is known.
+    pub heard_at: Option<Instant>,
+}
+
+impl ObservedTip {
+    fn advance(&mut self, height: u64, heard_at: Option<Instant>) {
+        self.latest = self.latest.max(height);
+        self.heard_at = heard_at.or(self.heard_at);
+    }
 }
 
 /// Handle to shared feed state.
@@ -48,6 +57,8 @@ pub struct FinalizedHeights {
 #[derive(Clone)]
 pub struct FeedStateHandle {
     state: Arc<RwLock<FeedState>>,
+    /// Tracked apart from the published block, which is missing while its body is unavailable.
+    observed_tip: Arc<RwLock<Option<ObservedTip>>>,
     marshal: Arc<OnceLock<marshal::Mailbox>>,
     events_tx: broadcast::Sender<Arc<SharedEvent>>,
 }
@@ -62,8 +73,8 @@ impl FeedStateHandle {
         Self {
             state: Arc::new(RwLock::new(FeedState {
                 latest_finalized: None,
-                first_finalized_height: None,
             })),
+            observed_tip: Arc::default(),
             marshal: Arc::new(OnceLock::new()),
             events_tx,
         }
@@ -76,13 +87,7 @@ impl FeedStateHandle {
 
     /// Update the latest finalized block and broadcast it to RPC subscribers.
     pub(crate) fn publish_certified(&self, block: CertifiedBlock, seen: u64) -> usize {
-        {
-            let mut state = self.state.write();
-            state
-                .first_finalized_height
-                .get_or_insert(block.block.number());
-            state.latest_finalized = Some(block.clone());
-        }
+        self.state.write().latest_finalized = Some(block.clone());
         let subscribers = self.events_tx.receiver_count();
         let _ = self
             .events_tx
@@ -90,13 +95,35 @@ impl FeedStateHandle {
         subscribers
     }
 
-    /// Returns the finalized heights published since startup, or `None` before the first one.
-    pub fn finalized_heights(&self) -> Option<FinalizedHeights> {
-        let state = self.state.read();
-        Some(FinalizedHeights {
-            first: state.first_finalized_height?,
-            latest: state.latest_finalized.as_ref()?.block.number(),
+    /// Records a finalized tip reported by marshal. The first one can be the tip that marshal
+    /// stored before a restart, so only later ones count as heard from the network.
+    pub(super) fn observe_marshal_tip(&self, height: u64) {
+        let mut tip = self.observed_tip.write();
+        let heard_at = tip.is_some().then(Instant::now);
+        tip.get_or_insert(ObservedTip {
+            first: height,
+            latest: height,
+            heard_at,
         })
+        .advance(height, heard_at);
+    }
+
+    /// Records the finalized tip reported by a follower's upstream node.
+    pub(crate) fn observe_upstream_tip(&self, height: u64) {
+        let heard_at = Some(Instant::now());
+        self.observed_tip
+            .write()
+            .get_or_insert(ObservedTip {
+                first: height,
+                latest: height,
+                heard_at,
+            })
+            .advance(height, heard_at);
+    }
+
+    /// Returns the finalized tip observed since startup, or `None` before the first one.
+    pub fn observed_tip(&self) -> Option<ObservedTip> {
+        *self.observed_tip.read()
     }
 
     /// Get the marshal mailbox, logging if not yet set.
@@ -169,5 +196,37 @@ impl ConsensusFeed for FeedStateHandle {
 
     async fn subscribe(&self) -> Option<broadcast::Receiver<Arc<SharedEvent>>> {
         Some(self.events_tx.subscribe())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_tip_is_not_heard_from_the_network() {
+        let feed = FeedStateHandle::new();
+        assert!(feed.observed_tip().is_none());
+
+        feed.observe_marshal_tip(5);
+        let tip = feed.observed_tip().unwrap();
+        assert_eq!((tip.first, tip.latest), (5, 5));
+        assert!(tip.heard_at.is_none());
+
+        feed.observe_marshal_tip(7);
+        let tip = feed.observed_tip().unwrap();
+        assert_eq!((tip.first, tip.latest), (5, 7));
+        assert!(tip.heard_at.is_some());
+    }
+
+    #[test]
+    fn upstream_confirms_stored_tip_without_lowering_it() {
+        let feed = FeedStateHandle::new();
+        feed.observe_marshal_tip(5);
+        feed.observe_upstream_tip(4);
+
+        let tip = feed.observed_tip().unwrap();
+        assert_eq!((tip.first, tip.latest), (5, 5));
+        assert!(tip.heard_at.is_some());
     }
 }

@@ -19,7 +19,7 @@ use futures::channel::mpsc;
 use crate::alias::marshal;
 pub(crate) use actor::Actor;
 pub(crate) use ingress::Mailbox;
-pub use state::{FeedStateHandle, FinalizedHeights};
+pub use state::{FeedStateHandle, ObservedTip};
 
 /// Initialize the feed actor and mailbox.
 pub(crate) fn init<TContext: Spawner>(

@@ -9,7 +9,8 @@ use commonware_consensus::types::Height;
 use commonware_macros::test_traced;
 use commonware_runtime::{Clock as _, Runner as _, Spawner as _, Supervisor as _, deterministic};
 use futures::FutureExt as _;
-use tempo_node::rpc::consensus::Event;
+use reth_primitives_traits::SealedBlock;
+use tempo_node::rpc::consensus::{CertifiedBlock, Event};
 
 use super::actor;
 use crate::consensus::Digest;
@@ -57,6 +58,43 @@ fn forwards_subscription_events_to_reporter() {
                 seen: 11
             }]
         ));
+    });
+}
+
+#[test_traced]
+fn reports_upstream_tip_while_no_events_arrive() {
+    deterministic::Runner::default().start(|context| async move {
+        let block = SealedBlock::seal_slow(tempo_primitives::Block::default());
+        let latest = CertifiedBlock {
+            epoch: 0,
+            view: 1,
+            digest: block.hash(),
+            block: block.into(),
+            certificate: String::new(),
+        };
+        let client = StubClient::connected();
+        client.queue_subscription();
+        let connector = StubConnector::new(client.clone());
+        let reporter = StubReporter::default();
+        let (actor, _mailbox) = actor::init(context.child("upstream"), connector, no_jitter);
+        actor.start(reporter.clone());
+
+        // The upstream does not know its tip yet, so the actor keeps asking.
+        wait_until(&context, || client.latest_reads() == 1).await;
+        assert!(reporter.events().is_empty());
+        client.set_latest(latest.clone());
+
+        for polls in 1..=2 {
+            context.sleep(actor::TIP_POLL_INTERVAL).await;
+            wait_until(&context, || reporter.events().len() == polls).await;
+        }
+        assert_eq!(client.subscriptions(), 1);
+        assert!(
+            reporter
+                .events()
+                .iter()
+                .all(|event| matches!(event, Event::Finalized { block, .. } if *block == latest))
+        );
     });
 }
 

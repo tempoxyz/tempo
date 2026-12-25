@@ -1,15 +1,22 @@
 //! Readiness of a node to serve traffic, exposed as `/readyz` by [`crate::metrics::install`].
 
 use std::{
-    sync::Arc,
-    time::{Duration, Instant},
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
-use alloy_consensus::BlockHeader as _;
-use reth_network_api::NetworkInfo as _;
+use commonware_runtime::Metrics;
 use tempo_node::TempoFullNode;
+use tempo_precompiles::validator_config_v2::ValidatorConfigV2;
 
-use crate::feed::{FeedStateHandle, FinalizedHeights};
+use crate::{
+    feed::{FeedStateHandle, ObservedTip},
+    validators::{read_active_peers, read_validator_config_at_block_hash},
+};
 
 /// Blocks a validator must finalize and execute past the first finalized tip it saw after startup.
 const MIN_FINALIZED_PROGRESS: u64 = 10;
@@ -17,53 +24,94 @@ const MIN_FINALIZED_PROGRESS: u64 = 10;
 /// Blocks the execution layer may trail the finalized tip by.
 const MAX_FINALIZED_LAG: u64 = 10;
 
-/// How long a follower waits after startup for a new block to confirm its stored finalized tip.
-///
-/// Followers learn the network's tip only from new finalizations, so the wait has to end for them
-/// to become ready while the chain is halted.
-const FIRST_BLOCK_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a follower stays ready without hearing the finalized tip from the network.
+const NETWORK_TIP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Suffix of the p2p metric with one series per connected peer.
+const CONNECTED_PEERS_METRIC: &str = "_network_tracker_directory_connected";
 
 /// Decides whether a node is ready.
 ///
-/// A halted chain does not make a ready node unready: progress is measured once from startup, and
-/// the lag stops growing with the finalized tip.
-#[derive(Clone)]
+/// Every node must have executed close to the finalized tip. On top of that:
+///
+/// - A validator must once since startup have finalized new blocks and been connected to a
+///   majority of the active validators. This deliberately has no timeout: a validator that cannot
+///   finalize looks the same whether the chain is halted or the validator is broken, and
+///   reporting it ready would let a rolling update continue to the next one. Recovering a halted
+///   chain therefore needs a rollout that does not wait for readiness.
+/// - A follower must keep hearing the finalized tip from the network, which also works while the
+///   chain is halted.
 pub struct Readiness {
-    /// Source of the execution layer's sync status, head, and finalized height.
-    pub execution_node: Arc<TempoFullNode>,
-    /// Source of the finalized tip known to consensus.
-    pub feed_state: FeedStateHandle,
-    /// Whether the node must finalize new blocks after startup. Set for validators. Unset for
-    /// followers, so that a follower restarted while the chain is halted becomes ready.
-    pub requires_progress: bool,
-    /// When consensus started.
-    pub started_at: Instant,
+    execution_node: Arc<TempoFullNode>,
+    feed_state: FeedStateHandle,
+    is_validator: bool,
+    /// Whether a validator has passed the checks that apply only once since startup.
+    has_joined: AtomicBool,
 }
 
 impl Readiness {
-    /// Returns why the node is not ready, or `Ok` if it is.
-    pub fn check(&self) -> Result<(), NotReady> {
-        // Read the tip before the execution layer, which can then only be further ahead.
-        let finalized = self.feed_state.finalized_heights();
-        let state = self.execution_node.provider.canonical_in_memory_state();
-        Status {
-            // Reth reports a sync from startup until the first new canonical block.
-            awaiting_first_block: self.execution_node.network.is_syncing()
-                && self.started_at.elapsed() < FIRST_BLOCK_TIMEOUT,
-            head: state.get_canonical_head().number(),
-            executed: state
-                .get_finalized_num_hash()
-                .map_or(0, |finalized| finalized.number),
-            finalized,
+    /// Creates the check for a node that has just started.
+    pub fn new(
+        execution_node: Arc<TempoFullNode>,
+        feed_state: FeedStateHandle,
+        is_validator: bool,
+    ) -> Self {
+        Self {
+            execution_node,
+            feed_state,
+            is_validator,
+            has_joined: AtomicBool::new(false),
         }
-        .check(self.requires_progress)
+    }
+
+    /// Returns why the node is not ready, or `Ok` if it is.
+    ///
+    /// `metrics` must include the metrics of the consensus p2p network, the only place that
+    /// exposes the connected peers.
+    pub fn check(&self, metrics: &impl Metrics) -> Result<(), NotReady> {
+        // Read the tip before the execution layer, which can then only be further ahead.
+        let tip = self
+            .feed_state
+            .observed_tip()
+            .ok_or(NotReady::NoFinalizedTip)?;
+        let executed = self
+            .execution_node
+            .provider
+            .canonical_in_memory_state()
+            .get_finalized_num_hash()
+            .unwrap_or_default();
+
+        check_lag(executed.number, tip)?;
+        if !self.is_validator {
+            return check_network_tip(tip.heard_at.map(|heard_at| heard_at.elapsed()));
+        }
+        if self.has_joined.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        check_progress(executed.number, tip)?;
+
+        let (_, _, active) = read_validator_config_at_block_hash(
+            &*self.execution_node,
+            executed.hash,
+            |config: &ValidatorConfigV2| read_active_peers(config),
+        )
+        .map_err(|_| NotReady::NoValidatorSet)?;
+        let active = active
+            .keys()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<HashSet<_>>();
+        check_peers(&metrics.encode(), &active)?;
+
+        self.has_joined.store(true, Ordering::Relaxed);
+        Ok(())
     }
 }
 
 /// Why a node is not ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NotReady {
-    /// Consensus has not reported a finalized block since startup.
+    /// The node has not observed a finalized block since startup.
     #[error("no finalized tip known yet")]
     NoFinalizedTip,
     /// The execution layer trails the finalized tip by too many blocks.
@@ -71,12 +119,15 @@ pub enum NotReady {
     Behind {
         /// Height finalized by the execution layer.
         executed: u64,
-        /// Latest finalized height known to consensus.
+        /// Latest known finalized height.
         tip: u64,
     },
-    /// The follower has not received a new block since startup, and can still expect one.
-    #[error("no new block since startup")]
-    NoNewBlock,
+    /// The follower knows only the finalized tip it stored before the restart.
+    #[error("finalized tip not confirmed by the network since startup")]
+    UnconfirmedTip,
+    /// The follower has not heard the finalized tip from the network for too long.
+    #[error("finalized tip not confirmed by the network for {}s", .0.as_secs())]
+    StaleTip(Duration),
     /// The validator has not finalized enough new blocks since startup.
     #[error("finalized height {executed} has not reached {target} since startup")]
     NoProgress {
@@ -85,54 +136,68 @@ pub enum NotReady {
         /// Height the execution layer must finalize.
         target: u64,
     },
+    /// The active validators could not be read from the validator config contract.
+    #[error("active validator set is unavailable")]
+    NoValidatorSet,
+    /// The validator is not connected to a majority of the active validators.
+    #[error("connected to {connected} active validators, need {required}")]
+    NotEnoughPeers {
+        /// Active validators this node is connected to.
+        connected: usize,
+        /// Active validators this node must be connected to.
+        required: usize,
+    },
 }
 
-/// The node state that readiness depends on.
-#[derive(Clone, Copy)]
-struct Status {
-    /// Whether no new block arrived since startup and the wait for one has not timed out.
-    awaiting_first_block: bool,
-    /// Canonical head of the execution layer.
-    head: u64,
-    /// Height finalized by the execution layer.
-    executed: u64,
-    /// `None` until consensus reports a finalized block.
-    finalized: Option<FinalizedHeights>,
-}
-
-impl Status {
-    fn check(self, requires_progress: bool) -> Result<(), NotReady> {
-        let Some(FinalizedHeights { first, latest }) = self.finalized else {
-            // The validators of a new network cannot finalize until enough of them run, so
-            // waiting for progress would block a sequential rollout on the first one.
-            return if requires_progress && self.head == 0 {
-                Ok(())
-            } else {
-                Err(NotReady::NoFinalizedTip)
-            };
-        };
-        if latest.saturating_sub(self.executed) > MAX_FINALIZED_LAG {
-            return Err(NotReady::Behind {
-                executed: self.executed,
-                tip: latest,
-            });
-        }
-        if !requires_progress {
-            return if self.awaiting_first_block {
-                Err(NotReady::NoNewBlock)
-            } else {
-                Ok(())
-            };
-        }
-        let target = first.saturating_add(MIN_FINALIZED_PROGRESS);
-        if self.executed < target {
-            return Err(NotReady::NoProgress {
-                executed: self.executed,
-                target,
-            });
-        }
-        Ok(())
+fn check_lag(executed: u64, tip: ObservedTip) -> Result<(), NotReady> {
+    if tip.latest.saturating_sub(executed) > MAX_FINALIZED_LAG {
+        return Err(NotReady::Behind {
+            executed,
+            tip: tip.latest,
+        });
     }
+    Ok(())
+}
+
+fn check_network_tip(since_heard: Option<Duration>) -> Result<(), NotReady> {
+    match since_heard {
+        None => Err(NotReady::UnconfirmedTip),
+        Some(elapsed) if elapsed > NETWORK_TIP_TIMEOUT => Err(NotReady::StaleTip(elapsed)),
+        Some(_) => Ok(()),
+    }
+}
+
+fn check_progress(executed: u64, tip: ObservedTip) -> Result<(), NotReady> {
+    let target = tip.first.saturating_add(MIN_FINALIZED_PROGRESS);
+    if executed < target {
+        return Err(NotReady::NoProgress { executed, target });
+    }
+    Ok(())
+}
+
+/// Requires connections to more than half of the `active` validators, or to all others in networks
+/// too small for that. This node never counts, because it is not connected to itself.
+fn check_peers(metrics: &str, active: &HashSet<String>) -> Result<(), NotReady> {
+    let required = (active.len() / 2 + 1).min(active.len().saturating_sub(1));
+    let connected = metrics
+        .lines()
+        .filter_map(|line| {
+            let (name, labels) = line.split_once('{')?;
+            if !name.ends_with(CONNECTED_PEERS_METRIC) {
+                return None;
+            }
+            let (peer, _) = labels.split_once("peer=\"")?.1.split_once('"')?;
+            Some(peer)
+        })
+        .filter(|peer| active.contains(*peer))
+        .count();
+    if connected < required {
+        return Err(NotReady::NotEnoughPeers {
+            connected,
+            required,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -141,46 +206,52 @@ mod tests {
 
     use super::*;
 
-    const VALIDATOR: bool = true;
-    const FOLLOWER: bool = false;
-
-    #[test_case(VALIDATOR, 0, 0, None => Ok(()))]
-    #[test_case(FOLLOWER, 0, 0, None => Err(NotReady::NoFinalizedTip))]
-    #[test_case(VALIDATOR, 100, 100, None => Err(NotReady::NoFinalizedTip))]
-    #[test_case(VALIDATOR, 100, 0, None => Err(NotReady::NoFinalizedTip))]
-    #[test_case(VALIDATOR, 109, 109, Some((100, 109)) => Err(NotReady::NoProgress { executed: 109, target: 110 }))]
-    #[test_case(VALIDATOR, 110, 110, Some((100, 110)) => Ok(()))]
-    #[test_case(VALIDATOR, 110, 110, Some((100, 120)) => Ok(()))]
-    #[test_case(VALIDATOR, 110, 110, Some((100, 121)) => Err(NotReady::Behind { executed: 110, tip: 121 }))]
-    #[test_case(FOLLOWER, 100, 100, Some((100, 100)) => Ok(()))]
-    #[test_case(FOLLOWER, 100, 100, Some((100, 111)) => Err(NotReady::Behind { executed: 100, tip: 111 }))]
-    fn readiness(
-        requires_progress: bool,
-        head: u64,
-        executed: u64,
-        finalized: Option<(u64, u64)>,
-    ) -> Result<(), NotReady> {
-        Status {
-            awaiting_first_block: false,
-            head,
-            executed,
-            finalized: finalized.map(|(first, latest)| FinalizedHeights { first, latest }),
+    fn tip(first: u64, latest: u64) -> ObservedTip {
+        ObservedTip {
+            first,
+            latest,
+            heard_at: None,
         }
-        .check(requires_progress)
     }
 
-    #[test_case(VALIDATOR => Ok(()))]
-    #[test_case(FOLLOWER => Err(NotReady::NoNewBlock))]
-    fn only_followers_wait_for_first_block(requires_progress: bool) -> Result<(), NotReady> {
-        Status {
-            awaiting_first_block: true,
-            head: 110,
-            executed: 110,
-            finalized: Some(FinalizedHeights {
-                first: 100,
-                latest: 110,
-            }),
+    #[test_case(100, 110 => Ok(()))]
+    #[test_case(100, 111 => Err(NotReady::Behind { executed: 100, tip: 111 }))]
+    #[test_case(111, 100 => Ok(()))]
+    fn lag(executed: u64, latest: u64) -> Result<(), NotReady> {
+        check_lag(executed, tip(0, latest))
+    }
+
+    #[test_case(None => Err(NotReady::UnconfirmedTip))]
+    #[test_case(Some(60) => Ok(()))]
+    #[test_case(Some(61) => Err(NotReady::StaleTip(Duration::from_secs(61))))]
+    fn network_tip(secs: Option<u64>) -> Result<(), NotReady> {
+        check_network_tip(secs.map(Duration::from_secs))
+    }
+
+    #[test_case(109 => Err(NotReady::NoProgress { executed: 109, target: 110 }))]
+    #[test_case(110 => Ok(()))]
+    fn progress(executed: u64) -> Result<(), NotReady> {
+        check_progress(executed, tip(100, 110))
+    }
+
+    // The active validators are named `0..active`; the node connects to `connected`.
+    #[test_case(1, &[] => Ok(()))]
+    #[test_case(2, &[] => Err(NotReady::NotEnoughPeers { connected: 0, required: 1 }))]
+    #[test_case(2, &[1] => Ok(()))]
+    #[test_case(4, &[1, 2] => Err(NotReady::NotEnoughPeers { connected: 2, required: 3 }))]
+    #[test_case(4, &[1, 2, 9] => Err(NotReady::NotEnoughPeers { connected: 2, required: 3 }))]
+    #[test_case(4, &[1, 2, 3] => Ok(()))]
+    #[test_case(7, &[1, 2, 3, 4] => Ok(()))]
+    fn peers(active: usize, connected: &[usize]) -> Result<(), NotReady> {
+        let mut metrics = String::from(
+            "# TYPE network_tracker_directory_connected gauge\n\
+             consensus_network_tracker_directory_updates{peer=\"3\"} 1\n",
+        );
+        for peer in connected {
+            metrics.push_str(&format!(
+                "consensus_network_tracker_directory_connected{{peer=\"{peer}\"}} 1766700000000\n"
+            ));
         }
-        .check(requires_progress)
+        check_peers(&metrics, &(0..active).map(|id| id.to_string()).collect())
     }
 }

@@ -37,6 +37,7 @@ pub fn install(
 
         // Create a router for the metrics server
         let context = Arc::new(context);
+        let readiness = Arc::new(readiness);
         let app = Router::new()
             .route(
                 "/metrics",
@@ -50,8 +51,8 @@ pub fn install(
             )
             .route(
                 "/readyz",
-                get(|| async move {
-                    match readiness.check() {
+                get(|Extension(ctx): Extension<Arc<Context>>| async move {
+                    match readiness.check(&*ctx) {
                         Ok(()) => (StatusCode::OK, "ready".to_string()),
                         Err(reason) => (StatusCode::SERVICE_UNAVAILABLE, reason.to_string()),
                     }
