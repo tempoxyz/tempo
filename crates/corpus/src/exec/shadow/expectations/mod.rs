@@ -156,7 +156,7 @@ impl Context<'_> {
     }
 }
 
-/// A configured pair of results for a single call.
+/// Configured results for single calls to a target.
 ///
 /// Assumes EVM revert rollback holds on the failed arm and the author reviewed matched historical
 /// traffic: leaves `fee_associated` differences to `fee.post-tx-state` and accepts all other
@@ -164,7 +164,18 @@ impl Context<'_> {
 #[derive(Debug)]
 pub(crate) struct TransactionResultExpectation {
     target: TransactionTarget,
+    calls: Vec<CallExpectation>,
+}
+
+/// The result expected on each arm for a call.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallExpectation {
+    #[serde(default, deserialize_with = "opt_selector")]
     selector: Option<[u8; 4]>,
+    /// Explains the expectation to reviewers.
+    #[serde(default, rename = "desc")]
+    _desc: Option<String>,
     canonical: CallResult,
     candidate: CallResult,
 }
@@ -181,13 +192,16 @@ impl TransactionResultExpectation {
         let (TxKind::Call(target), input) = calls.next()? else {
             return None;
         };
-        if calls.next().is_some() || self.selector.is_some_and(|s| !input.starts_with(&s)) {
+        if calls.next().is_some() {
             return None;
         }
         let (real, shadow) = ctx.observed_txs()?;
         (self.target.matches(target, real, shadow)
-            && self.canonical.matches(real)
-            && self.candidate.matches(shadow))
+            && self.calls.iter().any(|call| {
+                call.selector.is_none_or(|s| input.starts_with(&s))
+                    && call.canonical.matches(real)
+                    && call.candidate.matches(shadow)
+            }))
         .then_some(())
     }
 }
@@ -343,18 +357,11 @@ fn parse(candidate: TempoHardfork, json: &'static str) -> eyre::Result<Rules> {
                 id,
                 fork,
                 target,
-                selector,
-                canonical,
-                candidate: result,
+                calls,
             } => (
                 id,
                 fork,
-                Check::TransactionResult(TransactionResultExpectation {
-                    target,
-                    selector,
-                    canonical,
-                    candidate: result,
-                }),
+                Check::TransactionResult(TransactionResultExpectation { target, calls }),
             ),
             Rule::SkipHeaderChecks { id, fork } => (id, fork, Check::SkipHeaderChecks),
         };
@@ -382,10 +389,7 @@ enum Rule<'a> {
         id: &'a str,
         fork: TempoHardfork,
         target: TransactionTarget,
-        #[serde(default, deserialize_with = "opt_selector")]
-        selector: Option<[u8; 4]>,
-        canonical: CallResult,
-        candidate: CallResult,
+        calls: Vec<CallExpectation>,
     },
     SkipHeaderChecks {
         id: &'a str,
@@ -592,23 +596,18 @@ mod tests {
             fee_recipient,
             t15,
             transaction_result,
-            invalid_proof,
             dkg_outcome,
         ] = [
             FEE_STATE.id,
             "t14.zone-portal-upgrade",
             "t14.proposer-fee-recipient-check",
             "t15.zone-runtime-upgrade",
-            "t15.legacy-withdrawal-selector-revert",
-            "t15.settlement-invalid-proof",
+            "t15.zone-portal-reverts",
             "t15.boundary-dkg-outcome-check",
         ];
         assert_eq!(ids(T13, T14), [fee, t14, fee_recipient]);
         assert_eq!(ids(T14, T14), [fee]);
-        assert_eq!(
-            ids(T14, T15),
-            [fee, t15, transaction_result, invalid_proof, dkg_outcome]
-        );
+        assert_eq!(ids(T14, T15), [fee, t15, transaction_result, dkg_outcome]);
         assert_eq!(
             ids(T13, T15),
             [
@@ -617,7 +616,6 @@ mod tests {
                 fee_recipient,
                 t15,
                 transaction_result,
-                invalid_proof,
                 dkg_outcome
             ]
         );
@@ -889,7 +887,7 @@ mod tests {
     #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS", r#""revert""# => "invalid type: unit variant, expected newtype variant")]
     fn invalid_transaction_result_rule(target: &str, selector: &str, candidate: &str) -> String {
         let json = format!(
-            r#"[{{"id":"a","fork":"T15","kind":"transaction-result","target":"{target}","selector":"{selector}","canonical":"success","candidate":{candidate}}}]"#
+            r#"[{{"id":"a","fork":"T15","kind":"transaction-result","target":"{target}","calls":[{{"selector":"{selector}","canonical":"success","candidate":{candidate}}}]}}]"#
         );
         let err = format!("{:#}", parse(TempoHardfork::T15, json.leak()).unwrap_err());
         err.split(" at line ").next().unwrap().to_owned()
@@ -897,7 +895,7 @@ mod tests {
 
     #[test]
     fn transaction_result_accepts_matching_calls_only() {
-        let legacy = rule("t15.legacy-withdrawal-selector-revert");
+        let reverts = rule("t15.zone-portal-reverts");
         let proxy = Some(keccak256(ZONE_PORTAL_PROXY_RUNTIME));
         let make_ev = |real_ok, reason: &str, code: [Option<B256>; 2], out: [B256; 2]| {
             let mut ev = evidence(1);
@@ -943,29 +941,29 @@ mod tests {
             FieldKind::StorageReset,
             FieldKind::Storage,
         ] {
-            assert!(check(&legacy, &ev, &tx, tx0, field(kind, false)));
+            assert!(check(&reverts, &ev, &tx, tx0, field(kind, false)));
         }
         // Matches any deployed address carrying the target runtime bytecode on both arms.
         let other = signed_tx(vec![call(Address::repeat_byte(0x99), sel)]);
-        assert!(check(&legacy, &ev, &other, tx0, outcome));
+        assert!(check(&reverts, &ev, &other, tx0, outcome));
 
         // Rejects fee-associated fields, execution failures, and non-transaction boundaries.
         assert!(!check(
-            &legacy,
+            &reverts,
             &ev,
             &tx,
             tx0,
             field(FieldKind::Storage, true)
         ));
         assert!(!check(
-            &legacy,
+            &reverts,
             &ev,
             &tx,
             tx0,
             field(FieldKind::Execution, false)
         ));
         assert!(!check(
-            &legacy,
+            &reverts,
             &ev,
             &tx,
             Boundary::PreBlock,
@@ -1011,11 +1009,10 @@ mod tests {
                 &tx,
             ),
         ] {
-            assert!(!check(&legacy, bad_ev, bad_tx, tx0, outcome));
+            assert!(!check(&reverts, bad_ev, bad_tx, tx0, outcome));
         }
 
-        // A revert with an error accepts only that error.
-        let settlement = rule("t15.settlement-invalid-proof");
+        // Each call accepts only its own error.
         let submit = signed_tx(vec![call(portal_address(1), &ZONE_PORTAL_SUBMIT_BATCH)]);
         let invalid_proof = keccak256(ZONE_PORTAL_INVALID_PROOF);
         for (output, accepted) in [
@@ -1024,11 +1021,11 @@ mod tests {
             (KECCAK256_EMPTY, false),
         ] {
             let ev = make_ev(true, "Revert", [proxy, proxy], [KECCAK256_EMPTY, output]);
-            assert_eq!(check(&settlement, &ev, &submit, tx0, outcome), accepted);
+            assert_eq!(check(&reverts, &ev, &submit, tx0, outcome), accepted);
         }
 
         // Address target with omitted selector, where only the candidate succeeds.
-        let json = r#"[{"id":"a","fork":"T15","kind":"transaction-result","target":"ZONE_PORTAL_IMPL_ADDRESS","canonical":{"revert":null},"candidate":"success"}]"#;
+        let json = r#"[{"id":"a","fork":"T15","kind":"transaction-result","target":"ZONE_PORTAL_IMPL_ADDRESS","calls":[{"canonical":{"revert":null},"candidate":"success"}]}]"#;
         let addr_rule = &parse(TempoHardfork::T15, json).unwrap().0[0].1;
         let success_ev = make_ev(false, "Revert", [None, None], [KECCAK256_EMPTY; 2]);
         let impl_tx = signed_tx(vec![call(ZONE_PORTAL_IMPL_ADDRESS, &[0x12, 0x34])]);
