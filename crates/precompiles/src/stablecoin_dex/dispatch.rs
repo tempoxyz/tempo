@@ -96,6 +96,11 @@ impl Precompile for StablecoinDEX {
                         preserve_storage_credits(self.address)?;
                         self.set_book_index(c.index)
                     }),
+
+                    #[schedule(since = T16)]
+                    getTickLiquidity(call) => view(call, |c| {
+                        self.get_tick_liquidity(c.base, c.tick, c.isBid, c.startOrderId, c.maxOrders)
+                    }),
                 }
             }
         )
@@ -108,14 +113,18 @@ mod tests {
         Precompile,
         stablecoin_dex::{IStablecoinDEX, MIN_ORDER_AMOUNT, StablecoinDEX},
         storage::{StorageCtx, hashmap::HashMapStorageProvider},
-        test_util::{DexSetup, assert_full_coverage, check_selector_coverage, with_storage},
+        test_util::{
+            DexSetup, assert_full_coverage, check_selector_coverage, revert_bytes, with_storage,
+        },
     };
     use alloy::{
         primitives::Address,
-        sol_types::{SolCall, SolValue},
+        sol_types::{SolCall, SolError, SolValue},
     };
     use tempo_chainspec::hardfork::TempoHardfork;
-    use tempo_contracts::precompiles::IStablecoinDEX::IStablecoinDEXCalls;
+    use tempo_contracts::precompiles::{
+        IStablecoinDEX::IStablecoinDEXCalls, UnknownFunctionSelector,
+    };
 
     /// Setup a basic exchange with tokens and liquidity for swap tests
     fn setup_exchange_with_liquidity() -> eyre::Result<(StablecoinDEX, Address, Address, Address)> {
@@ -436,8 +445,40 @@ mod tests {
     }
 
     #[test]
+    fn test_get_tick_liquidity_gated_behind_t16() -> eyre::Result<()> {
+        for (spec, active) in [(TempoHardfork::T15, false), (TempoHardfork::T16, true)] {
+            with_storage(spec, || {
+                let (mut exchange, base, _, _) = setup_exchange_with_liquidity()?;
+                let calldata = IStablecoinDEX::getTickLiquidityCall {
+                    base,
+                    tick: 0,
+                    isBid: true,
+                    startOrderId: 0,
+                    maxOrders: 10,
+                }
+                .abi_encode();
+                let result = exchange.call(&calldata, Address::ZERO);
+                if active {
+                    let page =
+                        IStablecoinDEX::getTickLiquidityCall::abi_decode_returns(result?.bytes())?;
+                    assert_eq!(page.liquidity, MIN_ORDER_AMOUNT);
+                    assert_eq!(page.nextOrderId, 0);
+                } else {
+                    let decoded = UnknownFunctionSelector::abi_decode(revert_bytes(&result))?;
+                    assert_eq!(
+                        decoded.selector.as_slice(),
+                        &IStablecoinDEX::getTickLiquidityCall::SELECTOR,
+                    );
+                }
+                Ok::<_, eyre::Report>(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn stablecoin_dex_test_selector_coverage() -> eyre::Result<()> {
-        with_storage(TempoHardfork::T8, || {
+        with_storage(TempoHardfork::T16, || {
             let mut exchange = StablecoinDEX::new();
 
             let unsupported = check_selector_coverage(
