@@ -43,6 +43,10 @@ setup survives unless a canonical transaction writes the same field, and no cand
 result carries into a later transaction. The candidate's post-block changes run on the candidate
 view from the executor state the last transaction left.
 
+Both sides check zone proofs against the prover PCRs approved at the block's canonical hardfork,
+because historical proofs come from that fork's prover image. Replay therefore does not test the
+candidate's own PCRs.
+
 Nothing is persisted, and every block starts from its own recorded pre-state. Replay executes
 only canonical transactions; it does not generate candidate-only transactions.
 

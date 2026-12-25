@@ -124,7 +124,7 @@ impl ShadowReplayer {
         let check_header = !rules
             .iter()
             .any(|rule| matches!(rule.check, Check::SkipHeaderChecks));
-        let evidence = self.execute(input, block, executed, check_header, watched)?;
+        let evidence = self.execute(input, block, executed, canonical, check_header, watched)?;
         let report = Report::analyze(&evidence, &rules, block, watched);
         let outcome = report.watched_outcome(&evidence, watched);
         if matches!(outcome, ReplayOutcome::Match | ReplayOutcome::Expected) {
@@ -157,12 +157,14 @@ impl ShadowReplayer {
     }
 
     /// Runs the candidate's steps of `block` and pairs each with its canonical counterpart.
+    /// Both arms check zone proofs against the PCRs approved at `canonical`, the block's hardfork.
     /// Without `check_header`, the candidate skips its checks of the header against state.
     fn execute(
         &self,
         input: &Arc<Input>,
         block: &RecoveredBlock<Block>,
         executed: &Executed,
+        canonical: TempoHardfork,
         check_header: bool,
         watched: &BTreeMap<Address, ReplayOutcome>,
     ) -> eyre::Result<Evidence> {
@@ -191,10 +193,13 @@ impl ShadowReplayer {
         real.apply(&real_pre)?;
         shadow.apply(&shadow_pre)?;
 
+        let pcrs = &self.real_config.chain_spec().zone_verifier_pcrs;
+        let pcrs = Arc::new(pcrs.pinned_at(canonical));
         for (index, record) in executed.transactions.iter().enumerate() {
             let target = block.body().transactions[index].to();
-            let run =
-                |config, view| block::run_standalone_recording(config, block, view, index, record);
+            let run = |config, view| {
+                block::run_standalone_recording(config, block, view, index, record, pcrs.clone())
+            };
             let tx = match run(&self.shadow_config, &shadow) {
                 Ok((candidate, _)) if candidate == *record => TxEvidence::Same,
                 Err(error) if watched.is_empty() => TxEvidence::Failed(error),
@@ -214,6 +219,7 @@ impl ShadowReplayer {
                             db,
                             index,
                             record,
+                            pcrs.clone(),
                         )?;
                         evidence.record_touches(index, keys, &record.delta, watched);
                         replay
