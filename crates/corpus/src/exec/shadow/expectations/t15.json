@@ -34,7 +34,8 @@
     "kind": "transaction-result",
     "target": "ZONE_PORTAL_PROXY_RUNTIME",
     "selector": "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS",
-    "expected": "revert"
+    "canonical": "success",
+    "candidate": "revert"
   },
   {
     "id": "t15.settlement-invalid-proof",
@@ -42,8 +43,8 @@
     "kind": "transaction-result",
     "target": "ZONE_PORTAL_PROXY_RUNTIME",
     "selector": "ZONE_PORTAL_SUBMIT_BATCH",
-    "error": "ZONE_PORTAL_INVALID_PROOF",
-    "expected": "revert"
+    "canonical": "success",
+    "candidate": { "revert-with": "ZONE_PORTAL_INVALID_PROOF" }
   },
   {
     "id": "t15.boundary-dkg-outcome-check",
