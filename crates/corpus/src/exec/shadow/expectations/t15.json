@@ -29,12 +29,24 @@
     ]
   },
   {
-    "id": "t15.legacy-withdrawal-selector-revert",
+    "id": "t15.zone-portal-reverts",
     "fork": "T15",
     "kind": "transaction-result",
     "target": "ZONE_PORTAL_PROXY_RUNTIME",
-    "selector": "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS",
-    "expected": "revert"
+    "calls": [
+      {
+        "selector": "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS",
+        "desc": "T15 removes the legacy selector and the portal has no fallback",
+        "canonical": "success",
+        "candidate": { "revert": null }
+      },
+      {
+        "selector": "ZONE_PORTAL_SUBMIT_BATCH",
+        "desc": "Historical proofs come from the prover image approved before T15",
+        "canonical": "success",
+        "candidate": { "revert": "ZONE_PORTAL_INVALID_PROOF" }
+      }
+    ]
   },
   {
     "id": "t15.boundary-dkg-outcome-check",

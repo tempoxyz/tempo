@@ -98,10 +98,11 @@ the difference or leaves it unexplained. The first accepting check owns attribut
 provenance alone never accepts a difference.
 
 A `transaction-result` rule matches a single-call transaction by `target` (a named address or a
-runtime constant matching the target's deployed code hash on both arms), optional 4-byte
-`selector`, `expected` candidate outcome (`revert` or `success`), `Revert` stop reason on the
-failed arm, and empty outputs on both arms. It leaves `fee_associated` differences to
-`fee.post-tx-state` and accepts all other non-execution differences on the matched transaction.
+runtime constant matching the target's deployed code hash on both arms) and any of its `calls`: an
+optional 4-byte `selector` and the `canonical` and `candidate` results. A result is `success` with
+empty output or `{ "revert": ERROR }`, where `null` means empty output. It leaves
+`fee_associated` differences to `fee.post-tx-state` and accepts all other non-execution differences
+on the matched transaction.
 Adding one assumes EVM revert rollback holds on the failed arm and that the author has reviewed the
 matched historical traffic: leaked non-fee logs/writes or pre-call differences on a matched
 transaction are not flagged separately.
