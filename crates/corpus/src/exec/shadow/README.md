@@ -110,6 +110,10 @@ Adding one assumes EVM revert rollback holds on the failed arm and that the auth
 matched historical traffic: leaked non-fee logs/writes or pre-call differences on a matched
 transaction are not flagged separately.
 
+An `ignore-uncaptured` rule counts a transaction as expected instead of incomplete when the
+candidate reads state the corpus lacks and every call goes to a zone portal with the rule's
+`selector`. The transaction's effects are not compared. Reverts and other failures remain findings.
+
 ## Adding an expectation
 
 1. Add the rule to the file of its introducing fork and of every later candidate that still

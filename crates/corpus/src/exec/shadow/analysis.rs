@@ -133,8 +133,15 @@ impl Report {
                     report.record_state_diffs(&ctx, &real.changes, &shadow.changes, rules);
                 }
                 TxEvidence::Failed(error) if uncaptured(error) => {
-                    report.attribute(evidence, index, ReplayOutcome::Inconclusive);
-                    continue;
+                    let ignored = ctx
+                        .tx
+                        .and_then(|tx| rules.iter().find(|rule| rule.ignores_uncaptured(tx)));
+                    let Some(rule) = ignored else {
+                        report.attribute(evidence, index, ReplayOutcome::Inconclusive);
+                        continue;
+                    };
+                    *report.expected.entry(rule.id).or_default() += 1;
+                    report.attribute(evidence, index, ReplayOutcome::Expected);
                 }
                 TxEvidence::Failed(error) => report.record(
                     &ctx,

@@ -37,6 +37,12 @@
     "expected": "revert"
   },
   {
+    "id": "t15.zone-settlement-uncaptured",
+    "fork": "T15",
+    "kind": "ignore-uncaptured",
+    "selector": "ZONE_PORTAL_SUBMIT_BATCH"
+  },
+  {
     "id": "t15.boundary-dkg-outcome-check",
     "fork": "T15",
     "kind": "skip-header-checks"
