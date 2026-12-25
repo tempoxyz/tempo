@@ -35,7 +35,7 @@
     "target": "ZONE_PORTAL_PROXY_RUNTIME",
     "selector": "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS",
     "canonical": "success",
-    "candidate": "revert"
+    "candidate": { "revert": null }
   },
   {
     "id": "t15.settlement-invalid-proof",
@@ -44,7 +44,7 @@
     "target": "ZONE_PORTAL_PROXY_RUNTIME",
     "selector": "ZONE_PORTAL_SUBMIT_BATCH",
     "canonical": "success",
-    "candidate": { "revert-with": "ZONE_PORTAL_INVALID_PROOF" }
+    "candidate": { "revert": "ZONE_PORTAL_INVALID_PROOF" }
   },
   {
     "id": "t15.boundary-dkg-outcome-check",

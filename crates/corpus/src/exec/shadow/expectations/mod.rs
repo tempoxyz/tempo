@@ -226,18 +226,18 @@ impl<'de> Deserialize<'de> for TransactionTarget {
 enum CallResult {
     /// Succeeds with empty output.
     Success,
-    /// Reverts with empty output.
-    Revert,
-    /// Reverts with exactly this error selector.
-    RevertWith(#[serde(deserialize_with = "selector")] [u8; 4]),
+    /// Reverts with exactly this error selector, or with empty output if `null`.
+    Revert(#[serde(deserialize_with = "opt_selector")] Option<[u8; 4]>),
 }
 
 impl CallResult {
     fn matches(self, tx: &ObservedTx) -> bool {
         let (status, output_hash) = match self {
             Self::Success => (OUTCOME_STATUS_SUCCESS, KECCAK256_EMPTY),
-            Self::Revert => (OUTCOME_STATUS_FAILED, KECCAK256_EMPTY),
-            Self::RevertWith(error) => (OUTCOME_STATUS_FAILED, keccak256(error)),
+            Self::Revert(error) => (
+                OUTCOME_STATUS_FAILED,
+                error.map_or(KECCAK256_EMPTY, keccak256),
+            ),
         };
         tx.outcome.0 == status
             && (status == OUTCOME_STATUS_SUCCESS || tx.outcome.1 == "Revert")
@@ -884,12 +884,12 @@ mod tests {
         assert!(FEE_STATE.accepts(&ctx, &field).is_some());
     }
 
-    #[test_case("UNKNOWN_TARGET", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS", "revert" => "unknown constant UNKNOWN_TARGET")]
-    #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "UNKNOWN_SELECTOR", "revert" => "unknown constant UNKNOWN_SELECTOR")]
-    #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS", "halt" => "unknown variant `halt`, expected one of `success`, `revert`, `revert-with`")]
+    #[test_case("UNKNOWN_TARGET", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS", r#"{"revert":null}"# => "unknown constant UNKNOWN_TARGET")]
+    #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "UNKNOWN_SELECTOR", r#"{"revert":null}"# => "unknown constant UNKNOWN_SELECTOR")]
+    #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS", r#""revert""# => "invalid type: unit variant, expected newtype variant")]
     fn invalid_transaction_result_rule(target: &str, selector: &str, candidate: &str) -> String {
         let json = format!(
-            r#"[{{"id":"a","fork":"T15","kind":"transaction-result","target":"{target}","selector":"{selector}","canonical":"success","candidate":"{candidate}"}}]"#
+            r#"[{{"id":"a","fork":"T15","kind":"transaction-result","target":"{target}","selector":"{selector}","canonical":"success","candidate":{candidate}}}]"#
         );
         let err = format!("{:#}", parse(TempoHardfork::T15, json.leak()).unwrap_err());
         err.split(" at line ").next().unwrap().to_owned()
@@ -1014,7 +1014,7 @@ mod tests {
             assert!(!check(&legacy, bad_ev, bad_tx, tx0, outcome));
         }
 
-        // `revert-with` accepts only its error.
+        // A revert with an error accepts only that error.
         let settlement = rule("t15.settlement-invalid-proof");
         let submit = signed_tx(vec![call(portal_address(1), &ZONE_PORTAL_SUBMIT_BATCH)]);
         let invalid_proof = keccak256(ZONE_PORTAL_INVALID_PROOF);
@@ -1028,7 +1028,7 @@ mod tests {
         }
 
         // Address target with omitted selector, where only the candidate succeeds.
-        let json = r#"[{"id":"a","fork":"T15","kind":"transaction-result","target":"ZONE_PORTAL_IMPL_ADDRESS","canonical":"revert","candidate":"success"}]"#;
+        let json = r#"[{"id":"a","fork":"T15","kind":"transaction-result","target":"ZONE_PORTAL_IMPL_ADDRESS","canonical":{"revert":null},"candidate":"success"}]"#;
         let addr_rule = &parse(TempoHardfork::T15, json).unwrap().0[0].1;
         let success_ev = make_ev(false, "Revert", [None, None], [KECCAK256_EMPTY; 2]);
         let impl_tx = signed_tx(vec![call(ZONE_PORTAL_IMPL_ADDRESS, &[0x12, 0x34])]);
