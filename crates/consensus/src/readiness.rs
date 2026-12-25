@@ -175,10 +175,12 @@ fn check_progress(executed: u64, tip: ObservedTip) -> Result<(), NotReady> {
     Ok(())
 }
 
-/// Requires connections to more than half of the `active` validators, or to all others in networks
-/// too small for that. This node never counts, because it is not connected to itself.
+/// Requires connections to more than half of the `active` validators, but never to more than
+/// consensus needs besides this node, so that a tolerated outage does not block readiness.
 fn check_peers(metrics: &str, active: &HashSet<String>) -> Result<(), NotReady> {
-    let required = (active.len() / 2 + 1).min(active.len().saturating_sub(1));
+    // Consensus tolerates less than a third of the validators being down.
+    let others = active.len().saturating_sub(1);
+    let required = (active.len() / 2 + 1).min(others - others / 3);
     let connected = metrics
         .lines()
         .filter_map(|line| {
@@ -238,10 +240,13 @@ mod tests {
     #[test_case(1, &[] => Ok(()))]
     #[test_case(2, &[] => Err(NotReady::NotEnoughPeers { connected: 0, required: 1 }))]
     #[test_case(2, &[1] => Ok(()))]
-    #[test_case(4, &[1, 2] => Err(NotReady::NotEnoughPeers { connected: 2, required: 3 }))]
-    #[test_case(4, &[1, 2, 9] => Err(NotReady::NotEnoughPeers { connected: 2, required: 3 }))]
-    #[test_case(4, &[1, 2, 3] => Ok(()))]
-    #[test_case(7, &[1, 2, 3, 4] => Ok(()))]
+    #[test_case(3, &[1] => Err(NotReady::NotEnoughPeers { connected: 1, required: 2 }))]
+    #[test_case(4, &[1] => Err(NotReady::NotEnoughPeers { connected: 1, required: 2 }))]
+    #[test_case(4, &[1, 9] => Err(NotReady::NotEnoughPeers { connected: 1, required: 2 }))]
+    #[test_case(4, &[1, 2] => Ok(()); "one of four down")]
+    #[test_case(7, &[1, 2, 3] => Err(NotReady::NotEnoughPeers { connected: 3, required: 4 }))]
+    #[test_case(7, &[1, 2, 3, 4] => Ok(()); "two of seven down")]
+    #[test_case(20, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10] => Err(NotReady::NotEnoughPeers { connected: 10, required: 11 }))]
     fn peers(active: usize, connected: &[usize]) -> Result<(), NotReady> {
         let mut metrics = String::from(
             "# TYPE network_tracker_directory_connected gauge\n\
