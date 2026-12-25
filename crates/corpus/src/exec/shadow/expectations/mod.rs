@@ -172,7 +172,6 @@ pub(crate) struct TransactionResultExpectation {
 struct CallExpectation {
     #[serde(default, deserialize_with = "opt_selector")]
     selector: Option<[u8; 4]>,
-    /// For reviewers only.
     #[serde(default, rename = "desc")]
     _desc: Option<String>,
     canonical: CallResult,
@@ -238,7 +237,6 @@ impl<'de> Deserialize<'de> for TransactionTarget {
 #[serde(rename_all = "kebab-case")]
 enum CallResult {
     Success,
-    /// `None` means empty output.
     Revert(#[serde(deserialize_with = "opt_selector")] Option<[u8; 4]>),
 }
 
