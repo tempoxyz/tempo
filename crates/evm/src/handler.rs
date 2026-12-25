@@ -16,7 +16,7 @@ use crate::{
 use alloy_eips::eip7623::tokens_in_calldata;
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, TxKind, U256, map::AddressSet};
 use evm2::{
-    Evm, EvmFeatures, TxResult,
+    Evm, EvmFeatures, TxResult, Version,
     env::TxEnv,
     ethereum::{
         access_list_counts, execute_initial_frame, initial_gas_and_reservoir,
@@ -29,7 +29,7 @@ use evm2::{
     interpreter::{GasTracker, InstrStop, MessageResult},
     precompiles::PrecompileError,
     registry::{HandlerError, HandlerResult, TxRequest},
-    version::{GasId, GasParams},
+    version::GasId,
 };
 use std::cmp::Ordering;
 use tempo_chainspec::{
@@ -178,18 +178,19 @@ fn call_scope_extra_gas(auth: &tempo_primitives::transaction::KeyAuthorization) 
 ///   SSTORE (write key) + N × SSTORE (per spending limit)
 ///   This is the sole gas accounting — the precompile runs with unlimited gas.
 ///
-/// Returns `(total_gas, state_gas)` where `total_gas` includes the state gas portion.
-/// On T4+, each storage-creating SSTORE contributes `sstore_set_state_gas` to state gas
-/// per TIP-1016.
+/// Returns `(execution_gas, state_gas)`. With TIP-1016 enabled, each
+/// storage-creating SSTORE contributes its credit-backed portion to state gas.
 #[inline]
 fn calculate_key_authorization_gas(
     key_auth: &tempo_primitives::transaction::SignedKeyAuthorization,
-    gas_params: &GasParams,
+    version: &Version,
     spec: TempoHardfork,
 ) -> (u64, u64) {
     // The base 21k includes one ecrecover, for the transaction's own signature. The key
     // authorization's signature is verified on top of that, so it pays the full verification gas.
     let sig_gas = key_auth.signature().verification_gas().unwrap_or(u64::MAX);
+    let gas_params = &version.gas_params;
+    let state_gas_enabled = version.feature(EvmFeatures::EIP8037);
 
     let num_limits = key_auth
         .authorization()
@@ -223,7 +224,7 @@ fn calculate_key_authorization_gas(
         }
 
         let mut sstore_cost = gas_params.get(GasId::SstoreSetWithoutLoadCost);
-        if spec.is_t7() {
+        if spec.is_t7() && !state_gas_enabled {
             // T7 exposes only the SSTORE residual in the gas table. Since key-auth storage is
             // intrinsic-only, we must also add the creditable portion here.
             sstore_cost = sstore_cost.saturating_add(STORAGE_CREDIT_VALUE);
@@ -244,9 +245,13 @@ fn calculate_key_authorization_gas(
         }
 
         // TIP-1016: each storage-creating SSTORE also incurs state gas.
-        let state_gas = gas_params
-            .get(GasId::SstoreSetState)
-            .saturating_mul(num_sstores);
+        let state_gas = if state_gas_enabled {
+            gas_params
+                .get(GasId::SstoreSetState)
+                .saturating_mul(num_sstores)
+        } else {
+            0
+        };
 
         (regular_gas, state_gas)
     } else {
@@ -256,6 +261,15 @@ fn calculate_key_authorization_gas(
             0,
         )
     }
+}
+
+#[cfg(test)]
+fn key_authorization_gas(
+    authorization: &tempo_primitives::transaction::SignedKeyAuthorization,
+    host: &Evm<'_, TempoEvmTypes>,
+    spec: TempoHardfork,
+) -> (u64, u64) {
+    calculate_key_authorization_gas(authorization, host.version(), spec)
 }
 
 /// Calculates intrinsic gas for an AA transaction batch using EVM2 gas parameters.
@@ -317,20 +331,14 @@ fn intrinsic_gas(
             .saturating_add(cold_account.saturating_mul(tx.calls.len().saturating_sub(1) as u64));
     }
 
-    // 4. Authorization list costs (EIP-7702)
-    // TIP-1016: Track state gas portion of per-auth cost (225k on T4, 0 pre-T4).
-    // Add signature verification costs for each authorization
-    // No need for v1 fork check as gas_params would be zero
+    // 4. EIP-7702 delegation and signature verification are charged per entry.
     for authorization in &tx.tempo_authorization_list {
         regular = regular
             .saturating_add(params.get(GasId::TxEip7702PerEmptyAccountCost))
             .saturating_add(authorization.signature().intrinsic_verification_gas());
-        state = state
-            .saturating_add(params.new_account_state_gas())
-            .saturating_add(params.get(GasId::TxEip7702PerAuthState));
+        state = state.saturating_add(params.get(GasId::TxEip7702PerAuthState));
         if spec.is_t1() && authorization.nonce == 0 {
-            // TIP-1000: Storage pricing updates for launch
-            // EIP-7702 authorisation list entries with `auth_list.nonce == 0` require an additional 250,000 gas.
+            // The encoded nonce determines the separate account creation charge.
             regular = regular.saturating_add(params.get(GasId::NewAccountCost));
             state = state.saturating_add(params.new_account_state_gas());
         }
@@ -339,7 +347,7 @@ fn intrinsic_gas(
     // 5. Key authorization costs (if present)
     if let Some(authorization) = &tx.key_authorization {
         let (auth_regular, auth_state) =
-            calculate_key_authorization_gas(authorization, params, spec);
+            calculate_key_authorization_gas(authorization, host.version(), spec);
         regular = regular.saturating_add(auth_regular);
         state = state.saturating_add(auth_state);
     }
@@ -943,18 +951,15 @@ fn apply_key_authorization(
     Ok(gas_used)
 }
 
-#[derive(Clone, Copy, Debug)]
-struct AppliedAuthorization {
-    refund_eligible: bool,
-    delegated_before_tx: bool,
-    delegated_now: bool,
-    clearing: bool,
-}
-
+/// Applies one authorization; returns its legacy refund eligibility if accepted.
 fn apply_one_authorization(
     host: &mut Evm<'_, TempoEvmTypes>,
     authorization: &tempo_primitives::transaction::TempoSignedAuthorization,
-) -> HandlerResult<Option<AppliedAuthorization>> {
+    spec: TempoHardfork,
+) -> HandlerResult<Option<bool>> {
+    if spec.is_t0() && authorization.signature().is_keychain() {
+        return Ok(None);
+    }
     if !authorization.chain_id.is_zero()
         && authorization.chain_id != U256::from(host.version().chain_id)
     {
@@ -980,63 +985,77 @@ fn apply_one_authorization(
     if authorization.nonce != nonce {
         return Ok(None);
     }
-    let delegated_before_tx = account.original_code()?.is_eip7702();
-    let clearing = authorization.address.is_zero();
     account.set_delegation(authorization.address);
-    Ok(Some(AppliedAuthorization {
-        refund_eligible,
-        delegated_before_tx,
-        delegated_now,
-        clearing,
-    }))
+    Ok(Some(refund_eligible))
+}
+
+/// Authorization refunds belong to the transaction, outside the execution checkpoint.
+#[derive(Default)]
+struct AuthorizationRefunds {
+    /// Prepaid state gas available for subsequent state writes.
+    state: u64,
+    /// Execution refund counter, never spendable by a frame.
+    execution: i64,
+}
+
+impl AuthorizationRefunds {
+    fn add_execution(&mut self, gas: u32) -> HandlerResult<()> {
+        self.execution = self
+            .execution
+            .checked_add(i64::from(gas))
+            .ok_or_else(|| HandlerError::Fatal("authorization execution refund overflow".into()))?;
+        Ok(())
+    }
+
+    /// Skipping an entry keeps the base execution charge and any AA signature surcharge.
+    fn record_skipped(&mut self, version: &Version, nonce: u64) -> HandlerResult<()> {
+        let params = &version.gas_params;
+        let account_state = if nonce == 0 {
+            self.add_execution(params[GasId::NewAccountCost])?;
+            params.new_account_state_gas()
+        } else {
+            0
+        };
+        self.state = self
+            .state
+            .checked_add(params.get(GasId::TxEip7702PerAuthState))
+            .and_then(|state| state.checked_add(account_state))
+            .ok_or_else(|| HandlerError::Fatal("authorization state refund overflow".into()))?;
+        Ok(())
+    }
+
+    /// Return the retained state charge and refill only the reservoir, never the execution budget.
+    fn refill_reservoir(&self, initial_state_gas: u64, reservoir: &mut u64) -> HandlerResult<u64> {
+        let retained = initial_state_gas.checked_sub(self.state).ok_or_else(|| {
+            HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
+        })?;
+        *reservoir = reservoir
+            .checked_add(self.state)
+            .ok_or_else(|| HandlerError::Fatal("authorization reservoir overflow".into()))?;
+        Ok(retained)
+    }
 }
 
 fn apply_authorization_list(
     host: &mut Evm<'_, TempoEvmTypes>,
     authorizations: &[tempo_primitives::transaction::TempoSignedAuthorization],
     spec: TempoHardfork,
-) -> HandlerResult<(u64, u64)> {
-    let eip8037 = host.feature(EvmFeatures::EIP8037);
-    let new_account = host.version().gas_params.new_account_state_gas();
-    let auth_base = host.version().gas_params.get(GasId::TxEip7702PerAuthState);
-    let regular_per_auth = host.version().gas_params.get(GasId::TxEip7702AuthRefund);
-    let mut state_refund = 0u64;
-    let mut regular_refund = 0u64;
+) -> HandlerResult<AuthorizationRefunds> {
+    let legacy_refund = host.version().gas_params[GasId::TxEip7702AuthRefund];
+    let refund_skipped = spec.is_t17() && host.feature(EvmFeatures::EIP8037);
+    let mut refunds = AuthorizationRefunds::default();
 
-    for authorization in authorizations
-        .iter()
-        .filter(|authorization| !(spec.is_t0() && authorization.signature().is_keychain()))
-    {
-        let Some(applied) = apply_one_authorization(host, authorization)? else {
-            if eip8037 {
-                state_refund = state_refund.saturating_add(new_account + auth_base);
-                regular_refund = regular_refund.saturating_add(regular_per_auth);
+    for authorization in authorizations {
+        match apply_one_authorization(host, authorization, spec)? {
+            Some(true) => refunds.add_execution(legacy_refund)?,
+            None if refund_skipped => {
+                refunds.record_skipped(host.version(), authorization.nonce)?
             }
-            continue;
-        };
-
-        if applied.refund_eligible {
-            regular_refund = regular_refund.saturating_add(regular_per_auth);
+            _ => {}
         }
-        if !eip8037 {
-            continue;
-        }
-        let mut refund = 0u64;
-        if applied.refund_eligible {
-            refund = refund.saturating_add(new_account);
-        }
-        if applied.clearing {
-            refund = refund.saturating_add(auth_base);
-            if applied.delegated_now && !applied.delegated_before_tx {
-                refund = refund.saturating_add(auth_base);
-            }
-        } else if applied.delegated_now || applied.delegated_before_tx {
-            refund = refund.saturating_add(auth_base);
-        }
-        state_refund = state_refund.saturating_add(refund);
     }
 
-    Ok((state_refund, regular_refund))
+    Ok(refunds)
 }
 
 fn prevalidate_call_scopes(
@@ -1275,10 +1294,7 @@ fn execute_batch(
         host.state_mut().rollback(checkpoint, features);
         return Ok(result);
     }
-    let mut reservoir = reservoir;
-    let mut refund = 0i64;
-    let mut state_gas = 0i64;
-    let mut spilled_state_gas = 0u64;
+    let mut batch_gas = GasTracker::from_parts(gas_limit, remaining, reservoir);
     let mut final_result = None;
     *host.tx_env_mut() = TxEnv::<TempoEvmTypes> {
         origin: caller,
@@ -1291,6 +1307,8 @@ fn execute_batch(
         if let TxKind::Call(address) = call.to {
             host.state_mut().prewarm(&address);
         }
+        let remaining = batch_gas.remaining();
+        let reservoir = batch_gas.reservoir();
         let mut gas = GasTracker::new_with_execution_gas_and_reservoir(remaining, reservoir);
         let mut result = if call.to.is_create() && !host.state_mut().account(&caller)?.bump_nonce()
         {
@@ -1313,7 +1331,9 @@ fn execute_batch(
             )?;
             execute_initial_frame(host, frame, &mut gas, remaining, reservoir)?
         };
-        // Check if call succeeded
+        // Each call receives all remaining execution gas and returns settled gas.
+        batch_gas.spend_all();
+        batch_gas.merge_child_gas(result.gas, result.stop);
         if !result.is_success() {
             // Revert checkpoint - rolls back ALL state changes from all executed calls.
             host.state_mut().rollback(checkpoint, features);
@@ -1321,18 +1341,11 @@ fn execute_batch(
             {
                 host.state_mut().account(&caller)?.bump_nonce();
             }
-            let restored_reservoir = result.gas.reservoir().saturating_add_signed(state_gas);
-            result.gas =
-                GasTracker::from_parts(gas_limit, result.gas.remaining(), restored_reservoir);
+            // Roll back the earlier successful calls' state gas and refunds as well.
+            batch_gas.settle_gas(result.stop);
+            result.gas = batch_gas;
             return Ok(result);
         }
-        // Call succeeded - accumulate gas usage, refunds, and state gas
-        refund = refund.saturating_add(result.gas.refunded());
-        state_gas = state_gas.saturating_add(result.gas.state_gas_spent());
-        spilled_state_gas = spilled_state_gas.saturating_add(result.gas.state_gas_spilled());
-        // Update gas limit and reservoir to remaining values
-        remaining = result.gas.remaining();
-        reservoir = result.gas.reservoir();
         final_result = Some(result);
     }
 
@@ -1340,10 +1353,7 @@ fn execute_batch(
     let mut result = final_result.ok_or(TempoInvalidTransaction::CallsValidation(
         "calls list cannot be empty",
     ))?;
-    result.gas = GasTracker::from_parts(gas_limit, remaining, reservoir);
-    result.gas.record_refund(refund);
-    result.gas.add_state_gas_spent(state_gas);
-    result.gas.add_state_gas_spilled(spilled_state_gas);
+    result.gas = batch_gas;
     Ok(result)
 }
 
@@ -1356,8 +1366,7 @@ struct PreparedAa {
     intrinsic: u64,
     initial_state_gas: u64,
     floor_gas: u64,
-    state_refund: u64,
-    regular_refund: u64,
+    authorization_refunds: AuthorizationRefunds,
     // Preserve the existing terminal OOG result from key authorization processing.
     result: Option<TxResult<TempoEvmTypes>>,
 }
@@ -1582,7 +1591,7 @@ fn prepare_aa(
             .saturating_sub(intrinsic)
             .saturating_sub(initial_state_gas),
     )?;
-    let (state_refund, regular_refund) =
+    let authorization_refunds =
         apply_authorization_list(request.host, &tx.tempo_authorization_list, spec)?;
     let result = if key_auth_gas == u64::MAX
         || key_auth_gas
@@ -1620,8 +1629,7 @@ fn prepare_aa(
         intrinsic,
         initial_state_gas,
         floor_gas,
-        state_refund,
-        regular_refund,
+        authorization_refunds,
         result,
     })
 }
@@ -1657,8 +1665,7 @@ fn execute_aa(
         intrinsic,
         initial_state_gas,
         floor_gas,
-        state_refund,
-        regular_refund,
+        authorization_refunds,
         result,
     } = prepared;
     if let Some(result) = result {
@@ -1681,7 +1688,8 @@ fn execute_aa(
                 initial_state_gas,
             )
         };
-    reservoir += state_refund;
+    let initial_state_gas =
+        authorization_refunds.refill_reservoir(initial_state_gas, &mut reservoir)?;
     configurable_account::register_commitments(request.host, request.tx.inner())?;
     // The calls run one level below the transaction, as under revm's batch checkpoint, so
     // tracers nest them under one root and see them as internal calls.
@@ -1700,10 +1708,8 @@ fn execute_aa(
     );
     request.host.set_initial_call_depth(initial_call_depth);
     let mut result = result?;
-    result
-        .gas
-        .record_refund(i64::try_from(regular_refund).unwrap_or(i64::MAX));
-    let mut result = TempoHandlerHooks::settle_transaction(
+    result.gas.record_refund(authorization_refunds.execution);
+    TempoHandlerHooks::settle_transaction(
         request.host,
         request.envelope,
         GasSettlement {
@@ -1714,11 +1720,7 @@ fn execute_aa(
             initial_state_gas,
             result,
         },
-    )?;
-    // The authorization state-gas refund was credited to the reservoir, so it is not state gas
-    // spent.
-    result.state_gas_spent = result.state_gas_spent.saturating_sub(state_refund);
-    Ok(result)
+    )
 }
 
 #[cfg(test)]

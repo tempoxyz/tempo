@@ -36,8 +36,6 @@ pub(crate) struct TestExecutorBuilder {
     pub(crate) shared_gas_limit: u64,
     pub(crate) parent_beacon_block_root: Option<B256>,
     pub(crate) withdrawals: Option<alloy_eips::eip4895::Withdrawals>,
-    /// Enables the Amsterdam EIP-8037 feature to gate TIP-1016 behavior in tests.
-    pub(crate) amsterdam_eip8037_enabled: bool,
     pub(crate) spec: TempoHardfork,
     pub(crate) extra_data: Bytes,
     // Test state to seed into the executor after creation
@@ -54,7 +52,6 @@ impl Default for TestExecutorBuilder {
             shared_gas_limit: 10_000_000,
             parent_beacon_block_root: None,
             withdrawals: None,
-            amsterdam_eip8037_enabled: false,
             spec: TempoHardfork::default(),
             extra_data: Bytes::new(),
             initial_section: None,
@@ -96,13 +93,6 @@ impl TestExecutorBuilder {
         self
     }
 
-    /// Toggles the Amsterdam EIP-8037 feature, which gates TIP-1016 (state gas split)
-    /// behavior independently of the T4 hardfork.
-    pub(crate) fn with_amsterdam_eip8037_enabled(mut self, enabled: bool) -> Self {
-        self.amsterdam_eip8037_enabled = enabled;
-        self
-    }
-
     /// Set the initial block section for the executor (for testing section transitions).
     pub(crate) fn with_section(mut self, section: BlockSection) -> Self {
         self.initial_section = Some(section);
@@ -115,8 +105,7 @@ impl TestExecutorBuilder {
         chainspec: &'a Arc<TempoChainSpec>,
     ) -> TempoBlockExecutor<'a> {
         let spec = SpecId::OSAKA;
-        let mut version =
-            tempo_chainspec::gas_params::version(spec, self.spec, self.amsterdam_eip8037_enabled);
+        let mut version = tempo_chainspec::gas_params::version(spec, self.spec);
         version.chain_id = chainspec.chain().id();
         version.features.remove(EvmFeatures::BALANCE_CHECK);
         version.features.remove(EvmFeatures::BALANCE_TOP_UP);

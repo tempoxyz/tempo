@@ -187,7 +187,7 @@ pub(crate) mod tests {
             spec,
             ..Default::default()
         };
-        env.version = tempo_chainspec::gas_params::version(evm2::SpecId::from(spec), spec, false);
+        env.version = tempo_chainspec::gas_params::version(evm2::SpecId::from(spec), spec);
         tempo_chainspec::gas_params::apply_zone(&mut env.version, spec);
         env.version.features.remove(evm2::EvmFeatures::FEE_CHARGE);
         env.block.gas_limit = U256::from(30_000_000);
@@ -213,7 +213,7 @@ pub(crate) mod tests {
             spec,
             ..Default::default()
         };
-        env.version = tempo_chainspec::gas_params::version(evm2::SpecId::OSAKA, spec, false);
+        env.version = tempo_chainspec::gas_params::version(evm2::SpecId::OSAKA, spec);
         env.block.gas_limit = U256::from(30_000_000);
         BlockExecutorFactory::evm_with_env(&config(MockL1Reader::default()), db, env)
     }

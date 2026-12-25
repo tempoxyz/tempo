@@ -250,7 +250,7 @@ where
         let mut network = NetworkManager::builder(config).await?;
         if let Some(gossip) = self.gossip {
             let gossip = gossip.install();
-            network.network_mut().add_rlpx_sub_protocol(gossip)?;
+            network.network_mut().add_rlpx_sub_protocol(gossip);
         }
 
         let handle = ctx.start_network(network, pool);

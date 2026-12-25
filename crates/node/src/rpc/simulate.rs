@@ -137,7 +137,7 @@ where
         block: Option<alloy_eips::BlockId>,
     ) -> RpcResult<TempoSimulateV1Response<RpcBlock<tempo_alloy::TempoNetwork>>> {
         // Decoding allocates a request per simulated call, so it runs under the same permit as
-        // the simulation, which receives it below.
+        // the simulation. Reth takes a separate blocking I/O permit.
         let permit = self
             .eth_api
             .acquire_owned_tracing()
@@ -168,9 +168,10 @@ where
 
         let blocks = self
             .eth_api
-            .simulate_v1_with_permit(payload, Some(block), permit)
+            .simulate_v1(payload, Some(block))
             .await
             .map_err(Into::into)?;
+        drop(permit);
 
         // Include tokens touched indirectly, e.g. via contract calls.
         tokens.extend(
