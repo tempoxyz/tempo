@@ -1,6 +1,7 @@
 //! Shared state for the feed module.
 
 use crate::alias::marshal;
+use alloy_consensus::BlockHeader as _;
 use alloy_primitives::hex;
 use commonware_codec::Encode;
 use commonware_consensus::types::Height;
@@ -26,6 +27,17 @@ const BROADCAST_CHANNEL_SIZE: usize = 128;
 pub(super) struct FeedState {
     /// Latest finalized block.
     pub(super) latest_finalized: Option<CertifiedBlock>,
+    /// Height of the first finalized block published after startup.
+    first_finalized_height: Option<u64>,
+}
+
+/// Heights of the finalized blocks published to the feed since startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FinalizedHeights {
+    /// The first published block. This can be the tip stored before a restart.
+    pub first: u64,
+    /// The latest published block.
+    pub latest: u64,
 }
 
 /// Handle to shared feed state.
@@ -50,6 +62,7 @@ impl FeedStateHandle {
         Self {
             state: Arc::new(RwLock::new(FeedState {
                 latest_finalized: None,
+                first_finalized_height: None,
             })),
             marshal: Arc::new(OnceLock::new()),
             events_tx,
@@ -63,12 +76,27 @@ impl FeedStateHandle {
 
     /// Update the latest finalized block and broadcast it to RPC subscribers.
     pub(crate) fn publish_certified(&self, block: CertifiedBlock, seen: u64) -> usize {
-        self.state.write().latest_finalized = Some(block.clone());
+        {
+            let mut state = self.state.write();
+            state
+                .first_finalized_height
+                .get_or_insert(block.block.number());
+            state.latest_finalized = Some(block.clone());
+        }
         let subscribers = self.events_tx.receiver_count();
         let _ = self
             .events_tx
             .send(SharedEvent::new(Event::Finalized { block, seen }));
         subscribers
+    }
+
+    /// Returns the finalized heights published since startup, or `None` before the first one.
+    pub fn finalized_heights(&self) -> Option<FinalizedHeights> {
+        let state = self.state.read();
+        Some(FinalizedHeights {
+            first: state.first_finalized_height?,
+            latest: state.latest_finalized.as_ref()?.block.number(),
+        })
     }
 
     /// Get the marshal mailbox, logging if not yet set.

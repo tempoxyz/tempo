@@ -85,7 +85,7 @@ pub struct Args {
     pub listen_address: SocketAddr,
 
     /// The socket address that will be bound to export consensus specific
-    /// metrics.
+    /// metrics on `/metrics` and node readiness on `/readyz`.
     #[arg(long = "consensus.metrics-address", default_value = "127.0.0.1:8001")]
     pub metrics_address: SocketAddr,
 
