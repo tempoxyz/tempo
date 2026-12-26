@@ -43,10 +43,10 @@ retries = 3
 slow-timeout = { period = "5m", terminate-after = 1 }
 
 # tempo-node integration tests (pool, block_building, etc.) also launch full
-# execution nodes with rayon pools. Limit to 4 slots so at most 8 run in parallel.
+# execution nodes with rayon pools. Each needs 2 slots, so at most 16 run in parallel.
 [[profile.ci.overrides]]
 filter = "package(tempo-node) & binary(it)"
-threads-required = 4
+threads-required = 2
 
 # Waits for 8192 L1 blocks to cross the real EIP-2935 window. Start it first.
 [[profile.default.overrides]]
@@ -76,7 +76,7 @@ threads-required = 4
 
 [[profile.default.overrides]]
 filter = "package(tempo-node) & binary(it)"
-threads-required = 4
+threads-required = 2
 
 # The longest Zone integration tests start first so they don't extend the tail
 # of their test partition.
@@ -96,4 +96,4 @@ filter = """
     test(advance_tempo)
   )
 """
-threads-required = 4
+threads-required = 2

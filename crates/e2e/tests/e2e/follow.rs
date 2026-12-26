@@ -329,6 +329,9 @@ impl FollowerBuilder {
             // Plenty of headroom for any test; the marshal will fall back to
             // reth past this depth via the hybrid finalized blocks store.
             finalized_blocks_retention: 1024,
+            // The runtime's in-memory storage copies a whole blob on every sync, and
+            // production starts with a 116 MiB table.
+            finalizations_table_initial_size: 256,
         };
 
         let handle = config

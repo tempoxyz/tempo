@@ -387,8 +387,8 @@ async fn recover_both_followers(
         .await?;
     for (index, follower) in cluster.nodes[1..].iter().enumerate() {
         eyre::ensure!(
-            follower.tempo_block_number().await? < target,
-            "follower {} reached outage target {target} without an L1 connection",
+            follower.tempo_block_number().await? <= outage_start,
+            "follower {} advanced past L1 block {outage_start} without an L1 connection",
             index + 1
         );
     }

@@ -40,7 +40,7 @@ fn fast_sync_after_full_dkg(update_network_identity: bool) {
 
     // MAX_REPAIR (concurrency) by default is 20, so keep enough finalized
     // history to exercise catch-up across the full DKG epoch.
-    let epoch_length = 30;
+    let epoch_length = 21;
 
     let setup = Setup::new()
         .how_many_signers(how_many_signers)

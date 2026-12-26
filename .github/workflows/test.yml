@@ -177,6 +177,12 @@ jobs:
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           version: v0.15.0
+      - name: Cache Cargo sources
+        uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          cache-targets: false
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
       - uses: $/.github/actions/native-libs
         with:
           cargo-args: -p tempo-xtask
@@ -235,6 +241,12 @@ jobs:
             echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
             echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           fi
+      - name: Cache Cargo sources
+        uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          cache-targets: false
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
       - uses: $/.github/actions/native-libs
         with:
           cargo-args: --workspace
@@ -249,10 +261,13 @@ jobs:
       - name: Build and compile tests
         run: cargo nextest run --profile ci --workspace --exclude tempo-nitro-attestation-fuzz --lib --bins --tests -E 'not (package(tempo-e2e) | (package(tempo-node) & binary(it) & test(/test_matrices_(testnet|devnet)/)))' --partition count:${{ matrix.partition }}/2 --no-run
       - name: Run tests
+        env:
+          # Zone nodes start with a syncfs(), which on disk waits for the build output to be flushed.
+          TMPDIR: /dev/shm
         run: cargo nextest run --profile ci --workspace --exclude tempo-nitro-attestation-fuzz --lib --bins --tests -E 'not (package(tempo-e2e) | (package(tempo-node) & binary(it) & test(/test_matrices_(testnet|devnet)/)))' --partition count:${{ matrix.partition }}/2
 
   e2e:
-    name: e2e (${{ matrix.partition }}/4)
+    name: e2e (${{ matrix.partition }}/2)
     needs: changes
     if: needs.changes.outputs.node == 'true'
     runs-on: runs-on=${{ github.run_id }}-e2e-${{ github.run_attempt }}-${{ strategy.job-index }}/runner=32cpu-linux-x64/family=m8i/volume=200gb:gp3:250mbs:8000iops/extras=s3-cache
@@ -263,7 +278,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3, 4]
+        partition: [1, 2]
     env:
       CARGO_INCREMENTAL: "0"
       SCCACHE_GHA_ENABLED: "true"
@@ -290,6 +305,12 @@ jobs:
             echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
             echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           fi
+      - name: Cache Cargo sources
+        uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          cache-targets: false
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
       - uses: $/.github/actions/native-libs
         with:
           cargo-args: -p tempo-e2e
@@ -305,9 +326,9 @@ jobs:
         continue-on-error: true
         run: uv run --no-project python -m unittest discover -s .github/scripts -p 'test_warn_flaky_e2e.py'
       - name: Build e2e tests
-        run: cargo nextest run --profile ci -p tempo-e2e --partition slice:${{ matrix.partition }}/4 --no-run
+        run: cargo nextest run --profile ci -p tempo-e2e --partition slice:${{ matrix.partition }}/2 --no-run
       - name: Run e2e tests
-        run: cargo nextest run --profile ci -p tempo-e2e --partition slice:${{ matrix.partition }}/4
+        run: cargo nextest run --profile ci -p tempo-e2e --partition slice:${{ matrix.partition }}/2
       - name: Warn about flaky e2e tests
         if: ${{ !cancelled() }}
         continue-on-error: true
@@ -356,6 +377,12 @@ jobs:
           fi
       - name: Install LLVM
         run: .github/scripts/install_llvm.sh
+      - name: Cache Cargo sources
+        uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          cache-targets: false
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
       - uses: $/.github/actions/native-libs
         with:
           cargo-args: -p tempo --features jit
@@ -394,6 +421,12 @@ jobs:
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           version: v0.15.0
+      - name: Cache Cargo sources
+        uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          cache-targets: false
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
       - uses: $/.github/actions/native-libs
         with:
           cargo-args: -p tempo
@@ -451,6 +484,12 @@ jobs:
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           version: v0.15.0
+      - name: Cache Cargo sources
+        uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          cache-targets: false
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
       - uses: $/.github/actions/native-libs
         with:
           cargo-args: -p tempo

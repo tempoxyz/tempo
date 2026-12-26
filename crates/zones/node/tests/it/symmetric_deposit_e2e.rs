@@ -12,7 +12,7 @@ use alloy_rpc_types_eth::BlockId;
 use tempo_alloy::test_utils::CallBuilderExt;
 use tempo_contracts::{
     precompiles::ITIP20,
-    zones::{IZoneOutbox, ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal},
+    zones::{ZONE_TOKEN_ADDRESS, ZonePortal},
 };
 use tempo_precompiles::PATH_USD_ADDRESS;
 use zone_l1::{LocalSymmetricKeyService, SymmetricKeyService as _};
@@ -21,7 +21,7 @@ use zone_spf::{SpfConfig, TempoImport, prove_zone_batch};
 
 use crate::{
     hardfork_settlement_e2e::batch_witness,
-    utils::{DEFAULT_POLL, L1TestNode, ZoneAccount, ZoneLaunch, ZoneTestNode, poll_until},
+    utils::{L1TestNode, ZoneAccount, ZoneLaunch, ZoneTestNode},
 };
 
 const L1_TIMEOUT: Duration = Duration::from_secs(30);
@@ -52,7 +52,7 @@ async fn test_symmetric_deposit_is_opened_minted_and_proven() -> eyre::Result<()
     .await?;
     zone.wait_for_l2_tempo_finalized(0, L1_TIMEOUT).await?;
     let provider = zone.provider();
-    let from = provider.get_block_number().await? + 1;
+    let mut number = provider.get_block_number().await? + 1;
 
     // The depositor asks the sequencer for a code and deposits it like any other payload.
     let sender = ZoneAccount::from_l1_and_zone(&l1, &zone, portal_address);
@@ -90,34 +90,19 @@ async fn test_symmetric_deposit_is_opened_minted_and_proven() -> eyre::Result<()
     )
     .await?;
 
-    // Prove through the first block that finalizes withdrawals after the deposit.
-    let outbox = IZoneOutbox::new(ZONE_OUTBOX_ADDRESS, &provider);
-    let finalized = outbox
-        .lastBatch()
-        .block(BlockId::number(from - 1))
+    // Prove the block with the deposit. Processing a deposit always ends the batch in that block.
+    let token = ITIP20::new(ZONE_TOKEN_ADDRESS, &provider);
+    while token
+        .balanceOf(recipient)
+        .from(recipient)
+        .block(BlockId::number(number))
         .call()
         .await?
-        .withdrawalBatchIndex;
-    let to = poll_until(
-        L1_TIMEOUT,
-        DEFAULT_POLL,
-        "a zone block finalizes withdrawals",
-        || async {
-            for number in from..=provider.get_block_number().await? {
-                let batch = outbox
-                    .lastBatch()
-                    .block(BlockId::number(number))
-                    .call()
-                    .await?;
-                if batch.withdrawalBatchIndex != finalized {
-                    return Ok(Some(number));
-                }
-            }
-            Ok(None)
-        },
-    )
-    .await?;
-    let witness = batch_witness(&l1, &zone, portal_address, from, to).await?;
+        .is_zero()
+    {
+        number += 1;
+    }
+    let witness = batch_witness(&l1, &zone, portal_address, number, number).await?;
     let openings: Vec<_> = witness
         .zone_blocks
         .iter()
@@ -144,10 +129,10 @@ async fn test_symmetric_deposit_is_opened_minted_and_proven() -> eyre::Result<()
     let config = SpfConfig::new(zone.chain_spec());
     let output = prove_zone_batch(&config, witness.clone())?;
     let head = provider
-        .get_block_by_number(to.into())
+        .get_block_by_number(number.into())
         .await?
-        .ok_or_else(|| eyre::eyre!("the batch's last block is missing"))?;
-    assert_eq!(output.next_zone_height, to);
+        .ok_or_else(|| eyre::eyre!("the block with the deposit is missing"))?;
+    assert_eq!(output.next_zone_height, number);
     assert_eq!(output.block_transition.nextBlockHash, head.header.hash);
 
     // The proof needs the opening: replaying the batch without it fails.
