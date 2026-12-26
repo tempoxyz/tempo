@@ -148,6 +148,16 @@ impl StubClient {
             });
     }
 
+    pub(super) fn queue_event_stream(&self, stream: EventStream) {
+        self.inner
+            .subscription_plans
+            .lock()
+            .push_back(SubscriptionPlan {
+                gate: None,
+                result: Ok(stream),
+            });
+    }
+
     pub(super) fn queue_terminated_subscription(&self) {
         self.inner
             .subscription_plans

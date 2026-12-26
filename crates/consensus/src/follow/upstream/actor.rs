@@ -55,9 +55,8 @@ const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// alloy only pings after a quiet interval with no outbound frames, so steady requests to a
 /// half-open connection would hide it; the heartbeat needs an answer from the upstream.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the event stream may be quiet before the upstream node is asked for its finalized tip.
-///
-/// Events only arrive on new finalizations. Asking tells a halted chain from a lost upstream.
+/// How long the event stream may go without a finalization before the upstream node is asked for its
+/// finalized tip. This tells a halted chain from a lost upstream.
 pub(super) const TIP_POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// How long connecting to the upstream node, including the websocket handshake, may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,8 +84,8 @@ where
         OptionFuture<BoxFuture<'static, (u64, eyre::Result<TConnector::Client>)>>,
     pub(super) pending_stream: OptionFuture<BoxFuture<'static, eyre::Result<EventStream>>>,
     pub(super) event_stream: Option<EventStream>,
-    /// Fetches the upstream's finalized tip, right after subscribing and when no event arrives for
-    /// [`TIP_POLL_INTERVAL`].
+    /// Fetches the upstream's finalized tip, right after subscribing and when no finalization arrives
+    /// for [`TIP_POLL_INTERVAL`].
     pub(super) pending_tip: OptionFuture<BoxFuture<'static, eyre::Result<CertifiedBlock>>>,
     pub(super) reconnect_jitter: fn() -> Duration,
     pub(super) retry_attempt: u64,
@@ -185,7 +184,10 @@ where
                         Some(Ok(event)) => {
                             // A handshake and subscription response alone do not prove recovery.
                             self.retry_attempt = 0;
-                            self.poll_tip_after(TIP_POLL_INTERVAL);
+                            // Other events do not tell the finalized tip.
+                            if matches!(event, Event::Finalized { .. }) {
+                                self.poll_tip_after(TIP_POLL_INTERVAL);
+                            }
                             debug_span!("consensus_event").in_scope(|| debug!(
                                 ?event, "received consensus event, forwarding to reporter"
                             ));

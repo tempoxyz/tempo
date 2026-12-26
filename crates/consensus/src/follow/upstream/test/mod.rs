@@ -8,7 +8,7 @@ use alloy_primitives::B256;
 use commonware_consensus::types::Height;
 use commonware_macros::test_traced;
 use commonware_runtime::{Clock as _, Runner as _, Spawner as _, Supervisor as _, deterministic};
-use futures::FutureExt as _;
+use futures::{FutureExt as _, StreamExt as _, stream};
 use reth_primitives_traits::SealedBlock;
 use tempo_node::rpc::consensus::{CertifiedBlock, Event};
 
@@ -95,6 +95,30 @@ fn reports_upstream_tip_while_no_events_arrive() {
                 .iter()
                 .all(|event| matches!(event, Event::Finalized { block, .. } if *block == latest))
         );
+    });
+}
+
+#[test_traced]
+fn polls_upstream_tip_while_only_other_events_arrive() {
+    deterministic::Runner::default().start(|context| async move {
+        let client = StubClient::connected();
+        let events = stream::unfold(context.child("events"), |context| async move {
+            context.sleep(actor::TIP_POLL_INTERVAL / 2).await;
+            let event = Event::Nullified {
+                epoch: 0,
+                view: 1,
+                seen: 0,
+            };
+            Some((Ok(event), context))
+        });
+        client.queue_event_stream(events.boxed());
+        let connector = StubConnector::new(client.clone());
+        let (actor, _mailbox) = actor::init(context.child("upstream"), connector, no_jitter);
+        actor.start(StubReporter::default());
+
+        wait_until(&context, || client.latest_reads() == 1).await;
+        context.sleep(actor::TIP_POLL_INTERVAL * 3).await;
+        wait_until(&context, || client.latest_reads() == 4).await;
     });
 }
 
