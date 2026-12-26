@@ -9,7 +9,9 @@ use std::{
     time::Duration,
 };
 
-use commonware_runtime::Metrics;
+use alloy_consensus::BlockHeader as _;
+use commonware_runtime::{Clock, Metrics};
+use commonware_utils::SystemTimeExt as _;
 use tempo_node::TempoFullNode;
 use tempo_precompiles::validator_config_v2::ValidatorConfigV2;
 
@@ -24,6 +26,10 @@ const MIN_FINALIZED_PROGRESS: u64 = 10;
 /// Blocks the execution layer may trail the finalized tip by.
 const MAX_FINALIZED_LAG: u64 = 10;
 
+/// Maximum age of the block a validator must have finalized. A validator that is epochs behind knows
+/// only the end of the epoch it is catching up on as the finalized tip, so it looks caught up there.
+const MAX_BLOCK_AGE: Duration = Duration::from_secs(60);
+
 /// How long a follower stays ready without hearing the finalized tip from the network.
 const NETWORK_TIP_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -34,7 +40,7 @@ const CONNECTED_PEERS_METRIC: &str = "_network_tracker_directory_connected";
 ///
 /// Every node must have executed close to the finalized tip. On top of that:
 ///
-/// - A validator must once since startup have finalized new blocks and been connected to a
+/// - A validator must once since startup have finalized new, recent blocks and been connected to a
 ///   majority of the active validators. This deliberately has no timeout: a validator that cannot
 ///   finalize looks the same whether the chain is halted or the validator is broken, and
 ///   reporting it ready would let a rolling update continue to the next one. Recovering a halted
@@ -66,9 +72,9 @@ impl Readiness {
 
     /// Returns why the node is not ready, or `Ok` if it is.
     ///
-    /// `metrics` must include the metrics of the consensus p2p network, the only place that
+    /// `context` must include the metrics of the consensus p2p network, the only place that
     /// exposes the connected peers.
-    pub fn check(&self, metrics: &impl Metrics) -> Result<(), NotReady> {
+    pub fn check(&self, context: &(impl Clock + Metrics)) -> Result<(), NotReady> {
         // Read the tip before the execution layer, which can then only be further ahead.
         let tip = self
             .feed_state
@@ -78,21 +84,26 @@ impl Readiness {
             .execution_node
             .provider
             .canonical_in_memory_state()
-            .get_finalized_num_hash()
-            .unwrap_or_default();
+            .get_finalized_header();
+        let height = executed.as_ref().map_or(0, |header| header.number());
 
-        check_lag(executed.number, tip)?;
+        check_lag(height, tip)?;
         if !self.is_validator {
             return check_network_tip(tip.heard_at.map(|heard_at| heard_at.elapsed()));
         }
         if self.has_joined.load(Ordering::Relaxed) {
             return Ok(());
         }
-        check_progress(executed.number, tip)?;
+        check_progress(height, tip)?;
+        let executed = executed.ok_or(NotReady::NoFinalizedTip)?;
+        check_age(
+            context.current().epoch_millis(),
+            executed.timestamp_millis(),
+        )?;
 
         let (_, _, active) = read_validator_config_at_block_hash(
             &*self.execution_node,
-            executed.hash,
+            executed.hash(),
             |config: &ValidatorConfigV2| read_active_peers(config),
         )
         .map_err(|_| NotReady::NoValidatorSet)?;
@@ -101,7 +112,7 @@ impl Readiness {
             .iter()
             .map(ToString::to_string)
             .collect::<HashSet<_>>();
-        check_peers(&metrics.encode(), &active)?;
+        check_peers(&context.encode(), &active)?;
 
         self.has_joined.store(true, Ordering::Relaxed);
         Ok(())
@@ -136,6 +147,9 @@ pub enum NotReady {
         /// Height the execution layer must finalize.
         target: u64,
     },
+    /// The latest block the validator finalized is too old for it to have caught up.
+    #[error("latest finalized block is {}s old", .0.as_secs())]
+    OldBlock(Duration),
     /// The active validators could not be read from the validator config contract.
     #[error("active validator set is unavailable")]
     NoValidatorSet,
@@ -171,6 +185,14 @@ fn check_progress(executed: u64, tip: ObservedTip) -> Result<(), NotReady> {
     let target = tip.first.saturating_add(MIN_FINALIZED_PROGRESS);
     if executed < target {
         return Err(NotReady::NoProgress { executed, target });
+    }
+    Ok(())
+}
+
+fn check_age(now_millis: u64, block_millis: u64) -> Result<(), NotReady> {
+    let age = Duration::from_millis(now_millis.saturating_sub(block_millis));
+    if age > MAX_BLOCK_AGE {
+        return Err(NotReady::OldBlock(age));
     }
     Ok(())
 }
@@ -234,6 +256,13 @@ mod tests {
     #[test_case(110 => Ok(()))]
     fn progress(executed: u64) -> Result<(), NotReady> {
         check_progress(executed, tip(100, 110))
+    }
+
+    #[test_case(160_000 => Ok(()))]
+    #[test_case(160_001 => Err(NotReady::OldBlock(Duration::from_millis(60_001))))]
+    #[test_case(99_000 => Ok(()); "block ahead of the local clock")]
+    fn age(now_millis: u64) -> Result<(), NotReady> {
+        check_age(now_millis, 100_000)
     }
 
     // The active validators are named `0..active`; the node connects to `connected`.
