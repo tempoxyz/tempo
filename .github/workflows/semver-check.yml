@@ -25,6 +25,10 @@ concurrency:
 env:
   # Allow Aegis to finish its 90-second Socket lookup before Cargo times out.
   CARGO_HTTP_TIMEOUT: "180"
+  # The check ignores Cargo.lock and resolves to the newest releases, but Aegis can block a release
+  # for its first 24 hours. Keep this just above that: the check fails while Cargo.toml requires a
+  # version that is younger than this.
+  CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE: "25 hours"
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: full
   RUSTC_WRAPPER: "sccache"
