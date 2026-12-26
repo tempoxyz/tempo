@@ -108,7 +108,8 @@ EOF
 
 # ── Create temp workspace ──────────────────────────────────────────────────────
 TMP_WORK_DIR=$(mktemp -d)
-trap 'rm -rf "$TMP_WORK_DIR"' EXIT
+BASELINE_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_WORK_DIR" "$BASELINE_DIR"' EXIT
 
 log "Copying crates to temporary directory …"
 cp -R "$REPO_ROOT/crates/hardfork"   "$TMP_WORK_DIR/hardfork"
@@ -350,10 +351,17 @@ if $SEMVER_CHECK; then
             continue
         fi
 
+        # Download the baseline here, because Cargo rejects a release that is younger than the
+        # minimum publish age set in CI.
+        curl -fsSL --retry 3 "https://static.crates.io/crates/$crate_name/$published_ver/download" | \
+            tar -xzf - -C "$BASELINE_DIR" || \
+            err "Failed to download $crate_name@$published_ver"
+
         SEMVER_SKIPPED_ALL=false
         if ! cargo semver-checks \
             --manifest-path "$TMP_WORK_DIR/Cargo.toml" \
             --package "$crate_name" \
+            --baseline-root "$BASELINE_DIR/$crate_name-$published_ver" \
             --release-type "$release_type" \
             --default-features 2>&1; then
             SEMVER_FAILED=true
