@@ -62,6 +62,9 @@ impl<TContext: Spawner> Actor<TContext> {
 
     #[instrument(skip_all, fields(height = %tip.height, digest = %tip.digest))]
     async fn handle_tip(&self, tip: FinalizedTip) {
+        // Marshal reports each tip once, so record it even if its block cannot be published.
+        self.state.observe_marshal_tip(tip.height.get());
+
         let Some(finalization) = self.marshal.get_finalization(tip.height).await else {
             warn!("finalized tip without a persisted certificate");
             return;

@@ -16,6 +16,7 @@ mod fee_recipient;
 mod follow;
 mod metrics;
 mod payload_builder;
+mod readiness;
 mod restart;
 mod simple;
 mod snapshot;

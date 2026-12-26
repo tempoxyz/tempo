@@ -40,6 +40,9 @@ pub(crate) trait UpstreamClient: Clone + Send + Sync + 'static {
 
     fn subscribe_events(&self) -> BoxFuture<'static, eyre::Result<EventStream>>;
 
+    /// Fetches the latest finalized block known to the upstream node.
+    fn get_latest(&self) -> BoxFuture<'static, eyre::Result<CertifiedBlock>>;
+
     fn get_finalization(
         &self,
         height: Height,
