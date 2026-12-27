@@ -32,10 +32,10 @@ jobs:
       image_refs: ${{ steps.expand.outputs.image_refs }}
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - name: Log in to Container Registry
-        uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -46,13 +46,13 @@ jobs:
       - name: Request Docker Hub token
         if: contains(inputs.image_refs, 'docker.io/')
         id: docker-sts
-        uses: tempoxyz/gh-actions/actions/docker-sts@8efd99019fb561c683944543d254b30f9da07ca6 # 2026-11-30T06-59-06Z-8efd9901
+        uses: tempoxyz/gh-actions/actions/docker-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           policy: ${{ inputs.docker_sts_policy }}
           ttl: 15m
       - name: Log in to Docker Hub
         if: contains(inputs.image_refs, 'docker.io/')
-        uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           username: tempoxyz
           password: ${{ steps.docker-sts.outputs.token }}
@@ -103,7 +103,7 @@ jobs:
         ref: ${{ fromJSON(needs.platforms.outputs.image_refs) }}
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - name: Require a trusted run to attest
         env:
@@ -144,7 +144,7 @@ jobs:
 
       - name: Log in to Container Registry
         if: steps.subject.outputs.registry == 'ghcr.io'
-        uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -153,13 +153,13 @@ jobs:
       - name: Request Docker Hub token
         if: steps.subject.outputs.registry == 'docker.io'
         id: docker-sts
-        uses: tempoxyz/gh-actions/actions/docker-sts@8efd99019fb561c683944543d254b30f9da07ca6 # 2026-11-30T06-59-06Z-8efd9901
+        uses: tempoxyz/gh-actions/actions/docker-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           policy: ${{ inputs.docker_sts_policy }}
           ttl: 15m
       - name: Log in to Docker Hub
         if: steps.subject.outputs.registry == 'docker.io'
-        uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           username: tempoxyz
           password: ${{ steps.docker-sts.outputs.token }}
