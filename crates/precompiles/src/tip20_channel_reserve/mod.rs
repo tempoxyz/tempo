@@ -493,7 +493,7 @@ impl TIP20ChannelReserve {
                 channelId: channel_id,
                 payer: call.descriptor.payer,
                 payee: call.descriptor.payee,
-                closeGraceEnd: U256::from(self.now() + CLOSE_GRACE_PERIOD),
+                closeGraceEnd: U256::from(self.now().saturating_add(CLOSE_GRACE_PERIOD)),
             },
         ))?;
 
