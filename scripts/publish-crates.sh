@@ -338,18 +338,21 @@ if $SEMVER_CHECK; then
         # Query crates.io for the latest published version and its checksum.
         # Using the API directly instead of `cargo info` which resolves
         # the local workspace version when run inside a workspace.
-        read -r published_ver published_sum < <(curl -sL "https://crates.io/api/v1/crates/$crate_name" \
-            -H "User-Agent: tempo-publish-script" | python3 -c "
+        status=$(curl -sSL --retry 3 --max-time "${CARGO_HTTP_TIMEOUT:-180}" -w '%{http_code}' \
+            -H "User-Agent: tempo-publish-script" -o "$BASELINE_DIR/$crate_name.json" \
+            "https://crates.io/api/v1/crates/$crate_name") || \
+            err "Failed to look up $crate_name on crates.io"
+        case "$status" in
+            200) ;;
+            404) log "$crate_name not yet published, skipping"; continue ;;
+            *)   err "Failed to look up $crate_name on crates.io: HTTP $status" ;;
+        esac
+        read -r published_ver published_sum < <(python3 -c "
 import sys, json
 d = json.load(sys.stdin)
-c = d.get('crate') or {}
-ver = c.get('max_stable_version') or c.get('max_version') or ''
-print(ver, *[v.get('checksum') for v in d.get('versions') or [] if v['num'] == ver])
-" 2>/dev/null) || true
-        if [ -z "$published_ver" ] || [ "$published_ver" = "null" ]; then
-            log "$crate_name not yet published, skipping"
-            continue
-        fi
+ver = d['crate']['max_stable_version'] or d['crate']['max_version']
+print(ver, *[v['checksum'] for v in d['versions'] if v['num'] == ver])
+" < "$BASELINE_DIR/$crate_name.json")
 
         # Skip if version was already bumped — cargo-semver-checks can't resolve
         # inter-crate deps that reference the unpublished version.
