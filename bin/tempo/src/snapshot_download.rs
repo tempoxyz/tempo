@@ -53,6 +53,14 @@ pub(crate) struct Args {
     /// Consensus storage directory. If not set, this will be derived from Reth's resolved data dir.
     #[arg(long = "consensus.datadir", value_name = "PATH")]
     consensus_datadir: Option<PathBuf>,
+
+    /// Leave the consensus directory untouched if a node already wrote state to it, such as a
+    /// validator's key share. Otherwise the consensus archive is installed as usual.
+    ///
+    /// Restores execution data next to a consensus directory that outlived it. `--force` then
+    /// removes execution data only.
+    #[arg(long = "consensus.keep-existing")]
+    keep_existing_consensus: bool,
 }
 
 pub(crate) fn run_with_runner(matches: &ArgMatches, runner: CliRunner) -> eyre::Result<()> {
@@ -103,6 +111,14 @@ pub(crate) fn run_with_runner(matches: &ArgMatches, runner: CliRunner) -> eyre::
         let consensus_dir = args
             .consensus_datadir
             .unwrap_or_else(|| prepared.data_dir.join("consensus"));
+
+        if args.keep_existing_consensus && has_node_state(&consensus_dir)? {
+            info!(
+                path = %consensus_dir.display(),
+                "keeping existing consensus state, not installing the consensus archive"
+            );
+            return Ok(());
+        }
 
         let loaded_consensus = load_consensus_manifest(&prepared.manifest)?;
         install_consensus_archive(&consensus_dir, &loaded_consensus, force).await?;
@@ -203,6 +219,31 @@ fn archive_source_from_url(url: Url) -> eyre::Result<ConsensusArchiveSource> {
             "unsupported consensus archive URL scheme: {scheme}"
         )),
     }
+}
+
+/// Returns whether a node wrote state to `consensus_dir`: a storage partition other than the
+/// ones a consensus archive installs. A missing directory holds none.
+fn has_node_state(consensus_dir: &Path) -> eyre::Result<bool> {
+    let entries = match fs::read_dir(consensus_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .wrap_err_with(|| format!("failed to read {}", consensus_dir.display()));
+        }
+    };
+    for entry in entries {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        // A node names every partition it opens after `PARTITION_PREFIX`, so other entries,
+        // such as `lost+found` or an abandoned staging directory, are not node state.
+        if name.starts_with(tempo_consensus::PARTITION_PREFIX)
+            && !is_snapshot_storage_partition(tempo_consensus::PARTITION_PREFIX, &name)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn install_consensus_archive(
@@ -527,6 +568,7 @@ mod tests {
 
     use alloy_primitives::B256;
     use clap::CommandFactory;
+    use test_case::test_case;
 
     fn write_test_archive(bytes: &[u8]) -> tempfile::NamedTempFile {
         let archive_file = tempfile::NamedTempFile::new().unwrap();
@@ -620,11 +662,13 @@ mod tests {
             "--consensus.datadir",
             "/c",
             "--skip-consensus",
+            "--consensus.keep-existing",
         ])
         .unwrap();
 
         assert_eq!(args.skip_consensus, Some(true));
         assert_eq!(args.consensus_datadir.as_deref(), Some(Path::new("/c")));
+        assert!(args.keep_existing_consensus);
     }
 
     #[test]
@@ -812,6 +856,27 @@ mod tests {
         move_consensus_directory(source.path(), &consensus_dir, false).unwrap();
 
         assert_eq!(fs::read(existing).unwrap(), b"existing");
+    }
+
+    #[test_case(&[] => false)]
+    #[test_case(&["lost+found", ".tmpA1b2C3"] => false)]
+    #[test_case(&["engine-finalizations-by-height-metadata", "engine-finalized-blocks-prunable-key"] => false)]
+    #[test_case(&["engine_dkg_manager_states_metadata"] => true)]
+    #[test_case(&["engine-finalizations-by-height-metadata", "engine_epoch_manager_consensus_epoch_7"] => true)]
+    fn node_state_is_a_partition_outside_the_archive(partitions: &[&str]) -> bool {
+        let consensus_dir = tempfile::tempdir().unwrap();
+        for partition in partitions {
+            fs::create_dir(consensus_dir.path().join(partition)).unwrap();
+        }
+
+        has_node_state(consensus_dir.path()).unwrap()
+    }
+
+    #[test]
+    fn missing_consensus_directory_has_no_node_state() {
+        let parent = tempfile::tempdir().unwrap();
+
+        assert!(!has_node_state(&parent.path().join("consensus")).unwrap());
     }
 
     #[test]
