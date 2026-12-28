@@ -4,7 +4,7 @@ use alloy::{
 };
 use evm2::{
     Evm, EvmTypes,
-    evm::{AccountInfo, StateCheckpoint, precompile::PrecompileOutput},
+    evm::{AccountInfo, precompile::PrecompileOutput},
     interpreter::GasTracker,
     precompiles::{PrecompileError, PrecompileResult},
     version::GasParams,
@@ -18,6 +18,7 @@ use crate::{
     error::{IntoPrecompileResult, Result, TempoPrecompileError},
     storage::{
         CallOutcome, ConfigCommitmentWriteGas, PrecompileStorageProvider, StorageActions,
+        StorageCheckpoint,
         evm::{EvmPrecompileStorageProvider, EvmStorageExt},
     },
 };
@@ -272,10 +273,9 @@ impl StorageCtx {
         Self::with_storage(|s| s.zone_verifier_pcrs())
     }
 
-    /// Mirrors `CfgEnv::enable_amsterdam_eip8037`. Used by precompiles to gate the TIP-1016
-    /// regular/state gas split independently of the active hardfork.
-    pub fn amsterdam_eip8037_enabled(&self) -> bool {
-        Self::with_storage(|s| s.amsterdam_eip8037_enabled())
+    /// Returns whether the TIP-1016 regular/state gas split is enabled.
+    pub fn tip1016_enabled(&self) -> bool {
+        Self::with_storage(|s| s.tip1016_enabled())
     }
 
     /// Returns whether the current call context is static.
@@ -430,7 +430,7 @@ impl StorageCtx {
 /// guard.commit();  // finalizes all mutations
 /// ```
 pub struct CheckpointGuard {
-    checkpoint: Option<StateCheckpoint>,
+    checkpoint: Option<StorageCheckpoint>,
 }
 
 impl CheckpointGuard {

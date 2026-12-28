@@ -440,7 +440,7 @@ mod runtime_tests {
             AccountInfo::default().with_code(logic_runtime),
         );
         initialize_zone_factory(&mut db, owner);
-        let mut evm = configured_evm(TempoHardfork::T10, 0, false, db);
+        let mut evm = configured_evm(TempoHardfork::T10, 0, db);
 
         StorageCtx::enter_evm(&mut evm, || TIP20Setup::path_usd(admin).apply()).unwrap();
 
@@ -502,7 +502,7 @@ mod runtime_tests {
             &tempo_contracts::precompiles::STORAGE_CREDITS_ADDRESS,
             AccountInfo::default().with_code(Bytecode::new_raw(Bytes::from_static(&[0xef]))),
         );
-        let mut evm = configured_evm(TempoHardfork::T15, 0, false, db);
+        let mut evm = configured_evm(TempoHardfork::T15, 0, db);
         StorageCtx::enter_evm(&mut evm, || {
             TIP20Setup::path_usd(admin)
                 .with_issuer(admin)
@@ -685,7 +685,7 @@ mod runtime_tests {
                 &ZONE_VERIFIER_ADDRESS,
                 AccountInfo::default().with_code(Bytecode::new_legacy(T13_ZONE_VERIFIER_RUNTIME)),
             );
-            let mut evm = configured_evm(spec, 0, false, db);
+            let mut evm = configured_evm(spec, 0, db);
             let result = evm
                 .system_call(SystemTx::new(
                     ZONE_VERIFIER_ADDRESS,
@@ -715,7 +715,7 @@ mod runtime_tests {
             AccountInfo::default().with_code(portal_runtime),
         );
         initialize_zone_factory(&mut db, owner);
-        let mut evm = configured_evm(TempoHardfork::T10, 0, false, db);
+        let mut evm = configured_evm(TempoHardfork::T10, 0, db);
 
         let second_token =
             StorageCtx::enter_evm(&mut evm, || -> Result<_, TempoPrecompileError> {
@@ -958,7 +958,7 @@ mod runtime_tests {
             runtime_returning_selector(TestWithdrawalReceiver::onWithdrawalReceivedCall::SELECTOR);
         db.insert_account_info(&gateway, AccountInfo::default().with_code(callback_runtime));
         initialize_zone_factory(&mut db, owner);
-        let mut evm = configured_evm(TempoHardfork::T10, 0, false, db);
+        let mut evm = configured_evm(TempoHardfork::T10, 0, db);
 
         StorageCtx::enter_evm(&mut evm, || {
             TIP20Setup::path_usd(admin)
@@ -1028,7 +1028,7 @@ mod runtime_tests {
         let sequencer = Address::repeat_byte(0x33);
         let mut db = InMemoryDB::default();
         initialize_zone_factory(&mut db, owner);
-        let mut evm = configured_evm(TempoHardfork::T10, 0, false, db);
+        let mut evm = configured_evm(TempoHardfork::T10, 0, db);
 
         StorageCtx::enter_evm(&mut evm, || TIP20Setup::path_usd(admin).apply()).unwrap();
 
@@ -1368,7 +1368,7 @@ mod runtime_tests {
             let amm_liquidity_reserve = 500_000u128;
             let amm_liquidity = U256::from(amm_liquidity_reserve);
 
-            let mut evm = configured_evm(*hardfork, 0, false, InMemoryDB::default());
+            let mut evm = configured_evm(*hardfork, 0, InMemoryDB::default());
             evm.set_block(TempoBlockEnv {
                 beneficiary,
                 basefee: U256::from(gas_price),
@@ -1746,7 +1746,7 @@ mod runtime_tests {
     #[test]
     fn test_tempo_evm_applies_gas_params() {
         // Create EVM with T1 hardfork to get TIP-1000 gas params
-        let evm = configured_evm(TempoHardfork::T1, 0, false, InMemoryDB::default());
+        let evm = configured_evm(TempoHardfork::T1, 0, InMemoryDB::default());
 
         // Verify gas params were applied (check a known T1 override)
         // T1 has tx_eip7702_per_empty_account_cost = 12,500
@@ -1781,8 +1781,8 @@ mod runtime_tests {
     #[test]
     fn test_tempo_evm_gas_params_differ_t0_vs_t1() {
         // Create T0 and T1 EVMs
-        let t0 = configured_evm(TempoHardfork::T0, 0, false, InMemoryDB::default());
-        let t1 = configured_evm(TempoHardfork::T1, 0, false, InMemoryDB::default());
+        let t0 = configured_evm(TempoHardfork::T0, 0, InMemoryDB::default());
+        let t1 = configured_evm(TempoHardfork::T1, 0, InMemoryDB::default());
 
         // T0 should have default EIP-7702 cost (25,000)
         // T1 should have reduced cost (12,500)
@@ -1806,7 +1806,7 @@ mod runtime_tests {
     /// Test that T1 has significantly higher state creation costs.
     #[test]
     fn test_tempo_evm_t1_state_creation_costs() {
-        let evm = configured_evm(TempoHardfork::T1, 0, false, InMemoryDB::default());
+        let evm = configured_evm(TempoHardfork::T1, 0, InMemoryDB::default());
         let gas_params = &evm.version().gas_params;
 
         // Verify TIP-1000 state creation cost increases
@@ -1849,7 +1849,7 @@ mod runtime_tests {
         fn new(balance: u64) -> eyre::Result<Self> {
             let holder = Address::repeat_byte(0x11);
             let key = PrivateKeySigner::random();
-            let mut evm = configured_evm(TempoHardfork::T12, 0, false, InMemoryDB::default());
+            let mut evm = configured_evm(TempoHardfork::T12, 0, InMemoryDB::default());
             let token =
                 StorageCtx::enter_evm(&mut evm, || -> tempo_precompiles::error::Result<_> {
                     TIP20Setup::path_usd(holder).with_issuer(holder).apply()?;

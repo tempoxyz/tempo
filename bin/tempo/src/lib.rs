@@ -521,7 +521,7 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
     // before engine calls fail.
     let cancel_consensus = shutdown_token.clone().drop_guard();
     let launcher_token = shutdown_token.clone();
-    // Separate from `shutdown_token`, so that consensus keeps running while RPC drains.
+    // Keep consensus running until we signal RPC to stop.
     let signal_token = CancellationToken::new();
     cli.run_with_components::<TempoNode>(components, async move |builder, args| {
         let _cancel_consensus = cancel_consensus;
@@ -743,9 +743,22 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                             );
                         }
                         if let Some(discv5) = network.discv5() {
-                            let enr_requests = nodes.iter().map(|node| async move {
-                                if let Err(err) = discv5.request_enr(*node).await {
-                                    debug!(%err, %node, "failed adding boot node to discv5");
+                            let enr_requests = nodes.iter().filter_map(|node| {
+                                match reth_discv5::BootNode::from_unsigned(*node) {
+                                    Ok(boot_node) => Some(async move {
+                                        if let Err(err) = discv5
+                                            .with_discv5(|d| {
+                                                d.request_enr(boot_node.to_string())
+                                            })
+                                            .await
+                                        {
+                                            debug!(%err, %node, "failed adding boot node to discv5");
+                                        }
+                                    }),
+                                    Err(err) => {
+                                        warn!(%err, %node, "failed converting boot node for discv5");
+                                        None
+                                    }
                                 }
                             });
                             futures::future::join_all(enr_requests).await;
@@ -776,14 +789,8 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
             }
             () = signal_token.cancelled() => false,
         };
-        // Drain RPC while the engine still runs, so in-flight calls are answered instead of reset.
-        if rpc_server_handle.clone().stop().is_ok()
-            && tokio::time::timeout(RPC_DRAIN_TIMEOUT, rpc_server_handle.stopped())
-                .await
-                .is_err()
-        {
-            warn!(timeout = ?RPC_DRAIN_TIMEOUT, "in-flight RPC calls did not finish before shutdown");
-        }
+        // This Reth revision can signal shutdown but cannot wait for the RPC servers to drain.
+        let _ = rpc_server_handle.stop();
         if !consensus_exited {
             stop_consensus(&launcher_token, consensus_dead_rx).await;
         }
@@ -806,9 +813,6 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
     }
     Ok(())
 }
-
-/// How long the node waits for in-flight RPC calls on shutdown before it stops consensus.
-const RPC_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long the node waits for consensus to stop before it shuts down execution anyway.
 const CONSENSUS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
