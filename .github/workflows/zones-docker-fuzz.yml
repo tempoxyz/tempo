@@ -23,18 +23,19 @@ permissions:
 
 env:
   REGISTRY: ghcr.io/tempoxyz
-  DOCKER_HUB_REGISTRY: docker.io/tempoxyz
 
 jobs:
   build-and-push:
     name: Build and Push Fuzz Docker Image
     if: github.repository == 'tempoxyz/tempo'
     runs-on: depot-ubuntu-latest-16
-    # Stay under the 55-minute Docker Hub token requested before the bake.
+    # Stay under the 55-minute Docker Hub token requested before the bake, so an
+    # overrun fails here rather than at the final push. Builds take about 10 minutes.
     timeout-minutes: 50
     env:
-      # The zones-docker-fuzz Docker STS policy covers only these refs; other dispatches push to GHCR alone.
-      DOCKER_HUB: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/pre-release/') }}
+      # Only main, whose images are attested, publishes to Docker Hub. Release candidates and
+      # other dispatches push to GHCR alone.
+      DOCKER_HUB: ${{ github.ref == 'refs/heads/main' }}
     permissions:
       contents: read
       packages: write
@@ -64,7 +65,7 @@ jobs:
         with:
           images: |
             ${{ env.REGISTRY }}/tempo-zone
-            ${{ env.DOCKER_HUB == 'true' && format('{0}/tempo-zone', env.DOCKER_HUB_REGISTRY) || '' }}
+            ${{ env.DOCKER_HUB == 'true' && 'docker.io/tempoxyz/tempo-zone' || '' }}
           bake-target: tempo-zone-fuzz
           tags: |
             type=raw,value=sha-${{ steps.shortsha.outputs.shortsha }}-fuzz
@@ -126,7 +127,7 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "No image digest in build metadata" >&2; exit 1; }
           repositories=("$REGISTRY/tempo-zone")
           if [ "$DOCKER_HUB" = true ]; then
-            repositories+=("$DOCKER_HUB_REGISTRY/tempo-zone")
+            repositories+=("docker.io/tempoxyz/tempo-zone")
           fi
           echo "image_refs=$(jq -cn --arg digest "$digest" '$ARGS.positional | map("\(.)@\($digest)")' --args "${repositories[@]}")" >> "$GITHUB_OUTPUT"
           if [ "$NIGHTLY" = true ]; then
@@ -181,7 +182,7 @@ jobs:
         uses: tempoxyz/gh-actions/actions/docker-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           policy: zones-docker-fuzz
-          ttl: 20m
+          ttl: 15m
       - name: Log in to Docker Hub
         uses: tempoxyz/gh-actions/vendor/docker/login-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
