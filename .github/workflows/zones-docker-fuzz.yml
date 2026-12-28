@@ -29,6 +29,13 @@ jobs:
     name: Build and Push Fuzz Docker Image
     if: github.repository == 'tempoxyz/tempo'
     runs-on: depot-ubuntu-latest-16
+    # Stay under the 55-minute Docker Hub token requested before the bake, so an
+    # overrun fails here rather than at the final push. Builds take about 10 minutes.
+    timeout-minutes: 50
+    env:
+      # Only main, whose images are attested, publishes to Docker Hub. Release candidates and
+      # other dispatches push to GHCR alone.
+      DOCKER_HUB: ${{ github.ref == 'refs/heads/main' }}
     permissions:
       contents: read
       packages: write
@@ -56,7 +63,9 @@ jobs:
         id: meta-tempo-zone-fuzz
         uses: tempoxyz/gh-actions/vendor/docker/metadata-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
-          images: ${{ env.REGISTRY }}/tempo-zone
+          images: |
+            ${{ env.REGISTRY }}/tempo-zone
+            ${{ env.DOCKER_HUB == 'true' && 'docker.io/tempoxyz/tempo-zone' || '' }}
           bake-target: tempo-zone-fuzz
           tags: |
             type=raw,value=sha-${{ steps.shortsha.outputs.shortsha }}-fuzz
@@ -67,6 +76,20 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Request Docker Hub token
+        if: env.DOCKER_HUB == 'true'
+        id: docker-sts
+        uses: tempoxyz/gh-actions/actions/docker-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          policy: zones-docker-fuzz
+          ttl: 55m
+      - name: Log in to Docker Hub
+        if: env.DOCKER_HUB == 'true'
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          username: tempoxyz
+          password: ${{ steps.docker-sts.outputs.token }}
 
       # Published images start from empty cache mounts that no earlier build wrote to, as the
       # other zones image workflows do.
@@ -102,10 +125,13 @@ jobs:
           set -euo pipefail
           digest="$(jq -r '.["tempo-zone-fuzz"]["containerimage.digest"] // empty' <<< "$BUILD_METADATA")"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "No image digest in build metadata" >&2; exit 1; }
-          ref="$REGISTRY/tempo-zone@$digest"
-          echo "image_refs=$(jq -cn --arg ref "$ref" '[$ref]')" >> "$GITHUB_OUTPUT"
+          repositories=("$REGISTRY/tempo-zone")
+          if [ "$DOCKER_HUB" = true ]; then
+            repositories+=("docker.io/tempoxyz/tempo-zone")
+          fi
+          echo "image_refs=$(jq -cn --arg digest "$digest" '$ARGS.positional | map("\(.)@\($digest)")' --args "${repositories[@]}")" >> "$GITHUB_OUTPUT"
           if [ "$NIGHTLY" = true ]; then
-            deferred="$(jq -cn --arg ref "$ref" --arg tag "$REGISTRY/tempo-zone:fuzz" '[{ref: $ref, tags: [$tag]}]')"
+            deferred="$(jq -cn --arg digest "$digest" '$ARGS.positional | map({ref: "\(.)@\($digest)", tags: ["\(.):fuzz"]})' --args "${repositories[@]}")"
           else
             deferred='[]'
           fi
@@ -122,9 +148,9 @@ jobs:
       packages: write
       id-token: write
       attestations: write
-    # The image is on ghcr.io only, so attestation needs no Docker STS policy.
     uses: $/.github/workflows/attest-images.yml
     with:
+      docker_sts_policy: zones-docker-fuzz
       image_refs: ${{ needs.build-and-push.outputs.image_refs }}
 
   # If attestation fails, fuzz stays where it was.
@@ -151,6 +177,17 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Request Docker Hub token
+        id: docker-sts
+        uses: tempoxyz/gh-actions/actions/docker-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          policy: zones-docker-fuzz
+          ttl: 15m
+      - name: Log in to Docker Hub
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          username: tempoxyz
+          password: ${{ steps.docker-sts.outputs.token }}
       - name: Move the fuzz tag to the attested digest
         env:
           DEFERRED_TAGS: ${{ needs.build-and-push.outputs.deferred_tags }}
