@@ -8,6 +8,7 @@ use std::{
 use clap::{ArgMatches, FromArgMatches, Parser};
 use eyre::{Context as _, OptionExt, bail, ensure};
 use futures::TryStreamExt;
+use reth_chainspec::EthChainSpec as _;
 use reth_cli_commands::download::{
     DownloadCommand, DownloadPlanArchive,
     manifest::{OutputFileChecksum, SnapshotManifest},
@@ -26,10 +27,18 @@ use crate::snapshot_manifest::{TEMPO_CONSENSUS_MANIFEST_KEY, TempoConsensusManif
 /// Longest wait for the consensus archive response or its next chunk.
 const ARCHIVE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// File in the data directory while a download is unfinished. It is created before the snapshot
+/// is resolved, so a download that fails early leaves it behind too.
+const INCOMPLETE_MARKER: &str = "download-incomplete";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "download",
     about = "Downloads snapshot archives produced by `tempo snapshot-manifest`.",
+    long_about = "Downloads snapshot archives produced by `tempo snapshot-manifest`.\n\n\
+        The data directory holds a `download-incomplete` file from the start of a download until \
+        the snapshot is installed. If the file is there after the command exits, the download did \
+        not finish.",
     mut_arg("force", |arg| arg.help(
         "Overwrite existing snapshot data by removing db, rocksdb, static_files, reth.toml, and the consensus directory."
     ))
@@ -53,12 +62,25 @@ pub(crate) struct Args {
     /// Consensus storage directory. If not set, this will be derived from Reth's resolved data dir.
     #[arg(long = "consensus.datadir", value_name = "PATH")]
     consensus_datadir: Option<PathBuf>,
+
+    /// Leave the consensus directory untouched if a node already wrote state to it, such as a
+    /// validator's key share. Otherwise the consensus archive is installed as usual.
+    ///
+    /// Restores execution data next to a consensus directory that outlived it. `--force` then
+    /// removes execution data only.
+    #[arg(long = "consensus.keep-existing")]
+    keep_existing_consensus: bool,
 }
 
 pub(crate) fn run_with_runner(matches: &ArgMatches, runner: CliRunner) -> eyre::Result<()> {
     let args = Args::from_arg_matches(matches).wrap_err("failed to parse args")?;
 
     let force = matches.get_one::<bool>("force").copied().unwrap_or(false);
+    // `--list` and `--print-plan-json` download nothing, so they leave no marker.
+    let downloads = !args.inner.prints_plan_json()
+        && !matches.get_one::<bool>("list").copied().unwrap_or(false);
+    let env = args.inner.env();
+    let data_dir = env.datadir.clone().resolve_datadir(env.chain.chain());
 
     // TODO: remove after snapshot callers stop passing `--skip-consensus`.
     // Stderr, so `--print-plan-json` keeps stdout to the plan JSON alone.
@@ -68,7 +90,7 @@ pub(crate) fn run_with_runner(matches: &ArgMatches, runner: CliRunner) -> eyre::
         );
     }
 
-    runner.block_on(async move {
+    let download = async move {
         if args.inner.prints_plan_json() {
             let (mut plan, prepared) = args
                 .inner
@@ -104,11 +126,25 @@ pub(crate) fn run_with_runner(matches: &ArgMatches, runner: CliRunner) -> eyre::
             .consensus_datadir
             .unwrap_or_else(|| prepared.data_dir.join("consensus"));
 
+        if args.keep_existing_consensus && has_node_state(&consensus_dir)? {
+            info!(
+                path = %consensus_dir.display(),
+                "keeping existing consensus state, not installing the consensus archive"
+            );
+            return Ok(());
+        }
+
         let loaded_consensus = load_consensus_manifest(&prepared.manifest)?;
         install_consensus_archive(&consensus_dir, &loaded_consensus, force).await?;
 
         Ok(())
-    })
+    };
+
+    if downloads {
+        runner.block_on(mark_incomplete_while(data_dir.data_dir(), download))
+    } else {
+        runner.block_on(download)
+    }
 }
 
 struct LoadedConsensusManifest {
@@ -119,6 +155,24 @@ struct LoadedConsensusManifest {
 enum ConsensusArchiveSource {
     Url(String),
     Path(PathBuf),
+}
+
+/// Runs `download` with [`INCOMPLETE_MARKER`] in `data_dir` and removes the marker if `download`
+/// succeeds. A failed or interrupted `download` leaves the marker behind.
+async fn mark_incomplete_while(
+    data_dir: &Path,
+    download: impl Future<Output = eyre::Result<()>>,
+) -> eyre::Result<()> {
+    let marker = data_dir.join(INCOMPLETE_MARKER);
+    fs::create_dir_all(data_dir)
+        .wrap_err_with(|| format!("failed to create {}", data_dir.display()))?;
+    fs::File::create(&marker)
+        .and_then(|file| file.sync_all())
+        .wrap_err_with(|| format!("failed to create {}", marker.display()))?;
+
+    download.await?;
+
+    fs::remove_file(&marker).wrap_err_with(|| format!("failed to remove {}", marker.display()))
 }
 
 fn consensus_download_plan_archive(
@@ -203,6 +257,31 @@ fn archive_source_from_url(url: Url) -> eyre::Result<ConsensusArchiveSource> {
             "unsupported consensus archive URL scheme: {scheme}"
         )),
     }
+}
+
+/// Returns whether a node wrote state to `consensus_dir`: a storage partition other than the
+/// ones a consensus archive installs. A missing directory holds none.
+fn has_node_state(consensus_dir: &Path) -> eyre::Result<bool> {
+    let entries = match fs::read_dir(consensus_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .wrap_err_with(|| format!("failed to read {}", consensus_dir.display()));
+        }
+    };
+    for entry in entries {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        // A node names every partition it opens after `PARTITION_PREFIX`, so other entries,
+        // such as `lost+found` or an abandoned staging directory, are not node state.
+        if name.starts_with(tempo_consensus::PARTITION_PREFIX)
+            && !is_snapshot_storage_partition(tempo_consensus::PARTITION_PREFIX, &name)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn install_consensus_archive(
@@ -527,6 +606,7 @@ mod tests {
 
     use alloy_primitives::B256;
     use clap::CommandFactory;
+    use test_case::test_case;
 
     fn write_test_archive(bytes: &[u8]) -> tempfile::NamedTempFile {
         let archive_file = tempfile::NamedTempFile::new().unwrap();
@@ -620,11 +700,13 @@ mod tests {
             "--consensus.datadir",
             "/c",
             "--skip-consensus",
+            "--consensus.keep-existing",
         ])
         .unwrap();
 
         assert_eq!(args.skip_consensus, Some(true));
         assert_eq!(args.consensus_datadir.as_deref(), Some(Path::new("/c")));
+        assert!(args.keep_existing_consensus);
     }
 
     #[test]
@@ -812,6 +894,60 @@ mod tests {
         move_consensus_directory(source.path(), &consensus_dir, false).unwrap();
 
         assert_eq!(fs::read(existing).unwrap(), b"existing");
+    }
+
+    #[test_case(&[] => false)]
+    #[test_case(&["lost+found", ".tmpA1b2C3"] => false)]
+    #[test_case(&["engine-finalizations-by-height-metadata", "engine-finalized-blocks-prunable-key"] => false)]
+    #[test_case(&["engine_dkg_manager_states_metadata"] => true)]
+    #[test_case(&["engine-finalizations-by-height-metadata", "engine_epoch_manager_consensus_epoch_7"] => true)]
+    fn node_state_is_a_partition_outside_the_archive(partitions: &[&str]) -> bool {
+        let consensus_dir = tempfile::tempdir().unwrap();
+        for partition in partitions {
+            fs::create_dir(consensus_dir.path().join(partition)).unwrap();
+        }
+
+        has_node_state(consensus_dir.path()).unwrap()
+    }
+
+    #[test]
+    fn missing_consensus_directory_has_no_node_state() {
+        let parent = tempfile::tempdir().unwrap();
+
+        assert!(!has_node_state(&parent.path().join("consensus")).unwrap());
+    }
+
+    #[test]
+    fn help_documents_incomplete_marker() {
+        let help = Args::command().render_long_help().to_string();
+
+        assert!(help.contains(INCOMPLETE_MARKER));
+    }
+
+    #[test_case(true)]
+    #[test_case(false)]
+    #[tokio::test]
+    async fn incomplete_marker_outlives_only_a_failed_download(succeeds: bool) {
+        let parent = tempfile::tempdir().unwrap();
+        let data_dir = parent.path().join("data");
+        let marker = data_dir.join(INCOMPLETE_MARKER);
+
+        let result = mark_incomplete_while(&data_dir, async {
+            assert!(marker.exists());
+            ensure!(succeeds, "download failed");
+            Ok(())
+        })
+        .await;
+
+        assert_eq!(
+            result.map_err(|error| error.to_string()),
+            if succeeds {
+                Ok(())
+            } else {
+                Err("download failed".to_owned())
+            }
+        );
+        assert_eq!(marker.exists(), !succeeds);
     }
 
     #[test]

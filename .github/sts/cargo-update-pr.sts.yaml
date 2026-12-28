@@ -7,7 +7,7 @@ claim_pattern:
   repository_id: '994992847'
   event_name: '(schedule|workflow_dispatch)'
   workflow_ref: 'tempoxyz/tempo/\.github/workflows/dependencies\.yml@refs/heads/main'
-  job_workflow_ref: 'tempoxyz/gh-actions/\.github/workflows/cargo-update-pr\.yml@ae362fbb5b5ff1100269c86935b781a09845144e'
+  job_workflow_ref: 'tempoxyz/gh-actions/\.github/workflows/cargo-update-pr\.yml@950044104088d130ec45d773d3fab41f9f0240b5' # 2026-12-24T10-00-34Z-95004410
 
 permissions:
   contents: write
