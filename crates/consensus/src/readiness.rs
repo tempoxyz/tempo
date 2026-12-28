@@ -36,15 +36,24 @@ const NETWORK_TIP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Suffix of the p2p metric with one series per connected peer.
 const CONNECTED_PEERS_METRIC: &str = "_network_tracker_directory_connected";
 
+/// Suffix of the consensus metric that counts the messages this node sent, with one series per
+/// epoch and message type.
+const SENT_MESSAGES_METRIC: &str = "_simplex_voter_outbound_messages_total";
+
+/// Label of the series of [`SENT_MESSAGES_METRIC`] that counts the votes to finalize a block.
+const FINALIZE_VOTE_LABEL: &str = "message=\"Finalize\"";
+
 /// Decides whether a node is ready.
 ///
 /// Every node must have executed close to the finalized tip. On top of that:
 ///
-/// - A validator must once since startup have finalized new, recent blocks and been connected to a
-///   majority of the active validators. This deliberately has no timeout: a validator that cannot
-///   finalize looks the same whether the chain is halted or the validator is broken, and
-///   reporting it ready would let a rolling update continue to the next one. Recovering a halted
-///   chain therefore needs a rollout that does not wait for readiness.
+/// - A validator must once since startup have finalized new, recent blocks, voted to finalize one
+///   and been connected to a majority of the active validators. A validator without a share
+///   passes the other checks on the votes of its peers, so it is not ready before it has a share.
+///   This deliberately has no timeout: a validator that cannot finalize looks the same whether
+///   the chain is halted or the validator is broken, and reporting it ready would let a rolling
+///   update continue to the next one. Recovering a halted chain therefore needs a rollout that
+///   does not wait for readiness.
 /// - A follower must keep hearing the finalized tip from the network, which also works while the
 ///   chain is halted.
 pub struct Readiness {
@@ -72,8 +81,8 @@ impl Readiness {
 
     /// Returns why the node is not ready, or `Ok` if it is.
     ///
-    /// `context` must include the metrics of the consensus p2p network, the only place that
-    /// exposes the connected peers.
+    /// `context` must include the metrics of the consensus engine and of its p2p network, the only
+    /// places that expose the votes this node sent and its connected peers.
     pub fn check(&self, context: &(impl Clock + Metrics)) -> Result<(), NotReady> {
         // Read the tip before the execution layer, which can then only be further ahead.
         let tip = self
@@ -100,6 +109,8 @@ impl Readiness {
             context.current().epoch_millis(),
             executed.timestamp_millis(),
         )?;
+        let metrics = context.encode();
+        check_votes(&metrics)?;
 
         let (_, _, active) = read_validator_config_at_block_hash(
             &*self.execution_node,
@@ -112,7 +123,7 @@ impl Readiness {
             .iter()
             .map(ToString::to_string)
             .collect::<HashSet<_>>();
-        check_peers(&context.encode(), &active)?;
+        check_peers(&metrics, &active)?;
 
         self.has_joined.store(true, Ordering::Relaxed);
         Ok(())
@@ -150,6 +161,9 @@ pub enum NotReady {
     /// The latest block the validator finalized is too old for it to have caught up.
     #[error("latest finalized block is {}s old", .0.as_secs())]
     OldBlock(Duration),
+    /// The validator has not voted to finalize a block since startup.
+    #[error("no vote to finalize a block sent since startup")]
+    NoFinalizeVote,
     /// The active validators could not be read from the validator config contract.
     #[error("active validator set is unavailable")]
     NoValidatorSet,
@@ -193,6 +207,29 @@ fn check_age(now_millis: u64, block_millis: u64) -> Result<(), NotReady> {
     let age = Duration::from_millis(now_millis.saturating_sub(block_millis));
     if age > MAX_BLOCK_AGE {
         return Err(NotReady::OldBlock(age));
+    }
+    Ok(())
+}
+
+/// Requires a vote of this node to finalize a block, in any epoch. The counts start at zero with
+/// the process, so they hold no vote from before the restart.
+fn check_votes(metrics: &str) -> Result<(), NotReady> {
+    let votes = metrics
+        .lines()
+        .filter_map(|line| {
+            let (name, series) = line.split_once('{')?;
+            if !name.ends_with(SENT_MESSAGES_METRIC) {
+                return None;
+            }
+            let (labels, count) = series.split_once("} ")?;
+            if !labels.contains(FINALIZE_VOTE_LABEL) {
+                return None;
+            }
+            count.parse::<u64>().ok()
+        })
+        .sum::<u64>();
+    if votes == 0 {
+        return Err(NotReady::NoFinalizeVote);
     }
     Ok(())
 }
@@ -263,6 +300,24 @@ mod tests {
     #[test_case(99_000 => Ok(()); "block ahead of the local clock")]
     fn age(now_millis: u64) -> Result<(), NotReady> {
         check_age(now_millis, 100_000)
+    }
+
+    // The node sent `count` messages of each `message` type in one epoch.
+    #[test_case(&[] => Err(NotReady::NoFinalizeVote))]
+    #[test_case(&[("Finalize", 0)] => Err(NotReady::NoFinalizeVote))]
+    #[test_case(&[("Notarize", 5), ("Finalization", 5)] => Err(NotReady::NoFinalizeVote); "other messages only")]
+    #[test_case(&[("Notarize", 5), ("Finalize", 1)] => Ok(()))]
+    fn votes(sent: &[(&str, u64)]) -> Result<(), NotReady> {
+        let mut metrics = String::from(
+            "# TYPE consensus_engine_epoch_manager_simplex_voter_outbound_messages counter\n\
+             consensus_engine_epoch_manager_simplex_batcher_inbound_messages_total{epoch=\"7\",message=\"Finalize\",peer=\"3\"} 9\n",
+        );
+        for (message, count) in sent {
+            metrics.push_str(&format!(
+                "consensus_engine_epoch_manager_simplex_voter_outbound_messages_total{{epoch=\"7\",message=\"{message}\"}} {count}\n"
+            ));
+        }
+        check_votes(&metrics)
     }
 
     // The active validators are named `0..active`; the node connects to `connected`.
