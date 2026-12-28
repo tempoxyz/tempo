@@ -334,14 +334,16 @@ impl AASigned {
         Ok(tx.into_signed(signature))
     }
 
-    /// Recovers a keychain signature's access key ID and caches it on the signature, so later
-    /// [`key_id`](super::tt_signature::KeychainSignature::key_id) calls, clones, and serialization
-    /// reuse it.
+    /// Recovers a secp256k1 keychain signature's access key ID and caches it on the signature, so
+    /// later [`key_id`](super::tt_signature::KeychainSignature::key_id) calls, clones, and
+    /// serialization reuse it.
     ///
-    /// Does nothing for other signature types. A failed recovery caches nothing, and the
-    /// transaction then serializes without `keyId`.
-    pub fn populate_key_id(&self) {
-        let _ = self.access_key_id();
+    /// Does nothing for other signature types, which name their key and serialize it unverified. A
+    /// failed recovery caches nothing, and the transaction then serializes without `keyId`.
+    pub fn populate_secp256k1_key_id(&self) {
+        if let Some(keychain) = self.signature.as_keychain() {
+            let _ = keychain.with_maybe_optimistic_key_id(&self.signature_hash());
+        }
     }
 
     /// Recovers and caches a keychain signature's access key ID. `None` for other signature types.
@@ -544,19 +546,13 @@ mod serde_impl {
         where
             S: Serializer,
         {
-            // A post-quantum verification is too slow to run on every RPC read, so an unverified
-            // post-quantum keychain signature serializes the key ID it names from a copy, leaving this
-            // signature's verified cache empty. Other keychain signatures recover and cache theirs.
-            let signature = match self.signature.as_keychain().and_then(|keychain_signature| {
-                keychain_signature.with_unverified_post_quantum_key_id()
-            }) {
-                Some(keychain_signature) => {
-                    Cow::Owned(TempoSignature::Keychain(keychain_signature))
-                }
-                None => {
-                    self.populate_key_id();
-                    Cow::Borrowed(&self.signature)
-                }
+            let signature = match self
+                .signature
+                .as_keychain()
+                .map(|keychain| keychain.with_maybe_optimistic_key_id(&self.signature_hash()))
+            {
+                Some(Cow::Owned(keychain)) => Cow::Owned(TempoSignature::Keychain(keychain)),
+                _ => Cow::Borrowed(&self.signature),
             };
             AASignedHelper {
                 tx: Cow::Borrowed(&self.tx),

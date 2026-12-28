@@ -13,7 +13,9 @@ use std::{
     time::Duration,
 };
 
-use alloy_consensus::{BlockHeader, Sealable as _, Transaction as _, transaction::TxHashRef};
+use alloy_consensus::{
+    BlockHeader, Sealable as _, Transaction as _, TxReceipt as _, transaction::TxHashRef,
+};
 use alloy_eips::eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS};
 use alloy_network::{ReceiptResponse, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{
@@ -1154,9 +1156,8 @@ async fn prune_filter_owners<Api: EthApiTypes + 'static>(
 ///   member readable via `ZoneIdentity.canRead` at the latest block for calls outside
 ///   `ZoneIdentity` at `latest`/`pending` (`-32004` on mismatch); state overrides
 ///   and historical delegated blocks are rejected (`-32602`).
-/// - **Sender verification** — `eth_sendRawTransaction` checks that the
-///   recovered transaction sender matches the authenticated account
-///   (`-32003` on mismatch).
+/// - **Submitter check** — `eth_sendRawTransaction` accepts a transaction only from its sender or
+///   a caller that may read the sender (`-32003` otherwise).
 pub struct ZoneRpc<Api: EthApiTypes> {
     eth: EthHandlers<Api>,
     config: zone_rpc::RedactedRpcConfig,
@@ -1379,6 +1380,15 @@ where
         )
         .await
         .map_err(map_simulation_error)?
+    }
+
+    /// Rejects the raw transaction `data` with `-32003` unless `caller` may read its sender.
+    fn ensure_may_submit(&self, data: &[u8], caller: Address) -> Result<(), JsonRpcError> {
+        let sender = zone_rpc::policy::recover_raw_tx_sender(data)?;
+        if self.read_access(caller, sender)?.is_none() {
+            return Err(JsonRpcError::transaction_rejected());
+        }
+        Ok(())
     }
 
     /// `scope`'s redacted logs from `query` if `reader` may read them, else none, unqueried.
@@ -1665,7 +1675,7 @@ where
 
     fn send_raw_transaction(&self, data: Bytes, auth: AuthContext) -> BoxFut<'_> {
         Box::pin(async move {
-            zone_rpc::policy::verify_raw_tx_sender(&data, &auth)?;
+            self.ensure_may_submit(&data, auth.caller)?;
 
             let hash = EthTransactions::send_raw_transaction(&self.eth.api, data)
                 .await
@@ -1676,11 +1686,16 @@ where
 
     fn send_raw_transaction_sync(&self, data: Bytes, auth: AuthContext) -> BoxFut<'_> {
         Box::pin(async move {
-            zone_rpc::policy::verify_raw_tx_sender(&data, &auth)?;
+            self.ensure_may_submit(&data, auth.caller)?;
 
             let mut receipt = EthTransactions::send_raw_transaction_sync(&self.eth.api, data, None)
                 .await
                 .map_err(map_send_raw_transaction_error)?;
+
+            // Read access may have been revoked while waiting for inclusion.
+            if self.read_access(auth.caller, receipt.from())?.is_none() {
+                return Err(JsonRpcError::transaction_rejected());
+            }
 
             receipt = zone_rpc::filter::filter_receipt_logs(receipt);
 
@@ -1866,8 +1881,13 @@ where
                         .blocks_and_receipts()
                         .map(|(block, receipts)| (block, receipts, false));
                     let mut all_logs = Vec::new();
+                    let mut identity_updated = false;
 
                     for (block, receipts, removed) in reverted.chain(committed) {
+                        identity_updated |= receipts
+                            .iter()
+                            .flat_map(|receipt| receipt.logs())
+                            .any(|log| log.address == ZONE_IDENTITY_ADDRESS);
                         match logs_utils::matching_block_logs_with_tx_hashes(
                             api.converter(),
                             &filter,
@@ -1886,9 +1906,9 @@ where
                             ),
                         }
                     }
-                    // Rechecked per update; a revoked reader's subscription fails, which closes
-                    // the session, at the first logs it may no longer read.
-                    if !all_logs.is_empty() {
+                    // Access only changes through ZoneIdentity, so a revoked reader's session closes
+                    // in the revoking block, not at the first logs that match its filter.
+                    if identity_updated || !all_logs.is_empty() {
                         let denied = match read_access::can_read_logs(api.provider(), caller, scope)
                         {
                             Ok(true) => None,

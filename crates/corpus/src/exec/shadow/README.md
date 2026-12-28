@@ -14,6 +14,20 @@ anything else, such as a precompile account its pre-block setup deploys, fails a
 with an `uncaptured` error. That boundary is not compared, so the block is `Inconclusive` rather
 than a finding.
 
+## Watching contracts
+
+`--shadow-last N` selects up to the last N published blocks. `--shadow-contract`, repeated or
+comma-separated, shadows only blocks whose canonical witness includes a watched address,
+including internal reads and newly created contracts.
+
+`--shadow-report PATH` writes JSON before `--fail-on-findings` takes effect. Each block counts
+once in `blocks` and once per watched address touched in `contracts`. All zeros mean no coverage.
+State differences count at the changed address, including writes only the candidate made. A
+transaction finding or incomplete comparison also applies to watched addresses that transaction
+read or changed canonically. Skipped header checks and failed block boundaries apply to every
+watched address. Each address takes its worst verdict, and the worst watched verdict determines
+the block count and strict exit status.
+
 ## Execution model
 
 The canonical side of every comparison is the block's verified corpus record: its pre- and
@@ -82,6 +96,15 @@ in one rule, and rules out of fork order or after the candidate are errors.
 A check receives existing execution evidence and a changed field descriptor, and either accepts
 the difference or leaves it unexplained. The first accepting check owns attribution. Fee-slot
 provenance alone never accepts a difference.
+
+A `transaction-result` rule matches a single-call transaction by `target` (a named address or a
+runtime constant matching the target's deployed code hash on both arms), optional 4-byte
+`selector`, `expected` candidate outcome (`revert` or `success`), `Revert` stop reason on the
+failed arm, and empty outputs on both arms. It leaves `fee_associated` differences to
+`fee.post-tx-state` and accepts all other non-execution differences on the matched transaction.
+Adding one assumes EVM revert rollback holds on the failed arm and that the author has reviewed the
+matched historical traffic: leaked non-fee logs/writes or pre-call differences on a matched
+transaction are not flagged separately.
 
 ## Adding an expectation
 

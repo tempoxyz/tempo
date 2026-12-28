@@ -1560,11 +1560,10 @@ contract ZonePortal is IZonePortal {
             _bounceWithdrawal(withdrawal);
         } else if (
             (isUserWithdrawal
-                    && (_isUnpayableRecipient(withdrawal.to)
-                        || !_canReceivePlainWithdrawal(withdrawal.to)
+                    && (!_canReceivePlainWithdrawal(withdrawal.to)
                         || !_isAuthorizedRecipient(_token, withdrawal.to))) || !_canPayOut(_token)
         ) {
-            // No transfer to address(0) or a TIP-20 address can succeed, and a recipient that
+            // A transfer to a reserved recipient cannot succeed, and a recipient that
             // fails its role checks, the token's transfer policy or its own receive policy would
             // bounce once paid, so such a withdrawal bounces back at once rather than holding the
             // token queue.
@@ -1697,7 +1696,7 @@ contract ZonePortal is IZonePortal {
         address to = entry.to;
         uint64 fallbackNonce = entry.fallbackNonce;
 
-        // A plain withdrawal whose recipient now fails its role checks, the token's transfer
+        // A plain withdrawal to a reserved recipient or one failing role checks, transfer
         // policy or its own receive policy would bounce once paid, so its remainder returns to
         // the zone now instead of holding the queue until capacity refills.
         if (
@@ -1764,9 +1763,10 @@ contract ZonePortal is IZonePortal {
         emit QueuedWithdrawalPaid(token, queueIndex, 0, 0);
     }
 
-    /// @dev True if TIP-20 rejects every transfer to the address: address(0) or a TIP-20 token.
+    /// @dev True if TIP-20 rejects direct transfers to the address.
     function _isUnpayableRecipient(address to) internal pure returns (bool) {
-        return to == address(0) || bytes12(bytes20(to)) == bytes12(0x20c000000000000000000000);
+        return to == address(0) || to == StdPrecompiles.RECEIVE_POLICY_GUARD_ADDRESS
+            || bytes12(bytes20(to)) == bytes12(0x20c000000000000000000000);
     }
 
     /// @dev False while a transfer of token from the portal fails for every recipient: the token
@@ -1836,7 +1836,8 @@ contract ZonePortal is IZonePortal {
     /// @dev Re-checks current roles without reverting, so an in-flight plain withdrawal to a
     ///      revoked account or newly registered gateway bounces without blocking the FIFO.
     function _canReceivePlainWithdrawal(address to) internal view returns (bool) {
-        return (!_isGatewayEnforced || !hasRole(to, Role.CallbackGateway)) && _isAllowed(to);
+        return !_isUnpayableRecipient(to)
+            && (!_isGatewayEnforced || !hasRole(to, Role.CallbackGateway)) && _isAllowed(to);
     }
 
     /// @dev Returns a whole main-queue user withdrawal to its zone fallback recipient.

@@ -1083,9 +1083,11 @@ pub mod tests {
             let mut sealed = expected.clone();
             sealed.seal().unwrap();
             let encoded = serde_json::to_vec(&sealed).unwrap();
-            let roundtrip: Catalog = serde_json::from_slice(&encoded).unwrap();
+            let mut roundtrip: Catalog = serde_json::from_slice(&encoded).unwrap();
             prop_assert!(roundtrip.validate().is_ok());
             prop_assert!(roundtrip.records.is_empty());
+            roundtrip.cursor.next = start - 1;
+            prop_assert_eq!(roundtrip.validate().unwrap_err().to_string(), "invalid published cursor");
             let mut missing = expected.clone();
             // Not the last record: a shorter prefix is a valid corpus.
             missing.records.remove((count - 1) / 2);

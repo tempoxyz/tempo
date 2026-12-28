@@ -2054,20 +2054,20 @@ mod tests {
             assert_eq!(exchange.price_to_tick(orderbook::MIN_PRICE)?, MIN_TICK);
             assert_eq!(exchange.price_to_tick(orderbook::MAX_PRICE)?, MAX_TICK);
 
-            // Out of bounds prices should fail
-            assert!(matches!(
-                exchange.price_to_tick(orderbook::MIN_PRICE - 1),
-                Err(TempoPrecompileError::StablecoinDEX(
-                    StablecoinDEXError::TickOutOfBounds(_)
-                ))
-            ));
-
-            assert!(matches!(
-                exchange.price_to_tick(orderbook::MAX_PRICE + 1),
-                Err(TempoPrecompileError::StablecoinDEX(
-                    StablecoinDEXError::TickOutOfBounds(_)
-                ))
-            ));
+            // Out of bounds prices should fail, including ones past `i32::MAX`
+            for price in [
+                orderbook::MIN_PRICE - 1,
+                orderbook::MAX_PRICE + 1,
+                1 << 31,
+                u32::MAX,
+            ] {
+                assert!(matches!(
+                    exchange.price_to_tick(price),
+                    Err(TempoPrecompileError::StablecoinDEX(
+                        StablecoinDEXError::TickOutOfBounds(_)
+                    ))
+                ));
+            }
 
             Ok(())
         })

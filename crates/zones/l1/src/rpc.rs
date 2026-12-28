@@ -1,8 +1,6 @@
 use alloy_provider::{DynProvider, Provider as _, ProviderBuilder};
 use alloy_rpc_client::{ConnectionConfig, RpcClient, WebSocketConfig};
-use alloy_transport::{
-    Authorization, BoxTransport, IntoBoxTransport, TransportErrorKind, TransportResult,
-};
+use alloy_transport::{BoxTransport, IntoBoxTransport, TransportErrorKind, TransportResult};
 use std::time::Duration;
 use tempo_alloy::TempoNetwork;
 use tower::{Layer, layer::util::Identity};
@@ -37,14 +35,6 @@ where
         config = config
             .with_max_retries(u32::MAX)
             .with_retry_interval(interval);
-    }
-    if let Ok(parsed) = url::Url::parse(url)
-        && (!parsed.username().is_empty() || parsed.password().is_some())
-    {
-        config = config.with_auth(Authorization::basic(
-            parsed.username(),
-            parsed.password().unwrap_or_default(),
-        ));
     }
     tokio::time::timeout(
         TIMEOUT,

@@ -90,7 +90,7 @@ pub enum TempoInvalidTransaction {
     #[error("expiring nonce transaction must have nonce == 0 before T12")]
     ExpiringNonceNonceNotZero,
 
-    /// The nonce key uses the reserved subblock prefix.
+    /// The nonce key uses the subblock prefix, reserved before T16.
     #[error("subblock transactions are not supported")]
     SubblockTransactionsDisabled,
 

@@ -1370,7 +1370,7 @@ fn prepare_aa(
     let tx = signed.tx();
     let spec = request.host.config_spec_id();
 
-    if tempo_primitives::subblock::has_sub_block_nonce_key_prefix(&tx.nonce_key) {
+    if !spec.is_t16() && tempo_primitives::subblock::has_sub_block_nonce_key_prefix(&tx.nonce_key) {
         return Err(TempoInvalidTransaction::SubblockTransactionsDisabled.into());
     }
 

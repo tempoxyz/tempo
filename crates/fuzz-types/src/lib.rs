@@ -4,13 +4,13 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::{self, Display},
 };
 
 use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use evm2::interpreter::InstrStop;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use tempo_hardfork::{TempoHardfork, constants::moderato::MODERATO_CHAIN_ID};
 
 pub mod zone;
@@ -24,7 +24,7 @@ pub const FUZZ_REJECT: FuzzStatus = 0;
 pub const FUZZ_ACCEPT: FuzzStatus = 1;
 
 /// The version of these types' encoding, reported in [`TempoHarnessCapabilities`].
-pub const TYPED_HARNESS_SCHEMA_VERSION: u32 = 7;
+pub const TYPED_HARNESS_SCHEMA_VERSION: u32 = 9;
 
 /// Why an input, or part of it, did not execute.
 #[repr(u8)]
@@ -272,14 +272,17 @@ pub struct Counts {
     pub armed: u64,
     /// Subjects that broke the invariant.
     pub fired: u64,
+    /// Bit `i` is set when armed subjects reached [`InvariantInfo::cases`]`[i]`.
+    pub case_mask: u16,
 }
 
 impl Counts {
-    /// Adds `other` to these counts.
+    /// Adds `other` to these counts and merges its cases into theirs.
     pub fn add(&mut self, other: Self) {
         self.evaluated += other.evaluated;
         self.armed += other.armed;
         self.fired += other.fired;
+        self.case_mask |= other.case_mask;
     }
 }
 
@@ -288,8 +291,16 @@ impl Counts {
 pub struct Violation {
     /// The check's ID, owned only once deserialized.
     pub id: Cow<'static, str>,
+    /// What broke it, such as a token or a call.
     pub subject: String,
+    /// How it broke.
     pub detail: String,
+    /// The accounts that identify the subject (the actors, tokens and created contracts the input
+    /// chose), each once.
+    #[serde(deserialize_with = "distinct_accounts")]
+    pub accounts: Vec<Address>,
+    /// The function the subject called, `None` unless it is a call. Owned only once deserialized.
+    pub function: Option<Cow<'static, str>>,
 }
 
 impl Display for Violation {
@@ -388,6 +399,9 @@ pub struct InvariantInfo {
     pub since: Option<TempoHardfork>,
     /// The first hardfork it no longer applies at, `None` if it never stops.
     pub until: Option<TempoHardfork>,
+    /// The cases its spec tells apart, at most 16, indexed like [`Counts::case_mask`] bits.
+    #[serde(deserialize_with = "mask_cases")]
+    pub cases: Vec<String>,
 }
 
 /// What changed, overall and at each step of each block that applied.
@@ -494,4 +508,104 @@ pub struct StorageChangeOutput {
     pub slot: U256,
     pub before: U256,
     pub after: U256,
+}
+
+/// Decodes accounts, rejecting one listed twice.
+fn distinct_accounts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Address>, D::Error> {
+    let accounts = Vec::<Address>::deserialize(deserializer)?;
+    let mut seen = BTreeSet::new();
+    match accounts.iter().find(|account| !seen.insert(*account)) {
+        Some(account) => Err(Error::custom(format!("account {account} is listed twice"))),
+        None => Ok(accounts),
+    }
+}
+
+/// Decodes a check's cases, rejecting more than [`Counts::case_mask`] has bits for.
+fn mask_cases<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let cases = Vec::<String>::deserialize(deserializer)?;
+    if cases.len() > u16::BITS as usize {
+        return Err(Error::invalid_length(cases.len(), &"at most 16 cases"));
+    }
+    Ok(cases)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::de::value::SeqDeserializer;
+
+    use super::*;
+
+    #[test]
+    fn violation_accounts_decode_every_short_list_by_its_first_repeat() {
+        let pool = [1, 2, 3].map(Address::repeat_byte);
+        let mut level = vec![Vec::new()];
+        let mut lists = level.clone();
+        for _ in 0..4 {
+            level = level
+                .iter()
+                .flat_map(|list| pool.map(|account| [list.as_slice(), &[account]].concat()))
+                .collect();
+            lists.extend(level.iter().cloned());
+        }
+        for list in lists {
+            let words: Vec<String> = list.iter().map(Address::to_string).collect();
+            let decoded = distinct_accounts(SeqDeserializer::<_, serde::de::value::Error>::new(
+                words.iter().map(String::as_str),
+            ));
+            let repeat = list
+                .iter()
+                .enumerate()
+                .find(|&(i, account)| list[..i].contains(account));
+            match repeat {
+                Some((_, account)) => assert_eq!(
+                    decoded.unwrap_err().to_string(),
+                    format!("account {account} is listed twice")
+                ),
+                None => assert_eq!(decoded.unwrap(), list),
+            }
+        }
+    }
+
+    #[test]
+    fn counts_add_merges_case_masks() {
+        let mut counts = Counts {
+            evaluated: 2,
+            armed: 1,
+            fired: 0,
+            case_mask: 0b0101,
+        };
+        counts.add(Counts {
+            evaluated: 1,
+            armed: 1,
+            fired: 1,
+            case_mask: 0b1100,
+        });
+        assert_eq!(
+            counts,
+            Counts {
+                evaluated: 3,
+                armed: 2,
+                fired: 1,
+                case_mask: 0b1101,
+            }
+        );
+    }
+
+    #[test]
+    fn invariant_cases_decode_only_within_the_mask() {
+        for n in 0..=2 * u16::BITS as usize {
+            let cases: Vec<String> = (0..n).map(|i| format!("case-{i}")).collect();
+            let decoded = mask_cases(SeqDeserializer::<_, serde::de::value::Error>::new(
+                cases.iter().map(String::as_str),
+            ));
+            if n <= u16::BITS as usize {
+                assert_eq!(decoded.unwrap(), cases);
+            } else {
+                assert_eq!(
+                    decoded.unwrap_err().to_string(),
+                    format!("invalid length {n}, expected at most 16 cases")
+                );
+            }
+        }
+    }
 }
