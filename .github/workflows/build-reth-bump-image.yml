@@ -14,6 +14,7 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/tempoxyz/tempo
+  DOCKERHUB_IMAGE: docker.io/tempoxyz/tempo
   RETH_BUMP_BRANCH: reth-auto-bump
 
 jobs:
@@ -239,6 +240,38 @@ jobs:
           fi
 
           echo "promoted=true" >> "$GITHUB_OUTPUT"
+
+      - name: Request Docker Hub token
+        if: steps.promote.outputs.promoted == 'true'
+        id: docker-sts
+        uses: tempoxyz/gh-actions/actions/docker-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          policy: reth-bump
+          ttl: 15m
+
+      - name: Log in to Docker Hub
+        if: steps.promote.outputs.promoted == 'true'
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          username: tempoxyz
+          password: ${{ steps.docker-sts.outputs.token }}
+
+      - name: Mirror promoted image to Docker Hub
+        if: steps.promote.outputs.promoted == 'true'
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          IMMUTABLE_TAG: ${{ steps.image.outputs.immutable_tag }}
+        run: |
+          set -euo pipefail
+
+          docker buildx imagetools create             --prefer-index=false             --tag "${DOCKERHUB_IMAGE}:${IMMUTABLE_TAG}"             --tag "${DOCKERHUB_IMAGE}:reth-bump"             "${IMAGE}@${DIGEST}"
+
+          PROMOTED_INSPECTION="$(docker buildx imagetools inspect "${DOCKERHUB_IMAGE}:reth-bump" --format '{{json .}}')"
+          PROMOTED_DIGEST="$(jq -er '.manifest.digest' <<< "$PROMOTED_INSPECTION")"
+          if [ "$PROMOTED_DIGEST" != "$DIGEST" ]; then
+            echo "Docker Hub promoted digest ${PROMOTED_DIGEST} does not match candidate digest ${DIGEST}" >&2
+            exit 1
+          fi
 
       - name: Publish reth-bump image event
         if: steps.promote.outputs.promoted == 'true'
