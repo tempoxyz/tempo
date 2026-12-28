@@ -17,13 +17,6 @@ use tempo_e2e::{Setup, setup_validators, testing_node::TestingNode};
 /// Simulated time within which a running node must reach an expected status.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Status of a validator that passes every check before the one for peers, which the simulated
-/// network never passes because it does not export the metrics of the real one.
-const JOINED: Result<(), NotReady> = Err(NotReady::NotEnoughPeers {
-    connected: 0,
-    required: 2,
-});
-
 fn readiness(node: &TestingNode<Context>, is_validator: bool) -> Readiness {
     Readiness::new(
         node.execution().clone().into(),
@@ -55,7 +48,7 @@ fn restarted_node_is_ready_only_after_hearing_from_the_network() {
         let (mut validators, _execution_runtime) = setup_validators(&mut context, setup).await;
         join_all(validators.iter_mut().map(|node| node.start(&context))).await;
         for validator in &validators {
-            wait_for_status(&context, &readiness(validator, true), JOINED).await;
+            wait_for_status(&context, &readiness(validator, true), Ok(())).await;
         }
 
         // Three validators cannot finalize with one missing, so this halts the chain.
@@ -82,6 +75,6 @@ fn restarted_node_is_ready_only_after_hearing_from_the_network() {
 
         validators[0].start(&context).await;
         wait_for_status(&context, &follower, Ok(())).await;
-        wait_for_status(&context, &validator, JOINED).await;
+        wait_for_status(&context, &validator, Ok(())).await;
     });
 }

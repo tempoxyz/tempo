@@ -21,6 +21,7 @@ where
 {
     pub(crate) application: application::Application<TContext>,
     pub(crate) execution_node: Arc<TempoFullNode>,
+    pub(crate) feed_state: crate::feed::FeedStateHandle,
     pub(crate) blocker: TBlocker,
     pub(crate) page_cache: CacheRef,
     pub(crate) epoch_strategy: FixedEpocher,

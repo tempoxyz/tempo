@@ -237,7 +237,7 @@ where
         let (feed, feed_mailbox) = crate::feed::init(
             context.child("feed"),
             marshal_mailbox.clone(),
-            self.feed_state,
+            self.feed_state.clone(),
         );
 
         // Validator gossip is publish-only. Marshal sends durable tips to the
@@ -312,6 +312,7 @@ where
 
         let epoch_manager_config = epoch::manager::Config {
             application,
+            feed_state: self.feed_state,
             execution_node: execution_node.clone(),
             blocker: self.blocker.clone(),
             page_cache: page_cache_ref,

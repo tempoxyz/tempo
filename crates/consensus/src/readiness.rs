@@ -1,7 +1,6 @@
 //! Readiness of a node to serve traffic, exposed as `/readyz` by [`crate::metrics::install`].
 
 use std::{
-    collections::HashSet,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -10,15 +9,11 @@ use std::{
 };
 
 use alloy_consensus::BlockHeader as _;
-use commonware_runtime::{Clock, Metrics};
+use commonware_runtime::Clock;
 use commonware_utils::SystemTimeExt as _;
 use tempo_node::TempoFullNode;
-use tempo_precompiles::validator_config_v2::ValidatorConfigV2;
 
-use crate::{
-    feed::{FeedStateHandle, ObservedTip},
-    validators::{read_active_peers, read_validator_config_at_block_hash},
-};
+use crate::feed::{FeedStateHandle, ObservedTip};
 
 /// Blocks a validator must finalize and execute past the first finalized tip it saw after startup.
 const MIN_FINALIZED_PROGRESS: u64 = 10;
@@ -33,18 +28,15 @@ const MAX_BLOCK_AGE: Duration = Duration::from_secs(60);
 /// How long a follower stays ready without hearing the finalized tip from the network.
 const NETWORK_TIP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Suffix of the p2p metric with one series per connected peer.
-const CONNECTED_PEERS_METRIC: &str = "_network_tracker_directory_connected";
-
 /// Decides whether a node is ready.
 ///
 /// Every node must have executed close to the finalized tip. On top of that:
 ///
-/// - A validator must once since startup have finalized new, recent blocks and been connected to a
-///   majority of the active validators. This deliberately has no timeout: a validator that cannot
-///   finalize looks the same whether the chain is halted or the validator is broken, and
-///   reporting it ready would let a rolling update continue to the next one. Recovering a halted
-///   chain therefore needs a rollout that does not wait for readiness.
+/// - A validator must once since startup have finalized new, recent blocks and seen votes from a
+///   majority of the current committee, its own included. This deliberately has no timeout: a
+///   validator that cannot finalize looks the same whether the chain is halted or the validator is
+///   broken, and reporting it ready would let a rolling update continue to the next one. Recovering
+///   a halted chain therefore needs a rollout that does not wait for readiness.
 /// - A follower must keep hearing the finalized tip from the network, which also works while the
 ///   chain is halted.
 pub struct Readiness {
@@ -71,10 +63,7 @@ impl Readiness {
     }
 
     /// Returns why the node is not ready, or `Ok` if it is.
-    ///
-    /// `context` must include the metrics of the consensus p2p network, the only place that
-    /// exposes the connected peers.
-    pub fn check(&self, context: &(impl Clock + Metrics)) -> Result<(), NotReady> {
+    pub fn check(&self, clock: &impl Clock) -> Result<(), NotReady> {
         // Read the tip before the execution layer, which can then only be further ahead.
         let tip = self
             .feed_state
@@ -96,23 +85,13 @@ impl Readiness {
         }
         check_progress(height, tip)?;
         let executed = executed.ok_or(NotReady::NoFinalizedTip)?;
-        check_age(
-            context.current().epoch_millis(),
-            executed.timestamp_millis(),
-        )?;
+        check_age(clock.current().epoch_millis(), executed.timestamp_millis())?;
 
-        let (_, _, active) = read_validator_config_at_block_hash(
-            &*self.execution_node,
-            executed.hash(),
-            |config: &ValidatorConfigV2| read_active_peers(config),
-        )
-        .map_err(|_| NotReady::NoValidatorSet)?;
-        let active = active
-            .keys()
-            .iter()
-            .map(ToString::to_string)
-            .collect::<HashSet<_>>();
-        check_peers(&context.encode(), &active)?;
+        let (seen, committee) = self
+            .feed_state
+            .seen_voters()
+            .map_or((0, 0), |seen| (seen.voters.len(), seen.committee));
+        check_voters(seen, committee)?;
 
         self.has_joined.store(true, Ordering::Relaxed);
         Ok(())
@@ -150,15 +129,12 @@ pub enum NotReady {
     /// The latest block the validator finalized is too old for it to have caught up.
     #[error("latest finalized block is {}s old", .0.as_secs())]
     OldBlock(Duration),
-    /// The active validators could not be read from the validator config contract.
-    #[error("active validator set is unavailable")]
-    NoValidatorSet,
-    /// The validator is not connected to a majority of the active validators.
-    #[error("connected to {connected} active validators, need {required}")]
-    NotEnoughPeers {
-        /// Active validators this node is connected to.
-        connected: usize,
-        /// Active validators this node must be connected to.
+    /// The validator has not seen votes from a majority of the current committee.
+    #[error("seen votes from {seen} validators, need {required}")]
+    NotEnoughVoters {
+        /// Validators whose votes this node has seen, including its own.
+        seen: usize,
+        /// Validators whose votes this node must have seen.
         required: usize,
     },
 }
@@ -197,29 +173,12 @@ fn check_age(now_millis: u64, block_millis: u64) -> Result<(), NotReady> {
     Ok(())
 }
 
-/// Requires connections to more than half of the `active` validators, but never to more than
-/// consensus needs besides this node, so that a tolerated outage does not block readiness.
-fn check_peers(metrics: &str, active: &HashSet<String>) -> Result<(), NotReady> {
-    // Consensus tolerates less than a third of the validators being down.
-    let others = active.len().saturating_sub(1);
-    let required = (active.len() / 2 + 1).min(others - others / 3);
-    let connected = metrics
-        .lines()
-        .filter_map(|line| {
-            let (name, labels) = line.split_once('{')?;
-            if !name.ends_with(CONNECTED_PEERS_METRIC) {
-                return None;
-            }
-            let (peer, _) = labels.split_once("peer=\"")?.1.split_once('"')?;
-            Some(peer)
-        })
-        .filter(|peer| active.contains(*peer))
-        .count();
-    if connected < required {
-        return Err(NotReady::NotEnoughPeers {
-            connected,
-            required,
-        });
+/// Requires votes from more than half of the committee. Finalizing takes at least as many, so an
+/// outage that consensus tolerates does not block readiness.
+fn check_voters(seen: usize, committee: usize) -> Result<(), NotReady> {
+    let required = committee / 2 + 1;
+    if seen < required {
+        return Err(NotReady::NotEnoughVoters { seen, required });
     }
     Ok(())
 }
@@ -265,27 +224,13 @@ mod tests {
         check_age(now_millis, 100_000)
     }
 
-    // The active validators are named `0..active`; the node connects to `connected`.
-    #[test_case(1, &[] => Ok(()))]
-    #[test_case(2, &[] => Err(NotReady::NotEnoughPeers { connected: 0, required: 1 }))]
-    #[test_case(2, &[1] => Ok(()))]
-    #[test_case(3, &[1] => Err(NotReady::NotEnoughPeers { connected: 1, required: 2 }))]
-    #[test_case(4, &[1] => Err(NotReady::NotEnoughPeers { connected: 1, required: 2 }))]
-    #[test_case(4, &[1, 9] => Err(NotReady::NotEnoughPeers { connected: 1, required: 2 }))]
-    #[test_case(4, &[1, 2] => Ok(()); "one of four down")]
-    #[test_case(7, &[1, 2, 3] => Err(NotReady::NotEnoughPeers { connected: 3, required: 4 }))]
-    #[test_case(7, &[1, 2, 3, 4] => Ok(()); "two of seven down")]
-    #[test_case(20, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10] => Err(NotReady::NotEnoughPeers { connected: 10, required: 11 }))]
-    fn peers(active: usize, connected: &[usize]) -> Result<(), NotReady> {
-        let mut metrics = String::from(
-            "# TYPE network_tracker_directory_connected gauge\n\
-             consensus_network_tracker_directory_updates{peer=\"3\"} 1\n",
-        );
-        for peer in connected {
-            metrics.push_str(&format!(
-                "consensus_network_tracker_directory_connected{{peer=\"{peer}\"}} 1766700000000\n"
-            ));
-        }
-        check_peers(&metrics, &(0..active).map(|id| id.to_string()).collect())
+    #[test_case(0, 0 => Err(NotReady::NotEnoughVoters { seen: 0, required: 1 }); "no votes yet")]
+    #[test_case(1, 1 => Ok(()))]
+    #[test_case(2, 4 => Err(NotReady::NotEnoughVoters { seen: 2, required: 3 }))]
+    #[test_case(3, 4 => Ok(()))]
+    #[test_case(10, 20 => Err(NotReady::NotEnoughVoters { seen: 10, required: 11 }))]
+    #[test_case(11, 20 => Ok(()))]
+    fn voters(seen: usize, committee: usize) -> Result<(), NotReady> {
+        check_voters(seen, committee)
     }
 }
