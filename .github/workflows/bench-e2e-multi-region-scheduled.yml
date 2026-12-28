@@ -168,7 +168,7 @@ jobs:
       clickhouse-run: feature-1
       otlp: true
       tcp-highres: true
-      valscope: true
+      valscope: false
     secrets:
       BENCH_LOGS_PUSH_URL: ${{ secrets.BENCH_LOGS_PUSH_URL }}
       TEMPO_TELEMETRY_URL: ${{ secrets.TEMPO_TELEMETRY_URL }}
