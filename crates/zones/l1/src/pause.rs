@@ -20,10 +20,13 @@ pub async fn refresh_portal_pause(
     portal_address: Address,
     tracker: &L1BlockTracker,
 ) -> eyre::Result<()> {
-    let header = l1_provider
-        .get_header_by_number(BlockNumberOrTag::Finalized)
-        .await?
-        .ok_or_else(|| eyre::eyre!("L1 finalized block is not available"))?;
+    let header = tokio::time::timeout(
+        crate::rpc::TIMEOUT,
+        l1_provider.get_header_by_number(BlockNumberOrTag::Finalized),
+    )
+    .await
+    .map_err(|_| eyre::eyre!("L1 finalized header request timed out"))??
+    .ok_or_else(|| eyre::eyre!("L1 finalized block is not available"))?;
     let block = header.num_hash();
     tracker.observe_finalized_l1_timestamp(header.timestamp());
     if tracker
@@ -32,11 +35,15 @@ pub async fn refresh_portal_pause(
     {
         return Ok(());
     }
-    let paused = abi::ZonePortal::new(portal_address, l1_provider)
-        .paused()
-        .block(BlockId::hash_canonical(block.hash))
-        .call()
-        .await?;
+    let paused = tokio::time::timeout(
+        crate::rpc::TIMEOUT,
+        abi::ZonePortal::new(portal_address, l1_provider)
+            .paused()
+            .block(BlockId::hash_canonical(block.hash))
+            .call(),
+    )
+    .await
+    .map_err(|_| eyre::eyre!("L1 Portal pause state request timed out"))??;
     if tracker.observe_portal_pause(block, paused)? {
         info!(
             target: "zone::l1",
@@ -183,6 +190,24 @@ mod tests {
         );
         // Finalized hardfork readiness does not depend on the Portal state read succeeding.
         assert_eq!(tracker.finalized_l1_timestamp(), Some(11));
+    }
+
+    #[test_case::test_case(false => "L1 finalized header request timed out")]
+    #[test_case::test_case(true => "L1 Portal pause state request timed out")]
+    #[tokio::test(start_paused = true)]
+    async fn refresh_times_out_on_unanswered_request(header_answered: bool) -> String {
+        let asserter = Asserter::new();
+        if header_answered {
+            push_finalized_header(&asserter, 10);
+        }
+        refresh_portal_pause(
+            &crate::tests::stalling_l1_provider(asserter),
+            PORTAL,
+            &L1BlockTracker::default(),
+        )
+        .await
+        .expect_err("an unanswered L1 request must time out")
+        .to_string()
     }
 
     #[tokio::test]
