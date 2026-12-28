@@ -8,6 +8,7 @@ use std::{
 use clap::{ArgMatches, FromArgMatches, Parser};
 use eyre::{Context as _, OptionExt, bail, ensure};
 use futures::TryStreamExt;
+use reth_chainspec::EthChainSpec as _;
 use reth_cli_commands::download::{
     DownloadCommand, DownloadPlanArchive,
     manifest::{OutputFileChecksum, SnapshotManifest},
@@ -26,10 +27,18 @@ use crate::snapshot_manifest::{TEMPO_CONSENSUS_MANIFEST_KEY, TempoConsensusManif
 /// Longest wait for the consensus archive response or its next chunk.
 const ARCHIVE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// File in the data directory while a download is unfinished. It is created before the snapshot
+/// is resolved, so a download that fails early leaves it behind too.
+const INCOMPLETE_MARKER: &str = "download-incomplete";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "download",
     about = "Downloads snapshot archives produced by `tempo snapshot-manifest`.",
+    long_about = "Downloads snapshot archives produced by `tempo snapshot-manifest`.\n\n\
+        The data directory holds a `download-incomplete` file from the start of a download until \
+        the snapshot is installed. If the file is there after the command exits, the download did \
+        not finish.",
     mut_arg("force", |arg| arg.help(
         "Overwrite existing snapshot data by removing db, rocksdb, static_files, reth.toml, and the consensus directory."
     ))
@@ -67,6 +76,11 @@ pub(crate) fn run_with_runner(matches: &ArgMatches, runner: CliRunner) -> eyre::
     let args = Args::from_arg_matches(matches).wrap_err("failed to parse args")?;
 
     let force = matches.get_one::<bool>("force").copied().unwrap_or(false);
+    // `--list` and `--print-plan-json` download nothing, so they leave no marker.
+    let downloads = !args.inner.prints_plan_json()
+        && !matches.get_one::<bool>("list").copied().unwrap_or(false);
+    let env = args.inner.env();
+    let data_dir = env.datadir.clone().resolve_datadir(env.chain.chain());
 
     // TODO: remove after snapshot callers stop passing `--skip-consensus`.
     // Stderr, so `--print-plan-json` keeps stdout to the plan JSON alone.
@@ -76,7 +90,7 @@ pub(crate) fn run_with_runner(matches: &ArgMatches, runner: CliRunner) -> eyre::
         );
     }
 
-    runner.block_on(async move {
+    let download = async move {
         if args.inner.prints_plan_json() {
             let (mut plan, prepared) = args
                 .inner
@@ -124,7 +138,13 @@ pub(crate) fn run_with_runner(matches: &ArgMatches, runner: CliRunner) -> eyre::
         install_consensus_archive(&consensus_dir, &loaded_consensus, force).await?;
 
         Ok(())
-    })
+    };
+
+    if downloads {
+        runner.block_on(mark_incomplete_while(data_dir.data_dir(), download))
+    } else {
+        runner.block_on(download)
+    }
 }
 
 struct LoadedConsensusManifest {
@@ -135,6 +155,24 @@ struct LoadedConsensusManifest {
 enum ConsensusArchiveSource {
     Url(String),
     Path(PathBuf),
+}
+
+/// Runs `download` with [`INCOMPLETE_MARKER`] in `data_dir` and removes the marker if `download`
+/// succeeds. A failed or interrupted `download` leaves the marker behind.
+async fn mark_incomplete_while(
+    data_dir: &Path,
+    download: impl Future<Output = eyre::Result<()>>,
+) -> eyre::Result<()> {
+    let marker = data_dir.join(INCOMPLETE_MARKER);
+    fs::create_dir_all(data_dir)
+        .wrap_err_with(|| format!("failed to create {}", data_dir.display()))?;
+    fs::File::create(&marker)
+        .and_then(|file| file.sync_all())
+        .wrap_err_with(|| format!("failed to create {}", marker.display()))?;
+
+    download.await?;
+
+    fs::remove_file(&marker).wrap_err_with(|| format!("failed to remove {}", marker.display()))
 }
 
 fn consensus_download_plan_archive(
@@ -877,6 +915,39 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
 
         assert!(!has_node_state(&parent.path().join("consensus")).unwrap());
+    }
+
+    #[test]
+    fn help_documents_incomplete_marker() {
+        let help = Args::command().render_long_help().to_string();
+
+        assert!(help.contains(INCOMPLETE_MARKER));
+    }
+
+    #[test_case(true)]
+    #[test_case(false)]
+    #[tokio::test]
+    async fn incomplete_marker_outlives_only_a_failed_download(succeeds: bool) {
+        let parent = tempfile::tempdir().unwrap();
+        let data_dir = parent.path().join("data");
+        let marker = data_dir.join(INCOMPLETE_MARKER);
+
+        let result = mark_incomplete_while(&data_dir, async {
+            assert!(marker.exists());
+            ensure!(succeeds, "download failed");
+            Ok(())
+        })
+        .await;
+
+        assert_eq!(
+            result.map_err(|error| error.to_string()),
+            if succeeds {
+                Ok(())
+            } else {
+                Err("download failed".to_owned())
+            }
+        );
+        assert_eq!(marker.exists(), !succeeds);
     }
 
     #[test]
