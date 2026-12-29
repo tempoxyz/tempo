@@ -447,52 +447,11 @@ impl AA2dPool {
         self.pooled().cloned()
     }
 
-    /// Processes account nonce and nonce-precompile storage updates and updates internal state
-    /// accordingly. After a reorg, `orphaned` is the state changes of the blocks it dropped.
+    /// Applies the changes of a block, which [`changes_of`] collects.
     ///
     /// Returns the promoted transactions, the ones left below their lane's nonce or whose
     /// expiring nonce was used, and the ones evicted over the subpool limits.
-    pub(crate) fn on_state_updates(
-        &mut self,
-        state: &AddressMap<BundleAccount>,
-        orphaned: Option<&AddressMap<BundleAccount>>,
-    ) -> StateUpdateResult {
-        let mut changes = Vec::with_capacity(state.len());
-        // Protocol nonce lanes follow the account nonce, which has no `NonceManager` slot.
-        for (address, account) in state {
-            let nonce = account.info.as_ref().map_or(0, |info| info.nonce);
-            changes.push(Change::Nonce(NonceId::Account(*address), nonce));
-        }
-        let slots = state
-            .get(&NONCE_PRECOMPILE_ADDRESS)
-            .map(|account| &account.storage);
-        for (slot, value) in slots.into_iter().flatten() {
-            let slot = (*slot).into();
-            let value = value.present_value;
-            changes.push(Change::Nonce(NonceId::Slot(slot), value.saturating_to()));
-            // An expiring nonce is used once its slot isn't zero.
-            if !value.is_zero() {
-                changes.push(Change::Executed(slot));
-            }
-        }
-        // What only the orphaned blocks changed is back to what it was before them.
-        if let Some(orphaned) = orphaned {
-            for (address, account) in orphaned {
-                if !state.contains_key(address) {
-                    let nonce = account.original_info.as_ref().map_or(0, |info| info.nonce);
-                    changes.push(Change::Nonce(NonceId::Account(*address), nonce));
-                }
-            }
-            let orphaned_slots = orphaned
-                .get(&NONCE_PRECOMPILE_ADDRESS)
-                .map(|account| &account.storage);
-            for (slot, value) in orphaned_slots.into_iter().flatten() {
-                if !slots.is_some_and(|slots| slots.contains_key(slot)) {
-                    let nonce = value.previous_or_original_value.saturating_to();
-                    changes.push(Change::Nonce(NonceId::Slot((*slot).into()), nonce));
-                }
-            }
-        }
+    pub(crate) fn update(&mut self, changes: Vec<Change>) -> StateUpdateResult {
         let updated = self.core.update(changes);
 
         if !updated.promoted.is_empty() {
@@ -529,6 +488,54 @@ impl AA2dPool {
             }
         }
     }
+}
+
+/// Collects the changes of account nonces and nonce slots from the state changes of a block. After
+/// a reorg, `orphaned` is the state changes of the blocks it dropped.
+///
+/// This reads much of the state, so do it before locking the pool.
+pub(crate) fn changes_of(
+    state: &AddressMap<BundleAccount>,
+    orphaned: Option<&AddressMap<BundleAccount>>,
+) -> Vec<Change> {
+    let slots = state
+        .get(&NONCE_PRECOMPILE_ADDRESS)
+        .map(|account| &account.storage);
+    let slots_len = slots.map_or(0, |slots| slots.len());
+    let mut changes = Vec::with_capacity(state.len() + 2 * slots_len);
+    // Protocol nonce lanes follow the account nonce, which has no `NonceManager` slot.
+    for (address, account) in state {
+        let nonce = account.info.as_ref().map_or(0, |info| info.nonce);
+        changes.push(Change::Nonce(NonceId::Account(*address), nonce));
+    }
+    for (slot, value) in slots.into_iter().flatten() {
+        let slot = (*slot).into();
+        let value = value.present_value;
+        changes.push(Change::Nonce(NonceId::Slot(slot), value.saturating_to()));
+        // An expiring nonce is used once its slot isn't zero.
+        if !value.is_zero() {
+            changes.push(Change::Executed(slot));
+        }
+    }
+    // What only the orphaned blocks changed is back to what it was before them.
+    if let Some(orphaned) = orphaned {
+        for (address, account) in orphaned {
+            if !state.contains_key(address) {
+                let nonce = account.original_info.as_ref().map_or(0, |info| info.nonce);
+                changes.push(Change::Nonce(NonceId::Account(*address), nonce));
+            }
+        }
+        let orphaned_slots = orphaned
+            .get(&NONCE_PRECOMPILE_ADDRESS)
+            .map(|account| &account.storage);
+        for (slot, value) in orphaned_slots.into_iter().flatten() {
+            if !slots.is_some_and(|slots| slots.contains_key(slot)) {
+                let nonce = value.previous_or_original_value.saturating_to();
+                changes.push(Change::Nonce(NonceId::Slot((*slot).into()), nonce));
+            }
+        }
+    }
+    changes
 }
 
 /// Returns the lane of the transaction.
@@ -5080,7 +5087,7 @@ mod tests {
             BundleAccount::new(None, None, storage, AccountStatus::Changed),
         );
 
-        let (promoted, mined, discarded) = pool.on_state_updates(&state, None);
+        let (promoted, mined, discarded) = pool.update(changes_of(&state, None));
 
         assert!(promoted.is_empty(), "tx2 was already pending");
         assert_eq!(mined.len(), 2, "tx0 and tx1 should be mined");
@@ -5122,7 +5129,7 @@ mod tests {
             );
         }
 
-        let (promoted, removed, discarded) = pool.on_state_updates(&state, None);
+        let (promoted, removed, discarded) = pool.update(changes_of(&state, None));
 
         let hashes = |txs: &[Arc<ValidPoolTransaction<TempoPooledTransaction>>]| {
             txs.iter().map(|tx| *tx.hash()).collect::<Vec<_>>()
@@ -5183,7 +5190,7 @@ mod tests {
         // The new blocks include the transactions of one lane again.
         let state = AddressMap::from_iter([(resent, moved(1, 3))]);
 
-        let (promoted, mined, discarded) = pool.on_state_updates(&state, Some(&orphaned));
+        let (promoted, mined, discarded) = pool.update(changes_of(&state, Some(&orphaned)));
 
         assert!(promoted.is_empty() && mined.is_empty() && discarded.is_empty());
         assert_eq!(pool.pending_and_queued_txn_count(), (1, 2));
@@ -5294,7 +5301,7 @@ mod tests {
             BundleAccount::new(None, None, storage, AccountStatus::Changed),
         );
 
-        let (promoted, mined, discarded) = pool.on_state_updates(&state, None);
+        let (promoted, mined, discarded) = pool.update(changes_of(&state, None));
 
         assert_eq!(mined.len(), 2, "tx0 and tx1 should be mined");
         assert!(promoted.is_empty());
@@ -5355,7 +5362,7 @@ mod tests {
             BundleAccount::new(None, None, storage, AccountStatus::Changed),
         );
 
-        let (promoted, mined, discarded) = pool.on_state_updates(&state, None);
+        let (promoted, mined, discarded) = pool.update(changes_of(&state, None));
 
         assert_eq!(promoted.len(), 2);
         assert!(promoted.iter().any(|tx| tx.hash() == &tx2_hash));
@@ -5994,7 +6001,7 @@ mod tests {
             BundleAccount::new(None, None, storage, AccountStatus::Changed),
         );
 
-        let (promoted, mined, discarded) = pool.on_state_updates(&state, None);
+        let (promoted, mined, discarded) = pool.update(changes_of(&state, None));
 
         assert!(promoted.is_empty());
         assert_eq!(mined.len(), 1);

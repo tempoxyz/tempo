@@ -8,7 +8,7 @@ use crate::{
     metrics::AdmissionMetrics,
     ordering::TempoTipOrdering,
     transaction::{TempoPoolTransactionError, TempoPooledTransaction},
-    tt_2d_pool::{AA2dPool, AASequenceId},
+    tt_2d_pool::{AA2dPool, AASequenceId, changes_of},
     validator::{ConfigureTempoPoolEvm, TempoTransactionValidator},
 };
 use alloy_consensus::Transaction;
@@ -201,8 +201,8 @@ where
         state: &AddressMap<BundleAccount>,
         orphaned: Option<&AddressMap<BundleAccount>>,
     ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let (promoted, mined, discarded) =
-            self.aa_2d_pool.write().on_state_updates(state, orphaned);
+        let changes = changes_of(state, orphaned);
+        let (promoted, mined, discarded) = self.aa_2d_pool.write().update(changes);
         // Note: mined transactions are notified via the Reth pool's canonical state updates
         self.reth_pool
             .inner()
