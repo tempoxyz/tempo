@@ -4,7 +4,10 @@
 use crate::spec::trusted::*;
 use crate::spec::*;
 use alloy_primitives::{B256, map::FbBuildHasher};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::Arc,
+};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::hash::*;
@@ -116,6 +119,64 @@ impl<T> Index<T> {
             self.expiring.insert(id, stored.clone());
         }
         self.txs = Ghost(with_stored(self@, stored));
+    }
+
+    /// Adds an expiring nonce transaction, unless there is one with its hash or slot. Looks up each
+    /// only once.
+    #[inline(always)]
+    pub fn try_insert_expiring(&mut self, tx: Tx<T>, slot: B256, id: u64) -> (inserted: Option<Arc<PooledTx<T>>>)
+        requires
+            old(self).wf(),
+            tx.key == TxKey::Expiring(slot),
+        ensures
+            final(self).wf(),
+            match inserted {
+                Some(stored) => {
+                    &&& *stored == (PooledTx { tx, id })
+                    &&& !old(self)@.contains_key(tx.key)
+                    &&& forall|key: TxKey| #[trigger] old(self)@.contains_key(key) ==> old(self)@[key].tx.hash != tx.hash
+                    &&& final(self)@ == old(self)@.insert(tx.key, *stored)
+                },
+                None => {
+                    &&& final(self)@ == old(self)@
+                    &&& old(self)@.contains_key(tx.key) || exists|key: TxKey| #[trigger] old(self)@.contains_key(key)
+                        && old(self)@[key].tx.hash == tx.hash
+                },
+            },
+    {
+        let ghost by_hash = self.by_hash@;
+        let ghost expiring = self.expiring@;
+        let hash_entry = match self.by_hash.entry(tx.hash) {
+            Entry::Occupied(_) => {
+                proof {
+                    assert(by_hash.contains_key(tx.hash));
+                    assert(self@.contains_key(by_hash[tx.hash].tx.key));
+                    assert(self.by_hash@ =~= by_hash);
+                }
+                return None;
+            },
+            Entry::Vacant(entry) => entry,
+        };
+        let slot_entry = match self.expiring.entry(slot) {
+            Entry::Occupied(_) => {
+                proof {
+                    assert(expiring.contains_key(slot));
+                    assert(self.expiring@ =~= expiring);
+                    assert(self.by_hash@ =~= by_hash);
+                }
+                return None;
+            },
+            Entry::Vacant(entry) => entry,
+        };
+        let stored = Arc::new(PooledTx { tx, id });
+        hash_entry.insert(stored.clone());
+        slot_entry.insert(stored.clone());
+        proof {
+            assert(self.by_hash@ =~= by_hash.insert(tx.hash, stored));
+            assert(self.expiring@ =~= expiring.insert(slot, stored));
+        }
+        self.txs = Ghost(with_stored(self@, &stored));
+        Some(stored)
     }
 
     pub fn remove(&mut self, stored: &PooledTx<T>)

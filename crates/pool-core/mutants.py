@@ -11,7 +11,7 @@ M = [
  ("an authority can't use its last slot", "self.authority_len(authority) > self.limits.max_txs_per_authority,", "self.authority_len(authority) >= self.limits.max_txs_per_authority,"),
  ("a full authority evicts a transaction that doesn't name it", "self.pending.lowest_of(authority, Ghost(self.base_fee))", "self.pending.lowest(Ghost(self.base_fee))"),
  ("a full authority evicts a pending transaction before a queued one", "self.queued.lowest_of(authority, Ghost(self.base_fee))", "None"),
- ("transactions are missing from the index of their authorities", "        self.authorities.insert(rank, &ranked.stored.tx.authorities);\n        self.order", "        self.order"),
+ ("transactions are missing from the index of their authorities", "        let most = self.authorities.insert(rank, &ranked.stored.tx.authorities);", "        let most = 1usize;"),
  ("removed transactions stay in the index of their authorities", "        self.authorities.remove(rank, &ranked.stored.tx.authorities);\n", ""),
  ("a second transaction of an authority replaces the first in the index", "                ranks.insert(one, ());\n", ""),
  ("a base fee change leaves the ranks of an authority stale", "            self.authorities.insert(*rank, &ranked.stored.tx.authorities);", ""),
@@ -26,7 +26,7 @@ M = [
  ("a lowered lane nonce leaves transactions pending", "if raised { before } else { 0 }", "before"),
  ("a nonce update removes the transaction at the new nonce", "    while lane.txs.len() > 0 && lane.txs[0].nonce < nonce", "    while lane.txs.len() > 0 && lane.txs[0].nonce <= nonce"),
  ("a nonce update leaves the transactions in the index", "        index.remove(&gone.stored);\n", ""),
- ("eviction takes the lowest ranked transaction from the middle of a lane", "        self.last_pending(&lowest.tx.key)\n", "        lowest\n"),
+ ("eviction takes the lowest ranked transaction from the middle of a lane", "        self.last_pending(lowest)\n", "        lowest\n"),
  ("eviction stops one transaction over the limit", "self.subpool_len(pending) > limit.max_txs || self.subpool_size(pending) > limit.max_size as u128", "self.subpool_len(pending) > limit.max_txs + 1 || self.subpool_size(pending) > limit.max_size as u128"),
  ("eviction ignores the size limit", " || self.subpool_size(pending) > limit.max_size as u128", ""),
  ("eviction doesn't report what it evicted", "        evicted.txs.push(gone);", ""),
@@ -65,6 +65,10 @@ M = [
  ("executed transactions are listed in another order", "                    mined.push(stored);\n", "                    mined.insert(0, stored);\n"),
  ("the listed transactions are in another order", "Some((_, ranked)) => txs.push(&ranked.stored),", "Some((_, ranked)) => txs.insert(0, &ranked.stored),"),
  ("a removal doesn't report what it removed", "                    removed.push(stored);\n", ""),
+ ("moving a lane's transactions takes along the others of their authority", "    if to.is_none() && from.len() == end - start {", "    if to.is_none() {"),
+ ("moving a lane's transactions forgets those their authority has there", "let to_ranks = to.ranks.remove(&authority);", "let to_ranks = None::<Ranks>;"),
+ ("moving a lane's transactions only looks at the first one's authorities", "is_same(&txs[start + end].stored.tx.authorities, authorities)", "true"),
+ ("the shortcut for an authority's limit ignores its queued transactions", "most <= max && self.queued.count(authority, Ghost(self.base_fee)) <= max - most", "most <= max"),
  # these must fail too, or the contracts would be provable from a contradiction
  ("a transaction leaves those below its lane's new nonce in the pool", "                        self.drop_outdated(lane, nonce, state_nonce, &mut added, Ghost(before), Ghost(mid));\n", ""),
  ("a rejected transaction leaves out those it outdated", "        evicted.txs.append(&mut added.mined);\n", ""),
@@ -81,6 +85,8 @@ M = [
  ("VACUITY: assert(false) when the builder takes an unlocked transaction", "                return Some(stored);", "                assert(false);\n                return Some(stored);"),
  ("VACUITY: assert(false) when the builder has nothing left", "                return None;\n            };\n            let ghost stored", "                assert(false);\n                return None;\n            };\n            let ghost stored"),
  ("VACUITY: assert(false) after a transaction is added for the builder", "            assert(self.lanes@ =~= lanes.insert(l, turn));\n            lemma_added(", "            assert(false);\n            lemma_added("),
+ ("VACUITY: assert(false) after an expiring nonce transaction is admitted", "        let most = self.pending.insert(&stored, true, self.base_fee);\n", "        let most = self.pending.insert(&stored, true, self.base_fee);\n        assert(false);\n"),
+ ("VACUITY: assert(false) after a lane's transactions are moved", "    assert(ranks@.take(ranks.len() as int) =~= ranks@);\n", "    assert(ranks@.take(ranks.len() as int) =~= ranks@);\n    assert(false);\n"),
 ]
 
 CRATE = pathlib.Path(__file__).resolve().parent

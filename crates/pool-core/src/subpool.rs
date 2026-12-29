@@ -50,6 +50,7 @@ pub open spec fn size_of<T>(
     |key: TxKey| txs[key].tx.size as nat
 }
 
+#[inline]
 pub fn rank_of(id: u64, max_fee: u128, max_priority_fee: u128, base_fee: u64) -> (rank: Rank)
     ensures
         rank == (tip(max_fee, max_priority_fee, base_fee), (u64::MAX - id) as u64),
@@ -138,10 +139,15 @@ impl<T> Subpool<T> {
 
 impl<T> Subpool<T> {
     pub closed spec fn wf(self, base_fee: u64) -> bool {
-        &&& is_order_of(self.order, self@, self.ready(), base_fee)
-        &&& self.size == sum(self@.dom(), size_of(self@))
+        &&& self.is_ordered(base_fee)
         &&& self.authorities.wf()
         &&& self.authorities@ == listed_in(self.order@)
+    }
+
+    /// All but the index of the authorities.
+    spec fn is_ordered(self, base_fee: u64) -> bool {
+        &&& is_order_of(self.order, self@, self.ready(), base_fee)
+        &&& self.size == sum(self@.dom(), size_of(self@))
         &&& forall|key: TxKey| #[trigger] self.ready().contains(key) ==> self@.contains_key(key)
     }
 
@@ -261,7 +267,8 @@ impl<T> Subpool<T> {
         txs
     }
 
-    pub fn insert(&mut self, stored: &Arc<PooledTx<T>>, ready: bool, base_fee: u64)
+    /// Returns the most transactions that any of its authorities now has here.
+    pub fn insert(&mut self, stored: &Arc<PooledTx<T>>, ready: bool, base_fee: u64) -> (most: usize)
         requires
             old(self).wf(base_fee),
             !old(self)@.contains_key(stored.tx.key),
@@ -275,6 +282,7 @@ impl<T> Subpool<T> {
             } else {
                 old(self).ready()
             },
+            forall|a: Address| #[trigger] stored.tx.names(a) ==> named_by(final(self)@, a).len() <= most,
     {
         let tx = &stored.tx;
         let rank = rank_of(stored.id, tx.max_fee, tx.max_priority_fee, base_fee);
@@ -282,10 +290,10 @@ impl<T> Subpool<T> {
             stored: stored.clone(),
             ready,
         };
-        self.put(rank, ranked, tx.size, Ghost(base_fee));
+        self.put(rank, ranked, tx.size, Ghost(base_fee))
     }
 
-    fn put(&mut self, rank: Rank, ranked: Ranked<T>, size: u64, Ghost(base_fee): Ghost<u64>)
+    fn put(&mut self, rank: Rank, ranked: Ranked<T>, size: u64, Ghost(base_fee): Ghost<u64>) -> (most: usize)
         requires
             old(self).wf(base_fee),
             !old(self)@.contains_key(ranked.stored.tx.key),
@@ -295,6 +303,53 @@ impl<T> Subpool<T> {
             size == ranked.stored.tx.size,
         ensures
             final(self).wf(base_fee),
+            final(self)@ == old(self)@.insert(ranked.stored.tx.key, *ranked.stored),
+            final(self).ready() == if ranked.ready {
+                old(self).ready().insert(ranked.stored.tx.key)
+            } else {
+                old(self).ready()
+            },
+            forall|a: Address| #[trigger] ranked.stored.tx.names(a) ==> named_by(final(self)@, a).len() <= most,
+    {
+        let ghost authorities = ranked.stored.tx.authorities@;
+        let ghost order = self.order@;
+        proof {
+            self.lemma_unused(ranked, base_fee);
+        }
+        let most = self.authorities.insert(rank, &ranked.stored.tx.authorities);
+        self.link(rank, ranked, size, Ghost(base_fee));
+        assert(listed_in(self.order@) =~= listed_in(order).insert(rank, ranked.stored.tx.authorities));
+        proof {
+            assert forall|a: Address| authorities.contains(Some(a)) implies #[trigger] named_by(self@, a).len() <= most by {
+                self.lemma_named(a, base_fee);
+            }
+        }
+        most
+    }
+
+    proof fn lemma_unused(self, ranked: Ranked<T>, base_fee: u64)
+        requires
+            self.is_ordered(base_fee),
+            forall|other: TxKey| #[trigger] self@.contains_key(other) ==> self@[other].id != ranked.stored.id,
+        ensures
+            !self.order@.contains_key(rank(*ranked.stored, base_fee)),
+    {
+    }
+
+    /// Puts it in the order, but leaves the index of the authorities.
+    fn link(&mut self, rank: Rank, ranked: Ranked<T>, size: u64, Ghost(base_fee): Ghost<u64>)
+        requires
+            old(self).is_ordered(base_fee),
+            !old(self)@.contains_key(ranked.stored.tx.key),
+            forall|other: TxKey| #[trigger] old(self)@.contains_key(other)
+                ==> old(self)@[other].id != ranked.stored.id,
+            rank == self::rank(*ranked.stored, base_fee),
+            size == ranked.stored.tx.size,
+        ensures
+            final(self).is_ordered(base_fee),
+            final(self).authorities == old(self).authorities,
+            !old(self).order@.contains_key(rank),
+            final(self).order@ == old(self).order@.insert(rank, ranked),
             final(self)@ == old(self)@.insert(ranked.stored.tx.key, *ranked.stored),
             final(self).ready() == if ranked.ready {
                 old(self).ready().insert(ranked.stored.tx.key)
@@ -316,10 +371,7 @@ impl<T> Subpool<T> {
             lemma_sum_insert(self@.dom(), size_of(txs), key);
             assert(txs.dom() =~= self@.dom().insert(key));
         }
-        let ghost order = self.order@;
-        self.authorities.insert(rank, &ranked.stored.tx.authorities);
         self.order.insert(rank, ranked);
-        assert(listed_in(self.order@) =~= listed_in(order).insert(rank, ranked.stored.tx.authorities));
         self.size = self.size + size as u128;
         self.txs = Ghost(txs);
         self.ready = Ghost(ready);
@@ -359,16 +411,44 @@ impl<T> Subpool<T> {
             ranked.stored.tx.key == key,
             is_ranked(old(self)@, ranked),
     {
+        let ghost order = self.order@;
+        let ranked = self.unlink(rank, size, Ghost(key), Ghost(base_fee));
+        self.authorities.remove(rank, &ranked.stored.tx.authorities);
+        assert(listed_in(self.order@) =~= listed_in(order).remove(rank));
+        ranked
+    }
+
+    /// Takes it out of the order, but leaves the index of the authorities.
+    fn unlink(
+        &mut self,
+        rank: Rank,
+        size: u64,
+        Ghost(key): Ghost<TxKey>,
+        Ghost(base_fee): Ghost<u64>,
+    ) -> (ranked: Ranked<T>)
+        requires
+            old(self).is_ordered(base_fee),
+            old(self)@.contains_key(key),
+            rank == self::rank(old(self)@[key], base_fee),
+            size == old(self)@[key].tx.size,
+        ensures
+            final(self).is_ordered(base_fee),
+            final(self).authorities == old(self).authorities,
+            old(self).order@.contains_key(rank),
+            old(self).order@[rank] == ranked,
+            final(self).order@ == old(self).order@.remove(rank),
+            final(self)@ == old(self)@.remove(key),
+            final(self).ready() == old(self).ready().remove(key),
+            ranked.stored.tx.key == key,
+            is_ranked(old(self)@, ranked),
+    {
         let ghost txs = self@.remove(key);
         proof {
             lemma_sum_remove(self@.dom(), size_of(self@), key);
             lemma_sum_same(txs.dom(), size_of(self@), size_of(txs));
             assert(txs.dom() =~= self@.dom().remove(key));
         }
-        let ghost order = self.order@;
         let ranked = self.order.remove(&rank).unwrap();
-        self.authorities.remove(rank, &ranked.stored.tx.authorities);
-        assert(listed_in(self.order@) =~= listed_in(order).remove(rank));
         self.size = self.size - size as u128;
         self.txs = Ghost(txs);
         self.ready = Ghost(self.ready@.remove(key));
@@ -764,6 +844,108 @@ pub open spec fn is_shifted<T>(
     }
 }
 
+/// Moves the ranks of the lane's transactions from start on.
+fn move_authorities<T>(
+    from: &mut AuthorityIndex,
+    to: &mut AuthorityIndex,
+    txs: &Vec<LaneTx<T>>,
+    start: usize,
+    ranks: &Vec<Rank>,
+)
+    requires
+        old(from).wf(),
+        old(to).wf(),
+        start + ranks.len() <= txs.len(),
+        ranks@.no_duplicates(),
+        forall|j: int| 0 <= j < ranks.len() ==> {
+            &&& old(from)@.contains_key(#[trigger] ranks@[j])
+            &&& old(from)@[ranks@[j]] == txs@[start + j].stored.tx.authorities
+            &&& !old(to)@.contains_key(ranks@[j])
+        },
+    ensures
+        final(from).wf(),
+        final(to).wf(),
+        final(from)@ == old(from)@.remove_keys(ranks@.to_set()),
+        final(to)@ == old(to)@.union_prefer_right(old(from)@.restrict(ranks@.to_set())),
+{
+    let mut i = 0;
+    proof {
+        assert(ranks@.take(0).to_set() =~= Set::empty());
+        assert(from@.remove_keys(Set::empty()) =~= from@);
+        assert(to@.union_prefer_right(from@.restrict(Set::empty())) =~= to@);
+    }
+    while i < ranks.len()
+        invariant
+            i <= ranks.len(),
+            from.wf(),
+            to.wf(),
+            start + ranks.len() <= txs.len(),
+            ranks@.no_duplicates(),
+            forall|j: int| 0 <= j < ranks.len() ==> {
+                &&& old(from)@.contains_key(#[trigger] ranks@[j])
+                &&& old(from)@[ranks@[j]] == txs@[start + j].stored.tx.authorities
+                &&& !old(to)@.contains_key(ranks@[j])
+            },
+            from@ == old(from)@.remove_keys(ranks@.take(i as int).to_set()),
+            to@ == old(to)@.union_prefer_right(old(from)@.restrict(ranks@.take(i as int).to_set())),
+        decreases ranks.len() - i,
+    {
+        proof {
+            from.lemma_lawful();
+        }
+        let authorities = &txs[start + i].stored.tx.authorities;
+        let mut end = i + 1;
+        while end < ranks.len() && is_same(&txs[start + end].stored.tx.authorities, authorities)
+            invariant
+                keys_are_lawful(),
+                i < end <= ranks.len(),
+                start + ranks.len() <= txs.len(),
+                authorities == txs@[start + i].stored.tx.authorities,
+                forall|j: int| i <= j < end ==> #[trigger] txs@[start + j].stored.tx.authorities == *authorities,
+            decreases ranks.len() - end,
+        {
+            end = end + 1;
+        }
+        let ghost done = ranks@.take(i as int);
+        let ghost run = ranks@.subrange(i as int, end as int);
+        proof {
+            assert forall|j: int| i <= j < end implies !done.contains(#[trigger] ranks@[j]) by {
+                if done.contains(ranks@[j]) {
+                    let k = done.index_of(ranks@[j]);
+                    assert(ranks@[k] == ranks@[j]);
+                }
+            }
+            assert forall|j: int| i <= j < end implies from@.contains_key(#[trigger] ranks@[j]) && from@[ranks@[j]]
+                == *authorities && !to@.contains_key(ranks@[j]) by {
+                assert(txs@[start + j].stored.tx.authorities == *authorities);
+            }
+        }
+        let ghost from_mid = from@;
+        let ghost to_mid = to@;
+        from.move_to(to, ranks, i, end, authorities);
+        proof {
+            let now = ranks@.take(end as int);
+            assert(now =~= done + run);
+            assert forall|r: Rank| #[trigger] now.contains(r) <==> done.contains(r) || run.contains(r) by {
+                if done.contains(r) {
+                    assert(now[done.index_of(r)] == r);
+                }
+                if run.contains(r) {
+                    assert(now[i + run.index_of(r)] == r);
+                }
+            }
+            assert(now.to_set() =~= done.to_set().union(run.to_set()));
+            assert forall|r: Rank| #[trigger] run.contains(r) implies !done.contains(r) by {
+                assert(ranks@[i + run.index_of(r)] == r);
+            }
+            assert(from@ =~= old(from)@.remove_keys(now.to_set()));
+            assert(to@ =~= old(to)@.union_prefer_right(old(from)@.restrict(now.to_set())));
+        }
+        i = end;
+    }
+    assert(ranks@.take(ranks.len() as int) =~= ranks@);
+}
+
 /// Moves the lane's transactions from start up to end between the subpools.
 pub fn shift<T>(
     from: &mut Subpool<T>,
@@ -798,15 +980,39 @@ pub fn shift<T>(
         reveal(ids_distinct);
         reveal(is_shifted);
     }
+    if end <= start {
+        return ;
+    }
+    let mut ranks: Vec<Rank> = Vec::with_capacity(end - start);
     let mut i = start;
+    proof {
+        assert(ranks@.to_set() =~= Set::empty());
+        assert(listed_in(from.order@).remove_keys(Set::empty()) =~= listed_in(from.order@));
+        assert(listed_in(to.order@).union_prefer_right(listed_in(from.order@).restrict(Set::empty())) =~= listed_in(to.order@));
+    }
     while i < end
         invariant
             start <= i,
-            i <= end || i == start,
+            i <= end,
             end <= txs.len(),
             is_sorted(txs@),
-            from.wf(base_fee),
-            to.wf(base_fee),
+            from.is_ordered(base_fee),
+            to.is_ordered(base_fee),
+            from.authorities == old(from).authorities,
+            to.authorities == old(to).authorities,
+            old(from).is_ordered(base_fee),
+            old(to).is_ordered(base_fee),
+            ranks.len() == i - start,
+            ranks@.no_duplicates(),
+            forall|j: int| 0 <= j < ranks.len() ==> {
+                &&& old(from).order@.contains_key(#[trigger] ranks@[j])
+                &&& listed_in(old(from).order@)[ranks@[j]] == txs@[start + j].stored.tx.authorities
+                &&& !old(to).order@.contains_key(ranks@[j])
+            },
+            listed_in(from.order@) == listed_in(old(from).order@).remove_keys(ranks@.to_set()),
+            listed_in(to.order@) == listed_in(old(to).order@).union_prefer_right(
+                listed_in(old(from).order@).restrict(ranks@.to_set()),
+            ),
             forall|i: int| start <= i < end ==> {
                 let key = TxKey::Lane(lane, (#[trigger] txs@[i]).nonce);
                 txs@[i].stored.tx.key == key && old(from)@.contains_key(key) && old(from)@[key] == *txs@[i].stored
@@ -852,11 +1058,37 @@ pub fn shift<T>(
         }
         let tx = &entry.stored.tx;
         let rank = rank_of(entry.stored.id, tx.max_fee, tx.max_priority_fee, base_fee);
-        let mut ranked = from.pull(rank, tx.size, Ghost(key), Ghost(base_fee));
+        let ghost done = ranks@.to_set();
+        let ghost from_listed = listed_in(from.order@);
+        let ghost to_listed = listed_in(to.order@);
+        let mut ranked = from.unlink(rank, tx.size, Ghost(key), Ghost(base_fee));
+        let ghost authorities = ranked.stored.tx.authorities;
         ranked.ready = entry.nonce == next;
-        to.put(rank, ranked, tx.size, Ghost(base_fee));
+        to.link(rank, ranked, tx.size, Ghost(base_fee));
+        proof {
+            let all = listed_in(old(from).order@);
+            assert(from_listed.contains_key(rank));
+            assert(!done.contains(rank) && all.contains_key(rank) && all[rank] == authorities);
+            assert(!ranks@.contains(rank));
+            assert(!to_listed.contains_key(rank));
+            assert forall|r: Rank| #[trigger] ranks@.push(rank).contains(r) <==> ranks@.contains(r) || r == rank by {
+                if ranks@.contains(r) {
+                    assert(ranks@.push(rank)[ranks@.index_of(r)] == r);
+                }
+                assert(ranks@.push(rank)[ranks.len() as int] == rank);
+            }
+            assert(ranks@.push(rank).to_set() =~= done.insert(rank));
+            assert(listed_in(from.order@) =~= from_listed.remove(rank));
+            assert(from_listed.remove(rank) =~= all.remove_keys(done.insert(rank)));
+            assert(listed_in(to.order@) =~= to_listed.insert(rank, authorities));
+            assert(to_listed.insert(rank, authorities) =~= listed_in(old(to).order@).union_prefer_right(
+                all.restrict(done.insert(rank)),
+            ));
+        }
+        ranks.push(rank);
         i = i + 1;
     }
+    move_authorities(&mut from.authorities, &mut to.authorities, txs, start, &ranks);
 }
 
 } // verus!

@@ -1032,6 +1032,54 @@ impl<T> IndexedPool<T> {
         Added { stored, pending: true, replaced: None, promoted: Vec::new(), mined: Vec::new(), evicted: Vec::new() }
     }
 
+    /// Admits an expiring nonce transaction, unless the pool has it. Also returns the most pending
+    /// transactions that any of its authorities now has.
+    #[inline(always)]
+    fn admit_expiring(&mut self, tx: Tx<T>, slot: B256, Ghost(state_nonce): Ghost<u64>) -> (admitted: Option<(Added<T>, usize)>)
+        requires
+            old(self).wf(),
+            old(self).next_id < usize::MAX,
+            tx.key == TxKey::Expiring(slot),
+        ensures
+            final(self).wf(),
+            match admitted {
+                Some((added, most)) => {
+                    &&& old(self)@.admit(tx, state_nonce) == Ok::<_, Reject>(final(self)@)
+                    &&& *added.stored == (PooledTx { tx, id: old(self)@.next_id })
+                    &&& added.pending && final(self)@.is_pending(tx.key)
+                    &&& is_removed(old(self)@, tx.key, added.replaced)
+                    &&& added.evicted@.len() == 0 && added.mined@.len() == 0 && added.promoted@.len() == 0
+                    &&& is_most(final(self)@, tx, most)
+                },
+                None => final(self)@ == old(self)@ && old(self)@.admit(tx, state_nonce) == Err::<Pool<T>, _>(Reject::AlreadyImported),
+            },
+    {
+        let ghost before = self@;
+        let id = self.next_id;
+        proof {
+            reveal(ids_unique);
+        }
+        let Some(stored) = self.index.try_insert_expiring(tx, slot, id) else {
+            return None;
+        };
+        let most = self.pending.insert(&stored, true, self.base_fee);
+        self.next_id = id + 1;
+        let ghost after = with_stored(Pool { next_id: (id + 1) as u64, ..before }, stored, 0);
+        proof {
+            assert(ids_unique(after)) by {
+                reveal(ids_unique);
+            }
+            lemma_lanes_kept(before, after, self.lanes@);
+            assert(part(after, true) =~= part(before, true).insert(tx.key, *stored));
+            assert(part(after, false) =~= part(before, false));
+            assert(ready(after) =~= ready(before).insert(tx.key));
+            self.model@ = after;
+            assert(before.with(tx).txs =~= after.txs);
+            assert(before.with(tx) == after);
+        }
+        Some((Added { stored, pending: true, replaced: None, promoted: Vec::new(), mined: Vec::new(), evicted: Vec::new() }, most))
+    }
+
     fn set_next_id(&mut self, next_id: u64)
         requires
             old(self).wf(),
@@ -1057,12 +1105,13 @@ impl<T> IndexedPool<T> {
     }
 
     /// Adds a transaction that passed the check, and its lane's next nonce from there.
+    #[inline(never)]
     fn admit(&mut self, tx: Tx<T>, state_nonce: u64, known: Option<u64>) -> (added: Added<T>)
         requires
             old(self).wf(),
             is_consistent(old(self)@),
             old(self)@.admit(tx, state_nonce) is Ok,
-            tx.key matches TxKey::Lane(l, _) ==> known == old(self)@.nonces.get(l),
+            tx.key matches TxKey::Lane(l, _) && known == old(self)@.nonces.get(l),
         ensures
             final(self).wf(),
             old(self)@.admit(tx, state_nonce) == Ok::<_, Reject>(final(self)@),
@@ -1098,13 +1147,7 @@ impl<T> IndexedPool<T> {
             assert(ids_unique(mid));
         }
         match key {
-            TxKey::Expiring(_) => {
-                let added = self.insert_expiring(stored);
-                assert(self@ == admitted);
-                assert(contents(added.promoted@) =~= seq![]);
-                assert(contents(added.mined@) =~= seq![]);
-                added
-            },
+            TxKey::Expiring(_) => vstd::pervasive::unreached(),
             TxKey::Lane(lane, nonce) => {
                 let next = match known {
                     Some(known) if known > state_nonce => known,
@@ -1258,6 +1301,7 @@ impl<T> IndexedPool<T> {
     }
 
     /// Adds a transaction, or replaces the one with its lane and nonce.
+    #[inline(always)]
     pub fn add(&mut self, tx: Tx<T>, state_nonce: u64) -> (result: Result<Added<T>, Reject>)
         requires
             old(self).wf(),
@@ -1267,12 +1311,27 @@ impl<T> IndexedPool<T> {
             (final(self)@, result.deep_view()) == old(self)@.add(tx, state_nonce),
             is_valid(old(self)@) ==> is_valid(final(self)@),
     {
-        let known = self.check(&tx, Ghost(self@.admit(tx, state_nonce)), state_nonce)?;
-        let mut added = self.admit(tx, state_nonce, known);
+        let mut known = None;
+        let mut most = None;
+        let mut added = match tx.key {
+            TxKey::Expiring(slot) if self.next_id < usize::MAX as u64 => {
+                let Some((added, count)) = self.admit_expiring(tx, slot, Ghost(state_nonce)) else {
+                    return Err(Reject::AlreadyImported);
+                };
+                assert(contents(added.promoted@) =~= seq![]);
+                assert(contents(added.mined@) =~= seq![]);
+                most = Some(count);
+                added
+            },
+            _ => {
+                known = self.check(&tx, Ghost(self@.admit(tx, state_nonce)), state_nonce)?;
+                self.admit(tx, state_nonce, known)
+            },
+        };
         let ghost admitted = self@;
         let mut evicted = Evicted { txs: Vec::new(), nonces: Vec::new() };
         assert(is_gone(evicted.txs@, admitted, self@));
-        if let Err(reject) = self.trim(&added.stored, &mut evicted, Ghost(admitted)) {
+        if let Err(reject) = self.trim(&added.stored, most, &mut evicted, Ghost(admitted)) {
             self.undo_with_outdated(added, known, state_nonce, evicted, Ghost(*old(self)), Ghost(admitted));
             return Err(reject);
         }
@@ -1292,6 +1351,7 @@ impl<T> IndexedPool<T> {
 
     /// Puts the pool back to what it was before the transaction was admitted, with what that
     /// outdated.
+    #[inline(never)]
     fn undo_with_outdated(
         &mut self,
         added: Added<T>,
@@ -1496,12 +1556,18 @@ impl<T> IndexedPool<T> {
         assert(self@ == before);
     }
 
-    /// Evicts until the limits hold, unless that would evict the new transaction.
-    fn trim(&mut self, new: &Arc<PooledTx<T>>, evicted: &mut Evicted<T>, Ghost(start): Ghost<Pool<T>>) -> (fits: Result<
-        (),
-        Reject,
-    >)
+    /// Evicts until the limits hold, unless that would evict the new transaction. If most is known,
+    /// no authority of the new transaction has more pending ones than that.
+    #[inline(always)]
+    fn trim(
+        &mut self,
+        new: &Arc<PooledTx<T>>,
+        most: Option<usize>,
+        evicted: &mut Evicted<T>,
+        Ghost(start): Ghost<Pool<T>>,
+    ) -> (fits: Result<(), Reject>)
         requires
+            most matches Some(most) ==> is_most(old(self)@, new.tx, most),
             old(self).wf(),
             old(self)@.has(**new),
             old(evicted).txs@.len() == 0,
@@ -1532,6 +1598,8 @@ impl<T> IndexedPool<T> {
                 self.wf(),
                 self@.has(**new),
                 is_trimmed(start, self@, *evicted),
+                most matches Some(most) ==> is_most(old(self)@, new.tx, most),
+                evicted.txs@.len() == 0 ==> self@ == old(self)@,
                 tx == new.tx,
                 limits == limits_of(tx),
                 key == new.tx.key,
@@ -1547,6 +1615,22 @@ impl<T> IndexedPool<T> {
             } else if i == 4 {
                 Limit::Queued
             } else if let Some(authority) = new.tx.authorities[i] {
+                if evicted.txs.len() == 0 {
+                    if let Some(most) = most {
+                        assert(new.tx.authorities@[i as int] == Some(authority));
+                        assert(new.tx.names(authority));
+                        if self.has_room(&authority, most) {
+                            proof {
+                                let limit = Limit::Authority(authority);
+                                assert(limits[at] == limit);
+                                lemma_enforce_all_step(old(self)@, limits, key, at);
+                                assert(self@.enforce(limit) == (self@, Seq::<TxKey>::empty()));
+                                assert(keys_of(evicted.txs@) + Seq::<TxKey>::empty() =~= keys_of(evicted.txs@));
+                            }
+                            continue ;
+                        }
+                    }
+                }
                 Limit::Authority(authority)
             } else {
                 continue ;
@@ -1555,11 +1639,17 @@ impl<T> IndexedPool<T> {
                 assert(limits[at] == limit);
                 lemma_enforce_all_step(old(self)@, limits, key, at);
             }
+            let ghost now = self@;
+            let ghost listed = keys_of(evicted.txs@);
             if !self.enforce(&limit, Some(new), evicted, Ghost(start)) {
                 proof {
                     lemma_enforce_all_fails(old(self)@, limits, key, at + 1);
                 }
                 return Err(Reject::Full(limit));
+            }
+            proof {
+                assert(evicted.txs@.len() == keys_of(evicted.txs@).len());
+                assert(evicted.txs@.len() == 0 ==> listed.len() == 0 && now.enforce(limit).1.len() == 0);
             }
         }
         proof {
@@ -1714,8 +1804,7 @@ impl<T> IndexedPool<T> {
         let ghost after = before.apply(Change::Nonce(l, nonce)).0;
         let ghost lanes = self.lanes@;
         assert(before.nonces.contains_key(l) <==> lanes.contains_key(l));
-        let Some(mut lane) = self.lanes.remove(&l) else {
-            assert(self.lanes@ =~= lanes);
+        if !self.lanes.contains_key(&l) {
             assert forall|n: u64| !#[trigger] before.txs.contains_key(TxKey::Lane(l, n)) by {}
             proof {
                 lemma_lanes_used(before, lanes);
@@ -1731,8 +1820,12 @@ impl<T> IndexedPool<T> {
                 lemma_lists(after, l, seq![], none, |n: u64| before.is_promoted(TxKey::Lane(l, n), after));
             }
             return NonceUpdate { mined: Vec::new(), promoted: Vec::new() };
+        }
+        let Entry::Occupied(mut entry) = self.lanes.entry(l) else {
+            return NonceUpdate { mined: Vec::new(), promoted: Vec::new() };
         };
-        let ghost whole = lane;
+        let lane = entry.get_mut();
+        let ghost whole = *lane;
         proof {
             assert(lane_matches(before, l, whole));
             lemma_is_pending(before, l, whole);
@@ -1752,13 +1845,13 @@ impl<T> IndexedPool<T> {
             &mut self.queued,
             &mut self.index,
             l,
-            &mut lane,
+            lane,
             nonce,
             self.base_fee,
         );
         let raised = nonce >= lane.nonce;
-        point(&mut self.pending, Ghost(l), &mut lane, nonce, self.base_fee);
-        let ghost rest = lane;
+        point(&mut self.pending, Ghost(l), lane, nonce, self.base_fee);
+        let ghost rest = *lane;
         proof {
             lemma_lanes_used(before, lanes);
             lemma_mined(before, after, l, whole, rest, self.index@, mined@);
@@ -1773,7 +1866,8 @@ impl<T> IndexedPool<T> {
                 }
             }
         }
-        let promoted = recount(&mut self.pending, &mut self.queued, l, &mut lane, raised, self.base_fee);
+        let promoted = recount(&mut self.pending, &mut self.queued, l, lane, raised, self.base_fee);
+        let ghost now = *lane;
         proof {
             self.model@ = after;
             if lane.txs.len() == 0 {
@@ -1784,17 +1878,17 @@ impl<T> IndexedPool<T> {
                 after,
                 lanes,
                 l,
-                if lane.txs.len() > 0 { Some(lane) } else { None },
+                if lane.txs.len() > 0 { Some(now) } else { None },
                 self.pending,
                 self.pending@,
                 self.queued@,
             );
-            lemma_connected(before, after, l, whole, lane, mined.len() as int, promoted@);
+            lemma_connected(before, after, l, whole, now, mined.len() as int, promoted@);
         }
-        if lane.txs.len() > 0 {
-            self.lanes.insert(l, lane);
+        if lane.txs.len() == 0 {
+            entry.remove();
         }
-        assert(self.lanes@ =~= if lane.txs.len() > 0 { lanes.insert(l, lane) } else { lanes.remove(l) });
+        assert(self.lanes@ =~= if now.txs.len() > 0 { lanes.insert(l, now) } else { lanes.remove(l) });
         NonceUpdate { mined, promoted }
     }
 
@@ -1834,6 +1928,7 @@ impl<T> IndexedPool<T> {
     }
 
     /// Evicts until the limit holds. Stops with false where it would evict the one to keep.
+    #[inline(never)]
     fn enforce(
         &mut self,
         limit: &Limit,
@@ -1963,7 +2058,7 @@ impl<T> IndexedPool<T> {
         proof {
             self.lemma_lowest_of(*limit, lowest, true, counted);
         }
-        self.last_pending(&lowest.tx.key)
+        self.last_pending(lowest)
     }
 
     proof fn lemma_lowest_of(self, limit: Limit, lowest: &PooledTx<T>, pending: bool, keys: Set<TxKey>)
@@ -1985,21 +2080,22 @@ impl<T> IndexedPool<T> {
     }
 
     /// The last pending transaction of this pending one's lane.
-    fn last_pending(&self, key: &TxKey) -> (last: &Arc<PooledTx<T>>)
+    fn last_pending<'a>(&'a self, stored: &'a Arc<PooledTx<T>>) -> (last: &'a Arc<PooledTx<T>>)
         requires
             self.wf(),
-            self@.subpool(true).contains(*key),
+            self@.has(**stored),
+            self@.subpool(true).contains(stored.tx.key),
         ensures
             self@.has(**last),
             self@.subpool(true).contains(last.tx.key),
-            last.tx.key == self@.last_pending(*key),
+            last.tx.key == self@.last_pending(stored.tx.key),
     {
-        match key {
-            TxKey::Expiring(slot) => self.index.get_expiring(slot).unwrap(),
+        match &stored.tx.key {
+            TxKey::Expiring(_) => stored,
             TxKey::Lane(l, nonce) => {
                 let last = self.last_in_lane(l, Ghost(*nonce));
                 proof {
-                    lemma_is_last_pending(self@, *key, last.tx.key->Lane_1);
+                    lemma_is_last_pending(self@, stored.tx.key, last.tx.key->Lane_1);
                 }
                 last
             },
@@ -2260,6 +2356,42 @@ impl<T> IndexedPool<T> {
     }
 
     /// How many transactions name the authority.
+    /// Whether the authority is within its limit, given that it has at most this many pending
+    /// transactions. If not, it can still be.
+    #[inline]
+    fn has_room(&self, authority: &Address, most: usize) -> (room: bool)
+        requires
+            self.wf(),
+            named_by(part(self@, true), *authority).len() <= most,
+        ensures
+            room ==> !self@.is_over(Limit::Authority(*authority)),
+    {
+        proof {
+            self.lemma_authority_len(*authority);
+        }
+        let max = self.limits.max_txs_per_authority;
+        most <= max && self.queued.count(authority, Ghost(self.base_fee)) <= max - most
+    }
+
+    proof fn lemma_authority_len(self, authority: Address)
+        requires
+            self.wf(),
+        ensures
+            self@.named_by(authority).len() == named_by(part(self@, true), authority).len() + named_by(
+                part(self@, false),
+                authority,
+            ).len(),
+            self@.named_by(authority).len() <= usize::MAX,
+    {
+        let pending = named_by(part(self@, true), authority);
+        let queued = named_by(part(self@, false), authority);
+        assert(pending.union(queued) =~= self@.named_by(authority));
+        assert(pending.disjoint(queued));
+        vstd::set_lib::lemma_set_disjoint_lens(pending, queued);
+        lemma_ids_counted(self@);
+        vstd::set_lib::lemma_len_subset(self@.named_by(authority), self@.txs.dom());
+    }
+
     fn authority_len(&self, authority: &Address) -> (len: usize)
         requires
             self.wf(),
@@ -2267,16 +2399,15 @@ impl<T> IndexedPool<T> {
             len == self@.named_by(*authority).len(),
     {
         proof {
-            let pending = named_by(part(self@, true), *authority);
-            let queued = named_by(part(self@, false), *authority);
-            assert(pending.union(queued) =~= self@.named_by(*authority));
-            assert(pending.disjoint(queued));
-            vstd::set_lib::lemma_set_disjoint_lens(pending, queued);
-            lemma_ids_counted(self@);
-            vstd::set_lib::lemma_len_subset(self@.named_by(*authority), self@.txs.dom());
+            self.lemma_authority_len(*authority);
         }
         self.pending.count(authority, Ghost(self.base_fee)) + self.queued.count(authority, Ghost(self.base_fee))
     }
+}
+
+/// No authority of the transaction has more pending ones than that.
+spec fn is_most<T>(pool: Pool<T>, tx: Tx<T>, most: usize) -> bool {
+    forall|a: Address| #[trigger] tx.names(a) ==> named_by(part(pool, true), a).len() <= most
 }
 
 /// What was evicted, and the next nonce that the lane of each had.

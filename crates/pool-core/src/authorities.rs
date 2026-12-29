@@ -153,6 +153,141 @@ impl Ranks {
     }
 }
 
+spec fn ranks_in(ranks: Option<Ranks>) -> Set<Rank> {
+    match ranks {
+        Some(ranks) => ranks@,
+        None => Set::empty(),
+    }
+}
+
+/// Moves the ranks from start up to end from one set to the other.
+fn move_ranks(from: Ranks, to: Option<Ranks>, ranks: &Vec<Rank>, start: usize, end: usize) -> (moved: (Option<Ranks>, Ranks))
+    requires
+        from.wf(),
+        to matches Some(to) ==> to.wf(),
+        start < end <= ranks.len(),
+        ranks@.no_duplicates(),
+        forall|r: Rank| #[trigger] ranks@.subrange(start as int, end as int).to_set().contains(r) ==> from@.contains(r),
+    ensures
+        moved.0 matches Some(rest) ==> rest.wf(),
+        ranks_in(moved.0) == from@.difference(ranks@.subrange(start as int, end as int).to_set()),
+        moved.1.wf(),
+        moved.1@ == ranks_in(to).union(ranks@.subrange(start as int, end as int).to_set()),
+{
+    let ghost run = ranks@.subrange(start as int, end as int);
+    proof {
+        assert(run.no_duplicates());
+        run.unique_seq_to_set();
+    }
+    if to.is_none() && from.len() == end - start {
+        // They are all it has.
+        proof {
+            vstd::set_lib::lemma_subset_equality(run.to_set(), from@);
+            assert(from@.difference(run.to_set()) =~= Set::empty());
+            assert(Set::<Rank>::empty().union(run.to_set()) =~= from@);
+        }
+        return (None, from);
+    }
+    let ghost to_before = ranks_in(to);
+    let ghost from_before = from@;
+    let mut rest = Some(from);
+    let mut more = to;
+    let mut i = start;
+    proof {
+        assert(ranks@.subrange(start as int, start as int).to_set() =~= Set::empty());
+        assert(from_before.difference(Set::empty()) =~= from_before);
+        assert(to_before.union(Set::empty()) =~= to_before);
+    }
+    while i < end
+        invariant
+            start <= i <= end <= ranks.len(),
+            i == start ==> rest is Some,
+            i > start ==> more is Some,
+            ranks@.no_duplicates(),
+            run == ranks@.subrange(start as int, end as int),
+            forall|r: Rank| #[trigger] run.to_set().contains(r) ==> from_before.contains(r),
+            rest matches Some(rest) ==> rest.wf(),
+            more matches Some(more) ==> more.wf(),
+            ranks_in(rest) == from_before.difference(ranks@.subrange(start as int, i as int).to_set()),
+            ranks_in(more) == to_before.union(ranks@.subrange(start as int, i as int).to_set()),
+        decreases end - i,
+    {
+        let rank = ranks[i];
+        proof {
+            let done = ranks@.subrange(start as int, i as int);
+            assert(ranks@.subrange(start as int, i + 1) =~= done.push(rank));
+            assert(done.push(rank).to_set() =~= done.to_set().insert(rank)) by {
+                assert forall|r: Rank| #[trigger] done.push(rank).contains(r) <==> done.contains(r) || r == rank by {
+                    if done.contains(r) {
+                        assert(done.push(rank)[done.index_of(r)] == r);
+                    }
+                    assert(done.push(rank)[done.len() as int] == rank);
+                }
+            }
+            assert(run[i - start] == rank);
+            assert(run.to_set().contains(rank));
+            assert(!done.to_set().contains(rank)) by {
+                if done.contains(rank) {
+                    let j = done.index_of(rank);
+                    assert(ranks@[start + j] == ranks@[i as int]);
+                }
+            }
+            assert(from_before.difference(done.to_set()).contains(rank));
+            assert(from_before.difference(done.to_set()).remove(rank) =~= from_before.difference(done.to_set().insert(rank)));
+            assert(to_before.union(done.to_set()).insert(rank) =~= to_before.union(done.to_set().insert(rank)));
+        }
+        let mut left = rest.unwrap();
+        if left.remove(rank) {
+            rest = None;
+            assert(set![rank].remove(rank) =~= Set::empty());
+        } else {
+            rest = Some(left);
+        }
+        more = Some(
+            match more {
+                Some(mut more) => {
+                    more.insert(rank);
+                    more
+                },
+                None => {
+                    assert(Set::<Rank>::empty().insert(rank) =~= set![rank]);
+                    assert(set![rank].len() == 1);
+                    Ranks::One(rank)
+                },
+            },
+        );
+        i = i + 1;
+    }
+    (rest, more.unwrap())
+}
+
+/// Whether they are the same, in the same order.
+pub fn is_same(a: &Listed, b: &Listed) -> (same: bool)
+    requires
+        keys_are_lawful(),
+    ensures
+        same ==> *a == *b,
+{
+    for i in 0..4usize
+        invariant
+            keys_are_lawful(),
+            forall|j: int| 0 <= j < i ==> a[j] == b[j],
+    {
+        proof {
+            reveal(obeys_concrete_eq);
+        }
+        match (a[i], b[i]) {
+            (None, None) => {},
+            (Some(one), Some(other)) if one == other => {},
+            _ => {
+                return false;
+            },
+        }
+    }
+    assert(a@ =~= b@);
+    true
+}
+
 pub open spec fn is_first(ranks: Set<Rank>, rank: Rank) -> bool {
     &&& ranks.contains(rank)
     &&& forall|other: Rank| #[trigger] ranks.contains(other) && other != rank ==> rank.cmp_spec(&other) is Less
@@ -189,6 +324,14 @@ spec fn has(ranks: Map<Address, Ranks>, a: Address, rank: Rank) -> bool {
     ranks.contains_key(a) && ranks[a]@.contains(rank)
 }
 
+spec fn is_at(authorities: Listed, i: int, a: Address) -> bool {
+    authorities@[i] == Some(a)
+}
+
+spec fn has_most(ranks: Map<Address, Ranks>, a: Address, most: usize) -> bool {
+    ranks.contains_key(a) && ranks[a]@.len() <= most
+}
+
 spec fn all_valid(ranks: Map<Address, Ranks>) -> bool {
     forall|a: Address| #[trigger] ranks.contains_key(a) ==> ranks[a].wf()
 }
@@ -212,6 +355,14 @@ impl AuthorityIndex {
         &&& hash_map_inv(&self.ranks)
         &&& all_valid(self.ranks@)
         &&& forall|a: Address, rank: Rank| #[trigger] has(self.ranks@, a, rank) <==> ranks_of(self@, a).contains(rank)
+    }
+
+    pub proof fn lemma_lawful(self)
+        requires
+            self.wf(),
+        ensures
+            keys_are_lawful(),
+    {
     }
 
     pub fn new() -> (authorities: Self)
@@ -241,6 +392,7 @@ impl AuthorityIndex {
         }
     }
 
+    #[inline]
     pub fn count(&self, authority: &Address) -> (count: usize)
         requires
             self.wf(),
@@ -274,17 +426,23 @@ impl AuthorityIndex {
         }
     }
 
-    pub fn insert(&mut self, rank: Rank, authorities: &Listed)
+    /// Returns the most ranks that any of its authorities now has.
+    #[inline(always)]
+    pub fn insert(&mut self, rank: Rank, authorities: &Listed) -> (most: usize)
         requires
             old(self).wf(),
             !old(self)@.contains_key(rank),
         ensures
             final(self).wf(),
             final(self)@ == old(self)@.insert(rank, *authorities),
+            forall|a: Address| #[trigger] authorities@.contains(Some(a)) ==> ranks_of(final(self)@, a).len() <= most,
     {
         let ghost before = self.ranks@;
+        let mut most = 1usize;
         for i in 0..4usize
             invariant
+                1 <= most,
+                forall|a: Address, j: int| 0 <= j < i && #[trigger] is_at(*authorities, j, a) ==> has_most(self.ranks@, a, most),
                 self@ == old(self)@,
                 keys_are_lawful(),
                 hash_map_inv(&self.ranks),
@@ -295,11 +453,18 @@ impl AuthorityIndex {
             proof {
                 lemma_prefix_contains(authorities@, i as int);
             }
+            let ghost start = self.ranks@;
+            let ghost start_most = most;
             if let Some(authority) = authorities[i] {
                 let ghost mid = self.ranks@;
                 match self.ranks.entry(authority) {
                     Entry::Occupied(mut entry) => {
-                        entry.get_mut().insert(rank);
+                        let ranks = entry.get_mut();
+                        ranks.insert(rank);
+                        let len = ranks.len();
+                        if len > most {
+                            most = len;
+                        }
                     },
                     Entry::Vacant(entry) => {
                         entry.insert(Ranks::One(rank));
@@ -309,6 +474,25 @@ impl AuthorityIndex {
                     let now = self.ranks@;
                     assert forall|a: Address, r: Rank| #[trigger] has(now, a, r) <==> has(mid, a, r) || r == rank && a
                         == authority by {}
+                    assert(now.contains_key(authority));
+                    if !mid.contains_key(authority) {
+                        assert(now[authority]@ == Set::<Rank>::empty().insert(rank));
+                        assert(now[authority]@.len() == 1);
+                    }
+                    assert(has_most(now, authority, most));
+                    assert(now =~= mid.insert(authority, now[authority]));
+                }
+            }
+            proof {
+                assert forall|a: Address, j: int| 0 <= j < i + 1 && #[trigger] is_at(*authorities, j, a) implies has_most(
+                    self.ranks@,
+                    a,
+                    most,
+                ) by {
+                    if Some(a) != authorities@[i as int] {
+                        assert(has_most(start, a, start_most));
+                        assert(self.ranks@[a] == start[a]);
+                    }
                 }
             }
         }
@@ -319,9 +503,17 @@ impl AuthorityIndex {
                 assert(has(before, a, r) <==> ranks_of(old(self)@, a).contains(r));
             }
             self.listed@ = listed;
+            assert forall|a: Address| #[trigger] authorities@.contains(Some(a)) implies ranks_of(self@, a).len() <= most by {
+                let j = authorities@.index_of(Some(a));
+                assert(is_at(*authorities, j, a));
+                assert(has_most(self.ranks@, a, most));
+                self.lemma_ranks(a);
+            }
         }
+        most
     }
 
+    #[inline]
     pub fn remove(&mut self, rank: Rank, authorities: &Listed)
         requires
             old(self).wf(),
@@ -375,6 +567,123 @@ impl AuthorityIndex {
                 assert(has(before, a, r) <==> ranks_of(old(self)@, a).contains(r));
             }
             self.listed@ = listed;
+        }
+    }
+
+    /// Moves these ranks, which all list the same authorities, to another index.
+    pub fn move_to(&mut self, to: &mut Self, ranks: &Vec<Rank>, start: usize, end: usize, authorities: &Listed)
+        requires
+            old(self).wf(),
+            old(to).wf(),
+            start < end <= ranks.len(),
+            ranks@.no_duplicates(),
+            forall|i: int| start <= i < end ==> old(self)@.contains_key(#[trigger] ranks@[i]) && old(self)@[ranks@[i]]
+                == *authorities && !old(to)@.contains_key(ranks@[i]),
+        ensures
+            final(self).wf(),
+            final(to).wf(),
+            final(self)@ == old(self)@.remove_keys(ranks@.subrange(start as int, end as int).to_set()),
+            final(to)@ == old(to)@.union_prefer_right(
+                old(self)@.restrict(ranks@.subrange(start as int, end as int).to_set()),
+            ),
+    {
+        let ghost before = self.ranks@;
+        let ghost to_before = to.ranks@;
+        let ghost run = ranks@.subrange(start as int, end as int);
+        let ghost moved = run.to_set();
+        proof {
+            assert forall|r: Rank| #[trigger] moved.contains(r) implies self@.contains_key(r) && self@[r] == *authorities
+                && !to@.contains_key(r) by {
+                let j = run.index_of(r);
+                assert(run[j] == ranks@[start + j]);
+            }
+            assert(moved.contains(run[0]));
+        }
+        for i in 0..4usize
+            invariant
+                self@ == old(self)@,
+                to@ == old(to)@,
+                start < end <= ranks.len(),
+                ranks@.no_duplicates(),
+                run == ranks@.subrange(start as int, end as int),
+                moved == run.to_set(),
+                forall|r: Rank| #[trigger] moved.contains(r) ==> self@.contains_key(r) && self@[r] == *authorities
+                    && !to@.contains_key(r),
+                keys_are_lawful(),
+                hash_map_inv(&self.ranks),
+                hash_map_inv(&to.ranks),
+                all_valid(self.ranks@),
+                all_valid(to.ranks@),
+                forall|a: Address, r: Rank| #[trigger] has(before, a, r) <==> ranks_of(self@, a).contains(r),
+                forall|a: Address, r: Rank| #[trigger] has(to_before, a, r) <==> ranks_of(to@, a).contains(r),
+                forall|a: Address, r: Rank| #[trigger] has(self.ranks@, a, r) <==> has(before, a, r) && !(moved.contains(r)
+                    && authorities@.subrange(0, i as int).contains(Some(a))),
+                forall|a: Address, r: Rank| #[trigger] has(to.ranks@, a, r) <==> has(to_before, a, r) || moved.contains(r)
+                    && authorities@.subrange(0, i as int).contains(Some(a)),
+        {
+            proof {
+                lemma_prefix_contains(authorities@, i as int);
+            }
+            if let Some(authority) = authorities[i] {
+                if !is_listed(authorities, i, authority) {
+                    let ghost mid = self.ranks@;
+                    let ghost to_mid = to.ranks@;
+                    proof {
+                        assert(authorities@[i as int] == Some(authority));
+                        assert forall|r: Rank| #[trigger] moved.contains(r) implies has(mid, authority, r) && !(has(
+                            to_mid,
+                            authority,
+                            r,
+                        )) by {
+                            assert(has(before, authority, r));
+                            assert(!(has(to_before, authority, r)));
+                        }
+                        assert(moved.contains(run[0]));
+                        assert(has(mid, authority, run[0]));
+                    }
+                    let from_ranks = self.ranks.remove(&authority).unwrap();
+                    let to_ranks = to.ranks.remove(&authority);
+                    let (rest, more) = move_ranks(from_ranks, to_ranks, ranks, start, end);
+                    let ghost left = ranks_in(rest);
+                    assert(left == mid[authority]@.difference(moved));
+                    if let Some(rest) = rest {
+                        self.ranks.insert(authority, rest);
+                    }
+                    to.ranks.insert(authority, more);
+                    proof {
+                        let now = self.ranks@;
+                        let to_now = to.ranks@;
+                        assert forall|a: Address, r: Rank| #[trigger] has(now, a, r) <==> has(mid, a, r) && !(moved.contains(r)
+                            && a == authority) by {
+                            if a != authority {
+                                assert(now.contains_key(a) == mid.contains_key(a));
+                            } else {
+                                assert(has(now, a, r) <==> left.contains(r));
+                                assert(has(mid, a, r) <==> mid[a]@.contains(r));
+                            }
+                        }
+                        assert forall|a: Address, r: Rank| #[trigger] has(to_now, a, r) <==> has(to_mid, a, r) || moved.contains(r)
+                            && a == authority by {
+                            if a != authority {
+                                assert(to_now.contains_key(a) == to_mid.contains_key(a));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        proof {
+            let listed = self@.remove_keys(moved);
+            let to_listed = to@.union_prefer_right(self@.restrict(moved));
+            assert(authorities@.subrange(0, 4) =~= authorities@);
+            assert forall|a: Address, r: Rank| #[trigger] has(self.ranks@, a, r) <==> ranks_of(listed, a).contains(r) by {
+                assert(has(before, a, r) <==> ranks_of(old(self)@, a).contains(r));
+            }
+            assert forall|a: Address, r: Rank| #[trigger] has(to.ranks@, a, r) <==> ranks_of(to_listed, a).contains(r) by {
+                assert(has(to_before, a, r) <==> ranks_of(old(to)@, a).contains(r));
+            }
+            self.listed@ = listed;
+            to.listed@ = to_listed;
         }
     }
 
