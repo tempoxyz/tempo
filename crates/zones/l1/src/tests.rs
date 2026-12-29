@@ -2539,6 +2539,34 @@ async fn recovery_retry_resumes_after_fetched_blocks() {
 }
 
 #[tokio::test]
+async fn recovery_retry_rechecks_rejected_block() {
+    let blocks = recovery_blocks();
+    // Block 10 owes only 3 entries.
+    let subscriber = recovering_subscriber(&blocks, 10, 5);
+    let mut recovered = PendingDeposits::default();
+
+    let (header_10, receipt_10) = &blocks[0];
+    for _ in 0..2 {
+        let asserter = Asserter::new();
+        asserter.push_success(&Some(header_response(header_10.clone())));
+        asserter.push_success(&Some(vec![receipt_10.clone()]));
+        let l1_provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+            .connect_mocked_client(asserter.clone());
+        let err = subscriber
+            .recover_deferred_work(&l1_provider, &mut recovered)
+            .await
+            .expect_err("block 10 fails the deposit count check");
+        assert_eq!(
+            err.to_string(),
+            "full import processed 5 deposits, but only 3 were owed"
+        );
+        assert!(asserter.read_q().is_empty());
+        assert_eq!(recovered.last_enqueued(), None);
+    }
+    assert_eq!(subscriber.deposit_queue.last_enqueued(), None);
+}
+
+#[tokio::test]
 async fn connect_client_sends_percent_decoded_url_credentials() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://user:p%40ss@{}", listener.local_addr().unwrap());

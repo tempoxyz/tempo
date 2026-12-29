@@ -1063,7 +1063,8 @@ where
     /// Restore the portal work owed after a restart into the deposit queue.
     ///
     /// Blocks are folded into `recovered`, which keeps them when a fetch fails, so a retry with
-    /// the same `recovered` resumes after the last folded block. It is left empty once restored.
+    /// the same `recovered` resumes after the last folded block. A failed check empties it, so a
+    /// retry checks every block again. It is left empty once restored.
     pub(crate) async fn recover_deferred_work(
         &self,
         l1_provider: &impl Provider<TempoNetwork>,
@@ -1086,20 +1087,30 @@ where
             .last_enqueued()
             .map_or(start, |last| last.number.saturating_add(1));
         let mut blocks = self.fetch_l1_blocks(l1_provider, from..=checkpoint.number);
-        while let Some((header, (events, _, _))) = blocks.try_next().await? {
+        let folded = loop {
+            let Some((header, (events, _, _))) = blocks.try_next().await? else {
+                break recovered.defer_through(checkpoint);
+            };
             let block = header.num_hash();
-            recovered.try_enqueue(header, events)?;
             // Fold each block as it arrives, replaying the full import at its anchor.
-            if block.number == recovery.last_operational.number {
-                recovered.confirm_operational_through(
-                    recovery.last_operational,
-                    recovery.start.entries_in_block,
-                )?;
-            } else {
-                recovered.defer_through(block)?;
+            let folded = recovered.try_enqueue(header, events).and_then(|_| {
+                if block.number == recovery.last_operational.number {
+                    recovered.confirm_operational_through(
+                        recovery.last_operational,
+                        recovery.start.entries_in_block,
+                    )
+                } else {
+                    recovered.defer_through(block)
+                }
+            });
+            if folded.is_err() {
+                break folded;
             }
+        };
+        if let Err(err) = folded {
+            *recovered = PendingDeposits::default();
+            return Err(err.into());
         }
-        recovered.defer_through(checkpoint)?;
         self.deposit_queue.restore(std::mem::take(recovered))?;
         info!(
             from = start,
