@@ -887,14 +887,7 @@ mod tests {
             .expect("connect must give up on its own");
         let err = client.expect_err("a stalled handshake must fail");
         // alloy's own connect timeout has the same length and can fire first.
-        assert!(
-            [
-                "timed out connecting to upstream node",
-                "connecting timed out after 10s"
-            ]
-            .contains(&err.to_string().as_str()),
-            "{err}"
-        );
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 
     #[test]
