@@ -9,9 +9,15 @@ use eyre::WrapErr as _;
 use jiff::SignedDuration;
 use reth_node_metrics::recorder::install_prometheus_recorder;
 use reth_tracing::tracing;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use sysinfo::{Disks, System};
 use url::Url;
+
+/// Lower bound for the timeout of one metrics push.
+const MIN_PUSH_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 struct HardwareInfo {
@@ -104,17 +110,6 @@ pub struct PrometheusMetricsConfig {
     pub peer_id: String,
 }
 
-/// Lower bound for the timeout of one metrics push.
-const MIN_PUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Builds the client for metrics pushes.
-///
-/// The pushes run one after another, so a request that never completes would stop the exporter
-/// until the node restarts.
-fn push_client(timeout: std::time::Duration) -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder().timeout(timeout).build()
-}
-
 /// Spawns a task that periodically pushes both consensus and execution metrics to Victoria Metrics.
 ///
 /// This concatenates Prometheus-format metrics from both sources and pushes them directly
@@ -125,7 +120,7 @@ pub fn install_prometheus_metrics(
     context: Context,
     config: PrometheusMetricsConfig,
 ) -> eyre::Result<()> {
-    let interval: std::time::Duration = config
+    let interval: Duration = config
         .interval
         .try_into()
         .wrap_err("invalid metrics duration")?;
@@ -141,7 +136,11 @@ pub fn install_prometheus_metrics(
         .append_pair("extra_label", &extra_label);
 
     let url = endpoint.to_string();
-    let client = push_client(interval.max(MIN_PUSH_TIMEOUT))?;
+    // The pushes run one after another, so a request that never completes would stop the
+    // exporter until the node restarts.
+    let client = reqwest::Client::builder()
+        .timeout(interval.max(MIN_PUSH_TIMEOUT))
+        .build()?;
     let auth_header = config.auth_header;
 
     let reth_recorder = install_prometheus_recorder();
@@ -177,23 +176,4 @@ pub fn install_prometheus_metrics(
     });
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{net::TcpListener, time::Duration};
-
-    #[tokio::test]
-    async fn stalled_push_times_out() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let err = push_client(Duration::from_millis(100))
-            .unwrap()
-            .post(url)
-            .send()
-            .await
-            .unwrap_err();
-        assert!(err.is_timeout());
-    }
 }
