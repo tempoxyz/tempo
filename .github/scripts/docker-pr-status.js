@@ -15,7 +15,7 @@ async function resolve(github, context, runId = context.payload.workflow_run?.id
   });
   if (run.event !== 'workflow_dispatch' || run.head_repository?.full_name !== repository ||
       run.head_branch !== context.payload.repository.default_branch) return null;
-  const match = /^Docker PR #([1-9][0-9]*)( nightly| profiling)?(?: \(request ([1-9][0-9]*)\))?$/.exec(run.display_title);
+  const match = /^Docker PR #([1-9][0-9]*)( nightly| profiling| compat)?(?: \(request ([1-9][0-9]*)\))?$/.exec(run.display_title);
   if (!match || !Number.isSafeInteger(Number(match[1]))) return null;
   if (match[3] && !Number.isSafeInteger(Number(match[3]))) return null;
   const mode = (match[2] || '').trim();
@@ -53,7 +53,9 @@ function validateImages(raw, status) {
     raw.images.some(image => image.name === 'tempo-devnet') ? [...imageNames, 'tempo-devnet'] : imageNames;
   if (raw.images.length !== names.length) throw new Error('Invalid images');
   const prefix = status.mode === 'profiling' ? 'profiling-' : '';
-  const tags = [`${prefix}pr-${status.number}`, `${prefix}sha-${raw.sha.slice(0, 7)}`];
+  const tags = status.mode === 'compat'
+    ? [`compat-sha-${raw.sha}`]
+    : [`${prefix}pr-${status.number}`, `${prefix}sha-${raw.sha.slice(0, 7)}`];
   if (status.mode === 'nightly') tags.push('nightly');
   const registries = status.mode === 'profiling' ? ['ghcr.io'] : ['ghcr.io', 'docker.io'];
   for (const name of names) {
@@ -70,7 +72,7 @@ function validateImages(raw, status) {
 }
 
 function render(status, images) {
-  const command = `/docker${status.mode ? ` ${status.mode}` : ''}`;
+  const command = status.mode === 'compat' ? 'compat label' : `/docker${status.mode ? ` ${status.mode}` : ''}`;
   const state = status.status === 'completed' ? status.conclusion :
     status.status === 'in_progress' ? 'running' : 'queued';
   const allowedStates = ['running', 'queued', 'success', 'failure', 'cancelled', 'timed_out',

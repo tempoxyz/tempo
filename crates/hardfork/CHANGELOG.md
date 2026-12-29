@@ -1,5 +1,11 @@
 # Changelog
 
+## `tempo-hardfork@1.18.0`
+
+### Patch Changes
+
+- Raised the minimum `alloy-primitives`, `alloy-sol-types` and `alloy-json-abi` to 1.8.1 ([#9972](https://github.com/tempoxyz/tempo/pull/9972)). (by @0xrusowsky, [#10054](https://github.com/tempoxyz/tempo/pull/10054))
+
 ## `tempo-hardfork@1.17.0`
 
 ### Minor Changes
@@ -19,6 +25,8 @@
 
 ## `tempo-hardfork@1.16.0`
 
+_Tagged but not published to crates.io; these changes first shipped in `1.17.0`._
+
 ### Minor Changes
 
 - Add `TempoHardfork::genesis_key`, derive `TempoGenesisInfo` fork fields from the hardfork list, and add reusable `--hardfork`/`--<fork>-time` genesis generator arguments (`tempo_chainspec::cli::TempoHardforkArgs`). (by @rakita, [#7902](https://github.com/tempoxyz/tempo/pull/7902))
@@ -32,8 +40,11 @@
 
 ## `tempo-hardfork@1.10.1`
 
+_Tagged but not published to crates.io; these changes first shipped in `1.11.0`._
 
 ## `tempo-hardfork@1.10.0`
+
+_Tagged but not published to crates.io; these changes first shipped in `1.11.0`._
 
 ### Minor Changes
 
@@ -41,8 +52,11 @@
 
 ## `tempo-hardfork@1.9.1`
 
+_Tagged but not published to crates.io; these changes first shipped in `1.11.0`._
 
 ## `tempo-hardfork@1.9.0`
+
+_Tagged but not published to crates.io; these changes first shipped in `1.11.0`._
 
 ### Minor Changes
 

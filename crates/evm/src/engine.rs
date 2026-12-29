@@ -6,11 +6,11 @@ use alloy_consensus::{
 use alloy_primitives::Address;
 use reth_evm::{
     ConfigureEngineEvm, ConfigureEvm, EvmEnvFor, ExecutableTxIterator, ExecutableTxParts,
-    ExecutionCtxFor, RecoveredTx, SenderRecoveryCache,
+    ExecutionCtxFor, RecoveredTx, SenderRecoveryCache, WithConversionCost,
 };
 use reth_primitives_traits::{SealedOrRecoveredBlock, SignedTransaction};
 use tempo_payload_types::TempoExecutionData;
-use tempo_primitives::{Block, TempoTxEnvelope};
+use tempo_primitives::{Block, TempoTxEnvelope, gas::SECP256K1_VERIFY_GAS};
 
 impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
     fn evm_env_for_payload(
@@ -36,8 +36,23 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
         let sender_recovery_cache = self.sender_recovery_cache.clone();
         let mut transactions = Vec::with_capacity(block.body().transactions.len());
         let mut expiring_nonce_idx = 0;
+        let mut conversion_cost = 0;
 
         for (idx, tx) in block.body().transactions.iter().enumerate() {
+            // Sender recovery also verifies the owner approvals of the inline key authorization.
+            conversion_cost +=
+                tx.as_aa().map_or(1, |aa| {
+                    aa.signature()
+                        .primitive_signatures()
+                        .iter()
+                        .chain(aa.tx().key_authorization.iter().flat_map(|authorization| {
+                            authorization.signature().primitive_signatures()
+                        }))
+                        .map(|signature| {
+                            (signature.base_verification_gas() / SECP256K1_VERIFY_GAS) as usize
+                        })
+                        .sum()
+                });
             if tx.is_expiring_nonce() {
                 transactions.push((idx, Some(expiring_nonce_idx)));
                 expiring_nonce_idx += 1;
@@ -46,14 +61,17 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
             }
         }
 
-        Ok((transactions, move |(index, expiring_nonce_idx)| {
-            RecoveredInBlock::new(
-                block.clone(),
-                index,
-                expiring_nonce_idx,
-                sender_recovery_cache.as_ref(),
-            )
-        }))
+        Ok(WithConversionCost::new(
+            (transactions, move |(index, expiring_nonce_idx)| {
+                RecoveredInBlock::new(
+                    block.clone(),
+                    index,
+                    expiring_nonce_idx,
+                    sender_recovery_cache.as_ref(),
+                )
+            }),
+            conversion_cost,
+        ))
     }
 }
 

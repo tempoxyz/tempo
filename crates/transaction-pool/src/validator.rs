@@ -415,22 +415,23 @@ where
         while transactions.peek().is_some() {
             // Not `read`, which would park behind an advance that waits on an admission's insert.
             let admission_epoch = *self.admission_epoch.read_recursive();
-            let (state_provider, cached_state) = match self.latest_state_provider_and_cache() {
-                Ok(provider_and_cache) => provider_and_cache,
-                Err(err) => {
-                    for (tag, _, transaction) in transactions {
-                        on_outcome(
-                            tag,
-                            admission_epoch,
-                            TransactionValidationOutcome::Error(
-                                *transaction.hash(),
-                                Box::new(err.clone()),
-                            ),
-                        );
+            let (state_provider, cached_state, amm_generation) =
+                match self.latest_state_provider_and_cache() {
+                    Ok(provider_and_cache) => provider_and_cache,
+                    Err(err) => {
+                        for (tag, _, transaction) in transactions {
+                            on_outcome(
+                                tag,
+                                admission_epoch,
+                                TransactionValidationOutcome::Error(
+                                    *transaction.hash(),
+                                    Box::new(err.clone()),
+                                ),
+                            );
+                        }
+                        break;
                     }
-                    break;
-                }
-            };
+                };
             let db = StateCacheDb::new(
                 &cached_state,
                 StateProviderDatabase::new(
@@ -453,7 +454,7 @@ where
                 on_outcome(
                     tag,
                     admission_epoch,
-                    self.validate_one_with_evm(origin, transaction, &mut evm),
+                    self.validate_one_with_evm(origin, transaction, &mut evm, amm_generation),
                 );
                 if *self.admission_epoch.read_recursive() != admission_epoch {
                     break;
@@ -463,15 +464,18 @@ where
         self.metrics.batch_duration_seconds.record(start.elapsed());
     }
 
-    /// Returns the current tip's state provider and matching read cache.
+    /// Returns the current tip's state provider, matching read cache and the AMM cache generation
+    /// sampled before the tip was resolved.
     ///
     /// Using one tip hash prevents a concurrent head update from pairing old state with a new cache.
     fn latest_state_provider_and_cache(
         &self,
-    ) -> ProviderResult<(StateProviderBox, Arc<StateCache>)> {
+    ) -> ProviderResult<(StateProviderBox, Arc<StateCache>, u64)> {
+        let amm_generation = self.amm_liquidity_cache.generation();
         let tip = self.inner.client().chain_info()?.best_hash;
         let tip_provider = self.inner.client().state_by_block_hash(tip);
-        self.provider_and_cache_for_tip(tip, tip_provider)
+        let (provider, cache) = self.provider_and_cache_for_tip(tip, tip_provider)?;
+        Ok((provider, cache, amm_generation))
     }
 
     /// Returns the shared cache if its tip matches `tip_hash`, otherwise a fresh cache.
@@ -517,6 +521,7 @@ where
         origin: TransactionOrigin,
         transaction: TempoPooledTransaction,
         evm: &mut TempoEvm<'_>,
+        amm_generation: u64,
     ) -> TransactionValidationOutcome<TempoPooledTransaction> {
         // Get the hardfork active at the current tip
         let spec = self.active_hardfork();
@@ -665,6 +670,17 @@ where
         // Cache the resolved fee token from EVM validation for pool maintenance.
         transaction.set_resolved_fee_token(fee_token);
 
+        // Execution debits this token even when it is resolved from state and the transaction
+        // does not name it.
+        if self.address_filter.contains(&fee_token.address()) {
+            return TransactionValidationOutcome::Invalid(
+                transaction,
+                InvalidPoolTransactionError::other(TempoPoolTransactionError::AddressCheck {
+                    address: fee_token.address(),
+                }),
+            );
+        }
+
         // Pool-only key-expiry checks: reject keychain txs whose key expires too soon
         // (within AA_VALID_BEFORE_MIN_SECS of tip timestamp) or at or before `valid_after`,
         // since such a transaction can never execute.
@@ -699,6 +715,7 @@ where
                 fee_token.address(),
                 fee,
                 evm.overlay_db_mut(),
+                amm_generation,
             ) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -1394,6 +1411,34 @@ mod tests {
         }
     }
 
+    #[test_case(Some(PATH_USD_ADDRESS))]
+    #[test_case(None)]
+    #[tokio::test]
+    async fn address_filter_checks_resolved_fee_token(fee_token: Option<Address>) {
+        let mut builder = TxBuilder::aa(Address::random());
+        if let Some(fee_token) = fee_token {
+            builder = builder.fee_token(fee_token);
+        }
+        let transaction = builder.build();
+        let validator = setup_validator(&transaction, 1)
+            .with_address_filter(AddressFilter::new([PATH_USD_ADDRESS]));
+
+        let outcome = validator
+            .validate_transaction(TransactionOrigin::External, transaction)
+            .await;
+
+        match outcome {
+            TransactionValidationOutcome::Invalid(_, ref err) => {
+                assert!(matches!(
+                    err.downcast_other_ref::<TempoPoolTransactionError>(),
+                    Some(TempoPoolTransactionError::AddressCheck { address })
+                        if *address == PATH_USD_ADDRESS
+                ));
+            }
+            _ => panic!("Expected Invalid outcome with address check error, got: {outcome:?}"),
+        }
+    }
+
     #[test]
     fn latest_state_provider_uses_shared_cache_for_current_tip() {
         let tx = TxBuilder::eip1559(Address::random()).build_eip1559();
@@ -1402,7 +1447,7 @@ mod tests {
         let shared_cache = Arc::new(StateCache::default());
         *validator.cached_state.write() = (latest_hash, shared_cache.clone());
 
-        let (_, validation_cache) = validator.latest_state_provider_and_cache().unwrap();
+        let (_, validation_cache, _) = validator.latest_state_provider_and_cache().unwrap();
 
         assert!(Arc::ptr_eq(&validation_cache, &shared_cache));
     }
@@ -1420,7 +1465,7 @@ mod tests {
         let shared_cache = Arc::new(StateCache::default());
         *validator.cached_state.write() = (mismatched_tip_hash, shared_cache.clone());
 
-        let (_, validation_cache) = validator.latest_state_provider_and_cache().unwrap();
+        let (_, validation_cache, _) = validator.latest_state_provider_and_cache().unwrap();
 
         assert!(!Arc::ptr_eq(&validation_cache, &shared_cache));
     }
@@ -3018,8 +3063,12 @@ mod tests {
 
         // Verify has_enough_liquidity would bypass (return true) for this token
         // because it matches a validator token. This confirms the vulnerability we're testing.
-        let liquidity_result =
-            amm_cache.has_enough_liquidity(paused_validator_token, U256::from(1000), &mut state);
+        let liquidity_result = amm_cache.has_enough_liquidity(
+            paused_validator_token,
+            U256::from(1000),
+            &mut state,
+            amm_cache.generation(),
+        );
         assert!(
             liquidity_result.is_ok() && liquidity_result.unwrap(),
             "Token in unique_tokens should bypass liquidity check and return true"
@@ -3588,7 +3637,12 @@ mod tests {
             registry,
             NoPrecompiles::default(),
         );
-        let result = validator.validate_one_with_evm(TransactionOrigin::External, tx, &mut evm);
+        let result = validator.validate_one_with_evm(
+            TransactionOrigin::External,
+            tx,
+            &mut evm,
+            validator.amm_liquidity_cache.generation(),
+        );
         let fatal = match result {
             TransactionValidationOutcome::Error(_, error) => {
                 match expected {

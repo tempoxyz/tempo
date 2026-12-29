@@ -7,7 +7,7 @@ use tempo_primitives::TempoHeader;
 
 pub use tempo_contracts::zones::{
     BlockTransition, ChaumPedersenProof, DecryptionData, DepositQueueTransition, DepositType,
-    EnabledToken, QueuedDeposit, TokenEnablementTransition,
+    EnabledToken, QueuedDeposit, SymmetricOpening, TokenEnablementTransition,
 };
 use zone_chainspec::ZoneChainSpec;
 use zone_evm::ZoneEvmConfig;
@@ -107,6 +107,13 @@ pub enum TempoImport {
         header_rlp: Bytes,
         deposits: Vec<QueuedDeposit>,
         decryptions: Vec<DecryptionData>,
+        /// TIP-1196 openings. `Some` when the block used the symmetric `advanceTempo` overload, so
+        /// replay re-encodes the same call.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        symmetric_openings: Option<Vec<SymmetricOpening>>,
         enabled_tokens: Vec<EnabledToken>,
     },
     CheckpointOnly {

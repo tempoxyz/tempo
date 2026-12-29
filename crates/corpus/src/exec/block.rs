@@ -6,7 +6,10 @@ use crate::{
         chain::Evm,
         db::{View, change_from_update},
     },
-    types::{Block as BlockInput, Case, Delta, Outcome, Phases, Transaction},
+    types::{
+        Block as BlockInput, Case, Delta, OUTCOME_STATUS_FAILED, OUTCOME_STATUS_SUCCESS, Outcome,
+        Phases, Transaction,
+    },
 };
 use alloy_consensus::{
     BlockHeader,
@@ -124,7 +127,11 @@ fn transact<E: Evm>(
     let output = executor.execute_transaction_without_commit(tx)?;
     let r = &output.result().result;
     let outcome = Outcome {
-        status: u8::from(!r.status),
+        status: if r.status {
+            OUTCOME_STATUS_SUCCESS
+        } else {
+            OUTCOME_STATUS_FAILED
+        },
         reason: format!("{:?}", r.stop),
         created: r.created_address.map(|a| a.into_array()),
         gas: [
@@ -241,13 +248,12 @@ pub fn run_standalone<E: Evm>(
 pub fn run_standalone_recording(
     config: &TempoEvmConfig,
     block: &RecoveredBlock<Block>,
-    view: &View<'_>,
-    ordinal: u64,
+    db: impl Database,
     index: usize,
-    before: &[u8],
+    record: &Transaction,
 ) -> eyre::Result<(Transaction, Vec<StorageAction>)> {
-    let executor = executor(config, view, block, true)?;
-    standalone::<TempoEvmConfig>(executor, block, ordinal, index, before)
+    let executor = executor(config, db, block, true)?;
+    standalone::<TempoEvmConfig>(executor, block, record.ordinal, index, &record.before)
 }
 
 /// Executes `block`'s transaction `index` alone on `executor`, restored from its `before`

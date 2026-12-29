@@ -22,5 +22,17 @@
         "2": "f59b8e8abaeb1acbbadf5a49df3910fdf300624498df8eac2160063d9e02f67b371c9433d59ceb5fe642e2edd692cbc2"
       }
     }
+  },
+  {
+    "hardfork": "T15",
+    "nitroV1": {
+      "commit": "https://github.com/tempoxyz/tempo/commit/a1c1678f7df7dfa1865928280811ea83d3f7dc6b",
+      "image": "ghcr.io/tempoxyz/tempo-zone-prover@sha256:36038753a00c1cd86a283c97740bf334856d6c5ff5d4df02c1528ca55b7caa52",
+      "pcrs": {
+        "0": "33c207af71d6dcd5df452b0d598edbe8bdf8a0b662dcd1cbbb2fa94b375b82c2c2df205d6ae589ad3fc92ab9164442c1",
+        "1": "0cfa8adbf2c8842affa4e9d2bf3cd59ba3782c538ca5086c203d2382ed8b9945f289537c86dcbe52ac85057e8895fdbd",
+        "2": "ac55d8842dd815e46c9584df725da055e85b848f8751da849855bf713c2a0f4b851f9dc6d761d88309b4f2551d2c92a0"
+      }
+    }
   }
 ]

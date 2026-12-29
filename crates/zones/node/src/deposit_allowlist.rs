@@ -296,8 +296,9 @@ struct Inner {
     path: PathBuf,
     /// Authorizes writes received over RPC.
     admin: DepositAllowlistAdmin,
-    /// Current state, `None` until the first write; the engine reads it on every block build.
-    state: RwLock<Option<State>>,
+    /// Current state, `None` until the first write. Each write installs a new `Arc`, so the
+    /// engine can screen a whole block against one [`DepositAdmission`] without holding the lock.
+    state: RwLock<Option<Arc<State>>>,
     /// Serializes writers so updates persist and apply in order without holding `state` across
     /// disk I/O.
     write_lock: Mutex<()>,
@@ -338,20 +339,28 @@ impl DepositAllowlist {
             inner: Arc::new(Inner {
                 path,
                 admin,
-                state: RwLock::new(state),
+                state: RwLock::new(state.map(Arc::new)),
                 write_lock: Mutex::new(()),
             }),
         })
     }
 
     pub(crate) fn status(&self) -> DepositAllowlistStatus {
-        status_of(self.inner.state.read().as_ref())
+        status_of(self.inner.state.read().as_deref())
+    }
+
+    /// The list as it stands now. Screening every deposit of a block against one admission keeps
+    /// a concurrent write from crediting and bouncing the same sender within that block.
+    pub fn admission(&self) -> DepositAdmission {
+        DepositAdmission {
+            state: self.inner.state.read().clone(),
+        }
     }
 
     pub(crate) fn snapshot(&self) -> DepositAllowlistSnapshot {
         let state = self.inner.state.read();
         DepositAllowlistSnapshot {
-            status: status_of(state.as_ref()),
+            status: status_of(state.as_deref()),
             addresses: state
                 .iter()
                 .flat_map(|state| state.addresses.iter().copied())
@@ -424,11 +433,43 @@ impl DepositAllowlist {
             .map_err(|err| DepositAllowlistError::Internal(err.to_string()))?
     }
 
+    /// Persist and install the state `next` derives from the current one. `None` leaves the
+    /// state unchanged.
+    fn update(
+        &self,
+        next: impl FnOnce(Option<&State>) -> Result<Option<State>, DepositAllowlistError>,
+    ) -> Result<(), DepositAllowlistError> {
+        let _writer = self.inner.write_lock.lock();
+        // Only writers change `state`, so this snapshot stays current until the swap below.
+        let Some(next) = next(self.inner.state.read().as_deref())? else {
+            return Ok(());
+        };
+        if next.addresses.len() > MAX_DEPOSIT_ALLOWLIST_LEN {
+            return Err(DepositAllowlistError::TooLarge {
+                len: next.addresses.len(),
+            });
+        }
+        persist_json(&self.inner.path, &next)
+            .map_err(|err| DepositAllowlistError::Persist(format!("{err:#}")))?;
+        log_status(status_of(Some(&next)), "Updated deposit allowlist");
+        *self.inner.state.write() = Some(Arc::new(next));
+        Ok(())
+    }
+}
+
+/// One fixed version of a [`DepositAllowlist`], from [`DepositAllowlist::admission`]. Later writes
+/// to the list do not change it.
+#[derive(Debug, Clone)]
+pub struct DepositAdmission {
+    /// `None` for an uninitialized list, which admits every deposit.
+    state: Option<Arc<State>>,
+}
+
+impl DepositAdmission {
     /// Whether a deposit from §sender§ to §recipient§ is admitted. An uninitialized list admits
     /// every deposit; a §None§ recipient (the deposit is refunded anyway) is not checked.
     pub fn admits(&self, sender: Address, recipient: Option<Address>) -> bool {
-        let state = self.inner.state.read();
-        let Some(state) = state.as_ref() else {
+        let Some(state) = &self.state else {
             return true;
         };
         state.addresses.contains(&sender)
@@ -455,43 +496,14 @@ impl DepositAllowlist {
             recipients.len(),
             decryptions.len()
         );
-        let state = self.inner.state.read();
-        let Some(state) = state.as_ref() else {
-            return Ok(0);
-        };
         let mut rejected = 0;
         for ((sender, recipient), decryption) in senders.iter().zip(recipients).zip(decryptions) {
-            if !state.addresses.contains(sender)
-                || recipient.is_some_and(|recipient| !state.addresses.contains(&recipient))
-            {
+            if !self.admits(*sender, *recipient) {
                 *decryption = FAILED_DECRYPTION;
                 rejected += 1;
             }
         }
         Ok(rejected)
-    }
-
-    /// Persist and install the state `next` derives from the current one. `None` leaves the
-    /// state unchanged.
-    fn update(
-        &self,
-        next: impl FnOnce(Option<&State>) -> Result<Option<State>, DepositAllowlistError>,
-    ) -> Result<(), DepositAllowlistError> {
-        let _writer = self.inner.write_lock.lock();
-        // Only writers change `state`, so this snapshot stays current until the swap below.
-        let Some(next) = next(self.inner.state.read().as_ref())? else {
-            return Ok(());
-        };
-        if next.addresses.len() > MAX_DEPOSIT_ALLOWLIST_LEN {
-            return Err(DepositAllowlistError::TooLarge {
-                len: next.addresses.len(),
-            });
-        }
-        persist_json(&self.inner.path, &next)
-            .map_err(|err| DepositAllowlistError::Persist(format!("{err:#}")))?;
-        log_status(status_of(Some(&next)), "Updated deposit allowlist");
-        *self.inner.state.write() = Some(next);
-        Ok(())
     }
 }
 
@@ -853,6 +865,7 @@ mod tests {
         let mut decryptions = vec![valid_decryption()];
         assert_eq!(
             allowlist
+                .admission()
                 .reject_unlisted(&[BOB], &[Some(BOB)], &mut decryptions)
                 .unwrap(),
             0
@@ -930,6 +943,7 @@ mod tests {
             let mut decryptions = vec![valid_decryption()];
             assert_eq!(
                 allowlist
+                    .admission()
                     .reject_unlisted(&[ALICE], &[Some(ALICE)], &mut decryptions)
                     .unwrap(),
                 1
@@ -1144,6 +1158,7 @@ mod tests {
         let mut decryptions = vec![valid.clone(); 5];
 
         let rejected = allowlist
+            .admission()
             .reject_unlisted(
                 &[ALICE, BOB, ALICE, BOB, ALICE],
                 &[Some(ALICE), Some(ALICE), Some(BOB), None, None],
@@ -1165,12 +1180,43 @@ mod tests {
     }
 
     #[test]
+    fn admission_keeps_the_list_it_was_taken_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowlist = load(dir.path().join(DEPOSIT_ALLOWLIST_FILE_NAME));
+        let uninitialized = allowlist.admission();
+        allowlist.replace(vec![ALICE]).unwrap();
+        let alice_only = allowlist.admission();
+        allowlist.set(&[ALICE], false).unwrap();
+        allowlist.set(&[BOB], true).unwrap();
+
+        assert!(
+            uninitialized.admits(BOB, Some(BOB)),
+            "uninitialized admits all"
+        );
+        assert!(alice_only.admits(ALICE, Some(ALICE)));
+        assert!(!alice_only.admits(BOB, None));
+        let mut decryptions = vec![valid_decryption(); 2];
+        assert_eq!(
+            alice_only
+                .reject_unlisted(&[ALICE, BOB], &[Some(ALICE), Some(BOB)], &mut decryptions)
+                .unwrap(),
+            1
+        );
+        assert_eq!(decryptions, vec![valid_decryption(), FAILED_DECRYPTION]);
+
+        let current = allowlist.admission();
+        assert!(current.admits(BOB, Some(BOB)));
+        assert!(!current.admits(ALICE, None));
+    }
+
+    #[test]
     fn reject_unlisted_requires_one_decryption_per_deposit() {
         let dir = tempfile::tempdir().unwrap();
         let allowlist = alice_only(dir.path());
 
         for (senders, recipients) in [(&[ALICE][..], &[][..]), (&[][..], &[Some(ALICE)][..])] {
             let err = allowlist
+                .admission()
                 .reject_unlisted(senders, recipients, &mut [])
                 .unwrap_err();
             assert_eq!(

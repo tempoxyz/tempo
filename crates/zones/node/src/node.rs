@@ -20,7 +20,7 @@ use crate::{
     rpc::{
         NodeZoneDebugApi, OperatorWeb3Api, OperatorZoneApi, SequencerRpcContext,
         ZoneApiServer as _, ZoneRpc, ZoneRpcApi, operator_get_code_module,
-        operator_zone_rpc_module, rpc_connection_config, start_redacted_rpc,
+        operator_zone_rpc_module, start_redacted_rpc,
     },
     settlement_attestation::AttestationContext,
 };
@@ -214,6 +214,8 @@ pub struct ZoneSequencerAddOnsConfig {
     /// Depositor and transfer allowlist enforced while leading. `None` credits every deposit and
     /// admits every transfer.
     pub deposit_allowlist: Option<DepositAllowlist>,
+    /// TIP-1196 key service that opens symmetric deposits. `None` bounces every one.
+    pub symmetric_deposit_keys: Option<zone_l1::SharedSymmetricKeyService>,
 }
 
 /// Configuration for the Zone redacted RPC server extension.
@@ -225,6 +227,8 @@ pub struct ZoneRedactedRpcConfig {
     pub zone_id: u32,
     /// Max duration for redacted RPC auth.
     pub max_auth_token_validity: Duration,
+    /// TIP-1196 key service that serves `zone_issueDepositCodes`. `None` disables the method.
+    pub symmetric_deposit_keys: Option<zone_l1::SharedSymmetricKeyService>,
 }
 
 /// Tempo Zone node type configuration.
@@ -627,13 +631,11 @@ where
         let tempo_block_number = ctx.node.provider().latest()?.tempo_block_number()?;
         let latest_import =
             LatestImport::find(ctx.node.provider(), &ctx.node.provider().chain_spec())?;
-        let l1_provider = alloy_provider::ProviderBuilder::new_with_network::<TempoNetwork>()
-            .connect_with_config(
-                &self.l1_config.l1_rpc_url,
-                rpc_connection_config(self.l1_config.retry_connection_interval),
-            )
-            .await?
-            .erased();
+        let l1_provider = zone_l1::rpc::connect_provider(
+            &self.l1_config.l1_rpc_url,
+            Some(self.l1_config.retry_connection_interval),
+        )
+        .await?;
         let l1_chain_id = l1_provider.get_chain_id().await?;
         let chain_spec = ctx.node.provider().chain_spec();
         let chain_id = chain_spec.genesis().config.chain_id;
@@ -1066,6 +1068,7 @@ where
                 proof_collector.clone(),
             )
             .with_deposit_allowlist(config.deposit_allowlist.clone())
+            .with_symmetric_deposit_keys(config.symmetric_deposit_keys.clone())
             .with_zone_state(crate::engine::zone_state_reader(provider.clone()));
             task_executor.spawn_critical_task("zone-engine", engine.run());
 
@@ -1280,14 +1283,13 @@ where
         let peer_tips = PeerTipRegistry::default();
         let relayer = match individual_signer {
             Some(signer) => {
+                let client =
+                    zone_l1::rpc::connect_client(&l1_rpc_url, Some(retry_connection_interval))
+                        .await?;
                 let provider = alloy_provider::ProviderBuilder::new_with_network::<TempoNetwork>()
                     .with_nonce_key_filler()
                     .wallet(signer)
-                    .connect_with_config(
-                        &l1_rpc_url,
-                        rpc_connection_config(retry_connection_interval),
-                    )
-                    .await?
+                    .connect_client(client)
                     .erased();
                 if !provider.client().is_local()
                     && let Some(avg_block_time) =
@@ -1572,13 +1574,8 @@ where
         max_response_size: usize,
     ) -> eyre::Result<()> {
         let eth_handlers = handle.eth_handlers().clone();
-        let l1_provider = alloy_provider::ProviderBuilder::new_with_network::<TempoNetwork>()
-            .connect_with_config(
-                &l1_rpc_url,
-                rpc_connection_config(retry_connection_interval),
-            )
-            .await?
-            .erased();
+        let l1_provider =
+            zone_l1::rpc::connect_provider(&l1_rpc_url, Some(retry_connection_interval)).await?;
         let redacted_rpc_config = zone_rpc::RedactedRpcConfig {
             listen_addr: ([0, 0, 0, 0], config.redacted_rpc_port).into(),
             zone_id: config.zone_id,
@@ -1587,13 +1584,16 @@ where
             max_response_size,
             zone_portal: portal_address,
         };
-        let api: Arc<dyn ZoneRpcApi> = Arc::new(ZoneRpc::new(
-            eth_handlers,
-            redacted_rpc_config.clone(),
-            enabled_tokens,
-            l1_provider,
-            l1_state_cache,
-        ));
+        let api: Arc<dyn ZoneRpcApi> = Arc::new(
+            ZoneRpc::new(
+                eth_handlers,
+                redacted_rpc_config.clone(),
+                enabled_tokens,
+                l1_provider,
+                l1_state_cache,
+            )
+            .with_symmetric_deposit_keys(config.symmetric_deposit_keys.clone()),
+        );
         let local_addr = start_redacted_rpc(redacted_rpc_config, api).await?;
         info!(target: "reth::cli", %local_addr, "Redacted zone RPC server started");
 

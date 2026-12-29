@@ -645,23 +645,11 @@ where
     #[instrument(skip(self), fields(l1_rpc_url = %self.config.l1_rpc_url))]
     async fn connect(&self) -> Result<DynProvider<TempoNetwork>, L1SubscriberError> {
         info!(url = %self.config.l1_rpc_url, "Connecting to L1 node");
-
-        let url: url::Url = self.config.l1_rpc_url.parse().map_err(eyre::Report::from)?;
-        let mut conn_config =
-            crate::rpc::rpc_connection_config(self.config.retry_connection_interval);
-
-        if !url.username().is_empty() {
-            let auth = Authorization::basic(url.username(), url.password().unwrap_or_default());
-            conn_config = conn_config.with_auth(auth);
-        }
-
-        let client = RpcClient::builder()
-            .connect_with_config(&self.config.l1_rpc_url, conn_config)
-            .await?;
-
-        let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
-            .connect_client(client)
-            .erased();
+        let provider = crate::rpc::connect_provider(
+            &self.config.l1_rpc_url,
+            Some(self.config.retry_connection_interval),
+        )
+        .await?;
         info!("Connected to L1 node");
         Ok(provider)
     }
@@ -819,7 +807,11 @@ where
         // up remains queued in the stream.
         next_block = self.sync_to_finalized(l1_provider, next_block).await?;
 
-        while stream.next().await.is_some() {
+        while tokio::time::timeout(crate::rpc::TIMEOUT, stream.next())
+            .await
+            .map_err(|_| eyre::eyre!("waiting for L1 head notification timed out"))?
+            .is_some()
+        {
             next_block = self.sync_to_finalized(l1_provider, next_block).await?;
         }
 
@@ -1170,7 +1162,9 @@ where
         for deposit in &portal_events.deposits {
             match deposit {
                 L1Deposit::WithdrawalBounceBack(_) => withdrawal_bounce_backs += 1,
-                L1Deposit::Deposit(_) | L1Deposit::ZoneVirtual(_) => deposits += 1,
+                L1Deposit::Deposit(_) | L1Deposit::ZoneVirtual(_) | L1Deposit::Symmetric(_) => {
+                    deposits += 1
+                }
             }
         }
         if withdrawal_bounce_backs > 0 {

@@ -88,9 +88,10 @@ impl EnabledToken {
 
 impl L1PortalEvents {
     /// Event signature hashes that this container knows how to decode.
-    const SIGNATURE_HASHES: [B256; 8] = [
+    const SIGNATURE_HASHES: [B256; 9] = [
         DepositMade::SIGNATURE_HASH,
         VirtualDepositMade::SIGNATURE_HASH,
+        SymmetricDepositMade::SIGNATURE_HASH,
         WithdrawalBounceBack::SIGNATURE_HASH,
         TokenEnabled::SIGNATURE_HASH,
         SequencerEncryptionKeyUpdated::SIGNATURE_HASH,
@@ -179,6 +180,17 @@ impl L1PortalEvents {
                 );
                 self.deposits
                     .push(L1Deposit::ZoneVirtual(VirtualDeposit::from_event(event)));
+            }
+            ZonePortalEvents::SymmetricDepositMade(event) => {
+                info!(
+                    l1_block = block_number,
+                    token = %event.token,
+                    sender = %event.sender,
+                    amount = %event.netAmount,
+                    "🔒 Symmetric deposit from L1"
+                );
+                self.deposits
+                    .push(L1Deposit::Symmetric(SymmetricDeposit::from_event(event)));
             }
             ZonePortalEvents::WithdrawalBounceBack(event) => {
                 info!(

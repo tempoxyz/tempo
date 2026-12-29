@@ -107,7 +107,8 @@ pub struct TempoNodeArgs {
 
     /// Comma-separated addresses or a file containing comma/newline-separated addresses checked
     /// against each transaction's sender, fee payer, direct call targets, authorization delegates
-    /// and authorities, and access list entries.
+    /// and authorities, access list entries, and the fee token it resolves to. Listing a fallback
+    /// fee token rejects transactions that name no fee token and fall back to it.
     #[arg(
         long = "txpool.filter",
         value_name = "ADDRESSES_OR_FILE",
@@ -249,7 +250,7 @@ where
         let mut network = NetworkManager::builder(config).await?;
         if let Some(gossip) = self.gossip {
             let gossip = gossip.install();
-            network.network_mut().add_rlpx_sub_protocol(gossip);
+            network.network_mut().add_rlpx_sub_protocol(gossip)?;
         }
 
         let handle = ctx.start_network(network, pool);

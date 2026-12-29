@@ -6,7 +6,7 @@ use alloy_sol_types::{SolCall, SolValue};
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::zones::{
     DecryptionData, DepositType, EnabledToken, IZoneInbox, IZoneOutbox, QueuedDeposit,
-    ZonePortal::Role,
+    SymmetricOpening, ZonePortal::Role,
 };
 use tempo_precompiles::{
     receive_policy_guard::ReceivePolicyGuard,
@@ -37,6 +37,8 @@ pub(crate) struct ZoneSpec {
     pub(crate) sequencer: Address,
     /// Hardfork the Zone executes at.
     pub(crate) hardfork: TempoHardfork,
+    /// Zone chain ID, or the test default when unset.
+    pub(crate) chain_id: Option<u64>,
     /// Tempo block the Zone starts anchored to; the portal is seeded at this block.
     pub(crate) tempo_block: u64,
     /// Portal cap on the Tempo gas rate the sequencer may set.
@@ -61,7 +63,9 @@ impl ZoneSpec {
             ..Default::default()
         });
         let l1_state = L1State::new(self.l1.clone(), self.portal);
-        let ctx = test_context_with_hardfork(self.hardfork);
+        let mut ctx = test_context_with_hardfork(self.hardfork);
+        // Applied by `TestContext::sync` before every call.
+        ctx.cfg.chain_id = self.chain_id;
         let mut env = ZoneEnv {
             precompiles: test_precompiles(&ctx, l1_state.clone()),
             ctx,
@@ -107,6 +111,7 @@ impl Default for ZoneSpec {
             portal: Address::ZERO,
             sequencer: Address::ZERO,
             hardfork: TempoHardfork::T13,
+            chain_id: None,
             tempo_block: 0,
             max_tempo_gas_rate: 0,
             access_enforced: false,
@@ -230,13 +235,44 @@ impl ZoneEnv {
         decryptions: Vec<DecryptionData>,
         enabled_tokens: Vec<EnabledToken>,
     ) -> PrecompileResult {
-        let calldata = IZoneInbox::advanceTempoCall {
+        let calldata = IZoneInbox::advanceTempo_0Call {
             header: alloy_rlp::encode(&self.child_header).into(),
             deposits,
             decryptions,
             enabledTokens: enabled_tokens,
         }
         .abi_encode();
+        self.advance_tempo_with_calldata(calldata)
+    }
+
+    /// [`Self::advance_tempo`] through the TIP-1196 overload carrying `symmetric_openings`.
+    pub(crate) fn advance_tempo_symmetric(
+        &mut self,
+        deposits: Vec<QueuedDeposit>,
+        symmetric_openings: Vec<SymmetricOpening>,
+    ) -> PrecompileResult {
+        self.advance_tempo_with_openings(deposits, Vec::new(), symmetric_openings)
+    }
+
+    /// [`Self::advance_tempo_symmetric`] with ECIES `decryptions` as well.
+    pub(crate) fn advance_tempo_with_openings(
+        &mut self,
+        deposits: Vec<QueuedDeposit>,
+        decryptions: Vec<DecryptionData>,
+        symmetric_openings: Vec<SymmetricOpening>,
+    ) -> PrecompileResult {
+        let calldata = IZoneInbox::advanceTempo_1Call {
+            header: alloy_rlp::encode(&self.child_header).into(),
+            deposits,
+            decryptions,
+            symmetricOpenings: symmetric_openings,
+            enabledTokens: Vec::new(),
+        }
+        .abi_encode();
+        self.advance_tempo_with_calldata(calldata)
+    }
+
+    fn advance_tempo_with_calldata(&mut self, calldata: Vec<u8>) -> PrecompileResult {
         let checkpoint = self.ctx.checkpoint();
         let result = self.call(Address::ZERO, ZONE_INBOX_ADDRESS, calldata);
         if !result.as_ref().is_ok_and(PrecompileOutput::is_success) {

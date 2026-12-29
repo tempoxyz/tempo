@@ -22,11 +22,11 @@ mod fees;
 
 use super::{
     block::{self, Executed},
-    db::{Missing, View},
+    db::{Keys, Missing, Recording, View},
 };
-use crate::types::{Input, Transaction};
-use alloy_consensus::BlockHeader as _;
-use alloy_primitives::{B256, U256, keccak256};
+use crate::types::{Delta, Input, Transaction};
+use alloy_consensus::{BlockHeader as _, Transaction as _};
+use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_rlp::{encode_list, list_length};
 use alloy_sol_types::SolEvent as _;
 use analysis::{Report, StepChanges};
@@ -36,7 +36,10 @@ use eyre::OptionExt as _;
 use reth_chainspec::ForkCondition;
 use reth_evm::{BlockExecutionError, InternalBlockExecutionError};
 use reth_primitives_traits::RecoveredBlock;
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tempo_chainspec::{
     hardfork::TempoHardfork,
     spec::{TempoChainSpec, TempoHardforks as _},
@@ -47,8 +50,8 @@ use tempo_precompiles::storage::StorageAction;
 use tempo_primitives::{Block, TempoReceipt};
 use tracing::{debug, warn};
 
-/// Result of replaying one canonical block under candidate hardfork rules.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Shadow verdicts in increasing order of severity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ReplayOutcome {
     /// All boundaries matched without differences.
     Match,
@@ -96,6 +99,20 @@ impl ShadowReplayer {
         block: &RecoveredBlock<Block>,
         executed: &Executed,
     ) -> eyre::Result<Option<ReplayOutcome>> {
+        self.replay_watched(input, block, executed, &mut BTreeMap::new())
+    }
+
+    /// Reports state differences at watched addresses and transaction issues at canonical accesses.
+    /// Pass the watched subset of the block witness. Each value receives its verdict, and
+    /// the worst is returned. An empty map compares the whole block as in [`Self::replay`].
+    /// A skipped block returns `None` and leaves the map unchanged.
+    pub fn replay_watched(
+        &self,
+        input: &Arc<Input>,
+        block: &RecoveredBlock<Block>,
+        executed: &Executed,
+        watched: &mut BTreeMap<Address, ReplayOutcome>,
+    ) -> eyre::Result<Option<ReplayOutcome>> {
         let canonical = self
             .real_config
             .chain_spec()
@@ -107,11 +124,11 @@ impl ShadowReplayer {
         let check_header = !rules
             .iter()
             .any(|rule| matches!(rule.check, Check::SkipHeaderChecks));
-        let evidence = self.execute(input, block, executed, check_header)?;
-        let report = Report::analyze(&evidence, &rules, block);
-        let outcome = report.outcome(&evidence);
+        let evidence = self.execute(input, block, executed, check_header, watched)?;
+        let report = Report::analyze(&evidence, &rules, block, watched);
+        let outcome = report.watched_outcome(&evidence, watched);
         if matches!(outcome, ReplayOutcome::Match | ReplayOutcome::Expected) {
-            debug!(target: "shadow_replay", ?outcome, ?report, "Shadow replay compared all boundaries");
+            debug!(target: "shadow_replay", ?outcome, ?report, "Shadow replay completed without findings");
             return Ok(Some(outcome));
         }
 
@@ -147,6 +164,7 @@ impl ShadowReplayer {
         block: &RecoveredBlock<Block>,
         executed: &Executed,
         check_header: bool,
+        watched: &BTreeMap<Address, ReplayOutcome>,
     ) -> eyre::Result<Evidence> {
         let phases = input
             .phases
@@ -174,30 +192,44 @@ impl ShadowReplayer {
         shadow.apply(&shadow_pre)?;
 
         for (index, record) in executed.transactions.iter().enumerate() {
-            let run = |config, view| {
-                block::run_standalone_recording(
-                    config,
-                    block,
-                    view,
-                    record.ordinal,
-                    index,
-                    &record.before,
-                )
-            };
+            let target = block.body().transactions[index].to();
+            let run =
+                |config, view| block::run_standalone_recording(config, block, view, index, record);
             let tx = match run(&self.shadow_config, &shadow) {
-                Err(error) => TxEvidence::Failed(error),
                 Ok((candidate, _)) if candidate == *record => TxEvidence::Same,
-                Ok((candidate, shadow_actions)) => {
-                    let (canonical, real_actions) = run(&self.real_config, &real)?;
+                Err(error) if watched.is_empty() => TxEvidence::Failed(error),
+                result => {
+                    let (canonical, real_actions) = if watched.is_empty() {
+                        run(&self.real_config, &real)?
+                    } else {
+                        // A candidate can revert before reaching a canonical internal call.
+                        let mut keys = Keys::default();
+                        let db = Recording {
+                            inner: &real,
+                            keys: &mut keys,
+                        };
+                        let replay = block::run_standalone_recording(
+                            &self.real_config,
+                            block,
+                            db,
+                            index,
+                            record,
+                        )?;
+                        evidence.record_touches(index, keys, &record.delta, watched);
+                        replay
+                    };
                     eyre::ensure!(
                         canonical == *record,
                         "canonical transaction {} differs from its verified record",
                         record.ordinal
                     );
-                    TxEvidence::Differs(Box::new(Arms {
-                        real: ObservedTx::new(&real, canonical, real_actions)?,
-                        shadow: ObservedTx::new(&shadow, candidate, shadow_actions)?,
-                    }))
+                    match result {
+                        Err(error) => TxEvidence::Failed(error),
+                        Ok((candidate, shadow_actions)) => TxEvidence::Differs(Box::new(Arms {
+                            real: ObservedTx::new(&real, target, canonical, real_actions)?,
+                            shadow: ObservedTx::new(&shadow, target, candidate, shadow_actions)?,
+                        })),
+                    }
                 }
             };
             evidence.txs.push(tx);
@@ -248,6 +280,8 @@ struct ObservedTx {
     charged_gas: u64,
     /// Hash of the unmodified ordered logs.
     receipt_logs_hash: B256,
+    /// Code hash of the transaction's target account before execution, if it existed.
+    target_code_hash: Option<B256>,
     /// Hash of the transaction's output bytes (empty when there is no output).
     output_hash: B256,
     /// Hash of the ordered logs with only the verified post-fee transfer amount zeroed.
@@ -262,15 +296,22 @@ impl ObservedTx {
     /// The evidence of `record`, which executed on `before` and recorded `actions`.
     fn new(
         before: &View<'_>,
+        target: Option<Address>,
         record: Transaction,
         actions: Vec<StorageAction>,
     ) -> eyre::Result<Self> {
         let receipt: TempoReceipt = alloy_rlp::decode_exact(&record.receipt)?;
+        // An uncaptured call target means canonical never loaded it, so leave its code hash unknown.
+        let target_code_hash = target.and_then(|target| match before.account(&target) {
+            Ok(Some(account)) => Some(account.code_hash),
+            Ok(None) | Err(Missing(_)) => None,
+        });
         Ok(Self {
             charged_gas: record.outcome.charged_gas,
             receipt_logs_hash: hash_logs(&receipt.logs),
-            output_hash: keccak256(record.outcome.output.as_deref().unwrap_or_default()),
             fee_normalized: normalized_fee_transfer(&receipt.logs, &actions),
+            target_code_hash,
+            output_hash: keccak256(record.outcome.output.as_deref().unwrap_or_default()),
             actions,
             changes: StepChanges::new(before, &record.delta)?,
             outcome: (record.outcome.status, record.outcome.reason),
@@ -318,11 +359,30 @@ struct Failure {
 struct Evidence {
     pre_block: Option<Arms<StepChanges>>,
     txs: Vec<TxEvidence>,
+    touched: BTreeMap<usize, BTreeSet<Address>>,
     post_block: Option<Arms<StepChanges>>,
     failure: Option<Failure>,
 }
 
 impl Evidence {
+    fn record_touches(
+        &mut self,
+        index: usize,
+        mut keys: Keys,
+        delta: &Delta,
+        watched: &BTreeMap<Address, ReplayOutcome>,
+    ) {
+        keys.accounts
+            .extend(keys.storage.into_iter().map(|(address, _)| address));
+        for commit in &delta.0 {
+            keys.accounts
+                .extend(commit.keys().copied().map(Address::from));
+        }
+        keys.accounts
+            .retain(|address| watched.contains_key(address));
+        self.touched.insert(index, keys.accounts);
+    }
+
     fn fail(mut self, boundary: Boundary, error: eyre::Report) -> Self {
         self.failure = Some(Failure { boundary, error });
         self
@@ -484,5 +544,39 @@ mod tests {
         let mut swapped = candidate;
         swapped.swap(0, 1);
         assert!(normalized_fee_transfer(&swapped, &candidate_actions).is_none());
+    }
+
+    #[test]
+    fn observed_tx_treats_uncaptured_target_as_unknown_code_hash() {
+        let before = View::new(crate::exec::db::tests::input(&[], &[]));
+        let receipt: TempoReceipt = TempoReceipt {
+            tx_type: tempo_primitives::TempoTxType::Legacy,
+            success: false,
+            cumulative_gas_used: 0,
+            logs: vec![],
+        };
+        let record = Transaction {
+            ordinal: 0,
+            index: 0,
+            hash: [0; 32],
+            before: vec![],
+            after: vec![],
+            outcome: crate::types::Outcome {
+                status: 1,
+                reason: "OutOfGas".into(),
+                created: None,
+                gas: [0; 4],
+                charged_gas: 0,
+                output: None,
+            },
+            receipt: alloy_rlp::encode(receipt),
+            delta: Delta::default(),
+        };
+        assert_eq!(
+            ObservedTx::new(&before, Some(Address::repeat_byte(7)), record, vec![])
+                .unwrap()
+                .target_code_hash,
+            None
+        );
     }
 }

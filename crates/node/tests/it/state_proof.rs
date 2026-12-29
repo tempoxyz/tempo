@@ -6,15 +6,17 @@ use alloy::{
     rpc::types::EIP1186AccountProofResponse,
 };
 use futures::future::try_join_all;
-use reth_trie_common::AccountProof;
+use reth_storage_api::{StateProofProvider as _, StateProviderFactory as _};
+use reth_trie_common::{AccountProof, ExecutionWitnessMode, HashedPostState, HashedStorage};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// Snapshots and verifies `eth_getMultiProof` per proof ending. Both tries hash keys to `1230..`,
-/// `1231..` and `20..`; absent keys end at the root (`3..`), extension (`124..`) or leaf (`21..`).
+/// Snapshots and verifies `eth_getMultiProof` and the execution witness per proof ending. Both
+/// tries hash keys to `1230..`, `1231..` and `20..`; absent keys end at the root (`3..`),
+/// extension (`124..`) or leaf (`21..`).
 #[tokio::test(flavor = "multi_thread")]
-async fn multi_proof_snapshots() -> eyre::Result<()> {
+async fn proof_snapshots() -> eyre::Result<()> {
     let address = |prefix| grind(prefix, |i| Address::from_word(i.into()));
     let slot = |prefix| grind(prefix, B256::from);
     let [account, leaf_account] = ["1230", "20"].map(address);
@@ -33,6 +35,8 @@ async fn multi_proof_snapshots() -> eyre::Result<()> {
         .with_instant_mining()
         .build_http_only()
         .await?;
+    let node = setup.local_node.expect("local node");
+    let state = node.inner.provider.latest()?;
     let provider = ProviderBuilder::new().connect_http(setup.http_url);
     // Untyped so the snapshot holds the exact wire output.
     let multi_proof = async |targets: &[(Address, Vec<B256>)]| {
@@ -58,14 +62,26 @@ async fn multi_proof_snapshots() -> eyre::Result<()> {
         try_join_all(targets.chunks(1).map(&multi_proof)),
         multi_proof(&targets),
     )?;
+    let state_root = block.expect("genesis block").header.state_root;
     for (name, response) in names.into_iter().zip(&singles) {
-        insta::assert_snapshot!(name, serde_json::to_string_pretty(response)?);
+        let proof = AccountProof::from(EIP1186AccountProofResponse::deserialize(&response[0])?);
+        proof.verify(state_root)?;
+        let hashed_address = keccak256(proof.address);
+        let storage = HashedStorage::from_iter(
+            proof
+                .storage_proofs
+                .iter()
+                .map(|s| (keccak256(s.key), s.value)),
+        );
+        let target = HashedPostState::default()
+            .with_accounts([(hashed_address, proof.info)])
+            .with_storages((!storage.is_empty()).then_some((hashed_address, storage)));
+        let mut witness = state.witness(target, ExecutionWitnessMode::default())?;
+        witness.sort();
+        let snapshot = json!({ "multi_proof": response, "witness": witness });
+        insta::assert_snapshot!(name, serde_json::to_string_pretty(&snapshot)?);
     }
     assert_eq!(combined, singles.concat());
-    let state_root = block.expect("genesis block").header.state_root;
-    for proof in &combined {
-        AccountProof::from(EIP1186AccountProofResponse::deserialize(proof)?).verify(state_root)?;
-    }
     Ok(())
 }
 

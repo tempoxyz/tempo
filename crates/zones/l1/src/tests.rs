@@ -2,6 +2,7 @@ use super::*;
 use crate::{abi::DepositType, subscriber::L1SubscriberError};
 use alloy_consensus::{Header, ReceiptWithBloom, Sealable as _, TxReceipt as _};
 use alloy_primitives::{Bloom, Bytes, address};
+use alloy_provider::ProviderBuilder;
 use alloy_rpc_types_eth::{Header as RpcHeader, TransactionReceipt};
 use alloy_sol_types::SolEvent;
 use alloy_transport::mock::Asserter;
@@ -12,6 +13,7 @@ use std::{collections::HashSet, time::Duration};
 use tempo_alloy::rpc::{TempoHeaderResponse, TempoTransactionReceipt};
 use tempo_contracts::precompiles::{ITIP20, TIP403_REGISTRY_ADDRESS};
 use tempo_primitives::{TempoReceipt, TempoTxType};
+use tokio::io::{AsyncBufReadExt as _, BufReader};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -867,6 +869,26 @@ async fn test_follow_finalized_uses_new_heads_to_sync_missing_finalized_range() 
     assert!(asserter.read_q().is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn test_follow_finalized_times_out_on_silent_stream() {
+    let asserter = Asserter::new();
+    let l1_provider =
+        ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter.clone());
+    asserter.push_success(&Some(header_response(make_test_header(10))));
+    asserter.push_success(&Some(header_response(make_test_header(10))));
+
+    let err = test_subscriber(10)
+        .follow_finalized(&l1_provider, Box::pin(futures::stream::pending()))
+        .await
+        .expect_err("silent header stream must time out");
+    assert!(err.should_retry());
+    assert!(
+        err.to_string()
+            .contains("waiting for L1 head notification timed out")
+    );
+    assert!(asserter.read_q().is_empty());
+}
+
 #[tokio::test]
 async fn test_subscribe_block_headers_falls_back_to_http_block_filter() {
     let subscriber = test_subscriber(10);
@@ -1524,6 +1546,7 @@ fn amounts<'a>(deposits: impl IntoIterator<Item = &'a L1Deposit>) -> Vec<u128> {
             L1Deposit::WithdrawalBounceBack(deposit) => deposit.amount,
             L1Deposit::Deposit(deposit) => deposit.amount,
             L1Deposit::ZoneVirtual(deposit) => deposit.amount,
+            L1Deposit::Symmetric(deposit) => deposit.amount,
         })
         .collect()
 }
@@ -2447,4 +2470,39 @@ async fn recovery_restores_owed_entries(start_block: u64, entries_in_block: usiz
         .deposit_queue
         .enqueue(next, L1PortalEvents::default());
     owed_amounts(&subscriber.deposit_queue, anchor, usize::MAX)
+}
+
+#[tokio::test]
+async fn connect_client_sends_percent_decoded_url_credentials() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://user:p%40ss@{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(socket).lines();
+        let mut authorization = None;
+        while let Some(line) = lines.next_line().await.unwrap()
+            && !line.is_empty()
+        {
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("authorization")
+            {
+                authorization = Some(value.trim().to_owned());
+            }
+        }
+        authorization
+    });
+
+    // The server closes the connection after reading the upgrade request.
+    crate::rpc::connect_client(&url, None)
+        .await
+        .expect_err("server rejects the upgrade");
+    // `dXNlcjpwQHNz` is base64 of `user:p@ss`.
+    assert_eq!(
+        tokio::time::timeout(crate::rpc::TIMEOUT, server)
+            .await
+            .expect("server receives the upgrade request")
+            .unwrap()
+            .as_deref(),
+        Some("Basic dXNlcjpwQHNz")
+    );
 }

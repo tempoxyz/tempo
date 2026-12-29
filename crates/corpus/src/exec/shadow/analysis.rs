@@ -25,6 +25,8 @@ pub(super) const MAX_SAMPLES: usize = 8;
 #[derive(Debug, Default)]
 pub(super) struct Report {
     pub unexplained: usize,
+    header_checks_skipped: bool,
+    outcomes: BTreeMap<Address, (ReplayOutcome, Boundary)>,
     pub expected: BTreeMap<&'static str, usize>,
     pub boundaries_evaluated: usize,
     pub boundaries_not_evaluated: usize,
@@ -32,18 +34,49 @@ pub(super) struct Report {
 }
 
 impl Report {
+    pub(super) fn watched_outcome(
+        &self,
+        evidence: &Evidence,
+        watched: &mut BTreeMap<Address, ReplayOutcome>,
+    ) -> ReplayOutcome {
+        if watched.is_empty() {
+            return self.outcome(evidence);
+        }
+        let covered = self.boundary_outcome(evidence);
+        let mut worst = covered;
+        for (address, outcome) in watched {
+            *outcome = self
+                .outcomes
+                .get(address)
+                .map_or(covered, |&(issue, _)| covered.max(issue));
+            worst = worst.max(*outcome);
+        }
+        worst
+    }
+
     pub(super) fn outcome(&self, evidence: &Evidence) -> ReplayOutcome {
-        // A shadow arm that read uncaptured state was not compared, which is not a finding.
-        if self.unexplained > 0
-            || evidence
-                .failure
-                .as_ref()
-                .is_some_and(|failure| !uncaptured(&failure.error))
-        {
+        let outcome = self.boundary_outcome(evidence);
+        if self.unexplained > 0 {
             ReplayOutcome::Findings
         } else if self.boundaries_not_evaluated > 0 {
-            ReplayOutcome::Inconclusive
+            outcome.max(ReplayOutcome::Inconclusive)
         } else if !self.expected.is_empty() {
+            outcome.max(ReplayOutcome::Expected)
+        } else {
+            outcome
+        }
+    }
+
+    fn boundary_outcome(&self, evidence: &Evidence) -> ReplayOutcome {
+        if evidence
+            .failure
+            .as_ref()
+            .is_some_and(|failure| !uncaptured(&failure.error))
+        {
+            ReplayOutcome::Findings
+        } else if evidence.pre_block.is_none() || evidence.post_block.is_none() {
+            ReplayOutcome::Inconclusive
+        } else if self.header_checks_skipped {
             ReplayOutcome::Expected
         } else {
             ReplayOutcome::Match
@@ -56,6 +89,7 @@ impl Report {
         evidence: &Evidence,
         rules: &[&Expectation],
         block: &RecoveredBlock<Block>,
+        watched: &BTreeMap<Address, ReplayOutcome>,
     ) -> Self {
         let mut report = Self::default();
         // The candidate's verdict on a skipped header check is assumed, so it counts as expected.
@@ -63,12 +97,14 @@ impl Report {
             .iter()
             .filter(|rule| matches!(rule.check, Check::SkipHeaderChecks))
         {
+            report.header_checks_skipped = true;
             *report.expected.entry(rule.id).or_default() += 1;
         }
         let base_fee = block.header().base_fee_per_gas();
         let context = |boundary| Context {
             boundary,
             evidence,
+            watched,
             base_fee,
             tx: match boundary {
                 Boundary::Transaction(index) => block.body().transactions.get(index),
@@ -80,26 +116,30 @@ impl Report {
             report.boundaries_evaluated += 1;
         }
         for (index, tx) in evidence.txs.iter().enumerate() {
+            let before = report.unexplained;
             let ctx = context(Boundary::Transaction(index));
             match tx {
                 TxEvidence::Same => {}
                 TxEvidence::Differs(arms) => {
                     let Arms { real, shadow } = &**arms;
                     let mut diff = Comparison::new(&mut report, &ctx, rules, None, real, shadow);
-                    diff.record("outcome", |tx| tx.outcome.clone());
-                    diff.record("output", |tx| tx.output_hash);
-                    // Keep all logs, in order; mask only a verified gas-derived fee amount.
+                    diff.record(FieldKind::Outcome, |tx| tx.outcome.clone());
+                    diff.record(FieldKind::Output, |tx| tx.output_hash);
+                    // Keep all logs in order, masking only a verified gas-derived fee amount.
                     let (real_logs, shadow_logs) = ctx
                         .verified_fee_log_hashes()
                         .unwrap_or((real.receipt_logs_hash, shadow.receipt_logs_hash));
-                    diff.record_values("receipt_logs", real_logs, shadow_logs);
+                    diff.record_values(FieldKind::ReceiptLogs, real_logs, shadow_logs);
                     report.record_state_diffs(&ctx, &real.changes, &shadow.changes, rules);
                 }
-                TxEvidence::Failed(error) if uncaptured(error) => continue,
+                TxEvidence::Failed(error) if uncaptured(error) => {
+                    report.attribute(evidence, index, ReplayOutcome::Inconclusive);
+                    continue;
+                }
                 TxEvidence::Failed(error) => report.record(
                     &ctx,
                     Field {
-                        name: "execution",
+                        kind: FieldKind::Execution,
                         address: None,
                         slot: None,
                         fee_associated: false,
@@ -108,6 +148,9 @@ impl Report {
                     Err(error.to_string()),
                     &[],
                 ),
+            }
+            if report.unexplained > before {
+                report.attribute(evidence, index, ReplayOutcome::Findings);
             }
             report.boundaries_evaluated += 1;
         }
@@ -119,6 +162,21 @@ impl Report {
         report.boundaries_not_evaluated =
             block.body().transactions.len() + 2 - report.boundaries_evaluated;
         report
+    }
+
+    fn attribute(&mut self, evidence: &Evidence, index: usize, outcome: ReplayOutcome) {
+        if let Some(touched) = evidence.touched.get(&index) {
+            for &address in touched {
+                self.attribute_address(address, Boundary::Transaction(index), outcome);
+            }
+        }
+    }
+
+    fn attribute_address(&mut self, address: Address, boundary: Boundary, outcome: ReplayOutcome) {
+        let current = self.outcomes.entry(address).or_insert((outcome, boundary));
+        if outcome > current.0 {
+            *current = (outcome, boundary);
+        }
     }
 
     fn record<V: Debug + Eq>(
@@ -142,9 +200,18 @@ impl Report {
         let rule_id = rules
             .iter()
             .find_map(|rule| rule.accepts(ctx, &field).map(|()| rule.id));
-        match rule_id {
-            Some(id) => *self.expected.entry(id).or_default() += 1,
-            None => self.unexplained += 1,
+        let outcome = if let Some(id) = rule_id {
+            *self.expected.entry(id).or_default() += 1;
+            ReplayOutcome::Expected
+        } else {
+            self.unexplained += 1;
+            ReplayOutcome::Findings
+        };
+        // A candidate can write an address that the canonical transaction never reached.
+        if let Some(address) = field.address
+            && ctx.watched.contains_key(&address)
+        {
+            self.attribute_address(address, ctx.boundary, outcome);
         }
         // Rank by metadata before formatting: only retained samples allocate strings.
         let key = (rule_id.is_some(), ctx.boundary, field);
@@ -179,28 +246,45 @@ impl Report {
             let real = real.account(address);
             let shadow = shadow.account(address);
             let mut diff = Comparison::new(self, ctx, rules, Some(address), &real, &shadow);
-            diff.record("existence", |a| a.existence());
-            diff.record("balance", |a| a.info(|info| info.balance));
-            diff.record("nonce", |a| a.info(|info| info.nonce));
-            diff.record("code", |a| a.info(|info| info.code_hash));
-            diff.record("storage_reset", |a| a.0.is_some_and(|a| a.storage_reset));
+            diff.record(FieldKind::Existence, |a| a.existence());
+            diff.record(FieldKind::Balance, |a| a.info(|info| info.balance));
+            diff.record(FieldKind::Nonce, |a| a.info(|info| info.nonce));
+            diff.record(FieldKind::Code, |a| a.info(|info| info.code_hash));
+            diff.record(FieldKind::StorageReset, |a| {
+                a.0.is_some_and(|a| a.storage_reset)
+            });
             for &slot in real.slots().chain(shadow.slots().filter(|slot| {
                 real.0
                     .is_none_or(|account| !account.storage.contains_key(*slot))
             })) {
                 diff.slot = Some(slot);
-                diff.record("storage", |a| a.storage(slot));
+                diff.record(FieldKind::Storage, |a| a.storage(slot));
             }
         }
     }
 }
 
-/// Identifies a changed field; rules read its typed values from `Context`.
+/// Which compared field differed at a boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum FieldKind {
+    Execution,
+    Outcome,
+    Output,
+    ReceiptLogs,
+    Existence,
+    Balance,
+    Nonce,
+    Code,
+    StorageReset,
+    Storage,
+}
+
+/// Identifies a changed field so rules can read its typed values from `Context`.
 ///
 /// Fee association records provenance only and is never sufficient to accept a difference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Field {
-    pub name: &'static str,
+    pub kind: FieldKind,
     pub address: Option<Address>,
     pub slot: Option<U256>,
     pub fee_associated: bool,
@@ -244,15 +328,15 @@ impl<'a, T> Comparison<'a, T> {
         }
     }
 
-    fn record<V: Debug + Eq>(&mut self, name: &'static str, get: impl Fn(&T) -> V) {
-        self.record_values(name, get(self.real), get(self.shadow));
+    fn record<V: Debug + Eq>(&mut self, kind: FieldKind, get: impl Fn(&T) -> V) {
+        self.record_values(kind, get(self.real), get(self.shadow));
     }
 
-    fn record_values<V: Debug + Eq>(&mut self, name: &'static str, real: V, shadow: V) {
+    fn record_values<V: Debug + Eq>(&mut self, kind: FieldKind, real: V, shadow: V) {
         self.report.record(
             self.ctx,
             Field {
-                name,
+                kind,
                 address: self.address,
                 slot: self.slot,
                 fee_associated: false,

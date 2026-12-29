@@ -1082,12 +1082,23 @@ fn extract_block(block: RpcBlock) -> Result<ExtractedBlock> {
                     || format!("decode ZoneInbox call in Zone block {}", header.number()),
                 )?;
                 match call {
-                    ZoneInbox::IZoneInboxCalls::advanceTempo(call) => {
+                    ZoneInbox::IZoneInboxCalls::advanceTempo_0(call) => {
                         checkpoint_number = Some(decode_tempo_header(&call.header)?.number());
                         tempo_import = Some(TempoImport::Full {
                             header_rlp: call.header,
                             deposits: call.deposits,
                             decryptions: call.decryptions,
+                            symmetric_openings: None,
+                            enabled_tokens: call.enabledTokens,
+                        });
+                    }
+                    ZoneInbox::IZoneInboxCalls::advanceTempo_1(call) => {
+                        checkpoint_number = Some(decode_tempo_header(&call.header)?.number());
+                        tempo_import = Some(TempoImport::Full {
+                            header_rlp: call.header,
+                            deposits: call.deposits,
+                            decryptions: call.decryptions,
+                            symmetric_openings: Some(call.symmetricOpenings),
                             enabled_tokens: call.enabledTokens,
                         });
                     }

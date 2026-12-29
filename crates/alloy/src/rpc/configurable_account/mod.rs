@@ -24,8 +24,9 @@ pub struct ConfigurableAccountSimulationSpec {
 pub struct ConfigurableAccountSimulationApproval {
     /// Configured owner whose approval is modeled.
     pub owner: Address,
-    /// Omission conservatively models a maximum-size `WebAuthn` approval, an upper bound for every
-    /// type but SLH-DSA: an SLH-DSA owner must pass `slhDsa128`, or the estimate comes out low.
+    /// Omission models the most expensive type active at the block: SLH-DSA from T15, a
+    /// maximum-size `WebAuthn` approval before. `eth_simulateV1` models `WebAuthn` at every
+    /// block, so its gas used comes out low for an SLH-DSA or ML-DSA-65 owner without a type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_type: Option<PrimitiveSignatureType>,
     /// `WebAuthn` data-length hint; see [`TempoTransactionRequest::key_data`](super::TempoTransactionRequest::key_data).

@@ -110,9 +110,10 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     /// `eth_call(request, block, state_override)` — executes a call without
     /// creating a transaction.
     ///
-    /// Enforces that `from` equals the authenticated account (sets it if omitted,
-    /// rejects with `-32004` on mismatch). State/block overrides are rejected
-    /// with `-32602`.
+    /// Enforces that `from` equals the authenticated account (sets it if omitted),
+    /// or from T15 a readable member at `latest`/`pending` for calls outside
+    /// `ZoneIdentity` (rejects with `-32004` otherwise). State/block overrides
+    /// and historical delegated blocks are rejected with `-32602`.
     fn call(
         &self,
         request: TempoTransactionRequest,
@@ -135,14 +136,14 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
 
     /// `eth_sendRawTransaction(data)` — submits a signed transaction to the pool.
     ///
-    /// Verifies that the recovered tx sender matches the authenticated account;
-    /// rejects with `-32003` on mismatch.
+    /// Rejects with `-32003` unless the authenticated account is the recovered sender or, from
+    /// T15, `ZoneIdentity.canRead` allows it to read the sender at the latest block.
     fn send_raw_transaction(&self, data: Bytes, auth: AuthContext) -> BoxFut<'_>;
 
     /// `eth_sendRawTransactionSync(data)` — submits a signed transaction and
     /// waits for inclusion, returning the receipt.
     ///
-    /// Same sender verification as [`send_raw_transaction`](Self::send_raw_transaction).
+    /// Same submitter check as [`send_raw_transaction`](Self::send_raw_transaction).
     fn send_raw_transaction_sync(&self, data: Bytes, auth: AuthContext) -> BoxFut<'_>;
 
     /// `eth_fillTransaction(request)` — fills defaults on an unsigned transaction
@@ -207,6 +208,16 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     fn zone_estimate_withdrawal_fee(
         &self,
         _request: crate::types::EstimateWithdrawalFeeRequest,
+        _auth: AuthContext,
+    ) -> BoxFut<'_> {
+        Box::pin(async { Err(JsonRpcError::method_disabled()) })
+    }
+
+    /// `zone_issueDepositCodes(request)` — issues TIP-1196 symmetric deposit codes. Served
+    /// without authentication, so implementations must not read `_auth`.
+    fn zone_issue_deposit_codes(
+        &self,
+        _request: crate::types::IssueDepositCodesRequest,
         _auth: AuthContext,
     ) -> BoxFut<'_> {
         Box::pin(async { Err(JsonRpcError::method_disabled()) })
@@ -386,6 +397,21 @@ pub async fn dispatch(
                     .await,
             )
         }
+        Method::ZoneIssueDepositCodes => {
+            let (request,) = match parse_params::<(crate::types::IssueDepositCodesRequest,)>(
+                raw,
+                &id,
+                "expected [{recipient, memo, count, callerEntropy?}]",
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            api_result(
+                id,
+                method,
+                api.zone_issue_deposit_codes(request, auth.clone()).await,
+            )
+        }
     }
 }
 
@@ -488,8 +514,8 @@ async fn handle_get_transaction_receipt(
     )
 }
 
-/// Handle `eth_call`. Enforces `from` matches the authenticated account and
-/// rejects state overrides.
+/// Handle `eth_call`. Enforces `from` authorization (including T15 delegated
+/// simulations) and rejects state overrides.
 async fn handle_call(
     id: Value,
     raw: &str,
@@ -569,7 +595,7 @@ async fn handle_fill_transaction(
     )
 }
 
-/// Handle `eth_sendRawTransaction`. Sender verification is delegated to the API impl.
+/// Handle `eth_sendRawTransaction`. The submitter check is delegated to the API impl.
 async fn handle_send_raw_transaction(
     id: Value,
     raw: &str,
@@ -588,7 +614,7 @@ async fn handle_send_raw_transaction(
     )
 }
 
-/// Handle `eth_sendRawTransactionSync`. Sender verification is delegated to
+/// Handle `eth_sendRawTransactionSync`. The submitter check is delegated to
 /// the API impl.
 async fn handle_send_raw_transaction_sync(
     id: Value,
