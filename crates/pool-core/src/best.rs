@@ -7,10 +7,7 @@ use alloy_primitives::{
     B256,
     map::{DefaultHashBuilder, FbBuildHasher},
 };
-use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::{
@@ -26,18 +23,18 @@ broadcast use {group_btree_axioms, group_hash_axioms, group_laws_cmp, group_laws
 pub struct Listed<T> {
     pub tip: u64,
     pub id: u64,
-    pub stored: Arc<PooledTx<T>>,
+    pub stored: Stored<T>,
     /// It had its lane's next nonce in the pool, or has no lane.
     pub ready: bool,
 }
 
-impl<T> Listed<T> {
+impl<T: PoolTx> Listed<T> {
     pub open spec fn key(self) -> TxKey {
-        self.stored.tx.key
+        self.stored@.tx.key
     }
 
-    pub open spec fn pooled(self) -> PooledTx<T> {
-        *self.stored
+    pub open spec fn pooled(self) -> PooledTx {
+        self.stored@
     }
 }
 
@@ -54,7 +51,7 @@ pub struct Turn<T> {
     pub next: Next,
     /// What came up before its turn or was added since, by nonce. It overrides `sorted`, also
     /// where it is None: that transaction is gone.
-    pub waiting: BTreeMap<u64, Option<Arc<PooledTx<T>>>>,
+    pub waiting: BTreeMap<u64, Option<Stored<T>>>,
 }
 
 /// The pool's pending transactions, handed out best first and in nonce order within a lane.
@@ -63,18 +60,18 @@ pub struct IndexedBest<T> {
     /// come up.
     sorted: VecDeque<Listed<T>>,
     /// What became ready since, best first.
-    unlocked: BTreeMap<Place, Arc<PooledTx<T>>>,
+    unlocked: BTreeMap<Place, Stored<T>>,
     lanes: HashMap<NonceId, Turn<T>, DefaultHashBuilder>,
     /// The expiring nonce transactions added since, with their place in unlocked until they are taken.
     /// It overrides sorted.
     added: HashMap<B256, Option<Place>, FbBuildHasher<32>>,
     base_fee: u64,
     last_tip: Option<u64>,
-    model: Ghost<Candidates<T>>,
+    model: Ghost<Candidates>,
 }
 
-impl<T> View for IndexedBest<T> {
-    type V = Candidates<T>;
+impl<T: PoolTx> View for IndexedBest<T> {
+    type V = Candidates;
 
     closed spec fn view(&self) -> Self::V {
         self.model@
@@ -83,46 +80,46 @@ impl<T> View for IndexedBest<T> {
 
 type Place = (u64, u64);
 
-type Unlocked<T> = Map<Place, Arc<PooledTx<T>>>;
+type Unlocked<T> = Map<Place, Stored<T>>;
 
-type Waiting<T> = Map<u64, Option<Arc<PooledTx<T>>>>;
+type Waiting<T> = Map<u64, Option<Stored<T>>>;
 
 type Places = Map<B256, Option<Place>>;
 
 type Turns<T> = Map<NonceId, Turn<T>>;
 
-spec fn place_in<T>(tx: PooledTx<T>, base_fee: u64) -> Option<Place> {
+spec fn place_in(tx: PooledTx, base_fee: u64) -> Option<Place> {
     match tx.tx.tip(base_fee) {
         Some(tip) => Some(((u64::MAX - tip) as u64, tx.id)),
         None => None,
     }
 }
 
-spec fn inner<T>(stored: Arc<PooledTx<T>>) -> PooledTx<T> {
-    *stored
+spec fn inner<T: PoolTx>(stored: Stored<T>) -> PooledTx {
+    stored@
 }
 
 // The invariant
 
-spec fn next_of<T>(lanes: Turns<T>, l: NonceId) -> Next {
+spec fn next_of<T: PoolTx>(lanes: Turns<T>, l: NonceId) -> Next {
     if lanes.contains_key(l) { lanes[l].next } else { Next::Unchanged }
 }
 
-spec fn waiting_of<T>(lanes: Turns<T>, l: NonceId) -> Waiting<T> {
+spec fn waiting_of<T: PoolTx>(lanes: Turns<T>, l: NonceId) -> Waiting<T> {
     if lanes.contains_key(l) { lanes[l].waiting@ } else { Map::empty() }
 }
 
-spec fn is_listed<T>(sorted: Seq<Listed<T>>, key: TxKey) -> bool {
+spec fn is_listed<T: PoolTx>(sorted: Seq<Listed<T>>, key: TxKey) -> bool {
     exists|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() == key
 }
 
-spec fn is_unlocked<T>(unlocked: Unlocked<T>, key: TxKey) -> bool {
-    exists|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].tx.key == key
+spec fn is_unlocked<T: PoolTx>(unlocked: Unlocked<T>, key: TxKey) -> bool {
+    exists|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place]@.tx.key == key
 }
 
 /// The next nonce to take from the lane.
-spec fn is_next<T>(
-    model: Candidates<T>,
+spec fn is_next(
+    model: Candidates,
     l: NonceId,
     next: Next,
 ) -> bool {
@@ -134,8 +131,8 @@ spec fn is_next<T>(
 }
 
 /// The waiting transactions of a lane that can still be taken are the ones in the model.
-spec fn is_waiting<T>(
-    model: Candidates<T>,
+spec fn is_waiting<T: PoolTx>(
+    model: Candidates,
     l: NonceId,
     next: Next,
     waiting: Waiting<T>,
@@ -144,7 +141,7 @@ spec fn is_waiting<T>(
     let key = TxKey::Lane(l, n);
     &&& next is Unchanged ==> waiting[n] is Some && !model.is_ready(key)
     &&& is_live(next, n) ==> match waiting[n] {
-        Some(stored) => stored.tx.key == key && model.has(*stored),
+        Some(stored) => stored@.tx.key == key && model.has(stored@),
         None => !model.txs.contains_key(key),
     }
 }
@@ -159,21 +156,21 @@ spec fn is_live(next: Next, n: u64) -> bool {
 }
 
 /// A listed transaction of a lane is still in the model, unless the lane's turn says otherwise.
-spec fn is_current<T>(
-    model: Candidates<T>,
+spec fn is_current<T: PoolTx>(
+    model: Candidates,
     listed: Listed<T>,
     next: Next,
     waiting: Waiting<T>,
 ) -> bool {
     let n = listed.key()->Lane_1;
     is_live(next, n) ==> {
-        &&& !waiting.contains_key(n) ==> model.has(*listed.stored)
+        &&& !waiting.contains_key(n) ==> model.has(listed.stored@)
         &&& next is Unchanged ==> !waiting.contains_key(n) && listed.ready == model.is_ready(listed.key())
     }
 }
 
-spec fn lane_agrees<T>(
-    model: Candidates<T>,
+spec fn lane_agrees<T: PoolTx>(
+    model: Candidates,
     sorted: Seq<Listed<T>>,
     unlocked: Unlocked<T>,
     lanes: Turns<T>,
@@ -195,19 +192,19 @@ spec fn lane_agrees<T>(
         unlocked,
         TxKey::Lane(l, n),
     )
-    &&& forall|place: Place| #[trigger] unlocked.contains_key(place) && in_lane(unlocked[place].tx.key, l) ==> {
-        &&& next == Next::At(unlocked[place].tx.key->Lane_1)
-        &&& waiting.contains_key(unlocked[place].tx.key->Lane_1)
+    &&& forall|place: Place| #[trigger] unlocked.contains_key(place) && in_lane(unlocked[place]@.tx.key, l) ==> {
+        &&& next == Next::At(unlocked[place]@.tx.key->Lane_1)
+        &&& waiting.contains_key(unlocked[place]@.tx.key->Lane_1)
     }
 }
 
 /// a is evicted before b, by tip and id.
-spec fn is_below<T>(a: Listed<T>, b: Listed<T>) -> bool {
+spec fn is_below<T: PoolTx>(a: Listed<T>, b: Listed<T>) -> bool {
     a.tip < b.tip || a.tip == b.tip && a.id > b.id
 }
 
-spec fn txs_agree<T>(
-    model: Candidates<T>,
+spec fn txs_agree<T: PoolTx>(
+    model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
     unlocked: Unlocked<T>,
@@ -220,9 +217,9 @@ spec fn txs_agree<T>(
     &&& forall|i: int, j: int| 0 <= i < j < sorted.len() ==> is_below(#[trigger] sorted[i], #[trigger] sorted[j])
     &&& forall|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() is Expiring && !added.contains_key(
         sorted[i].key()->Expiring_0,
-    ) ==> model.has(*sorted[i].stored)
-    &&& forall|place: Place| #[trigger] unlocked.contains_key(place) ==> model.has(*unlocked[place]) && place_in(
-        *unlocked[place],
+    ) ==> model.has(sorted[i].stored@)
+    &&& forall|place: Place| #[trigger] unlocked.contains_key(place) ==> model.has(unlocked[place]@) && place_in(
+        unlocked[place]@,
         model.base_fee,
     ) == Some(place)
     &&& forall|id: B256| #[trigger] model.txs.contains_key(TxKey::Expiring(id)) ==> if added.contains_key(id) {
@@ -231,15 +228,15 @@ spec fn txs_agree<T>(
         is_listed(sorted, TxKey::Expiring(id))
     }
     &&& forall|id: B256| #[trigger] added.contains_key(id) && added[id] is Some ==> unlocked.contains_key(added[id]->0)
-        && unlocked[added[id]->0].tx.key == TxKey::Expiring(id)
-    &&& forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].tx.key is Expiring ==> {
-        let id = unlocked[place].tx.key->Expiring_0;
+        && unlocked[added[id]->0]@.tx.key == TxKey::Expiring(id)
+    &&& forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place]@.tx.key is Expiring ==> {
+        let id = unlocked[place]@.tx.key->Expiring_0;
         added.contains_key(id) && added[id] == Some(place)
     }
 }
 
-spec fn agrees<T>(
-    model: Candidates<T>,
+spec fn agrees<T: PoolTx>(
+    model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
     unlocked: Unlocked<T>,
@@ -250,47 +247,47 @@ spec fn agrees<T>(
 }
 
 /// What `unlock` does.
-spec fn with_unlocked<T>(
+spec fn with_unlocked<T: PoolTx>(
     unlocked: Unlocked<T>,
     waiting: Waiting<T>,
     n: u64,
     base_fee: u64,
 ) -> Unlocked<T> {
-    if waiting.contains_key(n) && waiting[n] is Some && place_in(*waiting[n]->0, base_fee) is Some {
-        unlocked.insert(place_in(*waiting[n]->0, base_fee)->0, waiting[n]->0)
+    if waiting.contains_key(n) && waiting[n] is Some && place_in(waiting[n]->0@, base_fee) is Some {
+        unlocked.insert(place_in(waiting[n]->0@, base_fee)->0, waiting[n]->0)
     } else {
         unlocked
     }
 }
 
 /// What `lock` does.
-spec fn without_unlocked<T>(
+spec fn without_unlocked<T: PoolTx>(
     unlocked: Unlocked<T>,
     waiting: Waiting<T>,
     next: Next,
     base_fee: u64,
 ) -> Unlocked<T> {
     match next {
-        Next::At(n) if waiting.contains_key(n) && waiting[n] is Some && place_in(*waiting[n]->0, base_fee)
-            is Some => unlocked.remove(place_in(*waiting[n]->0, base_fee)->0),
+        Next::At(n) if waiting.contains_key(n) && waiting[n] is Some && place_in(waiting[n]->0@, base_fee)
+            is Some => unlocked.remove(place_in(waiting[n]->0@, base_fee)->0),
         _ => unlocked,
     }
 }
 
 /// Its place in `unlocked`, or None if it can't pay the base fee.
-fn place_of<T>(stored: &PooledTx<T>, base_fee: u64) -> (place: Option<Place>)
+fn place_of<T: PoolTx>(stored: &Stored<T>, base_fee: u64) -> (place: Option<Place>)
     ensures
-        place == place_in(*stored, base_fee),
+        place == place_in(stored@, base_fee),
 {
     let tx = &stored.tx;
-    let (tip, _) = rank_of(stored.id, tx.max_fee, tx.max_priority_fee, base_fee);
+    let (tip, _) = rank_of(stored.id, tx.max_fee(), tx.max_priority_fee(), base_fee);
     match tip {
         Some(tip) => Some((u64::MAX - tip, stored.id)),
         None => None,
     }
 }
 
-impl<T> IndexedBest<T> {
+impl<T: PoolTx> IndexedBest<T> {
     pub closed spec fn wf(self) -> bool {
         &&& keys_are_lawful()
         &&& hash_map_inv(&self.lanes)
@@ -307,7 +304,7 @@ impl<T> IndexedBest<T> {
     pub fn new(
         order: &BTreeMap<Rank, Ranked<T>>,
         base_fee: u64,
-        Ghost(txs): Ghost<Map<TxKey, PooledTx<T>>>,
+        Ghost(txs): Ghost<Map<TxKey, PooledTx>>,
         Ghost(ready): Ghost<Set<TxKey>>,
         Ghost(nonces): Ghost<Map<NonceId, u64>>,
     ) -> (best: Self)
@@ -379,7 +376,7 @@ impl<T> IndexedBest<T> {
                 Listed {
                     tip,
                     id: u64::MAX - rank.1,
-                    stored: ranked.stored.clone(),
+                    stored: ranked.stored.share(),
                     ready: ranked.ready,
                 },
             );
@@ -433,7 +430,7 @@ impl<T> IndexedBest<T> {
     }
 
     /// Takes the best transaction that can execute next.
-    pub fn next(&mut self) -> (best: Option<Arc<PooledTx<T>>>)
+    pub fn next(&mut self) -> (best: Option<Stored<T>>)
         requires
             old(self).wf(),
         ensures
@@ -470,14 +467,14 @@ impl<T> IndexedBest<T> {
                 let place = first.unwrap();
                 let stored = self.unlocked.remove(&place).unwrap();
                 proof {
-                    assert(model.has(*unlocked[place]));
-                    if let TxKey::Lane(l, _) = stored.tx.key {
+                    assert(model.has(unlocked[place]@));
+                    if let TxKey::Lane(l, _) = stored@.tx.key {
                         assert(lane_agrees(model, sorted, unlocked, lanes, l));
                     }
-                    lemma_best(model, added, sorted, unlocked, lanes, stored.tx.key);
-                    lemma_next(model, stored.tx.key);
+                    lemma_best(model, added, sorted, unlocked, lanes, stored@.tx.key);
+                    lemma_next(model, stored@.tx.key);
                 }
-                match stored.tx.key {
+                match stored.tx.key() {
                     TxKey::Lane(l, nonce) => {
                         let turn = self.lanes.remove(&l).unwrap();
                         self.advance(l, turn, nonce);
@@ -489,7 +486,7 @@ impl<T> IndexedBest<T> {
                 }
                 self.last_tip = Some(u64::MAX - place.0);
                 proof {
-                    self.model@ = model.take(stored.tx.key);
+                    self.model@ = model.take(stored@.tx.key);
                     lemma_taken(
                         model,
                         added,
@@ -517,20 +514,20 @@ impl<T> IndexedBest<T> {
                 return None;
             };
             let ghost stored = listed.stored;
-            let ghost key = stored.tx.key;
+            let ghost key = stored@.tx.key;
             proof {
                 assert(sorted[sorted.len() - 1] == listed);
                 assert(self.sorted@ =~= sorted.drop_last());
             }
-            if let TxKey::Expiring(id) = &listed.stored.tx.key {
-                if self.added.contains_key(id) {
+            if let TxKey::Expiring(id) = listed.stored.tx.key() {
+                if self.added.contains_key(&id) {
                     proof {
                         lemma_overridden(model, added, sorted, unlocked, lanes);
                     }
                     continue ;
                 }
             }
-            if let TxKey::Lane(l, nonce) = listed.stored.tx.key {
+            if let TxKey::Lane(l, nonce) = listed.stored.tx.key() {
                 assert(lane_agrees(model, sorted, unlocked, lanes, l));
                 let mut turn = match self.lanes.remove(&l) {
                     Some(turn) => turn,
@@ -554,7 +551,7 @@ impl<T> IndexedBest<T> {
                     }
                     continue ;
                 }
-                assert(model.is_ready(key) && model.has(*stored));
+                assert(model.is_ready(key) && model.has(stored@));
                 self.advance(l, turn, nonce);
                 assert(self.lanes@ =~= lanes.insert(l, self.lanes@[l]));
             }
@@ -596,7 +593,7 @@ impl<T> IndexedBest<T> {
     {
         let mut iter = self.unlocked.iter();
         let ghost entries = iter.remaining();
-        let ghost places = entries.map_values(|kv: (&Place, &Arc<PooledTx<T>>)| *kv.0);
+        let ghost places = entries.map_values(|kv: (&Place, &Stored<T>)| *kv.0);
         match iter.next() {
             Some((place, _)) => {
                 proof {
@@ -667,7 +664,7 @@ impl<T> IndexedBest<T> {
     {
         if let Some(Some(stored)) = turn.waiting.get(&nonce) {
             if let Some(place) = place_of(stored, self.base_fee) {
-                self.unlocked.insert(place, stored.clone());
+                self.unlocked.insert(place, stored.share());
             }
         }
     }
@@ -719,14 +716,14 @@ impl<T> IndexedBest<T> {
 
     /// Adds a transaction that became pending since. `next` is the next nonce of its lane in the
     /// pool.
-    pub fn add(&mut self, stored: Arc<PooledTx<T>>, next: u64)
+    pub fn add(&mut self, stored: Stored<T>, next: u64)
         requires
             old(self).wf(),
-            forall|key: TxKey| #[trigger] old(self)@.txs.contains_key(key) && key != stored.tx.key
+            forall|key: TxKey| #[trigger] old(self)@.txs.contains_key(key) && key != stored@.tx.key
                 ==> old(self)@.txs[key].id != stored.id,
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.add(*stored, next),
+            final(self)@ == old(self)@.add(stored@, next),
     {
         let ghost model = self@;
         let ghost unlocked = self.unlocked@;
@@ -738,7 +735,7 @@ impl<T> IndexedBest<T> {
             (Some(place), Some(last)) => u64::MAX - place.0 > last,
             _ => false,
         };
-        let (l, nonce) = match stored.tx.key {
+        let (l, nonce) = match stored.tx.key() {
             TxKey::Lane(l, nonce) => (l, nonce),
             TxKey::Expiring(id) => {
                 let place = if late { None } else { place };
@@ -797,7 +794,7 @@ impl<T> IndexedBest<T> {
 }
 
 /// The entry of pending, as listed.
-spec fn is_copy<T>(
+spec fn is_copy<T: PoolTx>(
     listed: Listed<T>,
     rank: Rank,
     ranked: Ranked<T>,
@@ -813,8 +810,8 @@ spec fn after(nonce: u64) -> Next {
 }
 
 /// A transaction that can be taken now is where `next` looks for it.
-proof fn lemma_located<T>(
-    model: Candidates<T>,
+proof fn lemma_located<T: PoolTx>(
+    model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
     unlocked: Unlocked<T>,
@@ -847,15 +844,15 @@ proof fn lemma_located<T>(
                 assert(unlocked.contains_key(added[id]->0));
             } else {
                 let i = choose|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() == key;
-                assert(model.has(*sorted[i].stored));
+                assert(model.has(sorted[i].stored@));
             }
         },
     }
 }
 
 /// A ready transaction is the best one if everything it is compared with ranks below it.
-proof fn lemma_best<T>(
-    model: Candidates<T>,
+proof fn lemma_best<T: PoolTx>(
+    model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
     unlocked: Unlocked<T>,
@@ -865,8 +862,8 @@ proof fn lemma_best<T>(
     requires
         agrees(model, added, sorted, unlocked, lanes),
         model.is_ready(key),
-        forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].tx.key != key ==> (*unlocked[place]).ranks_below(model.txs[key], model.base_fee),
-        forall|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() != key && model.has(*sorted[i].stored) ==> sorted[i].pooled().ranks_below(model.txs[key], model.base_fee),
+        forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place]@.tx.key != key ==> unlocked[place]@.ranks_below(model.txs[key], model.base_fee),
+        forall|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() != key && model.has(sorted[i].stored@) ==> sorted[i].pooled().ranks_below(model.txs[key], model.base_fee),
     ensures
         model.is_best(key),
 {
@@ -876,9 +873,9 @@ proof fn lemma_best<T>(
 }
 
 /// An operation on one lane, or on none, leaves the others alone.
-proof fn lemma_untouched<T>(
-    before: Candidates<T>,
-    after: Candidates<T>,
+proof fn lemma_untouched<T: PoolTx>(
+    before: Candidates,
+    after: Candidates,
     sorted: Seq<Listed<T>>,
     sorted_after: Seq<Listed<T>>,
     unlocked: Unlocked<T>,
@@ -907,9 +904,9 @@ proof fn lemma_untouched<T>(
             #![trigger unlocked.contains_key(place)]
             #![trigger unlocked_after.contains_key(place)]
             {
-                &&& unlocked.contains_key(place) && in_lane(unlocked[place].tx.key, l) ==> unlocked_after.contains_key(place)
+                &&& unlocked.contains_key(place) && in_lane(unlocked[place]@.tx.key, l) ==> unlocked_after.contains_key(place)
                     && unlocked_after[place] == unlocked[place]
-                &&& unlocked_after.contains_key(place) && in_lane(unlocked_after[place].tx.key, l) ==> unlocked.contains_key(place)
+                &&& unlocked_after.contains_key(place) && in_lane(unlocked_after[place]@.tx.key, l) ==> unlocked.contains_key(place)
                     && unlocked_after[place] == unlocked[place]
             },
     ensures
@@ -943,15 +940,15 @@ proof fn lemma_untouched<T>(
     }
     if let Next::At(n) = next {
         if waiting.contains_key(n) && waiting[n] is Some {
-            let place = choose|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].tx.key == TxKey::Lane(l, n);
+            let place = choose|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place]@.tx.key == TxKey::Lane(l, n);
             assert(unlocked_after.contains_key(place));
         }
     }
 }
 
 /// The last listed transaction waits for its turn, or is dropped if it was overridden.
-proof fn lemma_deferred<T>(
-    model: Candidates<T>,
+proof fn lemma_deferred<T: PoolTx>(
+    model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
     unlocked: Unlocked<T>,
@@ -1034,8 +1031,8 @@ proof fn lemma_deferred<T>(
 }
 
 /// The last listed transaction was added again since, so it is dropped.
-proof fn lemma_overridden<T>(
-    model: Candidates<T>,
+proof fn lemma_overridden<T: PoolTx>(
+    model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
     unlocked: Unlocked<T>,
@@ -1065,8 +1062,8 @@ proof fn lemma_overridden<T>(
 
 /// A ready transaction is taken, from `sorted` or from `unlocked`, and its lane advanced.
 #[verifier::spinoff_prover]
-proof fn lemma_taken<T>(
-    model: Candidates<T>,
+proof fn lemma_taken<T: PoolTx>(
+    model: Candidates,
     added: Places,
     added_after: Places,
     sorted: Seq<Listed<T>>,
@@ -1076,16 +1073,16 @@ proof fn lemma_taken<T>(
     unlocked_after: Unlocked<T>,
     lanes: Turns<T>,
     lanes_after: Turns<T>,
-    stored: PooledTx<T>,
+    stored: PooledTx,
 )
     requires
         agrees(model, added, sorted, unlocked, lanes),
         model.is_ready(stored.tx.key),
         model.has(stored),
         {
-            ||| sorted_after == sorted && exists|place: Place| #[trigger] unlocked.contains_key(place) && *unlocked[place] == stored
+            ||| sorted_after == sorted && exists|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place]@ == stored
                 && rest == unlocked.remove(place)
-            ||| sorted.len() > 0 && sorted_after == sorted.drop_last() && *sorted[sorted.len() - 1].stored == stored && rest
+            ||| sorted.len() > 0 && sorted_after == sorted.drop_last() && sorted[sorted.len() - 1].stored@ == stored && rest
                 == unlocked && match stored.tx.key {
                 TxKey::Lane(l, n) => !waiting_of(lanes, l).contains_key(n),
                 TxKey::Expiring(id) => !added.contains_key(id),
@@ -1114,12 +1111,12 @@ proof fn lemma_taken<T>(
     assert(taken.base_fee == model.base_fee);
     assert(forall|place: Place| #[trigger] rest.contains_key(place) ==> unlocked.contains_key(place) && rest[place]
         == unlocked[place]);
-    assert forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].tx.key != key implies rest.contains_key(
+    assert forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place]@.tx.key != key implies rest.contains_key(
         place,
     ) by {}
-    assert forall|place: Place| #[trigger] rest.contains_key(place) implies rest[place].tx.key != key by {
-        if rest[place].tx.key == key {
-            assert(model.has(*unlocked[place]));
+    assert forall|place: Place| #[trigger] rest.contains_key(place) implies rest[place]@.tx.key != key by {
+        if rest[place]@.tx.key == key {
+            assert(model.has(unlocked[place]@));
             if let TxKey::Lane(l, n) = key {
                 assert(lane_agrees(model, sorted, unlocked, lanes, l));
             }
@@ -1129,7 +1126,7 @@ proof fn lemma_taken<T>(
         assert(lane_agrees(model, sorted, unlocked, lanes, l));
         let waiting = waiting_of(lanes, l);
         assert(forall|n: u64| #[trigger] waiting.contains_key(n) ==> is_waiting(model, l, next_of(lanes, l), waiting, n));
-        assert forall|place: Place| #[trigger] rest.contains_key(place) implies !in_lane(rest[place].tx.key, l) by {}
+        assert forall|place: Place| #[trigger] rest.contains_key(place) implies !in_lane(rest[place]@.tx.key, l) by {}
         if nonce < u64::MAX && waiting.contains_key((nonce + 1) as u64) && waiting[(nonce + 1) as u64] is Some {
             let n = (nonce + 1) as u64;
             let unlocks = waiting[n]->0;
@@ -1138,8 +1135,8 @@ proof fn lemma_taken<T>(
             let place = place_in(inner(unlocks), model.base_fee)->0;
             assert(unlocked_after == rest.insert(place, unlocks));
             if rest.contains_key(place) {
-                assert(model.has(*unlocked[place]));
-                assert(model.txs.contains_key(unlocked[place].tx.key));
+                assert(model.has(unlocked[place]@));
+                assert(model.txs.contains_key(unlocked[place]@.tx.key));
             }
             assert(unlocked_after.contains_key(place));
         }
@@ -1190,8 +1187,8 @@ spec fn is_taken(
     }
 }
 
-proof fn lemma_taken_txs<T>(
-    model: Candidates<T>,
+proof fn lemma_taken_txs<T: PoolTx>(
+    model: Candidates,
     added: Places,
     added_after: Places,
     sorted: Seq<Listed<T>>,
@@ -1200,28 +1197,28 @@ proof fn lemma_taken_txs<T>(
     rest: Unlocked<T>,
     unlocked_after: Unlocked<T>,
     lanes: Turns<T>,
-    stored: PooledTx<T>,
+    stored: PooledTx,
 )
     requires
         txs_agree(model, added, sorted, unlocked),
         model.has(stored),
         {
             ||| sorted_after == sorted && is_unlocked(unlocked, stored.tx.key)
-            ||| sorted.len() > 0 && sorted_after == sorted.drop_last() && *sorted[sorted.len() - 1].stored == stored && (
+            ||| sorted.len() > 0 && sorted_after == sorted.drop_last() && sorted[sorted.len() - 1].stored@ == stored && (
             stored.tx.key matches TxKey::Expiring(id) ==> !added.contains_key(id))
         },
         is_taken(added, added_after, stored.tx.key, sorted_after == sorted),
         forall|place: Place| #[trigger] rest.contains_key(place) ==> unlocked.contains_key(place) && rest[place]
-            == unlocked[place] && rest[place].tx.key != stored.tx.key,
-        forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].tx.key != stored.tx.key ==> rest.contains_key(place),
-        unlocked_after == rest || exists|place: Place, unlocks: Arc<PooledTx<T>>|
+            == unlocked[place] && rest[place]@.tx.key != stored.tx.key,
+        forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place]@.tx.key != stored.tx.key ==> rest.contains_key(place),
+        unlocked_after == rest || exists|place: Place, unlocks: Stored<T>|
             {
                 &&& unlocked_after == #[trigger] rest.insert(place, unlocks)
                 &&& !rest.contains_key(place)
-                &&& unlocks.tx.key is Lane
-                &&& unlocks.tx.key != stored.tx.key
-                &&& model.has(*unlocks)
-                &&& place_in(*unlocks, model.base_fee) == Some(place)
+                &&& unlocks@.tx.key is Lane
+                &&& unlocks@.tx.key != stored.tx.key
+                &&& model.has(unlocks@)
+                &&& place_in(unlocks@, model.base_fee) == Some(place)
             },
     ensures
         txs_agree(model.take(stored.tx.key), added_after, sorted_after, unlocked_after),
@@ -1242,39 +1239,39 @@ proof fn lemma_taken_txs<T>(
     }
     assert forall|i: int| 0 <= i < sorted_after.len() && (#[trigger] sorted_after[i]).key() is Expiring && !added_after.contains_key(
         sorted_after[i].key()->Expiring_0,
-    ) implies taken.has(*sorted_after[i].stored) by {
+    ) implies taken.has(sorted_after[i].stored@) by {
         assert(sorted_after[i] == sorted[i]);
-        assert(model.has(*sorted[i].stored));
+        assert(model.has(sorted[i].stored@));
         if sorted_after != sorted {
             assert(is_below(sorted[i], sorted[sorted.len() - 1]));
         }
     }
     assert forall|id: B256| #[trigger] added_after.contains_key(id) && added_after[id] is Some implies unlocked_after.contains_key(
         added_after[id]->0,
-    ) && unlocked_after[added_after[id]->0].tx.key == TxKey::Expiring(id) by {
+    ) && unlocked_after[added_after[id]->0]@.tx.key == TxKey::Expiring(id) by {
         let place = added[id]->0;
         assert(added.contains_key(id));
         assert(unlocked.contains_key(place));
-        assert(unlocked[place].tx.key != key) by {
-            if unlocked[place].tx.key == key && sorted_after != sorted {
+        assert(unlocked[place]@.tx.key != key) by {
+            if unlocked[place]@.tx.key == key && sorted_after != sorted {
                 assert(!added.contains_key(id));
             }
         }
         assert(rest.contains_key(place));
         assert(unlocked_after.contains_key(place));
     }
-    assert forall|place: Place| #[trigger] unlocked_after.contains_key(place) && unlocked_after[place].tx.key is Expiring implies {
-        let id = unlocked_after[place].tx.key->Expiring_0;
+    assert forall|place: Place| #[trigger] unlocked_after.contains_key(place) && unlocked_after[place]@.tx.key is Expiring implies {
+        let id = unlocked_after[place]@.tx.key->Expiring_0;
         added_after.contains_key(id) && added_after[id] == Some(place)
     } by {
         assert(rest.contains_key(place));
         assert(unlocked.contains_key(place));
-        assert(rest[place].tx.key != key);
+        assert(rest[place]@.tx.key != key);
     }
 }
 
-proof fn lemma_skipped<T>(
-    model: Candidates<T>,
+proof fn lemma_skipped<T: PoolTx>(
+    model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
     unlocked: Unlocked<T>,
@@ -1304,9 +1301,9 @@ proof fn lemma_skipped<T>(
 }
 
 /// An operation on a lane leaves the expiring nonce transactions alone.
-proof fn lemma_expiring_kept<T>(
-    model: Candidates<T>,
-    after: Candidates<T>,
+proof fn lemma_expiring_kept<T: PoolTx>(
+    model: Candidates,
+    after: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
     unlocked: Unlocked<T>,
@@ -1319,30 +1316,30 @@ proof fn lemma_expiring_kept<T>(
             #![trigger model.txs.contains_key(key)]
             #![trigger after.txs.contains_key(key)]
             key is Expiring ==> model.txs.contains_key(key) == after.txs.contains_key(key) && model.txs[key] == after.txs[key],
-        forall|place: Place| #[trigger] unlocked.contains_key(place) && !in_lane(unlocked[place].tx.key, l)
+        forall|place: Place| #[trigger] unlocked.contains_key(place) && !in_lane(unlocked[place]@.tx.key, l)
             ==> unlocked_after.contains_key(place) && unlocked_after[place] == unlocked[place],
-        forall|place: Place| #[trigger] unlocked_after.contains_key(place) && !in_lane(unlocked_after[place].tx.key, l)
+        forall|place: Place| #[trigger] unlocked_after.contains_key(place) && !in_lane(unlocked_after[place]@.tx.key, l)
             ==> unlocked.contains_key(place) && unlocked_after[place] == unlocked[place],
     ensures
         forall|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() is Expiring && !added.contains_key(
             sorted[i].key()->Expiring_0,
-        ) ==> after.has(*sorted[i].stored),
+        ) ==> after.has(sorted[i].stored@),
         forall|id: B256| #[trigger] after.txs.contains_key(TxKey::Expiring(id)) ==> if added.contains_key(id) {
             added[id] is Some
         } else {
             is_listed(sorted, TxKey::Expiring(id))
         },
         forall|id: B256| #[trigger] added.contains_key(id) && added[id] is Some ==> unlocked_after.contains_key(added[id]->0)
-            && unlocked_after[added[id]->0].tx.key == TxKey::Expiring(id),
-        forall|place: Place| #[trigger] unlocked_after.contains_key(place) && unlocked_after[place].tx.key is Expiring ==> {
-            let id = unlocked_after[place].tx.key->Expiring_0;
+            && unlocked_after[added[id]->0]@.tx.key == TxKey::Expiring(id),
+        forall|place: Place| #[trigger] unlocked_after.contains_key(place) && unlocked_after[place]@.tx.key is Expiring ==> {
+            let id = unlocked_after[place]@.tx.key->Expiring_0;
             added.contains_key(id) && added[id] == Some(place)
         },
 {
     assert forall|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() is Expiring && !added.contains_key(
         sorted[i].key()->Expiring_0,
-    ) implies after.has(*sorted[i].stored) by {
-        assert(model.has(*sorted[i].stored));
+    ) implies after.has(sorted[i].stored@) by {
+        assert(model.has(sorted[i].stored@));
         assert(model.txs.contains_key(sorted[i].key()));
     }
     assert forall|id: B256| #[trigger] after.txs.contains_key(TxKey::Expiring(id)) implies if added.contains_key(id) {
@@ -1354,14 +1351,14 @@ proof fn lemma_expiring_kept<T>(
     }
     assert forall|id: B256| #[trigger] added.contains_key(id) && added[id] is Some implies unlocked_after.contains_key(
         added[id]->0,
-    ) && unlocked_after[added[id]->0].tx.key == TxKey::Expiring(id) by {
+    ) && unlocked_after[added[id]->0]@.tx.key == TxKey::Expiring(id) by {
         assert(unlocked.contains_key(added[id]->0));
     }
 }
 
 /// Locking a lane removes its transaction from `unlocked`, and no other.
-proof fn lemma_locked<T>(
-    model: Candidates<T>,
+proof fn lemma_locked<T: PoolTx>(
+    model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
     unlocked: Unlocked<T>,
@@ -1374,8 +1371,8 @@ proof fn lemma_locked<T>(
         locked == without_unlocked(unlocked, waiting_of(lanes, l), next_of(lanes, l), model.base_fee),
     ensures
         forall|place: Place| #[trigger] locked.contains_key(place) ==> unlocked.contains_key(place) && locked[place]
-            == unlocked[place] && !in_lane(locked[place].tx.key, l),
-        forall|place: Place| #[trigger] unlocked.contains_key(place) && !in_lane(unlocked[place].tx.key, l)
+            == unlocked[place] && !in_lane(locked[place]@.tx.key, l),
+        forall|place: Place| #[trigger] unlocked.contains_key(place) && !in_lane(unlocked[place]@.tx.key, l)
             ==> locked.contains_key(place),
 {
     assert(lane_agrees(model, sorted, unlocked, lanes, l));
@@ -1385,25 +1382,25 @@ proof fn lemma_locked<T>(
         if waiting.contains_key(n) {
             assert(is_waiting(model, l, Next::At(n), waiting, n));
         }
-        assert forall|place: Place| #[trigger] unlocked.contains_key(place) && in_lane(unlocked[place].tx.key, l) implies !locked.contains_key(
+        assert forall|place: Place| #[trigger] unlocked.contains_key(place) && in_lane(unlocked[place]@.tx.key, l) implies !locked.contains_key(
             place,
         ) by {
-            assert(unlocked[place].tx.key == key);
-            assert(model.has(*unlocked[place]));
+            assert(unlocked[place]@.tx.key == key);
+            assert(model.has(unlocked[place]@));
         }
         if waiting.contains_key(n) && waiting[n] is Some {
             let place = place_in(inner(waiting[n]->0), model.base_fee)->0;
             if unlocked.contains_key(place) {
-                assert(model.has(*unlocked[place]));
-                assert(model.txs.contains_key(unlocked[place].tx.key) && model.txs.contains_key(key));
+                assert(model.has(unlocked[place]@));
+                assert(model.txs.contains_key(unlocked[place]@.tx.key) && model.txs.contains_key(key));
             }
         }
     }
 }
 
 /// A lane takes the pool's nonce, which unlocks the transaction with it.
-proof fn lemma_known<T>(
-    model: Candidates<T>,
+proof fn lemma_known<T: PoolTx>(
+    model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
     unlocked: Unlocked<T>,
@@ -1427,9 +1424,9 @@ proof fn lemma_known<T>(
     let waiting = waiting_of(lanes, l);
     assert(lane_agrees(model, sorted, unlocked, lanes, l));
     assert forall|place: Place| #[trigger] unlocked.contains_key(place) implies unlocked_after.contains_key(place)
-        && unlocked_after[place] == unlocked[place] && !in_lane(unlocked[place].tx.key, l) by {
-        assert(model.has(*unlocked[place]));
-        assert(model.txs.contains_key(unlocked[place].tx.key));
+        && unlocked_after[place] == unlocked[place] && !in_lane(unlocked[place]@.tx.key, l) by {
+        assert(model.has(unlocked[place]@));
+        assert(model.txs.contains_key(unlocked[place]@.tx.key));
         if waiting.contains_key(next) {
             assert(is_waiting(model, l, Next::Unchanged, waiting, next));
             assert(model.txs.contains_key(TxKey::Lane(l, next)));
@@ -1438,7 +1435,7 @@ proof fn lemma_known<T>(
     if waiting.contains_key(next) {
         assert(is_waiting(model, l, Next::Unchanged, waiting, next));
         assert(model.txs.contains_key(TxKey::Lane(l, next)));
-        assert(unlocked_after.contains_key(place_in(*waiting[next]->0, model.base_fee)->0));
+        assert(unlocked_after.contains_key(place_in(waiting[next]->0@, model.base_fee)->0));
     }
     lemma_expiring_kept(model, known, added, sorted, unlocked, unlocked_after, l);
     assert(txs_agree(known, added, sorted, unlocked_after));
@@ -1464,10 +1461,10 @@ proof fn lemma_known<T>(
 
 /// A transaction is added to a lane whose next nonce is settled.
 #[verifier::spinoff_prover]
-proof fn lemma_added<T>(
-    model: Candidates<T>,
+proof fn lemma_added<T: PoolTx>(
+    model: Candidates,
     added: Places,
-    result: Candidates<T>,
+    result: Candidates,
     sorted: Seq<Listed<T>>,
     unlocked: Unlocked<T>,
     unlocked_after: Unlocked<T>,
@@ -1475,7 +1472,7 @@ proof fn lemma_added<T>(
     lanes_after: Turns<T>,
     l: NonceId,
     nonce: u64,
-    stored: PooledTx<T>,
+    stored: PooledTx,
 )
     requires
         agrees(model, added, sorted, unlocked, lanes),
@@ -1491,7 +1488,7 @@ proof fn lemma_added<T>(
                 let waiting = lanes_after[l].waiting@;
                 &&& waiting == waiting_of(lanes, l).insert(nonce, waiting[nonce])
                 &&& match waiting[nonce] {
-                    Some(added) => *added == stored && result.txs.contains_key(stored.tx.key),
+                    Some(added) => added@ == stored && result.txs.contains_key(stored.tx.key),
                     None => !result.txs.contains_key(stored.tx.key),
                 }
                 &&& unlocked_after == if nonce == at {
@@ -1517,7 +1514,7 @@ proof fn lemma_added<T>(
     assert(result.nonces == model.nonces && result.touched == model.touched && result.base_fee == model.base_fee);
     assert(result.txs == model.txs.insert(key, stored) || result.txs == model.txs.remove(key));
     assert(result.txs.contains_key(key) ==> stored.tx.tip(model.base_fee) is Some);
-    assert(forall|place: Place| #[trigger] unlocked.contains_key(place) ==> model.has(*unlocked[place]));
+    assert(forall|place: Place| #[trigger] unlocked.contains_key(place) ==> model.has(unlocked[place]@));
     if next == Next::At(nonce) {
         let locked = without_unlocked(unlocked, waiting_of(lanes, l), next, model.base_fee);
         lemma_locked(model, added, sorted, unlocked, locked, lanes, l);
@@ -1526,19 +1523,19 @@ proof fn lemma_added<T>(
             assert(unlocked_after == locked.insert(place, waiting[nonce]->0));
             if locked.contains_key(place) {
                 assert(unlocked.contains_key(place));
-                assert(model.txs.contains_key(unlocked[place].tx.key));
+                assert(model.txs.contains_key(unlocked[place]@.tx.key));
             }
             assert(unlocked_after.contains_key(place));
         }
     }
-    assert forall|place: Place| #[trigger] unlocked.contains_key(place) && !in_lane(unlocked[place].tx.key, l) implies unlocked_after.contains_key(
+    assert forall|place: Place| #[trigger] unlocked.contains_key(place) && !in_lane(unlocked[place]@.tx.key, l) implies unlocked_after.contains_key(
         place,
     ) && unlocked_after[place] == unlocked[place] by {}
-    assert forall|place: Place| #[trigger] unlocked_after.contains_key(place) && !in_lane(unlocked_after[place].tx.key, l) implies unlocked.contains_key(
+    assert forall|place: Place| #[trigger] unlocked_after.contains_key(place) && !in_lane(unlocked_after[place]@.tx.key, l) implies unlocked.contains_key(
         place,
     ) && unlocked_after[place] == unlocked[place] by {}
-    assert forall|place: Place| #[trigger] unlocked_after.contains_key(place) implies result.has(*unlocked_after[place]) && place_in(
-        *unlocked_after[place],
+    assert forall|place: Place| #[trigger] unlocked_after.contains_key(place) implies result.has(unlocked_after[place]@) && place_in(
+        unlocked_after[place]@,
         result.base_fee,
     ) == Some(place) by {
         if next != Next::At(nonce) {
@@ -1576,8 +1573,8 @@ proof fn lemma_added<T>(
     }
 }
 
-proof fn lemma_added_expiring<T>(
-    model: Candidates<T>,
+proof fn lemma_added_expiring<T: PoolTx>(
+    model: Candidates,
     added: Places,
     added_after: Places,
     sorted: Seq<Listed<T>>,
@@ -1585,7 +1582,7 @@ proof fn lemma_added_expiring<T>(
     unlocked_after: Unlocked<T>,
     lanes: Turns<T>,
     id: B256,
-    stored: PooledTx<T>,
+    stored: PooledTx,
     next: u64,
 )
     requires
@@ -1599,7 +1596,7 @@ proof fn lemma_added_expiring<T>(
             if model.add(stored, next).txs.contains_key(stored.tx.key) {
                 let place = place_in(stored, model.base_fee)->0;
                 &&& added_after[id] == Some(place)
-                &&& unlocked_after == rest.insert(place, unlocked_after[place]) && *unlocked_after[place] == stored
+                &&& unlocked_after == rest.insert(place, unlocked_after[place]) && unlocked_after[place]@ == stored
             } else {
                 added_after[id] is None && unlocked_after == rest
             }
@@ -1612,20 +1609,20 @@ proof fn lemma_added_expiring<T>(
     let rest = if added.contains_key(id) && added[id] is Some { unlocked.remove(added[id]->0) } else { unlocked };
     assert(result.txs == model.txs.insert(key, stored) || result.txs == model.txs.remove(key));
     assert forall|place: Place| #[trigger] rest.contains_key(place) implies unlocked.contains_key(place) && rest[place] == unlocked[place]
-        && rest[place].tx.key != key && model.has(*unlocked[place]) by {
+        && rest[place]@.tx.key != key && model.has(unlocked[place]@) by {
         assert(unlocked.contains_key(place));
     }
-    assert forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place].tx.key != key implies rest.contains_key(
+    assert forall|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place]@.tx.key != key implies rest.contains_key(
         place,
     ) by {}
     assert forall|place: Place| #[trigger] rest.contains_key(place) implies unlocked_after.contains_key(place)
         && unlocked_after[place] == unlocked[place] by {
-        assert(model.txs.contains_key(unlocked[place].tx.key));
+        assert(model.txs.contains_key(unlocked[place]@.tx.key));
     }
     if result.txs.contains_key(key) {
         assert(unlocked_after.contains_key(place_in(stored, model.base_fee)->0));
     }
-    assert forall|place: Place| #[trigger] unlocked_after.contains_key(place) implies rest.contains_key(place) || *unlocked_after[place]
+    assert forall|place: Place| #[trigger] unlocked_after.contains_key(place) implies rest.contains_key(place) || unlocked_after[place]@
         == stored && result.txs.contains_key(key) && place_in(stored, model.base_fee) == Some(place) by {}
     assert forall|other: B256| #[trigger] result.txs.contains_key(TxKey::Expiring(other)) implies if added_after.contains_key(
         other,
@@ -1639,7 +1636,7 @@ proof fn lemma_added_expiring<T>(
         }
     }
     assert forall|other: B256| #[trigger] added_after.contains_key(other) && added_after[other]
-        is Some implies unlocked_after.contains_key(added_after[other]->0) && unlocked_after[added_after[other]->0].tx.key
+        is Some implies unlocked_after.contains_key(added_after[other]->0) && unlocked_after[added_after[other]->0]@.tx.key
         == TxKey::Expiring(other) by {
         if other != id {
             assert(added.contains_key(other));
@@ -1649,8 +1646,8 @@ proof fn lemma_added_expiring<T>(
     }
     assert forall|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() is Expiring && !added_after.contains_key(
         sorted[i].key()->Expiring_0,
-    ) implies result.has(*sorted[i].stored) by {
-        assert(model.has(*sorted[i].stored));
+    ) implies result.has(sorted[i].stored@) by {
+        assert(model.has(sorted[i].stored@));
     }
     assert forall|l: NonceId| #[trigger] lane_agrees(result, sorted, unlocked_after, lanes, l) by {
         assert(lane_agrees(model, sorted, unlocked, lanes, l));

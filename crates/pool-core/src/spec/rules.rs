@@ -10,7 +10,7 @@
 //! An operation gives the pool after it and what it returns. One that only reads gives just the
 //! latter, one that returns nothing just the pool.
 //!
-//! `T` is the transaction itself, which the rules never look at.
+//! Of a transaction, the rules only see what a [Tx] has. The real one implements [PoolTx].
 
 #[cfg(verus_keep_ghost)]
 use crate::spec::results::*;
@@ -42,9 +42,8 @@ pub enum TxKey {
     Expiring(B256),
 }
 
-/// What the pool knows about a transaction.
-#[derive(Debug)]
-pub struct Tx<T> {
+/// What the pool sees of a transaction.
+pub ghost struct Tx {
     pub key: TxKey,
     pub hash: B256,
     /// In-memory size in bytes.
@@ -56,12 +55,54 @@ pub struct Tx<T> {
     pub max_priority_fee: u128,
     /// The accounts that the transaction counts against. One listed twice counts once.
     pub authorities: [Option<Address>; 4],
-    pub payload: T,
 }
 
-#[derive(Debug)]
-pub struct PooledTx<T> {
-    pub tx: Tx<T>,
+/// A transaction that the pool can hold. It has to give the same each time, for as long as the pool
+/// has it.
+pub trait PoolTx: Sized {
+    /// What the rules see of it, written tx@.
+    spec fn view(&self) -> Tx;
+
+    fn key(&self) -> (key: TxKey)
+        ensures
+            key == self@.key,
+    ;
+
+    fn hash(&self) -> (hash: B256)
+        ensures
+            hash == self@.hash,
+    ;
+
+    fn size(&self) -> (size: u64)
+        ensures
+            size == self@.size,
+    ;
+
+    fn max_fee(&self) -> (max_fee: u128)
+        ensures
+            max_fee == self@.max_fee,
+    ;
+
+    fn max_priority_fee(&self) -> (max_priority_fee: u128)
+        ensures
+            max_priority_fee == self@.max_priority_fee,
+    ;
+
+    fn authorities(&self) -> (authorities: &[Option<Address>; 4])
+        ensures
+            *authorities == self@.authorities,
+    ;
+
+    /// Another handle to the same transaction.
+    fn share(&self) -> (shared: Self)
+        ensures
+            shared == *self,
+    ;
+}
+
+/// A transaction in the pool.
+pub ghost struct PooledTx {
+    pub tx: Tx,
     /// Counts up with each submission.
     pub id: u64,
 }
@@ -83,8 +124,8 @@ pub struct Limits {
     pub price_bump: u128,
 }
 
-pub ghost struct Pool<T> {
-    pub txs: Map<TxKey, PooledTx<T>>,
+pub ghost struct Pool {
+    pub txs: Map<TxKey, PooledTx>,
     /// The next nonce to execute, for each lane that has transactions.
     pub nonces: Map<NonceId, u64>,
     pub base_fee: u64,
@@ -94,7 +135,7 @@ pub ghost struct Pool<T> {
 
 // Pending and queued
 
-impl<T> Pool<T> {
+impl Pool {
     /// The pool has it, and no nonce is missing between the lane's next one and this transaction.
     pub open spec fn is_pending(self, key: TxKey) -> bool {
         self.txs.contains_key(key) && match key {
@@ -117,7 +158,7 @@ impl<T> Pool<T> {
 
 // Ranking
 
-impl<T> Tx<T> {
+impl Tx {
     /// The tip per gas a block at this base fee collects, or None if the transaction can't pay it.
     /// More than u64::MAX counts as that.
     pub open spec fn tip(self, base_fee: u64) -> Option<u64> {
@@ -131,9 +172,9 @@ impl<T> Tx<T> {
     }
 }
 
-impl<T> PooledTx<T> {
+impl PooledTx {
     /// It is evicted before the other one: it tips less, or the same and was submitted later.
-    pub open spec fn ranks_below(self, other: PooledTx<T>, base_fee: u64) -> bool {
+    pub open spec fn ranks_below(self, other: PooledTx, base_fee: u64) -> bool {
         let tip = self.tx.tip(base_fee);
         let other_tip = other.tx.tip(base_fee);
         if tip == other_tip {
@@ -144,7 +185,7 @@ impl<T> PooledTx<T> {
     }
 }
 
-impl<T> Pool<T> {
+impl Pool {
     pub open spec fn is_lowest(self, key: TxKey, keys: Set<TxKey>) -> bool {
         &&& keys.contains(key)
         &&& forall|other: TxKey| #[trigger] keys.contains(other) && other != key
@@ -159,8 +200,8 @@ impl<T> Pool<T> {
 
 // Putting in and taking out
 
-impl<T> Pool<T> {
-    pub open spec fn with(self, tx: Tx<T>) -> Self {
+impl Pool {
+    pub open spec fn with(self, tx: Tx) -> Self {
         Pool {
             txs: self.txs.insert(tx.key, PooledTx { tx, id: self.next_id }),
             next_id: (self.next_id + 1) as u64,
@@ -192,12 +233,12 @@ impl<T> Pool<T> {
         }.forget_empty_lanes()
     }
 
-    pub open spec fn txs_of(self, keys: Seq<TxKey>) -> Seq<PooledTx<T>> {
+    pub open spec fn txs_of(self, keys: Seq<TxKey>) -> Seq<PooledTx> {
         keys.map_values(|key: TxKey| self.txs[key])
     }
 
     /// The lane's transactions whose nonce satisfies the condition, in nonce order.
-    pub open spec fn lane_txs(self, lane: NonceId, condition: spec_fn(u64) -> bool) -> Seq<PooledTx<T>> {
+    pub open spec fn lane_txs(self, lane: NonceId, condition: spec_fn(u64) -> bool) -> Seq<PooledTx> {
         let nonces = self.txs.dom().filter_map(
             |key: TxKey|
                 match key {
@@ -211,8 +252,8 @@ impl<T> Pool<T> {
 
 // Looking up
 
-impl<T> Pool<T> {
-    pub open spec fn get(self, lane: NonceId, nonce: u64) -> Option<PooledTx<T>> {
+impl Pool {
+    pub open spec fn get(self, lane: NonceId, nonce: u64) -> Option<PooledTx> {
         self.txs.get(TxKey::Lane(lane, nonce))
     }
 
@@ -221,7 +262,7 @@ impl<T> Pool<T> {
     }
 
     /// No two transactions have the same hash, see is_consistent.
-    pub open spec fn get_by_hash(self, hash: B256) -> Option<PooledTx<T>> {
+    pub open spec fn get_by_hash(self, hash: B256) -> Option<PooledTx> {
         if self.has_hash(hash) {
             Some(self.txs[choose|key: TxKey| #[trigger] self.txs.contains_key(key) && self.txs[key].tx.hash == hash])
         } else {
@@ -234,12 +275,12 @@ impl<T> Pool<T> {
     }
 
     /// The lane's transactions from this nonce on.
-    pub open spec fn lane_from(self, lane: NonceId, nonce: u64) -> Seq<PooledTx<T>> {
+    pub open spec fn lane_from(self, lane: NonceId, nonce: u64) -> Seq<PooledTx> {
         self.lane_txs(lane, |n: u64| n >= nonce)
     }
 
     /// These transactions, lowest ranked first.
-    pub open spec fn sorted_by_rank(self, keys: Set<TxKey>) -> Seq<PooledTx<T>>
+    pub open spec fn sorted_by_rank(self, keys: Set<TxKey>) -> Seq<PooledTx>
         decreases keys.len(),
     {
         let lowest = self.lowest(keys);
@@ -251,7 +292,7 @@ impl<T> Pool<T> {
     }
 
     /// The pending transactions, or the queued ones, lowest ranked first.
-    pub open spec fn list(self, pending: bool) -> Seq<PooledTx<T>> {
+    pub open spec fn list(self, pending: bool) -> Seq<PooledTx> {
         self.sorted_by_rank(self.subpool(pending))
     }
 }
@@ -281,7 +322,7 @@ pub enum Reject {
     Full(Limit),
 }
 
-impl<T> Tx<T> {
+impl Tx {
     /// It counts against this account.
     pub open spec fn names(self, authority: Address) -> bool {
         self.authorities@.contains(Some(authority))
@@ -289,12 +330,12 @@ impl<T> Tx<T> {
 }
 
 /// The limits that adding the transaction can break.
-pub open spec fn limits_of<T>(tx: Tx<T>) -> Seq<Limit> {
+pub open spec fn limits_of(tx: Tx) -> Seq<Limit> {
     let authorities = tx.authorities@.filter_map(|slot: Option<Address>| slot);
     authorities.map_values(|authority: Address| Limit::Authority(authority)).push(Limit::Queued).push(Limit::Pending)
 }
 
-impl<T> Pool<T> {
+impl Pool {
     pub open spec fn named_by(self, authority: Address) -> Set<TxKey> {
         self.txs.dom().filter(|key: TxKey| self.txs[key].tx.names(authority))
     }
@@ -373,7 +414,7 @@ impl<T> Pool<T> {
 
     /// Enforce the limits that adding this transaction can break: those of its accounts, then the
     /// queued and the pending one. Fail at the first that would evict the transaction itself.
-    pub open spec fn enforce_for(self, new: Tx<T>) -> Result<(Self, Seq<TxKey>), Reject> {
+    pub open spec fn enforce_for(self, new: Tx) -> Result<(Self, Seq<TxKey>), Reject> {
         limits_of(new).fold_left(
             Ok((self, seq![])),
             |acc: Result<(Self, Seq<TxKey>), Reject>, limit: Limit|
@@ -389,7 +430,7 @@ impl<T> Pool<T> {
 
     /// Enforce the limits that taking transactions out or a new nonce can break. No account gets more
     /// transactions from that, so every other limit still holds.
-    pub open spec fn enforce_subpools(self) -> (Self, Seq<PooledTx<T>>) {
+    pub open spec fn enforce_subpools(self) -> (Self, Seq<PooledTx>) {
         let (within, queued) = self.enforce(Limit::Queued);
         let (after, pending) = within.enforce(Limit::Pending);
         (after, self.txs_of(queued + pending))
@@ -398,13 +439,13 @@ impl<T> Pool<T> {
 
 // What holds after every operation
 
-pub open spec fn is_within_limits<T>(pool: Pool<T>) -> bool {
+pub open spec fn is_within_limits(pool: Pool) -> bool {
     forall|limit: Limit| !#[trigger] pool.is_over(limit)
 }
 
 /// Each transaction is under its own key, no two have the same id or hash, exactly the lanes with
 /// transactions have a nonce, and none has a transaction below it.
-pub open spec fn is_consistent<T>(pool: Pool<T>) -> bool {
+pub open spec fn is_consistent(pool: Pool) -> bool {
     &&& forall|key: TxKey| #[trigger] pool.txs.contains_key(key) ==> pool.txs[key].tx.key == key && pool.txs[key].id
         < pool.next_id
     &&& forall|a: TxKey, b: TxKey| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
@@ -418,13 +459,13 @@ pub open spec fn is_consistent<T>(pool: Pool<T>) -> bool {
 }
 
 /// This holds after every operation: every limit does, and the maps fit together.
-pub open spec fn is_valid<T>(pool: Pool<T>) -> bool {
+pub open spec fn is_valid(pool: Pool) -> bool {
     is_consistent(pool) && is_within_limits(pool)
 }
 
 // Adding
 
-impl<T> Pool<T> {
+impl Pool {
     pub open spec fn new(limits: Limits) -> Self {
         Pool { txs: Map::empty(), nonces: Map::empty(), base_fee: 0, next_id: 0, limits }
     }
@@ -436,7 +477,7 @@ impl<T> Pool<T> {
     }
 
     /// It doesn't raise both fees enough to replace the other transaction.
-    pub open spec fn is_underpriced(self, tx: Tx<T>, replaced: Tx<T>) -> bool {
+    pub open spec fn is_underpriced(self, tx: Tx, replaced: Tx) -> bool {
         ||| tx.max_fee < self.bumped(replaced.max_fee)
         ||| tx.max_priority_fee < self.bumped(replaced.max_priority_fee)
     }
@@ -445,7 +486,7 @@ impl<T> Pool<T> {
     /// limits are. state_nonce is the lane's next nonce in the state the transaction was validated
     /// against, and means nothing for an expiring nonce. That state can't be older than what the
     /// pool was last updated to, so the lane continues from it, as in an update.
-    pub open spec fn admit(self, tx: Tx<T>, state_nonce: u64) -> Result<Self, Reject> {
+    pub open spec fn admit(self, tx: Tx, state_nonce: u64) -> Result<Self, Reject> {
         if self.has_hash(tx.hash) || tx.key is Expiring && self.txs.contains_key(tx.key) {
             Err(Reject::AlreadyImported)
         } else if tx.key matches TxKey::Lane(_, nonce) && nonce < state_nonce {
@@ -464,7 +505,7 @@ impl<T> Pool<T> {
 
     /// Admit the transaction, then enforce every limit it can break. If that would evict the
     /// transaction itself, it is rejected and the pool stays as it was.
-    pub open spec fn add(self, tx: Tx<T>, state_nonce: u64) -> (Self, Result<AddedView<T>, Reject>) {
+    pub open spec fn add(self, tx: Tx, state_nonce: u64) -> (Self, Result<AddedView, Reject>) {
         match self.admit(tx, state_nonce) {
             Err(reject) => (self, Err(reject)),
             Ok(admitted) => match admitted.enforce_for(tx) {
@@ -506,13 +547,13 @@ pub enum Change {
     Executed(B256),
 }
 
-impl<T> Pool<T> {
+impl Pool {
     /// Take out what a block executed or outdated, change by change, which can queue or promote others.
     /// Then enforce the limits again.
-    pub open spec fn update(self, changes: Seq<Change>) -> (Self, UpdatedView<T>) {
+    pub open spec fn update(self, changes: Seq<Change>) -> (Self, UpdatedView) {
         let (applied, updated) = changes.fold_left(
             (self, UpdatedView { mined: seq![], promoted: seq![], evicted: seq![] }),
-            |acc: (Self, UpdatedView<T>), change: Change|
+            |acc: (Self, UpdatedView), change: Change|
                 {
                     let (pool, updated) = acc;
                     match change {
@@ -544,14 +585,14 @@ impl<T> Pool<T> {
 
 // Other changes
 
-impl<T> Pool<T> {
+impl Pool {
     /// Take out the transactions with these hashes, in this order, which queues the ones after them
     /// in their lanes. A hash the pool doesn't have changes nothing. Then enforce the limits again,
     /// only now, so that nothing makes room for a transaction that is about to leave too.
-    pub open spec fn remove(self, hashes: Seq<B256>) -> (Self, RemovedView<T>) {
+    pub open spec fn remove(self, hashes: Seq<B256>) -> (Self, RemovedView) {
         let (kept, removed) = hashes.fold_left(
             (self, seq![]),
-            |acc: (Self, Seq<PooledTx<T>>), hash: B256|
+            |acc: (Self, Seq<PooledTx>), hash: B256|
                 {
                     let (pool, removed) = acc;
                     match pool.get_by_hash(hash) {
@@ -573,8 +614,8 @@ impl<T> Pool<T> {
 
 /// What a block builder can still take. It starts as the pool's pending transactions, and what
 /// becomes pending later can be added.
-pub ghost struct Candidates<T> {
-    pub txs: Map<TxKey, PooledTx<T>>,
+pub ghost struct Candidates {
+    pub txs: Map<TxKey, PooledTx>,
     /// The next nonce to take, for each lane that isn't skipped.
     pub nonces: Map<NonceId, u64>,
     /// The lanes that were taken from, skipped or added to. They keep their nonce here, whatever
@@ -585,9 +626,9 @@ pub ghost struct Candidates<T> {
     pub last_tip: Option<u64>,
 }
 
-impl<T> Pool<T> {
+impl Pool {
     /// The pending transactions that pay this base fee.
-    pub open spec fn best(self, base_fee: u64) -> Candidates<T> {
+    pub open spec fn best(self, base_fee: u64) -> Candidates {
         Candidates {
             txs: self.txs.filter_keys(
                 |key: TxKey| self.is_pending(key) && self.txs[key].tx.tip(base_fee) is Some,
@@ -600,7 +641,7 @@ impl<T> Pool<T> {
     }
 }
 
-impl<T> Candidates<T> {
+impl Candidates {
     /// It can be taken now: its lane has no earlier transaction left to take, or it has no lane.
     pub open spec fn is_ready(self, key: TxKey) -> bool {
         self.txs.contains_key(key) && match key {
@@ -639,7 +680,7 @@ impl<T> Candidates<T> {
     }
 
     /// Take the best one, if any is ready. There is only one best, see has_one_best.
-    pub open spec fn next(self) -> (Self, Option<PooledTx<T>>) {
+    pub open spec fn next(self) -> (Self, Option<PooledTx>) {
         if exists|key: TxKey| self.is_ready(key) {
             let best = choose|key: TxKey| self.is_best(key);
             (self.take(best), Some(self.txs[best]))
@@ -651,7 +692,7 @@ impl<T> Candidates<T> {
     /// Add a transaction that became pending, in place of the one it replaced. pool_nonce is its
     /// lane's next nonce in the pool. One that could be taken now but tips more than the last one
     /// taken came too late: the block stays in order without it.
-    pub open spec fn add(self, stored: PooledTx<T>, pool_nonce: u64) -> Self {
+    pub open spec fn add(self, stored: PooledTx, pool_nonce: u64) -> Self {
         let known = match stored.tx.key {
             TxKey::Lane(lane, _) if !self.touched.contains(lane) => self.set_nonce(lane, pool_nonce),
             _ => self,

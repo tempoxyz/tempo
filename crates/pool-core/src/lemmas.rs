@@ -2,29 +2,28 @@
 
 use crate::spec::{properties::*, *};
 use alloy_primitives::{Address, B256};
-use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
 
-pub open spec fn keys_of<T>(txs: Seq<Arc<PooledTx<T>>>) -> Seq<TxKey> {
-    txs.map_values(|stored: Arc<PooledTx<T>>| stored.tx.key)
+pub open spec fn keys_of<T: PoolTx>(txs: Seq<Stored<T>>) -> Seq<TxKey> {
+    txs.map_values(|stored: Stored<T>| stored@.tx.key)
 }
 
-pub open spec fn contents<T>(txs: Seq<Arc<PooledTx<T>>>) -> Seq<PooledTx<T>> {
-    txs.map_values(|stored: Arc<PooledTx<T>>| *stored)
+pub open spec fn contents<T: PoolTx>(txs: Seq<Stored<T>>) -> Seq<PooledTx> {
+    txs.map_values(|stored: Stored<T>| stored@)
 }
 
-pub proof fn lemma_contents<T>(txs: &Vec<Arc<PooledTx<T>>>)
+pub proof fn lemma_contents<T: PoolTx>(txs: &Vec<Stored<T>>)
     ensures
         txs.deep_view() == contents(txs@),
 {
     assert(txs.deep_view() =~= contents(txs@));
 }
 
-pub proof fn lemma_txs_of<T>(pool: Pool<T>, txs: Seq<Arc<PooledTx<T>>>)
+pub proof fn lemma_txs_of<T: PoolTx>(pool: Pool, txs: Seq<Stored<T>>)
     requires
-        forall|i: int| 0 <= i < txs.len() ==> pool.has(*#[trigger] txs[i]),
+        forall|i: int| 0 <= i < txs.len() ==> pool.has((#[trigger] txs[i])@),
     ensures
         contents(txs) == pool.txs_of(keys_of(txs)),
 {
@@ -32,7 +31,7 @@ pub proof fn lemma_txs_of<T>(pool: Pool<T>, txs: Seq<Arc<PooledTx<T>>>)
 }
 
 /// What the indexes guarantee: all of is_consistent but which nonces the lanes have.
-pub open spec fn is_linked<T>(pool: Pool<T>) -> bool {
+pub open spec fn is_linked(pool: Pool) -> bool {
     &&& forall|key: TxKey| #[trigger] pool.txs.contains_key(key) ==> pool.txs[key].tx.key == key && pool.txs[key].id
         < pool.next_id
     &&& forall|a: TxKey, b: TxKey| #[trigger] pool.txs.contains_key(a) && #[trigger] pool.txs.contains_key(b)
@@ -44,13 +43,13 @@ pub open spec fn is_linked<T>(pool: Pool<T>) -> bool {
 }
 
 /// Every lane that has a nonce has a transaction.
-pub open spec fn has_no_empty_lane<T>(pool: Pool<T>) -> bool {
+pub open spec fn has_no_empty_lane(pool: Pool) -> bool {
     forall|lane: NonceId| #[trigger] pool.nonces.contains_key(lane) ==> exists|nonce: u64| #[trigger]
         pool.txs.contains_key(TxKey::Lane(lane, nonce))
 }
 
 /// A nonce that no transaction of the lane is below is all that changes.
-pub proof fn lemma_none_outdated<T>(before: Pool<T>, pool: Pool<T>, lane: NonceId, next: u64)
+pub proof fn lemma_none_outdated(before: Pool, pool: Pool, lane: NonceId, next: u64)
     requires
         has_no_empty_lane(before),
         forall|key: TxKey| #[trigger] before.txs.contains_key(key) ==> pool.txs.contains_key(key),
@@ -83,13 +82,13 @@ pub proof fn lemma_none_outdated<T>(before: Pool<T>, pool: Pool<T>, lane: NonceI
 }
 
 /// All of these but the outdated ones of a lane.
-pub open spec fn is_without_outdated<T>(before: Pool<T>, after: Pool<T>, lane: NonceId, next: u64) -> bool {
+pub open spec fn is_without_outdated(before: Pool, after: Pool, lane: NonceId, next: u64) -> bool {
     &&& forall|key: TxKey| #[trigger] after.txs.contains_key(key) <==> before.txs.contains_key(key)
         && !(key matches TxKey::Lane(l, nonce) && l == lane && nonce < next)
     &&& forall|key: TxKey| #[trigger] after.txs.contains_key(key) ==> after.txs[key] == before.txs[key]
 }
 
-pub proof fn lemma_with_nonce_consistent<T>(pool: Pool<T>, lane: NonceId, next: u64)
+pub proof fn lemma_with_nonce_consistent(pool: Pool, lane: NonceId, next: u64)
     requires
         is_linked(pool),
         forall|l: NonceId, nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(l, nonce)) && l != lane
@@ -101,8 +100,8 @@ pub proof fn lemma_with_nonce_consistent<T>(pool: Pool<T>, lane: NonceId, next: 
 {
 }
 
-pub open spec fn nonces_of<T>(listed: Seq<Arc<PooledTx<T>>>) -> Seq<u64> {
-    listed.map_values(|stored: Arc<PooledTx<T>>| stored.tx.key->Lane_1)
+pub open spec fn nonces_of<T: PoolTx>(listed: Seq<Stored<T>>) -> Seq<u64> {
+    listed.map_values(|stored: Stored<T>| stored@.tx.key->Lane_1)
 }
 
 /// The values of these keys added up.
@@ -137,7 +136,7 @@ pub proof fn lemma_fold_is_sum<K>(keys: Set<K>, value: spec_fn(K) -> nat)
     }
 }
 
-pub proof fn lemma_subpool_size<T>(pool: Pool<T>, pending: bool)
+pub proof fn lemma_subpool_size(pool: Pool, pending: bool)
     ensures
         pool.subpool_size(pending) == sum(pool.subpool(pending), |key: TxKey| pool.txs[key].tx.size as nat),
 {
@@ -214,7 +213,7 @@ pub proof fn lemma_sum_bound<K>(keys: Set<K>, value: spec_fn(K) -> nat, bound: n
 }
 
 /// The transaction picked for eviction is the lowest ranked, or the last one of its lane.
-pub proof fn lemma_victim<T>(pool: Pool<T>, limit: Limit, lowest: TxKey)
+pub proof fn lemma_victim(pool: Pool, limit: Limit, lowest: TxKey)
     requires
         pool.is_lowest(lowest, pool.evictable(limit)),
     ensures
@@ -227,7 +226,7 @@ pub proof fn lemma_victim<T>(pool: Pool<T>, limit: Limit, lowest: TxKey)
 }
 
 /// The last pending transaction of a lane is one, if the lane has any.
-pub proof fn lemma_last_pending<T>(pool: Pool<T>, key: TxKey)
+pub proof fn lemma_last_pending(pool: Pool, key: TxKey)
     requires
         pool.subpool(true).contains(key),
     ensures
@@ -242,7 +241,7 @@ pub proof fn lemma_last_pending<T>(pool: Pool<T>, key: TxKey)
     }
 }
 
-pub proof fn lemma_is_last_pending<T>(pool: Pool<T>, key: TxKey, last: u64)
+pub proof fn lemma_is_last_pending(pool: Pool, key: TxKey, last: u64)
     requires
         key is Lane,
         pool.subpool(true).contains(key),
@@ -254,7 +253,7 @@ pub proof fn lemma_is_last_pending<T>(pool: Pool<T>, key: TxKey, last: u64)
 }
 
 /// There is a transaction to evict as long as the pool is over a limit.
-pub proof fn has_victim<T>(pool: Pool<T>, limit: Limit)
+pub proof fn has_victim(pool: Pool, limit: Limit)
     requires
         is_linked(pool),
         pool.is_over(limit),
@@ -277,7 +276,7 @@ pub proof fn has_victim<T>(pool: Pool<T>, limit: Limit)
 }
 
 /// Evicting the victim of one limit adds to none.
-pub proof fn lemma_evicted<T>(pool: Pool<T>, limit: Limit, other: Limit)
+pub proof fn lemma_evicted(pool: Pool, limit: Limit, other: Limit)
     requires
         is_consistent(pool),
         pool.is_over(limit),
@@ -307,7 +306,7 @@ pub proof fn lemma_evicted<T>(pool: Pool<T>, limit: Limit, other: Limit)
     lemma_sum_same(counted.remove(victim), size, |key: TxKey| after.txs[key].tx.size as nat);
 }
 
-pub proof fn lemma_enforce_within<T>(pool: Pool<T>, limit: Limit)
+pub proof fn lemma_enforce_within(pool: Pool, limit: Limit)
     ensures
         pool.enforce(limit).0.txs.submap_of(pool.txs),
     decreases pool.txs.len(),
@@ -320,7 +319,7 @@ pub proof fn lemma_enforce_within<T>(pool: Pool<T>, limit: Limit)
     }
 }
 
-pub proof fn lemma_enforce_all_step<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey, i: int)
+pub proof fn lemma_enforce_all_step(pool: Pool, limits: Seq<Limit>, new: TxKey, i: int)
     requires
         0 <= i < limits.len(),
     ensures
@@ -341,7 +340,7 @@ pub proof fn lemma_enforce_all_step<T>(pool: Pool<T>, limits: Seq<Limit>, new: T
 }
 
 /// If one of the first limits rejects the new transaction, the rest doesn't change that.
-pub proof fn lemma_enforce_all_fails<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey, i: int)
+pub proof fn lemma_enforce_all_fails(pool: Pool, limits: Seq<Limit>, new: TxKey, i: int)
     requires
         0 <= i <= limits.len(),
         pool.enforce_all(limits.take(i), new) is Err,
@@ -358,7 +357,7 @@ pub proof fn lemma_enforce_all_fails<T>(pool: Pool<T>, limits: Seq<Limit>, new: 
 }
 
 /// Taking transactions out only ever breaks the limits of the subpools.
-pub proof fn lemma_enforce_both<T>(before: Pool<T>, after: Pool<T>)
+pub proof fn lemma_enforce_both(before: Pool, after: Pool)
     requires
         is_within_limits(before),
         after.txs.submap_of(before.txs),
@@ -386,11 +385,11 @@ pub proof fn lemma_enforce_both<T>(before: Pool<T>, after: Pool<T>)
 }
 
 /// Only these limits can be exceeded.
-pub open spec fn is_within_others<T>(pool: Pool<T>, limits: Seq<Limit>) -> bool {
+pub open spec fn is_within_others(pool: Pool, limits: Seq<Limit>) -> bool {
     forall|limit: Limit| #[trigger] pool.is_over(limit) ==> limits.contains(limit)
 }
 
-pub proof fn lemma_enforce_all<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey, i: int)
+pub proof fn lemma_enforce_all(pool: Pool, limits: Seq<Limit>, new: TxKey, i: int)
     requires
         is_consistent(pool),
         is_within_others(pool, limits),
@@ -420,8 +419,8 @@ pub proof fn lemma_enforce_all<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey,
     }
 }
 
-pub proof fn lemma_lowest<T>(
-    pool: Pool<T>,
+pub proof fn lemma_lowest(
+    pool: Pool,
     keys: Set<TxKey>,
 ) -> (lowest: TxKey)
     requires
@@ -454,7 +453,7 @@ pub proof fn lemma_lowest<T>(
     }
 }
 
-pub proof fn lemma_last<T>(pool: Pool<T>, lane: NonceId, nonce: u64) -> (last: u64)
+pub proof fn lemma_last(pool: Pool, lane: NonceId, nonce: u64) -> (last: u64)
     requires
         pool.subpool(true).contains(TxKey::Lane(lane, nonce)),
     ensures
@@ -469,7 +468,7 @@ pub proof fn lemma_last<T>(pool: Pool<T>, lane: NonceId, nonce: u64) -> (last: u
     }
 }
 
-pub proof fn lemma_strands_nothing<T>(pool: Pool<T>, gone: TxKey, key: TxKey)
+pub proof fn lemma_strands_nothing(pool: Pool, gone: TxKey, key: TxKey)
     requires
         is_consistent(pool),
         pool.txs.contains_key(gone),
@@ -508,7 +507,7 @@ pub proof fn lemma_strands_nothing<T>(pool: Pool<T>, gone: TxKey, key: TxKey)
     }
 }
 
-pub proof fn lemma_without_consistent<T>(pool: Pool<T>, key: TxKey)
+pub proof fn lemma_without_consistent(pool: Pool, key: TxKey)
     requires
         is_consistent(pool),
     ensures
@@ -518,7 +517,7 @@ pub proof fn lemma_without_consistent<T>(pool: Pool<T>, key: TxKey)
 }
 
 /// How many limits come before that of this slot, where the subpools are slots 4 and 5.
-pub open spec fn slots_before<T>(tx: Tx<T>, slot: int) -> int
+pub open spec fn slots_before(tx: Tx, slot: int) -> int
     decreases slot,
 {
     if slot <= 0 {
@@ -528,7 +527,7 @@ pub open spec fn slots_before<T>(tx: Tx<T>, slot: int) -> int
     }
 }
 
-pub proof fn lemma_limits_of<T>(tx: Tx<T>)
+pub proof fn lemma_limits_of(tx: Tx)
     ensures
         limits_of(tx).len() == slots_before(tx, 6),
         forall|i: int| 0 <= i < 6 ==> 0 <= #[trigger] slots_before(tx, i) <= limits_of(tx).len(),
@@ -552,7 +551,7 @@ pub proof fn lemma_limits_of<T>(tx: Tx<T>)
     assert(slots.take(4) =~= slots);
 }
 
-pub proof fn lemma_admitted<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
+pub proof fn lemma_admitted(pool: Pool, tx: Tx, state_nonce: u64)
     requires
         is_consistent(pool),
         is_within_limits(pool),
@@ -602,7 +601,7 @@ pub proof fn lemma_admitted<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
     }
 }
 
-pub proof fn lemma_all_applied<T>(pool: Pool<T>, changes: Seq<Change>)
+pub proof fn lemma_all_applied(pool: Pool, changes: Seq<Change>)
     requires
         is_consistent(pool),
     ensures
@@ -627,7 +626,7 @@ pub proof fn lemma_all_applied<T>(pool: Pool<T>, changes: Seq<Change>)
     }
 }
 
-impl<T> Pool<T> {
+impl Pool {
     /// enforce_for with a list of limits, to reason about the first few.
     pub open spec fn enforce_all(self, limits: Seq<Limit>, new: TxKey) -> Result<(Self, Seq<TxKey>), Reject> {
         limits.fold_left(
@@ -644,7 +643,7 @@ impl<T> Pool<T> {
     }
 
     /// The pool has this transaction under its key.
-    pub open spec fn has(self, stored: PooledTx<T>) -> bool {
+    pub open spec fn has(self, stored: PooledTx) -> bool {
         self.txs.contains_key(stored.tx.key) && self.txs[stored.tx.key] == stored
     }
 
@@ -660,15 +659,15 @@ impl<T> Pool<T> {
     }
 }
 
-impl<T> Candidates<T> {
-    pub open spec fn has(self, stored: PooledTx<T>) -> bool {
+impl Candidates {
+    pub open spec fn has(self, stored: PooledTx) -> bool {
         self.txs.contains_key(stored.tx.key) && self.txs[stored.tx.key] == stored
     }
 }
 
-impl<T> Pool<T> {
+impl Pool {
     /// What update does for one change.
-    pub open spec fn apply(self, change: Change) -> (Self, UpdatedView<T>) {
+    pub open spec fn apply(self, change: Change) -> (Self, UpdatedView) {
         match change {
             Change::Nonce(lane, next) => {
                 let after = self.with_nonce(lane, next);
@@ -691,10 +690,10 @@ impl<T> Pool<T> {
 }
 
 /// The pool while update applies these changes, and what they did.
-pub open spec fn with_changes<T>(pool: Pool<T>, changes: Seq<Change>) -> (Pool<T>, UpdatedView<T>) {
+pub open spec fn with_changes(pool: Pool, changes: Seq<Change>) -> (Pool, UpdatedView) {
     changes.fold_left(
         (pool, UpdatedView { mined: seq![], promoted: seq![], evicted: seq![] }),
-        |acc: (Pool<T>, UpdatedView<T>), change: Change|
+        |acc: (Pool, UpdatedView), change: Change|
             {
                 let (pool, updated) = acc;
                 match change {
@@ -721,7 +720,7 @@ pub open spec fn with_changes<T>(pool: Pool<T>, changes: Seq<Change>) -> (Pool<T
     )
 }
 
-pub proof fn lemma_change<T>(pool: Pool<T>, changes: Seq<Change>)
+pub proof fn lemma_change(pool: Pool, changes: Seq<Change>)
     requires
         changes.len() > 0,
     ensures
@@ -742,10 +741,10 @@ pub proof fn lemma_change<T>(pool: Pool<T>, changes: Seq<Change>)
 }
 
 /// The pool while remove takes out these transactions, and those it took out.
-pub open spec fn without_hashes<T>(pool: Pool<T>, hashes: Seq<B256>) -> (Pool<T>, Seq<PooledTx<T>>) {
+pub open spec fn without_hashes(pool: Pool, hashes: Seq<B256>) -> (Pool, Seq<PooledTx>) {
     hashes.fold_left(
         (pool, seq![]),
-        |acc: (Pool<T>, Seq<PooledTx<T>>), hash: B256|
+        |acc: (Pool, Seq<PooledTx>), hash: B256|
             {
                 let (pool, removed) = acc;
                 match pool.get_by_hash(hash) {
@@ -756,7 +755,7 @@ pub open spec fn without_hashes<T>(pool: Pool<T>, hashes: Seq<B256>) -> (Pool<T>
     )
 }
 
-pub proof fn lemma_all_removed<T>(pool: Pool<T>, hashes: Seq<B256>)
+pub proof fn lemma_all_removed(pool: Pool, hashes: Seq<B256>)
     requires
         is_consistent(pool),
     ensures
@@ -798,7 +797,7 @@ pub proof fn lemma_prefix_contains<Address>(authorities: Seq<Option<Address>>, i
 }
 
 /// A replacement by a transaction that is no larger and names no one else keeps every limit.
-pub proof fn lemma_smaller<T>(pool: Pool<T>, after: Pool<T>, key: TxKey)
+pub proof fn lemma_smaller(pool: Pool, after: Pool, key: TxKey)
     requires
         is_within_limits(pool),
         pool.txs.contains_key(key),
@@ -846,7 +845,7 @@ proof fn lemma_sum_le<K>(keys: Set<K>, a: spec_fn(K) -> nat, b: spec_fn(K) -> na
 }
 
 /// Enforcing limits that hold changes nothing.
-pub proof fn lemma_none_over<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey)
+pub proof fn lemma_none_over(pool: Pool, limits: Seq<Limit>, new: TxKey)
     requires
         is_within_limits(pool),
         pool.txs.contains_key(new),
@@ -875,13 +874,13 @@ proof fn lemma_submap<K, V>(a: Map<K, V>, b: Map<K, V>, c: Map<K, V>)
 }
 
 /// The new transaction was the victim when the limit rejected it.
-pub proof fn lemma_rejected<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey, i: int, limit: Limit)
+pub proof fn lemma_rejected(pool: Pool, limits: Seq<Limit>, new: TxKey, i: int, limit: Limit)
     requires
         0 <= i <= limits.len(),
         pool.txs.contains_key(new),
-        pool.enforce_all(limits.take(i), new) == Err::<(Pool<T>, Seq<TxKey>), _>(Reject::Full(limit)),
+        pool.enforce_all(limits.take(i), new) == Err::<(Pool, Seq<TxKey>), _>(Reject::Full(limit)),
     ensures
-        exists|during: Pool<T>| during.txs.submap_of(pool.txs) && during.is_over(limit) && #[trigger] during.victim(limit)
+        exists|during: Pool| during.txs.submap_of(pool.txs) && during.is_over(limit) && #[trigger] during.victim(limit)
             == new,
     decreases i,
 {
@@ -900,7 +899,7 @@ pub proof fn lemma_rejected<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey, i:
     }
 }
 
-proof fn lemma_enforce_all_within<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxKey, i: int)
+proof fn lemma_enforce_all_within(pool: Pool, limits: Seq<Limit>, new: TxKey, i: int)
     requires
         0 <= i <= limits.len(),
         pool.txs.contains_key(new),
@@ -920,7 +919,7 @@ proof fn lemma_enforce_all_within<T>(pool: Pool<T>, limits: Seq<Limit>, new: TxK
     }
 }
 
-proof fn lemma_evicts<T>(pool: Pool<T>, limit: Limit, key: TxKey) -> (during: Pool<T>)
+proof fn lemma_evicts(pool: Pool, limit: Limit, key: TxKey) -> (during: Pool)
     requires
         pool.txs.contains_key(key),
         !pool.enforce(limit).0.txs.contains_key(key),
@@ -993,7 +992,7 @@ proof fn lemma_same_increasing(a: Seq<u64>, b: Seq<u64>)
 }
 
 /// A list of these transactions in nonce order is the one the rules define.
-pub proof fn lemma_lane_txs<T>(pool: Pool<T>, lane: NonceId, condition: spec_fn(u64) -> bool, listed: Seq<PooledTx<T>>, nonces: Seq<u64>)
+pub proof fn lemma_lane_txs(pool: Pool, lane: NonceId, condition: spec_fn(u64) -> bool, listed: Seq<PooledTx>, nonces: Seq<u64>)
     requires
         is_increasing(nonces),
         listed.len() == nonces.len(),
@@ -1007,7 +1006,7 @@ pub proof fn lemma_lane_txs<T>(pool: Pool<T>, lane: NonceId, condition: spec_fn(
     assert(listed =~= pool.lane_txs(lane, condition));
 }
 
-pub proof fn lemma_same_lane<T>(a: Pool<T>, b: Pool<T>, lane: NonceId, of_a: spec_fn(u64) -> bool, of_b: spec_fn(u64) -> bool)
+pub proof fn lemma_same_lane(a: Pool, b: Pool, lane: NonceId, of_a: spec_fn(u64) -> bool, of_b: spec_fn(u64) -> bool)
     requires
         a.txs == b.txs,
         forall|n: u64| #[trigger] a.txs.contains_key(TxKey::Lane(lane, n)) ==> of_a(n) == of_b(n),
@@ -1019,7 +1018,7 @@ pub proof fn lemma_same_lane<T>(a: Pool<T>, b: Pool<T>, lane: NonceId, of_a: spe
 }
 
 /// Where the lane has the same transactions for the conditions, it has the same list.
-pub proof fn lemma_same_in_lane<T>(a: Pool<T>, b: Pool<T>, lane: NonceId, condition: spec_fn(u64) -> bool)
+pub proof fn lemma_same_in_lane(a: Pool, b: Pool, lane: NonceId, condition: spec_fn(u64) -> bool)
     requires
         forall|n: u64| condition(n) ==> #[trigger] a.txs.contains_key(TxKey::Lane(lane, n)) == b.txs.contains_key(TxKey::Lane(lane, n)),
         forall|n: u64| condition(n) && #[trigger] a.txs.contains_key(TxKey::Lane(lane, n)) ==> a.txs[TxKey::Lane(lane, n)]
@@ -1056,7 +1055,7 @@ proof fn lemma_set_filter_map<A, B>(set: Set<A>, f: spec_fn(A) -> Option<B>, b: 
 }
 
 /// The nonces of the lane's transactions that the rules list.
-pub proof fn lemma_listed_nonces<T>(pool: Pool<T>, lane: NonceId, condition: spec_fn(u64) -> bool) -> (nonces: Seq<u64>)
+pub proof fn lemma_listed_nonces(pool: Pool, lane: NonceId, condition: spec_fn(u64) -> bool) -> (nonces: Seq<u64>)
     ensures
         is_increasing(nonces),
         nonces.len() == pool.lane_txs(lane, condition).len(),
@@ -1100,9 +1099,9 @@ pub proof fn lemma_listed_nonces<T>(pool: Pool<T>, lane: NonceId, condition: spe
 }
 
 /// Without the first ones, which are outdated, the list is that of the pool without them.
-pub proof fn lemma_listed_after<T>(
-    before: Pool<T>,
-    after: Pool<T>,
+pub proof fn lemma_listed_after(
+    before: Pool,
+    after: Pool,
     lane: NonceId,
     next: u64,
     first: spec_fn(u64) -> bool,
@@ -1155,7 +1154,7 @@ pub proof fn lemma_listed_after<T>(
 }
 
 /// A list of these transactions in the order of their ranks is the one the rules define.
-pub proof fn lemma_ranked<T>(pool: Pool<T>, keys: Set<TxKey>, listed: Seq<TxKey>)
+pub proof fn lemma_ranked(pool: Pool, keys: Set<TxKey>, listed: Seq<TxKey>)
     requires
         forall|key: TxKey| #[trigger] keys.contains(key) <==> listed.contains(key),
         forall|i: int, j: int| 0 <= i < j < listed.len() ==> listed[i] != listed[j] && pool.txs[#[trigger] listed[i]].ranks_below(pool.txs[#[trigger] listed[j]], pool.base_fee),
@@ -1204,7 +1203,7 @@ pub proof fn lemma_ranked<T>(pool: Pool<T>, keys: Set<TxKey>, listed: Seq<TxKey>
 }
 
 /// There is a best one among ready transactions with different ids.
-pub proof fn lemma_highest<T>(candidates: Candidates<T>, keys: Set<TxKey>) -> (highest: TxKey)
+pub proof fn lemma_highest(candidates: Candidates, keys: Set<TxKey>) -> (highest: TxKey)
     requires
         keys.len() > 0,
         forall|a: TxKey, b: TxKey| #[trigger] keys.contains(a) && #[trigger] keys.contains(b) && a != b
@@ -1235,7 +1234,7 @@ pub proof fn lemma_highest<T>(candidates: Candidates<T>, keys: Set<TxKey>) -> (h
     }
 }
 
-pub proof fn lemma_next<T>(candidates: Candidates<T>, key: TxKey)
+pub proof fn lemma_next(candidates: Candidates, key: TxKey)
     requires
         candidates.is_best(key),
     ensures
@@ -1248,11 +1247,11 @@ pub proof fn lemma_next<T>(candidates: Candidates<T>, key: TxKey)
 
 // Every operation keeps the pool valid
 
-pub proof fn new_is_valid<T>(limits: Limits)
+pub proof fn new_is_valid(limits: Limits)
     ensures
-        is_valid(Pool::<T>::new(limits)),
+        is_valid(Pool::new(limits)),
 {
-    let pool = Pool::<T>::new(limits);
+    let pool = Pool::new(limits);
     lemma_subpool_size(pool, true);
     lemma_subpool_size(pool, false);
     assert(pool.subpool(true) =~= Set::empty());
@@ -1262,7 +1261,7 @@ pub proof fn new_is_valid<T>(limits: Limits)
     }
 }
 
-pub proof fn add_keeps_valid<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
+pub proof fn add_keeps_valid(pool: Pool, tx: Tx, state_nonce: u64)
     requires
         is_valid(pool),
     ensures
@@ -1277,7 +1276,7 @@ pub proof fn add_keeps_valid<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64)
     }
 }
 
-pub proof fn update_keeps_valid<T>(pool: Pool<T>, changes: Seq<Change>)
+pub proof fn update_keeps_valid(pool: Pool, changes: Seq<Change>)
     requires
         is_valid(pool),
     ensures
@@ -1288,7 +1287,7 @@ pub proof fn update_keeps_valid<T>(pool: Pool<T>, changes: Seq<Change>)
     lemma_enforce_both(pool, after);
 }
 
-pub proof fn remove_keeps_valid<T>(pool: Pool<T>, hashes: Seq<B256>)
+pub proof fn remove_keeps_valid(pool: Pool, hashes: Seq<B256>)
     requires
         is_valid(pool),
     ensures
@@ -1299,7 +1298,7 @@ pub proof fn remove_keeps_valid<T>(pool: Pool<T>, hashes: Seq<B256>)
     lemma_enforce_both(pool, after);
 }
 
-pub proof fn set_base_fee_keeps_valid<T>(pool: Pool<T>, base_fee: u64)
+pub proof fn set_base_fee_keeps_valid(pool: Pool, base_fee: u64)
     requires
         is_valid(pool),
     ensures

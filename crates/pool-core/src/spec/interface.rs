@@ -11,7 +11,6 @@ use crate::{
     spec::{results::*, rules::*},
 };
 use alloy_primitives::B256;
-use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
@@ -20,15 +19,15 @@ pub struct PoolCore<T> {
     inner: IndexedPool<T>,
 }
 
-impl<T> View for PoolCore<T> {
-    type V = Pool<T>;
+impl<T: PoolTx> View for PoolCore<T> {
+    type V = Pool;
 
-    closed spec fn view(&self) -> Pool<T> {
+    closed spec fn view(&self) -> Pool {
         self.inner@
     }
 }
 
-impl<T> PoolCore<T> {
+impl<T: PoolTx> PoolCore<T> {
     /// Every operation can rely on this and has to keep it.
     pub open spec fn wf(self) -> bool {
         self.is_indexed() && is_valid(self@)
@@ -42,17 +41,17 @@ impl<T> PoolCore<T> {
     pub fn new(limits: Limits) -> (pool: Self)
         ensures
             pool.wf(),
-            pool@ == Pool::<T>::new(limits),
+            pool@ == Pool::new(limits),
     {
         PoolCore { inner: IndexedPool::new(limits) }
     }
 
-    pub fn add(&mut self, tx: Tx<T>, state_nonce: u64) -> (result: Result<Added<T>, Reject>)
+    pub fn add(&mut self, tx: T, state_nonce: u64) -> (result: Result<Added<T>, Reject>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            (final(self)@, result.deep_view()) == old(self)@.add(tx, state_nonce),
+            (final(self)@, result.deep_view()) == old(self)@.add(tx@, state_nonce),
     {
         self.inner.add(tx, state_nonce)
     }
@@ -109,7 +108,7 @@ impl<T> PoolCore<T> {
     }
 
     /// The pending transactions, or the queued ones, lowest ranked first.
-    pub fn list(&self, pending: bool) -> (txs: Vec<&PooledTx<T>>)
+    pub fn list(&self, pending: bool) -> (txs: Vec<&Stored<T>>)
         requires
             self.wf(),
         ensures
@@ -118,7 +117,7 @@ impl<T> PoolCore<T> {
         self.inner.list(pending)
     }
 
-    pub fn get_by_hash(&self, hash: &B256) -> (stored: Option<&Arc<PooledTx<T>>>)
+    pub fn get_by_hash(&self, hash: &B256) -> (stored: Option<&Stored<T>>)
         requires
             self.wf(),
         ensures
@@ -127,7 +126,7 @@ impl<T> PoolCore<T> {
         self.inner.get_by_hash(hash)
     }
 
-    pub fn get(&self, lane: NonceId, nonce: u64) -> (stored: Option<&Arc<PooledTx<T>>>)
+    pub fn get(&self, lane: NonceId, nonce: u64) -> (stored: Option<&Stored<T>>)
         requires
             self.wf(),
         ensures
@@ -146,7 +145,7 @@ impl<T> PoolCore<T> {
     }
 
     /// The lane's transactions from this nonce on.
-    pub fn lane_from(&self, lane: &NonceId, nonce: u64) -> (txs: Vec<&PooledTx<T>>)
+    pub fn lane_from(&self, lane: &NonceId, nonce: u64) -> (txs: Vec<&Stored<T>>)
         requires
             self.wf(),
         ensures
@@ -190,21 +189,21 @@ pub struct Best<T> {
     inner: IndexedBest<T>,
 }
 
-impl<T> View for Best<T> {
-    type V = Candidates<T>;
+impl<T: PoolTx> View for Best<T> {
+    type V = Candidates;
 
-    closed spec fn view(&self) -> Candidates<T> {
+    closed spec fn view(&self) -> Candidates {
         self.inner@
     }
 }
 
-impl<T> Best<T> {
+impl<T: PoolTx> Best<T> {
     pub closed spec fn wf(self) -> bool {
         self.inner.wf()
     }
 
     /// Takes the best one that is ready.
-    pub fn next(&mut self) -> (best: Option<Arc<PooledTx<T>>>)
+    pub fn next(&mut self) -> (best: Option<Stored<T>>)
         requires
             old(self).wf(),
         ensures
@@ -224,14 +223,14 @@ impl<T> Best<T> {
         self.inner.skip(lane)
     }
 
-    pub fn add(&mut self, stored: Arc<PooledTx<T>>, pool_nonce: u64)
+    pub fn add(&mut self, stored: Stored<T>, pool_nonce: u64)
         requires
             old(self).wf(),
-            forall|key: TxKey| #[trigger] old(self)@.txs.contains_key(key) && key != stored.tx.key
+            forall|key: TxKey| #[trigger] old(self)@.txs.contains_key(key) && key != stored@.tx.key
                 ==> old(self)@.txs[key].id != stored.id,
         ensures
             final(self).wf(),
-            final(self)@ == old(self)@.add(*stored, pool_nonce),
+            final(self)@ == old(self)@.add(stored@, pool_nonce),
     {
         self.inner.add(stored, pool_nonce)
     }

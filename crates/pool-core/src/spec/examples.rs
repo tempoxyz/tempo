@@ -7,20 +7,20 @@ use vstd::prelude::*;
 verus! {
 
 /// A pool at base fee 10 with these transactions of a lane, whose next nonce is 5.
-spec fn lane_pool(lane: NonceId, txs: Map<TxKey, PooledTx<()>>, limits: Limits) -> Pool<()> {
+spec fn lane_pool(lane: NonceId, txs: Map<TxKey, PooledTx>, limits: Limits) -> Pool {
     Pool { txs, nonces: map![lane => 5u64], base_fee: 10, next_id: 100, limits }
 }
 
 /// Pays up to max_fee per gas, and max_priority_fee of that to the block builder.
-spec fn stored(key: TxKey, id: u64, max_fee: u128, max_priority_fee: u128) -> PooledTx<()> {
+spec fn stored(key: TxKey, id: u64, max_fee: u128, max_priority_fee: u128) -> PooledTx {
     PooledTx {
-        tx: Tx { key, hash: arbitrary(), size: 1, max_fee, max_priority_fee, authorities: [None, None, None, None], payload: () },
+        tx: Tx { key, hash: arbitrary(), size: 1, max_fee, max_priority_fee, authorities: [None, None, None, None] },
         id,
     }
 }
 
 /// With nonces 5 and 7, only 5 is pending. Adding 6 makes 7 pending too.
-proof fn gaps(lane: NonceId, limits: Limits, five: PooledTx<()>, six: Tx<()>, seven: PooledTx<()>)
+proof fn gaps(lane: NonceId, limits: Limits, five: PooledTx, six: Tx, seven: PooledTx)
     requires
         six.key == TxKey::Lane(lane, 6),
     ensures
@@ -36,7 +36,7 @@ proof fn gaps(lane: NonceId, limits: Limits, five: PooledTx<()>, six: Tx<()>, se
 }
 
 /// When nonce 5 executes, 6 stays pending. When a reorg brings 5 back as the next nonce, 6 is queued.
-proof fn blocks_and_reorgs(lane: NonceId, limits: Limits, five: PooledTx<()>, six: PooledTx<()>)
+proof fn blocks_and_reorgs(lane: NonceId, limits: Limits, five: PooledTx, six: PooledTx)
     ensures
         ({
             let pool = lane_pool(lane, map![TxKey::Lane(lane, 5) => five, TxKey::Lane(lane, 6) => six], limits);
@@ -61,7 +61,7 @@ proof fn blocks_and_reorgs(lane: NonceId, limits: Limits, five: PooledTx<()>, si
 
 /// Nonce 6 waits for 5. Once a block has executed both, 7 can arrive before the pool is updated for
 /// that block. It brings the lane's new nonce, so 6 leaves as it would in the update.
-proof fn ahead_of_the_update(lane: NonceId, limits: Limits, six: PooledTx<()>, seven: Tx<()>)
+proof fn ahead_of_the_update(lane: NonceId, limits: Limits, six: PooledTx, seven: Tx)
     requires
         seven.key == TxKey::Lane(lane, 7),
         seven.hash != six.tx.hash,
@@ -132,7 +132,7 @@ proof fn eviction_from_the_end(lane: NonceId, limits: Limits)
 }
 
 /// Over an account's limit, a queued transaction goes before a pending one that tips less.
-proof fn queued_first(lane: NonceId, limits: Limits, account: Address, five: PooledTx<()>, seven: PooledTx<()>)
+proof fn queued_first(lane: NonceId, limits: Limits, account: Address, five: PooledTx, seven: PooledTx)
     requires
         limits.max_txs_per_authority == 1,
         five.tx.names(account),
@@ -160,7 +160,7 @@ proof fn queued_first(lane: NonceId, limits: Limits, account: Address, five: Poo
 }
 
 /// The builder can take 6 once it took 5, but not after it skipped the lane.
-proof fn building(lane: NonceId, five: PooledTx<()>, six: PooledTx<()>)
+proof fn building(lane: NonceId, five: PooledTx, six: PooledTx)
     ensures
         ({
             let start = Candidates {

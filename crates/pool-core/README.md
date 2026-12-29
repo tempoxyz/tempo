@@ -3,8 +3,8 @@
 The 2D nonce pool, verified with [Verus](https://github.com/verus-lang/verus). PoolCore holds the
 transactions and decides which are pending, which is evicted next, which are turned away and which
 a block builder gets next. AA2dPool in tempo-transaction-pool is the adapter to the rest of the
-node: it turns validated transactions into what the core compares, reads nonces from state changes
-and keeps metrics.
+node: it tells the core what it needs of a validated transaction, reads nonces from state changes and
+keeps metrics.
 
 To change the pool's rules, change `src/spec/` and make the proof pass again. To review such a
 change, read the diff of `src/spec/`.
@@ -18,7 +18,8 @@ change, read the diff of `src/spec/`.
 - `properties.rs`: what is proved about the rules.
 - `results.rs`: what the operations return.
 - `interface.rs`: `PoolCore` and `Best`, with the contract of each operation.
-- `trusted.rs`: what Verus takes for granted: that hashing the keys works.
+- `trusted.rs`: what Verus takes for granted: that hashing the keys works, and what
+  `BTreeMap::pop_first` does.
 
 The rest is implementation and proof: `pool.rs` and `best.rs` do the operations, `lane.rs`,
 `moves.rs`, `subpool.rs`, `authorities.rs` and `index.rs` are the indexes, `lemmas.rs` is proof only.
@@ -53,10 +54,12 @@ About the rules themselves:
 
 - Verus, Z3 and vstd's specifications of the standard library.
 - `src/spec/trusted.rs`: `NonceId`, `Address` and `B256` have lawful `Eq` and `Hash`, and alloy's hashers are
-  deterministic.
+  deterministic. `BTreeMap::pop_first` takes out the entry with the lowest key; vstd has no
+  specification of it.
 - `AA2dPool`, which is not verified. It has to:
-  - pass in the right hash, storage slot, size, fees, authorities and nonces of a transaction,
-  - pass a priority fee that is at most the maximum fee,
+  - implement `PoolTx` so that it gives the right hash, storage slot, size, fees, authorities and
+    nonces of a transaction, and the same ones for as long as the transaction is in the pool,
+  - give a priority fee that is at most the maximum fee,
   - name the lane's account among the authorities of each of its transactions,
   - add a transaction only with a `state_nonce` at least as recent as the last `update`,
   - pass `update` everything a block or reorg changed,

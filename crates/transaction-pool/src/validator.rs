@@ -869,6 +869,9 @@ where
                 let _ = transaction.transaction().expiring_nonce_slot();
                 let _ = transaction.transaction().nonce_key_slot();
 
+                // Collect what the pool reads of it before it locks.
+                transaction.transaction().pool_facts();
+
                 // Warm the global keccak cache with storage slot hashes for this transaction.
                 transaction.transaction().precalculate_keccak_slots();
 

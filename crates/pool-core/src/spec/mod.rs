@@ -15,8 +15,7 @@ pub mod interface;
 pub mod properties;
 pub mod results;
 pub mod rules;
-#[cfg(verus_keep_ghost)]
-#[verus::trusted]
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
 pub mod trusted;
 
 pub use interface::*;

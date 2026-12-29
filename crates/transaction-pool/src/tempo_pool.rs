@@ -699,11 +699,8 @@ where
                     authority_ids: None,
                 };
 
-                // Get the active Tempo hardfork for expiring nonce handling
-                let hardfork = self.reth_pool.validator().validator().active_hardfork();
-
                 let tx = Arc::new(tx);
-                let (added, discarded) = self.aa_2d_pool.write().add(tx, state_nonce, hardfork)?;
+                let (added, discarded) = self.aa_2d_pool.write().add(tx, state_nonce)?;
                 let hash = *added.hash();
                 if let Some(pending) = added.as_pending() {
                     self.reth_pool.inner().on_new_pending_transaction(pending);

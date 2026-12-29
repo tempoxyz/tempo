@@ -11,7 +11,7 @@ verus! {
 // Limits
 
 /// Enforcing a limit makes it hold, and breaks no other.
-pub proof fn enforce_works<T>(pool: Pool<T>, limit: Limit)
+pub proof fn enforce_works(pool: Pool, limit: Limit)
     requires
         is_consistent(pool),
     ensures
@@ -34,7 +34,7 @@ pub proof fn enforce_works<T>(pool: Pool<T>, limit: Limit)
 }
 
 /// A lane can't outgrow the limit of its account, which all its transactions name.
-pub proof fn lanes_are_limited<T>(pool: Pool<T>, lane: NonceId, account: Address)
+pub proof fn lanes_are_limited(pool: Pool, lane: NonceId, account: Address)
     requires
         is_valid(pool),
         forall|nonce: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(lane, nonce)) ==> pool.txs[TxKey::Lane(lane, nonce)].tx.names(account),
@@ -54,7 +54,7 @@ pub proof fn lanes_are_limited<T>(pool: Pool<T>, lane: NonceId, account: Address
 
 /// A replacement that raises both fees enough, isn't larger and counts against no other account is
 /// accepted, however full the pool is, and evicts nothing.
-pub proof fn replacement_is_accepted<T>(pool: Pool<T>, tx: Tx<T>, lane: NonceId, nonce: u64)
+pub proof fn replacement_is_accepted(pool: Pool, tx: Tx, lane: NonceId, nonce: u64)
     requires
         is_valid(pool),
         tx.key == TxKey::Lane(lane, nonce),
@@ -86,12 +86,12 @@ pub proof fn replacement_is_accepted<T>(pool: Pool<T>, tx: Tx<T>, lane: NonceId,
 
 /// A transaction is only rejected for a limit if, at some point of the eviction, it is the one to
 /// evict for that limit.
-pub proof fn full_means_victim<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64, limit: Limit)
+pub proof fn full_means_victim(pool: Pool, tx: Tx, state_nonce: u64, limit: Limit)
     requires
         is_valid(pool),
-        pool.add(tx, state_nonce).1 == Err::<AddedView<T>, _>(Reject::Full(limit)),
+        pool.add(tx, state_nonce).1 == Err::<AddedView, _>(Reject::Full(limit)),
     ensures
-        exists|during: Pool<T>| during.txs.submap_of(pool.admit(tx, state_nonce)->Ok_0.txs) && during.is_over(limit)
+        exists|during: Pool| during.txs.submap_of(pool.admit(tx, state_nonce)->Ok_0.txs) && during.is_over(limit)
             && #[trigger] during.victim(limit) == tx.key,
 {
     let admitted = pool.admit(tx, state_nonce)->Ok_0;
@@ -103,7 +103,7 @@ pub proof fn full_means_victim<T>(pool: Pool<T>, tx: Tx<T>, state_nonce: u64, li
 // Eviction
 
 /// Of any transactions of the pool, exactly one is the lowest ranked, so lowest is no choice.
-pub proof fn has_one_lowest<T>(pool: Pool<T>, keys: Set<TxKey>)
+pub proof fn has_one_lowest(pool: Pool, keys: Set<TxKey>)
     requires
         is_consistent(pool),
         keys.subset_of(pool.txs.dom()),
@@ -117,7 +117,7 @@ pub proof fn has_one_lowest<T>(pool: Pool<T>, keys: Set<TxKey>)
 }
 
 /// There is always one to evict for a limit that the pool is over.
-pub proof fn something_is_evictable<T>(pool: Pool<T>, limit: Limit)
+pub proof fn something_is_evictable(pool: Pool, limit: Limit)
     requires
         is_consistent(pool),
         pool.is_over(limit),
@@ -129,7 +129,7 @@ pub proof fn something_is_evictable<T>(pool: Pool<T>, limit: Limit)
 }
 
 /// A lane with pending transactions has exactly one last one.
-pub proof fn has_one_last_pending<T>(pool: Pool<T>, lane: NonceId, nonce: u64)
+pub proof fn has_one_last_pending(pool: Pool, lane: NonceId, nonce: u64)
     requires
         pool.subpool(true).contains(TxKey::Lane(lane, nonce)),
     ensures
@@ -141,7 +141,7 @@ pub proof fn has_one_last_pending<T>(pool: Pool<T>, lane: NonceId, nonce: u64)
 }
 
 /// Evicting a pending transaction never leaves another one queued, or the other way around.
-pub proof fn eviction_strands_nothing<T>(pool: Pool<T>, limit: Limit, key: TxKey)
+pub proof fn eviction_strands_nothing(pool: Pool, limit: Limit, key: TxKey)
     requires
         is_consistent(pool),
         pool.is_over(limit),
@@ -157,7 +157,7 @@ pub proof fn eviction_strands_nothing<T>(pool: Pool<T>, limit: Limit, key: TxKey
 // Building a block
 
 /// If any transaction is ready, exactly one is the best, so next's choice is no choice.
-pub proof fn has_one_best<T>(candidates: Candidates<T>, ready: TxKey)
+pub proof fn has_one_best(candidates: Candidates, ready: TxKey)
     requires
         candidates.is_ready(ready),
         forall|a: TxKey, b: TxKey| #[trigger] candidates.txs.contains_key(a) && #[trigger] candidates.txs.contains_key(b) && a != b
@@ -177,8 +177,8 @@ pub proof fn has_one_best<T>(candidates: Candidates<T>, ready: TxKey)
 }
 
 /// After a transaction of a lane, only the one with the next nonce can be taken from it.
-pub proof fn take_follows_nonces<T>(
-    candidates: Candidates<T>,
+pub proof fn take_follows_nonces(
+    candidates: Candidates,
     lane: NonceId,
     nonce: u64,
     next: u64,
@@ -192,9 +192,9 @@ pub proof fn take_follows_nonces<T>(
 }
 
 /// Adding a transaction never changes the next nonce of a lane that was taken from or skipped.
-pub proof fn add_keeps_nonces<T>(
-    candidates: Candidates<T>,
-    stored: PooledTx<T>,
+pub proof fn add_keeps_nonces(
+    candidates: Candidates,
+    stored: PooledTx,
     pool_nonce: u64,
     lane: NonceId,
 )

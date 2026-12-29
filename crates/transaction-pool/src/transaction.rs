@@ -1,4 +1,4 @@
-use crate::tt_2d_pool::{AA2dTransactionId, AASequenceId};
+use crate::tt_2d_pool::{AA2dTransactionId, AASequenceId, PoolFacts};
 use alloy_consensus::{
     BlobTransactionValidationError, Transaction, crypto::RecoveryError, transaction::TxHashRef,
 };
@@ -82,6 +82,8 @@ pub struct TempoPooledTransaction {
     /// Stores `(fee_token, balance_slot)` so the payload builder's state-aware iterator
     /// can check if the fee payer's balance was modified without recomputing the keccak.
     fee_balance_slot: OnceLock<Option<(Address, U256)>>,
+    /// What the 2D pool reads of this transaction.
+    pool_facts: OnceLock<PoolFacts>,
 }
 
 impl TempoPooledTransaction {
@@ -155,6 +157,7 @@ impl TempoPooledTransaction {
             key_authorization_signer_subject: OnceLock::new(),
             key_authorization_target_subject: OnceLock::new(),
             fee_balance_slot: OnceLock::new(),
+            pool_facts: OnceLock::new(),
         }
     }
 
@@ -204,6 +207,12 @@ impl TempoPooledTransaction {
             let slot = NonceManager::new().nonces[sender][nonce_key].slot();
             Some(slot)
         })
+    }
+
+    /// Returns what the 2D pool reads of this transaction, which only depends on the transaction.
+    #[inline]
+    pub(crate) fn pool_facts(&self) -> &PoolFacts {
+        self.pool_facts.get_or_init(|| PoolFacts::new(self))
     }
 
     /// Returns whether this is a payment transaction according to the T5-T14 builder criteria.
@@ -449,6 +458,7 @@ impl TempoPooledTransaction {
             expiring_nonce_slot: self.expiring_nonce_slot.clone(),
             tx_env: self.tx_env.clone(),
             key_authorization_target_subject: self.key_authorization_target_subject.clone(),
+            pool_facts: self.pool_facts.clone(),
             // Discard state-dependent caches before revalidation.
             fee_balance_slot: OnceLock::new(),
             key_expiry: OnceLock::new(),

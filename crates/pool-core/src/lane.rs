@@ -1,15 +1,14 @@
 //! One lane: its transactions in nonce order, the pending ones first.
 
 use crate::spec::*;
-use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
 
 pub struct LaneTx<T> {
-    /// A copy of the one in stored.tx.key, so that a search doesn't have to load each transaction.
+    /// A copy of the one in stored@.tx.key, so that a search doesn't have to load each transaction.
     pub nonce: u64,
-    pub stored: Arc<PooledTx<T>>,
+    pub stored: Stored<T>,
 }
 
 pub struct Lane<T> {
@@ -20,20 +19,20 @@ pub struct Lane<T> {
     pub txs: Vec<LaneTx<T>>,
 }
 
-pub open spec fn is_sorted<T>(txs: Seq<LaneTx<T>>) -> bool {
+pub open spec fn is_sorted<T: PoolTx>(txs: Seq<LaneTx<T>>) -> bool {
     forall|i: int, j: int| 0 <= i < j < txs.len() ==> (#[trigger] txs[i]).nonce < (#[trigger] txs[j]).nonce
 }
 
-pub open spec fn has_nonce<T>(txs: Seq<LaneTx<T>>, nonce: u64) -> bool {
+pub open spec fn has_nonce<T: PoolTx>(txs: Seq<LaneTx<T>>, nonce: u64) -> bool {
     exists|i: int| 0 <= i < txs.len() && (#[trigger] txs[i]).nonce == nonce
 }
 
 /// No nonce is missing between the lane's next one and this transaction.
-pub open spec fn is_reached<T>(txs: Seq<LaneTx<T>>, next: u64, i: int) -> bool {
+pub open spec fn is_reached<T: PoolTx>(txs: Seq<LaneTx<T>>, next: u64, i: int) -> bool {
     forall|n: u64| next <= n <= txs[i].nonce ==> #[trigger] has_nonce(txs, n)
 }
 
-impl<T> Lane<T> {
+impl<T: PoolTx> Lane<T> {
     pub open spec fn wf(self) -> bool {
         &&& is_sorted(self.txs@)
         &&& self.pending <= self.txs.len()

@@ -12,7 +12,7 @@ TRUSTED = SRC / "spec/trusted.rs"
 # What this needs besides wf(). It is the only one.
 REQUIRES = {
     "Best::add": "old(self).wf(), forall|key: TxKey| #[trigger] old(self)@.txs.contains_key(key) && key != "
-    "stored.tx.key ==> old(self)@.txs[key].id != stored.id,",
+    "stored@.tx.key ==> old(self)@.txs[key].id != stored.id,",
 }
 # A field of the pool instead of a rule.
 FIELDS = {"PoolCore::base_fee"}
@@ -52,7 +52,7 @@ def problem(owner, name, params, returned, contract):
         requires = "self.wf()," if receiver else None
         kept = rf"{result[1]}\.wf\(\), " if is_state else ""
         if receiver is None:
-            rule = rf"Pool::<T>::{call}"
+            rule = rf"Pool::{call}"
         elif receiver == "&self":
             rule = rf"self@\.{name}" if f"{owner}::{name}" in FIELDS else rf"self@\.{call}"
         else:
@@ -89,6 +89,9 @@ def main():
         problems.append("more than trusted.rs and NonceId is trusted")
     if len(re.findall(r"\baxiom\b", code_of(TRUSTED))) != 1 or re.search(r"\bassume|\badmit\b", code_of(TRUSTED)):
         problems.append("trusted.rs: it assumes more than hashing_works")
+    # The other external bodies there are types.
+    if re.findall(r"(?<!spec )\bfn (\w+)", code_of(TRUSTED)) != ["hashing_works", "pop_first"]:
+        problems.append("trusted.rs: it takes more functions for granted than pop_first")
     # Nothing else may be public that isn't in the interface.
     for path in (SRC / "spec").glob("*.rs"):
         if path != INTERFACE and re.search(r"\bpub (const )?fn\b", code_of(path)):

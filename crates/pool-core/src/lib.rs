@@ -25,17 +25,17 @@ pub mod spec;
 mod subpool;
 
 pub use spec::{
-    Added, Best, Change, Limit, Limits, NonceId, PoolCore, PooledTx, Reject, Removed, SubPoolLimit,
-    Tx, TxKey, Updated,
+    Added, Best, Change, Limit, Limits, NonceId, PoolCore, PoolTx, Reject, Removed, Stored,
+    SubPoolLimit, TxKey, Updated,
 };
 
-impl<T> std::fmt::Debug for PoolCore<T> {
+impl<T: PoolTx> std::fmt::Debug for PoolCore<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PoolCore").finish_non_exhaustive()
     }
 }
 
-impl<T> std::fmt::Debug for Best<T> {
+impl<T: PoolTx> std::fmt::Debug for Best<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Best").finish_non_exhaustive()
     }

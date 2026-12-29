@@ -1,41 +1,58 @@
-//! What Verus takes for granted: the types that the core uses from other crates, and that hashing
-//! works. Verus rejects an assumption anywhere else.
+//! What Verus takes for granted: the types that the core uses from other crates, that hashing works
+//! and what BTreeMap::pop_first does. Verus rejects an assumption anywhere else.
 
+#[cfg(verus_keep_ghost)]
 use crate::spec::NonceId;
+#[cfg(verus_keep_ghost)]
 use alloy_primitives::{
     Address, B256, FixedBytes,
     map::{DefaultHashBuilder, DefaultHasher, FbBuildHasher, FbHasher},
 };
+use std::collections::BTreeMap;
+#[cfg(verus_keep_ghost)]
 use std::hash::Hash;
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
 use vstd::{
+    laws_cmp::obeys_cmp,
     laws_eq::obeys_concrete_eq,
-    prelude::*,
-    std_specs::hash::{builds_valid_hashers, obeys_key_model},
+    std_specs::{
+        btree::btree_map_wf,
+        cmp::OrdSpec,
+        hash::{builds_valid_hashers, obeys_key_model},
+    },
 };
 
 verus! {
 
+#[cfg(verus_keep_ghost)]
 #[verifier::external_type_specification]
 pub struct ExFixedBytes<const N: usize>(FixedBytes<N>);
 
+#[cfg(verus_keep_ghost)]
 #[verifier::external_type_specification]
 pub struct ExAddress(Address);
 
+#[cfg(verus_keep_ghost)]
 #[verifier::external_type_specification]
 pub struct ExNonceId(NonceId);
 
+#[cfg(verus_keep_ghost)]
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExDefaultHashBuilder(DefaultHashBuilder);
 
+#[cfg(verus_keep_ghost)]
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExFbBuildHasher<const N: usize>(FbBuildHasher<N>);
 
+#[cfg(verus_keep_ghost)]
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExDefaultHasher(DefaultHasher);
 
+#[cfg(verus_keep_ghost)]
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExFbHasher<const N: usize>(FbHasher<N>);
@@ -46,6 +63,24 @@ pub axiom fn hashing_works()
     ensures
         keys_are_lawful(),
 ;
+
+/// BTreeMap::pop_first takes out the entry with the lowest key. vstd has specifications of the other
+/// functions of BTreeMap that the core uses, but not of this one.
+#[verifier::external_body]
+pub(crate) fn pop_first<Key: Ord, Value>(map: &mut BTreeMap<Key, Value>) -> (popped: Option<(Key, Value)>)
+    ensures
+        btree_map_wf(old(map)) ==> btree_map_wf(final(map)),
+        obeys_cmp::<Key>() && btree_map_wf(old(map)) ==> match popped {
+            Some((key, value)) => {
+                &&& old(map)@.contains_key(key) && old(map)@[key] == value
+                &&& forall|other: Key| #[trigger] old(map)@.contains_key(other) && other != key ==> key.cmp_spec(&other) is Less
+                &&& final(map)@ == old(map)@.remove(key)
+            },
+            None => old(map)@ == Map::<Key, Value>::empty() && final(map)@ == old(map)@,
+        },
+{
+    map.pop_first()
+}
 
 pub open spec fn keys_are_lawful() -> bool {
     &&& is_lawful_key::<NonceId>()
