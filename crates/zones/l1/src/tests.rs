@@ -1,19 +1,25 @@
 use super::*;
 use crate::{abi::DepositType, subscriber::L1SubscriberError};
 use alloy_consensus::{Header, ReceiptWithBloom, Sealable as _, TxReceipt as _};
+use alloy_json_rpc::RequestPacket;
 use alloy_primitives::{Bloom, Bytes, address};
 use alloy_provider::ProviderBuilder;
+use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::{Header as RpcHeader, TransactionReceipt};
 use alloy_sol_types::SolEvent;
-use alloy_transport::mock::Asserter;
+use alloy_transport::{
+    TransportFut,
+    mock::{Asserter, MockTransport},
+};
 use k256::{AffinePoint, ProjectivePoint, Scalar};
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use serde::Deserialize;
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, sync::atomic::Ordering, time::Duration};
 use tempo_alloy::rpc::{TempoHeaderResponse, TempoTransactionReceipt};
 use tempo_contracts::precompiles::{ITIP20, TIP403_REGISTRY_ADDRESS};
 use tempo_primitives::{TempoReceipt, TempoTxType};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tower::{Service as _, ServiceExt as _};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -145,8 +151,8 @@ fn test_subscriber_with_checkpoint(checkpoint: NumHash) -> L1Subscriber<MockEthP
     let zone_provider = MockEthProvider::new();
     set_tempo_checkpoint(&zone_provider, checkpoint);
 
-    L1Subscriber {
-        config: L1SubscriberConfig {
+    L1Subscriber::new(
+        L1SubscriberConfig {
             l1_rpc_url: "http://127.0.0.1:8545".to_owned(),
             portal_address,
             l1_fetch_concurrency: 1,
@@ -155,18 +161,54 @@ fn test_subscriber_with_checkpoint(checkpoint: NumHash) -> L1Subscriber<MockEthP
             deferred_work: None,
         },
         zone_provider,
-        deposit_queue: DepositQueue::default(),
-        enabled_tokens: crate::state::EnabledTokenRegistry::default(),
-        l1_state_cache: crate::L1StateCache::new(),
-        block_tracker: L1BlockTracker::default(),
-        leadership_sink: None,
-        encryption_keys: None,
-        subscriber_metrics: Default::default(),
-    }
+        DepositQueue::default(),
+        crate::state::EnabledTokenRegistry::default(),
+        crate::L1StateCache::new(),
+        L1BlockTracker::default(),
+        None,
+        None,
+    )
 }
 
 fn test_subscriber(block_number: u64) -> L1Subscriber<MockEthProvider> {
     test_subscriber_with_checkpoint(NumHash::new(block_number, B256::with_last_byte(1)))
+}
+
+/// L1 provider that answers the queued `asserter` responses, receipts only after `delay`.
+fn slow_receipts_l1_provider(asserter: Asserter, delay: Duration) -> DynProvider<TempoNetwork> {
+    let mock = MockTransport::new(asserter);
+    let transport = tower::service_fn(move |request: RequestPacket| -> TransportFut<'static> {
+        let slow = request
+            .method_names()
+            .any(|method| method == "eth_getBlockReceipts");
+        let response = mock.clone().call(request);
+        Box::pin(async move {
+            let response = response.await;
+            if slow {
+                tokio::time::sleep(delay).await;
+            }
+            response
+        })
+    });
+    ProviderBuilder::new_with_network::<TempoNetwork>()
+        .connect_client(RpcClient::new(transport, true))
+        .erased()
+}
+
+/// L1 provider that answers the queued `asserter` responses and never answers later requests.
+pub(crate) fn stalling_l1_provider(asserter: Asserter) -> DynProvider<TempoNetwork> {
+    let transport = MockTransport::new(asserter.clone()).map_future(
+        move |response: TransportFut<'static>| -> TransportFut<'static> {
+            if asserter.read_q().is_empty() {
+                Box::pin(futures::future::pending())
+            } else {
+                response
+            }
+        },
+    );
+    ProviderBuilder::new_with_network::<TempoNetwork>()
+        .connect_client(RpcClient::new(transport, true))
+        .erased()
 }
 
 #[tokio::test]
@@ -909,6 +951,77 @@ async fn test_subscribe_block_headers_falls_back_to_http_block_filter() {
         .expect("HTTP block filter should emit a header notification")
         .expect("HTTP block filter stream should remain open");
 
+    assert!(asserter.read_q().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_subscribe_block_headers_times_out_on_unanswered_request() {
+    let Err(err) = test_subscriber(10)
+        .subscribe_block_headers(&stalling_l1_provider(Asserter::new()))
+        .await
+    else {
+        panic!("an unanswered block filter request must time out");
+    };
+    assert!(err.should_retry());
+    assert_eq!(err.to_string(), "request timed out after 10s");
+}
+
+/// Returns the error and the next block fetch deadline. Only block fetch timeouts grow it.
+#[test_case::test_case(0 => ("request timed out after 10s".to_owned(), 60))]
+#[test_case::test_case(1 => ("request timed out after 60s".to_owned(), 120))]
+#[test_case::test_case(2 => ("request timed out after 60s".to_owned(), 120))]
+#[tokio::test(start_paused = true)]
+async fn test_sync_to_finalized_times_out_on_unanswered_request(answered: usize) -> (String, u64) {
+    let asserter = Asserter::new();
+    for _ in 0..answered {
+        asserter.push_success(&Some(header_response(make_test_header(11))));
+    }
+    let subscriber = test_subscriber(10);
+    let err = subscriber
+        .sync_to_finalized(&stalling_l1_provider(asserter), 11)
+        .await
+        .expect_err("an unanswered L1 request must time out");
+    assert!(err.should_retry());
+    (
+        err.to_string(),
+        subscriber.block_fetch_timeout_secs.load(Ordering::Relaxed),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_block_fetch_deadline_grows_until_slow_receipts_arrive() {
+    let subscriber = test_subscriber(10);
+    let asserter = Asserter::new();
+    let l1_provider = slow_receipts_l1_provider(asserter.clone(), Duration::from_secs(90));
+    let header = make_test_header(11);
+
+    asserter.push_success(&Some(header_response(header.clone())));
+    push_header_and_empty_receipts(&asserter, header.clone());
+    let err = subscriber
+        .sync_to_finalized(&l1_provider, 11)
+        .await
+        .expect_err("receipts slower than the first deadline must time out");
+    assert_eq!(err.to_string(), "request timed out after 60s");
+    assert_eq!(
+        subscriber.block_fetch_timeout_secs.load(Ordering::Relaxed),
+        120
+    );
+
+    // The retry gets the doubled deadline, and the completed backfill resets it.
+    asserter.push_success(&Some(header_response(header.clone())));
+    push_header_and_empty_receipts(&asserter, header.clone());
+    asserter.push_success(&Some(header_response(header)));
+    assert_eq!(
+        subscriber
+            .sync_to_finalized(&l1_provider, 11)
+            .await
+            .unwrap(),
+        12
+    );
+    assert_eq!(
+        subscriber.block_fetch_timeout_secs.load(Ordering::Relaxed),
+        60
+    );
     assert!(asserter.read_q().is_empty());
 }
 
@@ -2410,16 +2523,12 @@ async fn paused_subscriber_wedges_at_lookahead_then_resumes_contiguously() {
     assert!(asserter.read_q().is_empty());
 }
 
-/// Recovery through checkpoint block 11 after a full import at `start_block`. Block 10 appends
-/// entries 1-3 and block 11 entry 4.
-#[test_case::test_case(10, 2 => vec![3, 4])]
-#[test_case::test_case(11, 1 => Vec::<u128>::new())]
-#[tokio::test]
-async fn recovery_restores_owed_entries(start_block: u64, entries_in_block: usize) -> Vec<u128> {
+/// L1 blocks 10 and 11 with their receipts. Block 10 appends deposit queue entries 1-3 and block
+/// 11 entry 4.
+fn recovery_blocks() -> Vec<(TempoHeader, TempoTransactionReceipt)> {
     let portal = address!("0x0000000000000000000000000000000000000ABC");
-    let asserter = Asserter::new();
     let mut parent_hash = B256::ZERO;
-    let mut anchors = Vec::new();
+    let mut blocks = Vec::new();
     for (number, amounts) in [(10, vec![1, 2, 3]), (11, vec![4])] {
         let logs = amounts
             .into_iter()
@@ -2443,33 +2552,99 @@ async fn recovery_restores_owed_entries(start_block: u64, entries_in_block: usiz
         header.inner.receipts_root = calculate_test_receipts_root(std::slice::from_ref(&receipt));
         header.inner.logs_bloom = *receipt.inner.inner.bloom_ref();
         parent_hash = header.hash_slow();
-        anchors.push(NumHash::new(number, parent_hash));
-        if number >= start_block {
-            asserter.push_success(&Some(header_response(header)));
-            asserter.push_success(&Some(vec![receipt]));
-        }
+        blocks.push((header, receipt));
     }
-    let mut subscriber = test_subscriber_with_checkpoint(anchors[1]);
+    blocks
+}
+
+/// Subscriber at checkpoint block 11 that owes recovery after a full import at `start_block`.
+fn recovering_subscriber(
+    blocks: &[(TempoHeader, TempoTransactionReceipt)],
+    start_block: u64,
+    entries_in_block: usize,
+) -> L1Subscriber<MockEthProvider> {
+    let anchor = |number: u64| {
+        let (header, _) = &blocks[usize::try_from(number - 10).unwrap()];
+        NumHash::new(number, header.hash_slow())
+    };
+    let mut subscriber = test_subscriber_with_checkpoint(anchor(11));
     subscriber.config.deferred_work = Some(DeferredWorkRecovery {
-        last_operational: anchors[usize::try_from(start_block - 10).unwrap()],
+        last_operational: anchor(start_block),
         start: DepositQueuePosition {
             block_number: start_block,
             entries_in_block,
         },
     });
-    let l1_provider =
-        ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter);
     subscriber
-        .recover_deferred_work(&l1_provider)
-        .await
-        .unwrap();
+}
 
-    let next = make_chained_header(12, anchors[1].hash);
+/// Returns the deposit queue entries a block after checkpoint block 11 still owes.
+fn owed_after_recovery(subscriber: &L1Subscriber<MockEthProvider>) -> Vec<u128> {
+    let next = make_chained_header(12, subscriber.deposit_queue.last_enqueued().unwrap().hash);
     let anchor = seal(next.clone()).num_hash();
     subscriber
         .deposit_queue
         .enqueue(next, L1PortalEvents::default());
     owed_amounts(&subscriber.deposit_queue, anchor, usize::MAX)
+}
+
+/// Recovery through checkpoint block 11 after a full import at `start_block`.
+#[test_case::test_case(10, 2 => vec![3, 4])]
+#[test_case::test_case(11, 1 => Vec::<u128>::new())]
+#[tokio::test]
+async fn recovery_restores_owed_entries(start_block: u64, entries_in_block: usize) -> Vec<u128> {
+    let blocks = recovery_blocks();
+    let asserter = Asserter::new();
+    for (header, receipt) in &blocks[usize::try_from(start_block - 10).unwrap()..] {
+        asserter.push_success(&Some(header_response(header.clone())));
+        asserter.push_success(&Some(vec![receipt.clone()]));
+    }
+    let subscriber = recovering_subscriber(&blocks, start_block, entries_in_block);
+    let l1_provider =
+        ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter);
+    subscriber
+        .recover_deferred_work(&l1_provider, &mut PendingDeposits::default())
+        .await
+        .unwrap();
+    owed_after_recovery(&subscriber)
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_retry_resumes_after_fetched_blocks() {
+    let blocks = recovery_blocks();
+    let subscriber = recovering_subscriber(&blocks, 10, 2);
+    let mut recovered = PendingDeposits::default();
+
+    // Block 11's receipts never arrive.
+    let asserter = Asserter::new();
+    let ((header_10, receipt_10), (header_11, receipt_11)) = (&blocks[0], &blocks[1]);
+    asserter.push_success(&Some(header_response(header_10.clone())));
+    asserter.push_success(&Some(vec![receipt_10.clone()]));
+    asserter.push_success(&Some(header_response(header_11.clone())));
+    let err = subscriber
+        .recover_deferred_work(&stalling_l1_provider(asserter), &mut recovered)
+        .await
+        .expect_err("unanswered receipts must time out");
+    assert_eq!(err.to_string(), "request timed out after 60s");
+    assert_eq!(
+        recovered.last_enqueued(),
+        Some(seal(header_10.clone()).num_hash())
+    );
+    assert_eq!(subscriber.deposit_queue.last_enqueued(), None);
+
+    // The retry fetches only block 11.
+    let asserter = Asserter::new();
+    asserter.push_success(&Some(header_response(header_11.clone())));
+    asserter.push_success(&Some(vec![receipt_11.clone()]));
+    let l1_provider =
+        ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter.clone());
+    subscriber
+        .recover_deferred_work(&l1_provider, &mut recovered)
+        .await
+        .unwrap();
+    assert!(asserter.read_q().is_empty());
+    assert_eq!(recovered.last_enqueued(), None);
+    assert_eq!(owed_after_recovery(&subscriber), vec![3, 4]);
 }
 
 #[tokio::test]

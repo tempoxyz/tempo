@@ -1,12 +1,15 @@
 use alloy_provider::{DynProvider, Provider as _, ProviderBuilder};
 use alloy_rpc_client::{ConnectionConfig, RpcClient, WebSocketConfig};
-use alloy_transport::{BoxTransport, IntoBoxTransport, TransportErrorKind, TransportResult};
+use alloy_transport::{
+    BoxTransport, IntoBoxTransport, TransportError, TransportErrorKind, TransportResult,
+};
+use futures::FutureExt as _;
 use std::time::Duration;
 use tempo_alloy::TempoNetwork;
 use tower::{Layer, layer::util::Identity};
 use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
 
-/// Timeout for L1 RPC connects and head notifications.
+/// Timeout for L1 RPC connects, head notifications, and requests.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Connects an L1 [`RpcClient`] within [`TIMEOUT`], with optional WS reconnects.
@@ -44,6 +47,22 @@ where
     )
     .await
     .unwrap_or_else(|_| Err(TransportErrorKind::custom_str("L1 RPC connect timed out")))
+}
+
+/// Awaits an L1 `request`, failing with [`TransportErrorKind::Timeout`] after `timeout`.
+///
+/// Not an `async fn`, which would hold both `request` and its timeout future and grow the
+/// already large node launch future enough to overflow a 2 MiB stack in debug builds.
+pub(crate) fn with_timeout<'a, T, E>(
+    timeout: Duration,
+    request: impl IntoFuture<Output = Result<T, E>> + 'a,
+) -> impl Future<Output = Result<T, E>> + 'a
+where
+    E: From<TransportError>,
+{
+    tokio::time::timeout(timeout, request).map(move |result| {
+        result.unwrap_or_else(|_| Err(TransportErrorKind::timeout(timeout).into()))
+    })
 }
 
 /// Connects an L1 [`DynProvider`] within [`TIMEOUT`], with optional WS reconnects.

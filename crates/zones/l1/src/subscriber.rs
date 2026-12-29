@@ -2,11 +2,18 @@ use crate::queue::PendingDeposits;
 
 use super::*;
 use crate::{
-    EncryptionKeyRing, L1StateCache, metrics::L1SubscriberMetrics, state::EnabledTokenRegistry,
+    EncryptionKeyRing, L1StateCache, metrics::L1SubscriberMetrics, rpc::with_timeout,
+    state::EnabledTokenRegistry,
 };
+use alloy_transport::TransportErrorKind;
 use eyre::{OptionExt as _, WrapErr as _};
 use futures::stream;
-use std::{collections::HashSet, ops::RangeInclusive};
+use std::{
+    collections::HashSet,
+    ops::RangeInclusive,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 use tempo_contracts::precompiles::{
     CONFIGURABLE_ACCOUNT_ADDRESS, IConfigurableAccount,
     ITIP20::{PauseStateUpdate, TransferPolicyUpdate},
@@ -15,6 +22,10 @@ use tempo_contracts::precompiles::{
 use tempo_primitives::is_tip20_prefix;
 
 use std::collections::BTreeMap;
+
+/// Initial deadline for fetching one L1 block's header and receipts. Pipelined fetches can queue
+/// behind other receipt responses near the WS message size limit on the same socket.
+const BLOCK_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Maximum number of authenticated L1 blocks the subscriber may retain ahead of the Zone
 /// consumer's imported Tempo checkpoint (approximately one hour at Tempo's 500ms block time).
@@ -577,6 +588,12 @@ pub struct L1Subscriber<P> {
     pub(crate) encryption_keys: Option<EncryptionKeyRing>,
     /// L1 subscriber metrics for connection health, backfill, and event ingestion.
     pub(crate) subscriber_metrics: L1SubscriberMetrics,
+    /// Deadline in seconds for fetching one L1 block's header and receipts, shared by clones.
+    ///
+    /// It starts at [`BLOCK_FETCH_TIMEOUT`], doubles after a fetch times out and resets after a
+    /// backfill completes, so a block whose response always takes longer than the initial
+    /// deadline still gets through after reconnects.
+    pub(crate) block_fetch_timeout_secs: Arc<AtomicU64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -636,6 +653,7 @@ where
             leadership_sink,
             encryption_keys,
             subscriber_metrics: Default::default(),
+            block_fetch_timeout_secs: Arc::new(AtomicU64::new(BLOCK_FETCH_TIMEOUT.as_secs())),
         }
     }
 
@@ -664,7 +682,7 @@ where
         &self,
         provider: &DynProvider<TempoNetwork>,
     ) -> Result<HeaderStream, L1SubscriberError> {
-        match provider.subscribe_blocks().await {
+        match with_timeout(crate::rpc::TIMEOUT, provider.subscribe_blocks()).await {
             Ok(subscription) => {
                 info!("Using WebSocket newHeads notifications");
                 Ok(Box::pin(subscription.into_stream().map(|_| ())))
@@ -675,7 +693,8 @@ where
                     .is_some_and(|transport| transport.is_pubsub_unavailable()) =>
             {
                 info!("Pubsub unavailable, using HTTP block filter polling");
-                let mut watcher = provider.watch_blocks().await?;
+                let mut watcher =
+                    with_timeout(crate::rpc::TIMEOUT, provider.watch_blocks()).await?;
                 watcher.set_poll_interval(HTTP_POLL_INTERVAL);
                 Ok(Box::pin(watcher.into_stream().filter_map(
                     |hashes| async move { (!hashes.is_empty()).then_some(()) },
@@ -731,12 +750,14 @@ where
         &self,
         l1_provider: &impl Provider<TempoNetwork>,
     ) -> Result<u64, L1SubscriberError> {
-        Ok(l1_provider
-            .get_header_by_number(BlockNumberOrTag::Finalized)
-            .await
-            .inspect_err(|_| self.subscriber_metrics.fetch_failures.increment(1))?
-            .map(|header| header.number())
-            .ok_or_eyre("L1 finalized block is not available")?)
+        Ok(with_timeout(
+            crate::rpc::TIMEOUT,
+            l1_provider.get_header_by_number(BlockNumberOrTag::Finalized),
+        )
+        .await
+        .inspect_err(|_| self.subscriber_metrics.fetch_failures.increment(1))?
+        .map(|header| header.number())
+        .ok_or_eyre("L1 finalized block is not available")?)
     }
 
     /// Synchronize all missing blocks through the current finalized L1 head.
@@ -935,12 +956,15 @@ where
             elapsed_ms = elapsed.as_millis() as u64,
             "Backfill complete"
         );
+        self.block_fetch_timeout_secs
+            .store(BLOCK_FETCH_TIMEOUT.as_secs(), Ordering::Relaxed);
         Ok(())
     }
 
     /// Fetch, authenticate, and decode an inclusive finalized L1 block range in order.
     ///
-    /// RPC work is pipelined up to the configured concurrency.
+    /// RPC work is pipelined up to the configured concurrency. The header and receipts requests
+    /// each get the deadline in [`Self::block_fetch_timeout_secs`], which a timeout doubles.
     fn fetch_l1_blocks<'a>(
         &'a self,
         l1_provider: &'a impl Provider<TempoNetwork>,
@@ -952,6 +976,7 @@ where
         let concurrency = self.config.l1_fetch_concurrency.max(1);
         let subscriber_metrics = self.subscriber_metrics.clone();
         let block_tracker = self.block_tracker.clone();
+        let block_fetch_timeout_secs = &self.block_fetch_timeout_secs;
 
         stream::iter(range)
             .map(move |block_number| {
@@ -962,17 +987,35 @@ where
                     block_tracker.wait_for_capacity(block_number).await?;
                     let start = std::time::Instant::now();
                     let fetch_failures = &subscriber_metrics.fetch_failures;
+                    let fetch_timeout =
+                        Duration::from_secs(block_fetch_timeout_secs.load(Ordering::Relaxed));
+                    let record_fetch_failure = |err: &L1SubscriberError| {
+                        fetch_failures.increment(1);
+                        if let L1SubscriberError::TransportError(err) = err
+                            && err
+                                .as_transport_err()
+                                .is_some_and(TransportErrorKind::is_timeout)
+                        {
+                            // Concurrent fetches that time out at the same deadline double it once.
+                            block_fetch_timeout_secs.fetch_max(
+                                fetch_timeout.as_secs().saturating_mul(2),
+                                Ordering::Relaxed,
+                            );
+                        }
+                    };
                     let header_resp =
                         async {
-                            let header = provider.get_header_by_number(block_number.into()).await?;
+                            let header = with_timeout(
+                                fetch_timeout,
+                                provider.get_header_by_number(block_number.into()),
+                            )
+                            .await?;
                             Ok::<_, L1SubscriberError>(header.ok_or_eyre(format!(
                                 "L1 header not found for block {block_number}"
                             ))?)
                         }
                         .await
-                        .inspect_err(|_| {
-                            fetch_failures.increment(1);
-                        })?;
+                        .inspect_err(record_fetch_failure)?;
                     // Use the recomputed hash, not the one reported by the RPC.
                     let sealed = SealedHeader::seal_slow(header_resp.inner.inner);
                     if sealed.number() != block_number {
@@ -984,16 +1027,17 @@ where
                         .into());
                     }
                     let block = NumHash::new(block_number, sealed.hash());
-                    let receipts = fetch_and_verify_receipts_for_header(
-                        provider,
-                        block,
-                        sealed.receipts_root(),
-                        sealed.logs_bloom(),
+                    let receipts = with_timeout(
+                        fetch_timeout,
+                        fetch_and_verify_receipts_for_header(
+                            provider,
+                            block,
+                            sealed.receipts_root(),
+                            sealed.logs_bloom(),
+                        ),
                     )
                     .await
-                    .inspect_err(|_| {
-                        fetch_failures.increment(1);
-                    })?;
+                    .inspect_err(record_fetch_failure)?;
                     // Abort before enqueueing work or advancing caches if a portal log fails to decode.
                     let processed_events = self
                         .extract_events(block, &receipts)
@@ -1027,10 +1071,12 @@ where
     /// Transport and ordinary failures reconnect after the configured retry interval.
     /// Deterministic failures while applying a receipt-verified finalized block are fatal.
     pub async fn run(self) {
+        let mut recovered = PendingDeposits::default();
         loop {
             let result = async {
                 let provider = self.connect().await?;
-                self.recover_deferred_work(&provider).await?;
+                self.recover_deferred_work(&provider, &mut recovered)
+                    .await?;
                 let header_stream = self.subscribe_block_headers(&provider).await?;
                 info!(
                     portal = %self.config.portal_address,
@@ -1058,9 +1104,14 @@ where
         }
     }
 
+    /// Restore the portal work owed after a restart into the deposit queue.
+    ///
+    /// Blocks are folded into `recovered`, which keeps them when a fetch fails, so a retry with
+    /// the same `recovered` resumes after the last folded block. It is left empty once restored.
     pub(crate) async fn recover_deferred_work(
         &self,
         l1_provider: &impl Provider<TempoNetwork>,
+        recovered: &mut PendingDeposits,
     ) -> Result<(), L1SubscriberError> {
         let Some(recovery) = self.config.deferred_work else {
             return Ok(());
@@ -1070,29 +1121,37 @@ where
         }
         let state = self.zone_provider.latest().map_err(eyre::Report::from)?;
         let checkpoint = state.tempo_num_hash().map_err(eyre::Report::from)?;
-        let from = recovery.start.block_number;
-        if from > checkpoint.number {
+        let start = recovery.start.block_number;
+        if start > checkpoint.number {
             return Ok(());
         }
 
-        let mut queue = PendingDeposits::default();
+        let from = recovered
+            .last_enqueued()
+            .map_or(start, |last| last.number.saturating_add(1));
         let mut blocks = self.fetch_l1_blocks(l1_provider, from..=checkpoint.number);
         while let Some((header, (events, _, _))) = blocks.try_next().await? {
             let block = header.num_hash();
-            queue.try_enqueue(header, events)?;
+            recovered.try_enqueue(header, events)?;
             // Fold each block as it arrives, replaying the full import at its anchor.
             if block.number == recovery.last_operational.number {
-                queue.confirm_operational_through(
+                recovered.confirm_operational_through(
                     recovery.last_operational,
                     recovery.start.entries_in_block,
                 )?;
             } else {
-                queue.defer_through(block)?;
+                recovered.defer_through(block)?;
             }
         }
-        queue.defer_through(checkpoint)?;
-        self.deposit_queue.restore(queue)?;
-        info!(from, to = checkpoint.number, "Recovered owed portal work");
+        recovered.defer_through(checkpoint)?;
+        self.deposit_queue.restore(std::mem::take(recovered))?;
+        self.block_fetch_timeout_secs
+            .store(BLOCK_FETCH_TIMEOUT.as_secs(), Ordering::Relaxed);
+        info!(
+            from = start,
+            to = checkpoint.number,
+            "Recovered owed portal work"
+        );
         Ok(())
     }
 

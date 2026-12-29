@@ -58,8 +58,10 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+alloy-json-rpc.workspace = true
 alloy-rlp.workspace = true
 const-hex.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
 test-case.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tower = { workspace = true, features = ["util"] }
