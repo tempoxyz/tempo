@@ -483,7 +483,6 @@ jobs:
         with:
           policy: bench-e2e
           ttl: 15m
-          target: dockerhub
 
       - name: Resolve checkout ref
         id: checkout-ref
@@ -516,13 +515,12 @@ jobs:
         shell: bash
         env:
           DOCKER_TOKEN: ${{ steps.valscope-docker-sts.outputs.token }}
-          DOCKERHUB_AVAILABLE: ${{ steps.valscope-docker-sts.outputs.dockerhub-available }}
           IMAGE_REPO: tempoxyz/valscope-bench-report
           IMAGE_TAG: latest
         run: |
           set -euo pipefail
           umask 077
-          if [[ "$DOCKERHUB_AVAILABLE" != "true" || -z "$DOCKER_TOKEN" ]]; then
+          if [[ -z "$DOCKER_TOKEN" ]]; then
             echo "::error::Docker STS did not issue a Docker Hub token for $IMAGE_REPO"
             exit 1
           fi
