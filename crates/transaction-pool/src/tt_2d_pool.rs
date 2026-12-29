@@ -492,8 +492,6 @@ impl AA2dPool {
 
 /// Collects the changes of account nonces and nonce slots from the state changes of a block. After
 /// a reorg, `orphaned` is the state changes of the blocks it dropped.
-///
-/// This reads much of the state, so do it before locking the pool.
 pub(crate) fn changes_of(
     state: &AddressMap<BundleAccount>,
     orphaned: Option<&AddressMap<BundleAccount>>,

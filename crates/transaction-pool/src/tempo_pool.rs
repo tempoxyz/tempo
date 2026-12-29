@@ -201,8 +201,11 @@ where
         state: &AddressMap<BundleAccount>,
         orphaned: Option<&AddressMap<BundleAccount>>,
     ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let changes = changes_of(state, orphaned);
-        let (promoted, mined, discarded) = self.aa_2d_pool.write().update(changes);
+        // Collect the changes under the lock too: a builder that gets in before the update takes the
+        // mined transactions again.
+        let mut pool = self.aa_2d_pool.write();
+        let (promoted, mined, discarded) = pool.update(changes_of(state, orphaned));
+        drop(pool);
         // Note: mined transactions are notified via the Reth pool's canonical state updates
         self.reth_pool
             .inner()
