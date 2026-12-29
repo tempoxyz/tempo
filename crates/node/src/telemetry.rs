@@ -104,6 +104,17 @@ pub struct PrometheusMetricsConfig {
     pub peer_id: String,
 }
 
+/// Lower bound for the timeout of one metrics push.
+const MIN_PUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Builds the client for metrics pushes.
+///
+/// The pushes run one after another, so a request that never completes would stop the exporter
+/// until the node restarts.
+fn push_client(timeout: std::time::Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder().timeout(timeout).build()
+}
+
 /// Spawns a task that periodically pushes both consensus and execution metrics to Victoria Metrics.
 ///
 /// This concatenates Prometheus-format metrics from both sources and pushes them directly
@@ -130,7 +141,7 @@ pub fn install_prometheus_metrics(
         .append_pair("extra_label", &extra_label);
 
     let url = endpoint.to_string();
-    let client = reqwest::Client::new();
+    let client = push_client(interval.max(MIN_PUSH_TIMEOUT))?;
     let auth_header = config.auth_header;
 
     let reth_recorder = install_prometheus_recorder();
@@ -166,4 +177,23 @@ pub fn install_prometheus_metrics(
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::TcpListener, time::Duration};
+
+    #[tokio::test]
+    async fn stalled_push_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let err = push_client(Duration::from_millis(100))
+            .unwrap()
+            .post(url)
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_timeout());
+    }
 }
