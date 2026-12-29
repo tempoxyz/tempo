@@ -9,7 +9,7 @@ use futures::stream;
 use std::{collections::HashSet, ops::RangeInclusive};
 use tempo_contracts::precompiles::{
     CONFIGURABLE_ACCOUNT_ADDRESS, IConfigurableAccount,
-    ITIP20::{PauseStateUpdate, TransferPolicyUpdate},
+    ITIP20::{NameUpdated, PauseStateUpdate, SymbolUpdated, TransferPolicyUpdate},
     TIP403_REGISTRY_ADDRESS,
 };
 use tempo_primitives::is_tip20_prefix;
@@ -508,12 +508,21 @@ fn config_commitment_invalidation_account(log: &alloy_rpc_types_eth::Log) -> Opt
         .then(|| Address::from_word(*account))
 }
 
-/// Returns whether `address` is a TIP-20 token whose L1 pause flag changed in this log.
+/// Returns whether `address` is a TIP-20 token whose L1 pause flag, name or symbol changed in this
+/// log.
 ///
-/// Zone execution reads the token's `paused` slot from L1, and the forward cache carries it to later
-/// blocks unless the token's address is invalidated.
-fn is_tip20_pause_update(address: Address, topic0: Option<&B256>) -> bool {
-    is_tip20_prefix(address) && topic0 == Some(&PauseStateUpdate::SIGNATURE_HASH)
+/// Zone execution reads these slots from L1, and the forward cache carries them to later blocks
+/// unless the token's address is invalidated.
+fn is_mirrored_tip20_update(address: Address, topic0: Option<&B256>) -> bool {
+    is_tip20_prefix(address)
+        && topic0.is_some_and(|topic0| {
+            [
+                PauseStateUpdate::SIGNATURE_HASH,
+                NameUpdated::SIGNATURE_HASH,
+                SymbolUpdated::SIGNATURE_HASH,
+            ]
+            .contains(topic0)
+        })
 }
 
 fn portal_event_cache_invalidation_address(topic0: Option<&B256>) -> Option<Address> {
@@ -1131,7 +1140,7 @@ where
                         })?;
                 } else if let Some(address) = cache_invalidation_address(address, log.topic0()) {
                     invalidated.extend([address, log.address()]);
-                } else if is_tip20_pause_update(address, log.topic0()) {
+                } else if is_mirrored_tip20_update(address, log.topic0()) {
                     invalidated.insert(address);
                 } else if let Some(account) = config_commitment_invalidation_account(log) {
                     invalidated.insert(account);
@@ -1279,6 +1288,7 @@ mod tests {
     use super::*;
     use alloy_primitives::{IntoLogData, address};
     use tempo_contracts::precompiles::{CONFIGURABLE_ACCOUNT_ADDRESS, ConfigurableAccountEvent};
+    use test_case::test_case;
 
     #[test]
     fn token_policy_updates_invalidate_the_registry() {
@@ -1290,18 +1300,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn token_pause_updates_invalidate_only_the_token() {
+    #[test_case(PauseStateUpdate::SIGNATURE_HASH)]
+    #[test_case(NameUpdated::SIGNATURE_HASH)]
+    #[test_case(SymbolUpdated::SIGNATURE_HASH)]
+    fn mirrored_token_updates_invalidate_only_the_token(topic0: B256) {
         let token = address!("20C0000000000000000000000000000000000999");
-        let pause = Some(&PauseStateUpdate::SIGNATURE_HASH);
 
-        assert!(is_tip20_pause_update(token, pause));
-        assert_eq!(cache_invalidation_address(token, pause), None);
-        assert!(!is_tip20_pause_update(
+        assert!(is_mirrored_tip20_update(token, Some(&topic0)));
+        assert_eq!(cache_invalidation_address(token, Some(&topic0)), None);
+        assert!(!is_mirrored_tip20_update(
             token,
             Some(&TransferPolicyUpdate::SIGNATURE_HASH)
         ));
-        assert!(!is_tip20_pause_update(Address::repeat_byte(0x11), pause));
+        assert!(!is_mirrored_tip20_update(
+            Address::repeat_byte(0x11),
+            Some(&topic0)
+        ));
     }
 
     #[test]

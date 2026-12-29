@@ -106,7 +106,7 @@ impl<L1: L1StorageReader> TxHandler<TempoEvmTypes, TempoTxEnv, TxResult<TempoEvm
         let _context = self.enter(&mut request)?;
         let transaction = Recovered::new_unchecked(request.envelope, request.tx.signer());
         let result = self.inner.execute(transaction, request.host)?;
-        validate_journal(request.host.state())
+        validate_journal(request.host.state(), request.host.config_spec_id())
             .map_err(|error| HandlerError::Fatal(AnyError::new(error)))?;
         Ok(result)
     }
@@ -128,10 +128,13 @@ pub(crate) mod tests {
     use super::*;
     use crate::{ZoneBlockExecutor, ZoneDbError, ZoneEvm, ZoneEvmConfig};
     use alloy_consensus::{SignableTransaction, TxEip7702, TxLegacy, transaction::Recovered};
-    use alloy_primitives::{Address, B256, Signature, TxKind, U256};
-    use alloy_sol_types::{SolCall, SolError};
+    use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
+    use alloy_signer::SignerSync;
+    use alloy_signer_local::PrivateKeySigner;
+    use alloy_sol_types::{SolCall, SolError, SolStruct, eip712_domain, sol};
     use evm2::{
         PendingState, TxResult,
+        bytecode::Bytecode,
         evm::{AccountInfo, InMemoryDB, precompile::NoPrecompiles},
         interpreter::InstrStop,
         registry::{HandlerError, TxRegistry, TxRequest, handler},
@@ -151,9 +154,12 @@ pub(crate) mod tests {
         ResolvedFeeToken, TempoEvmEnv, TempoEvmTypes, TempoInvalidTransaction, TempoTxEnv,
     };
     use tempo_precompiles::{
-        DEFAULT_FEE_TOKEN, TIP403_REGISTRY_ADDRESS,
+        DEFAULT_FEE_TOKEN, PATH_USD_ADDRESS, TIP403_REGISTRY_ADDRESS,
         storage::{StorageCtx, StorageKey},
-        tip20::slots::{BALANCES, TRANSFER_POLICY_ID, TRANSFER_POLICY_ID_OFFSET},
+        tip20::{
+            ITIP20,
+            slots::{BALANCES, NAME, TRANSFER_POLICY_ID, TRANSFER_POLICY_ID_OFFSET},
+        },
         tip403_registry::ALLOW_ALL_POLICY_ID,
     };
     use tempo_primitives::{
@@ -163,6 +169,7 @@ pub(crate) mod tests {
             envelope::{TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE},
         },
     };
+    use test_case::test_case;
     use zone_chainspec::ZoneChainSpec;
     use zone_precompiles::{
         ADVANCE_TEMPO_SELECTOR, ZONE_FEE_MANAGER_ADDRESS, test_utils::MockL1Reader,
@@ -228,14 +235,14 @@ pub(crate) mod tests {
         )
     }
 
-    fn registry_write() -> PendingState {
+    fn storage_write(address: Address, slot: U256) -> PendingState {
         let mut state = PendingState::default();
         state.insert_account(
-            TIP403_REGISTRY_ADDRESS,
+            address,
             Some(AccountInfo::default()),
             Some(AccountInfo::default()),
         );
-        state.insert_storage(TIP403_REGISTRY_ADDRESS, U256::ZERO, U256::ZERO, U256::ONE);
+        state.insert_storage(address, slot, U256::ZERO, U256::ONE);
         state
     }
 
@@ -318,8 +325,13 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn sanitizes_all_completed_execution_results() {
+    #[test_case(TempoHardfork::T7, TIP403_REGISTRY_ADDRESS, U256::ZERO)]
+    #[test_case(TempoHardfork::T16, PATH_USD_ADDRESS, NAME)]
+    fn sanitizes_all_completed_execution_results(
+        spec: TempoHardfork,
+        address: Address,
+        slot: U256,
+    ) {
         for stop in [InstrStop::Stop, InstrStop::Revert, InstrStop::NotActivated] {
             let mut evm = test_evm(InMemoryDB::default());
             let mut registry = TxRegistry::new();
@@ -330,7 +342,10 @@ pub(crate) mod tests {
                 handler(
                     |_: &mut TxRequest<'_, '_, TempoEvmTypes, TempoTxEnv>| Ok(()),
                     move |request: TxRequest<'_, '_, TempoEvmTypes, TempoTxEnv>, ()| {
-                        request.host.state_mut().set_pending_state(registry_write());
+                        request
+                            .host
+                            .state_mut()
+                            .set_pending_state(storage_write(address, slot));
                         Ok(TxResult::<TempoEvmTypes> {
                             status: stop == InstrStop::Stop,
                             stop,
@@ -340,8 +355,8 @@ pub(crate) mod tests {
                 ),
             );
             evm.set_execution_config(
-                super::zone_execution_config(TempoHardfork::T7, *evm.version()),
-                TempoHardfork::T7,
+                super::zone_execution_config(spec, *evm.version()),
+                spec,
                 registry,
                 NoPrecompiles::default(),
             );
@@ -365,13 +380,70 @@ pub(crate) mod tests {
                 result
                     .as_internal()
                     .and_then(|error| error.downcast_other::<ZoneDbError>()),
-                Some(ZoneDbError::L1Write {
-                    address: TIP403_REGISTRY_ADDRESS,
-                    slot: U256::ZERO
-                })
+                Some(ZoneDbError::L1Write { address: a, slot: s }) if (*a, *s) == (address, slot)
             ));
         }
     }
+
+    /// From T16, execution fails on a write to a token's name that `TIP20Rules` let through.
+    #[test_case(TempoHardfork::T15, false)]
+    #[test_case(TempoHardfork::T16, true)]
+    fn transactions_cannot_write_token_names_from_t16(spec: TempoHardfork, rejected: bool) {
+        let mut evm = test_evm(InMemoryDB::default());
+        let l1 = evm
+            .database_as::<crate::L1OverlayDB<InMemoryDB, MockL1Reader>>()
+            .unwrap()
+            .l1_state()
+            .clone();
+        let mut inner = TxRegistry::new();
+        inner.register(
+            0,
+            |tx: &TempoTxEnv| Some(tx),
+            handler(
+                |_: &mut TxRequest<'_, '_, TempoEvmTypes, TempoTxEnv>| Ok(()),
+                |request: TxRequest<'_, '_, TempoEvmTypes, TempoTxEnv>, ()| {
+                    let mut name = request
+                        .host
+                        .state_mut()
+                        .storage_slot(&PATH_USD_ADDRESS, NAME)?;
+                    name.set(U256::ONE);
+                    Ok(TxResult::<TempoEvmTypes>::default())
+                },
+            ),
+        );
+        let mut registry = TxRegistry::new();
+        registry.register(
+            0,
+            |tx: &TempoTxEnv| Some(tx),
+            ZoneTxHandler {
+                inner: inner.get_by_type(0).unwrap(),
+                l1,
+            },
+        );
+        evm.set_execution_config(
+            super::zone_execution_config(spec, *evm.version()),
+            spec,
+            registry,
+            NoPrecompiles::default(),
+        );
+
+        let tx = transaction(
+            Address::ZERO,
+            TxLegacy {
+                to: PATH_USD_ADDRESS.into(),
+                ..Default::default()
+            }
+            .into_signed(Signature::test_signature()),
+        );
+        let error = evm.transact(&tx).err().map(|error| error.to_string());
+        let l1_write = ZoneDbError::L1Write {
+            address: PATH_USD_ADDRESS,
+            slot: NAME,
+        };
+        let expected = HandlerError::Fatal(AnyError::new(l1_write)).to_string();
+        assert_eq!(error, rejected.then_some(expected));
+    }
+
     #[test]
     fn validation_sets_and_clears_l1_context() {
         let spec = TempoHardfork::T7;
@@ -567,5 +639,105 @@ pub(crate) mod tests {
                 IConfigurableAccount::UnsupportedOnZone {}.abi_encode()
             );
         }
+    }
+
+    /// A rename on Tempo reaches a token's reads and permits once the Zone's checkpoint passes it.
+    #[test_case(1, "Old Dollar", "OLD", "New Dollar")]
+    #[test_case(2, "New Dollar", "NEW", "Old Dollar")]
+    fn token_name_symbol_and_permits_follow_the_tempo_checkpoint_from_t16(
+        checkpoint: u64,
+        name: &'static str,
+        symbol: &str,
+        other_name: &'static str,
+    ) {
+        sol! {
+            struct Permit {
+                address owner;
+                address spender;
+                uint256 value;
+                uint256 nonce;
+                uint256 deadline;
+            }
+        }
+
+        let (sender, token) = (Address::repeat_byte(0x01), PATH_USD_ADDRESS);
+        let owner = PrivateKeySigner::random();
+        let l1 = MockL1Reader::default();
+        l1.insert_token_name_and_symbol(token, 1, "Old Dollar", "OLD");
+        l1.insert_token_name_and_symbol(token, 2, "New Dollar", "NEW");
+
+        let env = fee_free_env(TempoHardfork::T16);
+        let chain_id = env.version.chain_id;
+        let domain = |name: &'static str| {
+            eip712_domain! {
+                name: name,
+                version: "1",
+                chain_id: chain_id,
+                verifying_contract: token,
+            }
+        };
+        let permit = |name| {
+            let permit = Permit {
+                owner: owner.address(),
+                spender: Address::repeat_byte(0x02),
+                value: U256::ONE,
+                nonce: U256::ZERO,
+                deadline: U256::MAX,
+            };
+            let signature = owner
+                .sign_hash_sync(&permit.eip712_signing_hash(&domain(name)))
+                .unwrap();
+            ITIP20::permitCall {
+                owner: permit.owner,
+                spender: permit.spender,
+                value: permit.value,
+                deadline: permit.deadline,
+                v: 27 + u8::from(signature.v()),
+                r: signature.r().into(),
+                s: signature.s().into(),
+            }
+        };
+
+        let mut db = sender_db(sender);
+        db.insert_account_storage(
+            &TEMPO_STATE_ADDRESS,
+            &TEMPO_BLOCK_NUMBER_SLOT,
+            &U256::from(checkpoint),
+        );
+        db.insert_account_info(
+            &token,
+            AccountInfo::default().with_code(Bytecode::new_raw(Bytes::from_static(&[0xef]))),
+        );
+        let mut evm = BlockExecutorFactory::evm_with_env(&config(l1), db, env);
+        let mut call = |input: Vec<u8>| {
+            let tx = TxLegacy {
+                nonce: 1,
+                gas_limit: 1_000_000,
+                to: TxKind::Call(token),
+                input: input.into(),
+                ..Default::default()
+            };
+            let tx = transaction(sender, tx.into_signed(Signature::test_signature()));
+            evm.transact(&tx).unwrap().discard()
+        };
+
+        let result = call(ITIP20::nameCall {}.abi_encode());
+        assert_eq!(
+            ITIP20::nameCall::abi_decode_returns(&result.output).unwrap(),
+            name
+        );
+        let result = call(ITIP20::symbolCall {}.abi_encode());
+        assert_eq!(
+            ITIP20::symbolCall::abi_decode_returns(&result.output).unwrap(),
+            symbol
+        );
+        let result = call(ITIP20::DOMAIN_SEPARATORCall {}.abi_encode());
+        assert_eq!(result.output[..], domain(name).separator()[..]);
+
+        let result = call(permit(name).abi_encode());
+        assert!(result.status, "{result:?}");
+        let result = call(permit(other_name).abi_encode());
+        assert_eq!(result.stop, InstrStop::Revert);
+        assert_eq!(result.output, ITIP20::InvalidSignature {}.abi_encode());
     }
 }

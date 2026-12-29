@@ -116,6 +116,7 @@ for auditors, invariant/fuzz test authors, and production monitoring.
 | `TEMPO-ZONE-TEMPO-READ-ROOT` | Every Tempo storage read is proven against the `tempoStateRoot` bound at the block where the read occurs | 🔴 | Configuration, token, policy, or queue reads can be forged |
 | `TEMPO-ZONE-TIP403-INHERITANCE` | Zone token transfer, mint, and withdrawal paths enforce the TIP-403 policy inherited from the current finalized Tempo view | 🔴 | Blacklisted or unauthorized accounts can move, receive, mint, or withdraw funds |
 | `TEMPO-ZONE-TIP403-READONLY` | Zone-side TIP-403 registry/proxy cannot mutate policy state | 🟡 | A zone user or sequencer can diverge policy from Tempo |
+| `TEMPO-ZONE-TIP20-METADATA-MIRROR` | From T16, a zone token's `name` and `symbol` equal those in the current finalized Tempo view, and no zone block persists a change to either | 🟡 | A zone user or sequencer can rename a token or invalidate permits signed for it |
 
 ### Zone Execution and Privacy
 

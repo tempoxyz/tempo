@@ -103,6 +103,19 @@ crate::sol! {
         function setNextQuoteToken(address newQuoteToken) external;
         function completeQuoteTokenUpdate() external;
 
+        /// @notice Updates the token name (requires DEFAULT_ADMIN_ROLE, T16+).
+        /// @param newName New token name, 1 to 31 UTF-8 bytes.
+        /// @dev Reverts with Unauthorized if caller lacks DEFAULT_ADMIN_ROLE, or for any caller on Zones.
+        ///      Reverts with InvalidName if bytes(newName).length == 0 or > 31.
+        ///      Changes DOMAIN_SEPARATOR(), invalidating unsubmitted EIP-2612 permits.
+        function setName(string calldata newName) external;
+
+        /// @notice Updates the token symbol (requires DEFAULT_ADMIN_ROLE, T16+).
+        /// @param newSymbol New token symbol, 1 to 31 UTF-8 bytes.
+        /// @dev Reverts with Unauthorized if caller lacks DEFAULT_ADMIN_ROLE, or for any caller on Zones.
+        ///      Reverts with InvalidSymbol if bytes(newSymbol).length == 0 or > 31.
+        function setSymbol(string calldata newSymbol) external;
+
         /// @notice Returns the role identifier for pausing the contract
         /// @return The pause role identifier
         function PAUSE_ROLE() external view returns (bytes32);
@@ -159,6 +172,16 @@ crate::sol! {
         event RewardRecipientSet(address indexed holder, address indexed recipient);
         event LogoURIUpdated(address indexed updater, string newLogoURI);
 
+        /// @notice Emitted when the token name is updated.
+        /// @param updater Admin that called setName.
+        /// @param newName New token name.
+        event NameUpdated(address indexed updater, string newName);
+
+        /// @notice Emitted when the token symbol is updated.
+        /// @param updater Admin that called setSymbol.
+        /// @param newSymbol New token symbol.
+        event SymbolUpdated(address indexed updater, string newSymbol);
+
         // Errors
         error InsufficientBalance(uint256 available, uint256 required, address token);
         error InsufficientAllowance();
@@ -184,6 +207,12 @@ crate::sol! {
         error RootKeyRetired(address account);
         error UnsupportedAddressVersion(uint8 version);
         error ZoneUnregistered(uint32 zoneId);
+
+        /// @notice Token name is empty or exceeds 31 UTF-8 bytes.
+        error InvalidName();
+
+        /// @notice Token symbol is empty or exceeds 31 UTF-8 bytes.
+        error InvalidSymbol();
     }
 }
 

@@ -35,6 +35,9 @@ crate::sol! {
 }
 
 /// Maximum UTF-8 byte length of each enabled token metadata string.
+///
+/// From T16, `ITIP20.setName` and `ITIP20.setSymbol` enforce it too, so a renamed token stays
+/// eligible for zones (TIP-1203).
 pub const MAX_TOKEN_METADATA_BYTES: usize = 31;
 
 crate::sol! {

@@ -434,11 +434,11 @@ The admin manages which TIP-20 tokens are available on the zone (see [Access Con
   the zone admits transfers, after the same delay.
   Existing access roles cannot be revoked afterward.
 
-The portal maintains a `TokenConfig` per token with an `enabled` flag and a configurable `depositsActive` flag, along with an append-only `enabledTokens` list. The admin can halt deposits but cannot disable withdrawals for an enabled token. At most `MAX_UNPROCESSED_TOKEN_ENABLEMENTS` (8) entries may remain enabled on Tempo but unprocessed by an accepted zone batch. This keeps the `advanceTempo()` call within its execution and proof budget even when checkpoint-only blocks defer work across many Tempo blocks. Each metadata string copied into the zone (`name`, `symbol`, and `currency`) is bounded to 31 encoded bytes. Note that token issuers can independently restrict transfers via TIP-403 policies, which may cause withdrawals to fail and bounce back (see [Withdrawal Failures and Bounce-Back](#withdrawal-failures-and-bounce-back)).
+The portal maintains a `TokenConfig` per token with an `enabled` flag and a configurable `depositsActive` flag, along with an append-only `enabledTokens` list. The admin can halt deposits but cannot disable withdrawals for an enabled token. At most `MAX_UNPROCESSED_TOKEN_ENABLEMENTS` (8) entries may remain enabled on Tempo but unprocessed by an accepted zone batch. This keeps the `advanceTempo()` call within its execution and proof budget even when checkpoint-only blocks defer work across many Tempo blocks. Each metadata string (`name`, `symbol`, and `currency`) is bounded to 31 encoded bytes at enablement. From T16, Tempo's `setName` and `setSymbol` enforce the same bound. Note that token issuers can independently restrict transfers via TIP-403 policies, which may cause withdrawals to fail and bounce back (see [Withdrawal Failures and Bounce-Back](#withdrawal-failures-and-bounce-back)).
 
 ### Token Enablement Commitment
 
-`ZonePortal.tokenEnablementHash` is an append-only commitment to every token enabled for the zone and to the exact metadata used to initialize its zone-side TIP-20 representation. Its initial value is zero. For an enabled token `t`, the next commitment is:
+`ZonePortal.tokenEnablementHash` is an append-only commitment to every token enabled for the zone and to its exact metadata at enablement. Its initial value is zero. For an enabled token `t`, the next commitment is:
 
 ```
 nextTokenEnablementHash = keccak256(
@@ -456,7 +456,7 @@ The encoding is Solidity's standard `abi.encode(bytes32,address,string,string,st
 
 `ZoneInbox` stores both `processedTokenEnablementHash` and `processedEnabledTokenCount`. `advanceTempo` starts from the stored hash and applies the transition above to every supplied `enabledTokens` entry in order. It then reads the portal's `tokenEnablementHash` at the imported Tempo root and requires exact equality. A mismatch reverts the complete system transaction before token initialization or deposit processing. Partial token-enablement processing is not permitted.
 
-Consequently, `enabledTokens` is the exact ordered append-only suffix that transforms the prior zone commitment into the portal commitment at the block's imported header. After checkpoint-only blocks, it may contain events from multiple Tempo blocks, always in transaction and log order. After equality is established, `ZoneInbox` initializes every supplied token, grants the Inbox and Outbox bridge roles, updates the hash and processed count, and only then processes deposits. An offchain comparison against observed receipt logs is defense in depth and is not a substitute for this consensus check.
+Consequently, `enabledTokens` is the exact ordered append-only suffix that transforms the prior zone commitment into the portal commitment at the block's imported header. After checkpoint-only blocks, it may contain events from multiple Tempo blocks, always in transaction and log order. After equality is established, `ZoneInbox` initializes every supplied token, grants the Inbox and Outbox bridge roles, updates the hash and processed count, and only then processes deposits. From T16, initialization does not store the supplied `name` and `symbol`: the zone mirrors both from Tempo (see [TIP-20 Token Precompile](#tip-20-token-precompile)), so a token renamed after its enablement has its new name on the zone from the start. An offchain comparison against observed receipt logs is defense in depth and is not a substitute for this consensus check.
 
 Each batch proof returns a `TokenEnablementTransition` from the inbox's previous processed count to its post-state count. `ZonePortal.submitBatch` requires that transition to be continuous with `lastProcessedEnabledTokenCount`, monotonic, and no greater than `enabledTokenCount`. The hash authenticates the metadata and ordering; the count lets the portal enforce the outstanding-work bound without replaying the hash chain.
 
@@ -972,7 +972,7 @@ The prover validates each read against the Tempo state root from the correspondi
 
 Native L1 storage reads use transaction-local cold/warm pricing keyed by Tempo account and storage slot. The first native access to a key in a transaction charges 2,100 gas and subsequent accesses charge 100 gas. This consensus access set is independent of the node's block-versioned L1 value cache, so prefetching and cache state cannot affect gas usage. Native precompile reads select the anchor by performing the ordinary local `TempoState.tempoBlockNumber` `SLOAD` before the L1 fetch.
 
-The EVM database overlay for mirrored TIP-403 storage and, from T15, TIP-20 pause flags uses REVM's ordinary cold/warm `SLOAD` pricing and does not apply the native tariff. On the first overlay read, the database adapter obtains `TempoState.tempoBlockNumber` through a host-side lookup to select the L1 anchor; this is not a second EVM `SLOAD` and carries no separate gas charge. The slot remains part of the zone-state witness because its value is required for execution, while the mirrored slot is charged by the ordinary REVM `SLOAD`. Every L1-backed read is charged exactly once by either the native Tempo read path or the EVM overlay path.
+The EVM database overlay for mirrored TIP-403 storage, TIP-20 pause flags (from T15), and TIP-20 names and symbols (from T16) uses REVM's ordinary cold/warm `SLOAD` pricing and does not apply the native tariff. On the first overlay read, the database adapter obtains `TempoState.tempoBlockNumber` through a host-side lookup to select the L1 anchor; this is not a second EVM `SLOAD` and carries no separate gas charge. The slot remains part of the zone-state witness because its value is required for execution, while the mirrored slot is charged by the ordinary REVM `SLOAD`. Every L1-backed read is charged exactly once by either the native Tempo read path or the EVM overlay path.
 
 TIP-403 policy authorization on the zone executes Tempo's registry precompile at the canonical address over raw L1 registry storage pinned to the current finalized `tempoBlockNumber`.
 
@@ -1499,7 +1499,7 @@ The stateless execution function must reject the witness on any failed check, mi
 
 ### Tempo State Witness
 
-System contracts read Tempo state during execution (deposit queue hash, token-enablement commitment, token registry, encryption keys, fee and pause configuration, and TIP-403 policies). `TempoStateWitness` applies the [shared trie proof format](#shared-trie-proof-format) to the Tempo root bound by `TempoState` at the moment of each read. Its `initial_tempo_header_rlp` supplies the initial active root. Later blocks use the root decoded from the header passed to `advanceTempo`.
+System contracts read Tempo state during execution (deposit queue hash, token-enablement commitment, token registry, encryption keys, fee and pause configuration, TIP-403 policies, and, from T16, TIP-20 names and symbols). `TempoStateWitness` applies the [shared trie proof format](#shared-trie-proof-format) to the Tempo root bound by `TempoState` at the moment of each read. Its `initial_tempo_header_rlp` supplies the initial active root. Later blocks use the root decoded from the header passed to `advanceTempo`.
 
 The witness includes:
 
@@ -1674,6 +1674,7 @@ Each enabled TIP-20 token is deployed as a precompile at the same address as on 
 - Whether `transferFrom` succeeds depends on the owner's balance, so an approved spender can learn `min(balance, allowance)` by simulating it. Approving a spender discloses that much of the owner's balance to it.
 - `mint` is restricted to `ZoneInbox`, `burn` is restricted to `ZoneOutbox`.
 - From T15, the token's pause flag is read from finalized Tempo state at the transaction's anchor, and `pause` and `unpause` are disabled on the zone. A token paused on Tempo therefore blocks exactly the calls it blocks there: transfers, `mint` and burns revert with `ContractPaused`, so deposits bounce back and withdrawal requests revert, and transactions paying fees in the token are invalid. `approve` and `permit` still succeed.
+- From T16, the token's `name` and `symbol` are read from finalized Tempo state at the transaction's anchor, and `setName` and `setSymbol` revert with `Unauthorized` on the zone (TIP-1203). A rename on Tempo therefore applies on the zone once it imports that block. `DOMAIN_SEPARATOR` and `permit` use the mirrored name, so permits signed under the previous name then revert with `InvalidSignature`.
 
 ## Encrypted Deposit Cryptography
 
@@ -2256,7 +2257,7 @@ interface IZoneInbox {
 }
 ```
 
-`EnabledToken` carries the token address and exact metadata bytes committed by `ZonePortal.tokenEnablementHash` for direct activation of zone-side TIP-20 precompiles by `ZoneInbox`. The array passed to `advanceTempo` is untrusted until the Inbox verifies that applying the canonical hash transition from `processedTokenEnablementHash` reaches the portal commitment at the imported Tempo state. At most 8 enablements may remain outstanding, including work deferred across checkpoint-only blocks. Each `name`, `symbol`, and `currency` is limited to 31 encoded bytes.
+`EnabledToken` carries the token address and exact metadata bytes committed by `ZonePortal.tokenEnablementHash` for direct activation of zone-side TIP-20 precompiles by `ZoneInbox`. The array passed to `advanceTempo` is untrusted until the Inbox verifies that applying the canonical hash transition from `processedTokenEnablementHash` reaches the portal commitment at the imported Tempo state. At most 8 enablements may remain outstanding, including work deferred across checkpoint-only blocks. Each `name`, `symbol`, and `currency` is limited to 31 encoded bytes. From T16, `ZoneInbox` uses `name` and `symbol` only for that hash and its `TokenEnabled` event.
 
 ### IZoneOutbox
 

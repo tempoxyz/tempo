@@ -64,6 +64,10 @@ impl Precompile for TIP20Token {
                     setSupplyCap(call) => mutate(call, msg_sender, |sender, c| self.set_supply_cap(sender, c)),
                     #[schedule(since = T5)]
                     setLogoURI(call) => mutate(call, msg_sender, |sender, c| self.set_logo_uri(sender, c)),
+                    #[schedule(since = T16)]
+                    setName(call) => mutate(call, msg_sender, |sender, c| self.set_name(sender, c)),
+                    #[schedule(since = T16)]
+                    setSymbol(call) => mutate(call, msg_sender, |sender, c| self.set_symbol(sender, c)),
                     pause(call) => mutate(call, msg_sender, |sender, c| self.pause(sender, c)),
                     unpause(call) => mutate(call, msg_sender, |sender, c| self.unpause(sender, c)),
                     setNextQuoteToken(call) => mutate(call, msg_sender, |sender, c| self.set_next_quote_token(sender, c)),
@@ -606,8 +610,8 @@ mod tests {
 
     #[test]
     fn tip20_test_selector_coverage() -> eyre::Result<()> {
-        // Use T12 so the TIP-1006 selectors are active too.
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T12);
+        // Use T16 so the TIP-1203 selectors are active too.
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
         let admin = Address::random();
 
         StorageCtx::enter(&mut storage, || {
@@ -680,6 +684,39 @@ mod tests {
             let decoded = ITIP20::logoURICall::abi_decode_returns(result.bytes())?;
             assert_eq!(decoded, "");
 
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_name_and_symbol_setters_gated_behind_t16() -> eyre::Result<()> {
+        let admin = Address::random();
+        let set_name = ITIP20::setNameCall {
+            newName: "Renamed".to_string(),
+        }
+        .abi_encode();
+        let set_symbol = ITIP20::setSymbolCall {
+            newSymbol: "RNM".to_string(),
+        }
+        .abi_encode();
+
+        with_storage(TempoHardfork::T15, || -> eyre::Result<()> {
+            let mut token = TIP20Setup::create("Test", "TST", admin).apply()?;
+            for calldata in [&set_name, &set_symbol] {
+                let result = token.call(calldata, admin);
+                let error = UnknownFunctionSelector::abi_decode(revert_bytes(&result))?;
+                assert_eq!(error.selector, calldata[..4]);
+            }
+            Ok(())
+        })?;
+
+        with_storage(TempoHardfork::T16, || {
+            let mut token = TIP20Setup::create("Test", "TST", admin).apply()?;
+            for calldata in [&set_name, &set_symbol] {
+                assert!(token.call(calldata, admin)?.bytes().is_empty());
+            }
+            assert_eq!(token.name()?, "Renamed");
+            assert_eq!(token.symbol()?, "RNM");
             Ok(())
         })
     }

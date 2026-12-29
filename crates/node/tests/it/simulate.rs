@@ -3,17 +3,17 @@ use alloy::{
     primitives::{Address, Bytes, TxKind, U256, address},
     providers::{Provider, ProviderBuilder},
     rpc::types::{
-        TransactionRequest,
+        BlockNumberOrTag, TransactionRequest,
         simulate::{SimBlock, SimulatePayload},
     },
 };
-use eyre::WrapErr as _;
+use eyre::{OptionExt as _, WrapErr as _};
 use reth_e2e_test_utils::wallet::test_signer;
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tempo_alloy::{rpc::TempoTransactionRequest, test_utils::CallBuilderExt};
 use tempo_chainspec::spec::{TEMPO_T1_BASE_FEE, TempoChainSpec};
-use tempo_node::rpc::simulate::TempoSimulateV1Response;
+use tempo_node::rpc::simulate::{TempoSimulateV1Response, Tip20TokenMetadata};
 use tempo_primitives::transaction::tempo_transaction::Call;
 
 use crate::utils::{TestNodeBuilder, setup_test_token, tempo_test_setup};
@@ -94,6 +94,69 @@ async fn test_tempo_simulate_v1() -> eyre::Result<()> {
     assert!(
         response.token_metadata.is_empty(),
         "expected empty token metadata for non-TIP-20 and undeployed TIP-20 targets"
+    );
+
+    Ok(())
+}
+
+/// `tempo_simulateV1` returns the name and symbol a token has at the requested block, before and
+/// after a rename.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_simulate_v1_token_rename() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let setup = TestNodeBuilder::new().build_http_only().await?;
+    let wallet = test_signer(0);
+    let caller = wallet.address();
+    let provider = ProviderBuilder::new()
+        .wallet(wallet)
+        .connect_http(setup.http_url);
+
+    let token = setup_test_token(provider.clone(), caller).await?;
+    let payload = json!({
+        "blockStateCalls": [{ "calls": [{ "from": caller, "to": token.address() }] }],
+    });
+    let metadata_at = async |block: BlockNumberOrTag| -> eyre::Result<Tip20TokenMetadata> {
+        let mut response: TempoSimulateV1Response<serde_json::Value> = provider
+            .raw_request("tempo_simulateV1".into(), (&payload, block))
+            .await?;
+        response
+            .token_metadata
+            .remove(token.address())
+            .ok_or_eyre("token metadata missing")
+    };
+    let metadata = |name: &str, symbol: &str| Tip20TokenMetadata {
+        name: name.to_string(),
+        symbol: symbol.to_string(),
+        currency: "USD".to_string(),
+    };
+
+    let before_rename = provider.get_block_number().await?;
+    assert_eq!(
+        metadata_at(BlockNumberOrTag::Latest).await?,
+        metadata("Test", "TEST")
+    );
+
+    token
+        .setName("Renamed".to_string())
+        .gas_price(TEMPO_T1_BASE_FEE as u128)
+        .gas(1_000_000)
+        .mined()
+        .await?;
+    token
+        .setSymbol("RNM".to_string())
+        .gas_price(TEMPO_T1_BASE_FEE as u128)
+        .gas(1_000_000)
+        .mined()
+        .await?;
+
+    assert_eq!(
+        metadata_at(BlockNumberOrTag::Latest).await?,
+        metadata("Renamed", "RNM")
+    );
+    assert_eq!(
+        metadata_at(before_rename.into()).await?,
+        metadata("Test", "TEST")
     );
 
     Ok(())

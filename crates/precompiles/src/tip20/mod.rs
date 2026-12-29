@@ -43,7 +43,7 @@ use tempo_contracts::{
         DECIMALS as TIP20_DECIMALS, ReceivePolicyGuardError, STABLECOIN_DEX_ADDRESS,
         TIP20_CHANNEL_RESERVE_ADDRESS,
     },
-    zones::{ZoneDepositAddress, ZonePortal},
+    zones::{MAX_TOKEN_METADATA_BYTES, ZoneDepositAddress, ZonePortal},
 };
 use tempo_precompiles_macros::contract;
 use tempo_primitives::{TempoAddressExt, TempoEvmKind};
@@ -415,6 +415,41 @@ impl TIP20Token {
     }
 
     // ========== End TIP-1026 ==========
+
+    /// Updates the token name (TIP-1203). Also succeeds while the token is paused.
+    ///
+    /// [`Self::domain_separator`] hashes the name, so EIP-2612 permits signed under the previous
+    /// name become invalid.
+    ///
+    /// # Errors
+    /// - `Unauthorized` — caller does not hold `DEFAULT_ADMIN_ROLE`
+    /// - `InvalidName` — `newName` is empty or longer than [`MAX_TOKEN_METADATA_BYTES`]
+    pub fn set_name(&mut self, msg_sender: Address, call: ITIP20::setNameCall) -> Result<()> {
+        self.check_role(msg_sender, DEFAULT_ADMIN_ROLE)?;
+        if call.newName.is_empty() || call.newName.len() > MAX_TOKEN_METADATA_BYTES {
+            return Err(TIP20Error::invalid_name().into());
+        }
+
+        self.name.write(call.newName.clone())?;
+
+        self.emit_event(TIP20Event::name_updated(msg_sender, call.newName))
+    }
+
+    /// Updates the token symbol (TIP-1203). Also succeeds while the token is paused.
+    ///
+    /// # Errors
+    /// - `Unauthorized` — caller does not hold `DEFAULT_ADMIN_ROLE`
+    /// - `InvalidSymbol` — `newSymbol` is empty or longer than [`MAX_TOKEN_METADATA_BYTES`]
+    pub fn set_symbol(&mut self, msg_sender: Address, call: ITIP20::setSymbolCall) -> Result<()> {
+        self.check_role(msg_sender, DEFAULT_ADMIN_ROLE)?;
+        if call.newSymbol.is_empty() || call.newSymbol.len() > MAX_TOKEN_METADATA_BYTES {
+            return Err(TIP20Error::invalid_symbol().into());
+        }
+
+        self.symbol.write(call.newSymbol.clone())?;
+
+        self.emit_event(TIP20Event::symbol_updated(msg_sender, call.newSymbol))
+    }
 
     /// Pauses all token transfers.
     ///
@@ -1589,7 +1624,9 @@ impl TIP20Token {
     }
 }
 
-/// Descriptive TIP-20 token metadata, written once when the token is initialized.
+/// Descriptive TIP-20 token metadata.
+///
+/// From T16, a token admin can change `name` and `symbol` (TIP-1203); `currency` never changes.
 ///
 /// `decimals` is omitted because all TIP-20 tokens use a fixed decimal count.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1885,6 +1922,7 @@ pub(crate) mod tests {
     };
     use proptest::prelude::*;
     use rand_08::{Rng, distributions::Alphanumeric, thread_rng};
+    use std::collections::HashMap;
     use tempo_chainspec::hardfork::TempoHardfork;
     use tempo_contracts::precompiles::{
         AccountKeychainError, AccountKeychainEvent, IAccountKeychain, IReceivePolicyGuard,
@@ -3099,6 +3137,189 @@ pub(crate) mod tests {
 
             Ok(())
         })
+    }
+
+    #[test_case("a")]
+    #[test_case(&"a".repeat(31))]
+    #[test_case(&format!("a{}", "é".repeat(15)))]
+    fn test_set_name_and_symbol(value: &str) -> Result<()> {
+        let [admin] = actors();
+        with_storage(TempoHardfork::T16, || {
+            let mut token = TIP20Setup::create("Test", "TST", admin)
+                .clear_events()
+                .apply()?;
+
+            token.set_name(
+                admin,
+                ITIP20::setNameCall {
+                    newName: value.to_string(),
+                },
+            )?;
+            token.set_symbol(
+                admin,
+                ITIP20::setSymbolCall {
+                    newSymbol: value.to_string(),
+                },
+            )?;
+
+            assert_eq!(token.name()?, value);
+            assert_eq!(token.symbol()?, value);
+            token.assert_emitted_events(vec![
+                TIP20Event::name_updated(admin, value.to_string()),
+                TIP20Event::symbol_updated(admin, value.to_string()),
+            ]);
+            Ok(())
+        })
+    }
+
+    #[test_case("")]
+    #[test_case(&"a".repeat(32))]
+    #[test_case(&"é".repeat(16))]
+    fn test_set_name_and_symbol_reject_invalid_lengths(value: &str) -> Result<()> {
+        let [admin] = actors();
+        with_storage(TempoHardfork::T16, || {
+            let mut token = TIP20Setup::create("Test", "TST", admin)
+                .clear_events()
+                .apply()?;
+
+            let result = token.set_name(
+                admin,
+                ITIP20::setNameCall {
+                    newName: value.to_string(),
+                },
+            );
+            assert_eq!(result, Err(TIP20Error::invalid_name().into()));
+            let result = token.set_symbol(
+                admin,
+                ITIP20::setSymbolCall {
+                    newSymbol: value.to_string(),
+                },
+            );
+            assert_eq!(result, Err(TIP20Error::invalid_symbol().into()));
+
+            assert_eq!(token.name()?, "Test");
+            assert_eq!(token.symbol()?, "TST");
+            token.assert_emitted_events(Vec::<TIP20Event>::new());
+            Ok(())
+        })
+    }
+
+    // The empty value is invalid, so it also shows that the role is checked first.
+    #[test_case("Renamed")]
+    #[test_case("")]
+    fn test_set_name_and_symbol_require_the_admin_role(value: &str) -> Result<()> {
+        let [admin, issuer] = actors();
+        with_storage(TempoHardfork::T16, || {
+            let mut token = TIP20Setup::create("Test", "TST", admin)
+                .with_issuer(issuer)
+                .clear_events()
+                .apply()?;
+
+            let result = token.set_name(
+                issuer,
+                ITIP20::setNameCall {
+                    newName: value.to_string(),
+                },
+            );
+            assert_eq!(result, Err(RolesAuthError::unauthorized().into()));
+            let result = token.set_symbol(
+                issuer,
+                ITIP20::setSymbolCall {
+                    newSymbol: value.to_string(),
+                },
+            );
+            assert_eq!(result, Err(RolesAuthError::unauthorized().into()));
+
+            assert_eq!(token.name()?, "Test");
+            assert_eq!(token.symbol()?, "TST");
+            token.assert_emitted_events(Vec::<TIP20Event>::new());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_set_name_and_symbol_rewrite_current_values_while_paused() -> Result<()> {
+        let [admin] = actors();
+        with_storage(TempoHardfork::T16, || {
+            let mut token = TIP20Setup::create("Test", "TST", admin)
+                .with_role(admin, PAUSE_ROLE)
+                .clear_events()
+                .apply()?;
+            token.pause(admin, ITIP20::pauseCall {})?;
+
+            token.set_name(
+                admin,
+                ITIP20::setNameCall {
+                    newName: "Test".to_string(),
+                },
+            )?;
+            token.set_symbol(
+                admin,
+                ITIP20::setSymbolCall {
+                    newSymbol: "TST".to_string(),
+                },
+            )?;
+
+            assert_eq!(token.name()?, "Test");
+            assert_eq!(token.symbol()?, "TST");
+            token.assert_emitted_events(vec![
+                TIP20Event::pause_state_update(admin, true),
+                TIP20Event::name_updated(admin, "Test".to_string()),
+                TIP20Event::symbol_updated(admin, "TST".to_string()),
+            ]);
+            Ok(())
+        })
+    }
+
+    /// A renamed token has the storage of a token created under the new name and symbol, even when
+    /// the old ones were too long for a single slot.
+    #[test_case("Old")]
+    #[test_case("Old and longer than thirty-one bytes")]
+    fn test_set_name_and_symbol_change_no_other_storage(old: &'static str) -> Result<()> {
+        let [admin, holder, spender] = actors();
+        let token_storage = |name, symbol, rename| -> Result<HashMap<U256, U256>> {
+            let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
+            let token = StorageCtx::enter(&mut storage, || -> Result<Address> {
+                let mut token = TIP20Setup::create(name, symbol, admin)
+                    .with_salt(B256::ZERO)
+                    .with_issuer(admin)
+                    .with_mint(holder, U256::from(100))
+                    .with_approval(holder, spender, U256::from(50))
+                    .apply()?;
+                token.set_logo_uri(
+                    admin,
+                    ITIP20::setLogoURICall {
+                        newLogoURI: "https://example.com/icon.svg".to_string(),
+                    },
+                )?;
+                if rename {
+                    token.set_name(
+                        admin,
+                        ITIP20::setNameCall {
+                            newName: "Renamed".to_string(),
+                        },
+                    )?;
+                    token.set_symbol(
+                        admin,
+                        ITIP20::setSymbolCall {
+                            newSymbol: "RNM".to_string(),
+                        },
+                    )?;
+                }
+                Ok(token.address)
+            })?;
+            Ok(storage
+                .into_storage()
+                .filter(|(address, _, value)| *address == token && !value.is_zero())
+                .map(|(_, slot, value)| (slot, value))
+                .collect())
+        };
+
+        assert_eq!(
+            token_storage(old, old, true)?,
+            token_storage("Renamed", "RNM", false)?
+        );
+        Ok(())
     }
 
     #[test]
@@ -4556,6 +4777,68 @@ pub(crate) mod tests {
                 assert_eq!(
                     token.domain_separator()?,
                     compute_domain_separator("Test", token.address)
+                );
+
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn test_permit_domain_follows_the_current_name() -> eyre::Result<()> {
+            let PermitFixture {
+                mut storage,
+                admin,
+                ref signer,
+                spender,
+            } = PermitFixture::new();
+            storage.set_spec(TempoHardfork::T16);
+            let owner = signer.address();
+            let value = U256::from(1000);
+
+            StorageCtx::enter(&mut storage, || {
+                let mut token = TIP20Setup::create("Test", "TST", admin).apply()?;
+                let signed_as_test =
+                    make_permit_call(signer, spender, token.address, value, U256::ZERO, U256::MAX);
+
+                // The symbol is not part of the domain.
+                token.set_symbol(
+                    admin,
+                    ITIP20::setSymbolCall {
+                        newSymbol: "RNM".to_string(),
+                    },
+                )?;
+                assert_eq!(
+                    token.domain_separator()?,
+                    compute_domain_separator("Test", token.address)
+                );
+
+                token.set_name(
+                    admin,
+                    ITIP20::setNameCall {
+                        newName: "Renamed".to_string(),
+                    },
+                )?;
+                assert_eq!(
+                    token.domain_separator()?,
+                    compute_domain_separator("Renamed", token.address)
+                );
+                assert_eq!(
+                    token.permit(signed_as_test.clone()),
+                    Err(TIP20Error::invalid_signature().into())
+                );
+                assert_eq!(token.nonces(ITIP20::noncesCall { owner })?, U256::ZERO);
+
+                // The same permit is valid once the token carries the name it was signed under.
+                token.set_name(
+                    admin,
+                    ITIP20::setNameCall {
+                        newName: "Test".to_string(),
+                    },
+                )?;
+                token.permit(signed_as_test)?;
+                assert_eq!(
+                    token.allowance(ITIP20::allowanceCall { owner, spender })?,
+                    value
                 );
 
                 Ok(())

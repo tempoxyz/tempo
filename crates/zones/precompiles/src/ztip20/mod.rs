@@ -8,7 +8,7 @@
 //!
 //! Accepted calldata and callers are forwarded unchanged to Tempo. Ordinary token state remains
 //! Zone-local while the EVM context's database adapter exposes selected policy values and, from
-//! T15, the token's pause flag from the finalized Tempo L1 state.
+//! T15, the token's pause flag and, from T16, its name and symbol from the finalized Tempo L1 state.
 
 use alloy_primitives::{Address, U256};
 use alloy_sol_types::{SolCall, SolError, SolInterface};
@@ -172,6 +172,15 @@ impl<P: L1StorageReader> CallRules for TIP20Rules<P> {
                         CallCheck::Continue
                     }
                 }
+                // The zone mirrors the name and symbol from Tempo, so only Tempo can change them.
+                ITIP20::ITIP20Calls::setName(_) | ITIP20::ITIP20Calls::setSymbol(_) => {
+                    if StorageCtx::default().spec().is_t16() {
+                        CallCheck::Revert(Unauthorized {}.abi_encode().into())
+                    } else {
+                        // Preserve upstream UnknownFunctionSelector before TIP-1203 activation.
+                        CallCheck::Continue
+                    }
+                }
                 ITIP20::ITIP20Calls::name(_)
                 | ITIP20::ITIP20Calls::symbol(_)
                 | ITIP20::ITIP20Calls::decimals(_)
@@ -232,6 +241,7 @@ mod tests {
         tip20::{
             self, IRolesAuth, ISSUER_ROLE, ITIP20,
             ITIP20::InsufficientBalance as TIP20InsufficientBalance, TIP20Token,
+            roles::DEFAULT_ADMIN_ROLE,
         },
         tip403_registry::{ALLOW_ALL_POLICY_ID, REJECT_ALL_POLICY_ID, TIP403Registry},
         zone_factory::ZonePortalStorage as ZonePortal,
@@ -1326,5 +1336,55 @@ mod tests {
         assert_eq!(result.bytes, Bytes::from(expected));
         assert_eq!(harness.balance_of(harness.alice)?, U256::from(1_000_000u64));
         Ok(())
+    }
+
+    #[test_case(TempoHardfork::T15, false)]
+    #[test_case(TempoHardfork::T16, true)]
+    fn name_and_symbol_setters_respect_t16_boundary(
+        spec: TempoHardfork,
+        active: bool,
+    ) -> eyre::Result<()> {
+        let mut harness = PrecompileHarness::new_at(spec)?;
+        // The admin of a Zone token, as `ZoneInbox` initializes it.
+        {
+            let mut storage = test_storage_provider(&mut harness.ctx, u64::MAX, false);
+            StorageCtx::enter(&mut storage, || {
+                TIP20Token::from_address(harness.token)?
+                    .grant_role_internal(ZONE_INBOX_ADDRESS, DEFAULT_ADMIN_ROLE)
+            })?;
+        }
+
+        for caller in [harness.alice, harness.sequencer, ZONE_INBOX_ADDRESS] {
+            for calldata in [
+                ITIP20::setNameCall {
+                    newName: "Renamed".to_owned(),
+                }
+                .abi_encode(),
+                ITIP20::setSymbolCall {
+                    newSymbol: "RNMD".to_owned(),
+                }
+                .abi_encode(),
+            ] {
+                let expected = if active {
+                    Unauthorized {}.abi_encode()
+                } else {
+                    UnknownFunctionSelector {
+                        selector: calldata[..4].try_into()?,
+                    }
+                    .abi_encode()
+                };
+                let result = harness.call(caller, calldata.into(), 100_000, false)?;
+                assert!(result.is_revert());
+                assert_eq!(result.bytes, Bytes::from(expected));
+            }
+        }
+
+        let mut storage = test_storage_provider(&mut harness.ctx, u64::MAX, false);
+        StorageCtx::enter(&mut storage, || {
+            let token = TIP20Token::from_address(harness.token)?;
+            assert_eq!(token.name()?, "pathUSD");
+            assert_eq!(token.symbol()?, "pathUSD");
+            Ok(())
+        })
     }
 }

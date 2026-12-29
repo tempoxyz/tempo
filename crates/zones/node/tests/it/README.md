@@ -73,7 +73,7 @@ Starts an in-process Tempo L1 dev node via `L1TestNode::start()`, then connects
 a zone node via `ZoneTestNode::start_from_l1()`. The `L1Subscriber` receives
 real blocks over WebSocket.
 
-The default L1 starts at T13. Its genesis copies the bundled Solidity verifier
+The default L1 starts at T16. Its genesis copies the bundled Solidity verifier
 stub to `0xBEEF` and patches the shared portal bytecode's proof-call target to use
 that address. The patch preserves code length and requires a unique matching
 instruction sequence. Portal state, certificate domains, native precompiles, and
