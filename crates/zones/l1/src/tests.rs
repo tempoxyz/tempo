@@ -1,7 +1,6 @@
 use super::*;
 use crate::{abi::DepositType, subscriber::L1SubscriberError};
 use alloy_consensus::{Header, ReceiptWithBloom, Sealable as _, TxReceipt as _};
-use alloy_json_rpc::RequestPacket;
 use alloy_primitives::{Bloom, Bytes, address};
 use alloy_provider::ProviderBuilder;
 use alloy_rpc_client::RpcClient;
@@ -9,17 +8,18 @@ use alloy_rpc_types_eth::{Header as RpcHeader, TransactionReceipt};
 use alloy_sol_types::SolEvent;
 use alloy_transport::{
     TransportFut,
+    layers::TimeoutLayer,
     mock::{Asserter, MockTransport},
 };
 use k256::{AffinePoint, ProjectivePoint, Scalar};
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use serde::Deserialize;
-use std::{collections::HashSet, sync::atomic::Ordering, time::Duration};
+use std::{collections::HashSet, time::Duration};
 use tempo_alloy::rpc::{TempoHeaderResponse, TempoTransactionReceipt};
 use tempo_contracts::precompiles::{ITIP20, TIP403_REGISTRY_ADDRESS};
 use tempo_primitives::{TempoReceipt, TempoTxType};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
-use tower::{Service as _, ServiceExt as _};
+use tower::ServiceExt as _;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,8 +151,8 @@ fn test_subscriber_with_checkpoint(checkpoint: NumHash) -> L1Subscriber<MockEthP
     let zone_provider = MockEthProvider::new();
     set_tempo_checkpoint(&zone_provider, checkpoint);
 
-    L1Subscriber::new(
-        L1SubscriberConfig {
+    L1Subscriber {
+        config: L1SubscriberConfig {
             l1_rpc_url: "http://127.0.0.1:8545".to_owned(),
             portal_address,
             l1_fetch_concurrency: 1,
@@ -161,41 +161,22 @@ fn test_subscriber_with_checkpoint(checkpoint: NumHash) -> L1Subscriber<MockEthP
             deferred_work: None,
         },
         zone_provider,
-        DepositQueue::default(),
-        crate::state::EnabledTokenRegistry::default(),
-        crate::L1StateCache::new(),
-        L1BlockTracker::default(),
-        None,
-        None,
-    )
+        deposit_queue: DepositQueue::default(),
+        enabled_tokens: crate::state::EnabledTokenRegistry::default(),
+        l1_state_cache: crate::L1StateCache::new(),
+        block_tracker: L1BlockTracker::default(),
+        leadership_sink: None,
+        encryption_keys: None,
+        subscriber_metrics: Default::default(),
+    }
 }
 
 fn test_subscriber(block_number: u64) -> L1Subscriber<MockEthProvider> {
     test_subscriber_with_checkpoint(NumHash::new(block_number, B256::with_last_byte(1)))
 }
 
-/// L1 provider that answers the queued `asserter` responses, receipts only after `delay`.
-fn slow_receipts_l1_provider(asserter: Asserter, delay: Duration) -> DynProvider<TempoNetwork> {
-    let mock = MockTransport::new(asserter);
-    let transport = tower::service_fn(move |request: RequestPacket| -> TransportFut<'static> {
-        let slow = request
-            .method_names()
-            .any(|method| method == "eth_getBlockReceipts");
-        let response = mock.clone().call(request);
-        Box::pin(async move {
-            let response = response.await;
-            if slow {
-                tokio::time::sleep(delay).await;
-            }
-            response
-        })
-    });
-    ProviderBuilder::new_with_network::<TempoNetwork>()
-        .connect_client(RpcClient::new(transport, true))
-        .erased()
-}
-
-/// L1 provider that answers the queued `asserter` responses and never answers later requests.
+/// L1 provider that answers the queued `asserter` responses and never answers later requests,
+/// with the request timeout of [`crate::rpc::connect_client`].
 pub(crate) fn stalling_l1_provider(asserter: Asserter) -> DynProvider<TempoNetwork> {
     let transport = MockTransport::new(asserter.clone()).map_future(
         move |response: TransportFut<'static>| -> TransportFut<'static> {
@@ -206,8 +187,11 @@ pub(crate) fn stalling_l1_provider(asserter: Asserter) -> DynProvider<TempoNetwo
             }
         },
     );
+    let client = RpcClient::builder()
+        .layer(TimeoutLayer::new(crate::rpc::REQUEST_TIMEOUT))
+        .transport(transport, true);
     ProviderBuilder::new_with_network::<TempoNetwork>()
-        .connect_client(RpcClient::new(transport, true))
+        .connect_client(client)
         .erased()
 }
 
@@ -963,66 +947,25 @@ async fn test_subscribe_block_headers_times_out_on_unanswered_request() {
         panic!("an unanswered block filter request must time out");
     };
     assert!(err.should_retry());
-    assert_eq!(err.to_string(), "request timed out after 10s");
+    assert_eq!(err.to_string(), "request timed out after 120s");
 }
 
-/// Returns the error and the next block fetch deadline. Only block fetch timeouts grow it.
-#[test_case::test_case(0 => ("request timed out after 10s".to_owned(), 60))]
-#[test_case::test_case(1 => ("request timed out after 60s".to_owned(), 120))]
-#[test_case::test_case(2 => ("request timed out after 60s".to_owned(), 120))]
+/// `answered` requests succeed before the finalized header, block header or receipts request.
+#[test_case::test_case(0)]
+#[test_case::test_case(1)]
+#[test_case::test_case(2)]
 #[tokio::test(start_paused = true)]
-async fn test_sync_to_finalized_times_out_on_unanswered_request(answered: usize) -> (String, u64) {
+async fn test_sync_to_finalized_times_out_on_unanswered_request(answered: usize) {
     let asserter = Asserter::new();
     for _ in 0..answered {
         asserter.push_success(&Some(header_response(make_test_header(11))));
     }
-    let subscriber = test_subscriber(10);
-    let err = subscriber
+    let err = test_subscriber(10)
         .sync_to_finalized(&stalling_l1_provider(asserter), 11)
         .await
         .expect_err("an unanswered L1 request must time out");
     assert!(err.should_retry());
-    (
-        err.to_string(),
-        subscriber.block_fetch_timeout_secs.load(Ordering::Relaxed),
-    )
-}
-
-#[tokio::test(start_paused = true)]
-async fn test_block_fetch_deadline_grows_until_slow_receipts_arrive() {
-    let subscriber = test_subscriber(10);
-    let asserter = Asserter::new();
-    let l1_provider = slow_receipts_l1_provider(asserter.clone(), Duration::from_secs(90));
-    let header = make_test_header(11);
-
-    asserter.push_success(&Some(header_response(header.clone())));
-    push_header_and_empty_receipts(&asserter, header.clone());
-    let err = subscriber
-        .sync_to_finalized(&l1_provider, 11)
-        .await
-        .expect_err("receipts slower than the first deadline must time out");
-    assert_eq!(err.to_string(), "request timed out after 60s");
-    assert_eq!(
-        subscriber.block_fetch_timeout_secs.load(Ordering::Relaxed),
-        120
-    );
-
-    // The retry gets the doubled deadline, and the completed backfill resets it.
-    asserter.push_success(&Some(header_response(header.clone())));
-    push_header_and_empty_receipts(&asserter, header.clone());
-    asserter.push_success(&Some(header_response(header)));
-    assert_eq!(
-        subscriber
-            .sync_to_finalized(&l1_provider, 11)
-            .await
-            .unwrap(),
-        12
-    );
-    assert_eq!(
-        subscriber.block_fetch_timeout_secs.load(Ordering::Relaxed),
-        60
-    );
-    assert!(asserter.read_q().is_empty());
+    assert_eq!(err.to_string(), "request timed out after 120s");
 }
 
 #[tokio::test]
@@ -2625,7 +2568,7 @@ async fn recovery_retry_resumes_after_fetched_blocks() {
         .recover_deferred_work(&stalling_l1_provider(asserter), &mut recovered)
         .await
         .expect_err("unanswered receipts must time out");
-    assert_eq!(err.to_string(), "request timed out after 60s");
+    assert_eq!(err.to_string(), "request timed out after 120s");
     assert_eq!(
         recovered.last_enqueued(),
         Some(seal(header_10.clone()).num_hash())
@@ -2645,6 +2588,33 @@ async fn recovery_retry_resumes_after_fetched_blocks() {
     assert!(asserter.read_q().is_empty());
     assert_eq!(recovered.last_enqueued(), None);
     assert_eq!(owed_after_recovery(&subscriber), vec![3, 4]);
+}
+
+#[tokio::test]
+async fn connect_client_times_out_unanswered_requests() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    // Accept one WebSocket and read requests without answering. Reading still answers pings.
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        while ws.next().await.is_some() {}
+    });
+
+    let client = tokio::time::timeout(crate::rpc::TIMEOUT, crate::rpc::connect_client(&url, None))
+        .await
+        .expect("connects before the connect timeout")
+        .unwrap();
+    // Pausing only after connecting keeps the handshake on the real clock.
+    tokio::time::pause();
+    let err = tokio::time::timeout(
+        2 * crate::rpc::REQUEST_TIMEOUT,
+        client.request_noparams::<U256>("eth_chainId"),
+    )
+    .await
+    .expect("the request timeout fires first")
+    .expect_err("an unanswered request must time out");
+    assert_eq!(err.to_string(), "request timed out after 120s");
 }
 
 #[tokio::test]
