@@ -8,7 +8,7 @@ use alloy_primitives::{
     map::{DefaultHashBuilder, FbBuildHasher},
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::Arc,
 };
 use vstd::prelude::*;
@@ -61,7 +61,7 @@ pub struct Turn<T> {
 pub struct IndexedBest<T> {
     /// The pool's order, best last. Transactions that aren't ready are only sorted out when they
     /// come up.
-    sorted: Vec<Listed<T>>,
+    sorted: VecDeque<Listed<T>>,
     /// What became ready since, best first.
     unlocked: BTreeMap<Place, Arc<PooledTx<T>>>,
     lanes: HashMap<NonceId, Turn<T>, DefaultHashBuilder>,
@@ -331,68 +331,66 @@ impl<T> IndexedBest<T> {
                 last_tip: None,
             }),
     {
-        let mut sorted = Vec::with_capacity(order.len());
+        // From the best down, so that those that can't pay the base fee, which are last, aren't visited.
+        // How many can pay is only known up front if all of them can.
+        let mut sorted = match order.iter().next() {
+            Some((worst, _)) if worst.0.is_some() => VecDeque::with_capacity(order.len()),
+            _ => VecDeque::new(),
+        };
         let mut iter = order.iter();
         let ghost entries = iter.remaining();
-        let ghost mut done: int = 0;
         let ghost ranks = entries.map_values(|kv: (&Rank, &Ranked<T>)| *kv.0);
         loop
+            invariant_except_break
+                iter.remaining() =~= entries.take(entries.len() - sorted.len()),
             invariant
                 iter.obeys_prophetic_iter_laws(),
-                iter.remaining() =~= entries.skip(done),
-                0 <= sorted.len() <= done <= entries.len(),
+                sorted.len() <= entries.len(),
                 ranks == entries.map_values(|kv: (&Rank, &Ranked<T>)| *kv.0),
                 forall|i: int, j: int| 0 <= i < j < ranks.len() ==> #[trigger] ranks[i].cmp_spec(&#[trigger] ranks[j]) is Less,
                 forall|i: int| 0 <= i < entries.len() ==> #[trigger] order@.contains_key(*entries[i].0)
                     && order@[*entries[i].0] == *entries[i].1,
                 forall|r: Rank| #[trigger] order@.contains_key(r) ==> is_entry(order@[r], txs, ready, r, base_fee),
-                forall|i: int| 0 <= i < done - sorted.len() ==> (#[trigger] entries[i]).0.0 is None,
                 forall|i: int| 0 <= i < sorted.len() ==> is_copy(
                     #[trigger] sorted@[i],
-                    *entries[i + done - sorted.len()].0,
-                    *entries[i + done - sorted.len()].1,
+                    *entries[i + entries.len() - sorted.len()].0,
+                    *entries[i + entries.len() - sorted.len()].1,
                 ),
             ensures
-                done == entries.len(),
-            decreases entries.len() - done,
+                forall|i: int| 0 <= i < entries.len() - sorted.len() ==> (#[trigger] entries[i]).0.0 is None,
+            decreases entries.len() - sorted.len(),
         {
-            match iter.next() {
-                Some((rank, ranked)) => {
-                    proof {
-                        assert(entries[done] == (rank, ranked));
-                        assert(order@.contains_key(*entries[done].0));
-                        if rank.0 is None && sorted.len() > 0 {
-                            assert(is_copy(sorted@[sorted.len() - 1], *entries[done - 1].0, *entries[done - 1].1));
-                            assert(ranks[done - 1].cmp_spec(&ranks[done]) is Less);
-                        }
+            let ghost last = entries.len() - sorted.len() - 1;
+            let Some((rank, ranked)) = iter.next_back() else {
+                break ;
+            };
+            assert(entries[last] == (rank, ranked));
+            assert(order@.contains_key(*entries[last].0));
+            let Some(tip) = rank.0 else {
+                assert forall|i: int| 0 <= i <= last implies (#[trigger] entries[i]).0.0 is None by {
+                    if i < last {
+                        assert(ranks[i].cmp_spec(&ranks[last]) is Less);
                     }
-                    let ghost before = sorted@;
-                    if let Some(tip) = rank.0 {
-                        sorted.push(
-                            Listed {
-                                tip,
-                                id: u64::MAX - rank.1,
-                                stored: ranked.stored.clone(),
-                                ready: ranked.ready,
-                            },
-                        );
-                    }
-                    proof {
-                        done = done + 1;
-                        assert forall|i: int| 0 <= i < sorted.len() implies is_copy(
-                            #[trigger] sorted@[i],
-                            *entries[i + done - sorted.len()].0,
-                            *entries[i + done - sorted.len()].1,
-                        ) by {
-                            if i < before.len() {
-                                assert(sorted@[i] == before[i]);
-                            }
-                        }
-                    }
+                }
+                break ;
+            };
+            let ghost before = sorted@;
+            sorted.push_front(
+                Listed {
+                    tip,
+                    id: u64::MAX - rank.1,
+                    stored: ranked.stored.clone(),
+                    ready: ranked.ready,
                 },
-                None => {
-                    break ;
-                },
+            );
+            assert forall|i: int| 0 <= i < sorted.len() implies is_copy(
+                #[trigger] sorted@[i],
+                *entries[i + entries.len() - sorted.len()].0,
+                *entries[i + entries.len() - sorted.len()].1,
+            ) by {
+                if i > 0 {
+                    assert(sorted@[i] == before[i - 1]);
+                }
             }
         }
         let ghost model = Candidates {
@@ -412,7 +410,7 @@ impl<T> IndexedBest<T> {
             model: Ghost(model),
         };
         proof {
-            let start = done - sorted.len();
+            let start = entries.len() - sorted.len();
             assert forall|i: int| 0 <= i < sorted.len() implies order@.contains_key(*entries[i + start].0)
                 && is_copy(#[trigger] sorted@[i], *entries[i + start].0, *entries[i + start].1) by {}
             assert forall|i: int, j: int| 0 <= i < j < sorted.len() implies is_below(
@@ -455,7 +453,12 @@ impl<T> IndexedBest<T> {
             let ghost lanes = self.lanes@;
             let ghost added = self.added@;
             let first = self.first_unlocked();
-            let from_unlocked = match (&first, self.sorted.last()) {
+            let last = if self.sorted.len() > 0 {
+                Some(&self.sorted[self.sorted.len() - 1])
+            } else {
+                None
+            };
+            let from_unlocked = match (&first, last) {
                 (Some(place), Some(last)) => {
                     let tip = u64::MAX - place.0;
                     tip > last.tip || tip == last.tip && place.1 < last.id
@@ -503,7 +506,7 @@ impl<T> IndexedBest<T> {
                 }
                 return Some(stored);
             }
-            let Some(listed) = self.sorted.pop() else {
+            let Some(listed) = self.sorted.pop_back() else {
                 proof {
                     assert forall|key: TxKey| !#[trigger] model.is_ready(key) by {
                         if model.is_ready(key) {

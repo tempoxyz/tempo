@@ -37,7 +37,7 @@ M = [
  ("a transaction below the known nonce leaves the lane there", "                    self.set_next(lane, state_nonce);", ""),
  ("the transaction that became next is not noted as ready", "        pending.mark(&lane.txs[index].stored, true, base_fee);", ""),
  ("the transaction that was next stays noted as ready", "        pending.mark(&lane.txs[index].stored, false, base_fee);", ""),
- ("the builder gets transactions that can't pay", "                    if let Some(tip) = rank.0 {", "                    let tip = rank.0.unwrap_or(0);\n                    if true {"),
+ ("the builder gets transactions that can't pay", "            let Some(tip) = rank.0 else {", "            let tip = rank.0.unwrap_or(0);\n            if false {"),
  ("the builder prefers unlocked transactions of the same tip", "tip > last.tip || tip == last.tip && place.1 < last.id", "tip >= last.tip"),
  ("the builder takes a transaction before its turn", "                if !ready || overridden {", "                if overridden {"),
  ("the builder takes a replaced transaction", "                if !ready || overridden {", "                if !ready {"),
