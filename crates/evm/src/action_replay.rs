@@ -797,6 +797,7 @@ mod tests {
     use std::sync::Arc;
     use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
     use tempo_primitives::TempoTxEnvelope;
+    use test_case::test_case;
 
     fn empty_evm(database: InMemoryDB) -> TempoEvm<'static> {
         build_tempo_evm(
@@ -1318,31 +1319,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unbalanced_rollback_does_not_commit() {
+    #[test_case(1, 0 ; "open start")]
+    #[test_case(0, 1 ; "unmatched end")]
+    #[test_case(2, 1 ; "nested open start")]
+    fn unbalanced_rollback_does_not_commit(starts: usize, ends: usize) {
         let chainspec = test_chainspec();
         let address = Address::repeat_byte(0x42);
         let slot = U256::from(7);
         let ten = U256::from(10);
-        let write = StorageAction::Sstore(address, slot, ten, U256::from(20));
-        for actions in [
-            vec![StorageAction::RollbackStart, write],
-            vec![write, StorageAction::RollbackEnd],
-            vec![
-                StorageAction::RollbackStart,
-                StorageAction::RollbackStart,
-                write,
-                StorageAction::RollbackEnd,
-            ],
-        ] {
-            let mut executor = executor_with_storage(&chainspec, address, slot, ten);
-            let result = executor.replay_actions(&[], actions.clone(), None);
-            assert_eq!(
-                StorageActionReplayError::from_block_execution_error(&result.unwrap_err()),
-                Some(StorageActionReplayError::UnbalancedRollback),
-                "{actions:?}"
-            );
-        }
+        // Starts come before the write and ends after it.
+        let actions = std::iter::repeat_n(StorageAction::RollbackStart, starts)
+            .chain([StorageAction::Sstore(address, slot, ten, U256::from(20))])
+            .chain(std::iter::repeat_n(StorageAction::RollbackEnd, ends));
+        let mut executor = executor_with_storage(&chainspec, address, slot, ten);
+        let result = executor.replay_actions(&[], actions, None);
+        assert_eq!(
+            StorageActionReplayError::from_block_execution_error(&result.unwrap_err()),
+            Some(StorageActionReplayError::UnbalancedRollback)
+        );
     }
 
     #[test]
