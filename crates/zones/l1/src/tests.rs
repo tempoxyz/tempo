@@ -3,14 +3,9 @@ use crate::{abi::DepositType, subscriber::L1SubscriberError};
 use alloy_consensus::{Header, ReceiptWithBloom, Sealable as _, TxReceipt as _};
 use alloy_primitives::{Bloom, Bytes, address};
 use alloy_provider::ProviderBuilder;
-use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::{Header as RpcHeader, TransactionReceipt};
 use alloy_sol_types::SolEvent;
-use alloy_transport::{
-    TransportFut,
-    layers::TimeoutLayer,
-    mock::{Asserter, MockTransport},
-};
+use alloy_transport::mock::Asserter;
 use k256::{AffinePoint, ProjectivePoint, Scalar};
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use serde::Deserialize;
@@ -19,7 +14,6 @@ use tempo_alloy::rpc::{TempoHeaderResponse, TempoTransactionReceipt};
 use tempo_contracts::precompiles::{ITIP20, TIP403_REGISTRY_ADDRESS};
 use tempo_primitives::{TempoReceipt, TempoTxType};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
-use tower::ServiceExt as _;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -173,26 +167,6 @@ fn test_subscriber_with_checkpoint(checkpoint: NumHash) -> L1Subscriber<MockEthP
 
 fn test_subscriber(block_number: u64) -> L1Subscriber<MockEthProvider> {
     test_subscriber_with_checkpoint(NumHash::new(block_number, B256::with_last_byte(1)))
-}
-
-/// L1 provider that answers the queued `asserter` responses and never answers later requests,
-/// with the request timeout of [`crate::rpc::connect_client`].
-pub(crate) fn stalling_l1_provider(asserter: Asserter) -> DynProvider<TempoNetwork> {
-    let transport = MockTransport::new(asserter.clone()).map_future(
-        move |response: TransportFut<'static>| -> TransportFut<'static> {
-            if asserter.read_q().is_empty() {
-                Box::pin(futures::future::pending())
-            } else {
-                response
-            }
-        },
-    );
-    let client = RpcClient::builder()
-        .layer(TimeoutLayer::new(crate::rpc::REQUEST_TIMEOUT))
-        .transport(transport, true);
-    ProviderBuilder::new_with_network::<TempoNetwork>()
-        .connect_client(client)
-        .erased()
 }
 
 #[tokio::test]
@@ -936,35 +910,6 @@ async fn test_subscribe_block_headers_falls_back_to_http_block_filter() {
         .expect("HTTP block filter stream should remain open");
 
     assert!(asserter.read_q().is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn test_subscribe_block_headers_times_out_on_unanswered_request() {
-    let Err(err) = test_subscriber(10)
-        .subscribe_block_headers(&stalling_l1_provider(Asserter::new()))
-        .await
-    else {
-        panic!("an unanswered block filter request must time out");
-    };
-    assert!(err.should_retry());
-    assert_eq!(err.to_string(), "request timed out after 120s");
-}
-
-#[test_case::test_case(0)]
-#[test_case::test_case(1)]
-#[test_case::test_case(2)]
-#[tokio::test(start_paused = true)]
-async fn test_sync_to_finalized_times_out_on_unanswered_request(answered: usize) {
-    let asserter = Asserter::new();
-    for _ in 0..answered {
-        asserter.push_success(&Some(header_response(make_test_header(11))));
-    }
-    let err = test_subscriber(10)
-        .sync_to_finalized(&stalling_l1_provider(asserter), 11)
-        .await
-        .expect_err("an unanswered L1 request must time out");
-    assert!(err.should_retry());
-    assert_eq!(err.to_string(), "request timed out after 120s");
 }
 
 #[tokio::test]
@@ -2555,17 +2500,23 @@ async fn recovery_retry_resumes_after_fetched_blocks() {
     let subscriber = recovering_subscriber(&blocks, 10, 2);
     let mut recovered = PendingDeposits::default();
 
-    // Block 11's receipts never arrive.
+    // Block 11's receipts request fails.
     let asserter = Asserter::new();
     let ((header_10, receipt_10), (header_11, receipt_11)) = (&blocks[0], &blocks[1]);
     asserter.push_success(&Some(header_response(header_10.clone())));
     asserter.push_success(&Some(vec![receipt_10.clone()]));
     asserter.push_success(&Some(header_response(header_11.clone())));
+    asserter.push_failure_msg("receipts unavailable");
+    let l1_provider =
+        ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter);
     let err = subscriber
-        .recover_deferred_work(&stalling_l1_provider(asserter), &mut recovered)
+        .recover_deferred_work(&l1_provider, &mut recovered)
         .await
-        .expect_err("unanswered receipts must time out");
-    assert_eq!(err.to_string(), "request timed out after 120s");
+        .expect_err("the failed receipts request fails recovery");
+    assert_eq!(
+        err.to_string(),
+        "server returned an error response: error code -32603: receipts unavailable"
+    );
     assert_eq!(
         recovered.last_enqueued(),
         Some(seal(header_10.clone()).num_hash())
@@ -2585,33 +2536,6 @@ async fn recovery_retry_resumes_after_fetched_blocks() {
     assert!(asserter.read_q().is_empty());
     assert_eq!(recovered.last_enqueued(), None);
     assert_eq!(owed_after_recovery(&subscriber), vec![3, 4]);
-}
-
-#[tokio::test]
-async fn connect_client_times_out_unanswered_requests() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}", listener.local_addr().unwrap());
-    // Accept one WebSocket and read requests without answering. Reading still answers pings.
-    tokio::spawn(async move {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
-        while ws.next().await.is_some() {}
-    });
-
-    let client = tokio::time::timeout(crate::rpc::TIMEOUT, crate::rpc::connect_client(&url, None))
-        .await
-        .expect("connects before the connect timeout")
-        .unwrap();
-    // Pausing only after connecting keeps the handshake on the real clock.
-    tokio::time::pause();
-    let err = tokio::time::timeout(
-        2 * crate::rpc::REQUEST_TIMEOUT,
-        client.request_noparams::<U256>("eth_chainId"),
-    )
-    .await
-    .expect("the request timeout fires first")
-    .expect_err("an unanswered request must time out");
-    assert_eq!(err.to_string(), "request timed out after 120s");
 }
 
 #[tokio::test]

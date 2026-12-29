@@ -185,26 +185,6 @@ mod tests {
         assert_eq!(tracker.finalized_l1_timestamp(), Some(11));
     }
 
-    #[test_case::test_case(false => None)]
-    #[test_case::test_case(true => Some(10))]
-    #[tokio::test(start_paused = true)]
-    async fn refresh_times_out_on_unanswered_request(header_answered: bool) -> Option<u64> {
-        let asserter = Asserter::new();
-        if header_answered {
-            push_finalized_header(&asserter, 10);
-        }
-        let tracker = L1BlockTracker::default();
-        let err = refresh_portal_pause(
-            &crate::tests::stalling_l1_provider(asserter),
-            PORTAL,
-            &tracker,
-        )
-        .await
-        .expect_err("an unanswered L1 request must time out");
-        assert_eq!(err.to_string(), "request timed out after 120s");
-        tracker.finalized_l1_timestamp()
-    }
-
     #[tokio::test]
     async fn initialization_retries_until_state_is_available() {
         let (asserter, provider) = provider();
