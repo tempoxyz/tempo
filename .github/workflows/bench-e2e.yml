@@ -602,17 +602,74 @@ jobs:
                 -o "$blob"
               printf '%s  %s\n' "${layer_digest#sha256:}" "$blob" | sha256sum --check >/dev/null
 
-              mapfile -t members < <(tar -tf "$blob" | grep -E '^(\./)?app/(valscope-bench-report|web-dist(/|$))' || true)
+              tar -tf "$blob" > "$work_dir/layer.list"
+
+              opaque_dirs=()
+              whiteout_paths=()
+              members=()
+              while IFS= read -r entry; do
+                [[ -n "$entry" ]] || continue
+                norm="$entry"
+                while [[ "$norm" == ./* ]]; do
+                  norm="${norm#./}"
+                done
+                norm="${norm%/}"
+
+                if [[ "$norm" == ".wh..wh..opq" || "$norm" == ".wh.app" || "$norm" == "app/.wh..wh..opq" || "$norm" == "app/.wh.valscope-bench-report" || "$norm" == "app/.wh.web-dist" || "$norm" == "app/valscope-bench-report" || "$norm" == "app/web-dist" || "$norm" == app/web-dist/* ]]; then
+                  if [[ "$entry" == /* || "$entry" =~ (^|/)\.\.(/|$) ]]; then
+                    echo "::error::Refusing unsafe tar entry: $entry"
+                    exit 1
+                  fi
+                  base="${norm##*/}"
+                  dir=""
+                  if [[ "$norm" == */* ]]; then
+                    dir="${norm%/*}"
+                  fi
+                  if [[ "$base" == ".wh..wh..opq" ]]; then
+                    opaque_dirs+=("$dir")
+                  elif [[ "$base" == .wh..wh.* ]]; then
+                    continue
+                  elif [[ "$base" == .wh.* ]]; then
+                    target_name="${base#.wh.}"
+                    if [[ -z "$target_name" || "$target_name" == "." || "$target_name" == ".." ]]; then
+                      echo "::error::Refusing unsafe whiteout entry: $entry"
+                      exit 1
+                    fi
+                    whiteout_paths+=("${dir:+${dir}/}${target_name}")
+                  else
+                    members+=("$entry")
+                  fi
+                fi
+              done < "$work_dir/layer.list"
+
+              if (( ${#opaque_dirs[@]} > 0 )); then
+                for opaque_dir in "${opaque_dirs[@]}"; do
+                  target_dir="$work_dir/extract${opaque_dir:+/${opaque_dir}}"
+                  if [[ -d "$target_dir" ]]; then
+                    find "$target_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+                  fi
+                done
+              fi
+              if (( ${#whiteout_paths[@]} > 0 )); then
+                for wh_path in "${whiteout_paths[@]}"; do
+                  rm -rf -- "$work_dir/extract/$wh_path"
+                done
+              fi
               if (( ${#members[@]} > 0 )); then
                 for member in "${members[@]}"; do
-                  if [[ "$member" == /* || "$member" == *..* ]]; then
-                    echo "::error::Refusing unsafe tar entry: $member"
-                    exit 1
+                  member_norm="$member"
+                  while [[ "$member_norm" == ./* ]]; do
+                    member_norm="${member_norm#./}"
+                  done
+                  member_norm="${member_norm%/}"
+                  dst="$work_dir/extract/$member_norm"
+                  if [[ -L "$dst" || ( -e "$dst" && ! -d "$dst" ) ]]; then
+                    rm -f -- "$dst"
                   fi
                 done
                 tar --no-recursion -xf "$blob" -C "$work_dir/extract" -- "${members[@]}"
               fi
-              rm -f "$blob"
+              rm -f "$blob" "$work_dir/layer.list"
             done < <(jq -er '.layers[].digest' "$work_dir/manifest.json")
 
             cp -a "$work_dir/extract/app/valscope-bench-report" valscope/valscope-bench-report
