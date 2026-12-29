@@ -950,7 +950,6 @@ async fn test_subscribe_block_headers_times_out_on_unanswered_request() {
     assert_eq!(err.to_string(), "request timed out after 120s");
 }
 
-/// `answered` requests succeed before the finalized header, block header or receipts request.
 #[test_case::test_case(0)]
 #[test_case::test_case(1)]
 #[test_case::test_case(2)]
@@ -2466,8 +2465,7 @@ async fn paused_subscriber_wedges_at_lookahead_then_resumes_contiguously() {
     assert!(asserter.read_q().is_empty());
 }
 
-/// L1 blocks 10 and 11 with their receipts. Block 10 appends deposit queue entries 1-3 and block
-/// 11 entry 4.
+/// L1 blocks 10 and 11 with receipts; block 10 appends queue entries 1-3 and block 11 entry 4.
 fn recovery_blocks() -> Vec<(TempoHeader, TempoTransactionReceipt)> {
     let portal = address!("0x0000000000000000000000000000000000000ABC");
     let mut parent_hash = B256::ZERO;
@@ -2531,7 +2529,6 @@ fn owed_after_recovery(subscriber: &L1Subscriber<MockEthProvider>) -> Vec<u128> 
     owed_amounts(&subscriber.deposit_queue, anchor, usize::MAX)
 }
 
-/// Recovery through checkpoint block 11 after a full import at `start_block`.
 #[test_case::test_case(10, 2 => vec![3, 4])]
 #[test_case::test_case(11, 1 => Vec::<u128>::new())]
 #[tokio::test]

@@ -15,8 +15,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for each L1 RPC request, after which it fails with [`TransportErrorKind::Timeout`].
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Connects an L1 [`RpcClient`] within [`TIMEOUT`], with optional WS reconnects. Requests time out
-/// after [`REQUEST_TIMEOUT`].
+/// Connects an L1 [`RpcClient`] within [`TIMEOUT`]; requests time out after [`REQUEST_TIMEOUT`].
 pub async fn connect_client(
     url: &str,
     retry_interval: Option<Duration>,
@@ -54,8 +53,7 @@ where
     .unwrap_or_else(|_| Err(TransportErrorKind::custom_str("L1 RPC connect timed out")))
 }
 
-/// Connects an L1 [`DynProvider`] within [`TIMEOUT`], with optional WS reconnects. Requests time
-/// out after [`REQUEST_TIMEOUT`].
+/// Connects an L1 [`DynProvider`] within [`TIMEOUT`]; requests time out after [`REQUEST_TIMEOUT`].
 pub async fn connect_provider(
     url: &str,
     retry_interval: Option<Duration>,

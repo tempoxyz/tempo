@@ -185,7 +185,6 @@ mod tests {
         assert_eq!(tracker.finalized_l1_timestamp(), Some(11));
     }
 
-    /// Returns the finalized timestamp observed before the unanswered request.
     #[test_case::test_case(false => None)]
     #[test_case::test_case(true => Some(10))]
     #[tokio::test(start_paused = true)]
