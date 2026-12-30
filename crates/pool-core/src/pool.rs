@@ -1987,14 +1987,12 @@ impl<T> IndexedPool<T> {
         let ghost after = before.with_nonce(l, nonce);
         let ghost lanes = self.lanes@;
         assert(before.nonces.contains_key(l) <==> lanes.contains_key(l));
-        if !self.lanes.contains_key(&l) {
+        let Entry::Occupied(mut entry) = self.lanes.entry(l) else {
             proof {
+                assert(self.lanes@ =~= lanes);
                 lemma_no_lane(before, lanes, l, nonce);
                 assert(contents(Seq::<Stored<T>>::empty()) =~= seq![]);
             }
-            return NonceUpdate { mined: Vec::new(), promoted: Vec::new() };
-        }
-        let Entry::Occupied(mut entry) = self.lanes.entry(l) else {
             return NonceUpdate { mined: Vec::new(), promoted: Vec::new() };
         };
         let lane = entry.get_mut();
