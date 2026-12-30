@@ -1,7 +1,11 @@
 mod actor;
 pub(super) mod ingress;
 
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    num::{NonZeroU32, NonZeroUsize},
+    sync::Arc,
+    time::Duration,
+};
 
 pub(crate) use actor::Actor;
 use commonware_cryptography::ed25519::PublicKey;
@@ -14,6 +18,15 @@ use rand_core::{CryptoRng, Rng};
 use tempo_node::TempoFullNode;
 
 use crate::{consensus::application, epoch::scheme_provider::SchemeProvider};
+
+/// Round-robin leader terms, identical on every validator of a network.
+#[derive(Clone, Copy, Debug)]
+pub struct LeaderTerms {
+    /// Consecutive views led by the same validator.
+    pub length: NonZeroU32,
+    /// Views a validator may vote ahead of certified ancestry within a term.
+    pub optimistic_views: u64,
+}
 
 pub(crate) struct Config<TContext, TBlocker>
 where
@@ -33,6 +46,7 @@ where
     pub(crate) time_to_retry_nullify_broadcast: Duration,
     pub(crate) partition_prefix: String,
     pub(crate) views_to_track: ViewDelta,
+    pub(crate) leader_terms: Option<LeaderTerms>,
     pub(crate) inactive_time_before_leader_skip: Duration,
 }
 

@@ -39,6 +39,10 @@ pub(crate) const BLOCKS_FREEZER_TABLE_INITIAL_SIZE_BYTES: u32 = 2u32.pow(8);
 
 pub const BROADCASTER_LIMIT: Quota =
     Quota::per_second(NonZeroU32::new(8).expect("value is not zero"));
+/// Broadcast limit with leader terms. One peer sends every block of a term, and a
+/// block dropped by the limiter costs its leader the rest of the term.
+pub const LEADER_TERM_BROADCASTER_LIMIT: Quota =
+    Quota::per_second(NonZeroU32::new(64).expect("value is not zero"));
 pub const DKG_LIMIT: Quota = Quota::per_second(NonZeroU32::new(128).expect("value is not zero"));
 pub const MARSHAL_LIMIT: Quota = Quota::per_second(NonZeroU32::new(8).expect("value is not zero"));
 pub const VOTES_LIMIT: Quota = Quota::per_second(NonZeroU32::new(128).expect("value is not zero"));

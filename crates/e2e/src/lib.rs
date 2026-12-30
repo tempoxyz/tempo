@@ -33,7 +33,7 @@ use futures::future::join_all;
 use itertools::Itertools as _;
 use rand_core::CryptoRng;
 use reth_node_metrics::recorder::PrometheusRecorder;
-use tempo_consensus::feed::FeedStateHandle;
+use tempo_consensus::{LeaderTerms, feed::FeedStateHandle};
 
 pub mod consensus_snapshot;
 pub mod execution_runtime;
@@ -150,6 +150,9 @@ pub struct Setup {
     /// Whether validators announce `tempo/1` and publish finalization
     /// certificates over it.
     pub with_gossip: bool,
+
+    /// Round-robin leader terms. `None` elects a random leader for each view.
+    pub leader_terms: Option<LeaderTerms>,
 }
 
 impl Setup {
@@ -169,6 +172,7 @@ impl Setup {
             proposal_return_budget: Duration::from_millis(100),
             fee_recipient: Address::ZERO,
             with_gossip: false,
+            leader_terms: None,
         }
     }
 
@@ -230,6 +234,13 @@ impl Setup {
         }
     }
 
+    pub fn leader_terms(self, leader_terms: LeaderTerms) -> Self {
+        Self {
+            leader_terms: Some(leader_terms),
+            ..self
+        }
+    }
+
     /// Announces `tempo/1` on every validator so they publish finalization
     /// certificates to their devp2p peers.
     pub fn gossip(self, with_gossip: bool) -> Self {
@@ -264,6 +275,7 @@ pub async fn setup_validators(
         proposal_return_budget,
         fee_recipient,
         with_gossip,
+        leader_terms,
         ..
     }: Setup,
 ) -> (Vec<TestingNode<Context>>, ExecutionRuntime) {
@@ -330,7 +342,7 @@ pub async fn setup_validators(
         // over their authenticated consensus network.
         execution_config.gossip = with_gossip.then(|| execution_runtime::gossip_config(false));
 
-        nodes.push(TestingNode::new(
+        let mut node = TestingNode::new(
             uid,
             private_key,
             oracle,
@@ -342,7 +354,9 @@ pub async fn setup_validators(
             execution_config,
             ingress,
             address,
-        ));
+        );
+        node.leader_terms = leader_terms;
+        nodes.push(node);
     }
 
     link_validators(&mut oracle, &nodes, linkage, None).await;

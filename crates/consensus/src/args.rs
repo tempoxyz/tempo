@@ -148,6 +148,30 @@ pub struct Args {
     #[arg(long = "consensus.target-block-time", default_value = format!("{}ms", DEFAULT_TARGET_BLOCK_TIME.as_millis()))]
     pub target_block_time: PositiveDuration,
 
+    /// Elect leaders round-robin for this many consecutive views on a benchmark
+    /// network, instead of randomly for each view. A term of 1 rotates every view.
+    ///
+    /// Consensus-critical: every validator must use the same value.
+    #[arg(
+        long = "consensus.bench-leader-term",
+        value_name = "VIEWS",
+        hide = true,
+        requires = "signing_key"
+    )]
+    pub bench_leader_term: Option<NonZeroU32>,
+
+    /// How many views validators may vote ahead of certified ancestry within a
+    /// leader term. Zero makes the leader wait for each notarization before
+    /// proposing again. Has no effect with a term of 1.
+    #[arg(
+        long = "consensus.bench-optimistic-views",
+        value_name = "VIEWS",
+        hide = true,
+        default_value_t = 4,
+        requires = "bench_leader_term"
+    )]
+    pub bench_optimistic_views: u64,
+
     /// Maximum amount of time to wait for the leader's proposal before timing
     /// out the current view.
     #[arg(long = "consensus.wait-for-proposal", default_value = "1200ms")]
@@ -717,6 +741,25 @@ mod tests {
 
     fn parse(args: &[&str]) -> TestCli {
         TestCli::try_parse_from(std::iter::once("test").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn leader_terms_are_off_by_default() {
+        let consensus = parse(&["--dev"]).consensus;
+        assert_eq!(consensus.bench_leader_term, None);
+    }
+
+    #[test]
+    fn leader_term_defaults_to_four_optimistic_views() {
+        let consensus = parse(&[
+            "--consensus.signing-key",
+            "key",
+            "--consensus.bench-leader-term",
+            "20",
+        ])
+        .consensus;
+        assert_eq!(consensus.bench_leader_term, NonZeroU32::new(20));
+        assert_eq!(consensus.bench_optimistic_views, 4);
     }
 
     #[test_case("--consensus.time-to-prepare-proposal-transactions")]

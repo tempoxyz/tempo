@@ -80,6 +80,8 @@ pub struct Builder<TBlocker, TPeerManager> {
     pub time_to_retry_nullify_broadcast: Duration,
     pub time_for_peer_response: Duration,
     pub views_to_track: u64,
+    /// Round-robin leader terms. `None` elects a random leader for each view.
+    pub leader_terms: Option<epoch::manager::LeaderTerms>,
     /// Leader inactivity window after which a view is skipped early. Must
     /// exceed `time_to_collect_notarizations` and `time_to_retry_nullify_broadcast`.
     pub inactive_time_before_leader_skip: Duration,
@@ -325,6 +327,7 @@ where
             time_to_retry_nullify_broadcast: self.time_to_retry_nullify_broadcast,
             partition_prefix: format!("{}_epoch_manager", self.partition_prefix),
             views_to_track: ViewDelta::new(self.views_to_track),
+            leader_terms: self.leader_terms,
             inactive_time_before_leader_skip: self.inactive_time_before_leader_skip,
         };
 

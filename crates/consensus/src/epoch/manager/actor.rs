@@ -41,9 +41,9 @@ use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
 use alloy_consensus::BlockHeader as _;
 use commonware_consensus::{
     simplex::{self, config::Floor, elector, scheme::bls12381_threshold::vrf::Scheme},
-    types::{Epoch, EpochDelta, Epocher as _, Height},
+    types::{Epoch, EpochDelta, Epocher as _, Height, TermLength, ViewDelta},
 };
-use commonware_cryptography::ed25519::PublicKey;
+use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
 use commonware_macros::select;
 use commonware_p2p::{
     Blocker, Receiver, Sender,
@@ -120,7 +120,7 @@ where
         );
         let elector_version = context.gauge(
             "elector_version",
-            "the elector version in the most recently started epoch (0 = V0, 1 = V1)",
+            "the elector version in the most recently started epoch (0 = V0, 1 = V1, 2 = round-robin terms)",
         );
         let how_often_signer = context.counter(
             "how_often_signer",
@@ -267,6 +267,72 @@ where
             .ok_or_eyre(format!("missing finalized header at height `{height}`"))
     }
 
+    /// Starts the simplex engine of `epoch` with the given leader election.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "epoch state and its p2p channels"
+    )]
+    fn start_engine(
+        &self,
+        engine_ctx: TContext,
+        epoch: Epoch,
+        floor: Floor<Scheme<PublicKey, MinSig>, Digest>,
+        scheme: Scheme<PublicKey, MinSig>,
+        elector: impl elector::Config<Scheme<PublicKey, MinSig>>,
+        vote: (
+            impl Sender<PublicKey = PublicKey>,
+            impl Receiver<PublicKey = PublicKey>,
+        ),
+        certificate: (
+            impl Sender<PublicKey = PublicKey>,
+            impl Receiver<PublicKey = PublicKey>,
+        ),
+        resolver: (
+            impl Sender<PublicKey = PublicKey>,
+            impl Receiver<PublicKey = PublicKey>,
+        ),
+    ) -> Handle<()> {
+        simplex::Engine::new(
+            engine_ctx,
+            simplex::Config {
+                epoch,
+                floor,
+                scheme,
+                elector,
+                strategy: Sequential,
+
+                reporter: self.config.application.clone(),
+                partition: format!(
+                    "{partition_prefix}_consensus_epoch_{epoch}",
+                    partition_prefix = self.config.partition_prefix
+                ),
+
+                replay_buffer: REPLAY_BUFFER,
+                write_buffer: WRITE_BUFFER,
+
+                blocker: self.config.blocker.clone(),
+                automaton: self.config.application.clone(),
+                relay: self.config.application.clone(),
+                page_cache: self.config.page_cache.clone(),
+                leader_timeout: self.config.time_to_propose,
+                certification_timeout: self.config.time_to_collect_notarizations,
+                timeout_retry: self.config.time_to_retry_nullify_broadcast,
+                fetch_timeout: commonware_utils::NZDuration!(self.config.time_for_peer_response),
+                fetch_retry_delay: SIMPLEX_FETCH_RETRY_DELAY,
+                view_retention: self.config.views_to_track,
+                skip: simplex::config::SkipPolicy::Enabled {
+                    timeout: self.config.inactive_time_before_leader_skip,
+                    budget: simplex::config::SkipBudget::Participants,
+                },
+
+                mailbox_size: self.config.mailbox_size,
+                forward: commonware_consensus::simplex::config::ForwardPolicy::Disabled,
+                track_historical_votes: true,
+            },
+        )
+        .start(vote, certificate, resolver)
+    }
+
     #[instrument(
         parent = &cause,
         skip_all,
@@ -346,27 +412,6 @@ where
             }
         };
 
-        // Each epoch constructs one elector. Use its preceding finalized boundary so nodes
-        // choose the same version even when entering or restarting at different times.
-        #[expect(deprecated, reason = "retain the pre-T12 leader schedule")]
-        let elector = if self
-            .config
-            .execution_node
-            .chain_spec()
-            .tempo_hardfork_at(boundary_timestamp)
-            .is_t12()
-        {
-            elector::RandomVersion::V1
-        } else {
-            elector::RandomVersion::V0
-        };
-
-        #[expect(deprecated, reason = "retain the pre-T12 leader schedule")]
-        self.metrics.elector_version.metric().set(match elector {
-            elector::RandomVersion::V0 => 0,
-            elector::RandomVersion::V1 => 1,
-        });
-
         let engine_ctx = self.context.child("simplex").with_attribute("epoch", epoch);
         let vote = vote_mux.register(epoch.get()).await.unwrap();
         let certificate = certificates_mux.register(epoch.get()).await.unwrap();
@@ -374,45 +419,61 @@ where
 
         info!(boundary_timestamp, "starting simplex engine");
 
-        let engine = simplex::Engine::new(
-            engine_ctx,
-            simplex::Config {
+        let engine = if let Some(terms) = self.config.leader_terms {
+            self.metrics.elector_version.metric().set(2);
+            let elector = elector::RoundRobin::<commonware_cryptography::Sha256>::default();
+            let elector = if terms.length.get() == 1 {
+                elector
+            } else {
+                elector.with_term(
+                    TermLength::new(terms.length),
+                    self.config.time_to_collect_notarizations * 2,
+                    ViewDelta::new(terms.optimistic_views),
+                )
+            };
+            self.start_engine(
+                engine_ctx,
                 epoch,
                 floor,
                 scheme,
-                elector: elector::Random::<commonware_cryptography::Sha256>::new(elector),
-                strategy: Sequential,
+                elector,
+                vote,
+                certificate,
+                resolver,
+            )
+        } else {
+            // Each epoch constructs one elector. Use its preceding finalized boundary so nodes
+            // choose the same version even when entering or restarting at different times.
+            #[expect(deprecated, reason = "retain the pre-T12 leader schedule")]
+            let version = if self
+                .config
+                .execution_node
+                .chain_spec()
+                .tempo_hardfork_at(boundary_timestamp)
+                .is_t12()
+            {
+                elector::RandomVersion::V1
+            } else {
+                elector::RandomVersion::V0
+            };
 
-                reporter: self.config.application.clone(),
-                partition: format!(
-                    "{partition_prefix}_consensus_epoch_{epoch}",
-                    partition_prefix = self.config.partition_prefix
-                ),
-
-                replay_buffer: REPLAY_BUFFER,
-                write_buffer: WRITE_BUFFER,
-
-                blocker: self.config.blocker.clone(),
-                automaton: self.config.application.clone(),
-                relay: self.config.application.clone(),
-                page_cache: self.config.page_cache.clone(),
-                leader_timeout: self.config.time_to_propose,
-                certification_timeout: self.config.time_to_collect_notarizations,
-                timeout_retry: self.config.time_to_retry_nullify_broadcast,
-                fetch_timeout: commonware_utils::NZDuration!(self.config.time_for_peer_response),
-                fetch_retry_delay: SIMPLEX_FETCH_RETRY_DELAY,
-                view_retention: self.config.views_to_track,
-                skip: simplex::config::SkipPolicy::Enabled {
-                    timeout: self.config.inactive_time_before_leader_skip,
-                    budget: simplex::config::SkipBudget::Participants,
-                },
-
-                mailbox_size: self.config.mailbox_size,
-                forward: commonware_consensus::simplex::config::ForwardPolicy::Disabled,
-                track_historical_votes: true,
-            },
-        )
-        .start(vote, certificate, resolver);
+            #[expect(deprecated, reason = "retain the pre-T12 leader schedule")]
+            self.metrics.elector_version.metric().set(match version {
+                elector::RandomVersion::V0 => 0,
+                elector::RandomVersion::V1 => 1,
+            });
+            let elector = elector::Random::<commonware_cryptography::Sha256>::new(version);
+            self.start_engine(
+                engine_ctx,
+                epoch,
+                floor,
+                scheme,
+                elector,
+                vote,
+                certificate,
+                resolver,
+            )
+        };
 
         assert!(
             self.active_epochs.insert(epoch, engine).is_none(),

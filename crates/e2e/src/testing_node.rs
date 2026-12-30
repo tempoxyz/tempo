@@ -34,8 +34,9 @@ use std::{
 };
 use tempo_consensus::{
     BROADCASTER_CHANNEL_IDENT, BROADCASTER_LIMIT, CERTIFICATES_CHANNEL_IDENT, CERTIFICATES_LIMIT,
-    DKG_CHANNEL_IDENT, DKG_LIMIT, MARSHAL_CHANNEL_IDENT, MARSHAL_LIMIT, RESOLVER_CHANNEL_IDENT,
-    RESOLVER_LIMIT, VOTES_CHANNEL_IDENT, VOTES_LIMIT, consensus, feed::FeedStateHandle,
+    DKG_CHANNEL_IDENT, DKG_LIMIT, LEADER_TERM_BROADCASTER_LIMIT, LeaderTerms,
+    MARSHAL_CHANNEL_IDENT, MARSHAL_LIMIT, RESOLVER_CHANNEL_IDENT, RESOLVER_LIMIT,
+    VOTES_CHANNEL_IDENT, VOTES_LIMIT, consensus, feed::FeedStateHandle,
 };
 use tempo_evm::TempoEvmConfig;
 use tempo_node::{
@@ -96,6 +97,9 @@ where
     /// engine whenever they start. Uses a fixed network reservation and the constructor's
     /// proposal return allowance, reduced when preparation exceeds the reservation.
     pub estimator: tempo_node::Estimator,
+    /// Round-robin leader terms used whenever the consensus engine starts.
+    /// `None` elects a random leader for each view.
+    pub leader_terms: Option<LeaderTerms>,
     n_starts: u32,
 }
 
@@ -162,6 +166,7 @@ where
             chain_address,
             partition_prefix,
 
+            leader_terms: None,
             n_starts: 0,
         }
     }
@@ -350,6 +355,7 @@ where
             time_to_retry_nullify_broadcast: Duration::from_secs(2),
             time_for_peer_response: Duration::from_secs(1),
             views_to_track: 10,
+            leader_terms: self.leader_terms,
             // Floor (2s nullify rebroadcast) plus one 1s proposal wait.
             inactive_time_before_leader_skip: Duration::from_secs(3),
             estimator: self.estimator.clone(),
@@ -385,7 +391,14 @@ where
         let broadcast = self
             .oracle
             .control(self.public_key())
-            .register(BROADCASTER_CHANNEL_IDENT, BROADCASTER_LIMIT)
+            .register(
+                BROADCASTER_CHANNEL_IDENT,
+                if self.leader_terms.is_some() {
+                    LEADER_TERM_BROADCASTER_LIMIT
+                } else {
+                    BROADCASTER_LIMIT
+                },
+            )
             .await
             .unwrap();
         let marshal = self

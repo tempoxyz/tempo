@@ -26,19 +26,23 @@ pub(crate) mod test_utils;
 pub(crate) mod utils;
 pub(crate) mod validators;
 
+pub use epoch::manager::LeaderTerms;
+
 use std::sync::Arc;
 
 use commonware_consensus::types::FixedEpocher;
 use commonware_runtime::Supervisor as _;
-use eyre::{OptionExt, WrapErr as _, eyre};
+use eyre::{OptionExt, WrapErr as _, ensure, eyre};
+use reth_ethereum::chainspec::EthChainSpec as _;
 use tempo_consensus_config::SigningShare;
 use tempo_node::TempoFullNode;
 use tracing::{info, warn};
 
 pub use crate::config::{
     BROADCASTER_CHANNEL_IDENT, BROADCASTER_LIMIT, CERTIFICATES_CHANNEL_IDENT, CERTIFICATES_LIMIT,
-    DKG_CHANNEL_IDENT, DKG_LIMIT, MARSHAL_CHANNEL_IDENT, MARSHAL_LIMIT, NAMESPACE,
-    RESOLVER_CHANNEL_IDENT, RESOLVER_LIMIT, VOTES_CHANNEL_IDENT, VOTES_LIMIT,
+    DKG_CHANNEL_IDENT, DKG_LIMIT, LEADER_TERM_BROADCASTER_LIMIT, MARSHAL_CHANNEL_IDENT,
+    MARSHAL_LIMIT, NAMESPACE, RESOLVER_CHANNEL_IDENT, RESOLVER_LIMIT, VOTES_CHANNEL_IDENT,
+    VOTES_LIMIT,
 };
 
 pub use args::{Args, PositiveDuration};
@@ -46,6 +50,9 @@ pub use args::{Args, PositiveDuration};
 // Shared by both the consensus and follow engines such that
 // snapshots for overlapping archives can be reused.
 pub const PARTITION_PREFIX: &str = "engine";
+
+/// Disposable chains that may override leader election.
+const BENCHMARK_CHAIN_IDS: [u64; 2] = [1337, 42429];
 
 const MAINNET_TESTNET_EPOCH_LENGTH_BLOCKS: u64 = 21_600;
 
@@ -68,6 +75,11 @@ pub async fn run_consensus_stack(
     estimator: tempo_payload_types::Estimator,
 ) -> eyre::Result<()> {
     config.validate_simplex_timing()?;
+    ensure!(
+        config.bench_leader_term.is_none()
+            || BENCHMARK_CHAIN_IDS.contains(&execution_node.chain_spec().chain_id()),
+        "`--consensus.bench-leader-term` requires a benchmark chain",
+    );
 
     let network_identity = config
         .network_identity()
@@ -116,7 +128,12 @@ pub async fn run_consensus_stack(
     let votes = network.register(VOTES_CHANNEL_IDENT, VOTES_LIMIT);
     let certificates = network.register(CERTIFICATES_CHANNEL_IDENT, CERTIFICATES_LIMIT);
     let resolver = network.register(RESOLVER_CHANNEL_IDENT, RESOLVER_LIMIT);
-    let broadcaster = network.register(BROADCASTER_CHANNEL_IDENT, BROADCASTER_LIMIT);
+    let broadcaster_limit = if config.bench_leader_term.is_some() {
+        LEADER_TERM_BROADCASTER_LIMIT
+    } else {
+        BROADCASTER_LIMIT
+    };
+    let broadcaster = network.register(BROADCASTER_CHANNEL_IDENT, broadcaster_limit);
     let marshal = network.register(MARSHAL_CHANNEL_IDENT, backfill_quota);
     let dkg = network.register(DKG_CHANNEL_IDENT, DKG_LIMIT);
     let consensus_engine = crate::consensus::engine::Builder {
@@ -144,6 +161,10 @@ pub async fn run_consensus_stack(
         time_to_retry_nullify_broadcast: config.wait_to_rebroadcast_nullify.into_duration(),
         time_for_peer_response: config.wait_for_peer_response.into_duration(),
         views_to_track: config.views_to_track,
+        leader_terms: config.bench_leader_term.map(|length| LeaderTerms {
+            length,
+            optimistic_views: config.bench_optimistic_views,
+        }),
         inactive_time_before_leader_skip: config.inactive_time_before_leader_skip.into_duration(),
         estimator,
         fcu_heartbeat_interval: config.fcu_heartbeat_interval.into_duration(),
