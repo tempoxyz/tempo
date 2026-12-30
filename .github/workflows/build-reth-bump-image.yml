@@ -14,6 +14,7 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/tempoxyz/tempo
+  DOCKERHUB_IMAGE: docker.io/tempoxyz/tempo
   RETH_BUMP_BRANCH: reth-auto-bump
 
 jobs:
@@ -45,7 +46,7 @@ jobs:
       eligible: ${{ steps.ci.outputs.eligible }}
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - name: Wait for required CI checks
         id: ci
@@ -144,7 +145,7 @@ jobs:
       packages: write
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - name: Check current branch head
         id: branch-head
@@ -166,7 +167,7 @@ jobs:
 
       - name: Log in to GitHub Container Registry
         if: steps.branch-head.outputs.current == 'true'
-        uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -174,7 +175,7 @@ jobs:
 
       - name: Set up Docker Buildx
         if: steps.branch-head.outputs.current == 'true'
-        uses: tempoxyz/gh-actions/vendor/docker/setup-buildx-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/vendor/docker/setup-buildx-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - name: Resolve and verify immutable image
         if: steps.branch-head.outputs.current == 'true'
@@ -273,3 +274,46 @@ jobs:
                 \"workflow_run_id\": ${WORKFLOW_RUN_ID}
               }
             }"
+
+      - name: Request Docker Hub token
+        if: steps.promote.outputs.promoted == 'true'
+        id: docker-sts
+        uses: tempoxyz/gh-actions/actions/docker-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          policy: reth-bump
+          ttl: 15m
+
+      - name: Log in to Docker Hub
+        if: steps.promote.outputs.promoted == 'true'
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          username: tempoxyz
+          password: ${{ steps.docker-sts.outputs.token }}
+
+      - name: Mirror promoted image to Docker Hub
+        if: steps.promote.outputs.promoted == 'true'
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          IMMUTABLE_TAG: ${{ steps.image.outputs.immutable_tag }}
+        run: |
+          set -euo pipefail
+
+          docker buildx imagetools create \
+            --prefer-index=false \
+            --tag "${DOCKERHUB_IMAGE}:${IMMUTABLE_TAG}" \
+            --tag "${DOCKERHUB_IMAGE}:reth-bump" \
+            "${IMAGE}@${DIGEST}"
+
+          PROMOTED_DIGEST=""
+          for attempt in {1..12}; do
+            PROMOTED_DIGEST="$(docker buildx imagetools inspect "${DOCKERHUB_IMAGE}:reth-bump" --format '{{.Manifest.Digest}}' 2>/dev/null || true)"
+            if [ "$PROMOTED_DIGEST" = "$DIGEST" ]; then
+              break
+            fi
+            echo "Waiting for ${DOCKERHUB_IMAGE}:reth-bump to read as ${DIGEST} (attempt ${attempt}/12)"
+            sleep 5
+          done
+          if [ "$PROMOTED_DIGEST" != "$DIGEST" ]; then
+            echo "Docker Hub promoted digest ${PROMOTED_DIGEST} does not match candidate digest ${DIGEST}" >&2
+            exit 1
+          fi

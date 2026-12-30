@@ -22,7 +22,7 @@ use commonware_runtime::{
     Runner as _, Supervisor as _,
     deterministic::{FaultConfig, Runner},
 };
-use commonware_utils::{TryFromIterator as _, ordered, ordered::Quorum as _, probability};
+use commonware_utils::{TryFromIterator as _, ordered, probability};
 use rand::{SeedableRng as _, rngs::StdRng};
 use tempo_chainspec::NetworkIdentity;
 use tempo_primitives::TempoConsensusContext;
@@ -617,6 +617,65 @@ fn actor_drops_outcome_request_when_block_subscription_closes() {
     });
 }
 
+/// A different player's contribution from the same ceremony passes the
+/// polynomial check. It is not this validator's contribution.
+#[test]
+fn startup_matches_share_to_our_identity_before_reusing_it() {
+    Runner::default().start(|mut context| async move {
+        let (state, keys, shares) = dkg_state(&mut context, Epoch::zero(), 4, false);
+        let mut harness = Harness::builder(context.child("test"), "initial_share_owner")
+            .finalized_floor(Height::zero())
+            .identity(keys[0].clone())
+            .build()
+            .await;
+        harness
+            .execution
+            .add_header(outcome_header(Height::zero(), &state));
+        let (mut actor, _mailbox) = harness.init().await.unwrap();
+
+        // A share from another ceremony at our own index must still
+        // fail the polynomial check.
+        let unrelated = Share::new(shares[0].index, Private::random(&mut context));
+        for (configured, saved, expected) in [
+            (&shares[0], None, Some(&shares[0])),
+            (&shares[1], None, None),
+            (&shares[1], Some(&shares[0]), Some(&shares[0])),
+            (&shares[1], Some(&shares[2]), None),
+            (&unrelated, None, None),
+        ] {
+            actor.config.initial_share = Some(configured.clone());
+            let saved_share = ShareState::Plaintext(saved.cloned());
+            let recovered = actor.establish_initial_state(saved_share).await.unwrap();
+            assert_eq!(
+                recovered.share.into_inner().as_ref().map(|s| s.index),
+                expected.map(|s| s.index)
+            );
+        }
+    });
+}
+
+#[test]
+fn startup_rejects_current_state_from_another_signer_before_epoch_entry() {
+    Runner::default().start(|mut context| async move {
+        let (mut state, keys, shares) = dkg_state(&mut context, Epoch::zero(), 4, false);
+        state.share = ShareState::Plaintext(Some(shares[1].clone()));
+        let mut harness = Harness::builder(context.child("test"), "stored_share_owner")
+            .finalized_floor(Height::zero())
+            .identity(keys[0].clone())
+            .initial_state(state)
+            .build()
+            .await;
+        let (mut actor, _mailbox) = harness.init().await.unwrap();
+        let opened = actor.storage.take().unwrap();
+        let error = actor
+            .heal(opened)
+            .await
+            .err()
+            .expect("startup accepted a persisted share belonging to another participant");
+        assert!(format!("{error:#}").contains("does not belong to this validator"));
+    });
+}
+
 #[test]
 fn startup_discards_stale_state_on_startup() {
     Runner::default().start(|mut context| async move {
@@ -805,14 +864,9 @@ fn startup_skips_reading_previous_epoch_after_a_failed_ceremony() {
 #[test]
 fn failed_dkg_outcomes_carry_share_forward() {
     Runner::default().start(|mut context| async move {
-        let (mut state, keys, _) = dkg_state(&mut context, Epoch::new(1), 4, false);
+        let (mut state, keys, shares) = dkg_state(&mut context, Epoch::new(1), 4, false);
         let identity = keys[0].clone();
-        let index = state
-            .output
-            .players()
-            .index(&identity.public_key())
-            .unwrap();
-        let share = Share::new(index, Private::random(&mut context));
+        let share = shares[0].clone();
         state.share = ShareState::Plaintext(Some(share.clone()));
 
         let mut harness = Harness::builder(context.child("test"), "failed_dkg_carries_share")

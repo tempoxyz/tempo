@@ -9,7 +9,9 @@ mod reads;
 pub use reads::audit_reads;
 pub use reads::{DelegatedRead, ReadScope};
 
-use alloy_primitives::Address;
+use alloc::vec::Vec;
+
+use alloy_primitives::{Address, map::AddressHashSet};
 use tempo_contracts::zones::{IZoneIdentity, ZoneIdentityError};
 use tempo_precompiles::{
     error::TempoPrecompileError,
@@ -187,6 +189,7 @@ impl ZoneIdentity {
         if !sending && !receiving {
             return Err(ZoneIdentityError::unauthorized().into());
         }
+        self.ensure_config_reader(caller, &[from, to])?;
         self.ensure_org(from)?;
         self.ensure_org(to)?;
         if from == 0 || to == 0 {
@@ -294,6 +297,33 @@ impl ZoneIdentity {
             ReadScope::Accounts(accounts) => self.can_read_any(read.reader, accounts),
             ReadScope::Orgs(orgs) => self.can_read_any_org(read.reader, orgs),
         }
+    }
+
+    /// `reader` and those of `accounts` that [`can_read`](Self::can_read) lets `reader` read,
+    /// without auditing. It finds the orgs `reader` may read before looking at `accounts`, so for a
+    /// reader of no org the reads don't depend on `accounts`.
+    pub fn readable_accounts(
+        &self,
+        reader: Address,
+        accounts: impl IntoIterator<Item = Address>,
+    ) -> crate::Result<AddressHashSet> {
+        let mut orgs = Vec::new();
+        for org in 1..=self.org_count.read()? {
+            if self.can_read_org(reader, org)? {
+                orgs.push(org);
+            }
+        }
+        let mut readable = AddressHashSet::from_iter([reader]);
+        if !orgs.is_empty() {
+            let mut others = accounts.into_iter().collect::<AddressHashSet>();
+            others.remove(&reader);
+            for account in others {
+                if orgs.contains(&self.members[account].read()?) {
+                    readable.insert(account);
+                }
+            }
+        }
+        Ok(readable)
     }
 
     /// `account`'s org, and whether `reader` may read it; gas is the same whatever the answer.
@@ -413,6 +443,8 @@ impl ZoneIdentity {
             let org = self.members[account].read()?;
             Ok((org, self.orgs[org].admin.read()?))
         })?;
+        // Before comparing the admin, so running out of gas here doesn't depend on the account.
+        self.ensure_config_reader(caller, &[org])?;
         if org == 0 || admin.is_zero() || caller != admin {
             return Err(ZoneIdentityError::unauthorized().into());
         }
@@ -429,7 +461,9 @@ impl ZoneIdentity {
     /// Rejects a caller that isn't `org`'s admin.
     fn ensure_org_admin(&self, caller: Address, org: u64) -> ZoneResult<()> {
         // An org not yet created has no admin, so it fails like any org the caller doesn't run.
-        ensure_caller(caller, self.orgs[org].admin.read()?)
+        ensure_caller(caller, self.orgs[org].admin.read()?)?;
+        // A setter's result and gas show the config it writes, so it is checked as a read too.
+        self.ensure_config_reader(caller, &[org])
     }
 
     /// Rejects a caller that isn't an admin or reader of any of `orgs`.
@@ -1013,7 +1047,20 @@ mod tests {
                     "{reader} reads {account}"
                 );
             }
-            // Audits allow and record delegated reads, even via `orgOf`, but not self.
+            let accounts = [ALICE, BOB, stray, other_admin, ALICE];
+            for reader in [ALICE, stray, admin, auditor, other_admin] {
+                let expected = accounts
+                    .into_iter()
+                    .chain([reader])
+                    .filter(|account| identity.can_read(reader, *account).unwrap())
+                    .collect::<AddressHashSet>();
+                assert_eq!(
+                    identity.readable_accounts(reader, accounts).unwrap(),
+                    expected,
+                    "{reader}"
+                );
+            }
+            // Audits allow and record delegated reads, `orgOf` too, not self or `readable_accounts`
             let read = |reader| DelegatedRead {
                 reader,
                 scope: ReadScope::Accounts(vec![ALICE]),
@@ -1025,6 +1072,10 @@ mod tests {
                 assert_eq!(identity.org_of(ALICE, ALICE), Ok(org));
                 assert_eq!(identity.org_of(registrar, ALICE), Ok(org));
                 assert_eq!(identity.org_of(BOB, ALICE), Ok(org));
+                assert_eq!(
+                    identity.readable_accounts(other_admin, [ALICE]),
+                    Ok(AddressHashSet::from_iter([other_admin]))
+                );
             });
             assert_eq!(
                 reads,
@@ -1151,6 +1202,39 @@ mod tests {
                     },
                 ])
             );
+
+            // Every setter records a read of its orgs, but still takes an admin.
+            type Setter<'a> = &'a dyn Fn(&mut ZoneIdentity, Address) -> ZoneResult<()>;
+            let member = Address::repeat_byte(0x55);
+            let setters: [(Setter<'_>, Vec<u64>); 6] = [
+                (&|id, by| id.add_members(by, b, &[member]), vec![b]),
+                (&|id, by| id.remove_member(by, member), vec![b]),
+                (&|id, by| id.set_edge(by, a, b, &[usd], true), vec![a, b]),
+                (
+                    &|id, by| id.set_l1_target(by, b, OFFRAMP, &[usd], rules),
+                    vec![b],
+                ),
+                (
+                    &|id, by| id.set_l1_policy(by, b, &[usd], L1Policy::default()),
+                    vec![b],
+                ),
+                (&|id, by| id.set_reader(by, b, &[member], true), vec![b]),
+            ];
+            for (set, orgs) in setters {
+                let (refused, _) = audit_reads(|| set(identity, outsider));
+                assert_eq!(
+                    refused,
+                    Err(identity_error(ZoneIdentityError::unauthorized()))
+                );
+                let ((), reads) = audit_reads(|| set(identity, admin_b).unwrap());
+                assert_eq!(
+                    reads,
+                    HashSet::from_iter([DelegatedRead {
+                        reader: admin_b,
+                        scope: ReadScope::Orgs(orgs)
+                    }])
+                );
+            }
 
             identity.set_reader(admin_b, b, &[auditor], false).unwrap();
             assert_eq!(
@@ -1325,6 +1409,43 @@ mod tests {
             [cost(other), cost(org)]
         });
         assert_eq!(costs[0], costs[1], "orgAdmin: {costs:?}");
+    }
+
+    /// At any gas limit, an audited `removeMember` records a read for members and non-members alike,
+    /// or fails the same way for both.
+    #[test]
+    fn remove_member_records_its_read_at_the_same_gas_for_any_account() {
+        use crate::test_utils::{test_context_with_hardfork, test_storage_provider};
+
+        let mut ctx = test_context_with_hardfork(TempoHardfork::T15);
+        let admin = {
+            let mut storage = test_storage_provider(&mut ctx, u64::MAX, false);
+            StorageCtx::enter(&mut storage, || {
+                org_with_members(
+                    &mut ZoneIdentity::new(),
+                    Address::repeat_byte(0xbb),
+                    token(1),
+                )
+                .0
+            })
+        };
+        let recorded = (0..20_000).step_by(100).any(|gas| {
+            let [member, other] = [ALICE, STRANGER].map(|account| {
+                let mut storage = test_storage_provider(&mut ctx, gas, false);
+                StorageCtx::enter(&mut storage, || {
+                    // Priced as cold, as in dispatch.
+                    StorageCtx::default().with_cold_pricing(|| {
+                        audit_reads(|| ZoneIdentity::new().remove_member(admin, account))
+                    })
+                })
+            });
+            assert_eq!(member.1.is_empty(), other.1.is_empty(), "gas {gas}");
+            if member.1.is_empty() {
+                assert_eq!(member.0, other.0, "gas {gas}");
+            }
+            !member.1.is_empty()
+        });
+        assert!(recorded);
     }
 
     /// Once the portal's `AccessPolicy` abdication takes effect, the registrar can no longer create

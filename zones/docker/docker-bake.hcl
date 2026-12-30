@@ -150,14 +150,25 @@ target "tempo-zone-prover-utils" {
   platforms = ["linux/amd64"]
 }
 
-# Build a matched Nitro guest kernel and NSM module from AWS's bootstrap sources. Keep this
-# source pinned: changing it changes the EIF kernel and its PCR measurements.
+# Build a matched Nitro guest kernel and NSM module from AWS's bootstrap recipe, overriding only
+# its Linux version. Keep both pinned: changing either changes the EIF kernel and its PCRs.
 target "nitro-enclaves-kernel" {
   context = "https://github.com/aws/aws-nitro-enclaves-sdk-bootstrap.git#f718dea60a9d9bb8b8682fd852ad793912f3c5db"
-  target = "artifacts"
-  args = {
-    TARGET = "kernel"
-  }
+  dockerfile-inline = <<EOT
+FROM nixos/nix:2.21.4@sha256:91b689f94a101aa67f95034dffd9a4858e85d0946f67c64dd65ed241644454b9 AS build
+WORKDIR /build
+COPY . .
+RUN nix-build -E '(import ./. { }).kernel.overrideAttrs (old: { \
+  version = "6.6.166"; \
+  src = old.src.override { \
+    rev = "v6.6.166"; \
+    sha256 = "sha256-I3pwwFljJSjq72im1IhM/apj6yQYinc08+5aDQrcWjg="; \
+  }; \
+})'
+
+FROM scratch
+COPY --from=build /build/result/ /blobs/
+EOT
   platforms = ["linux/amd64"]
 }
 

@@ -179,9 +179,9 @@ docker buildx bake \
 The EIF and PCR measurements are written under `target/tempo-zone-prover-eif/`. CI embeds the EIF
 in the published image and uploads the measurements as a commit-specific workflow artifact.
 
-The EIF uses Linux 6.6.79 and its matching NSM driver, built from a pinned AWS Nitro bootstrap
-commit. Changing either one changes the EIF PCR measurements, so the expected measurements must
-also be updated.
+The EIF uses Linux 6.6.166 and its matching NSM driver, built with the kernel recipe of a pinned AWS
+Nitro bootstrap commit. Changing either one changes the EIF PCR measurements, so the expected
+measurements must also be updated.
 
 TLS keys require trusted randomness. The EIF builder sets
 `random.trust_bootloader=off random.trust_cpu=off`; startup checks these flags and requires

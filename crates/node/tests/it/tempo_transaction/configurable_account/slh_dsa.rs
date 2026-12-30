@@ -10,12 +10,13 @@ use tempo_contracts::precompiles::{
 };
 use tempo_evm::transaction_error::ConfigurableAccountError;
 use tempo_primitives::{
-    crypto::slh_dsa_test_utils,
+    crypto::{post_quantum_test_utils, slh_dsa_test_utils},
     gas::{SECP256K1_VERIFY_GAS, SLH_DSA_128S_VERIFY_GAS},
     transaction::{
         KeyAuthorization, SignedKeyAuthorization, SlhDsa128sSignature, derive_slh_dsa_128s_address,
     },
 };
+use test_case::test_case;
 
 /// An SLH-DSA-SHAKE-128s owner key.
 struct SlhDsaOwner {
@@ -176,13 +177,13 @@ async fn verify(
         .await
 }
 
-/// Estimates a no-op from the registered `account` modeled with one `key_type` approval.
+/// Estimates a no-op from `account` modeled with one `key_type` approval.
 async fn estimate(
     env: &Localnet,
     account: Address,
     config: &ConfigurableAccountConfig,
     owner: Address,
-    key_type: PrimitiveSignatureType,
+    key_type: impl Into<Option<PrimitiveSignatureType>>,
 ) -> eyre::Result<u64> {
     let request = TempoTransactionRequest {
         inner: TransactionRequest {
@@ -197,7 +198,7 @@ async fn estimate(
             config: config.clone(),
             approvals: vec![ConfigurableAccountSimulationApproval {
                 owner,
-                key_type: Some(key_type),
+                key_type: key_type.into(),
                 key_data: None,
             }],
         }),
@@ -331,6 +332,33 @@ async fn slh_dsa_owner_signs_and_removes_the_passkey() -> eyre::Result<()> {
     // The SLH-DSA owner still signs.
     let signature = signed_by(account, &quantum_only, &tx, |target| {
         Ok(slh.sign(&target.digest))
+    })?;
+    submit(&mut env, tx, signature, true).await?;
+    Ok(())
+}
+
+/// From T15, an estimate that omits the owner's key type covers a send approved by either
+/// post-quantum type.
+#[test_case(SignatureType::SlhDsa128s)]
+#[test_case(SignatureType::MlDsa65)]
+#[tokio::test(flavor = "multi_thread")]
+async fn estimate_without_owner_key_type_covers_the_send(
+    owner_type: SignatureType,
+) -> eyre::Result<()> {
+    let mut env = t15_environment().await?;
+    let owner = post_quantum_test_utils::address(owner_type, 0x64);
+    let config = config(B256::repeat_byte(0x65), 0, &[owner]);
+    let account = config.derive_account().unwrap();
+    env.fund_account(account).await?;
+
+    let estimate = estimate(&env, account, &config, owner, None).await?;
+    let tx = create_basic_aa_tx(env.chain_id(), 0, vec![noop()], estimate);
+    let signature = signed_by(account, &config, &tx, |target| {
+        Ok(post_quantum_test_utils::sign(
+            owner_type,
+            0x64,
+            &target.digest,
+        ))
     })?;
     submit(&mut env, tx, signature, true).await?;
     Ok(())
