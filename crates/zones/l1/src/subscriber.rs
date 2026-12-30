@@ -1027,12 +1027,10 @@ where
     /// Transport and ordinary failures reconnect after the configured retry interval.
     /// Deterministic failures while applying a receipt-verified finalized block are fatal.
     pub async fn run(self) {
-        let mut recovered = PendingDeposits::default();
         loop {
             let result = async {
                 let provider = self.connect().await?;
-                self.recover_deferred_work(&provider, &mut recovered)
-                    .await?;
+                self.recover_deferred_work(&provider).await?;
                 let header_stream = self.subscribe_block_headers(&provider).await?;
                 info!(
                     portal = %self.config.portal_address,
@@ -1060,15 +1058,9 @@ where
         }
     }
 
-    /// Restore the portal work owed after a restart into the deposit queue.
-    ///
-    /// Blocks are folded into `recovered`, which keeps them when a fetch fails, so a retry with
-    /// the same `recovered` resumes after the last folded block. A failed check empties it, so a
-    /// retry checks every block again. It is left empty once restored.
     pub(crate) async fn recover_deferred_work(
         &self,
         l1_provider: &impl Provider<TempoNetwork>,
-        recovered: &mut PendingDeposits,
     ) -> Result<(), L1SubscriberError> {
         let Some(recovery) = self.config.deferred_work else {
             return Ok(());
@@ -1078,45 +1070,29 @@ where
         }
         let state = self.zone_provider.latest().map_err(eyre::Report::from)?;
         let checkpoint = state.tempo_num_hash().map_err(eyre::Report::from)?;
-        let start = recovery.start.block_number;
-        if start > checkpoint.number {
+        let from = recovery.start.block_number;
+        if from > checkpoint.number {
             return Ok(());
         }
 
-        let from = recovered
-            .last_enqueued()
-            .map_or(start, |last| last.number.saturating_add(1));
+        let mut queue = PendingDeposits::default();
         let mut blocks = self.fetch_l1_blocks(l1_provider, from..=checkpoint.number);
-        let folded = loop {
-            let Some((header, (events, _, _))) = blocks.try_next().await? else {
-                break recovered.defer_through(checkpoint);
-            };
+        while let Some((header, (events, _, _))) = blocks.try_next().await? {
             let block = header.num_hash();
+            queue.try_enqueue(header, events)?;
             // Fold each block as it arrives, replaying the full import at its anchor.
-            let folded = recovered.try_enqueue(header, events).and_then(|_| {
-                if block.number == recovery.last_operational.number {
-                    recovered.confirm_operational_through(
-                        recovery.last_operational,
-                        recovery.start.entries_in_block,
-                    )
-                } else {
-                    recovered.defer_through(block)
-                }
-            });
-            if folded.is_err() {
-                break folded;
+            if block.number == recovery.last_operational.number {
+                queue.confirm_operational_through(
+                    recovery.last_operational,
+                    recovery.start.entries_in_block,
+                )?;
+            } else {
+                queue.defer_through(block)?;
             }
-        };
-        if let Err(err) = folded {
-            *recovered = PendingDeposits::default();
-            return Err(err.into());
         }
-        self.deposit_queue.restore(std::mem::take(recovered))?;
-        info!(
-            from = start,
-            to = checkpoint.number,
-            "Recovered owed portal work"
-        );
+        queue.defer_through(checkpoint)?;
+        self.deposit_queue.restore(queue)?;
+        info!(from, to = checkpoint.number, "Recovered owed portal work");
         Ok(())
     }
 

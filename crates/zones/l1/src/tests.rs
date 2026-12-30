@@ -2410,11 +2410,16 @@ async fn paused_subscriber_wedges_at_lookahead_then_resumes_contiguously() {
     assert!(asserter.read_q().is_empty());
 }
 
-/// L1 blocks 10 and 11 with receipts; block 10 appends queue entries 1-3 and block 11 entry 4.
-fn recovery_blocks() -> Vec<(TempoHeader, TempoTransactionReceipt)> {
+/// Recovery through checkpoint block 11 after a full import at `start_block`. Block 10 appends
+/// entries 1-3 and block 11 entry 4.
+#[test_case::test_case(10, 2 => vec![3, 4])]
+#[test_case::test_case(11, 1 => Vec::<u128>::new())]
+#[tokio::test]
+async fn recovery_restores_owed_entries(start_block: u64, entries_in_block: usize) -> Vec<u128> {
     let portal = address!("0x0000000000000000000000000000000000000ABC");
+    let asserter = Asserter::new();
     let mut parent_hash = B256::ZERO;
-    let mut blocks = Vec::new();
+    let mut anchors = Vec::new();
     for (number, amounts) in [(10, vec![1, 2, 3]), (11, vec![4])] {
         let logs = amounts
             .into_iter()
@@ -2438,132 +2443,33 @@ fn recovery_blocks() -> Vec<(TempoHeader, TempoTransactionReceipt)> {
         header.inner.receipts_root = calculate_test_receipts_root(std::slice::from_ref(&receipt));
         header.inner.logs_bloom = *receipt.inner.inner.bloom_ref();
         parent_hash = header.hash_slow();
-        blocks.push((header, receipt));
+        anchors.push(NumHash::new(number, parent_hash));
+        if number >= start_block {
+            asserter.push_success(&Some(header_response(header)));
+            asserter.push_success(&Some(vec![receipt]));
+        }
     }
-    blocks
-}
-
-/// Subscriber at checkpoint block 11 that owes recovery after a full import at `start_block`.
-fn recovering_subscriber(
-    blocks: &[(TempoHeader, TempoTransactionReceipt)],
-    start_block: u64,
-    entries_in_block: usize,
-) -> L1Subscriber<MockEthProvider> {
-    let anchor = |number: u64| {
-        let (header, _) = &blocks[usize::try_from(number - 10).unwrap()];
-        NumHash::new(number, header.hash_slow())
-    };
-    let mut subscriber = test_subscriber_with_checkpoint(anchor(11));
+    let mut subscriber = test_subscriber_with_checkpoint(anchors[1]);
     subscriber.config.deferred_work = Some(DeferredWorkRecovery {
-        last_operational: anchor(start_block),
+        last_operational: anchors[usize::try_from(start_block - 10).unwrap()],
         start: DepositQueuePosition {
             block_number: start_block,
             entries_in_block,
         },
     });
+    let l1_provider =
+        ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter);
     subscriber
-}
+        .recover_deferred_work(&l1_provider)
+        .await
+        .unwrap();
 
-/// Returns the deposit queue entries a block after checkpoint block 11 still owes.
-fn owed_after_recovery(subscriber: &L1Subscriber<MockEthProvider>) -> Vec<u128> {
-    let next = make_chained_header(12, subscriber.deposit_queue.last_enqueued().unwrap().hash);
+    let next = make_chained_header(12, anchors[1].hash);
     let anchor = seal(next.clone()).num_hash();
     subscriber
         .deposit_queue
         .enqueue(next, L1PortalEvents::default());
     owed_amounts(&subscriber.deposit_queue, anchor, usize::MAX)
-}
-
-#[test_case::test_case(10, 2 => vec![3, 4])]
-#[test_case::test_case(11, 1 => Vec::<u128>::new())]
-#[tokio::test]
-async fn recovery_restores_owed_entries(start_block: u64, entries_in_block: usize) -> Vec<u128> {
-    let blocks = recovery_blocks();
-    let asserter = Asserter::new();
-    for (header, receipt) in &blocks[usize::try_from(start_block - 10).unwrap()..] {
-        asserter.push_success(&Some(header_response(header.clone())));
-        asserter.push_success(&Some(vec![receipt.clone()]));
-    }
-    let subscriber = recovering_subscriber(&blocks, start_block, entries_in_block);
-    let l1_provider =
-        ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter);
-    subscriber
-        .recover_deferred_work(&l1_provider, &mut PendingDeposits::default())
-        .await
-        .unwrap();
-    owed_after_recovery(&subscriber)
-}
-
-#[tokio::test(start_paused = true)]
-async fn recovery_retry_resumes_after_fetched_blocks() {
-    let blocks = recovery_blocks();
-    let subscriber = recovering_subscriber(&blocks, 10, 2);
-    let mut recovered = PendingDeposits::default();
-
-    // Block 11's receipts request fails.
-    let asserter = Asserter::new();
-    let ((header_10, receipt_10), (header_11, receipt_11)) = (&blocks[0], &blocks[1]);
-    asserter.push_success(&Some(header_response(header_10.clone())));
-    asserter.push_success(&Some(vec![receipt_10.clone()]));
-    asserter.push_success(&Some(header_response(header_11.clone())));
-    asserter.push_failure_msg("receipts unavailable");
-    let l1_provider =
-        ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter);
-    let err = subscriber
-        .recover_deferred_work(&l1_provider, &mut recovered)
-        .await
-        .expect_err("the failed receipts request fails recovery");
-    assert_eq!(
-        err.to_string(),
-        "server returned an error response: error code -32603: receipts unavailable"
-    );
-    assert_eq!(
-        recovered.last_enqueued(),
-        Some(seal(header_10.clone()).num_hash())
-    );
-    assert_eq!(subscriber.deposit_queue.last_enqueued(), None);
-
-    // The retry fetches only block 11.
-    let asserter = Asserter::new();
-    asserter.push_success(&Some(header_response(header_11.clone())));
-    asserter.push_success(&Some(vec![receipt_11.clone()]));
-    let l1_provider =
-        ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter.clone());
-    subscriber
-        .recover_deferred_work(&l1_provider, &mut recovered)
-        .await
-        .unwrap();
-    assert!(asserter.read_q().is_empty());
-    assert_eq!(recovered.last_enqueued(), None);
-    assert_eq!(owed_after_recovery(&subscriber), vec![3, 4]);
-}
-
-#[tokio::test]
-async fn recovery_retry_rechecks_rejected_block() {
-    let blocks = recovery_blocks();
-    // Block 10 owes only 3 entries.
-    let subscriber = recovering_subscriber(&blocks, 10, 5);
-    let mut recovered = PendingDeposits::default();
-
-    let (header_10, receipt_10) = &blocks[0];
-    for _ in 0..2 {
-        let asserter = Asserter::new();
-        asserter.push_success(&Some(header_response(header_10.clone())));
-        asserter.push_success(&Some(vec![receipt_10.clone()]));
-        let l1_provider = ProviderBuilder::new_with_network::<TempoNetwork>()
-            .connect_mocked_client(asserter.clone());
-        let err = subscriber
-            .recover_deferred_work(&l1_provider, &mut recovered)
-            .await
-            .expect_err("block 10 fails the deposit count check");
-        assert_eq!(
-            err.to_string(),
-            "full import processed 5 deposits, but only 3 were owed"
-        );
-        assert!(asserter.read_q().is_empty());
-        assert_eq!(recovered.last_enqueued(), None);
-    }
-    assert_eq!(subscriber.deposit_queue.last_enqueued(), None);
 }
 
 #[tokio::test]
