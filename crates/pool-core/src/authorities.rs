@@ -32,11 +32,18 @@ pub struct AuthorityIndex {
     listed: Ghost<Map<Rank, Listed>>,
 }
 
-/// Most authorities have one transaction, which needs no tree.
+/// For a few, a sorted list is much cheaper to add to than a tree.
 enum Ranks {
     One(Rank),
+    Few(Few),
     Many(Box<Tree>),
 }
+
+/// From the highest to the lowest. With equal tips a new one is the lowest.
+struct Few(Vec<Rank>);
+
+/// An authority with more transactions than this gets a tree.
+const MAX_FEW: usize = 128;
 
 /// A block's transactions are removed while a builder waits, so a removal only notes the rank as
 /// gone. The next insertion takes those out of the tree.
@@ -56,12 +63,21 @@ impl View for Tree {
     }
 }
 
+impl View for Few {
+    type V = Set<Rank>;
+
+    closed spec fn view(&self) -> Self::V {
+        self.0@.to_set()
+    }
+}
+
 impl View for Ranks {
     type V = Set<Rank>;
 
     closed spec fn view(&self) -> Self::V {
         match self {
             Ranks::One(rank) => set![*rank],
+            Ranks::Few(few) => few@,
             Ranks::Many(tree) => tree@,
         }
     }
@@ -260,9 +276,196 @@ impl Tree {
     }
 }
 
+spec fn is_above(rank: Rank, other: Rank) -> bool {
+    other.cmp_spec(&rank) is Less
+}
+
+impl Few {
+    spec fn wf(self) -> bool {
+        forall|i: int, j: int| 0 <= i < j < self.0.len() ==> is_above(#[trigger] self.0@[i], #[trigger] self.0@[j])
+    }
+
+    proof fn lemma_no_duplicates(self)
+        requires
+            self.wf(),
+        ensures
+            self.0@.no_duplicates(),
+            self@.len() == self.0.len(),
+    {
+        assert forall|i: int, j: int| 0 <= i < j < self.0.len() implies self.0@[i] != self.0@[j] by {
+            assert(is_above(self.0@[i], self.0@[j]));
+        }
+        self.0@.unique_seq_to_set();
+    }
+
+    fn new(one: Rank, other: Rank) -> (few: Self)
+        requires
+            one != other,
+        ensures
+            few.wf(),
+            few@ == set![one].insert(other),
+    {
+        let mut few = Few(Vec::with_capacity(4));
+        few.0.push(one);
+        assert(few@ =~= set![one]) by {
+            assert(few.0@[0] == one);
+        }
+        few.insert(other);
+        few
+    }
+
+    fn len(&self) -> (len: usize)
+        requires
+            self.wf(),
+        ensures
+            len == self@.len(),
+    {
+        proof {
+            self.lemma_no_duplicates();
+        }
+        self.0.len()
+    }
+
+    fn lowest(&self) -> (lowest: Rank)
+        requires
+            self.wf(),
+            self@.len() > 0,
+        ensures
+            is_first(self@, lowest),
+    {
+        proof {
+            self.lemma_no_duplicates();
+        }
+        self.0[self.0.len() - 1]
+    }
+
+    fn insert(&mut self, rank: Rank)
+        requires
+            old(self).wf(),
+            !old(self)@.contains(rank),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.insert(rank),
+    {
+        let ghost ranks = self.0@;
+        let mut i = self.0.len();
+        while i > 0 && self.0[i - 1] < rank
+            invariant
+                self.0@ == ranks,
+                self.wf(),
+                i <= ranks.len(),
+                forall|j: int| i <= j < ranks.len() ==> (#[trigger] ranks[j]).cmp_spec(&rank) is Less,
+            decreases i,
+        {
+            i = i - 1;
+        }
+        proof {
+            assert forall|j: int| 0 <= j < i implies is_above(#[trigger] ranks[j], rank) by {
+                assert(ranks.contains(ranks[j]));
+                assert(ranks.contains(ranks[i - 1]));
+            }
+        }
+        self.0.insert(i, rank);
+        proof {
+            let from = |j: int| if j < i { j } else { j - 1 };
+            assert forall|j: int| 0 <= j < self.0.len() && j != i implies #[trigger] self.0@[j] == ranks[from(j)] by {}
+            assert forall|r: Rank| #[trigger] self.0@.contains(r) <==> ranks.contains(r) || r == rank by {
+                if ranks.contains(r) {
+                    let j = ranks.index_of(r);
+                    assert(self.0@[if j < i { j } else { j + 1 }] == r);
+                }
+                assert(self.0@[i as int] == rank);
+            }
+            assert(self@ =~= old(self)@.insert(rank));
+        }
+    }
+
+    fn remove(&mut self, rank: Rank)
+        requires
+            old(self).wf(),
+            old(self)@.contains(rank),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.remove(rank),
+    {
+        let ghost ranks = self.0@;
+        proof {
+            self.lemma_no_duplicates();
+        }
+        // An eviction takes the last one, and a block mostly the first ones.
+        let last = self.0.len() - 1;
+        let mut i = 0;
+        if self.0[last].1 == rank.1 && self.0[last].0 == rank.0 {
+            i = last;
+        } else {
+            while self.0[i].1 != rank.1 || self.0[i].0 != rank.0
+                invariant
+                    self.0@ == ranks,
+                    ranks.contains(rank),
+                    i < self.0.len(),
+                    forall|j: int| 0 <= j < i ==> ranks[j] != rank,
+                decreases ranks.len() - i,
+            {
+                proof {
+                    assert(ranks[i as int] != rank);
+                    assert(ranks.index_of(rank) > i);
+                }
+                i = i + 1;
+            }
+        }
+        self.0.remove(i);
+        proof {
+            assert forall|r: Rank| #[trigger] self.0@.contains(r) <==> ranks.contains(r) && r != rank by {
+                if self.0@.contains(r) {
+                    let j = self.0@.index_of(r);
+                    assert(r == ranks[if j < i { j } else { j + 1 }]);
+                }
+                if ranks.contains(r) && r != rank {
+                    let j = ranks.index_of(r);
+                    assert(self.0@[if j < i { j } else { j - 1 }] == r);
+                }
+            }
+            assert(self@ =~= old(self)@.remove(rank));
+        }
+    }
+
+    /// Puts them in a tree.
+    fn sort(&self) -> (tree: Tree)
+        ensures
+            tree.wf(),
+            tree@ == self@,
+    {
+        let mut ranks = BTreeMap::new();
+        for i in 0..self.0.len()
+            invariant
+                btree_map_inv(&ranks),
+                forall|r: Rank| #[trigger] ranks@.contains_key(r) <==> self.0@.take(i as int).contains(r),
+        {
+            let ghost done = self.0@.take(i as int);
+            ranks.insert(self.0[i], ());
+            proof {
+                let now = self.0@.take(i + 1);
+                assert(now =~= done.push(self.0@[i as int]));
+                assert forall|r: Rank| #[trigger] now.contains(r) <==> done.contains(r) || r == self.0@[i as int] by {
+                    if done.contains(r) {
+                        assert(now[done.index_of(r)] == r);
+                    }
+                    assert(now[i as int] == self.0@[i as int]);
+                }
+            }
+        }
+        let tree = Tree { ranks, gone: Vec::new() };
+        assert(self.0@.take(self.0.len() as int) =~= self.0@);
+        assert(tree@ =~= self@);
+        tree
+    }
+}
+
 impl Ranks {
     spec fn wf(self) -> bool {
-        self@.len() > 0 && (self matches Ranks::Many(tree) ==> tree.wf())
+        &&& self@.len() > 0
+        &&& self matches Ranks::Few(few) ==> few.wf()
+        &&& self matches Ranks::Many(tree) ==> tree.wf()
     }
 
     fn len(&self) -> (len: usize)
@@ -273,6 +476,7 @@ impl Ranks {
     {
         match self {
             Ranks::One(_) => 1,
+            Ranks::Few(few) => few.len(),
             Ranks::Many(tree) => tree.len(),
         }
     }
@@ -285,6 +489,7 @@ impl Ranks {
     {
         match self {
             Ranks::One(rank) => *rank,
+            Ranks::Few(few) => few.lowest(),
             Ranks::Many(tree) => tree.lowest(),
         }
     }
@@ -292,19 +497,23 @@ impl Ranks {
     fn insert(&mut self, rank: Rank)
         requires
             old(self).wf(),
+            !old(self)@.contains(rank),
         ensures
             final(self).wf(),
             final(self)@ == old(self)@.insert(rank),
     {
         match self {
             Ranks::One(one) => {
-                let one = *one;
-                let mut ranks = BTreeMap::new();
-                ranks.insert(one, ());
-                ranks.insert(rank, ());
-                let tree = Tree { ranks, gone: Vec::new() };
-                assert(tree@ =~= set![one].insert(rank));
-                *self = Ranks::Many(Box::new(tree));
+                *self = Ranks::Few(Few::new(*one, rank));
+            },
+            Ranks::Few(few) => {
+                if few.0.len() < MAX_FEW {
+                    few.insert(rank);
+                } else {
+                    let mut tree = few.sort();
+                    tree.insert(rank);
+                    *self = Ranks::Many(Box::new(tree));
+                }
             },
             Ranks::Many(tree) => {
                 tree.insert(rank);
@@ -325,6 +534,17 @@ impl Ranks {
             Ranks::One(_) => {
                 assert(self@ =~= set![rank]);
                 true
+            },
+            Ranks::Few(few) => {
+                if few.len() == 1 {
+                    proof {
+                        assert(self@.remove(rank).len() == 0);
+                        assert(self@ =~= set![rank]);
+                    }
+                    return true;
+                }
+                few.remove(rank);
+                false
             },
             Ranks::Many(tree) => {
                 if tree.len() == 1 {
@@ -355,7 +575,8 @@ fn move_ranks(from: Ranks, to: Option<Ranks>, ranks: &Vec<Rank>, start: usize, e
         to matches Some(to) ==> to.wf(),
         start < end <= ranks.len(),
         ranks@.no_duplicates(),
-        forall|r: Rank| #[trigger] ranks@.subrange(start as int, end as int).to_set().contains(r) ==> from@.contains(r),
+        forall|r: Rank| #[trigger] ranks@.subrange(start as int, end as int).to_set().contains(r) ==> from@.contains(r)
+            && !ranks_in(to).contains(r),
     ensures
         moved.0 matches Some(rest) ==> rest.wf(),
         ranks_in(moved.0) == from@.difference(ranks@.subrange(start as int, end as int).to_set()),
@@ -393,7 +614,7 @@ fn move_ranks(from: Ranks, to: Option<Ranks>, ranks: &Vec<Rank>, start: usize, e
             i > start ==> more is Some,
             ranks@.no_duplicates(),
             run == ranks@.subrange(start as int, end as int),
-            forall|r: Rank| #[trigger] run.to_set().contains(r) ==> from_before.contains(r),
+            forall|r: Rank| #[trigger] run.to_set().contains(r) ==> from_before.contains(r) && !to_before.contains(r),
             rest matches Some(rest) ==> rest.wf(),
             more matches Some(more) ==> more.wf(),
             ranks_in(rest) == from_before.difference(ranks@.subrange(start as int, i as int).to_set()),
@@ -627,9 +848,13 @@ impl AuthorityIndex {
     {
         let ghost before = self.ranks@;
         let mut most = 1usize;
+        assert forall|a: Address| !(#[trigger] has(before, a, rank)) by {
+            assert(!ranks_of(self@, a).contains(rank));
+        }
         for i in 0..4usize
             invariant
                 1 <= most,
+                forall|a: Address| !(#[trigger] has(before, a, rank)),
                 forall|a: Address, j: int| 0 <= j < i && #[trigger] is_at(*authorities, j, a) ==> has_most(self.ranks@, a, most),
                 self@ == old(self)@,
                 keys_are_lawful(),
@@ -645,18 +870,28 @@ impl AuthorityIndex {
             let ghost start_most = most;
             if let Some(authority) = authorities[i] {
                 let ghost mid = self.ranks@;
-                match self.ranks.entry(authority) {
-                    Entry::Occupied(mut entry) => {
-                        let ranks = entry.get_mut();
-                        ranks.insert(rank);
-                        let len = ranks.len();
-                        if len > most {
-                            most = len;
-                        }
-                    },
-                    Entry::Vacant(entry) => {
-                        entry.insert(Ranks::One(rank));
-                    },
+                let again = is_listed(authorities, i, authority);
+                proof {
+                    assert(has(mid, authority, rank) == again);
+                    if again {
+                        let j = authorities@.subrange(0, i as int).index_of(Some(authority));
+                        assert(is_at(*authorities, j, authority));
+                    }
+                }
+                if !again {
+                    match self.ranks.entry(authority) {
+                        Entry::Occupied(mut entry) => {
+                            let ranks = entry.get_mut();
+                            ranks.insert(rank);
+                            let len = ranks.len();
+                            if len > most {
+                                most = len;
+                            }
+                        },
+                        Entry::Vacant(entry) => {
+                            entry.insert(Ranks::One(rank));
+                        },
+                    }
                 }
                 proof {
                     let now = self.ranks@;
